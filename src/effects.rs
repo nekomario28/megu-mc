@@ -1,54 +1,190 @@
 use super::*;
 use megu_core::ext_gate::ExtGate;
 
-/// The 1.21.1 `MobEffects` registry in its declaration order. IDs here are
-/// one-based for callers that consume registry tables; the legacy client code
-/// stores zero-based IDs (and stores Hunger as `HUNGER_EFFECT`).
-const EFFECT_REGISTRY: [&str; 39] = [
-    "speed",
-    "slowness",
-    "haste",
-    "mining_fatigue",
-    "strength",
-    "instant_health",
-    "instant_damage",
-    "jump_boost",
-    "nausea",
-    "regeneration",
-    "resistance",
-    "fire_resistance",
-    "water_breathing",
-    "invisibility",
-    "blindness",
-    "night_vision",
-    "hunger",
-    "weakness",
-    "poison",
-    "wither",
-    "health_boost",
-    "absorption",
-    "saturation",
-    "glowing",
-    "levitation",
-    "luck",
-    "unluck",
-    "slow_falling",
-    "conduit_power",
-    "dolphins_grace",
-    "bad_omen",
-    "hero_of_the_village",
-    "darkness",
-    "trial_omen",
-    "raid_omen",
-    "wind_charged",
-    "weaving",
-    "oozing",
-    "infested",
+/// `assets/potion_facts_1211.json`, written from the pinned 1.21.1 server jar by
+/// `tools/vanilla_data/Extract.java` through `gen_vanilla_data.sh`. The artifact owns the
+/// vanilla status-effect registry: the table below is loaded from it, in its raw-id order,
+/// rather than transcribed here. A checkout that never generated it logs why, naming the
+/// generator, and answers [`VANILLA_EFFECT_FALLBACK`] instead.
+const POTION_FACTS_ASSET: &str = "assets/potion_facts_1211.json";
+const POTION_FACTS_SCHEMA: &str = "megu.potion_facts.v1";
+const POTION_FACTS_FORMAT: f64 = 1.0;
+const POTION_FACTS_MINECRAFT: &str = "1.21.1";
+const POTION_FACTS_JAR_SHA1: &str = "59353fb40c36d304f2035d51e7d6e6baa98dc05c";
+const POTION_FACTS_EXTRACTOR: &str = "tools/vanilla_data/Extract.java";
+const POTION_FACTS_GENERATOR: &str = "tools/vanilla_data/gen_vanilla_data.sh";
+
+/// The pinned 1.21.1 rows as `assets/potion_facts_1211.json` writes them, in raw-id order:
+/// `(bare path, StatusEffect.isInstant())`. This is debt, not parity: a clean-room or release
+/// tree carries no generated `assets/**`, and `src/effect_tests.rs` plus every `/effect`
+/// name -> id caller must still answer there, so a checkout without the artifact answers this
+/// table instead of nothing. The artifact owns the registry — `regenerate` it and re-pin this
+/// list — and `v1211_dense_effect_registry_loads_the_pinned_artifact` fails the moment the two
+/// disagree, which is the drift that lost `regeneration` from the client's hand-written copy.
+static VANILLA_EFFECT_FALLBACK: [(&'static str, bool); 39] = [
+    ("speed", false),
+    ("slowness", false),
+    ("haste", false),
+    ("mining_fatigue", false),
+    ("strength", false),
+    ("instant_health", true),
+    ("instant_damage", true),
+    ("jump_boost", false),
+    ("nausea", false),
+    ("regeneration", false),
+    ("resistance", false),
+    ("fire_resistance", false),
+    ("water_breathing", false),
+    ("invisibility", false),
+    ("blindness", false),
+    ("night_vision", false),
+    ("hunger", false),
+    ("weakness", false),
+    ("poison", false),
+    ("wither", false),
+    ("health_boost", false),
+    ("absorption", false),
+    ("saturation", true),
+    ("glowing", false),
+    ("levitation", false),
+    ("luck", false),
+    ("unluck", false),
+    ("slow_falling", false),
+    ("conduit_power", false),
+    ("dolphins_grace", false),
+    ("bad_omen", false),
+    ("hero_of_the_village", false),
+    ("darkness", false),
+    ("trial_omen", false),
+    ("raid_omen", false),
+    ("wind_charged", false),
+    ("weaving", false),
+    ("oozing", false),
+    ("infested", false),
 ];
 
-/// The first registry id an extension effect can take: the slot directly above the dense
-/// vanilla table, so no vanilla id ever moves and every extension id is `>=` this one.
-const FIRST_DYNAMIC_EFFECT_ID: i32 = EFFECT_REGISTRY.len() as i32 + 1;
+/// The vanilla `BuiltInRegistries.MOB_EFFECT` rows of [`POTION_FACTS_ASSET`] in raw-id
+/// order: `rows[i]` is registry id `i + 1` and carries the bare registry path plus
+/// `StatusEffect.isInstant()`. Ids here are one-based for callers that consume registry
+/// tables; the legacy client code stores zero-based IDs (and stores Hunger as
+/// `HUNGER_EFFECT`). An artifact from another jar or one that lost a column is refused by
+/// [`parse_vanilla_effect_rows`], so a shifted row can never be read as this registry.
+static VANILLA_EFFECT_ROWS: OnceLock<&'static [(&'static str, bool)]> = OnceLock::new();
+
+/// The dense table the id and name lookups answer from: [`artifact_effect_rows`] when the
+/// artifact loaded, otherwise [`VANILLA_EFFECT_FALLBACK`] with a line saying which and why.
+fn vanilla_effect_rows() -> &'static [(&'static str, bool)] {
+    *VANILLA_EFFECT_ROWS.get_or_init(|| match artifact_effect_rows() {
+        Some(rows) => rows,
+        None => {
+            eprintln!(
+                "megu-server: effect registry: answering the pinned 1.21.1 fallback; \
+                 regenerate {POTION_FACTS_ASSET} with `{POTION_FACTS_GENERATOR}` \
+                 (`{POTION_FACTS_EXTRACTOR}`)"
+            );
+            &VANILLA_EFFECT_FALLBACK[..]
+        }
+    })
+}
+
+/// The rows the pinned artifact answers, or `None` when this checkout has not generated it
+/// (the reason is logged once here, naming the generator).
+fn artifact_effect_rows() -> Option<&'static [(&'static str, bool)]> {
+    static ARTIFACT: OnceLock<Option<Vec<(&'static str, bool)>>> = OnceLock::new();
+    ARTIFACT.get_or_init(load_artifact_effect_rows).as_deref()
+}
+
+fn load_artifact_effect_rows() -> Option<Vec<(&'static str, bool)>> {
+    let Some(bytes) = crate::structure_transform::pinned_data_bytes(POTION_FACTS_ASSET) else {
+        eprintln!(
+            "megu-server: effect registry: {POTION_FACTS_ASSET} is missing; run \
+             `{POTION_FACTS_GENERATOR}` (`{POTION_FACTS_EXTRACTOR}`) to generate the pinned \
+             mob-effect registry"
+        );
+        return None;
+    };
+    match parse_vanilla_effect_rows(&bytes) {
+        Ok(rows) => Some(rows),
+        Err(error) => {
+            eprintln!(
+                "megu-server: effect registry: {POTION_FACTS_ASSET}: {error}; regenerate it \
+                 with `{POTION_FACTS_GENERATOR}`"
+            );
+            None
+        }
+    }
+}
+
+/// Header pins plus the contiguous raw-id walk: a table from another jar, another schema
+/// or with a hole in its ids fails here instead of mislabelling a row. `color`,
+/// `category` and `is_instantenous` are columns of the same row, so a row missing one is a
+/// truncated artifact and is refused; the lookups this module answers are name and id.
+fn parse_vanilla_effect_rows(bytes: &[u8]) -> Result<Vec<(&'static str, bool)>, String> {
+    use crate::json::{jarr, jbool, jint, jnum, jparse, js, jstr};
+    let doc = jparse(bytes).ok_or("not a JSON document")?;
+    if jstr(&doc, "schema").as_deref() != Some(POTION_FACTS_SCHEMA) {
+        return Err(format!(
+            "schema {:?} != {POTION_FACTS_SCHEMA}",
+            jstr(&doc, "schema")
+        ));
+    }
+    if jnum(&doc, "format") != Some(POTION_FACTS_FORMAT) {
+        return Err(format!(
+            "format {:?} != {POTION_FACTS_FORMAT}",
+            jnum(&doc, "format")
+        ));
+    }
+    if jstr(&doc, "minecraft_version").as_deref() != Some(POTION_FACTS_MINECRAFT) {
+        return Err(format!(
+            "minecraft_version {:?} != {POTION_FACTS_MINECRAFT}",
+            jstr(&doc, "minecraft_version")
+        ));
+    }
+    let provenance = js(&doc, "provenance").ok_or("no provenance object")?;
+    if jstr(provenance, "jar_sha1").as_deref() != Some(POTION_FACTS_JAR_SHA1) {
+        return Err("provenance.jar_sha1 is not the pinned 1.21.1 server jar".to_string());
+    }
+    if jstr(provenance, "extractor").as_deref() != Some(POTION_FACTS_EXTRACTOR) {
+        return Err(format!(
+            "provenance.extractor {:?} != {POTION_FACTS_EXTRACTOR}",
+            jstr(provenance, "extractor")
+        ));
+    }
+    let mut rows: Vec<(&'static str, bool)> = Vec::new();
+    for row in jarr(&doc, "mob_effects").ok_or("no mob_effects array")? {
+        let id = jint(row, "registry_id", -1);
+        if id != rows.len() as i32 {
+            return Err(format!(
+                "mob effect raw id {id} is out of order at {}",
+                rows.len()
+            ));
+        }
+        let name = jstr(row, "id").ok_or("a mob effect row has no id")?;
+        let path = name
+            .strip_prefix("minecraft:")
+            .ok_or_else(|| format!("mob effect {name} is not in the minecraft namespace"))?;
+        if jnum(row, "color").is_none()
+            || js(row, "category").is_none()
+            || js(row, "is_instantenous").is_none()
+        {
+            return Err(format!("mob effect {name} has an incomplete row"));
+        }
+        let path = Box::leak(path.to_string().into_boxed_str());
+        rows.push((path, jbool(row, "is_instantenous", false)));
+    }
+    if rows.is_empty() {
+        return Err("no mob effect rows".to_string());
+    }
+    Ok(rows)
+}
+
+/// The first registry id an extension effect can take: the slot directly above the loaded
+/// vanilla table, so no vanilla id ever moves and every extension id is `>=` this one. It
+/// follows the loaded length rather than a count spelled here, so an artifact that gains a
+/// row moves the extension range with it.
+fn first_dynamic_effect_id() -> i32 {
+    vanilla_effect_rows().len() as i32 + 1
+}
 
 /// How many extension effects one process may register: the bound that keeps a hostile or
 /// broken pack from growing the table without limit.
@@ -103,8 +239,8 @@ struct ModEffectSpec {
     tick_interval: u32,
 }
 
-/// Extension effects registered on top of [`EFFECT_REGISTRY`], in registration (and
-/// therefore id) order. Slot `n` is registry id `FIRST_DYNAMIC_EFFECT_ID + n`.
+/// Extension effects registered on top of [`vanilla_effect_rows`], in registration (and
+/// therefore id) order. Slot `n` is registry id `first_dynamic_effect_id() + n`.
 #[derive(Default)]
 struct DynamicEffectRegistry {
     specs: Vec<ModEffectSpec>,
@@ -162,7 +298,7 @@ pub(crate) fn register_mod_effect(
     let existing = registry.by_key.get(key.as_str()).copied();
     if let Some(slot) = existing {
         registry.specs[slot] = spec;
-        return Some(FIRST_DYNAMIC_EFFECT_ID + slot as i32);
+        return Some(first_dynamic_effect_id() + slot as i32);
     }
     if registry.specs.len() >= MAX_DYNAMIC_EFFECTS {
         return None;
@@ -170,7 +306,7 @@ pub(crate) fn register_mod_effect(
     let slot = registry.specs.len();
     registry.specs.push(spec);
     registry.by_key.insert(key.into_boxed_str(), slot);
-    let id = FIRST_DYNAMIC_EFFECT_ID + slot as i32;
+    let id = first_dynamic_effect_id() + slot as i32;
     DYNAMIC_EFFECT_GATE.arm();
     Some(id)
 }
@@ -200,7 +336,7 @@ fn dynamic_effect_spec(registry_id: i32) -> Option<ModEffectSpec> {
     if !DYNAMIC_EFFECT_GATE.is_armed() {
         return None;
     }
-    let slot = usize::try_from(registry_id.checked_sub(FIRST_DYNAMIC_EFFECT_ID)?).ok()?;
+    let slot = usize::try_from(registry_id.checked_sub(first_dynamic_effect_id())?).ok()?;
     dynamic_effects()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -238,22 +374,25 @@ pub(crate) fn dynamic_effect_declaration(
 const _: fn(&str) -> Option<EffectCategory> = EffectCategory::from_name;
 const _: fn(EffectCategory) -> &'static str = EffectCategory::as_str;
 
+/// The one-based registry id `id` names: the loaded vanilla row first, then the extension
+/// table. `None` past the end of both, so an id the registry never assigned answers
+/// nothing instead of a neighbouring effect.
 pub(super) fn effect_registry_name(id: i32) -> Option<&'static str> {
     let dense = usize::try_from(id)
         .ok()
         .and_then(|id| id.checked_sub(1))
-        .and_then(|index| EFFECT_REGISTRY.get(index).copied());
+        .and_then(|index| vanilla_effect_rows().get(index).map(|row| row.0));
     dense.or_else(|| dynamic_effect_spec(id).map(|spec| spec.name))
 }
 
 pub(super) fn effect_registry_id(name: &str) -> Option<i32> {
     let bare = name.trim_start_matches("minecraft:");
-    EFFECT_REGISTRY
+    vanilla_effect_rows()
         .iter()
-        .position(|candidate| *candidate == bare)
+        .position(|row| row.0 == bare)
         .map(|index| index as i32 + 1)
         .or_else(|| {
-            dynamic_effect_slot(name).map(|slot| FIRST_DYNAMIC_EFFECT_ID + slot as i32)
+            dynamic_effect_slot(name).map(|slot| first_dynamic_effect_id() + slot as i32)
         })
 }
 
@@ -270,7 +409,7 @@ pub(super) fn effect_internal_id(registry_id: i32) -> Option<i32> {
 /// `registry id - 1` the vanilla rows use, so `/effect` and the potion path can hand
 /// [`crate::name_to_effect`] an id for an effect the dense table never listed.
 pub(super) fn dynamic_effect_internal_id(name: &str) -> Option<i32> {
-    dynamic_effect_slot(name).map(|slot| FIRST_DYNAMIC_EFFECT_ID - 1 + slot as i32)
+    dynamic_effect_slot(name).map(|slot| first_dynamic_effect_id() - 1 + slot as i32)
 }
 
 /// The five vanilla `MobEffect` attribute axes. Production selects only
@@ -499,7 +638,7 @@ pub(super) fn instant_effect_health_delta(
     amount as f32 * scale.max(0.0)
 }
 
-/// The entity carries `name` (a registry id from [`EFFECT_REGISTRY`]) at any
+/// The entity carries `name` (a registry id from [`vanilla_effect_rows`]) at any
 /// amplifier. `registry_ids` holds the one-based registry ids the wire and the
 /// save format use.
 fn effect_named_present(registry_ids: &[i32], name: &str) -> bool {
@@ -1837,8 +1976,9 @@ let mob = new_live_mob(
     fn v1211_name_to_effect_covers_all_39_vanilla_effects() {
         // The internal id is the zero-based `minecraft:mob_effect` registry id;
         // Hunger rides the HUNGER_EFFECT sentinel that maps back to wire 16.
-        for (index, name) in EFFECT_REGISTRY.iter().enumerate() {
-            let expected = if *name == "hunger" {
+        for (index, row) in vanilla_effect_rows().iter().enumerate() {
+            let name = row.0;
+            let expected = if name == "hunger" {
                 HUNGER_EFFECT
             } else {
                 index as i32
@@ -1852,7 +1992,7 @@ let mob = new_live_mob(
             // `/effect give` stores the internal id; the registry helpers must
             // resolve it back to the same effect for packets and summaries.
             let registry = effect_registry_id_of_internal(expected).unwrap();
-            assert_eq!(effect_registry_name(registry), Some(*name));
+            assert_eq!(effect_registry_name(registry), Some(name));
         }
         for name in [
             "trial_omen",
@@ -1947,9 +2087,10 @@ let mob = new_live_mob(
         // table and the extension range is empty.
         assert_eq!(clear_mod_effects(), 0);
         assert!(!DYNAMIC_EFFECT_GATE.is_armed());
-        for (index, name) in EFFECT_REGISTRY.iter().enumerate() {
+        for (index, row) in vanilla_effect_rows().iter().enumerate() {
+            let name = row.0;
             let registry = index as i32 + 1;
-            assert_eq!(effect_registry_name(registry), Some(*name), "{name}");
+            assert_eq!(effect_registry_name(registry), Some(name), "{name}");
             assert_eq!(effect_registry_id(name), Some(registry), "{name}");
             assert_eq!(
                 effect_registry_id(&format!("minecraft:{name}")),
@@ -1964,7 +2105,7 @@ let mob = new_live_mob(
                 "the internal id {name} maps back to its registry id"
             );
         }
-        assert_eq!(effect_registry_name(FIRST_DYNAMIC_EFFECT_ID), None);
+        assert_eq!(effect_registry_name(first_dynamic_effect_id()), None);
         assert_eq!(effect_registry_id("mymod:frostbite"), None);
         assert_eq!(dynamic_effect_internal_id("mymod:frostbite"), None);
         assert_eq!(name_to_effect("mymod:frostbite"), None);
@@ -1972,7 +2113,7 @@ let mob = new_live_mob(
         // A modded effect takes the slot directly above the vanilla 39 ...
         let id = register_mod_effect("mymod:frostbite", EffectCategory::Harmful, 40)
             .expect("a namespaced effect registers");
-        assert_eq!(id, FIRST_DYNAMIC_EFFECT_ID);
+        assert_eq!(id, first_dynamic_effect_id());
         assert!(DYNAMIC_EFFECT_GATE.is_armed());
         // ... and round-trips through every lookup `/effect`, a potion and the
         // playerdata `active_effects` list use.
@@ -2001,7 +2142,7 @@ let mob = new_live_mob(
         );
         assert_eq!(
             register_mod_effect("mymod:bleeding", EffectCategory::Harmful, 25),
-            Some(FIRST_DYNAMIC_EFFECT_ID + 1)
+            Some(first_dynamic_effect_id() + 1)
         );
         assert_eq!(
             dynamic_effect_declaration(id),
@@ -2034,5 +2175,50 @@ let mob = new_live_mob(
         assert_eq!(effect_registry_id("mymod:frostbite"), None);
         assert_eq!(name_to_effect("mymod:frostbite"), None);
         assert_eq!(effect_registry_name(1), Some("speed"));
+    }
+
+    /// All 39 `BuiltInRegistries.MOB_EFFECT` rows, in raw-id order, with the
+    /// `StatusEffect.isInstant()` flag: `speed` first, `regeneration` at raw id 9, `infested`
+    /// last, and the three instantaneous effects are the pair plus Saturation. A
+    /// hand-maintained copy drifts (the client's did: `regeneration` went missing), so the
+    /// rows are the artifact's and the fallback is locked to them below.
+    #[test]
+    fn v1211_dense_effect_registry_loads_the_pinned_artifact() {
+        // Whatever the source, the table the lookups answer from is the 39-row 1.21.1
+        // registry: the artifact when it loaded, the pinned fallback otherwise. A checkout
+        // that has not generated the artifact is still asserted, so the fallback cannot rot
+        // into the drifted list this module used to carry.
+        let rows = vanilla_effect_rows();
+        assert_eq!(rows.len(), 39, "1.21.1 registers 39 mob effects");
+        let names: Vec<&str> = rows.iter().map(|row| row.0).collect();
+        // The brief's raw ids are zero-based; the table is one-based.
+        assert_eq!(names[0], "speed", "raw id 0");
+        assert_eq!(names[9], "regeneration", "raw id 9");
+        assert_eq!(names[38], "infested", "raw id 38");
+        for (index, name) in names.iter().enumerate() {
+            let registry = index as i32 + 1;
+            assert_eq!(effect_registry_name(registry), Some(*name), "{name}");
+            assert_eq!(effect_registry_id(name), Some(registry), "{name}");
+        }
+        let instant = |name: &str| rows.iter().find(|row| row.0 == name).map(|row| row.1);
+        for name in ["instant_health", "instant_damage", "saturation"] {
+            assert_eq!(instant(name), Some(true), "{name} is `InstantenousMobEffect`");
+        }
+        assert_eq!(instant("regeneration"), Some(false));
+
+        // The drift lock: the fallback must equal the artifact whenever the artifact is
+        // installed, so regenerating the data can never leave a stale copy answering.
+        let Some(artifact) = artifact_effect_rows() else {
+            eprintln!(
+                "skipping the mob-effect fallback drift check: {POTION_FACTS_ASSET} is not \
+                 generated"
+            );
+            return;
+        };
+        assert_eq!(
+            artifact,
+            &VANILLA_EFFECT_FALLBACK[..],
+            "regenerate {POTION_FACTS_ASSET} or re-pin VANILLA_EFFECT_FALLBACK"
+        );
     }
 }

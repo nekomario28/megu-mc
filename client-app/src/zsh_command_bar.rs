@@ -12,6 +12,8 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 use megu_kernel::command::CommandDispatcher;
 
+use crate::visual_facts::{EffectCategory, ARTIFACT_RELATIVE};
+
 /// Maximum number of submitted command lines retained by the bar.
 pub const COMMAND_HISTORY_CAPACITY: usize = 200;
 /// Maximum number of ranked completion candidates returned at once.
@@ -446,7 +448,10 @@ impl CompletionBadgeCatalog {
 
     pub fn effect_badge(id: impl AsRef<str>) -> CompletionIconBadge {
         let id = id.as_ref();
-        let accent = if effect_is_debuff(id) {
+        // A `MobEffectCategory.HARMFUL` row wears the red accent; beneficial and neutral
+        // rows keep the green one, and a name this client has no row for (a pack's own)
+        // has no category to colour by.
+        let accent = if effect_category(id) == Some(EffectCategory::Harmful) {
             [204, 72, 72, 255]
         } else {
             [96, 190, 112, 255]
@@ -1943,19 +1948,14 @@ impl ZshCommandBar {
     }
 
     fn effect_candidates(&self) -> Vec<CompletionCandidate> {
-        let mut ids = EFFECT_IDS
+        let mut ids = vanilla_effects()
             .iter()
-            .map(|id| (*id).to_string())
+            .map(|row| row.0.to_string())
             .collect::<Vec<_>>();
         ids.extend(self.effects.iter().cloned());
         let mut out = Vec::new();
         for id in ids {
             let normalized = normalize_registry_id(&id);
-            let tag = if effect_is_debuff(&normalized) {
-                "Debuff"
-            } else {
-                "Buff"
-            };
             out.push(
                 CompletionCandidate::new(
                     format!("effect/{}", canonical_registry_id(&normalized)),
@@ -1963,7 +1963,7 @@ impl ZshCommandBar {
                     humanize_id(&normalized),
                 )
                 .with_badge(CompletionBadgeCatalog::effect_badge(&normalized))
-                .with_right_tag(tag),
+                .with_right_tag_option(effect_category_tag(&normalized)),
             );
         }
         out
@@ -2226,7 +2226,7 @@ fn classify_argument(
         "effect" => match index {
             1 => literal_or_invalid(text, &["give", "clear"]),
             2 => HighlightKind::TargetSelector,
-            3 => registry_or_literal(text, EFFECT_IDS.iter().copied(), true),
+            3 => registry_or_literal(text, vanilla_effects().iter().map(|row| row.0), true),
             _ => HighlightKind::StringOrNbt,
         },
         "enchant" => match index {
@@ -2437,11 +2437,7 @@ fn synthesized_id_candidate(target: &CompletionTarget) -> Option<CompletionCandi
         CompletionContext::Effects => (
             "effect",
             CompletionBadgeCatalog::effect_badge(&normalized),
-            Some(if effect_is_debuff(&normalized) {
-                "Debuff".to_string()
-            } else {
-                "Buff".to_string()
-            }),
+            effect_category_tag(&normalized),
         ),
         CompletionContext::Enchants => (
             "enchant",
@@ -3209,31 +3205,77 @@ fn mob_category(id: &str) -> MobCategory {
     MobCategory::Other
 }
 
-fn effect_is_debuff(id: &str) -> bool {
-    let key = id.to_lowercase();
-    [
-        "slowness",
-        "mining_fatigue",
-        "instant_damage",
-        "nausea",
-        "blindness",
-        "hunger",
-        "weakness",
-        "poison",
-        "wither",
-        "levitation",
-        "darkness",
-        "bad_omen",
-        "trial_omen",
-        "raid_omen",
-        "wind_charged",
-        "weaving",
-        "oozing",
-        "infested",
-        "unluck",
-    ]
-    .iter()
-    .any(|hint| key.contains(hint))
+/// The `BuiltInRegistries.MOB_EFFECT` rows `/effect` completes and highlights, in raw-id
+/// order, each with its `MobEffectCategory` axis.
+///
+/// The owner is `assets/vanilla_graphics_facts_1211.json` — the client's own generated
+/// `mob_effects` facts — through [`artifact_effects`], so the list is the registry the game
+/// answers instead of a membership list that drifts (this module's previous hand-written
+/// list had already lost `regeneration`).
+///
+/// [`VANILLA_EFFECT_FALLBACK`] serves a checkout with no generated `assets/**` (a clean-room
+/// or release tree), where no artifact exists to read: it is debt, not parity, pinned to the
+/// artifact by `effect_completion_fallback_matches_the_graphics_facts`, which fails the
+/// moment the two disagree.
+static VANILLA_EFFECTS: OnceLock<&'static [(&'static str, EffectCategory)]> = OnceLock::new();
+
+fn vanilla_effects() -> &'static [(&'static str, EffectCategory)] {
+    *VANILLA_EFFECTS.get_or_init(|| match artifact_effects() {
+        Some(rows) => rows,
+        None => {
+            eprintln!(
+                "megu-client: zsh command bar: {ARTIFACT_RELATIVE} did not load, so `/effect` \
+                 completes the pinned 1.21.1 mob-effect fallback. Generate it with \
+                 `tools/vanilla_data/gen_vanilla_data.sh`; the fallback is debt and \
+                 `effect_completion_fallback_matches_the_graphics_facts` fails when it and \
+                 the artifact disagree"
+            );
+            &VANILLA_EFFECT_FALLBACK[..]
+        }
+    })
+}
+
+/// The rows the installed graphics facts carry, in registry-id order, or `None` when no
+/// artifact is installed (the reason is reported by [`crate::visual_facts::active`]).
+fn artifact_effects() -> Option<&'static [(&'static str, EffectCategory)]> {
+    static ROWS: OnceLock<Option<Vec<(&'static str, EffectCategory)>>> = OnceLock::new();
+    ROWS.get_or_init(|| {
+        let facts = crate::visual_facts::active()?;
+        let mut rows: Vec<(&'static str, EffectCategory)> = Vec::new();
+        let mut registry = 0i32;
+        while let Some(effect) = facts.effect(registry) {
+            rows.push((effect.id.as_str(), effect.category));
+            registry += 1;
+        }
+        Some(rows)
+    })
+    .as_deref()
+}
+
+/// The category `/effect` colouring and the completion tag read: the registry row the loaded
+/// table answers for `id`, or `None` for a name this client has no row for (a pack- or
+/// server-declared effect, whose axis never arrived here).
+fn effect_category(id: &str) -> Option<EffectCategory> {
+    let normalized = normalize_registry_id(id);
+    vanilla_effects()
+        .iter()
+        .find(|row| row.0 == normalized.as_str())
+        .map(|row| row.1)
+}
+
+/// The right-hand tag a candidate wears: the registry's own `MobEffectCategory`, in the words
+/// the bar already used for the beneficial/harmful split. Neutral effects keep their own word
+/// instead of being rounded to "Buff", and an effect the registry never answered carries no
+/// tag rather than a guessed one.
+fn effect_category_tag(id: &str) -> Option<String> {
+    Some(
+        match effect_category(id)? {
+            EffectCategory::Beneficial => "Buff",
+            EffectCategory::Harmful => "Debuff",
+            EffectCategory::Neutral => "Neutral",
+        }
+        .to_string(),
+    )
 }
 
 fn enchant_is_curse(id: &str) -> bool {
@@ -3556,45 +3598,49 @@ const ENTITY_IDS: &[&str] = &[
     "zombified_piglin",
 ];
 
-const EFFECT_IDS: &[&str] = &[
-    "absorption",
-    "bad_omen",
-    "blindness",
-    "conduit_power",
-    "darkness",
-    "dolphins_grace",
-    "fire_resistance",
-    "glowing",
-    "haste",
-    "health_boost",
-    "hero_of_the_village",
-    "hunger",
-    "infested",
-    "instant_damage",
-    "instant_health",
-    "invisibility",
-    "jump_boost",
-    "levitation",
-    "luck",
-    "mining_fatigue",
-    "nausea",
-    "night_vision",
-    "oozing",
-    "poison",
-    "raid_omen",
-    "resistance",
-    "saturation",
-    "slow_falling",
-    "slowness",
-    "speed",
-    "strength",
-    "trial_omen",
-    "unluck",
-    "water_breathing",
-    "weakness",
-    "weaving",
-    "wind_charged",
-    "wither",
+/// The pinned 1.21.1 `BuiltInRegistries.MOB_EFFECT` rows, in raw-id order, as
+/// `assets/vanilla_graphics_facts_1211.json` carries them. Read only when that artifact is
+/// absent; see [`vanilla_effects`] for why it exists and which test pins it to the artifact.
+static VANILLA_EFFECT_FALLBACK: [(&'static str, EffectCategory); 39] = [
+    ("speed", EffectCategory::Beneficial),
+    ("slowness", EffectCategory::Harmful),
+    ("haste", EffectCategory::Beneficial),
+    ("mining_fatigue", EffectCategory::Harmful),
+    ("strength", EffectCategory::Beneficial),
+    ("instant_health", EffectCategory::Beneficial),
+    ("instant_damage", EffectCategory::Harmful),
+    ("jump_boost", EffectCategory::Beneficial),
+    ("nausea", EffectCategory::Harmful),
+    ("regeneration", EffectCategory::Beneficial),
+    ("resistance", EffectCategory::Beneficial),
+    ("fire_resistance", EffectCategory::Beneficial),
+    ("water_breathing", EffectCategory::Beneficial),
+    ("invisibility", EffectCategory::Beneficial),
+    ("blindness", EffectCategory::Harmful),
+    ("night_vision", EffectCategory::Beneficial),
+    ("hunger", EffectCategory::Harmful),
+    ("weakness", EffectCategory::Harmful),
+    ("poison", EffectCategory::Harmful),
+    ("wither", EffectCategory::Harmful),
+    ("health_boost", EffectCategory::Beneficial),
+    ("absorption", EffectCategory::Beneficial),
+    ("saturation", EffectCategory::Beneficial),
+    ("glowing", EffectCategory::Neutral),
+    ("levitation", EffectCategory::Harmful),
+    ("luck", EffectCategory::Beneficial),
+    ("unluck", EffectCategory::Harmful),
+    ("slow_falling", EffectCategory::Beneficial),
+    ("conduit_power", EffectCategory::Beneficial),
+    ("dolphins_grace", EffectCategory::Beneficial),
+    ("bad_omen", EffectCategory::Neutral),
+    ("hero_of_the_village", EffectCategory::Beneficial),
+    ("darkness", EffectCategory::Harmful),
+    ("trial_omen", EffectCategory::Neutral),
+    ("raid_omen", EffectCategory::Neutral),
+    ("wind_charged", EffectCategory::Harmful),
+    ("weaving", EffectCategory::Harmful),
+    ("oozing", EffectCategory::Harmful),
+    ("infested", EffectCategory::Harmful),
 ];
 
 struct EnchantSpec {
@@ -3972,5 +4018,59 @@ mod tests {
         assert!(catalog.is_block("stone"));
         assert!(catalog.is_block("minecraft:stone"));
         assert!(!catalog.is_block("diamond_sword"));
+    }
+
+    /// `/effect` completes the whole `BuiltInRegistries.MOB_EFFECT` registry and tags each
+    /// candidate with its `MobEffectCategory`. The hand-written list this replaced had
+    /// already lost `regeneration`, so the assertion is a sampled drift check that a
+    /// membership list cannot survive.
+    #[test]
+    fn effect_completion_lists_the_pinned_mob_effect_registry() {
+        let rows = vanilla_effects();
+        assert_eq!(rows.len(), 39, "1.21.1 registers 39 mob effects");
+        assert_eq!(rows[0].0, "speed", "raw id 0");
+        assert_eq!(rows[9].0, "regeneration", "raw id 9");
+        assert_eq!(rows[38].0, "infested", "raw id 38");
+
+        let mut bar = ZshCommandBar::new();
+        bar.set_text("/effect give @p regeneration");
+        assert!(completes(&bar, "regeneration"));
+        assert_eq!(effect_category_tag("regeneration").as_deref(), Some("Buff"));
+        assert_eq!(effect_category_tag("poison").as_deref(), Some("Debuff"));
+        assert_eq!(effect_category_tag("glowing").as_deref(), Some("Neutral"));
+        assert_eq!(
+            effect_category_tag("meguro:unregistered"),
+            None,
+            "an effect the registry never answered wears no tag"
+        );
+
+        // Every registry row completes and carries its own category, so neither path can
+        // silently drop one the way the table this replaced dropped `regeneration`.
+        for (name, category) in rows.iter().copied() {
+            let mut bar = ZshCommandBar::new();
+            bar.set_text(format!("/effect give @p {name}"));
+            assert!(completes(&bar, name), "/effect must complete '{name}'");
+            assert_eq!(effect_category(name), Some(category), "{name}");
+        }
+    }
+
+    /// The fallback is debt that has to stay honest: whenever the generated artifact is
+    /// installed, it must answer exactly the same rows, in the same order, with the same
+    /// categories. A drifted fallback (the defect class that lost `regeneration` from this
+    /// module's old list) fails here instead of at a player's `/effect` prompt.
+    #[test]
+    fn effect_completion_fallback_matches_the_graphics_facts() {
+        let Some(artifact) = artifact_effects() else {
+            eprintln!(
+                "skipping the mob-effect fallback drift check: {ARTIFACT_RELATIVE} is not \
+                 generated"
+            );
+            return;
+        };
+        assert_eq!(
+            artifact,
+            &VANILLA_EFFECT_FALLBACK[..],
+            "regenerate the artifact or re-pin the fallback"
+        );
     }
 }
