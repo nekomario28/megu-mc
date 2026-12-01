@@ -100,6 +100,35 @@ fn err(message: impl Into<String>) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// DMO1 — runtime (modded) `MenuType` screens
+// ---------------------------------------------------------------------------
+
+/// Custom-payload channel a server opens a modded `MenuType` screen on.
+///
+/// Vanilla's `ClientboundOpenScreenPacket` names a `minecraft:menu` registry
+/// id; a mod's `MenuType` has no such id on a Megu client, so its descriptor
+/// travels once per open on this channel:
+///
+/// ```text
+/// DMO1 | u8 version | u8 flags | u8 window_id | u16len menu_id
+///      | u16len title | u16 panel_w | u16 panel_h | u8 has_texture
+///      | [u16len texture] | u16 slot_count
+///      | slot_count * (u16 index | i16 x | i16 y | u8 kind) | u16 bar_count
+///      | bar_count  * (u16 property | u16 max_property | u8 kind
+///                     | i16 x | i16 y | u16 w | u16 h)
+/// ```
+///
+/// The frame codec itself lives with the ABI it belongs to:
+/// `megu-client-ui::gui_bridge::{encode_dynamic_menu_open,
+/// decode_dynamic_menu_open}` — the Tier-2 GUI ABI crate that also owns the
+/// `GGB1` draw-op frame. It is deliberately not mirrored here: `megu-client-ui`
+/// is the zero-dependency ABI crate (it cannot depend on `megu-proto`), so a
+/// second implementation in this module would be a second authority for one
+/// byte layout, while every frame that *is* here is a big-endian
+/// registry/manifest frame and the GUI ABI is little-endian.
+pub const MOD_MENU_OPEN_CHANNEL: &str = "megu:mod_menu_open_v1";
+
+// ---------------------------------------------------------------------------
 // MRS1 physical facts derivation
 // ---------------------------------------------------------------------------
 

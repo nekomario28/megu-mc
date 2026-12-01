@@ -33,6 +33,10 @@
 use std::collections::VecDeque;
 use std::fmt;
 
+use crate::container_screen::{
+    ContainerScreenState, DynamicBarDef, DynamicMenuSchema, DynamicMenuSchemaError, PropertyBarKind,
+    SlotKind,
+};
 use crate::draw::{palette, text_width, GuiSpriteUv, UiColor, UiCommand, UiDrawList, UiRect};
 
 /// The native 2D draw-command type the bridge lowers into.
@@ -649,6 +653,10 @@ impl<'a> Reader<'a> {
         Ok(i32::from_le_bytes(self.take(4)?.try_into().expect("4 bytes")))
     }
 
+    fn i16(&mut self) -> Result<i16, GuiBridgeCodecError> {
+        Ok(i16::from_le_bytes(self.take(2)?.try_into().expect("2 bytes")))
+    }
+
     fn f32(&mut self) -> Result<f32, GuiBridgeCodecError> {
         Ok(f32::from_le_bytes(self.take(4)?.try_into().expect("4 bytes")))
     }
@@ -1042,6 +1050,570 @@ pub fn lower_bridge_batch_to_draw_cmds(
         }
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// DMO1: runtime (modded) menu-open descriptor
+// ---------------------------------------------------------------------------
+
+/// Custom-payload channel carrying `DMO1` menu-open frames.
+///
+/// Vanilla opens a menu with `ClientboundOpenScreenPacket`, whose `menu_type`
+/// is a `minecraft:menu` registry id. A mod's `MenuType` has no such id on the
+/// client, so the server opens it by sending the menu's own declarative
+/// descriptor once, on this channel:
+///
+/// ```text
+/// DMO1 | u8 version | u8 flags(0) | u8 window_id
+///      | u16 menu_id_len | menu_id
+///      | u16 title_len   | title
+///      | u16 panel_w | u16 panel_h
+///      | u8 has_texture | [u16 texture_len | texture]
+///      | u16 slot_count | slot_count * (u16 index | i16 x | i16 y | u8 kind)
+///      | u16 bar_count  | bar_count  * (u16 property | u16 max_property
+///                                     | u8 kind | i16 x | i16 y | u16 w | u16 h)
+/// ```
+///
+/// Every field is little-endian, slot indices are the dense
+/// `AbstractContainerMenu.addSlot` order, and decoding is fail-closed: an
+/// unknown kind tag, a non-dense index, an out-of-range coordinate, an
+/// oversized panel, a bad `ResourceLocation`, or trailing bytes reject the
+/// whole frame instead of opening a half-built screen.
+pub const DYNAMIC_MENU_OPEN_CHANNEL: &str = "megu:mod_menu_open_v1";
+
+/// Wire magic: `"DMO1"`.
+pub const DMO1_MAGIC: [u8; 4] = *b"DMO1";
+/// Only accepted wire version.
+pub const DMO1_VERSION: u8 = 1;
+/// Maximum menu slots one open frame may declare.
+pub const MAX_DYNAMIC_MENU_SLOTS: usize = 256;
+/// Maximum `DataSlot` bars one open frame may declare.
+pub const MAX_DYNAMIC_MENU_BARS: usize = 64;
+/// Largest panel side, in GUI units.
+pub const MAX_DYNAMIC_MENU_PANEL: u16 = 1024;
+/// Largest bar side, in GUI units.
+pub const MAX_DYNAMIC_MENU_BAR_SIDE: u16 = 1024;
+/// Largest magnitude of a slot/bar origin, in GUI units. Anything further off
+/// the panel is a malformed frame, not a layout choice.
+pub const MAX_DYNAMIC_MENU_COORD: i16 = 2048;
+
+/// Every way a `DMO1` frame or its descriptor can be rejected.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Dmo1CodecError {
+    /// Leading bytes were not `"DMO1"`.
+    BadMagic,
+    /// Header version byte is not [`DMO1_VERSION`].
+    UnsupportedVersion(u8),
+    /// Reserved flags byte was non-zero.
+    ReservedFlags(u8),
+    /// The `has_texture` byte was neither `0` nor `1`.
+    InvalidTextureFlag(u8),
+    /// Input ended inside a header, entry, or string.
+    Truncated,
+    /// A length-prefixed string exceeded [`MAX_BRIDGE_STRING`] bytes.
+    StringTooLong(usize),
+    /// A string field was not valid UTF-8.
+    InvalidUtf8,
+    /// Slot count exceeds [`MAX_DYNAMIC_MENU_SLOTS`].
+    TooManySlots(usize),
+    /// Bar count exceeds [`MAX_DYNAMIC_MENU_BARS`].
+    TooManyBars(usize),
+    /// Slot `kind` tag matched no [`SlotKind`].
+    UnknownSlotKind(u8),
+    /// Bar `kind` tag matched no [`PropertyBarKind`].
+    UnknownBarKind(u8),
+    /// Slot indices must be the dense `0..len` add order.
+    SlotIndexOrder { position: usize, index: u16 },
+    /// Panel dimensions were zero or above [`MAX_DYNAMIC_MENU_PANEL`].
+    InvalidPanelSize { w: u16, h: u16 },
+    /// Bar sides were zero or above [`MAX_DYNAMIC_MENU_BAR_SIDE`].
+    InvalidBarSide { w: u16, h: u16 },
+    /// A slot/bar origin was outside ±[`MAX_DYNAMIC_MENU_COORD`].
+    CoordinateOutOfRange(i16),
+    /// A `DataSlot` index does not fit the host's `i16` property map.
+    PropertyIndexOutOfRange(u16),
+    /// The descriptor describes no layable screen.
+    InvalidSchema(DynamicMenuSchemaError),
+    /// Bytes remained after the last bar (frame smuggling).
+    TrailingBytes(usize),
+}
+
+impl fmt::Display for Dmo1CodecError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BadMagic => write!(f, "bad magic (expected DMO1)"),
+            Self::UnsupportedVersion(v) => write!(f, "unsupported DMO1 version {v}"),
+            Self::ReservedFlags(v) => write!(f, "reserved DMO1 flags 0x{v:02x}"),
+            Self::InvalidTextureFlag(v) => write!(f, "invalid DMO1 texture flag {v}"),
+            Self::Truncated => write!(f, "truncated DMO1 frame"),
+            Self::StringTooLong(n) => write!(f, "string of {n} bytes exceeds {MAX_BRIDGE_STRING}"),
+            Self::InvalidUtf8 => write!(f, "string field is not UTF-8"),
+            Self::TooManySlots(n) => {
+                write!(f, "slot count {n} exceeds {MAX_DYNAMIC_MENU_SLOTS}")
+            }
+            Self::TooManyBars(n) => {
+                write!(f, "bar count {n} exceeds {MAX_DYNAMIC_MENU_BARS}")
+            }
+            Self::UnknownSlotKind(tag) => write!(f, "unknown slot kind tag 0x{tag:02x}"),
+            Self::UnknownBarKind(tag) => write!(f, "unknown bar kind tag 0x{tag:02x}"),
+            Self::SlotIndexOrder { position, index } => {
+                write!(f, "slot at position {position} carries index {index}")
+            }
+            Self::InvalidPanelSize { w, h } => write!(f, "panel {w}x{h} is out of range"),
+            Self::InvalidBarSide { w, h } => write!(f, "bar {w}x{h} is out of range"),
+            Self::CoordinateOutOfRange(v) => {
+                write!(f, "coordinate {v} is outside ±{MAX_DYNAMIC_MENU_COORD}")
+            }
+            Self::PropertyIndexOutOfRange(v) => {
+                write!(f, "DataSlot index {v} does not fit i16")
+            }
+            Self::InvalidSchema(error) => write!(f, "invalid menu schema: {error}"),
+            Self::TrailingBytes(n) => write!(f, "{n} trailing bytes after last bar"),
+        }
+    }
+}
+
+impl std::error::Error for Dmo1CodecError {}
+
+// Stable wire tags (append only).
+const SLOT_KIND_NORMAL: u8 = 0x00;
+const SLOT_KIND_INPUT: u8 = 0x01;
+const SLOT_KIND_FUEL: u8 = 0x02;
+const SLOT_KIND_OUTPUT: u8 = 0x03;
+const SLOT_KIND_ARMOR: u8 = 0x04;
+const SLOT_KIND_OFFHAND: u8 = 0x05;
+const SLOT_KIND_LOCKED: u8 = 0x06;
+
+const BAR_KIND_FLAME: u8 = 0x00;
+const BAR_KIND_ARROW: u8 = 0x01;
+const BAR_KIND_BUBBLES: u8 = 0x02;
+const BAR_KIND_FUEL: u8 = 0x03;
+const BAR_KIND_LEVELS: u8 = 0x04;
+const BAR_KIND_COSTS: u8 = 0x05;
+const BAR_KIND_ENERGY: u8 = 0x06;
+const BAR_KIND_FLUID: u8 = 0x07;
+
+/// Semantic role of one menu slot on the wire.
+const fn slot_kind_tag(kind: SlotKind) -> u8 {
+    match kind {
+        SlotKind::Normal => SLOT_KIND_NORMAL,
+        SlotKind::Input => SLOT_KIND_INPUT,
+        SlotKind::Fuel => SLOT_KIND_FUEL,
+        SlotKind::Output => SLOT_KIND_OUTPUT,
+        SlotKind::Armor => SLOT_KIND_ARMOR,
+        SlotKind::Offhand => SLOT_KIND_OFFHAND,
+        SlotKind::Locked => SLOT_KIND_LOCKED,
+    }
+}
+
+fn slot_kind_from_tag(tag: u8) -> Result<SlotKind, Dmo1CodecError> {
+    Ok(match tag {
+        SLOT_KIND_NORMAL => SlotKind::Normal,
+        SLOT_KIND_INPUT => SlotKind::Input,
+        SLOT_KIND_FUEL => SlotKind::Fuel,
+        SLOT_KIND_OUTPUT => SlotKind::Output,
+        SLOT_KIND_ARMOR => SlotKind::Armor,
+        SLOT_KIND_OFFHAND => SlotKind::Offhand,
+        SLOT_KIND_LOCKED => SlotKind::Locked,
+        other => return Err(Dmo1CodecError::UnknownSlotKind(other)),
+    })
+}
+
+const fn bar_kind_tag(kind: PropertyBarKind) -> u8 {
+    match kind {
+        PropertyBarKind::Flame => BAR_KIND_FLAME,
+        PropertyBarKind::Arrow => BAR_KIND_ARROW,
+        PropertyBarKind::Bubbles => BAR_KIND_BUBBLES,
+        PropertyBarKind::Fuel => BAR_KIND_FUEL,
+        PropertyBarKind::Levels => BAR_KIND_LEVELS,
+        PropertyBarKind::Costs => BAR_KIND_COSTS,
+        PropertyBarKind::Energy => BAR_KIND_ENERGY,
+        PropertyBarKind::Fluid => BAR_KIND_FLUID,
+    }
+}
+
+fn bar_kind_from_tag(tag: u8) -> Result<PropertyBarKind, Dmo1CodecError> {
+    Ok(match tag {
+        BAR_KIND_FLAME => PropertyBarKind::Flame,
+        BAR_KIND_ARROW => PropertyBarKind::Arrow,
+        BAR_KIND_BUBBLES => PropertyBarKind::Bubbles,
+        BAR_KIND_FUEL => PropertyBarKind::Fuel,
+        BAR_KIND_LEVELS => PropertyBarKind::Levels,
+        BAR_KIND_COSTS => PropertyBarKind::Costs,
+        BAR_KIND_ENERGY => PropertyBarKind::Energy,
+        BAR_KIND_FLUID => PropertyBarKind::Fluid,
+        other => return Err(Dmo1CodecError::UnknownBarKind(other)),
+    })
+}
+
+/// One menu slot of a runtime menu (`new Slot(container, index, x, y)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DynamicMenuSlot {
+    pub index: u16,
+    pub x: i16,
+    pub y: i16,
+    pub kind: SlotKind,
+}
+
+/// One `DataSlot`-bound bar of a runtime menu (`addSlot` + `addDataSlot`).
+///
+/// `PartialEq` only: [`PropertyBarKind`] is a UI shape, not a value domain, so
+/// it carries no `Eq` and neither does a row holding it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DynamicMenuBar {
+    pub property: u16,
+    pub max_property: u16,
+    pub kind: PropertyBarKind,
+    pub x: i16,
+    pub y: i16,
+    pub w: u16,
+    pub h: u16,
+}
+
+/// A mod's menu-open descriptor: everything the client needs to lay out and
+/// drive a runtime `MenuType` screen without a compiled-in schema.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DynamicMenuOpen {
+    /// `ResourceLocation` of the mod `MenuType`.
+    pub menu_id: String,
+    /// `ClientboundOpenScreenPacket` container id.
+    pub window_id: u8,
+    /// Localized title (`Component.getString()`).
+    pub title: String,
+    /// Panel size in GUI units.
+    pub panel_w: u16,
+    pub panel_h: u16,
+    /// Atlas key of the mod's own panel texture, when it ships one.
+    pub texture: Option<String>,
+    /// Menu slots in `addSlot` order (dense `0..len` indices).
+    pub slots: Vec<DynamicMenuSlot>,
+    /// `DataSlot`-bound bars.
+    pub bars: Vec<DynamicMenuBar>,
+}
+
+/// Fail-closed structural validation shared by the encoder and the decoder, so
+/// the pair can never produce a frame the other rejects.
+fn validate_dynamic_menu_open(open: &DynamicMenuOpen) -> Result<(), Dmo1CodecError> {
+    if open.slots.len() > MAX_DYNAMIC_MENU_SLOTS {
+        return Err(Dmo1CodecError::TooManySlots(open.slots.len()));
+    }
+    if open.bars.len() > MAX_DYNAMIC_MENU_BARS {
+        return Err(Dmo1CodecError::TooManyBars(open.bars.len()));
+    }
+    for text in std::iter::once(&open.menu_id)
+        .chain(std::iter::once(&open.title))
+        .chain(open.texture.iter())
+    {
+        if text.len() > MAX_BRIDGE_STRING {
+            return Err(Dmo1CodecError::StringTooLong(text.len()));
+        }
+    }
+    if !(1..=MAX_DYNAMIC_MENU_PANEL).contains(&open.panel_w)
+        || !(1..=MAX_DYNAMIC_MENU_PANEL).contains(&open.panel_h)
+    {
+        return Err(Dmo1CodecError::InvalidPanelSize {
+            w: open.panel_w,
+            h: open.panel_h,
+        });
+    }
+    for (position, slot) in open.slots.iter().enumerate() {
+        if slot.index as usize != position {
+            return Err(Dmo1CodecError::SlotIndexOrder {
+                position,
+                index: slot.index,
+            });
+        }
+        for coordinate in [slot.x, slot.y] {
+            if !(-MAX_DYNAMIC_MENU_COORD..=MAX_DYNAMIC_MENU_COORD).contains(&coordinate) {
+                return Err(Dmo1CodecError::CoordinateOutOfRange(coordinate));
+            }
+        }
+    }
+    for bar in &open.bars {
+        if bar.w == 0
+            || bar.h == 0
+            || bar.w > MAX_DYNAMIC_MENU_BAR_SIDE
+            || bar.h > MAX_DYNAMIC_MENU_BAR_SIDE
+        {
+            return Err(Dmo1CodecError::InvalidBarSide {
+                w: bar.w,
+                h: bar.h,
+            });
+        }
+        for coordinate in [bar.x, bar.y] {
+            if !(-MAX_DYNAMIC_MENU_COORD..=MAX_DYNAMIC_MENU_COORD).contains(&coordinate) {
+                return Err(Dmo1CodecError::CoordinateOutOfRange(coordinate));
+            }
+        }
+        for property in [bar.property, bar.max_property] {
+            if property > i16::MAX as u16 {
+                return Err(Dmo1CodecError::PropertyIndexOutOfRange(property));
+            }
+        }
+    }
+    // The id grammar and the dense slot table are the schema's own invariants.
+    open.to_schema()
+        .validate()
+        .map_err(Dmo1CodecError::InvalidSchema)?;
+    Ok(())
+}
+
+fn push_i16(out: &mut Vec<u8>, v: i16) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+/// Serialize `open` into its `DMO1` wire form. Refuses to emit a frame the
+/// decoder would reject.
+pub fn encode_dynamic_menu_open(open: &DynamicMenuOpen) -> Result<Vec<u8>, Dmo1CodecError> {
+    validate_dynamic_menu_open(open)?;
+    let mut out = Vec::with_capacity(24 + open.menu_id.len() + open.slots.len() * 7 + open.bars.len() * 11);
+    out.extend_from_slice(&DMO1_MAGIC);
+    out.push(DMO1_VERSION);
+    out.push(0); // flags (reserved, must be 0)
+    out.push(open.window_id);
+    push_str(&mut out, &open.menu_id);
+    push_str(&mut out, &open.title);
+    push_u16(&mut out, open.panel_w);
+    push_u16(&mut out, open.panel_h);
+    match &open.texture {
+        Some(texture) => {
+            out.push(1);
+            push_str(&mut out, texture);
+        }
+        None => out.push(0),
+    }
+    push_u16(&mut out, open.slots.len() as u16);
+    for slot in &open.slots {
+        push_u16(&mut out, slot.index);
+        push_i16(&mut out, slot.x);
+        push_i16(&mut out, slot.y);
+        out.push(slot_kind_tag(slot.kind));
+    }
+    push_u16(&mut out, open.bars.len() as u16);
+    for bar in &open.bars {
+        push_u16(&mut out, bar.property);
+        push_u16(&mut out, bar.max_property);
+        out.push(bar_kind_tag(bar.kind));
+        push_i16(&mut out, bar.x);
+        push_i16(&mut out, bar.y);
+        push_u16(&mut out, bar.w);
+        push_u16(&mut out, bar.h);
+    }
+    Ok(out)
+}
+
+/// Decode a `DMO1` frame into a runtime menu descriptor. Any structural
+/// violation rejects the whole frame.
+pub fn decode_dynamic_menu_open(bytes: &[u8]) -> Result<DynamicMenuOpen, Dmo1CodecError> {
+    let mut r = Reader::new(bytes);
+    let header = r.take(4).map_err(|_| Dmo1CodecError::Truncated)?;
+    if header != DMO1_MAGIC {
+        return Err(Dmo1CodecError::BadMagic);
+    }
+    let version = r.u8().map_err(|_| Dmo1CodecError::Truncated)?;
+    if version != DMO1_VERSION {
+        return Err(Dmo1CodecError::UnsupportedVersion(version));
+    }
+    let flags = r.u8().map_err(|_| Dmo1CodecError::Truncated)?;
+    if flags != 0 {
+        return Err(Dmo1CodecError::ReservedFlags(flags));
+    }
+    let window_id = r.u8().map_err(|_| Dmo1CodecError::Truncated)?;
+    let menu_id = dmo1_string(&mut r)?;
+    let title = dmo1_string(&mut r)?;
+    let panel_w = r.u16().map_err(|_| Dmo1CodecError::Truncated)?;
+    let panel_h = r.u16().map_err(|_| Dmo1CodecError::Truncated)?;
+    let texture = match r.u8().map_err(|_| Dmo1CodecError::Truncated)? {
+        0 => None,
+        1 => Some(dmo1_string(&mut r)?),
+        other => return Err(Dmo1CodecError::InvalidTextureFlag(other)),
+    };
+    let slot_count = usize::from(r.u16().map_err(|_| Dmo1CodecError::Truncated)?);
+    if slot_count > MAX_DYNAMIC_MENU_SLOTS {
+        return Err(Dmo1CodecError::TooManySlots(slot_count));
+    }
+    let mut slots = Vec::with_capacity(slot_count.min(64));
+    for _ in 0..slot_count {
+        slots.push(DynamicMenuSlot {
+            index: r.u16().map_err(|_| Dmo1CodecError::Truncated)?,
+            x: r.i16().map_err(|_| Dmo1CodecError::Truncated)?,
+            y: r.i16().map_err(|_| Dmo1CodecError::Truncated)?,
+            kind: slot_kind_from_tag(r.u8().map_err(|_| Dmo1CodecError::Truncated)?)?,
+        });
+    }
+    let bar_count = usize::from(r.u16().map_err(|_| Dmo1CodecError::Truncated)?);
+    if bar_count > MAX_DYNAMIC_MENU_BARS {
+        return Err(Dmo1CodecError::TooManyBars(bar_count));
+    }
+    let mut bars = Vec::with_capacity(bar_count.min(16));
+    for _ in 0..bar_count {
+        bars.push(DynamicMenuBar {
+            property: r.u16().map_err(|_| Dmo1CodecError::Truncated)?,
+            max_property: r.u16().map_err(|_| Dmo1CodecError::Truncated)?,
+            kind: bar_kind_from_tag(r.u8().map_err(|_| Dmo1CodecError::Truncated)?)?,
+            x: r.i16().map_err(|_| Dmo1CodecError::Truncated)?,
+            y: r.i16().map_err(|_| Dmo1CodecError::Truncated)?,
+            w: r.u16().map_err(|_| Dmo1CodecError::Truncated)?,
+            h: r.u16().map_err(|_| Dmo1CodecError::Truncated)?,
+        });
+    }
+    if r.remaining() != 0 {
+        return Err(Dmo1CodecError::TrailingBytes(r.remaining()));
+    }
+    let open = DynamicMenuOpen {
+        menu_id,
+        window_id,
+        title,
+        panel_w,
+        panel_h,
+        texture,
+        slots,
+        bars,
+    };
+    validate_dynamic_menu_open(&open)?;
+    Ok(open)
+}
+
+fn dmo1_string(r: &mut Reader<'_>) -> Result<String, Dmo1CodecError> {
+    let len = usize::from(r.u16().map_err(|_| Dmo1CodecError::Truncated)?);
+    if len > MAX_BRIDGE_STRING {
+        return Err(Dmo1CodecError::StringTooLong(len));
+    }
+    let bytes = r.take(len).map_err(|_| Dmo1CodecError::Truncated)?;
+    String::from_utf8(bytes.to_vec()).map_err(|_| Dmo1CodecError::InvalidUtf8)
+}
+
+impl DynamicMenuOpen {
+    /// The owned screen schema this frame describes. Slot geometry is the
+    /// menu's own `Slot(x, y)` table, and bars keep their `DataSlot` indices,
+    /// so no part of the layout is hand-derived here.
+    pub fn to_schema(&self) -> DynamicMenuSchema {
+        let mut schema = DynamicMenuSchema::new(
+            self.menu_id.clone(),
+            f32::from(self.panel_w),
+            f32::from(self.panel_h),
+        );
+        for slot in &self.slots {
+            schema = schema.with_slot(
+                i16::from(slot.index),
+                i32::from(slot.x),
+                i32::from(slot.y),
+                slot.kind,
+            );
+        }
+        for bar in &self.bars {
+            schema = schema.with_bar(DynamicBarDef::new(
+                i16::from(bar.property),
+                i16::from(bar.max_property),
+                bar.kind,
+                i32::from(bar.x),
+                i32::from(bar.y),
+                i32::from(bar.w),
+                i32::from(bar.h),
+            ));
+        }
+        if let Some(texture) = &self.texture {
+            schema = schema.with_texture(texture.clone());
+        }
+        schema
+    }
+
+    /// Open the live screen for this frame.
+    pub fn to_screen(&self) -> ContainerScreenState {
+        ContainerScreenState::from_dynamic_schema(
+            self.to_schema(),
+            i32::from(self.window_id),
+            &self.title,
+        )
+    }
+
+    /// Every `DataSlot` index this menu maps, sorted and deduplicated — the
+    /// `ClientboundContainerSetDataPacket` ids the host must forward.
+    pub fn data_slot_indices(&self) -> Vec<i16> {
+        let mut indices: Vec<i16> = self
+            .bars
+            .iter()
+            .flat_map(|bar| [bar.property, bar.max_property])
+            .map(|property| i16::from(property))
+            .collect();
+        indices.sort_unstable();
+        indices.dedup();
+        indices
+    }
+}
+
+/// Apply one synchronized `DataSlot` value to a runtime menu screen and return
+/// `(bar index, new fill ratio)` for every bar bound to that property — the
+/// authoritative `DataSlot → bar fill` mapping, computed by the same
+/// `ContainerScreenState::bar_fraction` the painter uses.
+pub fn apply_dynamic_data_slot(
+    screen: &mut ContainerScreenState,
+    open: &DynamicMenuOpen,
+    property: i16,
+    value: i16,
+) -> Vec<(usize, f32)> {
+    screen.set_property(property, value);
+    open.bars
+        .iter()
+        .enumerate()
+        .filter(|(_, bar)| {
+            i16::from(bar.property) == property || i16::from(bar.max_property) == property
+        })
+        .map(|(index, bar)| {
+            (index, screen.dynamic_bar_fraction(&i16_bar(bar)))
+        })
+        .collect()
+}
+
+fn i16_bar(bar: &DynamicMenuBar) -> DynamicBarDef {
+    DynamicBarDef::new(
+        i16::from(bar.property),
+        i16::from(bar.max_property),
+        bar.kind,
+        i32::from(bar.x),
+        i32::from(bar.y),
+        i32::from(bar.w),
+        i32::from(bar.h),
+    )
+}
+
+/// One admitted container click on a runtime menu, in the exact triple the
+/// `container_click` packet carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DynamicMenuClick {
+    pub window_id: u8,
+    pub slot: i16,
+    pub button: i8,
+    pub mode: u8,
+}
+
+/// Lower a mod's [`GuiBridgeSlotAction`] for a runtime menu: the slot must be
+/// one the menu actually registered, and the action still passes the shared
+/// per-tick fair-play gate. A refused action consumes no budget and is never
+/// clamped onto a neighbouring slot.
+pub fn admit_dynamic_menu_click(
+    gate: &mut GuiBridgeSlotActionGate,
+    open: &DynamicMenuOpen,
+    action: GuiBridgeSlotAction,
+) -> Option<DynamicMenuClick> {
+    let slot = i16::try_from(action.slot()).ok()?;
+    if !open
+        .slots
+        .iter()
+        .any(|registered| i16::from(registered.index) == slot)
+    {
+        return None;
+    }
+    if !gate.try_submit(action) {
+        return None;
+    }
+    let (button, mode) = action.click_wire();
+    Some(DynamicMenuClick {
+        window_id: open.window_id,
+        slot,
+        button,
+        mode,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1537,5 +2109,319 @@ mod tests {
         };
         let cloned = snap.clone();
         assert_eq!(snap, cloned);
+    }
+
+    // -- DMO1: runtime (modded) menu-open frames ----------------------------
+
+    /// The descriptor an arbitrary mod's machine menu produces: a
+    /// `MenuType` `ResourceLocation`, four slots, one progress bar and one
+    /// energy bar, each bound to its own `DataSlot` pair.
+    fn crusher_open() -> DynamicMenuOpen {
+        DynamicMenuOpen {
+            menu_id: "any_mod:crusher_menu".to_owned(),
+            window_id: 7,
+            title: "Crusher".to_owned(),
+            panel_w: 176,
+            panel_h: 166,
+            texture: Some("any_mod/gui/crusher".to_owned()),
+            slots: vec![
+                DynamicMenuSlot {
+                    index: 0,
+                    x: 44,
+                    y: 17,
+                    kind: SlotKind::Input,
+                },
+                DynamicMenuSlot {
+                    index: 1,
+                    x: 44,
+                    y: 53,
+                    kind: SlotKind::Fuel,
+                },
+                DynamicMenuSlot {
+                    index: 2,
+                    x: 116,
+                    y: 35,
+                    kind: SlotKind::Output,
+                },
+                DynamicMenuSlot {
+                    index: 3,
+                    x: 80,
+                    y: 35,
+                    kind: SlotKind::Normal,
+                },
+            ],
+            bars: vec![
+                DynamicMenuBar {
+                    property: 0,
+                    max_property: 1,
+                    kind: PropertyBarKind::Arrow,
+                    x: 76,
+                    y: 35,
+                    w: 24,
+                    h: 17,
+                },
+                DynamicMenuBar {
+                    property: 2,
+                    max_property: 3,
+                    kind: PropertyBarKind::Energy,
+                    x: 8,
+                    y: 60,
+                    w: 24,
+                    h: 12,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn dmo1_round_trip_preserves_the_runtime_menu_descriptor() {
+        let open = crusher_open();
+        let wire = encode_dynamic_menu_open(&open).expect("encodable");
+        assert_eq!(&wire[..4], b"DMO1");
+        assert_eq!(wire[4], DMO1_VERSION);
+        assert_eq!(decode_dynamic_menu_open(&wire).expect("decodable"), open);
+        // `DataSlot` indices the host must forward for this menu.
+        assert_eq!(open.data_slot_indices(), vec![0, 1, 2, 3]);
+        assert_eq!(DYNAMIC_MENU_OPEN_CHANNEL, "megu:mod_menu_open_v1");
+    }
+
+    /// One-slot frame with a caller-chosen slot tag, bar tag and tail, so the
+    /// decoder-only rejections can be pinned byte-exactly.
+    fn hand_frame(slot_tag: u8, bar_tag: Option<u8>, tail: &[u8]) -> Vec<u8> {
+        let mut w = Vec::new();
+        w.extend_from_slice(&DMO1_MAGIC);
+        w.push(DMO1_VERSION);
+        w.push(0);
+        w.push(7);
+        for text in ["any_mod:crusher_menu", "Crusher"] {
+            w.extend_from_slice(&(text.len() as u16).to_le_bytes());
+            w.extend_from_slice(text.as_bytes());
+        }
+        w.extend_from_slice(&176u16.to_le_bytes());
+        w.extend_from_slice(&166u16.to_le_bytes());
+        w.push(0); // no texture key
+        w.extend_from_slice(&1u16.to_le_bytes());
+        w.extend_from_slice(&0u16.to_le_bytes());
+        w.extend_from_slice(&8i16.to_le_bytes());
+        w.extend_from_slice(&8i16.to_le_bytes());
+        w.push(slot_tag);
+        match bar_tag {
+            None => w.extend_from_slice(&0u16.to_le_bytes()),
+            Some(tag) => {
+                w.extend_from_slice(&1u16.to_le_bytes());
+                w.extend_from_slice(&0u16.to_le_bytes());
+                w.extend_from_slice(&1u16.to_le_bytes());
+                w.push(tag);
+                w.extend_from_slice(&8i16.to_le_bytes());
+                w.extend_from_slice(&8i16.to_le_bytes());
+                w.extend_from_slice(&24u16.to_le_bytes());
+                w.extend_from_slice(&12u16.to_le_bytes());
+            }
+        }
+        w.extend_from_slice(tail);
+        w
+    }
+
+    #[test]
+    fn dmo1_decoder_rejects_malformed_frames() {
+        assert_eq!(
+            decode_dynamic_menu_open(b""),
+            Err(Dmo1CodecError::Truncated)
+        );
+        assert_eq!(
+            decode_dynamic_menu_open(b"XXXX\x01\x00\x07\x00\x00"),
+            Err(Dmo1CodecError::BadMagic)
+        );
+        let mut version = hand_frame(0, None, &[]);
+        version[4] = 2;
+        assert_eq!(
+            decode_dynamic_menu_open(&version),
+            Err(Dmo1CodecError::UnsupportedVersion(2))
+        );
+        let mut flags = hand_frame(0, None, &[]);
+        flags[5] = 1;
+        assert_eq!(
+            decode_dynamic_menu_open(&flags),
+            Err(Dmo1CodecError::ReservedFlags(1))
+        );
+        let wire = hand_frame(0, None, &[]);
+        assert!(decode_dynamic_menu_open(&wire).is_ok());
+        let short = &wire[..wire.len() - 2];
+        assert_eq!(
+            decode_dynamic_menu_open(short),
+            Err(Dmo1CodecError::Truncated)
+        );
+        assert_eq!(
+            decode_dynamic_menu_open(&hand_frame(0, None, &[0, 0])),
+            Err(Dmo1CodecError::TrailingBytes(2))
+        );
+        assert_eq!(
+            decode_dynamic_menu_open(&hand_frame(0x7f, None, &[])),
+            Err(Dmo1CodecError::UnknownSlotKind(0x7f))
+        );
+        assert_eq!(
+            decode_dynamic_menu_open(&hand_frame(0, Some(0x7f), &[])),
+            Err(Dmo1CodecError::UnknownBarKind(0x7f))
+        );
+    }
+
+    #[test]
+    fn dmo1_encoder_rejects_undescribable_menus() {
+        let mut open = crusher_open();
+        open.panel_w = 0;
+        assert_eq!(
+            encode_dynamic_menu_open(&open),
+            Err(Dmo1CodecError::InvalidPanelSize { w: 0, h: 166 })
+        );
+        let mut open = crusher_open();
+        open.slots[1].index = 5;
+        assert_eq!(
+            encode_dynamic_menu_open(&open),
+            Err(Dmo1CodecError::SlotIndexOrder {
+                position: 1,
+                index: 5
+            })
+        );
+        let mut open = crusher_open();
+        open.slots[0].x = 4_000;
+        assert_eq!(
+            encode_dynamic_menu_open(&open),
+            Err(Dmo1CodecError::CoordinateOutOfRange(4_000))
+        );
+        let mut open = crusher_open();
+        open.bars[0].w = 0;
+        assert_eq!(
+            encode_dynamic_menu_open(&open),
+            Err(Dmo1CodecError::InvalidBarSide { w: 0, h: 17 })
+        );
+        let mut open = crusher_open();
+        open.bars[0].property = 40_000;
+        assert_eq!(
+            encode_dynamic_menu_open(&open),
+            Err(Dmo1CodecError::PropertyIndexOutOfRange(40_000))
+        );
+        let mut open = crusher_open();
+        open.slots = (0..=MAX_DYNAMIC_MENU_SLOTS as u16)
+            .map(|index| DynamicMenuSlot {
+                index,
+                x: 8,
+                y: 8,
+                kind: SlotKind::Normal,
+            })
+            .collect();
+        assert_eq!(
+            encode_dynamic_menu_open(&open),
+            Err(Dmo1CodecError::TooManySlots(
+                MAX_DYNAMIC_MENU_SLOTS + 1
+            ))
+        );
+        let mut open = crusher_open();
+        open.menu_id = "no-namespace".to_owned();
+        assert_eq!(
+            encode_dynamic_menu_open(&open),
+            Err(Dmo1CodecError::InvalidSchema(
+                DynamicMenuSchemaError::InvalidMenuId("no-namespace".to_owned())
+            ))
+        );
+    }
+
+    #[test]
+    fn dmo1_menu_opens_renders_and_round_trips_a_slot_click() {
+        let wire = encode_dynamic_menu_open(&crusher_open()).expect("encodable");
+        let open = decode_dynamic_menu_open(&wire).expect("decodable");
+        let mut screen = open.to_screen();
+        assert_eq!(screen.menu_resource_id(), Some("any_mod:crusher_menu"));
+        assert_eq!(screen.window_id, 7);
+        assert_eq!(screen.slot_count(), 4);
+
+        // `DataSlot` values drive the bars; nothing is inferred from names.
+        // The synchronized maximum arrives before the stored amount, exactly as
+        // `ClientboundContainerSetDataPacket` orders them.
+        assert_eq!(
+            apply_dynamic_data_slot(&mut screen, &open, 1, 200),
+            vec![(0, 0.0)],
+            "the progress bar is bound to DataSlot pair (0, 1)"
+        );
+        let progress = apply_dynamic_data_slot(&mut screen, &open, 0, 30)
+            .into_iter()
+            .find(|(index, _)| *index == 0)
+            .expect("progress bar bound to DataSlot 0")
+            .1;
+        assert!((progress - 0.15).abs() < 1e-6, "30 of 200: {progress}");
+        assert_eq!(
+            apply_dynamic_data_slot(&mut screen, &open, 3, 16_000),
+            vec![(1, 0.0)],
+            "the energy bar is bound to DataSlot pair (2, 3)"
+        );
+        let energy = apply_dynamic_data_slot(&mut screen, &open, 2, 4_000)
+            .into_iter()
+            .find(|(index, _)| *index == 1)
+            .expect("energy bar bound to DataSlot 2")
+            .1;
+
+        let mut list = UiDrawList::new();
+        screen.render(320.0, 240.0, &mut list);
+        let bars: Vec<f32> = list
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                UiCommand::ProgressBar { fraction, .. } => Some(*fraction),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bars.len(), 2);
+        assert!((bars[0] - progress).abs() < 1e-6);
+        assert!((bars[1] - 0.25).abs() < 1e-6);
+        assert!(energy > 0.0);
+
+        // A slot click: resolve the runtime slot, admit it through the shared
+        // fair-play gate, then apply the vanilla `(button, mode)` pair.
+        screen.set_slot(2, UiItemStack::new(7, 4));
+        let panel = screen.panel_rect(320.0, 240.0);
+        let output = screen.slot_rect(2, panel).expect("slot 2");
+        let slot = screen
+            .slot_at(output.x + 8, output.y + 8, 320.0, 240.0)
+            .expect("runtime slot hit test");
+        let mut gate = GuiBridgeSlotActionGate::new();
+        let click = admit_dynamic_menu_click(&mut gate, &open, GuiBridgeSlotAction::left_click(2))
+            .expect("admitted click");
+        assert_eq!(
+            click,
+            DynamicMenuClick {
+                window_id: 7,
+                slot,
+                button: 0,
+                mode: 0,
+            }
+        );
+        let applied = screen
+            .click_mode(click.slot, click.button, click.mode)
+            .expect("container click");
+        assert_eq!((applied.window_id, applied.slot, applied.mode), (7, 2, 0));
+        assert_eq!(screen.cursor.as_ref().map(|stack| stack.count), Some(4));
+        assert!(screen.slot(2).expect("slot 2").is_empty());
+    }
+
+    #[test]
+    fn dmo1_slot_gate_refuses_unregistered_slots_without_spending_budget() {
+        let open = crusher_open();
+        let mut gate = GuiBridgeSlotActionGate::new();
+        // Slot 99 is not part of this menu: never clamped onto a real slot.
+        assert_eq!(
+            admit_dynamic_menu_click(&mut gate, &open, GuiBridgeSlotAction::left_click(99)),
+            None
+        );
+        assert_eq!(gate.remaining(), MAX_SLOT_ACTIONS_PER_TICK);
+        // Registered slots still obey the per-tick fair-play cap.
+        for _ in 0..MAX_SLOT_ACTIONS_PER_TICK {
+            assert!(admit_dynamic_menu_click(
+                &mut gate,
+                &open,
+                GuiBridgeSlotAction::left_click(0)
+            )
+            .is_some());
+        }
+        assert!(admit_dynamic_menu_click(&mut gate, &open, GuiBridgeSlotAction::left_click(0))
+            .is_none());
     }
 }

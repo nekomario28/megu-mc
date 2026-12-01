@@ -60,8 +60,8 @@
     "net/minecraft/world/entity/Entity": {"methods": ["<init>()V"], "fields": []},
     "net/minecraft/world/entity/LivingEntity": {"methods": [], "fields": []},
     "net/minecraft/network/chat/Component": {"methods": ["literal(Ljava/lang/String;)Lnet/minecraft/network/chat/Component;", "getString()Ljava/lang/String;", "<init>(Ljava/lang/String;)V"], "fields": []},
-    "net/minecraft/world/entity/player/Player": {"methods": ["<init>(ILjava/lang/String;)V", "getEid()I", "getName()Lnet/minecraft/network/chat/Component;", "sendSystemMessage(Lnet/minecraft/network/chat/Component;)V"], "fields": []},
-    "net/minecraft/server/level/ServerPlayer": {"methods": ["<init>(ILjava/lang/String;)V", "getEid()I", "getName()Lnet/minecraft/network/chat/Component;", "sendSystemMessage(Lnet/minecraft/network/chat/Component;)V"], "fields": []},
+    "net/minecraft/world/entity/player/Player": {"methods": ["<init>(ILjava/lang/String;)V", "getEid()I", "getName()Lnet/minecraft/network/chat/Component;", "sendSystemMessage(Lnet/minecraft/network/chat/Component;)V", "openMenu(Lnet/minecraft/world/MenuProvider;)Ljava/util/OptionalInt;"], "fields": []},
+    "net/minecraft/server/level/ServerPlayer": {"methods": ["<init>(ILjava/lang/String;)V", "getEid()I", "getName()Lnet/minecraft/network/chat/Component;", "sendSystemMessage(Lnet/minecraft/network/chat/Component;)V", "openMenu(Lnet/minecraft/world/MenuProvider;)Ljava/util/OptionalInt;"], "fields": []},
     "net/minecraft/commands/CommandSourceStack": {"methods": ["<init>(Lnet/minecraft/world/level/Level;Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/core/BlockPos;)V", "getLevel()Lnet/minecraft/world/level/Level;", "getPosition()Lnet/minecraft/core/BlockPos;", "sendSuccess(Lnet/minecraft/network/chat/Component;Z)V"], "fields": []},
     "net/minecraft/commands/CommandBuildContext": {"methods": ["<init>()V"], "fields": []},
     "net/minecraft/commands/Commands": {"methods": ["literal(Ljava/lang/String;)Lcom/mojang/brigadier/builder/LiteralArgumentBuilder;"], "fields": []},
@@ -101,6 +101,17 @@
     "net/neoforged/bus/api/Event": {"methods": ["<init>()V"], "fields": []},
     "net/neoforged/bus/api/SubscribeEvent": {"methods": ["priority()Lnet/neoforged/bus/api/EventPriority;", "receiveCanceled()Z"], "fields": []},
     "net/neoforged/bus/api/EventPriority": {"methods": [], "fields": ["HIGHEST:Lnet/neoforged/bus/api/EventPriority;", "HIGH:Lnet/neoforged/bus/api/EventPriority;", "NORMAL:Lnet/neoforged/bus/api/EventPriority;", "LOW:Lnet/neoforged/bus/api/EventPriority;", "LOWEST:Lnet/neoforged/bus/api/EventPriority;"]},
-    "net/neoforged/bus/api/ICancellableEvent": {"methods": ["setCanceled(Z)V", "isCanceled()Z"], "fields": []}
+    "net/neoforged/bus/api/ICancellableEvent": {"methods": ["setCanceled(Z)V", "isCanceled()Z"], "fields": []},
+    "net/minecraft/world/inventory/AbstractContainerMenu": {"methods": ["<init>(Lnet/minecraft/world/inventory/MenuType;I)V", "addSlot(Lnet/minecraft/world/inventory/Slot;)Lnet/minecraft/world/inventory/Slot;", "addDataSlot(Lnet/minecraft/world/inventory/DataSlot;)Lnet/minecraft/world/inventory/DataSlot;", "addDataSlots(Lnet/minecraft/world/inventory/ContainerData;)V", "addStandardInventorySlots(Lnet/minecraft/world/Container;II)V", "setData(II)V", "broadcastChanges()V", "getSlot(I)Lnet/minecraft/world/inventory/Slot;", "getCarried()Lnet/minecraft/world/item/ItemStack;", "setCarried(Lnet/minecraft/world/item/ItemStack;)V", "stillValid(Lnet/minecraft/world/entity/player/Player;)Z", "quickMoveStack(Lnet/minecraft/world/entity/player/Player;I)Lnet/minecraft/world/item/ItemStack;"], "fields": ["containerId:I"]},
+    "net/minecraft/world/inventory/MenuType": {"methods": ["<init>(Lnet/minecraft/world/inventory/MenuType$MenuSupplier;Lnet/minecraft/world/flag/FeatureFlagSet;)V"], "fields": []},
+    "net/minecraft/world/inventory/MenuType$MenuSupplier": {"methods": ["create(ILnet/minecraft/world/entity/player/Inventory;)Lnet/minecraft/world/inventory/AbstractContainerMenu;"], "fields": []},
+    "net/minecraft/world/inventory/Slot": {"methods": ["<init>(Lnet/minecraft/world/Container;III)V"], "fields": ["container:Lnet/minecraft/world/Container;", "index:I", "x:I", "y:I"]},
+    "net/minecraft/world/inventory/DataSlot": {"methods": ["get()I", "set(I)V", "forContainer(Lnet/minecraft/world/Container;I)Lnet/minecraft/world/inventory/DataSlot;", "forContainerData(ILnet/minecraft/world/inventory/ContainerData;)Lnet/minecraft/world/inventory/DataSlot;"], "fields": []},
+    "net/minecraft/world/inventory/ContainerData": {"methods": ["get(I)I", "set(II)V", "getCount()I"], "fields": []},
+    "net/minecraft/world/MenuProvider": {"methods": ["createMenu(IILnet/minecraft/world/entity/player/Player;)Lnet/minecraft/world/inventory/AbstractContainerMenu;", "getDisplayName()Lnet/minecraft/network/chat/Component;"], "fields": []},
+    "net/minecraft/world/entity/player/Inventory": {"methods": ["getContainerSize()I", "getItem(I)Lnet/minecraft/world/item/ItemStack;", "setItem(ILnet/minecraft/world/item/ItemStack;)V", "getSelected()Lnet/minecraft/world/item/ItemStack;", "getSelectedSlot()I", "getFreeSlot()I"], "fields": []},
+    "net/minecraft/world/flag/FeatureFlagSet": {"methods": ["of(Lnet/minecraft/world/flag/FeatureFlag;)Lnet/minecraft/world/flag/FeatureFlagSet;"], "fields": []},
+    "net/minecraft/world/flag/FeatureFlags": {"methods": [], "fields": ["VANILLA_SET:Lnet/minecraft/world/flag/FeatureFlagSet;"]},
+    "net/minecraft/world/flag/FeatureFlag": {"methods": [], "fields": []}
   }
 }

@@ -494,8 +494,10 @@ impl RecommendedModCategory {
 /// by name, and displays the project's real SPDX license identifier so
 /// the user installs the mod — All-Rights-Reserved and OSS alike — from
 /// its original authors via the client's own Modrinth flow.
-/// `needs_gui_bridge` flags mods whose client UI draws through
-/// [`crate::gui_bridge`] (the Tier-2 `GuiGraphics -> DrawCmd` ABI).
+/// `needs_gui_bridge` is a *catalogue hint*: the authoritative answer comes
+/// from the mod's own extracted `MenuType` registrations through
+/// [`RecommendedModEntry::gui_bridge_badge`], which is why the field is only
+/// consulted until the host has scanned the JAR.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RecommendedModEntry {
     /// Official Modrinth project slug (lowercase `a-z0-9-`).
@@ -513,7 +515,9 @@ pub struct RecommendedModEntry {
     pub en_summary: &'static str,
     /// Short Japanese summary (every glyph covered by the built-in font).
     pub ja_summary: &'static str,
-    /// `true` when the mod's client UI renders through the GUI bridge.
+    /// Catalogue hint for the GUI-bridge badge. The fact itself is the mod's
+    /// extracted menu surface ([`ExtractedMenuSurface`]); this literal only
+    /// covers the window before extraction has run.
     pub needs_gui_bridge: bool,
     /// Loaders the upstream project ships for the target version.
     pub loaders: &'static [ModLoaderTag],
@@ -524,6 +528,47 @@ impl RecommendedModEntry {
     /// offers for this entry.
     pub fn modrinth_url(&self) -> Option<String> {
         modrinth_project_url(self.slug)
+    }
+
+    /// GUI-bridge badge value derived from the mod's extracted menu surface.
+    ///
+    /// A mod needs the Tier-2 bridge exactly when it registered a `MenuType`
+    /// of its own — a fact `mod-adapter-core`'s menu pass reads from the JAR
+    /// (`Registries.MENU` registration, `new Slot(...)`, `addDataSlot`), not a
+    /// property a catalogue row can assert. `None` means the host has not
+    /// extracted this mod yet, in which case the catalogue hint stands in and
+    /// is documented as such.
+    pub fn gui_bridge_badge(&self, extracted: Option<&ExtractedMenuSurface>) -> bool {
+        match extracted {
+            Some(surface) => surface.needs_gui_bridge(),
+            None => self.needs_gui_bridge,
+        }
+    }
+}
+
+/// The GUI-bridge-relevant facts extracted from one mod's JAR.
+///
+/// This is the UI-side projection of `mod-adapter-core`'s menu descriptor:
+/// the `MenuType` `ResourceLocation`s the mod actually registered. Nothing
+/// here is hand-maintained per mod — an empty surface means the extraction
+/// found no menu registration, which is the only condition under which the
+/// GUI bridge is not required.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExtractedMenuSurface {
+    /// `ResourceLocation`s of the menu types this mod registered.
+    pub menu_ids: Vec<String>,
+}
+
+impl ExtractedMenuSurface {
+    pub fn new(menu_ids: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self {
+            menu_ids: menu_ids.into_iter().map(Into::into).collect(),
+        }
+    }
+
+    /// `true` when the mod opens at least one screen of its own.
+    pub fn needs_gui_bridge(&self) -> bool {
+        !self.menu_ids.is_empty()
     }
 }
 
@@ -1326,6 +1371,10 @@ pub struct ModManagerState {
     /// in [`BUILTIN_MODULE_NAMES_EN`] order. `UiState` refreshes these every
     /// frame; standalone use toggles them locally.
     pub builtin_enabled: [bool; BUILTIN_MODULE_COUNT],
+    /// Extracted `MenuType` surfaces by community slug. When a slug is
+    /// present its facts — not the catalogue literal — decide the Browse
+    /// badge's GUI-bridge marker.
+    extracted_menus: BTreeMap<String, ExtractedMenuSurface>,
 }
 
 /// Build the Browse catalog: all community entries first, then the
@@ -1381,6 +1430,7 @@ impl Default for ModManagerState {
             plamo_panel: PlamoTranslatorPanel::default(),
             missing_dependency_consent: None,
             builtin_enabled: [false, true, false, false, false],
+            extracted_menus: BTreeMap::new(),
         }
     }
 }
@@ -1391,6 +1441,22 @@ impl ModManagerState {
             entries,
             ..Self::default()
         }
+    }
+
+    /// Record the `MenuType`s extracted from `slug`'s JAR, so the Browse
+    /// badge derives its GUI-bridge marker from the mod's own registrations
+    /// instead of the catalogue hint.
+    pub fn set_extracted_menu_surface(
+        &mut self,
+        slug: impl Into<String>,
+        surface: ExtractedMenuSurface,
+    ) {
+        self.extracted_menus.insert(slug.into(), surface);
+    }
+
+    /// Extracted menu surface for `slug`, if the host has scanned it.
+    pub fn extracted_menu_surface(&self, slug: &str) -> Option<&ExtractedMenuSurface> {
+        self.extracted_menus.get(slug)
     }
 
     /// Effective GUI scale for a `width`×`height` px viewport (`1..=4`),
@@ -3202,7 +3268,7 @@ impl ModManagerState {
                     (palette::ACCENT, palette::TEXT_DARK),
                     badge_right,
                 );
-                if info.needs_gui_bridge {
+                if info.gui_bridge_badge(self.extracted_menu_surface(info.slug)) {
                     self.badge_fg(
                         lay,
                         bx,
@@ -3878,6 +3944,49 @@ fn wrap_text(text: &str, cells: usize) -> Vec<String> {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    /// The GUI-bridge badge follows the mod's extracted `MenuType`
+    /// registrations; the catalogue literal is only the pre-extraction
+    /// fallback. Created has menus, Tectonic is a worldgen mod with none.
+    #[test]
+    fn gui_bridge_badge_is_derived_from_extracted_menu_types() {
+        let create = recommended_community_mods()
+            .iter()
+            .find(|entry| entry.slug == "create")
+            .expect("catalogue entry");
+        let tectonic = recommended_community_mods()
+            .iter()
+            .find(|entry| entry.slug == "tectonic")
+            .expect("catalogue entry");
+        // Extraction has not run: the catalogue hint is used.
+        assert!(create.gui_bridge_badge(None));
+
+        // A mod that registered a menu needs the bridge, whether or not the
+        // catalogue hint agrees.
+        let menus = ExtractedMenuSurface::new(["create:filter"]);
+        assert!(menus.needs_gui_bridge());
+        assert!(create.gui_bridge_badge(Some(&menus)));
+        assert!(tectonic.gui_bridge_badge(Some(&menus)));
+
+        // No `MenuType` registration means no screen to lower, even for a mod
+        // the catalogue flags.
+        let empty = ExtractedMenuSurface::default();
+        assert!(!create.gui_bridge_badge(Some(&empty)));
+        assert!(!tectonic.gui_bridge_badge(Some(&empty)));
+    }
+
+    #[test]
+    fn extracted_menu_surface_reaches_the_browse_badge() {
+        let mut state = ModManagerState::default();
+        assert!(state.extracted_menu_surface("create").is_none());
+        state.set_extracted_menu_surface(
+            "create",
+            ExtractedMenuSurface::new(["create:filter", "create:schematicannon"]),
+        );
+        let surface = state.extracted_menu_surface("create").expect("stored");
+        assert_eq!(surface.menu_ids.len(), 2);
+        assert!(surface.needs_gui_bridge());
+    }
 
     #[test]
     fn community_catalog_slugs_are_unique_valid_and_link_official_modrinth() {

@@ -13,6 +13,7 @@
 //! painter entirely, and the window-0 inventory also paints
 //! `EffectRenderingInventoryScreen`'s effect column.
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -455,6 +456,12 @@ impl MenuButtonDef {
 }
 
 /// Progress indicator bound to a container property id.
+///
+/// The six vanilla kinds are the `AbstractContainerMenu` `DataSlot` shapes
+/// the jar's own screens read. `Energy` and `Fluid` are the two runtime
+/// shapes a modded machine reports through the same mechanism (a stored
+/// amount plus a synchronized capacity), so a mod's `MenuType` does not
+/// need a Rust enum arm per mod.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PropertyBarKind {
     Flame,
@@ -463,6 +470,10 @@ pub enum PropertyBarKind {
     Fuel,
     Levels,
     Costs,
+    /// Stored energy / capacity, two `DataSlot`s.
+    Energy,
+    /// Stored fluid (mB) / tank capacity, two `DataSlot`s.
+    Fluid,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -649,6 +660,242 @@ const BEACON_CANCEL_RECT: (i32, i32, i32, i32) = (158, 90, 30, 14);
 
 const NO_BUTTONS: &[MenuButtonDef] = &[];
 const NO_BARS: &[PropertyBarDef] = &[];
+
+// ---------------------------------------------------------------------------
+// Runtime (modded) menu schemas
+// ---------------------------------------------------------------------------
+
+/// Sentinel `MenuScreenSchema::menu_id` of the static shell a
+/// [`DynamicMenuSchema`] screen borrows.
+///
+/// Vanilla branches match on registry ids `0..=24` and on the mount sentinels
+/// `1000..=1005`, so a value outside both spaces keeps every
+/// workstation-specific path (recipe grids, beacon picker, rename field,
+/// chest skin crop) off a modded menu without a second predicate table.
+pub const MODDED_MENU_ID: u32 = u32::MAX;
+
+/// One `DataSlot`-bound bar on a runtime menu schema.
+///
+/// `property` is the menu's `DataSlot` index in `addDataSlot` order and
+/// `max_property` the index of the synchronized maximum (process total, tank
+/// capacity); a kind whose maximum is its own constant (`Bubbles`, `Fuel`,
+/// `Levels`, `Costs`) ignores it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DynamicBarDef {
+    pub property: i16,
+    pub max_property: i16,
+    pub kind: PropertyBarKind,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl DynamicBarDef {
+    pub const fn new(
+        property: i16,
+        max_property: i16,
+        kind: PropertyBarKind,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    ) -> Self {
+        Self {
+            property,
+            max_property,
+            kind,
+            x,
+            y,
+            w,
+            h,
+        }
+    }
+
+    /// Static-schema projection: the shared bar painter and
+    /// [`ContainerScreenState::bar_fraction`] read [`PropertyBarDef`] rows for
+    /// vanilla and dynamic menus alike, so one owner renders both.
+    pub const fn as_property_bar(self) -> PropertyBarDef {
+        PropertyBarDef {
+            property: self.property,
+            secondary_property: self.max_property,
+            kind: self.kind,
+            x: self.x,
+            y: self.y,
+            w: self.w,
+            h: self.h,
+            label: "",
+        }
+    }
+}
+
+/// Why a runtime menu schema cannot be laid out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DynamicMenuSchemaError {
+    /// The menu type is not a `namespace:path` `ResourceLocation`.
+    InvalidMenuId(String),
+    /// Slot indices must be the dense `0..len` order the menu adds them in;
+    /// [`ContainerScreenState`] indexes its stack vector by that position.
+    NonDenseSlotIndex { position: usize, index: i16 },
+    /// Panel dimensions must be finite and positive GUI units.
+    InvalidPanelSize,
+}
+
+impl std::fmt::Display for DynamicMenuSchemaError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidMenuId(id) => write!(f, "`{id}` is not a namespace:path resource location"),
+            Self::NonDenseSlotIndex { position, index } => {
+                write!(f, "slot at position {position} carries index {index}")
+            }
+            Self::InvalidPanelSize => write!(f, "panel size must be finite and positive"),
+        }
+    }
+}
+
+impl std::error::Error for DynamicMenuSchemaError {}
+
+/// `true` for the vanilla `ResourceLocation` grammar
+/// (`[a-z0-9_.-]+:[a-z0-9_./-]+`), the only id shape a `MenuType` key can take.
+fn is_resource_location(id: &str) -> bool {
+    let Some((namespace, path)) = id.split_once(':') else {
+        return false;
+    };
+    if namespace.is_empty() || path.is_empty() || path.contains(':') {
+        return false;
+    }
+    let valid = |text: &str, extra: &[char]| {
+        text.chars().all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || extra.contains(&c)
+        })
+    };
+    valid(namespace, &['_', '-', '.']) && valid(path, &['_', '-', '.', '/'])
+}
+
+/// Owned, runtime-constructed layout for a modded `MenuType`.
+///
+/// Vanilla menus are `&'static` rows in [`ALL_VANILLA_MENUS`] because their
+/// registry ids are fixed by protocol 767. A mod's menu type only exists once
+/// its JAR registered it at runtime, so its geometry is owned data; field
+/// meanings match [`MenuScreenSchema`] one-for-one and the same painter, hit
+/// tests, `DataSlot` bars and slot-action gate drive both. Build the screen
+/// with [`ContainerScreenState::from_dynamic_schema`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct DynamicMenuSchema {
+    /// `ResourceLocation` of the mod `MenuType` that opened this screen.
+    pub menu_id: String,
+    /// Panel size in GUI units (`AbstractContainerScreen.imageWidth/Height`).
+    pub panel_w: f32,
+    pub panel_h: f32,
+    /// Menu slots in `AbstractContainerMenu.addSlot` order.
+    pub slots: Vec<SlotDef>,
+    pub has_player_inventory: bool,
+    pub inventory_start: i16,
+    pub inventory_origin_x: i16,
+    pub inventory_origin_y: i16,
+    /// `DataSlot`-bound progress/fluid/energy bars.
+    pub bars: Vec<DynamicBarDef>,
+    /// Atlas key of the mod's own panel background
+    /// (`assets/<namespace>/textures/gui/<path>.png`), when it ships one.
+    pub texture: Option<String>,
+}
+
+impl DynamicMenuSchema {
+    pub fn new(menu_id: impl Into<String>, panel_w: f32, panel_h: f32) -> Self {
+        Self {
+            menu_id: menu_id.into(),
+            panel_w,
+            panel_h,
+            slots: Vec::new(),
+            has_player_inventory: false,
+            inventory_start: -1,
+            inventory_origin_x: -1,
+            inventory_origin_y: -1,
+            bars: Vec::new(),
+            texture: None,
+        }
+    }
+
+    pub fn with_slot(mut self, index: i16, x: i32, y: i32, kind: SlotKind) -> Self {
+        self.slots.push(SlotDef::new(index, x, y, kind));
+        self
+    }
+
+    pub fn with_bar(mut self, bar: DynamicBarDef) -> Self {
+        self.bars.push(bar);
+        self
+    }
+
+    /// Standard 27+9 player inventory appended after the menu's own slots.
+    pub fn with_player_inventory(mut self, start: i16, origin_x: i16, origin_y: i16) -> Self {
+        self.has_player_inventory = true;
+        self.inventory_start = start;
+        self.inventory_origin_x = origin_x;
+        self.inventory_origin_y = origin_y;
+        self
+    }
+
+    pub fn with_texture(mut self, key: impl Into<String>) -> Self {
+        self.texture = Some(key.into());
+        self
+    }
+
+    /// Total menu slot count (`max(slot.index) + 1`).
+    pub fn slot_count(&self) -> i16 {
+        self.slots
+            .iter()
+            .map(|slot| slot.index)
+            .max()
+            .map_or(0, |max| max.saturating_add(1))
+    }
+
+    /// Fail-closed structural check: a valid `MenuType` id, a positive panel,
+    /// and dense slot indices so the stack vector and the slot table agree.
+    pub fn validate(&self) -> Result<(), DynamicMenuSchemaError> {
+        if !is_resource_location(&self.menu_id) {
+            return Err(DynamicMenuSchemaError::InvalidMenuId(self.menu_id.clone()));
+        }
+        if !(self.panel_w.is_finite() && self.panel_h.is_finite())
+            || self.panel_w <= 0.0
+            || self.panel_h <= 0.0
+        {
+            return Err(DynamicMenuSchemaError::InvalidPanelSize);
+        }
+        for (position, slot) in self.slots.iter().enumerate() {
+            if slot.index != position as i16 {
+                return Err(DynamicMenuSchemaError::NonDenseSlotIndex {
+                    position,
+                    index: slot.index,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Static shell behind every [`DynamicMenuSchema`] screen.
+///
+/// [`ContainerScreenState::schema`] keeps its `&'static MenuScreenSchema`
+/// return type so every existing vanilla caller (and `client-gpu`'s pointer
+/// identity check) compiles unchanged; a modded screen reads its geometry and
+/// bar table from the owned schema through the `ContainerScreenState`
+/// accessors, and this shell supplies only the sentinel id plus the
+/// "not a vanilla workstation" defaults.
+static DYNAMIC_MENU_SHELL: MenuScreenSchema = MenuScreenSchema {
+    menu_id: MODDED_MENU_ID,
+    name: "modded:menu",
+    screen: MenuScreenKind::Container,
+    panel_w: 176.0,
+    panel_h: 166.0,
+    container_slots: &[],
+    has_player_inventory: false,
+    inventory_start: -1,
+    slot_count: 0,
+    inventory_origin_x: -1,
+    inventory_origin_y: -1,
+    buttons: NO_BUTTONS,
+    property_bars: NO_BARS,
+};
 const ENCHANT_BUTTONS: &[MenuButtonDef] = &[
     MenuButtonDef::new(0, 60, 14, 108, 19, "I"),
     MenuButtonDef::new(1, 60, 33, 108, 19, "II"),
@@ -1358,6 +1605,11 @@ pub struct MerchantOfferView {
 #[derive(Clone, Debug)]
 pub struct ContainerScreenState {
     schema: &'static MenuScreenSchema,
+    /// Owned runtime schema for a modded `MenuType`; `None` for a vanilla
+    /// registry row. When present it is the authority for the panel size, the
+    /// slot table and the `DataSlot` bar table, while `schema` keeps its
+    /// `&'static` identity for the vanilla-only branches.
+    dynamic: Option<DynamicMenuSchema>,
     pub window_id: u8,
     pub state_id: i32,
     pub title: String,
@@ -1425,6 +1677,7 @@ impl ContainerScreenState {
     ) -> Self {
         Self {
             schema,
+            dynamic: None,
             window_id,
             state_id,
             title: title.into(),
@@ -1464,6 +1717,122 @@ impl ContainerScreenState {
 
     pub fn schema(&self) -> &'static MenuScreenSchema {
         self.schema
+    }
+
+    /// Open a runtime (modded) menu from its owned schema.
+    ///
+    /// `window_id` is the `ClientboundOpenScreenPacket` container id; the wire
+    /// decoder rejects an out-of-range id before this point, so the clamp only
+    /// covers direct callers that hand over a raw `i32`.
+    pub fn from_dynamic_schema(schema: DynamicMenuSchema, window_id: i32, title: &str) -> Self {
+        let mut state = Self::new(
+            &DYNAMIC_MENU_SHELL,
+            window_id.clamp(0, i32::from(u8::MAX)) as u8,
+            0,
+            title,
+        );
+        state.slots = vec![UiItemStack::empty(); schema.slot_count().max(0) as usize];
+        state.dynamic = Some(schema);
+        state
+    }
+
+    /// The owned runtime schema this screen was opened from — `None` for a
+    /// vanilla registry row.
+    pub fn dynamic_schema(&self) -> Option<&DynamicMenuSchema> {
+        self.dynamic.as_ref()
+    }
+
+    /// `ResourceLocation` of the mod `MenuType` behind this screen.
+    pub fn menu_resource_id(&self) -> Option<&str> {
+        self.dynamic.as_ref().map(|dynamic| dynamic.menu_id.as_str())
+    }
+
+    /// `true` when an arriving window open targets this screen and the
+    /// already-open schema is the same vanilla registry row. A modded screen
+    /// is identified by its `MenuType` id instead ([`Self::matches_dynamic_open`]),
+    /// never by the shared static shell pointer.
+    pub fn matches_open(&self, schema: &'static MenuScreenSchema, window_id: u8) -> bool {
+        self.window_id == window_id && self.dynamic.is_none() && std::ptr::eq(self.schema, schema)
+    }
+
+    /// `true` when an arriving `DynamicMenuOpen` for `menu_id` targets this
+    /// screen, so the host keeps the live mirror instead of rebuilding it.
+    pub fn matches_dynamic_open(&self, menu_id: &str, window_id: u8) -> bool {
+        self.window_id == window_id
+            && self
+                .dynamic
+                .as_ref()
+                .is_some_and(|dynamic| dynamic.menu_id == menu_id)
+    }
+
+    /// Screen class this menu opens as. A runtime menu is always an
+    /// `AbstractContainerScreen` subclass: `BookView`/`Inventory` are vanilla
+    /// screen classes no `MenuType` registration can select.
+    fn screen_kind(&self) -> MenuScreenKind {
+        match self.dynamic {
+            Some(_) => MenuScreenKind::Container,
+            None => self.schema.screen,
+        }
+    }
+
+    fn panel_size(&self) -> (f32, f32) {
+        match &self.dynamic {
+            Some(dynamic) => (dynamic.panel_w, dynamic.panel_h),
+            None => (self.schema.panel_w, self.schema.panel_h),
+        }
+    }
+
+    fn has_player_inventory(&self) -> bool {
+        match &self.dynamic {
+            Some(dynamic) => dynamic.has_player_inventory,
+            None => self.schema.has_player_inventory,
+        }
+    }
+
+    fn inventory_start(&self) -> i16 {
+        match &self.dynamic {
+            Some(dynamic) => dynamic.inventory_start,
+            None => self.schema.inventory_start,
+        }
+    }
+
+    fn inventory_origin(&self) -> (i16, i16) {
+        match &self.dynamic {
+            Some(dynamic) => (dynamic.inventory_origin_x, dynamic.inventory_origin_y),
+            None => (self.schema.inventory_origin_x, self.schema.inventory_origin_y),
+        }
+    }
+
+    /// The menu slot table — the vanilla row's static table or the runtime
+    /// schema's owned one.
+    fn slot_defs(&self) -> &[SlotDef] {
+        match &self.dynamic {
+            Some(dynamic) => &dynamic.slots,
+            None => self.schema.container_slots,
+        }
+    }
+
+    /// The `DataSlot` bar table projected into the shared painter's row type.
+    fn bar_defs(&self) -> Cow<'_, [PropertyBarDef]> {
+        match &self.dynamic {
+            Some(dynamic) => Cow::Owned(
+                dynamic
+                    .bars
+                    .iter()
+                    .map(|bar| bar.as_property_bar())
+                    .collect(),
+            ),
+            None => Cow::Borrowed(self.schema.property_bars),
+        }
+    }
+
+    /// Menu buttons. Runtime menus carry no `MenuButtonDef` table yet (their
+    /// `Button` widgets arrive as bridge draw ops); vanilla rows keep theirs.
+    fn button_defs(&self) -> &'static [MenuButtonDef] {
+        match self.dynamic {
+            Some(_) => NO_BUTTONS,
+            None => self.schema.buttons,
+        }
     }
 
     pub fn slot_count(&self) -> usize {
@@ -1927,9 +2296,9 @@ impl ContainerScreenState {
     }
 
     pub fn is_player_slot(&self, index: i16) -> bool {
-        self.schema.has_player_inventory
-            && index >= self.schema.inventory_start
-            && index < self.schema.inventory_start + 36
+        self.has_player_inventory()
+            && index >= self.inventory_start()
+            && index < self.inventory_start() + 36
     }
 
     pub fn slot_kind(&self, index: i16) -> Option<SlotKind> {
@@ -1939,18 +2308,14 @@ impl ContainerScreenState {
         if self.is_player_slot(index) {
             return Some(SlotKind::Normal);
         }
-        self.schema
-            .container_slots
+        self.slot_defs()
             .iter()
             .find(|s| s.index == index)
             .map(|s| s.kind)
     }
 
-    pub fn slot_def(&self, index: i16) -> Option<&'static SlotDef> {
-        self.schema
-            .container_slots
-            .iter()
-            .find(|s| s.index == index)
+    pub fn slot_def(&self, index: i16) -> Option<&SlotDef> {
+        self.slot_defs().iter().find(|s| s.index == index)
     }
 
     fn accepts_placement(&self, index: i16, item: &UiItemStack) -> bool {
@@ -1983,8 +2348,8 @@ impl ContainerScreenState {
     /// blits its page frame at `y = 2` whatever the viewport height, so the
     /// rect this returns for menu 17 is `((width - 192) / 2, 2, 192, 192)`.
     pub fn panel_rect(&self, viewport_w: f32, viewport_h: f32) -> UiRect {
-        let w = self.schema.panel_w.max(1.0);
-        let h = self.schema.panel_h.max(1.0);
+        let w = self.panel_size().0.max(1.0);
+        let h = self.panel_size().1.max(1.0);
         let vw = if viewport_w.is_finite() {
             viewport_w.max(1.0)
         } else {
@@ -1997,7 +2362,7 @@ impl ContainerScreenState {
         };
         let pw = w.min(vw);
         let ph = h.min(vh);
-        let y = if self.schema.screen == MenuScreenKind::BookView {
+        let y = if self.screen_kind() == MenuScreenKind::BookView {
             vm::BOOK_PAGE_Y
         } else {
             (vh as i32 - ph as i32) / 2
@@ -2014,7 +2379,7 @@ impl ContainerScreenState {
         if !self.is_player_slot(index) {
             return None;
         }
-        let inv = index - self.schema.inventory_start;
+        let inv = index - self.inventory_start();
         let col = inv.rem_euclid(PLAYER_INVENTORY_COLS);
         let (row, hotbar_offset) = if inv < PLAYER_INVENTORY_SIZE {
             (inv / PLAYER_INVENTORY_COLS, 0)
@@ -2022,8 +2387,8 @@ impl ContainerScreenState {
             (0, PLAYER_HOTBAR_OFFSET)
         };
         let grid = SlotGridGeometry::new(
-            i32::from(self.schema.inventory_origin_x),
-            i32::from(self.schema.inventory_origin_y),
+            i32::from(self.inventory_origin().0),
+            i32::from(self.inventory_origin().1),
             PLAYER_INVENTORY_COLS as usize,
         );
         let (x, y) = grid.cell_origin(col as usize, row as usize);
@@ -2068,8 +2433,7 @@ impl ContainerScreenState {
             })
             .collect();
         let mut buttons: Vec<UiButtonRect> = self
-            .schema
-            .buttons
+            .button_defs()
             .iter()
             .map(|b| UiButtonRect {
                 id: b.id,
@@ -2078,9 +2442,8 @@ impl ContainerScreenState {
             })
             .collect();
         buttons.extend(self.dynamic_buttons(panel, viewport_w, viewport_h));
-        let bars = self
-            .schema
-            .property_bars
+        let bars: Vec<UiBarRect> = self
+            .bar_defs()
             .iter()
             .map(|b| UiBarRect {
                 property: b.property,
@@ -2189,6 +2552,13 @@ impl ContainerScreenState {
         space.to_device_rect(self.panel_rect(space.logical_w(), space.logical_h()))
     }
 
+    /// Fill ratio (`0.0..=1.0`) of one runtime [`DynamicBarDef`], read from
+    /// this screen's `DataSlot` map by the same reader the painter uses — the
+    /// single `DataSlot → fill` mapping for vanilla and modded bars alike.
+    pub fn dynamic_bar_fraction(&self, bar: &DynamicBarDef) -> f32 {
+        self.bar_fraction(&bar.as_property_bar())
+    }
+
     fn bar_fraction(&self, bar: &PropertyBarDef) -> f32 {
         let p = |id: i16| f32::from(self.property(id));
         let frac = match bar.kind {
@@ -2198,6 +2568,17 @@ impl ContainerScreenState {
             PropertyBarKind::Fuel => p(bar.property) / 200.0,
             PropertyBarKind::Levels => p(bar.property) / 4.0,
             PropertyBarKind::Costs => p(bar.property) / 30.0,
+            // Stored / capacity, the two `DataSlot`s a modded machine syncs.
+            // A machine that has not synchronized a capacity yet reads as
+            // empty, never as a full gauge.
+            PropertyBarKind::Energy | PropertyBarKind::Fluid => {
+                let capacity = p(bar.secondary_property);
+                if capacity <= 0.0 {
+                    0.0
+                } else {
+                    p(bar.property) / capacity
+                }
+            }
         };
         frac.clamp(0.0, 1.0)
     }
@@ -2300,6 +2681,11 @@ impl ContainerScreenState {
     /// [`Self::render`] with the authentic Vanilla panel texture when the
     /// supplied atlas contains one for this menu. Missing entries preserve
     /// vector UI. Same GUI-unit contract as [`Self::render`].
+    ///
+    /// A runtime ([`DynamicMenuSchema`]) screen names its own background
+    /// through [`DynamicMenuSchema::texture`]; the `minecraft:menu` id atlas
+    /// cannot address it. A modded texture the atlas does not carry is
+    /// reported by [`Self::unresolved_panel_texture`] rather than swallowed.
     pub fn render_with_atlas(
         &self,
         viewport_w: f32,
@@ -2308,8 +2694,22 @@ impl ContainerScreenState {
         atlas: &GuiSpriteAtlas,
         out: &mut UiDrawList,
     ) {
-        let uv = atlas.container_panel_sprite(menu_id_override.unwrap_or(self.schema.menu_id));
+        let uv = match &self.dynamic {
+            Some(dynamic) => dynamic
+                .texture
+                .as_deref()
+                .and_then(|key| atlas.named_sprite(key)),
+            None => atlas.container_panel_sprite(menu_id_override.unwrap_or(self.schema.menu_id)),
+        };
         self.render_panel(viewport_w, viewport_h, uv, Some(atlas), out);
+    }
+
+    /// The mod background key this screen declares but the atlas does not
+    /// carry — the host's observability hook for a texture that failed to
+    /// load, instead of a silent vector-chrome substitution.
+    pub fn unresolved_panel_texture<'a>(&'a self, atlas: &GuiSpriteAtlas) -> Option<&'a str> {
+        let key = self.dynamic.as_ref()?.texture.as_deref()?;
+        (!atlas.has_named_sprite(key)).then_some(key)
     }
 
     /// Render one physical frame at the vanilla GUI grid.
@@ -2351,7 +2751,7 @@ impl ContainerScreenState {
         let panel = self.panel_rect(viewport_w, viewport_h);
         // `LecternScreen` is a `BookViewScreen`: the page frame replaces the
         // panel skin, slots, title, bars and tooltip entirely.
-        if self.schema.screen == MenuScreenKind::BookView {
+        if self.screen_kind() == MenuScreenKind::BookView {
             self.book.render(
                 panel,
                 vw,
@@ -2365,13 +2765,13 @@ impl ContainerScreenState {
             return;
         }
         self.draw_panel_backdrop(panel, panel_uv, vw, vh, out);
-        if viewport_w < self.schema.panel_w || viewport_h < self.schema.panel_h {
+        if viewport_w < self.panel_size().0 || viewport_h < self.panel_size().1 {
             return;
         }
         let layout = self.layout(viewport_w, viewport_h);
         self.draw_slots(&layout, panel_uv, out);
         for bar in &layout.bars {
-            let (fill, empty) = (palette::ACCENT, palette::BUTTON_DISABLED);
+            let (fill, empty) = bar_palette(bar.kind);
             out.progress_bar(bar.rect, bar.fraction, fill, empty, palette::PANEL_BORDER);
         }
         self.draw_menu_buttons(&layout, out);
@@ -2381,7 +2781,7 @@ impl ContainerScreenState {
         // screen has painted, so the column lands on top of the panel's right
         // edge — and only on the inventory, the one Megu screen with that
         // class.
-        if self.schema.screen == MenuScreenKind::Inventory {
+        if self.screen_kind() == MenuScreenKind::Inventory {
             self.draw_effect_column(panel, vw, atlas, out);
         }
         // Polymorph strip beside the station's output slot — only while two
@@ -2693,6 +3093,20 @@ fn draw_frame(out: &mut UiDrawList, rect: UiRect, fill: UiColor, border: UiColor
 }
 
 /// Button face plus its selection ring (2-px highlight when selected).
+/// Fill/empty colors for one `DataSlot` bar.
+///
+/// The vanilla kinds keep the accent pair they already paint, so no vanilla
+/// pixel changes; the two runtime kinds carry their own tint so a modded
+/// machine's energy and fluid gauges stay tellable apart on the same panel.
+fn bar_palette(kind: PropertyBarKind) -> (UiColor, UiColor) {
+    let empty = palette::BUTTON_DISABLED;
+    match kind {
+        PropertyBarKind::Energy => (palette::WARNING, empty),
+        PropertyBarKind::Fluid => (palette::AIR, empty),
+        _ => (palette::ACCENT, empty),
+    }
+}
+
 fn draw_button(out: &mut UiDrawList, rect: UiRect, face: UiColor, selected: bool) {
     out.fill_rect(rect, face);
     let (border, thickness) = if selected {
@@ -3809,10 +4223,10 @@ impl ContainerScreenState {
                 })
                 .collect()
         } else {
-            if !self.schema.has_player_inventory || matches!(kind, SlotKind::Locked) {
+            if !self.has_player_inventory() || matches!(kind, SlotKind::Locked) {
                 return None;
             }
-            (self.schema.inventory_start..self.schema.inventory_start + 36).collect()
+            (self.inventory_start()..self.inventory_start() + 36).collect()
         };
         if targets.is_empty() {
             return None;
@@ -3852,10 +4266,10 @@ impl ContainerScreenState {
             }
             return Some(self.finish_action(slot_index, hotbar_index, 2, &changed));
         }
-        if !(0..=8).contains(&hotbar_index) || !self.schema.has_player_inventory {
+        if !(0..=8).contains(&hotbar_index) || !self.has_player_inventory() {
             return None;
         }
-        let hotbar_slot = self.schema.inventory_start + 27 + i16::from(hotbar_index);
+        let hotbar_slot = self.inventory_start() + 27 + i16::from(hotbar_index);
         let hotbar = usize::try_from(hotbar_slot).ok()?;
         if hotbar >= self.slots.len() || hotbar == index {
             return None;
@@ -4231,7 +4645,7 @@ impl ContainerScreenState {
 
     /// Deterministic `container_button_click` (`0x0d`) emission.
     pub fn button_click(&mut self, button_id: i32) -> Option<ContainerButtonClick> {
-        let valid = self.schema.buttons.iter().any(|b| {
+        let valid = self.button_defs().iter().any(|b| {
             if b.dynamic {
                 button_id >= 0
             } else {
@@ -4343,8 +4757,8 @@ impl InventorySortState {
     /// Player-inventory slot span, clipped to the screen's slot count and
     /// empty for schemas without one.
     fn player_range(screen: &ContainerScreenState) -> Range<usize> {
-        let start = screen.schema().inventory_start.max(0) as usize;
-        if screen.schema().has_player_inventory {
+        let start = screen.inventory_start().max(0) as usize;
+        if screen.has_player_inventory() {
             start..(start + 36).min(screen.slot_count())
         } else {
             start..start
@@ -4384,7 +4798,7 @@ impl InventorySortState {
     /// Region sorted when no slot is hovered: the player inventory when
     /// the schema provides one, otherwise the container region.
     pub fn default_sort_range(&self, screen: &ContainerScreenState) -> Range<usize> {
-        if screen.schema().has_player_inventory {
+        if screen.has_player_inventory() {
             Self::player_range(screen)
         } else {
             self.container_range(screen)
@@ -5210,5 +5624,229 @@ mod tests {
             )),
             "13×1 near-full fill: {rects:?}"
         );
+    }
+
+    // -- Runtime (modded) `MenuType` screens --------------------------------
+
+    /// A runtime menu exactly as a mod registers it: `"any_mod:crusher_menu"`
+    /// with four `addSlot` registrations, a progress bar and an energy bar,
+    /// each bound to its own `DataSlot` pair, plus the mod's own background
+    /// texture key.
+    fn crusher_menu() -> DynamicMenuSchema {
+        DynamicMenuSchema::new("any_mod:crusher_menu", 176.0, 166.0)
+            .with_slot(0, 44, 17, SlotKind::Input)
+            .with_slot(1, 44, 53, SlotKind::Fuel)
+            .with_slot(2, 116, 35, SlotKind::Output)
+            .with_slot(3, 80, 35, SlotKind::Normal)
+            .with_bar(DynamicBarDef::new(
+                0,
+                1,
+                PropertyBarKind::Arrow,
+                76,
+                35,
+                24,
+                17,
+            ))
+            .with_bar(DynamicBarDef::new(
+                2,
+                3,
+                PropertyBarKind::Energy,
+                8,
+                60,
+                24,
+                12,
+            ))
+            .with_texture("any_mod/gui/crusher")
+    }
+
+    #[test]
+    fn dynamic_menu_schema_owns_the_layout_of_an_unknown_menu_type() {
+        let mut screen = ContainerScreenState::from_dynamic_schema(crusher_menu(), 5, "Crusher");
+        assert_eq!(screen.menu_resource_id(), Some("any_mod:crusher_menu"));
+        assert_eq!(screen.window_id, 5);
+        assert_eq!(screen.slot_count(), 4);
+        // The owned schema — never the shared vanilla shell — owns geometry.
+        assert_eq!(screen.panel_size(), (176.0, 166.0));
+        assert_eq!(screen.dynamic_schema().map(|s| s.slots.len()), Some(4));
+        let panel = screen.panel_rect(320.0, 240.0);
+        assert_eq!((panel.w, panel.h), (176, 166));
+        assert_eq!(screen.slot_origin(0), Some((44, 17, SlotKind::Input)));
+        assert_eq!(screen.slot_origin(2), Some((116, 35, SlotKind::Output)));
+        // The vanilla `minecraft:menu` id branches must all stay off.
+        assert!(!screen.is_player_slot(3));
+        assert!(screen.slot_kind(0).is_some());
+        let layout = screen.layout(320.0, 240.0);
+        assert_eq!(layout.slots.len(), 4);
+        assert_eq!(layout.bars.len(), 2);
+        assert!(layout.buttons.is_empty(), "no vanilla station buttons");
+
+        // Bar fill ratios are the `DataSlot` values, not a constant table.
+        screen.set_property(0, 120);
+        screen.set_property(1, 200);
+        screen.set_property(2, 4_000);
+        screen.set_property(3, 16_000);
+        let layout = screen.layout(320.0, 240.0);
+        assert!((layout.bars[0].fraction - 0.6).abs() < 1e-6);
+        assert!((layout.bars[1].fraction - 0.25).abs() < 1e-6);
+        assert_eq!(
+            screen.dynamic_bar_fraction(&crusher_menu().bars[1]),
+            0.25,
+            "the public DataSlot→fill mapping agrees with the painter"
+        );
+    }
+
+    #[test]
+    fn dynamic_menu_renders_slots_and_bars_through_the_shared_container_painter() {
+        let mut screen = ContainerScreenState::from_dynamic_schema(crusher_menu(), 5, "Crusher");
+        screen.set_property(0, 100);
+        screen.set_property(1, 200);
+        screen.set_property(2, 2_000);
+        screen.set_property(3, 4_000);
+        screen.set_slot(2, items(1, 3).with_durability(50, 100));
+        let mut list = UiDrawList::new();
+        screen.render(320.0, 240.0, &mut list);
+        let panel = screen.panel_rect(320.0, 240.0);
+        let output = screen.slot_rect(2, panel).expect("slot 2");
+        // `render_item_decorations` still owns the stack chrome.
+        assert!(fill_rects(&list).contains(&(
+            UiRect::new(output.x + 2, output.y + 13, 13, 2),
+            ITEM_DURABILITY_BAR_BACKGROUND
+        )));
+        let bars: Vec<(UiRect, f32)> = list
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                UiCommand::ProgressBar {
+                    rect, fraction, ..
+                } => Some((*rect, *fraction)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bars.len(), 2);
+        assert_eq!(
+            bars[0].0,
+            UiRect::new(panel.x + 76, panel.y + 35, 24, 17),
+            "progress bar at the menu's own (x, y, w, h)"
+        );
+        assert!((bars[0].1 - 0.5).abs() < 1e-6);
+        assert_eq!(bars[1].0, UiRect::new(panel.x + 8, panel.y + 60, 24, 12));
+        // The energy bar is tinted apart from the vanilla accent pair, so a
+        // modded machine's two gauges stay tellable apart on one panel.
+        let fills: Vec<UiColor> = list
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                UiCommand::ProgressBar { fill, .. } => Some(*fill),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fills, vec![palette::ACCENT, palette::WARNING]);
+    }
+
+    #[test]
+    fn dynamic_menu_updates_bars_from_data_slot_values() {
+        let mut screen = ContainerScreenState::from_dynamic_schema(crusher_menu(), 5, "Crusher");
+        assert_eq!(screen.dynamic_bar_fraction(&crusher_menu().bars[0]), 0.0);
+        screen.set_property(0, 30);
+        screen.set_property(1, 40);
+        assert!((screen.dynamic_bar_fraction(&crusher_menu().bars[0]) - 0.75).abs() < 1e-6);
+        screen.set_property(1, 0);
+        // A zero capacity never divides: the vanilla `Arrow` bar falls back to
+        // 1 so it saturates instead of dividing by zero.
+        assert_eq!(screen.dynamic_bar_fraction(&crusher_menu().bars[0]), 1.0);
+        // The runtime kinds read an unsynchronized capacity as empty, so a
+        // machine that has not reported one never looks full.
+        let energy = crusher_menu().bars[1];
+        screen.set_property(2, 4_000);
+        screen.set_property(3, 0);
+        assert_eq!(screen.dynamic_bar_fraction(&energy), 0.0);
+        screen.set_property(3, 8_000);
+        assert!((screen.dynamic_bar_fraction(&energy) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn dynamic_menu_slot_click_round_trips_through_the_click_window_model() {
+        let mut screen = ContainerScreenState::from_dynamic_schema(crusher_menu(), 5, "Crusher");
+        screen.set_slot(2, items(7, 4));
+        let panel = screen.panel_rect(320.0, 240.0);
+        let output = screen.slot_rect(2, panel).expect("slot 2");
+        let slot = screen
+            .slot_at(output.x + 8, output.y + 8, 320.0, 240.0)
+            .expect("hit test resolves the runtime slot");
+        assert_eq!(i32::from(slot), 2);
+        let action = screen.click_mode(slot, 0, 0).expect("pickup click");
+        assert_eq!((action.window_id, action.slot, action.button, action.mode), (5, 2, 0, 0));
+        assert_eq!(screen.cursor.as_ref().map(|stack| stack.count), Some(4));
+        assert!(screen.slot(2).expect("slot 2").is_empty());
+        // `Output` refuses placement, exactly as the vanilla schema would:
+        // the click is routed but touches nothing.
+        screen.set_cursor(Some(items(9, 2)));
+        let refused = screen.click_mode(2, 0, 0).expect("click is still routed");
+        assert!(refused.changed_slots.is_empty());
+        assert!(screen.slot(2).expect("slot 2").is_empty());
+        assert_eq!(screen.cursor.as_ref().map(|stack| stack.count), Some(2));
+    }
+
+    #[test]
+    fn dynamic_menu_background_is_the_menu_own_texture_key() {
+        let screen = ContainerScreenState::from_dynamic_schema(crusher_menu(), 5, "Crusher");
+        let mut atlas = GuiSpriteAtlas::default();
+        // A key the pack did not ship is reported, never silently swapped.
+        assert_eq!(
+            screen.unresolved_panel_texture(&atlas),
+            Some("any_mod/gui/crusher")
+        );
+        atlas.insert_named_sprite(
+            "any_mod/gui/crusher",
+            GuiSpriteUv {
+                uv_min: [0.0, 0.0],
+                uv_max: [1.0, 1.0],
+                width: 176,
+                height: 166,
+                nine_slice_border: [0; 4],
+            },
+        );
+        assert_eq!(screen.unresolved_panel_texture(&atlas), None);
+        let mut list = UiDrawList::new();
+        screen.render_with_atlas(320.0, 240.0, None, &atlas, &mut list);
+        assert!(
+            list.commands.iter().any(|command| matches!(
+                command,
+                UiCommand::ItemIcon { item_id, .. } if item_id.starts_with("@gui_uv:")
+            )),
+            "the mod's background key is packed as a GUI UV quad"
+        );
+    }
+
+    #[test]
+    fn dynamic_menu_schema_validation_is_fail_closed() {
+        assert!(crusher_menu().validate().is_ok());
+        assert_eq!(
+            DynamicMenuSchema::new("no-namespace", 176.0, 166.0).validate(),
+            Err(DynamicMenuSchemaError::InvalidMenuId(
+                "no-namespace".to_owned()
+            ))
+        );
+        assert_eq!(
+            DynamicMenuSchema::new("any_mod:x", 0.0, 166.0).validate(),
+            Err(DynamicMenuSchemaError::InvalidPanelSize)
+        );
+        assert_eq!(
+            DynamicMenuSchema::new("any_mod:x", 176.0, 166.0)
+                .with_slot(1, 8, 8, SlotKind::Normal)
+                .validate(),
+            Err(DynamicMenuSchemaError::NonDenseSlotIndex {
+                position: 0,
+                index: 1
+            })
+        );
+        // The vanilla tables and the runtime path stay distinguishable.
+        assert!(menu_schema(MODDED_MENU_ID).is_none());
+        let screen = ContainerScreenState::from_dynamic_schema(crusher_menu(), 5, "Crusher");
+        let vanilla = menu_schema(2).unwrap();
+        assert!(screen.matches_dynamic_open("any_mod:crusher_menu", 5));
+        assert!(!screen.matches_dynamic_open("any_mod:other", 5));
+        assert!(!screen.matches_open(vanilla, 5));
+        assert!(ContainerScreenState::new(vanilla, 5, 0, "Chest").matches_open(vanilla, 5));
     }
 }
