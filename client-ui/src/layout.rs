@@ -30,8 +30,10 @@ use crate::draw::{
     text_width,
 };
 use crate::hud_sprite_catalog::{
-    HeartAnimation, HeartContainer, HeartFill, HeartJitter, HeartRow, REGENERATION_BOUNCE_PX,
-    blink_ticks, blink_visible, heart_row, regeneration_bounces, regeneration_window_ticks,
+    CROSSHAIR_ATTACK_INDICATOR_BACKGROUND, CROSSHAIR_ATTACK_INDICATOR_PROGRESS, HeartAnimation,
+    HeartFamily, HeartJitter, HeartRow, HUD_AIR_BURSTING, REGENERATION_BOUNCE_PX, blink_ticks,
+    blink_visible, heart_row_for, hunger_food_keys, regeneration_bounces,
+    regeneration_window_ticks, vehicle_heart_row,
 };
 use crate::hud_widgets::{HudSnapshot, HudWidgetsRenderer};
 use crate::mod_sync_ui::ModSyncDiffKind;
@@ -42,6 +44,20 @@ use crate::vanilla_options::VanillaOpt;
 use crate::vanilla_widgets::{item_cooldown_curtain, ITEM_COOLDOWN_TINT};
 
 const HUD_HOTBAR_MIN_WIDTH: u32 = HotbarLayout::TOTAL_WIDTH as u32;
+
+/// Distance from the viewport bottom to the top of the experience level
+/// number. Vanilla `Gui.renderExperienceLevel` computes `y = h - 31 - 4`, i.e.
+/// four pixels below the hearts row — not on it.
+///
+/// [`vm::XP_LEVEL_Y_OFFSET`] still pins the old `h - 39`; it lives in the
+/// metrics ratchet file, so the HUD carries the bytecode value here until
+/// that constant is corrected. Both the painter and the occupancy mirror
+/// read this one constant.
+const XP_LEVEL_Y_FROM_BOTTOM: i32 = 35;
+
+/// Distance from the viewport bottom to the actionbar line's top edge.
+/// Vanilla `Gui.renderOverlayMessage` computes `screenHeight - 68`.
+const ACTIONBAR_Y_FROM_BOTTOM: i32 = 68;
 
 /// Scale one logical-pixel layout rectangle at the physical output boundary.
 ///
@@ -356,6 +372,8 @@ struct HudVitalsGeometry {
     hearts: HeartGrid,
     mount_rows: i32,
     has_air: bool,
+    /// Vanilla omits the armor row entirely at `armorValue <= 0`.
+    has_armor: bool,
 }
 
 impl HudVitalsGeometry {
@@ -384,6 +402,7 @@ impl HudVitalsGeometry {
             hearts,
             mount_rows,
             has_air: hud.air < 300,
+            has_armor: hud.armor > 0,
         }
     }
 
@@ -391,8 +410,11 @@ impl HudVitalsGeometry {
         VitalRow::left(self.left_x, self.base_y - row * Self::ROW_STEP)
     }
 
-    fn armor_row(self) -> VitalRow {
-        VitalRow::left(self.left_x, self.upper_y)
+    /// The armor row, or `None` when vanilla's `Gui.renderArmor`'s
+    /// `armorValue <= 0` early return applies.
+    fn armor_row(self) -> Option<VitalRow> {
+        self.has_armor
+            .then(|| VitalRow::left(self.left_x, self.upper_y))
     }
 
     fn hunger_row(self) -> VitalRow {
@@ -420,11 +442,11 @@ impl HudVitalsGeometry {
     }
 
     fn left_top(self) -> i32 {
-        // Absorption lives inside the heart rows, so the armour row is the
-        // top of the left column's heart/armour block by construction.
+        // Absorption lives inside the heart rows, so the armour row (when it
+        // exists at all) is the top of the left column's heart/armour block.
+        let hearts_top = self.base_y - (self.hearts.rows() - 1).max(0) * Self::ROW_STEP;
         self.armor_row()
-            .y()
-            .min(self.base_y - (self.hearts.rows() - 1).max(0) * Self::ROW_STEP)
+            .map_or(hearts_top, |armor| armor.y().min(hearts_top))
     }
 
     fn right_top(self) -> i32 {
@@ -5355,10 +5377,10 @@ impl HudStackGeom {
         } else {
             let text = hud_str(&hud.actionbar, ((w - 8) / 8).max(0) as usize);
             let aw = text_width(&text, 1) as i32;
-            let rect = (aw > 0).then(|| lr(cx - aw / 2, hy - 44, aw, 8));
+            let rect = (aw > 0).then(|| lr(cx - aw / 2, h - ACTIONBAR_Y_FROM_BOTTOM, aw, 8));
             (Some(text), Some(cx - aw / 2..cx + aw / 2), rect)
         };
-        let abar_band = (hy - 44)..(hy - 36);
+        let abar_band = (h - ACTIONBAR_Y_FROM_BOTTOM)..(h - ACTIONBAR_Y_FROM_BOTTOM + 8);
 
         // Directional accessibility subtitles (opt-in): up to 4 compact
         // right-aligned rows stacked above the hotbar — "< sound" left,
@@ -5412,7 +5434,7 @@ impl HudStackGeom {
                         && w - 4 - rw < abar.as_ref().map_or(i32::MAX, |ab| ab.end)
                 })
             {
-                sub_base = (hy - 46).min(sub_base);
+                sub_base = (h - ACTIONBAR_Y_FROM_BOTTOM - 2).min(sub_base);
                 rows = build_rows(sub_base);
             }
             // Drop rows that still cannot fit inside the viewport rather
@@ -5595,7 +5617,12 @@ fn hud(ctx: &mut Ctx) {
     let cx = w / 2;
 
     hud_screen_overlay(ctx, hud, w, h);
-    hud_entity_nametags(ctx, hud);
+    // Vanilla nametags are 3D nameplates on the entity, never a 2D grid
+    // overlay; this projected 2D readout is invented chrome and draws only
+    // behind a non-vanilla visual preset.
+    if invented_hud_opted_in(ctx.state) {
+        hud_entity_nametags(ctx, hud);
+    }
     hud_held_map(ctx);
     hud_status_effects(ctx, hud, w);
 
@@ -5685,14 +5712,23 @@ fn hud_entity_nametags(ctx: &mut Ctx, hud: &HudState) {
     }
 }
 
+/// Whether invented, non-vanilla HUD readouts may draw.
+///
+/// The default `Vanilla` preset paints exactly the vanilla chrome: no
+/// corner map, no projected 2D nametags and no compass bearing. Every
+/// invented readout gates on this one predicate so a new one cannot leak
+/// onto the default HUD.
+fn invented_hud_opted_in(state: &UiState) -> bool {
+    state.settings.visual.preset != VisualStylePreset::Vanilla
+}
+
 /// The 2D corner held-map is a non-vanilla QoL surface: vanilla renders a
 /// held map only through the 3D first-person viewmodel, never as a HUD
 /// corner widget. It draws here only behind the explicit opt-in — a
 /// non-`Vanilla` visual preset — while the fair-play `minimap_mode` still
 /// permits map features at all.
 fn held_map_minimap_opted_in(state: &UiState) -> bool {
-    state.settings.visual.preset != VisualStylePreset::Vanilla
-        && state.settings.fair_play.minimap_mode != MinimapMode::Disabled
+    invented_hud_opted_in(state) && state.settings.fair_play.minimap_mode != MinimapMode::Disabled
 }
 
 fn held_map_rect(state: &UiState, w: i32, h: i32) -> Option<UiRect> {
@@ -6176,7 +6212,15 @@ fn hud_bossbars(ctx: &mut Ctx, hud: &HudState, cx: i32, w: i32, h: i32) -> i32 {
     hud_bossbar_bottom(hud, h)
 }
 
-/// Crosshair plus the attack-cooldown sweep under it.
+/// Crosshair plus vanilla's CROSSHAIR-mode attack indicator.
+///
+/// `Gui.renderCrosshair`: the 15×15 crosshair at `((w-15)/2, (h-15)/2)` and,
+/// while the attack is recharging (`getAttackStrengthScale() < 1`), a 16×4
+/// `hud/crosshair_attack_indicator_background` plate at
+/// `(w/2 - 8, h/2 - 7 + 16)` with `hud/crosshair_attack_indicator_progress`
+/// cropped to `(int)(strength * 17)` pixels. The full indicator needs
+/// `crosshairPickEntity` and the item attack-speed delay, which the HUD
+/// snapshot does not carry, so this pass never invents one.
 fn hud_crosshair(ctx: &mut Ctx, hud: &HudState, cx: i32, h: i32) {
     if hud.game_mode == 3 {
         return;
@@ -6186,17 +6230,37 @@ fn hud_crosshair(ctx: &mut Ctx, hud: &HudState, cx: i32, h: i32) {
         ctx.fill(cx - 5, h / 2, 11, 1, cc);
         ctx.fill(cx, h / 2 - 5, 1, 11, cc);
     }
-    if hud.attack_cooldown < 1.0 {
-        ctx.progress(
-            lr(cx - 45, h / 2 + 8, 90, 4),
-            hud.attack_cooldown.clamp(0.0, 1.0),
-            pal::TEXT,
-            UiColor::rgb(35, 35, 35),
-            pal::BUTTON_BORDER,
-        );
+    let strength = if hud.attack_cooldown.is_finite() {
+        hud.attack_cooldown.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    if strength < 1.0 {
+        // `int l = screenHeight / 2 - 7 + 16; int i1 = screenWidth / 2 - 8;`
+        let x = cx - 8;
+        let y = h / 2 - 7 + 16;
+        let cropped = (strength * 17.0) as i32;
+        if !ctx.hud_sprite(CROSSHAIR_ATTACK_INDICATOR_BACKGROUND, x, y, 16, 4) {
+            // Vector fallback for a host without the vanilla plate.
+            ctx.fill(x, y, 16, 4, UiColor::rgb(35, 35, 35));
+        }
+        if cropped > 0 {
+            if let Some(entry) = ctx
+                .gui_atlas
+                .and_then(|atlas| atlas.named_sprite(CROSSHAIR_ATTACK_INDICATOR_PROGRESS))
+            {
+                ctx.hud_sprite_entry(entry.subrect(0, 0, cropped as u32, 4), x, y, cropped, 4);
+            } else {
+                ctx.fill(x, y, cropped, 4, pal::TEXT);
+            }
+        }
     }
     // A held compass exposes the real spawn bearing received from
-    // `set_default_spawn_position`; empty/non-compass selections draw nothing.
+    // `set_default_spawn_position`. Vanilla has no such readout, so it is
+    // part of the invented HUD and draws only behind a non-vanilla preset.
+    if !invented_hud_opted_in(ctx.state) {
+        return;
+    }
     let selected_is_compass = hud
         .hotbar
         .get(hud.selected_slot)
@@ -6257,31 +6321,28 @@ fn hud_hotbar(ctx: &mut Ctx, hud: &HudState, hotbar: HotbarLayout) {
 /// Vitals: hearts left, hunger right, armor and air on the upper row.
 fn hud_vitals(ctx: &mut Ctx, hud: &HudState, vitals: HudVitalsGeometry) {
     // Dynamic max-health rows: each vanilla row carries at most ten heart
-    // slots and additional rows stack upward. Status effects and hardcore
-    // swap only the fill sprites; the backing container row stays the plain
-    // slot, except in hardcore worlds where vanilla darkens it for every
-    // heart-shaped row, absorption included.
-    let style = hud_heart_style(hud);
+    // slots and additional rows stack upward. The damage family and the
+    // hardcore flag are independent facts (`Gui$HeartType.a(cmx)` picks the
+    // family, `a(hardcore, ...)` the sprite), so a poisoned hardcore player
+    // keeps the poison tint over the dark container.
+    let family = hud_heart_family(hud);
     let animation = hud_heart_animation(hud);
     let grid = vitals.hearts;
     let mut jitter = HeartJitter::new(animation.jitter_tick, hud.health);
     let health_paint = HeartPaint {
-        container: if hud.hardcore {
-            HeartContainer::Hardcore
+        family,
+        // Vanilla's absorption layer is `heartType == WITHERED ? WITHERED :
+        // ABSORBING`, so a withering player's absorption hearts darken with
+        // the rest of the row instead of staying gold.
+        absorption: if family == HeartFamily::Withered {
+            HeartFamily::Withered
         } else {
-            HeartContainer::Normal
+            HeartFamily::Absorbing
         },
-        fill: HeartFill::from_style(style),
+        hardcore: hud_hardcore(hud),
+        vehicle: false,
         animation,
-        color: hud_heart_color(style),
-    };
-    // Vanilla's absorption layer is `heartType == WITHERED ? WITHERED :
-    // ABSORBING`, so a withering player's absorption hearts darken with the
-    // rest of the row instead of staying gold.
-    let absorption_fill = if style == HeartStyle::Withered {
-        HeartFill::Withered
-    } else {
-        HeartFill::Absorbing
+        color: hud_heart_color(family),
     };
     for row in 0..grid.rows() {
         let slice = HeartRowSlice {
@@ -6299,35 +6360,49 @@ fn hud_vitals(ctx: &mut Ctx, hud: &HudState, vitals: HudVitalsGeometry) {
             vitals.health_row(row),
             slice,
             health_paint,
-            absorption_fill,
             &mut jitter,
         );
     }
-    sprite_icon_row(
-        ctx,
-        vitals.armor_row(),
-        hud.armor as f32,
-        20.0,
-        pal::ARMOR,
-        hud_sprite_ids::ARMOR_EMPTY,
-        hud_sprite_ids::ARMOR_FULL,
-        hud_sprite_ids::ARMOR_HALF,
-    );
+    // Vanilla `Gui.renderArmor` returns before its loop when
+    // `player.getArmorValue() <= 0`: the ten empty plates do not exist, so
+    // neither the painter nor the occupancy mirror may reserve the row.
+    if let Some(armor_row) = vitals.armor_row() {
+        sprite_icon_row(
+            ctx,
+            armor_row,
+            hud.armor as f32,
+            20.0,
+            pal::ARMOR,
+            hud_sprite_ids::ARMOR_EMPTY,
+            hud_sprite_ids::ARMOR_FULL,
+            hud_sprite_ids::ARMOR_HALF,
+        );
+    }
+    // Vanilla `Gui.renderFood` binds a second food trio while the Hunger
+    // mob effect is up; the plain trio otherwise.
+    let hunger_keys = hud_effect_active(hud, "hunger").then(hunger_food_keys);
+    let (food_empty, food_half, food_full) = match &hunger_keys {
+        Some([empty, half, full]) => (empty.as_str(), half.as_str(), full.as_str()),
+        None => (
+            hud_sprite_ids::FOOD_EMPTY,
+            hud_sprite_ids::FOOD_HALF,
+            hud_sprite_ids::FOOD_FULL,
+        ),
+    };
     sprite_icon_row(
         ctx,
         vitals.hunger_row(),
         hud.hunger as f32,
         20.0,
         pal::HUNGER,
-        hud_sprite_ids::FOOD_EMPTY,
-        hud_sprite_ids::FOOD_FULL,
-        hud_sprite_ids::FOOD_HALF,
+        food_empty,
+        food_full,
+        food_half,
     );
     if let Some((health, max)) = hud.mount_health {
         let max_hp = max.max(1.0);
         let mount_paint = HeartPaint {
-            container: HeartContainer::Vehicle,
-            fill: HeartFill::Vehicle,
+            vehicle: true,
             color: pal::HEALTH,
             ..health_paint
         };
@@ -6344,57 +6419,73 @@ fn hud_vitals(ctx: &mut Ctx, hud: &HudState, vitals: HudVitalsGeometry) {
                     absorption: 0.0,
                 },
                 mount_paint,
-                HeartFill::Absorbing,
                 &mut jitter,
             );
         }
     }
     if let Some(air_row) = vitals.air_row() {
         // Vanilla air bubbles are discrete sprites rather than empty
-        // containers; one bubble is thirty supply units.
+        // containers; see [`air_bubble_sprites`] for the supply ratio.
         if !air_bubble_sprites(ctx, air_row, hud.air) {
             procedural_icon_row(ctx, air_row, hud.air as f32 / 15.0, 20.0, pal::AIR);
         }
     }
 }
 
-/// Heart family for this frame: hardcore wins outright, then the damage
-/// type vanilla swaps the fill for, then the host's explicit style.
-fn hud_heart_style(hud: &HudState) -> HeartStyle {
-    if hud.hardcore {
-        return HeartStyle::Hardcore;
+/// Fill family for this frame.
+///
+/// Vanilla `Gui$HeartType.a(cmx)` answers `WITHERED` for the Wither effect,
+/// `POISIONED` for Poison and `FROZEN` for a fully frozen player, in that
+/// order. Hardcore is deliberately *not* part of this answer — it is a
+/// draw-time boolean ([`hud_hardcore`]) that tints whichever family wins.
+fn hud_heart_family(hud: &HudState) -> HeartFamily {
+    match hud.heart_style {
+        HeartStyle::Poisoned => return HeartFamily::Poisoned,
+        HeartStyle::Withered => return HeartFamily::Withered,
+        HeartStyle::Frozen => return HeartFamily::Frozen,
+        // `HeartStyle::Hardcore` is the legacy spelling of "plain hearts in a
+        // hardcore world": the flag is applied separately.
+        HeartStyle::Normal | HeartStyle::Hardcore => {}
     }
-    let style = hud.heart_style;
-    if style != HeartStyle::Normal {
-        return style;
-    }
-    if hud
-        .status_effects
-        .iter()
-        .any(|effect| contains_ignore_ascii_case(&effect.name, "wither"))
-    {
-        HeartStyle::Withered
-    } else if hud
-        .status_effects
-        .iter()
-        .any(|effect| contains_ignore_ascii_case(&effect.name, "poison"))
-    {
-        HeartStyle::Poisoned
+    if hud_effect_active(hud, "wither") {
+        HeartFamily::Withered
+    } else if hud_effect_active(hud, "poison") {
+        HeartFamily::Poisoned
     } else if hud.screen_overlay.freezing_alpha > 0.0 {
-        HeartStyle::Frozen
+        HeartFamily::Frozen
     } else {
-        HeartStyle::Normal
+        HeartFamily::Normal
     }
+}
+
+/// Vanilla's orthogonal hardcore flag (`level.getLevelData().isHardcore()`).
+///
+/// The snapshot carries it both as the convenience boolean and as the legacy
+/// heart style, so either marks the world hardcore.
+fn hud_hardcore(hud: &HudState) -> bool {
+    hud.hardcore || hud.heart_style == HeartStyle::Hardcore
+}
+
+/// Whether one of the active status effects is `effect`.
+///
+/// Vanilla tests `player.hasEffect(MobEffects.<X>)` by effect id; the live
+/// snapshot carries the registry name, which is the same fact without a
+/// second effect registry in this crate.
+fn hud_effect_active(hud: &HudState, effect: &str) -> bool {
+    hud.status_effects
+        .iter()
+        .any(|active| contains_ignore_ascii_case(&active.name, effect))
 }
 
 /// Heart tint per family: the colour the procedural fallback paints and the
 /// colour the textured row's container takes over the Vanilla alpha.
-fn hud_heart_color(style: HeartStyle) -> UiColor {
-    match style {
-        HeartStyle::Normal | HeartStyle::Hardcore => pal::HEALTH,
-        HeartStyle::Poisoned => UiColor::rgb(92, 150, 62),
-        HeartStyle::Withered => UiColor::rgb(52, 48, 48),
-        HeartStyle::Frozen => UiColor::rgb(132, 188, 226),
+fn hud_heart_color(family: HeartFamily) -> UiColor {
+    match family {
+        HeartFamily::Normal => pal::HEALTH,
+        HeartFamily::Poisoned => UiColor::rgb(92, 150, 62),
+        HeartFamily::Withered => UiColor::rgb(52, 48, 48),
+        HeartFamily::Frozen => UiColor::rgb(132, 188, 226),
+        HeartFamily::Absorbing => pal::ABSORPTION,
     }
 }
 
@@ -6490,13 +6581,18 @@ fn hud_experience(ctx: &mut Ctx, hud: &HudState) {
         );
     }
     if hud.xp_level > 0 {
-        // Vanilla's green level text with its dark drop shadow, centered
-        // in the empty middle of the hearts/hunger band. Both passes stay
-        // flat: vanilla paints this number with a four-way opaque outline
-        // rather than the font shadow (see GUI-XP-1).
+        // Vanilla `Gui.renderExperienceLevel`: the number sits at
+        // `y = h - 31 - 4`, not on the hearts row, painted as four passes
+        // through `Iconst_0` (which `Font.adjustColor` makes opaque black)
+        // at `(x±1, y)` / `(x, y±1)` and then `0xFF80FF20` at `(x, y)` —
+        // all five with `shadow = false`. See GUI-XP-1.
         let level = hud.xp_level.to_string();
-        let y = h - vm::XP_LEVEL_Y_OFFSET;
-        ctx.ctext_flat(cx + 1, y + 1, 1, UiColor::rgba(0, 0, 0, 200), &level);
+        let y = h - XP_LEVEL_Y_FROM_BOTTOM;
+        let outline = UiColor::rgb(0, 0, 0);
+        ctx.ctext_flat(cx + 1, y, 1, outline, &level);
+        ctx.ctext_flat(cx - 1, y, 1, outline, &level);
+        ctx.ctext_flat(cx, y + 1, 1, outline, &level);
+        ctx.ctext_flat(cx, y - 1, 1, outline, &level);
         ctx.ctext_flat(cx, y, 1, UiColor::rgb(0x80, 0xff, 0x20), &level);
     }
 }
@@ -6516,7 +6612,15 @@ fn chat_badge_color(badge: ChatTrustBadge) -> Option<UiColor> {
 /// scrollback (+ scroll-lock badge), and the open chat/command input.
 fn hud_lower_stack(ctx: &mut Ctx, hud: &HudState, stack: &HudStackGeom) {
     if let Some(text) = &stack.abar_text {
-        ctx.ctext(stack.cx, stack.hy - 44, 1, pal::TEXT, text);
+        // Vanilla `Gui.renderOverlayMessage` pins the actionbar to
+        // `screenHeight - 68`, independent of the hotbar's own row.
+        ctx.ctext(
+            stack.cx,
+            stack.h - ACTIONBAR_Y_FROM_BOTTOM,
+            1,
+            pal::TEXT,
+            text,
+        );
     }
     for (label, y, left) in &stack.subtitle_rows {
         let rw = stack.w - 4 - left;
@@ -7442,7 +7546,7 @@ pub fn hud_occupied_rects_into(state: &UiState, width: u32, height: u32, rects: 
             if hud.xp_level > 0 {
                 add(
                     cx - 24,
-                    h - vm::XP_LEVEL_Y_OFFSET,
+                    h - XP_LEVEL_Y_FROM_BOTTOM,
                     48,
                     vm::FONT_LINE_HEIGHT as i32,
                 );
@@ -7582,31 +7686,36 @@ fn slot_cooldown_wipe(ctx: &mut Ctx, x: i32, y: i32, frac: f32) {
     );
 }
 
-/// Vanilla air bubbles: ten discrete 9×9 sprites, right-aligned, with no
-/// container row. `air` uses vanilla supply units (300 = ten bubbles of
-/// 30). Returns `false` when the host atlas has no bubble sprite so the
-/// caller can keep its procedural fallback.
+/// Vanilla air bubbles: `ceil((air - 2) * 10 / max)` full `hud/air` sprites
+/// followed by `ceil(air * 10 / max) - filled` `hud/air_bursting` sprites,
+/// right-aligned with no container row (`Gui.renderPlayerHealth`'s air arm).
+/// Returns `false` when the host atlas has no bubble sprite so the caller can
+/// keep its procedural fallback.
 fn air_bubble_sprites(ctx: &mut Ctx, row: VitalRow, air: u16) -> bool {
-    if !ctx
-        .gui_atlas
-        .is_some_and(|atlas| atlas.has_named_sprite(hud_sprite_ids::AIR))
-    {
+    // `Player.getMaxAirSupply()`: the vanilla base air attribute is 300. The
+    // HUD snapshot carries the current supply but not the cap, so the ratio
+    // divides by the vanilla base value instead of re-bucketing by 30.
+    const VANILLA_MAX_AIR: i32 = 300;
+    let Some(atlas) = ctx.gui_atlas else {
+        return false;
+    };
+    if !atlas.has_named_sprite(hud_sprite_ids::AIR) {
         return false;
     }
-    let air = i32::from(air).clamp(0, 300);
-    for i in 0..VitalRow::MAX_ICONS {
-        let remaining = air - i * 30;
-        if remaining <= 0 {
-            continue;
-        }
-        let key = if remaining < 30
-            && ctx
-                .gui_atlas
-                .is_some_and(|atlas| atlas.has_named_sprite("hud/air_bursting"))
-        {
-            "hud/air_bursting"
-        } else {
+    let max_air = f64::from(VANILLA_MAX_AIR);
+    let air = f64::from(i32::from(air).clamp(0, VANILLA_MAX_AIR));
+    // `Mth.ceil` of the supply ratio, not a fixed 30-unit bucket: at 280/300
+    // the player still has ten full bubbles, and only the last partial one
+    // bursts.
+    let filled = ((air - 2.0) * 10.0 / max_air).ceil().max(0.0) as i32;
+    let total = (air * 10.0 / max_air).ceil().max(0.0) as i32;
+    let bursting = (total - filled).max(0);
+    let has_bursting = atlas.has_named_sprite(HUD_AIR_BURSTING);
+    for i in 0..(filled + bursting).min(VitalRow::MAX_ICONS) {
+        let key = if i < filled || !has_bursting {
             hud_sprite_ids::AIR
+        } else {
+            HUD_AIR_BURSTING
         };
         let rect = row.sprite_rect(i as usize);
         ctx.hud_sprite(key, rect.x, rect.y, rect.w as i32, rect.h as i32);
@@ -7654,10 +7763,28 @@ fn sprite_icon_row(
 /// Sprite and animation state shared by every heart in one row.
 #[derive(Clone, Copy, Debug)]
 struct HeartPaint {
-    container: HeartContainer,
-    fill: HeartFill,
+    /// Fill family of the health band.
+    family: HeartFamily,
+    /// Fill family the absorption band continues the row with.
+    absorption: HeartFamily,
+    /// Vanilla's orthogonal hardcore flag.
+    hardcore: bool,
+    /// Mount rows use the vehicle trio, which never blinks and is never
+    /// tinted by the world mode.
+    vehicle: bool,
     animation: HeartAnimation,
     color: UiColor,
+}
+
+impl HeartPaint {
+    /// Sprite trio for `family` on this row.
+    fn row(self, family: HeartFamily, blinking: bool) -> HeartRow {
+        if self.vehicle {
+            vehicle_heart_row()
+        } else {
+            heart_row_for(family, self.hardcore, blinking)
+        }
+    }
 }
 
 /// One row of the vanilla half-heart grid.
@@ -7681,14 +7808,6 @@ struct HeartRowSlice {
     absorption: f32,
 }
 
-/// Fill families one heart row can paint: the health family plus the
-/// absorption family that continues the row past the max-health slots.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct HeartFamilies {
-    health: HeartFill,
-    absorption: HeartFill,
-}
-
 impl HeartRowSlice {
     /// Whether any slot of this row carries an absorption fill.
     fn has_absorption(self) -> bool {
@@ -7700,6 +7819,9 @@ impl HeartRowSlice {
 /// sprite for the slot's family, with the regeneration bounce and the
 /// low-health jitter applied per icon.
 ///
+/// `absorption` is the family that continues the row past the max-health
+/// slots (the health family itself when the row carries no absorption band).
+///
 /// The `_blinking` twins are only used when the host atlas binds all three of
 /// them; an atlas that ships just the resting set keeps drawing resting
 /// hearts instead of half a flicker. With no heart sprites at all the row
@@ -7709,20 +7831,16 @@ fn heart_icon_row(
     row: VitalRow,
     slice: HeartRowSlice,
     paint: HeartPaint,
-    absorption_fill: HeartFill,
     jitter: &mut HeartJitter,
 ) {
-    let families = HeartFamilies {
-        health: paint.fill,
+    let absorption = if slice.has_absorption() {
+        paint.absorption
+    } else {
         // A row with no absorption band reuses the health family, so the
         // host atlas only has to bind the sprites this row actually draws.
-        absorption: if slice.has_absorption() {
-            absorption_fill
-        } else {
-            paint.fill
-        },
+        paint.family
     };
-    let Some((sprites, absorption_sprites)) = heart_row_sprites(ctx, paint, families) else {
+    let Some((sprites, absorption_sprites)) = heart_row_sprites(ctx, paint, absorption) else {
         let health_slots = slice.health_slots.clamp(0, slice.slots);
         procedural_icon_cells(ctx, row, 0, health_slots, slice.health, paint.color);
         if slice.slots > health_slots {
@@ -7768,9 +7886,9 @@ fn heart_icon_row(
             row.y() + bounce + jitter.next_offset(),
         );
         let size = VitalRow::SPRITE_SIZE;
-        ctx.hud_sprite(sprites.container, x, y, size, size);
+        ctx.hud_sprite(sprites.container.as_str(), x, y, size, size);
         if let Some(fill) = fill {
-            ctx.hud_sprite(fill, x, y, size, size);
+            ctx.hud_sprite(fill.as_str(), x, y, size, size);
         }
     }
 }
@@ -7784,23 +7902,23 @@ fn heart_icon_row(
 fn heart_row_sprites(
     ctx: &Ctx,
     paint: HeartPaint,
-    families: HeartFamilies,
+    absorption: HeartFamily,
 ) -> Option<(HeartRow, HeartRow)> {
     let atlas = ctx.gui_atlas?;
     let blinking = paint.animation.blinking;
-    let resolve = |fill: HeartFill| {
-        let lit = heart_row(paint.container, fill, blinking);
+    let resolve = |family: HeartFamily| {
+        let lit = paint.row(family, blinking);
         if lit.present(|key| atlas.has_named_sprite(key)) {
             return Some(lit);
         }
         // No twins in this atlas: fall back to the resting set rather than
         // emitting half a flicker.
-        let resting = heart_row(paint.container, fill, false);
+        let resting = paint.row(family, false);
         resting
             .present(|key| atlas.has_named_sprite(key))
             .then_some(resting)
     };
-    Some((resolve(families.health)?, resolve(families.absorption)?))
+    Some((resolve(paint.family)?, resolve(absorption)?))
 }
 
 /// Procedural row of 8 px vital cells (half-unit granularity like vanilla
@@ -7864,6 +7982,10 @@ fn ping_bars(ctx: &mut Ctx, x: i32, y: i32, ping_ms: u16) {
 // ---------------------------------------------------------------------------
 
 fn pause(ctx: &mut Ctx) {
+    // Vanilla `PauseScreen.init`'s grid: five rows.
+    const PAUSE_GRID_ROWS: i32 = 5;
+    // `menu.options` / `shareToLan` row index.
+    const PAUSE_OPTIONS_ROW: i32 = 2;
     // Pause uses the live blurred world rather than the panoramic menu
     // background: a translucent vanilla-style dimming veil.
     ctx.fill(0, 0, ctx.w, ctx.h, UiColor::rgba(10, 12, 16, 148));
@@ -7873,12 +7995,26 @@ fn pause(ctx: &mut Ctx) {
 
     // Vanilla 1.21.1's exact pause-menu silhouette: one 204px column,
     // half rows split as 98 + 8 + 98, all rows 20px tall with 4px gaps —
-    // four rows, nothing else — anchored at vanilla's `0.25` vertical
-    // alignment rather than screen-centered. The recipe browser and
-    // instant replay are reachable through their own menus/keybinds; the
-    // unmodded grid does not advertise them. On narrower logical
-    // viewports the whole grid scales down uniformly while preserving the
-    // same 2-column rhythm.
+    // five rows — anchored at vanilla's `0.25` vertical alignment rather
+    // than screen-centered:
+    //
+    //   0  returnToGame            (204)
+    //   1  advancements  | statistics
+    //   2  options       | shareToLan / server links
+    //   3  sendFeedback  | reportBugs / server links
+    //   4  returnToMenu           (204)
+    //
+    // Row 3 needs the feedback and bug-report/server-link targets, which the
+    // UI state does not carry yet (their `WidgetId`s and URL facts live in
+    // `state.rs`, and the pause screen deliberately never advertises the
+    // Megu support/issue links — see `pause_report_bug_is_optional_...`).
+    // The row keeps its vanilla slot so every row above and below stays on
+    // the vanilla y, and it emits nothing until those facts exist.
+    //
+    // The recipe browser and instant replay are reachable through their own
+    // menus/keybinds; the unmodded grid does not advertise them. On narrower
+    // logical viewports the whole grid scales down uniformly while
+    // preserving the same 2-column rhythm.
     let bw = 204.min(ctx.w - 8).max(48) & !1;
     let gap = 8;
     let half = (bw - gap) / 2;
@@ -7886,7 +8022,7 @@ fn pause(ctx: &mut Ctx) {
     let xr = x + half + gap;
     let bh = vm::BUTTON_H;
     let vgap = 4;
-    let rows = 4;
+    let rows = PAUSE_GRID_ROWS;
     let total = rows * bh + (rows - 1) * vgap;
     let y0 = (((ctx.h - total) as f32) * vm::PAUSE_ALIGN_Y) as i32;
     let y0 = y0.max(4);
@@ -7914,19 +8050,19 @@ fn pause(ctx: &mut Ctx) {
     );
     ctx.btn(
         WidgetId::PauseSettings,
-        lr(x, y(2), half, bh),
+        lr(x, y(PAUSE_OPTIONS_ROW), half, bh),
         ctx.state
             .translate("menu.options", tr(lang, "Options...", "設定...")),
     );
     ctx.tr_btn(
         WidgetId::PauseInvite,
-        lr(xr, y(2), half, bh),
+        lr(xr, y(PAUSE_OPTIONS_ROW), half, bh),
         "Invite Friend",
         "フレンドを招待",
     );
     ctx.tr_btn(
         WidgetId::PauseSaveQuit,
-        lr(x, y(3), bw, bh),
+        lr(x, y(PAUSE_GRID_ROWS - 1), bw, bh),
         "Save & Quit to Title",
         "保存してタイトルへ",
     );

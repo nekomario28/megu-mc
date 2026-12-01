@@ -162,10 +162,14 @@ pub const XP_BAR_Y_OFFSET: i32 = 29;
 /// The progress sprite is cropped against a 183 px source span, so a full
 /// bar is `(progress * 183.0)` pixels wide inside the 182 px frame.
 pub const XP_BAR_FILL_SPAN: f32 = 183.0;
-/// Distance from the viewport bottom to the experience level number. It
-/// shares the hearts/food band, in the empty centre of the screen between
-/// the two vitals columns.
-pub const XP_LEVEL_Y_OFFSET: i32 = VITALS_BOTTOM_ROW_Y_OFFSET;
+/// Distance from the viewport bottom to the top edge of the experience
+/// level number.
+///
+/// Vanilla `Gui.renderExperienceLevel` computes `y = h - 31 - 4`, i.e. `h - 35`:
+/// four pixels *below* the hearts/food row, not on it. Keeping this as its own
+/// constant (rather than aliasing [`VITALS_BOTTOM_ROW_Y_OFFSET`]) is what makes
+/// the level number clear the 9 px vitals band instead of overlapping it.
+pub const XP_LEVEL_Y_OFFSET: i32 = 35;
 
 /// Left edge of the experience bar: `w / 2 - 91`.
 pub const fn xp_bar_x(w: i32) -> i32 {
@@ -528,6 +532,24 @@ mod tests {
         // The XP bar clears the hotbar strip.
         assert!(xp_bar_y(h) + XP_BAR_HEIGHT <= hotbar_y(h));
         assert_eq!(vitals_bottom_row_y(h), hotbar_y(h) - 17);
+    }
+
+    #[test]
+    fn xp_level_sits_four_pixels_below_the_vitals_row() {
+        // `Gui.renderExperienceLevel`: `y = h - 31 - 4 = h - 35`.
+        assert_eq!(XP_LEVEL_Y_OFFSET, 31 + 4);
+        assert_eq!(XP_LEVEL_Y_OFFSET, 35);
+        // It is its own anchor: four pixels below the hearts/food row, so the
+        // number starts where the 9 px vitals band ends instead of over it.
+        assert_eq!(XP_LEVEL_Y_OFFSET + 4, VITALS_BOTTOM_ROW_Y_OFFSET);
+        // At 360 logical px that is y = 325 (the pre-fix `h - 39` put it on
+        // the hearts row at 321).
+        assert_eq!(360 - XP_LEVEL_Y_OFFSET, 325);
+        assert_eq!(vitals_bottom_row_y(360), 321);
+        for h in [360, 720, 1080] {
+            assert_eq!(h - XP_LEVEL_Y_OFFSET, h - 35);
+            assert!(h - XP_LEVEL_Y_OFFSET > h - VITALS_BOTTOM_ROW_Y_OFFSET);
+        }
     }
 
     #[test]

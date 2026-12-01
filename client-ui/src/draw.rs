@@ -22,6 +22,9 @@
 //!   primitives at the first boundary crossing.
 //! * **Software raster** — [`rasterize_draw_list`] paints the same commands
 //!   into an `RGBA8` buffer with src-over blending, and
+//!   [`rasterize_draw_list_with_atlas`] does the same while sampling the
+//!   packed [`GuiSpriteAtlas`] texels (UVs, nine-slice borders and tint), so a
+//!   pixel test can assert about a real sprite instead of a placeholder swatch.
 //!   [`encode_png_rgba`] wraps any RGBA frame in a valid PNG (zlib stored
 //!   blocks, RFC 2083/1950) so tests and crash dumpers can persist pixels
 //!   without a window system.
@@ -2173,6 +2176,21 @@ impl GuiSpriteAtlas {
 /// atlas entry — identical hashing to `item_color` in `recipe_browser`
 /// so both code paths paint the same color for the same id.
 fn icon_fallback(item_id: &str) -> (UiColor, char) {
+    let letter = item_id
+        .rsplit([':', '/'])
+        .next()
+        .and_then(|s| s.chars().next())
+        .unwrap_or('?')
+        .to_ascii_uppercase();
+    (fallback_swatch(item_id), letter)
+}
+
+/// Deterministic identity swatch for a draw-payload id the software rasterizer
+/// has no atlas pixels for — the same FNV-1a + ramp the recipe browser keys its
+/// icon colours with, shared by the atlas-less `ItemIcon` fallback and the
+/// atlas-less `Sprite` fallback so both stay distinguishable from a plain
+/// chrome fill instead of collapsing into [`palette::PANEL`].
+fn fallback_swatch(id: &str) -> UiColor {
     const RAMP: [UiColor; 16] = [
         UiColor::rgb(188, 84, 84),
         UiColor::rgb(188, 132, 84),
@@ -2192,17 +2210,17 @@ fn icon_fallback(item_id: &str) -> (UiColor, char) {
         UiColor::rgb(176, 148, 96),
     ];
     let mut hash: u32 = 0x811c_9dc5;
-    for &b in item_id.as_bytes() {
+    for &b in id.as_bytes() {
         hash = (hash ^ u32::from(b)).wrapping_mul(0x0100_0193);
     }
-    let letter = item_id
-        .rsplit([':', '/'])
-        .next()
-        .and_then(|s| s.chars().next())
-        .unwrap_or('?')
-        .to_ascii_uppercase();
-    (RAMP[(hash >> 16) as usize & 15], letter)
+    RAMP[(hash >> 16) as usize & 15]
 }
+
+/// Alpha of the identity tint the atlas-less software rasterizer lays over a
+/// sprite command's panel face: strong enough that two sprite keys never
+/// rasterize to the same bytes, weak enough that the chrome still reads as a
+/// panel instead of a colour block.
+const SPRITE_FALLBACK_TINT_ALPHA: u8 = 72;
 
 /// One vertex of the baked UI mesh: pixel-space `position`, normalized
 /// `uv` into [`font_atlas_rgba`], and straight-alpha `color`.
@@ -2467,18 +2485,19 @@ fn push_ui_border(
     );
 }
 
-/// Emit `entry`'s sprite into `rect`, splitting into up to nine quads
-/// when `entry.nine_slice_border` is nonzero (corners keep their full
-/// source texel span; when `rect` cannot fit both borders of an axis
-/// they shrink uniformly so the quads still tile it exactly). The same
-/// 9-slice math `client-gpu`'s `tessellate_nine_slice` performs,
-/// emitted straight into the retained buffers — zero allocation.
-fn emit_gui_sprite(
-    vertices: &mut Vec<UiVertex>,
-    indices: &mut Vec<u32>,
+/// Walk the quads `entry` splits into over `rect`: one stretched quad when the
+/// sprite has no 9-slice border, otherwise the up-to-nine slice cells (corners
+/// keep their full source texel span; when `rect` cannot fit both borders of an
+/// axis they shrink uniformly so the cells still tile it exactly).
+///
+/// The single owner of sprite UV geometry: the tessellator
+/// ([`emit_gui_sprite`]) and the software rasterizer
+/// ([`rasterize_draw_list_with_atlas`]) both consume it, so a sprite's corners,
+/// stretches and texel spans cannot drift between the GPU and CPU paths.
+fn for_each_gui_sprite_quad(
     rect: UiRect,
     entry: &GuiSpriteEntry,
-    clip: Option<UiRect>,
+    mut emit: impl FnMut(UiRect, [f32; 4]),
 ) {
     let [l, t, r, b] = [
         rect.x as f32,
@@ -2492,9 +2511,7 @@ fn emit_gui_sprite(
     }
     let border = entry.nine_slice_border;
     if border == [0; 4] {
-        push_sprite_quad(
-            vertices,
-            indices,
+        emit(
             rect,
             [
                 entry.uv_min[0],
@@ -2502,8 +2519,6 @@ fn emit_gui_sprite(
                 entry.uv_max[0],
                 entry.uv_max[1],
             ],
-            UiColor::rgb(255, 255, 255),
-            clip,
         );
         return;
     }
@@ -2549,16 +2564,35 @@ fn emit_gui_sprite(
             if qw <= 0.0 {
                 continue;
             }
-            push_sprite_quad(
-                vertices,
-                indices,
+            emit(
                 UiRect::new(qx as i32, qy as i32, qw as u32, qh as u32),
                 [pu[col], pv[row], pu[col + 1], pv[row + 1]],
-                UiColor::rgb(255, 255, 255),
-                clip,
             );
         }
     }
+}
+
+/// Emit `entry`'s sprite into `rect`, splitting into up to nine quads when
+/// `entry.nine_slice_border` is nonzero. The same 9-slice math the software
+/// rasterizer performs ([`for_each_gui_sprite_quad`]), emitted straight into
+/// the retained buffers — zero allocation.
+fn emit_gui_sprite(
+    vertices: &mut Vec<UiVertex>,
+    indices: &mut Vec<u32>,
+    rect: UiRect,
+    entry: &GuiSpriteEntry,
+    clip: Option<UiRect>,
+) {
+    for_each_gui_sprite_quad(rect, entry, |quad, uv| {
+        push_sprite_quad(
+            vertices,
+            indices,
+            quad,
+            uv,
+            UiColor::rgb(255, 255, 255),
+            clip,
+        );
+    });
 }
 
 /// Bake a draw list into an indexed triangle mesh for the GPU path.
@@ -2985,14 +3019,151 @@ fn blend_px(dst: &mut [u8], color: UiColor) {
     dst[3] = (sa + u32::from(dst[3]) * inv / 255) as u8;
 }
 
+/// Packed texels the software rasterizer samples for sprite commands.
+#[derive(Clone, Copy)]
+struct SpritePixels<'a> {
+    width: u32,
+    height: u32,
+    rgba: &'a [u8],
+}
+
+impl<'a> SpritePixels<'a> {
+    fn of(atlas: &'a GuiSpriteAtlas) -> Self {
+        Self {
+            width: atlas.width,
+            height: atlas.height,
+            rgba: &atlas.rgba,
+        }
+    }
+
+    /// `true` when the packed buffer can answer every texel of the declared
+    /// `width`×`height` grid — a header/buffer mismatch is a broken atlas, and
+    /// the caller keeps its visible fallback for it rather than painting
+    /// nothing.
+    fn is_valid(self) -> bool {
+        self.width > 0
+            && self.height > 0
+            && self.rgba.len() >= self.width as usize * self.height as usize * 4
+    }
+
+    /// Nearest-neighbour texel at normalized `(u, v)`.
+    ///
+    /// The GPU path binds the same sprite atlas with nearest filtering, so the
+    /// software fallback reads exactly the texel the shader would instead of
+    /// inventing a blended average.
+    fn texel(self, u: f32, v: f32) -> [u8; 4] {
+        if self.width == 0 || self.height == 0 {
+            return [0, 0, 0, 0];
+        }
+        let stride = self.width as usize * 4;
+        if self.rgba.len() < stride * self.height as usize {
+            return [0, 0, 0, 0];
+        }
+        let x = ((u * self.width as f32) as i64).clamp(0, self.width as i64 - 1) as usize;
+        let y = ((v * self.height as f32) as i64).clamp(0, self.height as i64 - 1) as usize;
+        let o = y * stride + x * 4;
+        [
+            self.rgba[o],
+            self.rgba[o + 1],
+            self.rgba[o + 2],
+            self.rgba[o + 3],
+        ]
+    }
+}
+
+/// `color * texel` for a sprite quad, matching the UI shader's fragment
+/// product (`in.color * texel`) in integer arithmetic.
+fn tint_texel(texel: [u8; 4], tint: UiColor) -> UiColor {
+    let mul = |c: u8, t: u8| ((u32::from(c) * u32::from(t) + 127) / 255) as u8;
+    UiColor::rgba(
+        mul(texel[0], tint.r),
+        mul(texel[1], tint.g),
+        mul(texel[2], tint.b),
+        mul(texel[3], tint.a),
+    )
+}
+
 struct Frame<'a> {
     w: i32,
     h: i32,
     px: &'a mut [u8],
     clip: Option<UiRect>,
+    /// Packed GUI-sprite atlas the sprite commands sample; `None` keeps the
+    /// atlas-less panel swatch.
+    atlas: Option<&'a GuiSpriteAtlas>,
 }
 
 impl Frame<'_> {
+    /// Fill one texel-mapped sprite quad: `rect` × `uv`, tinted and blended in
+    /// command order. `clip_rect_uv` first crops the quad and rescales its UVs
+    /// exactly like the tessellator's `push_sprite_quad`, so a scissored sprite
+    /// still samples the same source pixels the GPU would.
+    fn sprite_quad(&mut self, pixels: SpritePixels<'_>, rect: UiRect, uv: [f32; 4], tint: UiColor) {
+        let Some((rect, uv)) = clip_rect_uv(rect, uv, self.clip) else {
+            return;
+        };
+        let x0 = rect.x.max(0);
+        let y0 = rect.y.max(0);
+        let x1 = rect.right().min(self.w);
+        let y1 = rect.bottom().min(self.h);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let dw = rect.w.max(1) as f32;
+        let dh = rect.h.max(1) as f32;
+        for y in y0..y1 {
+            let v = uv[1] + (uv[3] - uv[1]) * ((y - rect.y) as f32 + 0.5) / dh;
+            for x in x0..x1 {
+                let u = uv[0] + (uv[2] - uv[0]) * ((x - rect.x) as f32 + 0.5) / dw;
+                let color = tint_texel(pixels.texel(u, v), tint);
+                if color.a == 0 {
+                    continue;
+                }
+                let o = ((y * self.w + x) * 4) as usize;
+                blend_px(&mut self.px[o..o + 4], color);
+            }
+        }
+    }
+
+    /// Paint one atlas-backed GUI sprite, nine-slice aware — the software twin
+    /// of [`emit_gui_sprite`]. An atlas that cannot answer for `id` keeps the
+    /// panel swatch instead of painting nothing.
+    fn gui_sprite(&mut self, rect: UiRect, entry: GuiSpriteEntry, id: &str) {
+        let pixels = self.atlas.map(SpritePixels::of).filter(|p| p.is_valid());
+        let Some(pixels) = pixels else {
+            self.sprite_fallback(rect, id);
+            return;
+        };
+        for_each_gui_sprite_quad(rect, &entry, |quad, uv| {
+            self.sprite_quad(pixels, quad, uv, UiColor::rgb(255, 255, 255));
+        });
+    }
+
+    /// Atlas-less paint for a sprite command: the panel face tinted with the
+    /// command's own identity colour, so two sprite keys never rasterize to the
+    /// same bytes and a sprite never disappears into a plain chrome fill.
+    fn sprite_fallback(&mut self, rect: UiRect, id: &str) {
+        self.fill(rect, palette::PANEL);
+        self.fill(
+            rect,
+            fallback_swatch(id).with_alpha(SPRITE_FALLBACK_TINT_ALPHA),
+        );
+    }
+
+    /// Software swatch + monogram for an `ItemIcon` with no atlas pixels —
+    /// mirrors `icon_fallback_quads` on the GPU path.
+    fn icon_fallback(&mut self, rect: UiRect, item_id: &str) {
+        let (color, letter) = icon_fallback(item_id);
+        self.fill(rect, color);
+        if letter != ' ' {
+            let scale = (rect.w.min(rect.h) / GLYPH_SIZE).max(1);
+            let cell = (GLYPH_SIZE * scale) as i32;
+            let cx = rect.x + ((rect.w as i32 - cell) / 2).max(0);
+            let cy = rect.y + ((rect.h as i32 - cell) / 2).max(0);
+            self.text(cx, cy, scale, UiColor::rgb(30, 30, 34), &letter.to_string());
+        }
+    }
+
     fn fill(&mut self, rect: UiRect, color: UiColor) {
         if color.a == 0 {
             return;
@@ -3155,7 +3326,40 @@ impl Frame<'_> {
 
 /// Paint `list` into a fresh `width`×`height` RGBA8 buffer (transparent
 /// black start, commands applied in order with src-over blending).
+///
+/// This is the atlas-less fallback: `UiCommand::Sprite` and `@gui_uv`
+/// textured quads paint their deterministic identity swatch over the panel
+/// face instead of sampling texels. Hosts (and pixel tests) that have the
+/// packed [`GuiSpriteAtlas`] call
+/// [`rasterize_draw_list_with_atlas`] to rasterize the real sprite pixels.
 pub fn rasterize_draw_list(width: u32, height: u32, list: &UiDrawList) -> Vec<u8> {
+    rasterize_into(width, height, list, None)
+}
+
+/// [`rasterize_draw_list`] resolving sprite commands against `atlas`'s packed
+/// RGBA texels: `UiCommand::Sprite` reads its `SpriteId` entry (nine-slice
+/// borders honoured) and `@gui_uv` textured quads read their encoded UV
+/// rectangle, both with the command's tint applied. Texel lookup is
+/// nearest-neighbour, the filtering the GPU path binds, so a pixel assertion
+/// about a sprite's UVs, borders or tint is a real assertion about the sprite.
+///
+/// A sprite the atlas does not carry keeps the atlas-less panel swatch, which
+/// is observable by construction rather than silently blank.
+pub fn rasterize_draw_list_with_atlas(
+    width: u32,
+    height: u32,
+    list: &UiDrawList,
+    atlas: &GuiSpriteAtlas,
+) -> Vec<u8> {
+    rasterize_into(width, height, list, Some(atlas))
+}
+
+fn rasterize_into(
+    width: u32,
+    height: u32,
+    list: &UiDrawList,
+    atlas: Option<&GuiSpriteAtlas>,
+) -> Vec<u8> {
     let mut px = vec![0u8; width as usize * height as usize * 4];
     {
         let mut frame = Frame {
@@ -3163,6 +3367,7 @@ pub fn rasterize_draw_list(width: u32, height: u32, list: &UiDrawList) -> Vec<u8
             h: height as i32,
             px: &mut px,
             clip: None,
+            atlas,
         };
         for (command_index, cmd) in list.commands.iter().enumerate() {
             frame.clip = list.command_clip(command_index);
@@ -3209,23 +3414,26 @@ pub fn rasterize_draw_list(width: u32, height: u32, list: &UiDrawList) -> Vec<u8
                         frame.fill(UiRect::new(inner.x, inner.y, fw, inner.h), *fill);
                     }
                 }
-                UiCommand::ItemIcon { rect, item_id } => {
-                    // Software path has no atlas: deterministic swatch +
-                    // monogram, mirroring `icon_fallback_quads`.
-                    let (color, letter) = icon_fallback(item_id);
-                    frame.fill(*rect, color);
-                    if letter != ' ' {
-                        let scale = (rect.w.min(rect.h) / GLYPH_SIZE).max(1);
-                        let cell = (GLYPH_SIZE * scale) as i32;
-                        let cx = rect.x + ((rect.w as i32 - cell) / 2).max(0);
-                        let cy = rect.y + ((rect.h as i32 - cell) / 2).max(0);
-                        frame.text(cx, cy, scale, UiColor::rgb(30, 30, 34), &letter.to_string());
+                UiCommand::ItemIcon { rect, item_id } => match decode_gui_uv(item_id) {
+                    // A textured quad carries its own atlas UVs; with a usable
+                    // atlas in hand this is a real sprite sample.
+                    Some((uv, tint)) => {
+                        let pixels = atlas.map(SpritePixels::of).filter(|p| p.is_valid());
+                        match pixels {
+                            Some(pixels) => frame.sprite_quad(pixels, *rect, uv, tint),
+                            None => frame.icon_fallback(*rect, item_id),
+                        }
                     }
-                }
-                UiCommand::Sprite { rect, .. } => {
-                    // Software path has no sprite atlas either: the
-                    // panel-face fill keeps the widget's bounds visible.
-                    frame.fill(*rect, palette::PANEL);
+                    // Software path has no item-icon atlas either:
+                    // deterministic swatch + monogram, mirroring
+                    // `icon_fallback_quads`.
+                    None => frame.icon_fallback(*rect, item_id),
+                },
+                UiCommand::Sprite { rect, sprite } => {
+                    match atlas.and_then(|carrier| carrier.entry(*sprite).copied()) {
+                        Some(entry) => frame.gui_sprite(*rect, entry, sprite.as_str()),
+                        None => frame.sprite_fallback(*rect, sprite.as_str()),
+                    }
                 }
             }
         }
@@ -3341,5 +3549,237 @@ mod tests {
             text_shadow_color(UiColor::rgba(0xff, 0xaa, 0x7f, 128)),
             UiColor::rgba(0x3f, 0x2a, 0x1f, 128),
         );
+    }
+
+    // -------------------------------------------------------------------
+    // Software sprite rasterization
+    // -------------------------------------------------------------------
+
+    use megu_core::ui_contract::SpriteId;
+
+    /// RGBA bytes for an atlas whose every texel names its own coordinate, so a
+    /// misplaced sample reports *which* texel it hit instead of only differing.
+    fn pattern_atlas(w: u32, h: u32) -> Vec<u8> {
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let o = ((y * w + x) * 4) as usize;
+                rgba[o..o + 4].copy_from_slice(&pattern_texel(x, y));
+            }
+        }
+        rgba
+    }
+
+    fn pattern_texel(x: u32, y: u32) -> [u8; 4] {
+        [x as u8, y as u8, 0x40, 0xff]
+    }
+
+    /// One framebuffer pixel, by `stride` (frame width in px).
+    fn px_at(px: &[u8], x: u32, y: u32, stride: u32) -> [u8; 4] {
+        let o = ((y * stride + x) * 4) as usize;
+        [px[o], px[o + 1], px[o + 2], px[o + 3]]
+    }
+
+    #[test]
+    fn atlas_rasterizer_samples_the_uv_mapped_texels() {
+        // A sprite entry over the whole 16×16 atlas: a one-pixel UV or origin
+        // error lands on a texel whose colour names the mistake.
+        let atlas = GuiSpriteAtlas::from_packed(
+            16,
+            16,
+            pattern_atlas(16, 16),
+            vec![(
+                SpriteId::Button,
+                GuiSpriteEntry {
+                    uv_min: [0.0, 0.0],
+                    uv_max: [1.0, 1.0],
+                    width: 16,
+                    height: 16,
+                    nine_slice_border: [0; 4],
+                },
+            )],
+        );
+        let mut list = UiDrawList::new();
+        list.sprite(UiRect::new(0, 0, 16, 16), SpriteId::Button);
+        let px = rasterize_draw_list_with_atlas(16, 16, &list, &atlas);
+        for y in 0..16u32 {
+            for x in 0..16u32 {
+                assert_eq!(px_at(&px, x, y, 16), pattern_texel(x, y), "texel {x},{y}");
+            }
+        }
+        // The atlas-less path cannot sample these bytes, so it must not claim
+        // to have produced them.
+        let flat = rasterize_draw_list(16, 16, &list);
+        assert_ne!(flat, px, "the atlas-less path faked sprite texels");
+    }
+
+    #[test]
+    fn atlas_rasterizer_reads_a_sprite_at_its_atlas_offset() {
+        // Sprite packed at atlas rect (8, 4)..(12, 8): only a correct
+        // UV→texel conversion reaches those bytes.
+        let atlas = GuiSpriteAtlas::from_packed(
+            16,
+            16,
+            pattern_atlas(16, 16),
+            vec![(
+                SpriteId::Slot,
+                GuiSpriteEntry {
+                    uv_min: [8.0 / 16.0, 4.0 / 16.0],
+                    uv_max: [12.0 / 16.0, 8.0 / 16.0],
+                    width: 4,
+                    height: 4,
+                    nine_slice_border: [0; 4],
+                },
+            )],
+        );
+        let mut list = UiDrawList::new();
+        list.sprite(UiRect::new(1, 2, 4, 4), SpriteId::Slot);
+        let px = rasterize_draw_list_with_atlas(8, 8, &list, &atlas);
+        for y in 0..4u32 {
+            for x in 0..4u32 {
+                assert_eq!(
+                    px_at(&px, 1 + x, 2 + y, 8),
+                    pattern_texel(8 + x, 4 + y),
+                    "offset texel {x},{y}"
+                );
+            }
+        }
+        // Nothing bled outside the 4×4 quad.
+        assert_eq!(
+            px_at(&px, 0, 0, 8),
+            [0, 0, 0, 0],
+            "the sprite painted outside its rect"
+        );
+    }
+
+    #[test]
+    fn atlas_rasterizer_applies_the_quad_tint() {
+        // A white sprite: the command tint is the only thing that can colour
+        // these pixels, so an ignored tint fails instead of passing silently.
+        let atlas = GuiSpriteAtlas::from_packed(4, 4, vec![0xff; 4 * 4 * 4], Vec::new());
+        let uv = GuiSpriteEntry {
+            uv_min: [0.0, 0.0],
+            uv_max: [1.0, 1.0],
+            width: 4,
+            height: 4,
+            nine_slice_border: [0; 4],
+        };
+        let mut list = UiDrawList::new();
+        list.push(UiDrawList::texture_uv_tinted_command(
+            UiRect::new(0, 0, 4, 4),
+            uv,
+            UiColor::rgb(0x80, 0xff, 0x00),
+        ));
+        let px = rasterize_draw_list_with_atlas(4, 4, &list, &atlas);
+        // `0xff * 0x80 / 255` rounds back to exactly 0x80.
+        for y in 0..4u32 {
+            for x in 0..4u32 {
+                assert_eq!(px_at(&px, x, y, 4), [0x80, 0xff, 0x00, 0xff]);
+            }
+        }
+
+        // The untinted encoding keeps the white texel.
+        let mut plain = UiDrawList::new();
+        plain.texture_uv(UiRect::new(0, 0, 4, 4), uv);
+        let px = rasterize_draw_list_with_atlas(4, 4, &plain, &atlas);
+        assert_eq!(px_at(&px, 0, 0, 4), [0xff; 4]);
+    }
+
+    #[test]
+    fn atlas_rasterizer_keeps_nine_slice_corners_and_stretches_the_centre() {
+        // 8×8 sprite over the whole atlas with a 1-px border. At 1:1 every
+        // slice is exactly one source texel, so the render must round-trip the
+        // sprite byte for byte — the assertion a one-pixel border or UV error
+        // cannot survive.
+        let entry = GuiSpriteEntry {
+            uv_min: [0.0, 0.0],
+            uv_max: [1.0, 1.0],
+            width: 8,
+            height: 8,
+            nine_slice_border: [1, 1, 1, 1],
+        };
+        let atlas =
+            GuiSpriteAtlas::from_packed(8, 8, pattern_atlas(8, 8), vec![(SpriteId::Panel, entry)]);
+        let mut list = UiDrawList::new();
+        list.sprite(UiRect::new(0, 0, 8, 8), SpriteId::Panel);
+        let px = rasterize_draw_list_with_atlas(8, 8, &list, &atlas);
+        for y in 0..8u32 {
+            for x in 0..8u32 {
+                assert_eq!(
+                    px_at(&px, x, y, 8),
+                    pattern_texel(x, y),
+                    "1:1 slice {x},{y}"
+                );
+            }
+        }
+
+        // 16×16 target: the corners keep exactly one source texel each, the
+        // edges and the middle stretch, and the centre still samples the
+        // sprite's middle texel rather than a corner or a neighbour.
+        let mut list = UiDrawList::new();
+        list.sprite(UiRect::new(0, 0, 16, 16), SpriteId::Panel);
+        let px = rasterize_draw_list_with_atlas(16, 16, &list, &atlas);
+        let at = |x: u32, y: u32| px_at(&px, x, y, 16);
+        assert_eq!(at(0, 0), pattern_texel(0, 0), "top-left corner");
+        assert_eq!(at(15, 0), pattern_texel(7, 0), "top-right corner");
+        assert_eq!(at(0, 15), pattern_texel(0, 7), "bottom-left corner");
+        assert_eq!(at(15, 15), pattern_texel(7, 7), "bottom-right corner");
+        assert_eq!(at(8, 8), pattern_texel(4, 4), "stretched centre");
+        assert_eq!(at(8, 0), pattern_texel(4, 0), "stretched top edge");
+        assert_eq!(at(0, 8), pattern_texel(0, 4), "stretched left edge");
+        // The stretch never smears a corner texel into the middle cell.
+        assert_ne!(at(8, 8), pattern_texel(0, 0));
+    }
+
+    #[test]
+    fn atlas_less_rasterizer_distinguishes_sprite_commands() {
+        // Without an atlas the sprite's identity still has to reach the
+        // framebuffer: two sprite keys must not rasterize alike, and a sprite
+        // must not vanish into the panel face a plain fill leaves behind.
+        let mut list = UiDrawList::new();
+        list.sprite(UiRect::new(0, 0, 8, 8), SpriteId::Button);
+        list.sprite(UiRect::new(8, 0, 8, 8), SpriteId::Slot);
+        list.fill_rect(UiRect::new(16, 0, 8, 8), palette::PANEL);
+        let px = rasterize_draw_list(24, 8, &list);
+        let at = |x: usize| {
+            let o = x * 4;
+            [px[o], px[o + 1], px[o + 2], px[o + 3]]
+        };
+        let (button, slot, panel) = (at(0), at(8), at(16));
+        assert_ne!(button, slot, "two sprite keys rasterized identically");
+        assert_ne!(button, panel, "a sprite vanished into the panel face");
+        assert_ne!(slot, panel, "a sprite vanished into the panel face");
+        assert_eq!(button[3], 255, "sprite chrome must stay opaque");
+        assert_eq!(slot[3], 255, "sprite chrome must stay opaque");
+    }
+
+    #[test]
+    fn atlas_rasterizer_keeps_an_unbound_sprite_observable() {
+        // The atlas carries `Panel` only, so `Slot` cannot be sampled: it must
+        // keep the identity swatch instead of painting nothing.
+        let atlas = GuiSpriteAtlas::from_packed(
+            8,
+            8,
+            pattern_atlas(8, 8),
+            vec![(
+                SpriteId::Panel,
+                GuiSpriteEntry {
+                    uv_min: [0.0, 0.0],
+                    uv_max: [1.0, 1.0],
+                    width: 8,
+                    height: 8,
+                    nine_slice_border: [0; 4],
+                },
+            )],
+        );
+        let mut list = UiDrawList::new();
+        list.sprite(UiRect::new(0, 0, 8, 8), SpriteId::Slot);
+        let fallback = rasterize_draw_list_with_atlas(8, 8, &list, &atlas);
+        assert_eq!(fallback[3], 255, "unbound sprite is invisible");
+
+        let mut bound = UiDrawList::new();
+        bound.sprite(UiRect::new(0, 0, 8, 8), SpriteId::Panel);
+        let sampled = rasterize_draw_list_with_atlas(8, 8, &bound, &atlas);
+        assert_ne!(fallback, sampled, "fallback and sampled sprite must differ");
     }
 }

@@ -173,15 +173,24 @@ fn poison_wither_and_frozen_swap_only_the_fill() {
 }
 
 #[test]
-fn hardcore_wins_over_the_damage_families() {
+fn hardcore_keeps_the_damage_family() {
+    // Vanilla `Gui$HeartType.a(boolean hardcore, boolean half, boolean
+    // blinking)` overlays the hardcore flag onto whichever family
+    // `Gui$HeartType.a(cmx)` picked, so a poisoned hardcore player draws
+    // `poisoned_hardcore_full` — never plain `hardcore_full` (that would drop
+    // the poison tint) and never `poisoned_full` (that would drop the
+    // hardcore container).
     let atlas = heart_atlas(true);
     let mut ui = hud_ui();
     ui.hud.hardcore = true;
     ui.hud.status_effects.push(effect("Poison", 400));
     let quads = heart_quads(&render(&mut ui, &atlas));
 
-    assert_eq!(count(&quads, "hud/heart/hardcore_full"), 10);
+    assert_eq!(count(&quads, "hud/heart/poisoned_hardcore_full"), 10);
+    assert_eq!(count(&quads, "hud/heart/container_hardcore"), 10);
+    assert_eq!(count(&quads, "hud/heart/hardcore_full"), 0);
     assert_eq!(count(&quads, "hud/heart/poisoned_full"), 0);
+    assert_eq!(count(&quads, "hud/heart/full"), 0);
 }
 
 #[test]
@@ -201,8 +210,12 @@ fn absorption_draws_absorbing_fills_and_the_hardcore_container() {
     ui.hud.absorption = 4.0;
     ui.hud.hardcore = true;
     let quads = heart_quads(&render(&mut ui, &atlas));
-    // Absorption keeps its golden fill but takes the hardcore slot.
-    assert_eq!(count(&quads, "hud/heart/absorbing_full"), 2);
+    // The hardcore flag composes onto the absorption family too, so the
+    // golden band uses the archive's `absorbing_hardcore_*` twins over the
+    // dark container instead of keeping the plain `absorbing_full` fill.
+    assert_eq!(count(&quads, "hud/heart/absorbing_hardcore_full"), 2);
+    assert_eq!(count(&quads, "hud/heart/hardcore_full"), 10);
+    assert_eq!(count(&quads, "hud/heart/absorbing_full"), 0);
     assert_eq!(count(&quads, "hud/heart/container_hardcore"), 12);
     assert_eq!(count(&quads, "hud/heart/container"), 0);
 }
@@ -337,11 +350,10 @@ fn wither_swaps_the_absorption_fill_to_the_withered_family() {
     assert_eq!(count(&quads, "hud/heart/withered_full"), 7);
     assert_eq!(count(&quads, "hud/heart/absorbing_full"), 0);
 
-    // Hardcore swaps the container and the health band's fill family, but the
-    // absorption layer is only ever ABSORBING or WITHERED. `hud_heart_style`
-    // lets hardcore mask the wither family outright (`hardcore_wins_over_the
-    // _damage_families` pins that), so the absorption band stays golden while
-    // the dark container runs under both bands.
+    // Hardcore is orthogonal to the family: the container darkens and both
+    // bands draw the withered family's hardcore twins. Vanilla's absorption
+    // layer is `heartType == WITHERED ? WITHERED : ABSORBING` applied *after*
+    // the family pick, so hardcore does not mask the wither family.
     let mut ui = hud_ui();
     ui.hud.max_health = 10.0;
     ui.hud.health = 10.0;
@@ -350,9 +362,13 @@ fn wither_swaps_the_absorption_fill_to_the_withered_family() {
     ui.hud.hardcore = true;
     let quads = heart_quads(&render(&mut ui, &atlas));
     assert_eq!(count(&quads, "hud/heart/container_hardcore"), 7);
-    assert_eq!(count(&quads, "hud/heart/hardcore_full"), 5);
-    assert_eq!(count(&quads, "hud/heart/absorbing_full"), 2);
+    // Five health hearts plus the two absorption hearts continue the row in
+    // the withered family's hardcore fill.
+    assert_eq!(count(&quads, "hud/heart/withered_hardcore_full"), 7);
+    assert_eq!(count(&quads, "hud/heart/hardcore_full"), 0);
     assert_eq!(count(&quads, "hud/heart/withered_full"), 0);
+    assert_eq!(count(&quads, "hud/heart/absorbing_full"), 0);
+    assert_eq!(count(&quads, "hud/heart/absorbing_hardcore_full"), 0);
 }
 
 #[test]

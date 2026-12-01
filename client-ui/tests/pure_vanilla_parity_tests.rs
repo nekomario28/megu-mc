@@ -7,7 +7,8 @@
 use megu_client_ui::container_screen::{menu_schema, ContainerScreenState, UiItemStack};
 use megu_client_ui::gui_bridge::{GuiBridgeScreenEvent, GuiBridgeSlotAction};
 use megu_client_ui::state::{
-    Screen, SingleplayerGameMode, UiAction, UiInputEvent, UiState, WidgetId,
+    HudNametag, LiveStatusEffect, Screen, SingleplayerGameMode, UiAction, UiInputEvent, UiState,
+    VisualStylePreset, WidgetId,
 };
 use megu_core::ui_contract::compute_gui_scale;
 
@@ -270,7 +271,9 @@ use megu_client_ui::creative_screen::CreativeInventoryState;
 use megu_client_ui::death_screen::{
     DeathEnableDelay, DeathScreenState, DEATH_ENABLE_DELAY_TICKS,
 };
-use megu_client_ui::draw::{palette, text_height, UiColor, UiCommand, UiDrawList, UiRect};
+use megu_client_ui::draw::{
+    GuiSpriteAtlas, GuiSpriteEntry, UiColor, UiCommand, UiDrawList, UiRect, palette, text_height,
+};
 use megu_client_ui::vanilla_metrics as vm;
 
 /// The vanilla default ship size at GUI scale 1: 640×360 logical pixels.
@@ -418,6 +421,9 @@ fn hud_hotbar_is_182_by_22_at_the_vanilla_pitch() {
 #[test]
 fn hud_vitals_straddle_the_vanilla_half_span() {
     let mut ui = hud_state();
+    // Armor 20 is what makes the armor row exist at all: vanilla's
+    // `Gui.renderArmor` returns immediately at `armorValue <= 0`.
+    ui.hud.armor = 20;
     let list = ui.render(LW, LH);
 
     // Hearts on the `h - 39` row, left-anchored at `w/2 - 91`.
@@ -447,6 +453,49 @@ fn hud_vitals_straddle_the_vanilla_half_span() {
 }
 
 #[test]
+fn zero_armor_draws_no_armor_row_and_reserves_no_band() {
+    // Vanilla `Gui.renderArmor`: `int i = player.getArmorValue();` then
+    // `if (i <= 0) return;` — the ten empty plates do not exist, so neither
+    // the painter nor the occupancy mirror may keep the row.
+    let mut ui = hud_state();
+    ui.hud.armor = 0;
+    // Hide the air row too, so the whole `h - 49` band must stay empty.
+    ui.hud.air = 300;
+    let list = ui.render(LW, LH);
+    let upper = fills_of(&list, 8, 8)
+        .into_iter()
+        .filter(|r| r.y == 311)
+        .collect::<Vec<_>>();
+    assert!(
+        upper.is_empty(),
+        "zero armor must not paint the empty plate row: {upper:?}"
+    );
+
+    let mut rects = Vec::new();
+    megu_client_ui::layout::hud_occupied_rects_into(&ui, LW, LH, &mut rects);
+    let left_column = 229;
+    assert!(
+        rects
+            .iter()
+            .filter(|r| r.x == left_column)
+            .all(|r| r.y >= 321),
+        "the left vitals column must not reserve the armor band: {rects:?}"
+    );
+
+    // With armor the row comes back, one line above the hearts.
+    let mut armored = hud_state();
+    armored.hud.armor = 20;
+    armored.hud.air = 300;
+    let list = armored.render(LW, LH);
+    assert!(
+        fills_of(&list, 8, 8)
+            .iter()
+            .any(|r| r.y == 311 && r.x == left_column),
+        "armor 20 must paint the armor row at (w/2 - 91, h - 49)"
+    );
+}
+
+#[test]
 fn hud_pass_paints_the_182_by_5_xp_bar_and_green_level() {
     let mut ui = hud_state();
     ui.hud.xp_progress = 0.5;
@@ -468,20 +517,56 @@ fn hud_pass_paints_the_182_by_5_xp_bar_and_green_level() {
         "XP fill must be (progress * 183) px inside the 182 px frame"
     );
     assert_eq!(vm::xp_bar_fill(0.5), 91);
-    // Green level text with its dark drop shadow, on the hearts row.
-    let level = texts_at(&list, 321);
-    let green = level
+    // Vanilla `Gui.renderExperienceLevel`: `y = h - 31 - 4`, i.e. four pixels
+    // below the hearts row, and the green number is the fifth of five flat
+    // passes (four `0xFF000000` outline passes at `(x±1, y)` / `(x, y±1)`).
+    let level_y = LH as i32 - 35;
+    assert_eq!(level_y, 325);
+    let green = UiColor::rgb(0x80, 0xff, 0x20);
+    let level = texts_at(&list, level_y);
+    let number = level
         .iter()
         .find(|(text, ..)| text == "42")
-        .unwrap_or_else(|| panic!("level text missing: {level:?}"));
-    assert_eq!(green.2, UiColor::rgb(0x80, 0xff, 0x20));
-    assert_eq!(green.1 + text_width_px("42", green.3) / 2, 320);
-    let shadow = texts_at(&list, 322);
+        .unwrap_or_else(|| panic!("green level text missing at h - 35: {level:?}"));
+    assert_eq!(number.2, green, "the level number is the green pass");
+    assert_eq!(number.1 + text_width_px("42", number.3) / 2, 320);
+    let level_x = number.1;
+    let outline: Vec<(i32, i32, UiColor, bool)> = list
+        .commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            UiCommand::Text {
+                x,
+                y,
+                color,
+                text,
+                shadow,
+                ..
+            } if text == "42" => Some((*x, *y, *color, *shadow)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        outline.len(),
+        5,
+        "four outline passes plus the number: {outline:?}"
+    );
+    let black = UiColor::rgb(0, 0, 0);
+    for offset in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        let at = (level_x + offset.0, level_y + offset.1, black, false);
+        assert!(
+            outline.contains(&at),
+            "missing vanilla outline pass {at:?}: {outline:?}"
+        );
+    }
     assert!(
-        shadow
-            .iter()
-            .any(|(text, x, color, _)| text == "42" && *color != green.2 && *x == green.1 + 1),
-        "level text needs a 1px drop shadow: {shadow:?}"
+        outline.iter().all(|(_, _, _, shadow)| !shadow),
+        "the level number never uses the font drop shadow: {outline:?}"
+    );
+    // Nothing may remain on the hearts row (the old `h - 39` pin).
+    assert!(
+        !texts_at(&list, 321).iter().any(|(text, ..)| text == "42"),
+        "the level number must not sit on the hearts row"
     );
 
     // Creative and spectator carry no experience: the bar and its level
@@ -568,22 +653,36 @@ fn pause_grid_uses_the_vanilla_quarter_vertical_alignment() {
     ui.screen = Screen::Pause;
     ui.render(LW, LH);
 
-    // 4 rows of 20 px with 4 px gaps = 92; (360 - 92) * 0.25 = 67.
+    // Vanilla `PauseScreen` stacks five rows of 20 px with 4 px gaps = 116;
+    // (360 - 116) * 0.25 = 61.
     let back = ui
         .hit_regions
         .iter()
         .find(|r| r.id == WidgetId::PauseBackToGame)
         .expect("pause back")
         .rect;
-    assert_eq!(back.y, 67);
-    assert_eq!(back, UiRect::new(218, 67, 204, 20));
+    assert_eq!(back.y, 61);
+    assert_eq!(back, UiRect::new(218, 61, 204, 20));
     let quit = ui
         .hit_regions
         .iter()
         .find(|r| r.id == WidgetId::PauseSaveQuit)
         .expect("pause quit")
         .rect;
-    assert_eq!(quit.y, 67 + 3 * 24, "bottom row one 24px step lower");
+    assert_eq!(quit.y, 61 + 4 * 24, "bottom row is vanilla row four");
+    // `menu.options` / `shareToLan` stay on vanilla row two; row three is the
+    // feedback row, which the UI state cannot address yet (see `pause`).
+    let options = ui
+        .hit_regions
+        .iter()
+        .find(|r| r.id == WidgetId::PauseSettings)
+        .expect("pause options")
+        .rect;
+    assert_eq!(options.y, 61 + 2 * 24);
+    assert!(
+        !ui.hit_regions.iter().any(|r| r.y == 61 + 3 * 24),
+        "the feedback row must stay unclaimed until its targets exist"
+    );
 }
 
 #[test]
@@ -858,7 +957,8 @@ fn hud_and_button_labels_carry_the_vanilla_shadow() {
 #[test]
 fn xp_level_keeps_its_own_outline_rather_than_the_font_shadow() {
     // GUI-XP-1: vanilla paints the level number with `shadow = false` and a
-    // four-way opaque outline, so the HUD funnel must stay out of its way.
+    // four-way opaque outline at `h - 35`, so the HUD funnel must stay out of
+    // its way.
     let mut ui = hud_state();
     ui.hud.xp_level = 7;
     let list = ui.render(LW, LH);
@@ -870,6 +970,311 @@ fn xp_level_keeps_its_own_outline_rather_than_the_font_shadow() {
             _ => None,
         })
         .collect();
-    assert_eq!(levels.len(), 2, "outline pass plus the green number");
+    assert_eq!(levels.len(), 5, "four outline passes plus the green number");
     assert!(levels.iter().all(|shadow| !shadow));
+}
+
+// ---------------------------------------------------------------------------
+// Vanilla 1.21.1 HUD sprite identity (UI-B)
+// ---------------------------------------------------------------------------
+//
+// The procedural fallback cannot tell `hud/heart/poisoned_hardcore_full` from
+// `hud/heart/hardcore_full`, so these regressions install a fake GUI atlas
+// whose UV payload encodes the key's index and decode it back off the emitted
+// quad. Every expectation below is read from `fhy`'s bytecode (see the lane
+// report for the `javap` offsets).
+
+/// Atlas with `keys` bound in order; `uv_min[0]` carries the index so the
+/// emitted quad identifies exactly which key the painter asked for.
+fn atlas_with(keys: &[&str], width: u32, height: u32) -> GuiSpriteAtlas {
+    let mut atlas = GuiSpriteAtlas::default();
+    for (index, key) in keys.iter().enumerate() {
+        let u = index as f32;
+        atlas.insert_named_sprite(
+            *key,
+            GuiSpriteEntry {
+                uv_min: [u, 0.0],
+                uv_max: [u + 0.5, 1.0],
+                width,
+                height,
+                nine_slice_border: [0, 0, 0, 0],
+            },
+        );
+    }
+    atlas
+}
+
+fn render_with_atlas(ui: &mut UiState, atlas: &GuiSpriteAtlas, w: u32, h: u32) -> UiDrawList {
+    let mut list = UiDrawList::new();
+    ui.render_into_with_gui_atlas(w, h, &mut list, Some(atlas));
+    list
+}
+
+/// `(key, rect)` for every GUI-atlas quad the layout emitted, in draw order.
+fn sprite_quads(list: &UiDrawList, keys: &[&'static str]) -> Vec<(&'static str, UiRect)> {
+    list.commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            UiCommand::ItemIcon { rect, item_id } => {
+                let rest = item_id.strip_prefix("@gui_uv:")?;
+                let first = rest.split(':').next()?;
+                let index = f32::from_bits(u32::from_str_radix(first, 16).ok()?) as usize;
+                keys.get(index).map(|key| (*key, *rect))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn count_key(quads: &[(&'static str, UiRect)], key: &str) -> usize {
+    quads.iter().filter(|(k, _)| *k == key).count()
+}
+
+fn status_effect(name: &str) -> LiveStatusEffect {
+    LiveStatusEffect {
+        effect_id: 0,
+        name: name.to_string(),
+        display_name: name.to_owned(),
+        ambient: false,
+        amplifier: 0,
+        duration_ticks: 400,
+        beneficial: false,
+    }
+}
+
+#[test]
+fn poisoned_hardcore_resolves_the_poisoned_hardcore_sprites() {
+    // Vanilla `Gui$HeartType`: hardcore is a draw-time boolean combined with
+    // the damage family, so a poisoned hardcore player sees
+    // `hud/heart/poisoned_hardcore_full` over `hud/heart/container_hardcore`.
+    let keys: Vec<&'static str> = megu_client_ui::hud_sprite_catalog::HEART_SPRITE_KEYS.to_vec();
+    let atlas = atlas_with(&keys, 9, 9);
+    let mut ui = hud_state();
+    ui.hud.hardcore = true;
+    ui.hud.status_effects.push(status_effect("Poison"));
+    let list = render_with_atlas(&mut ui, &atlas, LW, LH);
+    let quads = sprite_quads(&list, &keys);
+
+    assert_eq!(count_key(&quads, "hud/heart/poisoned_hardcore_full"), 10);
+    assert_eq!(count_key(&quads, "hud/heart/container_hardcore"), 10);
+    assert_eq!(
+        count_key(&quads, "hud/heart/hardcore_full"),
+        0,
+        "hardcore must not mask the poison family"
+    );
+    assert_eq!(count_key(&quads, "hud/heart/poisoned_full"), 0);
+    assert_eq!(count_key(&quads, "hud/heart/container"), 0);
+
+    // Without hardcore the same effect keeps the plain container.
+    let mut ui = hud_state();
+    ui.hud.status_effects.push(status_effect("Poison"));
+    let list = render_with_atlas(&mut ui, &atlas, LW, LH);
+    let quads = sprite_quads(&list, &keys);
+    assert_eq!(count_key(&quads, "hud/heart/poisoned_full"), 10);
+    assert_eq!(count_key(&quads, "hud/heart/container"), 10);
+}
+
+#[test]
+fn air_bubbles_follow_the_vanilla_supply_ratio() {
+    // `Gui.renderPlayerHealth` fills `ceil((air - 2) * 10 / max)` bubbles and
+    // bursts `ceil(air * 10 / max) - filled` — not fixed 30-unit buckets.
+    const KEYS: &[&'static str] = &["hud/air", "hud/air_bursting"];
+    let atlas = atlas_with(KEYS, 9, 9);
+
+    // 280/300: ceil(2780/300) = 10 full and ceil(2800/300) = 10 total.
+    let mut ui = hud_state();
+    ui.hud.air = 280;
+    let list = render_with_atlas(&mut ui, &atlas, LW, LH);
+    let quads = sprite_quads(&list, KEYS);
+    assert_eq!(
+        quads.len(),
+        10,
+        "a 30-unit bucket would spend the tenth bubble here: {quads:?}"
+    );
+    assert_eq!(count_key(&quads, "hud/air"), 10);
+    assert_eq!(count_key(&quads, "hud/air_bursting"), 0);
+
+    // 272/300: ceil(2700/300) = 9 full, ceil(2720/300) = 10 total.
+    let mut ui = hud_state();
+    ui.hud.air = 272;
+    let list = render_with_atlas(&mut ui, &atlas, LW, LH);
+    let quads = sprite_quads(&list, KEYS);
+    assert_eq!(count_key(&quads, "hud/air"), 9);
+    assert_eq!(count_key(&quads, "hud/air_bursting"), 1);
+    // The bubbles stay on one right-anchored row at an 8 px pitch.
+    let mut xs: Vec<i32> = quads.iter().map(|(_, rect)| rect.x).collect();
+    xs.sort_unstable();
+    for pair in xs.windows(2) {
+        assert_eq!(pair[1] - pair[0], 8, "vanilla 8 px bubble pitch");
+    }
+
+    // A full supply hides the row entirely.
+    let mut ui = hud_state();
+    ui.hud.air = 300;
+    let list = render_with_atlas(&mut ui, &atlas, LW, LH);
+    assert!(sprite_quads(&list, KEYS).is_empty());
+}
+
+#[test]
+fn hunger_effect_swaps_the_food_trio() {
+    // `Gui.renderFood` picks `hud/food_{empty,half,full}_hunger` while
+    // `player.hasEffect(MobEffects.HUNGER)`.
+    const KEYS: &[&'static str] = &[
+        "hud/food_empty",
+        "hud/food_full",
+        "hud/food_half",
+        "hud/food_empty_hunger",
+        "hud/food_full_hunger",
+        "hud/food_half_hunger",
+    ];
+    let atlas = atlas_with(KEYS, 9, 9);
+
+    let mut ui = hud_state();
+    ui.hud.hunger = 7;
+    let list = render_with_atlas(&mut ui, &atlas, LW, LH);
+    let plain = sprite_quads(&list, KEYS);
+    assert_eq!(count_key(&plain, "hud/food_full"), 3);
+    assert_eq!(count_key(&plain, "hud/food_half"), 1);
+    assert_eq!(count_key(&plain, "hud/food_empty"), 10);
+
+    let mut ui = hud_state();
+    ui.hud.hunger = 7;
+    ui.hud.status_effects.push(status_effect("Hunger"));
+    let list = render_with_atlas(&mut ui, &atlas, LW, LH);
+    let hunger = sprite_quads(&list, KEYS);
+    assert_eq!(count_key(&hunger, "hud/food_full_hunger"), 3);
+    assert_eq!(count_key(&hunger, "hud/food_half_hunger"), 1);
+    assert_eq!(
+        count_key(&hunger, "hud/food_empty_hunger"),
+        10,
+        "the hunger trio replaces all ten slots"
+    );
+    assert_eq!(
+        count_key(&hunger, "hud/food_empty"),
+        0,
+        "no plain food sprite may leak into the hunger row"
+    );
+}
+
+#[test]
+fn crosshair_attack_indicator_uses_the_vanilla_plate_and_crop() {
+    // `Gui.renderCrosshair`: 16×4 background at `(w/2 - 8, h/2 - 7 + 16)` with
+    // the progress sprite cropped to `(int)(strength * 17)` px. The old
+    // invented 90×4 bordered bar is gone.
+    const KEYS: &[&'static str] = &[
+        "hud/crosshair",
+        "hud/crosshair_attack_indicator_background",
+        "hud/crosshair_attack_indicator_progress",
+    ];
+    let atlas = atlas_with(KEYS, 16, 4);
+    let mut ui = hud_state();
+    ui.hud.attack_cooldown = 0.5;
+    let list = render_with_atlas(&mut ui, &atlas, LW, LH);
+    let quads = sprite_quads(&list, KEYS);
+
+    let x = LW as i32 / 2 - 8;
+    let y = LH as i32 / 2 - 7 + 16;
+    assert!(
+        quads.contains(&(
+            "hud/crosshair_attack_indicator_background",
+            UiRect::new(x, y, 16, 4)
+        )),
+        "vanilla 16×4 indicator plate missing: {quads:?}"
+    );
+    assert!(
+        quads.contains(&(
+            "hud/crosshair_attack_indicator_progress",
+            UiRect::new(x, y, 8, 4)
+        )),
+        "progress must be cropped to (int)(0.5 * 17) = 8 px: {quads:?}"
+    );
+    assert!(
+        quads.contains(&(
+            "hud/crosshair",
+            UiRect::new(LW as i32 / 2 - 7, LH as i32 / 2 - 7, 15, 15)
+        )),
+        "the 15×15 crosshair sprite missing: {quads:?}"
+    );
+
+    // A full attack draws no indicator at all.
+    let mut ui = hud_state();
+    ui.hud.attack_cooldown = 1.0;
+    let list = render_with_atlas(&mut ui, &atlas, LW, LH);
+    let quads = sprite_quads(&list, KEYS);
+    assert_eq!(quads.len(), 1, "only the crosshair stays: {quads:?}");
+}
+
+#[test]
+fn vanilla_preset_keeps_invented_hud_readouts_off() {
+    let mut ui = hud_state();
+    ui.hud.selected_slot = 0;
+    ui.hud.hotbar[0] = Some("Compass".into());
+    ui.hud.spawn_compass_bearing_deg = Some(123.0);
+    ui.hud.entity_nametags.push(HudNametag {
+        anchor: [0.5, 0.4],
+        text: "Zombie".into(),
+        color: None,
+    });
+    assert!(
+        ui.settings.visual.preset == VisualStylePreset::Vanilla,
+        "the default visual preset is Vanilla"
+    );
+    let list = ui.render(LW, LH);
+    let texts: Vec<&str> = list
+        .commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            UiCommand::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !texts.iter().any(|text| text.starts_with("Spawn ")),
+        "the compass bearing readout is not vanilla HUD chrome: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|text| text.contains("Zombie")),
+        "the projected 2D nametag overlay is not vanilla HUD chrome: {texts:?}"
+    );
+
+    // The same snapshot with an opted-in preset draws both, which proves the
+    // preset gate — not missing data — suppressed them.
+    ui.settings.visual.preset = VisualStylePreset::MeguNatural;
+    let list = ui.render(LW, LH);
+    let texts: Vec<&str> = list
+        .commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            UiCommand::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts.iter().any(|text| text.starts_with("Spawn ")),
+        "opted-in preset keeps the compass readout: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|text| text.contains("Zombie")),
+        "opted-in preset keeps the 2D nametags: {texts:?}"
+    );
+}
+
+#[test]
+fn actionbar_sits_at_the_vanilla_h_68() {
+    // `Gui.renderOverlayMessage`: `int k = this.screenHeight - 68;`.
+    let mut ui = hud_state();
+    ui.hud.actionbar = "Saved".into();
+    let list = ui.render(LW, LH);
+    let y = LH as i32 - 68;
+    assert!(
+        texts_at(&list, y).iter().any(|(text, ..)| text == "Saved"),
+        "actionbar must sit at h - 68: {:?}",
+        texts_at(&list, y)
+    );
+    assert!(
+        !texts_at(&list, LH as i32 - 66)
+            .iter()
+            .any(|(text, ..)| text == "Saved"),
+        "the old h - 66 slot must stay empty"
+    );
 }
