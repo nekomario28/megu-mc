@@ -391,9 +391,114 @@ pub enum VanillaFogKind {
 /// floor `LevelRenderer.renderLevel` applies before it calls `setupFog`, so a
 /// three-chunk view still fogs over a 32-block cylinder instead of collapsing
 /// to a 12-block wall.
+///
+/// The range alone is not the whole fog state: `setupFog` also publishes a
+/// `FogShape`, and the two are resolved by the same branch, so consumers that
+/// need the metric must read [`vanilla_fog_params`] instead of pairing this
+/// pair with a guessed shape.
 pub fn vanilla_fog_distances(kind: VanillaFogKind, render_distance_blocks: f32) -> (f32, f32) {
+    let (start, end, _shape) = vanilla_fog_params(kind, render_distance_blocks);
+    (start, end)
+}
+
+/// Vanilla `FogRenderer.setupFog` `(start, end, shape)` for
+/// `FogMode.FOG_TERRAIN` in blocks — the `ger.a(ffy, ger$d, float, boolean,
+/// float)` call `LevelRenderer.renderLevel` makes before the terrain pass.
+///
+/// The shape is not decoration: `assets/minecraft/shaders/include/fog.glsl`
+/// measures the fragment's distance with
+/// `fog_cylindrical_distance = max(length(pos.xz), abs(pos.y))` for
+/// `FogShape.CYLINDER` and `fog_spherical_distance = length(pos)` for
+/// `FogShape.SPHERE`, so the medium selects the metric as well as the range.
+pub fn vanilla_fog_params(
+    kind: VanillaFogKind,
+    render_distance_blocks: f32,
+) -> (f32, f32, VanillaFogShape) {
     let view = fog_view_distance(render_distance_blocks, true);
-    fog_setup_distances(kind, view, false)
+    let (start, end) = fog_setup_distances(kind, view, false);
+    (start, end, fog_setup_shape(kind, view))
+}
+
+/// The `FogMode.FOG_SKY` counterpart of [`vanilla_fog_params`] — the same
+/// branch, resolved against the raw render distance (no `32.0` floor).
+pub fn vanilla_sky_fog_params(
+    kind: VanillaFogKind,
+    render_distance_blocks: f32,
+) -> (f32, f32, VanillaFogShape) {
+    let view = fog_view_distance(render_distance_blocks, false);
+    let (start, end) = fog_setup_distances(kind, view, true);
+    (start, end, fog_setup_shape(kind, view))
+}
+
+/// `FogRenderer.setupFog`'s `FogShape` for one resolved branch.
+///
+/// The pinned 1.21.1 client seeds `FogData.shape` with
+/// `FogShape.SPHERE` (`ger$c.<init>` offsets 4-8: `getstatic fav.a` /
+/// `putfield ger$c.d`; `FogShape` is `fav`, `fav.a` = `SPHERE`,
+/// `fav.b` = `CYLINDER`) and then switches on the camera fluid, the resolved
+/// `MobEffectFogFunction`, the thick-fog flag, the `FogMode`, and finally the
+/// water clamp. Branch by branch (`ger.a(ffy, ger$d, float, boolean, float)`):
+///
+/// * lava (offsets 31-119) and powder snow (122-170) write `start`/`end` only.
+/// * the resolved mob-effect fog (`ger$a` blindness / `ger$b` darkness, called
+///   at 173-220) writes `start`/`end` only — those two functions never touch
+///   `ger$c.d`, so the effect keeps the `SPHERE` seed.
+/// * water (223-347) sets `end = 96.0 * max(0.25, waterVision) * (breathing ?
+///   0.85 : 1)` and only inside the clamp at 323-347
+///   (`if (end > renderDistance) { end = renderDistance; shape = fav.b }`)
+///   does it publish `CYLINDER` — an unclamped water range stays `SPHERE`.
+/// * the Nether's thick-fog band (350-379) writes `start`/`end` only, so it
+///   keeps `SPHERE` even for the `FOG_SKY` call it precedes.
+/// * `FogMode.FOG_SKY` (382-409) and the ordinary terrain band (412-448) both
+///   publish `CYLINDER` (`fav.b` at 401-406 and 443-448).
+///
+/// `view` is the distance the branch compared against, i.e. the floored one
+/// for terrain and the raw one for `FOG_SKY` — the same value
+/// [`fog_setup_distances`] received, so the range and the shape can never be
+/// resolved from different branch inputs.
+fn fog_setup_shape(kind: VanillaFogKind, view: f32) -> VanillaFogShape {
+    match kind {
+        VanillaFogKind::Air { thick_fog } => {
+            // The ordinary terrain band (412-448) and `FOG_SKY` (382-409)
+            // publish `fav.b`; the thick-fog band (350-379) writes the range
+            // only.
+            if thick_fog {
+                VanillaFogShape::Spherical
+            } else {
+                VanillaFogShape::Cylindrical
+            }
+        }
+        VanillaFogKind::Water {
+            water_vision,
+            water_breathing,
+        } => {
+            if fog_water_end(water_vision, water_breathing) > view {
+                VanillaFogShape::Cylindrical
+            } else {
+                VanillaFogShape::Spherical
+            }
+        }
+        // Spectator lava/powder-snow use the `rd * 0.5` end, but neither
+        // branch writes the shape field.
+        VanillaFogKind::Lava { .. }
+        | VanillaFogKind::PowderSnow { .. }
+        | VanillaFogKind::Blindness { .. }
+        | VanillaFogKind::Darkness { .. } => VanillaFogShape::Spherical,
+    }
+}
+
+/// The water branch's `96.0 * max(0.25, waterVision) * (breathing ? 0.85 : 1)`
+/// fog end *before* the render-distance clamp — the one value both the range
+/// and the `Cylinder` decision read, so a divergence between them is
+/// impossible.
+fn fog_water_end(water_vision: f32, water_breathing: bool) -> f32 {
+    let vision = if water_vision.is_finite() {
+        water_vision.clamp(0.25, 1.0)
+    } else {
+        1.0
+    };
+    let breathing = if water_breathing { 0.85 } else { 1.0 };
+    96.0 * vision * breathing
 }
 
 /// Vanilla `LevelRenderer.renderLevel` floor on the render distance it hands
@@ -435,15 +540,7 @@ fn fog_setup_distances(kind: VanillaFogKind, view: f32, sky: bool) -> (f32, f32)
         VanillaFogKind::Water {
             water_vision,
             water_breathing,
-        } => {
-            let vision = if water_vision.is_finite() {
-                water_vision.clamp(0.25, 1.0)
-            } else {
-                1.0
-            };
-            let breathing = if water_breathing { 0.85 } else { 1.0 };
-            (-8.0, (96.0 * vision * breathing).min(view))
-        }
+        } => (-8.0, fog_water_end(water_vision, water_breathing).min(view)),
         VanillaFogKind::Lava {
             spectator,
             fire_resistance,
@@ -501,12 +598,9 @@ fn fog_setup_distances(kind: VanillaFogKind, view: f32, sky: bool) -> (f32, f32)
 ///
 /// The sky call is the one `renderLevel` makes *without* the `32.0` floor, so
 /// this range carries only the sanity clamp — not the terrain floor.
-pub fn vanilla_sky_fog_distances(
-    kind: VanillaFogKind,
-    render_distance_blocks: f32,
-) -> (f32, f32) {
-    let view = fog_view_distance(render_distance_blocks, false);
-    fog_setup_distances(kind, view, true)
+pub fn vanilla_sky_fog_distances(kind: VanillaFogKind, render_distance_blocks: f32) -> (f32, f32) {
+    let (start, end, _shape) = vanilla_sky_fog_params(kind, render_distance_blocks);
+    (start, end)
 }
 
 /// Vanilla `LevelTimeAccess.getTimeOfDay` (`DimensionType.timeOfDay`).
@@ -833,7 +927,9 @@ pub fn vanilla_fog_color(input: &VanillaFogColorInput) -> [f32; 3] {
     [fog[0].max(0.0), fog[1].max(0.0), fog[2].max(0.0)]
 }
 
-/// `FogShape` — which axis the fog metric measures along.
+/// `com.mojang.blaze3d.shaders.FogShape` — which axis the fog metric measures
+/// along. `Spherical` is vanilla `FogShape.SPHERE` (`fav.a`, the `FogData`
+/// seed), `Cylindrical` is `FogShape.CYLINDER` (`fav.b`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VanillaFogShape {
     /// `length(pos)`: a sphere around the eye.
@@ -1388,6 +1484,100 @@ mod tests {
         // Non-finite view distances fall back instead of poisoning the range.
         let fallback = vanilla_fog_distances(VanillaFogKind::Air { thick_fog: false }, f32::NAN);
         assert!(fallback.0.is_finite() && fallback.1.is_finite());
+    }
+
+    /// `FogShape` per `ger.a(ffy, ger$d, float, boolean, float)` branch. The
+    /// bytecode offsets and the `fav.a`/`fav.b` identities are cited on
+    /// [`fog_setup_shape`]; this test pins the resulting per-medium table and
+    /// the fact that the shape is *derived* from the same branch that resolved
+    /// the range rather than hard-wired by the caller.
+    #[test]
+    fn vanilla_fog_shape_matches_setup_fog_branches() {
+        use VanillaFogShape::{Cylindrical, Spherical};
+
+        // Ordinary air is `CYLINDER` in both modes (offsets 382-409 for
+        // `FOG_SKY`, 412-448 for `FOG_TERRAIN`).
+        let air = VanillaFogKind::Air { thick_fog: false };
+        assert_eq!(vanilla_fog_params(air, 128.0).2, Cylindrical);
+        assert_eq!(vanilla_sky_fog_params(air, 128.0).2, Cylindrical);
+
+        // The Nether's thick-fog band (350-379) never writes the shape field,
+        // and it is taken before the `FogMode` split, so both calls stay
+        // spherical.
+        let thick = VanillaFogKind::Air { thick_fog: true };
+        assert_eq!(vanilla_fog_params(thick, 128.0).2, Spherical);
+        assert_eq!(vanilla_sky_fog_params(thick, 128.0).2, Spherical);
+
+        // Lava (31-119): normal, Fire Resistance and spectator alike.
+        for lava in [
+            VanillaFogKind::Lava {
+                spectator: false,
+                fire_resistance: false,
+            },
+            VanillaFogKind::Lava {
+                spectator: false,
+                fire_resistance: true,
+            },
+            VanillaFogKind::Lava {
+                spectator: true,
+                fire_resistance: false,
+            },
+        ] {
+            assert_eq!(vanilla_fog_params(lava, 128.0).2, Spherical, "{lava:?}");
+        }
+        // Powder snow (122-170).
+        for powder in [
+            VanillaFogKind::PowderSnow { spectator: false },
+            VanillaFogKind::PowderSnow { spectator: true },
+        ] {
+            assert_eq!(vanilla_fog_params(powder, 128.0).2, Spherical, "{powder:?}");
+        }
+        // Blindness/darkness: `ger$a`/`ger$b` write `start`/`end` only.
+        for factor in [0.0f32, 0.5, 1.0] {
+            assert_eq!(
+                vanilla_fog_params(VanillaFogKind::Blindness { factor }, 128.0).2,
+                Spherical
+            );
+            assert_eq!(
+                vanilla_fog_params(VanillaFogKind::Darkness { factor }, 128.0).2,
+                Spherical
+            );
+        }
+
+        // Water (223-347): `CYLINDER` only once the unclamped end exceeds the
+        // render distance the branch compared against. `96 * 1.0` is exactly
+        // the strict-comparison boundary.
+        let water = VanillaFogKind::Water {
+            water_vision: 1.0,
+            water_breathing: false,
+        };
+        assert_eq!(vanilla_fog_params(water, 95.0).2, Cylindrical);
+        assert_eq!(vanilla_fog_params(water, 96.0).2, Spherical);
+        assert_eq!(vanilla_fog_params(water, 128.0).2, Spherical);
+        // Water breathing scales the end to `81.6`.
+        let breathing = VanillaFogKind::Water {
+            water_vision: 1.0,
+            water_breathing: true,
+        };
+        assert_eq!(vanilla_fog_params(breathing, 81.0).2, Cylindrical);
+        assert_eq!(vanilla_fog_params(breathing, 82.0).2, Spherical);
+
+        // The pair and the triple can never disagree about the range.
+        for kind in [
+            air,
+            thick,
+            water,
+            VanillaFogKind::PowderSnow { spectator: false },
+        ] {
+            let (start, end, _shape) = vanilla_fog_params(kind, 128.0);
+            assert_eq!((start, end), vanilla_fog_distances(kind, 128.0), "{kind:?}");
+            let (sky_start, sky_end, _shape) = vanilla_sky_fog_params(kind, 128.0);
+            assert_eq!(
+                (sky_start, sky_end),
+                vanilla_sky_fog_distances(kind, 128.0),
+                "{kind:?}"
+            );
+        }
     }
 
     fn rgb_close(actual: [f32; 3], expected: [f32; 3], tol: f32) {

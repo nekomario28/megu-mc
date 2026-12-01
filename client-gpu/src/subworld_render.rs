@@ -2122,9 +2122,12 @@ pub struct CompositeEnvUniforms {
     pub sun: [f32; 4],
     /// `rgb` = hemisphere ambient, `w` = exposure/brightness scale.
     pub ambient: [f32; 4],
-    /// `x` = exponential fog density (the non-vanilla tier's term),
-    /// `y` = `1.0` enables that exponential term, `z` = `1.0` uses vanilla's
-    /// cylindrical `max(length(xz), |y|)` fog metric, `w` = the frame's
+    /// `x`/`y` are reserved zero: vanilla's fog metric is the pure
+    /// `smoothstep` over `frame.fog_start..frame.fog_end`, so no
+    /// density/exponential lane is published at all. `z` = `1.0` selects
+    /// vanilla's `FogShape.CYLINDER` metric `max(length(xz), |y|)` and `0.0`
+    /// the `FogShape.SPHERE` `length(pos)` that lava, powder snow, the
+    /// Nether's thick fog, blindness and darkness keep. `w` = the frame's
     /// `level.effects().constantAmbientLight()` bit (`1.0` in the Nether),
     /// which the terrain vertex stage folds into `ClientLevel.getShade`.
     pub atmo: [f32; 4],
@@ -2370,15 +2373,15 @@ pub fn greedy_voxel_hull_mesh(
 /// Packed-vertex terrain for the composed frame: the same 16-byte
 /// `PackedVertex` decode as the built-in opaque shader, plus a per-draw
 /// `fade_alpha` dissolve (new chunks blend in from the fog color instead of
-/// popping), exponential atmosphere fog, depth tint, and the shared VFX1
-/// dynamic colored point lights.
+/// popping), the vanilla `FogShape`-selected `smoothstep` fog, depth tint, and
+/// the shared VFX1 dynamic colored point lights.
 ///
 /// Bind groups: `0` = `frame` + `section` uniforms (the existing terrain
 /// bind groups), `1` = [`CompositeDrawUniforms`] via dynamic offset,
 /// `2` = [`CompositeEnvUniforms`] + [`VfxLightsGpu`].
 pub const COMPOSITE_TERRAIN_WGSL: &str = megu_client_mesh::wgsl_with_srgb_decode!(
     "\
-// Composed-pass opaque terrain: packed vertex + fade + lights + exp fog.
+// Composed-pass opaque terrain: packed vertex + fade + lights + vanilla fog.
 struct FrameUniforms {
     view_proj: mat4x4<f32>,
     camera_pos: vec3<f32>,
@@ -2800,11 +2803,13 @@ fn terrain_atlas_sample(
     return atlas_sample_rect_grad(rect, anim, p, px, py);
 }
 
-// Vanilla `fog.glsl` fog share, once per vertex: `smoothstep` over the
-// cylindrical metric `max(length(xz), |y|)` for the terrain row and `length`
-// for a spherical one. `env.atmo.y` gates the retired non-vanilla
-// exponential term (`1 - exp(-d · density)`) so the vanilla path is a pure
-// smoothstep and an artistic tier can still opt in.
+// Vanilla `fog.glsl`: the `fog_distance` metric selected by
+// `FogRenderer.setupFog`'s `FogShape`, then `linear_fog`'s `smoothstep` over
+// `frame.fog_start..frame.fog_end`. `env.atmo.z` carries the frame's shape bit
+// (`1.0` = `FOG_CYLINDER`'s `max(length(xz), |y|)`, `0.0` =
+// `FOG_SPHERE`'s `length(pos)`), so lava, powder snow, the Nether's thick fog,
+// blindness and darkness measure the sphere vanilla gives them. There is no
+// second, exponential term: vanilla's metric is this `smoothstep` alone.
 fn fog_factor_at(world_rel: vec3<f32>) -> f32 {
     // `world_rel` is already camera-relative (`world - camera_pos`), so the
     // distance metric runs on small exact coordinates at any world origin.
@@ -2813,11 +2818,7 @@ fn fog_factor_at(world_rel: vec3<f32>) -> f32 {
     if (env.atmo.z >= 0.5) {
         dist = max(length(offset.xz), abs(offset.y));
     }
-    var factor = smoothstep(frame.fog_start, frame.fog_end, dist);
-    if (env.atmo.y >= 0.5) {
-        factor = max(factor, 1.0 - exp(-dist * env.atmo.x));
-    }
-    return clamp(factor, 0.0, 1.0);
+    return clamp(smoothstep(frame.fog_start, frame.fog_end, dist), 0.0, 1.0);
 }
 
 // Prefix mask over the first `count` of 64 dynamic lights (u64 as lo/hi).
@@ -3944,18 +3945,15 @@ fn lit_fs(in: LitFragment) -> @location(0) vec4<f32> {
         let dist_xz = length(in.world.xz - frame.camera_pos.xz);
         cloud_alpha *= 1.0 - smoothstep(60.0, 96.0, dist_xz);
     }
-    // Vanilla `fog.glsl` shape: smoothstep over the cylindrical metric
-    // `max(length(xz), |y|)`; `env.atmo.y` gates the retired non-vanilla
-    // exponential term.
+    // Vanilla `fog.glsl` shape: `smoothstep` over the metric the frame's
+    // `FogShape` bit (`env.atmo.z`) selects, exactly as the terrain stage
+    // computes it — one metric, one range, no second fog term.
     let offset = in.world - frame.camera_pos;
     var dist = length(offset);
     if (env.atmo.z >= 0.5) {
         dist = max(length(offset.xz), abs(offset.y));
     }
-    var fog_factor = smoothstep(frame.fog_start, frame.fog_end, dist);
-    if (env.atmo.y >= 0.5) {
-        fog_factor = max(fog_factor, 1.0 - exp(-dist * env.atmo.x));
-    }
+    let fog_factor = smoothstep(frame.fog_start, frame.fog_end, dist);
     color = mix(color, frame.fog_color, clamp(fog_factor, 0.0, 1.0));
     let fade = clamp(draw.params.x, 0.0, 1.0);
     color = mix(frame.fog_color, color, fade);
@@ -4066,6 +4064,49 @@ mod light_parity_tests {
         // through `face_shade` so the Nether row can apply.
         assert!(!terrain.contains("FACE_SHADE[min(direction, 5u)]"));
         assert!(terrain.contains("let shade = face_shade(direction) * AO_SHADE[min(ao, 3u)];"));
+    }
+
+    /// `fog.glsl`'s metric is selected by `FogRenderer.setupFog`'s `FogShape`,
+    /// transported in `env.atmo.z`. Both composed stages that fog (terrain
+    /// vertex share and the cloud/celestial fragment stage) must read that
+    /// bit, and neither may keep a second fog term: the retired exponential
+    /// lane had no producer, so a documented-but-unreachable `env.atmo.y`
+    /// branch would be a silent approximation the vanilla metric never uses.
+    #[test]
+    fn the_composed_fog_metric_reads_the_published_fog_shape() {
+        for source in [COMPOSITE_TERRAIN_WGSL, COMPOSITE_LIT_WGSL] {
+            // The shape bit switches the metric; both the cylinder and the
+            // sphere arm have to exist in the stage that fogs.
+            assert!(
+                source.contains("if (env.atmo.z >= 0.5) {"),
+                "both fog stages must switch the metric on the shape bit"
+            );
+            assert!(source.contains("dist = max(length(offset.xz), abs(offset.y));"));
+            // Vanilla's `linear_fog` and nothing else: one smoothstep over the
+            // frame range, no density/exponential term.
+            assert!(
+                source.contains("smoothstep(frame.fog_start, frame.fog_end, dist)"),
+                "the vanilla fog curve must survive the shape switch"
+            );
+            assert!(
+                !source.contains("env.atmo.y"),
+                "the retired exponential-fog lane must not survive in the WGSL"
+            );
+            assert!(
+                !source.contains("env.atmo.x"),
+                "the reserved density lane must not be read"
+            );
+            assert!(
+                !source.contains("1.0 - exp(-dist"),
+                "no second fog term may be mixed into the vanilla metric"
+            );
+        }
+        // The spherical arm is the seed: it must not be gated behind the
+        // cylinder test, or every medium would end up cylindrical again.
+        assert!(COMPOSITE_TERRAIN_WGSL
+            .contains("let offset = world_rel;\n    var dist = length(offset);"));
+        assert!(COMPOSITE_LIT_WGSL
+            .contains("let offset = in.world - frame.camera_pos;\n    var dist = length(offset);"));
     }
 
     /// FLD-6. Vanilla `LiquidBlockRenderer` applies `0.001F` to all four

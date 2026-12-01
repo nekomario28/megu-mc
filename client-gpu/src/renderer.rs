@@ -66,7 +66,7 @@ use megu_core::render_cs::{
     ResourceDesc, SectionRenderMetadata, SectionVisBits,
 };
 use megu_kernel::debug_chords::{voxel_shape_edges, DebugLine};
-use megu_kernel::entity_interp::SkyFogOutput;
+use megu_kernel::entity_interp::{SkyFogOutput, VanillaFogShape};
 use megu_kernel::Aabb;
 use megu_proto::seamless_portal::{
     oblique_clip_projection, portal_virtual_camera, PortalVirtualCamera, SeamlessGateSpec,
@@ -853,6 +853,121 @@ fn constant_ambient_light_bit(dimension_kind: u8) -> f32 {
         1.0
     } else {
         0.0
+    }
+}
+
+/// `FogRenderer.setupFog`'s `FogShape` as the `env.atmo.z` bit the terrain and
+/// cloud fog stages switch the distance metric on: `1.0` selects vanilla's
+/// `fog_cylindrical_distance = max(length(xz), abs(y))`, `0.0` the
+/// `fog_spherical_distance = length(pos)` of everything that keeps the
+/// `FOG_SPHERE` seed (lava, powder snow, the Nether's thick fog, blindness,
+/// darkness).
+fn fog_shape_bit(shape: VanillaFogShape) -> f32 {
+    match shape {
+        VanillaFogShape::Cylindrical => 1.0,
+        VanillaFogShape::Spherical => 0.0,
+    }
+}
+
+/// The `CompositeEnvUniforms::atmo` lane for one frame.
+///
+/// `x`/`y` are reserved zero: the vanilla fog metric is the pure `smoothstep`
+/// over `frame.fog_start..frame.fog_end` that `fog.glsl` applies, so no
+/// density/exponential lane is published (the retired non-vanilla tier had no
+/// producer and is gone rather than documented-but-unreachable). `z` carries
+/// the frame's `FogShape` bit, `w` the `constantAmbientLight` bit the terrain
+/// vertex stage folds into `ClientLevel.getShade`.
+fn composite_atmo_lane(fog_shape: VanillaFogShape, dimension_kind: u8) -> [f32; 4] {
+    [
+        0.0,
+        0.0,
+        fog_shape_bit(fog_shape),
+        constant_ambient_light_bit(dimension_kind),
+    ]
+}
+
+/// The live light-map state one frame resolves
+/// [`crate::lightmap::LightTextureParams`] from.
+///
+/// Every field is a fact a producer already publishes, carried here explicitly
+/// so the assembly of the light-map key has exactly one site:
+///
+/// * `world_time_ticks` — the world clock `ClientLevel.getSkyDarken` reads.
+/// * `rain_level` / `thunder_level` — `ClientLevel.getRainLevel` /
+///   `getThunderLevel`; both scale the sky brightness by `1 - level * 5/16`.
+/// * `sky_flash_ticks` — `ClientLevel.getSkyFlashTime()`; non-zero forces the
+///   sky term to `1.0` for the flash.
+/// * `block_flicker`(+`_tick`) — `LightTexture.blockLightRedFlicker` and the
+///   client tick it was advanced at, feeding `calculateDarknessScale`.
+/// * `gamma_percent` — `Options.gamma` as the `50..=200` percentage.
+/// * `night_vision` / `darkness` / `darken_world` — the three status-effect
+///   lanes of [`GpuRenderer::set_light_effect_state`].
+/// * `dimension_kind` — the `DimensionType` the ambient-light floor and
+///   `forceBrightLightmap` come from.
+#[derive(Clone, Copy, Debug)]
+struct LightTextureEnv {
+    world_time_ticks: u64,
+    rain_level: f32,
+    thunder_level: f32,
+    sky_flash_ticks: u32,
+    block_flicker: f32,
+    block_flicker_tick: u64,
+    gamma_percent: u16,
+    night_vision: f32,
+    darkness: f32,
+    darken_world: f32,
+    dimension_kind: u8,
+}
+
+impl Default for LightTextureEnv {
+    /// The state a freshly built renderer starts from (clear Overworld noon,
+    /// no weather, no effects) — the same values `GpuRenderer` is initialised
+    /// with, so a test can vary one lane and keep the rest neutral.
+    fn default() -> Self {
+        Self {
+            world_time_ticks: 6_000,
+            rain_level: 0.0,
+            thunder_level: 0.0,
+            sky_flash_ticks: 0,
+            block_flicker: 0.0,
+            block_flicker_tick: 0,
+            gamma_percent: 100,
+            night_vision: 0.0,
+            darkness: 0.0,
+            darken_world: 0.0,
+            dimension_kind: 0,
+        }
+    }
+}
+
+impl LightTextureEnv {
+    /// `LightTexture.updateLightTexture`'s parameter block for this state.
+    fn params(self) -> crate::lightmap::LightTextureParams {
+        crate::lightmap::LightTextureParams {
+            // `getSkyDarken` folds both weather levels; `getSkyFlashTime() > 0`
+            // then replaces the whole sky term with `1.0`.
+            sky_darken: crate::lightmap::vanilla_sky_darken(
+                self.world_time_ticks,
+                self.rain_level,
+                self.thunder_level,
+            ),
+            sky_flash: self.sky_flash_ticks > 0,
+            block_flicker: self.block_flicker,
+            gamma: crate::lightmap::LightTextureParams::gamma_from_percent(self.gamma_percent),
+            night_vision_factor: self.night_vision,
+            darkness_factor: self.darkness,
+            // The renderer's clock is a whole-tick counter, so the gate is
+            // sampled without a partial-tick offset.
+            darkness_pulse: crate::lightmap::darkness_pulse(self.block_flicker_tick, 0.0),
+            darken_world: self.darken_world,
+            ambient_light: crate::lightmap::dimension_ambient_light(self.dimension_kind),
+            // The End's `forceBrightLightmap` gates the bright light map;
+            // the Nether's `constantAmbientLight` is unrelated and reaches
+            // the terrain stage through `env.atmo.w` instead.
+            force_bright_lightmap: crate::lightmap::dimension_force_bright_lightmap(
+                self.dimension_kind,
+            ),
+        }
     }
 }
 
@@ -5093,8 +5208,17 @@ impl Default for FirstPersonViewmodel {
 }
 
 /// Alpha values and clock for the vanilla gameplay screen overlays.
+///
+/// This is the vanilla set `ScreenEffectRenderer`/`Gui.renderCameraOverlays`
+/// draw: fire, water, portal, powder snow, pumpkin, vignette darkening, nausea
+/// and the spyglass scope. `hurt_alpha` is the one non-vanilla channel —
+/// vanilla's hurt feedback is the entity model overlay plus `bobHurt`'s camera
+/// tilt, never a screen tint — so the renderer publishes it only under an
+/// opt-in style (`gameplay_overlay_for_style`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct GameplayScreenOverlay {
+    /// Invented red damage border strength, `MeguNatural` only; zeroed for
+    /// `VisualStylePreset::Vanilla`.
     pub hurt_alpha: f32,
     pub fire_alpha: f32,
     pub underwater_alpha: f32,
@@ -5113,6 +5237,14 @@ pub struct GameplayScreenOverlay {
     pub time_secs: f32,
 }
 
+/// Procedural, texture-free variant of the gameplay screen overlay.
+///
+/// It has no production consumer — the live window/capture/offscreen paths all
+/// encode [`TexturedGameplayOverlayPass`](crate::world_env_pass::TexturedGameplayOverlayPass),
+/// which samples the vanilla `misc/*` sprites — so this module survives only as
+/// the naga-compiled reference of the overlay uniform layout. Its `hurt` term
+/// is the same invented damage border the renderer now gates out of
+/// `VisualStylePreset::Vanilla`; nothing on the vanilla path can reach it.
 pub const GAMEPLAY_OVERLAY_WGSL: &str = r#"
 struct OverlayUniform { effects: vec4<f32>, extra: vec4<f32>, screen: vec4<f32> };
 @group(0) @binding(0) var<uniform> overlay: OverlayUniform;
@@ -5689,6 +5821,35 @@ fn env_tone_wetness(style: VisualStylePreset, wetness: f32) -> f32 {
         wetness.clamp(0.0, 1.0)
     } else {
         0.0
+    }
+}
+
+/// The invented red damage border's alpha for one preset.
+///
+/// Vanilla's hurt feedback is `LivingEntity.animateHurt` (the entity model
+/// overlay) plus `GameRenderer.bobHurt`'s camera tilt — there is no damage
+/// tint anywhere in `Gui`/`ScreenEffectRenderer`, which draw only pumpkin,
+/// powder snow, water, fire, portal, vignette and nausea. The border is
+/// therefore a `MeguNatural` invention and `Vanilla` pins it to `0.0`; every
+/// other channel of [`GameplayScreenOverlay`] is vanilla and passes through
+/// untouched.
+fn gameplay_overlay_hurt_alpha(style: VisualStylePreset, hurt_alpha: f32) -> f32 {
+    match style {
+        VisualStylePreset::Vanilla => 0.0,
+        VisualStylePreset::MeguNatural => hurt_alpha,
+    }
+}
+
+/// The overlay the gameplay overlay pass encodes for `style` — the vanilla
+/// set verbatim plus the style-gated invented hurt border. Factored out of
+/// [`GpuRenderer`] so the isolation is unit-testable without a device.
+fn gameplay_overlay_for_style(
+    style: VisualStylePreset,
+    overlay: GameplayScreenOverlay,
+) -> GameplayScreenOverlay {
+    GameplayScreenOverlay {
+        hurt_alpha: gameplay_overlay_hurt_alpha(style, overlay.hurt_alpha),
+        ..overlay
     }
 }
 
@@ -10997,6 +11158,135 @@ pub struct F3SectionStats {
     pub mesh_workers: u32,
 }
 
+/// Schema tag of the `frame.meta.json` sidecar a [`CapturedFrame`] carries.
+/// `tools/pixel_parity.py` refuses a sidecar whose `schema` does not match, so
+/// a metadata format change can never be mistaken for a fresh frame.
+const PIXEL_PARITY_META_SCHEMA: &str = "megu-pixel-parity-frame/1";
+
+/// Deterministic pins behind one [`CapturedFrame`] — the provenance
+/// `tools/pixel_parity.py` validates before it will compare a pixel.
+///
+/// Every field here changes the bytes of a frame, so a comparison that
+/// ignored one would compare two different renders: the adapter selects the
+/// WGSL variant (`shader_f16`/`subgroup_ops`), the render scale resizes the
+/// world pass, MSAA averages edge texels, the preset gates the post chain, and
+/// the camera/clock place every vertex, light and texel.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CaptureFrameMeta {
+    /// Offscreen extent in pixels — equal to the RGBA payload's extent.
+    pub width: u32,
+    /// Offscreen extent in pixels.
+    pub height: u32,
+    /// Active visual preset; only `Vanilla` frames are parity candidates.
+    pub preset: VisualStylePreset,
+    /// World-pass `RenderScale` percent (`100` = native).
+    pub render_scale_percent: u32,
+    /// Offscreen target sample count (`1` = no MSAA, matching vanilla).
+    pub sample_count: u32,
+    /// Adapter name (`wgpu::AdapterInfo::name`).
+    pub adapter: String,
+    /// Backend the frame rendered on (`Vulkan`/`Metal`/`Dx12`).
+    pub backend: String,
+    /// Driver name reported by the adapter.
+    pub driver: String,
+    /// Driver version/info string reported by the adapter.
+    pub driver_info: String,
+    /// Adapter vendor id.
+    pub vendor_id: u32,
+    /// Device id within `vendor_id`.
+    pub device_id: u32,
+    /// The adapter advertises `SHADER_F16` — `true` selects the
+    /// half-precision WGSL variants, so its pixels are not comparable to the
+    /// f32 ones.
+    pub shader_f16: bool,
+    /// The adapter advertises `SUBGROUP` — subgroup reductions change blend
+    /// and histogram accumulation order.
+    pub subgroup_ops: bool,
+    /// Server clock the frame rendered at.
+    pub world_time_ticks: u64,
+    /// Camera actually used; [`GpuRenderer::set_camera`] resolves the vanilla
+    /// clip planes before the world pass, so this is the resolved value.
+    pub camera: Camera,
+    /// SHA-256 of the tight RGBA bytes this metadata describes.
+    pub rgba_sha256: String,
+}
+
+impl CaptureFrameMeta {
+    /// Render this metadata as the `frame.meta.json` sidecar for the frame
+    /// file named `frame`.
+    ///
+    /// This crate has no serde: the object layout is written explicitly (the
+    /// field set is fixed, so a literal object keeps the key set grep-able and
+    /// its order stable for diffing) and every string goes through the shared
+    /// [`megu_core::json::write_json_string`] escaper.
+    pub fn to_json(&self, frame: &str) -> String {
+        let mut out = String::with_capacity(640);
+        out.push_str("{\"schema\":");
+        megu_core::json::write_json_string(&mut out, PIXEL_PARITY_META_SCHEMA);
+        out.push_str(",\"frame\":");
+        megu_core::json::write_json_string(&mut out, frame);
+        // Exhaustive `match`: a new preset fails to compile here instead of
+        // silently shipping a frame the comparator cannot classify.
+        let preset = match self.preset {
+            VisualStylePreset::Vanilla => "Vanilla",
+            VisualStylePreset::MeguNatural => "MeguNatural",
+        };
+        out.push_str(&format!(
+            ",\"width\":{},\"height\":{},\"preset\":",
+            self.width, self.height
+        ));
+        megu_core::json::write_json_string(&mut out, preset);
+        out.push_str(&format!(
+            ",\"render_scale_percent\":{},\"sample_count\":{},\"adapter\":",
+            self.render_scale_percent, self.sample_count
+        ));
+        megu_core::json::write_json_string(&mut out, &self.adapter);
+        out.push_str(",\"backend\":");
+        megu_core::json::write_json_string(&mut out, &self.backend);
+        out.push_str(",\"driver\":");
+        megu_core::json::write_json_string(&mut out, &self.driver);
+        out.push_str(",\"driver_info\":");
+        megu_core::json::write_json_string(&mut out, &self.driver_info);
+        out.push_str(&format!(
+            ",\"vendor_id\":{},\"device_id\":{},\"shader_f16\":{},\"subgroup_ops\":{}",
+            self.vendor_id, self.device_id, self.shader_f16, self.subgroup_ops
+        ));
+        out.push_str(&format!(
+            ",\"world_time_ticks\":{},\"camera\":",
+            self.world_time_ticks
+        ));
+        let [x, y, z] = self.camera.position;
+        out.push_str(&format!(
+            "{{\"position\":[{x:.6},{y:.6},{z:.6}],\"yaw_deg\":{:.6},\"pitch_deg\":{:.6},\
+             \"fov_deg\":{:.6},\"roll_rad\":{:.6},\"near\":{:.6},\"far\":{:.6}}}",
+            self.camera.yaw_deg,
+            self.camera.pitch_deg,
+            self.camera.fov_deg,
+            self.camera.roll_rad,
+            self.camera.near,
+            self.camera.far
+        ));
+        out.push_str(",\"rgba_sha256\":");
+        megu_core::json::write_json_string(&mut out, &self.rgba_sha256);
+        out.push('}');
+        out
+    }
+}
+
+/// One captured production frame: tight RGBA8 pixels plus the pins that
+/// produced them ([`CaptureFrameMeta`]).
+#[derive(Clone, Debug)]
+pub struct CapturedFrame {
+    /// Frame width in pixels.
+    pub width: u32,
+    /// Frame height in pixels.
+    pub height: u32,
+    /// Tightly packed `width * height * 4` RGBA8 pixels.
+    pub rgba: Vec<u8>,
+    /// Provenance the pixel-parity comparator validates first.
+    pub meta: CaptureFrameMeta,
+}
+
 impl GpuRenderer {
     /// Read an RGBA8 render target into tightly packed CPU pixels. Used by
     /// the F2 screenshot path after the current frame has been rendered.
@@ -12520,13 +12810,22 @@ impl GpuRenderer {
     }
 
     /// Set the screen-space gameplay overlay values for the UI compositor.
+    ///
+    /// The stored value is the session's raw vanilla overlay state; the
+    /// invented red damage border is gated out of it on read (see
+    /// `gameplay_overlay_for_style`), so switching presets never needs a
+    /// second write here.
     pub fn set_gameplay_screen_overlay(&mut self, overlay: GameplayScreenOverlay) {
         self.gameplay_screen_overlay = overlay;
     }
 
     /// Read the current screen overlay state without allocating.
+    ///
+    /// This is the overlay the pass actually encodes for the active preset,
+    /// not the stored raw session value: under `VisualStylePreset::Vanilla`
+    /// `hurt_alpha` is `0.0` because vanilla has no damage tint.
     pub fn gameplay_screen_overlay(&self) -> GameplayScreenOverlay {
-        self.gameplay_screen_overlay
+        gameplay_overlay_for_style(self.visual_style, self.gameplay_screen_overlay)
     }
 
     pub fn upload_title_panorama(
@@ -12646,6 +12945,10 @@ impl GpuRenderer {
         time_secs: f32,
     ) {
         self.world_env_dimension_kind = dimension_kind;
+        self.entity_fx_pass
+            .set_constant_ambient_light(crate::lightmap::dimension_constant_ambient_light(
+                dimension_kind,
+            ));
         self.world_env_rain_level = if rain_level.is_finite() {
             rain_level.clamp(0.0, 1.0)
         } else {
@@ -12750,12 +13053,16 @@ impl GpuRenderer {
         width: u32,
         height: u32,
     ) {
+        // The preset gate runs here, at the one place the overlay pass is
+        // fed, so every entry point (window, capture, offscreen composed)
+        // draws the same overlay set for the active style.
+        let overlay = gameplay_overlay_for_style(self.visual_style, self.gameplay_screen_overlay);
         self.textured_overlay_pass.encode(
             encoder,
             target,
             width,
             height,
-            &self.gameplay_screen_overlay,
+            &overlay,
             self.spyglass_alpha,
         );
     }
@@ -19345,6 +19652,100 @@ impl GpuRenderer {
         self.ctx.queue.submit([encoder.finish()]);
     }
 
+    /// Capture one production frame offscreen: the exact window sequence
+    /// ([`Self::set_camera`] → [`Self::render_to_view_with_env_and_rain`])
+    /// rendered into an [`OFFSCREEN_FORMAT`] target, then read back as tight
+    /// RGBA8.
+    ///
+    /// This is the call pair `window::submit_surface_frame` +
+    /// `window::draw_surface_frame` run every displayed frame, so a captured
+    /// frame exercises the production world/overlay/UI encode instead of the
+    /// hand-copied setup in [`Self::render_offscreen_composed_frame`]. The UI
+    /// arrives through the tessellated quad seam the window drives
+    /// ([`Self::update_ui_mesh_parts`] ← `UiRetainedCache::composite`), never
+    /// through the CPU-raster [`Self::update_ui_framebuffer`] upload.
+    ///
+    /// The returned [`CapturedFrame`] carries the pins that produced its
+    /// bytes ([`CaptureFrameMeta`]) so `tools/pixel_parity.py` can refuse a
+    /// frame whose provenance moved.
+    ///
+    /// Fails closed: only an [`OFFSCREEN_FORMAT`] renderer can capture (the
+    /// readback path is RGBA8), a frame without a resolved camera is an
+    /// error rather than a plausible render, and pixels are returned only
+    /// after the device mapped the whole target.
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture_frame_view(
+        &mut self,
+        width: u32,
+        height: u32,
+        camera: &Camera,
+        atmosphere: &BiomeAtmosphereBlender,
+        chunk_fades: &ChunkFadeTracker,
+        world_time_ticks: u64,
+        lights: &[DynamicColoredLight],
+        rain_wetness: f32,
+    ) -> Result<CapturedFrame, RendererError> {
+        let width = width.max(1);
+        let height = height.max(1);
+        if self.target_format != OFFSCREEN_FORMAT {
+            return Err(RendererError::Surface(format!(
+                "capture_frame_view needs an {OFFSCREEN_FORMAT:?} renderer, got {:?}",
+                self.target_format
+            )));
+        }
+        let sky = self.set_camera(camera, width as f32 / height as f32);
+        let view = self.prepare_offscreen_target(width, height, self.target_format);
+        self.render_to_view_with_env_and_rain(
+            &view,
+            width,
+            height,
+            &sky,
+            atmosphere,
+            chunk_fades,
+            world_time_ticks,
+            lights,
+            rain_wetness,
+        );
+        let encoder = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("capture-readback"),
+            });
+        let rgba = self.read_offscreen_target(encoder)?;
+        let resolved_camera = self.window_camera.get().ok_or_else(|| {
+            RendererError::Readback("capture frame lost its resolved camera".to_string())
+        })?;
+        let sample_count = self
+            .offscreen_target
+            .as_ref()
+            .map_or(1, |target| target.texture.sample_count());
+        let meta = CaptureFrameMeta {
+            width,
+            height,
+            preset: self.visual_style(),
+            render_scale_percent: self.render_scale.percent(),
+            sample_count,
+            adapter: self.ctx.report.name.clone(),
+            backend: format!("{:?}", self.ctx.report.backend),
+            driver: self.ctx.report.driver.clone(),
+            driver_info: self.ctx.report.driver_info.clone(),
+            vendor_id: self.ctx.report.vendor_id,
+            device_id: self.ctx.report.device_id,
+            shader_f16: self.ctx.report.shader_f16,
+            subgroup_ops: self.ctx.report.subgroup_ops,
+            world_time_ticks,
+            camera: resolved_camera,
+            rgba_sha256: megu_core::crypto::sha256_hex(&rgba),
+        };
+        Ok(CapturedFrame {
+            width,
+            height,
+            rgba,
+            meta,
+        })
+    }
+
     fn record_world_without_camera(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -19579,6 +19980,17 @@ impl GpuRenderer {
             atmo.depth_tint_strength,
         ];
         let sun = compute_sun_direction(world_time_ticks);
+        // The frame's `FogShape` comes from the same `setupFog` branch that
+        // resolved `frame.fog_start..frame.fog_end` — `set_camera` stages
+        // `frame_sky` before this pass can run (it also sets the window camera
+        // this encode requires). The `Cylindrical` arm is unreachable defence:
+        // it is vanilla's air default, not a silent substitute for a loaded
+        // asset.
+        let atmo_lane = composite_atmo_lane(
+            self.frame_sky
+                .map_or(VanillaFogShape::Cylindrical, |sky| sky.fog_shape),
+            self.world_env_dimension_kind,
+        );
         let env = CompositeEnvUniforms {
             sun: [sun[0], sun[1], sun[2], atmo.sun_intensity],
             ambient: [
@@ -19587,15 +19999,10 @@ impl GpuRenderer {
                 atmo.ambient_rgb[2],
                 f32::from(self.gamma_pct) / 100.0,
             ],
-            // `w` is the frame's `constantAmbientLight` bit — the Nether's
-            // flat `0.9` face shade, which is frame state rather than
-            // per-section or per-vertex state.
-            atmo: [
-                atmo.fog_density,
-                0.0,
-                1.0,
-                constant_ambient_light_bit(self.world_env_dimension_kind),
-            ],
+            // See `composite_atmo_lane`: `z` is this frame's `FogShape` bit
+            // and `w` the Nether's `constantAmbientLight` bit, both frame
+            // state rather than per-section or per-vertex state.
+            atmo: atmo_lane,
             depth_tint: [
                 atmo.depth_tint_rgb[0],
                 atmo.depth_tint_rgb[1],
@@ -19885,38 +20292,35 @@ impl GpuRenderer {
     }
 
     /// Light map parameters for `world_time_ticks` from the live world
-    /// state: dimension ambient floor, world clock, rain, gamma, the
-    /// status-effect lanes from [`Self::set_light_effect_state`] and the
-    /// torch-flicker accumulator. `sky_flash` stays `false` because nothing
-    /// publishes `getSkyFlashTime` yet.
+    /// state: dimension ambient floor, world clock, the live rain *and* thunder
+    /// levels, `getSkyFlashTime() > 0`, gamma, the status-effect lanes from
+    /// [`Self::set_light_effect_state`] and the torch-flicker accumulator.
+    ///
+    /// The weather half is the whole reason this is a seam: `getSkyDarken`
+    /// scales every texel by `1 - rain * 5/16` **and** `1 - thunder * 5/16`,
+    /// and a lightning strike replaces it with `1.0` while
+    /// `ClientLevel.getSkyFlashTime()` is non-zero. Both facts are published by
+    /// [`Self::set_world_env_frame`] and were previously dropped here (a
+    /// hardcoded `0.0` thunder and `sky_flash: false`), so a thunderstorm lit
+    /// the world exactly like a light drizzle and a near strike never flashed.
     fn live_light_texture_params(
         &self,
         world_time_ticks: u64,
     ) -> crate::lightmap::LightTextureParams {
-        let tick = self.block_flicker_tick.unwrap_or(0);
-        crate::lightmap::LightTextureParams {
-            sky_darken: crate::lightmap::vanilla_sky_darken(
-                world_time_ticks,
-                self.world_env_rain_level,
-                0.0,
-            ),
-            sky_flash: false,
+        LightTextureEnv {
+            world_time_ticks,
+            rain_level: self.world_env_rain_level,
+            thunder_level: self.world_env_thunder_level,
+            sky_flash_ticks: self.world_env_sky_flash_ticks,
             block_flicker: self.block_flicker,
-            gamma: crate::lightmap::LightTextureParams::gamma_from_percent(self.gamma_pct),
-            night_vision_factor: self.light_night_vision,
-            darkness_factor: self.light_darkness,
-            // The renderer's clock is a whole-tick counter, so the gate is
-            // sampled without a partial-tick offset.
-            darkness_pulse: crate::lightmap::darkness_pulse(tick, 0.0),
+            block_flicker_tick: self.block_flicker_tick.unwrap_or(0),
+            gamma_percent: self.gamma_pct,
+            night_vision: self.light_night_vision,
+            darkness: self.light_darkness,
             darken_world: self.light_darken_world,
-            ambient_light: crate::lightmap::dimension_ambient_light(self.world_env_dimension_kind),
-            // The End's `forceBrightLightmap` gates the bright light map;
-            // the Nether's `constantAmbientLight` is unrelated and reaches
-            // the terrain stage through `env.atmo.w` instead.
-            force_bright_lightmap: crate::lightmap::dimension_force_bright_lightmap(
-                self.world_env_dimension_kind,
-            ),
+            dimension_kind: self.world_env_dimension_kind,
         }
+        .params()
     }
 
     /// Feed the light map's status-effect lanes from the live player:
@@ -20807,13 +21211,13 @@ impl GpuRenderer {
                 atmo.ambient_rgb[2],
                 f32::from(self.gamma_pct) / 100.0,
             ],
-            // Same `constantAmbientLight` lane as the window path.
-            atmo: [
-                atmo.fog_density,
-                0.0,
-                1.0,
-                constant_ambient_light_bit(self.world_env_dimension_kind),
-            ],
+            // Same `FogShape`/`constantAmbientLight` lanes as the window path,
+            // resolved from the frame sky this composed path stages above.
+            atmo: composite_atmo_lane(
+                self.frame_sky
+                    .map_or(VanillaFogShape::Cylindrical, |sky| sky.fog_shape),
+                self.world_env_dimension_kind,
+            ),
             depth_tint: [
                 atmo.depth_tint_rgb[0],
                 atmo.depth_tint_rgb[1],
@@ -22800,6 +23204,134 @@ fn index_buffer(
 mod tests {
     use super::*;
 
+    /// The `frame.meta.json` sidecar is a cross-language contract, so it is
+    /// proven without a GPU.
+    ///
+    /// `tools/pixel_parity.py` refuses a frame whose sidecar is missing a
+    /// provenance field, so every required key must be present, the preset
+    /// must be the machine name the comparator classifies on, and an adapter
+    /// string with quotes/backslashes must stay valid JSON.
+    #[test]
+    fn capture_frame_meta_json_carries_every_required_field() {
+        let rgba = [7u8; 16];
+        let meta = CaptureFrameMeta {
+            width: 2,
+            height: 2,
+            preset: VisualStylePreset::Vanilla,
+            render_scale_percent: 100,
+            sample_count: 1,
+            adapter: "test \"adapter\"\\path".to_string(),
+            backend: "Vulkan".to_string(),
+            driver: "driver".to_string(),
+            driver_info: "info".to_string(),
+            vendor_id: 0x10de,
+            device_id: 0x1234,
+            shader_f16: false,
+            subgroup_ops: false,
+            world_time_ticks: 6_000,
+            camera: Camera::default().with_vanilla_clip_planes(),
+            rgba_sha256: megu_core::crypto::sha256_hex(&rgba),
+        };
+        let json = meta.to_json("01_vanilla_gui.png");
+        assert!(
+            json.starts_with("{\"schema\":\"megu-pixel-parity-frame/1\""),
+            "sidecar schema drifted: {json}"
+        );
+        for key in [
+            "schema",
+            "frame",
+            "width",
+            "height",
+            "preset",
+            "adapter",
+            "shader_f16",
+            "subgroup_ops",
+            "render_scale_percent",
+            "rgba_sha256",
+        ] {
+            assert!(
+                json.contains(&format!("\"{key}\":")),
+                "sidecar is missing {key}: {json}"
+            );
+        }
+        assert!(json.contains("\"frame\":\"01_vanilla_gui.png\""), "{json}");
+        assert!(json.contains("\"preset\":\"Vanilla\""), "{json}");
+        assert!(json.contains("\"world_time_ticks\":6000"), "{json}");
+        assert!(
+            json.contains(&format!("\"far\":{:.6}", meta.camera.far)),
+            "the resolved clip planes must travel with the frame: {json}"
+        );
+        assert!(
+            json.contains("\"adapter\":\"test \\\"adapter\\\"\\\\path\""),
+            "adapter names with JSON metacharacters must stay escaped: {json}"
+        );
+        assert!(json.ends_with('}'), "sidecar must close its object: {json}");
+    }
+
+    /// `LightTexture.updateLightTexture` folds `ClientLevel.getSkyDarken` with
+    /// the live rain **and** thunder levels, and a non-zero
+    /// `getSkyFlashTime()` replaces the sky term outright. Both weather facts
+    /// are published by `set_world_env_frame`; this pins that they reach the
+    /// light-map parameter block instead of the retired hardcoded `0.0` /
+    /// `false`. Fails on that architecture: a thunderstorm and a drizzle
+    /// produced the same texels, and a strike never flashed.
+    #[test]
+    fn light_texture_params_carry_the_live_thunder_and_sky_flash() {
+        let clear = LightTextureEnv::default();
+        let rain = LightTextureEnv {
+            rain_level: 1.0,
+            ..clear
+        };
+        let storm = LightTextureEnv {
+            rain_level: 1.0,
+            thunder_level: 1.0,
+            ..clear
+        };
+        let clear_params = clear.params();
+        let rain_params = rain.params();
+        let storm_params = storm.params();
+        assert!(
+            storm_params.sky_darken < rain_params.sky_darken,
+            "thunder must darken past rain: {} vs {}",
+            storm_params.sky_darken,
+            rain_params.sky_darken,
+        );
+        // The lane is a pass-through of `getThunderLevel`, not a re-derivation:
+        // the same trio the kernel's `vanilla_sky_darken` owns, bit for bit.
+        assert_eq!(
+            storm_params.sky_darken.to_bits(),
+            crate::lightmap::vanilla_sky_darken(clear.world_time_ticks, 1.0, 1.0).to_bits(),
+        );
+        assert_eq!(
+            clear_params.sky_darken.to_bits(),
+            crate::lightmap::vanilla_sky_darken(clear.world_time_ticks, 0.0, 0.0).to_bits(),
+        );
+        assert!(!clear_params.sky_flash && !rain_params.sky_flash);
+
+        // `getSkyFlashTime() > 0` is the flash gate, sampled as a boolean.
+        let flash = LightTextureEnv {
+            rain_level: 1.0,
+            thunder_level: 1.0,
+            sky_flash_ticks: 3,
+            ..clear
+        }
+        .params();
+        assert!(
+            flash.sky_flash,
+            "a running flash tick counter must reach the table",
+        );
+        assert_eq!(
+            flash.sky_darken.to_bits(),
+            storm_params.sky_darken.to_bits(),
+            "the flash rides its own lane",
+        );
+        assert_ne!(
+            crate::lightmap::lightmap_rgb(&flash, 0, 15),
+            crate::lightmap::lightmap_rgb(&storm_params, 0, 15),
+            "a strike must actually brighten the sky texels",
+        );
+    }
+
     /// The camera-relative terrain decode must keep sub-millimeter world
     /// precision at vanilla's far coordinates: `world_rel` is rebuilt from
     /// an exact i32 section origin minus the camera's integer anchor, and
@@ -24514,6 +25046,144 @@ mod color_space_boundary_tests {
             env_tone_wetness(VisualStylePreset::MeguNatural, f32::NAN),
             0.0
         );
+    }
+
+    /// The invented red damage border is the only non-vanilla channel of
+    /// [`GameplayScreenOverlay`]: `VisualStylePreset::Vanilla` must publish it
+    /// as `0.0` while every vanilla overlay keeps the session's value, so the
+    /// red edge flash can neither draw nor wake the overlay pass on its own.
+    #[test]
+    fn vanilla_preset_drops_only_the_invented_hurt_vignette() {
+        let overlay = GameplayScreenOverlay {
+            hurt_alpha: 0.9,
+            fire_alpha: 0.8,
+            underwater_alpha: 0.7,
+            portal_alpha: 0.6,
+            freezing_alpha: 0.5,
+            pumpkin_alpha: 0.4,
+            vignette_alpha: 0.3,
+            confusion_alpha: 0.2,
+            time_secs: 12.5,
+        };
+        let vanilla = gameplay_overlay_for_style(VisualStylePreset::Vanilla, overlay);
+        assert_eq!(vanilla.hurt_alpha, 0.0, "vanilla has no damage tint");
+        // Everything vanilla actually draws is untouched.
+        assert_eq!(vanilla.fire_alpha, overlay.fire_alpha);
+        assert_eq!(vanilla.underwater_alpha, overlay.underwater_alpha);
+        assert_eq!(vanilla.portal_alpha, overlay.portal_alpha);
+        assert_eq!(vanilla.freezing_alpha, overlay.freezing_alpha);
+        assert_eq!(vanilla.pumpkin_alpha, overlay.pumpkin_alpha);
+        assert_eq!(vanilla.vignette_alpha, overlay.vignette_alpha);
+        assert_eq!(vanilla.confusion_alpha, overlay.confusion_alpha);
+        assert_eq!(vanilla.time_secs, overlay.time_secs);
+
+        // The opt-in preset keeps the invention, and the gate is the only
+        // difference between the two.
+        let natural = gameplay_overlay_for_style(VisualStylePreset::MeguNatural, overlay);
+        assert_eq!(natural.hurt_alpha, 0.9);
+        assert_eq!(natural.fire_alpha, overlay.fire_alpha);
+
+        // A hurt-only frame must not reach the pass under Vanilla: the pass's
+        // own activation predicate stays vanilla, so the gate has to bite
+        // before it.
+        let hurt_only = GameplayScreenOverlay {
+            hurt_alpha: 1.0,
+            ..GameplayScreenOverlay::default()
+        };
+        assert!(crate::world_env_pass::overlay_effects_active(
+            &hurt_only, 0.0
+        ));
+        let gated = gameplay_overlay_for_style(VisualStylePreset::Vanilla, hurt_only);
+        assert!(!crate::world_env_pass::overlay_effects_active(&gated, 0.0));
+        // ...and still reaches it under MeguNatural.
+        let gated_natural = gameplay_overlay_for_style(VisualStylePreset::MeguNatural, hurt_only);
+        assert!(crate::world_env_pass::overlay_effects_active(
+            &gated_natural,
+            0.0
+        ));
+    }
+
+    /// The renderer's published overlay — the exact value
+    /// `encode_gameplay_screen_overlay` hands the pass — must carry the gate,
+    /// and it must follow a preset switch without a second session write.
+    #[test]
+    fn the_vanilla_renderer_publishes_no_hurt_vignette() {
+        use super::{request_gpu_device, GpuRenderer, OFFSCREEN_FORMAT};
+        use megu_client_mesh::RenderBackendPreference;
+        let Ok(ctx) = request_gpu_device(RenderBackendPreference::Auto, None, None) else {
+            crate::renderer::skip_without_gpu("hurt vignette isolation test: no wgpu adapter");
+            return;
+        };
+        let mut renderer = GpuRenderer::new(ctx, OFFSCREEN_FORMAT);
+        // The renderer starts on the vanilla preset.
+        assert_eq!(renderer.visual_style(), VisualStylePreset::Vanilla);
+        renderer.set_gameplay_screen_overlay(GameplayScreenOverlay {
+            hurt_alpha: 1.0,
+            fire_alpha: 0.5,
+            ..GameplayScreenOverlay::default()
+        });
+        let published = renderer.gameplay_screen_overlay();
+        assert_eq!(published.hurt_alpha, 0.0);
+        assert_eq!(published.fire_alpha, 0.5);
+        renderer.set_visual_style(VisualStylePreset::MeguNatural);
+        assert_eq!(renderer.gameplay_screen_overlay().hurt_alpha, 1.0);
+        renderer.set_visual_style(VisualStylePreset::Vanilla);
+        assert_eq!(renderer.gameplay_screen_overlay().hurt_alpha, 0.0);
+    }
+
+    /// `env.atmo.z` is the `FogShape` bit the terrain/cloud fog stages switch
+    /// their distance metric on, so it has to come out of the resolved
+    /// `setupFog` branch — the old literal `1.0` made every medium
+    /// cylindrical. This is a device-free negative control: a hard-wired
+    /// cylinder bit fails the lava/powder-snow/blindness/darkness rows.
+    #[test]
+    fn the_env_ubo_fog_shape_lane_is_derived_per_medium() {
+        use crate::atmosphere::{resolve_vanilla_sky, VanillaAtmosphereInput, VanillaFogOverride};
+
+        let air = resolve_vanilla_sky(VanillaAtmosphereInput::default());
+        assert_eq!(air.fog_shape, VanillaFogShape::Cylindrical);
+        assert_eq!(composite_atmo_lane(air.fog_shape, 0)[2], 1.0);
+        assert_eq!(composite_atmo_lane(air.fog_shape, 0)[3], 0.0);
+
+        for fog_override in [
+            VanillaFogOverride::Lava,
+            VanillaFogOverride::PowderSnow,
+            VanillaFogOverride::Blindness {
+                ticks_remaining: 200,
+            },
+            VanillaFogOverride::Darkness {
+                ticks_remaining: 200,
+            },
+        ] {
+            let state = resolve_vanilla_sky(VanillaAtmosphereInput {
+                fog_override,
+                ..VanillaAtmosphereInput::default()
+            });
+            assert_eq!(
+                state.fog_shape,
+                VanillaFogShape::Spherical,
+                "{fog_override:?}"
+            );
+            assert_eq!(
+                composite_atmo_lane(state.fog_shape, 0)[2],
+                0.0,
+                "{fog_override:?} must publish the spherical bit, not a literal 1.0"
+            );
+        }
+
+        // The Nether's thick fog is spherical too, and the lane still carries
+        // the independent `constantAmbientLight` bit beside it.
+        let nether = resolve_vanilla_sky(VanillaAtmosphereInput {
+            dimension: crate::atmosphere::VanillaDimension::Nether,
+            ..VanillaAtmosphereInput::default()
+        });
+        assert_eq!(nether.fog_shape, VanillaFogShape::Spherical);
+        let lane = composite_atmo_lane(nether.fog_shape, 1);
+        assert_eq!(lane[2], 0.0);
+        assert_eq!(lane[3], 1.0);
+        // `x`/`y` are reserved zero: the vanilla metric has no density lane.
+        assert_eq!(lane[0], 0.0);
+        assert_eq!(lane[1], 0.0);
     }
 
     #[test]

@@ -12889,6 +12889,10 @@ impl LiveSession {
     ) -> GameplayScreenOverlay {
         let overlay = self.hud.screen_overlay;
         GameplayScreenOverlay {
+            // Raw session value: the renderer applies the
+            // `VisualStylePreset` gate (`gameplay_overlay_for_style`) so the
+            // invented red border is `Vanilla`-invisible without this producer
+            // having to know the preset.
             hurt_alpha: overlay.hurt_alpha,
             fire_alpha: overlay.fire_alpha,
             underwater_alpha: overlay.underwater_alpha,
@@ -12935,6 +12939,13 @@ impl LiveSession {
             .map(|stack| crate::recipe_ingest::item_name_for_id(stack.item_id as u32));
         let helmet = head_item.as_deref();
         megu_ui::state::HudScreenOverlay {
+            // The 10-tick `hurt_animation` window, decaying at `1.8/s`. Two
+            // consumers read it: `Gui.renderHearts`' damage blink (vanilla)
+            // and, only in `GameplayScreenOverlay`, the invented red border
+            // the renderer gates out of `VisualStylePreset::Vanilla` (vanilla
+            // has no damage tint). The gate lives at the renderer's overlay
+            // seam on purpose — zeroing it here would also stop the vanilla
+            // heart blink.
             hurt_alpha: self.hurt_flash_alpha,
             fire_alpha: if flags & 0x01 != 0 { 0.75 } else { 0.0 },
             // `ScreenEffectRenderer.renderScreenEffect` gates the water

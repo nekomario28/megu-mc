@@ -259,10 +259,22 @@ pub struct VanillaSkyState {
     /// Vanilla `FogRenderer.setupFog` `(start, end)` in blocks for the
     /// resolved dimension, medium and render distance.
     pub fog_range: (f32, f32),
+    /// The `FogShape` `setupFog` published alongside that range — the metric
+    /// `fog.glsl` measures fragment distance with (`Cylindrical` for ordinary
+    /// air, `Spherical` inside lava, powder snow, the Nether's thick fog, and
+    /// under blindness/darkness). Consumers must read the shape from here
+    /// rather than assume vanilla's terrain cylinder.
+    pub fog_shape: megu_kernel::entity_interp::VanillaFogShape,
     /// The `FogMode.FOG_SKY` `(start, end)` in blocks — the range in force
     /// while `renderSky` draws the sky disc, which is what ramps the dome
     /// from the zenith colour to `fog_rgb` at the horizon.
     pub sky_fog_range: (f32, f32),
+    /// The `FogMode.FOG_SKY` `FogShape`, resolved by the same `setupFog`
+    /// branch. The dome itself draws the metric the WGSL hard-codes
+    /// (`Cylinder`), which is vanilla's sky branch for every medium that
+    /// reaches the dome: the Nether (`thick_fog`), blindness/darkness and
+    /// lava/powder snow all resolve `sky_kind == None` and draw no disc.
+    pub sky_fog_shape: megu_kernel::entity_interp::VanillaFogShape,
     /// `LevelRenderer.renderSky`'s dimension branch for this frame.
     pub sky_kind: VanillaSkyKind,
     /// `ClientLevel.getSkyColor` for this frame, sRGB `0.0..=1.0` — the dome's
@@ -293,6 +305,35 @@ pub fn vanilla_fog_distances(
 
     let kind = vanilla_fog_kind(dimension, fog_override, darkness_blend_factor);
     distances(kind, render_distance_blocks)
+}
+
+/// The `(start, end, shape)` triple of the same `FOG_TERRAIN` call — the
+/// shape-tagged view [`resolve_vanilla_sky`] publishes as
+/// [`VanillaSkyState::fog_range`] / [`VanillaSkyState::fog_shape`].
+pub fn vanilla_fog_params(
+    dimension: VanillaDimension,
+    fog_override: VanillaFogOverride,
+    darkness_blend_factor: f32,
+    render_distance_blocks: f32,
+) -> (f32, f32, megu_kernel::entity_interp::VanillaFogShape) {
+    use megu_kernel::entity_interp::vanilla_fog_params as params;
+
+    let kind = vanilla_fog_kind(dimension, fog_override, darkness_blend_factor);
+    params(kind, render_distance_blocks)
+}
+
+/// The `FOG_SKY` counterpart of [`vanilla_fog_params`] — the range and shape
+/// `LevelRenderer.renderSky` draws the disc under.
+pub fn vanilla_sky_fog_params(
+    dimension: VanillaDimension,
+    fog_override: VanillaFogOverride,
+    darkness_blend_factor: f32,
+    render_distance_blocks: f32,
+) -> (f32, f32, megu_kernel::entity_interp::VanillaFogShape) {
+    use megu_kernel::entity_interp::vanilla_sky_fog_params as params;
+
+    let kind = vanilla_fog_kind(dimension, fog_override, darkness_blend_factor);
+    params(kind, render_distance_blocks)
 }
 
 /// The `VanillaFogKind` `FogRenderer.setupFog` resolves for this
@@ -461,14 +502,22 @@ pub fn resolve_vanilla_sky(input: VanillaAtmosphereInput) -> VanillaSkyState {
     atmosphere = match input.fog_override {
         VanillaFogOverride::None => atmosphere,
         VanillaFogOverride::Underwater { biome_tint, depth_blocks } => atmosphere.underwater_from(biome_tint, depth_blocks),
+        // Both sky-blocking media keep the palette's warm/cold identity, but
+        // the fog colour is the one `FogRenderer.setupColor` writes: the lava
+        // branch stores `d = 0.6f, e = 0.1f, f = 0.0f` (offsets 273..287) and
+        // the powder-snow branch `0.623f, 0.734f, 0.785f` (offsets 304..322,
+        // which it also pushes straight into `RenderSystem.clearColor`). The
+        // retired `(0.6, 0.14, 0.02)` / `(0.78, 0.88, 0.96)` pair was a
+        // hand-mixed saturation of those, i.e. a fog colour vanilla never
+        // writes.
         VanillaFogOverride::Lava => AtmosphereParams {
             sky_zenith_rgb: [0.35, 0.08, 0.015], sky_horizon_rgb: [0.6, 0.14, 0.02],
-            fog_rgb: [0.6, 0.14, 0.02], fog_density: 0.18, depth_tint_rgb: [1.0, 0.3, 0.05],
+            fog_rgb: [0.6, 0.1, 0.0], fog_density: 0.18, depth_tint_rgb: [1.0, 0.3, 0.05],
             depth_tint_strength: 0.65, ambient_rgb: [0.5, 0.16, 0.04], sun_intensity: 0.0,
         },
         VanillaFogOverride::PowderSnow => AtmosphereParams {
             sky_zenith_rgb: [0.72, 0.84, 0.94], sky_horizon_rgb: [0.78, 0.88, 0.96],
-            fog_rgb: [0.78, 0.88, 0.96], fog_density: 0.16, depth_tint_rgb: [0.8, 0.9, 1.0],
+            fog_rgb: [0.623, 0.734, 0.785], fog_density: 0.16, depth_tint_rgb: [0.8, 0.9, 1.0],
             depth_tint_strength: 0.2, ambient_rgb: [0.72, 0.82, 0.94], sun_intensity: 0.2,
         },
         VanillaFogOverride::Blindness { ticks_remaining } => {
@@ -573,27 +622,32 @@ pub fn resolve_vanilla_sky(input: VanillaAtmosphereInput) -> VanillaSkyState {
         ) => VanillaSkyKind::None,
         (VanillaDimension::Overworld, _) => VanillaSkyKind::Normal,
     };
+    let (fog_start, fog_end, fog_shape) = vanilla_fog_params(
+        input.dimension,
+        input.fog_override,
+        input.darkness_blend_factor,
+        input.render_distance_blocks,
+    );
+    let (sky_fog_start, sky_fog_end, sky_fog_shape) = vanilla_sky_fog_params(
+        input.dimension,
+        input.fog_override,
+        input.darkness_blend_factor,
+        input.render_distance_blocks,
+    );
     VanillaSkyState {
         atmosphere, moon_phase: vanilla_moon_phase(input.day), rain_strength: rain,
         snow_strength: snow, lightning_flash: flash, sunrise_glow: horizon, night_strength: night,
-        fog_range: vanilla_fog_distances(
-            input.dimension,
-            input.fog_override,
-            input.darkness_blend_factor,
-            input.render_distance_blocks,
-        ),
+        // One `setupFog` branch resolves both halves of the fog state: the
+        // terrain `(start, end, shape)` and the `FOG_SKY` pair. Resolving the
+        // medium once here keeps the range and the shape from disagreeing.
+        fog_range: (fog_start, fog_end),
+        fog_shape,
         // `FOG_SKY` runs the same `setupFog` table on the raw render
         // distance — the same medium, blindness/darkness factors and
         // Nether thick fog as the terrain range, minus the 32-block floor
         // and with the sky-only branch outputs.
-        sky_fog_range: megu_kernel::entity_interp::vanilla_sky_fog_distances(
-            vanilla_fog_kind(
-                input.dimension,
-                input.fog_override,
-                input.darkness_blend_factor,
-            ),
-            input.render_distance_blocks,
-        ),
+        sky_fog_range: (sky_fog_start, sky_fog_end),
+        sky_fog_shape,
         sky_kind,
         sky_rgb,
         fog_rgb,
@@ -608,12 +662,18 @@ fn sstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 /// `DimensionSpecialEffects.getSunriseColor(float timeOfDay, float partial)`
 /// (`geo.a(FF)[F`, verified against the pinned 1.21.1 bytecode).
 ///
-/// `g = -cos(timeOfDay * TAU)` is the sun's elevation cosine windowed to
-/// `[-0.4, 0.4]` around dawn/dusk; inside it the ramp returns
-/// `(i * 0.3 + 0.7, i² * 0.7 + 0.2, 0.2, alpha²)` with
-/// `i = g / 0.4 * 0.5 + 0.5` and `alpha = 1 - (1 - sin(i * PI)) * 0.99`.
+/// `g = Mth.cos(timeOfDay * TAU) - 0.0f` (offsets 3..12) is the sun's
+/// elevation cosine windowed to `[-0.4, 0.4]` around dawn/dusk; inside it the
+/// ramp returns `(i * 0.3 + 0.7, i² * 0.7 + 0.2, i² * 0 + 0.2, alpha²)` with
+/// `i = (g - (-0.0)) / 0.4 * 0.5 + 0.5` (offsets 34..48) and
+/// `alpha = 1 - (1 - sin(i * PI)) * 0.99` (offsets 50..65), squared at 67..72.
 /// `EndEffects` (`geo$a`) overrides the method to return `null`; the Nether
 /// (`geo$b`) does not, so it inherits this ramp.
+///
+/// The cosine is **not** negated: the window is symmetric, so a mirrored `g`
+/// still passes the membership test, but the ramp index flips to `1 - i` and
+/// paints the dawn/dusk RGB of the opposite shoulder (tick 0 went from
+/// `(0.931, 0.614, 0.2)` to `(0.769, 0.237, 0.2)`).
 fn vanilla_sunrise_color(
     dimension: VanillaDimension,
     time_of_day: f32,
@@ -621,11 +681,14 @@ fn vanilla_sunrise_color(
     if matches!(dimension, VanillaDimension::End) || !time_of_day.is_finite() {
         return None;
     }
-    let g = -(time_of_day * std::f32::consts::TAU).cos();
+    let g = (time_of_day * std::f32::consts::TAU).cos();
     if !(-0.4..=0.4).contains(&g) {
         return None;
     }
-    let i = g * 1.25 + 0.5;
+    // `(g - (-0.0)) / 0.4 * 0.5 + 0.5`, evaluated in that order: the literal
+    // bytecode sequence, so a `g` the window accepts lands on the same ramp
+    // index vanilla does.
+    let i = g / 0.4 * 0.5 + 0.5;
     let mut alpha = 1.0 - (1.0 - (i * std::f32::consts::PI).sin()) * 0.99;
     alpha *= alpha;
     Some([i * 0.3 + 0.7, i * i * 0.7 + 0.2, 0.2, alpha])
@@ -3659,6 +3722,101 @@ mod megu_natural_atmosphere_tests {
         }
     }
 
+    /// `setupFog` publishes a `FogShape` alongside the range, and the branch
+    /// that resolves one resolves the other. This pins the per-medium shape
+    /// the renderer transmits in `env.atmo.z`: ordinary air is vanilla's
+    /// cylinder, and lava, powder snow, the Nether's thick fog, blindness and
+    /// darkness keep the `FOG_SPHERE` seed (`ger$c.<init>` offsets 4-8,
+    /// `fav.a`).
+    #[test]
+    fn fog_shape_is_published_per_medium_with_the_range() {
+        use megu_kernel::entity_interp::VanillaFogShape::{Cylindrical, Spherical};
+
+        let air = resolve_vanilla_sky(VanillaAtmosphereInput::default());
+        // `rd - clamp(rd / 10, 4, 64) .. rd` at the 12-chunk default.
+        assert!(
+            (air.fog_range.0 - 172.8).abs() < 1.0e-3,
+            "{:?}",
+            air.fog_range
+        );
+        assert_eq!(air.fog_range.1, 192.0);
+        assert_eq!(air.fog_shape, Cylindrical);
+        assert_eq!(air.sky_fog_shape, Cylindrical);
+
+        let nether = resolve_vanilla_sky(VanillaAtmosphereInput {
+            dimension: VanillaDimension::Nether,
+            ..VanillaAtmosphereInput::default()
+        });
+        assert_eq!(nether.fog_shape, Spherical, "thick fog keeps the seed");
+        assert_eq!(nether.sky_fog_shape, Spherical);
+
+        for (fog_override, label) in [
+            (VanillaFogOverride::Lava, "lava"),
+            (VanillaFogOverride::PowderSnow, "powder snow"),
+            (
+                VanillaFogOverride::Blindness {
+                    ticks_remaining: 200,
+                },
+                "blindness",
+            ),
+            (
+                VanillaFogOverride::Darkness {
+                    ticks_remaining: 200,
+                },
+                "darkness",
+            ),
+        ] {
+            let state = resolve_vanilla_sky(VanillaAtmosphereInput {
+                fog_override,
+                ..VanillaAtmosphereInput::default()
+            });
+            assert_eq!(state.fog_shape, Spherical, "{label} must stay spherical");
+        }
+
+        // Water is the one medium whose shape depends on the clamp: the
+        // `CYLINDER` write lives inside `if (end > renderDistance)`, so a
+        // view shorter than the `96 * vision * breathing` end is cylindrical
+        // and a longer one is not.
+        let underwater = resolve_vanilla_sky(VanillaAtmosphereInput {
+            fog_override: VanillaFogOverride::Underwater {
+                biome_tint: [0.1, 0.2, 0.3],
+                depth_blocks: 0.0,
+            },
+            render_distance_blocks: 48.0,
+            ..VanillaAtmosphereInput::default()
+        });
+        assert_eq!(underwater.fog_shape, Cylindrical);
+        let deep_view = resolve_vanilla_sky(VanillaAtmosphereInput {
+            fog_override: VanillaFogOverride::Underwater {
+                biome_tint: [0.1, 0.2, 0.3],
+                depth_blocks: 0.0,
+            },
+            render_distance_blocks: 192.0,
+            ..VanillaAtmosphereInput::default()
+        });
+        assert_eq!(deep_view.fog_shape, Spherical);
+
+        // The vocabulary wrapper and the kernel triple agree, and the range a
+        // caller reads through the triple is the published one.
+        for override_value in [
+            VanillaFogOverride::None,
+            VanillaFogOverride::Lava,
+            VanillaFogOverride::PowderSnow,
+            VanillaFogOverride::Underwater {
+                biome_tint: [0.1, 0.2, 0.3],
+                depth_blocks: 0.0,
+            },
+        ] {
+            let (start, end, _shape) =
+                vanilla_fog_params(VanillaDimension::Overworld, override_value, 1.0, 128.0);
+            assert_eq!(
+                (start, end),
+                vanilla_fog_distances(VanillaDimension::Overworld, override_value, 1.0, 128.0),
+                "{override_value:?}"
+            );
+        }
+    }
+
     /// Night used to keep ~`0.83` of its noon magnitude because the palette was
     /// only hue-tinted; vanilla's own daylight weight hands midnight `0.0`, so
     /// the honest reading is a ~14x error. The gain is now anchored to that
@@ -3849,7 +4007,7 @@ mod megu_natural_atmosphere_tests {
     }
 
     /// `DimensionSpecialEffects.getSunriseColor` is a `[-0.4, 0.4]` window on
-    /// `-cos(tod · τ)`: dawn (tick 0) and dusk (tick 12000) sit inside it,
+    /// `cos(tod · τ)`: dawn (tick 0) and dusk (tick 12000) sit inside it,
     /// noon and midnight outside. The End overrides the ramp to `null`;
     /// the Nether inherits the base implementation.
     #[test]
@@ -3868,6 +4026,75 @@ mod megu_natural_atmosphere_tests {
         let dawn = vanilla_time_of_day(0);
         assert_eq!(vanilla_sunrise_color(VanillaDimension::End, dawn), None);
         assert!(vanilla_sunrise_color(VanillaDimension::Nether, dawn).is_some());
+    }
+
+    /// `geo.a(FF)` evaluated the way the bytecode does it: `g = Mth.cos(tod ·
+    /// τ)` (offsets 3..12), `i = (g - (-0.0)) / 0.4 * 0.5 + 0.5` (34..48),
+    /// `(i·0.3 + 0.7, i²·0.7 + 0.2, i²·0 + 0.2, alpha²)` (74..133). Vanilla's
+    /// dawn/dusk therefore paints the bright end of the ramp; the mirrored
+    /// cosine the producer used to run lands on `1 - i` instead, which is the
+    /// negative control asserted below.
+    #[test]
+    fn vanilla_sunrise_ramp_matches_the_bytecode_offsets() {
+        use megu_kernel::vanilla_time_of_day;
+
+        let dawn_tod = vanilla_time_of_day(0);
+        let dawn = vanilla_sunrise_color(VanillaDimension::Overworld, dawn_tod)
+            .expect("tick 0 is inside the dawn window");
+        // Reference evaluation at `tod = 0.78452`: `g = +0.21519`,
+        // `i = 0.76898`, `alpha = 0.44498`.
+        for (channel, expected) in dawn
+            .iter()
+            .zip([0.930_694_7f32, 0.613_933_74, 0.2, 0.444_981_5])
+        {
+            assert!(
+                (channel - expected).abs() < 1.0e-5,
+                "dawn ramp {dawn:?} drifted from the bytecode evaluation",
+            );
+        }
+        // Dusk is the symmetric side of the same cosine window.
+        let dusk = vanilla_sunrise_color(VanillaDimension::Overworld, vanilla_time_of_day(12_000))
+            .expect("tick 12000 is inside the dusk window");
+        for (a, b) in dawn.iter().zip(dusk.iter()) {
+            assert!(
+                (a - b).abs() < 1.0e-5,
+                "dawn {dawn:?} and dusk {dusk:?} are mirror ticks",
+            );
+        }
+        // Negative control: negating the cosine (`g -> -g`, i.e. `i -> 1 - i`)
+        // is the ramp the retired implementation read, and the two colours are
+        // far apart — which is why the window test above could not catch it.
+        assert!(
+            dawn[0] > 0.9 && dawn[1] > 0.6,
+            "dawn is the bright end of the ramp: {dawn:?}",
+        );
+        let mirrored_red = (1.0 - 0.768_98_f32) * 0.3 + 0.7;
+        assert!(
+            (dawn[0] - mirrored_red).abs() > 0.15,
+            "the mirrored ramp index is a different colour: {mirrored_red}",
+        );
+    }
+
+    /// `FogRenderer.setupColor`'s medium overrides: lava stores
+    /// `(0.6f, 0.1f, 0.0f)` (offsets 273..287) and powder snow
+    /// `(0.623f, 0.734f, 0.785f)` (offsets 304..322 — the same triple it hands
+    /// to `RenderSystem.clearColor`). The atmosphere palette publishes those
+    /// constants, not a hand-mixed saturation of them.
+    #[test]
+    fn lava_and_powder_snow_fog_publish_the_setup_color_constants() {
+        for (fog_override, expected) in [
+            (VanillaFogOverride::Lava, [0.6f32, 0.1, 0.0]),
+            (VanillaFogOverride::PowderSnow, [0.623, 0.734, 0.785]),
+        ] {
+            let state = resolve_vanilla_sky(VanillaAtmosphereInput {
+                fog_override,
+                ..VanillaAtmosphereInput::default()
+            });
+            assert_eq!(
+                state.atmosphere.fog_rgb, expected,
+                "{fog_override:?} paints the setupColor fog colour",
+            );
+        }
     }
 
     /// `FogRenderer.setupColor` blends the fog toward the sunrise colour only

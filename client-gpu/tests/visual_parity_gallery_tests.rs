@@ -34,7 +34,7 @@
 use std::path::PathBuf;
 
 use megu_client_gpu::atmosphere::{
-    AtmosphereParams, BiomeAtmosphereBlender, ChunkFadeTracker, VolumetricCaustics,
+    AtmosphereParams, BiomeAtmosphereBlender, CameraFluid, ChunkFadeTracker, VolumetricCaustics,
     VolumetricFrame, VolumetricLightConfig, VolumetricLightPass,
 };
 use megu_client_gpu::gpu_texture::shadow_compare_sampler;
@@ -47,13 +47,16 @@ use megu_client_gpu::post_chain::{
     PostChainInput, PostChainRuntime, PostChainSpec, ProgramSpec, VANILLA_ENTITY_OUTLINE_POST_JSON,
 };
 use megu_client_gpu::renderer::{
-    gpu_device_for_test, write_rgba_png, ComposedFrame, GpuRenderer, OFFSCREEN_FORMAT,
+    gpu_device_for_test, write_rgba_png, CapturedFrame, ComposedFrame, GpuRenderer,
+    OFFSCREEN_FORMAT,
 };
 use megu_client_gpu::subworld_render::SubWorldRenderBank;
 use megu_client_gpu::vanilla_world_assets::VanillaWorldAssets;
 use megu_client_gpu::{aligned_copy_bytes_per_row, build_demo_scene, Camera};
 use megu_client_mesh::RenderBackendPreference;
-use megu_ui::draw::rasterize_draw_list;
+use megu_core::rev::{UiLayer, UiLayerBus};
+use megu_ui::draw::{GuiSpriteAtlas, ItemIconAtlas, UiDrawList};
+use megu_ui::retained_cache::UiRetainedCache;
 use megu_ui::state::{HudState, Screen, UiState, VisualStylePreset};
 use wgpu::TextureFormat;
 
@@ -77,6 +80,20 @@ fn dump_gallery(name: &str, width: u32, height: u32, rgba: &[u8]) {
     write_rgba_png(&path, width, height, rgba)
         .unwrap_or_else(|error| panic!("MEGU_DUMP_GALLERY write of {name} failed: {error}"));
     eprintln!("gallery dump: {}", path.display());
+}
+
+/// Write the `<stem>.meta.json` sidecar `tools/pixel_parity.py` requires next
+/// to a dumped frame: the pixels alone are not evidence unless the adapter,
+/// shader variant and camera that produced them travel with them.
+fn dump_gallery_meta(name: &str, frame: &CapturedFrame) {
+    let Some(dir) = gallery_dir() else {
+        return;
+    };
+    let path = dir.join(name).with_extension("meta.json");
+    let json = frame.meta.to_json(name);
+    std::fs::write(&path, json)
+        .unwrap_or_else(|error| panic!("MEGU_DUMP_GALLERY meta write of {name} failed: {error}"));
+    eprintln!("gallery meta: {}", path.display());
 }
 
 // ---------------------------------------------------------------------------
@@ -454,11 +471,16 @@ fn upload_depth_f32(
     pass.draw(0..3, 0..1);
 }
 
+/// A composed frame for the world-only galleries.
+///
+/// `ui_rgba` is deliberately not a parameter: fixture 01 drives the
+/// production UI path instead ([`upload_retained_ui`] →
+/// `GpuRenderer::capture_frame_view`), so no gallery frame can regress to the
+/// CPU-raster `update_ui_framebuffer` upload that cannot draw sprites.
 fn composed_frame<'a>(
     bank: &'a mut SubWorldRenderBank,
     atmosphere: &'a BiomeAtmosphereBlender,
     fades: &'a ChunkFadeTracker,
-    ui_rgba: Option<&'a [u8]>,
     world_time_ticks: u64,
 ) -> ComposedFrame<'a> {
     ComposedFrame {
@@ -466,10 +488,93 @@ fn composed_frame<'a>(
         lights: &[],
         atmosphere,
         chunk_fades: fades,
-        ui_rgba,
+        ui_rgba: None,
         world_revision: 1,
         world_time_ticks,
     }
+}
+
+/// Upload one `UiState` draw list through the production retained-UI seam:
+/// `UiRetainedCache::begin_frame` → `update_layer` → `composite` →
+/// `GpuRenderer::update_ui_mesh_parts`.
+///
+/// `window::upload_retained_ui` runs exactly this pair on every displayed
+/// frame, and `record_ui_overlay` draws the result as tessellated quads. The
+/// legacy `update_ui_framebuffer` seam this gallery used before took a CPU
+/// raster of the draw list, which cannot draw sprites at all (`megu_ui::draw`
+/// has no `UiCommand::Sprite` rasterizer), so a frame produced through it
+/// proved nothing about the GUI the window shows.
+///
+/// Returns the uploaded index count: `0` means the tessellator produced no
+/// geometry, and the caller must fail instead of dumping a world-only frame.
+fn upload_retained_ui(
+    renderer: &mut GpuRenderer,
+    cache: &mut UiRetainedCache,
+    bus: &mut UiLayerBus,
+    list: &UiDrawList,
+    width: u32,
+    height: u32,
+) -> usize {
+    // `window::build_screen_ui` funnels the whole vanilla screen/HUD command
+    // stream into the `Screen` layer; the other six layers stay empty for a
+    // HUD-only frame.
+    let layer = UiLayer::Screen;
+    layer.bump(bus);
+    let dirty = cache.begin_frame(bus);
+    assert!(
+        dirty.contains(layer.index()),
+        "retained UI layer was not dirty after its bus bump"
+    );
+    cache.update_layer(
+        layer,
+        list,
+        width,
+        height,
+        &ItemIconAtlas::default(),
+        &GuiSpriteAtlas::default(),
+    );
+    let (vertices, indices) = cache.composite();
+    let index_count = indices.len();
+    assert!(
+        index_count > 0 && index_count % 6 == 0,
+        "retained UI tessellation must emit whole quads (2 triangles = 6 indices), got {index_count}"
+    );
+    renderer.update_ui_mesh_parts(width, height, vertices, indices);
+    cache.mark_uploaded();
+    index_count
+}
+
+/// Keys `tools/pixel_parity.py` requires before it will trust a frame; a
+/// sidecar that loses one must fail the gallery, not silently degrade the
+/// gate to a pixel-only comparison.
+const PIXEL_PARITY_META_KEYS: [&str; 10] = [
+    "schema",
+    "frame",
+    "width",
+    "height",
+    "preset",
+    "adapter",
+    "shader_f16",
+    "subgroup_ops",
+    "render_scale_percent",
+    "rgba_sha256",
+];
+
+fn assert_meta_sidecar_complete(frame: &CapturedFrame, name: &str) {
+    let json = frame.meta.to_json(name);
+    for key in PIXEL_PARITY_META_KEYS {
+        assert!(
+            json.contains(&format!("\"{key}\":")),
+            "frame.meta.json for {name} is missing {key}: {json}"
+        );
+    }
+    assert_eq!(frame.meta.width, frame.width);
+    assert_eq!(frame.meta.height, frame.height);
+    assert_eq!(
+        frame.meta.rgba_sha256.len(),
+        64,
+        "capture metadata must carry a SHA-256 of its own pixels"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -487,6 +592,22 @@ fn gallery_01_vanilla_title_and_hud_gui() {
         .upload_scene(&build_demo_scene([8.0, 16.0, 26.0]))
         .unwrap();
     renderer.upload_world_env_assets(&VanillaWorldAssets::fallback());
+    // Pin the frame's determinism inputs through the live wiring, not through
+    // constants: the window's frame clock is *derived* from the sun vector
+    // (`live_day_time_ticks`), so a noon sun is what makes the resolved sky,
+    // the world clock and the shadow cascade all read 6000.
+    renderer.set_visual_style(VisualStylePreset::Vanilla);
+    renderer.set_world_env_frame(
+        0,
+        0.0,
+        0.0,
+        0,
+        CameraFluid::None,
+        false,
+        0,
+        [0.0, 1.0, 0.0],
+        0.0,
+    );
 
     let camera = Camera {
         position: [8.0, 16.0, 26.0],
@@ -494,28 +615,36 @@ fn gallery_01_vanilla_title_and_hud_gui() {
         pitch_deg: -12.0,
         ..Camera::default()
     };
-    let mut bank = SubWorldRenderBank::new();
     let atmosphere = BiomeAtmosphereBlender::new(AtmosphereParams::default());
+    // An empty tracker is the settled state (`tick` is the only clock), so
+    // every chunk renders fully opaque and no frame depends on wall time.
     let fades = ChunkFadeTracker::new();
+    let mut retained = UiRetainedCache::new();
+    let mut bus = UiLayerBus::new();
 
     // Title screen (Screen::Title is the UiState default).
     let mut ui = UiState::new();
     assert_eq!(ui.screen, Screen::Title);
-    let ui_rgba = rasterize_draw_list(w, h, &ui.render(w, h));
+    let list = ui.render(w, h);
+    let title_quads = upload_retained_ui(&mut renderer, &mut retained, &mut bus, &list, w, h);
+    assert!(title_quads > 0, "title UI tessellated no GPU quad geometry");
+    let quads_before = renderer.ui_gpu_quad_frames;
     let title = renderer
-        .render_offscreen_composed_frame(
-            w,
-            h,
-            &camera,
-            &mut composed_frame(
-                &mut bank,
-                &atmosphere,
-                &fades,
-                Some(ui_rgba.as_slice()),
-                6000,
-            ),
-        )
-        .expect("title composed frame");
+        .capture_frame_view(w, h, &camera, &atmosphere, &fades, 6_000, &[], 0.0)
+        .expect("title capture frame");
+    assert!(
+        renderer.ui_gpu_quad_frames > quads_before,
+        "capture never drew the tessellated UI overlay"
+    );
+    assert_eq!(
+        renderer.ui_cpu_raster_uploads, 0,
+        "capture used the CPU-raster UI seam instead of the quad overlay"
+    );
+    assert_eq!(title.meta.preset, VisualStylePreset::Vanilla);
+    assert_meta_sidecar_complete(&title, "01_vanilla_gui.png");
+    dump_gallery("01_vanilla_gui.png", w, h, &title.rgba);
+    dump_gallery_meta("01_vanilla_gui.png", &title);
+    let title = title.rgba;
     assert_eq!(title.len(), (w * h * 4) as usize);
     assert!(
         title.as_chunks::<4>().0.iter().all(|px| px[3] == 255),
@@ -537,32 +666,31 @@ fn gallery_01_vanilla_title_and_hud_gui() {
         edges > 200,
         "title GUI has no crisp widget/text edges: {edges}"
     );
-    dump_gallery("01_vanilla_gui.png", w, h, &title);
 
     // Populated in-game HUD over the demo world at noon.
     let mut ui = UiState::new();
     ui.screen = Screen::InGameHud;
     ui.hud = HudState::demo();
-    let ui_rgba = rasterize_draw_list(w, h, &ui.render(w, h));
+    let list = ui.render(w, h);
+    let hud_quads = upload_retained_ui(&mut renderer, &mut retained, &mut bus, &list, w, h);
+    assert!(hud_quads > 0, "HUD UI tessellated no GPU quad geometry");
+    let quads_before = renderer.ui_gpu_quad_frames;
     let hud = renderer
-        .render_offscreen_composed_frame(
-            w,
-            h,
-            &camera,
-            &mut composed_frame(
-                &mut bank,
-                &atmosphere,
-                &fades,
-                Some(ui_rgba.as_slice()),
-                6000,
-            ),
-        )
-        .expect("HUD composed frame");
-    assert_eq!(hud.len(), (w * h * 4) as usize);
-    // The HUD framebuffer itself must carry readable content: chat/actionbar
-    // text and hotbar widgets rasterize to non-transparent pixels.
-    let ui_opaque = count_matching(&ui_rgba, |px| px[3] > 0);
-    assert!(ui_opaque > 2_000, "HUD draw list rasterized nearly empty");
+        .capture_frame_view(w, h, &camera, &atmosphere, &fades, 6_000, &[], 0.0)
+        .expect("HUD capture frame");
+    assert!(
+        renderer.ui_gpu_quad_frames > quads_before,
+        "HUD capture never drew the tessellated UI overlay"
+    );
+    assert_eq!(
+        renderer.ui_cpu_raster_uploads, 0,
+        "HUD capture used the CPU-raster UI seam instead of the quad overlay"
+    );
+    assert_meta_sidecar_complete(&hud, "01_vanilla_hud.png");
+    assert_eq!(hud.rgba.len(), (w * h * 4) as usize);
+    dump_gallery("01_vanilla_hud.png", w, h, &hud.rgba);
+    dump_gallery_meta("01_vanilla_hud.png", &hud);
+    let hud = hud.rgba;
     let hud_bright = count_matching(&hud, |px| luma8(px) > 200.0);
     let hud_dark = count_matching(&hud, |px| luma8(px) < 50.0);
     assert!(
@@ -587,7 +715,6 @@ fn gallery_01_vanilla_title_and_hud_gui() {
         strip_var > 200.0,
         "HUD bottom strip (hotbar/vitals) is flat: var={strip_var}"
     );
-    dump_gallery("01_vanilla_hud.png", w, h, &hud);
 }
 
 // ---------------------------------------------------------------------------
@@ -621,7 +748,7 @@ fn gallery_02_vanilla_day_vs_night_world() {
                 w,
                 h,
                 &camera,
-                &mut composed_frame(&mut bank, &atmosphere, &fades, None, ticks),
+                &mut composed_frame(&mut bank, &atmosphere, &fades, ticks),
             )
             .expect("world composed frame")
     };

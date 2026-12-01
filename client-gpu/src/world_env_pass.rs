@@ -43,14 +43,63 @@ const END_FACE_COUNT: usize = 6;
 const CLOUD_QUAD_COUNT: usize = 1;
 pub(crate) const VANILLA_CLOUD_HEIGHT: f32 = 192.33;
 const CLOUD_EXTENT: f32 = 512.0;
-const PRECIPITATION_CURTAIN_COUNT: usize = 12;
+/// Vanilla `LevelRenderer.renderSnowAndRain` half-window in chunks when
+/// `Minecraft.useFancyGraphics()` is on: `l = 10` → `21 × 21` columns.
+///
+/// Bytecode (`gex.a(Lgey;FDDD)V`, pinned 1.21.1 client jar, offsets 71-82).
+pub const PRECIPITATION_COLUMN_RADIUS_FANCY: i32 = 10;
+/// Vanilla column half-window with Fast graphics: `l = 5` → `11 × 11` columns.
+pub const PRECIPITATION_COLUMN_RADIUS_FAST: i32 = 5;
+/// Edge length of the largest Vanilla column window (`2 * l + 1`).
+const PRECIPITATION_COLUMN_WINDOW_EDGE: i32 = 2 * PRECIPITATION_COLUMN_RADIUS_FANCY + 1;
+/// One quad slot per column of the largest Vanilla window (`21 × 21 = 441`).
+/// Vanilla emits at most one quad per column, and only for `Rain`/`Snow`
+/// columns that are not fully occluded.
+pub const PRECIPITATION_COLUMN_QUAD_CAPACITY: usize =
+    (PRECIPITATION_COLUMN_WINDOW_EDGE * PRECIPITATION_COLUMN_WINDOW_EDGE) as usize;
+
+/// Vanilla's game clock runs 20 ticks per second.
+const VANILLA_TICKS_PER_SECOND: f32 = 20.0;
+// The constants below are the *formula* constants of
+// `LevelRenderer.renderSnowAndRain`, read from the pinned 1.21.1 bytecode (each
+// one cites its `gex.a` offset). They are algorithm, not content: no block, item,
+// biome or asset list is encoded here, and the per-column facts they operate on
+// arrive as data through [`PrecipitationColumn`]. Extractor debt: lane A5 owns
+// `tools/vanilla_graphics_facts.py` → `assets/vanilla_graphics_facts_1211.json`,
+// which must start emitting this `renderSnowAndRain` window/streak block so these
+// literals can be loaded with provenance instead of restated.
+/// Vanilla rain streak base length: `3.0f + random.nextFloat()`
+/// (`gex.a` offset 475-486).
+const VANILLA_RAIN_STREAK_BASE: f32 = 3.0;
+/// Vanilla rain streak scroll scale: `-((ticks & 131071) + phase + partial)
+/// / 32.0f * streak`, wrapped with `% 32.0f` (`gex.a` offsets 488-512).
+const VANILLA_RAIN_SCROLL_SCALE: f32 = 32.0;
+/// Vanilla snow scroll scale: `-((ticks & 511) + partial) / 512.0f`
+/// (`gex.a` offsets 944-958).
+const VANILLA_SNOW_SCROLL_SCALE: f32 = 512.0;
+/// Vanilla per-column texture-V scale: `(float)y * 0.25f` (`gex.a` offsets
+/// 639-645 and 1187-1193).
+const VANILLA_PRECIPITATION_UV_SCALE: f32 = 0.25;
+/// Vanilla rain distance falloff: `0.5f + (1 - f * f) * 0.5f`
+/// (`gex.a` offsets 558-575).
+const VANILLA_RAIN_DISTANCE_ALPHA_SCALE: f32 = 0.5;
+/// Vanilla snow distance falloff: `0.5f + (1 - f * f) * 0.3f`
+/// (`gex.a` offsets 1060-1077).
+const VANILLA_SNOW_DISTANCE_ALPHA_SCALE: f32 = 0.3;
+/// `ticks & 131071` in the rain scroll phase (`gex.a` offset 426-434).
+const VANILLA_RAIN_TICK_MASK: i32 = (1 << 17) - 1;
+/// `ticks & 511` in the snow scroll phase (`gex.a` offset 944-951).
+const VANILLA_SNOW_TICK_MASK: i32 = (1 << 9) - 1;
+/// `(...) & 255` in the rain streak phase (`gex.a` offset 469-473).
+const VANILLA_RAIN_PHASE_MASK: i32 = 255;
+
 const CELESTIAL_QUAD_COUNT: usize = 2;
 /// Vanilla's horizon fan is 16 triangles: one quad slot per segment, the
 /// second triangle of each slot degenerate.
 const SUNRISE_QUAD_COUNT: usize = SUNRISE_FAN_SEGMENTS;
 const TOTAL_QUAD_COUNT: usize = END_FACE_COUNT
     + CLOUD_QUAD_COUNT
-    + PRECIPITATION_CURTAIN_COUNT
+    + PRECIPITATION_COLUMN_QUAD_CAPACITY
     + CELESTIAL_QUAD_COUNT
     + SUNRISE_QUAD_COUNT;
 const TOTAL_VERTEX_COUNT: usize = TOTAL_QUAD_COUNT * 4;
@@ -113,12 +162,16 @@ struct VertexOutput {
     @location(1) alpha: f32,
     @location(3) world_position: vec3<f32>,
     @location(2) @interpolate(flat) texture_index: u32,
+    // Precipitation columns carry the lightmap sample of their own column;
+    // every other primitive carries white.
+    @location(4) tint: vec3<f32>,
 };
 
 @vertex
 fn vs_main(
     @location(0) position: vec4<f32>,
     @location(1) data: vec4<f32>,
+    @location(2) tint: vec4<f32>,
 ) -> VertexOutput {
     var out: VertexOutput;
     let texture_index = u32(round(data.z));
@@ -139,6 +192,7 @@ fn vs_main(
     out.uv = data.xy;
     out.alpha = clamp(data.w, 0.0, 1.0);
     out.texture_index = texture_index;
+    out.tint = tint.rgb;
     return out;
 }
 
@@ -180,7 +234,9 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
         // The sunrise/sunset horizon fan: white, alpha per vertex.
         color = vec4<f32>(1.0, 1.0, 1.0, 1.0);
     }
-    return vec4<f32>(color.rgb, clamp(color.a * opacity, 0.0, 1.0));
+    // `color.rgb` is the sprite colour; `input.tint` is the per-vertex light
+    // tint (vanilla samples the lightmap with `.light(pos)` on every vertex).
+    return vec4<f32>(color.rgb * input.tint, clamp(color.a * opacity, 0.0, 1.0));
 }
 "#;
 
@@ -393,14 +449,20 @@ struct OverlayUniform {
 struct WeatherVertex {
     position: [f32; 4],
     data: [f32; 4],
+    /// Per-vertex linear light tint. Vanilla's particle shader samples the
+    /// lightmap with the per-vertex `.light(...)` value; the only primitive
+    /// that varies it is the precipitation column, which carries its column's
+    /// lightmap sample from [`PrecipitationColumn::light_rgb`].
+    tint: [f32; 4],
 }
 
 const ZERO_VERTEX: WeatherVertex = WeatherVertex {
     position: [0.0; 4],
     data: [0.0; 4],
+    tint: [1.0; 4],
 };
 
-const WEATHER_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 2] = [
+const WEATHER_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 3] = [
     wgpu::VertexAttribute {
         format: wgpu::VertexFormat::Float32x4,
         offset: 0,
@@ -410,6 +472,11 @@ const WEATHER_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 2] = [
         format: wgpu::VertexFormat::Float32x4,
         offset: 16,
         shader_location: 1,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x4,
+        offset: 32,
+        shader_location: 2,
     },
 ];
 
@@ -459,6 +526,12 @@ pub struct CelestialWeatherDrawStats {
     pub alpha_quads: u32,
     pub additive_quads: u32,
     pub written_vertices: u32,
+    /// Precipitation column quads, `rain` + `snow`.
+    pub precipitation_quads: u32,
+    /// Columns that emitted a rain quad.
+    pub rain_quads: u32,
+    /// Columns that emitted a snow quad.
+    pub snow_quads: u32,
 }
 
 /// Normalized UV rectangle for one cell of Vanilla's 4×2 moon phase sheet.
@@ -471,8 +544,14 @@ pub fn end_sky_enabled(dimension_kind: u32) -> bool {
     dimension_kind == DIMENSION_KIND_END
 }
 
-/// Scrolling UV offset for precipitation curtains. Rain has a fast vertical
-/// scroll; snow drifts gently in both axes. The result is wrapped to `0..1`.
+/// Scrolling UV offset for the auxiliary precipitation sheet.
+///
+/// This is **not** the vanilla `LevelRenderer.renderSnowAndRain` scroll: that
+/// one is per column and derived from the column seed (see
+/// [`write_precipitation_columns`]). The helper is kept for callers that need a
+/// plain wrapped scroll offset; it plays no part in the vanilla weather path.
+/// Rain has a fast vertical scroll; snow drifts gently in both axes. The result
+/// is wrapped to `0..1`.
 pub fn precipitation_scroll(time_secs: f32, snowy: bool) -> [f32; 2] {
     let t = finite_or_zero(time_secs).max(0.0);
     if snowy {
@@ -792,6 +871,30 @@ fn write_quad(
     texture_index: f32,
     alpha: f32,
 ) {
+    write_quad_tinted(
+        vertices,
+        quad_cursor,
+        corners,
+        uvs,
+        texture_index,
+        alpha,
+        [1.0, 1.0, 1.0],
+    );
+}
+
+/// [`write_quad`] with an explicit per-vertex light tint. Used by the
+/// precipitation columns, whose light is a per-column fact rather than a
+/// constant.
+fn write_quad_tinted(
+    vertices: &mut [WeatherVertex; TOTAL_VERTEX_COUNT],
+    quad_cursor: &mut usize,
+    corners: [[f32; 3]; 4],
+    uvs: [[f32; 2]; 4],
+    texture_index: f32,
+    alpha: f32,
+    tint: [f32; 3],
+) {
+    let tint = clean_vec3(tint, [1.0, 1.0, 1.0]);
     debug_assert!(*quad_cursor < TOTAL_QUAD_COUNT);
     let base = *quad_cursor * 4;
     for corner in 0..4 {
@@ -807,6 +910,12 @@ fn write_quad(
                 uvs[corner][1],
                 texture_index,
                 clean_alpha(alpha),
+            ],
+            tint: [
+                tint[0].clamp(0.0, 4.0),
+                tint[1].clamp(0.0, 4.0),
+                tint[2].clamp(0.0, 4.0),
+                1.0,
             ],
         };
     }
@@ -1022,13 +1131,9 @@ fn build_star_vertices() -> Vec<WeatherVertex> {
         ];
         for index in [0usize, 1, 2, 0, 2, 3] {
             vertices.push(WeatherVertex {
-                position: [
-                    quad[index][0],
-                    quad[index][1],
-                    quad[index][2],
-                    1.0,
-                ],
+                position: [quad[index][0], quad[index][1], quad[index][2], 1.0],
                 data: [0.0, 0.0, TEXTURE_STAR, 1.0],
+                tint: [1.0; 4],
             });
         }
     }
@@ -1120,6 +1225,7 @@ fn write_sunrise_sunset_fan(
                     1.0,
                 ],
                 data: [0.0, 0.0, TEXTURE_SUNRISE, alphas[corner]],
+                tint: [1.0; 4],
             };
         }
         *quad_cursor += 1;
@@ -1174,72 +1280,422 @@ fn write_cloud_deck(
     );
 }
 
-fn write_precipitation_curtains(
+/// Vanilla `Biome.Precipitation` for one precipitation column.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColumnPrecipitation {
+    /// `!biome.hasPrecipitation()` or `biome.getPrecipitationAt(pos) == NONE`
+    /// (desert, savanna, badlands, nether and end biomes all report `NONE`).
+    #[default]
+    None,
+    Rain,
+    Snow,
+}
+
+/// Per-column precipitation facts for one frame.
+///
+/// Vanilla's `LevelRenderer.renderSnowAndRain` reads these from the client
+/// level (`level.getHeight(Heightmap.Types.MOTION_BLOCKING, x, z)`,
+/// `biome.getPrecipitationAt(...)`, `getLightColor(level, pos)`). Level storage
+/// is not owned by this crate, so the renderer supplies them per column through
+/// [`TexturedCelestialWeatherPass::encode_with_columns`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PrecipitationColumn {
+    /// Column X (the integer block column, not the camera-relative index).
+    pub x: i32,
+    /// Column Z.
+    pub z: i32,
+    /// `level.getHeight(MOTION_BLOCKING, x, z)`: the first non-passable
+    /// surface. Vanilla clamps the column's bottom onto it, which is what stops
+    /// rain/snow from falling through roofs and overhangs.
+    pub surface_y: i32,
+    /// The column's precipitation at `(x, max(surface_y, floor(camY)), z)`.
+    pub kind: ColumnPrecipitation,
+    /// Linear lightmap tint at `(x, max(surface_y, floor(camY)), z)` — vanilla's
+    /// `getLightColor(level, pos)` sample for this column. `[1.0; 3]` is full
+    /// daylight; a cave or night column is correspondingly dark.
+    pub light_rgb: [f32; 3],
+}
+
+/// Quad counts written by [`write_precipitation_columns`], split by kind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PrecipitationQuadCounts {
+    /// Columns that emitted a rain quad.
+    pub rain: u32,
+    /// Columns that emitted a snow quad.
+    pub snow: u32,
+}
+
+impl PrecipitationQuadCounts {
+    /// Quads emitted by both kinds together.
+    pub fn total(&self) -> u32 {
+        self.rain + self.snow
+    }
+}
+
+/// Vanilla's precipitation animation clock, `(float)this.ticks + partialTick`.
+#[derive(Clone, Copy, Debug)]
+struct PrecipitationTickClock {
+    /// Whole ticks (`LevelRenderer.ticks`).
+    whole: i32,
+    /// Sub-tick remainder (`partialTick`).
+    partial: f32,
+    /// `(float)whole + partial`, vanilla's `f1`.
+    continuous: f32,
+}
+
+fn precipitation_tick_clock(frame: &CelestialWeatherFrame) -> PrecipitationTickClock {
+    // Megu transports the animation clock as `time_secs`; vanilla's `ticks` is
+    // the 20 Hz game clock derived from it, and the fractional remainder is the
+    // `partialTick` that vanilla receives from `renderLevel`.
+    let ticks = (finite_or_zero(frame.time_secs) * VANILLA_TICKS_PER_SECOND).max(0.0);
+    let whole = ticks.floor();
+    let whole_i32 = (whole as i64).clamp(0, i64::from(i32::MAX)) as i32;
+    let partial = (ticks - whole).clamp(0.0, 1.0);
+    PrecipitationTickClock {
+        whole: whole_i32,
+        partial,
+        continuous: whole + partial,
+    }
+}
+
+/// `java.util.Random`'s 48-bit LCG — the generator behind vanilla's
+/// `RandomSource.create(long)` (`LegacyRandomSource`).
+///
+/// `LevelRenderer.renderSnowAndRain` seeds one generator per column and uses it
+/// for the rain streak length (`nextFloat`, `gex.a` offsets 317-486) and the
+/// snow drift phase (`nextDouble`/`nextGaussian`, offsets 961-1014). The
+/// algorithm is `java.util.Random`'s, which is a documented generator, not game
+/// content.
+struct PrecipitationRandom {
+    seed: u64,
+    cached_gaussian: f64,
+    has_cached_gaussian: bool,
+}
+
+const JAVA_RANDOM_MASK: u64 = (1 << 48) - 1;
+const JAVA_RANDOM_MULTIPLIER: u64 = 0x0005_deec_e66d;
+const JAVA_RANDOM_ADDEND: u64 = 0x0b;
+/// `java.util.Random`'s `DOUBLE_UNIT` (`0x1.0p-53`).
+const JAVA_RANDOM_DOUBLE_UNIT: f64 = 1.0 / 9_007_199_254_740_992.0;
+
+impl PrecipitationRandom {
+    /// `RandomSource.create(long)`: `new Random(seed)`, which scrambles the
+    /// seed with the LCG multiplier.
+    fn new(seed: i64) -> Self {
+        Self {
+            seed: ((seed as u64) ^ JAVA_RANDOM_MULTIPLIER) & JAVA_RANDOM_MASK,
+            cached_gaussian: 0.0,
+            has_cached_gaussian: false,
+        }
+    }
+
+    fn next_bits(&mut self, bits: u32) -> i32 {
+        self.seed = self
+            .seed
+            .wrapping_mul(JAVA_RANDOM_MULTIPLIER)
+            .wrapping_add(JAVA_RANDOM_ADDEND)
+            & JAVA_RANDOM_MASK;
+        (self.seed >> (48 - bits)) as i32
+    }
+
+    fn next_float(&mut self) -> f32 {
+        self.next_bits(24) as f32 / 16_777_216.0
+    }
+
+    fn next_double(&mut self) -> f64 {
+        let high = i64::from(self.next_bits(26)) << 27;
+        let low = i64::from(self.next_bits(27));
+        (high + low) as f64 * JAVA_RANDOM_DOUBLE_UNIT
+    }
+
+    /// `Random.nextGaussian()`: Box-Muller with `java.util.Random`'s cached
+    /// second variate.
+    fn next_gaussian(&mut self) -> f64 {
+        if self.has_cached_gaussian {
+            self.has_cached_gaussian = false;
+            return self.cached_gaussian;
+        }
+        loop {
+            let v1 = 2.0 * self.next_double() - 1.0;
+            let v2 = 2.0 * self.next_double() - 1.0;
+            let s = v1 * v1 + v2 * v2;
+            if s < 1.0 && s != 0.0 {
+                let multiplier = (-2.0 * s.ln() / s).sqrt();
+                self.cached_gaussian = v2 * multiplier;
+                self.has_cached_gaussian = true;
+                return v1 * multiplier;
+            }
+        }
+    }
+}
+
+/// Vanilla's per-column generator seed (`gex.a` offsets 317-354):
+/// `(x * x * 3121 + x * 45238971) ^ (z * z * 418711 + z * 13761)` in wrapping
+/// `int` arithmetic, sign-extended into the `long` handed to
+/// `RandomSource.create(long)`.
+fn precipitation_column_seed(x: i32, z: i32) -> i64 {
+    let x_term = x
+        .wrapping_mul(x)
+        .wrapping_mul(3121)
+        .wrapping_add(x.wrapping_mul(45_238_971));
+    let z_term = z
+        .wrapping_mul(z)
+        .wrapping_mul(418_711)
+        .wrapping_add(z.wrapping_mul(13_761));
+    i64::from(x_term ^ z_term)
+}
+
+/// Vanilla's per-column streak phase (`gex.a` offsets 426-473): the same
+/// expression *added* instead of XORed, masked to eight bits.
+fn precipitation_column_phase(x: i32, z: i32) -> i32 {
+    let value = x
+        .wrapping_mul(x)
+        .wrapping_mul(3121)
+        .wrapping_add(x.wrapping_mul(45_238_971))
+        .wrapping_add(z.wrapping_mul(z).wrapping_mul(418_711))
+        .wrapping_add(z.wrapping_mul(13_761));
+    value & VANILLA_RAIN_PHASE_MASK
+}
+
+/// Vanilla `LevelRenderer.renderSnowAndRain` column geometry.
+///
+/// Reproduces `gex.a(Lgey;FDDD)V` from the pinned 1.21.1 client jar:
+///
+/// * `l = Minecraft.useFancyGraphics() ? 10 : 5` (offsets 71-82), then
+///   `for (z = floor(camZ) - l; z <= floor(camZ) + l; z++)`
+///   `for (x = floor(camX) - l; x <= floor(camX) + l; x++)` (offsets 119-147).
+/// * The per-column diagonal basis is the `rainSizeX`/`rainSizeZ` table built in
+///   `gex.<init>` (offsets 237-320):
+///   `rainSizeX[(dz + 16) * 32 + dx + 16] = -dz / len`,
+///   `rainSizeZ[...] = dx / len`, `len = Mth.sqrt(dx * dx + dz * dz)`, both
+///   read back and halved at offsets 175-201. The quad is therefore one block
+///   wide, perpendicular to the camera-to-column direction.
+/// * `j2 = max(floor(camY) - l, surface)`, `k2 = max(floor(camY) + l, surface)`
+///   (offsets 259-293); the column is skipped when `j2 == k2` (offsets
+///   310-314), which is the "player is under a roof / the column is fully
+///   buried" case.
+/// * `l2 = max(surface, floor(camY))` (offsets 295-308) is the height vanilla
+///   samples the column's light at.
+/// * Rain: streak `3.0f + nextFloat()` and UV scroll
+///   `-((ticks & 131071) + phase + partial) / 32.0f * streak`, `% 32.0f`
+///   (offsets 475-512); alpha `(0.5f + (1 - f * f) * 0.5f) * rainLevel`
+///   (offsets 537-575); UVs `(0, yBottom * 0.25f + scroll)` /
+///   `(1, yTop * 0.25f + scroll)` (offsets 599-890).
+/// * Snow: scroll `-((ticks & 511) + partial) / 512.0f` plus the
+///   `nextDouble()`/`nextGaussian()` drift offsets (offsets 944-1014); alpha
+///   `(0.5f + (1 - f * f) * 0.3f) * rainLevel` (offsets 1039-1077).
+///
+/// `column` is called once per column of the window, in vanilla's own loop order
+/// (Z outer, X inner), so a caller can answer from a chunk heightmap without
+/// allocating.
+pub fn write_precipitation_columns<F>(
     vertices: &mut [WeatherVertex; TOTAL_VERTEX_COUNT],
     quad_cursor: &mut usize,
     frame: &CelestialWeatherFrame,
-) {
-    let intensity = clean_alpha(frame.rain_level);
-    if intensity <= 0.01 {
-        return;
+    radius: i32,
+    column: F,
+) -> PrecipitationQuadCounts
+where
+    F: Fn(i32, i32) -> PrecipitationColumn,
+{
+    let mut counts = PrecipitationQuadCounts::default();
+    let rain_level = finite_or_zero(frame.rain_level);
+    debug_assert!(
+        radius <= PRECIPITATION_COLUMN_RADIUS_FANCY,
+        "the vertex buffer is sized for the {PRECIPITATION_COLUMN_QUAD_CAPACITY}-quad window"
+    );
+    // Vanilla: `if (f <= 0.0f) return;` (offsets 13-20). `radius` is at least
+    // `l = 5` in vanilla; a non-positive radius has no column window.
+    if rain_level <= 0.0 || radius <= 0 {
+        return counts;
     }
     let camera = frame.camera.position;
-    let camera_x = finite_or_zero(camera[0]);
-    let camera_y = finite_or_zero(camera[1]);
-    let camera_z = finite_or_zero(camera[2]);
-    let scroll = precipitation_scroll(frame.time_secs, frame.snowy);
-    let texture = if frame.snowy {
-        TEXTURE_SNOW
-    } else {
-        TEXTURE_RAIN
-    };
-    let half_width = if frame.snowy { 1.55 } else { 1.20 };
-    let vertical_tiles = if frame.snowy { 2.0 } else { 4.0 };
-    let alpha = intensity * if frame.snowy { 0.72 } else { 0.56 };
-    for index in 0..PRECIPITATION_CURTAIN_COUNT {
-        let angle = index as f32 * (std::f32::consts::TAU / PRECIPITATION_CURTAIN_COUNT as f32)
-            + (index % 3) as f32 * 0.17;
-        let radius = 4.0 + (index % 4) as f32 * 1.75;
-        let (sin, cos) = angle.sin_cos();
-        let center_x = camera_x + cos * radius;
-        let center_z = camera_z + sin * radius;
-        let tangent_x = -sin;
-        let tangent_z = cos;
-        let bottom = camera_y - 4.0;
-        let top = camera_y + 8.0;
-        let u0 = index as f32 * 0.37 + scroll[0];
-        let u1 = u0 + 1.0;
-        let v0 = scroll[1];
-        let v1 = scroll[1] + vertical_tiles;
-        write_quad(
-            vertices,
-            quad_cursor,
-            [
+    let cam_x = f64::from(finite_or_zero(camera[0]));
+    let cam_y = f64::from(finite_or_zero(camera[1]));
+    let cam_z = f64::from(finite_or_zero(camera[2]));
+    let floor_x = cam_x.floor() as i32;
+    let floor_y = cam_y.floor() as i32;
+    let floor_z = cam_z.floor() as i32;
+    let radius_f = radius as f32;
+    let clock = precipitation_tick_clock(frame);
+    for z in (floor_z - radius)..=(floor_z + radius) {
+        for x in (floor_x - radius)..=(floor_x + radius) {
+            let facts = column(x, z);
+            debug_assert!(
+                facts.x == x && facts.z == z,
+                "precipitation column query must echo the requested column"
+            );
+            let x = facts.x;
+            let z = facts.z;
+            if facts.kind == ColumnPrecipitation::None {
+                continue;
+            }
+            let surface = facts.surface_y;
+            let mut bottom = floor_y - radius;
+            if bottom < surface {
+                bottom = surface;
+            }
+            let mut top = floor_y + radius;
+            if top < surface {
+                top = surface;
+            }
+            if bottom == top {
+                continue;
+            }
+            // `rainSizeX`/`rainSizeZ` for this column: the half-width basis of
+            // the quad, a unit perpendicular in the XZ plane scaled by `0.5`.
+            let dx = (x - floor_x) as f32;
+            let dz = (z - floor_z) as f32;
+            let length = (dx * dx + dz * dz).sqrt();
+            // Vanilla divides by this length unconditionally, so the column
+            // directly under the camera (`dx == dz == 0`) writes a NaN quad
+            // that rasterises nothing. A zero half-width keeps the same
+            // invisible column without poisoning the shared vertex buffer.
+            let (rain_size_x, rain_size_z) = if length > 0.0 {
+                (-(dz / length), dx / length)
+            } else {
+                (0.0, 0.0)
+            };
+            let half_x = f64::from(rain_size_x * 0.5);
+            let half_z = f64::from(rain_size_z * 0.5);
+            let offset_x = x as f64 - cam_x;
+            let offset_z = z as f64 - cam_z;
+            let x_negative = (offset_x - half_x + 0.5) as f32;
+            let x_positive = (offset_x + half_x + 0.5) as f32;
+            let z_negative = (offset_z - half_z + 0.5) as f32;
+            let z_positive = (offset_z + half_z + 0.5) as f32;
+            let y_top = (top as f64 - cam_y) as f32;
+            let y_bottom = (bottom as f64 - cam_y) as f32;
+            // Vanilla's distance falloff, `f = sqrt(dx² + dz²) / (float)l`,
+            // measured from the column centre in the camera frame.
+            let centre_x = offset_x + 0.5;
+            let centre_z = offset_z + 0.5;
+            let distance = ((centre_x * centre_x + centre_z * centre_z).sqrt() as f32) / radius_f;
+            let falloff = 1.0 - distance * distance;
+            let seed = precipitation_column_seed(x, z);
+            let (uvs, texture_index, alpha) = match facts.kind {
+                ColumnPrecipitation::Rain => {
+                    // `f36 = 3.0f + random.nextFloat()`: the streak length.
+                    let streak =
+                        VANILLA_RAIN_STREAK_BASE + PrecipitationRandom::new(seed).next_float();
+                    // Vanilla adds the column phase to the masked tick counter
+                    // as `int`s before widening to `float`.
+                    let tick_sum = (clock.whole & VANILLA_RAIN_TICK_MASK)
+                        .wrapping_add(precipitation_column_phase(x, z));
+                    let streak_scroll =
+                        -((tick_sum as f32 + clock.partial) / VANILLA_RAIN_SCROLL_SCALE) * streak;
+                    let scroll = streak_scroll % VANILLA_RAIN_SCROLL_SCALE;
+                    let v_top = bottom as f32 * VANILLA_PRECIPITATION_UV_SCALE + scroll;
+                    let v_bottom = top as f32 * VANILLA_PRECIPITATION_UV_SCALE + scroll;
+                    let alpha = (0.5 + falloff * VANILLA_RAIN_DISTANCE_ALPHA_SCALE) * rain_level;
+                    (
+                        [[0.0, v_top], [1.0, v_top], [1.0, v_bottom], [0.0, v_bottom]],
+                        TEXTURE_RAIN,
+                        alpha,
+                    )
+                }
+                ColumnPrecipitation::Snow => {
+                    let mut random = PrecipitationRandom::new(seed);
+                    // `f11 = (float)(nextDouble() + f1 * 0.01 * (float)nextGaussian())`.
+                    let u_offset = (random.next_double()
+                        + (f64::from(clock.continuous) * 0.01)
+                            * f64::from(random.next_gaussian() as f32))
+                        as f32;
+                    // `f12 = (float)(nextDouble() + (f1 * (float)nextGaussian()) * 1.0E-3)`.
+                    let v_offset = (random.next_double()
+                        + f64::from(clock.continuous * (random.next_gaussian() as f32)) * 0.001)
+                        as f32;
+                    let scroll = -((clock.whole & VANILLA_SNOW_TICK_MASK) as f32 + clock.partial)
+                        / VANILLA_SNOW_SCROLL_SCALE;
+                    let v_top = bottom as f32 * VANILLA_PRECIPITATION_UV_SCALE + scroll + v_offset;
+                    let v_bottom = top as f32 * VANILLA_PRECIPITATION_UV_SCALE + scroll + v_offset;
+                    let alpha = (0.5 + falloff * VANILLA_SNOW_DISTANCE_ALPHA_SCALE) * rain_level;
+                    (
+                        [
+                            [u_offset, v_top],
+                            [1.0 + u_offset, v_top],
+                            [1.0 + u_offset, v_bottom],
+                            [u_offset, v_bottom],
+                        ],
+                        TEXTURE_SNOW,
+                        alpha,
+                    )
+                }
+                // Skipped above; this arm only keeps the match exhaustive.
+                ColumnPrecipitation::None => continue,
+            };
+            write_quad_tinted(
+                vertices,
+                quad_cursor,
                 [
-                    center_x - tangent_x * half_width,
-                    bottom,
-                    center_z - tangent_z * half_width,
+                    [x_negative, y_top, z_negative],
+                    [x_positive, y_top, z_positive],
+                    [x_positive, y_bottom, z_positive],
+                    [x_negative, y_bottom, z_negative],
                 ],
-                [
-                    center_x + tangent_x * half_width,
-                    bottom,
-                    center_z + tangent_z * half_width,
-                ],
-                [
-                    center_x + tangent_x * half_width,
-                    top,
-                    center_z + tangent_z * half_width,
-                ],
-                [
-                    center_x - tangent_x * half_width,
-                    top,
-                    center_z - tangent_z * half_width,
-                ],
-            ],
-            [[u0, v1], [u1, v1], [u1, v0], [u0, v0]],
-            texture,
-            alpha,
-        );
+                uvs,
+                texture_index,
+                alpha,
+                facts.light_rgb,
+            );
+            match facts.kind {
+                ColumnPrecipitation::Rain => counts.rain += 1,
+                ColumnPrecipitation::Snow => counts.snow += 1,
+                ColumnPrecipitation::None => {}
+            }
+        }
+    }
+    counts
+}
+
+/// Open-sky column query for callers that have not yet wired live
+/// `MOTION_BLOCKING` heightmaps and biome precipitation into
+/// [`TexturedCelestialWeatherPass::encode_with_columns`].
+///
+/// Every column is open sky, so vanilla's heightmap clamp degenerates to the
+/// full `floor(camY) ± radius` span, and the only precipitation fact the frame
+/// carries is its `snowy` flag. Dimensions other than the Overworld report
+/// `has_precipitation: false` in their biome data, so this fallback emits
+/// nothing there rather than inventing weather.
+///
+/// This is the *fallback* path, not parity: `renderer.rs` should pass real
+/// per-column facts (see the lane report for the exact call site).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenSkyPrecipitationColumns {
+    floor_camera_y: i32,
+    radius: i32,
+    snowy: bool,
+    dimension_kind: u32,
+}
+
+impl OpenSkyPrecipitationColumns {
+    /// Build the fallback query for one frame and column radius.
+    pub fn for_frame(frame: &CelestialWeatherFrame, radius: i32) -> Self {
+        Self {
+            floor_camera_y: finite_or_zero(frame.camera.position[1]).floor() as i32,
+            radius: radius.max(0),
+            snowy: frame.snowy,
+            dimension_kind: frame.dimension_kind,
+        }
+    }
+
+    /// The fallback facts for one column: open sky, frame-level snow flag, and
+    /// the full-daylight lightmap tint (`[1.0; 3]`).
+    pub fn column(&self, x: i32, z: i32) -> PrecipitationColumn {
+        let kind = if self.dimension_kind != DIMENSION_KIND_OVERWORLD {
+            ColumnPrecipitation::None
+        } else if self.snowy {
+            ColumnPrecipitation::Snow
+        } else {
+            ColumnPrecipitation::Rain
+        };
+        PrecipitationColumn {
+            x,
+            z,
+            surface_y: self.floor_camera_y - self.radius,
+            kind,
+            light_rgb: [1.0, 1.0, 1.0],
+        }
     }
 }
 
@@ -1464,9 +1920,17 @@ impl TexturedCelestialWeatherPass {
         }
     }
 
-    /// Encode the pass. Additive sun/moon billboards use `SRC_ALPHA, ONE`
-    /// color blending first; alpha-blended End sky, clouds and precipitation
-    /// then composite over them.
+    /// Encode the pass with the open-sky precipitation fallback.
+    ///
+    /// Additive sun/moon billboards use `SRC_ALPHA, ONE` color blending first;
+    /// alpha-blended End sky, clouds and precipitation then composite over
+    /// them.
+    ///
+    /// The fallback query ([`OpenSkyPrecipitationColumns`]) has no heightmap, so
+    /// rain/snow falls through roofs. `renderer.rs` should call
+    /// [`Self::encode_with_columns`] with real `MOTION_BLOCKING` surfaces and
+    /// biome precipitation instead; this entry point exists so callers that
+    /// have no world data yet keep compiling.
     pub fn encode(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -1474,6 +1938,43 @@ impl TexturedCelestialWeatherPass {
         depth_view: &wgpu::TextureView,
         frame: &CelestialWeatherFrame,
     ) -> CelestialWeatherDrawStats {
+        let open_sky =
+            OpenSkyPrecipitationColumns::for_frame(frame, PRECIPITATION_COLUMN_RADIUS_FANCY);
+        self.encode_with_columns(
+            encoder,
+            color_view,
+            depth_view,
+            frame,
+            PRECIPITATION_COLUMN_RADIUS_FANCY,
+            |x, z| open_sky.column(x, z),
+        )
+    }
+
+    /// Encode the pass with live per-column precipitation facts.
+    ///
+    /// `radius` is vanilla's `l` ([`PRECIPITATION_COLUMN_RADIUS_FANCY`] or
+    /// [`PRECIPITATION_COLUMN_RADIUS_FAST`]); `columns` answers one
+    /// [`PrecipitationColumn`] per column of the `(2 * radius + 1)²` window, in
+    /// vanilla's Z-then-X order, from the caller's `Heightmap.Types`
+    /// `MOTION_BLOCKING` data and biome precipitation. A caller with no `Vec`
+    /// query can answer straight from its own chunk storage — the builder never
+    /// allocates.
+    ///
+    /// Additive sun/moon billboards use `SRC_ALPHA, ONE` color blending first;
+    /// alpha-blended End sky, clouds and precipitation then composite over
+    /// them.
+    pub fn encode_with_columns<F>(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        color_view: &wgpu::TextureView,
+        depth_view: &wgpu::TextureView,
+        frame: &CelestialWeatherFrame,
+        radius: i32,
+        columns: F,
+    ) -> CelestialWeatherDrawStats
+    where
+        F: Fn(i32, i32) -> PrecipitationColumn,
+    {
         let mut vertices = [ZERO_VERTEX; TOTAL_VERTEX_COUNT];
         let mut alpha_quads = 0usize;
         let camera_position = clean_vec3(frame.camera.position, [0.0; 3]);
@@ -1489,7 +1990,8 @@ impl TexturedCelestialWeatherPass {
             );
         }
         write_cloud_deck(&mut vertices, &mut alpha_quads, frame);
-        write_precipitation_curtains(&mut vertices, &mut alpha_quads, frame);
+        let precipitation =
+            write_precipitation_columns(&mut vertices, &mut alpha_quads, frame, radius, columns);
 
         let mut total_quads = alpha_quads;
         write_celestial_billboards(&mut vertices, &mut total_quads, frame);
@@ -1507,6 +2009,9 @@ impl TexturedCelestialWeatherPass {
             alpha_quads: alpha_quads as u32,
             additive_quads: additive_quads as u32,
             written_vertices: written_vertices as u32,
+            precipitation_quads: precipitation.total(),
+            rain_quads: precipitation.rain,
+            snow_quads: precipitation.snow,
         };
         if total_quads == 0 && self.star_vertex_count == 0 {
             return stats;
@@ -2730,6 +3235,17 @@ pub fn evaluate_stellar_sky(
 mod tests {
     use super::*;
 
+    fn camera_frame(position: [f32; 3], rain_level: f32) -> CelestialWeatherFrame {
+        CelestialWeatherFrame {
+            camera: Camera {
+                position,
+                ..Camera::default()
+            },
+            rain_level,
+            ..CelestialWeatherFrame::default()
+        }
+    }
+
     #[test]
     fn vanilla_cloud_deck_spans_twelve_blocks_per_texel_and_drifts() {
         let mut frame = CelestialWeatherFrame::default();
@@ -2748,8 +3264,301 @@ mod tests {
         quads = 0;
         write_cloud_deck(&mut vertices, &mut quads, &frame);
         assert!(((vertices[0].data[0] - original_u) * 3072.0 - 12.0).abs() < 0.001);
-        frame.rain_level = 0.01;
-        write_precipitation_curtains(&mut vertices, &mut quads, &frame);
-        assert_eq!(quads, 1);
+    }
+
+    /// Vanilla `renderSnowAndRain` walks one `(2 * l + 1)²` window of integer
+    /// columns: nothing outside `floor(camX) ± l`, and at most one quad per
+    /// column (offsets 119-147).
+    #[test]
+    fn precipitation_window_is_the_vanilla_21x21_column_grid() {
+        let frame = camera_frame([0.5, 64.0, 0.5], 1.0);
+        let open_sky =
+            OpenSkyPrecipitationColumns::for_frame(&frame, PRECIPITATION_COLUMN_RADIUS_FANCY);
+        let mut vertices = [ZERO_VERTEX; TOTAL_VERTEX_COUNT];
+        let mut quads = 0;
+        let counts = write_precipitation_columns(
+            &mut vertices,
+            &mut quads,
+            &frame,
+            PRECIPITATION_COLUMN_RADIUS_FANCY,
+            |x, z| open_sky.column(x, z),
+        );
+        assert_eq!(quads, PRECIPITATION_COLUMN_QUAD_CAPACITY);
+        assert_eq!(counts.rain, PRECIPITATION_COLUMN_QUAD_CAPACITY as u32);
+        assert_eq!(counts.snow, 0);
+        assert_eq!(counts.total(), quads as u32);
+        // Fast graphics halves the window to `11 × 11`.
+        let mut fast_quads = 0;
+        let fast = write_precipitation_columns(
+            &mut vertices,
+            &mut fast_quads,
+            &frame,
+            PRECIPITATION_COLUMN_RADIUS_FAST,
+            |x, z| open_sky.column(x, z),
+        );
+        assert_eq!(fast.total(), 121);
+        assert_eq!(fast_quads, 121);
+
+        // Every quad is one block wide, centred on its own column, and every
+        // vertex is finite (the column under the camera is the `dx == dz == 0`
+        // case vanilla divides by zero on).
+        for quad in 0..quads {
+            let base = quad * 4;
+            let corners = [
+                vertices[base].position,
+                vertices[base + 1].position,
+                vertices[base + 2].position,
+                vertices[base + 3].position,
+            ];
+            for corner in corners {
+                assert!(
+                    corner[0].is_finite() && corner[1].is_finite() && corner[2].is_finite(),
+                    "column quad {quad} must be finite, got {corner:?}"
+                );
+            }
+            let span_x = corners[1][0] - corners[0][0];
+            let span_z = corners[1][2] - corners[0][2];
+            let width = (span_x * span_x + span_z * span_z).sqrt();
+            assert!(width <= 1.0 + 1.0e-5, "column quad {quad} width {width}");
+            let centre_x = (corners[0][0] + corners[1][0]) * 0.5;
+            let centre_z = (corners[0][2] + corners[1][2]) * 0.5;
+            assert!(centre_x.abs() <= 10.5, "column {quad} left the x window");
+            assert!(centre_z.abs() <= 10.5, "column {quad} left the z window");
+            // Vanilla's own vertical span: the column is clipped to the camera
+            // box, so no quad reaches past `floor(camY) ± l`.
+            assert_eq!(corners[0][1], 10.0);
+            assert_eq!(corners[2][1], -10.0);
+        }
+    }
+
+    /// The `MOTION_BLOCKING` clamp: a roof column emits nothing, an adjacent
+    /// open-sky column emits a quad that starts strictly above the surface
+    /// (offsets 259-314).
+    #[test]
+    fn precipitation_columns_are_clipped_to_the_motion_blocking_surface() {
+        let frame = camera_frame([0.5, 64.0, 0.5], 1.0);
+        let roof = 84; // floor(camY) + 20: a solid roof two chunks up.
+        let open_sky = 44; // floor(camY) - 20: an open column below the camera.
+        let mut vertices = [ZERO_VERTEX; TOTAL_VERTEX_COUNT];
+        let mut quads = 0;
+        let counts = write_precipitation_columns(
+            &mut vertices,
+            &mut quads,
+            &frame,
+            PRECIPITATION_COLUMN_RADIUS_FANCY,
+            |x, z| {
+                let kind = if x == 0 && z == 0 {
+                    ColumnPrecipitation::Rain
+                } else {
+                    ColumnPrecipitation::None
+                };
+                PrecipitationColumn {
+                    x,
+                    z,
+                    surface_y: roof,
+                    kind,
+                    light_rgb: [1.0; 3],
+                }
+            },
+        );
+        assert_eq!(counts.total(), 0, "rain must not fall indoors");
+        assert_eq!(quads, 0);
+
+        let mut quads = 0;
+        let counts = write_precipitation_columns(
+            &mut vertices,
+            &mut quads,
+            &frame,
+            PRECIPITATION_COLUMN_RADIUS_FANCY,
+            |x, z| {
+                let kind = if x == 0 && z == 0 {
+                    ColumnPrecipitation::Rain
+                } else {
+                    ColumnPrecipitation::None
+                };
+                PrecipitationColumn {
+                    x,
+                    z,
+                    surface_y: open_sky,
+                    kind,
+                    light_rgb: [1.0; 3],
+                }
+            },
+        );
+        assert_eq!(counts.rain, 1);
+        // `j2 = max(floor(camY) - l, surface_y)` = 54, `k2 = floor(camY) + l` =
+        // 74, so the quad spans camera-relative `-10..10`, strictly above the
+        // surface at 44.
+        assert_eq!(vertices[0].position[1], 10.0);
+        assert_eq!(vertices[2].position[1], -10.0);
+        assert!(
+            54 > open_sky,
+            "the quad must start above the heightmap surface"
+        );
+    }
+
+    /// `Rain` and `Snow` columns write their own texture index and geometry;
+    /// `None` (desert, savanna, nether, end) writes nothing.
+    #[test]
+    fn precipitation_kinds_pick_their_own_geometry_and_none_emits_nothing() {
+        let frame = camera_frame([0.5, 64.0, 0.5], 1.0);
+        let kinds = [
+            (0, 0, ColumnPrecipitation::Rain),
+            (1, 0, ColumnPrecipitation::Snow),
+            (2, 0, ColumnPrecipitation::None),
+            (3, 0, ColumnPrecipitation::Rain),
+        ];
+        let mut vertices = [ZERO_VERTEX; TOTAL_VERTEX_COUNT];
+        let mut quads = 0;
+        let counts = write_precipitation_columns(
+            &mut vertices,
+            &mut quads,
+            &frame,
+            PRECIPITATION_COLUMN_RADIUS_FANCY,
+            |x, z| {
+                let kind = kinds
+                    .iter()
+                    .find(|entry| entry.0 == x && entry.1 == z)
+                    .map(|entry| entry.2)
+                    .unwrap_or(ColumnPrecipitation::None);
+                PrecipitationColumn {
+                    x,
+                    z,
+                    surface_y: 44,
+                    kind,
+                    light_rgb: [0.25, 0.5, 0.75],
+                }
+            },
+        );
+        assert_eq!(counts.rain, 2);
+        assert_eq!(counts.snow, 1);
+        assert_eq!(counts.total(), 3);
+        assert_eq!(quads, 3);
+        // Write order is vanilla's: Z outer, X inner.
+        assert_eq!(vertices[0].data[2], TEXTURE_RAIN);
+        assert_eq!(vertices[4].data[2], TEXTURE_SNOW);
+        assert_eq!(vertices[8].data[2], TEXTURE_RAIN);
+        // The column's lightmap sample reaches every vertex of its own quad.
+        for quad in 0..quads {
+            for corner in 0..4 {
+                let tint = vertices[quad * 4 + corner].tint;
+                assert_eq!([tint[0], tint[1], tint[2]], [0.25, 0.5, 0.75]);
+            }
+        }
+        // Vanilla's distance falloff: `(0.5 + (1 - f * f) * 0.5) * rainLevel`
+        // for rain at the column centre, `* 0.3` for snow one block out.
+        assert!((vertices[0].data[3] - 1.0).abs() < 1.0e-6);
+        assert!((vertices[4].data[3] - 0.797).abs() < 1.0e-6);
+        // A zero rain level is vanilla's early return (offsets 13-20).
+        let dry = camera_frame([0.5, 64.0, 0.5], 0.0);
+        let mut quads = 0;
+        let counts = write_precipitation_columns(
+            &mut vertices,
+            &mut quads,
+            &dry,
+            PRECIPITATION_COLUMN_RADIUS_FANCY,
+            |x, z| PrecipitationColumn {
+                x,
+                z,
+                surface_y: 44,
+                kind: ColumnPrecipitation::Rain,
+                light_rgb: [1.0; 3],
+            },
+        );
+        assert_eq!(counts.total(), 0);
+        assert_eq!(quads, 0);
+    }
+
+    /// Negative control: the invented 12-quad camera ring is gone. Columns the
+    /// world says are dry emit nothing at all (the ring emitted twelve quads
+    /// whatever the world contained), and the surviving quads use vanilla's
+    /// column UVs (`0`/`1` across one block) instead of the ring's spiral.
+    #[test]
+    fn precipitation_is_column_driven_not_a_camera_ring() {
+        let frame = camera_frame([0.5, 64.0, 0.5], 1.0);
+        let mut vertices = [ZERO_VERTEX; TOTAL_VERTEX_COUNT];
+        let mut quads = 0;
+        let counts = write_precipitation_columns(
+            &mut vertices,
+            &mut quads,
+            &frame,
+            PRECIPITATION_COLUMN_RADIUS_FANCY,
+            |x, z| PrecipitationColumn {
+                x,
+                z,
+                surface_y: 64,
+                kind: ColumnPrecipitation::None,
+                light_rgb: [1.0; 3],
+            },
+        );
+        assert_eq!(counts.total(), 0, "no world precipitation means no quads");
+        assert_eq!(quads, 0);
+
+        let open_sky =
+            OpenSkyPrecipitationColumns::for_frame(&frame, PRECIPITATION_COLUMN_RADIUS_FANCY);
+        let mut quads = 0;
+        write_precipitation_columns(
+            &mut vertices,
+            &mut quads,
+            &frame,
+            PRECIPITATION_COLUMN_RADIUS_FANCY,
+            |x, z| open_sky.column(x, z),
+        );
+        assert_eq!(quads, 441, "vanilla emits one quad per column of 21 x 21");
+        assert_ne!(
+            quads, 12,
+            "the old ring emitted twelve camera-centred quads"
+        );
+        for quad in 0..quads {
+            let u0 = vertices[quad * 4].data[0];
+            let u1 = vertices[quad * 4 + 1].data[0];
+            assert_eq!((u0, u1), (0.0, 1.0), "column {quad} must use vanilla UVs");
+        }
+
+        // The Nether and The End have `has_precipitation: false` in their biome
+        // data, so the data-free fallback invents nothing there.
+        for dimension_kind in [DIMENSION_KIND_NETHER, DIMENSION_KIND_END] {
+            let mut frame = frame;
+            frame.dimension_kind = dimension_kind;
+            let fallback =
+                OpenSkyPrecipitationColumns::for_frame(&frame, PRECIPITATION_COLUMN_RADIUS_FANCY);
+            let mut quads = 0;
+            let counts = write_precipitation_columns(
+                &mut vertices,
+                &mut quads,
+                &frame,
+                PRECIPITATION_COLUMN_RADIUS_FANCY,
+                |x, z| fallback.column(x, z),
+            );
+            assert_eq!(counts.total(), 0);
+            assert_eq!(quads, 0);
+        }
+    }
+
+    /// The per-column generator is `java.util.Random` (vanilla's
+    /// `RandomSource.create(long)`), pinned against the JDK's own sequence so a
+    /// wrong LCG or gaussian cache cannot slip through unnoticed.
+    #[test]
+    fn precipitation_random_matches_java_util_random() {
+        let mut random = PrecipitationRandom::new(0);
+        // `new Random(0)`, `nextInt(31)` (`next(31)`) sequence.
+        assert_eq!(random.next_bits(31), 1_569_741_360);
+        assert_eq!(random.next_bits(31), 1_785_505_948);
+        assert_eq!(random.next_bits(31), 516_548_029);
+        assert_eq!(random.next_bits(31), 1_302_116_447);
+
+        let mut random = PrecipitationRandom::new(42);
+        // `new Random(42).nextFloat()` and the two following values.
+        assert_eq!(random.next_float(), 0.7275636792182922_f32);
+        assert_eq!(random.next_float(), 0.054665207862854_f32);
+        assert_eq!(random.next_float(), 0.6832234263420105_f32);
+
+        // `new Random(0).nextGaussian()`: the cached second variate must be
+        // returned by the next call without consuming more state.
+        let mut random = PrecipitationRandom::new(0);
+        let first = random.next_gaussian();
+        let cached = random.next_gaussian();
+        assert!((first - 0.8025330637390305).abs() < 1.0e-9);
+        assert!((cached + 0.9015460884175122).abs() < 1.0e-9);
     }
 }
