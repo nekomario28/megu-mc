@@ -1580,6 +1580,10 @@ enum TitleBrandingFrame {
         viewport: [u32; 2],
         gui_scale: u32,
         font_revision: u64,
+        /// `SplashRenderer` pulse phase (`Util.getMillis() % 1000`): the
+        /// splash scale changes every frame, so the cached branding mesh must
+        /// re-tessellate with it instead of holding a static pose.
+        splash_millis: u32,
     },
 }
 
@@ -12126,6 +12130,7 @@ impl GpuApp {
                     hotbar,
                     offhand.as_ref(),
                     self.ui.hud.game_mode,
+                    self.ui.settings.vanilla.main_hand_right,
                     &mut self.ui_draw_list,
                 );
                 apply_live_bossbar_metadata(w, bossbars, &mut self.ui_draw_list);
@@ -12140,6 +12145,12 @@ impl GpuApp {
             .expect("visible frame has an active window");
         let [w, h] = viewport;
         let gui_scale = self.ui.effective_scale(h);
+        // `SplashRenderer` pulses on `Util.getMillis() % 1000`; the session's
+        // monotonic epoch supplies the same phase without a wall-clock read.
+        let splash_millis = self
+            .frame_start
+            .saturating_duration_since(self.ui_anim_epoch)
+            .as_millis() as u64;
         // The screen list is freshly built, so remove its fallback text
         // even when the renderer already holds the matching banner mesh.
         let banner = self
@@ -12156,6 +12167,7 @@ impl GpuApp {
                 viewport,
                 gui_scale,
                 font_revision,
+                splash_millis: (splash_millis % 1000) as u32,
             }
         } else {
             TitleBrandingFrame::Hidden
@@ -12168,19 +12180,28 @@ impl GpuApp {
         if banner.is_some() {
             let layout = crate::title_branding::title_brand_layout(w, h, gui_scale);
             let splash = self.title_branding.select_splash(self.splash_seed);
-            let splash = megu_ui::draw::first_px(
-                splash,
-                layout.splash_anchor_x as usize / gui_scale as usize,
-            );
+            // `SplashRenderer.render` (`fjq.a`) draws
+            // `drawCenteredString(font, splash, 0, -8, 0xFFFF00)` inside its
+            // translate/rotate/scale pose: author the glyphs around the pose
+            // origin at the GUI scale, then bake the pose into the vertices.
+            let text_px = text_width(splash, 1);
             let mut splash_list = UiDrawList::new();
-            splash_list.text(
-                layout.splash_anchor_x - text_width(splash, gui_scale) as i32,
-                layout.splash_y,
+            splash_list.text_shadowed_str(
+                -((text_px / 2) as i32 * gui_scale as i32),
+                crate::title_branding::SPLASH_TEXT_Y_OFFSET * gui_scale as i32,
                 gui_scale,
                 UiColor::rgb(255, 255, 0),
                 splash,
             );
-            let splash_mesh = tessellate_draw_list(w, h, &splash_list);
+            let mut splash_mesh = tessellate_draw_list(w, h, &splash_list);
+            let transform = crate::title_branding::splash_transform(
+                [layout.splash_anchor_x as f32, layout.splash_y as f32],
+                text_px,
+                splash_millis,
+            );
+            for vertex in &mut splash_mesh.vertices {
+                vertex.position = transform.apply(vertex.position);
+            }
             active.renderer.update_title_branding(
                 Some(layout.logo_rect),
                 Some(layout.edition_rect),
@@ -13805,16 +13826,26 @@ fn apply_live_bossbar_metadata(
     }
 }
 
-fn durability_color(fraction: f32) -> UiColor {
-    let fraction = fraction.clamp(0.0, 1.0);
-    let red = (255.0 * (1.0 - fraction)).round() as u8;
-    let green = (255.0 * fraction).round() as u8;
-    UiColor::rgb(red, green, 32)
+/// `Item.getBarColor` (`cul.f(cuq)`, bytecode offsets 0–31):
+/// `Mth.hsvToRgb(max(0, (max − damage) / max) / 3, 1, 1)` sweeps red at zero
+/// remaining through yellow at half to green at full. `Mth.hsvToRgb` truncates
+/// each `channel * 255` to an int, so the fill must truncate rather than round.
+fn durability_bar_color(damage: i32, max_damage: i32) -> UiColor {
+    debug_assert!(max_damage > 0, "callers gate the bar on a positive max");
+    let remaining = ((max_damage - damage) as f32 / max_damage as f32).max(0.0);
+    let [r, g, b] = hsv_to_rgb_f32(remaining / 3.0, 1.0, 1.0);
+    let channel = |v: f32| (v.clamp(0.0, 1.0) * 255.0) as u8;
+    UiColor::rgb(channel(r), channel(g), channel(b))
 }
 
+/// Paint the stack count and durability bar for one item icon.
+///
+/// `item` is the vanilla `renderItem` origin (the 16×16 icon rect from
+/// [`megu_ui::layout::HotbarLayout`]), never a hotbar cell: every offset below
+/// is relative to that origin in `GuiGraphics.renderItemDecorations`
+/// (`fhz.a(fhx,cuq,int,int,String)`).
 fn overlay_hotbar_stack_metadata(
-    x: i32,
-    y: i32,
+    item: UiRect,
     stack: &LiveHotbarOverlayMeta,
     scale: u32,
     out: &mut UiDrawList,
@@ -13830,13 +13861,14 @@ fn overlay_hotbar_stack_metadata(
             value /= 10;
         }
         let count = std::str::from_utf8(&digits[start..]).unwrap_or("1");
-        let tx = x + 20 * s - text_width(count, scale.max(1)) as i32;
-        // Vanilla's stack count: `drawString(..., shadow = true)`.
+        // `renderItemDecorations` offsets 59–90: `drawString(font, count,
+        // x + 19 - 2 - font.width(count), y + 6 + 3, 0xFFFFFF, shadow = true)`.
+        let tx = item.x + 17 * s - text_width(count, scale.max(1)) as i32;
         out.text_shadowed_str(
             tx,
-            y + 12 * s,
+            item.y + 9 * s,
             scale.max(1),
-            megu_ui::draw::palette::TEXT,
+            UiColor::rgb(255, 255, 255),
             count,
         );
     }
@@ -13846,24 +13878,41 @@ fn overlay_hotbar_stack_metadata(
     if damage <= 0 || max_damage <= 0 {
         return;
     }
-    let remaining_ticks = (i64::from(max_damage) - i64::from(damage)).max(0);
-    let remaining = (remaining_ticks as f32 / max_damage as f32).clamp(0.0, 1.0);
-    let bar_w = 13;
-    let fill_w = ((bar_w as f32) * remaining).round().max(1.0) as u32;
+    // `renderItemDecorations` offsets 110–168: an opaque-black 13×2 background
+    // at `(+2, +13)`, then `Item.getBarWidth` (`cul.e(cuq)`, offsets 0–28)
+    // `clamp(round(13 - damage·13/max), 0, 13)` pixels of `getBarColor`, one
+    // pixel tall, from the same origin.
+    let bar_width = (13.0 - damage as f32 * 13.0 / max_damage as f32)
+        .round()
+        .clamp(0.0, 13.0) as u32;
+    let bar_x = item.x + 2 * s;
+    let bar_y = item.y + 13 * s;
     out.fill_rect(
-        UiRect::new(x + 4 * s, y + 18 * s, bar_w * scale.max(1), scale.max(1)),
-        UiColor::rgb(20, 20, 20),
+        UiRect::new(bar_x, bar_y, 13 * scale.max(1), 2 * scale.max(1)),
+        UiColor::rgb(0, 0, 0),
     );
-    out.fill_rect(
-        UiRect::new(x + 4 * s, y + 18 * s, fill_w * scale.max(1), scale.max(1)),
-        durability_color(remaining),
-    );
+    if bar_width > 0 {
+        out.fill_rect(
+            UiRect::new(bar_x, bar_y, bar_width * scale.max(1), scale.max(1)),
+            durability_bar_color(damage, max_damage),
+        );
+    }
 }
 
+/// Vanilla `Gui.renderItemHotbar` (`fhy.m`, offsets 307–344) insets the offhand
+/// item by 3 px inside the left-hand 29×24 frame and by 10 px inside the
+/// mirrored right-hand frame, whose border column moves to the frame's left
+/// edge.
+const OFFHAND_ITEM_INSET_LEFT: i32 = 3;
+const OFFHAND_ITEM_INSET_RIGHT: i32 = 10;
+
 /// Composite the component-preserving stack metadata the legacy hotbar
-/// strings cannot represent: stack counts and damage bars use the same
-/// window-0 slot geometry as `client-ui`'s hotbar, while the base renderer
-/// keeps ownership of slot frames, icons, selection and cooldown wipes.
+/// strings cannot represent. The decoration origin is
+/// [`megu_ui::layout::HotbarLayout`]'s item rect — the same geometry the
+/// `client-ui` hotbar paints its icons at — so counts and bars can never drift
+/// from the slots; the base renderer keeps ownership of slot frames, icons,
+/// selection and cooldown wipes.
+#[allow(clippy::too_many_arguments)]
 fn apply_live_hotbar_metadata(
     width: u32,
     height: u32,
@@ -13871,19 +13920,42 @@ fn apply_live_hotbar_metadata(
     hotbar: &[Option<LiveHotbarOverlayMeta>; 9],
     offhand: Option<&LiveHotbarOverlayMeta>,
     game_mode: i32,
+    main_hand_right: bool,
     out: &mut UiDrawList,
 ) {
     if game_mode == 3 {
         return;
     }
+    // `client-ui`'s HUD resolves its scale through `layout_scale`, which caps
+    // the in-game scale so the whole offhand + hotbar block
+    // (`HotbarLayout::TOTAL_WIDTH`) fits, and rounds the logical viewport up
+    // (`build_ctx`). Mirror both so the decoration origin is literally the
+    // same `HotbarLayout` the slot chrome painted from.
+    let scale = scale
+        .max(1)
+        .min((width / megu_ui::layout::HotbarLayout::TOTAL_WIDTH as u32).max(1));
+    let s = scale as i32;
+    let logical_w = (width.min(i32::MAX as u32) as i32 + s - 1) / s;
+    let logical_h = (height.min(i32::MAX as u32) as i32 + s - 1) / s;
+    let layout = megu_ui::layout::HotbarLayout::new(logical_w, logical_h);
+    let to_physical = |rect: UiRect| megu_ui::layout::logical_rect_to_physical(rect, s);
     if let Some(stack) = offhand {
-        let rect = hotbar_slot_rect(width, height, scale, -1);
-        overlay_hotbar_stack_metadata(rect.x, rect.y, stack, scale, out);
+        // `fhy.m` offsets 16–23: `humanoidarm = player.getMainArm()
+        // .getOpposite()`, so a right-handed player's offhand frame docks on
+        // the hotbar's left edge and a left-handed player's on its right edge.
+        let (frame, inset) = if main_hand_right {
+            (layout.offhand_rect(), OFFHAND_ITEM_INSET_LEFT)
+        } else {
+            (layout.offhand_rect_right(), OFFHAND_ITEM_INSET_RIGHT)
+        };
+        // Both offhand branches draw the item on the shared `h - 19` item row.
+        let unit = layout.item_rect(0);
+        let item = UiRect::new(frame.x + inset, unit.y, unit.w, unit.h);
+        overlay_hotbar_stack_metadata(to_physical(item), stack, scale, out);
     }
     for (index, stack) in hotbar.iter().enumerate() {
         if let Some(stack) = stack {
-            let rect = hotbar_slot_rect(width, height, scale, index as i32);
-            overlay_hotbar_stack_metadata(rect.x, rect.y, stack, scale, out);
+            overlay_hotbar_stack_metadata(to_physical(layout.item_rect(index)), stack, scale, out);
         }
     }
 }
@@ -15167,29 +15239,6 @@ fn lazy_catchup_env_value(on: bool) -> &'static str {
     } else {
         "0"
     }
-}
-
-/// Logical-px hotbar slot edge, matching `client-ui`'s `layout.rs`
-/// hotbar grid (`slot = 22`, offhand + 4 px gap + 9 slots).
-const HOTBAR_SLOT_PX: i32 = 22;
-
-/// Physical-pixel rect of one bottom-row hotbar cell — `index` `0..=8`
-/// is a hotbar slot, `-1` the offhand cell — mirroring the `hud()`
-/// layout math in `client-ui`'s `layout.rs` so per-slot metadata lands
-/// exactly on the slot chrome that screen already drew.
-fn hotbar_slot_rect(viewport_w: u32, viewport_h: u32, scale: u32, index: i32) -> UiRect {
-    let s = scale.max(1) as i32;
-    let logical_w = viewport_w.min(i32::MAX as u32) as i32 / s;
-    let logical_h = viewport_h.min(i32::MAX as u32) as i32 / s;
-    let slot = HOTBAR_SLOT_PX;
-    let hx = logical_w / 2 - (9 * slot + slot + 4) / 2;
-    let hy = logical_h - slot - 4;
-    let x = if index < 0 {
-        hx
-    } else {
-        hx + slot + 4 + index * slot
-    };
-    UiRect::new(x * s, hy * s, (slot * s) as u32, (slot * s) as u32)
 }
 
 fn ui_gpu_backend(backend: GpuBackend) -> megu_client_mesh::RenderBackendPreference {
@@ -16763,33 +16812,50 @@ fn extended_entity_pose_key(mut key: u64, pose: &EntityRigPose) -> u64 {
     (key ^ flags ^ equipment ^ cape_trim ^ player_parts).wrapping_mul(FNV1A64_PRIME)
 }
 
-/// Per-entity tint: hurt flash overrides, otherwise the golden-ratio
-/// hue keyed on the rig's type id (the same convention the software
-/// renderer uses for its entity palette).
-fn live_entity_tint(spec: EntityRigSpec, tracked: Option<&TrackedEntity>) -> [f32; 3] {
+/// Base albedo multiplier for an undyed, unhurt live entity.
+///
+/// Vanilla's `rendertype_entity_solid.vsh` feeds the model's own vertex
+/// `Color` attribute (white) through `minecraft_mix_light`, and
+/// `rendertype_entity_solid.fsh` only mixes the overlay texture over it. The
+/// sole per-entity colour multipliers are the dyeable-layer `setColor` calls;
+/// those reach the draw set as data-derived
+/// [`EntityVisualLayers::base_tint`](crate::entity_appearance::EntityVisualLayers::base_tint)
+/// and are multiplied in at the composite site below, never derived from the
+/// rig's type id.
+const NEUTRAL_ENTITY_TINT: [f32; 3] = [1.0, 1.0, 1.0];
+
+/// Vanilla `LivingEntityRenderer.getOverlayCoords`'s constant hurt row folded
+/// into the albedo multiplier. The overlay-texture lane
+/// (`OverlayTexture` + `rendertype_entity_solid.fsh`
+/// `mix(overlay.rgb, color.rgb, overlay.a)`) replaces this multiply; until it
+/// lands the hurt feedback must stay visible, so it rides the tint slot.
+const HURT_ENTITY_TINT: [f32; 3] = [1.0, 0.45, 0.45];
+
+fn live_entity_tint(tracked: Option<&TrackedEntity>) -> [f32; 3] {
     if tracked.is_some_and(|t| t.hurt_ticks > 0) {
-        return [1.0, 0.45, 0.45];
+        HURT_ENTITY_TINT
+    } else {
+        NEUTRAL_ENTITY_TINT
     }
-    let hue = (f64::from(spec.entity_type_id) * 0.618_033_988_749_895).fract() as f32;
-    hsv_to_rgb_f32(hue, 0.5, 0.85)
 }
 
-fn live_entity_tint_interpolated(spec: EntityRigSpec, hurt_ticks: f32) -> [f32; 3] {
+fn live_entity_tint_interpolated(hurt_ticks: f32) -> [f32; 3] {
     // Vanilla `LivingEntityRenderer.getOverlayCoords`: `hurtTime > 0 ||
     // deathTime > 0` selects the constant red hurt overlay for the whole
     // window — there is no intensity ramp. The interpolated sample decays
     // toward zero after the last hurt packet, so the same `> 0.5` threshold
     // `pose.base.hurt_flash` uses decides when the overlay releases.
     if hurt_ticks > 0.5 {
-        [1.0, 0.45, 0.45]
+        HURT_ENTITY_TINT
     } else {
-        live_entity_tint(spec, None)
+        NEUTRAL_ENTITY_TINT
     }
 }
 
-/// Deterministic vibrant colour for the fox's held mouth item — the
-/// golden-ratio hue walk [`live_entity_tint`] uses, keyed on the item id
-/// so distinct pickups tint the mouth prism differently.
+/// Deterministic vibrant colour for the fox's held mouth item. This is a
+/// test-only input for the mouth-prism builder, keyed on the item id so
+/// distinct pickups exercise distinct prism colours; it is not an entity
+/// tint.
 #[cfg(test)]
 fn mouth_item_rgb(item_id: i32) -> [u8; 3] {
     let hue = (f64::from(item_id as u32) * 0.618_033_988_749_895).fract() as f32;
@@ -16962,7 +17028,7 @@ fn stage_live_entity(
             },
         );
     }
-    let tint = live_entity_tint_interpolated(spec, sample.hurt_ticks);
+    let tint = live_entity_tint_interpolated(sample.hurt_ticks);
     let origin = [
         sample.position[0] as f32,
         sample.position[1] as f32,
@@ -18815,20 +18881,45 @@ mod tests {
         assert!((next.limb_swing_amount - 0.5).abs() < 1.0e-5);
         // Vanilla `getOverlayCoords` is a constant red overlay for the whole
         // `hurtTime > 0` window — no 10-tick ramp — so every positive sample
-        // reports the same tint and only the release returns to the hue.
-        let spec = *live.entity_rig(90).unwrap();
-        let hurt = [1.0, 0.45, 0.45];
-        assert_eq!(live_entity_tint_interpolated(spec, next.hurt_ticks), hurt);
-        assert_eq!(live_entity_tint_interpolated(spec, 10.0), hurt);
-        assert_eq!(live_entity_tint_interpolated(spec, 0.6), hurt);
+        // reports the same tint and only the release returns to neutral.
         assert_eq!(
-            live_entity_tint_interpolated(spec, 0.0),
-            live_entity_tint(spec, None)
+            live_entity_tint_interpolated(next.hurt_ticks),
+            HURT_ENTITY_TINT
         );
-        assert_eq!(
-            live_entity_tint_interpolated(spec, 0.4),
-            live_entity_tint(spec, None)
-        );
+        assert_eq!(live_entity_tint_interpolated(10.0), HURT_ENTITY_TINT);
+        assert_eq!(live_entity_tint_interpolated(0.6), HURT_ENTITY_TINT);
+        assert_eq!(live_entity_tint_interpolated(0.0), live_entity_tint(None));
+        assert_eq!(live_entity_tint_interpolated(0.4), live_entity_tint(None));
+    }
+
+    /// Vanilla multiplies an undyed entity's texture by white: the
+    /// `rendertype_entity_solid` vertex colour is `[1, 1, 1]` and the only
+    /// colour multiplies are the dyeable-layer `setColor` values carried by
+    /// `EntityVisualLayers::base_tint`. This is the regression guard for the
+    /// retired golden-ratio palette that tinted every rig by type id.
+    #[test]
+    fn live_entity_base_tint_is_neutral_white() {
+        let mut live = LiveSession::offline_with_null_audio();
+        // A plain zombie (type id 124) is neither dyed nor hurt.
+        window_test_add_entity(&mut live, 60, 124, [0.0, 64.0, 0.0]);
+        let tracked = live.world.entities.get(&60);
+        assert_eq!(live_entity_tint(tracked), [1.0, 1.0, 1.0]);
+        assert_eq!(live_entity_tint(None), [1.0, 1.0, 1.0]);
+        assert_eq!(live_entity_tint_interpolated(0.0), [1.0, 1.0, 1.0]);
+        // Negative control: the retired palette walked the golden ratio over
+        // the type id at s=0.5/v=0.85, which is never white. The zombie's own
+        // type id (124) is in the set, so restoring the hue walk on the
+        // default path makes this control compare equal and fail.
+        for entity_type_id in [0, 42, 110, 124] {
+            let hue = (f64::from(entity_type_id) * 0.618_033_988_749_895).fract() as f32;
+            let invented = hsv_to_rgb_f32(hue, 0.5, 0.85);
+            assert_ne!(invented, NEUTRAL_ENTITY_TINT);
+            assert_ne!(
+                live_entity_tint(tracked),
+                invented,
+                "entity type {entity_type_id} must not carry the golden-ratio hue"
+            );
+        }
     }
 
     /// The generated world-facts artifact the wave pipeline drops into
@@ -19907,30 +19998,141 @@ mod tests {
             .any(|line| line == "asset loading"));
     }
 
+    /// Every hotbar decoration lands on [`megu_ui::layout::HotbarLayout`]'s item
+    /// rect — vanilla's `w/2 - 88 + i*20`, `h - 19` icon origin — and the count
+    /// is `GuiGraphics.renderItemDecorations`'s shadowed white
+    /// `(x + 17 - width, y + 9)` string.
     #[test]
-    fn hotbar_metadata_scales_with_slot_geometry() {
+    fn hotbar_decorations_use_hotbar_layout_item_rects() {
         use megu_ui::draw::UiCommand;
+        use megu_ui::layout::{logical_rect_to_physical, HotbarLayout};
         let stack = LiveHotbarOverlayMeta {
             count: 12,
             damage: Some(3),
             max_damage: Some(10),
         };
-        for scale in 1..=4 {
-            let mut list = UiDrawList::new();
-            let mut hotbar = [None; 9];
-            hotbar[0] = Some(stack);
-            apply_live_hotbar_metadata(1280, 720, scale, &hotbar, Some(&stack), 0, &mut list);
-            for index in [-1, 0] {
-                let slot = hotbar_slot_rect(1280, 720, scale, index);
-                assert!(list.commands.iter().any(|command| matches!(command,
-                    UiCommand::FillRect { rect, .. } if *rect == UiRect::new(slot.x + 4 * scale as i32, slot.y + 18 * scale as i32, 13 * scale, scale)
-                )));
-                assert!(list.commands.iter().any(|command| matches!(command,
-                    UiCommand::Text { x, y, scale: text_scale, text, .. }
-                    if *text_scale == scale && text == "12" && *x >= slot.x && *x < slot.right() && *y == slot.y + 12 * scale as i32
-                )));
+        for (width, height) in [(1440u32, 720u32), (1365, 767)] {
+            for scale in 1..=4u32 {
+                let s = scale as i32;
+                // `client-ui`'s `build_ctx` rounds the logical viewport UP.
+                let logical_w = (width.min(i32::MAX as u32) as i32 + s - 1) / s;
+                let logical_h = (height.min(i32::MAX as u32) as i32 + s - 1) / s;
+                let layout = HotbarLayout::new(logical_w, logical_h);
+                for index in 0..HotbarLayout::SLOT_COUNT {
+                    let item = logical_rect_to_physical(layout.item_rect(index), s);
+                    // Vanilla `Gui.renderItemHotbar` item origin.
+                    assert_eq!(item.x, (logical_w / 2 - 88 + 20 * index as i32) * s);
+                    assert_eq!(item.y, (logical_h - 19) * s);
+                    let mut list = UiDrawList::new();
+                    let mut hotbar = [None; 9];
+                    hotbar[index] = Some(stack);
+                    apply_live_hotbar_metadata(
+                        width, height, scale, &hotbar, None, 0, true, &mut list,
+                    );
+                    let width_px = text_width("12", scale) as i32;
+                    assert!(
+                        list.commands.iter().any(|command| matches!(command,
+                            UiCommand::Text { x, y, scale: text_scale, color, text, shadow: true }
+                            if *text_scale == scale
+                                && text == "12"
+                                && *color == UiColor::rgb(255, 255, 255)
+                                && *x == item.x + 17 * s - width_px
+                                && *y == item.y + 9 * s
+                        )),
+                        "slot {index} at {width}x{height} scale {scale} must decorate {item:?}"
+                    );
+                }
             }
         }
+    }
+
+    /// The durability bar is vanilla's 13×2 opaque-black background at
+    /// `(+2, +13)` under a `getBarWidth`-wide, one-pixel-tall `getBarColor`
+    /// fill — not the retired 13×1 linear red/green ramp.
+    #[test]
+    fn hotbar_durability_bar_matches_vanilla_geometry_and_hsv_ramp() {
+        use megu_ui::draw::UiCommand;
+        use megu_ui::layout::{logical_rect_to_physical, HotbarLayout};
+        let stack = LiveHotbarOverlayMeta {
+            count: 1,
+            damage: Some(3),
+            max_damage: Some(10),
+        };
+        let scale = 2u32;
+        let s = scale as i32;
+        let layout = HotbarLayout::new((1440 + s - 1) / s, (720 + s - 1) / s);
+        let item = logical_rect_to_physical(layout.item_rect(0), s);
+        let mut list = UiDrawList::new();
+        let mut hotbar = [None; 9];
+        hotbar[0] = Some(stack);
+        apply_live_hotbar_metadata(1440, 720, scale, &hotbar, None, 0, true, &mut list);
+        // `Item.getBarWidth` (`cul.e`): round(13 - 3·13/10) = 9.
+        let bar_width = 9;
+        let bg = UiRect::new(item.x + 2 * s, item.y + 13 * s, 13 * scale, 2 * scale);
+        let fill = UiRect::new(item.x + 2 * s, item.y + 13 * s, bar_width * scale, scale);
+        assert!(list.commands.iter().any(|command| matches!(command,
+            UiCommand::FillRect { rect, color } if *rect == bg && *color == UiColor::rgb(0, 0, 0)
+        )));
+        assert!(list.commands.iter().any(|command| matches!(command,
+            UiCommand::FillRect { rect, color } if *rect == fill && *color == UiColor::rgb(153, 255, 0)
+        )));
+        // `count == 1` draws no count string.
+        assert!(!list
+            .commands
+            .iter()
+            .any(|command| matches!(command, UiCommand::Text { .. })));
+        // `Mth.hsvToRgb(max(0, (max − damage)/max) / 3, 1, 1)` oracle rows:
+        // full remaining = green, half = yellow, none = red, 90 % = 51/255 red.
+        assert_eq!(durability_bar_color(0, 10), UiColor::rgb(0, 255, 0));
+        assert_eq!(durability_bar_color(5, 10), UiColor::rgb(255, 255, 0));
+        assert_eq!(durability_bar_color(10, 10), UiColor::rgb(255, 0, 0));
+        assert_eq!(durability_bar_color(1, 10), UiColor::rgb(51, 255, 0));
+    }
+
+    /// `Gui.renderItemHotbar` docks the offhand frame on the offhand arm's side
+    /// (`getMainArm().getOpposite()`) and insets its item by 3 px on the left
+    /// sprite and 10 px on the mirrored right sprite.
+    #[test]
+    fn offhand_decorations_follow_main_hand_side() {
+        use megu_ui::draw::UiCommand;
+        use megu_ui::layout::{logical_rect_to_physical, HotbarLayout};
+        let stack = LiveHotbarOverlayMeta {
+            count: 4,
+            damage: None,
+            max_damage: None,
+        };
+        let scale = 2u32;
+        let s = scale as i32;
+        let layout = HotbarLayout::new((1440 + s - 1) / s, (720 + s - 1) / s);
+        let unit = layout.item_rect(0);
+        let cases = [
+            (true, layout.offhand_rect(), OFFHAND_ITEM_INSET_LEFT),
+            (false, layout.offhand_rect_right(), OFFHAND_ITEM_INSET_RIGHT),
+        ];
+        for (main_hand_right, frame, inset) in cases {
+            let item =
+                logical_rect_to_physical(UiRect::new(frame.x + inset, unit.y, unit.w, unit.h), s);
+            let mut list = UiDrawList::new();
+            apply_live_hotbar_metadata(
+                1440,
+                720,
+                scale,
+                &[None; 9],
+                Some(&stack),
+                0,
+                main_hand_right,
+                &mut list,
+            );
+            let width = text_width("4", scale) as i32;
+            assert!(
+                list.commands.iter().any(|command| matches!(command,
+                    UiCommand::Text { x, y, text, .. }
+                    if text == "4" && *x == item.x + 17 * s - width && *y == item.y + 9 * s
+                )),
+                "main_hand_right={main_hand_right} must decorate {item:?}"
+            );
+        }
+        assert_ne!(layout.offhand_rect().x, layout.offhand_rect_right().x);
     }
 
     /// C3: attaching a session replays the pre-connect debug log into
@@ -22700,7 +22902,7 @@ mod tests {
             0.05,
         );
         assert!(!refs.is_empty(), "the drop must still stage");
-        let base = live_entity_tint(spec, tracked);
+        let base = live_entity_tint(tracked);
         assert!(
             refs.iter().all(|(_, _, tint, _)| *tint == base),
             "an enchanted drop must not recolour the entity mesh"

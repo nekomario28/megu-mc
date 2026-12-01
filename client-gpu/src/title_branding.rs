@@ -1132,6 +1132,33 @@ fn indexed_title_image(
     RgbaImage::decode_png(&bytes).ok()
 }
 
+/// `LogoRenderer.DEFAULT_HEIGHT_OFFSET` (`fjd.f = 30`): the wordmark's top
+/// edge in GUI pixels.
+const LOGO_HEIGHT_OFFSET: u32 = 30;
+/// `LogoRenderer.EDITION_LOGO_OVERLAP` (`fjd.m = 7`): the edition banner
+/// starts `44 - 7` px below the wordmark's top, overlapping its bottom rows.
+const EDITION_LOGO_OVERLAP: u32 = 7;
+
+/// `SplashRenderer.WIDTH_OFFSET` (`fjq.d = 123`): the splash pose origin sits
+/// `123` GUI px right of the screen centre.
+const SPLASH_WIDTH_OFFSET: i32 = 123;
+/// `SplashRenderer.HEIGH_OFFSET` (`fjq.e = 69`).
+const SPLASH_HEIGHT_OFFSET: i32 = 69;
+/// `SplashRenderer.render`'s pose rotation in degrees (`fjq.a` offset 31).
+const SPLASH_ROTATION_DEG: f32 = -20.0;
+/// `SplashRenderer`'s base pulse scale (`fjq.a` offset 41).
+const SPLASH_BASE_SCALE: f32 = 1.8;
+/// `SplashRenderer`'s pulse amplitude (`fjq.a` offsets 60–66).
+const SPLASH_PULSE_AMPLITUDE: f32 = 0.1;
+/// `SplashRenderer`'s fit numerator (`fjq.a` offset 71).
+const SPLASH_FIT_SPAN: f32 = 100.0;
+/// `SplashRenderer`'s fit padding (`fjq.a` offsets 82–86).
+const SPLASH_FIT_PADDING: f32 = 32.0;
+
+/// `SplashRenderer` draws `drawCenteredString(font, splash, 0, -8, …)` inside
+/// its pose (`fjq.a` offset 109), i.e. 8 GUI px above the pose origin.
+pub const SPLASH_TEXT_Y_OFFSET: i32 = -8;
+
 /// Screen-space layout for the title branding set in physical pixels.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct TitleBrandLayout {
@@ -1140,12 +1167,59 @@ pub struct TitleBrandLayout {
     /// `(x, y, w, h)` destination rect of the patched `MEGU EDITION`
     /// banner.
     pub edition_rect: [f32; 4],
-    /// Right-aligned splash anchor x — the caller subtracts the splash's
-    /// text width so the line ends here (vanilla's splash leans on the
-    /// logo's right edge).
+    /// Centre anchor x of the splash line — the splash pose origin vanilla's
+    /// `SplashRenderer` translates to (`guiWidth / 2 + 123`).
     pub splash_anchor_x: i32,
-    /// Splash baseline top, tucked against the banner's lower-right.
+    /// Splash pose origin y (`69` GUI px); the centred glyph line sits
+    /// [`SPLASH_TEXT_Y_OFFSET`] above it before the pose rotation.
     pub splash_y: i32,
+}
+
+/// Vanilla `SplashRenderer.render` (`fjq.a(fhz,int,fhx,int)`) pose: translate
+/// to `(guiWidth / 2 + 123, 69)`, rotate `-20°`, then uniformly scale by
+/// `(1.8 - 0.1·|sin(ms % 1000 / 1000 · 2π)|) · 100 / (textWidth + 32)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SplashTransform {
+    /// Pose origin in physical pixels.
+    pub anchor: [f32; 2],
+    /// Uniform pose scale.
+    pub scale: f32,
+    /// Cosine of the pose rotation.
+    pub cos: f32,
+    /// Sine of the pose rotation.
+    pub sin: f32,
+}
+
+impl SplashTransform {
+    /// Map one mesh position — relative to the pose origin, already in
+    /// physical pixels at the GUI scale — through the vanilla pose.
+    pub fn apply(&self, [x, y]: [f32; 2]) -> [f32; 2] {
+        let sx = x * self.scale;
+        let sy = y * self.scale;
+        [
+            self.anchor[0] + sx * self.cos - sy * self.sin,
+            self.anchor[1] + sx * self.sin + sy * self.cos,
+        ]
+    }
+}
+
+/// Build the [`SplashTransform`] for one wall-clock millisecond and the
+/// splash's GUI-pixel text width (vanilla's `Font.width`, the `fhx.b(String)`
+/// value the bytecode divides by).
+pub fn splash_transform(anchor: [f32; 2], text_width: u32, millis: u64) -> SplashTransform {
+    // `fjq.a` offsets 41–66: `1.8F - Mth.abs(Mth.sin(ms % 1000 / 1000 · 2π)) ·
+    // 0.1F`; offsets 69–87 then multiply by `100.0F / (width + 32)`.
+    let phase = (millis % 1000) as f32 / 1000.0;
+    let pulse = (phase * std::f32::consts::TAU).sin().abs();
+    let scale = (SPLASH_BASE_SCALE - SPLASH_PULSE_AMPLITUDE * pulse) * SPLASH_FIT_SPAN
+        / (text_width as f32 + SPLASH_FIT_PADDING);
+    let angle = SPLASH_ROTATION_DEG.to_radians();
+    SplashTransform {
+        anchor,
+        scale,
+        cos: angle.cos(),
+        sin: angle.sin(),
+    }
 }
 
 /// Center the Vanilla-sized wordmark and edition strip in the same
@@ -1154,13 +1228,12 @@ pub fn title_brand_layout(screen_w: u32, screen_h: u32, gui_scale: u32) -> Title
     let gui_scale =
         megu_core::ui_contract::compute_gui_scale(screen_w, screen_h, gui_scale.max(1)).max(1);
     let gui_px = gui_scale as f32;
-    let top = 14.0 * gui_px;
+    let top = LOGO_HEIGHT_OFFSET as f32 * gui_px;
     let buttons_top =
         megu_ui::layout::title_buttons_top(screen_h.div_ceil(gui_scale)) as f32 * gui_px;
     let available_w = (screen_w as f32 - 8.0 * gui_px).max(0.0);
     let available_h = (buttons_top - 10.0 * gui_px).min(screen_h as f32) - top;
-    let gap = 2.0;
-    let height = (LOGO_SIZE.1 + EDITION_SIZE.1) as f32 + gap;
+    let height = (LOGO_SIZE.1 + EDITION_SIZE.1 - EDITION_LOGO_OVERLAP) as f32;
     let scale = gui_px
         .min(available_w / LOGO_SIZE.0 as f32)
         .min((available_h / height).max(0.0));
@@ -1170,11 +1243,53 @@ pub fn title_brand_layout(screen_w: u32, screen_h: u32, gui_scale: u32) -> Title
     let ed_h = EDITION_SIZE.1 as f32 * scale;
     let logo_x = (screen_w as f32 - logo_w) / 2.0;
     let ed_x = (screen_w as f32 - ed_w) / 2.0;
-    let ed_y = top + logo_h + gap * scale;
+    // `fjd.a(fhz,int,float,int)` offsets 75–83: `y = offset + 44 - 7`.
+    let ed_y = top + (LOGO_SIZE.1 - EDITION_LOGO_OVERLAP) as f32 * scale;
+    // `fjq.a` offsets 7–20: translate to `(guiWidth / 2 + 123, 69)` GUI px.
+    let logical_w = (screen_w / gui_scale) as i32;
     TitleBrandLayout {
         logo_rect: [logo_x, top, logo_w, logo_h],
         edition_rect: [ed_x, ed_y, ed_w, ed_h],
-        splash_anchor_x: (logo_x + logo_w - 4.0 * gui_px).max(0.0) as i32,
-        splash_y: (ed_y - 9.0 * gui_px).max(0.0) as i32,
+        splash_anchor_x: (logical_w / 2 + SPLASH_WIDTH_OFFSET) * gui_scale as i32,
+        splash_y: SPLASH_HEIGHT_OFFSET * gui_scale as i32,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `LogoRenderer.renderLogo` (`fjd.a(fhz,int,float,int)`): the wordmark
+    /// top is `DEFAULT_HEIGHT_OFFSET = 30` GUI px and the edition banner top is
+    /// `30 + 44 - 7 = 67` GUI px. The retired layout used 14 / 60.
+    #[test]
+    fn vanilla_logo_and_edition_offsets() {
+        let layout = title_brand_layout(1280, 720, 2);
+        assert_eq!(layout.logo_rect[1], 30.0f32 * 2.0);
+        assert_eq!(layout.edition_rect[1], 67.0f32 * 2.0);
+        // The edition overlaps the wordmark's bottom rows by `7 · scale`.
+        assert_eq!(
+            layout.edition_rect[1],
+            layout.logo_rect[1] + 44.0f32 * 2.0 - 7.0f32 * 2.0
+        );
+    }
+
+    /// `SplashRenderer.render` (`fjq.a`): anchor `(guiWidth / 2 + 123, 69)`,
+    /// `-20°` rotation, pulse `1.8 - 0.1·|sin|`, fit `100 / (width + 32)`.
+    #[test]
+    fn vanilla_splash_anchor_and_pulse() {
+        let layout = title_brand_layout(1280, 720, 2);
+        assert_eq!(layout.splash_anchor_x, (640 / 2 + 123) * 2);
+        assert_eq!(layout.splash_y, 69 * 2);
+        // `millis % 1000` puts the sin extrema at 0 and 250 ms.
+        let at_zero = splash_transform([0.0, 0.0], 100, 0);
+        let at_peak = splash_transform([0.0, 0.0], 100, 250);
+        assert!((at_zero.scale - 1.8f32 * 100.0 / 132.0).abs() < 1.0e-6);
+        assert!((at_peak.scale - (1.8f32 - 0.1) * 100.0 / 132.0).abs() < 1.0e-6);
+        // `-20°`: a point on `+x` rotates toward `-y` (screen up).
+        let rotated = at_zero.apply([10.0, 0.0]);
+        let expected = 10.0 * at_zero.scale;
+        assert!((rotated[0] - expected * 20f32.to_radians().cos()).abs() < 1.0e-4);
+        assert!((rotated[1] + expected * 20f32.to_radians().sin()).abs() < 1.0e-4);
     }
 }
