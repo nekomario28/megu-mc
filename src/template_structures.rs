@@ -268,9 +268,11 @@ pub(crate) enum ExtProc {
     Native(Processor),
     BlockAge { mossiness: f32 },
     /// `JigsawReplacementProcessor`: a `minecraft:jigsaw` block becomes its NBT
-    /// `final_state` (dropped for `structure_void`/unparseable). Used by the
-    /// generic jigsaw placement in `generic_structures`; vanilla template
-    /// structures never install it.
+    /// `final_state` (dropped for `structure_void`/unparseable). Only the
+    /// generic datapack jigsaw kernel installs it; vanilla template structures
+    /// never do, so the variant compiles with that kernel's fixture gate rather
+    /// than as unreachable production state.
+    #[cfg(all(test, megu_vanilla_data))]
     JigsawFinalState,
 }
 
@@ -703,6 +705,9 @@ pub(crate) fn process_block_infos<W: TemplateWorld>(
                     let mut rng = settings_rng(&mut guard, current.pos);
                     block_age(&mut rng, &mut current, *mossiness, reg);
                 }
+                // Only the generic datapack jigsaw kernel installs this
+                // processor; the variant carries the same gate.
+                #[cfg(all(test, megu_vanilla_data))]
                 ExtProc::JigsawFinalState => {
                     if reg.name_of(current.state) == "minecraft:jigsaw" {
                         if let Some(nbt) = &current.nbt {
@@ -4626,6 +4631,16 @@ fn set_block_entity_loot(out: &mut PlacementOut, pos: Pos, table: &str, seed: i6
 // the `worldgen` layer this module may not name; drop-in datapacks are the
 // input here.
 
+// The generic `custom:` jigsaw kernel below is complete and pinned end to end
+// by the `template_structures_tests::generic_jigsaw` fixture, but no production
+// path calls it: vanilla jigsaw placement is owned by `jigsaw_structures.rs`
+// (`live_jigsaw_defs`), and the 0x07 registry merge reads pack files itself.
+// Gated — not deleted — so the kernel stays compiled and tested for the
+// datapack-structure loader that would wire it (the same reversible gate C1
+// recommended), while the bin target carries no unreachable placement code.
+// The fixture itself is `#[cfg(megu_vanilla_data)]`, so this module follows
+// that cfg exactly and a clean-room checkout never compiles it.
+#[cfg(all(test, megu_vanilla_data))]
 pub(crate) mod generic_structures {
     use super::*;
     use crate::json::{jparse, J};
@@ -6647,7 +6662,7 @@ pub(crate) mod generic_structures {
             return Ok(None);
         }
 
-        let mut pieces = vec![start_piece];
+        let pieces = vec![start_piece];
         if structure.max_depth <= 0 {
             return Ok(Some((stub, pieces)));
         }

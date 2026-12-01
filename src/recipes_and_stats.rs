@@ -567,9 +567,17 @@ struct RbsCookingRecipe {
 /// The `type`-keyed recipe payload of a 0x77 entry. `Special` covers every
 /// `czn` SimpleCraftingRecipeSerializer payload (a lone category VarInt),
 /// including `crafting_decorated_pot`.
+///
+/// Test-side decoder of the wire shape the client receives: the live 0x77
+/// encoder is `play_protocol::encode_update_recipes_wire` +
+/// `update_recipes_entries()` (which reads the loaded recipe registry), and
+/// this shape exists so `update_recipes_wire_tests` can decode what that
+/// encoder produced back into named fields. It is `#[cfg(test)]` as one unit —
+/// the per-variant gates it used to carry made `Stonecutting` look like a
+/// production variant when no caller ever constructed it.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
 enum RbsRecipe {
-    #[cfg(test)]
     Shaped {
         group: String,
         /// `cyo` CraftingBookCategory ordinal: 0 building, 1 redstone,
@@ -582,49 +590,41 @@ enum RbsRecipe {
         result: RbsSlot,
         show_notification: bool,
     },
-    #[cfg(test)]
     Shapeless {
         group: String,
         category: i32,
         ingredients: Vec<RbsIngredient>,
         result: RbsSlot,
     },
-    #[cfg(test)]
     Smelting(RbsCookingRecipe),
-    #[cfg(test)]
     Blasting(RbsCookingRecipe),
-    #[cfg(test)]
     Smoking(RbsCookingRecipe),
-    #[cfg(test)]
     CampfireCooking(RbsCookingRecipe),
     Stonecutting {
         group: String,
         ingredient: RbsIngredient,
         result: RbsSlot,
     },
-    #[cfg(test)]
     SmithingTransform {
         template: RbsIngredient,
         base: RbsIngredient,
         addition: RbsIngredient,
         result: RbsSlot,
     },
-    #[cfg(test)]
     SmithingTrim {
         template: RbsIngredient,
         base: RbsIngredient,
         addition: RbsIngredient,
     },
-    #[cfg(test)]
     Special {
         serializer_id: i32,
         category: i32,
     },
 }
 
+#[cfg(test)]
 impl RbsRecipe {
     /// `czo` Special by serializer name, e.g. `crafting_special_bookcloning`.
-    #[cfg(test)]
     fn special(serializer_name: &str, category: i32) -> Option<Self> {
         let serializer_id = RBS_RECIPE_SERIALIZERS
             .iter()
@@ -637,24 +637,15 @@ impl RbsRecipe {
 
     fn serializer_id(&self) -> i32 {
         match self {
-            #[cfg(test)]
             Self::Shaped { .. } => 0,
-            #[cfg(test)]
             Self::Shapeless { .. } => 1,
-            #[cfg(test)]
             Self::Smelting(_) => 15,
-            #[cfg(test)]
             Self::Blasting(_) => 16,
-            #[cfg(test)]
             Self::Smoking(_) => 17,
-            #[cfg(test)]
             Self::CampfireCooking(_) => 18,
             Self::Stonecutting { .. } => 19,
-            #[cfg(test)]
             Self::SmithingTransform { .. } => 20,
-            #[cfg(test)]
             Self::SmithingTrim { .. } => 21,
-            #[cfg(test)]
             Self::Special { serializer_id, .. } => *serializer_id,
         }
     }
@@ -662,6 +653,7 @@ impl RbsRecipe {
 
 /// `czb` RecipeHolder on the wire: `id` ResourceLocation, then the serializer
 /// registry id VarInt, then that serializer's payload.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
 struct RbsRecipeEntry {
     id: String,
@@ -700,11 +692,13 @@ fn rbs_read_cooking(b: &mut &[u8]) -> Option<RbsCookingRecipe> {
     })
 }
 
+/// Test-side encoder of one 0x77 entry, paired with `rbs_read_recipe_entry`
+/// and gated with the [`RbsRecipe`] shape it serializes.
+#[cfg(test)]
 fn rbs_write_recipe_entry(out: &mut Vec<u8>, entry: &RbsRecipeEntry) {
     write_str(out, &entry.id);
     write_varint(out, entry.recipe.serializer_id() as i64);
     match &entry.recipe {
-        #[cfg(test)]
         RbsRecipe::Shaped {
             group,
             category,
@@ -724,7 +718,6 @@ fn rbs_write_recipe_entry(out: &mut Vec<u8>, entry: &RbsRecipeEntry) {
             rbs_write_slot(out, result);
             out.push(*show_notification as u8);
         }
-        #[cfg(test)]
         RbsRecipe::Shapeless {
             group,
             category,
@@ -739,7 +732,6 @@ fn rbs_write_recipe_entry(out: &mut Vec<u8>, entry: &RbsRecipeEntry) {
             }
             rbs_write_slot(out, result);
         }
-        #[cfg(test)]
         RbsRecipe::Smelting(r)
         | RbsRecipe::Blasting(r)
         | RbsRecipe::Smoking(r)
@@ -753,7 +745,6 @@ fn rbs_write_recipe_entry(out: &mut Vec<u8>, entry: &RbsRecipeEntry) {
             rbs_write_ingredient(out, ingredient);
             rbs_write_slot(out, result);
         }
-        #[cfg(test)]
         RbsRecipe::SmithingTransform {
             template,
             base,
@@ -765,7 +756,6 @@ fn rbs_write_recipe_entry(out: &mut Vec<u8>, entry: &RbsRecipeEntry) {
             rbs_write_ingredient(out, addition);
             rbs_write_slot(out, result);
         }
-        #[cfg(test)]
         RbsRecipe::SmithingTrim {
             template,
             base,
@@ -775,7 +765,6 @@ fn rbs_write_recipe_entry(out: &mut Vec<u8>, entry: &RbsRecipeEntry) {
             rbs_write_ingredient(out, base);
             rbs_write_ingredient(out, addition);
         }
-        #[cfg(test)]
         RbsRecipe::Special { category, .. } => write_varint(out, *category as i64),
     }
 }
@@ -894,7 +883,10 @@ fn rbs_read_ingredient_list(b: &mut &[u8]) -> Option<Vec<RbsIngredient>> {
     Some(v)
 }
 
-/// S2C 0x77 `ClientboundUpdateRecipesPacket` payload.
+/// S2C 0x77 `ClientboundUpdateRecipesPacket` payload, test-side. The live
+/// encoder is `play_protocol::encode_update_recipes_wire`, so this stays gated
+/// with [`RbsRecipeEntry`].
+#[cfg(test)]
 fn encode_update_recipes(entries: &[RbsRecipeEntry]) -> Vec<u8> {
     let mut out = Vec::new();
     write_varint(&mut out, entries.len() as i64);

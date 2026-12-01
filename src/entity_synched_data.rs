@@ -322,10 +322,32 @@ fn villager_meta_triple(mob: &Mob) -> (i32, i32, i32) {
     (kind, profession, level)
 }
 
+/// The `VILLAGER_DATA` triple a tick must publish, or `None` when the stored
+/// triple already carries this profession/level.
+///
+/// Vanilla's only writer of the kind field is `Villager.finalizeSpawn`
+/// (`VillagerType.byBiome` at the spawn position), so a live villager's kind
+/// cannot change: it rides the stored record and is never re-derived. That is
+/// why the comparison covers profession/level only — comparing the kind too
+/// would force a biome lookup on every villager tick and could never find a
+/// difference — and why `kind_at` is lazy, running only when no record exists
+/// yet (a villager restored without a spawn emission in this process).
+fn villager_meta_update(
+    sent: Option<(i32, i32, i32)>,
+    profession: i32,
+    level: i32,
+    kind_at: impl FnOnce() -> i32,
+) -> Option<(i32, i32, i32)> {
+    match sent {
+        Some((_, p, l)) if p == profession && l == level => None,
+        Some((kind, _, _)) => Some((kind, profession, level)),
+        None => Some((kind_at(), profession, level)),
+    }
+}
+
 /// Dirty-check one villager's `VILLAGER_DATA` (index 18): compares the
 /// current `(profession, level)` against the last value sent and broadcasts
-/// the change. `kind` is spawn-fixed, so the biome lookup runs lazily through
-/// `kind_at` only when the record is missing or profession/level moved.
+/// the change with the spawn-fixed kind [`villager_meta_update`] keeps.
 /// Called from `live_villager_tick` after the tick's profession/level
 /// mutations; the caller supplies values it already holds under the
 /// `live_villagers` lock.
@@ -335,40 +357,26 @@ pub(crate) fn sync_villager_meta(
     level: i32,
     kind_at: impl FnOnce() -> i32,
 ) {
-    let changed = {
+    let next = {
         let mut sent = villager_meta_sent()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        match sent.get(&eid).copied() {
-            Some((kind, p, l)) if p == profession && l == level => false,
-            Some((kind, _, _)) => {
-                sent.insert(eid, (kind, profession, level));
-                true
-            }
-            None => {
-                let kind = kind_at();
-                sent.insert(eid, (kind, profession, level));
-                true
-            }
+        let next = villager_meta_update(sent.get(&eid).copied(), profession, level, kind_at);
+        if let Some(triple) = next {
+            sent.insert(eid, triple);
         }
+        next
     };
-    if changed {
-        if let Some((kind, _, _)) = villager_meta_sent()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&eid)
-            .copied()
-        {
-            broadcast_mob_meta(
-                eid,
-                18,
-                MetaValue::VillagerData {
-                    kind,
-                    profession,
-                    level,
-                },
-            );
-        }
+    if let Some((kind, profession, level)) = next {
+        broadcast_mob_meta(
+            eid,
+            18,
+            MetaValue::VillagerData {
+                kind,
+                profession,
+                level,
+            },
+        );
     }
 }
 
@@ -1268,6 +1276,40 @@ fn broadcast_sheep_wool(eid: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The `VILLAGER_DATA` dirty rule: only profession/level decide a
+    /// broadcast, the spawn-fixed kind rides the stored record, and the biome
+    /// lookup stays lazy for a villager that already emitted a triple.
+    #[test]
+    fn villager_meta_dirty_rule_keeps_spawn_kind_and_only_compares_binding() {
+        fn no_kind_lookup() -> i32 {
+            panic!("kind lookup must stay lazy")
+        }
+        // Unchanged profession/level: no broadcast, and no biome lookup.
+        assert_eq!(
+            villager_meta_update(Some((3, 0, 1)), 0, 1, no_kind_lookup),
+            None
+        );
+        // A profession change broadcasts the stored spawn kind, not a
+        // re-derived one (a villager that moved biomes keeps its outfit).
+        assert_eq!(
+            villager_meta_update(Some((3, 0, 1)), 4, 1, no_kind_lookup),
+            Some((3, 4, 1))
+        );
+        // A level-up keeps both kind and profession.
+        assert_eq!(
+            villager_meta_update(Some((3, 4, 1)), 4, 2, no_kind_lookup),
+            Some((3, 4, 2))
+        );
+        // Profession and level moving together still produce one triple.
+        assert_eq!(
+            villager_meta_update(Some((1, 0, 1)), 9, 5, no_kind_lookup),
+            Some((1, 9, 5))
+        );
+        // No record yet (a villager restored without a spawn emission in this
+        // process): derive the kind once and publish the triple.
+        assert_eq!(villager_meta_update(None, 0, 1, || 5), Some((5, 0, 1)));
+    }
 
     #[test]
     fn wolf_variant_holder_wire_is_registry_id_plus_one() {

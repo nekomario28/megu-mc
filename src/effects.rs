@@ -273,15 +273,25 @@ pub(super) fn dynamic_effect_internal_id(name: &str) -> Option<i32> {
     dynamic_effect_slot(name).map(|slot| FIRST_DYNAMIC_EFFECT_ID - 1 + slot as i32)
 }
 
+/// The five vanilla `MobEffect` attribute axes. Production selects only
+/// `AttackSpeed` (the equip refresh in `combat_and_health`); speed,
+/// strength/weakness and health_boost/absorption each have their own live
+/// consumer (`sync_effect_attribute_bonuses`, `melee_effect_attack_bonus`, the
+/// anticheat `speed_level`), so the other axis names are constructed only by
+/// the `effect_tests` fixture oracle and carry its gate. The discriminant pins
+/// the column of `EffectAttributeModifiers::axis`, so a variant can be gated
+/// without shifting its neighbours.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-// Mirrors the five vanilla attribute axes; production reads AttackSpeed,
-// the rest are exercised by the effect fixture suite.
 pub(super) enum EffectAttribute {
-    MovementSpeed,
-    AttackSpeed,
-    AttackDamage,
-    MaxHealth,
-    MaxAbsorption,
+    #[cfg(test)]
+    MovementSpeed = 0,
+    AttackSpeed = 1,
+    #[cfg(test)]
+    AttackDamage = 2,
+    #[cfg(test)]
+    MaxHealth = 3,
+    #[cfg(test)]
+    MaxAbsorption = 4,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -294,6 +304,22 @@ pub(super) struct EffectAttributeModifiers {
     pub attack_damage: f32,
     pub max_health: f32,
     pub max_absorption: f32,
+}
+
+impl EffectAttributeModifiers {
+    /// The value on one axis. The `[f32; 5]` column order is the enum's
+    /// discriminant order, so every axis is read here — the aggregate stays a
+    /// single struct instead of one formula per axis, and a gated axis name
+    /// cannot leave an unread field behind.
+    fn axis(&self, axis: EffectAttribute) -> f32 {
+        [
+            self.movement_speed,
+            self.attack_speed,
+            self.attack_damage,
+            self.max_health,
+            self.max_absorption,
+        ][axis as usize]
+    }
 }
 
 pub(super) fn effect_attribute_modifiers(
@@ -321,14 +347,7 @@ pub(super) fn effect_attribute_modifier(
     amplifier: i32,
     attribute: EffectAttribute,
 ) -> f32 {
-    let modifiers = effect_attribute_modifiers(registry_id, amplifier);
-    match attribute {
-        EffectAttribute::MovementSpeed => modifiers.movement_speed,
-        EffectAttribute::AttackSpeed => modifiers.attack_speed,
-        EffectAttribute::AttackDamage => modifiers.attack_damage,
-        EffectAttribute::MaxHealth => modifiers.max_health,
-        EffectAttribute::MaxAbsorption => modifiers.max_absorption,
-    }
+    effect_attribute_modifiers(registry_id, amplifier).axis(attribute)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

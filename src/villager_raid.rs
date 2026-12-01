@@ -865,8 +865,13 @@ fn fill_merchant_payment(
     }
 }
 
+/// One `VillagerGossips` entry type. This crate is flat-included at the crate
+/// root, so an unqualified `enum` here is already crate-visible; the explicit
+/// `pub(crate)` states that, and [`VillagerGossipTable::add`] — the only method
+/// that takes it — carries the same visibility so the interface cannot expose
+/// a type narrower than itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GossipType {
+pub(crate) enum GossipType {
     MajorNegative,
     MinorNegative,
     MinorPositive,
@@ -982,7 +987,7 @@ pub struct VillagerGossipTable {
 }
 
 impl VillagerGossipTable {
-    pub fn add(&mut self, player: VillageUuid, kind: GossipType, amount: i32) {
+    pub(crate) fn add(&mut self, player: VillageUuid, kind: GossipType, amount: i32) {
         self.inner.add(player, kind, amount);
     }
 

@@ -4338,9 +4338,17 @@ fn dynamic_registries() -> &'static Mutex<DynamicDataRegistries> {
 // RegistryData consumer or a biome-region overlay needs. Vanilla
 // `minecraft:` ids stay out: the merged pack files already carry their
 // overrides, and this table exists for the *custom* registrations.
+//
+// Gated on `any(test, feature = "mod-suite")`: the only production consumer is
+// the live-mod bridge's boot report (`live_mod_datapack_custom_biomes`,
+// itself `#[cfg(feature = "mod-suite")]`), and the default 0x07 path reads the
+// pack files through `build_registry_data_payloads` instead of this table. The
+// fixture suite pins the parse, so the gate keeps the table compiled where it
+// is exercised and out of a default build that cannot reach it.
 // ---------------------------------------------------------------------------
 
 /// Climate + visual-effects view of one pack-provided `worldgen/biome` entry.
+#[cfg(any(test, feature = "mod-suite"))]
 #[derive(Clone, Debug)]
 pub(crate) struct DatapackCustomBiome {
     /// Canonical `namespace:path` registry id.
@@ -4366,6 +4374,7 @@ pub(crate) struct DatapackCustomBiome {
 }
 
 /// One biome JSON color: a decimal/hex `J::Num` or a `"#RRGGBB"` string.
+#[cfg(any(test, feature = "mod-suite"))]
 fn dpj_color(j: &J, key: &str) -> Option<u32> {
     match j.get(key) {
         Some(J::Num(n)) if n.is_finite() && *n >= 0.0 && *n <= u32::MAX as f64 => {
@@ -4379,6 +4388,7 @@ fn dpj_color(j: &J, key: &str) -> Option<u32> {
 /// Parse one `worldgen/biome` file body into [`DatapackCustomBiome`]. `None`
 /// for a body that is not a JSON object — the entry is then skipped like every
 /// other malformed optional datapack file.
+#[cfg(any(test, feature = "mod-suite"))]
 fn datapack_biome_parse(id: &str, body: &str) -> Option<DatapackCustomBiome> {
     let j = jparse(body.as_bytes())?;
     if !matches!(j, J::Obj(_)) {
@@ -4412,6 +4422,7 @@ fn datapack_biome_parse(id: &str, body: &str) -> Option<DatapackCustomBiome> {
 /// source carries — directory walk for dir packs, the bounded ZIP reader for
 /// `.zip` packs. Paths come back pack-relative (`data/...`) like
 /// `directory_datapack_entries`.
+#[cfg(any(test, feature = "mod-suite"))]
 fn datapack_biome_entries(pack: &std::path::Path, zip: bool) -> Vec<(String, String)> {
     if zip {
         let Ok(raw) = std::fs::read(pack) else {
@@ -4469,6 +4480,7 @@ fn datapack_biome_entries(pack: &std::path::Path, zip: bool) -> Vec<(String, Str
 
 /// `data/<ns>/worldgen/biome/<path>.json` → the canonical `ns:path` registry
 /// id, or `None` for any other pack path (fail closed).
+#[cfg(any(test, feature = "mod-suite"))]
 fn datapack_biome_path_id(path: &str) -> Option<String> {
     let (ns, rest) = path.strip_prefix("data/")?.split_once('/')?;
     let rel = rest
@@ -4488,6 +4500,7 @@ fn datapack_biome_path_id(path: &str) -> Option<String> {
 ///
 /// This is the parsed table a configuration-sync lane publishes inside `0x07`
 /// RegistryData and the region overlay validates override targets against.
+#[cfg(any(test, feature = "mod-suite"))]
 pub(crate) fn datapack_custom_biomes() -> std::collections::BTreeMap<String, DatapackCustomBiome> {
     let mut out = std::collections::BTreeMap::new();
     let base = std::path::Path::new(DATAPACK_DIRECTORY);
