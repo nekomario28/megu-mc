@@ -682,10 +682,10 @@ fn clientbound_play_gap_decoders_cover_entity_tick_chat_and_ui_events() {
     assert!(matches!(decode("ticking_step", &vi(3)), PlayEvent::TickingStep { steps: 3 }));
     assert!(matches!(decode("set_entity_link", &cat(&[&vi(4), &vi(5)])), PlayEvent::SetEntityLink { source: 4, destination: 5 }));
     let mut attributes = cat(&[&vi(42), &vi(1), &vi(5), &be_f64(20.0), &vi(1)]);
-    attributes.extend([1u8; 16]);
+    attributes.extend(s("minecraft:enchantment.swift_sneak"));
     attributes.extend(be_f64(1.5));
     attributes.extend(vi(0));
-    assert!(matches!(decode("update_attributes", &attributes), PlayEvent::UpdateAttributes { eid: 42, attributes } if attributes[0].attribute == 5 && attributes[0].base == 20.0 && attributes[0].modifiers[0].amount == 1.5));
+    assert!(matches!(decode("update_attributes", &attributes), PlayEvent::UpdateAttributes { eid: 42, attributes } if attributes[0].attribute == 5 && attributes[0].base == 20.0 && attributes[0].modifiers[0].id == "minecraft:enchantment.swift_sneak" && attributes[0].modifiers[0].amount == 1.5));
     assert!(matches!(decode("cookie_request", &s("minecraft:settings")), PlayEvent::CookieRequest(key) if key == "minecraft:settings"));
     let mut cookie = s("minecraft:settings");
     cookie.extend(vi(2));

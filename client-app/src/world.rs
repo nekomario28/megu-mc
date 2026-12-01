@@ -8826,7 +8826,7 @@ mod tests {
                 attribute: 1,
                 base: 2.0,
                 modifiers: vec![WireAttributeModifier {
-                    uuid: [0; 16],
+                    id: "minecraft:test_modifier".to_string(),
                     amount: 0.5,
                     operation: 0,
                 }],
@@ -8853,7 +8853,7 @@ mod tests {
         world.entity_attributes.get_mut(&7).unwrap()[0]
             .modifiers
             .push(WireAttributeModifier {
-                uuid: [0; 16],
+                id: "minecraft:test_modifier".to_string(),
                 amount: 0.5,
                 operation: 0,
             });

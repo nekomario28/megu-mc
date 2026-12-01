@@ -41,6 +41,9 @@ pub const CHANNEL_MEGU_SEASON: &str = "megu:season";
 const MAX_MAGIC_COOLDOWNS: usize = 512;
 const MAX_MAGIC_STATUSES: usize = 256;
 const MAX_MAGIC_ID_LEN: usize = 128;
+/// Vanilla's `ByteBufCodecs.STRING_UTF8` cap, which is also the bound
+/// `ResourceLocation`'s stream codec (`akr.b`) reads an id under.
+const MAX_RESOURCE_LOCATION_LEN: usize = 32_767;
 
 /// The two active MAG1 wire cast variants. An instant cast has no wire progress.
 #[derive(Clone, Debug, PartialEq)]
@@ -2407,9 +2410,21 @@ pub struct WireAttribute {
     pub modifiers: Vec<WireAttributeModifier>,
 }
 
+/// One `AttributeModifier` of an `update_attributes` (`0x75` /
+/// `ClientboundUpdateAttributesPacket`) snapshot.
+///
+/// Protocol 767's `AttributeModifier.STREAM_CODEC` (`buu.<clinit>` in the
+/// pinned 1.21.1 jar) is the tuple `(akr.b, yv.j, buu$a.e)`:
+/// `ResourceLocation` id (`ByteBufCodecs.STRING_UTF8` mapped through
+/// `ResourceLocation`'s validator), `Double` amount, `VarInt` operation. The
+/// 16-byte UUID this decoder used to read was the 1.20.4 form and made every
+/// modifier-carrying row fail closed — the shape a vanilla server always
+/// sends.
 #[derive(Clone, Debug)]
 pub struct WireAttributeModifier {
-    pub uuid: [u8; 16],
+    /// The modifier's `ResourceLocation` id in canonical `namespace:path`
+    /// spelling, e.g. `minecraft:enchantment.swift_sneak`.
+    pub id: String,
     pub amount: f64,
     pub operation: i32,
 }
@@ -4266,14 +4281,23 @@ fn decode_entity_play_event(
                 let modifier_count = r.read_count(25, "attribute modifier")?;
                 let mut modifiers = Vec::with_capacity(modifier_count.min(64));
                 for _ in 0..modifier_count {
-                    let uuid = r.read_uuid()?;
+                    // `AttributeModifier.STREAM_CODEC` (`buu`): `ResourceLocation
+                    // id, Double amount, VarInt operation`. `ResourceLocation`'s
+                    // stream codec is `STRING_UTF8` (vanilla's 32767-byte cap)
+                    // behind its own validator, so an unparsable id fails the
+                    // row exactly like the vanilla client throwing out of
+                    // `ResourceLocation.read`.
+                    let id = r.read_string(MAX_RESOURCE_LOCATION_LEN)?;
+                    let id = megu_core::id::ResourceLocation::parse(&id)
+                        .map_err(|_| "invalid attribute modifier id".to_string())?
+                        .to_string();
                     let amount = r.read_f64()?;
                     let operation = r.read_varint()?;
                     if !(0..=2).contains(&operation) {
                         return Err("invalid attribute modifier operation".into());
                     }
                     modifiers.push(WireAttributeModifier {
-                        uuid,
+                        id,
                         amount,
                         operation,
                     });
@@ -8090,6 +8114,103 @@ mod tests {
         );
         assert_eq!(reader.read_u16().unwrap(), 0x1234);
         assert_eq!(reader.remaining(), 0);
+    }
+
+    /// `0x75` / `ClientboundUpdateAttributesPacket` in Protocol 767 encodes
+    /// `AttributeModifier` as `(ResourceLocation id, Double amount, VarInt
+    /// operation)` — `buu.<clinit>` composes `akr.b, yv.j, buu$a.e` and
+    /// `aga$a.a` is that same triple — so a modifier-carrying row must decode
+    /// from an id string. This fails on the retired decoder, which read a
+    /// 16-byte UUID (the 1.20.4 form): the first 16 bytes of the id were eaten
+    /// as an id and the row failed closed, dropping the packet a vanilla
+    /// server always sends.
+    #[test]
+    fn update_attributes_modifier_ids_are_protocol_767_resource_locations() {
+        let mut body = Vec::new();
+        write_varint(&mut body, 42); // entity id
+        write_varint(&mut body, 1); // one attribute snapshot
+        write_varint(&mut body, 5); // generic.max_health
+        body.extend_from_slice(&0.3f64.to_be_bytes());
+        write_varint(&mut body, 1); // one modifier
+        write_string(&mut body, "minecraft:enchantment.swift_sneak");
+        body.extend_from_slice(&0.45f64.to_be_bytes());
+        write_varint(&mut body, 0); // add_value
+
+        let event = decode_extended_play_event("update_attributes", &body)
+            .expect("the modifier row decodes")
+            .expect("update_attributes is in the extended set");
+        let PlayEvent::UpdateAttributes { eid, attributes } = event else {
+            panic!("update_attributes decoded to the wrong event variant");
+        };
+        assert_eq!(eid, 42);
+        assert_eq!(attributes.len(), 1);
+        assert_eq!(attributes[0].attribute, 5);
+        assert_eq!(attributes[0].base, 0.3);
+        assert_eq!(attributes[0].modifiers.len(), 1);
+        let modifier = &attributes[0].modifiers[0];
+        assert_eq!(
+            modifier.id, "minecraft:enchantment.swift_sneak",
+            "the modifier id is the wire ResourceLocation",
+        );
+        assert_eq!(modifier.amount, 0.45);
+        assert_eq!(modifier.operation, 0);
+
+        // The codec validates like `ResourceLocation.read`, and an id with no
+        // namespace canonicalises to the vanilla default instead of staying
+        // bare.
+        let mut canonical = Vec::new();
+        write_varint(&mut canonical, 7);
+        write_varint(&mut canonical, 1);
+        write_varint(&mut canonical, 2);
+        canonical.extend_from_slice(&1.0f64.to_be_bytes());
+        write_varint(&mut canonical, 1);
+        write_string(&mut canonical, "generic.test_modifier");
+        canonical.extend_from_slice(&1.0f64.to_be_bytes());
+        write_varint(&mut canonical, 2);
+        let event = decode_extended_play_event("update_attributes", &canonical)
+            .unwrap()
+            .unwrap();
+        let PlayEvent::UpdateAttributes { attributes, .. } = event else {
+            panic!("update_attributes decoded to the wrong event variant");
+        };
+        assert_eq!(
+            attributes[0].modifiers[0].id,
+            "minecraft:generic.test_modifier"
+        );
+        assert_eq!(attributes[0].modifiers[0].operation, 2);
+
+        // Fail-closed controls: an id vanilla's own reader rejects, and an id
+        // the body cannot hold.
+        for bad_id in [
+            "Minecraft:Enchantment.SwiftSneak",
+            "minecraft:",
+            "minecraft:a:b",
+        ] {
+            let mut bad = Vec::new();
+            write_varint(&mut bad, 42);
+            write_varint(&mut bad, 1);
+            write_varint(&mut bad, 5);
+            bad.extend_from_slice(&0.3f64.to_be_bytes());
+            write_varint(&mut bad, 1);
+            write_string(&mut bad, bad_id);
+            bad.extend_from_slice(&0.45f64.to_be_bytes());
+            write_varint(&mut bad, 0);
+            assert!(
+                decode_extended_play_event("update_attributes", &bad).is_err(),
+                "accepted the modifier id {bad_id:?}",
+            );
+        }
+        let mut truncated = Vec::new();
+        write_varint(&mut truncated, 42);
+        write_varint(&mut truncated, 1);
+        write_varint(&mut truncated, 5);
+        truncated.extend_from_slice(&0.3f64.to_be_bytes());
+        write_varint(&mut truncated, 1);
+        write_string(&mut truncated, "minecraft:enchantment.swift_sneak");
+        assert!(
+            decode_extended_play_event("update_attributes", &truncated).is_err(),
+            "a modifier without its amount fails closed",
+        );
     }
 
     fn ssn1_frame(sub_season_idx: u8, flags: u8) -> Vec<u8> {
