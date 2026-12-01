@@ -62,6 +62,14 @@
 //!   [`execute_verified_wide_method`] runs those methods;
 //!   [`emit_wasm_from_verified`] lowers the representable ones to a
 //!   WebAssembly MVP module for `megu-wasm-mod-runtime`.
+//!
+//! That lowering has two host-import contracts ([`WasmImportAbi`]): the VM's
+//! own vocabulary (the default, byte-stable) and `megu_v1` contract revision 3
+//! (`host_event_*`/`host_entity_*`, what the runtime actually binds). It can
+//! also wrap a `(L<event>;)V` handler in the runtime's
+//! `megu_on_event(i32, i32) -> i32` entry shape
+//! ([`WasmEmitOptions::event_entry_trampoline`]), which is what makes a lifted
+//! NeoForge `@SubscribeEvent` handler dispatchable with no JVM.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -768,6 +776,10 @@ const NEOFORGE_PLAYER_EVENTS: &[&str] = &[
 const NEOFORGE_ENTITY_EVENTS: &[&str] = &[
     "net/neoforged/neoforge/event/level/BlockEvent$EntityPlaceEvent",
     "net/neoforged/neoforge/event/level/BlockEvent$EntityMultiPlaceEvent",
+    // `FarmlandTrampleEvent.getEntity()Lnet/minecraft/world/entity/Entity;`
+    // (cannot be confused with `BreakEvent.getPlayer()`: trample declares no
+    // player accessor).
+    "net/neoforged/neoforge/event/level/BlockEvent$FarmlandTrampleEvent",
     "net/neoforged/neoforge/event/entity/living/LivingDamageEvent",
     "net/neoforged/neoforge/event/entity/living/LivingDamageEvent$Pre",
     "net/neoforged/neoforge/event/entity/living/LivingDamageEvent$Post",
@@ -780,6 +792,9 @@ const NEOFORGE_LEVEL_EVENTS: &[&str] = &[
     "net/neoforged/neoforge/event/level/BlockEvent$BreakEvent",
     "net/neoforged/neoforge/event/level/BlockEvent$EntityPlaceEvent",
     "net/neoforged/neoforge/event/level/BlockEvent$EntityMultiPlaceEvent",
+    // `BlockEvent.getLevel()Lnet/minecraft/world/level/LevelAccessor;` is
+    // inherited by every `BlockEvent`, trample included.
+    "net/neoforged/neoforge/event/level/BlockEvent$FarmlandTrampleEvent",
     "net/neoforged/neoforge/event/entity/player/PlayerInteractEvent$RightClickBlock",
     "net/neoforged/neoforge/event/entity/player/PlayerInteractEvent$RightClickItem",
     "net/neoforged/neoforge/event/entity/EntityJoinLevelEvent",
@@ -791,6 +806,9 @@ const NEOFORGE_BLOCK_EVENTS: &[&str] = &[
     "net/neoforged/neoforge/event/level/BlockEvent$BreakEvent",
     "net/neoforged/neoforge/event/level/BlockEvent$EntityPlaceEvent",
     "net/neoforged/neoforge/event/level/BlockEvent$EntityMultiPlaceEvent",
+    // `BlockEvent.getPos()Lnet/minecraft/core/BlockPos;` and
+    // `BlockEvent.getState()L.../state/BlockState;` (inherited).
+    "net/neoforged/neoforge/event/level/BlockEvent$FarmlandTrampleEvent",
     "net/neoforged/neoforge/event/entity/player/PlayerInteractEvent$RightClickBlock",
 ];
 
@@ -818,6 +836,10 @@ const NEOFORGE_1211_EVENTS: &[&str] = &[
     "net/neoforged/neoforge/event/level/BlockEvent$BreakEvent",
     "net/neoforged/neoforge/event/level/BlockEvent$EntityPlaceEvent",
     "net/neoforged/neoforge/event/level/BlockEvent$EntityMultiPlaceEvent",
+    // `implements net.neoforged.bus.api.ICancellableEvent` (verified against
+    // `neoforge-21.1.172-universal.jar`); this is the row the real
+    // `seedprotect-1.0.0.jar` handler needs for `event.setCanceled(true)`.
+    "net/neoforged/neoforge/event/level/BlockEvent$FarmlandTrampleEvent",
     "net/neoforged/neoforge/event/entity/player/PlayerInteractEvent$RightClickBlock",
     "net/neoforged/neoforge/event/entity/player/PlayerInteractEvent$RightClickItem",
     "net/neoforged/neoforge/event/entity/living/LivingDamageEvent",
@@ -5699,7 +5721,9 @@ fn handle_of(value: &WideValue) -> u32 {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WasmEmitOptions {
     /// Export name of the lowered method (`megu_on_tick`,
-    /// `megu_block_interact`, a hook entry point, ...).
+    /// `megu_block_interact`, a hook entry point, ...). When
+    /// [`Self::event_entry_trampoline`] is set, this names the trampoline and
+    /// the lowered method itself stays private to the module.
     pub export_name: String,
     /// Emit `megu_abi_version() -> i32 { 1 }` and export it, which is what
     /// `megu-wasm-mod-runtime` requires before it will load a module.
@@ -5707,6 +5731,29 @@ pub struct WasmEmitOptions {
     /// Import module name for host calls (`megu_v1` by default — the
     /// runtime binds `env` and `megu_v1`).
     pub import_module: String,
+    /// Host-import contract the emitted calls bind to
+    /// ([`WasmImportAbi::Vm`] by default, which keeps historical output
+    /// byte-identical).
+    pub import_abi: WasmImportAbi,
+    /// `true` when the lowered method is a JVM *instance* method, so local
+    /// slot 0 is `this` and the descriptor's parameters start at slot 1.
+    ///
+    /// The emitted function still takes exactly the descriptor's parameters
+    /// (the JVM receiver is not a value the subset can materialize); this
+    /// flag only aligns the JVM-slot → WASM-local map, without which
+    /// `aload_1` in a `(L<event>;)V` handler would read an uninitialized
+    /// local instead of the event argument.
+    pub instance_method: bool,
+    /// Emit the rev-3 `megu_on_event(hook_id: i32, ctx: i32) -> i32` entry
+    /// trampoline around the lowered method and export it under
+    /// [`Self::export_name`].
+    ///
+    /// Requires [`WasmImportAbi::Rev3`] and a `(L<event>;)V`-shaped method:
+    /// the trampoline passes the ABI's `ctx` handle as the handler's single
+    /// event parameter and returns the host's cancellation flag as the
+    /// entry status (`EVENT_RESULT_CANCEL` = `1`) when the body changed it,
+    /// `0` otherwise.
+    pub event_entry_trampoline: bool,
 }
 
 impl Default for WasmEmitOptions {
@@ -5715,6 +5762,9 @@ impl Default for WasmEmitOptions {
             export_name: "megu_on_tick".to_string(),
             emit_abi_version_export: true,
             import_module: "megu_v1".to_string(),
+            import_abi: WasmImportAbi::Vm,
+            instance_method: false,
+            event_entry_trampoline: false,
         }
     }
 }
@@ -5967,6 +6017,249 @@ impl LoweredCall {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Host-import contracts
+// ---------------------------------------------------------------------------
+
+/// Which host-import contract an emitted module binds its calls to.
+///
+/// * [`Self::Vm`] — the subset VM's own import vocabulary
+///   ([`HostCallKind::import_name`] plus each call's narrow signature). This
+///   is the historical emitter output and stays the default, so existing
+///   modules remain byte-identical.
+/// * [`Self::Rev3`] — `megu-wasm-mod-runtime` contract revision 3: the eight
+///   `host_event_*`/`host_entity_*` bindings exactly as
+///   `wasm-mod-runtime/src/abi.rs` declares them and `HostBinding::resolve`
+///   enforces at instantiation. A call the contract does not bind is a hard
+///   lowering failure, never an unbound import in a module the runtime would
+///   reject on load.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WasmImportAbi {
+    /// The subset VM's own host-call vocabulary.
+    #[default]
+    Vm,
+    /// `megu_v1` contract revision 3 (`host_event_*` / `host_entity_*`).
+    Rev3,
+}
+
+/// `megu_v1` rev-3 event-context field ids the lowering passes to
+/// `host_event_get_i32`/`host_event_set_i32`/`host_event_get_f32`/
+/// `host_event_set_f32`.
+///
+/// Owner: `wasm-mod-runtime/src/abi.rs` (`EVENT_FIELD_DAMAGE = 1`,
+/// `EVENT_FIELD_ENTITY_HANDLE = 5`, `EVENT_FIELD_PLAYER_HANDLE = 6`,
+/// `EVENT_FIELD_CANCELLED = 7`). `mod-adapter-core` cannot import those
+/// constants (the runtime is a dev-dependency of this crate), so they are
+/// mirrored once here and `tests/tier2_zero_jvm_e2e_tests.rs` pins them
+/// against the real constants and against a host that only answers them.
+pub const REV3_EVENT_FIELD_DAMAGE: i32 = 1;
+/// `EVENT_FIELD_ENTITY_HANDLE` — the event's subject entity handle.
+pub const REV3_EVENT_FIELD_ENTITY_HANDLE: i32 = 5;
+/// `EVENT_FIELD_PLAYER_HANDLE` — the acting player handle.
+pub const REV3_EVENT_FIELD_PLAYER_HANDLE: i32 = 6;
+/// `EVENT_FIELD_CANCELLED` — the event's cancellation flag.
+pub const REV3_EVENT_FIELD_CANCELLED: i32 = 7;
+
+/// How a JVM host call maps onto one host import's parameters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImportLayout {
+    /// The import's parameters are the JVM receiver and declared arguments,
+    /// in order.
+    Stack,
+    /// `(receiver, field_id, args...)`: the contract takes an `i32` field
+    /// selector between the context handle and the JVM argument.
+    EventField(i32),
+}
+
+/// How the import's result maps onto the JVM call's result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImportResultBridge {
+    /// Store the import result as the JVM call's result.
+    Same,
+    /// The JVM call is `void`; the contract's `i32` status is dropped.
+    DropStatus,
+    /// The JVM call is `boolean`; the contract's `0 == success` status
+    /// becomes the boolean (`i32.eqz`).
+    StatusAsBool,
+}
+
+/// One resolved host import: the contract name, the WASM signature the
+/// contract declares, and the stack mapping for the call site using it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WasmImportBinding {
+    /// Import name inside the `megu_v1` module.
+    import: String,
+    /// Parameter kinds, left to right, as the contract declares them.
+    params: Vec<WideType>,
+    /// Result kind as the contract declares it.
+    result: Option<WideType>,
+    /// Where the field id goes (rev-3 field accessors).
+    layout: ImportLayout,
+    /// How the contract result reaches the JVM operand stack.
+    bridge: ImportResultBridge,
+}
+
+impl HostCallKind {
+    /// The rev-3 `megu_v1` binding of this call.
+    ///
+    /// Every name, signature and field id is a `wasm-mod-runtime/src/abi.rs`
+    /// fact; this is the one mirror of the narrow host calls that contract
+    /// revision 3 can express, kept next to the lowering that emits it. A
+    /// call with no binding is [`VmError::UnsupportedWasmLowering`]: emitting
+    /// its VM-only import name would produce a module the runtime rejects.
+    fn rev3_binding(self) -> Result<WasmImportBinding, &'static str> {
+        let (import, params, result, layout, bridge): (
+            &'static str,
+            Vec<WideType>,
+            Option<WideType>,
+            ImportLayout,
+            ImportResultBridge,
+        ) = match self {
+            // `player.getHealth()F` / `player.setHealth(F)V` — rev 3 addresses
+            // a player through the same entity handle it passes hooks.
+            Self::PlayerGetHealth => (
+                "host_entity_get_health",
+                vec![WideType::Ref],
+                Some(WideType::Float),
+                ImportLayout::Stack,
+                ImportResultBridge::Same,
+            ),
+            Self::PlayerSetHealth => (
+                "host_entity_set_health",
+                vec![WideType::Ref, WideType::Float],
+                Some(WideType::Int),
+                ImportLayout::Stack,
+                ImportResultBridge::DropStatus,
+            ),
+            // `event.getDamage()F` / `event.setDamage(F)V`.
+            Self::EventGetDamage => (
+                "host_event_get_f32",
+                vec![WideType::Ref, WideType::Int],
+                Some(WideType::Float),
+                ImportLayout::EventField(REV3_EVENT_FIELD_DAMAGE),
+                ImportResultBridge::Same,
+            ),
+            Self::EventSetDamage => (
+                "host_event_set_f32",
+                vec![WideType::Ref, WideType::Int, WideType::Float],
+                Some(WideType::Int),
+                ImportLayout::EventField(REV3_EVENT_FIELD_DAMAGE),
+                ImportResultBridge::DropStatus,
+            ),
+            // `event.cancel()V`.
+            Self::EventCancel => (
+                "host_event_cancel",
+                vec![WideType::Ref],
+                Some(WideType::Int),
+                ImportLayout::Stack,
+                ImportResultBridge::DropStatus,
+            ),
+            // `event.getEntity()L.../Entity;` and
+            // `event.getPlayer()L.../Player;` travel as opaque handles.
+            Self::EventGetEntity => (
+                "host_event_get_i32",
+                vec![WideType::Ref, WideType::Int],
+                Some(WideType::Int),
+                ImportLayout::EventField(REV3_EVENT_FIELD_ENTITY_HANDLE),
+                ImportResultBridge::Same,
+            ),
+            Self::EventGetPlayer => (
+                "host_event_get_i32",
+                vec![WideType::Ref, WideType::Int],
+                Some(WideType::Int),
+                ImportLayout::EventField(REV3_EVENT_FIELD_PLAYER_HANDLE),
+                ImportResultBridge::Same,
+            ),
+            // `event.isCanceled()Z` / `event.setCanceled(Z)V`.
+            Self::EventIsCanceled => (
+                "host_event_get_i32",
+                vec![WideType::Ref, WideType::Int],
+                Some(WideType::Int),
+                ImportLayout::EventField(REV3_EVENT_FIELD_CANCELLED),
+                ImportResultBridge::Same,
+            ),
+            Self::EventSetCanceled => (
+                "host_event_set_i32",
+                vec![WideType::Ref, WideType::Int, WideType::Int],
+                Some(WideType::Int),
+                ImportLayout::EventField(REV3_EVENT_FIELD_CANCELLED),
+                ImportResultBridge::DropStatus,
+            ),
+            Self::EventGetPos
+            | Self::EventGetLevel
+            | Self::EventGetBlockState
+            | Self::EventGetServer
+            | Self::EventGetDispatcher => {
+                return Err("rev-3 event context carries no object handle for this accessor")
+            }
+            Self::PlayerSendMessage
+            | Self::PlayerGiveItem
+            | Self::LevelGetBlock
+            | Self::LevelSetBlock => return Err("rev-3 host imports carry no string payload"),
+            Self::MathMaxFloat | Self::MathMinFloat | Self::MathClampFloat => {
+                return Err("rev-3 has no pure-math host import")
+            }
+        };
+        Ok(WasmImportBinding {
+            import: import.to_string(),
+            params,
+            result,
+            layout,
+            bridge,
+        })
+    }
+}
+
+impl ModHostCall {
+    /// The rev-3 `megu_v1` binding of this call; the contract binds exactly
+    /// one multi-subsystem call, `entity.hurt(F)Z`.
+    fn rev3_binding(self) -> Result<WasmImportBinding, &'static str> {
+        match self {
+            Self::EntityHurt => Ok(WasmImportBinding {
+                import: "host_entity_hurt".to_string(),
+                params: vec![WideType::Ref, WideType::Float],
+                result: Some(WideType::Int),
+                layout: ImportLayout::Stack,
+                // The import reports a host status (`0` = applied), while the
+                // JVM method returns `Z` = "damage was applied"; the status
+                // is inverted into the boolean instead of being passed
+                // through (`0` would read as `false`).
+                bridge: ImportResultBridge::StatusAsBool,
+            }),
+            _ => Err("rev-3 binds no entity/item/position/level accessor for this call"),
+        }
+    }
+}
+
+impl LoweredCall {
+    /// The host import this call resolves to under `abi`.
+    fn binding(self, abi: WasmImportAbi) -> Result<WasmImportBinding, VmError> {
+        match abi {
+            WasmImportAbi::Vm => Ok(WasmImportBinding {
+                import: self.import_name(),
+                params: self.params(),
+                result: self.result(),
+                layout: ImportLayout::Stack,
+                bridge: ImportResultBridge::Same,
+            }),
+            WasmImportAbi::Rev3 => match self {
+                Self::Narrow(kind) => kind.rev3_binding(),
+                Self::Mod(kind) => kind.rev3_binding(),
+            }
+            .map_err(VmError::UnsupportedWasmLowering),
+        }
+    }
+
+    /// `true` when the call can change the dispatched event's cancellation
+    /// state — the fact the `megu_on_event` entry status must carry back.
+    fn mutates_event_cancellation(self) -> bool {
+        matches!(
+            self,
+            Self::Narrow(HostCallKind::EventCancel | HostCallKind::EventSetCanceled)
+        )
+    }
+}
+
 /// Control-flow successors of one verified instruction.
 fn insn_successors(insns: &[Insn], pc: usize) -> Vec<usize> {
     let mut successors: Vec<usize> = Vec::with_capacity(4);
@@ -6005,7 +6298,9 @@ struct WasmEmitter {
     /// Code bytes of the exported function body.
     code: Vec<u8>,
     /// Host imports, in index order.
-    imports: Vec<LoweredCall>,
+    imports: Vec<WasmImport>,
+    /// Host-import contract every entry in `imports` uses.
+    abi: WasmImportAbi,
     /// `(JVM slot, WASM local index)`; parameters come first.
     locals: Vec<(usize, u32)>,
     /// Declared local kinds, in local-index order (parameters excluded).
@@ -6138,15 +6433,39 @@ impl WasmEmitter {
     }
 
     /// One host import index, interning the import on first use.
-    fn import_index(&mut self, call: LoweredCall) -> usize {
-        match self.imports.iter().position(|existing| *existing == call) {
+    fn import_index(&mut self, call: LoweredCall, binding: WasmImportBinding) -> usize {
+        match self
+            .imports
+            .iter()
+            .position(|existing| existing.call == call)
+        {
             Some(index) => index,
             None => {
-                self.imports.push(call);
+                self.imports.push(WasmImport { call, binding });
                 self.imports.len() - 1
             }
         }
     }
+
+    /// Park the single WASM value on top of the stack in a scratch local,
+    /// then store it into the lowering's operand-stack cell `index`.
+    fn store_stack_value(&mut self, index: usize, kind: WasmKind) {
+        let scratch = self.scratch_for(kind);
+        self.code.push(0x21); // local.set
+        self.emit_u32(scratch);
+        self.begin_result(index);
+        self.code.push(0x20); // local.get
+        self.emit_u32(scratch);
+        self.end_result(index, kind);
+    }
+}
+
+/// One interned host import: the call site identity plus the contract
+/// binding (name, signature, argument layout) it resolves to.
+#[derive(Clone, Debug)]
+struct WasmImport {
+    call: LoweredCall,
+    binding: WasmImportBinding,
 }
 
 /// Parse the local-slot kind map for `method`: parameters from the
@@ -6156,6 +6475,7 @@ impl WasmEmitter {
 fn wasm_local_kinds(
     method: &VerifiedMethod,
     descriptor: &ParsedDescriptor,
+    param_base: usize,
 ) -> Result<Vec<(usize, WideType)>, VmError> {
     let conflict = || {
         Err(VmError::UnsupportedWasmLowering(
@@ -6163,9 +6483,10 @@ fn wasm_local_kinds(
         ))
     };
     // `None` marks the high half of a category-2 slot (JVMS §2.6.1), which
-    // no instruction may address on its own.
+    // no instruction may address on its own. `param_base` is 1 for an
+    // instance method (slot 0 is `this`) and 0 for a static one.
     let mut kinds: Vec<(usize, Option<WideType>)> = Vec::new();
-    let mut slot = 0usize;
+    let mut slot = param_base;
     for param in &descriptor.params {
         kinds.push((slot, Some(*param)));
         if param.slot_width() == 2 {
@@ -6330,11 +6651,15 @@ pub fn emit_wasm_from_verified(
     // their dispatch case is an `unreachable` trap, never lowered code.
     let elem_depth: Vec<Option<usize>> = elem;
 
-    // Locals: parameters occupy the leading WASM local slots.
+    // Locals: parameters occupy the leading WASM local slots. JVM local
+    // slot 0 is `this` for an instance method, which no emitted function
+    // parameter carries, so the descriptor's parameters start at slot 1
+    // there and at slot 0 for a static method.
+    let param_base = usize::from(opts.instance_method);
     let mut locals: Vec<(usize, u32)> = Vec::new();
     let mut local_kinds: Vec<WasmKind> = Vec::new();
     let mut next_local = 0u32;
-    let mut slot = 0usize;
+    let mut slot = param_base;
     for param in &descriptor.params {
         locals.push((slot, next_local));
         local_kinds.push(WasmKind::of(*param));
@@ -6358,7 +6683,7 @@ pub fn emit_wasm_from_verified(
     let scratch_f64 = next_local;
     local_kinds.push(WasmKind::F64);
     next_local += 1;
-    for (jvm_slot, kind) in wasm_local_kinds(method, &descriptor)? {
+    for (jvm_slot, kind) in wasm_local_kinds(method, &descriptor, param_base)? {
         if locals.iter().any(|(existing, _)| *existing == jvm_slot) {
             continue;
         }
@@ -6366,10 +6691,20 @@ pub fn emit_wasm_from_verified(
         local_kinds.push(WasmKind::of(kind));
         next_local += 1;
     }
+    // An instance method's slot 0 is the JVM receiver, which the emitted
+    // function has no parameter for. A body that reads it would silently see
+    // a zero (null) handle, so that case fails closed instead: the hook
+    // escalates rather than running with an invented receiver.
+    if opts.instance_method && locals.iter().any(|(jvm_slot, _)| *jvm_slot == 0) {
+        return Err(VmError::UnsupportedWasmLowering(
+            "a lifted instance handler that reads `this` (JVM local 0) cannot be represented",
+        ));
+    }
 
     let mut emitter = WasmEmitter {
         code: Vec::new(),
         imports: Vec::new(),
+        abi: opts.import_abi,
         locals,
         local_kinds,
         pc_local,
@@ -6419,6 +6754,76 @@ pub fn emit_wasm_from_verified(
     emitter.code.push(0x0B); // end $exit
     emitter.code.push(0x0B); // end function
 
+    // Entry trampoline: the rev-3 `megu_on_event(hook_id: i32, ctx: i32) -> i32`
+    // shape around the lowered method. This is the one seam that makes a
+    // lifted `(L<event>;)V` NeoForge handler callable by
+    // `PluginSupervisor::dispatch_event`, whose ABI shape the descriptor
+    // itself can never spell.
+    let trampoline = if opts.event_entry_trampoline {
+        if opts.import_abi != WasmImportAbi::Rev3 {
+            return Err(VmError::UnsupportedWasmLowering(
+                "the megu_on_event entry trampoline requires the rev-3 import contract",
+            ));
+        }
+        // `ctx` is bound to the handler's single event parameter; only the
+        // shape the static bus lifter proves is bridgeable. The JVM receiver
+        // is not passed: no emitted function parameter carries it, and a
+        // handler that reads `this` fails closed at verification.
+        if descriptor.params.len() != 1
+            || !matches!(descriptor.params[0], WideType::Ref)
+            || descriptor.result.is_some()
+        {
+            return Err(VmError::UnsupportedWasmLowering(
+                "the megu_on_event entry trampoline needs a (L<event>;)V handler",
+            ));
+        }
+        // The cancellation read is interned *before* the call operand is
+        // emitted, because a new import shifts the lowered method's function
+        // index (imports precede defined functions in the index space).
+        let reports_cancellation = emitter
+            .imports
+            .iter()
+            .any(|import| import.call.mutates_event_cancellation());
+        let cancellation_index = if reports_cancellation {
+            // Return the host's cancellation flag: the JVM body wrote it
+            // through `host_event_cancel`/`host_event_set_i32`, and rev 3
+            // reports cancellation to the supervisor as the entry status
+            // (1), not merely as the host-side flag.
+            let binding = HostCallKind::EventIsCanceled
+                .rev3_binding()
+                .map_err(VmError::UnsupportedWasmLowering)?;
+            Some(emitter.import_index(
+                LoweredCall::Narrow(HostCallKind::EventIsCanceled),
+                binding,
+            ))
+        } else {
+            None
+        };
+        let method_function_index = emitter.imports.len() as u32;
+        let mut code: Vec<u8> = Vec::new();
+        code.push(0x20); // local.get $ctx (the trampoline's second parameter)
+        push_u32_leb(&mut code, 1);
+        code.push(0x10); // call $method
+        push_u32_leb(&mut code, method_function_index);
+        match cancellation_index {
+            Some(index) => {
+                code.push(0x20); // local.get $ctx
+                push_u32_leb(&mut code, 1);
+                code.push(0x41); // i32.const EVENT_FIELD_CANCELLED
+                push_i32_leb(&mut code, REV3_EVENT_FIELD_CANCELLED);
+                code.push(0x10); // call $host_event_get_i32
+                push_u32_leb(&mut code, index as u32);
+            }
+            None => {
+                code.push(0x41); // i32.const EVENT_RESULT_ALLOW (0)
+                push_i32_leb(&mut code, 0);
+            }
+        }
+        Some(code)
+    } else {
+        None
+    };
+
     // Sections.
     let mut module: Vec<u8> = Vec::new();
     module.extend_from_slice(b"\0asm");
@@ -6426,9 +6831,20 @@ pub fn emit_wasm_from_verified(
 
     let abi_version = opts.emit_abi_version_export;
     let return_kind = descriptor.result.map(WasmKind::of);
+    let import_count = emitter.imports.len();
+    let trampoline_present = trampoline.is_some();
+    // Type 0 is the lowered method; a present trampoline takes type 1 and
+    // shifts every import type index up by one.
+    let import_type_base = 1 + usize::from(trampoline_present);
+    let abi_type_index = import_type_base + import_count;
+    // Imported functions occupy `0..import_count`; the lowered method is the
+    // first defined function and the trampoline the second (when present).
+    let method_function_index = import_count as u32;
+    let trampoline_function_index = method_function_index + 1;
+    let abi_function_index = method_function_index + 1 + u32::from(trampoline_present);
 
     let mut types: Vec<u8> = Vec::new();
-    let type_count = 1 + emitter.imports.len() + usize::from(abi_version);
+    let type_count = 1 + usize::from(trampoline_present) + import_count + usize::from(abi_version);
     push_u32_leb(&mut types, type_count as u32);
     // Type 0: the lowered method itself.
     types.push(0x60);
@@ -6443,15 +6859,23 @@ pub fn emit_wasm_from_verified(
         }
         None => push_u32_leb(&mut types, 0),
     }
-    // Type 1..: one per import.
-    for call in &emitter.imports {
-        let params = call.params();
+    if trampoline_present {
+        // Type 1: `megu_on_event(hook_id, ctx) -> i32`.
         types.push(0x60);
-        push_u32_leb(&mut types, params.len() as u32);
-        for param in &params {
+        push_u32_leb(&mut types, 2);
+        types.push(WasmKind::I32.byte());
+        types.push(WasmKind::I32.byte());
+        push_u32_leb(&mut types, 1);
+        types.push(WasmKind::I32.byte());
+    }
+    // Then one type per import, exactly as the bound contract declares it.
+    for import in &emitter.imports {
+        types.push(0x60);
+        push_u32_leb(&mut types, import.binding.params.len() as u32);
+        for param in &import.binding.params {
             types.push(WasmKind::of(*param).byte());
         }
-        match call.result() {
+        match import.binding.result {
             Some(result) => {
                 push_u32_leb(&mut types, 1);
                 types.push(WasmKind::of(result).byte());
@@ -6468,24 +6892,27 @@ pub fn emit_wasm_from_verified(
     }
     push_section(&mut module, 1, &types);
 
-    if !emitter.imports.is_empty() {
+    if import_count > 0 {
         let mut imports: Vec<u8> = Vec::new();
-        push_u32_leb(&mut imports, emitter.imports.len() as u32);
-        for (index, call) in emitter.imports.iter().enumerate() {
+        push_u32_leb(&mut imports, import_count as u32);
+        for (index, import) in emitter.imports.iter().enumerate() {
             push_name(&mut imports, &opts.import_module);
-            push_name(&mut imports, &call.import_name());
+            push_name(&mut imports, &import.binding.import);
             imports.push(0x00); // func
-            push_u32_leb(&mut imports, index as u32 + 1);
+            push_u32_leb(&mut imports, import_type_base as u32 + index as u32);
         }
         push_section(&mut module, 2, &imports);
     }
 
     let mut funcs: Vec<u8> = Vec::new();
-    let function_count = 1 + usize::from(abi_version);
+    let function_count = 1 + usize::from(trampoline_present) + usize::from(abi_version);
     push_u32_leb(&mut funcs, function_count as u32);
-    push_u32_leb(&mut funcs, 0);
+    push_u32_leb(&mut funcs, 0); // the lowered method
+    if trampoline_present {
+        push_u32_leb(&mut funcs, 1); // the entry trampoline
+    }
     if abi_version {
-        push_u32_leb(&mut funcs, (1 + emitter.imports.len()) as u32);
+        push_u32_leb(&mut funcs, abi_type_index as u32);
     }
     push_section(&mut module, 3, &funcs);
 
@@ -6496,26 +6923,27 @@ pub fn emit_wasm_from_verified(
 
     let mut exports: Vec<u8> = Vec::new();
     let mut exported_functions = Vec::new();
-    // Imported functions occupy indices `0..imports.len()`; the lowered
-    // method is the first defined function, `megu_abi_version` the second.
-    let defined_function_index = emitter.imports.len() as u32;
-    push_u32_leb(
-        &mut exports,
-        (1 + usize::from(abi_version)) as u32,
-    );
+    push_u32_leb(&mut exports, (1 + usize::from(abi_version)) as u32);
     push_name(&mut exports, &opts.export_name);
     exports.push(0x00);
-    push_u32_leb(&mut exports, defined_function_index);
+    push_u32_leb(
+        &mut exports,
+        if trampoline_present {
+            trampoline_function_index
+        } else {
+            method_function_index
+        },
+    );
     exported_functions.push(opts.export_name.clone());
     if abi_version {
         push_name(&mut exports, "megu_abi_version");
         exports.push(0x00);
-        push_u32_leb(&mut exports, defined_function_index + 1);
+        push_u32_leb(&mut exports, abi_function_index);
         exported_functions.push("megu_abi_version".to_string());
     }
     push_section(&mut module, 7, &exports);
 
-    // Code section: the lowered method, then (optionally) abi_version.
+    // Code section: the lowered method, then the trampoline, then abi_version.
     let mut bodies: Vec<Vec<u8>> = Vec::new();
     let mut body: Vec<u8> = Vec::new();
     // Parameters are locals 0..P-1 implicitly; the declaration vector
@@ -6534,6 +6962,13 @@ pub fn emit_wasm_from_verified(
     }
     body.extend_from_slice(&emitter.code);
     bodies.push(body);
+    if let Some(code) = &trampoline {
+        let mut trampoline_body: Vec<u8> = Vec::new();
+        push_u32_leb(&mut trampoline_body, 0); // no declared locals
+        trampoline_body.extend_from_slice(code);
+        trampoline_body.push(0x0B); // end
+        bodies.push(trampoline_body);
+    }
     if abi_version {
         let mut version_body: Vec<u8> = Vec::new();
         push_u32_leb(&mut version_body, 0); // no locals
@@ -6550,13 +6985,15 @@ pub fn emit_wasm_from_verified(
     }
     push_section(&mut module, 10, &code);
 
+    let mut required_imports: Vec<String> = Vec::with_capacity(import_count);
+    for import in &emitter.imports {
+        if !required_imports.contains(&import.binding.import) {
+            required_imports.push(import.binding.import.clone());
+        }
+    }
     Ok(EmittedWasmModule {
         wasm_bytes: module,
-        required_imports: emitter
-            .imports
-            .iter()
-            .map(|call| call.import_name())
-            .collect(),
+        required_imports,
         exported_functions,
         max_locals: method.max_locals as u16,
     })
@@ -7256,47 +7693,70 @@ fn lower_wasm_insn(
     Ok(false)
 }
 
-/// Lower one allowlisted host call: load the arguments, call the import,
-/// store the result.
+/// Lower one host call according to the emitter's import contract: load the
+/// arguments in the layout the contract declares, call the import, and map its
+/// result back onto the JVM operand stack (store it, invert a status into a
+/// JVM `boolean`, or drop a status the JVM method never sees).
 fn lower_wasm_call(
     emitter: &mut WasmEmitter,
     call: LoweredCall,
     elem: usize,
 ) -> Result<(), VmError> {
-    let params = call.params();
-    let result = call.result();
-    if params
+    let binding = call.binding(emitter.abi)?;
+    // The JVM receiver/arguments (receiver first). These — not the contract
+    // signature — decide which operand-stack cells the call consumes.
+    let jvm_params = call.popped_types();
+    if jvm_params
         .iter()
-        .chain(result.iter())
+        .chain(binding.result.iter())
         .any(|ty| *ty == WideType::Str)
     {
         return Err(VmError::UnsupportedWasmLowering(
             "string-typed host call needs a data segment and is not lowered",
         ));
     }
-    if elem < params.len() {
+    if elem < jvm_params.len() {
         return Err(VmError::StackUnderflow);
+    }
+    if matches!(binding.layout, ImportLayout::EventField(_))
+        && !matches!(jvm_params.first(), Some(WideType::Ref))
+    {
+        return Err(VmError::UnsupportedWasmLowering(
+            "a rev-3 event field accessor needs a reference context handle",
+        ));
     }
     // Interning must happen before argument loads so the import index is
     // stable in the type/import sections.
-    let index = emitter.import_index(call);
-    let base = elem - params.len();
-    for (offset, ty) in params.iter().enumerate() {
-        emitter.load(base + offset, WasmKind::of(*ty));
+    let index = emitter.import_index(call, binding.clone());
+    let base = elem - jvm_params.len();
+    let mut first_argument = 0usize;
+    if let ImportLayout::EventField(field_id) = binding.layout {
+        // Context handle first, then the contract's field selector, then the
+        // JVM argument.
+        emitter.load(base, WasmKind::of(jvm_params[0]));
+        emitter.code.push(0x41); // i32.const
+        emitter.emit_i32(field_id);
+        first_argument = 1;
+    }
+    for offset in first_argument..jvm_params.len() {
+        emitter.load(base + offset, WasmKind::of(jvm_params[offset]));
     }
     emitter.code.push(0x10); // call
     emitter.emit_u32(index as u32);
-    if let Some(result_ty) = result {
-        // The call left one value on the WASM stack; a store needs the
-        // address below the value, so park the result in a scratch local
-        // and re-load it after the address.
-        let kind = WasmKind::of(result_ty);
-        emitter.code.push(0x21); // local.set
-        emitter.emit_u32(emitter.scratch_for(kind));
-        emitter.begin_result(base);
-        emitter.code.push(0x20); // local.get
-        emitter.emit_u32(emitter.scratch_for(kind));
-        emitter.end_result(base, kind);
+    match (binding.result, binding.bridge) {
+        (None, _) => {}
+        (Some(_), ImportResultBridge::DropStatus) => {
+            // The contract's status has no JVM counterpart (the method is
+            // `void`); the host still observed the mutation.
+            emitter.code.push(0x1A); // drop
+        }
+        (Some(result_ty), ImportResultBridge::Same) => {
+            emitter.store_stack_value(base, WasmKind::of(result_ty));
+        }
+        (Some(_), ImportResultBridge::StatusAsBool) => {
+            emitter.code.push(0x45); // i32.eqz — `0 == success` → `true`
+            emitter.store_stack_value(base, WasmKind::I32);
+        }
     }
     Ok(())
 }
@@ -7711,6 +8171,7 @@ mod tests {
     const LLOAD_0: u8 = 0x1E;
     const LLOAD_2: u8 = 0x20;
     const ALOAD_0: u8 = 0x2A;
+    const ALOAD_1: u8 = 0x2B;
     const ISTORE_2: u8 = 0x3C;
     const ISTORE_3: u8 = 0x3D;
     const LSTORE_2: u8 = 0x41;
@@ -8709,6 +9170,7 @@ mod tests {
                 export_name: "megu_on_tick".to_string(),
                 emit_abi_version_export: true,
                 import_module: "megu_v1".to_string(),
+                ..WasmEmitOptions::default()
             },
         )
         .expect("method lowers")
@@ -8875,6 +9337,7 @@ mod tests {
                 export_name: "megu_hook_entry".to_string(),
                 emit_abi_version_export: true,
                 import_module: "megu_v1".to_string(),
+                ..WasmEmitOptions::default()
             },
         )
         .expect("method lowers");
@@ -9035,6 +9498,430 @@ mod tests {
         assert_eq!(guest.on_tick(1i64 << 40).unwrap(), 1 << 8);
     }
 
+    // -------------------------------------------------------------------
+    // Rev-3 (`megu_v1` contract revision 3) import bindings and the entry
+    // trampoline
+    // -------------------------------------------------------------------
+
+    /// Records the rev-3 event/entity traffic a guest produces, so a lowering
+    /// test can assert the exact contract calls instead of only the result.
+    #[derive(Clone, Default)]
+    struct Rev3RecordingHost {
+        calls: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+        cancelled: std::rc::Rc<std::cell::RefCell<Vec<i32>>>,
+        damage: std::rc::Rc<std::cell::RefCell<f32>>,
+        health: std::rc::Rc<std::cell::RefCell<f32>>,
+    }
+
+    impl megu_wasm_mod_runtime::MeguHost for Rev3RecordingHost {
+        fn log(&mut self, _msg: &str) {}
+        fn get_block(&mut self, _x: i32, _y: i32, _z: i32) -> i32 {
+            0
+        }
+        fn set_block(&mut self, _x: i32, _y: i32, _z: i32, _state: i32) -> i32 {
+            0
+        }
+        fn emit_chat(&mut self, _player: i32, _msg: &str) -> i32 {
+            0
+        }
+        fn event_get_i32(&mut self, ctx: i32, field_id: i32) -> i32 {
+            self.calls
+                .borrow_mut()
+                .push(format!("event_get_i32({ctx},{field_id})"));
+            if field_id == REV3_EVENT_FIELD_CANCELLED
+                && self.cancelled.borrow().contains(&ctx)
+            {
+                1
+            } else {
+                0
+            }
+        }
+        fn event_set_i32(&mut self, ctx: i32, field_id: i32, value: i32) -> i32 {
+            self.calls
+                .borrow_mut()
+                .push(format!("event_set_i32({ctx},{field_id},{value})"));
+            if field_id != REV3_EVENT_FIELD_CANCELLED {
+                return -1;
+            }
+            let mut cancelled = self.cancelled.borrow_mut();
+            if value != 0 {
+                if !cancelled.contains(&ctx) {
+                    cancelled.push(ctx);
+                }
+            } else {
+                cancelled.retain(|existing| *existing != ctx);
+            }
+            0
+        }
+        fn event_get_f32(&mut self, ctx: i32, field_id: i32) -> f32 {
+            self.calls
+                .borrow_mut()
+                .push(format!("event_get_f32({ctx},{field_id})"));
+            if field_id == REV3_EVENT_FIELD_DAMAGE {
+                *self.damage.borrow()
+            } else {
+                0.0
+            }
+        }
+        fn event_set_f32(&mut self, ctx: i32, field_id: i32, value: f32) -> i32 {
+            self.calls
+                .borrow_mut()
+                .push(format!("event_set_f32({ctx},{field_id},{value})"));
+            if field_id != REV3_EVENT_FIELD_DAMAGE {
+                return -1;
+            }
+            *self.damage.borrow_mut() = value;
+            0
+        }
+        fn event_cancel(&mut self, ctx: i32) -> i32 {
+            self.calls.borrow_mut().push(format!("event_cancel({ctx})"));
+            let mut cancelled = self.cancelled.borrow_mut();
+            if !cancelled.contains(&ctx) {
+                cancelled.push(ctx);
+            }
+            0
+        }
+        fn entity_get_health(&mut self, entity_handle: i32) -> f32 {
+            self.calls
+                .borrow_mut()
+                .push(format!("entity_get_health({entity_handle})"));
+            *self.health.borrow()
+        }
+        fn entity_set_health(&mut self, entity_handle: i32, health: f32) -> i32 {
+            self.calls
+                .borrow_mut()
+                .push(format!("entity_set_health({entity_handle},{health})"));
+            *self.health.borrow_mut() = health;
+            0
+        }
+        fn entity_hurt(&mut self, entity_handle: i32, amount: f32) -> i32 {
+            self.calls
+                .borrow_mut()
+                .push(format!("entity_hurt({entity_handle},{amount})"));
+            0
+        }
+    }
+
+    fn rev3_guest(
+        module: &EmittedWasmModule,
+        host: Rev3RecordingHost,
+    ) -> megu_wasm_mod_runtime::WasmMod {
+        megu_wasm_mod_runtime::WasmMod::from_wasm(
+            &module.wasm_bytes,
+            Box::new(host),
+            megu_wasm_mod_runtime::CapabilitySet::NONE
+                .granted(megu_wasm_mod_runtime::Capability::EntityEvents),
+            megu_wasm_mod_runtime::ModConfig::default(),
+        )
+        .expect("a rev-3 module must load in the megu runtime")
+    }
+
+    #[test]
+    fn rev3_bindings_match_the_wire_contract() {
+        let set_canceled = HostCallKind::EventSetCanceled
+            .rev3_binding()
+            .expect("bound");
+        assert_eq!(set_canceled.import, "host_event_set_i32");
+        assert_eq!(
+            set_canceled.params,
+            vec![WideType::Ref, WideType::Int, WideType::Int]
+        );
+        assert_eq!(set_canceled.result, Some(WideType::Int));
+        assert_eq!(
+            set_canceled.layout,
+            ImportLayout::EventField(REV3_EVENT_FIELD_CANCELLED)
+        );
+        assert_eq!(set_canceled.bridge, ImportResultBridge::DropStatus);
+
+        let cancel = HostCallKind::EventCancel.rev3_binding().expect("bound");
+        assert_eq!(cancel.import, "host_event_cancel");
+        assert_eq!(cancel.params, vec![WideType::Ref]);
+        assert_eq!(cancel.result, Some(WideType::Int));
+        assert_eq!(cancel.bridge, ImportResultBridge::DropStatus);
+
+        let is_canceled = HostCallKind::EventIsCanceled
+            .rev3_binding()
+            .expect("bound");
+        assert_eq!(is_canceled.import, "host_event_get_i32");
+        assert_eq!(
+            is_canceled.layout,
+            ImportLayout::EventField(REV3_EVENT_FIELD_CANCELLED)
+        );
+
+        let get_damage = HostCallKind::EventGetDamage
+            .rev3_binding()
+            .expect("bound");
+        assert_eq!(get_damage.import, "host_event_get_f32");
+        assert_eq!(get_damage.result, Some(WideType::Float));
+        assert_eq!(
+            get_damage.layout,
+            ImportLayout::EventField(REV3_EVENT_FIELD_DAMAGE)
+        );
+        let set_damage = HostCallKind::EventSetDamage
+            .rev3_binding()
+            .expect("bound");
+        assert_eq!(set_damage.import, "host_event_set_f32");
+        assert_eq!(set_damage.bridge, ImportResultBridge::DropStatus);
+
+        let get_entity = HostCallKind::EventGetEntity
+            .rev3_binding()
+            .expect("bound");
+        assert_eq!(
+            get_entity.layout,
+            ImportLayout::EventField(REV3_EVENT_FIELD_ENTITY_HANDLE)
+        );
+        let get_player = HostCallKind::EventGetPlayer
+            .rev3_binding()
+            .expect("bound");
+        assert_eq!(
+            get_player.layout,
+            ImportLayout::EventField(REV3_EVENT_FIELD_PLAYER_HANDLE)
+        );
+
+        let get_health = HostCallKind::PlayerGetHealth
+            .rev3_binding()
+            .expect("bound");
+        assert_eq!(get_health.import, "host_entity_get_health");
+        assert_eq!(get_health.result, Some(WideType::Float));
+        let set_health = HostCallKind::PlayerSetHealth
+            .rev3_binding()
+            .expect("bound");
+        assert_eq!(set_health.import, "host_entity_set_health");
+        assert_eq!(set_health.bridge, ImportResultBridge::DropStatus);
+
+        let hurt = ModHostCall::EntityHurt.rev3_binding().expect("bound");
+        assert_eq!(hurt.import, "host_entity_hurt");
+        assert_eq!(hurt.bridge, ImportResultBridge::StatusAsBool);
+
+        // Everything the contract does not bind fails the lowering instead of
+        // emitting an import the runtime would reject.
+        assert!(HostCallKind::EventGetPos.rev3_binding().is_err());
+        assert!(HostCallKind::EventGetLevel.rev3_binding().is_err());
+        assert!(HostCallKind::EventGetBlockState.rev3_binding().is_err());
+        assert!(HostCallKind::PlayerSendMessage.rev3_binding().is_err());
+        assert!(HostCallKind::MathMaxFloat.rev3_binding().is_err());
+        assert!(ModHostCall::EntityGetPosY.rev3_binding().is_err());
+    }
+
+    /// The real `seedprotect` handler shape — an *instance* method whose
+    /// `aload_1` is the event argument — lowered through the rev-3 trampoline.
+    #[test]
+    fn rev3_entry_trampoline_lowers_a_lifted_instance_handler() {
+        const TRAMPLE: &str =
+            "net/neoforged/neoforge/event/level/BlockEvent$FarmlandTrampleEvent";
+        const TRAMPLE_DESC: &str = "(Lnet/neoforged/neoforge/event/level/BlockEvent$FarmlandTrampleEvent;)V";
+        let mut a = ClassAssembler::new("com/example/SeedProtect");
+        let set_canceled = a.cp.method_ref(TRAMPLE, "setCanceled", "(Z)V");
+        let bytes = a.finish(&[MethodSpec::new(
+            "onFarmlandTrample",
+            TRAMPLE_DESC,
+            2,
+            2,
+            code(&[
+                &bc(ALOAD_1),
+                &bc(ICONST_1),
+                &invoke(INVOKEVIRTUAL, set_canceled),
+                &bc(RETURN),
+            ]),
+        )]);
+        let class = parse(&bytes);
+        let method = verify_wide_method(&class, "onFarmlandTrample", TRAMPLE_DESC)
+            .expect("handler verifies");
+        let module = emit_wasm_from_verified(
+            &method,
+            &WasmEmitOptions {
+                export_name: "megu_on_event".to_string(),
+                emit_abi_version_export: true,
+                import_module: "megu_v1".to_string(),
+                import_abi: WasmImportAbi::Rev3,
+                instance_method: true,
+                event_entry_trampoline: true,
+            },
+        )
+        .expect("handler lowers");
+        assert_valid_section_layout(&module);
+        assert_eq!(
+            module.exported_functions,
+            vec!["megu_on_event".to_string(), "megu_abi_version".to_string()]
+        );
+        assert_eq!(
+            module.required_imports,
+            vec![
+                "host_event_set_i32".to_string(),
+                "host_event_get_i32".to_string()
+            ]
+        );
+
+        let host = Rev3RecordingHost::default();
+        let calls = host.calls.clone();
+        let cancelled = host.cancelled.clone();
+        let mut guest = rev3_guest(&module, host);
+        assert_eq!(guest.on_event(1, 9).expect("event runs"), 1);
+        assert_eq!(&*cancelled.borrow(), &vec![9]);
+        assert_eq!(
+            &*calls.borrow(),
+            &vec![
+                "event_set_i32(9,7,1)".to_string(),
+                "event_get_i32(9,7)".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn rev3_entry_trampoline_reports_allow_for_a_damage_only_body() {
+        const DAMAGE: &str =
+            "net/neoforged/neoforge/event/entity/living/LivingDamageEvent$Pre";
+        const DAMAGE_DESC: &str =
+            "(Lnet/neoforged/neoforge/event/entity/living/LivingDamageEvent$Pre;)V";
+        let mut a = ClassAssembler::new("com/example/DamageHook");
+        let get_new = a.cp.method_ref(DAMAGE, "getNewDamage", "()F");
+        let set_new = a.cp.method_ref(DAMAGE, "setNewDamage", "(F)V");
+        let half = a.cp.float(0.5);
+        let bytes = a.finish(&[MethodSpec::new(
+            "onDamage",
+            DAMAGE_DESC,
+            2,
+            2,
+            code(&[
+                &bc(ALOAD_1),
+                &invoke(INVOKEVIRTUAL, get_new),
+                &[0x12, half as u8],    // ldc 0.5f
+                &bc(0x6A),             // fmul
+                &invoke(INVOKEVIRTUAL, set_new),
+                &bc(RETURN),
+            ]),
+        )]);
+        let class = parse(&bytes);
+        let method = verify_wide_method(&class, "onDamage", DAMAGE_DESC).expect("verifies");
+        let module = emit_wasm_from_verified(
+            &method,
+            &WasmEmitOptions {
+                export_name: "megu_on_event".to_string(),
+                emit_abi_version_export: true,
+                import_module: "megu_v1".to_string(),
+                import_abi: WasmImportAbi::Rev3,
+                instance_method: true,
+                event_entry_trampoline: true,
+            },
+        )
+        .expect("lowers");
+        assert_eq!(
+            module.required_imports,
+            vec![
+                "host_event_get_f32".to_string(),
+                "host_event_set_f32".to_string()
+            ],
+            "a body that never touches cancellation must not read the flag"
+        );
+
+        let host = Rev3RecordingHost::default();
+        *host.damage.borrow_mut() = 8.0;
+        let damage = host.damage.clone();
+        let calls = host.calls.clone();
+        let mut guest = rev3_guest(&module, host);
+        assert_eq!(
+            guest.on_event(1, 4).expect("event runs"),
+            0,
+            "EVENT_RESULT_ALLOW when the body only rewrites damage"
+        );
+        assert_eq!(*damage.borrow(), 4.0);
+        assert_eq!(
+            &*calls.borrow(),
+            &vec![
+                "event_get_f32(4,1)".to_string(),
+                "event_set_f32(4,1,4)".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn rev3_lowering_fails_closed_for_calls_the_contract_does_not_bind() {
+        const TRAMPLE: &str =
+            "net/neoforged/neoforge/event/level/BlockEvent$FarmlandTrampleEvent";
+        const TRAMPLE_DESC: &str = "(Lnet/neoforged/neoforge/event/level/BlockEvent$FarmlandTrampleEvent;)V";
+        let mut a = ClassAssembler::new("com/example/PosHook");
+        let get_pos = a.cp.method_ref(TRAMPLE, "getPos", "()Lnet/minecraft/core/BlockPos;");
+        let bytes = a.finish(&[MethodSpec::new(
+            "onTrample",
+            TRAMPLE_DESC,
+            1,
+            2,
+            code(&[
+                &bc(ALOAD_1),
+                &invoke(INVOKEVIRTUAL, get_pos),
+                &bc(0x57), // pop
+                &bc(RETURN),
+            ]),
+        )]);
+        let class = parse(&bytes);
+        let method = verify_wide_method(&class, "onTrample", TRAMPLE_DESC).expect("verifies");
+        let error = emit_wasm_from_verified(
+            &method,
+            &WasmEmitOptions {
+                export_name: "megu_on_event".to_string(),
+                emit_abi_version_export: true,
+                import_module: "megu_v1".to_string(),
+                import_abi: WasmImportAbi::Rev3,
+                instance_method: true,
+                event_entry_trampoline: true,
+            },
+        )
+        .expect_err("rev 3 cannot express an object-handle event accessor");
+        assert!(
+            matches!(&error, VmError::UnsupportedWasmLowering(message) if message.contains("object handle")),
+            "{error:?}"
+        );
+
+        // The trampoline is a rev-3 shape; the VM vocabulary cannot report a
+        // cancellation status, so the combination fails instead of guessing.
+        let module_error = emit_wasm_from_verified(
+            &method,
+            &WasmEmitOptions {
+                export_name: "megu_on_event".to_string(),
+                emit_abi_version_export: true,
+                import_module: "megu_v1".to_string(),
+                import_abi: WasmImportAbi::Vm,
+                instance_method: true,
+                event_entry_trampoline: true,
+            },
+        )
+        .expect_err("the trampoline needs the rev-3 contract");
+        assert!(
+            matches!(module_error, VmError::UnsupportedWasmLowering(_)),
+            "{module_error:?}"
+        );
+
+        // An instance handler that reads `this` has no representation: the
+        // emitted function carries no receiver parameter, so the lowering
+        // fails closed instead of letting the body read a null handle.
+        let mut a = ClassAssembler::new("com/example/ThisHook");
+        let bytes = a.finish(&[MethodSpec::new(
+            "onTrample",
+            TRAMPLE_DESC,
+            1,
+            2,
+            code(&[&bc(ALOAD_0), &bc(0x57), &bc(RETURN)]),
+        )]);
+        let class = parse(&bytes);
+        let method = verify_wide_method(&class, "onTrample", TRAMPLE_DESC).expect("verifies");
+        let this_error = emit_wasm_from_verified(
+            &method,
+            &WasmEmitOptions {
+                export_name: "megu_on_event".to_string(),
+                emit_abi_version_export: true,
+                import_module: "megu_v1".to_string(),
+                import_abi: WasmImportAbi::Rev3,
+                instance_method: true,
+                event_entry_trampoline: true,
+            },
+        )
+        .expect_err("reading `this` must not lower");
+        assert!(
+            matches!(&this_error, VmError::UnsupportedWasmLowering(message) if message.contains("`this`")),
+            "{this_error:?}"
+        );
+    }
+
     #[test]
     fn abi_version_export_is_optional() {
         let class = parse(&tick_plus_five_class());
@@ -9045,6 +9932,7 @@ mod tests {
                 export_name: "megu_custom".to_string(),
                 emit_abi_version_export: false,
                 import_module: "env".to_string(),
+                ..WasmEmitOptions::default()
             },
         )
         .expect("lowers");

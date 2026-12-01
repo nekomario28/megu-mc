@@ -6,7 +6,8 @@
 //! anywhere in the path**.
 //!
 //! The fixtures are hand-assembled class files (no `javac`, no JVM, no external
-//! crates), mirroring `seedprotect-1.0.0.jar`:
+//! crates) whose bytecode is copied from `javap -c` of the real
+//! `seedprotect-1.0.0.jar`:
 //!
 //! ```text
 //! @Mod("seedprotect")
@@ -16,32 +17,35 @@
 //!     public void onFarmlandTrample(BlockEvent.FarmlandTrampleEvent event) {
 //!         event.setCanceled(true);
 //!     }
-//!     // The Megu-native entry a Tier-2 port declares (see the report):
-//!     public static int megu_on_event(int hookId, int ctx) { ... }
 //! }
 //! ```
 //!
-//! Two upstream seams are pinned here because they decide what is reachable
-//! today; both are recorded as debt rather than compensated for downstream:
+//! Two seams were closed for that shape to run in WASM:
 //!
-//! 1. `emit_wasm_from_verified` derives the export signature from the JVM
-//!    descriptor, so a lifted `(L<event>;)V` handler lowers to `(i32) -> ()`
-//!    and cannot be `megu_on_event(i32, i32) -> i32`. The pipeline therefore
-//!    escalates that handler explicitly
-//!    (`Tier3EscalationReason::AbiEntryShapeUnsupported`).
-//! 2. The VM's event-call imports (`host_event_cancel`, `host_event_set_canceled`)
-//!    do not match the rev-3 ABI bindings (`host_event_cancel(i32) -> i32`,
-//!    `host_event_set_i32(ctx, field, value) -> i32`). The one VM host call
-//!    whose name *and* signature do match the runtime table is
-//!    `host_entity_hurt(i32, f32) -> i32`, which is what the dispatch test
-//!    drives so the host-observation assertion is real rather than asserted on
-//!    a module the runtime would reject at load.
+//! 1. `emit_wasm_from_verified`'s **entry trampoline** provides the
+//!    `megu_on_event(i32, i32) -> i32` export around the `(L<event>;)V`
+//!    handler, passing the ABI's `ctx` handle as the event and returning the
+//!    host's cancellation flag as the entry status.
+//! 2. The lowering binds the rev-3 import contract
+//!    (`host_event_get_i32` / `host_event_set_i32` / `host_event_get_f32` /
+//!    `host_event_set_f32` / `host_event_cancel` /
+//!    `host_entity_get_health` / `host_entity_set_health` /
+//!    `host_entity_hurt`), which is what `HostBinding::resolve` actually
+//!    accepts at instantiation.
+//!
+//! The real-JAR test at the end extracts `com/seedprotect/SeedProtectMod.class`
+//! straight out of `compat/neoforge-events/.cache/seedprotect-1.0.0.jar` and
+//! proves the unmodified Modrinth artifact cancels farmland trample with zero
+//! escalations.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use mod_adapter_core::bytecode_subset_vm::{parse_class_methods, verify_wide_method, VmError};
+use mod_adapter_core::bytecode_subset_vm::{
+    parse_class_methods, verify_wide_method, REV3_EVENT_FIELD_CANCELLED, REV3_EVENT_FIELD_DAMAGE,
+    REV3_EVENT_FIELD_ENTITY_HANDLE, REV3_EVENT_FIELD_PLAYER_HANDLE,
+};
 use mod_adapter_core::tier2_arena_cache::{
     ArenaBudget, ArenaError, ArenaValue, WasmAotCache, WasmAotCacheKey,
 };
@@ -51,8 +55,12 @@ use mod_adapter_core::tier2_wasm_pipeline::{
 };
 use megu_wasm_mod_runtime::{
     Capability, CapabilitySet, MeguHost, ModConfig, PluginConfig, PluginKvLimits,
-    PluginSupervisor, WasmMod, EVENT_HOOK_CONTRACT_REV, EVENT_RESULT_ALLOW, EVENT_RESULT_CANCEL,
-    EXPORT_ON_BLOCK_INTERACT, EXPORT_ON_EVENT, EXPORT_ON_LOAD, EXPORT_ON_TICK,
+    PluginSupervisor, WasmMod, EVENT_FIELD_CANCELLED, EVENT_FIELD_DAMAGE,
+    EVENT_FIELD_ENTITY_HANDLE, EVENT_FIELD_PLAYER_HANDLE, EVENT_HOOK_CONTRACT_REV,
+    EVENT_RESULT_ALLOW, EVENT_RESULT_CANCEL, EXPORT_ON_BLOCK_INTERACT, EXPORT_ON_EVENT,
+    EXPORT_ON_LOAD, EXPORT_ON_TICK, IMPORT_ENTITY_GET_HEALTH, IMPORT_ENTITY_HURT,
+    IMPORT_ENTITY_SET_HEALTH, IMPORT_EVENT_CANCEL, IMPORT_EVENT_GET_F32, IMPORT_EVENT_GET_I32,
+    IMPORT_EVENT_SET_F32, IMPORT_EVENT_SET_I32,
 };
 
 // ---------------------------------------------------------------------------
@@ -63,7 +71,11 @@ const ALOAD_0: u8 = 0x2A;
 const ALOAD_1: u8 = 0x2B;
 const ICONST_0: u8 = 0x03;
 const ICONST_1: u8 = 0x04;
+const FCONST_1: u8 = 0x0B;
 const FCONST_2: u8 = 0x0D;
+const DUP: u8 = 0x59;
+const FSUB: u8 = 0x66;
+const FMUL: u8 = 0x6A;
 const POP: u8 = 0x57;
 const RETURN: u8 = 0xB1;
 const IRETURN: u8 = 0xAC;
@@ -91,6 +103,10 @@ fn invokeinterface(index: u16, count: u8) -> Vec<u8> {
 fn getstatic(index: u16) -> Vec<u8> {
     let [hi, lo] = index.to_be_bytes();
     vec![0xB2, hi, lo]
+}
+
+fn ldc(index: u16) -> Vec<u8> {
+    vec![0x12, index as u8]
 }
 
 // ---------------------------------------------------------------------------
@@ -170,6 +186,13 @@ impl Pool {
         let index = self.push(entry);
         self.member_index.insert(key, index);
         index
+    }
+
+    /// `CONSTANT_Float` (4).
+    fn float(&mut self, value: f32) -> u16 {
+        let mut entry = vec![4u8];
+        entry.extend_from_slice(&value.to_bits().to_be_bytes());
+        self.push(entry)
     }
 }
 
@@ -320,59 +343,278 @@ const SUBSCRIBE_EVENT_ANNOTATION: &str = "Lnet/neoforged/bus/api/SubscribeEvent;
 const NEOFORGE_OWNER: &str = "net/neoforged/neoforge/common/NeoForge";
 const EVENT_BUS_OWNER: &str = "net/neoforged/bus/api/IEventBus";
 const EVENT_BUS_DESC: &str = "Lnet/neoforged/bus/api/IEventBus;";
+const TRAMPLE_EVENT: &str = "net/neoforged/neoforge/event/level/BlockEvent$FarmlandTrampleEvent";
 const TRAMPLE_DESC: &str =
     "(Lnet/neoforged/neoforge/event/level/BlockEvent$FarmlandTrampleEvent;)V";
-const TRAMPLE_EVENT: &str = "net/neoforged/neoforge/event/level/BlockEvent$FarmlandTrampleEvent";
-/// The Megu-native event entry: hook id + the host's opaque `ctx` handle.
-const MEGU_ON_EVENT_DESC: &str = "(ILnet/minecraft/world/entity/Entity;)I";
+const DAMAGE_EVENT: &str = "net/neoforged/neoforge/event/entity/living/LivingDamageEvent$Pre";
+const DAMAGE_DESC: &str =
+    "(Lnet/neoforged/neoforge/event/entity/living/LivingDamageEvent$Pre;)V";
+const BREAK_EVENT: &str = "net/neoforged/neoforge/event/level/BlockEvent$BreakEvent";
+const BREAK_DESC: &str = "(Lnet/neoforged/neoforge/event/level/BlockEvent$BreakEvent;)V";
+/// A symbolic (non-NeoForge) event class: `megu/api/Event` is the subset's own
+/// clean event surface and carries `cancel()V`.
+const SYMBOLIC_EVENT: &str = "megu/api/Event";
+const SYMBOLIC_DESC: &str = "(Lmegu/api/Event;)V";
 
-/// `super(); NeoForge.EVENT_BUS.register(this);` — the two-line `@Mod`
-/// constructor every NeoForge mod class carries.
+/// `super(); NeoForge.EVENT_BUS.register(this);` — byte-identical to
+/// `javap -c` of the real `SeedProtectMod` constructor (`register` returns
+/// `void` there, so nothing is popped).
 fn bus_registering_constructor(fixture: &mut ClassFixture) -> Vec<u8> {
-    let super_init = fixture
-        .pool
-        .member(10, "java/lang/Object", "<init>", "()V");
+    let super_init = fixture.pool.member(10, "java/lang/Object", "<init>", "()V");
     let event_bus = fixture
         .pool
         .member(9, NEOFORGE_OWNER, "EVENT_BUS", EVENT_BUS_DESC);
-    let register = fixture.pool.member(
-        11,
-        EVENT_BUS_OWNER,
-        "register",
-        "(Ljava/lang/Object;)Lnet/neoforged/bus/api/IEventBus;",
-    );
+    let register = fixture
+        .pool
+        .member(11, EVENT_BUS_OWNER, "register", "(Ljava/lang/Object;)V");
     let mut code = vec![ALOAD_0];
     code.extend_from_slice(&invokespecial(super_init));
     code.extend_from_slice(&getstatic(event_bus));
     code.push(ALOAD_0);
     code.extend_from_slice(&invokeinterface(register, 2));
-    code.push(POP);
     code.push(RETURN);
     code
 }
 
-/// `event.setCanceled(true)` — the real seedprotect handler body.
-fn cancel_trample_handler(fixture: &mut ClassFixture) -> Vec<u8> {
-    let set_canceled =
-        fixture
-            .pool
-            .member(10, TRAMPLE_EVENT, "setCanceled", "(Z)V");
-    let mut code = vec![ALOAD_1, ICONST_1];
-    code.extend_from_slice(&invokevirtual(set_canceled));
-    code.push(RETURN);
-    code
+fn mod_constructor(fixture: &mut ClassFixture) -> FixtureMethod {
+    let constructor = bus_registering_constructor(fixture);
+    FixtureMethod {
+        access: 0x0001,
+        name: "<init>".to_string(),
+        descriptor: "()V".to_string(),
+        annotations: Vec::new(),
+        code: Some(constructor),
+        max_stack: 2,
+        max_locals: 1,
+    }
 }
 
-/// The Megu-native entry: `megu_on_event(hookId, ctx)` applies 2.0 damage to
-/// the handle the host passed as `ctx`.
-///
-/// The ABI's `ctx` is an opaque `i32` handle; the faithful JVM spelling of that
-/// parameter is a reference, so the entry's descriptor is
-/// `(ILnet/minecraft/world/entity/Entity;)I`, which lowers to exactly
-/// `megu_on_event(i32, i32) -> i32` (`WasmKind::of(Ref) == I32`). `aload_1` is
-/// the `ctx` handle, which is exactly what `host_entity_hurt(ctx, amount)`
-/// consumes.
-fn megu_on_event_entry(fixture: &mut ClassFixture) -> Vec<u8> {
+fn subscribe_handler(
+    fixture: &mut ClassFixture,
+    name: &str,
+    descriptor: &str,
+    code: Vec<u8>,
+    max_stack: u16,
+    max_locals: u16,
+) -> FixtureMethod {
+    let subscribe = fixture.annotation(SUBSCRIBE_EVENT_ANNOTATION, &[]);
+    FixtureMethod {
+        access: 0x0001,
+        name: name.to_string(),
+        descriptor: descriptor.to_string(),
+        annotations: vec![subscribe],
+        code: Some(code),
+        max_stack,
+        max_locals,
+    }
+}
+
+/// The exact `seedprotect-1.0.0.jar` shape: `@Mod` entrypoint, bus-registering
+/// constructor, and `onFarmlandTrample(event) { event.setCanceled(true); }`.
+fn seedprotect_class() -> Vec<u8> {
+    let mut fixture = ClassFixture::new("com/seedprotect/SeedProtectMod");
+    let mod_value = string_element(&mut fixture.pool, "seedprotect");
+    let mod_annotation = fixture.annotation(MOD_ANNOTATION, &[("value", mod_value)]);
+    fixture.class_annotations.push(mod_annotation);
+    let constructor = mod_constructor(&mut fixture);
+    fixture.add_method(constructor);
+
+    // javap: aload_1; iconst_1; invokevirtual setCanceled(Z)V; return
+    let set_canceled = fixture
+        .pool
+        .member(10, TRAMPLE_EVENT, "setCanceled", "(Z)V");
+    let mut handler = vec![ALOAD_1, ICONST_1];
+    handler.extend_from_slice(&invokevirtual(set_canceled));
+    handler.push(RETURN);
+    let handler = subscribe_handler(
+        &mut fixture,
+        "onFarmlandTrample",
+        TRAMPLE_DESC,
+        handler,
+        2,
+        2,
+    );
+    fixture.add_method(handler);
+    fixture.bytes()
+}
+
+/// `onFarmlandTrample(event) { event.setCanceled(false); }` — the flag write is
+/// unconditional but the *value* is not, so the entry status must report the
+/// host's flag rather than a constant.
+fn uncancel_class() -> Vec<u8> {
+    let mut fixture = ClassFixture::new("com/example/Uncancel");
+    let mod_value = string_element(&mut fixture.pool, "uncancel");
+    let mod_annotation = fixture.annotation(MOD_ANNOTATION, &[("value", mod_value)]);
+    fixture.class_annotations.push(mod_annotation);
+    let constructor = mod_constructor(&mut fixture);
+    fixture.add_method(constructor);
+
+    let set_canceled = fixture
+        .pool
+        .member(10, TRAMPLE_EVENT, "setCanceled", "(Z)V");
+    let mut handler = vec![ALOAD_1, ICONST_0];
+    handler.extend_from_slice(&invokevirtual(set_canceled));
+    handler.push(RETURN);
+    let handler = subscribe_handler(
+        &mut fixture,
+        "onFarmlandTrample",
+        TRAMPLE_DESC,
+        handler,
+        2,
+        2,
+    );
+    fixture.add_method(handler);
+    fixture.bytes()
+}
+
+/// `onDamage(event) { event.setNewDamage(event.getNewDamage() * 0.5F); }` —
+/// the rev-3 `host_event_get_f32`/`host_event_set_f32` damage field.
+fn damage_hook_class() -> Vec<u8> {
+    let mut fixture = ClassFixture::new("com/example/DamageHook");
+    let mod_value = string_element(&mut fixture.pool, "damagehook");
+    let mod_annotation = fixture.annotation(MOD_ANNOTATION, &[("value", mod_value)]);
+    fixture.class_annotations.push(mod_annotation);
+    let constructor = mod_constructor(&mut fixture);
+    fixture.add_method(constructor);
+
+    let get_new = fixture
+        .pool
+        .member(10, DAMAGE_EVENT, "getNewDamage", "()F");
+    let set_new = fixture
+        .pool
+        .member(10, DAMAGE_EVENT, "setNewDamage", "(F)V");
+    let half = fixture.pool.float(0.5);
+    let mut handler = vec![ALOAD_1];
+    handler.extend_from_slice(&invokevirtual(get_new));
+    handler.extend_from_slice(&ldc(half));
+    handler.push(FMUL);
+    handler.extend_from_slice(&invokevirtual(set_new));
+    handler.push(RETURN);
+    let handler = subscribe_handler(
+        &mut fixture,
+        "onDamage",
+        DAMAGE_DESC,
+        handler,
+        2,
+        2,
+    );
+    fixture.add_method(handler);
+    fixture.bytes()
+}
+
+/// `onBreak(event) { Player p = event.getPlayer(); p.setHealth(p.getHealth() - 1.0F); }`
+/// — the rev-3 player-handle field plus the entity health imports.
+fn player_health_class() -> Vec<u8> {
+    let mut fixture = ClassFixture::new("com/example/BreakHook");
+    let mod_value = string_element(&mut fixture.pool, "breakhook");
+    let mod_annotation = fixture.annotation(MOD_ANNOTATION, &[("value", mod_value)]);
+    fixture.class_annotations.push(mod_annotation);
+    let constructor = mod_constructor(&mut fixture);
+    fixture.add_method(constructor);
+
+    let get_player = fixture.pool.member(
+        10,
+        BREAK_EVENT,
+        "getPlayer",
+        "()Lnet/minecraft/world/entity/player/Player;",
+    );
+    let get_health = fixture.pool.member(
+        10,
+        "net/minecraft/world/entity/player/Player",
+        "getHealth",
+        "()F",
+    );
+    let set_health = fixture.pool.member(
+        10,
+        "net/minecraft/world/entity/player/Player",
+        "setHealth",
+        "(F)V",
+    );
+    let mut handler = vec![ALOAD_1];
+    handler.extend_from_slice(&invokevirtual(get_player));
+    handler.push(DUP);
+    handler.extend_from_slice(&invokevirtual(get_health));
+    handler.push(FCONST_1);
+    handler.push(FSUB);
+    handler.extend_from_slice(&invokevirtual(set_health));
+    handler.push(RETURN);
+    let handler = subscribe_handler(
+        &mut fixture,
+        "onBreak",
+        BREAK_DESC,
+        handler,
+        3,
+        2,
+    );
+    fixture.add_method(handler);
+    fixture.bytes()
+}
+
+/// `onEvent(event) { event.cancel(); }` — the rev-3 `host_event_cancel` import.
+fn cancel_hook_class() -> Vec<u8> {
+    let mut fixture = ClassFixture::new("com/example/CancelHook");
+    let mod_value = string_element(&mut fixture.pool, "cancelhook");
+    let mod_annotation = fixture.annotation(MOD_ANNOTATION, &[("value", mod_value)]);
+    fixture.class_annotations.push(mod_annotation);
+    let constructor = mod_constructor(&mut fixture);
+    fixture.add_method(constructor);
+
+    let cancel = fixture.pool.member(10, SYMBOLIC_EVENT, "cancel", "()V");
+    let mut handler = vec![ALOAD_1];
+    handler.extend_from_slice(&invokevirtual(cancel));
+    handler.push(RETURN);
+    let handler = subscribe_handler(
+        &mut fixture,
+        "onEvent",
+        SYMBOLIC_DESC,
+        handler,
+        1,
+        2,
+    );
+    fixture.add_method(handler);
+    fixture.bytes()
+}
+
+/// `onEvent(event) { event.getPos(); }` — an accessor contract rev 3 does not
+/// bind, so it must escalate instead of emitting an unbound import.
+fn block_pos_hook_class() -> Vec<u8> {
+    let mut fixture = ClassFixture::new("com/example/PosHook");
+    let mod_value = string_element(&mut fixture.pool, "poshook");
+    let mod_annotation = fixture.annotation(MOD_ANNOTATION, &[("value", mod_value)]);
+    fixture.class_annotations.push(mod_annotation);
+    let constructor = mod_constructor(&mut fixture);
+    fixture.add_method(constructor);
+
+    let get_pos = fixture
+        .pool
+        .member(10, TRAMPLE_EVENT, "getPos", "()Lnet/minecraft/core/BlockPos;");
+    let mut handler = vec![ALOAD_1];
+    handler.extend_from_slice(&invokevirtual(get_pos));
+    handler.push(POP);
+    handler.push(RETURN);
+    let handler = subscribe_handler(
+        &mut fixture,
+        "onFarmlandTrample",
+        TRAMPLE_DESC,
+        handler,
+        1,
+        2,
+    );
+    fixture.add_method(handler);
+    fixture.bytes()
+}
+
+/// A Megu-native mod that declares the `megu_on_event` entry itself
+/// (`public static int megu_on_event(int hookId, Entity ctx)`), which needs no
+/// trampoline: the descriptor already spells the ABI shape.
+fn declared_entry_class() -> Vec<u8> {
+    let mut fixture = ClassFixture::new("com/example/DeclaredEntry");
+    let mod_value = string_element(&mut fixture.pool, "declaredentry");
+    let mod_annotation = fixture.annotation(MOD_ANNOTATION, &[("value", mod_value)]);
+    fixture.class_annotations.push(mod_annotation);
+    let constructor = mod_constructor(&mut fixture);
+    fixture.add_method(constructor);
+
     let hurt = fixture.pool.member(
         10,
         "net/minecraft/world/entity/Entity",
@@ -384,47 +626,12 @@ fn megu_on_event_entry(fixture: &mut ClassFixture) -> Vec<u8> {
     code.push(POP);
     code.push(ICONST_0); // EVENT_RESULT_ALLOW; the host applies the mutation
     code.push(IRETURN);
-    code
-}
-
-/// The seedprotect-shaped class: `@Mod` entrypoint, real `@SubscribeEvent`
-/// trample handler, plus the declared `megu_on_event` ABI entry.
-fn seedprotect_class() -> Vec<u8> {
-    let mut fixture = ClassFixture::new("com/seedprotect/SeedProtectMod");
-    let mod_value = string_element(&mut fixture.pool, "seedprotect");
-    let mod_annotation = fixture.annotation(MOD_ANNOTATION, &[("value", mod_value)]);
-    fixture.class_annotations.push(mod_annotation);
-
-    let constructor = bus_registering_constructor(&mut fixture);
-    fixture.add_method(FixtureMethod {
-        access: 0x0001,
-        name: "<init>".to_string(),
-        descriptor: "()V".to_string(),
-        annotations: Vec::new(),
-        code: Some(constructor),
-        max_stack: 2,
-        max_locals: 1,
-    });
-
-    let subscribe = fixture.annotation(SUBSCRIBE_EVENT_ANNOTATION, &[]);
-    let handler = cancel_trample_handler(&mut fixture);
-    fixture.add_method(FixtureMethod {
-        access: 0x0001,
-        name: "onFarmlandTrample".to_string(),
-        descriptor: TRAMPLE_DESC.to_string(),
-        annotations: vec![subscribe],
-        code: Some(handler),
-        max_stack: 2,
-        max_locals: 2,
-    });
-
-    let entry = megu_on_event_entry(&mut fixture);
     fixture.add_method(FixtureMethod {
         access: 0x0009,
         name: "megu_on_event".to_string(),
-        descriptor: MEGU_ON_EVENT_DESC.to_string(),
+        descriptor: "(ILnet/minecraft/world/entity/Entity;)I".to_string(),
         annotations: Vec::new(),
-        code: Some(entry),
+        code: Some(code),
         max_stack: 2,
         max_locals: 2,
     });
@@ -438,9 +645,7 @@ fn reflective_class() -> Vec<u8> {
     let mod_annotation = fixture.annotation(MOD_ANNOTATION, &[]);
     fixture.class_annotations.push(mod_annotation);
 
-    let super_init = fixture
-        .pool
-        .member(10, "java/lang/Object", "<init>", "()V");
+    let super_init = fixture.pool.member(10, "java/lang/Object", "<init>", "()V");
     let runtime = fixture.pool.member(
         10,
         "java/lang/Runtime",
@@ -462,16 +667,15 @@ fn reflective_class() -> Vec<u8> {
         max_locals: 1,
     });
 
-    let subscribe = fixture.annotation(SUBSCRIBE_EVENT_ANNOTATION, &[]);
-    fixture.add_method(FixtureMethod {
-        access: 0x0001,
-        name: "onFarmlandTrample".to_string(),
-        descriptor: TRAMPLE_DESC.to_string(),
-        annotations: vec![subscribe],
-        code: Some(vec![RETURN]),
-        max_stack: 0,
-        max_locals: 2,
-    });
+    let handler = subscribe_handler(
+        &mut fixture,
+        "onFarmlandTrample",
+        TRAMPLE_DESC,
+        vec![RETURN],
+        0,
+        2,
+    );
+    fixture.add_method(handler);
     fixture.bytes()
 }
 
@@ -479,17 +683,30 @@ fn reflective_class() -> Vec<u8> {
 // Host + temp-dir helpers
 // ---------------------------------------------------------------------------
 
-/// Records every `host_entity_hurt` the guest issues.
+/// One rev-3 host import call: `(import, first_argument, field_id)`; the field
+/// id is `-1` for calls without a field selector, and the first argument is the
+/// context/entity handle.
+type HostCall = (&'static str, i32, i32);
+
+/// One rev-3 field/entity write: `(import, context, field_id, value)`.
+type HostWrite = (&'static str, i32, i32, f32);
+
+/// Records every rev-3 call the guest makes, so a test asserts the exact
+/// contract traffic rather than only the aggregate verdict.
 #[derive(Default)]
 struct RecordingHost {
     hurts: Vec<(i32, f32)>,
-    logs: Vec<String>,
+    cancelled: Vec<i32>,
+    damage: f32,
+    health: f32,
+    entity_handle: i32,
+    player_handle: i32,
+    calls: Vec<HostCall>,
+    writes: Vec<HostWrite>,
 }
 
 impl MeguHost for RecordingHost {
-    fn log(&mut self, msg: &str) {
-        self.logs.push(msg.to_string());
-    }
+    fn log(&mut self, _msg: &str) {}
 
     fn get_block(&mut self, _x: i32, _y: i32, _z: i32) -> i32 {
         0
@@ -503,7 +720,81 @@ impl MeguHost for RecordingHost {
         0
     }
 
+    fn event_get_i32(&mut self, ctx: i32, field_id: i32) -> i32 {
+        self.calls.push((IMPORT_EVENT_GET_I32, ctx, field_id));
+        if field_id == EVENT_FIELD_CANCELLED {
+            i32::from(self.cancelled.contains(&ctx))
+        } else if field_id == EVENT_FIELD_PLAYER_HANDLE {
+            self.player_handle
+        } else if field_id == EVENT_FIELD_ENTITY_HANDLE {
+            self.entity_handle
+        } else {
+            0
+        }
+    }
+
+    fn event_set_i32(&mut self, ctx: i32, field_id: i32, value: i32) -> i32 {
+        self.calls.push((IMPORT_EVENT_SET_I32, ctx, field_id));
+        if field_id != EVENT_FIELD_CANCELLED {
+            return -1;
+        }
+        self.writes
+            .push((IMPORT_EVENT_SET_I32, ctx, field_id, value as f32));
+        if value != 0 {
+            if !self.cancelled.contains(&ctx) {
+                self.cancelled.push(ctx);
+            }
+        } else {
+            self.cancelled.retain(|existing| *existing != ctx);
+        }
+        0
+    }
+
+    fn event_get_f32(&mut self, ctx: i32, field_id: i32) -> f32 {
+        self.calls.push((IMPORT_EVENT_GET_F32, ctx, field_id));
+        if field_id == EVENT_FIELD_DAMAGE {
+            self.damage
+        } else {
+            0.0
+        }
+    }
+
+    fn event_set_f32(&mut self, ctx: i32, field_id: i32, value: f32) -> i32 {
+        self.calls.push((IMPORT_EVENT_SET_F32, ctx, field_id));
+        if field_id != EVENT_FIELD_DAMAGE {
+            return -1;
+        }
+        self.writes
+            .push((IMPORT_EVENT_SET_F32, ctx, field_id, value));
+        self.damage = value;
+        0
+    }
+
+    fn event_cancel(&mut self, ctx: i32) -> i32 {
+        self.calls.push((IMPORT_EVENT_CANCEL, ctx, -1));
+        if !self.cancelled.contains(&ctx) {
+            self.cancelled.push(ctx);
+        }
+        0
+    }
+
+    fn entity_get_health(&mut self, entity_handle: i32) -> f32 {
+        self.calls
+            .push((IMPORT_ENTITY_GET_HEALTH, entity_handle, -1));
+        self.health
+    }
+
+    fn entity_set_health(&mut self, entity_handle: i32, health: f32) -> i32 {
+        self.calls
+            .push((IMPORT_ENTITY_SET_HEALTH, entity_handle, -1));
+        self.writes
+            .push((IMPORT_ENTITY_SET_HEALTH, entity_handle, -1, health));
+        self.health = health;
+        0
+    }
+
     fn entity_hurt(&mut self, entity_handle: i32, amount: f32) -> i32 {
+        self.calls.push((IMPORT_ENTITY_HURT, entity_handle, -1));
         self.hurts.push((entity_handle, amount));
         0
     }
@@ -521,10 +812,7 @@ static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn temp_dir(label: &str) -> PathBuf {
     let unique = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "megu-tier2-{}-{unique}-{label}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("megu-tier2-{}-{unique}-{label}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("create temp dir");
     dir
 }
@@ -549,72 +837,65 @@ fn compile(compiler: &Tier2ModCompiler, class_bytes: &[u8]) -> Tier2CompileRepor
         .expect("compile")
 }
 
+fn compiler_in(label: &str) -> (PathBuf, Tier2ModCompiler) {
+    let dir = temp_dir(label);
+    let cache = WasmAotCache::open(&dir, 1024 * 1024).expect("open cache");
+    (dir, Tier2ModCompiler::new(cache))
+}
+
+/// Assert a compile is zero-JVM-ready with exactly one diagnostic-free hook and
+/// return that hook's module bytes.
+fn compile_one_hook(report: &Tier2CompileReport) -> Vec<u8> {
+    assert!(
+        report.is_zero_jvm_ready(),
+        "expected ZeroJvmReady, escalations: {:?}",
+        report.escalations()
+    );
+    assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+    assert_eq!(report.hooks().len(), 1, "one lifted hook compiles");
+    report.hooks()[0].wasm_bytes.clone()
+}
+
 // ---------------------------------------------------------------------------
-// 1. seedprotect-shaped mod, zero JVM
+// 1. The real seedprotect shape: zero escalations, cancelled dispatch
 // ---------------------------------------------------------------------------
 
 #[test]
 fn seedprotect_shaped_mod_runs_zero_jvm_end_to_end() {
-    let dir = temp_dir("seedprotect");
-    let cache = WasmAotCache::open(&dir, 1024 * 1024).expect("open cache");
-    let compiler = Tier2ModCompiler::new(cache);
+    let (dir, compiler) = compiler_in("seedprotect");
     let bytes = seedprotect_class();
 
     // -- Run 1: cold cache, verify + lower + store -------------------------
     let first = compile(&compiler, &bytes);
     assert_eq!(first.class_name, "com.seedprotect.SeedProtectMod");
+    assert!(
+        first.is_zero_jvm_ready(),
+        "the real handler must need no JVM: {:?}",
+        first.escalations()
+    );
+    assert!(
+        first.escalations().is_empty(),
+        "zero escalations: {:?}",
+        first.escalations()
+    );
     assert!(first.diagnostics.is_empty(), "cold cache is not a diagnostic");
     let hooks = first.hooks();
-    assert_eq!(hooks.len(), 1, "only the declared ABI entry is dispatchable");
+    assert_eq!(hooks.len(), 1);
     let hook = &hooks[0];
-    assert_eq!(hook.method_name, "megu_on_event");
+    assert_eq!(hook.method_name, "onFarmlandTrample");
+    assert_eq!(hook.method_descriptor, TRAMPLE_DESC);
     assert_eq!(hook.export_name, EXPORT_ON_EVENT);
     assert!(!hook.cache_hit, "run 1 must miss");
-    assert_eq!(hook.required_imports, vec!["host_entity_hurt".to_string()]);
+    assert_eq!(
+        hook.required_imports,
+        vec![
+            IMPORT_EVENT_SET_I32.to_string(),
+            IMPORT_EVENT_GET_I32.to_string()
+        ],
+        "the handler writes the flag through host_event_set_i32 and the \
+         trampoline reads it back through host_event_get_i32"
+    );
     assert!(hook.wasm_bytes.starts_with(b"\0asm\x01\0\0\0"));
-
-    // The lifted NeoForge handler is escalated with both exact shapes — the
-    // lowering derives the export signature from the descriptor, so a
-    // `(L<event>;)V` handler cannot serve `megu_on_event`.
-    let shape = first
-        .escalations()
-        .iter()
-        .find_map(|reason| match reason {
-            Tier3EscalationReason::AbiEntryShapeUnsupported {
-                method_name,
-                required_export,
-                required_shape,
-                lowered_shape,
-                ..
-            } => Some((
-                method_name.clone(),
-                *required_export,
-                required_shape.clone(),
-                lowered_shape.clone(),
-            )),
-            _ => None,
-        })
-        .expect("the lifted handler escalates with its exact shapes");
-    assert_eq!(shape.0, "onFarmlandTrample");
-    assert_eq!(shape.1, EXPORT_ON_EVENT);
-    assert_eq!(shape.2, "(i32, i32) -> i32");
-    assert_eq!(shape.3, "(i32) -> ()");
-    assert!(
-        !first.is_zero_jvm_ready(),
-        "the lifted handler still needs the JVM today"
-    );
-
-    // The real seedprotect body is *also* outside the VM's allowlist today:
-    // `BlockEvent$FarmlandTrampleEvent` is not in the NeoForge event data, so
-    // `setCanceled` resolves to `UnknownHostCall`. Recorded as debt owned by
-    // `bytecode_subset_vm`'s allowlist tables, not compensated for here.
-    let class = parse_class_methods(&bytes).expect("parse");
-    let handler_error = verify_wide_method(&class, "onFarmlandTrample", TRAMPLE_DESC)
-        .expect_err("the trample event row is missing from the VM allowlist");
-    assert!(
-        matches!(&handler_error, VmError::UnknownHostCall { .. }),
-        "unexpected verifier verdict: {handler_error:?}"
-    );
 
     // Exactly one MWC1 entry was written.
     let entries = cache_entries(&dir);
@@ -644,25 +925,299 @@ fn seedprotect_shaped_mod_runs_zero_jvm_end_to_end() {
 
     let report = supervisor.dispatch_event(&mut host, 1, 7);
     assert_eq!(report.outcomes.len(), 1);
-    assert_eq!(report.outcomes[0].result, Ok(EVENT_RESULT_ALLOW));
-    assert!(!report.cancelled);
-    // The host observed the exact mutation the guest performed, on the exact
+    assert_eq!(report.outcomes[0].result, Ok(EVENT_RESULT_CANCEL));
+    assert!(
+        report.cancelled,
+        "the lifted handler cancelled the trample event"
+    );
+    // The host saw the exact field write and the exact flag read, on the exact
     // context handle the host itself passed.
-    assert_eq!(host.hurts, vec![(7, 2.0)]);
-    assert!(host.logs.is_empty(), "the hook body logs nothing");
+    assert_eq!(host.cancelled, vec![7]);
+    assert_eq!(
+        host.writes,
+        vec![(IMPORT_EVENT_SET_I32, 7, EVENT_FIELD_CANCELLED, 1.0)]
+    );
+    assert_eq!(
+        host.calls,
+        vec![
+            (IMPORT_EVENT_SET_I32, 7, EVENT_FIELD_CANCELLED),
+            (IMPORT_EVENT_GET_I32, 7, EVENT_FIELD_CANCELLED),
+        ]
+    );
+
+    // A second dispatch is independent: the same handler cancels the next
+    // event handle as well, and nothing leaks between dispatches.
+    let again = supervisor.dispatch_event(&mut host, 1, 8);
+    assert!(again.cancelled);
+    assert_eq!(host.cancelled, vec![7, 8]);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ---------------------------------------------------------------------------
-// 2. Corrupt cache entry recovers observably
+// 2. The real Modrinth JAR, straight out of its `.class` bytes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn real_seedprotect_jar_runs_zero_jvm() {
+    let jar = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("compat/neoforge-events/.cache/seedprotect-1.0.0.jar");
+    if !jar.is_file() {
+        eprintln!("skipping: {} is not present", jar.display());
+        return;
+    }
+    let archive = std::fs::read(&jar).expect("read seedprotect jar");
+    let index = megu_core::zip_archive::ZipSliceIndex::open(&archive).expect("index jar");
+    let class_bytes = index
+        .read_entry("com/seedprotect/SeedProtectMod.class", 1 << 20)
+        .expect("read the real mod class");
+
+    // The real handler body verifies against the NeoForge event data, so the
+    // pipeline's verdict below is about the lowering, not the allowlist.
+    let class = parse_class_methods(&class_bytes).expect("parse the real class");
+    assert_eq!(class.class_name, "com/seedprotect/SeedProtectMod");
+    verify_wide_method(&class, "onFarmlandTrample", TRAMPLE_DESC)
+        .expect("the real seedprotect handler verifies");
+
+    let (dir, compiler) = compiler_in("real-jar");
+    let report = compile(&compiler, &class_bytes);
+    assert_eq!(report.class_name, "com.seedprotect.SeedProtectMod");
+    assert!(
+        report.is_zero_jvm_ready(),
+        "the unmodified Modrinth JAR must need no JVM: {:?}",
+        report.escalations()
+    );
+    assert_eq!(report.hooks().len(), 1, "one lifted @SubscribeEvent handler");
+    let hook = &report.hooks()[0];
+    assert_eq!(hook.method_name, "onFarmlandTrample");
+    assert_eq!(hook.export_name, EXPORT_ON_EVENT);
+    assert_eq!(
+        hook.required_imports,
+        vec![
+            IMPORT_EVENT_SET_I32.to_string(),
+            IMPORT_EVENT_GET_I32.to_string()
+        ]
+    );
+
+    let mut supervisor = PluginSupervisor::new(PluginKvLimits::default());
+    let mut host = RecordingHost::default();
+    supervisor
+        .load_plugin("seedprotect", &hook.wasm_bytes, plugin_config(), &mut host)
+        .expect("the real JAR's module loads");
+    let dispatch = supervisor.dispatch_event(&mut host, 1, 21);
+    assert_eq!(dispatch.outcomes[0].result, Ok(EVENT_RESULT_CANCEL));
+    assert!(dispatch.cancelled, "real seedprotect cancels farmland trample");
+    assert_eq!(host.cancelled, vec![21]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// 3. The cancellation flag is reported from the host, not assumed
+// ---------------------------------------------------------------------------
+
+#[test]
+fn entry_status_reports_the_host_flag_not_a_constant() {
+    let (dir, compiler) = compiler_in("uncancel");
+    let hook_bytes = compile_one_hook(&compile(&compiler, &uncancel_class()));
+
+    let mut supervisor = PluginSupervisor::new(PluginKvLimits::default());
+    let mut host = RecordingHost::default();
+    supervisor
+        .load_plugin("uncancel", &hook_bytes, plugin_config(), &mut host)
+        .expect("load");
+    let report = supervisor.dispatch_event(&mut host, 1, 5);
+    assert_eq!(report.outcomes[0].result, Ok(EVENT_RESULT_ALLOW));
+    assert!(
+        !report.cancelled,
+        "setCanceled(false) must not report cancellation even though it wrote \
+         the flag"
+    );
+    assert!(host.cancelled.is_empty());
+    assert_eq!(
+        host.writes,
+        vec![(IMPORT_EVENT_SET_I32, 5, EVENT_FIELD_CANCELLED, 0.0)]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// 4. Damage and player health ride the rev-3 event/entity fields
+// ---------------------------------------------------------------------------
+
+#[test]
+fn damage_hook_rewrites_the_rev3_damage_field() {
+    let (dir, compiler) = compiler_in("damage");
+    let report = compile(&compiler, &damage_hook_class());
+    let hook_bytes = compile_one_hook(&report);
+    assert_eq!(
+        report.hooks()[0].required_imports,
+        vec![
+            IMPORT_EVENT_GET_F32.to_string(),
+            IMPORT_EVENT_SET_F32.to_string()
+        ],
+        "a damage-only body never reads the cancellation flag"
+    );
+
+    let mut supervisor = PluginSupervisor::new(PluginKvLimits::default());
+    let mut host = RecordingHost::default();
+    host.damage = 8.0;
+    supervisor
+        .load_plugin("damage", &hook_bytes, plugin_config(), &mut host)
+        .expect("load");
+    let dispatch = supervisor.dispatch_event(&mut host, 2, 4);
+    assert_eq!(dispatch.outcomes[0].result, Ok(EVENT_RESULT_ALLOW));
+    assert!(!dispatch.cancelled);
+    assert_eq!(host.damage, 4.0, "damage halved through host_event_set_f32");
+    assert_eq!(
+        host.calls,
+        vec![
+            (IMPORT_EVENT_GET_F32, 4, EVENT_FIELD_DAMAGE),
+            (IMPORT_EVENT_SET_F32, 4, EVENT_FIELD_DAMAGE),
+        ]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn player_health_round_trips_through_the_rev3_entity_imports() {
+    let (dir, compiler) = compiler_in("player-health");
+    let report = compile(&compiler, &player_health_class());
+    let hook_bytes = compile_one_hook(&report);
+    assert_eq!(
+        report.hooks()[0].required_imports,
+        vec![
+            IMPORT_EVENT_GET_I32.to_string(),
+            IMPORT_ENTITY_GET_HEALTH.to_string(),
+            IMPORT_ENTITY_SET_HEALTH.to_string()
+        ]
+    );
+
+    let mut supervisor = PluginSupervisor::new(PluginKvLimits::default());
+    let mut host = RecordingHost::default();
+    host.player_handle = 42;
+    host.health = 20.0;
+    supervisor
+        .load_plugin("breakhook", &hook_bytes, plugin_config(), &mut host)
+        .expect("load");
+    let dispatch = supervisor.dispatch_event(&mut host, 3, 6);
+    assert_eq!(dispatch.outcomes[0].result, Ok(EVENT_RESULT_ALLOW));
+    assert!(!dispatch.cancelled);
+    assert_eq!(host.health, 19.0, "health decremented through the entity imports");
+    assert_eq!(
+        host.calls,
+        vec![
+            (IMPORT_EVENT_GET_I32, 6, EVENT_FIELD_PLAYER_HANDLE),
+            (IMPORT_ENTITY_GET_HEALTH, 42, -1),
+            (IMPORT_ENTITY_SET_HEALTH, 42, -1),
+        ]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cancel_hook_uses_the_rev3_cancel_import() {
+    let (dir, compiler) = compiler_in("cancel");
+    let report = compile(&compiler, &cancel_hook_class());
+    let hook_bytes = compile_one_hook(&report);
+    assert_eq!(
+        report.hooks()[0].required_imports,
+        vec![
+            IMPORT_EVENT_CANCEL.to_string(),
+            IMPORT_EVENT_GET_I32.to_string()
+        ]
+    );
+
+    let mut supervisor = PluginSupervisor::new(PluginKvLimits::default());
+    let mut host = RecordingHost::default();
+    supervisor
+        .load_plugin("cancelhook", &hook_bytes, plugin_config(), &mut host)
+        .expect("load");
+    let dispatch = supervisor.dispatch_event(&mut host, 4, 9);
+    assert_eq!(dispatch.outcomes[0].result, Ok(EVENT_RESULT_CANCEL));
+    assert!(dispatch.cancelled);
+    assert_eq!(host.cancelled, vec![9]);
+    assert_eq!(
+        host.calls,
+        vec![
+            (IMPORT_EVENT_CANCEL, 9, -1),
+            (IMPORT_EVENT_GET_I32, 9, EVENT_FIELD_CANCELLED),
+        ]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// 5. A call rev-3 does not bind escalates observably (never an unbound import)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unbound_event_accessor_escalates_without_emitting_a_module() {
+    let (dir, compiler) = compiler_in("pos-hook");
+    let report = compile(&compiler, &block_pos_hook_class());
+    assert!(!report.is_zero_jvm_ready());
+    assert!(report.hooks().is_empty(), "no module may be emitted");
+    let lowering_error = report
+        .escalations()
+        .iter()
+        .find_map(|reason| match reason {
+            Tier3EscalationReason::WasmLoweringFailed {
+                method_name, error, ..
+            } => Some((method_name.clone(), error.to_string())),
+            _ => None,
+        })
+        .expect("the accessor must escalate as a lowering failure");
+    assert_eq!(lowering_error.0, "onFarmlandTrample");
+    assert!(
+        lowering_error.1.contains("object handle"),
+        "the escalation names the missing rev-3 fact: {}",
+        lowering_error.1
+    );
+    assert!(cache_entries(&dir).is_empty(), "nothing may be cached");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// 6. A class-declared ABI entry is exported as-is (no trampoline)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn declared_abi_entry_compiles_without_a_trampoline() {
+    let (dir, compiler) = compiler_in("declared-entry");
+    let report = compile(&compiler, &declared_entry_class());
+    let hook_bytes = compile_one_hook(&report);
+    let hook = &report.hooks()[0];
+    assert_eq!(hook.method_name, "megu_on_event");
+    assert_eq!(
+        hook.required_imports,
+        vec![IMPORT_ENTITY_HURT.to_string()]
+    );
+
+    let mut supervisor = PluginSupervisor::new(PluginKvLimits::default());
+    let mut host = RecordingHost::default();
+    supervisor
+        .load_plugin("declaredentry", &hook_bytes, plugin_config(), &mut host)
+        .expect("load");
+    let dispatch = supervisor.dispatch_event(&mut host, 1, 7);
+    assert_eq!(dispatch.outcomes[0].result, Ok(EVENT_RESULT_ALLOW));
+    assert_eq!(host.hurts, vec![(7, 2.0)]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// 7. A corrupt cache entry recovers observably
 // ---------------------------------------------------------------------------
 
 #[test]
 fn corrupt_wasm_cache_entry_recovers_observably() {
-    let dir = temp_dir("corrupt");
-    let cache = WasmAotCache::open(&dir, 1024 * 1024).expect("open cache");
-    let compiler = Tier2ModCompiler::new(cache);
+    let (dir, compiler) = compiler_in("corrupt");
     let bytes = seedprotect_class();
 
     let first = compile(&compiler, &bytes);
@@ -708,50 +1263,54 @@ fn corrupt_wasm_cache_entry_recovers_observably() {
     supervisor
         .load_plugin("seedprotect", &hook.wasm_bytes, plugin_config(), &mut host)
         .expect("recovered module loads");
-    let report = supervisor.dispatch_event(&mut host, 1, 3);
-    assert_eq!(report.outcomes[0].result, Ok(EVENT_RESULT_ALLOW));
-    assert_eq!(host.hurts, vec![(3, 2.0)]);
+    let dispatch = supervisor.dispatch_event(&mut host, 1, 3);
+    assert_eq!(dispatch.outcomes[0].result, Ok(EVENT_RESULT_CANCEL));
+    assert!(dispatch.cancelled);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ---------------------------------------------------------------------------
-// 3. Reflective mod escalates fail-closed to Tier 3
+// 8. Reflective mod escalates fail-closed to Tier 3
 // ---------------------------------------------------------------------------
 
 #[test]
 fn reflective_mod_escalates_fail_closed_to_tier3() {
-    let dir = temp_dir("reflective");
-    let cache = WasmAotCache::open(&dir, 1024 * 1024).expect("open cache");
-    let compiler = Tier2ModCompiler::new(cache);
-    let bytes = reflective_class();
+    let (dir, compiler) = compiler_in("reflective");
+    let report = compile(&compiler, &reflective_class());
 
-    let report = compile(&compiler, &bytes);
     assert!(
         !report.is_zero_jvm_ready(),
         "a reflective constructor must not claim zero-JVM readiness"
     );
-    assert!(report.hooks().is_empty(), "no module may be emitted");
+    // The only escalation is the constructor. The trivial handler body still
+    // compiles into WASM: the outcome separates "this class needs the JVM to
+    // be constructed" from "its events run in WASM", instead of discarding
+    // both halves.
+    assert_eq!(
+        report.escalations().len(),
+        1,
+        "exactly the constructor escalates: {:?}",
+        report.escalations()
+    );
     assert!(
-        report.escalations().iter().any(|reason| matches!(
-            reason,
+        matches!(
+            report.escalations()[0],
             Tier3EscalationReason::NonTrivialConstructor { .. }
-        )),
+        ),
         "the constructor reason must be explicit: {:?}",
         report.escalations()
     );
-    assert!(cache_entries(&dir).is_empty(), "nothing may be cached");
-    assert_eq!(
-        compiler.cache().total_bytes().expect("total"),
-        0,
-        "the AOT cache stays empty"
-    );
+    assert_eq!(report.hooks().len(), 1, "the handler still runs in WASM");
+    assert_eq!(report.hooks()[0].method_name, "onFarmlandTrample");
+    // Only that compiled hook is cached; the constructor produced nothing.
+    assert_eq!(cache_entries(&dir).len(), 1);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ---------------------------------------------------------------------------
-// 4. Arena handles never cross a dispatch boundary
+// 9. Arena handles never cross a dispatch boundary
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -792,7 +1351,7 @@ fn hook_arena_resets_automatically_between_dispatches() {
 }
 
 // ---------------------------------------------------------------------------
-// 5. The pipeline's ABI table mirrors the runtime's own constants
+// 10. The pipeline's ABI facts mirror the runtime's own constants
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -827,18 +1386,23 @@ fn abi_entry_table_mirrors_the_runtime_abi() {
     assert_eq!(MEGU_ON_EVENT_ENTRY.result.map(|value| value.byte()), Some(0x7F));
     assert_eq!(EVENT_RESULT_ALLOW, 0);
     assert_eq!(EVENT_RESULT_CANCEL, 1);
+    // The field ids the lowering bakes into the guest are the runtime's own
+    // ABI identifiers, not parallel numbers.
+    assert_eq!(REV3_EVENT_FIELD_DAMAGE, EVENT_FIELD_DAMAGE);
+    assert_eq!(REV3_EVENT_FIELD_ENTITY_HANDLE, EVENT_FIELD_ENTITY_HANDLE);
+    assert_eq!(REV3_EVENT_FIELD_PLAYER_HANDLE, EVENT_FIELD_PLAYER_HANDLE);
+    assert_eq!(REV3_EVENT_FIELD_CANCELLED, EVENT_FIELD_CANCELLED);
 }
 
 // ---------------------------------------------------------------------------
-// 6. The cache identity is the exact class/method/descriptor/ABI tuple
+// 11. The cache identity is the exact class/method/descriptor/ABI tuple
 // ---------------------------------------------------------------------------
 
 #[test]
 fn cache_identity_separates_methods_and_abi_revisions() {
-    let dir = temp_dir("identity");
-    let cache = WasmAotCache::open(&dir, 1024 * 1024).expect("open");
+    let (dir, compiler) = compiler_in("identity");
     let bytes = seedprotect_class();
-    let report = compile(&Tier2ModCompiler::new(cache), &bytes);
+    let report = compile(&compiler, &bytes);
     let hook = &report.hooks()[0];
     let key = WasmAotCacheKey {
         jar_sha256: [0x5A; 32],
@@ -847,33 +1411,31 @@ fn cache_identity_separates_methods_and_abi_revisions() {
         method_desc: hook.method_descriptor.clone(),
         abi_rev: TIER2_ABI_REV,
     };
-    let path = cache.entry_path(&key);
+    let path = compiler.cache().entry_path(&key);
     assert!(path.is_file(), "the entry lives under the derived key");
     assert_eq!(cache_entries(&dir), vec![path]);
 
     // A different method or ABI revision is a different identity.
     let mut other = key.clone();
-    other.method_name = "onFarmlandTrample".to_string();
-    assert_eq!(cache.get(&other).expect("miss"), None);
+    other.method_name = "onOtherTrample".to_string();
+    assert_eq!(compiler.cache().get(&other).expect("miss"), None);
     let mut bumped = key;
     bumped.abi_rev = TIER2_ABI_REV + 1;
-    assert_eq!(cache.get(&bumped).expect("miss"), None);
+    assert_eq!(compiler.cache().get(&bumped).expect("miss"), None);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ---------------------------------------------------------------------------
-// 7. A `WasmMod` (non-supervisor) load also works
+// 12. A `WasmMod` (non-supervisor) load also serves the rev-3 entry
 // ---------------------------------------------------------------------------
 
 #[test]
 fn emitted_module_also_runs_through_wasm_mod_directly() {
-    let dir = temp_dir("wasmmod");
-    let cache = WasmAotCache::open(&dir, 1024 * 1024).expect("open");
-    let report = compile(&Tier2ModCompiler::new(cache), &seedprotect_class());
+    let (dir, compiler) = compiler_in("wasmmod");
+    let report = compile(&compiler, &seedprotect_class());
     let hook = &report.hooks()[0];
 
-    let mut host = RecordingHost::default();
     let mut guest = WasmMod::from_wasm(
         &hook.wasm_bytes,
         Box::new(RecordingHost::default()),
@@ -883,16 +1445,12 @@ fn emitted_module_also_runs_through_wasm_mod_directly() {
     .expect("module loads");
     assert_eq!(guest.abi_version(), 1);
     assert!(guest.has_export(EXPORT_ON_EVENT));
-    assert_eq!(guest.on_event(1, 11).expect("event runs"), EVENT_RESULT_ALLOW);
-    // The boxed host is owned by the guest, so drive the supervisor path for
-    // the host-observation assertion (the supervisor borrows the host).
-    let mut supervisor = PluginSupervisor::new(PluginKvLimits::default());
-    supervisor
-        .load_plugin("seedprotect", &hook.wasm_bytes, plugin_config(), &mut host)
-        .expect("load");
-    let report = supervisor.dispatch_event(&mut host, 1, 11);
-    assert_eq!(report.outcomes[0].result, Ok(EVENT_RESULT_ALLOW));
-    assert_eq!(host.hurts, vec![(11, 2.0)]);
+    // The host's flag is the entry status: the pristine `WasmMod` load reports
+    // the cancellation the handler performed.
+    assert_eq!(
+        guest.on_event(1, 11).expect("event runs"),
+        EVENT_RESULT_CANCEL
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

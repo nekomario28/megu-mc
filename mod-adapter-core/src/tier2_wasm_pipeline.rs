@@ -26,28 +26,32 @@
 //! `megu_v1` exports (`wasm-mod-runtime/src/abi.rs`): `megu_on_load() -> i32`,
 //! `megu_on_tick(i64) -> i32`, `megu_on_event(i32, i32) -> i32` and
 //! `megu_on_block_interact(i32, i32, i32, i32) -> i32`, and it validates the
-//! export's signature at instantiation (`wasm_mod.rs::expected_sig`). The
-//! lowering derives the export's signature from the *JVM descriptor* of the
-//! method it lowers (`emit_wasm_from_verified` type 0), so a hook is
-//! dispatchable exactly when its descriptor already spells the ABI entry's
-//! shape. [`MEGU_V1_ENTRIES`] carries that contract as data and
-//! [`TIER2_ABI_REV`] carries the revision, so the pipeline decides *before*
-//! emitting whether the module it is about to produce can be called at all.
+//! export's signature at instantiation (`wasm_mod.rs::expected_sig`).
+//! [`MEGU_V1_ENTRIES`] carries that contract as data and [`TIER2_ABI_REV`]
+//! carries the revision, so the pipeline decides *before* emitting whether the
+//! module it is about to produce can be called at all.
 //!
-//! Two consequences are deliberate and fail closed rather than approximate:
+//! Two hook shapes reach a `megu_v1` entry:
 //!
-//! 1. A class method named exactly like an ABI export and shaped like it
-//!    (`public static int megu_on_event(int hookId, int ctx)`) is compiled to
-//!    that entry: [`Tier2EntryTarget::Abi`].
-//! 2. A lifted NeoForge handler is `(L<event>;)V`, which lowers to
-//!    `(i32) -> ()`. That cannot satisfy `megu_on_event(i32, i32) -> i32`, so
-//!    the pipeline records
-//!    [`Tier3EscalationReason::AbiEntryShapeUnsupported`] with both shapes and
-//!    leaves that class to Tier 3 instead of caching a module the runtime
-//!    would reject at load time. Bridging that one seam belongs to the
-//!    lowering (an entry-shape binding on `WasmEmitOptions`) or to the
-//!    runtime; compensating for it here would be a downstream patch over a
-//!    missing upstream fact.
+//! 1. A class method named exactly like an ABI export and already shaped like
+//!    it (`public static int megu_on_event(int hookId, int ctx)`) is exported
+//!    as-is: [`Tier2EntryTarget::Abi`].
+//! 2. A lifted NeoForge handler is `(L<event>;)V`, a shape no ABI entry can
+//!    spell. The lowering's **entry trampoline**
+//!    ([`WasmEmitOptions::event_entry_trampoline`]) wraps it in
+//!    `megu_on_event(hook_id, ctx) -> i32`, passes the host's `ctx` handle as
+//!    the handler's single event parameter and returns the host's cancellation
+//!    flag as the entry status: [`Tier2EntryTarget::Trampoline`]. A handler of
+//!    any other shape is [`Tier2EntryTarget::Unsupported`] and escalates with
+//!    both exact shapes instead of caching a module the runtime would reject.
+//!
+//! Every lowered hook binds the **rev-3 import contract**
+//! ([`WasmImportAbi::Rev3`]): `host_event_get_i32`/`host_event_set_i32`/
+//! `host_event_get_f32`/`host_event_set_f32`/`host_event_cancel` and
+//! `host_entity_get_health`/`host_entity_set_health`/`host_entity_hurt`. A
+//! host call the contract does not bind is a lowering failure with the exact
+//! call in the escalation, never an unbound import in a module the runtime
+//! rejects at load time.
 //!
 //! # Outcomes
 //!
@@ -64,7 +68,8 @@ use std::path::PathBuf;
 
 use crate::bytecode_subset_vm::{
     emit_wasm_from_verified, parse_class_methods, parse_method_descriptor, verify_wide_method,
-    EmittedWasmModule, ParsedClassMethods, VerifiedMethod, VmError, WasmEmitOptions, WideType,
+    EmittedWasmModule, ParsedClassMethods, VerifiedMethod, VmError, WasmEmitOptions, WasmImportAbi,
+    WideType,
 };
 use crate::tier2_arena_cache::{
     extract_static_bus_subscriptions, ArenaBudget, ArenaError, ArenaHandle, ArenaValue, CacheError,
@@ -213,6 +218,10 @@ fn descriptor_shape(descriptor: &str) -> Option<(Vec<Tier2AbiValue>, Option<Tier
 /// (the runtime is a dev-dependency), so the row lives here once, with this
 /// provenance, and `tests/tier2_zero_jvm_e2e_tests.rs` cross-checks it against
 /// the real constant and against a module the runtime actually loads.
+///
+/// A lifted handler's descriptor (`(L<event>;)V`) never spells this shape;
+/// `emit_wasm_from_verified`'s entry trampoline provides it, so the row is also
+/// the trampoline's export contract (`Tier2EntryTarget::Trampoline`).
 pub const MEGU_ON_EVENT_ENTRY: Tier2AbiEntry = Tier2AbiEntry {
     export_name: "megu_on_event",
     params: &[Tier2AbiValue::I32, Tier2AbiValue::I32],
@@ -275,9 +284,13 @@ pub enum Tier2EntryTarget {
     /// The hook's JVM shape already is an ABI entry; the lowered module can be
     /// called by `megu-wasm-mod-runtime` as-is.
     Abi(&'static Tier2AbiEntry),
-    /// A lifted handler whose descriptor cannot express the ABI entry it would
-    /// have to serve. Recorded with the entry it needs so the escalation names
-    /// both shapes.
+    /// A lifted `(L<event>;)V` handler bridged by the lowering's entry
+    /// trampoline: the module exports the ABI entry shape and the handler
+    /// becomes its private worker.
+    Trampoline(&'static Tier2AbiEntry),
+    /// A lifted handler whose descriptor the trampoline cannot bridge
+    /// (anything but one reference parameter and a `void` result). Recorded
+    /// with the entry it needs so the escalation names both shapes.
     Unsupported {
         /// The entry the hook would have to provide.
         required: &'static Tier2AbiEntry,
@@ -288,14 +301,21 @@ impl Tier2EntryTarget {
     /// The ABI entry this hook is bound to (either way).
     pub fn entry(&self) -> &'static Tier2AbiEntry {
         match self {
-            Self::Abi(entry) => entry,
+            Self::Abi(entry) | Self::Trampoline(entry) => entry,
             Self::Unsupported { required } => required,
         }
     }
 
-    /// `true` when the lowered module is dispatchable through the runtime.
+    /// `true` when the lowered module is dispatchable through the runtime —
+    /// either the descriptor already spells the entry shape or the emitter's
+    /// entry trampoline provides it.
     pub fn is_dispatchable(&self) -> bool {
-        matches!(self, Self::Abi(_))
+        !matches!(self, Self::Unsupported { .. })
+    }
+
+    /// `true` when the module needs the emitter's entry trampoline.
+    pub fn needs_trampoline(&self) -> bool {
+        matches!(self, Self::Trampoline(_))
     }
 }
 
@@ -430,10 +450,16 @@ impl Tier2CompilationPlan {
 }
 
 /// Bind one lifted `@SubscribeEvent` handler to the entry it must serve.
+///
+/// A `(L<event>;)V` handler never spells `megu_on_event(i32, i32) -> i32`, so
+/// it is bridged by the lowering's entry trampoline; any other shape escalates
+/// with both exact shapes.
 fn hook_for_subscription(subscription: &StaticEventSubscription) -> Tier2HookTarget {
     let event = &MEGU_ON_EVENT_ENTRY;
     let entry = if event.accepts_descriptor(&subscription.method_descriptor) {
         Tier2EntryTarget::Abi(event)
+    } else if trampoline_can_bridge(&subscription.method_descriptor) {
+        Tier2EntryTarget::Trampoline(event)
     } else {
         Tier2EntryTarget::Unsupported { required: event }
     };
@@ -443,6 +469,20 @@ fn hook_for_subscription(subscription: &StaticEventSubscription) -> Tier2HookTar
         method_name: subscription.method_name.clone(),
         method_descriptor: subscription.method_descriptor.clone(),
         entry,
+    }
+}
+
+/// Whether the entry trampoline can bind a handler with this descriptor: one
+/// reference parameter (the event) and no result, i.e. exactly the
+/// `(L<event>;)V` shape the static bus lifter proves.
+fn trampoline_can_bridge(descriptor: &str) -> bool {
+    match parse_method_descriptor(descriptor) {
+        Some(parsed) => {
+            parsed.params.len() == 1
+                && matches!(parsed.params[0], WideType::Ref)
+                && parsed.result.is_none()
+        }
+        None => false,
     }
 }
 
@@ -967,7 +1007,7 @@ impl Tier2ModCompiler {
         diagnostics: &mut Vec<Tier2Diagnostic>,
     ) -> Result<(Vec<u8>, Vec<String>, bool), Tier3EscalationReason> {
         let verified = verify_hook(class, target)?;
-        let emitted = lower_hook(&verified, target, entry)?;
+        let emitted = lower_hook(&verified, target, entry, is_instance_method(class, target))?;
         if let Err(error) = self
             .cache
             .put(key, &emitted.wasm_bytes, &emitted.required_imports)
@@ -979,6 +1019,28 @@ impl Tier2ModCompiler {
             });
         }
         Ok((emitted.wasm_bytes, emitted.required_imports, false))
+    }
+}
+
+/// JVMS §4.6 `ACC_STATIC` — `false` (an instance method) means local slot 0 is
+/// `this` and the descriptor's parameters start at slot 1.
+const ACC_STATIC: u16 = 0x0008;
+
+/// Whether the hook is a JVM instance method.
+///
+/// The verifier executes instance and static methods identically, seeding
+/// locals from `args`, but the WebAssembly lowering must know the difference:
+/// `aload_1` in a `(L<event>;)V` instance handler is the event, while in a
+/// static one it would be out of bounds. Defaulting to `true` (instance) for a
+/// missing method is safe because `verify_hook` has already failed in that
+/// case.
+fn is_instance_method(class: &ParsedClassMethods, target: &Tier2HookTarget) -> bool {
+    match class.methods.iter().find(|method| {
+        method.name == target.method_name && method.descriptor == target.method_descriptor
+    }) {
+        Some(method) => method.access_flags & ACC_STATIC == 0,
+        // `verify_hook` has already rejected a missing method.
+        None => true,
     }
 }
 
@@ -997,11 +1059,17 @@ fn verify_hook(
     })
 }
 
-/// Lower one verified hook to its ABI entry.
+/// Lower one verified hook to its ABI entry under the rev-3 import contract.
+///
+/// A lifted handler gets the emitter's `megu_on_event` entry trampoline; a
+/// class-declared ABI entry is exported as-is. Both bind the rev-3
+/// `host_event_*`/`host_entity_*` imports, which is what
+/// `megu-wasm-mod-runtime` actually resolves.
 fn lower_hook(
     verified: &VerifiedMethod,
     target: &Tier2HookTarget,
     entry: &'static Tier2AbiEntry,
+    instance_method: bool,
 ) -> Result<EmittedWasmModule, Tier3EscalationReason> {
     emit_wasm_from_verified(
         verified,
@@ -1009,6 +1077,9 @@ fn lower_hook(
             export_name: entry.export_name.to_string(),
             emit_abi_version_export: true,
             import_module: TIER2_IMPORT_MODULE.to_string(),
+            import_abi: WasmImportAbi::Rev3,
+            instance_method,
+            event_entry_trampoline: target.entry.needs_trampoline(),
         },
     )
     .map_err(|error| Tier3EscalationReason::WasmLoweringFailed {
@@ -1209,7 +1280,9 @@ mod tests {
     #[test]
     fn descriptor_shapes_are_derived_from_the_jvm_descriptor() {
         assert!(MEGU_ON_EVENT_ENTRY.accepts_descriptor("(II)I"));
-        // The lifted NeoForge handler shape cannot serve `megu_on_event`.
+        // The lifted NeoForge handler shape never spells `megu_on_event`
+        // directly; the entry trampoline bridges it (see
+        // `lifted_handlers_bind_the_entry_trampoline`).
         assert!(!MEGU_ON_EVENT_ENTRY.accepts_descriptor(
             "(Lnet/neoforged/neoforge/event/level/BlockEvent$FarmlandTrampleEvent;)V"
         ));
@@ -1236,6 +1309,22 @@ mod tests {
             Some((vec![Tier2AbiValue::I32], None))
         );
         assert_eq!(descriptor_shape("not-a-descriptor"), None);
+    }
+
+    #[test]
+    fn lifted_handlers_bind_the_entry_trampoline() {
+        // The real seedprotect handler shape: one reference parameter, void.
+        assert!(trampoline_can_bridge(
+            "(Lnet/neoforged/neoforge/event/level/BlockEvent$FarmlandTrampleEvent;)V"
+        ));
+        assert!(trampoline_can_bridge("(Ljava/lang/Object;)V"));
+        // Anything else is not the shape the bus lifter proves.
+        assert!(!trampoline_can_bridge("(I)V"));
+        assert!(!trampoline_can_bridge("(Ljava/lang/Object;)I"));
+        assert!(!trampoline_can_bridge("(Ljava/lang/Object;Ljava/lang/Object;)V"));
+        assert!(!trampoline_can_bridge("not-a-descriptor"));
+        // The entry shape itself still needs no trampoline.
+        assert!(!trampoline_can_bridge("(II)I"));
     }
 
     #[test]
