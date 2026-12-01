@@ -41,11 +41,27 @@
 //!    `goto` loop ends in [`VmError::OutOfFuel`], never in a hung tick.
 //!
 //! The only way bytecode touches the outside world is the allowlisted
-//! [`SubsetVmHost`] bridge: player/level/event accessors and bounded
-//! float math. There is no heap, no allocation opcode, no exception
-//! mechanism, no reflection, and no native call — a Megu2Shell-style
-//! `InitialContext.lookup` or `Runtime.exec` payload is rejected by the
-//! verifier before its first instruction executes.
+//! [`SubsetVmHost`] bridge: player/level/event accessors, bounded float
+//! math, and (through [`WideSubsetVmHost`]) the multi-subsystem
+//! [`ModHostCall`] surface. There is no heap, no allocation opcode, no
+//! exception mechanism, no reflection, and no native call — a Megu2Shell-
+//! style `InitialContext.lookup` or `Runtime.exec` payload is rejected by
+//! the verifier before its first instruction executes.
+//!
+//! Two verification profiles share this one implementation:
+//!
+//! - [`verify_subset_method`] is the original category-1 subset. Its
+//!   accepted language is unchanged, byte for byte.
+//! - [`verify_wide_method`] additionally accepts JVMS §2.11.1 category-2
+//!   `long`/`double` values (with dual-slot local/stack accounting),
+//!   `tableswitch`/`lookupswitch`, `if_acmp*`/`ifnull`/`ifnonnull`,
+//!   `aconst_null`, `ldc2_w`, `pop2`/`dup2`, `areturn`/`lreturn`/
+//!   `dreturn`, mod-owned scalar field access
+//!   (`getfield`/`putfield`/`getstatic`/`putstatic` whose owner *is* the
+//!   class under verification), and the multi-subsystem host calls.
+//!   [`execute_verified_wide_method`] runs those methods;
+//!   [`emit_wasm_from_verified`] lowers the representable ones to a
+//!   WebAssembly MVP module for `megu-wasm-mod-runtime`.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -179,6 +195,23 @@ pub enum VmError {
     /// `ireturn`/`freturn` completed without a value, or `return` on a
     /// method the caller asked for a value from — defensive only.
     MissingReturnValue,
+    /// A `getfield`/`putfield`/`getstatic`/`putstatic` named a class other
+    /// than the class under verification, or a descriptor outside the
+    /// mod-owned scalar set. Only a mod's *own* scalar fields may be read
+    /// or written; vanilla, JDK, loader, and foreign object state stay
+    /// unreachable.
+    ForbiddenFieldAccess {
+        offset: usize,
+        class: String,
+        field: String,
+    },
+    /// A `tableswitch`/`lookupswitch` operand was structurally invalid:
+    /// a truncated jump table, `low > high`, unsorted `lookupswitch`
+    /// keys, or a non-zero `tableswitch` padding byte.
+    MalformedSwitch { offset: usize },
+    /// The WebAssembly lowering cannot represent a verified construct
+    /// exactly. Fail-closed: no approximate `.wasm` is ever emitted.
+    UnsupportedWasmLowering(&'static str),
 }
 
 impl fmt::Display for VmError {
@@ -276,6 +309,20 @@ impl fmt::Display for VmError {
             Self::TypeMismatch(ctx) => write!(f, "type mismatch: {ctx}"),
             Self::HostError(msg) => write!(f, "host bridge error: {msg}"),
             Self::MissingReturnValue => f.write_str("method returned no value"),
+            Self::ForbiddenFieldAccess {
+                offset,
+                class,
+                field,
+            } => write!(
+                f,
+                "forbidden field access {class}.{field} at offset {offset}"
+            ),
+            Self::MalformedSwitch { offset } => {
+                write!(f, "malformed switch operand at offset {offset}")
+            }
+            Self::UnsupportedWasmLowering(what) => {
+                write!(f, "method cannot be lowered to WebAssembly: {what}")
+            }
         }
     }
 }
@@ -322,6 +369,133 @@ impl VmValue {
 
     fn is_ref_kind(&self) -> bool {
         matches!(self, Self::Ref(_) | Self::Str(_))
+    }
+
+    /// Widen into the category-1/2 value universe. Always lossless.
+    pub fn to_wide(&self) -> WideValue {
+        match self {
+            Self::Int(v) => WideValue::Int(*v),
+            Self::Float(v) => WideValue::Float(*v),
+            Self::Ref(v) => WideValue::Ref(*v),
+            Self::Str(v) => WideValue::Str(v.clone()),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Widened (category-1 and category-2) value universe
+// ---------------------------------------------------------------------------
+
+/// The value universe of the widened subset: the four original
+/// category-1 shapes plus JVMS §2.11.1 category-2 `long`/`double`.
+///
+/// `VmType`/`VmValue` keep their historical four variants because their
+/// variant set is matched exhaustively by callers outside this module;
+/// the widened subset therefore carries its own value pair instead of
+/// silently overloading the narrow one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WideType {
+    Int,
+    Long,
+    Float,
+    Double,
+    /// An opaque host object handle (JVMS reference, category 1).
+    Ref,
+    /// A `java/lang/String` constant (category 1).
+    Str,
+}
+
+impl WideType {
+    /// JVMS §2.6.1 operand-stack / local-slot width: `long` and `double`
+    /// occupy two slots, everything else one.
+    pub fn slot_width(self) -> usize {
+        match self {
+            Self::Long | Self::Double => 2,
+            _ => 1,
+        }
+    }
+
+    /// Classify a scalar field descriptor (JVMS §4.3.2). Only the
+    /// mod-owned scalar set is supported: `I`, `Z`, `B`, `S`, `C`, `J`,
+    /// `F`, `D`, and `Ljava/lang/String;`. Object fields of any other
+    /// type, and array fields, are rejected rather than guessed.
+    pub fn from_scalar_field_descriptor(descriptor: &str) -> Option<Self> {
+        match descriptor {
+            "I" | "Z" | "B" | "S" | "C" => Some(Self::Int),
+            "J" => Some(Self::Long),
+            "F" => Some(Self::Float),
+            "D" => Some(Self::Double),
+            "Ljava/lang/String;" => Some(Self::Str),
+            _ => None,
+        }
+    }
+
+    /// The narrow (`VmType`) view of a category-1 widened type.
+    pub fn to_narrow(self) -> Option<VmType> {
+        match self {
+            Self::Int => Some(VmType::Int),
+            Self::Float => Some(VmType::Float),
+            Self::Ref => Some(VmType::Ref),
+            Self::Str => Some(VmType::Str),
+            Self::Long | Self::Double => None,
+        }
+    }
+}
+
+/// One value in the widened VM. `Ref` is an opaque host handle where `0`
+/// is `null`; `Str` is a `ldc` string constant.
+#[derive(Clone, Debug, PartialEq)]
+pub enum WideValue {
+    Int(i32),
+    Long(i64),
+    Float(f32),
+    Double(f64),
+    Ref(u32),
+    Str(String),
+}
+
+impl WideValue {
+    /// The declared type of this value.
+    pub fn ty(&self) -> WideType {
+        match self {
+            Self::Int(_) => WideType::Int,
+            Self::Long(_) => WideType::Long,
+            Self::Float(_) => WideType::Float,
+            Self::Double(_) => WideType::Double,
+            Self::Ref(_) => WideType::Ref,
+            Self::Str(_) => WideType::Str,
+        }
+    }
+
+    /// `true` for the two reference-shaped kinds (`Ref`/`Str`).
+    pub fn is_ref_kind(&self) -> bool {
+        matches!(self, Self::Ref(_) | Self::Str(_))
+    }
+
+    /// The zero/default value of a slot type (JVMS initial locals).
+    pub fn zero_of(ty: WideType) -> Self {
+        match ty {
+            WideType::Int => Self::Int(0),
+            WideType::Long => Self::Long(0),
+            WideType::Float => Self::Float(0.0),
+            WideType::Double => Self::Double(0.0),
+            WideType::Ref => Self::Ref(0),
+            WideType::Str => Self::Str(String::new()),
+        }
+    }
+
+    /// Narrow into the category-1 universe. `Long`/`Double` have no
+    /// narrow representation and are reported instead of truncated.
+    pub fn to_narrow(&self) -> Result<VmValue, VmError> {
+        match self {
+            Self::Int(v) => Ok(VmValue::Int(*v)),
+            Self::Float(v) => Ok(VmValue::Float(*v)),
+            Self::Ref(v) => Ok(VmValue::Ref(*v)),
+            Self::Str(v) => Ok(VmValue::Str(v.clone())),
+            Self::Long(_) | Self::Double(_) => Err(VmError::TypeMismatch(
+                "category-2 value has no narrow (VmValue) representation",
+            )),
+        }
     }
 }
 
@@ -517,6 +691,14 @@ fn is_forbidden_class(internal: &str) -> bool {
     FORBIDDEN_CLASS_PREFIXES
         .iter()
         .any(|p| internal.starts_with(p))
+}
+
+/// `true` when `internal` names a class family the subset VM forbids
+/// outright (reflection, process/OS/IO/network, `sun.misc.Unsafe`, JNDI,
+/// class-file/foreign APIs, ...). Exposed so static extractors apply the
+/// exact same boundary instead of re-deriving it.
+pub fn is_forbidden_host_class(internal: &str) -> bool {
+    is_forbidden_class(internal)
 }
 
 /// One allowlist row: any `class` in `classes` × any `name` in `names`
@@ -852,6 +1034,1039 @@ fn resolve_host_call(class: &str, name: &str, descriptor: &str) -> HostResolutio
 /// [`VmError::HostError`].
 pub trait SubsetVmHost {
     fn call(&mut self, kind: HostCallKind, args: &[VmValue]) -> Result<Option<VmValue>, VmError>;
+
+    /// Read one mod-owned field (a field declared by the class under
+    /// verification). Defaults to a hard error, so a host that keeps no
+    /// mod state still compiles and still fails closed — implement it, or
+    /// wrap the host in [`ModFieldHost`] which supplies an in-memory
+    /// [`FieldStore`].
+    fn get_mod_field(&mut self, field: &ModFieldRef) -> Result<VmValue, VmError> {
+        Err(VmError::HostError(format!(
+            "host keeps no mod-owned field state (read {} {})",
+            field.display_name(),
+            field.descriptor
+        )))
+    }
+
+    /// Write one mod-owned field. See [`Self::get_mod_field`].
+    fn set_mod_field(&mut self, field: &ModFieldRef, _value: VmValue) -> Result<(), VmError> {
+        Err(VmError::HostError(format!(
+            "host keeps no mod-owned field state (write {} {})",
+            field.display_name(),
+            field.descriptor
+        )))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Widened multi-subsystem host calls
+// ---------------------------------------------------------------------------
+
+/// Signature of one [`ModHostCall`] in [`WideType`] terms — the
+/// category-1/2 counterpart of [`HostSig`].
+pub struct WideSig {
+    /// `Some(WideType::Ref)` for instance (virtual/interface) calls.
+    pub receiver: Option<WideType>,
+    /// Declared parameters, left-to-right push order.
+    pub params: &'static [WideType],
+    /// `Some` when the call pushes a result.
+    pub result: Option<WideType>,
+}
+
+impl WideSig {
+    /// Operand-stack slots popped (receiver + parameters).
+    pub fn slot_pops(&self) -> usize {
+        self.params
+            .iter()
+            .map(|t| t.slot_width())
+            .sum::<usize>()
+            + self.receiver.map_or(0, |t| t.slot_width())
+    }
+
+    /// Stack elements popped (receiver + parameters).
+    pub fn elem_pops(&self) -> usize {
+        self.params.len() + usize::from(self.receiver.is_some())
+    }
+
+    /// Operand-stack slots pushed by the result.
+    pub fn slot_result(&self) -> usize {
+        self.result.map_or(0, |t| t.slot_width())
+    }
+
+    /// Every type this call consumes, receiver first.
+    pub fn popped_types(&self) -> Vec<WideType> {
+        let mut types = Vec::with_capacity(self.elem_pops());
+        if let Some(receiver) = self.receiver {
+            types.push(receiver);
+        }
+        types.extend_from_slice(self.params);
+        types
+    }
+}
+
+/// Multi-subsystem host calls the widened subset can make. Every variant
+/// keeps Megu on the *declarative* side of a mod's logic: it observes or
+/// mutates a bounded scalar projection of vanilla state, never an object
+/// graph, an iterator, or a stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ModHostCall {
+    /// `entity.getX()D`.
+    EntityGetPosX,
+    /// `entity.getY()D`.
+    EntityGetPosY,
+    /// `entity.getZ()D`.
+    EntityGetPosZ,
+    /// `entity.getDeltaMovementY()D` — the vertical component of the
+    /// motion vector as a scalar.
+    EntityGetDeltaMovementY,
+    /// `entity.setDeltaMovement(DDD)V` — scalar motion assignment.
+    EntitySetDeltaMovement,
+    /// `entity.isOnGround()Z`.
+    EntityIsOnGround,
+    /// `entity.isInWater()Z`.
+    EntityIsInWater,
+    /// `entity.hurt(F)Z` — damage applied without a `DamageSource`
+    /// object; the host supplies the generic source.
+    EntityHurt,
+    /// `entity.heal(F)V`.
+    EntityHeal,
+    /// `entity.hasEffect(Ljava/lang/String;)Z` — effect id lookup.
+    EntityHasEffect,
+    /// `entity.addEffect(Ljava/lang/String;II)V` — id, duration, amplifier.
+    EntityAddEffect,
+    /// `entity.getTypeId()Ljava/lang/String;` — registry id of the type.
+    EntityGetTypeId,
+    /// `stack.getItemId()Ljava/lang/String;`.
+    ItemStackGetId,
+    /// `stack.getCount()I`.
+    ItemStackGetCount,
+    /// `stack.shrink(I)V`.
+    ItemStackShrink,
+    /// `stack.grow(I)V`.
+    ItemStackGrow,
+    /// `stack.isEmpty()Z`.
+    ItemStackIsEmpty,
+    /// `stack.getDamageValue()I`.
+    ItemStackGetDamage,
+    /// `stack.setDamageValue(I)V`.
+    ItemStackSetDamage,
+    /// `stack.is(Ljava/lang/String;)Z` — tag or id membership.
+    ItemStackIsTag,
+    /// `pos.getX()I`.
+    BlockPosGetX,
+    /// `pos.getY()I`.
+    BlockPosGetY,
+    /// `pos.getZ()I`.
+    BlockPosGetZ,
+    /// `pos.above()Lnet/minecraft/core/BlockPos;`.
+    BlockPosAbove,
+    /// `pos.below()Lnet/minecraft/core/BlockPos;`.
+    BlockPosBelow,
+    /// `state.getBlockId()Ljava/lang/String;`.
+    BlockStateGetBlockId,
+    /// `state.is(Ljava/lang/String;)Z`.
+    BlockStateIsTag,
+    /// `state.getIntValue(Ljava/lang/String;)I`.
+    BlockStateGetIntProperty,
+    /// `level.getGameTime()J`.
+    LevelGetGameTime,
+    /// `level.isClientSide()Z`.
+    LevelIsClientSide,
+    /// `level.isRaining()Z`.
+    LevelIsRaining,
+    /// `level.getDimensionId()Ljava/lang/String;`.
+    LevelGetDimensionId,
+    /// `level.playSound(Ljava/lang/String;DDDFF)V`.
+    LevelPlaySound,
+    /// `level.getRandom()Lnet/minecraft/util/RandomSource;`.
+    LevelGetRandom,
+    /// `random.nextInt(I)I`.
+    RandomNextInt,
+    /// `random.nextFloat()F`.
+    RandomNextFloat,
+    /// `random.nextDouble()D`.
+    RandomNextDouble,
+    /// `container.getContainerSize()I`.
+    ContainerGetSlotCount,
+    /// `container.getItem(I)I` — slot index to item count.
+    ContainerGetItemCount,
+    /// `energy.getEnergyStored()J`.
+    EnergyGetStored,
+    /// `energy.extractEnergy(JI)J` — amount, simulated.
+    EnergyExtract,
+    /// `energy.receiveEnergy(JI)J` — amount, simulated.
+    EnergyInsert,
+    /// `fluid.getAmount()J`.
+    FluidGetAmount,
+    /// `Math.abs(F)F` — NaN-preserving.
+    MathAbsFloat,
+    /// `Math.abs(I)I`.
+    MathAbsInt,
+    /// `Mth.floor(D)D`.
+    MathFloorDouble,
+    /// `Mth.ceil(D)D`.
+    MathCeilDouble,
+    /// `Math.sqrt(D)D`.
+    MathSqrtDouble,
+    /// `Math.sin(D)D`.
+    MathSinDouble,
+    /// `Math.cos(D)D`.
+    MathCosDouble,
+    /// `Mth.clamp(III)I`.
+    MathClampInt,
+    /// `Mth.clamp(DDD)D`.
+    MathClampDouble,
+}
+
+use WideType::{Double as DT, Int as IT2, Long as LT, Ref as RT2, Str as ST2};
+
+impl ModHostCall {
+    /// The VM-level signature used for stack-effect verification and for
+    /// run-time argument/result kind checking.
+    pub fn signature(self) -> WideSig {
+        match self {
+            Self::EntityGetPosX | Self::EntityGetPosY | Self::EntityGetPosZ => WideSig {
+                receiver: Some(RT2),
+                params: &[],
+                result: Some(DT),
+            },
+            Self::EntityGetDeltaMovementY => WideSig {
+                receiver: Some(RT2),
+                params: &[],
+                result: Some(DT),
+            },
+            Self::EntitySetDeltaMovement => WideSig {
+                receiver: Some(RT2),
+                params: &[DT, DT, DT],
+                result: None,
+            },
+            Self::EntityIsOnGround | Self::EntityIsInWater => WideSig {
+                receiver: Some(RT2),
+                params: &[],
+                result: Some(IT2),
+            },
+            Self::EntityHurt => WideSig {
+                receiver: Some(RT2),
+                params: &[WideType::Float],
+                result: Some(IT2),
+            },
+            Self::EntityHeal => WideSig {
+                receiver: Some(RT2),
+                params: &[WideType::Float],
+                result: None,
+            },
+            Self::EntityHasEffect => WideSig {
+                receiver: Some(RT2),
+                params: &[ST2],
+                result: Some(IT2),
+            },
+            Self::EntityAddEffect => WideSig {
+                receiver: Some(RT2),
+                params: &[ST2, IT2, IT2],
+                result: None,
+            },
+            Self::EntityGetTypeId => WideSig {
+                receiver: Some(RT2),
+                params: &[],
+                result: Some(ST2),
+            },
+            Self::ItemStackGetId | Self::BlockStateGetBlockId | Self::LevelGetDimensionId => {
+                WideSig {
+                    receiver: Some(RT2),
+                    params: &[],
+                    result: Some(ST2),
+                }
+            }
+            Self::ItemStackGetCount
+            | Self::ItemStackGetDamage
+            | Self::BlockPosGetX
+            | Self::BlockPosGetY
+            | Self::BlockPosGetZ
+            | Self::ContainerGetSlotCount => WideSig {
+                receiver: Some(RT2),
+                params: &[],
+                result: Some(IT2),
+            },
+            Self::BlockStateGetIntProperty => WideSig {
+                receiver: Some(RT2),
+                params: &[ST2],
+                result: Some(IT2),
+            },
+            Self::ItemStackShrink | Self::ItemStackGrow | Self::ItemStackSetDamage => WideSig {
+                receiver: Some(RT2),
+                params: &[IT2],
+                result: None,
+            },
+            Self::ItemStackIsEmpty | Self::LevelIsClientSide | Self::LevelIsRaining => WideSig {
+                receiver: Some(RT2),
+                params: &[],
+                result: Some(IT2),
+            },
+            Self::ItemStackIsTag | Self::BlockStateIsTag => WideSig {
+                receiver: Some(RT2),
+                params: &[ST2],
+                result: Some(IT2),
+            },
+            Self::BlockPosAbove | Self::BlockPosBelow => WideSig {
+                receiver: Some(RT2),
+                params: &[],
+                result: Some(RT2),
+            },
+            Self::LevelGetRandom => WideSig {
+                receiver: Some(RT2),
+                params: &[],
+                result: Some(RT2),
+            },
+            Self::LevelGetGameTime
+            | Self::EnergyGetStored
+            | Self::FluidGetAmount => WideSig {
+                receiver: Some(RT2),
+                params: &[],
+                result: Some(LT),
+            },
+            Self::EnergyExtract | Self::EnergyInsert => WideSig {
+                receiver: Some(RT2),
+                params: &[LT, IT2],
+                result: Some(LT),
+            },
+            Self::LevelPlaySound => WideSig {
+                receiver: Some(RT2),
+                params: &[ST2, DT, DT, DT, WideType::Float, WideType::Float],
+                result: None,
+            },
+            Self::ContainerGetItemCount => WideSig {
+                receiver: Some(RT2),
+                params: &[IT2],
+                result: Some(IT2),
+            },
+            Self::RandomNextInt => WideSig {
+                receiver: Some(RT2),
+                params: &[IT2],
+                result: Some(IT2),
+            },
+            Self::MathClampInt => WideSig {
+                receiver: None,
+                params: &[IT2, IT2, IT2],
+                result: Some(IT2),
+            },
+            Self::RandomNextFloat => WideSig {
+                receiver: Some(RT2),
+                params: &[],
+                result: Some(WideType::Float),
+            },
+            Self::RandomNextDouble => WideSig {
+                receiver: Some(RT2),
+                params: &[],
+                result: Some(DT),
+            },
+            Self::MathAbsFloat => WideSig {
+                receiver: None,
+                params: &[WideType::Float],
+                result: Some(WideType::Float),
+            },
+            Self::MathAbsInt => WideSig {
+                receiver: None,
+                params: &[IT2],
+                result: Some(IT2),
+            },
+            Self::MathFloorDouble
+            | Self::MathCeilDouble
+            | Self::MathSqrtDouble
+            | Self::MathSinDouble
+            | Self::MathCosDouble => WideSig {
+                receiver: None,
+                params: &[DT],
+                result: Some(DT),
+            },
+            Self::MathClampDouble => WideSig {
+                receiver: None,
+                params: &[DT, DT, DT],
+                result: Some(DT),
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JVM descriptor parsing (JVMS §4.3)
+// ---------------------------------------------------------------------------
+
+/// One parsed JVM method descriptor. `result` is `None` for `V`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedDescriptor {
+    /// Declared parameters, left-to-right.
+    pub params: Vec<WideType>,
+    /// Single result type, `None` for `void` (MVP has one result at most).
+    pub result: Option<WideType>,
+}
+
+/// Parse one field type at `*pos`, advancing past it.
+fn parse_field_type(descriptor: &str, pos: &mut usize) -> Option<WideType> {
+    let bytes = descriptor.as_bytes();
+    let at = *pos;
+    let first = *bytes.get(at)?;
+    *pos += 1;
+    match first {
+        b'B' | b'Z' | b'S' | b'C' | b'I' => Some(WideType::Int),
+        b'J' => Some(WideType::Long),
+        b'F' => Some(WideType::Float),
+        b'D' => Some(WideType::Double),
+        b'L' => {
+            let rest = descriptor.get(at + 1..)?;
+            let end = rest.find(';')?;
+            let internal = &rest[..end];
+            *pos = at + 1 + end + 1;
+            if internal == "java/lang/String" {
+                Some(WideType::Str)
+            } else {
+                Some(WideType::Ref)
+            }
+        }
+        b'[' => {
+            // Array references collapse to the same opaque handle kind.
+            let mut depth = 1usize;
+            while *bytes.get(*pos)? == b'[' {
+                depth += 1;
+                *pos += 1;
+                if depth > 255 {
+                    return None;
+                }
+            }
+            parse_field_type(descriptor, pos)?;
+            Some(WideType::Ref)
+        }
+        _ => None,
+    }
+}
+
+/// Parse a JVM method descriptor (`(II)V`, `(D)Ljava/lang/String;`, ...).
+/// Anything malformed — a missing `)`/`(`/`;`, trailing bytes, a `void`
+/// parameter — returns `None` rather than a partial parse.
+pub fn parse_method_descriptor(descriptor: &str) -> Option<ParsedDescriptor> {
+    let bytes = descriptor.as_bytes();
+    if bytes.first() != Some(&b'(') {
+        return None;
+    }
+    let mut pos = 1usize;
+    let mut params = Vec::new();
+    loop {
+        match *bytes.get(pos)? {
+            b')' => {
+                pos += 1;
+                break;
+            }
+            _ => params.push(parse_field_type(descriptor, &mut pos)?),
+        }
+        if params.len() > 255 {
+            return None;
+        }
+    }
+    let result = match *bytes.get(pos)? {
+        b'V' => {
+            pos += 1;
+            None
+        }
+        _ => Some(parse_field_type(descriptor, &mut pos)?),
+    };
+    if pos != bytes.len() {
+        return None;
+    }
+    Some(ParsedDescriptor { params, result })
+}
+
+impl WideSig {
+    /// `true` when `descriptor` declares exactly this parameter list and
+    /// result. The receiver is not part of a JVM descriptor, so callers
+    /// separately enforce the `invokestatic`-vs-instance distinction.
+    pub fn matches_descriptor(&self, descriptor: &str) -> bool {
+        match parse_method_descriptor(descriptor) {
+            Some(parsed) => parsed.params.as_slice() == self.params && parsed.result == self.result,
+            None => false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-subsystem host-call allowlist (data-driven)
+// ---------------------------------------------------------------------------
+
+/// Class families the multi-subsystem calls resolve against. Factual
+/// Mojang 1.21.1 internal names plus the clean symbolic `megu/api`
+/// surface — never a mod-specific name.
+const MOD_ENTITY_CLASSES: &[&str] = &[
+    "net/minecraft/world/entity/Entity",
+    "net/minecraft/world/entity/LivingEntity",
+    "net/minecraft/world/entity/player/Player",
+    "net/minecraft/server/level/ServerPlayer",
+    "megu/api/Entity",
+];
+
+const MOD_ITEM_STACK_CLASSES: &[&str] = &[
+    "net/minecraft/world/item/ItemStack",
+    "megu/api/ItemStack",
+];
+
+const MOD_BLOCK_POS_CLASSES: &[&str] = &["net/minecraft/core/BlockPos", "megu/api/BlockPos"];
+
+const MOD_BLOCK_STATE_CLASSES: &[&str] = &[
+    "net/minecraft/world/level/block/state/BlockState",
+    "megu/api/BlockState",
+];
+
+const MOD_LEVEL_CLASSES: &[&str] = &[
+    "net/minecraft/world/level/Level",
+    "net/minecraft/world/level/LevelAccessor",
+    "net/minecraft/server/level/ServerLevel",
+    "megu/api/Level",
+];
+
+const MOD_RANDOM_CLASSES: &[&str] = &[
+    "net/minecraft/util/RandomSource",
+    "java/util/Random",
+    "megu/api/Random",
+];
+
+const MOD_CONTAINER_CLASSES: &[&str] = &[
+    "net/minecraft/world/Container",
+    "net/minecraft/world/SimpleContainer",
+    "megu/api/Inventory",
+];
+
+const MOD_ENERGY_CLASSES: &[&str] = &[
+    "net/neoforged/neoforge/energy/IEnergyStorage",
+    "megu/api/EnergyStorage",
+];
+
+const MOD_FLUID_CLASSES: &[&str] = &[
+    "net/neoforged/neoforge/fluids/FluidStack",
+    "megu/api/FluidTank",
+];
+
+/// One allowlist row: any `class` in `classes` × any `name` in `names` ×
+/// any `descriptor` in `descriptors` resolves to `kind`.
+struct ModHostRule {
+    kind: ModHostCall,
+    classes: &'static [&'static str],
+    names: &'static [&'static str],
+    descriptors: &'static [&'static str],
+}
+
+/// The multi-subsystem allowlist. Every descriptor is verified against
+/// the row's [`ModHostCall::signature`] by `tests::mod_host_rules_match_signatures`.
+const MOD_HOST_ALLOWLIST: &[ModHostRule] = &[
+    ModHostRule {
+        kind: ModHostCall::EntityGetPosX,
+        classes: MOD_ENTITY_CLASSES,
+        names: &["getX"],
+        descriptors: &["()D"],
+    },
+    ModHostRule {
+        kind: ModHostCall::EntityGetPosY,
+        classes: MOD_ENTITY_CLASSES,
+        names: &["getY"],
+        descriptors: &["()D"],
+    },
+    ModHostRule {
+        kind: ModHostCall::EntityGetPosZ,
+        classes: MOD_ENTITY_CLASSES,
+        names: &["getZ"],
+        descriptors: &["()D"],
+    },
+    ModHostRule {
+        kind: ModHostCall::EntityGetDeltaMovementY,
+        classes: MOD_ENTITY_CLASSES,
+        names: &["getDeltaMovementY"],
+        descriptors: &["()D"],
+    },
+    ModHostRule {
+        kind: ModHostCall::EntitySetDeltaMovement,
+        classes: MOD_ENTITY_CLASSES,
+        names: &["setDeltaMovement"],
+        descriptors: &["(DDD)V"],
+    },
+    ModHostRule {
+        kind: ModHostCall::EntityIsOnGround,
+        classes: MOD_ENTITY_CLASSES,
+        names: &["isOnGround"],
+        descriptors: &["()Z"],
+    },
+    ModHostRule {
+        kind: ModHostCall::EntityIsInWater,
+        classes: MOD_ENTITY_CLASSES,
+        names: &["isInWater"],
+        descriptors: &["()Z"],
+    },
+    ModHostRule {
+        kind: ModHostCall::EntityHurt,
+        classes: MOD_ENTITY_CLASSES,
+        names: &["hurt", "damage"],
+        descriptors: &["(F)Z"],
+    },
+    ModHostRule {
+        kind: ModHostCall::EntityHeal,
+        classes: MOD_ENTITY_CLASSES,
+        names: &["heal"],
+        descriptors: &["(F)V"],
+    },
+    ModHostRule {
+        kind: ModHostCall::EntityHasEffect,
+        classes: MOD_ENTITY_CLASSES,
+        names: &["hasEffect"],
+        descriptors: &["(Ljava/lang/String;)Z"],
+    },
+    ModHostRule {
+        kind: ModHostCall::EntityAddEffect,
+        classes: MOD_ENTITY_CLASSES,
+        names: &["addEffect"],
+        descriptors: &["(Ljava/lang/String;II)V"],
+    },
+    ModHostRule {
+        kind: ModHostCall::EntityGetTypeId,
+        classes: MOD_ENTITY_CLASSES,
+        names: &["getTypeId"],
+        descriptors: &["()Ljava/lang/String;"],
+    },
+    ModHostRule {
+        kind: ModHostCall::ItemStackGetId,
+        classes: MOD_ITEM_STACK_CLASSES,
+        names: &["getItemId"],
+        descriptors: &["()Ljava/lang/String;"],
+    },
+    ModHostRule {
+        kind: ModHostCall::ItemStackGetCount,
+        classes: MOD_ITEM_STACK_CLASSES,
+        names: &["getCount"],
+        descriptors: &["()I"],
+    },
+    ModHostRule {
+        kind: ModHostCall::ItemStackShrink,
+        classes: MOD_ITEM_STACK_CLASSES,
+        names: &["shrink"],
+        descriptors: &["(I)V"],
+    },
+    ModHostRule {
+        kind: ModHostCall::ItemStackGrow,
+        classes: MOD_ITEM_STACK_CLASSES,
+        names: &["grow"],
+        descriptors: &["(I)V"],
+    },
+    ModHostRule {
+        kind: ModHostCall::ItemStackIsEmpty,
+        classes: MOD_ITEM_STACK_CLASSES,
+        names: &["isEmpty"],
+        descriptors: &["()Z"],
+    },
+    ModHostRule {
+        kind: ModHostCall::ItemStackGetDamage,
+        classes: MOD_ITEM_STACK_CLASSES,
+        names: &["getDamageValue"],
+        descriptors: &["()I"],
+    },
+    ModHostRule {
+        kind: ModHostCall::ItemStackSetDamage,
+        classes: MOD_ITEM_STACK_CLASSES,
+        names: &["setDamageValue"],
+        descriptors: &["(I)V"],
+    },
+    ModHostRule {
+        kind: ModHostCall::ItemStackIsTag,
+        classes: MOD_ITEM_STACK_CLASSES,
+        names: &["is"],
+        descriptors: &["(Ljava/lang/String;)Z"],
+    },
+    ModHostRule {
+        kind: ModHostCall::BlockPosGetX,
+        classes: MOD_BLOCK_POS_CLASSES,
+        names: &["getX"],
+        descriptors: &["()I"],
+    },
+    ModHostRule {
+        kind: ModHostCall::BlockPosGetY,
+        classes: MOD_BLOCK_POS_CLASSES,
+        names: &["getY"],
+        descriptors: &["()I"],
+    },
+    ModHostRule {
+        kind: ModHostCall::BlockPosGetZ,
+        classes: MOD_BLOCK_POS_CLASSES,
+        names: &["getZ"],
+        descriptors: &["()I"],
+    },
+    ModHostRule {
+        kind: ModHostCall::BlockPosAbove,
+        classes: MOD_BLOCK_POS_CLASSES,
+        names: &["above"],
+        descriptors: &["()Lnet/minecraft/core/BlockPos;"],
+    },
+    ModHostRule {
+        kind: ModHostCall::BlockPosBelow,
+        classes: MOD_BLOCK_POS_CLASSES,
+        names: &["below"],
+        descriptors: &["()Lnet/minecraft/core/BlockPos;"],
+    },
+    ModHostRule {
+        kind: ModHostCall::BlockStateGetBlockId,
+        classes: MOD_BLOCK_STATE_CLASSES,
+        names: &["getBlockId"],
+        descriptors: &["()Ljava/lang/String;"],
+    },
+    ModHostRule {
+        kind: ModHostCall::BlockStateIsTag,
+        classes: MOD_BLOCK_STATE_CLASSES,
+        names: &["is"],
+        descriptors: &["(Ljava/lang/String;)Z"],
+    },
+    ModHostRule {
+        kind: ModHostCall::BlockStateGetIntProperty,
+        classes: MOD_BLOCK_STATE_CLASSES,
+        names: &["getIntValue", "getIntProperty"],
+        descriptors: &["(Ljava/lang/String;)I"],
+    },
+    ModHostRule {
+        kind: ModHostCall::LevelGetGameTime,
+        classes: MOD_LEVEL_CLASSES,
+        names: &["getGameTime"],
+        descriptors: &["()J"],
+    },
+    ModHostRule {
+        kind: ModHostCall::LevelIsClientSide,
+        classes: MOD_LEVEL_CLASSES,
+        names: &["isClientSide"],
+        descriptors: &["()Z"],
+    },
+    ModHostRule {
+        kind: ModHostCall::LevelIsRaining,
+        classes: MOD_LEVEL_CLASSES,
+        names: &["isRaining"],
+        descriptors: &["()Z"],
+    },
+    ModHostRule {
+        kind: ModHostCall::LevelGetDimensionId,
+        classes: MOD_LEVEL_CLASSES,
+        names: &["getDimensionId"],
+        descriptors: &["()Ljava/lang/String;"],
+    },
+    ModHostRule {
+        kind: ModHostCall::LevelPlaySound,
+        classes: MOD_LEVEL_CLASSES,
+        names: &["playSound"],
+        descriptors: &["(Ljava/lang/String;DDDFF)V"],
+    },
+    ModHostRule {
+        kind: ModHostCall::LevelGetRandom,
+        classes: MOD_LEVEL_CLASSES,
+        names: &["getRandom"],
+        descriptors: &["()Lnet/minecraft/util/RandomSource;"],
+    },
+    ModHostRule {
+        kind: ModHostCall::RandomNextInt,
+        classes: MOD_RANDOM_CLASSES,
+        names: &["nextInt"],
+        descriptors: &["(I)I"],
+    },
+    ModHostRule {
+        kind: ModHostCall::RandomNextFloat,
+        classes: MOD_RANDOM_CLASSES,
+        names: &["nextFloat"],
+        descriptors: &["()F"],
+    },
+    ModHostRule {
+        kind: ModHostCall::RandomNextDouble,
+        classes: MOD_RANDOM_CLASSES,
+        names: &["nextDouble"],
+        descriptors: &["()D"],
+    },
+    ModHostRule {
+        kind: ModHostCall::ContainerGetSlotCount,
+        classes: MOD_CONTAINER_CLASSES,
+        names: &["getContainerSize", "getSlotCount"],
+        descriptors: &["()I"],
+    },
+    ModHostRule {
+        kind: ModHostCall::ContainerGetItemCount,
+        classes: MOD_CONTAINER_CLASSES,
+        names: &["getItemCount", "countItem"],
+        descriptors: &["(I)I"],
+    },
+    ModHostRule {
+        kind: ModHostCall::EnergyGetStored,
+        classes: MOD_ENERGY_CLASSES,
+        names: &["getEnergyStored"],
+        descriptors: &["()J"],
+    },
+    ModHostRule {
+        kind: ModHostCall::EnergyExtract,
+        classes: MOD_ENERGY_CLASSES,
+        names: &["extractEnergy"],
+        descriptors: &["(JI)J"],
+    },
+    ModHostRule {
+        kind: ModHostCall::EnergyInsert,
+        classes: MOD_ENERGY_CLASSES,
+        names: &["receiveEnergy", "insertEnergy"],
+        descriptors: &["(JI)J"],
+    },
+    ModHostRule {
+        kind: ModHostCall::FluidGetAmount,
+        classes: MOD_FLUID_CLASSES,
+        names: &["getAmount"],
+        descriptors: &["()J"],
+    },
+    ModHostRule {
+        kind: ModHostCall::MathAbsFloat,
+        classes: MATH_CLASSES,
+        names: &["abs"],
+        descriptors: &["(F)F"],
+    },
+    ModHostRule {
+        kind: ModHostCall::MathAbsInt,
+        classes: MATH_CLASSES,
+        names: &["abs"],
+        descriptors: &["(I)I"],
+    },
+    ModHostRule {
+        kind: ModHostCall::MathFloorDouble,
+        classes: MATH_CLASSES,
+        names: &["floor"],
+        descriptors: &["(D)D"],
+    },
+    ModHostRule {
+        kind: ModHostCall::MathCeilDouble,
+        classes: MATH_CLASSES,
+        names: &["ceil"],
+        descriptors: &["(D)D"],
+    },
+    ModHostRule {
+        kind: ModHostCall::MathSqrtDouble,
+        classes: MATH_CLASSES,
+        names: &["sqrt"],
+        descriptors: &["(D)D"],
+    },
+    ModHostRule {
+        kind: ModHostCall::MathSinDouble,
+        classes: MATH_CLASSES,
+        names: &["sin"],
+        descriptors: &["(D)D"],
+    },
+    ModHostRule {
+        kind: ModHostCall::MathCosDouble,
+        classes: MATH_CLASSES,
+        names: &["cos"],
+        descriptors: &["(D)D"],
+    },
+    ModHostRule {
+        kind: ModHostCall::MathClampInt,
+        classes: CLAMP_CLASSES,
+        names: &["clamp"],
+        descriptors: &["(III)I"],
+    },
+    ModHostRule {
+        kind: ModHostCall::MathClampDouble,
+        classes: CLAMP_CLASSES,
+        names: &["clamp"],
+        descriptors: &["(DDD)D"],
+    },
+];
+
+/// Classify one multi-subsystem `(class, name, descriptor)` target.
+enum ModHostResolution {
+    Kind(ModHostCall),
+    SignatureMismatch,
+    Forbidden,
+    Unknown,
+}
+
+fn resolve_mod_host_call(class: &str, name: &str, descriptor: &str) -> ModHostResolution {
+    if is_forbidden_class(class) {
+        return ModHostResolution::Forbidden;
+    }
+    let mut name_matched = false;
+    for row in MOD_HOST_ALLOWLIST {
+        if !row.classes.contains(&class) || !row.names.contains(&name) {
+            continue;
+        }
+        name_matched = true;
+        if row.descriptors.contains(&descriptor) {
+            return ModHostResolution::Kind(row.kind);
+        }
+    }
+    if name_matched {
+        ModHostResolution::SignatureMismatch
+    } else {
+        ModHostResolution::Unknown
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mod-owned field state
+// ---------------------------------------------------------------------------
+
+/// In-memory [`SubsetVmHost`] field backing for mod-owned scalar state:
+/// the interpreter needs *some* store for a mod's own counters, and this
+/// one is bounded, typed, and readable, instead of an opaque fallback.
+/// Unset fields read as the JVMS zero value of their declared type.
+#[derive(Clone, Debug, Default)]
+pub struct FieldStore {
+    fields: HashMap<(String, String), WideValue>,
+}
+
+impl FieldStore {
+    /// A new, empty store.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Current value of `field`, if it was written.
+    pub fn get(&self, field: &ModFieldRef) -> Option<&WideValue> {
+        self.fields
+            .get(&(field.class.clone(), field.name.clone()))
+    }
+
+    /// Value of `field`, or the JVMS zero value of its declared type.
+    pub fn get_or_zero(&self, field: &ModFieldRef) -> WideValue {
+        match self.get(field) {
+            Some(value) => value.clone(),
+            None => WideValue::zero_of(field.value_type),
+        }
+    }
+
+    /// Write one field. A value of the wrong declared kind is rejected.
+    pub fn set(&mut self, field: &ModFieldRef, value: WideValue) -> Result<(), VmError> {
+        if value.ty() != field.value_type {
+            return Err(VmError::TypeMismatch("mod field write kind"));
+        }
+        self.fields
+            .insert((field.class.clone(), field.name.clone()), value);
+        Ok(())
+    }
+
+    /// Number of stored fields (bounded by the mod's own declared set).
+    pub fn len(&self) -> usize {
+        self.fields.len()
+    }
+
+    /// `true` when nothing was written yet.
+    pub fn is_empty(&self) -> bool {
+        self.fields.is_empty()
+    }
+}
+
+/// A [`SubsetVmHost`] decorator that answers mod-owned field reads and
+/// writes from an in-memory [`FieldStore`] while delegating every other
+/// host call to the wrapped host.
+pub struct ModFieldHost<H: SubsetVmHost> {
+    inner: H,
+    fields: FieldStore,
+}
+
+impl<H: SubsetVmHost> ModFieldHost<H> {
+    /// Wrap `inner`, starting with empty mod-owned field state.
+    pub fn new(inner: H) -> Self {
+        Self {
+            inner,
+            fields: FieldStore::new(),
+        }
+    }
+
+    /// The wrapped host.
+    pub fn inner(&self) -> &H {
+        &self.inner
+    }
+
+    /// The wrapped host, mutably.
+    pub fn inner_mut(&mut self) -> &mut H {
+        &mut self.inner
+    }
+
+    /// The mod-owned field store.
+    pub fn fields(&self) -> &FieldStore {
+        &self.fields
+    }
+
+    /// Unwrap, discarding the field store.
+    pub fn into_inner(self) -> H {
+        self.inner
+    }
+}
+
+impl<H: SubsetVmHost> SubsetVmHost for ModFieldHost<H> {
+    fn call(&mut self, kind: HostCallKind, args: &[VmValue]) -> Result<Option<VmValue>, VmError> {
+        self.inner.call(kind, args)
+    }
+
+    fn get_mod_field(&mut self, field: &ModFieldRef) -> Result<VmValue, VmError> {
+        self.fields.get_or_zero(field).to_narrow()
+    }
+
+    fn set_mod_field(&mut self, field: &ModFieldRef, value: VmValue) -> Result<(), VmError> {
+        self.fields.set(field, value.to_wide())
+    }
+}
+
+/// The widened host bridge: every [`SubsetVmHost`] capability plus the
+/// multi-subsystem calls and category-1/2 mod-owned field access.
+///
+/// It extends [`SubsetVmHost`] rather than replacing it, so an existing
+/// narrow host keeps working unchanged and only gains the widened surface
+/// when it opts in.
+pub trait WideSubsetVmHost: SubsetVmHost {
+    /// Answer one multi-subsystem call. `args` holds the receiver (for
+    /// instance calls) at index 0 followed by the parameters in push
+    /// order; kinds were already checked against
+    /// [`ModHostCall::signature`].
+    fn call_wide(
+        &mut self,
+        kind: ModHostCall,
+        args: &[WideValue],
+    ) -> Result<Option<WideValue>, VmError>;
+
+    /// Read one mod-owned field in the widened value universe. Defaults
+    /// to the narrow bridge, which is exact for every category-1 type.
+    fn get_mod_field_wide(&mut self, field: &ModFieldRef) -> Result<WideValue, VmError> {
+        Ok(self.get_mod_field(field)?.to_wide())
+    }
+
+    /// Write one mod-owned field in the widened value universe.
+    fn set_mod_field_wide(
+        &mut self,
+        field: &ModFieldRef,
+        value: WideValue,
+    ) -> Result<(), VmError> {
+        if value.ty() != field.value_type {
+            return Err(VmError::TypeMismatch("mod field write kind"));
+        }
+        match value.to_narrow() {
+            Ok(narrow) => self.set_mod_field(field, narrow),
+            Err(_) => Err(VmError::HostError(format!(
+                "narrow host cannot store the category-2 value of {}",
+                field.display_name()
+            ))),
+        }
+    }
+}
+
+impl<H: SubsetVmHost> WideSubsetVmHost for ModFieldHost<H> {
+    fn call_wide(
+        &mut self,
+        _kind: ModHostCall,
+        _args: &[WideValue],
+    ) -> Result<Option<WideValue>, VmError> {
+        Err(VmError::HostError(
+            "ModFieldHost answers mod-owned field state only".into(),
+        ))
+    }
+
+    fn get_mod_field_wide(&mut self, field: &ModFieldRef) -> Result<WideValue, VmError> {
+        Ok(self.fields.get_or_zero(field))
+    }
+
+    fn set_mod_field_wide(
+        &mut self,
+        field: &ModFieldRef,
+        value: WideValue,
+    ) -> Result<(), VmError> {
+        self.fields.set(field, value)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -910,10 +2125,12 @@ enum CpEntry {
     Utf8(String),
     Integer(i32),
     Float(f32),
-    /// `CONSTANT_Long` — payload consumed, value unused by the subset.
-    Long,
-    /// `CONSTANT_Double` — payload consumed, value unused by the subset.
-    Double,
+    /// `CONSTANT_Long` — dual-slot; the value backs `ldc2_w` and mod-owned
+    /// `long` field defaults in the widened subset.
+    Long(i64),
+    /// `CONSTANT_Double` — dual-slot; the value backs `ldc2_w` and mod-owned
+    /// `double` field defaults in the widened subset.
+    Double(f64),
     Class {
         name_index: u16,
     },
@@ -928,8 +2145,12 @@ enum CpEntry {
         class_index: u16,
         nat_index: u16,
     },
-    /// Fieldref — parsed structurally, never resolvable by the subset.
-    Fieldref,
+    /// `CONSTANT_Fieldref`: field access resolves through this only for
+    /// mod-owned fields of the class under verification (JVMS §4.4.2).
+    Fieldref {
+        class_index: u16,
+        nat_index: u16,
+    },
     NameAndType {
         name_index: u16,
         descriptor_index: u16,
@@ -1007,6 +2228,36 @@ impl ConstantPool {
         let descriptor = self.utf8(descriptor_index, "invoke method descriptor")?;
         Ok((class, name, descriptor))
     }
+
+    /// `(class_name, field_name, descriptor)` for a `Fieldref`
+    /// constant-pool slot (JVMS §4.4.2). Used only by the mod-owned field
+    /// gate, which additionally proves the owner is the class under
+    /// verification.
+    fn field_ref(&self, index: u16) -> Result<(&str, &str, &str), VmError> {
+        let (class_index, nat_index) = match self.entry(index, "field target")? {
+            CpEntry::Fieldref {
+                class_index,
+                nat_index,
+            } => (*class_index, *nat_index),
+            _ => {
+                return Err(VmError::BadConstantPoolTag(
+                    "field target is not a field reference",
+                ))
+            }
+        };
+        let class = self.class_name(class_index, "field owner class")?;
+        let (name_index, descriptor_index) = match self.entry(nat_index, "field name_and_type")?
+        {
+            CpEntry::NameAndType {
+                name_index,
+                descriptor_index,
+            } => (*name_index, *descriptor_index),
+            _ => return Err(VmError::BadConstantPoolTag("field target name_and_type")),
+        };
+        let name = self.utf8(name_index, "field name")?;
+        let descriptor = self.utf8(descriptor_index, "field descriptor")?;
+        Ok((class, name, descriptor))
+    }
 }
 
 /// Decode one `CONSTANT_Utf8` payload — modified UTF-8: `0xC0 0x80` is
@@ -1062,24 +2313,26 @@ fn read_constant_pool(r: &mut Cursor<'_>, count: u16) -> Result<ConstantPool, Vm
             }
             3 => CpEntry::Integer(r.u4("CONSTANT_Integer")? as i32),
             4 => CpEntry::Float(f32::from_bits(r.u4("CONSTANT_Float")?)),
-            5 => {
-                r.skip(8, "CONSTANT_Long")?;
-                CpEntry::Long
-            }
-            6 => {
-                r.skip(8, "CONSTANT_Double")?;
-                CpEntry::Double
-            }
+            5 => CpEntry::Long(i64::from_be_bytes(
+                r.take(8, "CONSTANT_Long")?
+                    .try_into()
+                    .map_err(|_| VmError::Truncated("CONSTANT_Long"))?,
+            )),
+            6 => CpEntry::Double(f64::from_bits(u64::from_be_bytes(
+                r.take(8, "CONSTANT_Double")?
+                    .try_into()
+                    .map_err(|_| VmError::Truncated("CONSTANT_Double"))?,
+            ))),
             7 => CpEntry::Class {
                 name_index: r.u2("CONSTANT_Class name_index")?,
             },
             8 => CpEntry::String {
                 utf8_index: r.u2("CONSTANT_String string_index")?,
             },
-            9 => {
-                r.skip(4, "CONSTANT_Fieldref")?;
-                CpEntry::Fieldref
-            }
+            9 => CpEntry::Fieldref {
+                class_index: r.u2("CONSTANT_Fieldref class_index")?,
+                nat_index: r.u2("CONSTANT_Fieldref name_and_type_index")?,
+            },
             10 => CpEntry::Methodref {
                 class_index: r.u2("CONSTANT_Methodref class_index")?,
                 nat_index: r.u2("CONSTANT_Methodref name_and_type_index")?,
@@ -1121,7 +2374,10 @@ fn read_constant_pool(r: &mut Cursor<'_>, count: u16) -> Result<ConstantPool, Vm
         };
         entries.push(entry);
         index += 1;
-        if matches!(entries.last(), Some(CpEntry::Long | CpEntry::Double)) {
+        if matches!(
+            entries.last(),
+            Some(CpEntry::Long(_) | CpEntry::Double(_))
+        ) {
             // Long and Double occupy two constant-pool slots each.
             entries.push(CpEntry::Vacant);
             index += 1;
@@ -1186,6 +2442,9 @@ pub struct InvokeDynamicReference {
 pub struct ParsedClassMethods {
     /// Internal name of this class (`this_class`).
     pub class_name: String,
+    /// Internal name of the direct superclass (`super_class`). Empty for
+    /// `java/lang/Object`, whose `super_class` index is 0 (JVMS §4.1).
+    pub super_class: String,
     /// Every `method_info` that carried a `Code` attribute. A method
     /// listed here always has code; abstract/native methods are omitted
     /// (verification reports [`VmError::MethodNotFound`] for them).
@@ -1224,6 +2483,42 @@ impl ParsedClassMethods {
     ) -> Result<(String, String, String), VmError> {
         let (class, name, descriptor) = self.cp.method_ref(index)?;
         Ok((class.to_string(), name.to_string(), descriptor.to_string()))
+    }
+
+    /// Resolve the constant loaded by `ldc2_w` (`CONSTANT_Long` or
+    /// `CONSTANT_Double`, the only two loadable dual-slot kinds).
+    pub fn resolve_ldc2_constant(&self, index: u16) -> Result<Ldc2Const, VmError> {
+        match self.cp.entry(index, "ldc2_w constant")? {
+            CpEntry::Long(v) => Ok(Ldc2Const::Long(*v)),
+            CpEntry::Double(v) => Ok(Ldc2Const::Double(*v)),
+            _ => Err(VmError::BadConstantPoolTag(
+                "ldc2_w constant is not long/double",
+            )),
+        }
+    }
+
+    /// Resolve a `Fieldref` constant-pool index to
+    /// `(owner_class, field_name, field_descriptor)`.
+    pub fn resolve_field_reference(
+        &self,
+        index: u16,
+    ) -> Result<(String, String, String), VmError> {
+        let (class, name, descriptor) = self.cp.field_ref(index)?;
+        Ok((class.to_string(), name.to_string(), descriptor.to_string()))
+    }
+
+    /// The parsed `Code` of `(name, descriptor)` when the class declares
+    /// it with code.
+    pub fn method(&self, name: &str, descriptor: &str) -> Option<&ParsedMethod> {
+        self.methods
+            .iter()
+            .find(|m| m.name == name && m.descriptor == descriptor)
+    }
+
+    /// The first parsed method with `name` (any descriptor) — used by
+    /// static extractors that only know the vanilla method name.
+    pub fn method_named(&self, name: &str) -> Option<&ParsedMethod> {
+        self.methods.iter().find(|m| m.name == name)
     }
 
     /// Resolve one `CONSTANT_InvokeDynamic` call site. When the class has
@@ -1348,7 +2643,13 @@ pub fn parse_class_methods(bytes: &[u8]) -> Result<ParsedClassMethods, VmError> 
     let class_name = cp
         .class_name(r.u2("this_class")?, "this_class")?
         .to_string();
-    let _super_class = r.u2("super_class")?;
+    let super_index = r.u2("super_class")?;
+    let super_class = if super_index == 0 {
+        // Only `java/lang/Object` has a zero `super_class` index.
+        String::new()
+    } else {
+        cp.class_name(super_index, "super_class")?.to_string()
+    };
     let interfaces = usize::from(r.u2("interfaces_count")?);
     if interfaces > MAX_INTERFACES {
         return Err(VmError::LimitExceeded("interfaces_count"));
@@ -1486,6 +2787,7 @@ pub fn parse_class_methods(bytes: &[u8]) -> Result<ParsedClassMethods, VmError> 
     }
     Ok(ParsedClassMethods {
         class_name,
+        super_class,
         methods,
         cp,
         bootstrap_methods,
@@ -1505,6 +2807,23 @@ pub enum LdcConst {
     Str(String),
 }
 
+/// A `ldc2_w`-loadable constant (subset: `CONSTANT_Long`/`Double`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Ldc2Const {
+    Long(i64),
+    Double(f64),
+}
+
+impl Ldc2Const {
+    /// The value shape this constant pushes.
+    pub fn value_type(self) -> WideType {
+        match self {
+            Self::Long(_) => WideType::Long,
+            Self::Double(_) => WideType::Double,
+        }
+    }
+}
+
 /// Comparison operators for the `if*` family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CmpOp {
@@ -1516,23 +2835,59 @@ pub enum CmpOp {
     Le,
 }
 
+/// One field reference the widened verifier accepted: always a field
+/// declared by the class under verification (mod-owned state such as a
+/// cooldown counter, machine progress, or boss phase) with a supported
+/// scalar descriptor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModFieldRef {
+    /// Internal name of the declaring (mod-owned) class.
+    pub class: String,
+    /// Field name.
+    pub name: String,
+    /// Field descriptor (`I`, `J`, `D`, ...).
+    pub descriptor: String,
+    /// Value shape implied by [`Self::descriptor`].
+    pub value_type: WideType,
+}
+
+impl ModFieldRef {
+    /// Stable `class#name` display used by operator diagnostics.
+    pub fn display_name(&self) -> String {
+        format!("{}#{}", self.class, self.name)
+    }
+}
+
 /// One verified instruction. Branch targets are stored as indexes into
 /// [`VerifiedMethod::insns`]; the verifier has already proven each one
 /// lands on an instruction boundary inside the code array.
+///
+/// The `L*`/`D*`/switch/field variants are reachable only through
+/// [`verify_wide_method`]; [`verify_subset_method`] keeps rejecting the
+/// corresponding opcodes, so the historical narrow verifier contract is
+/// unchanged.
 #[derive(Clone, Debug)]
 enum Insn {
     Nop,
     IConst(i32),
     Ldc(LdcConst),
+    Ldc2(Ldc2Const),
     FConst(f32),
+    AConstNull,
     ILoad(usize),
     FLoad(usize),
     ALoad(usize),
+    LLoad(usize),
+    DLoad(usize),
     IStore(usize),
     FStore(usize),
     AStore(usize),
+    LStore(usize),
+    DStore(usize),
     Pop,
+    Pop2,
     Dup,
+    Dup2,
     Swap,
     IAdd,
     ISub,
@@ -1546,17 +2901,77 @@ enum Insn {
     FMul,
     FDiv,
     FNeg,
+    LAdd,
+    LSub,
+    LMul,
+    LDiv,
+    LRem,
+    LNeg,
+    LShl,
+    LShr,
+    LUShr,
+    LAnd,
+    LOr,
+    LXor,
+    DAdd,
+    DSub,
+    DMul,
+    DDiv,
+    DRem,
+    DNeg,
+    I2L,
     I2F,
+    I2D,
+    L2I,
+    L2F,
+    L2D,
     F2I,
+    F2L,
+    F2D,
+    D2I,
+    D2L,
+    D2F,
     FCmpL,
     FCmpG,
+    LCmp,
+    DCmpL,
+    DCmpG,
     If { op: CmpOp, target: usize },
     IfICmp { op: CmpOp, target: usize },
-    Goto { target: usize },
+    IfACmp {
+        op: CmpOp,
+        target: usize,
+    },
+    IfNull {
+        target: usize,
+        /// `true` for `ifnonnull`, `false` for `ifnull`.
+        non_null: bool,
+    },
+    Goto {
+        target: usize,
+    },
+    TableSwitch {
+        min: i32,
+        targets: Vec<usize>,
+        default: usize,
+    },
+    LookupSwitch {
+        keys: Vec<i32>,
+        targets: Vec<usize>,
+        default: usize,
+    },
+    GetField(ModFieldRef),
+    PutField(ModFieldRef),
+    GetStatic(ModFieldRef),
+    PutStatic(ModFieldRef),
     Invoke(HostCallKind),
+    InvokeMod(ModHostCall),
     Return,
     IReturn,
     FReturn,
+    LReturn,
+    DReturn,
+    AReturn,
 }
 
 impl Insn {
@@ -1567,19 +2982,93 @@ impl Insn {
     fn falls_through(&self) -> bool {
         !matches!(
             self,
-            Self::Goto { .. } | Self::Return | Self::IReturn | Self::FReturn
+            Self::Goto { .. }
+                | Self::Return
+                | Self::IReturn
+                | Self::FReturn
+                | Self::LReturn
+                | Self::DReturn
+                | Self::AReturn
+                | Self::TableSwitch { .. }
+                | Self::LookupSwitch { .. }
         )
     }
 
-    /// `(min_stack_required, depth_delta)` for the operand stack.
+    /// Every `Insn` variant that is specific to the widened subset.
+    /// The narrow executor uses this to fail closed instead of guessing
+    /// a category-1 interpretation for category-2 state.
+    fn is_wide_only(&self) -> bool {
+        matches!(
+            self,
+            Self::Ldc2(_)
+                | Self::AConstNull
+                | Self::LLoad(_)
+                | Self::DLoad(_)
+                | Self::LStore(_)
+                | Self::DStore(_)
+                | Self::Pop2
+                | Self::Dup2
+                | Self::LAdd
+                | Self::LSub
+                | Self::LMul
+                | Self::LDiv
+                | Self::LRem
+                | Self::LNeg
+                | Self::LShl
+                | Self::LShr
+                | Self::LUShr
+                | Self::LAnd
+                | Self::LOr
+                | Self::LXor
+                | Self::DAdd
+                | Self::DSub
+                | Self::DMul
+                | Self::DDiv
+                | Self::DRem
+                | Self::DNeg
+                | Self::I2L
+                | Self::I2D
+                | Self::L2I
+                | Self::L2F
+                | Self::L2D
+                | Self::F2L
+                | Self::F2D
+                | Self::D2I
+                | Self::D2L
+                | Self::D2F
+                | Self::LCmp
+                | Self::DCmpL
+                | Self::DCmpG
+                | Self::IfACmp { .. }
+                | Self::IfNull { .. }
+                | Self::TableSwitch { .. }
+                | Self::LookupSwitch { .. }
+                | Self::GetField(_)
+                | Self::PutField(_)
+                | Self::GetStatic(_)
+                | Self::PutStatic(_)
+                | Self::InvokeMod(_)
+                | Self::LReturn
+                | Self::DReturn
+                | Self::AReturn
+        )
+    }
+
+    /// `(min_slots_on_stack, slot_delta)` for the operand stack, in JVMS
+    /// §2.6.1 *slot* units (a `long`/`double` is two slots).
     fn stack_effect(&self) -> (usize, i32) {
         match self {
             Self::Nop | Self::IInc { .. } => (0, 0),
-            Self::IConst(_) | Self::Ldc(_) | Self::FConst(_) => (0, 1),
+            Self::IConst(_) | Self::Ldc(_) | Self::FConst(_) | Self::AConstNull => (0, 1),
+            Self::Ldc2(c) => (0, c.value_type().slot_width() as i32),
             Self::ILoad(_) | Self::FLoad(_) | Self::ALoad(_) => (0, 1),
+            Self::LLoad(_) | Self::DLoad(_) => (0, 2),
             Self::IStore(_) | Self::FStore(_) | Self::AStore(_) => (1, -1),
+            Self::LStore(_) | Self::DStore(_) => (2, -2),
             Self::Pop => (1, -1),
+            Self::Pop2 => (2, -2),
             Self::Dup => (1, 1),
+            Self::Dup2 => (2, 2),
             Self::Swap => (2, 0),
             Self::IAdd
             | Self::ISub
@@ -1592,30 +3081,131 @@ impl Insn {
             | Self::FDiv
             | Self::FCmpL
             | Self::FCmpG => (2, -1),
+            Self::LAdd
+            | Self::LSub
+            | Self::LMul
+            | Self::LDiv
+            | Self::LRem
+            | Self::LAnd
+            | Self::LOr
+            | Self::LXor
+            | Self::DAdd
+            | Self::DSub
+            | Self::DMul
+            | Self::DDiv
+            | Self::DRem => (4, -2),
+            // `lcmp`/`dcmpl`/`dcmpg` pop two category-2 values (four slots)
+            // and push one `int`, so the slot delta is three.
+            Self::LCmp | Self::DCmpL | Self::DCmpG => (4, -3),
+            Self::LShl | Self::LShr | Self::LUShr => (3, -1),
             Self::INeg | Self::FNeg | Self::I2F | Self::F2I => (1, 0),
-            Self::If { .. } => (1, -1),
-            Self::IfICmp { .. } => (2, -2),
+            Self::LNeg | Self::DNeg => (2, 0),
+            Self::I2L | Self::I2D => (1, 1),
+            Self::L2I | Self::L2F | Self::D2I | Self::D2F => (2, -1),
+            Self::L2D | Self::D2L => (2, 0),
+            Self::F2L | Self::F2D => (1, 1),
+            Self::If { .. } | Self::IfNull { .. } => (1, -1),
+            Self::IfICmp { .. } | Self::IfACmp { .. } => (2, -2),
+            Self::TableSwitch { .. } | Self::LookupSwitch { .. } => (1, -1),
             Self::Goto { .. } => (0, 0),
+            Self::GetField(field) | Self::GetStatic(field) => {
+                let width = field.value_type.slot_width() as i32;
+                if matches!(self, Self::GetField(_)) {
+                    (1, width - 1)
+                } else {
+                    (0, width)
+                }
+            }
+            Self::PutField(field) => {
+                let width = field.value_type.slot_width() as i32;
+                ((1 + width) as usize, -(1 + width))
+            }
+            Self::PutStatic(field) => {
+                let width = field.value_type.slot_width() as i32;
+                (width as usize, -width)
+            }
             Self::Invoke(kind) => {
                 let sig = kind.signature();
                 let pops = sig.params.len() + usize::from(sig.receiver.is_some());
                 (pops, -(pops as i32) + i32::from(sig.result.is_some()))
             }
+            Self::InvokeMod(kind) => {
+                let sig = kind.signature();
+                let pops = sig.slot_pops();
+                (pops, -(pops as i32) + sig.slot_result() as i32)
+            }
             Self::Return => (0, 0),
-            Self::IReturn | Self::FReturn => (1, -1),
+            Self::IReturn | Self::FReturn | Self::AReturn => (1, -1),
+            Self::LReturn | Self::DReturn => (2, -2),
         }
+    }
+
+    /// `(min_elements_on_stack, element_delta)` — the same effect counted
+    /// in *stack elements* rather than slots, which is what a memory-based
+    /// WebAssembly operand stack addresses. `None` means the element
+    /// effect is form-dependent (`pop2`/`dup2` either consume one
+    /// category-2 value or two category-1 values, and only a full type
+    /// inference could say which), so a lowering must fail closed.
+    fn element_effect(&self) -> Option<(usize, i32)> {
+        Some(match self {
+            // JVMS §6.5 `pop2`/`dup2` have two forms each; the depth-only
+            // verifier cannot distinguish them.
+            Self::Pop2 | Self::Dup2 => return None,
+            Self::LAdd
+            | Self::LSub
+            | Self::LMul
+            | Self::LDiv
+            | Self::LRem
+            | Self::LAnd
+            | Self::LOr
+            | Self::LXor
+            | Self::DAdd
+            | Self::DSub
+            | Self::DMul
+            | Self::DDiv
+            | Self::DRem
+            | Self::LCmp
+            | Self::DCmpL
+            | Self::DCmpG => (2, -1),
+            Self::LShl | Self::LShr | Self::LUShr => (2, -1),
+            Self::I2L | Self::I2D | Self::F2L | Self::F2D => (1, 0),
+            Self::L2I | Self::L2F | Self::L2D | Self::D2I | Self::D2L | Self::D2F => (1, 0),
+            Self::LStore(_) | Self::DStore(_) => (1, -1),
+            Self::LLoad(_) | Self::DLoad(_) => (0, 1),
+            Self::Ldc2(_) => (0, 1),
+            Self::LNeg | Self::DNeg => (1, 0),
+            Self::GetField(field) => (1, field.value_type.slot_width() as i32 - 1),
+            Self::GetStatic(field) => (0, field.value_type.slot_width() as i32),
+            Self::PutField(_) => (2, -2),
+            Self::PutStatic(_) => (1, -1),
+            Self::InvokeMod(kind) => {
+                let sig = kind.signature();
+                let pops = sig.elem_pops();
+                (pops, -(pops as i32) + i32::from(sig.result.is_some()))
+            }
+            Self::LReturn | Self::DReturn => (1, -1),
+            other => other.stack_effect(),
+        })
     }
 }
 
-// The subset opcode table lives inside `decode_insn` (further below) as
-// one big `match`. Anything absent from it is `VmError::DisallowedOpcode`.
-// Deliberately excluded even when JVMS-valid: `aconst_null`, `ldc_w`/
-// `ldc2_w`, `l*`/`d*` arithmetic and conversions, every array opcode,
-// `get*`/`put*` field access, `if_acmp*`/`ifnull`/`ifnonnull`,
-// `tableswitch`/`lookupswitch`, `goto_w`/`jsr`/`ret`, `areturn`/`lreturn`/
-// `dreturn`, `athrow`, `invokespecial`/`invokedynamic`, `new`/
-// `anewarray`/`newarray`/`multianewarray`, `checkcast`/`instanceof`,
-// `monitorenter`/`monitorexit`, and `wide`.
+// The opcode table lives inside `decode_insn` (further below) as one big
+// `match` plus the [`WidenProfile`] gate. Anything absent from both
+// profiles is `VmError::DisallowedOpcode`.
+//
+// The narrow profile ([`verify_subset_method`]) deliberately excludes even
+// JVMS-valid opcodes: `aconst_null`, `ldc_w`/`ldc2_w`, `l*`/`d*`
+// arithmetic and conversions, every array opcode, `get*`/`put*` field
+// access, `if_acmp*`/`ifnull`/`ifnonnull`, `tableswitch`/`lookupswitch`,
+// `goto_w`/`jsr`/`ret`, `areturn`/`lreturn`/`dreturn`, `athrow`,
+// `invokespecial`/`invokedynamic`, `new`/`anewarray`/`newarray`/
+// `multianewarray`, `checkcast`/`instanceof`, `monitorenter`/
+// `monitorexit`, and `wide`.
+//
+// The widened profile ([`verify_wide_method`]) adds the category-2,
+// switch, mod-field, and branch/return forms listed on that function; it
+// still rejects every allocation, exception, monitor, lock, dynamic-call,
+// array, and type-check opcode.
 enum DecodeError {
     Vm(VmError),
 }
@@ -1684,6 +3274,170 @@ impl VerifiedMethod {
     pub fn instruction_offsets(&self) -> &[usize] {
         &self.offsets
     }
+
+    /// `true` when the method contains at least one instruction that only
+    /// the widened subset can execute (`long`/`double` values, switches,
+    /// mod-owned fields, or multi-subsystem host calls). Callers use this
+    /// to choose [`execute_verified_wide_method`] over
+    /// [`execute_verified_method`], which rejects those instructions
+    /// instead of guessing a category-1 meaning.
+    pub fn needs_widened_executor(&self) -> bool {
+        self.insns.iter().any(|insn| insn.is_wide_only())
+    }
+}
+
+/// Which opcode/gate set a verification pass enforces.
+///
+/// [`WidenProfile::Narrow`] is the historical category-1 subset
+/// (`verify_subset_method`); [`WidenProfile::Wide`] adds the category-2
+/// and structural widening (`verify_wide_method`). The two profiles share
+/// one decoder so a widening can never silently change what an existing
+/// narrow method means — every added opcode is rejected by the narrow
+/// profile before it decodes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WidenProfile {
+    /// The original subset: category-1 values, no field access, no
+    /// switch, no `ifnull`/`if_acmp*`, no `areturn`/`lreturn`/`dreturn`.
+    Narrow,
+    /// The widened subset: `long`/`double`, `tableswitch`/
+    /// `lookupswitch`, `ifnull`/`ifnonnull`/`if_acmp*`, mod-owned field
+    /// access, all return forms, and multi-subsystem host calls.
+    Wide,
+}
+
+/// Which operand of a branch-bearing instruction a recorded edge fills.
+#[derive(Clone, Copy, Debug)]
+enum BranchSlot {
+    /// The single target of `if*`/`goto`.
+    Only,
+    /// `tableswitch` jump-table entry.
+    TableIndex(usize),
+    /// `tableswitch` default target.
+    TableDefault,
+    /// `lookupswitch` keyed entry.
+    LookupIndex(usize),
+    /// `lookupswitch` default target.
+    LookupDefault,
+}
+
+/// One control-flow edge recorded during pass 1 and resolved to an
+/// instruction index in pass 2.
+#[derive(Clone, Copy, Debug)]
+struct BranchRef {
+    /// Byte offset of the branch instruction.
+    at: usize,
+    /// Raw byte target, checked against the instruction boundary map.
+    target: usize,
+    slot: BranchSlot,
+}
+
+/// Everything one decode pass needs. Keeping it in one struct avoids a
+/// seven-parameter decoder and keeps the profile gate in one place.
+struct DecodeCtx<'a> {
+    code: &'a [u8],
+    cp: &'a ConstantPool,
+    own_class: &'a str,
+    profile: WidenProfile,
+    branches: Vec<BranchRef>,
+}
+
+/// Opcodes only the widened profile accepts. The narrow profile rejects
+/// every one of them with [`VmError::DisallowedOpcode`] before decoding a
+/// single operand, so its contract is byte-for-byte what it always was.
+fn is_wide_opcode(opcode: u8) -> bool {
+    matches!(
+        opcode,
+        0x01
+            | 0x09
+            | 0x0A
+            | 0x0E
+            | 0x0F
+            | 0x13
+            | 0x14
+            | 0x16
+            | 0x18
+            | 0x1E..=0x21
+            | 0x26..=0x29
+            | 0x37
+            | 0x39
+            | 0x3F..=0x42
+            | 0x47..=0x4A
+            | 0x58
+            | 0x5C
+            | 0x61
+            | 0x63
+            | 0x65
+            | 0x67
+            | 0x69
+            | 0x6B
+            | 0x6D
+            | 0x6F
+            | 0x71
+            | 0x73
+            | 0x75
+            | 0x77
+            | 0x79
+            | 0x7B
+            | 0x7D
+            | 0x7F
+            | 0x81
+            | 0x83
+            | 0x87..=0x90
+            | 0x96..=0x98
+            | 0xA5
+            | 0xA6
+            | 0xAA
+            | 0xAB
+            | 0xAD
+            | 0xAF
+            | 0xB0
+            | 0xB2..=0xB5
+            | 0xC6
+            | 0xC7
+    )
+}
+
+/// Assign one resolved branch target to the instruction's branch slot.
+/// `false` means the decoded instruction does not carry that slot, which
+/// would be an internal inconsistency, never hostile input.
+fn assign_branch(insn: &mut Insn, slot: BranchSlot, target: usize) -> bool {
+    match (insn, slot) {
+        (Insn::If { target: t, .. }, BranchSlot::Only)
+        | (Insn::IfICmp { target: t, .. }, BranchSlot::Only)
+        | (Insn::IfACmp { target: t, .. }, BranchSlot::Only)
+        | (Insn::IfNull { target: t, .. }, BranchSlot::Only)
+        | (Insn::Goto { target: t }, BranchSlot::Only) => {
+            *t = target;
+            true
+        }
+        (Insn::TableSwitch { targets, .. }, BranchSlot::TableIndex(index)) => {
+            match targets.get_mut(index) {
+                Some(t) => {
+                    *t = target;
+                    true
+                }
+                None => false,
+            }
+        }
+        (Insn::TableSwitch { default, .. }, BranchSlot::TableDefault) => {
+            *default = target;
+            true
+        }
+        (Insn::LookupSwitch { targets, .. }, BranchSlot::LookupIndex(index)) => {
+            match targets.get_mut(index) {
+                Some(t) => {
+                    *t = target;
+                    true
+                }
+                None => false,
+            }
+        }
+        (Insn::LookupSwitch { default, .. }, BranchSlot::LookupDefault) => {
+            *default = target;
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Statically verify `class`'s `(name, descriptor)` method for subset
@@ -1711,6 +3465,39 @@ pub fn verify_subset_method(
     class: &ParsedClassMethods,
     name: &str,
     descriptor: &str,
+) -> Result<VerifiedMethod, VmError> {
+    verify_with_profile(class, name, descriptor, WidenProfile::Narrow)
+}
+
+/// Statically verify a method against the **widened** subset.
+///
+/// Everything [`verify_subset_method`] proves still holds, and in
+/// addition the method may use JVMS §2.11.1 category-2 `long`/`double`
+/// values (with dual-slot local accounting), `aconst_null`, `ldc2_w`,
+/// `tableswitch`/`lookupswitch`, `if_acmp*`/`ifnull`/`ifnonnull`,
+/// `areturn`/`lreturn`/`dreturn`, `pop2`/`dup2`, the widened
+/// `getfield`/`putfield`/`getstatic`/`putstatic` form (mod-owned scalar
+/// fields only), and the multi-subsystem [`ModHostCall`] allowlist.
+///
+/// The security boundary is unchanged: reflection, process/OS/IO/network
+/// classes, `new`/`anewarray`/`athrow`/`monitorenter`/`invokedynamic`,
+/// and every unknown class, method, or field still fail closed before a
+/// single instruction executes. Field access to any class other than the
+/// one being verified — `net/minecraft/*`, `java/*`, loader API classes,
+/// or another mod's class — is [`VmError::ForbiddenFieldAccess`].
+pub fn verify_wide_method(
+    class: &ParsedClassMethods,
+    name: &str,
+    descriptor: &str,
+) -> Result<VerifiedMethod, VmError> {
+    verify_with_profile(class, name, descriptor, WidenProfile::Wide)
+}
+
+fn verify_with_profile(
+    class: &ParsedClassMethods,
+    name: &str,
+    descriptor: &str,
+    profile: WidenProfile,
 ) -> Result<VerifiedMethod, VmError> {
     let sig = format!("{name}{descriptor}");
     let method = class
@@ -1743,18 +3530,24 @@ pub fn verify_subset_method(
     // Pass 1: linear decode. Build the instruction list and the
     // byte-offset → instruction-index boundary map in the same sweep so
     // the branch pass can prove every target lands on an instruction.
-    let code = &method.code;
+    let code: &[u8] = &method.code;
     let mut insns: Vec<Insn> = Vec::new();
     let mut offsets: Vec<usize> = Vec::new();
     let mut offset_to_index: HashMap<usize, usize> = HashMap::new();
-    let mut branches: Vec<(usize, usize)> = Vec::new();
+    let mut ctx = DecodeCtx {
+        code,
+        cp: &class.cp,
+        own_class: &class.class_name,
+        profile,
+        branches: Vec::new(),
+    };
     let mut pos = 0usize;
     while pos < code.len() {
         offset_to_index.insert(pos, insns.len());
         // Forward branch targets are not yet decodable as instruction
         // indexes, so decode records raw byte targets; pass 2 resolves
         // them against the completed boundary map.
-        let decoded = decode_insn(code, pos, &class.cp, &mut branches).map_err(VmError::from)?;
+        let decoded = decode_insn(&mut ctx, pos).map_err(VmError::from)?;
         offsets.push(pos);
         insns.push(decoded.insn);
         pos += decoded.width;
@@ -1766,27 +3559,25 @@ pub fn verify_subset_method(
     // Pass 2: resolve recorded branch targets to instruction indexes.
     // A target outside the code array or not on an instruction boundary
     // (inside a multi-byte instruction) is a hard failure.
-    for (at, target) in &branches {
-        let target = *target;
-        let Some(&ti) = offset_to_index.get(&target) else {
+    for branch in &ctx.branches {
+        let Some(&ti) = offset_to_index.get(&branch.target) else {
             return Err(VmError::BadBranchTarget {
-                offset: *at,
-                target: target as i64,
+                offset: branch.at,
+                target: branch.target as i64,
             });
         };
-        match &mut insns[offset_to_index[at]] {
-            Insn::If { target: t, .. }
-            | Insn::IfICmp { target: t, .. }
-            | Insn::Goto { target: t } => {
-                *t = ti;
-            }
-            _ => unreachable!("branch recorded for non-branch instruction"),
+        let Some(&ai) = offset_to_index.get(&branch.at) else {
+            return Err(VmError::Malformed("branch offset not decoded"));
+        };
+        if !assign_branch(&mut insns[ai], branch.slot, ti) {
+            return Err(VmError::Malformed("branch slot mismatch"));
         }
     }
 
-    // Pass 3: dataflow stack-depth proof. Each instruction gets a
-    // proven entry depth; merges must agree exactly, depth must never
-    // exceed max_stack, and no path may fall off the end of the code.
+    // Pass 3: dataflow stack-depth proof, in JVMS stack *slots*. Each
+    // instruction gets a proven entry depth; merges must agree exactly,
+    // depth must never exceed max_stack, and no path may fall off the
+    // end of the code.
     let mut depth: Vec<Option<usize>> = vec![None; insns.len()];
     let mut worklist: Vec<usize> = vec![0];
     depth[0] = Some(0);
@@ -1804,13 +3595,25 @@ pub fn verify_subset_method(
                 offset: offsets[pc],
             });
         }
-        let mut successors: Vec<usize> = Vec::with_capacity(2);
+        let mut successors: Vec<usize> = Vec::with_capacity(4);
         match &insns[pc] {
-            Insn::If { target, .. } | Insn::IfICmp { target, .. } => {
+            Insn::If { target, .. }
+            | Insn::IfICmp { target, .. }
+            | Insn::IfACmp { target, .. }
+            | Insn::IfNull { target, .. } => {
                 successors.push(*target);
                 successors.push(pc + 1);
             }
             Insn::Goto { target } => successors.push(*target),
+            Insn::TableSwitch {
+                targets, default, ..
+            }
+            | Insn::LookupSwitch {
+                targets, default, ..
+            } => {
+                successors.extend(targets.iter().copied());
+                successors.push(*default);
+            }
             _ if insns[pc].falls_through() => successors.push(pc + 1),
             _ => {}
         }
@@ -1837,8 +3640,9 @@ pub fn verify_subset_method(
         }
     }
 
-    // Pass 4: local-slot bounds — every load/store/iinc slot must be
-    // inside the declared max_locals.
+    // Pass 4: local-slot bounds — every load/store/iinc slot (and the
+    // second slot a category-2 `long`/`double` occupies) must be inside
+    // the declared `max_locals`.
     for insn in &insns {
         let slot = match insn {
             Insn::ILoad(s)
@@ -1847,11 +3651,14 @@ pub fn verify_subset_method(
             | Insn::IStore(s)
             | Insn::FStore(s)
             | Insn::AStore(s)
-            | Insn::IInc { slot: s, .. } => Some(*s),
+            | Insn::IInc { slot: s, .. } => Some((*s, 1usize)),
+            Insn::LLoad(s) | Insn::DLoad(s) | Insn::LStore(s) | Insn::DStore(s) => {
+                Some((*s, 2usize))
+            }
             _ => None,
         };
-        if let Some(s) = slot {
-            if s >= usize::from(method.max_locals) {
+        if let Some((s, width)) = slot {
+            if s.saturating_add(width) > usize::from(method.max_locals) {
                 return Err(VmError::LocalIndexOutOfBounds { index: s });
             }
         }
@@ -1868,18 +3675,185 @@ pub fn verify_subset_method(
     })
 }
 
+/// Read one big-endian `s4` operand, failing closed past `code_length`.
+fn read_s4(code: &[u8], at: usize, pos: usize) -> DResult<i32> {
+    let slice = code
+        .get(pos..pos + 4)
+        .ok_or_else(|| verr(VmError::TruncatedInstruction { offset: at }))?;
+    Ok(i32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+/// Skip the `tableswitch`/`lookupswitch` alignment padding: the default
+/// operand starts at the next 4-byte boundary measured from the start of
+/// the code array. JVMS §6.5 requires the padding bytes to be zero; a
+/// non-zero byte is a malformed switch, not padding.
+fn skip_switch_padding(code: &[u8], at: usize) -> DResult<usize> {
+    let mut pos = at + 1;
+    while pos % 4 != 0 {
+        let byte = *code
+            .get(pos)
+            .ok_or_else(|| verr(VmError::TruncatedInstruction { offset: at }))?;
+        if byte != 0 {
+            return Err(verr(VmError::MalformedSwitch { offset: at }));
+        }
+        pos += 1;
+    }
+    Ok(pos)
+}
+
+/// Resolve one `invoke*` instruction: the historical allowlist first,
+/// then (widened profile only) the multi-subsystem allowlist.
+fn decode_invoke(ctx: &DecodeCtx<'_>, at: usize, opcode: u8, index: u16) -> DResult<Decoded> {
+    let code = ctx.code;
+    let cp = ctx.cp;
+    let wide = ctx.profile == WidenProfile::Wide;
+    let (class, name, descriptor) = cp.method_ref(index)?;
+    let mut expected_count = None;
+    let insn = match resolve_host_call(class, name, descriptor) {
+        HostResolution::Kind(kind) => {
+            let sig = kind.signature();
+            expected_count = Some(sig.params.len() + usize::from(sig.receiver.is_some()));
+            Insn::Invoke(kind)
+        }
+        HostResolution::Forbidden => {
+            return Err(verr(VmError::ForbiddenHostClass {
+                offset: at,
+                class: class.to_string(),
+            }))
+        }
+        other => {
+            // A widened method may also call the multi-subsystem surface.
+            let widened = if wide {
+                match resolve_mod_host_call(class, name, descriptor) {
+                    ModHostResolution::Kind(kind) => {
+                        let sig = kind.signature();
+                        if sig.receiver.is_some() == (opcode == 0xB8) {
+                            // `invokestatic` has no receiver and an
+                            // instance opcode must have one.
+                            return Err(verr(VmError::HostSignatureMismatch {
+                                offset: at,
+                                class: class.to_string(),
+                                method: name.to_string(),
+                                descriptor: descriptor.to_string(),
+                            }));
+                        }
+                        expected_count = Some(sig.elem_pops());
+                        Some(Insn::InvokeMod(kind))
+                    }
+                    ModHostResolution::Forbidden => {
+                        return Err(verr(VmError::ForbiddenHostClass {
+                            offset: at,
+                            class: class.to_string(),
+                        }))
+                    }
+                    ModHostResolution::SignatureMismatch | ModHostResolution::Unknown => None,
+                }
+            } else {
+                None
+            };
+            match widened {
+                Some(insn) => insn,
+                None => match other {
+                    HostResolution::SignatureMismatch => {
+                        return Err(verr(VmError::HostSignatureMismatch {
+                            offset: at,
+                            class: class.to_string(),
+                            method: name.to_string(),
+                            descriptor: descriptor.to_string(),
+                        }))
+                    }
+                    _ => {
+                        return Err(verr(VmError::UnknownHostCall {
+                            offset: at,
+                            class: class.to_string(),
+                            method: name.to_string(),
+                            descriptor: descriptor.to_string(),
+                        }))
+                    }
+                },
+            }
+        }
+    };
+    let width = if opcode == 0xB9 {
+        // invokeinterface operands: indexbyte1 indexbyte2 count 0 —
+        // indexes 0,1 are the u2 index above.
+        let count = operand_u1_at(code, at, 2)?;
+        let zero = operand_u1_at(code, at, 3)?;
+        let expected = expected_count.unwrap_or(0);
+        if usize::from(count) != expected || zero != 0 {
+            return Err(verr(VmError::BadInterfaceCount {
+                offset: at,
+                count,
+                expected,
+            }));
+        }
+        5
+    } else {
+        3
+    };
+    Ok(Decoded { insn, width })
+}
+
+/// Resolve one `getfield`/`putfield`/`getstatic`/`putstatic` operand.
+///
+/// The only field a verified method may touch is one declared by the
+/// class being verified, with a scalar descriptor. That is the whole
+/// security gate: `net/minecraft/*`, `java/*`, loader API classes, and
+/// other mods' classes can never be named, because their owner is not
+/// this class.
+fn decode_field(ctx: &DecodeCtx<'_>, at: usize, opcode: u8, index: u16) -> DResult<Decoded> {
+    let (class, name, descriptor) = ctx.cp.field_ref(index)?;
+    let value_type = if class == ctx.own_class {
+        WideType::from_scalar_field_descriptor(descriptor)
+    } else {
+        None
+    };
+    let Some(value_type) = value_type else {
+        return Err(verr(VmError::ForbiddenFieldAccess {
+            offset: at,
+            class: class.to_string(),
+            field: name.to_string(),
+        }));
+    };
+    let field = ModFieldRef {
+        class: class.to_string(),
+        name: name.to_string(),
+        descriptor: descriptor.to_string(),
+        value_type,
+    };
+    let insn = match opcode {
+        0xB2 => Insn::GetStatic(field),
+        0xB3 => Insn::PutStatic(field),
+        0xB4 => Insn::GetField(field),
+        _ => Insn::PutField(field),
+    };
+    Ok(Decoded { insn, width: 3 })
+}
+
 /// Two-pass decode: pass 1 knows only byte offsets (the instruction
 /// boundary map is still being built), so branch operands are recorded
-/// as raw byte targets in `branches` and resolved in pass 2. Operand
+/// as raw byte targets in `ctx.branches` and resolved in pass 2. Operand
 /// *bounds* (`in-range` + on a code offset) are checked in pass 2.
-fn decode_insn(
-    code: &[u8],
-    offset: usize,
-    cp: &ConstantPool,
-    branches: &mut Vec<(usize, usize)>,
-) -> DResult<Decoded> {
+///
+/// # Historical opcode debt (narrow profile only)
+///
+/// The original narrow table decoded `0x85` as `i2f`, `0x86` as `f2i`,
+/// `0x94` as `fcmpl`, and `0x95` as `fcmpg`. JVMS §6.5 numbers those
+/// `i2l`, `i2f`, `lcmp`, and `fcmpl` respectively. The narrow profile
+/// keeps the historical reading byte-for-byte (existing callers and
+/// pinned tests depend on it); the widened profile decodes the JVMS
+/// meaning. `verify_subset_method` therefore cannot be silently widened —
+/// a caller that wants correct conversions asks for `verify_wide_method`.
+fn decode_insn(ctx: &mut DecodeCtx<'_>, offset: usize) -> DResult<Decoded> {
+    let code = ctx.code;
+    let cp = ctx.cp;
+    let profile = ctx.profile;
+    let wide = profile == WidenProfile::Wide;
     let opcode = code[offset];
     let at = offset;
+    if !wide && is_wide_opcode(opcode) {
+        return Err(verr(VmError::DisallowedOpcode { offset: at, opcode }));
+    }
     let operand_u1 = |i: usize| -> DResult<u8> { operand_u1_at(code, at, i) };
     let operand_u2 = || -> DResult<u16> {
         let hi = operand_u1(0)?;
@@ -1893,12 +3867,32 @@ fn decode_insn(
             insn: Insn::Nop,
             width: 1,
         },
+        0x01 => Decoded {
+            insn: Insn::AConstNull,
+            width: 1,
+        },
         0x02..=0x08 => Decoded {
             insn: Insn::IConst(i32::from(opcode) - 3),
             width: 1,
         },
+        0x09 => Decoded {
+            insn: Insn::Ldc2(Ldc2Const::Long(0)),
+            width: 1,
+        },
+        0x0A => Decoded {
+            insn: Insn::Ldc2(Ldc2Const::Long(1)),
+            width: 1,
+        },
         0x0B..=0x0D => Decoded {
             insn: Insn::FConst(f32::from(opcode - 0x0B)),
+            width: 1,
+        },
+        0x0E => Decoded {
+            insn: Insn::Ldc2(Ldc2Const::Double(0.0)),
+            width: 1,
+        },
+        0x0F => Decoded {
+            insn: Insn::Ldc2(Ldc2Const::Double(1.0)),
             width: 1,
         },
         0x10 => Decoded {
@@ -1911,27 +3905,39 @@ fn decode_insn(
         },
         0x12 => {
             let index = u16::from(operand_u1(0)?);
-            let insn = match cp.entry(index, "ldc constant")? {
-                CpEntry::Integer(v) => Insn::Ldc(LdcConst::Int(*v)),
-                CpEntry::Float(v) => Insn::Ldc(LdcConst::Float(*v)),
-                CpEntry::String { utf8_index } => Insn::Ldc(LdcConst::Str(
-                    cp.utf8(*utf8_index, "ldc string")?.to_string(),
-                )),
-                _ => {
-                    return Err(verr(VmError::BadConstantKind {
-                        offset: at,
-                        ctx: "ldc (only int/float/string constants load)",
-                    }))
-                }
-            };
-            Decoded { insn, width: 2 }
+            Decoded {
+                insn: decode_ldc(cp, at, index)?,
+                width: 2,
+            }
+        }
+        0x13 => {
+            let index = operand_u2()?;
+            Decoded {
+                insn: decode_ldc(cp, at, index)?,
+                width: 3,
+            }
+        }
+        0x14 => {
+            let index = operand_u2()?;
+            Decoded {
+                insn: Insn::Ldc2(cp_ldc2(cp, at, index)?),
+                width: 3,
+            }
         }
         0x15 => Decoded {
             insn: Insn::ILoad(usize::from(operand_u1(0)?)),
             width: 2,
         },
+        0x16 => Decoded {
+            insn: Insn::LLoad(usize::from(operand_u1(0)?)),
+            width: 2,
+        },
         0x17 => Decoded {
             insn: Insn::FLoad(usize::from(operand_u1(0)?)),
+            width: 2,
+        },
+        0x18 => Decoded {
+            insn: Insn::DLoad(usize::from(operand_u1(0)?)),
             width: 2,
         },
         0x19 => Decoded {
@@ -1942,8 +3948,16 @@ fn decode_insn(
             insn: Insn::ILoad(usize::from(opcode) - 0x1A),
             width: 1,
         },
+        0x1E..=0x21 => Decoded {
+            insn: Insn::LLoad(usize::from(opcode) - 0x1E),
+            width: 1,
+        },
         0x22..=0x25 => Decoded {
             insn: Insn::FLoad(usize::from(opcode) - 0x22),
+            width: 1,
+        },
+        0x26..=0x29 => Decoded {
+            insn: Insn::DLoad(usize::from(opcode) - 0x26),
             width: 1,
         },
         0x2A..=0x2D => Decoded {
@@ -1954,8 +3968,16 @@ fn decode_insn(
             insn: Insn::IStore(usize::from(operand_u1(0)?)),
             width: 2,
         },
+        0x37 => Decoded {
+            insn: Insn::LStore(usize::from(operand_u1(0)?)),
+            width: 2,
+        },
         0x38 => Decoded {
             insn: Insn::FStore(usize::from(operand_u1(0)?)),
+            width: 2,
+        },
+        0x39 => Decoded {
+            insn: Insn::DStore(usize::from(operand_u1(0)?)),
             width: 2,
         },
         0x3A => Decoded {
@@ -1966,8 +3988,16 @@ fn decode_insn(
             insn: Insn::IStore(usize::from(opcode) - 0x3B),
             width: 1,
         },
+        0x3F..=0x42 => Decoded {
+            insn: Insn::LStore(usize::from(opcode) - 0x3F),
+            width: 1,
+        },
         0x43..=0x46 => Decoded {
             insn: Insn::FStore(usize::from(opcode) - 0x43),
+            width: 1,
+        },
+        0x47..=0x4A => Decoded {
+            insn: Insn::DStore(usize::from(opcode) - 0x47),
             width: 1,
         },
         0x4B..=0x4E => Decoded {
@@ -1978,8 +4008,16 @@ fn decode_insn(
             insn: Insn::Pop,
             width: 1,
         },
+        0x58 => Decoded {
+            insn: Insn::Pop2,
+            width: 1,
+        },
         0x59 => Decoded {
             insn: Insn::Dup,
+            width: 1,
+        },
+        0x5C => Decoded {
+            insn: Insn::Dup2,
             width: 1,
         },
         0x5F => Decoded {
@@ -1990,24 +4028,116 @@ fn decode_insn(
             insn: Insn::IAdd,
             width: 1,
         },
+        0x61 => Decoded {
+            insn: Insn::LAdd,
+            width: 1,
+        },
+        0x62 => Decoded {
+            insn: Insn::FAdd,
+            width: 1,
+        },
+        0x63 => Decoded {
+            insn: Insn::DAdd,
+            width: 1,
+        },
         0x64 => Decoded {
             insn: Insn::ISub,
+            width: 1,
+        },
+        0x65 => Decoded {
+            insn: Insn::LSub,
+            width: 1,
+        },
+        0x66 => Decoded {
+            insn: Insn::FSub,
+            width: 1,
+        },
+        0x67 => Decoded {
+            insn: Insn::DSub,
             width: 1,
         },
         0x68 => Decoded {
             insn: Insn::IMul,
             width: 1,
         },
+        0x69 => Decoded {
+            insn: Insn::LMul,
+            width: 1,
+        },
+        0x6A => Decoded {
+            insn: Insn::FMul,
+            width: 1,
+        },
+        0x6B => Decoded {
+            insn: Insn::DMul,
+            width: 1,
+        },
         0x6C => Decoded {
             insn: Insn::IDiv,
+            width: 1,
+        },
+        0x6D => Decoded {
+            insn: Insn::LDiv,
+            width: 1,
+        },
+        0x6E => Decoded {
+            insn: Insn::FDiv,
+            width: 1,
+        },
+        0x6F => Decoded {
+            insn: Insn::DDiv,
             width: 1,
         },
         0x70 => Decoded {
             insn: Insn::IRem,
             width: 1,
         },
+        0x71 => Decoded {
+            insn: Insn::LRem,
+            width: 1,
+        },
+        0x73 => Decoded {
+            insn: Insn::DRem,
+            width: 1,
+        },
         0x74 => Decoded {
             insn: Insn::INeg,
+            width: 1,
+        },
+        0x75 => Decoded {
+            insn: Insn::LNeg,
+            width: 1,
+        },
+        0x76 => Decoded {
+            insn: Insn::FNeg,
+            width: 1,
+        },
+        0x77 => Decoded {
+            insn: Insn::DNeg,
+            width: 1,
+        },
+        0x79 => Decoded {
+            insn: Insn::LShl,
+            width: 1,
+        },
+        0x7B => Decoded {
+            insn: Insn::LShr,
+            width: 1,
+        },
+        0x7D => Decoded {
+            insn: Insn::LUShr,
+            width: 1,
+        },
+        0x7F => Decoded {
+            insn: Insn::LAnd,
+            width: 1,
+        },
+        0x81 => Decoded {
+            insn: Insn::LOr,
+            width: 1,
+        },
+        0x83 => Decoded {
+            insn: Insn::LXor,
             width: 1,
         },
         0x84 => {
@@ -2018,52 +4148,92 @@ fn decode_insn(
                 width: 3,
             }
         }
-        0x62 => Decoded {
-            insn: Insn::FAdd,
-            width: 1,
-        },
-        0x66 => Decoded {
-            insn: Insn::FSub,
-            width: 1,
-        },
-        0x6A => Decoded {
-            insn: Insn::FMul,
-            width: 1,
-        },
-        0x6E => Decoded {
-            insn: Insn::FDiv,
-            width: 1,
-        },
-        0x76 => Decoded {
-            insn: Insn::FNeg,
-            width: 1,
-        },
+        // 0x85/0x86: historical narrow reading is `i2f`/`f2i`; the JVMS
+        // reading is `i2l`/`i2f`. See the decoder doc comment.
         0x85 => Decoded {
-            insn: Insn::I2F,
+            insn: if wide { Insn::I2L } else { Insn::I2F },
             width: 1,
         },
         0x86 => Decoded {
+            insn: if wide { Insn::I2F } else { Insn::F2I },
+            width: 1,
+        },
+        0x87 => Decoded {
+            insn: Insn::I2D,
+            width: 1,
+        },
+        0x88 => Decoded {
+            insn: Insn::L2I,
+            width: 1,
+        },
+        0x89 => Decoded {
+            insn: Insn::L2F,
+            width: 1,
+        },
+        0x8A => Decoded {
+            insn: Insn::L2D,
+            width: 1,
+        },
+        0x8B => Decoded {
             insn: Insn::F2I,
             width: 1,
         },
+        0x8C => Decoded {
+            insn: Insn::F2L,
+            width: 1,
+        },
+        0x8D => Decoded {
+            insn: Insn::F2D,
+            width: 1,
+        },
+        0x8E => Decoded {
+            insn: Insn::D2I,
+            width: 1,
+        },
+        0x8F => Decoded {
+            insn: Insn::D2L,
+            width: 1,
+        },
+        0x90 => Decoded {
+            insn: Insn::D2F,
+            width: 1,
+        },
+        // 0x94/0x95: historical narrow reading is `fcmpl`/`fcmpg`; the
+        // JVMS reading is `lcmp`/`fcmpl`. See the decoder doc comment.
         0x94 => Decoded {
-            insn: Insn::FCmpL,
+            insn: if wide { Insn::LCmp } else { Insn::FCmpL },
             width: 1,
         },
         0x95 => Decoded {
+            insn: if wide { Insn::FCmpL } else { Insn::FCmpG },
+            width: 1,
+        },
+        0x96 => Decoded {
             insn: Insn::FCmpG,
             width: 1,
         },
-        0x99..=0x9E | 0x9F..=0xA4 | 0xA7 => {
+        0x97 => Decoded {
+            insn: Insn::DCmpL,
+            width: 1,
+        },
+        0x98 => Decoded {
+            insn: Insn::DCmpG,
+            width: 1,
+        },
+        0x99..=0x9E | 0x9F..=0xA4 | 0xA5 | 0xA6 | 0xA7 => {
             let delta = operand_s2()?;
             let target = at as i64 + i64::from(delta);
             if !(0..code.len() as i64).contains(&target) {
                 return Err(verr(VmError::BadBranchTarget { offset: at, target }));
             }
-            branches.push((at, target as usize));
+            ctx.branches.push(BranchRef {
+                at,
+                target: target as usize,
+                slot: BranchSlot::Only,
+            });
             let op = match opcode {
-                0x99 | 0x9F => CmpOp::Eq,
-                0x9A | 0xA0 => CmpOp::Ne,
+                0x99 | 0x9F | 0xA5 => CmpOp::Eq,
+                0x9A | 0xA0 | 0xA6 => CmpOp::Ne,
                 0x9B | 0xA1 => CmpOp::Lt,
                 0x9C | 0xA2 => CmpOp::Ge,
                 0x9D | 0xA3 => CmpOp::Gt,
@@ -2078,72 +4248,166 @@ fn decode_insn(
                     op,
                     target: usize::MAX,
                 },
+                0xA5 | 0xA6 => Insn::IfACmp {
+                    op,
+                    target: usize::MAX,
+                },
                 _ => Insn::Goto { target: usize::MAX },
             };
             Decoded { insn, width: 3 }
         }
+        0xC6 | 0xC7 => {
+            let delta = operand_s2()?;
+            let target = at as i64 + i64::from(delta);
+            if !(0..code.len() as i64).contains(&target) {
+                return Err(verr(VmError::BadBranchTarget { offset: at, target }));
+            }
+            ctx.branches.push(BranchRef {
+                at,
+                target: target as usize,
+                slot: BranchSlot::Only,
+            });
+            Decoded {
+                insn: Insn::IfNull {
+                    target: usize::MAX,
+                    non_null: opcode == 0xC7,
+                },
+                width: 3,
+            }
+        }
+        0xAA => {
+            let mut pos = skip_switch_padding(code, at)?;
+            let default = read_s4(code, at, pos)?;
+            pos += 4;
+            let low = read_s4(code, at, pos)?;
+            pos += 4;
+            let high = read_s4(code, at, pos)?;
+            pos += 4;
+            if high < low {
+                return Err(verr(VmError::MalformedSwitch { offset: at }));
+            }
+            let count = i64::from(high) - i64::from(low) + 1;
+            if count <= 0 || count > MAX_CODE_LENGTH as i64 {
+                return Err(verr(VmError::MalformedSwitch { offset: at }));
+            }
+            let count = count as usize;
+            let mut targets = Vec::with_capacity(count);
+            for index in 0..count {
+                let rel = read_s4(code, at, pos)?;
+                pos += 4;
+                let target = at as i64 + i64::from(rel);
+                if !(0..code.len() as i64).contains(&target) {
+                    return Err(verr(VmError::BadBranchTarget { offset: at, target }));
+                }
+                ctx.branches.push(BranchRef {
+                    at,
+                    target: target as usize,
+                    slot: BranchSlot::TableIndex(index),
+                });
+                targets.push(usize::MAX);
+            }
+            let target = at as i64 + i64::from(default);
+            if !(0..code.len() as i64).contains(&target) {
+                return Err(verr(VmError::BadBranchTarget { offset: at, target }));
+            }
+            ctx.branches.push(BranchRef {
+                at,
+                target: target as usize,
+                slot: BranchSlot::TableDefault,
+            });
+            Decoded {
+                insn: Insn::TableSwitch {
+                    min: low,
+                    targets,
+                    default: usize::MAX,
+                },
+                width: pos - at,
+            }
+        }
+        0xAB => {
+            let mut pos = skip_switch_padding(code, at)?;
+            let default = read_s4(code, at, pos)?;
+            pos += 4;
+            let pairs = read_s4(code, at, pos)?;
+            pos += 4;
+            if pairs < 0 || i64::from(pairs) > MAX_CODE_LENGTH as i64 {
+                return Err(verr(VmError::MalformedSwitch { offset: at }));
+            }
+            let pairs = pairs as usize;
+            let mut keys: Vec<i32> = Vec::with_capacity(pairs);
+            let mut targets = Vec::with_capacity(pairs);
+            for index in 0..pairs {
+                let key = read_s4(code, at, pos)?;
+                pos += 4;
+                let rel = read_s4(code, at, pos)?;
+                pos += 4;
+                // JVMS §6.5: `match` keys are sorted ascending and unique.
+                if let Some(previous) = keys.last() {
+                    if *previous >= key {
+                        return Err(verr(VmError::MalformedSwitch { offset: at }));
+                    }
+                }
+                let target = at as i64 + i64::from(rel);
+                if !(0..code.len() as i64).contains(&target) {
+                    return Err(verr(VmError::BadBranchTarget { offset: at, target }));
+                }
+                keys.push(key);
+                ctx.branches.push(BranchRef {
+                    at,
+                    target: target as usize,
+                    slot: BranchSlot::LookupIndex(index),
+                });
+                targets.push(usize::MAX);
+            }
+            let target = at as i64 + i64::from(default);
+            if !(0..code.len() as i64).contains(&target) {
+                return Err(verr(VmError::BadBranchTarget { offset: at, target }));
+            }
+            ctx.branches.push(BranchRef {
+                at,
+                target: target as usize,
+                slot: BranchSlot::LookupDefault,
+            });
+            Decoded {
+                insn: Insn::LookupSwitch {
+                    keys,
+                    targets,
+                    default: usize::MAX,
+                },
+                width: pos - at,
+            }
+        }
         0xAC => Decoded {
             insn: Insn::IReturn,
+            width: 1,
+        },
+        0xAD => Decoded {
+            insn: Insn::LReturn,
             width: 1,
         },
         0xAE => Decoded {
             insn: Insn::FReturn,
             width: 1,
         },
+        0xAF => Decoded {
+            insn: Insn::DReturn,
+            width: 1,
+        },
+        0xB0 => Decoded {
+            insn: Insn::AReturn,
+            width: 1,
+        },
         0xB1 => Decoded {
             insn: Insn::Return,
             width: 1,
         },
+        0xB2 | 0xB3 | 0xB4 | 0xB5 => {
+            let index = operand_u2()?;
+            decode_field(ctx, at, opcode, index)?
+        }
         0xB6 | 0xB8 | 0xB9 => {
             let index = operand_u2()?;
-            let (class, name, descriptor) = cp.method_ref(index)?;
-            match resolve_host_call(class, name, descriptor) {
-                HostResolution::Forbidden => {
-                    return Err(verr(VmError::ForbiddenHostClass {
-                        offset: at,
-                        class: class.to_string(),
-                    }))
-                }
-                HostResolution::SignatureMismatch => {
-                    return Err(verr(VmError::HostSignatureMismatch {
-                        offset: at,
-                        class: class.to_string(),
-                        method: name.to_string(),
-                        descriptor: descriptor.to_string(),
-                    }))
-                }
-                HostResolution::Unknown => {
-                    return Err(verr(VmError::UnknownHostCall {
-                        offset: at,
-                        class: class.to_string(),
-                        method: name.to_string(),
-                        descriptor: descriptor.to_string(),
-                    }))
-                }
-                HostResolution::Kind(kind) => {
-                    let width = if opcode == 0xB9 {
-                        // invokeinterface operands: indexbyte1 indexbyte2
-                        // count 0 — indexes 0,1 are the u2 index above.
-                        let count = operand_u1(2)?;
-                        let zero = operand_u1(3)?;
-                        let expected = kind.signature().params.len() + 1;
-                        if usize::from(count) != expected || zero != 0 {
-                            return Err(verr(VmError::BadInterfaceCount {
-                                offset: at,
-                                count,
-                                expected,
-                            }));
-                        }
-                        5
-                    } else {
-                        3
-                    };
-                    Decoded {
-                        insn: Insn::Invoke(kind),
-                        width,
-                    }
-                }
-            }
+            decode_invoke(ctx, at, opcode, index)?
         }
         other => {
             return Err(verr(VmError::DisallowedOpcode {
@@ -2152,6 +4416,35 @@ fn decode_insn(
             }))
         }
     })
+}
+
+/// Decode one `ldc`/`ldc_w` constant (int, float, or string).
+fn decode_ldc(cp: &ConstantPool, at: usize, index: u16) -> DResult<Insn> {
+    Ok(match cp.entry(index, "ldc constant")? {
+        CpEntry::Integer(v) => Insn::Ldc(LdcConst::Int(*v)),
+        CpEntry::Float(v) => Insn::Ldc(LdcConst::Float(*v)),
+        CpEntry::String { utf8_index } => {
+            Insn::Ldc(LdcConst::Str(cp.utf8(*utf8_index, "ldc string")?.to_string()))
+        }
+        _ => {
+            return Err(verr(VmError::BadConstantKind {
+                offset: at,
+                ctx: "ldc (only int/float/string constants load)",
+            }))
+        }
+    })
+}
+
+/// Decode one `ldc2_w` constant (`CONSTANT_Long`/`CONSTANT_Double`).
+fn cp_ldc2(cp: &ConstantPool, at: usize, index: u16) -> DResult<Ldc2Const> {
+    match cp.entry(index, "ldc2_w constant")? {
+        CpEntry::Long(v) => Ok(Ldc2Const::Long(*v)),
+        CpEntry::Double(v) => Ok(Ldc2Const::Double(*v)),
+        _ => Err(verr(VmError::BadConstantKind {
+            offset: at,
+            ctx: "ldc2_w (only long/double constants load)",
+        })),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2512,8 +4805,2497 @@ pub fn execute_verified_method(
                     instructions_executed: executed,
                 });
             }
+            // Every instruction the widened profile adds is rejected here
+            // rather than reinterpreted: a `VerifiedMethod` produced by
+            // `verify_wide_method` must be run on the widened executor, and
+            // guessing a category-1 meaning would be a silent miscompile.
+            Insn::Ldc2(_)
+            | Insn::AConstNull
+            | Insn::LLoad(_)
+            | Insn::DLoad(_)
+            | Insn::LStore(_)
+            | Insn::DStore(_)
+            | Insn::Pop2
+            | Insn::Dup2
+            | Insn::LAdd
+            | Insn::LSub
+            | Insn::LMul
+            | Insn::LDiv
+            | Insn::LRem
+            | Insn::LNeg
+            | Insn::LShl
+            | Insn::LShr
+            | Insn::LUShr
+            | Insn::LAnd
+            | Insn::LOr
+            | Insn::LXor
+            | Insn::DAdd
+            | Insn::DSub
+            | Insn::DMul
+            | Insn::DDiv
+            | Insn::DRem
+            | Insn::DNeg
+            | Insn::I2L
+            | Insn::I2D
+            | Insn::L2I
+            | Insn::L2F
+            | Insn::L2D
+            | Insn::F2L
+            | Insn::F2D
+            | Insn::D2I
+            | Insn::D2L
+            | Insn::D2F
+            | Insn::LCmp
+            | Insn::DCmpL
+            | Insn::DCmpG
+            | Insn::IfACmp { .. }
+            | Insn::IfNull { .. }
+            | Insn::TableSwitch { .. }
+            | Insn::LookupSwitch { .. }
+            | Insn::GetField(_)
+            | Insn::PutField(_)
+            | Insn::GetStatic(_)
+            | Insn::PutStatic(_)
+            | Insn::InvokeMod(_)
+            | Insn::LReturn
+            | Insn::DReturn
+            | Insn::AReturn => {
+                return Err(VmError::TypeMismatch(
+                    "widened-only instruction requires execute_verified_wide_method",
+                ))
+            }
         }
         pc = next;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Widened execution
+// ---------------------------------------------------------------------------
+
+/// The result of one widened bounded method execution.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WideVmResult {
+    /// `Some` for the value-returning `*return` forms, `None` for `return`.
+    pub return_value: Option<WideValue>,
+    /// Instructions executed before the method returned (or the fuel
+    /// counter reached when [`VmError::OutOfFuel`] was raised).
+    pub instructions_executed: u32,
+}
+
+/// Run a [`VerifiedMethod`] produced by [`verify_wide_method`] on the
+/// category-1/2 interpreter.
+///
+/// Semantics are the JVMS §6.5 ones, exactly: `long`/`double` locals and
+/// operands occupy two JVMS slots (`lload`/`dload` read slots `i` and
+/// `i+1`, and the high half stays unreadable — reading it is an
+/// uninitialized-local error, never a fabricated value), integer
+/// arithmetic wraps (`ladd`/`lsub`/`lmul`/`lneg`, and `i64::MIN / -1`
+/// wraps back to `i64::MIN`), divide/remainder by zero is
+/// [`VmError::ArithmeticDivByZero`], `lshl`/`lshr` mask the shift
+/// distance to six bits, `l2i` truncates to the low 32 bits, `f2l`/`d2i`/
+/// `d2l`/`f2i` saturate and map NaN to zero, `lcmp` pushes
+/// `-1`/`0`/`1`, and `dcmpl`/`dcmpg` implement the JVMS NaN polarity.
+///
+/// `args` seed consecutive JVMS local slots (`WideValue::Long`/
+/// `WideValue::Double` occupy two, JVMS §2.6.1), so a `(JI)J` method takes
+/// `[WideValue::Long(..), WideValue::Int(..)]` and reads the int from slot
+/// 2. `tableswitch`/`lookupswitch` dispatch on the popped key with the
+/// verified default target; `getfield`/`putfield`/`getstatic`/
+/// `putstatic` reach only mod-owned fields through
+/// [`WideSubsetVmHost::get_mod_field_wide`]/[`WideSubsetVmHost::set_mod_field_wide`];
+/// allowlisted host calls reach the outside world only through the host
+/// bridge, with argument and result kinds re-checked here.
+pub fn execute_verified_wide_method(
+    method: &VerifiedMethod,
+    args: &[WideValue],
+    host: &mut dyn WideSubsetVmHost,
+    fuel: u32,
+) -> Result<WideVmResult, VmError> {
+    let mut locals: Vec<Option<WideValue>> = vec![None; method.max_locals];
+    // Arguments seed consecutive JVMS slots: a `long`/`double` parameter
+    // occupies two (JVMS §2.6.1), so the next parameter starts two slots
+    // later and the high half stays unreadable.
+    let mut slot = 0usize;
+    for arg in args {
+        let cell = locals
+            .get_mut(slot)
+            .ok_or(VmError::LocalIndexOutOfBounds { index: slot })?;
+        *cell = Some(arg.clone());
+        slot += arg.ty().slot_width();
+    }
+    let mut stack: Vec<WideValue> = Vec::with_capacity(method.max_stack.min(16));
+    let mut slots = 0usize;
+    let mut pc = 0usize;
+    let mut executed = 0u32;
+
+    macro_rules! pop {
+        () => {
+            match stack.pop() {
+                Some(value) => {
+                    slots = slots.saturating_sub(value.ty().slot_width());
+                    value
+                }
+                None => return Err(VmError::StackUnderflow),
+            }
+        };
+    }
+    macro_rules! pop_int {
+        () => {
+            match pop!() {
+                WideValue::Int(v) => v,
+                _ => return Err(VmError::TypeMismatch("expected Int operand")),
+            }
+        };
+    }
+    macro_rules! pop_long {
+        () => {
+            match pop!() {
+                WideValue::Long(v) => v,
+                _ => return Err(VmError::TypeMismatch("expected Long operand")),
+            }
+        };
+    }
+    macro_rules! pop_float {
+        () => {
+            match pop!() {
+                WideValue::Float(v) => v,
+                _ => return Err(VmError::TypeMismatch("expected Float operand")),
+            }
+        };
+    }
+    macro_rules! pop_double {
+        () => {
+            match pop!() {
+                WideValue::Double(v) => v,
+                _ => return Err(VmError::TypeMismatch("expected Double operand")),
+            }
+        };
+    }
+    macro_rules! push {
+        ($v:expr) => {{
+            let value = $v;
+            slots += value.ty().slot_width();
+            if slots > method.max_stack {
+                return Err(VmError::VerifyStackOverflow { offset: 0 });
+            }
+            stack.push(value);
+        }};
+    }
+    macro_rules! load {
+        ($slot:expr) => {
+            match locals.get($slot) {
+                Some(Some(v)) => v.clone(),
+                Some(None) => return Err(VmError::TypeMismatch("uninitialized local")),
+                None => return Err(VmError::LocalIndexOutOfBounds { index: $slot }),
+            }
+        };
+    }
+    macro_rules! store {
+        ($slot:expr, $v:expr) => {
+            match locals.get_mut($slot) {
+                Some(cell) => *cell = Some($v),
+                None => return Err(VmError::LocalIndexOutOfBounds { index: $slot }),
+            }
+        };
+    }
+
+    loop {
+        if executed >= fuel {
+            return Err(VmError::OutOfFuel);
+        }
+        let insn = method
+            .insns
+            .get(pc)
+            .ok_or(VmError::Malformed("pc out of bounds"))?;
+        executed += 1;
+        let mut next = pc + 1;
+        match insn {
+            Insn::Nop => {}
+            Insn::IConst(v) => push!(WideValue::Int(*v)),
+            Insn::FConst(v) => push!(WideValue::Float(*v)),
+            Insn::AConstNull => push!(WideValue::Ref(0)),
+            Insn::Ldc(c) => push!(match c {
+                LdcConst::Int(v) => WideValue::Int(*v),
+                LdcConst::Float(v) => WideValue::Float(*v),
+                LdcConst::Str(s) => WideValue::Str(s.clone()),
+            }),
+            Insn::Ldc2(c) => push!(match c {
+                Ldc2Const::Long(v) => WideValue::Long(*v),
+                Ldc2Const::Double(v) => WideValue::Double(*v),
+            }),
+            Insn::ILoad(slot) => {
+                let v = load!(*slot);
+                if v.ty() != WideType::Int {
+                    return Err(VmError::TypeMismatch("iload on non-Int local"));
+                }
+                push!(v);
+            }
+            Insn::FLoad(slot) => {
+                let v = load!(*slot);
+                if v.ty() != WideType::Float {
+                    return Err(VmError::TypeMismatch("fload on non-Float local"));
+                }
+                push!(v);
+            }
+            Insn::ALoad(slot) => {
+                let v = load!(*slot);
+                if !v.is_ref_kind() {
+                    return Err(VmError::TypeMismatch("aload on non-reference local"));
+                }
+                push!(v);
+            }
+            Insn::LLoad(slot) => {
+                let v = load!(*slot);
+                if v.ty() != WideType::Long {
+                    return Err(VmError::TypeMismatch("lload on non-Long local"));
+                }
+                push!(v);
+            }
+            Insn::DLoad(slot) => {
+                let v = load!(*slot);
+                if v.ty() != WideType::Double {
+                    return Err(VmError::TypeMismatch("dload on non-Double local"));
+                }
+                push!(v);
+            }
+            Insn::IStore(slot) => {
+                let v = pop!();
+                if v.ty() != WideType::Int {
+                    return Err(VmError::TypeMismatch("istore of non-Int value"));
+                }
+                store!(*slot, v);
+            }
+            Insn::FStore(slot) => {
+                let v = pop!();
+                if v.ty() != WideType::Float {
+                    return Err(VmError::TypeMismatch("fstore of non-Float value"));
+                }
+                store!(*slot, v);
+            }
+            Insn::AStore(slot) => {
+                let v = pop!();
+                if !v.is_ref_kind() {
+                    return Err(VmError::TypeMismatch("astore of non-reference value"));
+                }
+                store!(*slot, v);
+            }
+            Insn::LStore(slot) => {
+                let v = pop!();
+                if v.ty() != WideType::Long {
+                    return Err(VmError::TypeMismatch("lstore of non-Long value"));
+                }
+                store!(*slot, v);
+            }
+            Insn::DStore(slot) => {
+                let v = pop!();
+                if v.ty() != WideType::Double {
+                    return Err(VmError::TypeMismatch("dstore of non-Double value"));
+                }
+                store!(*slot, v);
+            }
+            Insn::Pop => {
+                pop!();
+            }
+            Insn::Pop2 => {
+                let top = pop!();
+                if top.ty().slot_width() == 1 {
+                    let below = pop!();
+                    if below.ty().slot_width() != 1 {
+                        return Err(VmError::TypeMismatch("pop2 form 1 needs two category-1 values"));
+                    }
+                }
+            }
+            Insn::Dup => {
+                let v = match stack.last() {
+                    Some(v) => v.clone(),
+                    None => return Err(VmError::StackUnderflow),
+                };
+                push!(v);
+            }
+            Insn::Dup2 => {
+                let top = match stack.last() {
+                    Some(v) => v.clone(),
+                    None => return Err(VmError::StackUnderflow),
+                };
+                if top.ty().slot_width() == 2 {
+                    push!(top);
+                } else {
+                    if stack.len() < 2 {
+                        return Err(VmError::StackUnderflow);
+                    }
+                    let second = match stack.get(stack.len() - 2) {
+                        Some(v) => v.clone(),
+                        None => return Err(VmError::StackUnderflow),
+                    };
+                    if second.ty().slot_width() != 1 {
+                        return Err(VmError::TypeMismatch(
+                            "dup2 form 1 needs two category-1 values",
+                        ));
+                    }
+                    push!(second);
+                    push!(top);
+                }
+            }
+            Insn::Swap => {
+                if stack.len() < 2 {
+                    return Err(VmError::StackUnderflow);
+                }
+                let n = stack.len();
+                stack.swap(n - 1, n - 2);
+            }
+            Insn::IAdd => {
+                let b = pop_int!();
+                let a = pop_int!();
+                push!(WideValue::Int(a.wrapping_add(b)));
+            }
+            Insn::ISub => {
+                let b = pop_int!();
+                let a = pop_int!();
+                push!(WideValue::Int(a.wrapping_sub(b)));
+            }
+            Insn::IMul => {
+                let b = pop_int!();
+                let a = pop_int!();
+                push!(WideValue::Int(a.wrapping_mul(b)));
+            }
+            Insn::IDiv => {
+                let b = pop_int!();
+                let a = pop_int!();
+                if b == 0 {
+                    return Err(VmError::ArithmeticDivByZero);
+                }
+                push!(WideValue::Int(a.wrapping_div(b)));
+            }
+            Insn::IRem => {
+                let b = pop_int!();
+                let a = pop_int!();
+                if b == 0 {
+                    return Err(VmError::ArithmeticDivByZero);
+                }
+                push!(WideValue::Int(a.wrapping_rem(b)));
+            }
+            Insn::INeg => {
+                let a = pop_int!();
+                push!(WideValue::Int(a.wrapping_neg()));
+            }
+            Insn::LAdd => {
+                let b = pop_long!();
+                let a = pop_long!();
+                push!(WideValue::Long(a.wrapping_add(b)));
+            }
+            Insn::LSub => {
+                let b = pop_long!();
+                let a = pop_long!();
+                push!(WideValue::Long(a.wrapping_sub(b)));
+            }
+            Insn::LMul => {
+                let b = pop_long!();
+                let a = pop_long!();
+                push!(WideValue::Long(a.wrapping_mul(b)));
+            }
+            Insn::LDiv => {
+                let b = pop_long!();
+                let a = pop_long!();
+                if b == 0 {
+                    return Err(VmError::ArithmeticDivByZero);
+                }
+                push!(WideValue::Long(a.wrapping_div(b)));
+            }
+            Insn::LRem => {
+                let b = pop_long!();
+                let a = pop_long!();
+                if b == 0 {
+                    return Err(VmError::ArithmeticDivByZero);
+                }
+                push!(WideValue::Long(a.wrapping_rem(b)));
+            }
+            Insn::LNeg => {
+                let a = pop_long!();
+                push!(WideValue::Long(a.wrapping_neg()));
+            }
+            Insn::LShl => {
+                let b = pop_int!();
+                let a = pop_long!();
+                push!(WideValue::Long(a.wrapping_shl(b as u32)));
+            }
+            Insn::LShr => {
+                let b = pop_int!();
+                let a = pop_long!();
+                push!(WideValue::Long(a.wrapping_shr(b as u32)));
+            }
+            Insn::LUShr => {
+                let b = pop_int!();
+                let a = pop_long!();
+                let shifted = (a as u64).wrapping_shr(b as u32);
+                push!(WideValue::Long(shifted as i64));
+            }
+            Insn::LAnd => {
+                let b = pop_long!();
+                let a = pop_long!();
+                push!(WideValue::Long(a & b));
+            }
+            Insn::LOr => {
+                let b = pop_long!();
+                let a = pop_long!();
+                push!(WideValue::Long(a | b));
+            }
+            Insn::LXor => {
+                let b = pop_long!();
+                let a = pop_long!();
+                push!(WideValue::Long(a ^ b));
+            }
+            Insn::IInc { slot, delta } => {
+                let cell = locals
+                    .get_mut(*slot)
+                    .ok_or(VmError::LocalIndexOutOfBounds { index: *slot })?;
+                match cell {
+                    Some(WideValue::Int(v)) => *v = v.wrapping_add(*delta),
+                    _ => return Err(VmError::TypeMismatch("iinc on non-Int local")),
+                }
+            }
+            Insn::FAdd => {
+                let b = pop_float!();
+                let a = pop_float!();
+                push!(WideValue::Float(a + b));
+            }
+            Insn::FSub => {
+                let b = pop_float!();
+                let a = pop_float!();
+                push!(WideValue::Float(a - b));
+            }
+            Insn::FMul => {
+                let b = pop_float!();
+                let a = pop_float!();
+                push!(WideValue::Float(a * b));
+            }
+            Insn::FDiv => {
+                let b = pop_float!();
+                let a = pop_float!();
+                push!(WideValue::Float(a / b));
+            }
+            Insn::FNeg => {
+                let a = pop_float!();
+                push!(WideValue::Float(-a));
+            }
+            Insn::DAdd => {
+                let b = pop_double!();
+                let a = pop_double!();
+                push!(WideValue::Double(a + b));
+            }
+            Insn::DSub => {
+                let b = pop_double!();
+                let a = pop_double!();
+                push!(WideValue::Double(a - b));
+            }
+            Insn::DMul => {
+                let b = pop_double!();
+                let a = pop_double!();
+                push!(WideValue::Double(a * b));
+            }
+            Insn::DDiv => {
+                let b = pop_double!();
+                let a = pop_double!();
+                push!(WideValue::Double(a / b));
+            }
+            Insn::DRem => {
+                let b = pop_double!();
+                let a = pop_double!();
+                // JVMS `drem` is the IEEE 754 remainder operation, which is
+                // exactly Rust's `%` for floats (fmod): NaN for a zero
+                // divisor and for any NaN operand.
+                push!(WideValue::Double(a % b));
+            }
+            Insn::DNeg => {
+                let a = pop_double!();
+                push!(WideValue::Double(-a));
+            }
+            Insn::I2L => {
+                let a = pop_int!();
+                push!(WideValue::Long(i64::from(a)));
+            }
+            Insn::I2F => {
+                let a = pop_int!();
+                push!(WideValue::Float(a as f32));
+            }
+            Insn::I2D => {
+                let a = pop_int!();
+                push!(WideValue::Double(f64::from(a)));
+            }
+            Insn::L2I => {
+                let a = pop_long!();
+                push!(WideValue::Int(a as i32));
+            }
+            Insn::L2F => {
+                let a = pop_long!();
+                push!(WideValue::Float(a as f32));
+            }
+            Insn::L2D => {
+                let a = pop_long!();
+                push!(WideValue::Double(a as f64));
+            }
+            Insn::F2I => {
+                let a = pop_float!();
+                // JVMS f2i: NaN → 0, out-of-range saturates — `as` matches.
+                push!(WideValue::Int(a as i32));
+            }
+            Insn::F2L => {
+                let a = pop_float!();
+                push!(WideValue::Long(a as i64));
+            }
+            Insn::F2D => {
+                let a = pop_float!();
+                push!(WideValue::Double(f64::from(a)));
+            }
+            Insn::D2I => {
+                let a = pop_double!();
+                push!(WideValue::Int(a as i32));
+            }
+            Insn::D2L => {
+                let a = pop_double!();
+                push!(WideValue::Long(a as i64));
+            }
+            Insn::D2F => {
+                let a = pop_double!();
+                push!(WideValue::Float(a as f32));
+            }
+            Insn::FCmpL | Insn::FCmpG => {
+                let b = pop_float!();
+                let a = pop_float!();
+                let v = if a.is_nan() || b.is_nan() {
+                    if matches!(insn, Insn::FCmpL) {
+                        -1
+                    } else {
+                        1
+                    }
+                } else if a < b {
+                    -1
+                } else if a > b {
+                    1
+                } else {
+                    0
+                };
+                push!(WideValue::Int(v));
+            }
+            Insn::DCmpL | Insn::DCmpG => {
+                let b = pop_double!();
+                let a = pop_double!();
+                let v = if a.is_nan() || b.is_nan() {
+                    if matches!(insn, Insn::DCmpL) {
+                        -1
+                    } else {
+                        1
+                    }
+                } else if a < b {
+                    -1
+                } else if a > b {
+                    1
+                } else {
+                    0
+                };
+                push!(WideValue::Int(v));
+            }
+            Insn::LCmp => {
+                let b = pop_long!();
+                let a = pop_long!();
+                let v = if a < b {
+                    -1
+                } else if a > b {
+                    1
+                } else {
+                    0
+                };
+                push!(WideValue::Int(v));
+            }
+            Insn::If { op, target } => {
+                let a = pop_int!();
+                let taken = match op {
+                    CmpOp::Eq => a == 0,
+                    CmpOp::Ne => a != 0,
+                    CmpOp::Lt => a < 0,
+                    CmpOp::Ge => a >= 0,
+                    CmpOp::Gt => a > 0,
+                    CmpOp::Le => a <= 0,
+                };
+                if taken {
+                    next = *target;
+                }
+            }
+            Insn::IfICmp { op, target } => {
+                let b = pop_int!();
+                let a = pop_int!();
+                let taken = match op {
+                    CmpOp::Eq => a == b,
+                    CmpOp::Ne => a != b,
+                    CmpOp::Lt => a < b,
+                    CmpOp::Ge => a >= b,
+                    CmpOp::Gt => a > b,
+                    CmpOp::Le => a <= b,
+                };
+                if taken {
+                    next = *target;
+                }
+            }
+            Insn::IfACmp { op, target } => {
+                let b = pop!();
+                let a = pop!();
+                if !a.is_ref_kind() || !b.is_ref_kind() {
+                    return Err(VmError::TypeMismatch("if_acmp on non-reference operand"));
+                }
+                let (a_handle, b_handle) = (handle_of(&a), handle_of(&b));
+                let (a_null, b_null) = (a_handle == 0, b_handle == 0);
+                let equal = if a_null || b_null {
+                    a_null && b_null
+                } else {
+                    match (&a, &b) {
+                        (WideValue::Ref(x), WideValue::Ref(y)) => x == y,
+                        (WideValue::Str(x), WideValue::Str(y)) => x == y,
+                        // Mixed formats are distinct references unless both
+                        // are the null handle.
+                        _ => false,
+                    }
+                };
+                let taken = match op {
+                    CmpOp::Eq => equal,
+                    _ => !equal,
+                };
+                if taken {
+                    next = *target;
+                }
+            }
+            Insn::IfNull { target, non_null } => {
+                let a = pop!();
+                if !a.is_ref_kind() {
+                    return Err(VmError::TypeMismatch("ifnull on non-reference operand"));
+                }
+                let is_null = handle_of(&a) == 0 && !matches!(a, WideValue::Str(_));
+                if is_null != *non_null {
+                    next = *target;
+                }
+            }
+            Insn::TableSwitch {
+                min,
+                targets,
+                default,
+            } => {
+                let key = pop_int!();
+                let index = i64::from(key) - i64::from(*min);
+                next = if index >= 0 && (index as usize) < targets.len() {
+                    targets[index as usize]
+                } else {
+                    *default
+                };
+            }
+            Insn::LookupSwitch {
+                keys,
+                targets,
+                default,
+            } => {
+                let key = pop_int!();
+                next = match keys.binary_search(&key) {
+                    Ok(position) => targets[position],
+                    Err(_) => *default,
+                };
+            }
+            Insn::GetField(field) => {
+                let receiver = pop!();
+                if !receiver.is_ref_kind() {
+                    return Err(VmError::TypeMismatch("getfield on non-reference receiver"));
+                }
+                let value = host.get_mod_field_wide(field)?;
+                if value.ty() != field.value_type {
+                    return Err(VmError::HostError(
+                        "mod field read returned a value of the wrong kind".into(),
+                    ));
+                }
+                push!(value);
+            }
+            Insn::PutField(field) => {
+                let value = pop!();
+                if value.ty() != field.value_type {
+                    return Err(VmError::TypeMismatch("putfield value kind"));
+                }
+                let receiver = pop!();
+                if !receiver.is_ref_kind() {
+                    return Err(VmError::TypeMismatch("putfield on non-reference receiver"));
+                }
+                host.set_mod_field_wide(field, value)?;
+            }
+            Insn::GetStatic(field) => {
+                let value = host.get_mod_field_wide(field)?;
+                if value.ty() != field.value_type {
+                    return Err(VmError::HostError(
+                        "mod field read returned a value of the wrong kind".into(),
+                    ));
+                }
+                push!(value);
+            }
+            Insn::PutStatic(field) => {
+                let value = pop!();
+                if value.ty() != field.value_type {
+                    return Err(VmError::TypeMismatch("putstatic value kind"));
+                }
+                host.set_mod_field_wide(field, value)?;
+            }
+            Insn::Invoke(kind) => {
+                let sig = kind.signature();
+                let nargs = sig.params.len() + usize::from(sig.receiver.is_some());
+                if stack.len() < nargs {
+                    return Err(VmError::StackUnderflow);
+                }
+                let popped = stack.split_off(stack.len() - nargs);
+                let mut narrow_args = Vec::with_capacity(nargs);
+                for value in &popped {
+                    slots = slots.saturating_sub(value.ty().slot_width());
+                    narrow_args.push(value.to_narrow()?);
+                }
+                let result = host.call(*kind, &narrow_args)?;
+                match (sig.result, result) {
+                    (Some(expected), Some(v)) if v.ty() == expected => push!(v.to_wide()),
+                    (Some(_), Some(_)) => {
+                        return Err(VmError::HostError(
+                            "host returned a value of the wrong kind".into(),
+                        ))
+                    }
+                    (Some(_), None) => {
+                        return Err(VmError::HostError(
+                            "host returned no value for a call that needs one".into(),
+                        ))
+                    }
+                    (None, Some(_)) => {
+                        return Err(VmError::HostError(
+                            "host returned a value for a void call".into(),
+                        ))
+                    }
+                    (None, None) => {}
+                }
+            }
+            Insn::InvokeMod(kind) => {
+                let sig = kind.signature();
+                let nargs = sig.elem_pops();
+                if stack.len() < nargs {
+                    return Err(VmError::StackUnderflow);
+                }
+                let call_args = stack.split_off(stack.len() - nargs);
+                let expected = sig.popped_types();
+                for (value, want) in call_args.iter().zip(expected.iter()) {
+                    slots = slots.saturating_sub(value.ty().slot_width());
+                    if value.ty() != *want {
+                        return Err(VmError::TypeMismatch("host call argument kind"));
+                    }
+                }
+                let result = host.call_wide(*kind, &call_args)?;
+                match (sig.result, result) {
+                    (Some(expected), Some(v)) if v.ty() == expected => push!(v),
+                    (Some(_), Some(_)) => {
+                        return Err(VmError::HostError(
+                            "host returned a value of the wrong kind".into(),
+                        ))
+                    }
+                    (Some(_), None) => {
+                        return Err(VmError::HostError(
+                            "host returned no value for a call that needs one".into(),
+                        ))
+                    }
+                    (None, Some(_)) => {
+                        return Err(VmError::HostError(
+                            "host returned a value for a void call".into(),
+                        ))
+                    }
+                    (None, None) => {}
+                }
+            }
+            Insn::Return => {
+                return Ok(WideVmResult {
+                    return_value: None,
+                    instructions_executed: executed,
+                });
+            }
+            Insn::IReturn => {
+                let v = pop!();
+                if v.ty() != WideType::Int {
+                    return Err(VmError::TypeMismatch("ireturn of non-Int value"));
+                }
+                return Ok(WideVmResult {
+                    return_value: Some(v),
+                    instructions_executed: executed,
+                });
+            }
+            Insn::FReturn => {
+                let v = pop!();
+                if v.ty() != WideType::Float {
+                    return Err(VmError::TypeMismatch("freturn of non-Float value"));
+                }
+                return Ok(WideVmResult {
+                    return_value: Some(v),
+                    instructions_executed: executed,
+                });
+            }
+            Insn::LReturn => {
+                let v = pop!();
+                if v.ty() != WideType::Long {
+                    return Err(VmError::TypeMismatch("lreturn of non-Long value"));
+                }
+                return Ok(WideVmResult {
+                    return_value: Some(v),
+                    instructions_executed: executed,
+                });
+            }
+            Insn::DReturn => {
+                let v = pop!();
+                if v.ty() != WideType::Double {
+                    return Err(VmError::TypeMismatch("dreturn of non-Double value"));
+                }
+                return Ok(WideVmResult {
+                    return_value: Some(v),
+                    instructions_executed: executed,
+                });
+            }
+            Insn::AReturn => {
+                let v = pop!();
+                if !v.is_ref_kind() {
+                    return Err(VmError::TypeMismatch("areturn of non-reference value"));
+                }
+                return Ok(WideVmResult {
+                    return_value: Some(v),
+                    instructions_executed: executed,
+                });
+            }
+        }
+        pc = next;
+    }
+}
+
+/// The opaque handle of a reference-shaped value: `0` is `null`.
+fn handle_of(value: &WideValue) -> u32 {
+    match value {
+        WideValue::Ref(handle) => *handle,
+        // A string constant is a live reference; its handle is not
+        // observable, so any non-zero marker will do for null tests.
+        WideValue::Str(_) => 1,
+        _ => 0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Clean-room `.class` → WebAssembly MVP lowering
+// ---------------------------------------------------------------------------
+
+/// Options for [`emit_wasm_from_verified`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WasmEmitOptions {
+    /// Export name of the lowered method (`megu_on_tick`,
+    /// `megu_block_interact`, a hook entry point, ...).
+    pub export_name: String,
+    /// Emit `megu_abi_version() -> i32 { 1 }` and export it, which is what
+    /// `megu-wasm-mod-runtime` requires before it will load a module.
+    pub emit_abi_version_export: bool,
+    /// Import module name for host calls (`megu_v1` by default — the
+    /// runtime binds `env` and `megu_v1`).
+    pub import_module: String,
+}
+
+impl Default for WasmEmitOptions {
+    fn default() -> Self {
+        Self {
+            export_name: "megu_on_tick".to_string(),
+            emit_abi_version_export: true,
+            import_module: "megu_v1".to_string(),
+        }
+    }
+}
+
+/// One emitted WebAssembly MVP module plus the facts a loader needs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmittedWasmModule {
+    /// The complete module bytes, starting with `\0asm\x01\x00\x00\x00`.
+    pub wasm_bytes: Vec<u8>,
+    /// Import names (`host_*`) the module requires, in index order.
+    pub required_imports: Vec<String>,
+    /// Export names in declaration order (`export_name` first).
+    pub exported_functions: Vec<String>,
+    /// The source method's `max_locals`.
+    pub max_locals: u16,
+}
+
+/// WebAssembly MVP value types (0x7C..0x7F).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WasmKind {
+    I32,
+    I64,
+    F32,
+    F64,
+}
+
+impl WasmKind {
+    fn byte(self) -> u8 {
+        match self {
+            Self::I32 => 0x7F,
+            Self::I64 => 0x7E,
+            Self::F32 => 0x7D,
+            Self::F64 => 0x7C,
+        }
+    }
+
+    /// The WASM shape of one JVM value kind: references and string
+    /// handles travel as opaque `i32` handles.
+    fn of(ty: WideType) -> Self {
+        match ty {
+            WideType::Int | WideType::Ref | WideType::Str => Self::I32,
+            WideType::Long => Self::I64,
+            WideType::Float => Self::F32,
+            WideType::Double => Self::F64,
+        }
+    }
+}
+
+/// Unsigned LEB128.
+fn push_u32_leb(out: &mut Vec<u8>, mut value: u32) {
+    loop {
+        let byte = (value & 0x7F) as u8;
+        value >>= 7;
+        if value == 0 {
+            out.push(byte);
+            break;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+/// Signed LEB128 (used for `i32`/`i64` constants and all immediates that
+/// the MVP encodes as `s32`/`s64`).
+fn push_i64_leb(out: &mut Vec<u8>, mut value: i64) {
+    loop {
+        let byte = (value as u8) & 0x7F;
+        value >>= 7;
+        let sign = byte & 0x40 != 0;
+        if (value == 0 && !sign) || (value == -1 && sign) {
+            out.push(byte);
+            break;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+fn push_i32_leb(out: &mut Vec<u8>, value: i32) {
+    push_i64_leb(out, i64::from(value));
+}
+
+/// One whole section: id, payload length, payload.
+fn push_section(out: &mut Vec<u8>, id: u8, payload: &[u8]) {
+    out.push(id);
+    push_u32_leb(out, payload.len() as u32);
+    out.extend_from_slice(payload);
+}
+
+/// A WASM `name` (length-prefixed UTF-8).
+fn push_name(out: &mut Vec<u8>, name: &str) {
+    push_u32_leb(out, name.len() as u32);
+    out.extend_from_slice(name.as_bytes());
+}
+
+/// `CamelCase` → `snake_case`, used to derive an import name from a host
+/// call's own variant name (`EntityGetPosX` → `entity_get_pos_x`).
+fn snake_case(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 4);
+    let mut previous_lower = false;
+    for ch in name.chars() {
+        if ch.is_ascii_uppercase() {
+            if previous_lower {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+            previous_lower = false;
+        } else {
+            out.push(ch);
+            previous_lower = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+        }
+    }
+    out
+}
+
+impl HostCallKind {
+    /// Stable operator-facing name (the variant name).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::PlayerGetHealth => "PlayerGetHealth",
+            Self::PlayerSetHealth => "PlayerSetHealth",
+            Self::PlayerSendMessage => "PlayerSendMessage",
+            Self::PlayerGiveItem => "PlayerGiveItem",
+            Self::LevelGetBlock => "LevelGetBlock",
+            Self::LevelSetBlock => "LevelSetBlock",
+            Self::EventGetDamage => "EventGetDamage",
+            Self::EventSetDamage => "EventSetDamage",
+            Self::EventCancel => "EventCancel",
+            Self::EventGetPlayer => "EventGetPlayer",
+            Self::EventGetEntity => "EventGetEntity",
+            Self::EventGetLevel => "EventGetLevel",
+            Self::EventGetPos => "EventGetPos",
+            Self::EventGetBlockState => "EventGetBlockState",
+            Self::EventGetServer => "EventGetServer",
+            Self::EventGetDispatcher => "EventGetDispatcher",
+            Self::EventIsCanceled => "EventIsCanceled",
+            Self::EventSetCanceled => "EventSetCanceled",
+            Self::MathMaxFloat => "MathMaxFloat",
+            Self::MathMinFloat => "MathMinFloat",
+            Self::MathClampFloat => "MathClampFloat",
+        }
+    }
+
+    /// The WebAssembly host-import name of this call.
+    pub fn import_name(&self) -> String {
+        format!("host_{}", snake_case(self.as_str()))
+    }
+}
+
+impl ModHostCall {
+    /// Stable operator-facing name (the variant name).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::EntityGetPosX => "EntityGetPosX",
+            Self::EntityGetPosY => "EntityGetPosY",
+            Self::EntityGetPosZ => "EntityGetPosZ",
+            Self::EntityGetDeltaMovementY => "EntityGetDeltaMovementY",
+            Self::EntitySetDeltaMovement => "EntitySetDeltaMovement",
+            Self::EntityIsOnGround => "EntityIsOnGround",
+            Self::EntityIsInWater => "EntityIsInWater",
+            Self::EntityHurt => "EntityHurt",
+            Self::EntityHeal => "EntityHeal",
+            Self::EntityHasEffect => "EntityHasEffect",
+            Self::EntityAddEffect => "EntityAddEffect",
+            Self::EntityGetTypeId => "EntityGetTypeId",
+            Self::ItemStackGetId => "ItemStackGetId",
+            Self::ItemStackGetCount => "ItemStackGetCount",
+            Self::ItemStackShrink => "ItemStackShrink",
+            Self::ItemStackGrow => "ItemStackGrow",
+            Self::ItemStackIsEmpty => "ItemStackIsEmpty",
+            Self::ItemStackGetDamage => "ItemStackGetDamage",
+            Self::ItemStackSetDamage => "ItemStackSetDamage",
+            Self::ItemStackIsTag => "ItemStackIsTag",
+            Self::BlockPosGetX => "BlockPosGetX",
+            Self::BlockPosGetY => "BlockPosGetY",
+            Self::BlockPosGetZ => "BlockPosGetZ",
+            Self::BlockPosAbove => "BlockPosAbove",
+            Self::BlockPosBelow => "BlockPosBelow",
+            Self::BlockStateGetBlockId => "BlockStateGetBlockId",
+            Self::BlockStateIsTag => "BlockStateIsTag",
+            Self::BlockStateGetIntProperty => "BlockStateGetIntProperty",
+            Self::LevelGetGameTime => "LevelGetGameTime",
+            Self::LevelIsClientSide => "LevelIsClientSide",
+            Self::LevelIsRaining => "LevelIsRaining",
+            Self::LevelGetDimensionId => "LevelGetDimensionId",
+            Self::LevelPlaySound => "LevelPlaySound",
+            Self::LevelGetRandom => "LevelGetRandom",
+            Self::RandomNextInt => "RandomNextInt",
+            Self::RandomNextFloat => "RandomNextFloat",
+            Self::RandomNextDouble => "RandomNextDouble",
+            Self::ContainerGetSlotCount => "ContainerGetSlotCount",
+            Self::ContainerGetItemCount => "ContainerGetItemCount",
+            Self::EnergyGetStored => "EnergyGetStored",
+            Self::EnergyExtract => "EnergyExtract",
+            Self::EnergyInsert => "EnergyInsert",
+            Self::FluidGetAmount => "FluidGetAmount",
+            Self::MathAbsFloat => "MathAbsFloat",
+            Self::MathAbsInt => "MathAbsInt",
+            Self::MathFloorDouble => "MathFloorDouble",
+            Self::MathCeilDouble => "MathCeilDouble",
+            Self::MathSqrtDouble => "MathSqrtDouble",
+            Self::MathSinDouble => "MathSinDouble",
+            Self::MathCosDouble => "MathCosDouble",
+            Self::MathClampInt => "MathClampInt",
+            Self::MathClampDouble => "MathClampDouble",
+        }
+    }
+
+    /// The WebAssembly host-import name of this call.
+    pub fn import_name(&self) -> String {
+        format!("host_{}", snake_case(self.as_str()))
+    }
+}
+
+/// A lowered host call: either an allowlisted narrow call or one of the
+/// multi-subsystem calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoweredCall {
+    Narrow(HostCallKind),
+    Mod(ModHostCall),
+}
+
+impl LoweredCall {
+    /// Parameter types in push order, receiver first.
+    fn params(self) -> Vec<WideType> {
+        match self {
+            Self::Narrow(kind) => {
+                let sig = kind.signature();
+                let mut types = Vec::with_capacity(sig.params.len() + 1);
+                if let Some(receiver) = sig.receiver {
+                    types.push(receiver);
+                }
+                types.extend_from_slice(sig.params);
+                types
+            }
+            Self::Mod(kind) => kind.signature().popped_types(),
+        }
+    }
+
+    fn result(self) -> Option<WideType> {
+        match self {
+            Self::Narrow(kind) => kind.signature().result,
+            Self::Mod(kind) => kind.signature().result,
+        }
+    }
+
+    fn import_name(self) -> String {
+        match self {
+            Self::Narrow(kind) => kind.import_name(),
+            Self::Mod(kind) => kind.import_name(),
+        }
+    }
+}
+
+/// Control-flow successors of one verified instruction.
+fn insn_successors(insns: &[Insn], pc: usize) -> Vec<usize> {
+    let mut successors: Vec<usize> = Vec::with_capacity(4);
+    match &insns[pc] {
+        Insn::If { target, .. }
+        | Insn::IfICmp { target, .. }
+        | Insn::IfACmp { target, .. }
+        | Insn::IfNull { target, .. } => {
+            successors.push(*target);
+            if pc + 1 < insns.len() {
+                successors.push(pc + 1);
+            }
+        }
+        Insn::Goto { target } => successors.push(*target),
+        Insn::TableSwitch {
+            targets, default, ..
+        }
+        | Insn::LookupSwitch {
+            targets, default, ..
+        } => {
+            successors.extend(targets.iter().copied());
+            successors.push(*default);
+        }
+        _ if insns[pc].falls_through() => {
+            if pc + 1 < insns.len() {
+                successors.push(pc + 1);
+            }
+        }
+        _ => {}
+    }
+    successors
+}
+
+/// Emitter state: one module under construction.
+struct WasmEmitter {
+    /// Code bytes of the exported function body.
+    code: Vec<u8>,
+    /// Host imports, in index order.
+    imports: Vec<LoweredCall>,
+    /// `(JVM slot, WASM local index)`; parameters come first.
+    locals: Vec<(usize, u32)>,
+    /// Declared local kinds, in local-index order (parameters excluded).
+    local_kinds: Vec<WasmKind>,
+    /// Local index of the dispatch program counter.
+    pc_local: u32,
+    scratch_i32: [u32; 2],
+    scratch_i64: [u32; 2],
+    scratch_f32: u32,
+    scratch_f64: u32,
+    /// Number of dispatch blocks (one per instruction).
+    blocks: usize,
+}
+
+impl WasmEmitter {
+    fn local_of(&self, slot: usize) -> Option<u32> {
+        self.locals
+            .iter()
+            .find(|(s, _)| *s == slot)
+            .map(|(_, index)| *index)
+    }
+
+    fn emit_u32(&mut self, value: u32) {
+        push_u32_leb(&mut self.code, value);
+    }
+
+    fn emit_i32(&mut self, value: i32) {
+        push_i32_leb(&mut self.code, value);
+    }
+
+    fn emit_i64(&mut self, value: i64) {
+        push_i64_leb(&mut self.code, value);
+    }
+
+    fn emit_f32_const(&mut self, value: f32) {
+        self.code.push(0x43);
+        self.code.extend_from_slice(&value.to_bits().to_le_bytes());
+    }
+
+    fn emit_f64_const(&mut self, value: f64) {
+        self.code.push(0x44);
+        self.code.extend_from_slice(&value.to_bits().to_le_bytes());
+    }
+
+    fn emit_memarg(&mut self, offset: usize) {
+        // align = 0 (2^0 bytes) is always a legal, weaker alignment.
+        self.emit_u32(0);
+        self.emit_u32(offset as u32);
+    }
+
+    /// Open the store for stack element `index`: pushes the address, so
+    /// the caller emits the value bytes next and then [`Self::end_result`].
+    fn begin_result(&mut self, index: usize) {
+        self.code.push(0x41); // i32.const
+        self.emit_i32(0);
+    }
+
+    /// Close the store opened by [`Self::begin_result`]: the value on the
+    /// WASM stack is converted to its 64-bit bit pattern and stored.
+    fn end_result(&mut self, index: usize, kind: WasmKind) {
+        match kind {
+            WasmKind::I32 => self.code.push(0xAD), // i64.extend_i32_u
+            WasmKind::I64 => {}
+            WasmKind::F32 => {
+                self.code.push(0xBB); // f64.promote_f32
+                self.code.push(0xBD); // i64.reinterpret_f64
+            }
+            WasmKind::F64 => self.code.push(0xBD), // i64.reinterpret_f64
+        }
+        self.code.push(0x37); // i64.store
+        self.emit_memarg(index * 8);
+    }
+
+    /// Load the raw 64-bit bit pattern of stack element `index`.
+    fn load_bits(&mut self, index: usize) {
+        self.code.push(0x41); // i32.const
+        self.emit_i32(0);
+        self.code.push(0x29); // i64.load
+        self.emit_memarg(index * 8);
+    }
+
+    /// Load stack element `index` as `kind`.
+    fn load(&mut self, index: usize, kind: WasmKind) {
+        self.load_bits(index);
+        match kind {
+            WasmKind::I32 => self.code.push(0xA7), // i32.wrap_i64
+            WasmKind::I64 => {}
+            WasmKind::F32 => {
+                self.code.push(0xBF); // f64.reinterpret_i64
+                self.code.push(0xB6); // f32.demote_f64
+            }
+            WasmKind::F64 => self.code.push(0xBF), // f64.reinterpret_i64
+        }
+    }
+
+    fn push_const_i32(&mut self, index: usize, value: i32) {
+        self.begin_result(index);
+        self.code.push(0x41);
+        self.emit_i32(value);
+        self.end_result(index, WasmKind::I32);
+    }
+
+    fn push_const_i64(&mut self, index: usize, value: i64) {
+        self.begin_result(index);
+        self.code.push(0x42);
+        self.emit_i64(value);
+        self.end_result(index, WasmKind::I64);
+    }
+
+    fn push_const_f32(&mut self, index: usize, value: f32) {
+        self.begin_result(index);
+        self.emit_f32_const(value);
+        self.end_result(index, WasmKind::F32);
+    }
+
+    fn push_const_f64(&mut self, index: usize, value: f64) {
+        self.begin_result(index);
+        self.emit_f64_const(value);
+        self.end_result(index, WasmKind::F64);
+    }
+
+    /// Set the dispatch pc and jump back to the dispatcher of case `pc`.
+    fn jump_to(&mut self, target: usize, pc: usize) {
+        self.code.push(0x41); // i32.const
+        self.emit_i32(target as i32);
+        self.code.push(0x21); // local.set
+        self.emit_u32(self.pc_local);
+        self.code.push(0x0C); // br
+        self.emit_u32((self.blocks - pc) as u32);
+    }
+
+    /// One host import index, interning the import on first use.
+    fn import_index(&mut self, call: LoweredCall) -> usize {
+        match self.imports.iter().position(|existing| *existing == call) {
+            Some(index) => index,
+            None => {
+                self.imports.push(call);
+                self.imports.len() - 1
+            }
+        }
+    }
+}
+
+/// Parse the local-slot kind map for `method`: parameters from the
+/// descriptor, then every load/store/iinc use. A slot used with two
+/// different kinds (including the high half of a `long`/`double`) makes
+/// the method inexpressible with typed WASM locals, so it fails closed.
+fn wasm_local_kinds(
+    method: &VerifiedMethod,
+    descriptor: &ParsedDescriptor,
+) -> Result<Vec<(usize, WideType)>, VmError> {
+    let conflict = || {
+        Err(VmError::UnsupportedWasmLowering(
+            "local slot is reused with a different type",
+        ))
+    };
+    // `None` marks the high half of a category-2 slot (JVMS §2.6.1), which
+    // no instruction may address on its own.
+    let mut kinds: Vec<(usize, Option<WideType>)> = Vec::new();
+    let mut slot = 0usize;
+    for param in &descriptor.params {
+        kinds.push((slot, Some(*param)));
+        if param.slot_width() == 2 {
+            kinds.push((slot + 1, None));
+        }
+        slot += param.slot_width();
+    }
+    for insn in &method.insns {
+        let use_kind = match insn {
+            Insn::ILoad(s) | Insn::IStore(s) | Insn::IInc { slot: s, .. } => {
+                Some((*s, WideType::Int))
+            }
+            Insn::FLoad(s) | Insn::FStore(s) => Some((*s, WideType::Float)),
+            Insn::ALoad(s) | Insn::AStore(s) => Some((*s, WideType::Ref)),
+            Insn::LLoad(s) | Insn::LStore(s) => Some((*s, WideType::Long)),
+            Insn::DLoad(s) | Insn::DStore(s) => Some((*s, WideType::Double)),
+            _ => None,
+        };
+        let Some((slot, ty)) = use_kind else { continue };
+        if slot >= method.max_locals {
+            return Err(VmError::LocalIndexOutOfBounds { index: slot });
+        }
+        if ty.slot_width() == 2 && slot + 1 >= method.max_locals {
+            return Err(VmError::LocalIndexOutOfBounds { index: slot });
+        }
+        match kinds.iter_mut().find(|(existing, _)| *existing == slot) {
+            Some((_, existing)) => match existing {
+                Some(previous) if *previous != ty => return conflict(),
+                Some(_) => {}
+                None => {
+                    if ty.slot_width() != 1 {
+                        // `slot` is a wide value's high half; a category-2
+                        // value cannot start there either.
+                        return conflict();
+                    }
+                    *existing = Some(ty);
+                }
+            },
+            None => kinds.push((slot, Some(ty))),
+        }
+        if ty.slot_width() == 2 {
+            match kinds.iter_mut().find(|(existing, _)| *existing == slot + 1) {
+                Some((_, Some(_))) => return conflict(),
+                Some((_, existing)) => *existing = None,
+                None => kinds.push((slot + 1, None)),
+            }
+        }
+    }
+    let mut typed: Vec<(usize, WideType)> = kinds
+        .into_iter()
+        .filter_map(|(slot, kind)| kind.map(|kind| (slot, kind)))
+        .collect();
+    typed.sort_by_key(|(slot, _)| *slot);
+    Ok(typed)
+}
+
+/// Compile one verified method into a WebAssembly MVP module.
+///
+/// The lowering is a *state-machine dispatch loop*: every verified
+/// instruction becomes one dispatch block, `local $pc` selects it with a
+/// single `br_table`, and every branch writes the next pc and jumps back
+/// to the dispatcher. That structure is exactly equivalent to the JVM
+/// control flow the verifier already proved (every target is an
+/// instruction boundary) with no relooper, no reordering, and no CFG
+/// reconstruction that could change stack depth.
+///
+/// The JVM operand stack lives in linear memory as 8-byte bit patterns
+/// (one element per 8 bytes, addressed statically from the verifier's
+/// proven depth), so `pop`/`dup`/`swap` are type-agnostic 64-bit moves and
+/// pushes/pops convert to and from the WASM type of the opcode. JVM
+/// locals become typed WASM locals derived from the descriptor and from
+/// every load/store of the method.
+///
+/// ## Exactness
+///
+/// * Integer arithmetic wraps; `idiv`/`ldiv` keep the JVMS `MIN / -1`
+///   wrap (a range guard, not `div_s` overflow), and a zero divisor traps
+///   — the one place a JVM exception has no WASM equivalent.
+/// * `f2i`/`f2l`/`d2i`/`d2l` saturate and map NaN to zero instead of
+///   trapping on out-of-range input.
+/// * `fcmpl`/`fcmpg`/`dcmpl`/`dcmpg`/`lcmp` are lowered with the JVMS NaN
+///   polarity.
+/// * `tableswitch`/`lookupswitch` become an equality chain that assigns
+///   the pc, matching the interpreter's default-target behaviour.
+/// * References travel as opaque `i32` handles; `if_acmp*`/`ifnull`
+///   compare those handles.
+///
+/// ## Fail-closed
+///
+/// A method that cannot be represented exactly emits nothing and returns
+/// [`VmError::UnsupportedWasmLowering`]: string constants and
+/// `java/lang/String`-typed host calls (no data segments are emitted),
+/// mod-owned field access (no wasm memory layout for it yet), and
+/// `pop2`/`dup2` (their stack layout is only known from a full type
+/// inference the depth-only verifier does not perform).
+///
+/// ## One assumption the depth-only verifier cannot prove
+///
+/// The verifier proves operand-stack *depth*, not the *type* of each stack
+/// element, so the lowering trusts the JVMS type discipline the bytecode
+/// was compiled with (which the JVM verifier would enforce). A method that
+/// leaves an `int` on a slot on one path and a `float` on the same slot on
+/// another is rejected by `javac`/HotSpot but accepted here; the
+/// interpreter would report [`VmError::TypeMismatch`] for it, while the
+/// lowered module would read the cell with the consuming opcode's type.
+/// That case cannot come from a compiled mod, and it cannot reach host
+/// state: every outside effect still goes through a typed host import.
+pub fn emit_wasm_from_verified(
+    method: &VerifiedMethod,
+    opts: &WasmEmitOptions,
+) -> Result<EmittedWasmModule, VmError> {
+    let descriptor = parse_method_descriptor(&method.descriptor).ok_or(
+        VmError::UnsupportedWasmLowering("method descriptor cannot be parsed"),
+    )?;
+    if opts.export_name.is_empty() {
+        return Err(VmError::Malformed("empty wasm export name"));
+    }
+    let blocks = method.insns.len();
+    if blocks == 0 {
+        return Err(VmError::Malformed("empty method code"));
+    }
+
+    // Element depth per instruction: the operand-stack addressing the
+    // memory stack uses. Merges must agree, exactly as for slots.
+    let mut elem: Vec<Option<usize>> = vec![None; blocks];
+    let mut worklist: Vec<usize> = vec![0];
+    elem[0] = Some(0);
+    while let Some(pc) = worklist.pop() {
+        let entry = elem[pc].ok_or(VmError::Malformed("missing element depth"))?;
+        let (need, delta) = method.insns[pc].element_effect().ok_or(
+            VmError::UnsupportedWasmLowering(
+                "pop2/dup2 stack form is not statically known to the depth-only verifier",
+            ),
+        )?;
+        if entry < need {
+            return Err(VmError::VerifyStackUnderflow {
+                offset: method.offsets[pc],
+            });
+        }
+        let exit = (entry as i32 + delta) as usize;
+        for succ in insn_successors(&method.insns, pc) {
+            if succ >= blocks {
+                return Err(VmError::VerifyFallThrough {
+                    offset: method.offsets[pc],
+                });
+            }
+            match elem[succ] {
+                Some(previous) if previous != exit => {
+                    return Err(VmError::UnsupportedWasmLowering(
+                        "stack element depth disagrees at a merge",
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    elem[succ] = Some(exit);
+                    worklist.push(succ);
+                }
+            }
+        }
+    }
+    // Instructions the verifier proved unreachable have no entry depth;
+    // their dispatch case is an `unreachable` trap, never lowered code.
+    let elem_depth: Vec<Option<usize>> = elem;
+
+    // Locals: parameters occupy the leading WASM local slots.
+    let mut locals: Vec<(usize, u32)> = Vec::new();
+    let mut local_kinds: Vec<WasmKind> = Vec::new();
+    let mut next_local = 0u32;
+    let mut slot = 0usize;
+    for param in &descriptor.params {
+        locals.push((slot, next_local));
+        local_kinds.push(WasmKind::of(*param));
+        next_local += 1;
+        slot += param.slot_width();
+    }
+    let pc_local = next_local;
+    local_kinds.push(WasmKind::I32);
+    next_local += 1;
+    let scratch_i32 = [next_local, next_local + 1];
+    local_kinds.push(WasmKind::I32);
+    local_kinds.push(WasmKind::I32);
+    next_local += 2;
+    let scratch_i64 = [next_local, next_local + 1];
+    local_kinds.push(WasmKind::I64);
+    local_kinds.push(WasmKind::I64);
+    next_local += 2;
+    let scratch_f32 = next_local;
+    local_kinds.push(WasmKind::F32);
+    next_local += 1;
+    let scratch_f64 = next_local;
+    local_kinds.push(WasmKind::F64);
+    next_local += 1;
+    for (jvm_slot, kind) in wasm_local_kinds(method, &descriptor)? {
+        if locals.iter().any(|(existing, _)| *existing == jvm_slot) {
+            continue;
+        }
+        locals.push((jvm_slot, next_local));
+        local_kinds.push(WasmKind::of(kind));
+        next_local += 1;
+    }
+
+    let mut emitter = WasmEmitter {
+        code: Vec::new(),
+        imports: Vec::new(),
+        locals,
+        local_kinds,
+        pc_local,
+        scratch_i32,
+        scratch_i64,
+        scratch_f32,
+        scratch_f64,
+        blocks,
+    };
+
+    // Dispatch skeleton: one `block` per instruction, `br_table` selects.
+    emitter.code.push(0x02); // block $exit
+    emitter.code.push(0x40);
+    emitter.code.push(0x03); // loop $dispatch
+    emitter.code.push(0x40);
+    emitter.code.push(0x02); // block $default
+    emitter.code.push(0x40);
+    for _ in 0..blocks {
+        emitter.code.push(0x02); // block $case_i
+        emitter.code.push(0x40);
+    }
+    emitter.code.push(0x20); // local.get $pc
+    emitter.emit_u32(emitter.pc_local);
+    emitter.code.push(0x0E); // br_table
+    emitter.emit_u32(blocks as u32);
+    for index in 0..blocks {
+        emitter.emit_u32(index as u32);
+    }
+    emitter.emit_u32(blocks as u32);
+
+    for pc in 0..blocks {
+        emitter.code.push(0x0B); // end $case_pc
+        match elem_depth[pc] {
+            Some(elem) => {
+                if !lower_wasm_insn(&mut emitter, method, pc, elem)? {
+                    emitter.code.push(0x0C); // br $dispatch
+                    emitter.emit_u32((blocks - pc) as u32);
+                }
+            }
+            None => emitter.code.push(0x00), // unreachable: trap, never dispatch
+        }
+    }
+    emitter.code.push(0x0B); // end $default
+    emitter.code.push(0x0C); // br $exit
+    emitter.emit_u32(1);
+    emitter.code.push(0x0B); // end $dispatch
+    emitter.code.push(0x0B); // end $exit
+    emitter.code.push(0x0B); // end function
+
+    // Sections.
+    let mut module: Vec<u8> = Vec::new();
+    module.extend_from_slice(b"\0asm");
+    module.extend_from_slice(&1u32.to_le_bytes());
+
+    let abi_version = opts.emit_abi_version_export;
+    let return_kind = descriptor.result.map(WasmKind::of);
+
+    let mut types: Vec<u8> = Vec::new();
+    let type_count = 1 + emitter.imports.len() + usize::from(abi_version);
+    push_u32_leb(&mut types, type_count as u32);
+    // Type 0: the lowered method itself.
+    types.push(0x60);
+    push_u32_leb(&mut types, descriptor.params.len() as u32);
+    for param in &descriptor.params {
+        types.push(WasmKind::of(*param).byte());
+    }
+    match return_kind {
+        Some(kind) => {
+            push_u32_leb(&mut types, 1);
+            types.push(kind.byte());
+        }
+        None => push_u32_leb(&mut types, 0),
+    }
+    // Type 1..: one per import.
+    for call in &emitter.imports {
+        let params = call.params();
+        types.push(0x60);
+        push_u32_leb(&mut types, params.len() as u32);
+        for param in &params {
+            types.push(WasmKind::of(*param).byte());
+        }
+        match call.result() {
+            Some(result) => {
+                push_u32_leb(&mut types, 1);
+                types.push(WasmKind::of(result).byte());
+            }
+            None => push_u32_leb(&mut types, 0),
+        }
+    }
+    if abi_version {
+        // Type for `megu_abi_version() -> i32`.
+        types.push(0x60);
+        push_u32_leb(&mut types, 0);
+        push_u32_leb(&mut types, 1);
+        types.push(WasmKind::I32.byte());
+    }
+    push_section(&mut module, 1, &types);
+
+    if !emitter.imports.is_empty() {
+        let mut imports: Vec<u8> = Vec::new();
+        push_u32_leb(&mut imports, emitter.imports.len() as u32);
+        for (index, call) in emitter.imports.iter().enumerate() {
+            push_name(&mut imports, &opts.import_module);
+            push_name(&mut imports, &call.import_name());
+            imports.push(0x00); // func
+            push_u32_leb(&mut imports, index as u32 + 1);
+        }
+        push_section(&mut module, 2, &imports);
+    }
+
+    let mut funcs: Vec<u8> = Vec::new();
+    let function_count = 1 + usize::from(abi_version);
+    push_u32_leb(&mut funcs, function_count as u32);
+    push_u32_leb(&mut funcs, 0);
+    if abi_version {
+        push_u32_leb(&mut funcs, (1 + emitter.imports.len()) as u32);
+    }
+    push_section(&mut module, 3, &funcs);
+
+    // One page of linear memory holds the operand stack (MAX_OPERAND_STACK
+    // * 8 bytes at most); `memory.grow` is not needed and not offered.
+    let memory: [u8; 4] = [0x01, 0x01, 0x01, 0x01];
+    push_section(&mut module, 5, &memory);
+
+    let mut exports: Vec<u8> = Vec::new();
+    let mut exported_functions = Vec::new();
+    // Imported functions occupy indices `0..imports.len()`; the lowered
+    // method is the first defined function, `megu_abi_version` the second.
+    let defined_function_index = emitter.imports.len() as u32;
+    push_u32_leb(
+        &mut exports,
+        (1 + usize::from(abi_version)) as u32,
+    );
+    push_name(&mut exports, &opts.export_name);
+    exports.push(0x00);
+    push_u32_leb(&mut exports, defined_function_index);
+    exported_functions.push(opts.export_name.clone());
+    if abi_version {
+        push_name(&mut exports, "megu_abi_version");
+        exports.push(0x00);
+        push_u32_leb(&mut exports, defined_function_index + 1);
+        exported_functions.push("megu_abi_version".to_string());
+    }
+    push_section(&mut module, 7, &exports);
+
+    // Code section: the lowered method, then (optionally) abi_version.
+    let mut bodies: Vec<Vec<u8>> = Vec::new();
+    let mut body: Vec<u8> = Vec::new();
+    // Parameters are locals 0..P-1 implicitly; the declaration vector
+    // lists only the locals after them.
+    let mut runs: Vec<(u32, WasmKind)> = Vec::new();
+    for kind in &emitter.local_kinds[descriptor.params.len()..] {
+        match runs.last_mut() {
+            Some((count, existing)) if *existing == *kind => *count += 1,
+            _ => runs.push((1, *kind)),
+        }
+    }
+    push_u32_leb(&mut body, runs.len() as u32);
+    for (count, kind) in &runs {
+        push_u32_leb(&mut body, *count);
+        body.push(kind.byte());
+    }
+    body.extend_from_slice(&emitter.code);
+    bodies.push(body);
+    if abi_version {
+        let mut version_body: Vec<u8> = Vec::new();
+        push_u32_leb(&mut version_body, 0); // no locals
+        version_body.push(0x41); // i32.const
+        push_i32_leb(&mut version_body, 1);
+        version_body.push(0x0B); // end
+        bodies.push(version_body);
+    }
+    let mut code: Vec<u8> = Vec::new();
+    push_u32_leb(&mut code, bodies.len() as u32);
+    for body in &bodies {
+        push_u32_leb(&mut code, body.len() as u32);
+        code.extend_from_slice(body);
+    }
+    push_section(&mut module, 10, &code);
+
+    Ok(EmittedWasmModule {
+        wasm_bytes: module,
+        required_imports: emitter
+            .imports
+            .iter()
+            .map(|call| call.import_name())
+            .collect(),
+        exported_functions,
+        max_locals: method.max_locals as u16,
+    })
+}
+
+/// Lower exactly one verified instruction into `emitter.code`.
+///
+/// Returns `true` when the emitted code already leaves the dispatch block
+/// (a branch to another block, or a function `return`), so the caller must
+/// not append the fall-through dispatch jump.
+fn lower_wasm_insn(
+    emitter: &mut WasmEmitter,
+    method: &VerifiedMethod,
+    pc: usize,
+    elem: usize,
+) -> Result<bool, VmError> {
+    let insn = &method.insns[pc];
+    let blocks = emitter.blocks;
+    let unsupported = |what: &'static str| -> Result<bool, VmError> {
+        Err(VmError::UnsupportedWasmLowering(what))
+    };
+    match insn {
+        Insn::Nop => {}
+        Insn::IConst(value) => emitter.push_const_i32(elem, *value),
+        Insn::FConst(value) => emitter.push_const_f32(elem, *value),
+        Insn::Ldc(LdcConst::Int(value)) => emitter.push_const_i32(elem, *value),
+        Insn::Ldc(LdcConst::Float(value)) => emitter.push_const_f32(elem, *value),
+        Insn::Ldc(LdcConst::Str(_)) => {
+            return unsupported("string constants need a data segment and are not lowered")
+        }
+        Insn::Ldc2(Ldc2Const::Long(value)) => emitter.push_const_i64(elem, *value),
+        Insn::Ldc2(Ldc2Const::Double(value)) => emitter.push_const_f64(elem, *value),
+        Insn::AConstNull => emitter.push_const_i32(elem, 0),
+        Insn::ILoad(slot) | Insn::FLoad(slot) | Insn::ALoad(slot) | Insn::LLoad(slot)
+        | Insn::DLoad(slot) => {
+            let kind = match insn {
+                Insn::ILoad(_) => WasmKind::I32,
+                Insn::FLoad(_) => WasmKind::F32,
+                Insn::ALoad(_) => WasmKind::I32,
+                Insn::LLoad(_) => WasmKind::I64,
+                _ => WasmKind::F64,
+            };
+            let local = emitter
+                .local_of(*slot)
+                .ok_or(VmError::UnsupportedWasmLowering(
+                    "local slot has no WASM local",
+                ))?;
+            emitter.begin_result(elem);
+            emitter.code.push(0x20); // local.get
+            emitter.emit_u32(local);
+            emitter.end_result(elem, kind);
+        }
+        Insn::IStore(slot) | Insn::FStore(slot) | Insn::AStore(slot) | Insn::LStore(slot)
+        | Insn::DStore(slot) => {
+            let kind = match insn {
+                Insn::IStore(_) => WasmKind::I32,
+                Insn::FStore(_) => WasmKind::F32,
+                Insn::AStore(_) => WasmKind::I32,
+                Insn::LStore(_) => WasmKind::I64,
+                _ => WasmKind::F64,
+            };
+            let local = emitter
+                .local_of(*slot)
+                .ok_or(VmError::UnsupportedWasmLowering(
+                    "local slot has no WASM local",
+                ))?;
+            if elem == 0 {
+                return Err(VmError::VerifyStackUnderflow {
+                    offset: method.offsets[pc],
+                });
+            }
+            emitter.load(elem - 1, kind);
+            emitter.code.push(0x21); // local.set
+            emitter.emit_u32(local);
+        }
+        Insn::Pop => {}
+        Insn::Dup => {
+            emitter.begin_result(elem);
+            emitter.load_bits(elem - 1);
+            emitter.end_result(elem, WasmKind::I64);
+        }
+        Insn::Swap => {
+            if elem < 2 {
+                return Err(VmError::VerifyStackUnderflow {
+                    offset: method.offsets[pc],
+                });
+            }
+            emitter.load_bits(elem - 1);
+            emitter.code.push(0x21); // local.set scratch
+            emitter.emit_u32(emitter.scratch_i64[0]);
+            emitter.begin_result(elem - 1);
+            emitter.load_bits(elem - 2);
+            emitter.end_result(elem - 1, WasmKind::I64);
+            emitter.begin_result(elem - 2);
+            emitter.code.push(0x20);
+            emitter.emit_u32(emitter.scratch_i64[0]);
+            emitter.end_result(elem - 2, WasmKind::I64);
+        }
+        Insn::Pop2 | Insn::Dup2 => {
+            return unsupported("pop2/dup2 stack form is not statically known")
+        }
+        Insn::IInc { slot, delta } => {
+            let local = emitter
+                .local_of(*slot)
+                .ok_or(VmError::UnsupportedWasmLowering(
+                    "local slot has no WASM local",
+                ))?;
+            emitter.code.push(0x20); // local.get
+            emitter.emit_u32(local);
+            emitter.code.push(0x41); // i32.const
+            emitter.emit_i32(*delta);
+            emitter.code.push(0x6A); // i32.add
+            emitter.code.push(0x21); // local.set
+            emitter.emit_u32(local);
+        }
+        Insn::IAdd | Insn::ISub | Insn::IMul | Insn::IRem => {
+            let opcode = match insn {
+                Insn::IAdd => 0x6A,
+                Insn::ISub => 0x6B,
+                Insn::IMul => 0x6C,
+                _ => 0x6F,
+            };
+            emitter.begin_result(elem - 2);
+            emitter.load(elem - 2, WasmKind::I32);
+            emitter.load(elem - 1, WasmKind::I32);
+            emitter.code.push(opcode);
+            emitter.end_result(elem - 2, WasmKind::I32);
+        }
+        Insn::IDiv => {
+            emitter.load(elem - 2, WasmKind::I32);
+            emitter.code.push(0x21);
+            emitter.emit_u32(emitter.scratch_i32[0]);
+            emitter.load(elem - 1, WasmKind::I32);
+            emitter.code.push(0x21);
+            emitter.emit_u32(emitter.scratch_i32[1]);
+            emitter.begin_result(elem - 2);
+            emitter.code.push(0x20);
+            emitter.emit_u32(emitter.scratch_i32[1]);
+            emitter.code.push(0x41);
+            emitter.emit_i32(-1);
+            emitter.code.push(0x46); // i32.eq
+            emitter.code.push(0x20);
+            emitter.emit_u32(emitter.scratch_i32[0]);
+            emitter.code.push(0x41);
+            emitter.emit_i32(i32::MIN);
+            emitter.code.push(0x46); // i32.eq
+            emitter.code.push(0x71); // i32.and
+            emitter.code.push(0x04); // if (result i32)
+            emitter.code.push(0x7F);
+            emitter.code.push(0x41);
+            emitter.emit_i32(i32::MIN);
+            emitter.code.push(0x05); // else
+            emitter.code.push(0x20);
+            emitter.emit_u32(emitter.scratch_i32[0]);
+            emitter.code.push(0x20);
+            emitter.emit_u32(emitter.scratch_i32[1]);
+            emitter.code.push(0x6D); // i32.div_s
+            emitter.code.push(0x0B); // end
+            emitter.end_result(elem - 2, WasmKind::I32);
+        }
+        Insn::INeg => {
+            // The MVP has no integer negation; `0 - x` is the exact
+            // two's-complement result the JVM specifies.
+            emitter.begin_result(elem - 1);
+            emitter.code.push(0x41);
+            emitter.emit_i32(0);
+            emitter.load(elem - 1, WasmKind::I32);
+            emitter.code.push(0x6B); // i32.sub
+            emitter.end_result(elem - 1, WasmKind::I32);
+        }
+        Insn::I2F | Insn::I2D => {
+            let (opcode, kind) = if matches!(insn, Insn::I2F) {
+                (0xB2, WasmKind::F32) // f32.convert_i32_s
+            } else {
+                (0xB7, WasmKind::F64) // f64.convert_i32_s
+            };
+            emitter.begin_result(elem - 1);
+            emitter.load(elem - 1, WasmKind::I32);
+            emitter.code.push(opcode);
+            emitter.end_result(elem - 1, kind);
+        }
+        Insn::FAdd | Insn::FSub | Insn::FMul | Insn::FDiv | Insn::FNeg => {
+            if matches!(insn, Insn::FNeg) {
+                emitter.begin_result(elem - 1);
+                emitter.load(elem - 1, WasmKind::F32);
+                emitter.code.push(0x8C); // f32.neg
+                emitter.end_result(elem - 1, WasmKind::F32);
+            } else {
+                let opcode = match insn {
+                    Insn::FAdd => 0x92,
+                    Insn::FSub => 0x93,
+                    Insn::FMul => 0x94,
+                    _ => 0x95,
+                };
+                emitter.begin_result(elem - 2);
+                emitter.load(elem - 2, WasmKind::F32);
+                emitter.load(elem - 1, WasmKind::F32);
+                emitter.code.push(opcode);
+                emitter.end_result(elem - 2, WasmKind::F32);
+            }
+        }
+        Insn::DAdd | Insn::DSub | Insn::DMul | Insn::DDiv | Insn::DRem | Insn::DNeg => {
+            if matches!(insn, Insn::DNeg) {
+                emitter.begin_result(elem - 1);
+                emitter.load(elem - 1, WasmKind::F64);
+                emitter.code.push(0x9A); // f64.neg
+                emitter.end_result(elem - 1, WasmKind::F64);
+            } else {
+                let opcode = match insn {
+                    Insn::DAdd => 0xA0,
+                    Insn::DSub => 0xA1,
+                    Insn::DMul => 0xA2,
+                    Insn::DDiv => 0xA3,
+                    // JVMS `drem` is fmod, which the MVP has no direct
+                    // opcode for; a call-based remainder is not emitted.
+                    _ => {
+                        return unsupported(
+                            "drem has no WebAssembly MVP opcode (only div/rem of integers exist)",
+                        )
+                    }
+                };
+                emitter.begin_result(elem - 2);
+                emitter.load(elem - 2, WasmKind::F64);
+                emitter.load(elem - 1, WasmKind::F64);
+                emitter.code.push(opcode);
+                emitter.end_result(elem - 2, WasmKind::F64);
+            }
+        }
+        Insn::LAdd | Insn::LSub | Insn::LMul | Insn::LAnd | Insn::LOr | Insn::LXor
+        | Insn::LRem => {
+            let opcode = match insn {
+                Insn::LAdd => 0x7C,
+                Insn::LSub => 0x7D,
+                Insn::LMul => 0x7E,
+                Insn::LRem => 0x81, // i64.rem_s (MIN % -1 is 0, no trap)
+                Insn::LAnd => 0x83,
+                Insn::LOr => 0x84,
+                _ => 0x85,
+            };
+            emitter.begin_result(elem - 2);
+            emitter.load(elem - 2, WasmKind::I64);
+            emitter.load(elem - 1, WasmKind::I64);
+            emitter.code.push(opcode);
+            emitter.end_result(elem - 2, WasmKind::I64);
+        }
+        Insn::LDiv => {
+            emitter.load(elem - 2, WasmKind::I64);
+            emitter.code.push(0x21);
+            emitter.emit_u32(emitter.scratch_i64[0]);
+            emitter.load(elem - 1, WasmKind::I64);
+            emitter.code.push(0x21);
+            emitter.emit_u32(emitter.scratch_i64[1]);
+            emitter.begin_result(elem - 2);
+            emitter.code.push(0x20);
+            emitter.emit_u32(emitter.scratch_i64[1]);
+            emitter.code.push(0x42);
+            emitter.emit_i64(-1);
+            emitter.code.push(0x51); // i64.eq
+            emitter.code.push(0x20);
+            emitter.emit_u32(emitter.scratch_i64[0]);
+            emitter.code.push(0x42);
+            emitter.emit_i64(i64::MIN);
+            emitter.code.push(0x51); // i64.eq
+            emitter.code.push(0x71); // i32.and
+            emitter.code.push(0x04); // if (result i64)
+            emitter.code.push(0x7E);
+            emitter.code.push(0x42);
+            emitter.emit_i64(i64::MIN);
+            emitter.code.push(0x05);
+            emitter.code.push(0x20);
+            emitter.emit_u32(emitter.scratch_i64[0]);
+            emitter.code.push(0x20);
+            emitter.emit_u32(emitter.scratch_i64[1]);
+            emitter.code.push(0x7F); // i64.div_s
+            emitter.code.push(0x0B);
+            emitter.end_result(elem - 2, WasmKind::I64);
+        }
+        Insn::LShl | Insn::LShr | Insn::LUShr => {
+            let opcode = match insn {
+                Insn::LShl => 0x86,
+                Insn::LShr => 0x87,
+                _ => 0x88,
+            };
+            emitter.begin_result(elem - 2);
+            emitter.load(elem - 2, WasmKind::I64);
+            // JVMS shift distance is an `int`, masked to six bits by the
+            // i64 shift opcodes themselves.
+            emitter.load(elem - 1, WasmKind::I32);
+            emitter.code.push(0xAC); // i64.extend_i32_s
+            emitter.code.push(opcode);
+            emitter.end_result(elem - 2, WasmKind::I64);
+        }
+        Insn::LNeg => {
+            emitter.begin_result(elem - 1);
+            emitter.load(elem - 1, WasmKind::I64);
+            emitter.code.push(0x42);
+            emitter.emit_i64(0);
+            emitter.code.push(0x7D); // i64.sub
+            emitter.end_result(elem - 1, WasmKind::I64);
+        }
+        Insn::I2L | Insn::L2I | Insn::L2F | Insn::L2D | Insn::F2D | Insn::D2F => {
+            let (kind, opcode) = match insn {
+                Insn::I2L => (WasmKind::I64, 0xAC),   // i64.extend_i32_s
+                Insn::L2I => (WasmKind::I32, 0xA7),   // i32.wrap_i64
+                Insn::L2F => (WasmKind::F32, 0xB4),   // f32.convert_i64_s
+                Insn::L2D => (WasmKind::F64, 0xB9),   // f64.convert_i64_s
+                Insn::F2D => (WasmKind::F64, 0xBB),   // f64.promote_f32
+                _ => (WasmKind::F32, 0xB6),           // f32.demote_f64
+            };
+            let source = match insn {
+                Insn::I2L => WasmKind::I32,
+                Insn::L2I | Insn::L2F | Insn::L2D => WasmKind::I64,
+                Insn::F2D => WasmKind::F32,
+                _ => WasmKind::F64,
+            };
+            emitter.begin_result(elem - 1);
+            emitter.load(elem - 1, source);
+            emitter.code.push(opcode);
+            emitter.end_result(elem - 1, kind);
+        }
+        Insn::F2I | Insn::F2L | Insn::D2I | Insn::D2L => {
+            // JVMS §6.5 `f2i`/`f2l`/`d2i`/`d2l`: NaN → 0, and a value out
+            // of range saturates to the target's MAX/MIN. The MVP
+            // `trunc_*_s` opcodes trap on exactly those inputs, so the
+            // range is guarded before the truncation is reached.
+            let from_f32 = matches!(insn, Insn::F2I | Insn::F2L);
+            let to_i64 = matches!(insn, Insn::F2L | Insn::D2L);
+            let source = if from_f32 {
+                WasmKind::F32
+            } else {
+                WasmKind::F64
+            };
+            let scratch = if from_f32 {
+                emitter.scratch_f32
+            } else {
+                emitter.scratch_f64
+            };
+            let result_kind = if to_i64 {
+                WasmKind::I64
+            } else {
+                WasmKind::I32
+            };
+            let block_type = if to_i64 { 0x7E } else { 0x7F };
+            let trunc = match (from_f32, to_i64) {
+                (true, false) => 0xA8,  // i32.trunc_f32_s
+                (true, true) => 0xAE,   // i64.trunc_f32_s
+                (false, false) => 0xAA, // i32.trunc_f64_s
+                (false, true) => 0xB0,  // i64.trunc_f64_s
+            };
+            let (nan_test, ge, le) = if from_f32 {
+                (0x5C, 0x60, 0x5F) // f32.ne / f32.ge / f32.le
+            } else {
+                (0x62, 0x66, 0x65) // f64.ne / f64.ge / f64.le
+            };
+            let (upper, lower) = if to_i64 {
+                (9223372036854775808.0, -9223372036854775808.0)
+            } else {
+                (2147483648.0, -2147483648.0)
+            };
+            emitter.load(elem - 1, source);
+            emitter.code.push(0x21); // local.set scratch
+            emitter.emit_u32(scratch);
+            emitter.begin_result(elem - 1);
+            emitter.code.push(0x20);
+            emitter.emit_u32(scratch);
+            emitter.code.push(0x20);
+            emitter.emit_u32(scratch);
+            emitter.code.push(nan_test);
+            emitter.code.push(0x04); // if (result int)
+            emitter.code.push(block_type);
+            if to_i64 {
+                emitter.code.push(0x42);
+                emitter.emit_i64(0);
+            } else {
+                emitter.code.push(0x41);
+                emitter.emit_i32(0);
+            }
+            emitter.code.push(0x05); // else
+            emitter.code.push(0x20);
+            emitter.emit_u32(scratch);
+            if from_f32 {
+                emitter.emit_f32_const(upper as f32);
+            } else {
+                emitter.emit_f64_const(upper);
+            }
+            emitter.code.push(ge);
+            emitter.code.push(0x04); // if (result int)
+            emitter.code.push(block_type);
+            if to_i64 {
+                emitter.code.push(0x42);
+                emitter.emit_i64(i64::MAX);
+            } else {
+                emitter.code.push(0x41);
+                emitter.emit_i32(i32::MAX);
+            }
+            emitter.code.push(0x05); // else
+            emitter.code.push(0x20);
+            emitter.emit_u32(scratch);
+            if from_f32 {
+                emitter.emit_f32_const(lower as f32);
+            } else {
+                emitter.emit_f64_const(lower);
+            }
+            emitter.code.push(le);
+            emitter.code.push(0x04); // if (result int)
+            emitter.code.push(block_type);
+            if to_i64 {
+                emitter.code.push(0x42);
+                emitter.emit_i64(i64::MIN);
+            } else {
+                emitter.code.push(0x41);
+                emitter.emit_i32(i32::MIN);
+            }
+            emitter.code.push(0x05); // else
+            emitter.code.push(0x20);
+            emitter.emit_u32(scratch);
+            emitter.code.push(trunc);
+            emitter.code.push(0x0B); // end innermost
+            emitter.code.push(0x0B); // end upper-range
+            emitter.code.push(0x0B); // end NaN test
+            emitter.end_result(elem - 1, result_kind);
+        }
+        Insn::FCmpL | Insn::FCmpG | Insn::DCmpL | Insn::DCmpG => {
+            let double = matches!(insn, Insn::DCmpL | Insn::DCmpG);
+            let nan = if matches!(insn, Insn::FCmpL | Insn::DCmpL) {
+                -1
+            } else {
+                1
+            };
+            let kind = if double { WasmKind::F64 } else { WasmKind::F32 };
+            let (eq, lt, gt) = if double {
+                (0x61u8, 0x63u8, 0x64u8)
+            } else {
+                (0x5B, 0x5D, 0x5E)
+            };
+            emitter.begin_result(elem - 2);
+            emitter.load(elem - 2, kind);
+            emitter.load(elem - 1, kind);
+            emitter.code.push(lt);
+            emitter.code.push(0x04); // if (result i32)
+            emitter.code.push(0x7F);
+            emitter.code.push(0x41);
+            emitter.emit_i32(-1);
+            emitter.code.push(0x05); // else
+            emitter.load(elem - 2, kind);
+            emitter.load(elem - 1, kind);
+            emitter.code.push(gt);
+            emitter.code.push(0x04); // if (result i32)
+            emitter.code.push(0x7F);
+            emitter.code.push(0x41);
+            emitter.emit_i32(1);
+            emitter.code.push(0x05);
+            emitter.load(elem - 2, kind);
+            emitter.load(elem - 1, kind);
+            emitter.code.push(eq);
+            emitter.code.push(0x04); // if (result i32)
+            emitter.code.push(0x7F);
+            emitter.code.push(0x41);
+            emitter.emit_i32(0);
+            emitter.code.push(0x05);
+            emitter.code.push(0x41);
+            emitter.emit_i32(nan);
+            emitter.code.push(0x0B);
+            emitter.code.push(0x0B);
+            emitter.code.push(0x0B);
+            emitter.end_result(elem - 2, WasmKind::I32);
+        }
+        Insn::LCmp => {
+            emitter.begin_result(elem - 2);
+            emitter.load(elem - 2, WasmKind::I64);
+            emitter.load(elem - 1, WasmKind::I64);
+            emitter.code.push(0x53); // i64.lt_s
+            emitter.code.push(0x04);
+            emitter.code.push(0x7F);
+            emitter.code.push(0x41);
+            emitter.emit_i32(-1);
+            emitter.code.push(0x05);
+            emitter.load(elem - 2, WasmKind::I64);
+            emitter.load(elem - 1, WasmKind::I64);
+            emitter.code.push(0x55); // i64.gt_s
+            emitter.code.push(0x04);
+            emitter.code.push(0x7F);
+            emitter.code.push(0x41);
+            emitter.emit_i32(1);
+            emitter.code.push(0x05);
+            emitter.code.push(0x41);
+            emitter.emit_i32(0);
+            emitter.code.push(0x0B);
+            emitter.code.push(0x0B);
+            emitter.end_result(elem - 2, WasmKind::I32);
+        }
+        Insn::If { op, target } => {
+            emitter.load(elem - 1, WasmKind::I32);
+            let opcode = match op {
+                CmpOp::Eq => 0x45, // i32.eqz
+                CmpOp::Ne => 0x45,
+                CmpOp::Lt => 0x48, // i32.lt_s
+                CmpOp::Ge => 0x4E, // i32.ge_s
+                CmpOp::Gt => 0x4A, // i32.gt_s
+                CmpOp::Le => 0x4C, // i32.le_s
+            };
+            emitter.code.push(opcode);
+            if matches!(op, CmpOp::Ne) {
+                emitter.code.push(0x45); // i32.eqz — double negation
+            }
+            emitter.code.push(0x04); // if
+            emitter.code.push(0x40);
+            emitter.code.push(0x41);
+            emitter.emit_i32(*target as i32);
+            emitter.code.push(0x21);
+            emitter.emit_u32(emitter.pc_local);
+            emitter.code.push(0x05); // else
+            emitter.code.push(0x41);
+            emitter.emit_i32(pc as i32 + 1);
+            emitter.code.push(0x21);
+            emitter.emit_u32(emitter.pc_local);
+            emitter.code.push(0x0B); // end
+            emitter.code.push(0x0C); // br $dispatch
+            emitter.emit_u32(blocks as u32 - pc as u32);
+            return Ok(true);
+        }
+        Insn::IfICmp { op, target } => {
+            emitter.load(elem - 2, WasmKind::I32);
+            emitter.load(elem - 1, WasmKind::I32);
+            emitter.code.push(match op {
+                CmpOp::Eq => 0x46,
+                CmpOp::Ne => 0x47,
+                CmpOp::Lt => 0x48,
+                CmpOp::Ge => 0x4E,
+                CmpOp::Gt => 0x4A,
+                CmpOp::Le => 0x4C,
+            });
+            emitter.code.push(0x04);
+            emitter.code.push(0x40);
+            emitter.code.push(0x41);
+            emitter.emit_i32(*target as i32);
+            emitter.code.push(0x21);
+            emitter.emit_u32(emitter.pc_local);
+            emitter.code.push(0x05);
+            emitter.code.push(0x41);
+            emitter.emit_i32(pc as i32 + 1);
+            emitter.code.push(0x21);
+            emitter.emit_u32(emitter.pc_local);
+            emitter.code.push(0x0B);
+            emitter.code.push(0x0C);
+            emitter.emit_u32(blocks as u32 - pc as u32);
+            return Ok(true);
+        }
+        Insn::IfACmp { op, target } => {
+            emitter.load(elem - 2, WasmKind::I32);
+            emitter.load(elem - 1, WasmKind::I32);
+            emitter.code.push(match op {
+                CmpOp::Eq => 0x46,
+                _ => 0x47,
+            });
+            emitter.code.push(0x04);
+            emitter.code.push(0x40);
+            emitter.code.push(0x41);
+            emitter.emit_i32(*target as i32);
+            emitter.code.push(0x21);
+            emitter.emit_u32(emitter.pc_local);
+            emitter.code.push(0x05);
+            emitter.code.push(0x41);
+            emitter.emit_i32(pc as i32 + 1);
+            emitter.code.push(0x21);
+            emitter.emit_u32(emitter.pc_local);
+            emitter.code.push(0x0B);
+            emitter.code.push(0x0C);
+            emitter.emit_u32(blocks as u32 - pc as u32);
+            return Ok(true);
+        }
+        Insn::IfNull { target, non_null } => {
+            emitter.load(elem - 1, WasmKind::I32);
+            emitter.code.push(0x45); // i32.eqz → 1 when null
+            if *non_null {
+                emitter.code.push(0x45); // take when non-null
+            }
+            emitter.code.push(0x04);
+            emitter.code.push(0x40);
+            emitter.code.push(0x41);
+            emitter.emit_i32(*target as i32);
+            emitter.code.push(0x21);
+            emitter.emit_u32(emitter.pc_local);
+            emitter.code.push(0x05);
+            emitter.code.push(0x41);
+            emitter.emit_i32(pc as i32 + 1);
+            emitter.code.push(0x21);
+            emitter.emit_u32(emitter.pc_local);
+            emitter.code.push(0x0B);
+            emitter.code.push(0x0C);
+            emitter.emit_u32(blocks as u32 - pc as u32);
+            return Ok(true);
+        }
+        Insn::Goto { target } => {
+            emitter.jump_to(*target, pc);
+            return Ok(true);
+        }
+        Insn::TableSwitch {
+            min,
+            targets,
+            default,
+        } => {
+            emitter.load(elem - 1, WasmKind::I32);
+            emitter.code.push(0x21);
+            emitter.emit_u32(emitter.scratch_i32[0]);
+            emitter.code.push(0x41);
+            emitter.emit_i32(*default as i32);
+            emitter.code.push(0x21);
+            emitter.emit_u32(emitter.pc_local);
+            for (index, target) in targets.iter().enumerate() {
+                emitter.code.push(0x20);
+                emitter.emit_u32(emitter.scratch_i32[0]);
+                emitter.code.push(0x41);
+                emitter.emit_i32(min.wrapping_add(index as i32));
+                emitter.code.push(0x46); // i32.eq
+                emitter.code.push(0x04);
+                emitter.code.push(0x40);
+                emitter.code.push(0x41);
+                emitter.emit_i32(*target as i32);
+                emitter.code.push(0x21);
+                emitter.emit_u32(emitter.pc_local);
+                emitter.code.push(0x0B);
+            }
+            emitter.code.push(0x0C);
+            emitter.emit_u32(blocks as u32 - pc as u32);
+            return Ok(true);
+        }
+        Insn::LookupSwitch {
+            keys,
+            targets,
+            default,
+        } => {
+            emitter.load(elem - 1, WasmKind::I32);
+            emitter.code.push(0x21);
+            emitter.emit_u32(emitter.scratch_i32[0]);
+            emitter.code.push(0x41);
+            emitter.emit_i32(*default as i32);
+            emitter.code.push(0x21);
+            emitter.emit_u32(emitter.pc_local);
+            for (key, target) in keys.iter().zip(targets.iter()) {
+                emitter.code.push(0x20);
+                emitter.emit_u32(emitter.scratch_i32[0]);
+                emitter.code.push(0x41);
+                emitter.emit_i32(*key);
+                emitter.code.push(0x46);
+                emitter.code.push(0x04);
+                emitter.code.push(0x40);
+                emitter.code.push(0x41);
+                emitter.emit_i32(*target as i32);
+                emitter.code.push(0x21);
+                emitter.emit_u32(emitter.pc_local);
+                emitter.code.push(0x0B);
+            }
+            emitter.code.push(0x0C);
+            emitter.emit_u32(blocks as u32 - pc as u32);
+            return Ok(true);
+        }
+        Insn::GetField(_) | Insn::PutField(_) | Insn::GetStatic(_) | Insn::PutStatic(_) => {
+            return unsupported("mod-owned field access has no WebAssembly lowering yet")
+        }
+        Insn::Invoke(kind) => {
+            lower_wasm_call(emitter, LoweredCall::Narrow(*kind), elem)?;
+        }
+        Insn::InvokeMod(kind) => {
+            lower_wasm_call(emitter, LoweredCall::Mod(*kind), elem)?;
+        }
+        Insn::Return => {
+            emitter.code.push(0x0F); // return
+            return Ok(true);
+        }
+        Insn::IReturn => {
+            emitter.load(elem - 1, WasmKind::I32);
+            emitter.code.push(0x0F);
+            return Ok(true);
+        }
+        Insn::FReturn => {
+            emitter.load(elem - 1, WasmKind::F32);
+            emitter.code.push(0x0F);
+            return Ok(true);
+        }
+        Insn::LReturn => {
+            emitter.load(elem - 1, WasmKind::I64);
+            emitter.code.push(0x0F);
+            return Ok(true);
+        }
+        Insn::DReturn => {
+            emitter.load(elem - 1, WasmKind::F64);
+            emitter.code.push(0x0F);
+            return Ok(true);
+        }
+        Insn::AReturn => {
+            emitter.load(elem - 1, WasmKind::I32);
+            emitter.code.push(0x0F);
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Lower one allowlisted host call: load the arguments, call the import,
+/// store the result.
+fn lower_wasm_call(
+    emitter: &mut WasmEmitter,
+    call: LoweredCall,
+    elem: usize,
+) -> Result<(), VmError> {
+    let params = call.params();
+    let result = call.result();
+    if params
+        .iter()
+        .chain(result.iter())
+        .any(|ty| *ty == WideType::Str)
+    {
+        return Err(VmError::UnsupportedWasmLowering(
+            "string-typed host call needs a data segment and is not lowered",
+        ));
+    }
+    if elem < params.len() {
+        return Err(VmError::StackUnderflow);
+    }
+    // Interning must happen before argument loads so the import index is
+    // stable in the type/import sections.
+    let index = emitter.import_index(call);
+    let base = elem - params.len();
+    for (offset, ty) in params.iter().enumerate() {
+        emitter.load(base + offset, WasmKind::of(*ty));
+    }
+    emitter.code.push(0x10); // call
+    emitter.emit_u32(index as u32);
+    if let Some(result_ty) = result {
+        // The call left one value on the WASM stack; a store needs the
+        // address below the value, so park the result in a scratch local
+        // and re-load it after the address.
+        let kind = WasmKind::of(result_ty);
+        emitter.code.push(0x21); // local.set
+        emitter.emit_u32(emitter.scratch_for(kind));
+        emitter.begin_result(base);
+        emitter.code.push(0x20); // local.get
+        emitter.emit_u32(emitter.scratch_for(kind));
+        emitter.end_result(base, kind);
+    }
+    Ok(())
+}
+
+impl WasmEmitter {
+    /// A scratch local able to hold one value of `kind`.
+    fn scratch_for(&self, kind: WasmKind) -> u32 {
+        match kind {
+            WasmKind::I32 => self.scratch_i32[0],
+            WasmKind::I64 => self.scratch_i64[0],
+            WasmKind::F32 => self.scratch_f32,
+            WasmKind::F64 => self.scratch_f64,
+        }
     }
 }
 
@@ -2540,7 +7322,15 @@ pub mod testkit {
         Utf8(Vec<u8>),
         Integer(i32),
         Float(f32),
+        Long(i64),
+        Double(f64),
+        /// The second slot a `CONSTANT_Long`/`Double` occupies (JVMS §4.4.5).
+        Empty,
         Class(u16),
+        FieldRef {
+            class_index: u16,
+            nat_index: u16,
+        },
         String(u16),
         Methodref {
             class_index: u16,
@@ -2592,6 +7382,31 @@ pub mod testkit {
         /// `CONSTANT_Float`.
         pub fn float(&mut self, v: f32) -> u16 {
             self.push(CpItem::Float(v))
+        }
+
+        /// `CONSTANT_Long` (dual-slot: reserves the next pool index).
+        pub fn long(&mut self, v: i64) -> u16 {
+            let index = self.push(CpItem::Long(v));
+            self.push(CpItem::Empty);
+            index
+        }
+
+        /// `CONSTANT_Double` (dual-slot: reserves the next pool index).
+        pub fn double(&mut self, v: f64) -> u16 {
+            let index = self.push(CpItem::Double(v));
+            self.push(CpItem::Empty);
+            index
+        }
+
+        /// `CONSTANT_Fieldref` → index for `getfield`/`putfield`/`getstatic`/
+        /// `putstatic`.
+        pub fn field_ref(&mut self, class: &str, name: &str, descriptor: &str) -> u16 {
+            let class_index = self.class(class);
+            let nat_index = self.name_and_type(name, descriptor);
+            self.push(CpItem::FieldRef {
+                class_index,
+                nat_index,
+            })
         }
 
         /// `CONSTANT_Class` for an internal name.
@@ -2657,6 +7472,23 @@ pub mod testkit {
                     CpItem::Float(v) => {
                         out.push(4);
                         out.extend(v.to_bits().to_be_bytes());
+                    }
+                    CpItem::Long(v) => {
+                        out.push(5);
+                        out.extend(v.to_be_bytes());
+                    }
+                    CpItem::Double(v) => {
+                        out.push(6);
+                        out.extend(v.to_bits().to_be_bytes());
+                    }
+                    CpItem::Empty => {}
+                    CpItem::FieldRef {
+                        class_index,
+                        nat_index,
+                    } => {
+                        out.push(9);
+                        out.extend(class_index.to_be_bytes());
+                        out.extend(nat_index.to_be_bytes());
                     }
                     CpItem::Class(name_index) => {
                         out.push(7);
@@ -2839,5 +7671,1372 @@ pub mod testkit {
             }
             assemble_class(&self.internal_name, &self.cp, methods)
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests: widened verifier/executor, mod-owned fields, host calls, WASM
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::testkit::{ClassAssembler, MethodSpec};
+    use super::*;
+
+    // JVMS §6 opcodes used by the fixtures.
+    const NOP: u8 = 0x00;
+    const ICONST_0: u8 = 0x03;
+    const ICONST_1: u8 = 0x04;
+    const LCONST_1: u8 = 0x0A;
+    const DCONST_1: u8 = 0x0F;
+    const BIPUSH: u8 = 0x10;
+    const LDC2_W: u8 = 0x14;
+    const ILOAD_0: u8 = 0x1A;
+    const ILOAD_2: u8 = 0x1C;
+    const ILOAD_3: u8 = 0x1D;
+    const LLOAD_0: u8 = 0x1E;
+    const LLOAD_2: u8 = 0x20;
+    const ALOAD_0: u8 = 0x2A;
+    const ISTORE_2: u8 = 0x3C;
+    const ISTORE_3: u8 = 0x3D;
+    const LSTORE_2: u8 = 0x41;
+    const IADD: u8 = 0x60;
+    const LADD: u8 = 0x61;
+    const DADD: u8 = 0x63;
+    const LSHL: u8 = 0x79;
+    const LUSHR: u8 = 0x7D;
+    const IINC: u8 = 0x84;
+    const I2L: u8 = 0x85;
+    const I2F: u8 = 0x86;
+    const L2I: u8 = 0x88;
+    const F2I: u8 = 0x8B;
+    const D2I: u8 = 0x8E;
+    const LCMP: u8 = 0x94;
+    const FCMPG: u8 = 0x96;
+    const DCMPL: u8 = 0x97;
+    const DCMPG: u8 = 0x98;
+    const IFGE: u8 = 0x9C;
+    const IFLE: u8 = 0x9E;
+    const GOTO: u8 = 0xA7;
+    const IRETURN: u8 = 0xAC;
+    const LRETURN: u8 = 0xAD;
+    const DRETURN: u8 = 0xAF;
+    const RETURN: u8 = 0xB1;
+    const GETSTATIC: u8 = 0xB2;
+    const PUTSTATIC: u8 = 0xB3;
+    const GETFIELD: u8 = 0xB4;
+    const PUTFIELD: u8 = 0xB5;
+    const INVOKEVIRTUAL: u8 = 0xB6;
+    const INVOKESTATIC: u8 = 0xB8;
+    const INVOKEINTERFACE: u8 = 0xB9;
+    const TABLESWITCH: u8 = 0xAA;
+    const LOOKUPSWITCH: u8 = 0xAB;
+
+    fn bc(single: u8) -> [u8; 1] {
+        [single]
+    }
+
+    fn code(parts: &[&[u8]]) -> Vec<u8> {
+        parts.concat()
+    }
+
+    fn invoke(opcode: u8, index: u16) -> [u8; 3] {
+        let [hi, lo] = index.to_be_bytes();
+        [opcode, hi, lo]
+    }
+
+    fn invokeinterface(index: u16, count: u8) -> [u8; 5] {
+        let [hi, lo] = index.to_be_bytes();
+        [INVOKEINTERFACE, hi, lo, count, 0]
+    }
+
+    fn field(opcode: u8, index: u16) -> [u8; 3] {
+        let [hi, lo] = index.to_be_bytes();
+        [opcode, hi, lo]
+    }
+
+    fn ldc2(index: u16) -> [u8; 3] {
+        let [hi, lo] = index.to_be_bytes();
+        [LDC2_W, hi, lo]
+    }
+
+    fn branch(opcode: u8, delta: i16) -> [u8; 3] {
+        let [hi, lo] = delta.to_be_bytes();
+        [opcode, hi, lo]
+    }
+
+    fn s4(value: i32) -> [u8; 4] {
+        value.to_be_bytes()
+    }
+
+    fn parse(bytes: &[u8]) -> ParsedClassMethods {
+        parse_class_methods(bytes).expect("fixture class must parse")
+    }
+
+    /// A widened host that answers each exercised multi-subsystem call.
+    #[derive(Default)]
+    struct WideHost {
+        calls: Vec<ModHostCall>,
+        entity_x: f64,
+        game_time: i64,
+        rng: i32,
+        stack_count: i32,
+        client_side: i32,
+    }
+
+    impl SubsetVmHost for WideHost {
+        fn call(&mut self, kind: HostCallKind, _args: &[VmValue]) -> Result<Option<VmValue>, VmError> {
+            Err(VmError::HostError(format!(
+                "narrow call {kind:?} is not part of the wide fixture"
+            )))
+        }
+    }
+
+    impl WideSubsetVmHost for WideHost {
+        fn call_wide(
+            &mut self,
+            kind: ModHostCall,
+            args: &[WideValue],
+        ) -> Result<Option<WideValue>, VmError> {
+            self.calls.push(kind);
+            Ok(match kind {
+                ModHostCall::EntityGetPosX => Some(WideValue::Double(self.entity_x)),
+                ModHostCall::LevelGetGameTime => Some(WideValue::Long(self.game_time)),
+                ModHostCall::LevelIsClientSide => Some(WideValue::Int(self.client_side)),
+                ModHostCall::RandomNextInt => Some(WideValue::Int(self.rng)),
+                ModHostCall::ItemStackGetCount => Some(WideValue::Int(self.stack_count)),
+                ModHostCall::MathClampInt => {
+                    let (WideValue::Int(value), WideValue::Int(low), WideValue::Int(high)) =
+                        (&args[0], &args[1], &args[2])
+                    else {
+                        return Err(VmError::HostError("clamp args".into()));
+                    };
+                    Some(WideValue::Int((*value).clamp(*low, *high)))
+                }
+                other => {
+                    return Err(VmError::HostError(format!(
+                        "unexpected wide call {other:?}"
+                    )))
+                }
+            })
+        }
+    }
+
+    fn wide_run(
+        bytes: &[u8],
+        name: &str,
+        descriptor: &str,
+        args: &[WideValue],
+        host: &mut WideHost,
+    ) -> WideVmResult {
+        let class = parse(bytes);
+        let method = verify_wide_method(&class, name, descriptor).expect("method must verify");
+        execute_verified_wide_method(&method, args, host, DEFAULT_FUEL).expect("method must run")
+    }
+
+    // -------------------------------------------------------------------
+    // Allowlist self-consistency
+    // -------------------------------------------------------------------
+
+    /// Every multi-subsystem allowlist row's descriptor must parse to the
+    /// row's own declared signature — a mismatched row would let a caller
+    /// reach a host method the VM then type-checks against the wrong shape.
+    #[test]
+    fn mod_host_rules_match_their_signatures() {
+        assert!(
+            MOD_HOST_ALLOWLIST.len() >= 40,
+            "the multi-subsystem allowlist must cover the whole surface"
+        );
+        for row in MOD_HOST_ALLOWLIST {
+            let sig = row.kind.signature();
+            for descriptor in row.descriptors {
+                assert!(
+                    sig.matches_descriptor(descriptor),
+                    "{:?} declares {descriptor} but its signature is {:?}->{:?}",
+                    row.kind,
+                    sig.params,
+                    sig.result
+                );
+            }
+            assert!(
+                !row.classes.is_empty() && !row.names.is_empty(),
+                "{:?} has an empty class/name set",
+                row.kind
+            );
+        }
+        // Every declared kind must be reachable through at least one row.
+        let mut kinds: Vec<ModHostCall> = MOD_HOST_ALLOWLIST.iter().map(|r| r.kind).collect();
+        kinds.sort_by_key(|kind| kind.as_str());
+        kinds.dedup();
+        assert_eq!(kinds.len(), MOD_HOST_ALLOWLIST.len());
+    }
+
+    /// Import names are derived, deterministic, and unique.
+    #[test]
+    fn host_import_names_are_derived_snake_case() {
+        assert_eq!(ModHostCall::EntityGetPosX.import_name(), "host_entity_get_pos_x");
+        assert_eq!(
+            ModHostCall::ItemStackIsTag.import_name(),
+            "host_item_stack_is_tag"
+        );
+        assert_eq!(ModHostCall::MathClampDouble.import_name(), "host_math_clamp_double");
+        assert_eq!(HostCallKind::EventGetDamage.import_name(), "host_event_get_damage");
+        let mut names: Vec<String> = MOD_HOST_ALLOWLIST
+            .iter()
+            .map(|row| row.kind.import_name())
+            .collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), MOD_HOST_ALLOWLIST.len());
+    }
+
+    #[test]
+    fn method_descriptors_parse_and_reject_garbage() {
+        let parsed = parse_method_descriptor("(IJ)[Ljava/lang/String;").expect("parses");
+        assert_eq!(
+            parsed.params,
+            vec![WideType::Int, WideType::Long]
+        );
+        assert_eq!(parsed.result, Some(WideType::Ref));
+        let parsed = parse_method_descriptor("(Ljava/lang/String;D)V").expect("parses");
+        assert_eq!(parsed.params, vec![WideType::Str, WideType::Double]);
+        assert_eq!(parsed.result, None);
+        for bad in ["", "I", "()", "(V)V", "(I", "(I)VV", "(I)Q"] {
+            assert!(parse_method_descriptor(bad).is_none(), "{bad:?}");
+        }
+    }
+
+    // -------------------------------------------------------------------
+    // long / double
+    // -------------------------------------------------------------------
+
+    #[test]
+    fn long_arithmetic_uses_dual_slot_values() {
+        let mut a = ClassAssembler::new("com/example/LongMath");
+        let seven = a.cp.long(7);
+        // ldc2_w 7L; lconst_1; ladd; lreturn -> 8
+        let body = code(&[&ldc2(seven), &bc(LCONST_1), &bc(LADD), &bc(LRETURN)]);
+        let bytes = a.finish(&[MethodSpec::static_method("calc", "()J", 4, 0, body)]);
+        let mut host = WideHost::default();
+        let result = wide_run(&bytes, "calc", "()J", &[], &mut host);
+        assert_eq!(result.return_value, Some(WideValue::Long(8)));
+
+        // The same method must NOT run on the narrow executor, which would
+        // otherwise invent a category-1 meaning for a category-2 value.
+        let class = parse(&bytes);
+        let method = verify_wide_method(&class, "calc", "()J").unwrap();
+        assert!(method.needs_widened_executor());
+        let mut host = WideHost::default();
+        let error = execute_verified_method(&method, &[], &mut host, DEFAULT_FUEL)
+            .expect_err("wide instructions must not narrow");
+        assert!(matches!(error, VmError::TypeMismatch(_)), "{error:?}");
+    }
+
+    #[test]
+    fn long_divide_wraps_on_min_div_minus_one() {
+        let mut a = ClassAssembler::new("com/example/LongDiv");
+        let min = a.cp.long(i64::MIN);
+        let body = code(&[&ldc2(min), &bc(LCONST_1), &bc(0x75), &bc(0x6D), &bc(LRETURN)]);
+        // ldc2_w MIN; lconst_1; lneg; ldiv; lreturn -> MIN / -1 == MIN
+        let bytes = a.finish(&[MethodSpec::static_method("calc", "()J", 6, 0, body)]);
+        let mut host = WideHost::default();
+        let result = wide_run(&bytes, "calc", "()J", &[], &mut host);
+        assert_eq!(result.return_value, Some(WideValue::Long(i64::MIN)));
+
+        // Zero divisor is a clean error, never a panic.
+        let mut a = ClassAssembler::new("com/example/LongDivZero");
+        let body = code(&[&bc(LCONST_1), &bc(0x09), &bc(0x6D), &bc(LRETURN)]);
+        let bytes = a.finish(&[MethodSpec::static_method("calc", "()J", 4, 0, body)]);
+        let class = parse(&bytes);
+        let method = verify_wide_method(&class, "calc", "()J").unwrap();
+        let mut host = WideHost::default();
+        assert_eq!(
+            execute_verified_wide_method(&method, &[], &mut host, DEFAULT_FUEL)
+                .expect_err("long divide by zero"),
+            VmError::ArithmeticDivByZero
+        );
+    }
+
+    #[test]
+    fn long_shifts_mask_the_distance_to_six_bits() {
+        // (JI)J: lload_0; iload_2; lushr; lreturn
+        let body = code(&[&bc(LLOAD_0), &bc(ILOAD_2), &bc(LUSHR), &bc(LRETURN)]);
+        let a = ClassAssembler::new("com/example/LongShift");
+        let bytes = a.finish(&[MethodSpec::static_method("calc", "(JI)J", 4, 3, body)]);
+        let mut host = WideHost::default();
+        // -1 >>> 63 == 1, and 64 is masked to 0 like the JVM.
+        let result = wide_run(
+            &bytes,
+            "calc",
+            "(JI)J",
+            &[WideValue::Long(-1), WideValue::Int(63)],
+            &mut host,
+        );
+        assert_eq!(result.return_value, Some(WideValue::Long(1)));
+        let result = wide_run(
+            &bytes,
+            "calc",
+            "(JI)J",
+            &[WideValue::Long(-1), WideValue::Int(64)],
+            &mut host,
+        );
+        assert_eq!(result.return_value, Some(WideValue::Long(-1)));
+
+        // lshl keeps sign-preserving wrap.
+        let body = code(&[&bc(LLOAD_0), &bc(ILOAD_2), &bc(LSHL), &bc(LRETURN)]);
+        let a = ClassAssembler::new("com/example/LongShl");
+        let bytes = a.finish(&[MethodSpec::static_method("calc", "(JI)J", 4, 3, body)]);
+        let result = wide_run(
+            &bytes,
+            "calc",
+            "(JI)J",
+            &[WideValue::Long(1), WideValue::Int(62)],
+            &mut host,
+        );
+        assert_eq!(
+            result.return_value,
+            Some(WideValue::Long(1i64 << 62))
+        );
+    }
+
+    #[test]
+    fn double_arithmetic_and_nan_comparison_polarity() {
+        let mut a = ClassAssembler::new("com/example/DoubleMath");
+        let quarter = a.cp.double(0.25);
+        let body = code(&[&ldc2(quarter), &bc(DCONST_1), &bc(DADD), &bc(DRETURN)]);
+        let bytes = a.finish(&[MethodSpec::static_method("calc", "()D", 4, 0, body)]);
+        let mut host = WideHost::default();
+        let result = wide_run(&bytes, "calc", "()D", &[], &mut host);
+        assert_eq!(result.return_value, Some(WideValue::Double(1.25)));
+
+        // dcmpl(NaN, NaN) == -1; dcmpg(NaN, NaN) == 1 (JVMS NaN polarity).
+        let mut a = ClassAssembler::new("com/example/DoubleCmp");
+        let nan = a.cp.double(f64::NAN);
+        let g = code(&[&ldc2(nan), &ldc2(nan), &bc(DCMPG), &bc(IRETURN)]);
+        let l = code(&[&ldc2(nan), &ldc2(nan), &bc(DCMPL), &bc(IRETURN)]);
+        let bytes = a.finish(&[
+            MethodSpec::static_method("g", "()I", 4, 0, g),
+            MethodSpec::static_method("l", "()I", 4, 0, l),
+        ]);
+        assert_eq!(
+            wide_run(&bytes, "g", "()I", &[], &mut host).return_value,
+            Some(WideValue::Int(1))
+        );
+        assert_eq!(
+            wide_run(&bytes, "l", "()I", &[], &mut host).return_value,
+            Some(WideValue::Int(-1))
+        );
+        // fcmpg on NaN pushes 1.
+        let mut a = ClassAssembler::new("com/example/FloatCmp");
+        let fnan = a.cp.float(f32::NAN);
+        let g = code(&[&[0x12, fnan as u8], &[0x12, fnan as u8], &bc(FCMPG), &bc(IRETURN)]);
+        let bytes = a.finish(&[MethodSpec::static_method("g", "()I", 4, 0, g)]);
+        assert_eq!(
+            wide_run(&bytes, "g", "()I", &[], &mut host).return_value,
+            Some(WideValue::Int(1))
+        );
+    }
+
+    #[test]
+    fn conversions_match_jvms_saturation_and_truncation() {
+        let mut a = ClassAssembler::new("com/example/Convert");
+        let big = a.cp.float(1e20);
+        let neg = a.cp.float(-1e20);
+        let nan = a.cp.float(f32::NAN);
+        let wide = a.cp.double(1e300);
+        // (I)I: iconst_1; i2l; l2i; ireturn -> 1
+        let round_trip = code(&[&bc(ICONST_1), &bc(I2L), &bc(L2I), &bc(IRETURN)]);
+        // ()I: ldc 1e20f; f2i; ireturn -> i32::MAX
+        let saturate = code(&[&[0x12, big as u8], &bc(F2I), &bc(IRETURN)]);
+        // ()I: ldc -1e20f; f2i; ireturn -> i32::MIN
+        let saturate_neg = code(&[&[0x12, neg as u8], &bc(F2I), &bc(IRETURN)]);
+        // ()I: ldc NaNf; f2i; ireturn -> 0
+        let nan_to_zero = code(&[&[0x12, nan as u8], &bc(F2I), &bc(IRETURN)]);
+        // ()I: ldc2_w 1e300; d2i; ireturn -> i32::MAX
+        let double_saturate = code(&[&ldc2(wide), &bc(D2I), &bc(IRETURN)]);
+        // ()F: iconst_1; i2f; freturn -> 1.0
+        let int_to_float = code(&[&bc(ICONST_1), &bc(I2F), &bc(0xAE)]);
+        let bytes = a.finish(&[
+            MethodSpec::static_method("round_trip", "(I)I", 4, 1, round_trip),
+            MethodSpec::static_method("saturate", "()I", 2, 0, saturate),
+            MethodSpec::static_method("saturate_neg", "()I", 2, 0, saturate_neg),
+            MethodSpec::static_method("nan_to_zero", "()I", 2, 0, nan_to_zero),
+            MethodSpec::static_method("double_saturate", "()I", 4, 0, double_saturate),
+            MethodSpec::static_method("int_to_float", "()F", 2, 0, int_to_float),
+        ]);
+        let mut host = WideHost::default();
+        assert_eq!(
+            wide_run(&bytes, "round_trip", "(I)I", &[WideValue::Int(1)], &mut host)
+                .return_value,
+            Some(WideValue::Int(1))
+        );
+        assert_eq!(
+            wide_run(&bytes, "saturate", "()I", &[], &mut host).return_value,
+            Some(WideValue::Int(i32::MAX))
+        );
+        assert_eq!(
+            wide_run(&bytes, "saturate_neg", "()I", &[], &mut host).return_value,
+            Some(WideValue::Int(i32::MIN))
+        );
+        assert_eq!(
+            wide_run(&bytes, "nan_to_zero", "()I", &[], &mut host).return_value,
+            Some(WideValue::Int(0))
+        );
+        assert_eq!(
+            wide_run(&bytes, "double_saturate", "()I", &[], &mut host).return_value,
+            Some(WideValue::Int(i32::MAX))
+        );
+        assert_eq!(
+            wide_run(&bytes, "int_to_float", "()F", &[], &mut host).return_value,
+            Some(WideValue::Float(1.0))
+        );
+    }
+
+    #[test]
+    fn lcmp_and_long_locals_round_trip_across_two_slots() {
+        // (JJ)I: lload_0; lload_2; lcmp; ireturn
+        let body = code(&[&bc(LLOAD_0), &bc(LLOAD_2), &bc(LCMP), &bc(IRETURN)]);
+        let a = ClassAssembler::new("com/example/LongCmp");
+        let bytes = a.finish(&[MethodSpec::static_method("cmp", "(JJ)I", 4, 4, body)]);
+        let mut host = WideHost::default();
+        for (left, right, want) in [(3i64, 7i64, -1), (7, 7, 0), (9, 7, 1), (i64::MIN, i64::MAX, -1)] {
+            let result = wide_run(
+                &bytes,
+                "cmp",
+                "(JJ)I",
+                &[WideValue::Long(left), WideValue::Long(right)],
+                &mut host,
+            );
+            assert_eq!(result.return_value, Some(WideValue::Int(want)), "{left} vs {right}");
+        }
+
+        // Dual-slot local store: (J)J: lload_0; lconst_1; ladd; lstore_2;
+        // lload_2; lreturn
+        let body = code(&[
+            &bc(LLOAD_0),
+            &bc(LCONST_1),
+            &bc(LADD),
+            &bc(LSTORE_2),
+            &bc(LLOAD_2),
+            &bc(LRETURN),
+        ]);
+        let a = ClassAssembler::new("com/example/LongLocal");
+        let bytes = a.finish(&[MethodSpec::static_method("calc", "(J)J", 4, 4, body)]);
+        let result = wide_run(&bytes, "calc", "(J)J", &[WideValue::Long(41)], &mut host);
+        assert_eq!(result.return_value, Some(WideValue::Long(42)));
+
+        // A `long` store whose second slot is outside max_locals fails the
+        // verifier instead of writing past the frame.
+        let a = ClassAssembler::new("com/example/LongLocal");
+        let bytes = a.finish(&[MethodSpec::static_method("calc", "(J)J", 4, 1, body)]);
+        let class = parse(&bytes);
+        assert_eq!(
+            verify_wide_method(&class, "calc", "(J)J").expect_err("wide slot bound"),
+            VmError::LocalIndexOutOfBounds { index: 2 }
+        );
+    }
+
+    // -------------------------------------------------------------------
+    // switches
+    // -------------------------------------------------------------------
+
+    /// A `tableswitch` body whose prologue leaves an `int` key on the stack.
+    /// Default target returns 0; keys 0, 1, 2 return 10, 11, 12.
+    fn table_switch_body(prologue: &[u8], extra_nops: usize) -> Vec<u8> {
+        let at = prologue.len() + extra_nops;
+        let mut switch = vec![TABLESWITCH];
+        // The default operand starts on the next 4-byte boundary measured
+        // from the start of the code array (JVMS §6.5).
+        while (at + switch.len()) % 4 != 0 {
+            switch.push(0);
+        }
+        let base = at + switch.len() + 24; // default + low + high + 3 offsets
+        switch.extend(s4((base - at) as i32));
+        switch.extend(s4(0)); // low
+        switch.extend(s4(2)); // high
+        for index in 0..3usize {
+            switch.extend(s4((base + 2 + 3 * index - at) as i32));
+        }
+        let mut body = prologue.to_vec();
+        body.extend((0..extra_nops).map(|_| NOP));
+        body.extend(switch);
+        body.extend([ICONST_0, IRETURN]);
+        body.extend([BIPUSH, 10, IRETURN]);
+        body.extend([BIPUSH, 11, IRETURN]);
+        body.extend([BIPUSH, 12, IRETURN]);
+        body
+    }
+
+    /// A `lookupswitch` body whose prologue leaves an `int` key on the
+    /// stack, matching `keys` in the given order (which must be ascending
+    /// for the switch to be well formed).
+    fn lookup_switch_body(prologue: &[u8], keys: &[i32]) -> Vec<u8> {
+        let at = prologue.len();
+        let mut switch = vec![LOOKUPSWITCH];
+        while (at + switch.len()) % 4 != 0 {
+            switch.push(0);
+        }
+        let base = at + switch.len() + 8 + keys.len() * 8;
+        switch.extend(s4((base - at) as i32));
+        switch.extend(s4(keys.len() as i32));
+        for (index, key) in keys.iter().enumerate() {
+            switch.extend(s4(*key));
+            switch.extend(s4((base + 2 + 3 * index - at) as i32));
+        }
+        let mut body = prologue.to_vec();
+        body.extend(switch);
+        body.extend([ICONST_0, IRETURN]);
+        body.extend([BIPUSH, 10, IRETURN]);
+        body.extend([BIPUSH, 11, IRETURN]);
+        body.extend([BIPUSH, 12, IRETURN]);
+        body
+    }
+
+    fn table_switch_class(extra_nops: usize) -> Vec<u8> {
+        let body = table_switch_body(&[ILOAD_0], extra_nops);
+        let a = ClassAssembler::new("com/example/TableSwitch");
+        a.finish(&[MethodSpec::static_method("pick", "(I)I", 2, 1, body)])
+    }
+
+    fn lookup_switch_class(keys: &[i32]) -> Vec<u8> {
+        let body = lookup_switch_body(&[ILOAD_0], keys);
+        let a = ClassAssembler::new("com/example/LookupSwitch");
+        a.finish(&[MethodSpec::static_method("pick", "(I)I", 2, 1, body)])
+    }
+
+    #[test]
+    fn tableswitch_dispatches_with_alignment_padding() {
+        for extra_nops in [0usize, 1, 2, 3] {
+            let bytes = table_switch_class(extra_nops);
+            let mut host = WideHost::default();
+            for (key, want) in [(0, 10), (1, 11), (2, 12), (3, 0), (-5, 0)] {
+                let result = wide_run(
+                    &bytes,
+                    "pick",
+                    "(I)I",
+                    &[WideValue::Int(key)],
+                    &mut host,
+                );
+                assert_eq!(
+                    result.return_value,
+                    Some(WideValue::Int(want)),
+                    "nops {extra_nops}, key {key}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lookupswitch_dispatches_and_rejects_unsorted_keys() {
+        let bytes = lookup_switch_class(&[1, 2, 3]);
+        let mut host = WideHost::default();
+        for (key, want) in [(1, 10), (2, 11), (3, 12), (4, 0), (0, 0)] {
+            let result = wide_run(&bytes, "pick", "(I)I", &[WideValue::Int(key)], &mut host);
+            assert_eq!(result.return_value, Some(WideValue::Int(want)), "key {key}");
+        }
+
+        // Unsorted `match` keys are malformed bytecode (JVMS §6.5).
+        let bytes = lookup_switch_class(&[2, 1, 3]);
+        let class = parse(&bytes);
+        let error = verify_wide_method(&class, "pick", "(I)I").expect_err("unsorted keys");
+        assert!(matches!(error, VmError::MalformedSwitch { .. }), "{error:?}");
+    }
+
+    // -------------------------------------------------------------------
+    // mod-owned fields
+    // -------------------------------------------------------------------
+
+    #[test]
+    fn mod_owned_field_round_trip_through_the_field_store() {
+        let mut a = ClassAssembler::new("com/example/Counter");
+        let count = a.cp.field_ref("com/example/Counter", "count", "I");
+        // bump(Ljava/lang/Object;)I:
+        //   aload_0; aload_0; getfield count; iconst_1; iadd;
+        //   putfield count; aload_0; getfield count; ireturn
+        let bump = code(&[
+            &bc(ALOAD_0),
+            &bc(ALOAD_0),
+            &field(GETFIELD, count),
+            &bc(ICONST_1),
+            &bc(IADD),
+            &field(PUTFIELD, count),
+            &bc(ALOAD_0),
+            &field(GETFIELD, count),
+            &bc(IRETURN),
+        ]);
+        let bytes = a.finish(&[MethodSpec::static_method("bump", "(Ljava/lang/Object;)I", 4, 1, bump)]);
+        let class = parse(&bytes);
+        let method = verify_wide_method(&class, "bump", "(Ljava/lang/Object;)I").unwrap();
+        let mut host = ModFieldHost::new(WideHost::default());
+        for want in [1, 2, 3] {
+            let result =
+                execute_verified_wide_method(&method, &[WideValue::Ref(1)], &mut host, DEFAULT_FUEL)
+                    .expect("bump runs");
+            assert_eq!(result.return_value, Some(WideValue::Int(want)));
+        }
+        assert_eq!(host.fields().len(), 1);
+    }
+
+    #[test]
+    fn wide_mod_owned_fields_keep_category_2_values() {
+        let mut a = ClassAssembler::new("com/example/Boss");
+        let cooldown = a.cp.field_ref("com/example/Boss", "cooldown", "J");
+        // set(Ljava/lang/Object;J)V: aload_0; lload_1; putfield cooldown; return
+        // get(Ljava/lang/Object;)J:   aload_0; getfield cooldown; lreturn
+        let set = code(&[
+            &bc(ALOAD_0),
+            &bc(0x1F), // lload_1
+            &field(PUTFIELD, cooldown),
+            &bc(RETURN),
+        ]);
+        let get = code(&[
+            &bc(ALOAD_0),
+            &field(GETFIELD, cooldown),
+            &bc(LRETURN),
+        ]);
+        let bytes = a.finish(&[
+            MethodSpec::static_method("set", "(Ljava/lang/Object;J)V", 4, 3, set),
+            MethodSpec::static_method("get", "(Ljava/lang/Object;)J", 4, 1, get),
+        ]);
+        let class = parse(&bytes);
+        let set = verify_wide_method(&class, "set", "(Ljava/lang/Object;J)V").unwrap();
+        let get = verify_wide_method(&class, "get", "(Ljava/lang/Object;)J").unwrap();
+        let mut host = ModFieldHost::new(WideHost::default());
+        execute_verified_wide_method(
+            &set,
+            &[WideValue::Ref(1), WideValue::Long(1200)],
+            &mut host,
+            DEFAULT_FUEL,
+        )
+        .expect("set runs");
+        let result = execute_verified_wide_method(
+            &get,
+            &[WideValue::Ref(1)],
+            &mut host,
+            DEFAULT_FUEL,
+        )
+        .expect("get runs");
+        assert_eq!(result.return_value, Some(WideValue::Long(1200)));
+    }
+
+    #[test]
+    fn foreign_and_non_scalar_fields_are_rejected_statically() {
+        for (owner, name, descriptor) in [
+            ("net/minecraft/world/entity/Entity", "health", "F"),
+            ("net/minecraft/world/entity/LivingEntity", "health", "F"),
+            ("java/lang/System", "out", "Ljava/io/PrintStream;"),
+            ("com/other/Mod", "secret", "I"),
+            // A mod-owned object field is not a supported scalar.
+            ("com/example/Owner", "pos", "Lnet/minecraft/core/BlockPos;"),
+            // Array fields stay out of the scalar set.
+            ("com/example/Owner", "slots", "[I"),
+        ] {
+            let mut a = ClassAssembler::new("com/example/Owner");
+            let reference = a.cp.field_ref(owner, name, descriptor);
+            let body = code(&[&bc(ALOAD_0), &field(GETFIELD, reference), &bc(RETURN)]);
+            let bytes = a.finish(&[MethodSpec::static_method("read", "(Ljava/lang/Object;)V", 4, 1, body)]);
+            let class = parse(&bytes);
+            let error = verify_wide_method(&class, "read", "(Ljava/lang/Object;)V")
+                .expect_err("field access must fail closed");
+            assert!(
+                matches!(error, VmError::ForbiddenFieldAccess { .. }),
+                "{owner}.{name} {descriptor}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn static_mod_fields_and_unset_reads_are_zero() {
+        let mut a = ClassAssembler::new("com/example/Flags");
+        let ready = a.cp.field_ref("com/example/Flags", "ready", "J");
+        let get = code(&[&field(GETSTATIC, ready), &bc(LRETURN)]);
+        let set = code(&[&bc(LCONST_1), &field(PUTSTATIC, ready), &bc(RETURN)]);
+        let bytes = a.finish(&[
+            MethodSpec::static_method("get", "()J", 2, 0, get),
+            MethodSpec::static_method("set", "()V", 2, 0, set),
+        ]);
+        let class = parse(&bytes);
+        let get = verify_wide_method(&class, "get", "()J").unwrap();
+        let set = verify_wide_method(&class, "set", "()V").unwrap();
+        let mut host = ModFieldHost::new(WideHost::default());
+        // JVMS zero value before the first write.
+        assert_eq!(
+            execute_verified_wide_method(&get, &[], &mut host, DEFAULT_FUEL)
+                .unwrap()
+                .return_value,
+            Some(WideValue::Long(0))
+        );
+        execute_verified_wide_method(&set, &[], &mut host, DEFAULT_FUEL).unwrap();
+        assert_eq!(
+            execute_verified_wide_method(&get, &[], &mut host, DEFAULT_FUEL)
+                .unwrap()
+                .return_value,
+            Some(WideValue::Long(1))
+        );
+        // A host with no field backing fails closed instead of guessing.
+        let mut bare = WideHost::default();
+        let error = execute_verified_wide_method(&get, &[], &mut bare, DEFAULT_FUEL)
+            .expect_err("no field state");
+        assert!(matches!(error, VmError::HostError(_)), "{error:?}");
+    }
+
+    // -------------------------------------------------------------------
+    // multi-subsystem host calls
+    // -------------------------------------------------------------------
+
+    #[test]
+    fn multi_subsystem_host_calls_verify_and_execute() {
+        let mut a = ClassAssembler::new("com/example/Multi");
+        let entity_x = a.cp.method_ref("net/minecraft/world/entity/Entity", "getX", "()D");
+        let game_time = a.cp.method_ref("net/minecraft/world/level/Level", "getGameTime", "()J");
+        let next_int = a.cp.interface_method_ref("net/minecraft/util/RandomSource", "nextInt", "(I)I");
+        let clamp = a.cp.method_ref("net/minecraft/util/Mth", "clamp", "(III)I");
+        let count = a.cp.method_ref("net/minecraft/world/item/ItemStack", "getCount", "()I");
+        // x(Ljava/lang/Object;)D: aload_0; invokevirtual getX; dreturn
+        let x = code(&[&bc(ALOAD_0), &invoke(INVOKEVIRTUAL, entity_x), &bc(DRETURN)]);
+        // time(Ljava/lang/Object;)J: aload_0; invokevirtual getGameTime; lreturn
+        let time = code(&[&bc(ALOAD_0), &invoke(INVOKEVIRTUAL, game_time), &bc(LRETURN)]);
+        // roll(Ljava/lang/Object;)I: aload_0; bipush 10; invokeinterface; ireturn
+        let roll = code(&[
+            &bc(ALOAD_0),
+            &[BIPUSH, 10],
+            &invokeinterface(next_int, 2),
+            &bc(IRETURN),
+        ]);
+        // clamp(): bipush 99; bipush 0; bipush 20; invokestatic clamp; ireturn
+        let clamped = code(&[
+            &[BIPUSH, 99],
+            &[BIPUSH, 0],
+            &[BIPUSH, 20],
+            &invoke(INVOKESTATIC, clamp),
+            &bc(IRETURN),
+        ]);
+        // size(Ljava/lang/Object;)I: aload_0; invokevirtual getCount; ireturn
+        let size = code(&[&bc(ALOAD_0), &invoke(INVOKEVIRTUAL, count), &bc(IRETURN)]);
+        let bytes = a.finish(&[
+            MethodSpec::static_method("x", "(Ljava/lang/Object;)D", 2, 1, x),
+            MethodSpec::static_method("time", "(Ljava/lang/Object;)J", 2, 1, time),
+            MethodSpec::static_method("roll", "(Ljava/lang/Object;)I", 2, 1, roll),
+            MethodSpec::static_method("clamped", "()I", 4, 0, clamped),
+            MethodSpec::static_method("size", "(Ljava/lang/Object;)I", 2, 1, size),
+        ]);
+        let mut host = WideHost {
+            entity_x: 12.5,
+            game_time: 72000,
+            rng: 7,
+            stack_count: 16,
+            ..WideHost::default()
+        };
+        assert_eq!(
+            wide_run(&bytes, "x", "(Ljava/lang/Object;)D", &[WideValue::Ref(1)], &mut host)
+                .return_value,
+            Some(WideValue::Double(12.5))
+        );
+        assert_eq!(
+            wide_run(&bytes, "time", "(Ljava/lang/Object;)J", &[WideValue::Ref(1)], &mut host)
+                .return_value,
+            Some(WideValue::Long(72000))
+        );
+        assert_eq!(
+            wide_run(&bytes, "roll", "(Ljava/lang/Object;)I", &[WideValue::Ref(2)], &mut host)
+                .return_value,
+            Some(WideValue::Int(7))
+        );
+        assert_eq!(
+            wide_run(&bytes, "clamped", "()I", &[], &mut host).return_value,
+            Some(WideValue::Int(20))
+        );
+        assert_eq!(
+            wide_run(&bytes, "size", "(Ljava/lang/Object;)I", &[WideValue::Ref(3)], &mut host)
+                .return_value,
+            Some(WideValue::Int(16))
+        );
+        assert_eq!(
+            host.calls,
+            vec![
+                ModHostCall::EntityGetPosX,
+                ModHostCall::LevelGetGameTime,
+                ModHostCall::RandomNextInt,
+                ModHostCall::MathClampInt,
+                ModHostCall::ItemStackGetCount,
+            ]
+        );
+    }
+
+    #[test]
+    fn static_and_instance_call_forms_are_enforced_for_mod_calls() {
+        // `getGameTime` invoked with `invokestatic` has no receiver — the
+        // descriptor alone cannot catch that, so the opcode form is checked.
+        let mut a = ClassAssembler::new("com/example/BadForm");
+        let game_time = a.cp.method_ref("net/minecraft/world/level/Level", "getGameTime", "()J");
+        let body = code(&[&invoke(INVOKESTATIC, game_time), &bc(LRETURN)]);
+        let bytes = a.finish(&[MethodSpec::static_method("time", "()J", 2, 0, body)]);
+        let class = parse(&bytes);
+        let error =
+            verify_wide_method(&class, "time", "()J").expect_err("static form of instance call");
+        assert!(matches!(error, VmError::HostSignatureMismatch { .. }), "{error:?}");
+    }
+
+    #[test]
+    fn forbidden_host_families_stay_rejected_in_the_widened_profile() {
+        for (class, name, descriptor) in [
+            ("java/lang/Runtime", "exec", "(Ljava/lang/String;)Ljava/lang/Process;"),
+            ("java/lang/ProcessBuilder", "start", "()Ljava/lang/Process;"),
+            ("sun/misc/Unsafe", "allocateMemory", "(J)J"),
+            ("java/lang/reflect/Method", "invoke", "()Ljava/lang/Object;"),
+            ("javax/naming/InitialContext", "lookup", "(Ljava/lang/String;)Ljava/lang/Object;"),
+            ("java/io/File", "delete", "()Z"),
+            ("com/evil/Pwn", "pwn", "()V"),
+        ] {
+            let mut a = ClassAssembler::new("com/evil/Wide");
+            let target = a.cp.method_ref(class, name, descriptor);
+            let body = code(&[&invoke(INVOKESTATIC, target), &bc(RETURN)]);
+            let bytes = a.finish(&[MethodSpec::static_method("run", "()V", 8, 0, body)]);
+            let class = parse(&bytes);
+            let error = verify_wide_method(&class, "run", "()V")
+                .expect_err("forbidden/unknown host call");
+            assert!(
+                matches!(
+                    error,
+                    VmError::ForbiddenHostClass { .. } | VmError::UnknownHostCall { .. }
+                ),
+                "{class}.{name}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn allocation_exception_and_lock_opcodes_stay_rejected_in_the_widened_profile() {
+        for (opcode, label) in [
+            (0xBBu8, "new"),
+            (0xBD, "anewarray"),
+            (0xBF, "athrow"),
+            (0xC2, "monitorenter"),
+            (0xBA, "invokedynamic"),
+            (0xB7, "invokespecial"),
+            (0xC5, "multianewarray"),
+        ] {
+            let a = ClassAssembler::new("com/evil/WideOpcode");
+            let bytes = a.finish(&[MethodSpec::static_method("run", "()V", 8, 1, vec![opcode])]);
+            let class = parse(&bytes);
+            let error = verify_wide_method(&class, "run", "()V").expect_err(label);
+            assert!(
+                matches!(error, VmError::DisallowedOpcode { opcode: op, .. } if op == opcode),
+                "{label}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ifnull_and_if_acmp_branch_on_reference_handles() {
+        // isNull(Ljava/lang/Object;)I: aload_0; ifnonnull L; iconst_1; ireturn;
+        // L: iconst_0; ireturn
+        let body = code(&[
+            &bc(ALOAD_0),
+            &branch(0xC7, 5), // ifnonnull -> offset 8
+            &bc(ICONST_1),
+            &bc(IRETURN),
+            &bc(ICONST_0),
+            &bc(IRETURN),
+        ]);
+        let a = ClassAssembler::new("com/example/NullCheck");
+        let bytes = a.finish(&[MethodSpec::static_method("isNull", "(Ljava/lang/Object;)I", 2, 1, body)]);
+        let mut host = WideHost::default();
+        assert_eq!(
+            wide_run(&bytes, "isNull", "(Ljava/lang/Object;)I", &[WideValue::Ref(0)], &mut host)
+                .return_value,
+            Some(WideValue::Int(1))
+        );
+        assert_eq!(
+            wide_run(&bytes, "isNull", "(Ljava/lang/Object;)I", &[WideValue::Ref(9)], &mut host)
+                .return_value,
+            Some(WideValue::Int(0))
+        );
+
+        // acmp(Ljava/lang/Object;Ljava/lang/Object;)I:
+        //   aload_0; aload_1; if_acmpne L; iconst_1; ireturn; L: iconst_0; ireturn
+        let body = code(&[
+            &bc(ALOAD_0),
+            &bc(0x2B), // aload_1
+            &branch(0xA6, 5),
+            &bc(ICONST_1),
+            &bc(IRETURN),
+            &bc(ICONST_0),
+            &bc(IRETURN),
+        ]);
+        let a = ClassAssembler::new("com/example/RefEq");
+        let bytes = a.finish(&[MethodSpec::static_method(
+            "same",
+            "(Ljava/lang/Object;Ljava/lang/Object;)I",
+            2,
+            2,
+            body,
+        )]);
+        let args = [WideValue::Ref(4), WideValue::Ref(4)];
+        assert_eq!(
+            wide_run(&bytes, "same", "(Ljava/lang/Object;Ljava/lang/Object;)I", &args, &mut host)
+                .return_value,
+            Some(WideValue::Int(1))
+        );
+        let args = [WideValue::Ref(4), WideValue::Ref(5)];
+        assert_eq!(
+            wide_run(&bytes, "same", "(Ljava/lang/Object;Ljava/lang/Object;)I", &args, &mut host)
+                .return_value,
+            Some(WideValue::Int(0))
+        );
+    }
+
+    #[test]
+    fn areturn_returns_reference_handles() {
+        let body = code(&[&bc(ALOAD_0), &bc(0xB0)]);
+        let a = ClassAssembler::new("com/example/Identity");
+        let bytes = a.finish(&[MethodSpec::static_method(
+            "same",
+            "(Ljava/lang/Object;)Ljava/lang/Object;",
+            1,
+            1,
+            body,
+        )]);
+        let class = parse(&bytes);
+        let method = verify_wide_method(&class, "same", "(Ljava/lang/Object;)Ljava/lang/Object;")
+            .unwrap();
+        let mut host = WideHost::default();
+        let result = execute_verified_wide_method(
+            &method,
+            &[WideValue::Ref(11)],
+            &mut host,
+            DEFAULT_FUEL,
+        )
+        .unwrap();
+        assert_eq!(result.return_value, Some(WideValue::Ref(11)));
+    }
+
+    // -------------------------------------------------------------------
+    // The historical narrow profile is unchanged
+    // -------------------------------------------------------------------
+
+    #[test]
+    fn narrow_profile_still_rejects_every_widened_opcode() {
+        for (opcode, label) in [
+            (0x01u8, "aconst_null"),
+            (0x09, "lconst_0"),
+            (0x0E, "dconst_0"),
+            (0x14, "ldc2_w"),
+            (0x58, "pop2"),
+            (0x5C, "dup2"),
+            (0x61, "ladd"),
+            (0x63, "dadd"),
+            (0xA5, "if_acmpeq"),
+            (0xC6, "ifnull"),
+            (0xAA, "tableswitch"),
+            (0xAB, "lookupswitch"),
+            (0xAD, "lreturn"),
+            (0xAF, "dreturn"),
+            (0xB0, "areturn"),
+            (0xB4, "getfield"),
+            (0xB2, "getstatic"),
+        ] {
+            let a = ClassAssembler::new("com/example/Narrow");
+            let bytes = a.finish(&[MethodSpec::static_method("run", "()V", 8, 1, vec![opcode])]);
+            let class = parse(&bytes);
+            let error = verify_subset_method(&class, "run", "()V").expect_err(label);
+            assert!(
+                matches!(error, VmError::DisallowedOpcode { opcode: op, .. } if op == opcode),
+                "{label}: {error:?}"
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------
+    // WASM lowering
+    // -------------------------------------------------------------------
+
+    /// Section ids and payload lengths of one emitted module.
+    fn wasm_sections(bytes: &[u8]) -> Vec<(u8, usize)> {
+        assert_eq!(&bytes[0..4], b"\0asm", "wasm magic");
+        assert_eq!(&bytes[4..8], &[1, 0, 0, 0], "wasm version");
+        let mut pos = 8usize;
+        let mut sections = Vec::new();
+        while pos < bytes.len() {
+            let id = bytes[pos];
+            pos += 1;
+            let (length, next) = read_u32_leb(bytes, pos);
+            pos = next;
+            let end = pos + length as usize;
+            assert!(end <= bytes.len(), "section {id} runs past the module");
+            sections.push((id, length as usize));
+            pos = end;
+        }
+        sections
+    }
+
+    fn read_u32_leb(bytes: &[u8], mut pos: usize) -> (u32, usize) {
+        let mut result = 0u32;
+        let mut shift = 0u32;
+        loop {
+            let byte = bytes[pos];
+            pos += 1;
+            result |= u32::from(byte & 0x7F) << shift;
+            if byte & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+            assert!(shift <= 28, "LEB128 runs past u32");
+        }
+        (result, pos)
+    }
+
+    fn emit(bytes: &[u8], name: &str, descriptor: &str) -> EmittedWasmModule {
+        let class = parse(bytes);
+        let method = verify_wide_method(&class, name, descriptor).expect("method verifies");
+        emit_wasm_from_verified(
+            &method,
+            &WasmEmitOptions {
+                export_name: "megu_on_tick".to_string(),
+                emit_abi_version_export: true,
+                import_module: "megu_v1".to_string(),
+            },
+        )
+        .expect("method lowers")
+    }
+
+    fn assert_valid_section_layout(module: &EmittedWasmModule) {
+        let sections = wasm_sections(&module.wasm_bytes);
+        assert!(!sections.is_empty(), "no sections");
+        let ids: Vec<u8> = sections.iter().map(|(id, _)| *id).collect();
+        for pair in ids.windows(2) {
+            assert!(pair[0] < pair[1], "section ids must ascend: {ids:?}");
+        }
+        for id in &ids {
+            assert!(
+                matches!(*id, 1 | 2 | 3 | 5 | 7 | 10),
+                "unexpected section id {id}"
+            );
+        }
+        assert_eq!(ids.last(), Some(&10), "code section must be last");
+        assert!(ids.contains(&1) && ids.contains(&3) && ids.contains(&7));
+    }
+
+    /// A `(J)I` method computing `(tick + 5) as i32`.
+    fn tick_plus_five_class() -> Vec<u8> {
+        let mut a = ClassAssembler::new("com/example/Tick");
+        let five = a.cp.long(5);
+        let body = code(&[&bc(LLOAD_0), &ldc2(five), &bc(LADD), &bc(L2I), &bc(IRETURN)]);
+        a.finish(&[MethodSpec::static_method("onTick", "(J)I", 4, 2, body)])
+    }
+
+    fn stub_host() -> Box<dyn megu_wasm_mod_runtime::MeguHost> {
+        struct StubHost;
+        impl megu_wasm_mod_runtime::MeguHost for StubHost {
+            fn log(&mut self, _msg: &str) {}
+            fn get_block(&mut self, _x: i32, _y: i32, _z: i32) -> i32 {
+                0
+            }
+            fn set_block(&mut self, _x: i32, _y: i32, _z: i32, _state: i32) -> i32 {
+                0
+            }
+            fn emit_chat(&mut self, _player: i32, _msg: &str) -> i32 {
+                0
+            }
+        }
+        Box::new(StubHost)
+    }
+
+    fn load_into_runtime(module: &EmittedWasmModule) -> megu_wasm_mod_runtime::WasmMod {
+        megu_wasm_mod_runtime::WasmMod::from_wasm(
+            &module.wasm_bytes,
+            stub_host(),
+            megu_wasm_mod_runtime::CapabilitySet::default(),
+            megu_wasm_mod_runtime::ModConfig::default(),
+        )
+        .expect("emitted module must load in the megu runtime")
+    }
+
+    #[test]
+    fn emitted_module_is_structured_wasm_mvp() {
+        let module = emit(&tick_plus_five_class(), "onTick", "(J)I");
+        assert_valid_section_layout(&module);
+        assert_eq!(module.exported_functions, vec![
+            "megu_on_tick".to_string(),
+            "megu_abi_version".to_string()
+        ]);
+        assert!(module.required_imports.is_empty(), "pure math needs no imports");
+        assert_eq!(module.max_locals, 2);
+        // Deterministic byte-for-byte output.
+        let again = emit(&tick_plus_five_class(), "onTick", "(J)I");
+        assert_eq!(module.wasm_bytes, again.wasm_bytes);
+    }
+
+    #[test]
+    fn emitted_module_executes_in_the_megu_wasm_runtime() {
+        let module = emit(&tick_plus_five_class(), "onTick", "(J)I");
+        let mut guest = load_into_runtime(&module);
+        assert_eq!(guest.abi_version(), 1);
+        assert_eq!(guest.on_tick(37).expect("tick runs"), 42);
+        assert_eq!(guest.on_tick(0).expect("tick runs"), 5);
+    }
+
+    #[test]
+    fn emitted_branching_loop_and_switch_modules_load_and_run() {
+        // Branch: (J)I -> tick > 100 ? 1 : 0
+        let mut a = ClassAssembler::new("com/example/Gate");
+        let hundred = a.cp.long(100);
+        let body = code(&[
+            &bc(LLOAD_0),
+            &ldc2(hundred),
+            &bc(LCMP),
+            &branch(IFLE, 5), // ifle -> offset 10 (iconst_0)
+            &bc(ICONST_1),
+            &bc(IRETURN),
+            &bc(ICONST_0),
+            &bc(IRETURN),
+        ]);
+        let bytes = a.finish(&[MethodSpec::static_method("gate", "(J)I", 4, 2, body)]);
+        let module = emit(&bytes, "gate", "(J)I");
+        let mut guest = load_into_runtime(&module);
+        assert_eq!(guest.on_tick(101).unwrap(), 1);
+        assert_eq!(guest.on_tick(100).unwrap(), 0);
+
+        // Loop: (J)I -> sum of 0..n
+        //   0: iconst_0; 1: istore_3; 2: iconst_0; 3: istore_2;
+        //   4: iload_2; 5: i2l; 6: lload_0; 7: lcmp; 8: ifge -> 21;
+        //  11: iload_3; 12: iload_2; 13: iadd; 14: istore_3;
+        //  15: iinc 2 1; 18: goto -> 4; 21: iload_3; 22: ireturn
+        let mut a = ClassAssembler::new("com/example/Sum");
+        let body = code(&[
+            &bc(ICONST_0),
+            &bc(ISTORE_3),
+            &bc(ICONST_0),
+            &bc(ISTORE_2),
+            &bc(ILOAD_2),
+            &bc(I2L),
+            &bc(LLOAD_0),
+            &bc(LCMP),
+            &branch(IFGE, 13),
+            &bc(ILOAD_3),
+            &bc(ILOAD_2),
+            &bc(IADD),
+            &bc(ISTORE_3),
+            &[IINC, 2, 1],
+            &branch(GOTO, -14),
+            &bc(ILOAD_3),
+            &bc(IRETURN),
+        ]);
+        let bytes = a.finish(&[MethodSpec::static_method("sum", "(J)I", 4, 4, body)]);
+        let module = emit(&bytes, "sum", "(J)I");
+        let mut guest = load_into_runtime(&module);
+        assert_eq!(guest.on_tick(5).unwrap(), 10);
+        assert_eq!(guest.on_tick(1).unwrap(), 0);
+        assert_eq!(guest.on_tick(0).unwrap(), 0);
+
+        // Switch: (J)I -> tableswitch on `(int) tick`.
+        let body = table_switch_body(&[LLOAD_0, L2I], 0);
+        let a = ClassAssembler::new("com/example/SwitchTick");
+        let bytes = a.finish(&[MethodSpec::static_method("pick", "(J)I", 2, 2, body)]);
+        let module = emit(&bytes, "pick", "(J)I");
+        let mut guest = load_into_runtime(&module);
+        assert_eq!(guest.on_tick(0).unwrap(), 10);
+        assert_eq!(guest.on_tick(2).unwrap(), 12);
+        assert_eq!(guest.on_tick(9).unwrap(), 0);
+    }
+
+    #[test]
+    fn emitted_module_reports_host_imports_and_fails_closed_without_abi_extension() {
+        let mut a = ClassAssembler::new("com/example/Timer");
+        let game_time = a.cp.method_ref("net/minecraft/world/level/Level", "getGameTime", "()J");
+        let body = code(&[
+            &bc(ALOAD_0),
+            &invoke(INVOKEVIRTUAL, game_time),
+            &bc(L2I),
+            &bc(IRETURN),
+        ]);
+        let bytes = a.finish(&[MethodSpec::static_method("time", "(Ljava/lang/Object;)I", 2, 1, body)]);
+        let class = parse(&bytes);
+        let method = verify_wide_method(&class, "time", "(Ljava/lang/Object;)I").unwrap();
+        let module = emit_wasm_from_verified(
+            &method,
+            &WasmEmitOptions {
+                // A non-ABI name keeps the ABI signature check out of the way
+                // so the assertion below is about the unbound import.
+                export_name: "megu_hook_entry".to_string(),
+                emit_abi_version_export: true,
+                import_module: "megu_v1".to_string(),
+            },
+        )
+        .expect("method lowers");
+        assert_valid_section_layout(&module);
+        assert_eq!(
+            module.required_imports,
+            vec!["host_level_get_game_time".to_string()]
+        );
+        assert!(wasm_sections(&module.wasm_bytes)
+            .iter()
+            .any(|(id, _)| *id == 2));
+        // The current ABI does not bind `host_level_get_game_time`, so the
+        // runtime must reject the module instead of silently skipping work.
+        let outcome = megu_wasm_mod_runtime::WasmMod::from_wasm(
+            &module.wasm_bytes,
+            stub_host(),
+            megu_wasm_mod_runtime::CapabilitySet::default(),
+            megu_wasm_mod_runtime::ModConfig::default(),
+        );
+        assert!(outcome.is_err(), "unbound imports must fail closed");
+    }
+
+    #[test]
+    fn emitted_loops_are_fuel_bounded_in_the_runtime() {
+        // goto 0 is a legal infinite loop the verifier accepts; the runtime
+        // fuel budget must stop it, not the host tick loop.
+        let mut a = ClassAssembler::new("com/example/Spin");
+        let body = vec![GOTO, 0, 0];
+        let bytes = a.finish(&[MethodSpec::static_method("spin", "(J)I", 1, 2, body)]);
+        let module = emit(&bytes, "spin", "(J)I");
+        let mut guest = load_into_runtime(&module);
+        assert!(guest.on_tick(1).is_err(), "infinite loop must fault");
+        assert!(guest.quarantined().is_some(), "mod must be quarantined");
+    }
+
+    #[test]
+    fn lowering_fails_closed_for_constructs_it_cannot_represent() {
+        // A `ldc` string constant has no data segment.
+        let mut a = ClassAssembler::new("com/example/Str");
+        let message = a.cp.string("hello");
+        let body = code(&[
+            &[0x12, message as u8], // ldc "hello"
+            &bc(0x57),              // pop
+            &bc(ICONST_0),
+            &bc(IRETURN),
+        ]);
+        let bytes = a.finish(&[MethodSpec::static_method("has", "(J)I", 2, 2, body)]);
+        let class = parse(&bytes);
+        let method = verify_wide_method(&class, "has", "(J)I").expect("verifies");
+        let error = emit_wasm_from_verified(&method, &WasmEmitOptions::default())
+            .expect_err("string constants must not lower");
+        assert!(
+            matches!(error, VmError::UnsupportedWasmLowering(_)),
+            "{error:?}"
+        );
+
+        // Mod-owned field access has no memory layout yet.
+        let mut a = ClassAssembler::new("com/example/Field");
+        let count = a.cp.field_ref("com/example/Field", "count", "I");
+        let body = code(&[&bc(ALOAD_0), &field(GETFIELD, count), &bc(IRETURN)]);
+        let bytes = a.finish(&[MethodSpec::static_method("count", "(Ljava/lang/Object;)I", 2, 1, body)]);
+        let class = parse(&bytes);
+        let method = verify_wide_method(&class, "count", "(Ljava/lang/Object;)I").unwrap();
+        let error = emit_wasm_from_verified(&method, &WasmEmitOptions::default())
+            .expect_err("field access must not lower");
+        assert!(
+            matches!(error, VmError::UnsupportedWasmLowering(_)),
+            "{error:?}"
+        );
+
+        // `drem` has no MVP opcode.
+        let mut a = ClassAssembler::new("com/example/Rem");
+        let body = code(&[&bc(DCONST_1), &bc(DCONST_1), &bc(0x73), &bc(DRETURN)]);
+        let bytes = a.finish(&[MethodSpec::static_method("rem", "(J)D", 4, 2, body)]);
+        let class = parse(&bytes);
+        let method = verify_wide_method(&class, "rem", "(J)D").unwrap();
+        let error = emit_wasm_from_verified(&method, &WasmEmitOptions::default())
+            .expect_err("drem must not lower");
+        assert!(
+            matches!(error, VmError::UnsupportedWasmLowering(_)),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn emitted_idiv_keeps_the_jvm_min_div_minus_one_wrap() {
+        // (J)I: (-2147483648 / -1) must wrap to i32::MIN, not trap.
+        let mut a = ClassAssembler::new("com/example/Div");
+        let min = a.cp.int(i32::MIN);
+        let body = code(&[
+            &[0x12, min as u8],
+            &bc(0x02), // iconst_m1
+            &bc(0x6C), // idiv
+            &bc(IRETURN),
+        ]);
+        let bytes = a.finish(&[MethodSpec::static_method("div", "(J)I", 2, 2, body)]);
+        let module = emit(&bytes, "div", "(J)I");
+        let mut guest = load_into_runtime(&module);
+        assert_eq!(guest.on_tick(0).unwrap(), i32::MIN);
+    }
+
+    #[test]
+    fn emitted_nan_comparison_matches_the_interpreter() {
+        // ()I with `dcmpl(NaN, NaN)` and `dcmpg(NaN, NaN)` lowered, then made
+        // callable through the tick ABI by ignoring the tick argument.
+        let mut a = ClassAssembler::new("com/example/Cmp");
+        let nan = a.cp.double(f64::NAN);
+        let body = code(&[
+            &ldc2(nan),
+            &ldc2(nan),
+            &bc(DCMPL),
+            &bc(IRETURN),
+        ]);
+        let bytes = a.finish(&[MethodSpec::static_method("cmp", "(J)I", 4, 2, body)]);
+        let module = emit(&bytes, "cmp", "(J)I");
+        let mut guest = load_into_runtime(&module);
+        assert_eq!(guest.on_tick(0).unwrap(), -1);
+
+        let body = code(&[&ldc2(nan), &ldc2(nan), &bc(DCMPG), &bc(IRETURN)]);
+        let bytes = a.finish(&[MethodSpec::static_method("cmp", "(J)I", 4, 2, body)]);
+        let module = emit(&bytes, "cmp", "(J)I");
+        let mut guest = load_into_runtime(&module);
+        assert_eq!(guest.on_tick(0).unwrap(), 1);
+    }
+
+    #[test]
+    fn emitted_saturating_conversions_match_the_interpreter() {
+        let mut a = ClassAssembler::new("com/example/Sat");
+        let big = a.cp.float(1e20);
+        let nan = a.cp.float(f32::NAN);
+        let body = code(&[&[0x12, big as u8], &bc(F2I), &bc(IRETURN)]);
+        let bytes = a.finish(&[MethodSpec::static_method("max", "(J)I", 2, 2, body)]);
+        let module = emit(&bytes, "max", "(J)I");
+        let mut guest = load_into_runtime(&module);
+        assert_eq!(guest.on_tick(0).unwrap(), i32::MAX);
+
+        let body = code(&[&[0x12, nan as u8], &bc(F2I), &bc(IRETURN)]);
+        let bytes = a.finish(&[MethodSpec::static_method("nan", "(J)I", 2, 2, body)]);
+        let module = emit(&bytes, "nan", "(J)I");
+        let mut guest = load_into_runtime(&module);
+        assert_eq!(guest.on_tick(0).unwrap(), 0);
+    }
+
+    #[test]
+    fn emitted_long_shifts_match_the_interpreter() {
+        // (J)I: (int)(tick >>> 32) exercises i64 shift + wrap.
+        let mut a = ClassAssembler::new("com/example/Shift");
+        let body = code(&[
+            &bc(LLOAD_0),
+            &[BIPUSH, 32],
+            &bc(LUSHR),
+            &bc(L2I),
+            &bc(IRETURN),
+        ]);
+        let bytes = a.finish(&[MethodSpec::static_method("high", "(J)I", 4, 2, body)]);
+        let module = emit(&bytes, "high", "(J)I");
+        let mut guest = load_into_runtime(&module);
+        assert_eq!(guest.on_tick(1i64 << 40).unwrap(), 1 << 8);
+    }
+
+    #[test]
+    fn abi_version_export_is_optional() {
+        let class = parse(&tick_plus_five_class());
+        let method = verify_wide_method(&class, "onTick", "(J)I").unwrap();
+        let module = emit_wasm_from_verified(
+            &method,
+            &WasmEmitOptions {
+                export_name: "megu_custom".to_string(),
+                emit_abi_version_export: false,
+                import_module: "env".to_string(),
+            },
+        )
+        .expect("lowers");
+        assert_eq!(module.exported_functions, vec!["megu_custom".to_string()]);
+        assert_valid_section_layout(&module);
+        let sections = wasm_sections(&module.wasm_bytes);
+        assert!(sections.iter().all(|(id, _)| *id != 2), "no imports emitted");
     }
 }
