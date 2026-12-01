@@ -227,6 +227,7 @@ pub(crate) fn fluid_spread_delay(
 }
 
 /// [`fluid_spread_delay`] from the protocol index, i.e. from the built-in rows only.
+#[cfg(test)]
 pub(crate) fn fluid_spread_delay_for_dim(
     kind: Kind,
     dim: i32,
