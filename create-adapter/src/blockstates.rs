@@ -50,6 +50,160 @@ pub fn core_create_block_aliases() -> Vec<(String, String)> {
     )]
 }
 
+/// Where one block of the authoritative modded table came from.
+///
+/// The table has exactly two sources and they are not interchangeable: the
+/// mod JAR's own `assets/<namespace>/blockstates/<path>.json` declarations,
+/// and the built-in Create catalog. The catalog arm is a *fallback* — it is
+/// named, counted in [`RegistryProvenance::name_fallback_blocks`] and logged
+/// by the live bridge, so a catalog-only block can never be mistaken for
+/// something a JAR declared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Provenance {
+    /// Harvested from an admitted JAR's `assets/<ns>/blockstates/<path>.json`.
+    JarBlockstates,
+    /// No JAR declared the block; the built-in Create catalog supplied it.
+    NameFallback,
+}
+
+impl Provenance {
+    /// Whether the block's definition came from JAR data.
+    pub fn is_jar(self) -> bool {
+        matches!(self, Self::JarBlockstates)
+    }
+}
+
+/// Aggregate provenance of one [`JarFirstRegistry`] — the observable half of
+/// the fallback contract.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RegistryProvenance {
+    /// First state id the table owns.
+    pub base_block_state_id: u32,
+    /// Blocks in the table.
+    pub total_blocks: usize,
+    /// Expanded block states in the table.
+    pub total_states: usize,
+    /// Blocks an admitted JAR's blockstate table declared.
+    pub jar_blockstate_blocks: usize,
+    /// Blocks only the built-in catalog knows.
+    pub name_fallback_blocks: usize,
+    /// Whether the scan produced any `assets/**/blockstates/*.json` table at
+    /// all. `false` means every block in the table is
+    /// [`Provenance::NameFallback`].
+    pub jar_blockstates_loaded: bool,
+}
+
+impl RegistryProvenance {
+    /// One-line operator log / test-assertion string.
+    pub fn summary(&self) -> String {
+        format!(
+            "{} blocks / {} states at base {} ({} JAR blockstate, {} name-fallback{})",
+            self.total_blocks,
+            self.total_states,
+            self.base_block_state_id,
+            self.jar_blockstate_blocks,
+            self.name_fallback_blocks,
+            if self.jar_blockstates_loaded {
+                ""
+            } else {
+                "; no JAR blockstates loaded"
+            }
+        )
+    }
+}
+
+/// One authoritative modded block table plus the provenance of every block in
+/// it.
+///
+/// This is *the* table a modded server owns: `JarFirstRegistry::registry()` is
+/// what the dense block registry (`BReg::extend_create_registry`) appends and
+/// what the MRS1 plan is projected from, so a `namespace:path` has exactly one
+/// state id on every consumer.
+#[derive(Clone, Debug)]
+pub struct JarFirstRegistry {
+    registry: CreateBlockRegistry,
+    provenance: BTreeMap<String, Provenance>,
+    stats: RegistryProvenance,
+}
+
+impl JarFirstRegistry {
+    /// The frozen block table.
+    pub fn registry(&self) -> &CreateBlockRegistry {
+        &self.registry
+    }
+
+    /// Consume the wrapper and hand the table over.
+    pub fn into_registry(self) -> CreateBlockRegistry {
+        self.registry
+    }
+
+    /// Provenance of one block id; `None` for ids the table does not hold.
+    pub fn provenance_of(&self, block_id: &str) -> Option<Provenance> {
+        self.provenance.get(block_id).copied()
+    }
+
+    /// Aggregate provenance counters.
+    pub fn provenance(&self) -> RegistryProvenance {
+        self.stats
+    }
+
+    /// [`RegistryProvenance::summary`] of this table.
+    pub fn summary(&self) -> String {
+        self.stats.summary()
+    }
+}
+
+/// Build the one authoritative modded block table from `seed` plus every
+/// `assets/<ns>/blockstates/*.json` table a JAR harvest produced.
+///
+/// `seed` is the built-in Create catalog while the flagship adapter is armed,
+/// and empty when it is not (an unarmed Create adapter must not invent
+/// `create:*` blocks). Seed blocks a JAR also declares take the JAR's exact
+/// property names/values ([`merge_blockstate_table`] semantics); JAR-only ids
+/// are appended with an inferred structural role and zero stress numbers, in
+/// the deterministic `(namespace, path)` order [`BlockRegistry`] freezes.
+pub fn create_jar_first_registry(
+    base_state_id: u32,
+    seed: &[BlockDef<CreateBlockRole>],
+    blockstates: &BTreeMap<String, Vec<PropertyDef>>,
+) -> Result<JarFirstRegistry, RegistryError> {
+    let mut defs = seed.to_vec();
+    let mut provenance: BTreeMap<String, Provenance> = defs
+        .iter()
+        .map(|def| (def.id.clone(), Provenance::NameFallback))
+        .collect();
+    let (_, declared) = merge_blockstates(&mut defs, blockstates, &mut provenance);
+    let registry =
+        BlockRegistry::build_with_aliases(base_state_id, defs, &core_create_block_aliases())?;
+    let mut jar_blockstate_blocks = 0usize;
+    let mut name_fallback_blocks = 0usize;
+    for def in registry.blocks() {
+        if provenance
+            .get(&def.id)
+            .copied()
+            .unwrap_or(Provenance::NameFallback)
+            .is_jar()
+        {
+            jar_blockstate_blocks += 1;
+        } else {
+            name_fallback_blocks += 1;
+        }
+    }
+    let stats = RegistryProvenance {
+        base_block_state_id: registry.base_state_id(),
+        total_blocks: registry.block_count(),
+        total_states: registry.state_count(),
+        jar_blockstate_blocks,
+        name_fallback_blocks,
+        jar_blockstates_loaded: declared > 0,
+    };
+    Ok(JarFirstRegistry {
+        registry,
+        provenance,
+        stats,
+    })
+}
+
 /// Build the default core Create 1.21.1 block catalog (31 blocks).
 pub fn core_create_registry(base_state_id: u32) -> CreateBlockRegistry {
     BlockRegistry::build_with_aliases(
@@ -65,7 +219,9 @@ pub fn core_create_registry(base_state_id: u32) -> CreateBlockRegistry {
 /// on top: known catalog ids get the authoritative JAR property spelling,
 /// unknown ids (the other ~600 Create blocks plus addon blocks) are
 /// appended with an inferred role. This is the JAR-loaded counterpart of
-/// [`core_create_registry`].
+/// [`core_create_registry`], and the production constructor of the one
+/// authoritative modded table (see [`create_jar_first_registry`] for the
+/// provenance-carrying form).
 pub fn create_registry_with_mod_data(
     base_state_id: u32,
     data: &LoadedModData,
@@ -79,9 +235,8 @@ pub fn create_registry_with_blockstates(
     base_state_id: u32,
     blockstates: &BTreeMap<String, Vec<PropertyDef>>,
 ) -> Result<CreateBlockRegistry, RegistryError> {
-    let mut defs = core_create_block_defs();
-    merge_blockstate_table(&mut defs, blockstates);
-    BlockRegistry::build_with_aliases(base_state_id, defs, &core_create_block_aliases())
+    create_jar_first_registry(base_state_id, &core_create_block_defs(), blockstates)
+        .map(JarFirstRegistry::into_registry)
 }
 
 /// Merge JAR-harvested blockstate property tables into `defs`. Blocks
@@ -92,11 +247,25 @@ pub fn merge_blockstate_table(
     defs: &mut Vec<BlockDef<CreateBlockRole>>,
     blockstates: &BTreeMap<String, Vec<PropertyDef>>,
 ) -> usize {
+    merge_blockstates(defs, blockstates, &mut BTreeMap::new()).0
+}
+
+/// The work of [`merge_blockstate_table`], additionally recording which ids a
+/// JAR declared as [`Provenance::JarBlockstates`] in `provenance`. Returns
+/// `(appended, declared)`.
+fn merge_blockstates(
+    defs: &mut Vec<BlockDef<CreateBlockRole>>,
+    blockstates: &BTreeMap<String, Vec<PropertyDef>>,
+    provenance: &mut BTreeMap<String, Provenance>,
+) -> (usize, usize) {
     let mut added = 0usize;
+    let mut declared = 0usize;
     for (id, properties) in blockstates {
         if !mod_adapter_core::blockstates::is_valid_resource_location(id) {
             continue;
         }
+        declared += 1;
+        provenance.insert(id.clone(), Provenance::JarBlockstates);
         if let Some(def) = defs.iter_mut().find(|def| def.id == *id) {
             def.properties = properties.clone();
             continue;
@@ -111,7 +280,7 @@ pub fn merge_blockstate_table(
         });
         added += 1;
     }
-    added
+    (added, declared)
 }
 
 /// Merge every blockstate table in a [`LoadedModData`] JAR scan into `defs`
@@ -667,6 +836,93 @@ mod tests {
         assert!(registry.block_def("my_mod:alloy_gearbox").is_some());
         // Invalid ids never poison the registry build.
         assert!(registry.block_def("bad id!!").is_none());
+    }
+
+    #[test]
+    fn jar_first_registry_marks_every_block_with_its_provenance() {
+        // One JAR table that re-declares a catalog block and adds a foreign
+        // namespace block; an invalid id must never poison the build.
+        let mut table = BTreeMap::new();
+        table.insert(
+            "create:shaft".to_string(),
+            vec![PropertyDef::new("axis", &["x", "y", "z"])],
+        );
+        table.insert("othermod:crusher".to_string(), vec![]);
+        table.insert("bad id!!".to_string(), vec![]);
+
+        let built =
+            create_jar_first_registry(DEFAULT_BASE_STATE_ID, &core_create_block_defs(), &table)
+                .expect("jar-first registry");
+        let provenance = built.provenance();
+        assert!(provenance.jar_blockstates_loaded);
+        assert_eq!(provenance.base_block_state_id, DEFAULT_BASE_STATE_ID);
+        assert_eq!(provenance.jar_blockstate_blocks, 2);
+        // 31 catalog blocks, one of which the JAR re-declares.
+        assert_eq!(provenance.name_fallback_blocks, 30);
+        assert_eq!(provenance.total_blocks, 32);
+        assert_eq!(
+            built.provenance_of("create:shaft"),
+            Some(Provenance::JarBlockstates)
+        );
+        assert_eq!(
+            built.provenance_of("create:cogwheel"),
+            Some(Provenance::NameFallback)
+        );
+        assert_eq!(
+            built.provenance_of("othermod:crusher"),
+            Some(Provenance::JarBlockstates)
+        );
+        assert_eq!(built.provenance_of("bad id!!"), None);
+        assert!(built.summary().contains("2 JAR blockstate"));
+
+        // The provenance-carrying builder freezes the same table the plain
+        // constructor does — provenance is observation, not a second id space.
+        let plain = create_registry_with_blockstates(DEFAULT_BASE_STATE_ID, &table)
+            .expect("plain registry");
+        assert_eq!(built.registry().states(), plain.states());
+    }
+
+    #[test]
+    fn jar_first_registry_without_catalog_seed_registers_only_jar_namespaces() {
+        let mut table = BTreeMap::new();
+        table.insert(
+            "othermod:crusher".to_string(),
+            vec![PropertyDef::new("facing", &["north", "south"])],
+        );
+        table.insert("secondmod:pipe".to_string(), vec![]);
+
+        // No seed = the flagship Create catalog is not armed, so it must not
+        // contribute a single `create:*` block.
+        let built = create_jar_first_registry(DEFAULT_BASE_STATE_ID, &[], &table)
+            .expect("jar-only registry");
+        assert_eq!(built.provenance().name_fallback_blocks, 0);
+        assert_eq!(built.provenance().jar_blockstate_blocks, 2);
+        assert_eq!(built.registry().block_count(), 2);
+        assert_eq!(built.registry().base_state_id(), DEFAULT_BASE_STATE_ID);
+        let ids: Vec<&str> = built
+            .registry()
+            .blocks()
+            .iter()
+            .map(|def| def.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["othermod:crusher", "secondmod:pipe"]);
+        // Contiguous ids in canonical (namespace, path) order.
+        assert_eq!(
+            built.registry().default_state("othermod:crusher"),
+            Some(DEFAULT_BASE_STATE_ID)
+        );
+        assert_eq!(
+            built.registry().default_state("secondmod:pipe"),
+            Some(DEFAULT_BASE_STATE_ID + 2)
+        );
+        assert!(built.registry().default_state("create:shaft").is_none());
+
+        // No JAR blockstates at all: the table is empty and says so, instead
+        // of pretending the fallback arm ran.
+        let empty = create_jar_first_registry(DEFAULT_BASE_STATE_ID, &[], &BTreeMap::new())
+            .expect("empty registry");
+        assert!(!empty.provenance().jar_blockstates_loaded);
+        assert_eq!(empty.registry().state_count(), 0);
     }
 
     #[test]

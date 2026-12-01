@@ -535,12 +535,14 @@ pub(crate) struct BReg {
     multiface: Box<[u8]>,
     /// The pack's `template_solid` bytes.
     template_solid: Box<[u8]>,
-    /// Dynamic mod blockstate extension (`mod-suite`): Create's dynamic
-    /// registry is appended after the vanilla states so `state_of("create:x")`,
-    /// `name_of`, `with_prop`, `canonical_state` and friends all answer for
-    /// ids >= `DEFAULT_BASE_STATE_ID` through the same dense columns.
+    /// Dynamic mod blockstate extension (`mod-suite`): the one authoritative
+    /// modded block table is appended after the vanilla states so
+    /// `state_of("create:x")`, `name_of`, `with_prop`, `canonical_state` and
+    /// friends all answer for ids >= `DEFAULT_BASE_STATE_ID` through the same
+    /// dense columns. Held behind `Arc` because the MRS1 plan and the live
+    /// Create runtime project the very same frozen table.
     #[cfg(feature = "mod-suite")]
-    create_reg: Option<create_adapter::blockstates::CreateBlockRegistry>,
+    create_reg: Option<std::sync::Arc<create_adapter::blockstates::CreateBlockRegistry>>,
 }
 
 /// Slots in the `in_tag` name-resolution memo. Tag names at call sites are
@@ -1636,23 +1638,37 @@ impl BReg {
         reg.extend_dynamic_blocks();
         Some(reg)
     }
-    /// Dynamic mod blockstate extension (`mod-suite`): when Create is armed
-    /// (`MEGU_ENABLE_CREATE=1` or a `create` JAR under `MEGU_MODS_DIR`), the
-    /// adapter's `core_create_registry` table is appended after the vanilla
-    /// states at `DEFAULT_BASE_STATE_ID`, so `state_of("create:shaft")`,
-    /// `name_of`, `with_prop`, `properties_of`, `canonical_state`,
-    /// `is_solid_render`, drops, and hardness all answer through the same
-    /// dense columns as vanilla ids — chunk-section palettes and the `0x09`
-    /// block-update varints then carry mod states naturally.
+    /// Dynamic mod blockstate extension (`mod-suite`): the one authoritative
+    /// JAR-first modded block table is appended after the vanilla states at
+    /// `DEFAULT_BASE_STATE_ID`, so `state_of("create:shaft")`, `name_of`,
+    /// `with_prop`, `properties_of`, `canonical_state`, `is_solid_render`,
+    /// drops, and hardness all answer through the same dense columns as
+    /// vanilla ids — chunk-section palettes and the `0x09` block-update
+    /// varints then carry mod states naturally.
+    ///
+    /// The table comes from [`live_mod_block_registry`], the frozen table the
+    /// `MEGU_MODS_DIR` scan published and the MRS1 plan is projected from. The
+    /// built-in Create catalog is only the seeding/fallback arm inside that
+    /// builder, which is why the publish path and the catalog path can never
+    /// assign two ids to one `namespace:path`.
     #[cfg(feature = "mod-suite")]
     fn extend_mod_blocks(&mut self) {
+        if let Some(registry) = crate::live_mod_bridge::live_mod_block_registry() {
+            self.extend_create_registry(registry);
+            return;
+        }
         if !live_create_enabled() {
             return;
         }
-        let create = create_adapter::blockstates::core_create_registry(
+        // No `MEGU_MODS_DIR` blockstate table exists: the built-in catalog is
+        // the only source, and the bridge logs that as an explicit
+        // `Provenance::NameFallback` table instead of passing it off as JAR
+        // data.
+        crate::live_mod_bridge::live_mod_log_catalog_name_fallback();
+        let registry = create_adapter::blockstates::core_create_registry(
             create_adapter::blockstates::DEFAULT_BASE_STATE_ID,
         );
-        self.extend_create_registry(create);
+        self.extend_create_registry(std::sync::Arc::new(registry));
     }
     /// The work of [`BReg::extend_mod_blocks`] once the armed Create
     /// registry is built: appends its blocks and expanded states to the
@@ -1662,7 +1678,7 @@ impl BReg {
     #[cfg(feature = "mod-suite")]
     fn extend_create_registry(
         &mut self,
-        create: create_adapter::blockstates::CreateBlockRegistry,
+        create: std::sync::Arc<create_adapter::blockstates::CreateBlockRegistry>,
     ) {
         let base = create.base_state_id() as usize;
         if self.st_blk.len() > base {
@@ -1780,6 +1796,7 @@ impl BReg {
         }
         self.create_reg = Some(create);
     }
+
     /// The dense id of `tag`, creating the tag's name row, empty bitset and
     /// lookup entry when the pack did not declare it — modded-only tags
     /// such as `minecraft:mineable/pickaxe` for a stripped pack.
@@ -1794,11 +1811,19 @@ impl BReg {
         self.tag_ids.insert(tag.to_string(), id);
         id
     }
-    /// The armed Create registry, when the mod-suite extension ran.
+    /// The armed JAR-first modded block table, when the extension ran.
     #[cfg(feature = "mod-suite")]
     pub(crate) fn create_registry(
         &self,
     ) -> Option<&create_adapter::blockstates::CreateBlockRegistry> {
+        self.create_reg.as_deref()
+    }
+    /// The shared table the MRS1 plan and the live Create runtime project, so
+    /// callers that need ownership clone the `Arc` instead of the registry.
+    #[cfg(feature = "mod-suite")]
+    pub(crate) fn create_registry_arc(
+        &self,
+    ) -> Option<&std::sync::Arc<create_adapter::blockstates::CreateBlockRegistry>> {
         self.create_reg.as_ref()
     }
     /// Loader-agnostic dynamic block extension: appends every entry registered through
@@ -3491,6 +3516,12 @@ const _: fn(i64) -> Option<(String, u8)> = dynamic_mod_item;
 const _: fn(&str) -> Option<DynamicBlockEntry> = dynamic_mod_block;
 const _: fn() = clear_dynamic_mod_registry;
 const _: fn(&str, f32) -> DynamicBlockEntry = DynamicBlockEntry::new;
+// The borrowed view of the modded table: the live bridge reads it through
+// `create_registry_arc` (it needs ownership) and the live-create tests read it
+// directly, so the borrow accessor is pinned rather than left looking unused.
+#[cfg(feature = "mod-suite")]
+const _: fn(&BReg) -> Option<&create_adapter::blockstates::CreateBlockRegistry> =
+    BReg::create_registry;
 
 static BREG: std::sync::OnceLock<Option<BReg>> = std::sync::OnceLock::new();
 pub(crate) fn breg() -> Option<&'static BReg> {
@@ -4420,7 +4451,9 @@ mod mod_block_facts_tests {
 
     fn create_breg() -> BReg {
         let mut reg = empty_breg();
-        reg.extend_create_registry(core_create_registry(DEFAULT_BASE_STATE_ID));
+        reg.extend_create_registry(std::sync::Arc::new(core_create_registry(
+            DEFAULT_BASE_STATE_ID,
+        )));
         reg
     }
 
@@ -4543,7 +4576,9 @@ mod mod_block_facts_tests {
     fn extension_refuses_a_colliding_base() {
         let mut reg = empty_breg();
         reg.st_blk = vec![0; DEFAULT_BASE_STATE_ID as usize + 1];
-        reg.extend_create_registry(core_create_registry(DEFAULT_BASE_STATE_ID));
+        reg.extend_create_registry(std::sync::Arc::new(core_create_registry(
+            DEFAULT_BASE_STATE_ID,
+        )));
         assert!(reg.create_reg.is_none());
         assert_eq!(reg.state_count(), DEFAULT_BASE_STATE_ID as usize + 1);
     }

@@ -254,54 +254,26 @@ impl RegistrationOrder {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UnifiedModRegistryPlan {
-    pub base_block_state_id: u32,
-    pub base_item_id: u32,
-    pub block_states: Vec<DynamicBlockStateEntry>,
-    pub items: BTreeMap<u32, String>,
-    pub content: RegistryContentIndex,
-    /// Bytecode-extracted physical facts keyed by block id, harvested from
-    /// each admitted JAR's `.class` property builders during
-    /// [`Self::from_auto_adapt`]. Already folded into each entry's
-    /// `facts_override`; retained so consumers can audit what the bytecode
-    /// established versus what the name heuristic guessed.
-    pub bytecode_facts: BTreeMap<String, BytecodeBlockFacts>,
+/// Everything a `MEGU_MODS_DIR` adaptation report contributes to a plan
+/// except the block-state table itself: the `.class` registration order, the
+/// declared item names, the recipe/tag/loot content index, and the
+/// bytecode-extracted physical facts.
+///
+/// Collected once so both plan builders — the registration-order builder
+/// ([`UnifiedModRegistryPlan::from_auto_adapt`]) and the JAR-first registry
+/// projection ([`UnifiedModRegistryPlan::from_block_registry`]) — carry
+/// identical items, content and facts.
+struct JarContentFacts {
+    block_order: RegistrationOrder,
+    item_order: RegistrationOrder,
+    blocks: BTreeMap<String, Vec<PropertyDef>>,
+    item_names: BTreeSet<String>,
+    content: RegistryContentIndex,
+    bytecode_facts: BTreeMap<String, BytecodeBlockFacts>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RegistryPlanError {
-    ConflictingBlockDefinition(String),
-    DuplicateProperty { block: String, property: String },
-    EmptyPropertyValues { block: String, property: String },
-    PropertyExpansionTooLarge { block: String },
-    TooManyBlockStates,
-    TooManyItems,
-    BlockStateIdOverflow,
-    ItemIdOverflow,
-    ConflictingRecipe(String),
-    TooManyProperties { block: String },
-    StringTooLong,
-    FrameTooLarge,
-}
-
-impl UnifiedModRegistryPlan {
-    /// Build a deterministic registry from all JARs in an adaptation report.
-    ///
-    /// Block and item ids are assigned in **registration order** — the
-    /// `register(...)` call order the JARs' `.class` files list, then the
-    /// order the shipped `data/`+`assets/` declarations were discovered in.
-    /// A name-sorted assignment would renumber every block whose id sorts
-    /// before its registration slot.
-    ///
-    /// Blockstate expansion is capped at [`MAX_BLOCK_STATES`] total entries
-    /// and per block. Duplicate block declarations are accepted only when
-    /// their extracted property tables agree exactly.
-    pub fn from_auto_adapt(
-        base_block_state_id: u32,
-        base_item_id: u32,
-        report: &ModsDirAdaptationReport,
-    ) -> Result<Self, RegistryPlanError> {
+impl JarContentFacts {
+    fn collect(report: &ModsDirAdaptationReport) -> Result<Self, RegistryPlanError> {
         let mut blocks = BTreeMap::<String, Vec<PropertyDef>>::new();
         let mut item_names = BTreeSet::<String>::new();
         let mut content = RegistryContentIndex::default();
@@ -397,6 +369,79 @@ impl UnifiedModRegistryPlan {
         for item_id in &item_names {
             item_order.push(item_id);
         }
+
+        Ok(Self {
+            block_order,
+            item_order,
+            blocks,
+            item_names,
+            content,
+            bytecode_facts,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnifiedModRegistryPlan {
+    pub base_block_state_id: u32,
+    pub base_item_id: u32,
+    pub block_states: Vec<DynamicBlockStateEntry>,
+    pub items: BTreeMap<u32, String>,
+    pub content: RegistryContentIndex,
+    /// Bytecode-extracted physical facts keyed by block id, harvested from
+    /// each admitted JAR's `.class` property builders during
+    /// [`Self::from_auto_adapt`]. Already folded into each entry's
+    /// `facts_override`; retained so consumers can audit what the bytecode
+    /// established versus what the name heuristic guessed.
+    pub bytecode_facts: BTreeMap<String, BytecodeBlockFacts>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RegistryPlanError {
+    ConflictingBlockDefinition(String),
+    DuplicateProperty { block: String, property: String },
+    EmptyPropertyValues { block: String, property: String },
+    PropertyExpansionTooLarge { block: String },
+    TooManyBlockStates,
+    TooManyItems,
+    BlockStateIdOverflow,
+    ItemIdOverflow,
+    ConflictingRecipe(String),
+    TooManyProperties { block: String },
+    StringTooLong,
+    FrameTooLarge,
+    BaseStateIdMismatch { expected: u32, actual: u32 },
+    BlockMissingFromRegistry(String),
+    OrphanedBlockStateId(u32),
+}
+
+impl UnifiedModRegistryPlan {
+    /// Build a deterministic registry from all JARs in an adaptation report.
+    ///
+    /// Block and item ids are assigned in **registration order** — the
+    /// `register(...)` call order the JARs' `.class` files list, then the
+    /// order the shipped `data/`+`assets/` declarations were discovered in.
+    /// A name-sorted assignment would renumber every block whose id sorts
+    /// before its registration slot. See [`Self::from_block_registry`] for
+    /// the JAR-first production path, which projects one frozen
+    /// [`BlockRegistry`](crate::blockstates::BlockRegistry) instead.
+    ///
+    /// Blockstate expansion is capped at [`MAX_BLOCK_STATES`] total entries
+    /// and per block. Duplicate block declarations are accepted only when
+    /// their extracted property tables agree exactly.
+    pub fn from_auto_adapt(
+        base_block_state_id: u32,
+        base_item_id: u32,
+        report: &ModsDirAdaptationReport,
+    ) -> Result<Self, RegistryPlanError> {
+        let JarContentFacts {
+            block_order,
+            item_order,
+            mut blocks,
+            item_names,
+            content,
+            bytecode_facts,
+        } = JarContentFacts::collect(report)?;
 
         let mut block_states = Vec::new();
         let mut next_state_id = base_block_state_id;
@@ -509,6 +554,156 @@ impl UnifiedModRegistryPlan {
             return Err(RegistryPlanError::FrameTooLarge);
         }
         Ok(plan)
+    }
+
+    /// Project one already-frozen mod block registry into this plan.
+    ///
+    /// This is the JAR-first production path. The caller builds the
+    /// authoritative [`BlockRegistry`](crate::blockstates::BlockRegistry)
+    /// **once** — the Create catalog merged with every admitted JAR's
+    /// harvested `assets/**/blockstates/*.json` table — and both the server's
+    /// dense block table (`BReg::extend_create_registry`) and this plan
+    /// project it, so one `namespace:path` owns exactly one state id on both
+    /// sides. There is no second, name-sorted id assignment here: the ids are
+    /// the registry's own, in the registry's own order, and the expansion
+    /// order is therefore identical to the server's.
+    ///
+    /// Items, the recipe/tag/loot content index and the bytecode facts still
+    /// come from `report`, so the plan carries exactly what
+    /// [`Self::from_auto_adapt`] would have carried for the same JARs.
+    /// `base_block_state_id` must be the registry's own base; a mismatch
+    /// answers `RegistryPlanError::BaseStateIdMismatch` instead of silently
+    /// offsetting every id. A declared block the registry does not hold
+    /// answers `RegistryPlanError::BlockMissingFromRegistry` rather than
+    /// disappearing from the plan, and a registry whose ids are not strictly
+    /// ascending from its base answers
+    /// `RegistryPlanError::OrphanedBlockStateId`.
+    pub fn from_block_registry<R>(
+        base_block_state_id: u32,
+        base_item_id: u32,
+        registry: &crate::blockstates::BlockRegistry<R>,
+        report: &ModsDirAdaptationReport,
+    ) -> Result<Self, RegistryPlanError> {
+        if registry.base_state_id() != base_block_state_id {
+            return Err(RegistryPlanError::BaseStateIdMismatch {
+                expected: base_block_state_id,
+                actual: registry.base_state_id(),
+            });
+        }
+        let JarContentFacts {
+            block_order: _,
+            item_order: _,
+            blocks,
+            item_names,
+            content,
+            bytecode_facts,
+        } = JarContentFacts::collect(report)?;
+        // The report and the registry must describe the same content: a JAR
+        // that declares a block table the registry does not hold would leave
+        // that block without a state, which is exactly the two-space defect
+        // this path removes. A harvested id that is not a legal resource
+        // location can never be a block (the registry builder refuses it), so
+        // it is skipped rather than failing the whole registry.
+        for block_id in blocks.keys() {
+            if !crate::blockstates::is_valid_resource_location(block_id) {
+                continue;
+            }
+            if registry.default_state(block_id).is_none() {
+                return Err(RegistryPlanError::BlockMissingFromRegistry(
+                    block_id.clone(),
+                ));
+            }
+        }
+
+        let mut block_states = Vec::with_capacity(registry.state_count());
+        let mut previous_state: Option<u32> = None;
+        for entry in registry.states() {
+            if block_states.len() == MAX_BLOCK_STATES {
+                return Err(RegistryPlanError::TooManyBlockStates);
+            }
+            validate_wire_string(&entry.block_id)?;
+            if entry.properties.len() > MAX_PROPERTIES {
+                return Err(RegistryPlanError::TooManyProperties {
+                    block: entry.block_id.clone(),
+                });
+            }
+            let mut properties = entry.properties.clone();
+            properties.sort_by(|a, b| a.0.cmp(&b.0));
+            for pair in properties.windows(2) {
+                if pair[0].0 == pair[1].0 {
+                    return Err(RegistryPlanError::DuplicateProperty {
+                        block: entry.block_id.clone(),
+                        property: pair[0].0.clone(),
+                    });
+                }
+            }
+            for (key, value) in &properties {
+                validate_wire_string(key)?;
+                validate_wire_string(value)?;
+            }
+            if previous_state.is_some_and(|previous| entry.state_id <= previous) {
+                return Err(RegistryPlanError::OrphanedBlockStateId(entry.state_id));
+            }
+            previous_state = Some(entry.state_id);
+            let facts_override = bytecode_facts
+                .get(&entry.block_id)
+                .and_then(|facts| facts.facts_override(&entry.block_id, &properties));
+            block_states.push(DynamicBlockStateEntry {
+                state_id: entry.state_id,
+                block_id: entry.block_id.clone(),
+                properties,
+                facts_override,
+            });
+        }
+
+        // Items: block items follow the frozen block order, then every other
+        // declared item in sorted order — deterministic for a given registry
+        // and JAR set, never dependent on scan order.
+        let mut items = BTreeMap::new();
+        let mut next_item_id = base_item_id;
+        let mut seen_items = BTreeSet::new();
+        let ordered_items = registry
+            .blocks()
+            .iter()
+            .map(|def| def.id.as_str())
+            .chain(item_names.iter().map(String::as_str));
+        for item in ordered_items {
+            if !item_names.contains(item) || !seen_items.insert(item) {
+                continue;
+            }
+            validate_wire_string(item)?;
+            let item_id = next_item_id;
+            next_item_id = next_item_id
+                .checked_add(1)
+                .ok_or(RegistryPlanError::ItemIdOverflow)?;
+            if items.len() == MAX_ITEMS {
+                return Err(RegistryPlanError::TooManyItems);
+            }
+            items.insert(item_id, item.to_string());
+        }
+
+        let plan = Self {
+            base_block_state_id,
+            base_item_id,
+            block_states,
+            items,
+            content,
+            bytecode_facts,
+        };
+        if encoded_frame_len(&plan).is_none_or(|length| length > MAX_FRAME_BYTES) {
+            return Err(RegistryPlanError::FrameTooLarge);
+        }
+        Ok(plan)
+    }
+
+    /// Default (first expanded) state id of `block_id` — the id a bare
+    /// `namespace:path` selector resolves to. `None` for a block the plan
+    /// does not hold.
+    pub fn state_of(&self, block_id: &str) -> Option<u32> {
+        self.block_states
+            .iter()
+            .find(|entry| entry.block_id == block_id)
+            .map(|entry| entry.state_id)
     }
 
     pub fn resolve_block_state(&self, state_id: u32) -> Option<&DynamicBlockStateEntry> {
@@ -848,6 +1043,7 @@ mod tests {
     use crate::auto_adapter::{
         AdaptationTier, GenericDataSummary, JarAdaptationResult, ModDataBundle,
     };
+    use crate::blockstates::UniversalBlockRole;
     use crate::bytecode_property_extractor::{
         BlockPropertyRecord, ClassPropertyReport, ExtractedBlockProperties, ExtractionStats,
         JarPropertyScan,
@@ -1058,6 +1254,125 @@ mod tests {
         assert_eq!(
             decode_registry_sync_frame(&v3),
             Err(RegistrySyncError::UnsupportedVersion(3))
+        );
+    }
+
+    // ---------- JAR-first projection: one id space ----------
+
+    /// The one frozen registry a JAR-first caller projects: its blocks are the
+    /// ids `order_report` ships blockstate tables for, at the plan's base.
+    fn projection_registry() -> crate::blockstates::BlockRegistry<UniversalBlockRole> {
+        let defs = [
+            crate::blockstates::BlockDef {
+                id: "mymod:a_block".to_string(),
+                properties: vec![PropertyDef::new("axis", &["x", "y", "z"])],
+                load_factor: 0.0,
+                capacity_factor: 0.0,
+                role: UniversalBlockRole::Decorative,
+            },
+            crate::blockstates::BlockDef {
+                id: "mymod:z_block".to_string(),
+                properties: Vec::new(),
+                load_factor: 0.0,
+                capacity_factor: 0.0,
+                role: UniversalBlockRole::Decorative,
+            },
+        ];
+        crate::blockstates::BlockRegistry::build(50_000, defs).expect("frozen registry")
+    }
+
+    #[test]
+    fn projected_plan_shares_the_registry_id_space_one_to_one() {
+        let report = order_report(None);
+        let registry = projection_registry();
+        let plan = UnifiedModRegistryPlan::from_block_registry(50_000, 80_000, &registry, &report)
+            .expect("projected plan");
+
+        // Every block's default state, and every expanded state, is the
+        // registry's own id — not a second assignment from another base.
+        for def in registry.blocks() {
+            assert_eq!(
+                plan.state_of(&def.id),
+                registry.default_state(&def.id),
+                "{}",
+                def.id
+            );
+        }
+        for entry in registry.states() {
+            assert_eq!(
+                plan.resolve_block_state(entry.state_id)
+                    .map(|plan_entry| plan_entry.block_id.as_str()),
+                Some(entry.block_id.as_str())
+            );
+            assert_eq!(
+                plan.block_state_id(&entry.block_id, &entry.properties),
+                Some(entry.state_id)
+            );
+            // Save-v2 canonical strings round-trip through either side.
+            let canonical = registry.encode_canonical(entry.state_id).unwrap();
+            assert_eq!(registry.decode_canonical(canonical), Some(entry.state_id));
+            assert_eq!(
+                registry.decode_canonical(&crate::blockstates::format_canonical(
+                    &entry.block_id,
+                    &entry.properties
+                )),
+                Some(entry.state_id)
+            );
+        }
+        let ids: Vec<u32> = plan
+            .block_states
+            .iter()
+            .map(|entry| entry.state_id)
+            .collect();
+        assert_eq!(ids, vec![50_000, 50_001, 50_002, 50_003]);
+        assert_eq!(plan.base_block_state_id, registry.base_state_id());
+
+        // The registration-order builder still assigns from ITS base, which is
+        // the pre-wave two-space shape this projection removes.
+        let registration_order =
+            UnifiedModRegistryPlan::from_auto_adapt(1_000_000, 2_000_000, &report).unwrap();
+        assert_ne!(
+            registration_order.state_of("mymod:a_block"),
+            registry.default_state("mymod:a_block")
+        );
+        assert_eq!(
+            plan.state_of("mymod:a_block"),
+            registry.default_state("mymod:a_block")
+        );
+
+        // The frame the server publishes decodes with the projected ids.
+        let decoded = decode_registry_sync_frame(&plan.encode_registry_sync_frame_v2())
+            .expect("projected frame decodes");
+        assert_eq!(decoded.block_states, plan.block_states);
+        assert_eq!(decoded.items, plan.items);
+        // Block items follow the frozen block order.
+        assert_eq!(plan.resolve_item(80_000), Some("mymod:a_block"));
+    }
+
+    #[test]
+    fn projected_plan_refuses_a_base_or_content_mismatch() {
+        let report = order_report(None);
+        let registry = projection_registry();
+        assert_eq!(
+            UnifiedModRegistryPlan::from_block_registry(49_999, 80_000, &registry, &report),
+            Err(RegistryPlanError::BaseStateIdMismatch {
+                expected: 49_999,
+                actual: 50_000,
+            })
+        );
+
+        // A block the JAR declares but the registry lost must fail closed
+        // rather than silently disappear from the plan.
+        let mut report = report;
+        report.jars[0]
+            .data_bundle
+            .blockstates
+            .insert("mymod:extra".to_string(), Vec::new());
+        assert_eq!(
+            UnifiedModRegistryPlan::from_block_registry(50_000, 80_000, &registry, &report),
+            Err(RegistryPlanError::BlockMissingFromRegistry(
+                "mymod:extra".to_string()
+            ))
         );
     }
 }

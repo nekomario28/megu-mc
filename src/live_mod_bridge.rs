@@ -328,12 +328,11 @@ fn live_mod_flagship_ids() -> BTreeSet<String> {
     BTreeSet::from(["create".to_string()])
 }
 
-/// `MRS1` id bases for generic `MEGU_MODS_DIR` mod entries — deliberately far
-/// above the vanilla block-state table (< `DEFAULT_BASE_STATE_ID` = 26_684),
-/// Create's contiguous range from that base, and the `LIVE_CREATE_ITEM_BASE`
-/// item ids, so no two registries merged into one frame can alias an id.
-#[cfg(feature = "mod-suite")]
-const LIVE_MRS_GENERIC_BLOCK_BASE: u32 = 1_000_000;
+/// `MRS1` item-id base for generic `MEGU_MODS_DIR` mod entries, above every
+/// other id space merged into one frame so no two registries can alias an
+/// item id. Block states have no such second base: the JAR-first table below
+/// owns them from `DEFAULT_BASE_STATE_ID` upward, so a `namespace:path`
+/// resolves to the same state id in the plan and in the server registry.
 #[cfg(feature = "mod-suite")]
 const LIVE_MRS_GENERIC_ITEM_BASE: u32 = 2_000_000;
 
@@ -2128,6 +2127,16 @@ impl LiveModSuite {
         }
     }
 
+    /// Build the one authoritative modded block table and the `MRS1` plan that
+    /// projects it.
+    ///
+    /// JAR-first: every admitted JAR's harvested `assets/**/blockstates/*.json`
+    /// table (all namespaces — `create:*` and arbitrary modpack namespaces
+    /// alike) is merged onto the Create catalog seed, and the frozen
+    /// [`create_adapter::blockstates::JarFirstRegistry`] is published for the
+    /// dense server table *and* projected into the plan. One id per
+    /// `namespace:path`, on every consumer, with the catalog arm named
+    /// `Provenance::NameFallback` and counted.
     fn build_registry_plan(&mut self, dir: &std::path::Path, adapted: &[LiveAdaptedJar]) {
         let admitted_results: Vec<_> = adapted
             .iter()
@@ -2141,27 +2150,84 @@ impl LiveModSuite {
                     .cloned()
             })
             .collect();
-        if !admitted_results.is_empty() {
-            let report = ModsDirAdaptationReport {
-                dir: dir.display().to_string(),
-                jars: admitted_results,
-                non_jar_entries: 0,
-                audit_notes: Vec::new(),
-                dependency_resolution: Some(self.dependency_resolution.clone()),
-                dependency_recovery: Vec::new(),
-            };
-            match UnifiedModRegistryPlan::from_auto_adapt(
-                LIVE_MRS_GENERIC_BLOCK_BASE,
-                LIVE_MRS_GENERIC_ITEM_BASE,
-                &report,
-            ) {
-                Ok(plan) => self.registry_plan = Some(plan),
-                Err(error) => {
-                    eprintln!("[live-mods] MRS1 registry plan rejected: {error:?}")
+        if admitted_results.is_empty() {
+            self.registry_plan = None;
+            live_mod_publish_block_registry(None);
+            return;
+        }
+        let report = ModsDirAdaptationReport {
+            dir: dir.display().to_string(),
+            jars: admitted_results,
+            non_jar_entries: 0,
+            audit_notes: Vec::new(),
+            dependency_resolution: Some(self.dependency_resolution.clone()),
+            dependency_recovery: Vec::new(),
+        };
+        // One union table over every admitted JAR. Two JARs may not disagree
+        // about one block's property table; that conflict is what
+        // `from_auto_adapt` refuses, and the projection must refuse it too.
+        let mut blockstates: BTreeMap<String, Vec<mod_adapter_core::blockstates::PropertyDef>> =
+            BTreeMap::new();
+        let mut conflict: Option<String> = None;
+        for jar in &report.jars {
+            for (block_id, properties) in &jar.data_bundle.blockstates {
+                match blockstates.get(block_id) {
+                    Some(existing) if existing != properties => {
+                        conflict = Some(block_id.clone());
+                    }
+                    Some(_) => {}
+                    None => {
+                        blockstates.insert(block_id.clone(), properties.clone());
+                    }
                 }
             }
-        } else {
+        }
+        if let Some(block_id) = conflict {
+            eprintln!(
+                "[live-mods] MRS1 registry plan rejected: {:?}",
+                mod_adapter_core::live_registry_bridge::RegistryPlanError::ConflictingBlockDefinition(
+                    block_id
+                )
+            );
             self.registry_plan = None;
+            live_mod_publish_block_registry(None);
+            return;
+        }
+        // The catalog seed only participates while the flagship Create adapter
+        // is armed; an unarmed adapter must never invent `create:*` blocks.
+        let seed = if live_create_enabled() {
+            create_adapter::blockstates::core_create_block_defs()
+        } else {
+            Vec::new()
+        };
+        let built = match create_adapter::blockstates::create_jar_first_registry(
+            create_adapter::blockstates::DEFAULT_BASE_STATE_ID,
+            &seed,
+            &blockstates,
+        ) {
+            Ok(built) => built,
+            Err(error) => {
+                eprintln!("[live-mods] JAR-first block table rejected: {error:?}");
+                self.registry_plan = None;
+                live_mod_publish_block_registry(None);
+                return;
+            }
+        };
+        match UnifiedModRegistryPlan::from_block_registry(
+            create_adapter::blockstates::DEFAULT_BASE_STATE_ID,
+            LIVE_MRS_GENERIC_ITEM_BASE,
+            built.registry(),
+            &report,
+        ) {
+            Ok(plan) => {
+                live_mod_publish_block_registry(Some(built));
+                self.registry_plan = Some(plan);
+            }
+            Err(error) => {
+                eprintln!("[live-mods] MRS1 registry plan rejected: {error:?}");
+                self.registry_plan = None;
+                live_mod_publish_block_registry(None);
+            }
         }
     }
 
@@ -2741,6 +2807,97 @@ fn live_mod_class_members(jar: &[u8]) -> Result<Vec<(String, Vec<u8>)>, &'static
 fn live_mod_suite() -> &'static Mutex<LiveModSuite> {
     static SUITE: OnceLock<Mutex<LiveModSuite>> = OnceLock::new();
     SUITE.get_or_init(|| Mutex::new(LiveModSuite::new()))
+}
+
+/// The one authoritative modded block table plus the provenance that produced
+/// it.
+#[cfg(feature = "mod-suite")]
+#[derive(Clone, Debug)]
+struct LiveModBlockRegistryAuthority {
+    registry: std::sync::Arc<create_adapter::blockstates::CreateBlockRegistry>,
+    provenance: create_adapter::blockstates::RegistryProvenance,
+}
+
+/// Published by [`LiveModSuite::scan_mods_dir`] (via
+/// [`live_mod_publish_block_registry`]) and read by
+/// [`live_mod_block_registry`]. Separate from the suite lock on purpose:
+/// `BReg::load` reads the table while the vanilla table is built, and the two
+/// mutexes are only ever taken suite→authority, never the other way round.
+#[cfg(feature = "mod-suite")]
+fn live_mod_block_registry_slot() -> &'static Mutex<Option<LiveModBlockRegistryAuthority>> {
+    static AUTHORITY: OnceLock<Mutex<Option<LiveModBlockRegistryAuthority>>> = OnceLock::new();
+    AUTHORITY.get_or_init(|| Mutex::new(None))
+}
+
+/// Publish (`Some`) or clear (`None`) the authoritative modded block table.
+/// `scan_mods_dir` is the only production caller, so the table and the MRS1
+/// plan it feeds always describe the same JAR set.
+#[cfg(feature = "mod-suite")]
+fn live_mod_publish_block_registry(built: Option<create_adapter::blockstates::JarFirstRegistry>) {
+    let published = built.map(|built| {
+        let provenance = built.provenance();
+        eprintln!("[live-mods] block registry: {}", provenance.summary());
+        LiveModBlockRegistryAuthority {
+            registry: std::sync::Arc::new(built.into_registry()),
+            provenance,
+        }
+    });
+    let mut slot = live_mod_block_registry_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *slot = published;
+}
+
+/// The published authoritative modded block table, when a `MEGU_MODS_DIR`
+/// scan produced one. Every consumer of modded state ids — the dense server
+/// table, the MRS1 plan, `/setblock`, and the Create runtime — projects this
+/// one table.
+#[cfg(feature = "mod-suite")]
+pub(crate) fn live_mod_block_registry(
+) -> Option<std::sync::Arc<create_adapter::blockstates::CreateBlockRegistry>> {
+    live_mod_block_registry_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|authority| std::sync::Arc::clone(&authority.registry))
+}
+
+/// Provenance of the published table — `None` when no scan published one, i.e.
+/// the catalog `Provenance::NameFallback` arm is what answers.
+#[cfg(feature = "mod-suite")]
+pub(crate) fn live_mod_block_registry_provenance(
+) -> Option<create_adapter::blockstates::RegistryProvenance> {
+    live_mod_block_registry_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|authority| authority.provenance)
+}
+
+/// Log the catalog-only (`Provenance::NameFallback`) table once per process.
+/// Called by `BReg::extend_mod_blocks` when no JAR blockstate table exists, so
+/// a catalog-derived id space is always visible in the boot log instead of
+/// looking like JAR knowledge.
+#[cfg(feature = "mod-suite")]
+pub(crate) fn live_mod_log_catalog_name_fallback() {
+    static LOGGED: OnceLock<()> = OnceLock::new();
+    LOGGED.get_or_init(|| {
+        let base = create_adapter::blockstates::DEFAULT_BASE_STATE_ID;
+        let fallback = create_adapter::blockstates::create_jar_first_registry(
+            base,
+            &create_adapter::blockstates::core_create_block_defs(),
+            &std::collections::BTreeMap::new(),
+        );
+        match fallback {
+            Ok(built) => eprintln!(
+                "[live-mods] block registry: no JAR blockstates — catalog NameFallback: {}",
+                built.summary()
+            ),
+            Err(error) => eprintln!(
+                "[live-mods] block registry: catalog NameFallback table rejected: {error:?}"
+            ),
+        }
+    });
 }
 
 /// Lock-free "a mod event hook might fire" gate consulted by every live
@@ -5819,11 +5976,12 @@ fn live_mod_sync_on_join(s: &mut TcpStream) {
 }
 
 /// Encode the live dynamic mod registry as one `MRS1`
-/// (`megu:mod_registry_sync_v1`) frame for a joining client: Create's armed
-/// block-state/item ids (states at `DEFAULT_BASE_STATE_ID`+, items at
-/// `LIVE_CREATE_ITEM_BASE`+) plus the generic `MEGU_MODS_DIR` registry plan
-/// built at boot. `None` when nothing modded is registered, so a vanilla or
-/// unarmed server emits zero extra packets.
+/// (`megu:mod_registry_sync_v1`) frame for a joining client: every modded block
+/// state (one id space from `DEFAULT_BASE_STATE_ID`, taken from the JAR-first
+/// plan when a `MEGU_MODS_DIR` scan built one, else from the dense Create
+/// table) plus the modded item ids (Create items at `LIVE_CREATE_ITEM_BASE`+,
+/// plan items at `LIVE_MRS_GENERIC_ITEM_BASE`+). `None` when nothing modded is
+/// registered, so a vanilla or unarmed server emits zero extra packets.
 ///
 /// The encoded frame is cached inside the suite keyed by `Mrs1FrameKey` —
 /// registry revision plus the shape of every contributing table — so repeat
@@ -5836,8 +5994,35 @@ fn live_mod_registry_sync_frame() -> Option<Arc<[u8]>> {
     let mut items: BTreeMap<u32, String> = BTreeMap::new();
     let mut bytecode_facts = BTreeMap::new();
 
+    // Resolved before the suite lock: `breg()` builds the dense vanilla table,
+    // and the only lock order this bridge allows is suite→authority.
+    let attached_create_registry = if live_create_enabled() {
+        breg()
+            .and_then(|reg| reg.create_registry_arc())
+            .map(std::sync::Arc::clone)
+    } else {
+        None
+    };
     if live_create_enabled() {
-        if let Some(registry) = breg().and_then(|reg| reg.create_registry()) {
+        for (index, (name, _)) in live_create_item_table().iter().enumerate() {
+            let id = u32::try_from(LIVE_CREATE_ITEM_BASE + index as i64).ok()?;
+            items.insert(id, name.clone());
+        }
+    }
+
+    let mut suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
+    // The plan owns every modded block state whenever it has any: it is a
+    // projection of the same frozen table `BReg::extend_create_registry`
+    // appended, so emitting the dense registry's states as well would put two
+    // different ids for one `namespace:path` in one frame (the decoder refuses
+    // a non-monotonic id list). With no plan, the dense registry is the only
+    // source and is used as before.
+    let plan_owns_blocks = suite
+        .registry_plan
+        .as_ref()
+        .is_some_and(|plan| !plan.block_states.is_empty());
+    if !plan_owns_blocks {
+        if let Some(registry) = attached_create_registry.as_ref() {
             for entry in registry.states() {
                 let mut properties = entry.properties.clone();
                 properties.sort_by(|a, b| a.0.cmp(&b.0));
@@ -5849,13 +6034,26 @@ fn live_mod_registry_sync_frame() -> Option<Arc<[u8]>> {
                 });
             }
         }
-        for (index, (name, _)) in live_create_item_table().iter().enumerate() {
-            let id = u32::try_from(LIVE_CREATE_ITEM_BASE + index as i64).ok()?;
-            items.insert(id, name.clone());
+    } else if let (Some(registry), Some(plan)) = (
+        attached_create_registry.as_ref(),
+        suite.registry_plan.as_ref(),
+    ) {
+        // Observable divergence: the dense table must be the same frozen table
+        // the plan projects. A different state count means `BReg` was built
+        // before the scan published it, so the two would disagree on ids.
+        if registry.state_count() != plan.block_states.len() {
+            eprintln!(
+                "[live-mods] MRS1: dense block table carries {} states but the JAR-first plan owns {} ({})",
+                registry.state_count(),
+                plan.block_states.len(),
+                live_mod_block_registry_provenance().map_or_else(
+                    || "no published block registry".to_string(),
+                    |provenance| provenance.summary()
+                )
+            );
         }
     }
 
-    let mut suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
     let key = Mrs1FrameKey {
         registry_revision: suite.registry_revision,
         create_enabled: live_create_enabled(),
@@ -5876,6 +6074,9 @@ fn live_mod_registry_sync_frame() -> Option<Arc<[u8]>> {
     }
 
     if let Some(plan) = suite.registry_plan.as_ref() {
+        // The plan's states are the frame's states whenever it owns them; when
+        // it does not (`plan_owns_blocks` false) it has none, so the dense
+        // registry collected above stays authoritative.
         block_states.extend(plan.block_states.iter().cloned());
         items.extend(plan.items.iter().map(|(id, name)| (*id, name.clone())));
         bytecode_facts.extend(plan.bytecode_facts.iter().map(|(k, v)| (k.clone(), *v)));
@@ -6193,34 +6394,63 @@ fn live_create_item_entry(item: i64) -> Option<&'static (String, Option<String>)
     live_create_item_table().get(idx)
 }
 
-/// The armed Create block table for name→state lookups: the
-/// `BReg`-attached registry when vanilla assets are present, else a
-/// cached `core_create_registry` — the table is deterministic, so both
-/// agree on every state id.
+/// The ONE modded block table every live consumer resolves against: the
+/// JAR-first table a `MEGU_MODS_DIR` scan published (Create catalog merged with
+/// every admitted JAR's blockstates, one state id per `namespace:path`), else
+/// the catalog table the dense vanilla registry carries, else — with no JAR
+/// data at all — the catalog itself, logged as `Provenance::NameFallback`.
 #[cfg(feature = "mod-suite")]
-fn live_create_block_registry() -> Option<&'static create_adapter::blockstates::CreateBlockRegistry>
-{
+fn live_create_block_registry(
+) -> Option<std::sync::Arc<create_adapter::blockstates::CreateBlockRegistry>> {
+    // The published JAR-first table is the authority: it owns every modded
+    // `namespace:path` from `DEFAULT_BASE_STATE_ID` upward, Create catalog
+    // included, and it answers even when the Create adapter itself is not
+    // armed (a generic mod JAR still registers its own blocks).
+    if let Some(registry) = live_mod_block_registry() {
+        return Some(registry);
+    }
+    // No JAR blockstate table was scanned: the dense vanilla registry carries
+    // the catalog the `NameFallback` arm produced.
+    if let Some(registry) = breg().and_then(|reg| reg.create_registry_arc()) {
+        return Some(std::sync::Arc::clone(registry));
+    }
     if !live_create_enabled() {
         return None;
     }
-    if let Some(reg) = breg().and_then(|reg| reg.create_registry()) {
-        return Some(reg);
-    }
-    static FALLBACK: OnceLock<create_adapter::blockstates::CreateBlockRegistry> = OnceLock::new();
-    Some(FALLBACK.get_or_init(|| {
-        create_adapter::blockstates::core_create_registry(
+    // Last resort, logged as an explicit catalog `Provenance::NameFallback`
+    // table rather than presented as JAR data.
+    live_mod_log_catalog_name_fallback();
+    static FALLBACK: OnceLock<std::sync::Arc<create_adapter::blockstates::CreateBlockRegistry>> =
+        OnceLock::new();
+    Some(std::sync::Arc::clone(FALLBACK.get_or_init(|| {
+        std::sync::Arc::new(create_adapter::blockstates::core_create_registry(
             create_adapter::blockstates::DEFAULT_BASE_STATE_ID,
-        )
-    }))
+        ))
+    })))
 }
 
-/// `(block_name, partial_props)` → runtime state id across every live mod
-/// block source: the armed Create registry (alias ids included —
-/// `create:mechanical_belt` → `create:belt`) first, then the boot
-/// [`UnifiedModRegistryPlan`] `MEGU_MODS_DIR` JAR block table — so
-/// `/fill`, `/setblock`, and mod block placement resolve EVERY
-/// data-driven JAR block, not only the hardcoded Create catalog. `None`
-/// for unknown blocks or invalid properties — the same fail-closed
+/// The block table state ids are resolved against on the Create runtime and
+/// the `create_factory.bin` sidecar: the one authoritative JAR-first table
+/// when a `MEGU_MODS_DIR` scan published one, else the catalog table the
+/// `NameFallback` arm built. Never a third, independently-built table.
+#[cfg(feature = "mod-suite")]
+fn live_create_state_registry() -> create_adapter::blockstates::CreateBlockRegistry {
+    live_create_block_registry().map_or_else(
+        || {
+            create_adapter::blockstates::core_create_registry(
+                create_adapter::blockstates::DEFAULT_BASE_STATE_ID,
+            )
+        },
+        |registry| (*registry).clone(),
+    )
+}
+
+/// `(block_name, partial_props)` → runtime state id in the ONE modded id
+/// space: the JAR-first table (alias ids included — `create:mechanical_belt`
+/// → `create:belt`) first, then the `MRS1` plan it was projected from. Under a
+/// successful scan both answer the same id for every id they share, so `/fill`,
+/// `/setblock`, mod block placement and the client palette cannot disagree.
+/// `None` for unknown blocks or invalid properties — the same fail-closed
 /// contract `BReg::checked_state` keeps.
 #[cfg(feature = "mod-suite")]
 fn live_mod_state_for_name(name: &str, properties: &[(String, String)]) -> Option<u32> {
@@ -6528,11 +6758,12 @@ fn live_create_runtime_init() -> Option<LiveCreateRuntime> {
     if !live_create_enabled() {
         return None;
     }
-    let registry = create_adapter::blockstates::core_create_registry(
-        create_adapter::blockstates::DEFAULT_BASE_STATE_ID,
-    );
+    // The runtime resolves every tracked cell against the SAME authoritative
+    // table the plan and `/setblock` use, so a JAR-only Create block (the ~570
+    // the 31-block catalog never listed) is a first-class cell instead of an
+    // unknown state.
     Some(LiveCreateRuntime {
-        factory: create_adapter::factory::CreateFactory::new(registry),
+        factory: create_adapter::factory::CreateFactory::new(live_create_state_registry()),
         placed: std::collections::BTreeMap::new(),
         dormant: std::collections::BTreeSet::new(),
         held: std::collections::BTreeMap::new(),
@@ -6702,11 +6933,7 @@ impl LiveCreateRuntime {
     /// restored block is still a depot/basin, otherwise dropped — in-flight
     /// progress is intentionally not saved.
     fn load_entries(&mut self, entries: Vec<(FactoryPos, u32, Vec<i64>)>) {
-        self.factory = create_adapter::factory::CreateFactory::new(
-            create_adapter::blockstates::core_create_registry(
-                create_adapter::blockstates::DEFAULT_BASE_STATE_ID,
-            ),
-        );
+        self.factory = create_adapter::factory::CreateFactory::new(live_create_state_registry());
         self.placed.clear();
         self.dormant.clear();
         self.held.clear();
@@ -8056,9 +8283,7 @@ fn live_create_serialize() -> Option<Vec<u8>> {
         return None;
     }
     live_create_with(|rt| {
-        let registry = create_adapter::blockstates::core_create_registry(
-            create_adapter::blockstates::DEFAULT_BASE_STATE_ID,
-        );
+        let registry = live_create_state_registry();
         let mut out = Vec::new();
         out.extend_from_slice(LIVE_CREATE_SIDECAR_MAGIC);
         write_varint(&mut out, rt.placed.len() as i64);
@@ -8099,9 +8324,7 @@ fn live_create_serialize() -> Option<Vec<u8>> {
 type LiveCreateSidecarEntry = (FactoryPos, u32, Vec<i64>);
 
 #[cfg(feature = "mod-suite")]
-fn live_create_decode_sidecar(
-    raw: &[u8],
-) -> Result<Vec<LiveCreateSidecarEntry>, &'static str> {
+fn live_create_decode_sidecar(raw: &[u8]) -> Result<Vec<LiveCreateSidecarEntry>, &'static str> {
     const ERR: &str = "corrupt create factory save";
     let v2 = raw.len() >= 4 && raw[..4] == *LIVE_CREATE_SIDECAR_MAGIC;
     if raw.len() < 9 || !(v2 || raw[..4] == *LIVE_CREATE_SIDECAR_MAGIC_V1) {
@@ -8117,9 +8340,7 @@ fn live_create_decode_sidecar(
     if !(0..=1_000_000).contains(&count) {
         return Err(ERR);
     }
-    let registry = create_adapter::blockstates::core_create_registry(
-        create_adapter::blockstates::DEFAULT_BASE_STATE_ID,
-    );
+    let registry = live_create_state_registry();
     // A crafted `count` (up to 1_000_000) must not become a ~44 MB
     // pre-allocation before the entry bytes are validated: every entry costs
     // at least 16 B position + 1 B length VarInt + 1 B string minimum (18 B
@@ -12670,6 +12891,11 @@ mod wire_mods_tests {
             // Recover the replaced test fixture, not production lock failures.
             suite.clear_poison();
         }
+        // The published JAR-first block table belongs to the suite lifetime that
+        // scanned it; a fresh suite must not inherit another test's table.
+        *live_mod_block_registry_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         live_cap_reset();
         live_mod_refresh_hook_gate();
     }
@@ -15265,8 +15491,9 @@ version="3.0.0"
     }
 
     /// `MEGU_MODS_DIR` content: a scanned JAR's declared blockstates/items
-    /// land in the suite's registry plan and ride the same MRS1 frame at the
-    /// dedicated generic id bases — disjoint from Create's ranges.
+    /// land in the suite's registry plan and ride the same MRS1 frame — block
+    /// states in the one modded id space from `DEFAULT_BASE_STATE_ID`, items at
+    /// the dedicated generic item base.
     #[test]
     fn wire_mods_mrs1_includes_mods_dir_registry_plan() {
         // Serializes against `live_create_tests`' world_guard too — this
@@ -15303,7 +15530,7 @@ version="3.0.0"
             .iter()
             .find(|e| e.block_id == "testmod:rock")
             .expect("testmod:rock block state missing");
-        assert!(rock.state_id >= LIVE_MRS_GENERIC_BLOCK_BASE);
+        assert!(rock.state_id >= create_adapter::blockstates::DEFAULT_BASE_STATE_ID);
         assert!(rock.properties.iter().any(|(k, v)| k == "axis" && v == "x"));
         assert!(
             synced.items.values().any(|n| n == "testmod:geode"),
@@ -15320,6 +15547,225 @@ version="3.0.0"
         let _ = std::fs::remove_dir_all(&dir);
         fresh_suite();
         LIVE_CREATE_TEST_GATE.store(1, Ordering::Relaxed);
+    }
+
+    /// P2 regression — one id space, JAR-first (fails on the pre-wave shape,
+    /// where the plan started at `1_000_000` while the adapter registry started
+    /// at `DEFAULT_BASE_STATE_ID`). A JAR that ships `create:*` blockstate
+    /// tables must place every block at the SAME state id in
+    /// (a) the adapter registry `create_registry_with_mod_data` builds,
+    /// (b) the authoritative table the live bridge publishes and `BReg`
+    /// extends, and (c) the MRS1 plan the client is handed — including the
+    /// JAR-only Create blocks the 31-block catalog never listed.
+    #[test]
+    fn wire_mods_jar_first_create_ids_match_the_adapter_registry() {
+        // Serializes against `live_create_tests`' world_guard too — this
+        // test mutates LIVE_CREATE_TEST_GATE, which the armed runtime reads.
+        let _g = world_guard();
+        let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        fresh_suite();
+        LIVE_CREATE_TEST_GATE.store(1, Ordering::Relaxed);
+        let dir = lmb_temp_dir("jar-first-create");
+        let shaft = br#"{"variants":{"axis=x":{"model":"create:block/shaft"},"axis=y":{"model":"create:block/shaft"},"axis=z":{"model":"create:block/shaft"}}}"#;
+        let cogwheel = br#"{"variants":{"axis=x":{"model":"create:block/cogwheel"},"axis=y":{"model":"create:block/cogwheel"}}}"#;
+        // A real Create 6.x block the built-in catalog never listed.
+        let encased_fan = br#"{"variants":{"facing=north":{"model":"create:block/encased_fan"},"facing=south":{"model":"create:block/encased_fan"}}}"#;
+        let manifest = lmb_fabric_manifest("create");
+        let jar = lmb_test_jar(&[
+            ("fabric.mod.json", manifest.as_slice()),
+            ("assets/create/blockstates/shaft.json", shaft),
+            ("assets/create/blockstates/cogwheel.json", cogwheel),
+            ("assets/create/blockstates/encased_fan.json", encased_fan),
+        ]);
+        std::fs::write(dir.join("create-6.0.10.jar"), &jar).unwrap();
+        let mut suite = LiveModSuite::new();
+        suite.scan_mods_dir(&dir);
+        let plan = suite.registry_plan.clone().expect("JAR-loaded plan");
+        *live_mod_suite().lock().unwrap_or_else(|e| e.into_inner()) = suite;
+        live_mod_refresh_hook_gate();
+
+        // (a) The adapter registry the same JAR builds.
+        let mut ids = mod_adapter_core::data_loader::ItemFluidIdTable::new();
+        let loaded = mod_adapter_core::data_loader::load_from_stored_zip(&jar, &mut ids)
+            .expect("adapter JAR blockstate harvest");
+        let catalog = create_adapter::blockstates::create_registry_with_mod_data(
+            create_adapter::blockstates::DEFAULT_BASE_STATE_ID,
+            &loaded,
+        )
+        .expect("adapter registry");
+        // (b) The authoritative table the live bridge publishes (what
+        // `BReg::extend_create_registry` appends).
+        let live = live_create_block_registry().expect("published JAR-first table");
+
+        for block_id in ["create:shaft", "create:cogwheel", "create:encased_fan"] {
+            let catalog_state = catalog
+                .default_state(block_id)
+                .unwrap_or_else(|| panic!("{block_id} missing from the adapter registry"));
+            // (c) The plan answers the registry's own id — one space.
+            assert_eq!(
+                plan.state_of(block_id),
+                Some(catalog_state),
+                "plan and adapter registry must share one id for {block_id}"
+            );
+            assert_eq!(
+                live.default_state(block_id),
+                Some(catalog_state),
+                "the published table must project the same id for {block_id}"
+            );
+            assert_eq!(
+                live_mod_state_for_name(block_id, &[]),
+                plan.state_of(block_id),
+                "live resolution must answer the plan id for {block_id}"
+            );
+        }
+        // The JAR-only block is registered in the one space, not a second one,
+        // and the JAR's own property table (not the catalog's) is what applies.
+        let fan = plan
+            .state_of("create:encased_fan")
+            .expect("encased fan state");
+        assert_eq!(
+            catalog.encode_canonical(fan),
+            Some("create:encased_fan[facing=north]")
+        );
+        assert_eq!(
+            catalog.decode_canonical("create:encased_fan[facing=south]"),
+            Some(fan + 1)
+        );
+        assert_eq!(
+            live_mod_state_canonical(fan).as_deref(),
+            catalog.encode_canonical(fan)
+        );
+
+        // The catalog is only the seed: blocks the JAR did not declare stay at
+        // `Provenance::NameFallback` and are still in the same space.
+        let provenance = live_mod_block_registry_provenance().expect("published provenance");
+        assert!(provenance.jar_blockstates_loaded);
+        assert_eq!(provenance.jar_blockstate_blocks, 3);
+        assert_eq!(
+            provenance.name_fallback_blocks,
+            create_adapter::blockstates::core_create_block_defs().len() - 2
+        );
+        assert_eq!(provenance.base_block_state_id, plan.base_block_state_id);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        fresh_suite();
+        LIVE_CREATE_TEST_GATE.store(0, Ordering::Relaxed);
+    }
+
+    /// P2 regression: arbitrary modpack namespaces (`othermod:`, `secondmod:`)
+    /// register in the SAME unified id space as `create:*` — deterministic
+    /// sorted order, contiguous ids, zero collisions, and Save-v2 canonical
+    /// strings that round-trip through every consumer.
+    #[test]
+    fn wire_mods_jar_first_third_party_namespaces_share_the_one_space() {
+        // Serializes against `live_create_tests`' world_guard too — this
+        // test mutates LIVE_CREATE_TEST_GATE, which the armed runtime reads.
+        let _g = world_guard();
+        let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        fresh_suite();
+        // Create itself stays unarmed: an arbitrary modpack namespace must not
+        // need the flagship adapter's catalog to get a state id.
+        LIVE_CREATE_TEST_GATE.store(2, Ordering::Relaxed);
+        let dir = lmb_temp_dir("jar-first-third-party");
+        let crusher = br#"{"variants":{"facing=north":{"model":"othermod:block/crusher"},"facing=south":{"model":"othermod:block/crusher"}}}"#;
+        let pipe = br#"{"variants":{"":{"model":"secondmod:block/pipe"}}}"#;
+        let shaft = br#"{"variants":{"axis=x":{"model":"create:block/shaft"},"axis=y":{"model":"create:block/shaft"}}}"#;
+        let manifest = lmb_fabric_manifest("othermod");
+        let jar = lmb_test_jar(&[
+            ("fabric.mod.json", manifest.as_slice()),
+            ("assets/othermod/blockstates/crusher.json", crusher),
+            ("assets/secondmod/blockstates/pipe.json", pipe),
+            ("assets/create/blockstates/shaft.json", shaft),
+        ]);
+        std::fs::write(dir.join("othermod-1.0.jar"), &jar).unwrap();
+        let mut suite = LiveModSuite::new();
+        suite.scan_mods_dir(&dir);
+        let plan = suite.registry_plan.clone().expect("JAR-loaded plan");
+        *live_mod_suite().lock().unwrap_or_else(|e| e.into_inner()) = suite;
+        live_mod_refresh_hook_gate();
+
+        let registry = live_create_block_registry().expect("published JAR-first table");
+        // One contiguous space from the single base, no duplicate ids.
+        assert_eq!(
+            plan.base_block_state_id,
+            create_adapter::blockstates::DEFAULT_BASE_STATE_ID
+        );
+        assert_eq!(plan.block_states.len(), registry.state_count());
+        let mut seen = BTreeSet::new();
+        for (offset, entry) in plan.block_states.iter().enumerate() {
+            assert_eq!(
+                entry.state_id,
+                plan.base_block_state_id + offset as u32,
+                "{} is not contiguous",
+                entry.block_id
+            );
+            assert!(
+                seen.insert(entry.state_id),
+                "duplicate id {}",
+                entry.state_id
+            );
+            assert_eq!(
+                registry
+                    .state(entry.state_id)
+                    .map(|state| state.block_id.as_str()),
+                Some(entry.block_id.as_str())
+            );
+        }
+        // Every namespace landed in that one table, sorted canonically.
+        let block_ids: Vec<&str> = registry
+            .blocks()
+            .iter()
+            .map(|def| def.id.as_str())
+            .collect();
+        assert_eq!(
+            block_ids,
+            vec!["create:shaft", "othermod:crusher", "secondmod:pipe"]
+        );
+        // Create is unarmed, so no catalog block was invented.
+        assert!(registry.default_state("create:cogwheel").is_none());
+
+        // Save-v2 canonical strings round-trip, and `/setblock` resolves to the
+        // plan's own id.
+        let south = live_mod_state_for_name(
+            "othermod:crusher",
+            &[("facing".to_string(), "south".to_string())],
+        )
+        .expect("othermod:crusher[facing=south]");
+        let canonical = registry
+            .encode_canonical(south)
+            .expect("canonical spelling");
+        assert_eq!(canonical, "othermod:crusher[facing=south]");
+        assert_eq!(registry.decode_canonical(canonical), Some(south));
+        assert_eq!(
+            plan.block_state_id("othermod:crusher", &[("facing".into(), "south".into())]),
+            Some(south)
+        );
+        assert_eq!(modification_block_state(canonical), Some(south));
+        assert_eq!(state_from_arg(canonical), Some(south));
+        assert_eq!(
+            live_mod_name_for_state(south).as_deref(),
+            Some("othermod:crusher")
+        );
+        assert_eq!(live_mod_state_canonical(south).as_deref(), Some(canonical));
+        let pipe_state = plan
+            .state_of("secondmod:pipe")
+            .expect("secondmod:pipe state");
+        assert_eq!(
+            live_mod_state_for_name("secondmod:pipe", &[]),
+            Some(pipe_state)
+        );
+
+        // Deterministic: a second independent scan assigns byte-identical ids.
+        fresh_suite();
+        let mut again = LiveModSuite::new();
+        again.scan_mods_dir(&dir);
+        let repeated = again.registry_plan.clone().expect("rescan plan");
+        assert_eq!(repeated.block_states, plan.block_states);
+        assert_eq!(repeated.items, plan.items);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        fresh_suite();
+        LIVE_CREATE_TEST_GATE.store(0, Ordering::Relaxed);
     }
 
     /// Every block the JAR block table extracted must resolve through the
@@ -15351,7 +15797,7 @@ version="3.0.0"
         let rock_y =
             live_mod_state_for_name("testmod:rock", &[("axis".to_string(), "y".to_string())])
                 .expect("testmod:rock y-axis state resolves");
-        assert!(rock_y >= LIVE_MRS_GENERIC_BLOCK_BASE);
+        assert!(rock_y >= create_adapter::blockstates::DEFAULT_BASE_STATE_ID);
         assert_eq!(
             live_mod_name_for_state(rock_y).as_deref(),
             Some("testmod:rock")
@@ -15401,17 +15847,17 @@ version="3.0.0"
         // A minimal plan with one custom block — no real JAR needed.
         let mut suite = LiveModSuite::new();
         suite.registry_plan = Some(UnifiedModRegistryPlan {
-            base_block_state_id: LIVE_MRS_GENERIC_BLOCK_BASE,
+            base_block_state_id: create_adapter::blockstates::DEFAULT_BASE_STATE_ID,
             base_item_id: LIVE_MRS_GENERIC_ITEM_BASE,
             block_states: vec![
                 DynamicBlockStateEntry {
-                    state_id: LIVE_MRS_GENERIC_BLOCK_BASE,
+                    state_id: create_adapter::blockstates::DEFAULT_BASE_STATE_ID,
                     block_id: "mymod:custom_block".to_string(),
                     properties: vec![("facing".to_string(), "north".to_string())],
                     facts_override: None,
                 },
                 DynamicBlockStateEntry {
-                    state_id: LIVE_MRS_GENERIC_BLOCK_BASE + 1,
+                    state_id: create_adapter::blockstates::DEFAULT_BASE_STATE_ID + 1,
                     block_id: "mymod:custom_block".to_string(),
                     properties: vec![("facing".to_string(), "south".to_string())],
                     facts_override: None,
@@ -15428,7 +15874,8 @@ version="3.0.0"
         // JAR-table canonical name and the decoder returns the same id.
         let pos = FactoryPos::new(DimId::Overworld.raw() as i32, 4_000_001, 80, 4_000_001);
         live_create_with(|rt| {
-            rt.placed.insert(pos, LIVE_MRS_GENERIC_BLOCK_BASE + 1);
+            rt.placed
+                .insert(pos, create_adapter::blockstates::DEFAULT_BASE_STATE_ID + 1);
         });
         let blob = live_create_serialize().expect("armed runtime serializes");
         let entries = live_create_decode_sidecar(&blob).expect("plan state decodes");
@@ -15437,7 +15884,7 @@ version="3.0.0"
                 .iter()
                 .map(|(p, st, _)| (*p, *st))
                 .collect::<Vec<_>>(),
-            vec![(pos, LIVE_MRS_GENERIC_BLOCK_BASE + 1)]
+            vec![(pos, create_adapter::blockstates::DEFAULT_BASE_STATE_ID + 1)]
         );
 
         // The truly-unresolvable fallback stays non-empty and decodes to
@@ -17874,10 +18321,10 @@ mod live_create_tests {
             suite.active = true;
             suite.mod_sync_body = Some(Vec::new());
             suite.registry_plan = Some(UnifiedModRegistryPlan {
-                base_block_state_id: LIVE_MRS_GENERIC_BLOCK_BASE,
+                base_block_state_id: create_adapter::blockstates::DEFAULT_BASE_STATE_ID,
                 base_item_id: LIVE_MRS_GENERIC_ITEM_BASE,
                 block_states: vec![DynamicBlockStateEntry {
-                    state_id: LIVE_MRS_GENERIC_BLOCK_BASE,
+                    state_id: create_adapter::blockstates::DEFAULT_BASE_STATE_ID,
                     block_id: "mymod:negotiated_block".to_string(),
                     properties: Vec::new(),
                     facts_override: None,
