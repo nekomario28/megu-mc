@@ -442,6 +442,17 @@ impl WideType {
     }
 }
 
+impl From<VmType> for WideType {
+    fn from(ty: VmType) -> Self {
+        match ty {
+            VmType::Int => Self::Int,
+            VmType::Float => Self::Float,
+            VmType::Ref => Self::Ref,
+            VmType::Str => Self::Str,
+        }
+    }
+}
+
 /// One value in the widened VM. `Ref` is an opaque host handle where `0`
 /// is `null`; `Str` is a `ldc` string constant.
 #[derive(Clone, Debug, PartialEq)]
@@ -5661,6 +5672,9 @@ pub fn execute_verified_wide_method(
                     instructions_executed: executed,
                 });
             }
+            Insn::Goto { target } => {
+                next = *target;
+            }
         }
         pc = next;
     }
@@ -5929,9 +5943,9 @@ impl LoweredCall {
                 let sig = kind.signature();
                 let mut types = Vec::with_capacity(sig.params.len() + 1);
                 if let Some(receiver) = sig.receiver {
-                    types.push(receiver);
+                    types.push(WideType::from(receiver));
                 }
-                types.extend_from_slice(sig.params);
+                types.extend(sig.params.iter().copied().map(WideType::from));
                 types
             }
             Self::Mod(kind) => kind.signature().popped_types(),
@@ -5940,7 +5954,7 @@ impl LoweredCall {
 
     fn result(self) -> Option<WideType> {
         match self {
-            Self::Narrow(kind) => kind.signature().result,
+            Self::Narrow(kind) => kind.signature().result.map(WideType::from),
             Self::Mod(kind) => kind.signature().result,
         }
     }
@@ -6044,7 +6058,7 @@ impl WasmEmitter {
 
     /// Open the store for stack element `index`: pushes the address, so
     /// the caller emits the value bytes next and then [`Self::end_result`].
-    fn begin_result(&mut self, index: usize) {
+    fn begin_result(&mut self, _index: usize) {
         self.code.push(0x41); // i32.const
         self.emit_i32(0);
     }

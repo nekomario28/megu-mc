@@ -1293,16 +1293,16 @@ impl FieldRefTable {
 
     /// Resolve one `Fieldref` index to `(owner class, field name)`.
     fn resolve(&self, index: u16) -> Option<(String, String)> {
-        let (class_index, nat_index) = (*self.field.get(usize::from(index))?.as_ref())?;
+        let (class_index, nat_index) = (*self.field.get(usize::from(index))?)?;
         let owner = self.class_name(class_index)?;
-        let (name_index, _) = (*self.name_and_type.get(usize::from(nat_index))?.as_ref())?;
+        let (name_index, _) = (*self.name_and_type.get(usize::from(nat_index))?)?;
         let name = self.utf8.get(usize::from(name_index))?.clone()?;
         Some((owner, name))
     }
 
     /// Resolve one `Class` index to its internal name.
     fn class_name(&self, index: u16) -> Option<String> {
-        let utf8_index = (*self.class.get(usize::from(index))?.as_ref())?;
+        let utf8_index = (*self.class.get(usize::from(index))?)?;
         self.utf8.get(usize::from(utf8_index))?.clone()
     }
 
