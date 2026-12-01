@@ -2215,9 +2215,40 @@ pub(crate) fn place_mansion_chunk<W: TemplateWorld>(
     )
 }
 
-/// `WoodlandMansionStructure.afterPlace`: fill the foundation under every
-/// structural cell of this chunk with cobblestone down to sea level or the first
-/// non-air block.
+/// `WoodlandMansionStructure.afterPlace`
+/// (`emo.a(dds,ddq,duz,ayw,ejj,dcd,ekg)`, jar line 54:75). The decompiled loop
+/// is, verbatim:
+///
+/// ```text
+/// pos = new BlockPos.MutableBlockPos();                       // 54
+/// minBuildHeight = level.getMinBuildHeight();                 // 55  (dds.I_())
+/// piecesBox = pieces.calculateBoundingBox();                  // 56  (ekg.b())
+/// pieceMinY = piecesBox.minY();                               // 58  (ejj.i())
+/// for (x = chunkBox.minX(); x <= chunkBox.maxX(); ++x)        // 59
+///   for (z = chunkBox.minZ(); z <= chunkBox.maxZ(); ++z) {    // 60
+///     pos.set(x, pieceMinY, z);                               // 61
+///     if (level.isEmptyBlock(pos)                             // 63  (dcz.u() -> dtc.i())
+///         || !piecesBox.isInside(pos)                         //     (ejj.b(Vec3i))
+///         || !pieces.isInsidePiece(pos)) continue;            //     (ekg.a(BlockPos))
+///     for (y = pieceMinY - 1; y > minBuildHeight; --y) {      // 64
+///       pos.setY(y);                                          // 65
+///       if (!level.isEmptyBlock(pos)                          // 66
+///           && !level.getBlockState(pos).liquid()) break;     //      (dtb$a.k() -> field liquid)
+///       level.setBlock(pos, Blocks.COBBLESTONE.defaultBlockState(), 2);  // 67 (dga.m)
+///     }
+///   }
+/// ```
+///
+/// There is **no sea-level bound**: the floor of the fill is
+/// `LevelAccessor.getMinBuildHeight()` (the world window, `TemplateWorld::min_y`).
+/// The fill stops at the first cell that is neither air (`isEmptyBlock`, i.e.
+/// `isAir()`) nor a liquid block (`liquid()`, the pinned `liquid` state fact —
+/// water, lava, bubble column — *not* "holds a fluid state", which would also
+/// swallow waterlogged plants); cobblestone therefore replaces the air/liquid
+/// gap under the mansion down to the terrain. `minBuildHeight` is also the only
+/// vertical bound vanilla has: it never reads `isOutsideBuildHeight`, and its
+/// column gate is the anchor cell's `isAir()` alone (not "is solid"), which is
+/// why a non-air anchor is never skipped and an air one always is.
 pub(crate) fn mansion_after_place<W: TemplateWorld>(
     world: &mut W,
     pieces: &[TemplatePiece],
@@ -2231,33 +2262,41 @@ pub(crate) fn mansion_after_place<W: TemplateWorld>(
     for piece in &pieces[1..] {
         bb_encapsulate(&mut assembled, &piece.bb);
     }
-    let min_y = assembled[1];
-    let sea_level = world.sea_level();
+    let piece_min_y = assembled[1];
+    let min_build_height = world.min_y();
+    let max_build_height = min_build_height + world.height();
     let cobblestone = reg.state_of("minecraft:cobblestone", None);
     let mut written = 0;
     for x in chunk_bb[0]..=chunk_bb[3] {
         for z in chunk_bb[2]..=chunk_bb[5] {
-            if min_y < world.min_y() || min_y >= world.min_y() + world.height() {
+            // Vanilla asks `level.isEmptyBlock(pos)` at the pieces box's bottom layer.
+            // `LevelReader.getBlockState` answers `void_air` outside the world window and
+            // `void_air.isAir()` is true, so the gate is an unconditional skip there.
+            if !(min_build_height..max_build_height).contains(&piece_min_y) {
                 continue;
             }
-            if is_air_state(reg, world.get(x, min_y, z)) {
+            // `level.isEmptyBlock(pos)`: only a column whose piece-floor cell actually
+            // holds a block gets a foundation. The test is air, not solidity — a water
+            // anchor still fills.
+            if is_air_state(reg, world.get(x, piece_min_y, z)) {
                 continue;
             }
-            if !bb_inside(&assembled, (x, min_y, z)) {
+            if !bb_inside(&assembled, (x, piece_min_y, z)) {
                 continue;
             }
             if !pieces
                 .iter()
-                .any(|piece| bb_inside(&piece.bb, (x, min_y, z)))
+                .any(|piece| bb_inside(&piece.bb, (x, piece_min_y, z)))
             {
                 continue;
             }
-            let Some(mut y) = min_y.checked_sub(1) else {
+            let Some(mut y) = piece_min_y.checked_sub(1) else {
                 continue;
             };
-            while y > sea_level.max(world.min_y()) {
+            while y > min_build_height {
                 let state = world.get(x, y, z);
-                if !is_air_state(reg, state) && !reg.is_liquid(state) {
+                // `!level.isEmptyBlock(pos) && !level.getBlockState(pos).liquid()`.
+                if !is_air_state(reg, state) && !reg.is_liquid_block(state) {
                     break;
                 }
                 if world.set(x, y, z, cobblestone) {
@@ -3160,7 +3199,8 @@ mod end_city_mansion_tests {
 
     /// `place_mansion_chunk` runs the template pieces and then the foundation:
     /// the wall template writes its own blocks and cobblestone appears under the
-    /// lowest structural cell, down to sea level.
+    /// lowest structural cell, down through the air column to the first solid
+    /// cell (below sea level — `afterPlace` has no sea-level bound).
     #[test]
     fn mansion_chunk_places_the_template_and_its_foundation() {
         let reg = breg().expect("block registry");
@@ -3198,19 +3238,31 @@ mod end_city_mansion_tests {
             cobblestone,
             "the foundation starts under the lowest piece cell"
         );
-        assert!(!world.writes.contains_key(&(0, 63, 0)));
+        assert_eq!(
+            world.writes[&(0, 63, 0)],
+            cobblestone,
+            "the foundation runs below sea level (63) down to the terrain"
+        );
+        assert!(!world.writes.contains_key(&(0, 59, 0)));
         assert!(out.writes > 0);
     }
 
-    /// `WoodlandMansionStructure.afterPlace`: fill cobblestone under every
-    /// structural cell of the chunk, from the structure's lowest y down, while
-    /// the column is air and while it is above sea level.
+    /// `WoodlandMansionStructure.afterPlace` (`emo`, jar lines 54:75) fills the
+    /// gap under every piece-floor cell with cobblestone from `piecesBox.minY() - 1`
+    /// down to `LevelAccessor.getMinBuildHeight()`, replacing air **and** liquid
+    /// cells and stopping at the first cell that is neither. Sea level is not a
+    /// bound anywhere in the bytecode: the loop is
+    /// `for (y = pieceMinY - 1; y > level.getMinBuildHeight(); --y)`.
+    ///
+    /// This is the regression the old `while y > sea_level.max(world.min_y())`
+    /// bound caused: with the flat scene's terrain top at y = 59 and sea level 63,
+    /// the pass has to write right through y = 63 (and 62, 61, ...) instead of
+    /// stopping above it.
     #[test]
-    fn mansion_foundation_fills_air_columns_above_sea_level() {
+    fn mansion_foundation_fills_below_sea_level_down_to_the_terrain() {
         let reg = breg().expect("block registry");
         let mut scene = flat_scene(reg, 60, 63);
-        // One column is solid at y = 66, so the pass must stop there instead of
-        // filling on down to sea level.
+        // One column's terrain rises to y = 66, so that column stops there.
         scene.ws.insert((1, 1), 67);
         let mut world = TestWorld::new(scene);
         let cobblestone = reg.state_of("minecraft:cobblestone", None);
@@ -3230,16 +3282,21 @@ mod end_city_mansion_tests {
         let written = mansion_after_place(&mut world, &pieces, &chunk_bb, reg);
         assert_eq!(
             written,
-            3 * 6 + 3,
-            "three air columns fill y 69..=64; the solid one stops at y 66"
+            3 * 10 + 3,
+            "three columns fill y 69..=60; the raised one stops at y 66"
         );
         for (x, z) in [(0, 0), (1, 0), (0, 1)] {
-            for y in 64..=69 {
+            for y in 60..=69 {
                 assert_eq!(world.writes[&(x, y, z)], cobblestone, "({x},{y},{z})");
             }
+            assert_eq!(
+                world.writes[&(x, 63, z)],
+                cobblestone,
+                "sea level (63) is not a bound: ({x},63,{z})"
+            );
             assert!(
-                !world.writes.contains_key(&(x, 63, z)),
-                "sea level stops it"
+                !world.writes.contains_key(&(x, 59, z)),
+                "the first solid terrain cell stops the fill"
             );
         }
         for y in 67..=69 {
@@ -3259,8 +3316,44 @@ mod end_city_mansion_tests {
         );
     }
 
+    /// The measured defect shape: `piecesBox.minY() - 1 = 61` while sea level is
+    /// 63. The old `while y > sea_level.max(world.min_y())` bound asked `61 > 63`
+    /// on the first iteration and wrote **zero** cobblestone; vanilla's
+    /// `y > level.getMinBuildHeight()` fills the whole air gap instead.
     #[test]
-    fn mansion_foundation_stops_at_world_bottom_when_sea_is_lower() {
+    fn mansion_foundation_fills_when_the_lowest_piece_cell_is_under_sea_level() {
+        let reg = breg().expect("block registry");
+        let mut world = TestWorld::new(flat_scene(reg, 50, 63));
+        let cobblestone = reg.state_of("minecraft:cobblestone", None);
+        world.set(0, 62, 0, cobblestone);
+        let pieces = vec![TemplatePiece {
+            template: "minecraft:woodland_mansion/wall_flat".to_string(),
+            pos: (0, 62, 0),
+            bb: [0, 62, 0, 0, 69, 0],
+            rotation: Rotation::None,
+            mirror: Mirror::None,
+            ignore_air: false,
+            gen_depth: 0,
+        }];
+        let chunk_bb: BB = [0, -64, 0, 15, 319, 15];
+        assert_eq!(
+            mansion_after_place(&mut world, &pieces, &chunk_bb, reg),
+            12,
+            "piece floor at y = 62 fills 61..=50 down to the terrain top at y = 49"
+        );
+        for y in 50..=61 {
+            assert_eq!(world.writes[&(0, y, 0)], cobblestone, "(0,{y},0)");
+        }
+        assert!(
+            !world.writes.contains_key(&(0, 49, 0)),
+            "the fill stops at the first solid cell"
+        );
+    }
+
+    /// The fill's floor is the world window's bottom
+    /// (`LevelAccessor.getMinBuildHeight()`), not sea level.
+    #[test]
+    fn mansion_foundation_stops_at_the_min_build_height() {
         let reg = breg().expect("block registry");
         let mut scene = flat_scene(reg, -64, -100);
         scene.height = 16;
@@ -3290,16 +3383,28 @@ mod end_city_mansion_tests {
             ..pieces[0].clone()
         }];
         world.set(0, -64, 0, cobblestone);
-        assert_eq!(mansion_after_place(&mut world, &bottom_piece, &chunk_bb, reg), 0);
+        assert_eq!(
+            mansion_after_place(&mut world, &bottom_piece, &chunk_bb, reg),
+            0
+        );
     }
 
+    /// `afterPlace`'s inner break is
+    /// `if (!level.isEmptyBlock(pos) && !level.getBlockState(pos).liquid()) break;`,
+    /// so the fill replaces air and liquid and stops at solid terrain.
     #[test]
-    fn mansion_foundation_replaces_water_and_lava_but_stops_on_solid() {
+    fn mansion_foundation_fills_through_liquid_and_stops_at_solid() {
         let reg = breg().expect("block registry");
         let mut scene = flat_scene(reg, 60, 63);
-        scene.cells.insert((0, 68, 0), reg.state_of("minecraft:water", None));
-        scene.cells.insert((0, 67, 0), reg.state_of("minecraft:lava", None));
-        scene.cells.insert((1, 68, 0), reg.state_of("minecraft:stone", None));
+        scene
+            .cells
+            .insert((0, 68, 0), reg.state_of("minecraft:water", None));
+        scene
+            .cells
+            .insert((0, 67, 0), reg.state_of("minecraft:lava", None));
+        scene
+            .cells
+            .insert((1, 68, 0), reg.state_of("minecraft:stone", None));
         let mut world = TestWorld::new(scene);
         let cobblestone = reg.state_of("minecraft:cobblestone", None);
         world.set(0, 70, 0, cobblestone);
@@ -3314,13 +3419,114 @@ mod end_city_mansion_tests {
             gen_depth: 0,
         }];
         let chunk_bb: BB = [0, -64, 0, 15, 319, 15];
-        assert_eq!(mansion_after_place(&mut world, &pieces, &chunk_bb, reg), 7);
-        for y in 64..=69 {
-            assert_eq!(world.writes[&(0, y, 0)], cobblestone);
+        assert_eq!(
+            mansion_after_place(&mut world, &pieces, &chunk_bb, reg),
+            11,
+            "the liquid column fills 69..=60 (water and lava included); the stone column stops at y = 68"
+        );
+        for y in 60..=69 {
+            assert_eq!(world.writes[&(0, y, 0)], cobblestone, "(0,{y},0)");
         }
+        assert_eq!(
+            world.writes[&(0, 68, 0)],
+            cobblestone,
+            "water is filled through"
+        );
+        assert_eq!(
+            world.writes[&(0, 67, 0)],
+            cobblestone,
+            "lava is filled through"
+        );
+        assert!(
+            !world.writes.contains_key(&(1, 68, 0)),
+            "stone is not replaced"
+        );
         assert_eq!(world.writes[&(1, 69, 0)], cobblestone);
-        assert!(!world.writes.contains_key(&(1, 68, 0)));
-        assert!(!world.writes.contains_key(&(0, 63, 0)));
+        assert!(!world.writes.contains_key(&(0, 59, 0)));
+    }
+
+    /// The break predicate is `BlockState.liquid()` — the pinned `liquid` state
+    /// fact (water, lava, bubble column) — not "holds a fluid state": a
+    /// waterlogged block holds water but is not `liquid()`, so it stops the fill.
+    #[test]
+    fn mansion_foundation_break_predicate_is_liquid_not_a_fluid_state() {
+        let reg = breg().expect("block registry");
+        let slab = reg.state_of("minecraft:oak_slab", None);
+        let waterlogged = reg.with_prop(slab, "waterlogged", "true");
+        assert!(
+            reg.is_liquid(waterlogged) && !reg.is_liquid_block(waterlogged),
+            "a waterlogged slab holds a fluid but is not liquid()"
+        );
+        let mut scene = flat_scene(reg, 60, 63);
+        scene.cells.insert((0, 68, 0), waterlogged);
+        let mut world = TestWorld::new(scene);
+        let cobblestone = reg.state_of("minecraft:cobblestone", None);
+        world.set(0, 70, 0, cobblestone);
+        let pieces = vec![TemplatePiece {
+            template: "minecraft:woodland_mansion/wall_flat".to_string(),
+            pos: (0, 70, 0),
+            bb: [0, 70, 0, 0, 70, 0],
+            rotation: Rotation::None,
+            mirror: Mirror::None,
+            ignore_air: false,
+            gen_depth: 0,
+        }];
+        let chunk_bb: BB = [0, -64, 0, 15, 319, 15];
+        assert_eq!(
+            mansion_after_place(&mut world, &pieces, &chunk_bb, reg),
+            1,
+            "only the air cell above the waterlogged slab is filled"
+        );
+        assert_eq!(world.writes[&(0, 69, 0)], cobblestone);
+        assert!(
+            !world.writes.contains_key(&(0, 68, 0)),
+            "a waterlogged block is not liquid(), so the fill breaks there"
+        );
+    }
+
+    /// The column gate is `level.isEmptyBlock(pos)` on the piece-floor cell — an
+    /// air test, not a solidity test. A water or stone anchor therefore still
+    /// fills below; only an air anchor skips the column.
+    #[test]
+    fn mansion_foundation_column_gate_is_the_piece_floor_cell_being_air() {
+        let reg = breg().expect("block registry");
+        let water = reg.state_of("minecraft:water", None);
+        let mut scene = flat_scene(reg, 60, 63);
+        scene.cells.insert((0, 70, 0), water);
+        let mut world = TestWorld::new(scene);
+        let cobblestone = reg.state_of("minecraft:cobblestone", None);
+        // x = 1 keeps the scene's air at the piece floor; x = 2 carries the piece's own block.
+        world.set(2, 70, 0, cobblestone);
+        let pieces = vec![TemplatePiece {
+            template: "minecraft:woodland_mansion/wall_flat".to_string(),
+            pos: (0, 70, 0),
+            bb: [0, 70, 0, 2, 70, 0],
+            rotation: Rotation::None,
+            mirror: Mirror::None,
+            ignore_air: false,
+            gen_depth: 0,
+        }];
+        let chunk_bb: BB = [0, -64, 0, 15, 319, 15];
+        assert_eq!(
+            mansion_after_place(&mut world, &pieces, &chunk_bb, reg),
+            20,
+            "the water and cobblestone anchors fill 10 cells each; the air anchor fills none"
+        );
+        assert_eq!(
+            world.writes[&(0, 69, 0)],
+            cobblestone,
+            "a water anchor still fills"
+        );
+        assert_eq!(world.writes[&(2, 69, 0)], cobblestone);
+        assert_eq!(
+            world.get(0, 70, 0),
+            water,
+            "the anchor cell itself is never rewritten"
+        );
+        assert!(
+            !world.writes.contains_key(&(1, 69, 0)),
+            "an air piece-floor cell skips the whole column"
+        );
     }
 }
 
