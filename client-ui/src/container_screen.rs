@@ -924,7 +924,6 @@ const LECTERN_BUTTONS: &[MenuButtonDef] = &[
 const LOOM_BUTTONS: &[MenuButtonDef] = &[];
 const STONECUTTER_BUTTONS: &[MenuButtonDef] = &[];
 const CRAFTER_BUTTONS: &[MenuButtonDef] = &[MenuButtonDef::new(0, 134, 54, 24, 12, "auto")];
-const BEACON_BUTTONS: &[MenuButtonDef] = &[MenuButtonDef::new(0, 158, 72, 30, 14, "Confirm")];
 const FURNACE_BARS: &[PropertyBarDef] = &[
     PropertyBarDef {
         property: 0,
@@ -1051,10 +1050,14 @@ pub static ALL_VANILLA_MENUS: [MenuScreenSchema; VANILLA_MENU_COUNT] = [
     },
     standard_schema(8, "minecraft:anvil", 176.0, 166.0, &ANVIL_SLOTS, 3, 39),
     {
+        // `BeaconScreen` has no `clickMenuButton` vocabulary at all: its
+        // confirm control sends `ServerboundSetBeaconPacket`
+        // (`WorkstationAction::SetBeacon`), and `BeaconMenu` overrides no
+        // `clickMenuButton`, so a `0x0d` button only ever reaches a server
+        // that rejects it. The picker footer owns the button's face.
         let mut s = standard_schema(9, "minecraft:beacon", 230.0, 219.0, &BEACON_SLOTS, 1, 37);
         s.inventory_origin_x = 36;
         s.inventory_origin_y = 137;
-        s.buttons = BEACON_BUTTONS;
         s
     },
     {
@@ -1663,6 +1666,15 @@ pub struct ContainerScreenState {
     /// vanilla's `lastClickTime/Slot/Button` tracking that resolves a
     /// second press within 300 ms into a double-click.
     last_slot_click: Option<(Instant, i16, i8)>,
+    /// `Player.hasInfiniteMaterials()` — `true` only in creative.
+    ///
+    /// `doClick`'s `CLONE` arm and `isValidQuickcraftType(2)` both gate on it
+    /// (`cpu.java` CLONE guard / `AbstractContainerMenu.isValidQuickcraftType`),
+    /// so no clone click and no clone quick-craft is emitted until the host
+    /// reports the session's game mode through
+    /// [`Self::set_infinite_materials`]. A survival middle press is the
+    /// pick-block path, which never touches the container.
+    pub has_infinite_materials: bool,
     lapis_slot_synced: bool,
     beacon_payment_slot_synced: bool,
     beacon_close_requested: bool,
@@ -1709,6 +1721,7 @@ impl ContainerScreenState {
             active_effects: Vec::new(),
             effect_tick_rate: 20.0,
             last_slot_click: None,
+            has_infinite_materials: false,
             lapis_slot_synced: false,
             beacon_payment_slot_synced: false,
             beacon_close_requested: false,
@@ -1717,6 +1730,13 @@ impl ContainerScreenState {
 
     pub fn schema(&self) -> &'static MenuScreenSchema {
         self.schema
+    }
+
+    /// Report `Player.hasInfiniteMaterials()` (creative game mode) for the
+    /// session that owns this screen. The host re-syncs it whenever the game
+    /// mode changes; `false` is the survival default.
+    pub fn set_infinite_materials(&mut self, infinite: bool) {
+        self.has_infinite_materials = infinite;
     }
 
     /// Open a runtime (modded) menu from its owned schema.
@@ -3994,6 +4014,12 @@ impl ContainerScreenState {
     /// single trailing [`Self::finish_action`] reports the result.
     fn normal_click(&mut self, slot_index: i16, button: i8) -> Option<ClickWindowAction> {
         let mut changed = BTreeSet::new();
+        // `doClick`'s `PICKUP`/`QUICK_MOVE` arm only accepts buttons 0 and 1;
+        // a middle button is `CLONE`, which has its own click type
+        // ([`Self::clone_click`]) and never mutates a slot through here.
+        if button > 1 {
+            return None;
+        }
         if slot_index == EMPTY_SLOT_INDEX {
             return self.release_cursor(button, &changed);
         }
@@ -4003,13 +4029,6 @@ impl ContainerScreenState {
         }
         let slot_stack = self.slots[index].clone();
         let cursor = self.cursor.clone().filter(|s| !s.is_empty());
-        if button == 2 && !slot_stack.is_empty() {
-            // Creative clone pickup (middle click / single-slot clone drag):
-            // the cursor receives a copy of the slot stack; the slot and
-            // its count are untouched.
-            self.cursor = Some(slot_stack);
-            return Some(self.finish_action(slot_index, button, 0, &changed));
-        }
         match (slot_stack.is_empty(), cursor) {
             (true, None) => {}
             (true, Some(carried)) => {
@@ -4385,6 +4404,12 @@ impl ContainerScreenState {
         press_noted: bool,
     ) -> Option<ClickWindowAction> {
         let kind = Self::drag_kind(button)?;
+        // `isValidQuickcraftType(2, player)` = `hasInfiniteMaterials()`: in
+        // survival the middle button is the pick-block key, so neither a
+        // quick-craft start nor a clone distribution exists.
+        if kind == 2 && !self.has_infinite_materials {
+            return None;
+        }
         // Hosts that route a nonempty-cursor press here (instead of
         // `click_mode`) can still land inside the 300 ms double-click
         // window; vanilla resolves that to `PICKUP_ALL` *before* the
@@ -4466,8 +4491,12 @@ impl ContainerScreenState {
     /// Finish a drag. Fewer than two collected slots falls back to the
     /// vanilla normal click (pickup with the drag kind as click type);
     /// two or more distribute `floor(carried / slots)` (kind 0), `1`
-    /// (kind 1) or a full-stack clone (kind 2) into each collected slot,
+    /// (kind 1) or `getMaxStackSize()` (kind 2) into each collected slot,
     /// leaving the indivisible remainder on the cursor.
+    ///
+    /// A one-slot clone drag is vanilla's no-op: `cpu.java`'s END branch
+    /// re-runs `doClick(slot, quickcraftType, PICKUP)` and the `PICKUP` arm
+    /// rejects button 2, so nothing is placed.
     pub fn drag_end(&mut self) -> Option<ClickWindowAction> {
         let drag = self.drag_mode.take()?;
         match drag.slots.len() {
@@ -4479,6 +4508,18 @@ impl ContainerScreenState {
                     1 => 1,
                     _ => 2,
                 };
+                if button == 2 {
+                    // Vanilla still emits the END header. Its END branch
+                    // re-dispatches `doClick(slot, quickcraftType, PICKUP)`,
+                    // and the `PICKUP` arm rejects button 2, so the drag
+                    // places nothing while the quick-craft state closes.
+                    return Some(self.finish_action(
+                        EMPTY_SLOT_INDEX,
+                        Self::drag_wire_button(2, 2),
+                        5,
+                        &BTreeSet::new(),
+                    ));
+                }
                 return self.normal_click(slot, button);
             }
             _ => {}
@@ -4522,12 +4563,15 @@ impl ContainerScreenState {
             remaining = remaining.saturating_sub(placed);
             changed.insert(slot_index);
         }
-        if drag.button != 2 {
-            // The creative clone drag does not consume the carried stack.
-            if let Some(mut cursor) = self.cursor.clone() {
-                cursor.count = remaining.min(u32::from(cursor.count)) as u8;
-                self.set_carried(cursor);
-            }
+        // `cpu.java`'s END branch spends the carried count on every collected
+        // slot (`carriedCount -= m - k`) and then stores the copy with that
+        // remainder back on the cursor, for *all* three quick-craft types.
+        // The clone type therefore spends `getMaxStackSize()` per slot, which
+        // empties the cursor, and the saturating subtraction keeps a
+        // multi-slot clone drag from wrapping a `u8`.
+        if let Some(mut cursor) = self.cursor.clone() {
+            cursor.count = remaining.min(u32::from(cursor.count)) as u8;
+            self.set_carried(cursor);
         }
         Some(self.finish_action(
             EMPTY_SLOT_INDEX,
@@ -4585,8 +4629,8 @@ impl ContainerScreenState {
     }
 
     /// Dispatch a click-window interaction. `mode` follows the protocol:
-    /// `0` pickup/place, `1` quick-move, `2` hotbar swap, `4` drop,
-    /// `5` drag, `6` collect-to-cursor.
+    /// `0` pickup/place, `1` quick-move, `2` hotbar swap, `3` clone,
+    /// `4` drop, `5` drag, `6` collect-to-cursor.
     ///
     /// Vanilla resolves the 300 ms double-click into `PICKUP_ALL`
     /// *before* the click-type dispatch, so a second left press on the
@@ -4599,14 +4643,46 @@ impl ContainerScreenState {
             return self.collect_to_cursor(slot, button);
         }
         match mode {
+            // `AbstractContainerScreen.mouseClicked`: the pick-item key on a
+            // middle button resolves to `ClickType.CLONE` *before* the
+            // pickup/drag dispatch, and never reaches the `PICKUP` arm
+            // (`fot.java:303` emits `cqe.d`; the `PICKUP` arm only accepts
+            // buttons 0 and 1).
+            0 if button == 2 => self.clone_click(slot),
             0 => self.normal_click(slot, button),
             1 => self.quick_move(slot, button),
             2 => self.hotbar_swap(slot, button),
+            3 => self.clone_click(slot),
             4 => self.drop_items(slot, button),
             5 => self.drag_click_inner(slot, button, true),
             6 => self.collect_to_cursor(slot, button),
             _ => None,
         }
+    }
+
+    /// `doClick`'s `CLONE` arm — `cpu.java` CLONE guard,
+    /// `player.hasInfiniteMaterials() && getCarried().isEmpty() && slot >= 0`
+    /// with a non-empty clicked slot, then
+    /// `setCarried(slot.getItem().copyWithCount(getMaxStackSize()))`.
+    ///
+    /// The slot is never touched, and every other combination is the vanilla
+    /// no-op, so nothing is emitted (a rejected click must not desync the
+    /// container): survival, a carried stack, an empty slot, an out-of-range
+    /// index or the outside slot `-999` all produce `None`.
+    fn clone_click(&mut self, slot_index: i16) -> Option<ClickWindowAction> {
+        if !self.has_infinite_materials || self.cursor.as_ref().is_some_and(|s| !s.is_empty()) {
+            return None;
+        }
+        let index = usize::try_from(slot_index).ok()?;
+        let slot_stack = self.slots.get(index)?.clone();
+        if slot_stack.is_empty() {
+            return None;
+        }
+        let mut cloned = slot_stack;
+        // `ItemStack.getMaxStackSize()`, not the slot's current count.
+        cloned.count = cloned.max_stack.max(1);
+        self.cursor = Some(cloned);
+        Some(self.finish_action(slot_index, 2, 3, &BTreeSet::new()))
     }
 
     /// Left (`button = 0`) or right (`button = 1`) click, mode `0`.
@@ -4644,6 +4720,15 @@ impl ContainerScreenState {
     }
 
     /// Deterministic `container_button_click` (`0x0d`) emission.
+    ///
+    /// The vocabulary is the per-menu one vanilla implements in
+    /// `AbstractContainerMenu.clickMenuButton` overrides (default `false`):
+    /// `CrafterMenu` slot toggles (0), `LoomMenu`/`StonecutterMenu` entry
+    /// indexes, `LecternMenu`'s page/back/forward/take and `EnchantmentMenu`'s
+    /// three tiers. `BeaconMenu` overrides none of them — `BeaconScreen`'s
+    /// confirm sends `ServerboundSetBeaconPacket` — so a beacon window has no
+    /// valid button id at all and every `0x0d` for it is refused here instead
+    /// of being sent to a server that drops it.
     pub fn button_click(&mut self, button_id: i32) -> Option<ContainerButtonClick> {
         let valid = self.button_defs().iter().any(|b| {
             if b.dynamic {
@@ -4652,7 +4737,7 @@ impl ContainerScreenState {
                 b.id == button_id
             }
         }) || match self.schema.menu_id {
-            7 | 9 => button_id == 0,
+            7 => button_id == 0,
             18 | 24 => button_id >= 0,
             17 => button_id == 1 || button_id == 2 || button_id == 3 || button_id >= 100,
             13 => (0..=2).contains(&button_id),
@@ -5053,8 +5138,9 @@ mod tests {
     }
 
     #[test]
-    fn middle_drag_clones_full_stack_without_consuming_cursor() {
+    fn middle_drag_clones_full_stack_and_spends_the_carried_copy() {
         let mut screen = test_state(0);
+        screen.set_infinite_materials(true);
         screen.set_cursor(Some(items(8, 3)));
         let start = screen.drag_start(-999, 2).expect("start");
         assert_eq!((start.slot, start.button), (-999, 8));
@@ -5068,8 +5154,10 @@ mod tests {
             assert_eq!(screen.slot(slot).unwrap().count, 64);
             assert_eq!(screen.slot(slot).unwrap().item_id, 8);
         }
-        // Creative clone never consumes the carried stack.
-        assert_eq!(screen.cursor.as_ref().unwrap().count, 3);
+        // The END branch charges `getMaxStackSize()` per painted slot against
+        // the carried count (`cpu.java`), so a clone drag empties the cursor
+        // instead of leaving the source stack behind.
+        assert!(screen.cursor.is_none(), "the carried copy was spent");
     }
 
     #[test]
@@ -5218,12 +5306,99 @@ mod tests {
     #[test]
     fn creative_clone_pickup_copies_slot_without_removing() {
         let mut screen = test_state(0);
+        screen.set_infinite_materials(true);
         screen.set_slot(10, items(18, 12));
         let action = screen.click(10, 2).expect("middle click clone");
-        assert_eq!(action.mode, 0);
+        // `doClick`'s CLONE arm is protocol mode 3 with button 2, not a
+        // PICKUP (mode 0) the server would merge or swap.
+        assert_eq!(action.mode, 3);
         assert_eq!(action.button, 2);
-        assert_eq!(screen.cursor.as_ref().unwrap().count, 12);
+        assert_eq!(action.slot, 10);
+        assert!(action.changed_slots.is_empty(), "the slot is never touched");
+        let carried = screen.cursor.as_ref().expect("cloned cursor stack");
+        assert_eq!(carried.item_id, 18);
+        // `copyWithCount(getMaxStackSize())`, not the slot's own count.
+        assert_eq!(carried.count, 64);
+        assert_eq!(action.carried_item.as_ref().map(|s| s.count), Some(64));
+        assert_eq!(screen.slot(10).unwrap().count, 12, "slot unchanged");
+    }
+
+    #[test]
+    fn survival_middle_click_never_clones() {
+        let mut screen = test_state(0);
+        // `hasInfiniteMaterials()` is false for the survival default: the
+        // middle press is the pick-block key and never reaches the container.
+        assert!(!screen.has_infinite_materials);
+        screen.set_slot(10, items(18, 12));
+        assert!(screen.click(10, 2).is_none(), "no CLONE packet in survival");
+        assert!(screen.cursor.is_none(), "nothing may appear on the cursor");
         assert_eq!(screen.slot(10).unwrap().count, 12);
+        // The same slot through the explicit mode-3 entry is refused too.
+        assert!(screen.click_mode(10, 2, 3).is_none());
+        assert!(screen.cursor.is_none());
+    }
+
+    #[test]
+    fn creative_middle_drag_emits_the_clone_quick_craft_triple() {
+        let mut screen = test_state(0);
+        screen.set_infinite_materials(true);
+        // The clone drag starts from a carried stack: `fot` only arms
+        // `isQuickCrafting` while `menu.getCarried()` is non-empty.
+        screen.set_cursor(Some(items(18, 64)));
+        let start = screen.drag_start(-999, 2).expect("clone drag start");
+        assert_eq!((start.slot, start.button, start.mode), (-999, 8, 5));
+        let add_a = screen.drag_over(20, 2).expect("clone drag add a");
+        assert_eq!((add_a.slot, add_a.button, add_a.mode), (20, 9, 5));
+        let add_b = screen.drag_over(21, 2).expect("clone drag add b");
+        assert_eq!((add_b.slot, add_b.button), (21, 9));
+        // `(type == 2 || carried.count > slots)` lets a clone drag collect
+        // more slots than the carried count.
+        assert!(screen.drag_over(22, 2).is_some());
+        let end = screen.drag_end().expect("clone drag end");
+        assert_eq!((end.slot, end.button, end.mode), (-999, 10, 5));
+        // `getQuickCraftPlaceCount` case 2 = `carried.getMaxStackSize()`.
+        for slot in [20usize, 21, 22] {
+            assert_eq!(screen.slot(slot).unwrap().count, 64, "slot {slot}");
+        }
+        // The END branch spends the carried count per slot, so the cursor is
+        // emptied rather than left holding the clone source.
+        assert!(screen.cursor.is_none(), "clone drag consumed the carried stack");
+    }
+
+    #[test]
+    fn survival_middle_drag_is_not_a_quick_craft() {
+        let mut screen = test_state(0);
+        screen.set_cursor(Some(items(18, 64)));
+        assert!(
+            screen.drag_start(-999, 2).is_none(),
+            "isValidQuickcraftType(2) requires hasInfiniteMaterials()"
+        );
+        assert!(screen.drag_mode.is_none());
+        // A single collected slot is vanilla's no-op END: with fewer than two
+        // slots vanilla re-runs `doClick(slot, 2, PICKUP)`, which rejects
+        // button 2, so nothing is placed anywhere.
+        screen.set_infinite_materials(true);
+        screen.drag_start(-999, 2).expect("start");
+        screen.drag_over(20, 2).expect("one slot");
+        let end = screen.drag_end().expect("end packet still emitted");
+        assert_eq!(end.button, 10);
+        assert!(screen.slot(20).unwrap().is_empty(), "single-slot clone places nothing");
+    }
+
+    #[test]
+    fn beacon_has_no_click_menu_button_vocabulary() {
+        // `BeaconMenu` overrides no `clickMenuButton`; the screen's confirm
+        // goes through `ServerboundSetBeaconPacket`.
+        let mut beacon = test_state(9);
+        assert!(beacon.schema().buttons.is_empty());
+        assert!(
+            beacon.button_click(0).is_none(),
+            "button 0 is `ServerboundSetBeaconPacket`, never `0x0d`"
+        );
+        // The crafter's slot-toggle vocabulary is unaffected.
+        let mut crafter = test_state(7);
+        assert!(crafter.button_click(0).is_some());
+        assert!(crafter.button_click(1).is_none());
     }
 
     // -----------------------------------------------------------------------

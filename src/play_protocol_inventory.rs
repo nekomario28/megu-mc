@@ -277,15 +277,26 @@ fn play_c2s_set_beacon_effect(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayP
             // its chunk, matching sendBlockUpdated.
             if let Some((_, tag)) = live_block_entity_snapshot((bdim, bx, by, bz)) {
                 if let Ok(nbt) = crate::nbt::write_network_nbt(&tag) {
+                    let state = block_at_dim(bdim, bx, by, bz);
+                    // The type id comes from the same pinned
+                    // `block_entity_facts` table the chunk packet reads. A pack
+                    // without that row cannot name the type, and guessing a
+                    // registry id would make the client construct the wrong
+                    // block entity: fail closed and say which link is missing
+                    // instead of shipping a literal.
+                    let type_id = crate::block_registry::block_entity_facts()
+                        .and_then(|facts| facts.state_entry(state))
+                        .map(|(type_id, _)| type_id);
+                    let Some(ty) = type_id else {
+                        eprintln!(
+                            "megu: beacon block update at {bx} {by} {bz} dropped: the pinned \
+                             block-entity facts table has no type row for block state {state} \
+                             (regenerate it with tools/block_entity_facts_from_jar.py)"
+                        );
+                        return PlayPacketControl::Handled;
+                    };
                     let mut pkt = Vec::new();
                     write_pos(&mut pkt, bx, by, bz);
-                    // The type id comes from the same pinned table the chunk
-                    // packet reads; 14 is the vanilla `beacon` registry id the
-                    // oracle anchors, kept only for a pack without it.
-                    let ty = crate::block_registry::block_entity_facts()
-                        .and_then(|facts| facts.state_entry(block_at_dim(bdim, bx, by, bz)))
-                        .map(|(t, _)| t)
-                        .unwrap_or(14);
                     write_varint(&mut pkt, i64::from(ty));
                     pkt.extend_from_slice(&nbt);
                     broadcast_chunk_dim_packet(bdim, bx >> 4, bz >> 4, 0x07, &pkt);
@@ -2183,9 +2194,17 @@ fn play_c2s_window_click(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacket
             return play_c2s_window_click_mode0(&me, slot, btn, click_tail);
         } else if mode == 2 {
             return play_c2s_window_click_mode2(&me, slot, btn);
+        } else if mode == 3 {
+            return play_c2s_window_click_mode3(&me, wid, creative, slot);
         } else if mode == 6 {
             return play_c2s_window_click_mode6(&me, creative, slot, btn);
         } else if mode == 5 {
+            // QUICK_CRAFT: `getQuickcraftType(button) = button >> 2 & 3`, so
+            // 0/1/2 start a left/right/clone drag and each header group walks
+            // `getQuickcraftHeader(button) = button & 3` (start/continue/end).
+            if matches!(btn, 8 | 9 | 10) {
+                return play_c2s_window_click_mode5_clone(&me, wid, creative, slot, btn);
+            }
             // drag-paint: btn 0/4 start (left/right), 1/5 add slot, 2/6 end
             if wid == 3 && matches!(btn, 1 | 5) && !(1..=45).contains(&slot) {
                 return PlayPacketControl::Skip;
@@ -2199,6 +2218,301 @@ fn play_c2s_window_click(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacket
         }
     }
     PlayPacketControl::Handled
+}
+
+/// Read-only view of the stack in one slot of the currently open legacy window:
+/// `AbstractContainerMenu.slots.get(index).getItem()`. `None` when `slot` is
+/// outside the open window's slot table, which is the range the vanilla packet
+/// listener drops before `doClick` ever runs.
+///
+/// The layout is the same table [`play_c2s_window_click_mode0`] and
+/// [`play_c2s_window_click_mode2`] mutate — chest rows then the 36 inventory
+/// slots, furnace input/fuel/output then 36, the 3x3 table's result/9-cell
+/// grid/36, and the player inventory's result/4-cell grid/armor/27+9/offhand —
+/// expressed once here as a read because a click type that only *reads* a slot
+/// (vanilla `CLONE`) and the clone quick-craft share it.
+fn open_window_slot_stack(me: &Client, slot: i16) -> Option<Stack> {
+    let empty = || (0, 0, Vec::new());
+    if let Some((first, second)) = *me.open_chest.lock().unwrap_or_else(|e| e.into_inner()) {
+        let rows = if second.is_some() { 54i16 } else { 27i16 };
+        if !(0..rows + 36).contains(&slot) {
+            return None;
+        }
+        if slot >= rows {
+            return Some(
+                me.inv
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&(slot - rows + 9))
+                    .cloned()
+                    .unwrap_or_else(empty),
+            );
+        }
+        let (key, index) = if slot < 27 {
+            (first, slot)
+        } else {
+            (second?, slot - 27)
+        };
+        return Some(
+            chests()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .and_then(|slots| slots.get(&index))
+                .cloned()
+                .unwrap_or_else(empty),
+        );
+    }
+    if let Some(fp) = *me.open_furnace.lock().unwrap_or_else(|e| e.into_inner()) {
+        if !(0..39).contains(&slot) {
+            return None;
+        }
+        if slot >= 3 {
+            return Some(
+                me.inv
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&(slot + 6))
+                    .cloned()
+                    .unwrap_or_else(empty),
+            );
+        }
+        let furnaces = furnaces().lock().unwrap_or_else(|e| e.into_inner());
+        return Some(match furnaces.get(&fp) {
+            Some(furnace) => match slot {
+                0 => furnace.input.clone(),
+                1 => furnace.fuel.clone(),
+                _ => furnace.output.clone(),
+            },
+            None => empty(),
+        });
+    }
+    if *me.open_table.lock().unwrap_or_else(|e| e.into_inner()) {
+        if !(0..=45).contains(&slot) {
+            return None;
+        }
+        if slot == 0 {
+            let grid = me.craft9.lock().unwrap_or_else(|e| e.into_inner());
+            return Some(craft3_result(&grid).unwrap_or_else(empty));
+        }
+        if slot <= 9 {
+            return Some(
+                me.craft9
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&slot)
+                    .cloned()
+                    .unwrap_or_else(empty),
+            );
+        }
+        return Some(
+            me.inv
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&(slot - 1))
+                .cloned()
+                .unwrap_or_else(empty),
+        );
+    }
+    // Window 0: the player inventory menu (result, 2x2 grid, armor, 27+9, offhand).
+    if !(0..=45).contains(&slot) {
+        return None;
+    }
+    if slot == 0 {
+        let grid = me.craft.lock().unwrap_or_else(|e| e.into_inner());
+        return Some(craft_result(&grid).unwrap_or_else(empty));
+    }
+    if slot <= 4 {
+        return Some(
+            me.craft
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&slot)
+                .cloned()
+                .unwrap_or_else(empty),
+        );
+    }
+    Some(
+        me.inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&slot)
+            .cloned()
+            .unwrap_or_else(empty),
+    )
+}
+
+/// `doClick`'s `CLONE` arm — `cpu.java` CLONE guard, vanilla src 456-462:
+///
+/// ```java
+/// } else if (clickType == ClickType.CLONE && player.hasInfiniteMaterials()
+///         && this.getCarried().isEmpty() && slotIndex >= 0) {
+///     Slot slot = this.slots.get(slotIndex);
+///     if (slot.hasItem()) {
+///         ItemStack stack = slot.getItem();
+///         this.setCarried(stack.copyWithCount(stack.getMaxStackSize()));
+///     }
+/// }
+/// ```
+///
+/// The clicked slot is only read; nothing else in the menu moves. Every
+/// rejection (survival, a carried stack, an empty or out-of-range slot) is a
+/// vanilla no-op, but a client that predicted the copy would keep the ghost
+/// forever, so both paths end with the authoritative full-content broadcast
+/// (fresh stateId, every slot, the carried stack).
+fn play_c2s_window_click_mode3(
+    me: &Arc<Client>,
+    wid: u8,
+    creative: bool,
+    slot: i16,
+) -> PlayPacketControl {
+    let carried_empty = me.cursor.lock().unwrap_or_else(|e| e.into_inner()).1 == 0;
+    let source = if creative && carried_empty && slot >= 0 {
+        open_window_slot_stack(me, slot).filter(|st| st.1 > 0)
+    } else {
+        None
+    };
+    if let Some(stack) = source {
+        // `copyWithCount(stack.getMaxStackSize())`, not the slot's own count.
+        let count = item_stack_max(stack.0, &stack.2).clamp(1, 99) as u8;
+        *me.cursor.lock().unwrap_or_else(|e| e.into_inner()) = (stack.0, count, stack.2);
+    } else if !creative {
+        // A vanilla client only sends `CLONE` while `hasInfiniteMaterials()`
+        // (`fot`'s pick-item gate), so a survival `CLONE` is a broken or
+        // crafted client rather than a normal path — say so instead of
+        // silently absorbing it.
+        eprintln!(
+            "megu: rejected CLONE click on window {wid} slot {slot}: player {} is not in \
+             creative mode",
+            me.name
+        );
+    }
+    resend_container_content(me, wid);
+    PlayPacketControl::Handled
+}
+
+/// `getQuickcraftMask(QUICKCRAFT_HEADER_START, QUICKCRAFT_TYPE_CLONE)` —
+/// `status & 3 | (type & 3) << 2` with status 0 and type 2. The CONTINUE and
+/// END headers are this value plus 1 and 2.
+const QUICKCRAFT_CLONE_START: i32 = 8;
+
+/// The clone quick-craft (`getQuickcraftType(button) == 2`, buttons 8/9/10).
+///
+/// `AbstractContainerMenu.isValidQuickcraftType` accepts type 2 only while the
+/// player `hasInfiniteMaterials()`, and the START header is refused while the
+/// carried stack is empty; both reset the state machine without touching a
+/// slot. The CONTINUE header collects painted slots (the clone type is exempt
+/// from the `carried.count > slots` cap), and the END header distributes.
+fn play_c2s_window_click_mode5_clone(
+    me: &Arc<Client>,
+    wid: u8,
+    creative: bool,
+    slot: i16,
+    button: u8,
+) -> PlayPacketControl {
+    if !creative {
+        // `isValidQuickcraftType(2, player)` is false: the vanilla state
+        // machine resets and no slot is ever collected.
+        *me.drag.lock().unwrap_or_else(|e| e.into_inner()) = (-1, Vec::new());
+        return PlayPacketControl::Handled;
+    }
+    let carried = me.cursor.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut drag = me.drag.lock().unwrap_or_else(|e| e.into_inner());
+    let mut painted = None;
+    match button & 3 {
+        // QUICKCRAFT_HEADER_START
+        0 => {
+            if carried.1 == 0 {
+                *drag = (-1, Vec::new());
+            } else {
+                *drag = (i32::from(button), Vec::new());
+            }
+        }
+        // QUICKCRAFT_HEADER_CONTINUE
+        1 => {
+            if drag.0 == QUICKCRAFT_CLONE_START && !drag.1.contains(&slot) {
+                drag.1.push(slot);
+            }
+        }
+        // QUICKCRAFT_HEADER_END — clear the state before touching slots, so a
+        // rejected slot can never leave the machine armed.
+        _ => {
+            painted = Some(std::mem::take(&mut drag.1));
+            *drag = (-1, Vec::new());
+        }
+    }
+    drop(drag);
+    if let Some(painted) = painted {
+        clone_drag_end(me, wid, &painted, &carried);
+    }
+    PlayPacketControl::Handled
+}
+
+/// `AbstractContainerMenu`'s clone quick-craft END branch.
+///
+/// The per-slot amount is `getQuickCraftPlaceCount(slots, QUICKCRAFT_TYPE_CLONE,
+/// carried)`, which returns `carried.getMaxStackSize()`, and the END loop
+/// charges the carried count that same amount per slot and stores the
+/// remainder back on the cursor — so the cursor is empty once a slot has been
+/// filled. A single painted slot is not distributed at all: vanilla re-dispatches
+/// `doClick(slot, QUICKCRAFT_TYPE_CLONE, ClickType.PICKUP)` and the `PICKUP` arm
+/// rejects button 2.
+fn clone_drag_end(me: &Client, wid: u8, painted: &[i16], carried: &Stack) {
+    if carried.1 == 0 || painted.len() < 2 {
+        return;
+    }
+    // `ShulkerBoxSlot.mayPlace`: a shulker box container refuses shulker box
+    // block items, so those cells never take the clone.
+    let shulker_rows = (*me.open_chest.lock().unwrap_or_else(|e| e.into_inner()))
+        .and_then(open_shulker_window_rows);
+    let place = item_stack_max(carried.0, &carried.2).clamp(1, 99) as u8;
+    let mut remaining = i64::from(carried.1);
+    for &window_slot in painted {
+        if shulker_rows.is_some_and(|rows| window_slot < rows)
+            && !shulker_menu_slot_accepts(carried.0)
+        {
+            continue;
+        }
+        let Some(existing) = open_window_slot_stack(me, window_slot) else {
+            continue;
+        };
+        // `canItemQuickReplace(slot, carried, true)`: an empty slot, or the
+        // same item with the same components.
+        if existing.1 > 0 && (existing.0 != carried.0 || existing.2 != carried.2) {
+            continue;
+        }
+        // The END loop stores `carried.copyWithCount(min(place + k, cap))`, so
+        // the slot ends at the item cap and only the shortfall is placed.
+        let added = place.saturating_sub(existing.1);
+        if added == 0 {
+            continue;
+        }
+        // The canonical painter writes the stack, resyncs the touched slot and
+        // runs the container's wake-ups; its cursor argument only has to carry
+        // the item identity and the amount being placed.
+        let mut probe = (carried.0, added, carried.2.clone());
+        paint_slot(me, window_slot, added, &mut probe);
+        // Account from the store rather than from the request: a slot the
+        // painter refuses (a shulker box container, an unpaintable window
+        // slot) consumes nothing, exactly as vanilla's `slot.mayPlace(carried)`
+        // guard does.
+        let after = open_window_slot_stack(me, window_slot).map_or(existing.1, |st| st.1);
+        remaining -= i64::from(after.saturating_sub(existing.1));
+    }
+    let cursor = if remaining > 0 {
+        (carried.0, remaining.min(99) as u8, carried.2.clone())
+    } else {
+        (0, 0, Vec::new())
+    };
+    let changed = {
+        let mut current = me.cursor.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = *current != cursor;
+        *current = cursor.clone();
+        changed
+    };
+    if changed {
+        resync_slot(me, wid, -1, &cursor);
+    }
 }
 
 fn play_c2s_container_slot_state_changed(
@@ -2302,5 +2616,211 @@ mod shulker_nesting_click_tests {
 
         chests().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
         set_block_dim(dim, x, y, z, 0);
+    }
+}
+
+#[cfg(all(test, megu_vanilla_data))]
+mod clone_click_tests {
+    use super::*;
+
+    fn pair(creative: bool) -> Arc<Client> {
+        let (me, _peer) = crate::effect_tests::client_pair();
+        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = if creative { 1 } else { 0 };
+        Arc::new(me)
+    }
+
+    fn stone(count: u8) -> Stack {
+        (name_to_item("stone").expect("stone item"), count, Vec::new())
+    }
+
+    fn cursor(me: &Client) -> Stack {
+        me.cursor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn set_cursor(me: &Client, stack: Stack) {
+        *me.cursor.lock().unwrap_or_else(|e| e.into_inner()) = stack;
+    }
+
+    fn stored(me: &Client, slot: i16) -> Stack {
+        me.inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&slot)
+            .cloned()
+            .unwrap_or((0, 0, Vec::new()))
+    }
+
+    fn put(me: &Client, slot: i16, stack: Stack) {
+        me.inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(slot, stack);
+    }
+
+    /// `container_click` body: window id, stateId, slot, button, mode.
+    fn click_body(window: u8, slot: i16, button: u8, mode: i32) -> Vec<u8> {
+        let mut body = vec![window];
+        write_varint(&mut body, 0);
+        body.extend_from_slice(&slot.to_be_bytes());
+        body.push(button);
+        write_varint(&mut body, i64::from(mode));
+        body
+    }
+
+    /// `doClick`'s CLONE arm end to end: the creative flag the dispatcher reads
+    /// off `gm` lets the click copy the slot at `getMaxStackSize()` onto the
+    /// cursor, and the authoritative full-content resync advances the state id.
+    #[test]
+    fn creative_middle_click_clones_a_full_stack_onto_the_cursor() {
+        let _guard = crate::world_guard();
+        let me = pair(true);
+        put(&me, 36, stone(12));
+        let state_before = me.inv_state_id.load(Ordering::Relaxed);
+        let now = Instant::now();
+        let mut cx = PlayPacketContext {
+            me: &me,
+            retry_chunks: &mut false,
+            keepalive: &mut connection_limits::KeepaliveState::new(now),
+            keepalive_sent_at: &mut None,
+            view: &mut 2,
+            held_slot: &mut 0,
+            chat_throttle: &mut connection_limits::ChatThrottle::new(now),
+            move_guard: &mut ingress_guard::MovementFloodGuard::new(),
+        };
+        let body = click_body(0, 36, 2, 3);
+        assert_eq!(
+            play_c2s_window_click(&mut cx, &body),
+            PlayPacketControl::Handled
+        );
+        assert_eq!(cursor(&me), stone(64), "copied at getMaxStackSize()");
+        assert_eq!(stored(&me, 36), stone(12), "the clicked slot is only read");
+        assert_ne!(
+            me.inv_state_id.load(Ordering::Relaxed),
+            state_before,
+            "the full-content resync ran, so an optimistic client is corrected"
+        );
+    }
+
+    /// The same slot and button in survival is a vanilla no-op: no clone, no
+    /// cursor, and the authoritative resync still closes the click.
+    #[test]
+    fn survival_middle_click_never_clones() {
+        let _guard = crate::world_guard();
+        let me = pair(false);
+        put(&me, 36, stone(12));
+        assert_eq!(
+            play_c2s_window_click_mode3(&me, 0, false, 36),
+            PlayPacketControl::Handled
+        );
+        assert_eq!(cursor(&me), (0, 0, Vec::new()));
+        assert_eq!(stored(&me, 36), stone(12));
+        // A divergent client cannot keep an optimistic copy either: the reject
+        // path still broadcasts the authoritative contents.
+        set_cursor(&me, stone(5));
+        assert_eq!(
+            play_c2s_window_click_mode3(&me, 0, false, 36),
+            PlayPacketControl::Handled
+        );
+        assert_eq!(cursor(&me), stone(5), "a carried stack is never replaced");
+    }
+
+    /// `this.getCarried().isEmpty()` is part of the guard: a carried stack
+    /// suppresses the clone even in creative.
+    #[test]
+    fn creative_middle_click_with_a_carried_stack_does_not_clone() {
+        let _guard = crate::world_guard();
+        let me = pair(true);
+        put(&me, 36, stone(12));
+        set_cursor(&me, stone(5));
+        play_c2s_window_click_mode3(&me, 0, true, 36);
+        assert_eq!(cursor(&me), stone(5));
+        assert_eq!(stored(&me, 36), stone(12));
+        // An empty clicked slot and an out-of-range slot are no-ops as well.
+        set_cursor(&me, (0, 0, Vec::new()));
+        play_c2s_window_click_mode3(&me, 0, true, 40);
+        assert_eq!(cursor(&me), (0, 0, Vec::new()));
+        play_c2s_window_click_mode3(&me, 0, true, 46);
+        assert_eq!(cursor(&me), (0, 0, Vec::new()));
+    }
+
+    /// Clone quick-craft (`type 2`, buttons 8/9/10): every painted slot is
+    /// filled to `getMaxStackSize()` and the carried stack is charged for it,
+    /// which empties the cursor.
+    #[test]
+    fn creative_clone_drag_fills_each_painted_slot() {
+        let _guard = crate::world_guard();
+        let me = pair(true);
+        put(&me, 36, stone(3));
+        set_cursor(&me, stone(64));
+        for (slot, button) in [(-999i16, 8u8), (36, 9), (37, 9)] {
+            assert_eq!(
+                play_c2s_window_click_mode5_clone(&me, 0, true, slot, button),
+                PlayPacketControl::Handled
+            );
+        }
+        assert_eq!(
+            *me.drag.lock().unwrap_or_else(|e| e.into_inner()),
+            (8, vec![36, 37]),
+            "CONTINUE collects each painted slot once"
+        );
+        play_c2s_window_click_mode5_clone(&me, 0, true, -999, 10);
+        assert_eq!(stored(&me, 36), stone(64), "topped up to the item cap");
+        assert_eq!(stored(&me, 37), stone(64), "empty slot filled");
+        assert_eq!(cursor(&me), (0, 0, Vec::new()), "the drag spends the carried stack");
+        assert_eq!(
+            *me.drag.lock().unwrap_or_else(|e| e.into_inner()),
+            (-1, Vec::new()),
+            "END resets the quick-craft state"
+        );
+    }
+
+    /// `isValidQuickcraftType(2, player)` requires `hasInfiniteMaterials()`: a
+    /// survival clone drag places nothing and leaves the cursor alone.
+    #[test]
+    fn survival_clone_drag_places_nothing() {
+        let _guard = crate::world_guard();
+        let me = pair(false);
+        set_cursor(&me, stone(64));
+        for (slot, button) in [(-999i16, 8u8), (36, 9), (37, 9), (-999, 10)] {
+            play_c2s_window_click_mode5_clone(&me, 0, false, slot, button);
+        }
+        assert_eq!(stored(&me, 36), (0, 0, Vec::new()));
+        assert_eq!(stored(&me, 37), (0, 0, Vec::new()));
+        assert_eq!(cursor(&me), stone(64));
+    }
+
+    /// A single painted slot is vanilla's no-op: the END branch re-dispatches
+    /// `doClick(slot, 2, PICKUP)` and the PICKUP arm rejects button 2.
+    #[test]
+    fn one_slot_clone_drag_places_nothing() {
+        let _guard = crate::world_guard();
+        let me = pair(true);
+        set_cursor(&me, stone(64));
+        for (slot, button) in [(-999i16, 8u8), (36, 9), (-999, 10)] {
+            play_c2s_window_click_mode5_clone(&me, 0, true, slot, button);
+        }
+        assert_eq!(stored(&me, 36), (0, 0, Vec::new()));
+        assert_eq!(cursor(&me), stone(64), "nothing was spent");
+    }
+
+    /// The carried stack is required to arm the gesture at all
+    /// (`this.getCarried().isEmpty()` resets the quick-craft state machine).
+    #[test]
+    fn clone_drag_with_an_empty_cursor_arms_nothing() {
+        let _guard = crate::world_guard();
+        let me = pair(true);
+        play_c2s_window_click_mode5_clone(&me, 0, true, -999, 8);
+        assert_eq!(
+            *me.drag.lock().unwrap_or_else(|e| e.into_inner()),
+            (-1, Vec::new())
+        );
+        play_c2s_window_click_mode5_clone(&me, 0, true, 36, 9);
+        assert_eq!(
+            *me.drag.lock().unwrap_or_else(|e| e.into_inner()),
+            (-1, Vec::new())
+        );
     }
 }
