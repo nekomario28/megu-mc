@@ -1159,7 +1159,7 @@ fn lit_fs(in: LitFragment) -> @location(0) vec4<f32> {
     color = color * mix_light(frame.light0.xyz, frame.light1.xyz, in.normal, in.color);
     // `NO_OVERLAY`: overlay texel `(0, 0)` is white, so the vanilla
     // `mix(overlayColor.rgb, color.rgb, overlayColor.a)` is the identity.
-    let light_uv = ivec2<i32>(
+    let light_uv = vec2<i32>(
         i32((in.light >> 4u) & 15u),
         i32((in.light >> 20u) & 15u),
     );

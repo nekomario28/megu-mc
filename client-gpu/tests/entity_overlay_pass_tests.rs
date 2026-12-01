@@ -364,6 +364,7 @@ fn unarmored_entities_produce_zero_overlay_geometry() {
     // Even handed an empty mesh, the builder emits no quad.
     let mesh = ExtrudedMesh::new();
     let geometry = EntityOverlayGeometry::build(&[EntityAdditiveOverlay {
+        scroll: [0.0, 0.0],
         mesh: &mesh,
         origin: [4.0, 64.0, 4.0],
         uv: None,
@@ -371,7 +372,7 @@ fn unarmored_entities_produce_zero_overlay_geometry() {
         lane: EntityOverlayLane::ArmorGlint,
     }]);
     assert!(geometry.is_empty());
-    assert_eq!(geometry.quad_counts(), (0, 0));
+    assert_eq!(geometry.quad_counts(), (0, 0, 0));
 
     // No overlays at all is the same answer.
     assert!(EntityOverlayGeometry::build(&[]).is_empty());
@@ -390,6 +391,7 @@ fn glint_keeps_model_uvs_and_emissive_remaps_into_its_atlas_window() {
     let mesh = one_quad_mesh(model_uv);
     let geometry = EntityOverlayGeometry::build(&[
         EntityAdditiveOverlay {
+            scroll: [0.0, 0.0],
             mesh: &mesh,
             origin: [8.0, 65.0, -2.0],
             uv: None,
@@ -397,6 +399,7 @@ fn glint_keeps_model_uvs_and_emissive_remaps_into_its_atlas_window() {
             lane: EntityOverlayLane::ArmorGlint,
         },
         EntityAdditiveOverlay {
+            scroll: [0.0, 0.0],
             mesh: &mesh,
             origin: [0.0; 3],
             uv: Some([0.5, 0.5, 0.75, 0.75]),
@@ -404,7 +407,7 @@ fn glint_keeps_model_uvs_and_emissive_remaps_into_its_atlas_window() {
             lane: EntityOverlayLane::Emissive,
         },
     ]);
-    assert_eq!(geometry.quad_counts(), (1, 1));
+    assert_eq!(geometry.quad_counts(), (1, 1, 0));
 
     // Glint: world position offset, untouched UV, white vertex colour (the
     // vanilla fragment stage never reads `vertexColor`).
@@ -430,6 +433,7 @@ fn the_overlay_tint_is_never_multiplied_by_a_light_sample() {
     let mesh = one_quad_mesh([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
     let tint = [0.5, 0.625, 0.25];
     let overlay = EntityOverlayGeometry::build(&[EntityAdditiveOverlay {
+        scroll: [0.0, 0.0],
         mesh: &mesh,
         origin: [0.0; 3],
         uv: None,
@@ -454,6 +458,7 @@ fn the_overlay_tint_is_never_multiplied_by_a_light_sample() {
 fn the_two_lanes_keep_independent_quad_ceilings() {
     let mesh = one_quad_mesh([[0.0, 0.0]; 4]);
     let glint = EntityAdditiveOverlay {
+        scroll: [0.0, 0.0],
         mesh: &mesh,
         origin: [0.0; 3],
         uv: None,
@@ -461,6 +466,7 @@ fn the_two_lanes_keep_independent_quad_ceilings() {
         lane: EntityOverlayLane::ArmorGlint,
     };
     let emissive = EntityAdditiveOverlay {
+        scroll: [0.0, 0.0],
         lane: EntityOverlayLane::Emissive,
         ..glint
     };
@@ -470,6 +476,7 @@ fn the_two_lanes_keep_independent_quad_ceilings() {
     };
     let built = EntityOverlayGeometry::build(&[
         EntityAdditiveOverlay {
+            scroll: [0.0, 0.0],
             mesh: &saturated,
             ..glint
         },
@@ -477,7 +484,7 @@ fn the_two_lanes_keep_independent_quad_ceilings() {
     ]);
     assert_eq!(
         built.quad_counts(),
-        (MAX_OVERLAY_QUADS, 1),
+        (MAX_OVERLAY_QUADS, 1, 0),
         "a full glint lane still leaves the emissive lane free"
     );
 }
@@ -895,13 +902,14 @@ fn the_armor_glint_adds_its_colour_squared_and_keeps_alpha() {
     let mut probe = probe.with_glint_sheet(4, 1, &QUARTER_SHEET);
     let mesh = ndc_quad(RED_TEXEL_UV);
     probe.stage(&[EntityAdditiveOverlay {
+        scroll: [0.0, 0.0],
         mesh: &mesh,
         origin: [0.0; 3],
         uv: None,
         tint: [1.0; 3],
         lane: EntityOverlayLane::ArmorGlint,
     }]);
-    assert_eq!(probe.pass.quad_counts(), (1, 0));
+    assert_eq!(probe.pass.quad_counts(), (1, 0, 0));
     let pixel = probe.render(0.0);
 
     // `GlintAlpha` = `Options.glintStrength` default; no fog on the probe.
@@ -938,6 +946,7 @@ fn the_glint_texture_scrolls_between_frames_on_the_device() {
     let mut probe = probe.with_glint_sheet(4, 1, &QUARTER_SHEET);
     let mesh = ndc_quad(RED_TEXEL_UV);
     probe.stage(&[EntityAdditiveOverlay {
+        scroll: [0.0, 0.0],
         mesh: &mesh,
         origin: [0.0; 3],
         uv: None,
@@ -987,6 +996,7 @@ fn the_srgb_target_glint_adds_the_display_lift_in_linear_light() {
     let mut probe = probe.with_glint_sheet(1, 1, &MID_TONE_TEXEL);
     let mesh = ndc_quad([0.5, 0.5]);
     probe.stage(&[EntityAdditiveOverlay {
+        scroll: [0.0, 0.0],
         mesh: &mesh,
         origin: [0.0; 3],
         uv: None,
@@ -1059,6 +1069,7 @@ fn glint_options_reach_the_frame_uniform_and_the_pixels() {
     let mut probe = probe.with_glint_sheet(4, 1, &QUARTER_SHEET);
     let mesh = ndc_quad(RED_TEXEL_UV);
     probe.stage(&[EntityAdditiveOverlay {
+        scroll: [0.0, 0.0],
         mesh: &mesh,
         origin: [0.0; 3],
         uv: None,
@@ -1129,13 +1140,14 @@ fn emissive_layers_render_unlit_fullbright() {
     let mut probe = probe.with_atlas(1, 1, &[255, 255, 255, 255]);
     let mesh = ndc_quad([0.5, 0.5]);
     probe.stage(&[EntityAdditiveOverlay {
+        scroll: [0.0, 0.0],
         mesh: &mesh,
         origin: [0.0; 3],
         uv: Some([0.0, 0.0, 1.0, 1.0]),
         tint: [1.0; 3],
         lane: EntityOverlayLane::Emissive,
     }]);
-    assert_eq!(probe.pass.quad_counts(), (0, 1));
+    assert_eq!(probe.pass.quad_counts(), (0, 1, 0));
     let full = probe.render(0.0);
     assert_eq!(
         full,
@@ -1146,6 +1158,7 @@ fn emissive_layers_render_unlit_fullbright() {
     // `rendertype_eyes.fsh` multiplies by `vertexColor`: half tint, half
     // coverage in linear light.
     probe.stage(&[EntityAdditiveOverlay {
+        scroll: [0.0, 0.0],
         mesh: &mesh,
         origin: [0.0; 3],
         uv: Some([0.0, 0.0, 1.0, 1.0]),
@@ -1171,13 +1184,14 @@ fn a_lane_without_its_texture_paints_nothing() {
     let mut probe = probe.with_atlas(1, 1, &[255, 255, 255, 255]);
     let mesh = ndc_quad(RED_TEXEL_UV);
     probe.stage(&[EntityAdditiveOverlay {
+        scroll: [0.0, 0.0],
         mesh: &mesh,
         origin: [0.0; 3],
         uv: None,
         tint: [1.0; 3],
         lane: EntityOverlayLane::ArmorGlint,
     }]);
-    assert_eq!(probe.pass.quad_counts(), (1, 0));
+    assert_eq!(probe.pass.quad_counts(), (1, 0, 0));
     assert!(!probe.pass.glint_loaded());
     let pixel = probe.render(0.0);
     assert_eq!(
@@ -1188,6 +1202,7 @@ fn a_lane_without_its_texture_paints_nothing() {
 
     // The emissive lane on the same frame is resourced and does draw.
     probe.stage(&[EntityAdditiveOverlay {
+        scroll: [0.0, 0.0],
         mesh: &mesh,
         origin: [0.0; 3],
         uv: Some([0.0, 0.0, 1.0, 1.0]),
@@ -1206,7 +1221,7 @@ fn an_empty_overlay_set_draws_nothing() {
         return;
     };
     probe.stage(&[]);
-    assert_eq!(probe.pass.quad_counts(), (0, 0));
-    assert_eq!(probe.pass.index_counts(), (0, 0));
+    assert_eq!(probe.pass.quad_counts(), (0, 0, 0));
+    assert_eq!(probe.pass.index_counts(), (0, 0, 0));
     assert_eq!(probe.render(0.0), [0, 0, 0, 255]);
 }

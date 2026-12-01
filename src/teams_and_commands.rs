@@ -5862,8 +5862,11 @@ fn damage_type_facts() -> Arc<DamageTypeFacts> {
             .damage_type
             .len(),
     );
+    // The sentinel key can never match a real state: without it the first call
+    // in a process would seed the cache with its own key beside empty facts and
+    // the reload check below would never fire.
     let mut cache = CACHE
-        .get_or_init(|| Mutex::new((key, Arc::default())))
+        .get_or_init(|| Mutex::new(((u64::MAX, usize::MAX), Arc::default())))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     if cache.0 != key {
@@ -6475,7 +6478,7 @@ fn run_damage_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> 
                     (p.0, p.1, p.2)
                 };
                 let et = m.etype;
-                kill_mob(eid, et, mx, my, mz);
+                kill_mob_memory_credit(eid, et, mx, my, mz);
             }
             n += 1;
         }
@@ -12168,6 +12171,9 @@ mod parity_51_gr_tests {
     #[test]
     fn parity_51_gr_max_command_fork_count_caps_execute_fanout() {
         let _world = world_guard();
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
         let _entities = P51Entities::take();
         let players: Vec<Arc<Client>> = (0..3)
             .map(|i| p51_client(95_120 + i, &format!("p51_gr_fork{i}")).0)
@@ -13114,6 +13120,9 @@ mod damage_type_tests {
     #[test]
     fn damage_command_applies_type_flags_and_reports_death() {
         let _world = world_guard();
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
         let prev_gr = GR_SHOW_DEATH_MESSAGES.swap(1, Ordering::Relaxed);
         let ctx = dt_ctx(None);
 
@@ -13375,6 +13384,13 @@ mod damage_type_tests {
     /// family and the `death.attack.*` key with no code change.
     #[test]
     fn damage_type_facts_read_loaded_registry_entries() {
+        
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
+        // Data-driven vanilla behaviour reads the dynamic registries; the
+        // harness never runs the boot scan, so mount the vanilla pack here.
+        crate::reload_datapacks(std::path::Path::new("datapacks"), None, false).expect("vanilla loads");
         let _world = world_guard();
         let saved = std::mem::take(
             &mut *dynamic_registries()

@@ -23,6 +23,181 @@ mod alpha4_fishing_loot_tests {
         assert_eq!(fishing_category_weights(100, true), (0, 0, 205));
     }
 
+    /// Install `body` as the raw datapack document for `id` and return an undo
+    /// closure, mirroring what `/reload` publishes. The content revision is
+    /// bumped on both edges so the parsed-table cache re-reads.
+    fn fishing_install_loot_json(id: &str, body: &str) -> impl FnOnce() {
+        let key = id.to_string();
+        let previous = crate::raw_loot_tables()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone(), body.to_string());
+        CONTENT_REVISION.fetch_add(1, Ordering::Relaxed);
+        move || {
+            CONTENT_REVISION.fetch_add(1, Ordering::Relaxed);
+            let mut tables = crate::raw_loot_tables()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match previous {
+                Some(body) => {
+                    tables.insert(key, body);
+                }
+                None => {
+                    tables.remove(&key);
+                }
+            }
+            CONTENT_REVISION.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The production catch roll must evaluate `gameplay/fishing` through the
+    /// shared evaluator under the hook's own context — `type_specific.type`
+    /// names a `fishing_hook`, so a treasure entry gated on `in_open_water` is
+    /// reachable only when the bobber really sat over open water — and the
+    /// components the functions roll must survive the materializer. Both halves
+    /// lived only in the table: the old path read the bounded pool model, which
+    /// drops conditions and functions alike.
+    #[test]
+    fn fishing_catch_reads_the_hook_context_and_materializes_the_table_components() {
+        let _guard = crate::world_guard();
+        let undo_fishing = fishing_install_loot_json(
+            "minecraft:gameplay/fishing",
+            r#"{"pools":[{"rolls":1.0,"entries":[
+                {"type":"minecraft:item","name":"minecraft:cod","weight":1},
+                {"type":"minecraft:loot_table","value":"p5f:fishing_treasure","weight":1,
+                 "conditions":[{"condition":"minecraft:entity_properties","entity":"this",
+                   "predicate":{"type_specific":{"type":"minecraft:fishing_hook","in_open_water":true}}}]}
+            ]}]}"#,
+        );
+        let undo_treasure = fishing_install_loot_json(
+            "p5f:fishing_treasure",
+            r#"{"pools":[{"rolls":1.0,"entries":[{"type":"minecraft:item","name":"minecraft:potion",
+                "functions":[{"function":"minecraft:set_potion","id":"minecraft:water"}]}]}]}"#,
+        );
+        let rod = (name_to_item("fishing_rod").unwrap_or(-1), 1, Vec::new());
+        let potion = name_to_item("potion").expect("potion");
+        let cod = name_to_item("cod").expect("cod");
+
+        let mut still_water_potions = 0;
+        for _ in 0..64 {
+            let catch = fishing_catch(&rod, 0, false);
+            assert_eq!(catch.len(), 1, "one pool roll: {catch:?}");
+            assert_eq!(catch[0].0, cod, "still water keeps the treasure gate closed");
+            still_water_potions += usize::from(catch[0].0 == potion);
+        }
+        assert_eq!(still_water_potions, 0);
+
+        let mut open_water_potions = 0;
+        for _ in 0..64 {
+            let catch = fishing_catch(&rod, 0, true);
+            assert_eq!(catch.len(), 1, "one pool roll: {catch:?}");
+            if catch[0].0 == potion {
+                open_water_potions += 1;
+                assert!(
+                    comp_get(&catch[0].2, COMP_POTION_CONTENTS).is_some(),
+                    "the table's set_potion must reach the caught stack"
+                );
+            }
+        }
+        assert!(
+            open_water_potions > 0,
+            "the hook type plus open water must make the nested treasure pool reachable"
+        );
+        undo_treasure();
+        undo_fishing();
+    }
+
+    /// Luck of the Sea reaches the catch table as pool-entry `quality`: at the
+    /// stored level 3 the cod's `quality: -1` weight bottoms out and only the
+    /// treasure entry can be drawn, while without the store the same table still
+    /// yields cod. This is what `apply_fishing_enchants` encodes in
+    /// `fishing_luck` (`treasure = 5 + 2*luck`), and it fails if the reel ever
+    /// rolls the catch without reading that store.
+    #[test]
+    fn fishing_luck_weights_reach_the_catch_table() {
+        let _guard = crate::world_guard();
+        let undo = fishing_install_loot_json(
+            "minecraft:gameplay/fishing",
+            r#"{"pools":[{"rolls":1.0,"entries":[
+                {"type":"minecraft:item","name":"minecraft:cod","weight":3,"quality":-1},
+                {"type":"minecraft:item","name":"minecraft:potion","weight":1,
+                 "functions":[{"function":"minecraft:set_potion","id":"minecraft:water"}]}
+            ]}]}"#,
+        );
+        let rod = (
+            name_to_item("fishing_rod").unwrap_or(-1),
+            1,
+            Vec::new(),
+        );
+        let cod = name_to_item("cod").expect("cod");
+        let potion = name_to_item("potion").expect("potion");
+        let eid = 7_704_219;
+        fishing_luck()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                eid,
+                FishingLootWeights {
+                    treasure: 11,
+                    junk: 6,
+                    fish: 83,
+                },
+            );
+        let lucky: Vec<Vec<Stack>> = (0..32).map(|_| fishing_catch(&rod, eid, true)).collect();
+        fishing_luck()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&eid);
+        let mut saw_cod_unlucky = false;
+        for _ in 0..64 {
+            if fishing_catch(&rod, eid, true).iter().any(|stack| stack.0 == cod) {
+                saw_cod_unlucky = true;
+            }
+        }
+        undo();
+        assert!(
+            lucky
+                .iter()
+                .all(|catch| catch.len() == 1 && catch[0].0 == potion),
+            "luck 3 must zero the cod's quality weight: {lucky:?}"
+        );
+        assert!(
+            saw_cod_unlucky,
+            "without the stored weights the cod stays reachable"
+        );
+    }
+
+    /// With no mounted `gameplay/fishing` document the catch fails closed and
+    /// says so — no invented fish, no silent empty result that looks like a
+    /// normal unlucky cast.
+    #[test]
+    fn fishing_catch_is_observably_empty_without_a_mounted_table() {
+        let _guard = crate::world_guard();
+        let key = "minecraft:gameplay/fishing".to_string();
+        let previous = crate::raw_loot_tables()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+        CONTENT_REVISION.fetch_add(1, Ordering::Relaxed);
+        // Only meaningful when this install has no jar/mount to fall back on.
+        let unmounted = crate::chest_loot::vanilla_loot_table_json(&key).is_none();
+        let rod = (name_to_item("fishing_rod").unwrap_or(-1), 1, Vec::new());
+        let before = crate::chest_loot::unmounted_loot_table_count();
+        let catch = fishing_catch(&rod, 0, true);
+        let after = crate::chest_loot::unmounted_loot_table_count();
+        if let Some(body) = previous {
+            crate::raw_loot_tables()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, body);
+        }
+        CONTENT_REVISION.fetch_add(1, Ordering::Relaxed);
+        if unmounted {
+            assert!(catch.is_empty(), "no table means no catch: {catch:?}");
+            assert_eq!(after, before + 1, "the missing table must be counted");
+        }
+    }
+
     #[test]
     fn empty_datapack_catalogue_fills_vanilla_structure_chests_and_dispenser() {
         if crate::chest_loot::vanilla_loot_table_json("minecraft:chests/simple_dungeon").is_none() {
@@ -292,15 +467,19 @@ fn attr_modifiers_parse(data: &[u8]) -> Option<AttributeModifiersComponent> {
 fn stack_attr_modifiers(comps: &Comps) -> Option<AttributeModifiersComponent> {
     comp_get(comps, COMP_ATTRIBUTE_MODIFIERS).and_then(attr_modifiers_parse)
 }
-// max stack size: explicit component wins, else vanilla defaults
-// (1.21.1 minecraft-data: unstackable ids and the 16-stack ids)
+// max stack size: explicit component wins, else the pinned item facts
+// (`Item.getMaxCount()`), else the block's asset stack size and the legacy
+// ranges for items that place no block.
 fn item_stack_max(item: i64, comps: &Comps) -> i64 {
     if let Some(n) = comp_varint(comps, COMP_MAX_STACK_SIZE) {
         return n.clamp(1, 99);
     }
+    if let Some(max) = item_to_name(item).and_then(crate::item_max_stack_size) {
+        return i64::from(max).clamp(1, 99);
+    }
     // A block's item stacks to what the asset says the block stacks to. The ranges
     // below cover only items that place no block, so they are reached for tools,
-    // buckets, potions and the like.
+    // buckets, potions and the like, and only when the item-facts table is absent.
     if let Some(st) = item_to_state(item) {
         if let Some(reg) = crate::block_registry::breg() {
             return reg.stack_size_of(st);
@@ -721,7 +900,7 @@ fn held_slot_resync(me: &Client) {
     inventory_slot_resync(me, 36 + hs);
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct Drop {
     eid: i32,
     x: f64,
@@ -5113,6 +5292,67 @@ pub(crate) fn fishing_category_weights(luck: i32, open_water: bool) -> (i32, i32
     )
 }
 
+/// `FishingHook.retrieve`: roll `minecraft:gameplay/fishing` through the
+/// generic evaluator under the vanilla FISHING parameter set, then materialize
+/// every produced stack through the shared component-aware converter.
+///
+/// The context facts are the ones the table reads: `TOOL` is the rod,
+/// `THIS_ENTITY` is the hook itself — `type_specific.type == fishing_hook` plus
+/// `in_open_water` gate the treasure entry, so leaving the type unnamed makes
+/// treasure unreachable — and the luck is `FishingHook.luck` +
+/// `LivingEntity.getLuck()`. Luck of the Sea: `apply_fishing_enchants` parks the
+/// bobber's re-weighted catch table under its owner's eid
+/// (`treasure = 5 + 2*luck` encodes the level exactly), so the reel reads that
+/// store; the rod's own enchantment scan is the fallback for a bobber the
+/// movement tick never visited.
+///
+/// Vanilla draws this table from its `random_sequence` stream; this port has no
+/// sequence registry, so one world-RNG draw seeds the roll exactly as the block
+/// and mob producers do — a single pipeline, and no second draw for the catch.
+fn fishing_catch(rod: &Stack, owner_eid: i32, open_water: bool) -> Vec<Stack> {
+    let luck = fishing_luck()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&owner_eid)
+        .map(|weights| (weights.treasure - FISHING_BASE_WEIGHTS.treasure) / 2)
+        .unwrap_or_else(|| enchant_level(&rod.2, 20) as i32);
+    let context = crate::chest_loot::LootContext {
+        luck: luck as f32,
+        this_in_open_water: open_water,
+        this_entity_type: Some("minecraft:fishing_hook".to_string()),
+        tool_item: item_to_name(rod.0).map(|name| {
+            if name.contains(':') {
+                name.to_string()
+            } else {
+                format!("minecraft:{name}")
+            }
+        }),
+        enchantments: enchantments_get(&rod.2)
+            .into_iter()
+            .filter_map(|(id, level)| {
+                Some((
+                    enchant_name(id)?.to_string(),
+                    level.clamp(0, i64::from(i32::MAX)) as i32,
+                ))
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let mut rng = crate::generation_math::Lcg::new(world_rng::next_u64());
+    let Some(items) = crate::chest_loot::evaluate_loot_table_by_id(
+        "minecraft:gameplay/fishing",
+        &context,
+        &mut rng,
+    ) else {
+        crate::chest_loot::note_unmounted_loot_table("fishing", "minecraft:gameplay/fishing");
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| loot_item_to_stack_logged(item, None))
+        .collect()
+}
+
 pub(crate) fn fishing_enchant_levels(client: &Client) -> (i32, i32) {
     let selected = *client.held.lock().unwrap_or_else(|e| e.into_inner());
     let inventory = client.inv.lock().unwrap_or_else(|e| e.into_inner());
@@ -5149,12 +5389,11 @@ fn roll_loot_container_slots_at(
     // `LootTable.fill` must evaluate the full table document, including the
     // datapack override when one exists. The bounded pool model drops entry
     // weights, `minecraft:empty`, nested entries and uniform/binomial roll
-    // providers, so it cannot drive generated containers. Falling through to
-    // the embedded vanilla catalogue keeps an unoverridden mineshaft on the
-    // same complete evaluator instead of the historical hardcoded bypass.
-    let table_json = loot_table_json(loot_table).or_else(|| {
-        crate::chest_loot::vanilla_loot_table_json(loot_table).map(str::to_owned)
-    });
+    // providers, so it cannot drive generated containers. Resolving the body
+    // through the shared `loot_table_body_json` keeps the fill on the same
+    // datapack-override-then-mount precedence every other producer uses instead
+    // of the historical hardcoded bypass.
+    let table_json = crate::chest_loot::loot_table_body_json(loot_table);
     let slot_limit = match kind {
         ContainerKind::Chest => 27usize,
         ContainerKind::Furnace => 3usize,
@@ -5168,6 +5407,10 @@ fn roll_loot_container_slots_at(
         rolled.retain(|&slot, _| (slot as usize) < slot_limit);
         return rolled;
     }
+    // Last tier: a datapack-parsed pool entry whose raw body is not in
+    // `raw_loot_tables` (a mod underlay or a compatibility fixture published only
+    // through `loot_tables()`). It is the bounded model, so entry weights and
+    // component functions are lost — never take this path when a body exists.
     let pools = loot_tables()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -5279,63 +5522,1007 @@ fn unpack_window_loot_if_needed(window: (ContainerKey, Option<ContainerKey>)) {
 // evaluated stacks go through the same slot shuffle and count splitting the
 // seeded `abandoned_mineshaft` table uses, then land in `slot_limit` slots.
 
-fn loot_json_tag_items(tag: &str, depth: usize) -> Vec<&'static str> {
-    let mut out = Vec::new();
-    if depth > 8 {
-        return out;
-    }
-    // Builtin tags are keyed bare ("planks") while datapack tags keep their
-    // namespace ("minecraft:planks"); accept either spelling.
-    let members = {
-        let tags = item_tags();
-        let tags = tags.lock().unwrap_or_else(|e| e.into_inner());
-        tags.get(tag)
-            .or_else(|| {
-                tag.strip_prefix("minecraft:")
-                    .and_then(|bare| tags.get(bare))
-            })
-            .cloned()
-            .unwrap_or_default()
-    };
-    for member in members {
-        if let Some(inner) = member.strip_prefix('#') {
-            out.extend(loot_json_tag_items(inner, depth + 1));
-        } else if let Some(name) = name_to_item(&member).and_then(item_to_name) {
-            out.push(name);
-        }
-    }
-    out
+/// Why a [`crate::chest_loot::LootItem`] cannot become a live stack. The
+/// materializer returns this instead of a partial stack, so a caller can log
+/// the loss and fail closed rather than ship loot that silently dropped a
+/// component the evaluator carried.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LootMaterializeError {
+    UnknownItem(String),
+    EmptyStack,
+    UnsupportedComponent(String),
+    MalformedComponent {
+        component: String,
+        detail: &'static str,
+    },
 }
 
-fn loot_json_stack(
+/// Whether `component` names `minecraft:trim`. Used to keep a trim encode
+/// failure non-fatal without matching on the error's free-form text.
+fn loot_component_is_trim(component: &str) -> bool {
+    comp_id_for_name(component) == Some(COMP_TRIM)
+}
+
+fn loot_malformed(component: &str, detail: &'static str) -> LootMaterializeError {
+    LootMaterializeError::MalformedComponent {
+        component: component.to_string(),
+        detail,
+    }
+}
+
+/// Make a rejected materialization visible. The pure materializer stays
+/// testable; production callers route through this so an unsupported or
+/// malformed component is never a silent drop.
+pub(crate) fn log_loot_materialize_rejection(item: &str, err: &LootMaterializeError) {
+    eprintln!("[loot-materialize] {item}: {err:?}");
+}
+
+fn loot_int(value: &crate::chest_loot::J) -> Option<i64> {
+    match value {
+        crate::chest_loot::J::Num(n) if n.is_finite() && n.fract() == 0.0 => Some(*n as i64),
+        _ => None,
+    }
+}
+
+fn loot_json_number_text(n: f64) -> String {
+    if n.fract() == 0.0 && n.abs() < 1e15 {
+        format!("{}", n as i64)
+    } else {
+        format!("{n}")
+    }
+}
+
+const LOOT_TEXT_BOOL_KEYS: &[&str] = &[
+    "bold",
+    "italic",
+    "underlined",
+    "strikethrough",
+    "obfuscated",
+];
+
+/// Encode one JSON text component into an anonymous NBT `(tag id, payload)`
+/// pair. A literal becomes a TAG_String; an object keeps its text/translate
+/// fields, scalar style flags and nested `extra` components.
+fn loot_text_payload(j: &crate::chest_loot::J) -> Result<(u8, Vec<u8>), LootMaterializeError> {
+    use crate::chest_loot::J;
+    match j {
+        J::Str(text) => {
+            let mut payload = Vec::new();
+            nbt_str(&mut payload, text);
+            Ok((8, payload))
+        }
+        J::Num(n) => {
+            let mut payload = Vec::new();
+            nbt_str(&mut payload, &loot_json_number_text(*n));
+            Ok((8, payload))
+        }
+        J::Null => {
+            let mut payload = Vec::new();
+            nbt_str(&mut payload, "");
+            Ok((8, payload))
+        }
+        J::Obj(fields) => {
+            // A bare `{"text":"..."}` literal is the same component as the
+            // plain string, and the save codec keeps it only in that form.
+            if fields.len() == 1 {
+                if let Some((name, J::Str(text))) = fields.first() {
+                    if name.as_str() == "text" {
+                        let mut payload = Vec::new();
+                        nbt_str(&mut payload, text);
+                        return Ok((8, payload));
+                    }
+                }
+            }
+            let mut payload = Vec::new();
+            for (name, value) in fields {
+                if matches!(value, J::Null) {
+                    continue;
+                }
+                if LOOT_TEXT_BOOL_KEYS.contains(&name.as_str()) {
+                    let on = match value {
+                        J::Num(n) => *n != 0.0,
+                        J::Str(s) => s == "true",
+                        _ => {
+                            return Err(loot_malformed(
+                                "text",
+                                "text style flag is not a boolean",
+                            ));
+                        }
+                    };
+                    payload.push(1);
+                    nbt_str(&mut payload, name);
+                    payload.push(u8::from(on));
+                } else {
+                    let (ty, child) = loot_text_payload(value)?;
+                    payload.push(ty);
+                    nbt_str(&mut payload, name);
+                    payload.extend_from_slice(&child);
+                }
+            }
+            payload.push(0);
+            Ok((10, payload))
+        }
+        J::Arr(items) => {
+            let mut encoded = Vec::with_capacity(items.len());
+            let mut element_type = 0u8;
+            for (index, item) in items.iter().enumerate() {
+                let (ty, payload) = loot_text_payload(item)?;
+                if index == 0 {
+                    element_type = ty;
+                }
+                encoded.push((ty, payload));
+            }
+            let mixed = encoded.iter().any(|(ty, _)| *ty != element_type);
+            let mut payload = Vec::new();
+            if mixed {
+                payload.push(10);
+                payload.extend_from_slice(&(encoded.len() as i32).to_be_bytes());
+                for (ty, child) in encoded {
+                    payload.push(ty);
+                    nbt_str(&mut payload, "");
+                    payload.extend_from_slice(&child);
+                    payload.push(0);
+                }
+            } else {
+                payload.push(element_type);
+                payload.extend_from_slice(&(encoded.len() as i32).to_be_bytes());
+                for (_, child) in encoded {
+                    payload.extend_from_slice(&child);
+                }
+            }
+            Ok((9, payload))
+        }
+    }
+}
+
+fn loot_text_nbt(j: &crate::chest_loot::J) -> Result<Vec<u8>, LootMaterializeError> {
+    let (ty, payload) = loot_text_payload(j)?;
+    let mut out = Vec::with_capacity(payload.len() + 1);
+    out.push(ty);
+    out.extend_from_slice(&payload);
+    Ok(out)
+}
+
+fn loot_enchantment_pairs(data: &[u8]) -> Option<(Vec<(i64, i64)>, bool)> {
+    let mut p = 0;
+    let n = slot_read_count(data, &mut p, 256)?;
+    let mut pairs = Vec::with_capacity(n);
+    for _ in 0..n {
+        let id = slot_read_varint(data, &mut p)?;
+        let level = slot_read_varint(data, &mut p)?;
+        pairs.push((id, level));
+    }
+    let show = slot_read_bool(data, &mut p)?;
+    (p == data.len()).then_some((pairs, show))
+}
+
+fn loot_enchantments_payload(
+    j: &crate::chest_loot::J,
+    component: &str,
+) -> Result<Vec<u8>, LootMaterializeError> {
+    use crate::chest_loot::J;
+    let show = crate::chest_loot::jbool(j, "show_in_tooltip", true);
+    let levels = j.get("levels").unwrap_or(j);
+    let J::Obj(pairs) = levels else {
+        return Err(loot_malformed(
+            component,
+            "enchantment levels must be an object",
+        ));
+    };
+    let mut list = Vec::with_capacity(pairs.len());
+    for (name, level) in pairs {
+        if !matches!(level, J::Num(_)) {
+            return Err(loot_malformed(
+                component,
+                "enchantment level must be a number",
+            ));
+        }
+        let id = enchant_id(name).ok_or_else(|| {
+            LootMaterializeError::UnsupportedComponent(format!("{component}={name}"))
+        })?;
+        list.push((id, level.num() as i64));
+    }
+    Ok(enchantments_data(&list, show))
+}
+
+fn loot_potion_payload(
+    j: &crate::chest_loot::J,
+    component: &str,
+) -> Result<Vec<u8>, LootMaterializeError> {
+    use crate::chest_loot::J;
+    let id = match j {
+        J::Str(id) => id.clone(),
+        J::Obj(_) => crate::chest_loot::jstr(j, "potion")
+            .ok_or_else(|| loot_malformed(component, "potion_contents without a potion"))?,
+        _ => {
+            return Err(loot_malformed(
+                component,
+                "potion_contents must be a string or object",
+            ));
+        }
+    };
+    if matches!(j, J::Obj(_)) && (j.get("custom_color").is_some() || j.get("custom_effects").is_some())
+    {
+        return Err(LootMaterializeError::UnsupportedComponent(format!(
+            "{component} custom effects/color"
+        )));
+    }
+    let bare = id.strip_prefix("minecraft:").unwrap_or(id.as_str());
+    let potion = LIVE_POTIONS
+        .iter()
+        .position(|(name, _)| *name == bare)
+        .ok_or_else(|| LootMaterializeError::UnsupportedComponent(format!("{component}={id}")))?;
+    let mut payload = vec![1u8];
+    write_varint(&mut payload, potion as i64);
+    payload.push(0);
+    write_varint(&mut payload, 0);
+    Ok(payload)
+}
+
+fn loot_container_payload(
+    j: &crate::chest_loot::J,
+    component: &str,
+) -> Result<Vec<u8>, LootMaterializeError> {
+    use crate::chest_loot::J;
+    let J::Arr(entries) = j else {
+        return Err(loot_malformed(component, "container must be a list"));
+    };
+    let mut slots: Vec<(i64, Stack)> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let slot = entry
+            .get("slot")
+            .and_then(|v| match v {
+                J::Num(_) => Some(v.num() as i64),
+                _ => None,
+            })
+            .ok_or_else(|| loot_malformed(component, "container entry without a numeric slot"))?;
+        let item = entry
+            .get("item")
+            .ok_or_else(|| loot_malformed(component, "container entry without an item"))?;
+        slots.push((slot, loot_json_item_stack(item)?));
+    }
+    if slots.is_empty() {
+        return Ok(encode_stack_list(&[]));
+    }
+    slots.sort_by_key(|(slot, _)| *slot);
+    // `ItemContainerContents` is a positional `list(256)` of optional stacks in
+    // `ItemStack.OPTIONAL_STREAM_CODEC` order: slot N lives at index N, so an
+    // item in slot 3 must encode indices 0..=3 with 0..=2 empty, not be
+    // renumbered to index 0 (the component would read back in slot 0).
+    let last_slot = slots.iter().map(|(slot, _)| *slot).max().unwrap_or(-1);
+    if !(0..=255).contains(&last_slot) {
+        return Err(loot_malformed(
+            component,
+            "container slot must be an integer 0..=255",
+        ));
+    }
+    let mut stacks = vec![Stack::default(); last_slot as usize + 1];
+    for (slot, stack) in slots {
+        stacks[slot as usize] = stack;
+    }
+    Ok(encode_stack_list(&stacks))
+}
+
+/// Trim registry entry order as the Configuration stream announces it:
+/// `registry id -> holder id` (`index + 1`; holder id `0` is reserved for an
+/// inline definition). Cached per content revision like the banner-pattern
+/// order, because the id space is the synchronized registry's, not an asset or
+/// tag order.
+fn loot_trim_holder_ids() -> std::sync::Arc<LootTrimHolderIds> {
+    type Cached = (u64, std::sync::Arc<LootTrimHolderIds>);
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Cached>> = std::sync::OnceLock::new();
+    let revision = crate::content_revision();
+    let mut cached = CACHE
+        .get_or_init(|| {
+            std::sync::Mutex::new((u64::MAX, std::sync::Arc::<LootTrimHolderIds>::default()))
+        })
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if cached.0 != revision {
+        *cached = (revision, std::sync::Arc::new(load_loot_trim_holder_ids()));
+    }
+    std::sync::Arc::clone(&cached.1)
+}
+
+#[derive(Debug, Default)]
+struct LootTrimHolderIds {
+    material: std::collections::HashMap<String, i64>,
+    pattern: std::collections::HashMap<String, i64>,
+}
+
+/// Build the trim holder maps from the same Configuration stream the client is
+/// sent (`load_config_packets`), so the numeric ids cannot drift from the
+/// registry the client decodes. A stream without the trim registries leaves the
+/// maps empty; the materializer then drops only the trim component and keeps
+/// the armour stack.
+fn load_loot_trim_holder_ids() -> LootTrimHolderIds {
+    let mut ids = LootTrimHolderIds::default();
+    let packets = if crate::vanilla_datapack_loaded()
+        || std::path::Path::new("config_packets.bin").is_file()
+    {
+        load_config_packets()
+    } else {
+        Vec::new()
+    };
+    for (registry, out) in [
+        ("minecraft:trim_material", &mut ids.material),
+        ("minecraft:trim_pattern", &mut ids.pattern),
+    ] {
+        let Some(entries) = packets
+            .iter()
+            .filter_map(|(_, packet)| config_registry_header(packet))
+            .find(|(name, _)| *name == registry)
+            .and_then(|(_, body)| registry_wire_entries(body))
+        else {
+            continue;
+        };
+        for (index, (name, _)) in entries.iter().enumerate() {
+            out.insert(crate::dp_bare_id(name).to_owned(), index as i64 + 1);
+        }
+    }
+    ids
+}
+
+/// `ArmorTrim`'s component payload: a material holder and a pattern holder
+/// (registry ids, or `0` + an inline definition), then `show_in_tooltip`.
+fn loot_trim_payload(
+    j: &crate::chest_loot::J,
+    component: &str,
+) -> Result<Vec<u8>, LootMaterializeError> {
+    use crate::chest_loot::J;
+    if !matches!(j, J::Obj(_)) {
+        return Err(loot_malformed(component, "trim must be an object"));
+    }
+    let id = |key: &str| -> Result<String, LootMaterializeError> {
+        match j.get(key) {
+            Some(J::Str(id)) if !id.is_empty() => Ok(crate::dp_bare_id(id).to_owned()),
+            Some(J::Obj(_)) => Err(LootMaterializeError::UnsupportedComponent(format!(
+                "{component} inline {key} definition"
+            ))),
+            _ => Err(loot_malformed(component, "trim needs a material and a pattern")),
+        }
+    };
+    let material = id("material")?;
+    let pattern = id("pattern")?;
+    let show = crate::chest_loot::jbool(j, "show_in_tooltip", true);
+    let ids = loot_trim_holder_ids();
+    let Some(material_id) = ids.material.get(&material) else {
+        return Err(LootMaterializeError::UnsupportedComponent(format!(
+            "{component} material={material} is not in the trim_material registry"
+        )));
+    };
+    let Some(pattern_id) = ids.pattern.get(&pattern) else {
+        return Err(LootMaterializeError::UnsupportedComponent(format!(
+            "{component} pattern={pattern} is not in the trim_pattern registry"
+        )));
+    };
+    let mut payload = Vec::new();
+    write_varint(&mut payload, *material_id);
+    write_varint(&mut payload, *pattern_id);
+    payload.push(u8::from(show));
+    Ok(payload)
+}
+
+/// Count of trim components a stack had to ship without. Not fatal to the stack
+/// (the armour piece is real loot and must survive), but a data-less or
+/// custom-registry install must not look like a normal vanilla answer.
+static DROPPED_TRIM_COMPONENTS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg_attr(not(test), allow(dead_code))] // read by the materializer regression test
+pub(crate) fn dropped_trim_component_count() -> u64 {
+    DROPPED_TRIM_COMPONENTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn note_dropped_trim_component(item: &str, err: &LootMaterializeError) {
+    use std::sync::atomic::Ordering;
+    static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    DROPPED_TRIM_COMPONENTS.fetch_add(1, Ordering::Relaxed);
+    if ONCE.set(()).is_ok() || crate::trace_env::env_flag!("LOOT_TRACE") {
+        eprintln!(
+            "megu-server: loot: {item} kept without its minecraft:trim component ({err:?}); \
+             the trim registry order is unavailable — mount `datapacks/vanilla` for the \
+             authoritative registry"
+        );
+    }
+}
+
+fn loot_json_item_stack(j: &crate::chest_loot::J) -> Result<Stack, LootMaterializeError> {
+    use crate::chest_loot::J;
+    let id_name = crate::chest_loot::jstr(j, "id")
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| loot_malformed("item", "nested item without an id"))?;
+    let id = name_to_item(&id_name)
+        .filter(|&id| id != 0)
+        .ok_or_else(|| LootMaterializeError::UnknownItem(id_name.clone()))?;
+    let mut comps: Comps = Vec::new();
+    if let Some(J::Obj(fields)) = j.get("components") {
+        for (name, value) in fields {
+            let (ty, payload) = loot_encode_component(name, value)?;
+            comp_set(&mut comps, ty, payload);
+        }
+    }
+    let max = item_stack_max(id, &comps).clamp(1, 99).min(127);
+    let count = j
+        .get("count")
+        .and_then(|v| match v {
+            J::Num(_) => Some(v.num() as i64),
+            _ => None,
+        })
+        .unwrap_or(1)
+        .clamp(0, max) as u8;
+    Ok((id, count, comps))
+}
+
+fn loot_encode_component(
+    component: &str,
+    value: &crate::chest_loot::J,
+) -> Result<(i64, Vec<u8>), LootMaterializeError> {
+    use crate::chest_loot::J;
+    let ty = comp_id_for_name(component)
+        .ok_or_else(|| LootMaterializeError::UnsupportedComponent(component.to_string()))?;
+    let varint = |n: i64| {
+        let mut payload = Vec::new();
+        write_varint(&mut payload, n);
+        payload
+    };
+    let payload = match ty {
+        COMP_MAX_STACK_SIZE => {
+            let n = loot_int(value)
+                .filter(|n| (1..=99).contains(n))
+                .ok_or_else(|| loot_malformed(component, "max_stack_size must be an integer 1..=99"))?;
+            varint(n)
+        }
+        COMP_MAX_DAMAGE => {
+            let n = loot_int(value)
+                .filter(|n| *n > 0)
+                .ok_or_else(|| loot_malformed(component, "max_damage must be a positive integer"))?;
+            varint(n)
+        }
+        COMP_DAMAGE => {
+            let n = loot_int(value)
+                .filter(|n| *n >= 0)
+                .ok_or_else(|| loot_malformed(component, "damage must be a non-negative integer"))?;
+            varint(n)
+        }
+        COMP_UNBREAKABLE => {
+            let show = match value {
+                J::Num(n) => *n != 0.0,
+                J::Null => true,
+                J::Obj(_) => crate::chest_loot::jbool(value, "show_in_tooltip", true),
+                _ => {
+                    return Err(loot_malformed(
+                        component,
+                        "unbreakable must be a boolean or object",
+                    ));
+                }
+            };
+            vec![u8::from(show)]
+        }
+        COMP_CUSTOM_NAME | COMP_ITEM_NAME => loot_text_nbt(value)?,
+        COMP_LORE => {
+            let Some(lines) = value.as_arr() else {
+                return Err(loot_malformed(component, "lore must be a list"));
+            };
+            let mut payload = Vec::new();
+            write_varint(&mut payload, lines.len() as i64);
+            for line in lines {
+                payload.extend_from_slice(&loot_text_nbt(line)?);
+            }
+            payload
+        }
+        COMP_ENCHANTMENTS | COMP_STORED_ENCHANTMENTS => {
+            loot_enchantments_payload(value, component)?
+        }
+        COMP_POTION_CONTENTS => loot_potion_payload(value, component)?,
+        COMP_INSTRUMENT => {
+            let id = match value {
+                J::Str(id) => id.clone(),
+                _ => {
+                    return Err(loot_malformed(
+                        component,
+                        "instrument must be an id string",
+                    ));
+                }
+            };
+            let holder = crate::chest_loot::instrument_holder_id(&id).ok_or_else(|| {
+                LootMaterializeError::UnsupportedComponent(format!("{component}={id}"))
+            })?;
+            varint(holder)
+        }
+        COMP_BLOCK_STATE => {
+            let J::Obj(pairs) = value else {
+                return Err(loot_malformed(component, "block_state must be an object"));
+            };
+            let mut payload = Vec::new();
+            write_varint(&mut payload, pairs.len() as i64);
+            for (name, text) in pairs {
+                let J::Str(text) = text else {
+                    return Err(loot_malformed(
+                        component,
+                        "block_state value must be a string",
+                    ));
+                };
+                comp_write_string(&mut payload, name);
+                comp_write_string(&mut payload, text);
+            }
+            payload
+        }
+        COMP_CONTAINER => loot_container_payload(value, component)?,
+        COMP_TRIM => loot_trim_payload(value, component)?,
+        COMP_MAP_ID => {
+            let n = loot_int(value)
+                .filter(|n| *n >= 0)
+                .ok_or_else(|| loot_malformed(component, "map_id must be a non-negative integer"))?;
+            varint(n)
+        }
+        COMP_OMINOUS_BOTTLE_AMPLIFIER => {
+            let n = loot_int(value)
+                .ok_or_else(|| loot_malformed(component, "ominous_bottle_amplifier must be an integer"))?;
+            varint(n)
+        }
+        _ => return Err(LootMaterializeError::UnsupportedComponent(component.to_string())),
+    };
+    Ok((ty, payload))
+}
+
+/// The one production conversion from an evaluated
+/// [`crate::chest_loot::LootItem`] to a live `Stack`. Every component the
+/// evaluator carries is either encoded into the real component wire or
+/// rejected, so a caller never publishes a stack that silently lost loot data.
+/// `extra_components` carries runtime-resolved payloads (the exploration-map
+/// id/decorations) that the pure evaluator cannot know.
+pub(crate) fn loot_item_to_stack(
+    item: &crate::chest_loot::LootItem,
+    extra_components: Option<&Comps>,
+) -> Result<Stack, LootMaterializeError> {
+    let id = name_to_item(item.item.as_str())
+        .filter(|&id| id != 0)
+        .ok_or_else(|| LootMaterializeError::UnknownItem(item.item.clone()))?;
+    if item.count <= 0 {
+        return Err(LootMaterializeError::EmptyStack);
+    }
+    let mut comps = extra_components.cloned().unwrap_or_default();
+
+    for (component, raw) in &item.components {
+        let value = if comp_id_for_name(component) == Some(COMP_INSTRUMENT) {
+            // `set_instrument` transports a bare instrument id; a datapack
+            // `set_components` patch transports a JSON string. Accept both.
+            match crate::chest_loot::jparse(raw.as_bytes()) {
+                Some(value) => value,
+                None => crate::chest_loot::J::Str(raw.clone()),
+            }
+        } else {
+            crate::chest_loot::jparse(raw.as_bytes()).ok_or_else(|| {
+                loot_malformed(component, "component value is not valid JSON")
+            })?
+        };
+        match loot_encode_component(component, &value) {
+            Ok((ty, payload)) => comp_set(&mut comps, ty, payload),
+            // A trim whose material/pattern cannot be named from the mounted
+            // trim registry loses only the trim component: the armour piece is
+            // real loot and must not vanish from the roll. Counted and logged
+            // so the data-less state is never mistaken for vanilla.
+            Err(err) if loot_component_is_trim(component) => note_dropped_trim_component(&item.item, &err),
+            Err(err) => return Err(err),
+        }
+    }
+
+    if item.damage != 0 && comp_get(&comps, COMP_DAMAGE).is_none() {
+        comp_set_varint(&mut comps, COMP_DAMAGE, i64::from(item.damage));
+    }
+
+    if !item.stew_effects.is_empty() && comp_get(&comps, COMP_SUSPICIOUS_STEW_EFFECTS).is_none() {
+        let mut payload = Vec::new();
+        write_varint(&mut payload, item.stew_effects.len() as i64);
+        for (effect, duration) in &item.stew_effects {
+            let id = name_to_effect(effect).ok_or_else(|| {
+                LootMaterializeError::UnsupportedComponent(format!(
+                    "minecraft:suspicious_stew_effects={effect}"
+                ))
+            })?;
+            write_varint(&mut payload, effect_wire_id(id));
+            write_varint(&mut payload, i64::from(*duration));
+        }
+        comp_set(&mut comps, COMP_SUSPICIOUS_STEW_EFFECTS, payload);
+    }
+
+    if let Some(potion) = &item.potion {
+        if let Some(amplifier) = potion.strip_prefix("ominous_bottle:") {
+            if comp_get(&comps, COMP_OMINOUS_BOTTLE_AMPLIFIER).is_none() {
+                let amplifier = amplifier.parse::<i64>().map_err(|_| {
+                    loot_malformed(
+                        "minecraft:ominous_bottle_amplifier",
+                        "amplifier is not a number",
+                    )
+                })?;
+                comp_set_varint(&mut comps, COMP_OMINOUS_BOTTLE_AMPLIFIER, amplifier);
+            }
+        } else if comp_get(&comps, COMP_POTION_CONTENTS).is_none() {
+            let payload = loot_potion_payload(
+                &crate::chest_loot::J::Str(potion.clone()),
+                "minecraft:potion_contents",
+            )?;
+            comp_set(&mut comps, COMP_POTION_CONTENTS, payload);
+        }
+    }
+
+    if let Some((name, level)) = &item.enchantment {
+        let bare = item.item.strip_prefix("minecraft:").unwrap_or(item.item.as_str());
+        let ty = if bare == "enchanted_book" {
+            COMP_STORED_ENCHANTMENTS
+        } else {
+            COMP_ENCHANTMENTS
+        };
+        let id = enchant_id(name).ok_or_else(|| {
+            LootMaterializeError::UnsupportedComponent(format!("enchantment={name}"))
+        })?;
+        let (mut pairs, show) = comp_get(&comps, ty)
+            .map(|data| {
+                loot_enchantment_pairs(data).ok_or_else(|| {
+                    loot_malformed("minecraft:enchantments", "existing enchantment component is malformed")
+                })
+            })
+            .transpose()?
+            .unwrap_or_else(|| (Vec::new(), true));
+        if !pairs.iter().any(|(existing, _)| *existing == id) {
+            pairs.push((id, i64::from(*level)));
+        }
+        comp_set(&mut comps, ty, enchantments_data(&pairs, show));
+    }
+
+    if item.exploration_map.is_some() && comp_get(&comps, COMP_MAP_ID).is_none() {
+        return Err(LootMaterializeError::UnsupportedComponent(
+            "minecraft:exploration_map without runtime map state".to_string(),
+        ));
+    }
+
+    let max = item_stack_max(id, &comps).clamp(1, 99) as i32;
+    let count = item.count.clamp(0, max);
+    if count <= 0 {
+        return Err(LootMaterializeError::EmptyStack);
+    }
+    Ok((id, count as u8, comps))
+}
+
+fn loot_item_to_stack_logged(
     item: &crate::chest_loot::LootItem,
     extra_components: Option<&Comps>,
 ) -> Option<Stack> {
-    let id = name_to_item(item.item.as_str())?;
-    if id == 0 || item.count <= 0 {
-        return None;
-    }
-    let mut comps = extra_components.cloned().unwrap_or_default();
-    if item.damage != 0 {
-        comp_set_varint(&mut comps, COMP_DAMAGE, i64::from(item.damage));
-    }
-    if let Some((ench, lvl)) = &item.enchantment {
-        if let Some(eid) = enchant_id(ench) {
-            let bare = item
-                .item
-                .strip_prefix("minecraft:")
-                .unwrap_or(item.item.as_str());
-            let ty = if bare == "enchanted_book" {
-                COMP_STORED_ENCHANTMENTS
-            } else {
-                COMP_ENCHANTMENTS
-            };
-            comps.push((ty, enchantments_data(&[(eid, i64::from(*lvl))], true)));
+    match loot_item_to_stack(item, extra_components) {
+        Ok(stack) => Some(stack),
+        Err(err) => {
+            log_loot_materialize_rejection(&item.item, &err);
+            None
         }
     }
-    let max = item_stack_max(id, &comps).clamp(1, 99) as i32;
-    let count = item.count.clamp(0, max);
-    (count > 0).then_some((id, count as u8, comps))
+}
+
+#[cfg(test)]
+mod loot_materializer_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn loot(item: &str, count: i32) -> crate::chest_loot::LootItem {
+        crate::chest_loot::LootItem {
+            item: item.to_string(),
+            count,
+            enchantment: None,
+            damage: 0,
+            potion: None,
+            stew_effects: Vec::new(),
+            exploration_map: None,
+            components: BTreeMap::new(),
+        }
+    }
+
+    fn component(mut item: crate::chest_loot::LootItem, id: &str, value: &str) -> crate::chest_loot::LootItem {
+        item.components.insert(id.to_string(), value.to_string());
+        item
+    }
+
+    #[test]
+    fn materializer_merges_multiple_enchantments_and_keeps_book_distinction() {
+        let item = component(
+            {
+                let mut item = loot("minecraft:diamond_sword", 1);
+                item.enchantment = Some(("minecraft:sharpness".to_string(), 3));
+                item
+            },
+            "minecraft:enchantments",
+            r#"{"levels":{"minecraft:unbreaking":2},"show_in_tooltip":true}"#,
+        );
+        let (id, _, comps) = loot_item_to_stack(&item, None).unwrap();
+        assert_eq!(id, name_to_item("diamond_sword").unwrap());
+        let payload = comp_get(&comps, COMP_ENCHANTMENTS).unwrap();
+        assert!(matches!(
+            apply_item_component_behavior(COMP_ENCHANTMENTS, payload),
+            Some(ComponentEffect::Marker)
+        ));
+        let (pairs, show) = loot_enchantment_pairs(payload).unwrap();
+        assert!(show);
+        assert_eq!(pairs.len(), 2);
+        assert!(pairs.contains(&(enchant_id("sharpness").unwrap(), 3)));
+        assert!(pairs.contains(&(enchant_id("unbreaking").unwrap(), 2)));
+        assert!(comp_get(&comps, COMP_STORED_ENCHANTMENTS).is_none());
+
+        let mut book = loot("minecraft:enchanted_book", 1);
+        book.enchantment = Some(("minecraft:mending".to_string(), 1));
+        let (_, _, comps) = loot_item_to_stack(&book, None).unwrap();
+        assert!(comp_get(&comps, COMP_STORED_ENCHANTMENTS).is_some());
+        assert!(comp_get(&comps, COMP_ENCHANTMENTS).is_none());
+    }
+
+    #[test]
+    fn materializer_encodes_name_lore_and_block_state() {
+        let item = component(
+            component(
+                component(
+                    loot("minecraft:stick", 1),
+                    "minecraft:custom_name",
+                    r#"{"text":"Loot Blade","italic":false}"#,
+                ),
+                "minecraft:lore",
+                r#"[{"text":"line one"},"line two"]"#,
+            ),
+            "minecraft:block_state",
+            r#"{"facing":"north"}"#,
+        );
+        let (_, _, comps) = loot_item_to_stack(&item, None).unwrap();
+        let name = comp_get(&comps, COMP_CUSTOM_NAME).unwrap();
+        assert_eq!(comp_text_string(name).as_deref(), Some("Loot Blade"));
+        assert!(matches!(
+            apply_item_component_behavior(COMP_CUSTOM_NAME, name),
+            Some(ComponentEffect::DisplayName(_))
+        ));
+        let lore = comp_get(&comps, COMP_LORE).unwrap();
+        assert!(matches!(
+            apply_item_component_behavior(COMP_LORE, lore),
+            Some(ComponentEffect::Text)
+        ));
+        let state = comp_get(&comps, COMP_BLOCK_STATE).unwrap();
+        assert!(matches!(
+            apply_item_component_behavior(COMP_BLOCK_STATE, state),
+            Some(ComponentEffect::BlockOverrides(1))
+        ));
+    }
+
+    #[test]
+    fn materializer_encodes_potion_instrument_damage_and_stack_cap() {
+        let mut potion = loot("minecraft:potion", 1);
+        potion.potion = Some("minecraft:swiftness".to_string());
+        let (_, _, comps) = loot_item_to_stack(&potion, None).unwrap();
+        let contents = comp_get(&comps, COMP_POTION_CONTENTS).unwrap();
+        assert!(matches!(
+            apply_item_component_behavior(COMP_POTION_CONTENTS, contents),
+            Some(ComponentEffect::Marker)
+        ));
+
+        let horn = component(
+            loot("minecraft:goat_horn", 1),
+            "minecraft:instrument",
+            "minecraft:ponder_goat_horn",
+        );
+        let (_, _, comps) = loot_item_to_stack(&horn, None).unwrap();
+        let instrument = comp_get(&comps, COMP_INSTRUMENT).unwrap();
+        assert_eq!(
+            instrument_sound(instrument).as_deref(),
+            Some("minecraft:item.goat_horn.sound.0")
+        );
+
+        let item = component(
+            component(
+                {
+                    let mut item = loot("minecraft:stone", 64);
+                    item.damage = 10;
+                    item
+                },
+                "minecraft:max_stack_size",
+                "16",
+            ),
+            "minecraft:unbreakable",
+            r#"{"show_in_tooltip":false}"#,
+        );
+        let (_, count, comps) = loot_item_to_stack(&item, None).unwrap();
+        assert_eq!(count, 16);
+        assert_eq!(comp_varint(&comps, COMP_DAMAGE), Some(10));
+        assert_eq!(comp_get(&comps, COMP_UNBREAKABLE), Some(&[0u8][..]));
+    }
+
+    #[test]
+    fn materializer_encodes_container_contents_and_extra_components() {
+        let item = component(
+            loot("minecraft:shulker_box", 1),
+            "minecraft:container",
+            r#"[{"slot":3,"item":{"id":"minecraft:apple","count":5}},{"slot":0,"item":{"id":"minecraft:diamond","count":2}}]"#,
+        );
+        let (_, _, comps) = loot_item_to_stack(&item, None).unwrap();
+        let stacks = decode_stack_list(comp_get(&comps, COMP_CONTAINER).unwrap(), 256).unwrap();
+        // `ItemContainerContents` is positional: slot 3 must stay index 3 with
+        // empty stacks at 1..=2, and slot 0 must stay index 0. Compacting the
+        // list would put the apple in slot 0.
+        assert_eq!(stacks.len(), 4);
+        assert_eq!((stacks[0].0, stacks[0].1), (name_to_item("diamond").unwrap(), 2));
+        assert_eq!(stacks[1].1, 0, "slot 1 is empty");
+        assert_eq!(stacks[2].1, 0, "slot 2 is empty");
+        assert_eq!((stacks[3].0, stacks[3].1), (name_to_item("apple").unwrap(), 5));
+
+        let mut map_id = Vec::new();
+        write_varint(&mut map_id, 7);
+        let extra: Comps = vec![(COMP_MAP_ID, map_id)];
+        let (_, _, comps) = loot_item_to_stack(&loot("minecraft:filled_map", 1), Some(&extra)).unwrap();
+        assert_eq!(comp_varint(&comps, COMP_MAP_ID), Some(7));
+    }
+
+    #[test]
+    fn materializer_encodes_every_suspicious_stew_effect() {
+        let mut item = loot("minecraft:suspicious_stew", 1);
+        item.stew_effects = vec![
+            ("minecraft:night_vision".to_string(), 9),
+            ("minecraft:blindness".to_string(), 6),
+        ];
+        let (_, _, comps) = loot_item_to_stack(&item, None).unwrap();
+        let effects = comp_get(&comps, COMP_SUSPICIOUS_STEW_EFFECTS)
+            .and_then(decode_suspicious_stew_effects)
+            .expect("the stew carries suspicious_stew_effects");
+        let want = |name: &str, ticks: i64| {
+            (
+                i64::from(effect_wire_id(name_to_effect(name).expect("known effect"))),
+                ticks,
+            )
+        };
+        assert_eq!(
+            effects,
+            vec![want("minecraft:night_vision", 9), want("minecraft:blindness", 6)],
+            "every rolled effect and its duration reaches the component"
+        );
+        assert!(
+            comp_get(&comps, COMP_POTION_CONTENTS).is_none(),
+            "a stew is not a potion"
+        );
+    }
+
+    #[test]
+    fn materializer_keeps_the_armour_stack_when_a_trim_cannot_encode() {
+        let item = component(
+            loot("minecraft:chainmail_chestplate", 1),
+            "minecraft:trim",
+            r#"{"material":"minecraft:copper","pattern":"minecraft:bolt"}"#,
+        );
+        let before = dropped_trim_component_count();
+        let (id, _, comps) = loot_item_to_stack(&item, None)
+            .expect("an unencodable trim component must not drop the armour piece");
+        assert_eq!(id, name_to_item("chainmail_chestplate").unwrap());
+        match comp_get(&comps, COMP_TRIM) {
+            Some(payload) => {
+                let mut p = 0;
+                let material = slot_read_varint(payload, &mut p).expect("material holder id");
+                let pattern = slot_read_varint(payload, &mut p).expect("pattern holder id");
+                assert!(
+                    material > 0 && pattern > 0,
+                    "registry holder ids, not inline definitions ({material}/{pattern})"
+                );
+                assert!(matches!(
+                    apply_item_component_behavior(COMP_TRIM, payload),
+                    Some(ComponentEffect::Marker)
+                ));
+                assert_eq!(
+                    dropped_trim_component_count(),
+                    before,
+                    "a data-backed trim is encoded, never counted as dropped"
+                );
+            }
+            None => assert_eq!(
+                dropped_trim_component_count(),
+                before + 1,
+                "a dropped trim is counted, not silent"
+            ),
+        }
+    }
+
+    /// The production conversion on real vanilla tables: every rolled stack has
+    /// to materialize (no `UnsupportedComponent`/`MalformedComponent`), the
+    /// stew has to carry all of `suspicious_stew_effects`, and the trial
+    /// chamber armour has to keep both its trim and its whole enchantment map.
+    #[test]
+    fn vanilla_loot_tables_materialize_through_the_production_converter() {
+        let mut checked_stew = false;
+        for table in [
+            "minecraft:chests/shipwreck_supply",
+            "minecraft:chests/ancient_city_ice_box",
+        ] {
+            if !crate::chest_loot::loot_table_available(table) {
+                continue;
+            }
+            for seed in 0..64u64 {
+                let mut rng = crate::generation_math::Lcg::new(seed);
+                let Some(items) = crate::chest_loot::evaluate_loot_table_by_id(
+                    table,
+                    &crate::chest_loot::LootContext::default(),
+                    &mut rng,
+                ) else {
+                    break;
+                };
+                for item in &items {
+                    let stack = loot_item_to_stack(item, None).unwrap_or_else(|err| {
+                        panic!("{table} seed {seed}: {} failed to materialize: {err:?}", item.item)
+                    });
+                    if item.item == "minecraft:suspicious_stew" {
+                        let effects = comp_get(&stack.2, COMP_SUSPICIOUS_STEW_EFFECTS)
+                            .and_then(decode_suspicious_stew_effects)
+                            .unwrap_or_else(|| {
+                                panic!("{table} seed {seed}: stew without its effects")
+                            });
+                        assert_eq!(
+                            effects.len(),
+                            item.stew_effects.len(),
+                            "{table} seed {seed}: every rolled stew effect must survive"
+                        );
+                        assert!(!effects.is_empty());
+                        assert!(comp_get(&stack.2, COMP_POTION_CONTENTS).is_none());
+                        checked_stew = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            checked_stew || !crate::chest_loot::loot_table_available("minecraft:chests/shipwreck_supply"),
+            "a mounted shipwreck table must produce a suspicious stew across 64 seeds"
+        );
+        if !crate::chest_loot::loot_table_available("minecraft:equipment/trial_chamber") {
+            return;
+        }
+        let mut seen_armour = false;
+        for seed in 0..128u64 {
+            let mut rng = crate::generation_math::Lcg::new(seed);
+            let Some(items) = crate::chest_loot::evaluate_loot_table_by_id(
+                "minecraft:equipment/trial_chamber",
+                &crate::chest_loot::LootContext::default(),
+                &mut rng,
+            ) else {
+                break;
+            };
+            for item in &items {
+                let (_, _, comps) = loot_item_to_stack(item, None).unwrap_or_else(|err| {
+                    panic!("trial_chamber seed {seed}: {} failed to materialize: {err:?}", item.item)
+                });
+                if !item.item.ends_with("_helmet") && !item.item.ends_with("_chestplate") {
+                    continue;
+                }
+                seen_armour = true;
+                let pairs = comp_get(&comps, COMP_ENCHANTMENTS)
+                    .and_then(loot_enchantment_pairs)
+                    .map(|(pairs, _)| pairs)
+                    .unwrap_or_default();
+                assert_eq!(
+                    pairs.len(),
+                    3,
+                    "trial_chamber {} carries the whole set_enchantments map: {pairs:?}",
+                    item.item
+                );
+            }
+        }
+        assert!(seen_armour, "trial_chamber armour must roll across 128 seeds");
+    }
+
+    #[test]
+    fn materializer_rejects_unsupported_and_malformed_components() {
+        let unsupported = component(loot("minecraft:stick", 1), "minecraft:bees", "[]");
+        assert_eq!(
+            loot_item_to_stack(&unsupported, None),
+            Err(LootMaterializeError::UnsupportedComponent("minecraft:bees".to_string()))
+        );
+        let malformed = component(loot("minecraft:stick", 1), "minecraft:custom_name", "not json");
+        assert!(matches!(
+            loot_item_to_stack(&malformed, None),
+            Err(LootMaterializeError::MalformedComponent { .. })
+        ));
+        let bad_cap = component(loot("minecraft:stick", 1), "minecraft:max_stack_size", "0");
+        assert!(matches!(
+            loot_item_to_stack(&bad_cap, None),
+            Err(LootMaterializeError::MalformedComponent { .. })
+        ));
+    }
 }
 
 fn loot_json_next_int(rng: &mut crate::generation_math::Lcg, min: i32, max: i32) -> i32 {
@@ -5363,7 +6550,9 @@ fn loot_json_split(
     let mut keep = Vec::new();
     let mut splitable = Vec::new();
     for item in items {
-        if item.1 <= 1 {
+        if item.1 == 0 {
+            continue;
+        } else if item.1 == 1 {
             keep.push(item);
         } else {
             splitable.push(item);
@@ -5441,21 +6630,7 @@ pub(crate) fn roll_loot_table_stacks(
     let Some(table) = crate::chest_loot::jparse(table_json.as_bytes()) else {
         return Vec::new();
     };
-    let tag_items = |tag: &str| loot_json_tag_items(tag, 0);
-    let smelt = |item: &str| {
-        name_to_item(item)
-            .and_then(smelt_result)
-            .and_then(item_to_name)
-    };
-    let max_damage = |item: &str| {
-        i32::try_from(item_max_durability(item.trim_start_matches("minecraft:")).unwrap_or(0))
-            .unwrap_or(0)
-    };
-    let resolvers = crate::chest_loot::LootResolvers {
-        tags: &tag_items,
-        smelt: &smelt,
-        max_damage: &max_damage,
-    };
+    let resolvers = crate::chest_loot::builtin_loot_resolvers();
     let seed = if seed == 0 { world_rng::next_u64() as i64 } else { seed };
     let mut rng = crate::generation_math::Lcg::new(crate::chest_loot::catalogue_rng_seed(seed));
     let items = crate::chest_loot::evaluate_loot_table(
@@ -5466,7 +6641,7 @@ pub(crate) fn roll_loot_table_stacks(
     );
     let mut stacks = Vec::new();
     for item in items.iter() {
-        if let Some(stack) = loot_json_stack(item, None) {
+        if let Some(stack) = loot_item_to_stack_logged(item, None) {
             stacks.push(stack);
         }
     }
@@ -5500,27 +6675,16 @@ fn unpack_loot_table_json_at(
     let Some(table) = crate::chest_loot::jparse(table_json.as_bytes()) else {
         return out;
     };
-    let tag_items = |tag: &str| loot_json_tag_items(tag, 0);
-    let smelt = |item: &str| {
-        name_to_item(item)
-            .and_then(smelt_result)
-            .and_then(item_to_name)
-    };
-    let max_damage = |item: &str| {
-        i32::try_from(item_max_durability(item.trim_start_matches("minecraft:")).unwrap_or(0))
-            .unwrap_or(0)
-    };
-    let resolvers = crate::chest_loot::LootResolvers {
-        tags: &tag_items,
-        smelt: &smelt,
-        max_damage: &max_damage,
-    };
+    let resolvers = crate::chest_loot::builtin_loot_resolvers();
     let seed = if seed == 0 {
         world_rng::next_u64() as i64
     } else {
         seed
     };
-    let mut rng = crate::generation_math::Lcg::new(crate::chest_loot::catalogue_rng_seed(seed));
+    // `RandomizableContainer.unpackLootTable` seeds `RandomSource` directly.
+    // Avalanching the stored loot seed would decorrelate adjacent seeds, but it
+    // would no longer reproduce vanilla's pinned container contents.
+    let mut rng = crate::generation_math::Lcg::new(seed as u64);
     let items = crate::chest_loot::evaluate_loot_table(
         &table,
         &crate::chest_loot::LootContext::default(),
@@ -5561,7 +6725,7 @@ fn unpack_loot_table_json_at(
             );
             comps
         });
-        if let Some(stack) = loot_json_stack(item, map_components.as_ref()) {
+        if let Some(stack) = loot_item_to_stack_logged(item, map_components.as_ref()) {
             stacks.push(stack);
         }
     }
@@ -9985,18 +11149,47 @@ fn live_block_entity_time() -> i64 {
     (TICK_IDX.load(Ordering::Relaxed) * u64::from(GAME_TICKS_PER_TICK)) as i64
 }
 
+/// Roll a block entity's `LootTable` (brushable, vault, trial-spawner eject)
+/// through the generic vanilla evaluator and materialize each stack through the
+/// shared component-aware converter.
+///
+/// This used to read the bounded `loot_tables()` pool model, which drops entry
+/// weights, nested `loot_table` entries and every component function — a vault
+/// reward therefore lost its enchantment/potion patches and a nested reward
+/// pool never expanded. The evaluator above answers both.
+///
+/// Unresolved debt: vanilla also passes `ORIGIN` and `THIS_ENTITY` (the
+/// interacting player) here; this producer has no position/entity seam yet, so
+/// predicates that read those params fail closed instead of guessing.
 fn live_block_entity_loot(table: &ResourceLocation, seed: i64) -> Vec<BlockEntityItem> {
-    loot_tables()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&table.to_string())
-        .map(|pools| {
-            roll_loot_seeded(pools, seed)
-                .iter()
-                .filter_map(BlockEntityItem::from_stack)
-                .collect()
+    let id = table.to_string();
+    let mut rng = crate::generation_math::Lcg::new(seed as u64);
+    let Some(items) = crate::chest_loot::evaluate_loot_table_by_id(
+        &id,
+        &crate::chest_loot::LootContext::default(),
+        &mut rng,
+    ) else {
+        crate::chest_loot::note_unmounted_loot_table("block entity", &id);
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let stack = loot_item_to_stack_logged(item, None)?;
+            let converted = BlockEntityItem::from_stack(&stack);
+            if converted.is_none() {
+                // The block-entity item codec is narrower than the item codec, so
+                // this is a real loss. Name it instead of dropping the reward
+                // silently; shrinking the gap means widening that codec, not
+                // reshaping the roll.
+                eprintln!(
+                    "[loot-materialize] {}: block-entity item codec rejected the rolled stack",
+                    item.item
+                );
+            }
+            converted
         })
-        .unwrap_or_default()
+        .collect()
 }
 
 fn emit_block_entity_item((dim, x, y, z): DimBlockPos, item: BlockEntityItem) {
@@ -16552,83 +17745,29 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             let mut fb = bobbers().lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ix) = fb.iter().position(|b| b.owner == me.eid) {
                 let b = fb.remove(ix);
+                let reeled = b.bit;
+                let open_water = b.open_water;
+                // The catch roll reads the loot/tag/enchantment registries; never
+                // hold the bobber list across those locks.
+                drop(fb);
                 broadcast_seen_destroy(b.eid);
-                if b.bit {
+                if reeled {
                     // catch!
-                    // datapack gameplay/fishing table wins; fallback raw fish
-                    let table: Option<Vec<LootPool>> = loot_tables()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get("minecraft:gameplay/fishing")
-                        .map(|p| {
-                            p.iter()
-                                .map(|pl| LootPool {
-                                    rolls: pl.rolls,
-                                    chance: pl.chance,
-                                    funcs: pl.funcs.clone(),
-                                    entries: pl
-                                        .entries
-                                        .iter()
-                                        .map(|e| LootEntry {
-                                            item: e.item,
-                                            min: e.min,
-                                            max: e.max,
-                                            funcs: e.funcs.clone(),
-                                        })
-                                        .collect(),
-                                })
-                                .collect()
-                        });
-                    // Luck of the Sea: `apply_fishing_enchants` parked this
-                    // bobber's re-weighted catch table under the owner's eid
-                    // (`treasure = 5 + 2*luck` encodes the level exactly), so
-                    // the reel reads that store; the enchant scan is the
-                    // fallback for a bobber the movement tick never visited.
-                    let luck = fishing_luck()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get(&me.eid)
-                        .map(|w| (w.treasure - FISHING_BASE_WEIGHTS.treasure) / 2)
-                        .unwrap_or_else(|| enchant_level(&used_stack.2, 20) as i32);
-                    let open_water = b.open_water;
-                    let context = crate::chest_loot::LootContext {
-                        luck: luck as f32,
-                        this_in_open_water: open_water,
-                        ..Default::default()
-                    };
-                    let built_in = crate::chest_loot::vanilla_loot_roll_with_context(
-                        "minecraft:gameplay/fishing",
-                        b.age as i64,
-                        &context,
-                    )
-                    .into_iter()
-                    .find_map(|entry| {
-                        let item = name_to_item(entry.item)?;
-                        let mut components = Vec::new();
-                        if let Some((name, level)) = entry.enchantment {
-                            if let Some(id) = enchant_id(name) {
-                                comp_set(
-                                    &mut components,
-                                    COMP_ENCHANTMENTS,
-                                    enchantments_data(&[(id, i64::from(level))], true),
-                                );
-                            }
-                        }
-                        Some((item, entry.count, components))
-                    });
-                    let catch = table.and_then(|p| roll_loot(&p).into_iter().next()).or(built_in);
-                    let Some((fish, fcnt, fcomps)) = catch else {
+                    let catch = fishing_catch(&used_stack, me.eid, open_water);
+                    if catch.is_empty() {
                         return;
-                    };
-                    let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
-                    let slot = (9..=44).find(|sl| !inv.contains_key(sl)).unwrap_or(9);
-                    inv.insert(slot, (fish, fcnt, fcomps.clone()));
-                    let mut p = vec![4u8];
-                    write_varint(&mut p, 0);
-                    p.extend_from_slice(&slot.to_be_bytes());
-                    p.extend_from_slice(&slot_wire(&(fish, fcnt, fcomps)));
-                    let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x15, p);
-                    drop(inv);
+                    }
+                    for (fish, fcnt, fcomps) in catch {
+                        let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                        let slot = (9..=44).find(|sl| !inv.contains_key(sl)).unwrap_or(9);
+                        inv.insert(slot, (fish, fcnt, fcomps.clone()));
+                        let mut p = vec![4u8];
+                        write_varint(&mut p, 0);
+                        p.extend_from_slice(&slot.to_be_bytes());
+                        p.extend_from_slice(&slot_wire(&(fish, fcnt, fcomps)));
+                        let _ =
+                            send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x15, p);
+                    }
                     let xp = (world_rng::next_u64() % 6 + 1) as i32;
                     let _ = send_player_xp(me, |xp_state| {
                         let _ = add_player_xp_points(xp_state, xp);
@@ -24630,6 +25769,9 @@ mod surv2_trials_furnaces_potions_tests {
     #[test]
     fn menus_and_items_live_item_use_uses_exact_hand_potions_shield_milk_and_vehicles() {
         let _guard = world_guard();
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
         let (client, _rx) = client_pair();
         let client = Arc::new(client);
         let bread = name_to_item("bread").unwrap();
@@ -25387,13 +26529,14 @@ mod vanilla_1211_parity_tests {
     #[test]
     fn vanilla_1211_furnace_unlit_with_both_slots_filled_resets_the_cook() {
         let _guard = world_guard();
-        let stone = name_to_item("stone").unwrap();
+        let dirt = name_to_item("dirt").unwrap();
         let coal = name_to_item("coal").unwrap();
-        // The premise: nothing smelts stone, so the only reason this furnace cannot
-        // cook is the missing recipe, not a blocked output.
-        assert!(smelt_out(stone).is_none(), "stone must stay uncookable");
+        // The premise: nothing smelts dirt, so the only reason this furnace cannot
+        // cook is the missing recipe, not a blocked output. (Stone is cookable in
+        // vanilla - it smelts to smooth stone - so it cannot carry this premise.)
+        assert!(smelt_out(dirt).is_none(), "dirt must stay uncookable");
         let frames = drive_furnace(
-            probe_furnace((stone, 1, Vec::new()), (coal, 1, Vec::new()), (0, 0, Vec::new()), 0, 9),
+            probe_furnace((dirt, 1, Vec::new()), (coal, 1, Vec::new()), (0, 0, Vec::new()), 0, 9),
             1,
         );
         assert_eq!(frames[0].progress, 0, "an uncookable furnace resets, never decays");

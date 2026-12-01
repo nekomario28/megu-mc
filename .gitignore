@@ -120,3 +120,9 @@ Thumbs.db
 /tests/data/**/*_1211*
 /evidence/**/*unit.jsonl
 tools/palette_bench/target/
+
+# ---- server runtime state (test/live server runs in the repo root) ---------------------------
+banned-ips.json
+banned-players.json
+world_snapshot_generations/
+world_snapshot_manifest.bin

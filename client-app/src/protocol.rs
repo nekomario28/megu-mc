@@ -9,12 +9,17 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use megu_proto::channel_router::{
-    MAX_BULK_PAYLOAD_BYTES, MAX_CHANNEL_NAME_BYTES, MAX_REGISTERED_CHANNELS_PER_PEER,
-    decode_register_payload_lenient, validate_channel_name,
+    decode_register_payload_lenient, validate_channel_name, MAX_BULK_PAYLOAD_BYTES,
+    MAX_CHANNEL_NAME_BYTES, MAX_REGISTERED_CHANNELS_PER_PEER,
 };
 use megu_proto::{PacketDir, PacketPhase, ProtocolCodec, RecipeSyncMode};
 
-use crate::online_auth::{self, Aes128Cfb8, OnlineAuthOptions, SessionJoinClient};
+use crate::online_auth::{self, Aes128Cfb8, SessionJoinClient};
+
+// The protocol surface owns the wire-level auth options: live session setup
+// passes them through `connect`-family APIs, so the type is re-exported here
+// rather than making integration consumers reach into the auth module.
+pub use crate::online_auth::OnlineAuthOptions;
 use crate::render::ClientVfxHost;
 use crate::world::WorldAnimationHost;
 use megu_client_mesh::vfx_engine::Vfx1Packet;
@@ -5570,11 +5575,14 @@ pub fn resource_pack_url_allowed(url: &str) -> bool {
     if url.is_empty() || url.len() > 4096 {
         return false;
     }
-    if !url.bytes().all(|b| !b.is_ascii_control() && !b.is_ascii_whitespace()) {
+    if !url
+        .bytes()
+        .all(|b| !b.is_ascii_control() && !b.is_ascii_whitespace())
+    {
         return false;
     }
-    let Some(after_scheme) = strip_url_scheme(url, "https://")
-        .or_else(|| strip_url_scheme(url, "http://"))
+    let Some(after_scheme) =
+        strip_url_scheme(url, "https://").or_else(|| strip_url_scheme(url, "http://"))
     else {
         return false;
     };
@@ -6942,8 +6950,7 @@ impl ProtocolClient {
         view_distance: i8,
         options: &ClientInformationOptions,
     ) -> Result<(), String> {
-        let payload =
-            build_client_information(view_distance, self.codec.capabilities(), options);
+        let payload = build_client_information(view_distance, self.codec.capabilities(), options);
         self.send_named(PacketPhase::Play, "client_information", &payload)
     }
 
@@ -7331,8 +7338,7 @@ impl ProtocolClient {
                 let _reduced_debug = r.read_bool()?;
                 let show_death_screen = r.read_bool()?;
                 let _limited_crafting = r.read_bool()?;
-                let (dim_type_id, dim_name, game_mode, is_flat) =
-                    self.parse_spawn_info(&mut r)?;
+                let (dim_type_id, dim_name, game_mode, is_flat) = self.parse_spawn_info(&mut r)?;
                 self.is_flat = is_flat;
                 if self.wire_26x() {
                     let _online_mode = r.read_bool()?;
@@ -7350,8 +7356,7 @@ impl ProtocolClient {
             }
             Some("respawn") => {
                 let mut r = WireReader::new(body);
-                let (dim_type_id, dim_name, game_mode, is_flat) =
-                    self.parse_spawn_info(&mut r)?;
+                let (dim_type_id, dim_name, game_mode, is_flat) = self.parse_spawn_info(&mut r)?;
                 self.is_flat = is_flat;
                 let _data_kept = r.read_u8()?;
                 let dimension = self.resolve_dimension(dim_type_id, dim_name);
@@ -8812,7 +8817,7 @@ mod tests {
             b.push(u8::from(flat)); // is_flat
             b.push(0); // has_death_location
             write_varint(&mut b, 0); // portal cooldown
-            // relative_movement_flags = false → no sea_level
+                                     // relative_movement_flags = false → no sea_level
             b
         }
         for flat in [true, false] {

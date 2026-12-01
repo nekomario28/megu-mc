@@ -18,6 +18,7 @@ struct BlockInspectorHudCache {
     list: UiDrawList,
 }
 
+use crate::world_facts;
 use megu_client::audio_out::AudioCmd;
 use megu_client::audio_qol::{
     check_tool_durability_warning, ToolDurability, ZoomState, DEFAULT_ZOOM_SMOOTHING_RATE,
@@ -40,9 +41,8 @@ use megu_client::settings::{
 };
 use megu_client::spatial_audio::{AcousticEnvironment, SpatialAudioPreset, TerrainEchoProbe};
 use megu_client::visual_facts;
-use megu_client::world::{TrackedBlockEntity, TrackedEntity, protocol_767_entity_name};
-use megu_client::zsh_command_bar::{ZshCommandBar, is_allowed_chat_character};
-use megu_client_mesh::{entity_passes_render_gate, ChunkUploadBudget};
+use megu_client::world::{protocol_767_entity_name, TrackedBlockEntity, TrackedEntity};
+use megu_client::zsh_command_bar::{is_allowed_chat_character, ZshCommandBar};
 use megu_client_mesh::ber_instancing::{
     beacon_beam_yaw, build_extended_ber_mesh, classify_vanilla_ber_extended,
     default_extended_ber_state, BeamSection, BerBellMount, BerChestKind, BerDyeColor,
@@ -139,26 +139,21 @@ use crate::entity_appearance::{
 use crate::entity_fx_pass::{EntityFxLitGeometry, EntityFxLitLane};
 use crate::held_item_model::HeldItemModelIndex;
 use crate::item_visuals_3d::{
-    BLOCK_THIRD_PERSON_RIGHT_HAND, SpriteRgba, builtin_entity_mesh, build_winit_window_icon,
-    discover_official_builtin_packs, merged_end_credits_lines,
-    upgrade_item_icon_atlas_with_3d_block_faces,
-};
-use crate::viewmodel_pass::{
-    ArmModel, HandArm, HandTransform, HandTransformChain, HandTransformOp,
-    third_person_held_item_chain, viewmodel_transform_chain_with,
+    build_winit_window_icon, builtin_entity_mesh, discover_official_builtin_packs,
+    merged_end_credits_lines, upgrade_item_icon_atlas_with_3d_block_faces, SpriteRgba,
+    BLOCK_THIRD_PERSON_RIGHT_HAND,
 };
 use crate::live_session::{
-    CLOUD_SUBWORLD_ID, CloudDeckMode, ClientInformationOptions, CrosshairPick,
-    EntityContactShadowQuad, EntityShadowQuad, LiveSession,
-    LiveStatusEffectView, PlayerMovement, PlayerPose, RenderFramePose, SessionPaths,
-    SessionStatus, jar_version_ids,
+    jar_version_ids, ClientInformationOptions, CloudDeckMode, CrosshairPick,
+    EntityContactShadowQuad, EntityShadowQuad, LiveSession, LiveStatusEffectView, PlayerMovement,
+    PlayerPose, RenderFramePose, SessionPaths, SessionStatus, CLOUD_SUBWORLD_ID,
 };
 use crate::panorama_pass::vanilla_panorama_angles;
 use crate::renderer::{
-    FirstPersonUseKind, FirstPersonViewmodel, GpuRenderer, ITEM_FRAME_GLOW_MAP_LIGHT,
+    build_portal_camera_uniforms, item_frame_map_light, item_frame_map_pose, one_handed_map_pose,
+    request_gpu_device, two_handed_map_pose, FirstPersonUseKind, FirstPersonViewmodel, GpuRenderer,
     LiveMapStageRequest, LiveMapSurfaceKind, MapPoseOp, SeamlessPortalPassConfig,
-    build_portal_camera_uniforms, item_frame_map_light, item_frame_map_pose,
-    one_handed_map_pose, request_gpu_device, two_handed_map_pose,
+    ITEM_FRAME_GLOW_MAP_LIGHT,
 };
 use crate::subworld_sync::SubWorldHelmCmd;
 use crate::title_branding::{
@@ -167,6 +162,7 @@ use crate::title_branding::{
 use crate::vanilla_official_extras::{default_skin_for_uuid, VanillaOfficialExtras};
 use crate::viewmodel_pass::{
     third_person_held_item_chain, viewmodel_transform_chain_with, ArmModel, HandArm, HandTransform,
+    HandTransformChain, HandTransformOp,
 };
 use crate::{
     build_demo_scene, detect_display_server_kind, fingerprint_draw_list, preferred_alpha_mode,
@@ -3745,17 +3741,10 @@ impl GpuApp {
         ) else {
             return;
         };
-        // The world-facts artifact sits beside the graphics-facts one in the
-        // host assets directory; installing here gives the game-dir copy the
-        // same precedence the repository `assets/` root gets by default.
-        if let Some(dir) = self
-            .session_paths
-            .assets_dir
-            .as_ref()
-            .filter(|path| path.is_dir())
-        {
-            world_facts::install_from_assets_dir(dir);
-        }
+        // `world_facts` was installed by
+        // `VanillaRuntimeAssets::load_runtime_assets` before this runtime's
+        // entity atlas was built, whose `load_entity_atlas` is the first
+        // consumer of `entity_default_textures`.
         self.entity_appearance = Some(RuntimeEntityAppearanceAtlas::new_with_atlas_extras(
             &runtime.entity_atlas,
             extras,
@@ -18731,287 +18720,6 @@ pub fn run(config: GpuCliConfig) -> Result<(), String> {
     }
 }
 
-/// Cached reader for `assets/vanilla_world_facts_1211.json` — the Wave-3
-/// extractor's jar-derived biome visuals and mob-variant registries.
-///
-/// This is deliberately a sibling of `megu_client::visual_facts` rather than
-/// an extension of it: that module owns `vanilla_graphics_facts_1211.json`
-/// (extractor version 4, its own schema and pin), while this artifact is a
-/// different document (`format`/`extractor_version` 1, `biome_visuals` +
-/// `mob_variants`). Both pin the same 1.21.1 client jar.
-mod world_facts {
-    use std::collections::BTreeMap;
-    use std::path::{Path, PathBuf};
-    use std::sync::OnceLock;
-
-    use megu_core::json::{parse_json_with_limits, JsonLimits, JsonValue};
-
-    /// Artifact file name, inside the host's `assets/` directory.
-    pub const ARTIFACT: &str = "vanilla_world_facts_1211.json";
-    const ARTIFACT_RELATIVE: &str = "assets/vanilla_world_facts_1211.json";
-    const FORMAT: u64 = 1;
-    const EXTRACTOR_VERSION: u64 = 1;
-    const MINECRAFT: &str = "1.21.1";
-    /// The pinned 1.21.1 client jar `tools/vanilla_world_facts.py` and
-    /// `tools/vanilla_graphics_facts.py` both extract from.
-    const JAR_SHA1: &str = "30c73b1c5da787909b2f73340419fdf13b9def88";
-    const MAX_BYTES: usize = 16 * 1024 * 1024;
-
-    /// `biome_visuals` colour triple for one biome registry id: the
-    /// `SpecialEffects` sky/fog/water-fog colours `ClientLevel.getSkyColor`
-    /// and `FogRenderer.setupColor` read, as `0xRRGGBB`.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct BiomeSkyFog {
-        pub sky: u32,
-        pub fog: u32,
-        pub water_fog: u32,
-    }
-
-    #[derive(Clone, Debug)]
-    struct BiomeVisual {
-        sky: u32,
-        fog: u32,
-        water_fog: u32,
-    }
-
-    #[derive(Clone, Debug)]
-    struct MobVariantEntry {
-        /// The id the wire carries: the `ordinal` for enum kinds and the
-        /// array index for `kind: registry` entries (which carry no
-        /// `ordinal` field). Rabbit's `EVIL` constant is the one exception —
-        /// `cfy$g` serializes it as `bipush 99` outside the `0..=6` run.
-        wire_id: i32,
-        /// `minecraft:`-stripped asset id, e.g. `pale`, `british_shorthair`.
-        name: String,
-    }
-
-    #[derive(Debug)]
-    pub struct WorldFacts {
-        biome_visuals: Vec<BiomeVisual>,
-        mob_variants: BTreeMap<String, Vec<MobVariantEntry>>,
-    }
-
-    impl WorldFacts {
-        /// Parse and validate one artifact file. Exposed for tests; runtime
-        /// consumers go through [`active`]/[`install_from_assets_dir`].
-        pub(crate) fn load(path: &Path) -> Result<Self, String> {
-            let bytes =
-                std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-            if bytes.len() > MAX_BYTES {
-                return Err(format!(
-                    "{}: artifact exceeds {MAX_BYTES} bytes",
-                    path.display()
-                ));
-            }
-            let text = std::str::from_utf8(&bytes)
-                .map_err(|error| format!("{}: {error}", path.display()))?;
-            let doc = parse_json_with_limits(text, JsonLimits::default(), true)
-                .map_err(|error| format!("{}: {error}", path.display()))?;
-            Self::from_json(&doc).map_err(|error| format!("{}: {error}", path.display()))
-        }
-
-        fn from_json(doc: &JsonValue) -> Result<Self, String> {
-            let format = doc.get("format").and_then(JsonValue::as_u64).unwrap_or(0);
-            if format != FORMAT {
-                return Err(format!("unsupported format {format}"));
-            }
-            let extractor = doc
-                .get("extractor_version")
-                .and_then(JsonValue::as_u64)
-                .unwrap_or(0);
-            if !(EXTRACTOR_VERSION..=2).contains(&extractor) {
-                return Err(format!("unsupported extractor_version {extractor}"));
-            }
-            if doc.get_str("minecraft") != Some(MINECRAFT) {
-                return Err("artifact is not for minecraft 1.21.1".to_owned());
-            }
-            if doc.get_str("jar_sha1") != Some(JAR_SHA1) {
-                return Err("artifact was not extracted from the pinned 1.21.1 jar".to_owned());
-            }
-            let mut biome_visuals = Vec::new();
-            let entries = doc
-                .get("biome_visuals")
-                .and_then(|section| section.get("entries"))
-                .and_then(JsonValue::as_object)
-                .ok_or("biome_visuals.entries is not an object")?;
-            for (_name, value) in entries {
-                let color = |key: &str| -> Result<u32, String> {
-                    let raw = value
-                        .get(key)
-                        .and_then(JsonValue::as_i64)
-                        .ok_or_else(|| format!("biome entry missing {key}"))?;
-                    u32::try_from(raw).map_err(|_| format!("biome {key} out of range"))
-                };
-                biome_visuals.push(BiomeVisual {
-                    sky: color("sky_color")?,
-                    fog: color("fog_color")?,
-                    water_fog: color("water_fog_color")?,
-                });
-            }
-            let mut mob_variants = BTreeMap::new();
-            let variants = doc
-                .get("mob_variants")
-                .and_then(JsonValue::as_object)
-                .ok_or("mob_variants is not an object")?;
-            for (kind, section) in variants {
-                let Some(list) = section.get("entries").and_then(JsonValue::as_array) else {
-                    continue;
-                };
-                let entries = list
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, entry)| {
-                        let name = entry
-                            .get_str("id")?
-                            .trim_start_matches("minecraft:")
-                            .to_owned();
-                        let constant = entry.get_str("constant").unwrap_or("").to_owned();
-                        // `cfy$g.EVIL` serializes as wire id 99
-                        // (`bipush 99`), outside its `0..=6` ordinal run —
-                        // the one variant whose wire id is not its ordinal.
-                        let ordinal = if kind.as_str() == "rabbit" && constant == "EVIL" {
-                            99
-                        } else {
-                            entry
-                                .get("ordinal")
-                                .and_then(JsonValue::as_i64)
-                                .map_or(index as i64, |ordinal| ordinal)
-                                .clamp(i32::MIN as i64, i32::MAX as i64)
-                                as i32
-                        };
-                        Some(MobVariantEntry {
-                            wire_id: ordinal,
-                            name,
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                mob_variants.insert(kind.clone(), entries);
-            }
-            Ok(Self {
-                biome_visuals,
-                mob_variants,
-            })
-        }
-
-        /// `biome_visuals` colours for one biome registry id. The extractor
-        /// emits `entries` in datapack path order, which for the 64 built-in
-        /// 1.21.1 biomes is the alphabetical registry order the chunk biome
-        /// palette ids index — verified against `VANILLA_BIOME_CLIMATES`'s
-        /// pinned positions (`end_midlands` = 18, `the_void` = 56).
-        pub fn biome_sky_fog(&self, biome_id: u32) -> Option<BiomeSkyFog> {
-            let entry = self.biome_visuals.get(usize::try_from(biome_id).ok()?)?;
-            Some(BiomeSkyFog {
-                sky: entry.sky,
-                fog: entry.fog,
-                water_fog: entry.water_fog,
-            })
-        }
-
-        /// Serialized mob-variant name for one wire id, from the artifact's
-        /// `mob_variants` registration order. `kind` is the registry key
-        /// (`wolf`, `cat`, `frog`, `fox`, `rabbit`, `axolotl`, `parrot`,
-        /// `horse`, `boat`). Enum kinds wire their ordinal; `kind: registry`
-        /// kinds (wolf, cat, frog) wire the registry id, which is the same
-        /// index here. Rabbit's `EVIL` constant carries wire id `99`
-        /// (`cfy$g` `bipush 99`) — outside the `0..=6` ordinal run — which
-        /// the loader records as that entry's `wire_id`.
-        pub fn mob_variant_name(&self, kind: &str, wire_id: i32) -> Option<&str> {
-            let entries = self.mob_variants.get(kind)?;
-            entries
-                .iter()
-                .find(|entry| entry.wire_id == wire_id)
-                .map(|entry| entry.name.as_str())
-        }
-    }
-
-    /// A process-wide cache slot: either the validated facts or the
-    /// already-reported reason the artifact is absent (the reason is
-    /// surfaced once through [`report`], so the slot itself stays a marker).
-    enum Slot {
-        Loaded(&'static WorldFacts),
-        Missing,
-    }
-
-    static ACTIVE: OnceLock<Slot> = OnceLock::new();
-
-    /// Install the facts from one host assets directory, or return the ones
-    /// already installed. `assets_dir` holds the artifact (the repository
-    /// `assets/`, `<game dir>/assets`, or a test fixture directory).
-    pub fn install_from_assets_dir(assets_dir: &Path) -> Option<&'static WorldFacts> {
-        match install(&[assets_dir.join(ARTIFACT)]) {
-            Slot::Loaded(facts) => Some(facts),
-            Slot::Missing => None,
-        }
-    }
-
-    /// The process-wide facts, loaded from the standard asset roots on first
-    /// use. One of those roots is the directory the graphics-facts artifact
-    /// resolved from, so a `<game dir>/assets` install found by
-    /// `visual_facts::install_from_assets_dir` is searched here too.
-    pub fn active() -> Option<&'static WorldFacts> {
-        match install(&[]) {
-            Slot::Loaded(facts) => Some(facts),
-            Slot::Missing => None,
-        }
-    }
-
-    fn install(extra: &[PathBuf]) -> &'static Slot {
-        ACTIVE.get_or_init(|| {
-            let mut candidates: Vec<PathBuf> = extra.to_vec();
-            candidates.extend(default_candidates());
-            let mut searched: Vec<String> = Vec::new();
-            for candidate in candidates {
-                searched.push(candidate.display().to_string());
-                if !candidate.is_file() {
-                    continue;
-                }
-                return match WorldFacts::load(&candidate) {
-                    Ok(facts) => Slot::Loaded(Box::leak(Box::new(facts))),
-                    Err(error) => {
-                        let reason = format!("{}: {error}", candidate.display());
-                        report(&reason);
-                        Slot::Missing
-                    }
-                };
-            }
-            let reason = format!(
-                "{ARTIFACT_RELATIVE} not found (searched {}); biome sky/fog and \
-                 mob-variant facts are unavailable until it is generated",
-                searched.join(", ")
-            );
-            report(&reason);
-            Slot::Missing
-        })
-    }
-
-    fn default_candidates() -> Vec<PathBuf> {
-        let mut paths = vec![
-            PathBuf::from(ARTIFACT_RELATIVE),
-            PathBuf::from(format!("../{ARTIFACT_RELATIVE}")),
-        ];
-        // The graphics-facts artifact and this one are generated into the
-        // same assets directory; when `visual_facts` already resolved its
-        // path (typically `<game dir>/assets`), look beside it.
-        if let Some(source) = megu_client::visual_facts::active_source() {
-            if let Some(dir) = source.path.parent() {
-                paths.push(dir.join(ARTIFACT));
-            }
-        }
-        if let Ok(exe) = std::env::current_exe() {
-            for ancestor in exe.ancestors().skip(1).take(4) {
-                paths.push(ancestor.join(ARTIFACT_RELATIVE));
-            }
-        }
-        paths
-    }
-
-    /// One line, once per process: a missing artifact is a defect, not a
-    /// variant.
-    fn report(reason: &str) {
-        eprintln!("megu-client: world facts: {reason}");
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -19184,6 +18892,56 @@ mod tests {
             Some("iron")
         );
         assert_eq!(horse_armor_material("minecraft:diamond_chestplate"), None);
+    }
+
+    /// `entity_default_textures` and `entity_shadow_radii` are loaded from the
+    /// same artifact. The reader must distinguish a fixed sheet from the
+    /// ordered candidates of a stateful renderer (`arrow`) and from a purely
+    /// state-driven one (`player`), downgrade the `rabbit` row its
+    /// `mob_variants` contradicts, and carry the constructor-chain shadow
+    /// radius (`giant` = `0.5F * 6.0F`).
+    #[test]
+    fn entity_texture_and_shadow_facts_come_from_the_artifact() {
+        use crate::world_facts::EntityDefaultTexture;
+        let facts = world_facts_test();
+        assert!(facts.has_entity_facts());
+        assert_eq!(
+            facts.entity_default_texture("minecraft:allay"),
+            Some(EntityDefaultTexture::Constant("entity/allay/allay"))
+        );
+        assert_eq!(
+            facts.entity_default_texture("armor_stand"),
+            Some(EntityDefaultTexture::Constant("entity/armorstand/wood"))
+        );
+        assert_eq!(
+            facts.entity_default_texture("player"),
+            Some(EntityDefaultTexture::StateDriven)
+        );
+        let Some(EntityDefaultTexture::Candidates(arrow)) = facts.entity_default_texture("arrow")
+        else {
+            panic!("arrow keeps its ordered getTextureLocation candidates");
+        };
+        assert_eq!(
+            arrow.iter().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "entity/projectiles/tipped_arrow",
+                "entity/projectiles/arrow"
+            ]
+        );
+        // `RabbitRenderer` branches on `Rabbit.Variant.EVIL`, and
+        // `mob_variants.rabbit` carries the seven variants, so the extractor's
+        // single inline `entity/rabbit/toast` sheet is not a default.
+        assert_eq!(
+            facts.entity_default_texture("rabbit"),
+            Some(EntityDefaultTexture::StateDriven)
+        );
+
+        assert_eq!(facts.entity_shadow_radius("zombie"), Some(0.5));
+        assert_eq!(facts.entity_shadow_radius("boat"), Some(0.8));
+        assert_eq!(facts.entity_shadow_radius("giant"), Some(3.0));
+        assert_eq!(facts.entity_shadow_radius("armor_stand"), Some(0.0));
+        assert_eq!(facts.entity_shadow_radius("minecraft:allay"), Some(0.4));
+        assert_eq!(facts.entity_shadow_radius("minecraft:not_an_entity"), None);
     }
 
     /// `biome_visuals` drives the camera `SpecialEffects` colours: swamp
@@ -19991,6 +19749,10 @@ mod tests {
         live.status = SessionStatus::Playing;
         let mut app = GpuApp::new(GpuCliConfig::default());
         app.attach_live(live);
+        // Attaching seeds the changed `client_information` tuple, which
+        // flushes one legitimate announce command — drain it so the
+        // assertions below observe only the action under test.
+        while rx.try_recv().is_ok() {}
 
         app.dispatch_input(WindowInputEvent::SelectHotbar(5));
         assert_eq!(app.ui.hud.selected_slot, 5);
@@ -20071,6 +19833,10 @@ mod tests {
         let mut app = GpuApp::new(GpuCliConfig::default());
         app.clipboard = SystemClipboard::in_memory();
         app.attach_live(live);
+        // Attaching seeds the changed `client_information` tuple, which
+        // flushes one legitimate announce command — drain it so the
+        // assertions below observe only the action under test.
+        while rx.try_recv().is_ok() {}
         app.dispatch_input(WindowInputEvent::DebugChord(
             DebugChordAction::ClipboardCommand("/tp @s 1 2 3".to_owned()),
         ));
@@ -21602,6 +21368,10 @@ mod tests {
         let mut live = LiveSession::with_channels(incoming, outgoing);
         live.status = SessionStatus::Playing;
         app.attach_live(live);
+        // Attaching seeds the changed `client_information` tuple, which
+        // flushes one legitimate announce command — drain it so the
+        // assertions below observe only the action under test.
+        while rx.try_recv().is_ok() {}
         app.ui.screen = Screen::InGameHud;
 
         let mut bar = ZshCommandBar::new();
@@ -21655,6 +21425,10 @@ mod tests {
         let mut live = LiveSession::with_channels(incoming, outgoing);
         live.status = SessionStatus::Playing;
         app.attach_live(live);
+        // Attaching seeds the changed `client_information` tuple, which
+        // flushes one legitimate announce command — drain it so the
+        // assertions below observe only the action under test.
+        while rx.try_recv().is_ok() {}
         app.ui.screen = Screen::InGameHud;
         app.ui.sign_editor = Some(SignEditorState::new((1, 64, 1), true, Default::default()));
 
@@ -21717,6 +21491,10 @@ mod tests {
         let mut live = LiveSession::with_channels(incoming, outgoing);
         live.status = SessionStatus::Playing;
         app.attach_live(live);
+        // Attaching seeds the changed `client_information` tuple, which
+        // flushes one legitimate announce command — drain it so the
+        // assertions below observe only the action under test.
+        while rx.try_recv().is_ok() {}
         app.ui.sign_editor = Some(SignEditorState::new((2, 64, 3), false, Default::default()));
         app.ui
             .sign_editor
@@ -22243,6 +22021,7 @@ mod tests {
         let armor_uv = [0.30, 0.30, 0.50, 0.50];
         let layers = EntityVisualLayers {
             base_uv: Some([0.0, 0.0, 0.5, 0.5]),
+            base_tint: None,
             overlays: vec![EntityOverlayLayer {
                 uv: armor_uv,
                 tint: [128.0 / 255.0; 3],

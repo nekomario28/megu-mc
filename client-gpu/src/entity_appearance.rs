@@ -2221,7 +2221,7 @@ mod tests {
             .find(|layer| layer.kind == EntityOverlayKind::TropicalFishPattern)
             .expect("the packed variant must stage the pattern layer");
         assert_eq!(
-            pattern.uv,
+            Some(pattern.uv),
             atlas.texture_uv("entity/fish/tropical_b_pattern_5.png")
         );
         assert_eq!(pattern.tint, dye_id_color(0).unwrap());

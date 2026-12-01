@@ -296,74 +296,13 @@ impl PiglinProvocation<'_> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PiglinBarterMetadata {
-    Plain,
-    SoulSpeed,
-    Potion(&'static str),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PiglinBarterLoot {
-    item: &'static str,
-    count: u8,
-    potion: Option<&'static str>,
-    soul_speed: Option<u8>,
-}
-
-// Minecraft 1.21.1's gameplay/piglin_bartering, in loot-pool order.
-// Each row is (item, weight, inclusive minimum and maximum count, metadata).
-const PIGLIN_BARTERING: &[(&str, u32, u8, u8, PiglinBarterMetadata)] = &{
-    use PiglinBarterMetadata::{Plain, Potion, SoulSpeed};
-    [
-        ("enchanted_book", 5, 1, 1, SoulSpeed),
-        ("iron_boots", 8, 1, 1, SoulSpeed),
-        ("potion", 8, 1, 1, Potion("fire_resistance")),
-        ("splash_potion", 8, 1, 1, Potion("fire_resistance")),
-        ("potion", 10, 1, 1, Potion("water")),
-        ("iron_nugget", 10, 10, 36, Plain),
-        ("ender_pearl", 10, 2, 4, Plain),
-        ("string", 20, 3, 9, Plain),
-        ("quartz", 20, 5, 12, Plain),
-        ("obsidian", 40, 1, 1, Plain),
-        ("crying_obsidian", 40, 1, 3, Plain),
-        ("fire_charge", 40, 1, 1, Plain),
-        ("leather", 40, 2, 4, Plain),
-        ("soul_sand", 40, 2, 8, Plain),
-        ("nether_brick", 40, 2, 8, Plain),
-        ("spectral_arrow", 40, 6, 12, Plain),
-        ("gravel", 40, 8, 16, Plain),
-        ("blackstone", 40, 8, 16, Plain),
-    ]
-};
-
-fn roll_piglin_barter(draw: &mut impl FnMut(u32) -> u32) -> PiglinBarterLoot {
-    let mut roll = draw(PIGLIN_BARTERING.iter().map(|entry| entry.1).sum());
-    for &(item, weight, min, max, metadata) in PIGLIN_BARTERING {
-        if roll >= weight {
-            roll -= weight;
-            continue;
-        }
-        return PiglinBarterLoot {
-            item,
-            count: if min == max {
-                min
-            } else {
-                min + draw(u32::from(max - min) + 1) as u8
-            },
-            potion: match metadata {
-                PiglinBarterMetadata::Potion(potion) => Some(potion),
-                _ => None,
-            },
-            soul_speed: (metadata == PiglinBarterMetadata::SoulSpeed).then(|| 1 + draw(3) as u8),
-        };
-    }
-    unreachable!("barter draw must be below the total pool weight")
-}
-
 #[derive(Debug, PartialEq, Eq)]
 enum PiglinEvent {
-    Barter { player: i32, loot: PiglinBarterLoot },
+    /// The offer's 119-tick admire timer elapsed. The barter *loot* is rolled by
+    /// the effect consumer (`PiglinAi` rolls
+    /// `minecraft:gameplay/piglin_bartering` at that point), so the behavior
+    /// layer carries no item table of its own.
+    Barter { player: i32 },
     ConvertToZombifiedPiglin,
 }
 
@@ -451,7 +390,7 @@ impl PiglinBehavior {
     fn tick(
         &mut self,
         dimension_piglin_safe: bool,
-        draw: &mut impl FnMut(u32) -> u32,
+        _draw: &mut impl FnMut(u32) -> u32,
     ) -> Option<PiglinEvent> {
         if self.conversion.tick(dimension_piglin_safe) {
             self.anger = None;
@@ -466,10 +405,7 @@ impl PiglinBehavior {
         }
         let (player, ticks) = self.barter?;
         self.barter = (ticks > 1).then_some((player, ticks - 1));
-        (ticks == 1).then(|| PiglinEvent::Barter {
-            player,
-            loot: roll_piglin_barter(draw),
-        })
+        (ticks == 1).then_some(PiglinEvent::Barter { player })
     }
 }
 
@@ -2066,7 +2002,6 @@ enum MobBehaviorEffect {
     WitherCageClear,
     PiglinBarter {
         player_eid: i32,
-        loot: PiglinBarterLoot,
     },
     DragonFlameBreath,
     DragonPerchAttack,
@@ -2317,9 +2252,8 @@ impl MobBehaviorState {
                     Some(PiglinEvent::ConvertToZombifiedPiglin) => {
                         Some(ConvertEntity { target_etype: 127 })
                     }
-                    Some(PiglinEvent::Barter { player, loot }) => Some(PiglinBarter {
+                    Some(PiglinEvent::Barter { player }) => Some(PiglinBarter {
                         player_eid: player,
-                        loot,
                     }),
                     None => None,
                 }
@@ -5436,7 +5370,7 @@ mod mob_behaviors_tests {
     }
 
     #[test]
-    fn dispatch_piglin_barter_preserves_the_potion_in_the_loot() {
+    fn dispatch_piglin_barter_emits_the_offer_only() {
         let mut state = MobBehaviorState::for_etype(78).unwrap();
         let mut ctx = dispatch_ctx();
         ctx.dim = DimId::Nether;
@@ -5448,17 +5382,12 @@ mod mob_behaviors_tests {
         for _ in 0..118 {
             assert!(state.step(&ctx).is_empty());
         }
+        // The behavior layer names the bartering player and nothing else: the
+        // loot is `minecraft:gameplay/piglin_bartering` rolled by the effect
+        // consumer, so no item/weight table lives up here.
         assert_eq!(
             state.step(&ctx),
-            [MobBehaviorEffect::PiglinBarter {
-                player_eid: 7,
-                loot: PiglinBarterLoot {
-                    item: "potion",
-                    count: 1,
-                    potion: Some("fire_resistance"),
-                    soul_speed: None,
-                },
-            }]
+            [MobBehaviorEffect::PiglinBarter { player_eid: 7 }]
         );
         assert!(state.step(&ctx).is_empty());
     }
@@ -5864,43 +5793,81 @@ mod mob_behaviors_tests {
         }
         assert_eq!(
             piglin.tick(true, &mut rolls([0, 2])),
-            Some(PiglinEvent::Barter {
-                player: 3,
-                loot: PiglinBarterLoot {
-                    item: "enchanted_book",
-                    count: 1,
-                    potion: None,
-                    soul_speed: Some(3)
-                },
-            })
+            Some(PiglinEvent::Barter { player: 3 })
         );
         assert_eq!(piglin.tick(true, &mut no_draw), None);
         assert!(piglin.offer(4, "gold_ingot"));
     }
 
+    /// The barter response is the mounted `gameplay/piglin_bartering` document,
+    /// materialized through the shared converter. This test drives the
+    /// production roll (`piglin_barter_stacks`) against an injected datapack
+    /// body, so it fails if the response ever goes back to a hardcoded table or
+    /// an ad-hoc component write: both the `set_potion` payload and the
+    /// `enchant_randomly` option live only in the table.
     #[test]
-    fn piglin_barter_pool_keeps_weights_ranges_and_item_components() {
-        let total: u32 = PIGLIN_BARTERING.iter().map(|entry| entry.1).sum();
-        assert_eq!(total, 459);
-        let mut start = 0;
-        for &(item, weight, min, max, metadata) in PIGLIN_BARTERING {
-            for (index, count_roll, count) in [
-                (start, 0, min),
-                (start + weight - 1, u32::from(max - min), max),
-            ] {
-                let loot = roll_piglin_barter(&mut rolls([index, count_roll]));
-                assert_eq!((loot.item, loot.count), (item, count));
-                match metadata {
-                    PiglinBarterMetadata::Plain => {
-                        assert_eq!((loot.potion, loot.soul_speed), (None, None))
-                    }
-                    PiglinBarterMetadata::SoulSpeed => assert_eq!(loot.soul_speed, Some(1)),
-                    PiglinBarterMetadata::Potion(potion) => assert_eq!(loot.potion, Some(potion)),
+    #[cfg(megu_vanilla_data)]
+    fn piglin_barter_response_rolls_the_mounted_table_and_materializes_components() {
+        
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
+        // Data-driven vanilla behaviour reads the dynamic registries; the
+        // harness never runs the boot scan, so mount the vanilla pack here.
+        crate::reload_datapacks(std::path::Path::new("datapacks"), None, false).expect("vanilla loads");
+        let _guard = crate::world_guard();
+        let etype = name_to_etype("piglin").expect("piglin");
+        let body = r##"{"pools":[
+            {"rolls":1.0,"entries":[
+                {"type":"minecraft:item","name":"minecraft:potion","weight":1,
+                 "functions":[{"function":"minecraft:set_potion","id":"minecraft:fire_resistance"}]},
+                {"type":"minecraft:item","name":"minecraft:book","weight":1,
+                 "functions":[{"function":"minecraft:enchant_randomly","options":"minecraft:soul_speed"}]}
+            ]}
+        ]}"##;
+        let key = "minecraft:gameplay/piglin_bartering".to_string();
+        let previous = crate::raw_loot_tables()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone(), body.to_string());
+        crate::CONTENT_REVISION.fetch_add(1, Ordering::Relaxed);
+        let mut saw_potion = false;
+        let mut saw_book = false;
+        for _ in 0..24 {
+            for stack in piglin_barter_stacks(etype) {
+                let name = item_to_name(stack.0).unwrap_or("");
+                if name == "potion" {
+                    assert!(
+                        comp_get(&stack.2, COMP_POTION_CONTENTS).is_some(),
+                        "the table's set_potion must reach the stack"
+                    );
+                    saw_potion = true;
+                }
+                if name == "enchanted_book" {
+                    assert!(
+                        comp_get(&stack.2, COMP_STORED_ENCHANTMENTS).is_some(),
+                        "the table's enchant_randomly must reach the book"
+                    );
+                    saw_book = true;
                 }
             }
-            start += weight;
         }
-        assert_eq!(roll_piglin_barter(&mut highest).count, 16);
+        crate::CONTENT_REVISION.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut tables = crate::raw_loot_tables()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match previous {
+                Some(restored) => {
+                    tables.insert(key, restored);
+                }
+                None => {
+                    tables.remove(&key);
+                }
+            }
+        }
+        crate::CONTENT_REVISION.fetch_add(1, Ordering::Relaxed);
+        assert!(saw_potion && saw_book, "both weighted entries must be reachable");
     }
 
     #[test]

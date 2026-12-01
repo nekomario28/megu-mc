@@ -2218,7 +2218,7 @@ fn spin_attack_step() {
                 && swept_max[1] >= my
                 && swept_min[2] <= mz + half
                 && swept_max[2] >= mz - half;
-            if !inside || !live_mob_hit_allowed(m, spinner.eid, BossHit::Other) {
+            if !inside || !live_mob_hit_allowed(m, spinner.eid, BossHit::Other, MobLootDirect::Attacker) {
                 continue;
             }
             let Some(accepted) = mob_melee_hurt_gate(m, TRIDENT_SPIN_DAMAGE) else {
@@ -2413,7 +2413,7 @@ fn wind_charge_strike_entity(
             .cloned()
     };
     if let Some(m) = victim {
-        if live_mob_hit_allowed(&m, thrower_eid, BossHit::WindCharge) {
+        if live_mob_hit_allowed(&m, thrower_eid, BossHit::WindCharge, MobLootDirect::Projectile) {
             if let Some(raw) = live_mod_entity_damage_pre(WIND_CHARGE_DIRECT_HIT_DAMAGE) {
                 if let Some(accepted) = mob_melee_hurt_gate(&m, raw) {
                     let accepted = live_wolf_armor_absorb(&m, "wind_charge", accepted);
@@ -2426,6 +2426,16 @@ fn wind_charge_strike_entity(
                     };
                     broadcast_seen(m.eid, |_c| (0x24, hurt_anim(m.eid)));
                     if hp <= 0.0 {
+                        // `WindCharge.onHitEntity` damages through
+                        // `level.damageSources().windCharge(this, thrower)`, so the
+                        // thrower is the killing source's attacker even though this
+                        // lane is the environmental death lane.
+                        let source = if thrower_eid > 0 {
+                            DamageSource::new("wind_charge").with_cause(thrower_eid)
+                        } else {
+                            DamageSource::new("wind_charge")
+                        };
+                        record_mob_loot_damage_source(m.eid, &source);
                         mob_env_die(m.eid, m.etype, mx, my, mz, *lk(&m.fire_ticks) > 0);
                     }
                 }
@@ -3284,23 +3294,61 @@ fn mob_xp(etype: i64) -> i16 {
         5
     }
 }
-// vanilla /kill applies void damage — the same loot+xp+cleanup path as
-// combat death, not a silent retain
-/// Shared post-death loot scatter: `mob_loot` gated on the mob-loot gamerule;
-/// `was_sheared` suppresses the sheared-mutton stack (player kills only).
-fn mob_death_drops(dim: DimId, etype: i64, pos: [f64; 3], burning: bool, was_sheared: bool) {
-    for (item, cnt, comps) in mob_loot(etype, burning)
-        .into_iter()
-        .filter(|st| !(was_sheared && st.0 == 202))
-        .filter(|_| GR_MOB_LOOT.load(Ordering::Relaxed) == 1)
-    {
+/// Shared post-death loot scatter: the entity's vanilla `entities/<mob>` table
+/// gated on the mob-loot gamerule. `facts` is the dying entity's snapshot (fire,
+/// age, sheared/wool colour, slime size, captaincy) taken *before*
+/// `remove_live_mob`, because that drops the per-eid registries vanilla reads
+/// `LootContextParams.THIS_ENTITY` from.
+fn mob_death_drops(
+    deid: i32,
+    dim: DimId,
+    etype: i64,
+    pos: [f64; 3],
+    facts: MobLootFacts,
+    credit: MobLootCredit,
+) {
+    if GR_MOB_LOOT.load(Ordering::Relaxed) != 1 {
+        // The roll is suppressed, but the per-eid hit record must not linger
+        // for the next mob that reuses this death lane.
+        lk(mob_loot_hits()).remove(&deid);
+        return;
+    }
+    for (item, cnt, comps) in mob_loot_roll(Some(deid), dim, etype, pos, facts, credit) {
         drop_spawn_scattered(dim, pos[0], pos[1], pos[2], item, cnt, comps, 0, None, None);
     }
 }
 
+/// The death lane for a killing `DamageSource` the caller owns: the recorded
+/// accepted hit (melee, arrow, trident, riptide) or typed blast record supplies
+/// `ATTACKING_ENTITY`, its weapon and the damage type, so Looting and attacker
+/// equipment apply exactly as vanilla's `dropFromLootTable` does.
 fn kill_mob(deid: i32, etype: i64, mx: f64, my: f64, mz: f64) {
+    kill_mob_with_credit(deid, etype, mx, my, mz, MobLootCredit::KillingHit);
+}
+
+/// The death lane for damage that names no attacking entity: `/kill`,
+/// `/execute kill`, `/damage`, conduit shocks and instant-damage magic. Vanilla
+/// builds that `LootContext` from `genericKill`/the effect's own source, which
+/// carries `LAST_DAMAGE_PLAYER` only through the 100-tick `lastHurtByPlayer`
+/// memory — never `ATTACKING_ENTITY` — so Looting and attacker equipment must
+/// not boost the drops.
+fn kill_mob_memory_credit(deid: i32, etype: i64, mx: f64, my: f64, mz: f64) {
+    kill_mob_with_credit(deid, etype, mx, my, mz, MobLootCredit::MemoryOnly);
+}
+
+fn kill_mob_with_credit(
+    deid: i32,
+    etype: i64,
+    mx: f64,
+    my: f64,
+    mz: f64,
+    credit: MobLootCredit,
+) {
     extinguish_mob_fire(deid);
+    let mut facts = mob_loot_facts(deid, false);
     let Some((mob, state)) = remove_live_mob(deid) else { return };
+    facts.burning = *lk(&mob.fire_ticks) > 0;
+    facts.size = mob_state_size(&state);
     // `EndCrystal.hurt`: an accepted hit detonates the crystal at power 6.0
     // (`Interaction.BLOCK`, no fire) before the entity is gone. Blast damage is
     // the one exception — the crystal's own `IS_EXPLOSION` exclusion keeps a
@@ -3315,11 +3363,9 @@ fn kill_mob(deid: i32, etype: i64, mx: f64, my: f64, mz: f64) {
             DamageSource::new("explosion"),
         ));
     }
-    let burning = *lk(&mob.fire_ticks) > 0;
     live_mob_death(&mob, state, [mx, my, mz]);
     broadcast_seen_destroy(deid);
-    let was_sheared = lk(sheared()).remove(&deid);
-    mob_death_drops(mob.dim, etype, [mx, my, mz], burning, was_sheared);
+    mob_death_drops(deid, mob.dim, etype, [mx, my, mz], facts, credit);
     xp_spawn_dim(mob.dim, mx, my, mz, mob_xp(etype));
     // spawn streams via interest_tick
 }
@@ -3328,42 +3374,21 @@ fn mob_env_die(deid: i32, etype: i64, mx: f64, my: f64, mz: f64, burning: bool) 
     extinguish_mob_fire(deid);
     // environmental death (suffocation/drowning/fall): drops but no XP —
     // vanilla only drops XP when recently hurt by a player
+    let mut facts = mob_loot_facts(deid, burning);
     let Some((mob, state)) = remove_live_mob(deid) else { return };
+    facts.size = mob_state_size(&state);
     live_mob_death(&mob, state, [mx, my, mz]);
     broadcast_seen_destroy(deid);
-    lk(sheared()).remove(&deid);
-    mob_death_drops(mob.dim, etype, [mx, my, mz], burning, false);
-}
-static LOOT_SEQ: AtomicU64 = AtomicU64::new(0);
-fn roll_loot(pools: &[LootPool]) -> Vec<Stack> {
-    let mut out: Vec<Stack> = Vec::new();
-    for pl in pools {
-        let h = LOOT_SEQ
-            .fetch_add(1, Ordering::Relaxed)
-            .wrapping_mul(6364136223846793005)
-            ^ TICK.load(Ordering::Relaxed);
-        if pl.chance < 1.0 && (h % 1000) as f32 / 1000.0 > pl.chance {
-            continue;
-        }
-        for r in 0..pl.rolls {
-            if pl.entries.is_empty() {
-                continue;
-            }
-            // Datapack pools may declare up to 64 rolls; the per-roll windows
-            // pass bit 63 at roll 8, and `r * 8` itself wraps a u8 at roll 32.
-            let e = &pl.entries
-                [(h.wrapping_shr(u32::from(r) * 8 + 3) as usize) % pl.entries.len()];
-            let span = (e.max - e.min + 1) as u64;
-            let cnt = e.min + (((h.wrapping_shr(u32::from(r) * 8 + 17)) % span.max(1)) as u8);
-            if cnt > 0 {
-                let mut st: Stack = (e.item, cnt, Vec::new());
-                apply_loot_funcs(&mut st, &pl.funcs);
-                apply_loot_funcs(&mut st, &e.funcs);
-                out.push(st);
-            }
-        }
-    }
-    out
+    // The environmental lane has no killing `DamageSource`, so only the
+    // `lastHurtByPlayer` memory (`killed_by_player`) is provable here.
+    mob_death_drops(
+        deid,
+        mob.dim,
+        etype,
+        [mx, my, mz],
+        facts,
+        MobLootCredit::MemoryOnly,
+    );
 }
 fn roll_loot_seeded(pools: &[LootPool], seed: i64) -> Vec<Stack> {
     let mut rng = crate::generation_math::Lcg::new(seed as u64);
@@ -3390,53 +3415,352 @@ fn roll_loot_seeded(pools: &[LootPool], seed: i64) -> Vec<Stack> {
     }
     out
 }
-fn cooked_drop(item: i64) -> Option<i64> {
-    for (r, c) in [
-        ("beef", "cooked_beef"),
-        ("chicken", "cooked_chicken"),
-        ("porkchop", "cooked_porkchop"),
-        ("mutton", "cooked_mutton"),
-        ("rabbit", "cooked_rabbit"),
-        ("cod", "cooked_cod"),
-        ("salmon", "cooked_salmon"),
-        ("potato", "baked_potato"),
-    ] {
-        if name_to_item(r) == Some(item) {
-            return name_to_item(c);
+/// What the loot roll needs from the dying entity that the live `Mob` record no
+/// longer carries once `remove_live_mob` has run: vanilla reads these off
+/// `LootContextParams.THIS_ENTITY` (`Entity.getFlags`, `Sheep.getColor`,
+/// `Slime.getSize`, `Raider.isCaptain`).
+#[derive(Clone, Copy, Debug, Default)]
+struct MobLootFacts {
+    burning: bool,
+    baby: bool,
+    sheared: bool,
+    /// Wool colour dye id — the `<colour>` segment of `entities/<mob>/<colour>`.
+    colour: u8,
+    /// `type_specific.size` for slime-like entities.
+    size: Option<i32>,
+    captain: bool,
+}
+
+fn mob_loot_facts(deid: i32, burning: bool) -> MobLootFacts {
+    MobLootFacts {
+        burning,
+        baby: is_baby(deid),
+        sheared: is_sheared(deid),
+        colour: sheep_wool_color(deid),
+        size: None,
+        captain: lk(live_raid_captains()).contains_key(&deid),
+    }
+}
+
+/// `Slime.getSize()` from the live behavior state; `None` for every other mob,
+/// which is what makes a `type_specific.size` predicate fail closed.
+fn mob_state_size(state: &Option<LiveMobState>) -> Option<i32> {
+    match state.as_ref().and_then(|state| state.behavior.as_ref()) {
+        Some(MobBehaviorState::Slime { behavior, .. }) => Some(behavior.size as i32),
+        _ => None,
+    }
+}
+
+/// The `LootContext` entity parameters one accepted hit leaves behind. Vanilla
+/// builds them from the *live* attacker at loot time: `Entity.dropFromLootTable`
+/// passes `damageSource.getEntity()` as `ATTACKING_ENTITY` and
+/// `getDirectEntity()` as `DIRECT_ATTACKING_ENTITY`, and
+/// `EnchantedCountIncreaseFunction`/`RandomChanceWithEnchantedBonus` ask the
+/// attacking entity for its enchantment level
+/// (`EnchantmentHelper.getEnchantmentLevel`, the max over its equipped
+/// stacks). This server rolls mob loot after the attacker's inventory may have
+/// moved on, so the equipment levels are copied at hit time.
+#[derive(Clone, Debug, Default)]
+struct MobLootHit {
+    attacker_type: Option<String>,
+    direct_attacker_type: Option<String>,
+    /// `entity_properties` equipment for `entity: "direct_attacker"`: the
+    /// direct entity's enchantment levels when it is a living entity, `None`
+    /// for a projectile/explosion direct entity. Carried per participant so an
+    /// arrow kill cannot cook meat off the shooter's Fire Aspect sword.
+    direct_attacker_equipment: Option<std::collections::BTreeMap<String, i32>>,
+    attacker_is_player: bool,
+    tool_item: Option<String>,
+    enchantments: std::collections::BTreeMap<String, i32>,
+    /// `DamageSource.getType()` resource name (`explosion`, `lightning_bolt`).
+    damage_type: Option<String>,
+    /// Whether the attacker fields came from a typed `DamageSource` that owns
+    /// the kill (the explosion and lightning lanes), rather than from an
+    /// accepted hit whose source may not be the one that killed the mob.
+    source_is_killing: bool,
+    /// `LivingEntity.getLuck()` of the killing player: `LootContext`'s `LUCK`
+    /// parameter, which scales pool `bonus_rolls` and entry `quality`. `0.0`
+    /// unless the killing source's entity is a player.
+    luck: f32,
+    tick: u64,
+}
+
+/// How much of a recorded hit a death roll may use. `DamageSource` owns
+/// `ATTACKING_ENTITY`; only a lane that knows the killing source may supply the
+/// attacker and its weapon. The environmental lane knows only the 100-tick
+/// `lastHurtByPlayer` memory, so it keeps `killed_by_player` and nothing else.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MobLootCredit {
+    /// The death came from the recorded accepted hit (`kill_mob`, the melee
+    /// death lane): attacker, weapon and damage type are that hit.
+    KillingHit,
+    /// The environmental lane: `killed_by_player` from the memory only, unless
+    /// a `DamageSource` record marked the context as the killing source.
+    /// `/kill`, `/damage`, conduit and instant-damage magic deaths all land
+    /// here: vanilla's `genericKill`/`magic` source names no attacking entity,
+    /// so Looting and attacker equipment must not apply.
+    MemoryOnly,
+}
+
+/// `DamageSource.getDirectEntity()` for one accepted hit. `EntityPredicate`
+/// evaluates `predicate.equipment` against that entity, and only a
+/// `LivingEntity` has equipment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MobLootDirect {
+    /// The direct entity is the attacker itself (melee, sweep, riptide spin):
+    /// the attacker's own equipment is the predicate input.
+    Attacker,
+    /// The direct entity is a projectile or blast entity (arrow, thrown
+    /// trident, wind charge, explosion): not a `LivingEntity`, so every
+    /// equipment predicate is false even though the shooter's mainhand carries
+    /// the enchantment.
+    Projectile,
+}
+
+/// `LivingEntity.lastHurtByPlayerMemoryTime`: vanilla forgets the killer after
+/// 100 ticks, so a mob that heals up and dies later drops no player loot.
+const MOB_LOOT_HIT_WINDOW_TICKS: u64 = 100;
+const MAX_MOB_LOOT_HITS: usize = 1024;
+
+fn mob_loot_hits() -> &'static Mutex<HashMap<i32, MobLootHit>> {
+    static HITS: OnceLock<Mutex<HashMap<i32, MobLootHit>>> = OnceLock::new();
+    HITS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Record or update one mob's last-hit context, keeping the map bounded: stale
+/// entries are evicted first, and only an all-fresh full map is cleared.
+fn remember_mob_loot_hit(deid: i32, update: impl FnOnce(&mut MobLootHit)) {
+    let now = TICK_IDX.load(Ordering::Relaxed);
+    let mut hits = lk(mob_loot_hits());
+    if hits.len() >= MAX_MOB_LOOT_HITS && !hits.contains_key(&deid) {
+        hits.retain(|_, hit| now.saturating_sub(hit.tick) <= MOB_LOOT_HIT_WINDOW_TICKS);
+        if hits.len() >= MAX_MOB_LOOT_HITS {
+            hits.clear();
         }
     }
-    None
+    let hit = hits.entry(deid).or_default();
+    update(hit);
+    hit.tick = now;
 }
-const MAX_MOB_LOOT_ATTACKER_TYPES: usize = 256;
-type MobLootAttackers = HashMap<i64, (i32, String, u64)>;
-static MOB_LOOT_ATTACKERS: OnceLock<Mutex<MobLootAttackers>> = OnceLock::new();
-fn mob_loot_attackers() -> &'static Mutex<MobLootAttackers> {
-    MOB_LOOT_ATTACKERS.get_or_init(|| Mutex::new(MobLootAttackers::new()))
+
+/// Consume the hit context that qualifies the death roll. A stale record is
+/// dropped instead of being used: vanilla's 100-tick memory window is the
+/// owner of "did a player/mob actually get this kill".
+fn take_mob_loot_hit(deid: i32) -> Option<MobLootHit> {
+    let hit = lk(mob_loot_hits()).remove(&deid)?;
+    let now = TICK_IDX.load(Ordering::Relaxed);
+    (now.saturating_sub(hit.tick) <= MOB_LOOT_HIT_WINDOW_TICKS).then_some(hit)
 }
-fn record_mob_loot_attacker(etype: i64, source: i32) {
+
+fn loot_entity_type(etype: i64) -> Option<String> {
+    entity_spec_by_id(etype).map(|spec| spec.name.to_string())
+}
+
+/// The entity type and player-ness a damage-source participant reports, read
+/// the way vanilla's `DamageSource.getEntity()` resolves: a client is the
+/// registry's `minecraft:player` row, a mob is its own type.
+///
+/// Lock order: the client lookup answers first, so the `mobs()` probe only runs
+/// for a mob participant. Every hurt path that reports a mob attacker reaches
+/// this with no `mobs()` guard held (the melee/sweep loops that hold it report
+/// a client attacker and return before the probe).
+fn loot_participant(eid: i32) -> (Option<String>, bool) {
+    if eid <= 0 {
+        return (None, false);
+    }
+    if lk(clients()).iter().any(|client| client.eid == eid) {
+        return (name_to_etype("player").and_then(loot_entity_type), true);
+    }
+    let mob = lk(mobs()).iter().find(|mob| mob.eid == eid).cloned();
+    (mob.and_then(|mob| loot_entity_type(mob.etype)), false)
+}
+
+/// Fold equipment stack enchantments the way
+/// `EnchantmentHelper.getEnchantmentLevel` does: the level of one enchantment
+/// across a living entity is the max over its equipped stacks.
+fn loot_enchantment_levels(stacks: &[Stack], out: &mut std::collections::BTreeMap<String, i32>) {
+    for stack in stacks.iter().filter(|stack| stack.1 > 0) {
+        for (id, level) in enchantments_get(&stack.2) {
+            let Some(name) = enchant_name(id) else { continue };
+            let level = level.clamp(0, i64::from(i32::MAX)) as i32;
+            let entry = out.entry(name.to_string()).or_insert(0);
+            *entry = (*entry).max(level);
+        }
+    }
+}
+
+/// The attacking entity's mainhand item plus its equipment enchantment levels.
+/// A player's six `EquipmentSlot`s are inventory menu slots 5..=8 (armor) plus
+/// the selected hotbar slot and the offhand.
+fn loot_attacker_equipment(
+    attacker: i32,
+) -> (Option<String>, std::collections::BTreeMap<String, i32>) {
+    let mut enchantments = std::collections::BTreeMap::new();
+    if attacker <= 0 {
+        return (None, enchantments);
+    }
+    let client = lk(clients())
+        .iter()
+        .find(|client| client.eid == attacker)
+        .cloned();
+    if let Some(client) = client {
+        let selected = *lk(&client.held);
+        let mainhand = {
+            let inventory = lk(&client.inv);
+            let mainhand = inventory
+                .get(&held_player_menu_slot(selected))
+                .cloned()
+                .unwrap_or((0, 0, Vec::new()));
+            let mut equipment: Vec<Stack> = inventory
+                .iter()
+                .filter(|(slot, _)| (5..=8i16).contains(*slot) || **slot == OFFHAND_MENU_SLOT)
+                .map(|(_, stack)| stack.clone())
+                .collect();
+            equipment.push(mainhand.clone());
+            loot_enchantment_levels(&equipment, &mut enchantments);
+            mainhand
+        };
+        let tool = if mainhand.0 != 0 {
+            item_to_name(mainhand.0).map(str::to_string)
+        } else {
+            None
+        };
+        return (tool, enchantments);
+    }
+    let equipment = lk(mob_equipment())
+        .get(&attacker)
+        .map(|equipment| equipment.slots.to_vec());
+    if let Some(equipment) = equipment {
+        loot_enchantment_levels(&equipment, &mut enchantments);
+        let mainhand = &equipment[EquipmentSlot::MainHand as usize];
+        let tool = if mainhand.0 != 0 {
+            item_to_name(mainhand.0).map(str::to_string)
+        } else {
+            None
+        };
+        return (tool, enchantments);
+    }
+    (None, enchantments)
+}
+
+/// `LivingEntity.getLuck()` for the killing player. This server models
+/// `generic.luck` through the Luck/Unluck effect pair (`effects::luck_loot_bonus`),
+/// so a non-client attacker carries none and returns `0.0`.
+fn loot_attacker_luck(attacker: i32) -> f32 {
+    if attacker <= 0 {
+        return 0.0;
+    }
+    // The `clients()` guard must be released before the per-client effect lock:
+    // other lanes take them in the opposite nesting order.
+    let client = lk(clients())
+        .iter()
+        .find(|client| client.eid == attacker)
+        .cloned();
+    let Some(client) = client else { return 0.0 };
+    // `Eff.id` is the zero-based internal form; the effect-attribute helpers
+    // read the one-based registry ids their `EFFECT_REGISTRY` walk produces.
+    let effects: Vec<(i32, i32)> = lk(&client.effs)
+        .iter()
+        .filter_map(|effect| {
+            crate::effects::effect_registry_id_of_internal(effect.id).map(|id| (id, effect.amp))
+        })
+        .collect();
+    crate::effects::luck_loot_bonus(&effects)
+}
+
+/// An accepted hit: record who landed it and with what. Called from the shared
+/// hurt gate, so it covers melee, sweeps, arrows/tridents, riptide spins and
+/// thrown charges — every path that reports a damaging entity.
+///
+/// `direct` carries `DamageSource.getDirectEntity()`'s shape, because vanilla's
+/// `entity_properties` equipment predicate asks the *direct* entity: a melee
+/// hit's direct entity is the attacker (equipment applies), a projectile's is
+/// the arrow/trident/wind charge (not living, so no equipment).
+fn record_mob_loot_attacker(deid: i32, source: i32, direct: MobLootDirect) {
     if source <= 0 {
         return;
     }
-    let Some(client) = lk(clients())
-        .iter()
-        .find(|client| client.eid == source)
-        .cloned()
-    else {
-        return;
+    let (attacker_type, attacker_is_player) = loot_participant(source);
+    let (tool_item, enchantments) = loot_attacker_equipment(source);
+    let luck = loot_attacker_luck(source);
+    let (direct_attacker_type, direct_attacker_equipment) = match direct {
+        MobLootDirect::Attacker => (attacker_type.clone(), Some(enchantments.clone())),
+        MobLootDirect::Projectile => (None, None),
     };
-    let held_slot = *lk(&client.held);
-    let held_item = lk(&client.inv)
-        .get(&(36 + held_slot))
-        .map(|(item, _, _)| *item);
-    let held_name = held_item.and_then(|item| item_to_name(item).map(str::to_string));
-    let mut attackers = lk(mob_loot_attackers());
-    if attackers.len() >= MAX_MOB_LOOT_ATTACKER_TYPES && !attackers.contains_key(&etype) {
-        attackers.clear();
+    remember_mob_loot_hit(deid, |hit| {
+        hit.attacker_type = attacker_type;
+        hit.attacker_is_player = attacker_is_player;
+        hit.tool_item = tool_item;
+        hit.enchantments = enchantments;
+        hit.direct_attacker_type = direct_attacker_type;
+        hit.direct_attacker_equipment = direct_attacker_equipment;
+        hit.luck = luck;
+        // A plain hit is not necessarily the killing source: the environmental
+        // lane must not read it as one.
+        hit.source_is_killing = false;
+        // The hit's own source is the only damage-source fact for this hit: a
+        // stale `damage_type` from an earlier explosion/lightning record would
+        // otherwise survive into the death roll.
+        hit.damage_type = None;
+    });
+}
+
+/// `#minecraft:is_lightning` membership. The 1.21.1 tag's only value is
+/// `minecraft:lightning_bolt` (`data/minecraft/tags/damage_type/is_lightning.json`
+/// in the pinned jar).
+fn damage_type_is_lightning(damage_type: &str) -> bool {
+    damage_type.trim_start_matches("minecraft:") == "lightning_bolt"
+}
+
+/// A typed damage source as the death roll sees it: the killer and direct
+/// attacker it names, and the damage type's tag facts. Used by paths that own
+/// a `DamageSource` (the explosion lanes) so `damage_source_properties` and
+/// `type_specific`/`equipment` conditions evaluate against what actually hit.
+fn record_mob_loot_damage_source(deid: i32, source: &DamageSource<'_>) {
+    let (attacker_type, attacker_is_player) = source.cause.map_or((None, false), loot_participant);
+    let (tool_item, enchantments) = source
+        .cause
+        .map_or((None, std::collections::BTreeMap::new()), loot_attacker_equipment);
+    // The direct entity's equipment: a living direct entity (a mob projectile's
+    // shooter only when `direct == cause`, which does not happen for the blast
+    // lanes) carries equipment; a projectile/explosion does not.
+    let (direct_attacker_type, direct_attacker_equipment) =
+        loot_direct_attacker(source.direct);
+    let luck = source.cause.map_or(0.0, loot_attacker_luck);
+    let damage_type = source.damage_type.to_string();
+    remember_mob_loot_hit(deid, |hit| {
+        hit.attacker_type = attacker_type;
+        hit.attacker_is_player = attacker_is_player;
+        hit.tool_item = tool_item;
+        hit.enchantments = enchantments;
+        hit.direct_attacker_type = direct_attacker_type;
+        hit.direct_attacker_equipment = direct_attacker_equipment;
+        hit.damage_type = Some(damage_type);
+        hit.luck = luck;
+        hit.source_is_killing = true;
+    });
+}
+
+/// `LootContextParams.DIRECT_ATTACKING_ENTITY` facts for one entity id: its
+/// registry type and — only when the id names a living entity (a client or a
+/// mob) — its equipment enchantment levels. A projectile, explosion or unknown
+/// id is not a `LivingEntity`, so it answers `(None, None)` and every
+/// `entity_properties` equipment/type predicate on it fails closed.
+fn loot_direct_attacker(
+    eid: Option<i32>,
+) -> (
+    Option<String>,
+    Option<std::collections::BTreeMap<String, i32>>,
+) {
+    let Some(eid) = eid.filter(|eid| *eid > 0) else {
+        return (None, None);
+    };
+    let (entity_type, _) = loot_participant(eid);
+    if entity_type.is_none() {
+        return (None, None);
     }
-    attackers.insert(
-        etype,
-        (source, held_name.unwrap_or_default(), TICK_IDX.load(Ordering::Relaxed)),
-    );
+    let (_, equipment) = loot_attacker_equipment(eid);
+    (entity_type, Some(equipment))
 }
 
 /// The loot-table path a mob's death rolls: `minecraft:entities/zombie` for a bare
@@ -3461,77 +3785,199 @@ fn mob_loot_table_id(etype: i64) -> String {
         .unwrap_or_else(|| format!("minecraft:entities/{etype}"))
 }
 
-fn mob_loot(etype: i64, burning: bool) -> Vec<Stack> {
-    let drops = mob_loot_base(etype, burning);
-    let attacker = lk(mob_loot_attackers())
-        .get(&etype)
-        .cloned();
-    let now = TICK_IDX.load(Ordering::Relaxed);
-    let killed_by_player = attacker.as_ref().is_some_and(|(source, _, tick)| {
-        *source > 0 && now.saturating_sub(*tick) <= 100
-    });
-    let held_tool = attacker
-        .filter(|(_, _, tick)| now.saturating_sub(*tick) <= 100)
-        .map(|(_, held, _)| held)
-        .filter(|held| !held.is_empty());
-    crate::apply_live_mod_loot_modifiers(
-        &mob_loot_table_id(etype),
-        DimId::Overworld,
-        None,
-        killed_by_player,
-        held_tool.as_deref(),
-        drops,
-        now,
-    )
+/// The table a dying entity rolls. `Sheep.getDefaultLootTable` reads a
+/// `entities/<mob>/<colour>` variant table for a wooled sheep and the plain
+/// `entities/<mob>` (mutton only) while sheared. The variant is resolved by
+/// probing the mounted data instead of carrying a per-entity table here: an
+/// entity whose colour state names no mounted variant table keeps its base
+/// table, and the probe never invents one.
+fn mob_loot_table_id_for(etype: i64, facts: MobLootFacts) -> String {
+    let base = mob_loot_table_id(etype);
+    if facts.sheared {
+        return base;
+    }
+    let colour = megu_core::dye_and_items::DyeColor::by_id(facts.colour)
+        .unwrap_or(megu_core::dye_and_items::DyeColor::White);
+    let variant = format!("{base}/{}", colour.name());
+    if crate::chest_loot::loot_table_available(&variant) {
+        variant
+    } else {
+        base
+    }
 }
 
-fn mob_loot_base(etype: i64, burning: bool) -> Vec<Stack> {
-    let raw: Vec<Stack> = if let Some(pools) = lk(mob_loot_tables()).get(&etype).map(|p| {
-        p.iter()
-            .map(|pl| LootPool {
-                rolls: pl.rolls,
-                chance: pl.chance,
-                funcs: pl.funcs.clone(),
-                entries: pl
-                    .entries
-                    .iter()
-                    .map(|e| LootEntry {
-                        item: e.item,
-                        min: e.min,
-                        max: e.max,
-                        funcs: e.funcs.clone(),
-                    })
-                    .collect(),
-            })
-            .collect::<Vec<_>>()
-    }) {
-        roll_loot(&pools)
-    } else {
-        let names: &[&str] = match etype {
-            124 => &["rotten_flesh"],
-            22 => &["beef", "leather"],
-            23 => &["gunpowder"],
-            91 => &["bone", "arrow"],
-            19 => &["chicken", "feather"],
-            77 => &["porkchop"],
-            87 => &["mutton", "white_wool"],
-            _ => &[],
-        };
-        names
-            .iter()
-            .filter_map(|n| name_to_item(n).map(|i| (i, 1u8, Vec::new())))
-            .collect()
+/// The vanilla `LootContext` for one entity roll: the `THIS_ENTITY` facts
+/// always, plus the hit parameters the death lane can prove. `/loot kill`
+/// passes no hit — vanilla builds that context from
+/// `damageSources().genericKill()`, which names no attacking entity.
+fn mob_loot_context(
+    etype: i64,
+    facts: MobLootFacts,
+    hit: Option<&MobLootHit>,
+    credit: MobLootCredit,
+) -> crate::chest_loot::LootContext {
+    let mut context = crate::chest_loot::LootContext {
+        this_entity_type: loot_entity_type(etype),
+        this_on_fire: facts.burning,
+        this_is_baby: facts.baby,
+        this_entity_size: facts.size,
+        this_is_captain: facts.captain,
+        ..Default::default()
     };
-    raw.into_iter()
+    if let Some(hit) = hit {
+        context.killed_by_player = hit.attacker_is_player;
+        if credit == MobLootCredit::KillingHit || hit.source_is_killing {
+            context.attacker_entity_type = hit.attacker_type.clone();
+            context.direct_attacker_entity_type = hit.direct_attacker_type.clone();
+            context.direct_attacker_equipment = hit.direct_attacker_equipment.clone();
+            context.enchantments = hit.enchantments.clone();
+            context.tool_item = hit.tool_item.clone();
+            context.luck = hit.luck;
+            context.damage_source_is_lightning = hit
+                .damage_type
+                .as_deref()
+                .is_some_and(damage_type_is_lightning);
+        }
+    }
+    context
+}
+
+/// Rolls that had to use the data-less fallback. Any non-zero count means this
+/// install mounts no table for that entity (or a mod shipped none), not a
+/// normal answer; `MOB_LOOT_TRACE` prints the id.
+static MOB_LOOT_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+/// How many entity rolls had to use the data-less fallback. Always compiled so
+/// a status/audit surface can read it, not just a test fork.
+#[cfg_attr(not(test), allow(dead_code))] // read by the observability tests / status surface
+pub(crate) fn mob_loot_fallback_count() -> u64 {
+    MOB_LOOT_FALLBACKS.load(Ordering::Relaxed)
+}
+
+/// Last resort only: drops for an entity whose table this install does not
+/// mount at all. The first occurrence always prints (an install with no tables
+/// must say so once, not only under a trace flag); repeats stay quiet unless
+/// `MOB_LOOT_TRACE` asks for them, so a data-less run cannot flood stderr.
+fn mob_loot_data_less_fallback(table_id: &str, etype: i64, facts: MobLootFacts) -> Vec<Stack> {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    MOB_LOOT_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+    if ONCE.set(()).is_ok() || crate::trace_env::env_flag!("MOB_LOOT_TRACE") {
+        eprintln!(
+            "megu-server: mob loot: no mounted table for {table_id} (etype {etype}); using the \
+             data-less per-entity fallback — mount `datapacks/vanilla` for authoritative drops"
+        );
+    }
+    let names: &[&str] = match etype {
+        124 => &["rotten_flesh"],
+        22 => &["beef", "leather"],
+        23 => &["gunpowder"],
+        91 => &["bone", "arrow"],
+        19 => &["chicken", "feather"],
+        77 => &["porkchop"],
+        87 => &["mutton", "white_wool"],
+        _ => &[],
+    };
+    names
+        .iter()
+        .filter_map(|n| name_to_item(n).map(|i| (i, 1u8, Vec::new())))
         .map(|mut st| {
-            if burning {
-                if let Some(c) = cooked_drop(st.0) {
+            if facts.burning {
+                if let Some(c) = smelt_result(st.0) {
                     st.0 = c;
                 }
             }
             st
         })
         .collect()
+}
+
+/// Roll one entity's loot: the mounted `entities/<mob>` table through the
+/// generic vanilla evaluator under the death context, then the live mod loot
+/// modifiers as a post-vanilla seam. Materialization goes through the shared
+/// `loot_item_to_stack_logged` component-aware converter used by container and
+/// block loot.
+///
+/// `deid` names the entity whose recorded killing hit supplies the attacker
+/// facts; `/loot kill` has no such record and goes through
+/// [`mob_loot_from_command`] instead.
+fn mob_loot_roll(
+    deid: Option<i32>,
+    dim: DimId,
+    etype: i64,
+    pos: [f64; 3],
+    facts: MobLootFacts,
+    credit: MobLootCredit,
+) -> Vec<Stack> {
+    let hit = deid.and_then(take_mob_loot_hit);
+    let context = mob_loot_context(etype, facts, hit.as_ref(), credit);
+    mob_loot_roll_in_context(dim, etype, pos, facts, context)
+}
+
+/// `/loot ... kill <target>`: vanilla builds its `LootContext` from
+/// `damageSources().genericKill()` and then adds the command source entity as
+/// the optional `LAST_DAMAGE_PLAYER` (players only), `ATTACKING_ENTITY` and
+/// `DIRECT_ATTACKING_ENTITY`, with `THIS_ENTITY` the looted entity and `ORIGIN`
+/// the source position. A player-run command therefore earns
+/// `killed_by_player` loot and rolls `EnchantedCountIncreaseFunction` off that
+/// player's equipment. `TOOL` stays absent — vanilla does not put the
+/// attacker's mainhand into it for this source, so `match_tool` must stay
+/// closed.
+fn mob_loot_from_command(
+    dim: DimId,
+    etype: i64,
+    pos: [f64; 3],
+    facts: MobLootFacts,
+    source_eid: Option<i32>,
+) -> Vec<Stack> {
+    let mut context = mob_loot_context(etype, facts, None, MobLootCredit::KillingHit);
+    if let Some(source) = source_eid.filter(|eid| *eid > 0) {
+        let (attacker_type, attacker_is_player) = loot_participant(source);
+        let (_tool_item, enchantments) = loot_attacker_equipment(source);
+        context.killed_by_player = attacker_is_player;
+        context.attacker_entity_type = attacker_type.clone();
+        context.direct_attacker_entity_type = attacker_type;
+        // The command source *is* the direct entity vanilla adds, so the
+        // `direct_attacker` equipment predicate reads its equipment too.
+        context.direct_attacker_equipment = Some(enchantments.clone());
+        context.enchantments = enchantments;
+        context.luck = loot_attacker_luck(source);
+    }
+    mob_loot_roll_in_context(dim, etype, pos, facts, context)
+}
+
+/// The shared entity-roll tail: one evaluator, one materializer, one world-RNG
+/// draw, then the live mod loot-modifier seam.
+fn mob_loot_roll_in_context(
+    dim: DimId,
+    etype: i64,
+    pos: [f64; 3],
+    facts: MobLootFacts,
+    context: crate::chest_loot::LootContext,
+) -> Vec<Stack> {
+    let table_id = mob_loot_table_id_for(etype, facts);
+    let now = TICK_IDX.load(Ordering::Relaxed);
+    let mut rng = crate::generation_math::Lcg::new(world_rng::next_u64());
+    let drops: Vec<Stack> =
+        match crate::chest_loot::evaluate_loot_table_by_id(&table_id, &context, &mut rng) {
+            Some(items) => items
+                .iter()
+                .filter_map(|item| loot_item_to_stack_logged(item, None))
+                .collect(),
+            None => mob_loot_data_less_fallback(&table_id, etype, facts),
+        };
+    crate::apply_live_mod_loot_modifiers(
+        &table_id,
+        dim,
+        Some((
+            pos[0].floor() as i32,
+            pos[1].floor() as i32,
+            pos[2].floor() as i32,
+        )),
+        context.killed_by_player,
+        context.tool_item.as_deref(),
+        drops,
+        now,
+    )
 }
 
 // vanilla mob damage scales with difficulty: easy min(d/2+1,d),
@@ -4575,6 +5021,11 @@ fn arrow_channeling_hit(a: &Arrow, mx: f64, my: f64, mz: f64, adim: DimId) -> bo
 fn arrow_channeling_effect(m: &Mob, mx: f64, my: f64, mz: f64) {
     *lk(&m.hp) -= 5.0;
     *lk(&m.fuse) = server_ticks(CREEPER_FUSE_GT) as i32; // ignite ~5s
+    // A channeling trident summons a real `LightningBolt`, whose damage source
+    // is `lightning_bolt` (`#minecraft:is_lightning`). The bolt names no
+    // attacking entity, so the death roll sees the lightning tag without
+    // inventing a killer.
+    record_mob_loot_damage_source(m.eid, &DamageSource::new("lightning_bolt"));
     let be = NEXT_EID.fetch_add(1, Ordering::SeqCst);
     lk(bolts()).push((be, server_ticks(BOLT_LIFE_GT) as i32));
     broadcast(-1, |_c| (0x01, spawn_typed_pkt(be, 64, mx, my, mz)));
@@ -4603,7 +5054,7 @@ fn arrow_strike_mob(a: &Arrow, m: &Mob, mob_dead: &mut Vec<(i32, i64, f64, f64, 
         1 => BossHit::Trident,
         _ => BossHit::Other,
     };
-    if !live_mob_hit_allowed(m, a.owner, kind) {
+    if !live_mob_hit_allowed(m, a.owner, kind, MobLootDirect::Projectile) {
         return ArrowStrike::Failed;
     }
     let speed = (a.dx * a.dx + a.dy * a.dy + a.dz * a.dz).sqrt();
@@ -6289,7 +6740,7 @@ fn explosion_hurt_entities(
         // it. Only a spec that names a `BossHit` consults the gate, so no other
         // blast records a loot attacker it never had.
         if let Some(hit) = spec.boss_hit {
-            if !live_mob_hit_allowed(&mob, spec.damage.cause.unwrap_or(-1), hit) {
+            if !live_mob_hit_allowed(&mob, spec.damage.cause.unwrap_or(-1), hit, MobLootDirect::Projectile) {
                 continue;
             }
         }
@@ -6317,6 +6768,11 @@ fn explosion_hurt_entities(
             if damage <= 0.0 {
                 continue;
             }
+            // The blast is this mob's last damage source: `Explosion.hurtEntities`
+            // passes `level.damageSources().explosion(this, cause)`, which the
+            // death roll reads for `damage_source_properties` and for the
+            // attacker/direct-attacker entity parameters.
+            record_mob_loot_damage_source(mob.eid, &spec.damage);
             let hp = {
                 let mut h = lk(&mob.hp);
                 *h = (*h - damage).max(0.0);
@@ -6622,31 +7078,44 @@ fn primed_tick() {
     }
 }
 
-fn live_mob_hit_allowed(mob: &Mob, source: i32, hit: BossHit) -> bool {
-    record_mob_loot_attacker(mob.etype, source);
-    if !matches!(mob.etype, 31 | 88 | 116 | 119) {
-        return true;
-    }
-    let mut states = lk(live_mob_states());
-    let state = states
-        .entry(mob.eid)
-        .or_insert_with(|| LiveMobState::new(mob.etype));
-    match &mut state.behavior {
-        Some(MobBehaviorState::Wither(wither)) => !wither.immune_to(hit),
-        Some(MobBehaviorState::EnderDragon(dragon)) => {
-            !matches!(hit, BossHit::Arrow | BossHit::Trident) || !dragon.is_sitting()
-        }
-        Some(MobBehaviorState::Shulker(shulker)) => {
-            !matches!(hit, BossHit::Arrow) || shulker.peek() != 0
-        }
-        Some(MobBehaviorState::Warden(warden)) => {
-            if source > 0 {
-                warden.anger.add_direct_hit(source);
+/// The shared accepted-hit gate. `direct` is the shape of the hit's
+/// `DamageSource.getDirectEntity()`: a melee/sweep/riptide hit's direct entity
+/// is the attacker itself, while a projectile hit's is the arrow/trident (not a
+/// living entity). The death roll's `entity_properties` equipment predicate
+/// depends on that distinction, so it is recorded with the hit rather than
+/// guessed later from the attacker id.
+fn live_mob_hit_allowed(mob: &Mob, source: i32, hit: BossHit, direct: MobLootDirect) -> bool {
+    let accepted = if !matches!(mob.etype, 31 | 88 | 116 | 119) {
+        true
+    } else {
+        let mut states = lk(live_mob_states());
+        let state = states
+            .entry(mob.eid)
+            .or_insert_with(|| LiveMobState::new(mob.etype));
+        match &mut state.behavior {
+            Some(MobBehaviorState::Wither(wither)) => !wither.immune_to(hit),
+            Some(MobBehaviorState::EnderDragon(dragon)) => {
+                !matches!(hit, BossHit::Arrow | BossHit::Trident) || !dragon.is_sitting()
             }
-            true
+            Some(MobBehaviorState::Shulker(shulker)) => {
+                !matches!(hit, BossHit::Arrow) || shulker.peek() != 0
+            }
+            Some(MobBehaviorState::Warden(warden)) => {
+                if source > 0 {
+                    warden.anger.add_direct_hit(source);
+                }
+                true
+            }
+            _ => true,
         }
-        _ => true,
+    };
+    // Only a hit the hurt gate accepted is the kill candidate: recording a
+    // refused hit (a wither's armor window, a sitting dragon) would hand the
+    // death roll an attacker that never damaged this mob.
+    if accepted {
+        record_mob_loot_attacker(mob.eid, source, direct);
     }
+    accepted
 }
 
 // ---------- Wolf armor: the `EquipmentSlot.BODY` stack ----------
@@ -8490,7 +8959,7 @@ mod p1_combat_tests {
         );
     }
 
-    fn enchanted_stack(item: &str, ench: &[(i64, i64)]) -> Stack {
+    pub(crate) fn enchanted_stack(item: &str, ench: &[(i64, i64)]) -> Stack {
         let mut comps = Vec::new();
         comp_set(&mut comps, COMP_ENCHANTMENTS, enchantments_data(ench, true));
         (name_to_item(item).unwrap(), 1, comps)
@@ -9006,33 +9475,6 @@ mod p1_combat_tests {
     }
 
     #[test]
-    fn bughunt_root_roll_loot_wide_rolls_and_empty_entries() {
-        // A datapack pool may declare up to 64 rolls: the per-roll hash windows
-        // pass bit 63 at roll 8 and `r * 8` overflows a u8 at roll 32, so the
-        // extraction must wrap the shift instead of panicking. A pool whose
-        // entries were all filtered out yields no drops rather than dividing
-        // by zero, matching the seeded roller.
-        let pool = |rolls: u8, entries: Vec<LootEntry>| LootPool {
-            rolls,
-            chance: 1.0,
-            entries,
-            funcs: Vec::new(),
-        };
-        let drops = roll_loot(&[pool(
-            64,
-            vec![LootEntry {
-                item: 1,
-                min: 1,
-                max: 1,
-                funcs: Vec::new(),
-            }],
-        )]);
-        assert_eq!(drops.len(), 64);
-        assert!(drops.iter().all(|stack| stack.0 == 1 && stack.1 == 1));
-        assert!(roll_loot(&[pool(4, Vec::new())]).is_empty());
-    }
-
-    #[test]
     fn p1_combat_density_is_hit_time_damage() {
         let _guard = crate::world_guard();
         let _g = CombatGuard::new();
@@ -9200,7 +9642,7 @@ mod p1_combat_tests {
         let mut states = lk(live_mob_states());
         states.insert(9200, LiveMobState::new(116));
         drop(states);
-        assert!(live_mob_hit_allowed(&mob, 33, BossHit::Other));
+        assert!(live_mob_hit_allowed(&mob, 33, BossHit::Other, MobLootDirect::Attacker));
         let states = lk(live_mob_states());
         let Some(LiveMobState {
             behavior: Some(MobBehaviorState::Warden(warden)),
@@ -11230,6 +11672,7 @@ mod dim_entity_tests {
         scheduled: scheduled_ticks::ScheduledTicks,
         fire_ticks: HashMap<i32, u32>,
         sheared: HashSet<i32>,
+        loot_hits: HashMap<i32, MobLootHit>,
         tick: u64,
         thundering: u64,
     }
@@ -11278,6 +11721,7 @@ mod dim_entity_tests {
                 sheared: std::mem::take(
                     &mut *lk(sheared()),
                 ),
+                loot_hits: std::mem::take(&mut *lk(mob_loot_hits())),
                 tick: TICK_IDX.swap(0, Ordering::Relaxed),
                 thundering: THUNDERING.swap(0, Ordering::Relaxed),
             }
@@ -11316,6 +11760,7 @@ mod dim_entity_tests {
             *lk(mob_fire_ticks()) =
                 std::mem::take(&mut self.fire_ticks);
             *lk(sheared()) = std::mem::take(&mut self.sheared);
+            *lk(mob_loot_hits()) = std::mem::take(&mut self.loot_hits);
             TICK_IDX.store(self.tick, Ordering::Relaxed);
             THUNDERING.store(self.thundering, Ordering::Relaxed);
         }
@@ -11435,18 +11880,19 @@ mod dim_entity_tests {
         let _guard = world_guard();
         let _w = DimWorld::take();
         set_test_region(HashSet::from([(0, 0)]), HashSet::new());
-        let etype = name_to_etype("zombie").unwrap();
+        let etype = name_to_etype("cow").unwrap();
         lk(mobs()).push(mob_in(
             88_002,
             (8.0, 40.0, 8.0),
             DimId::from_raw(3),
-            "zombie",
+            "cow",
         ));
         mob_env_die(88_002, etype, 8.0, 40.0, 8.0, false);
         // Environmental death: drops but no XP.
         assert!(lk(xps()).is_empty());
-        // The scatter probe ran against the mob's dimension: with no datapack
-        // generator the cells are air, so the drop lands near the death point.
+        // A cow's vanilla table always rolls 1..=3 beef (its leather pool and
+        // the set_count draw can be smaller, the beef pool cannot be empty),
+        // so this test stays deterministic across loot streams.
         let dl = lk(drops());
         assert!(!dl.is_empty(), "mob loot still drops in a custom dimension");
         for d in dl.iter() {
@@ -11458,6 +11904,529 @@ mod dim_entity_tests {
                 d.z
             );
         }
+    }
+
+    /// Install `json` as the datapack body for `table` — the same
+    /// `raw_loot_tables` channel a pack override uses — and bump
+    /// `CONTENT_REVISION` so the parsed-table cache re-reads it. Restores the
+    /// previous body afterwards, so a vanilla mount is what remains.
+    fn with_entity_loot_table<T>(table: &str, json: &str, f: impl FnOnce() -> T) -> T {
+        let key = table.to_string();
+        let previous = crate::raw_loot_tables()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone(), json.to_string());
+        crate::CONTENT_REVISION.fetch_add(1, Ordering::Relaxed);
+        let out = f();
+        crate::CONTENT_REVISION.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut tables = crate::raw_loot_tables()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match previous {
+                Some(body) => tables.insert(key, body),
+                None => tables.remove(&key),
+            };
+        }
+        crate::CONTENT_REVISION.fetch_add(1, Ordering::Relaxed);
+        out
+    }
+
+    fn roll_mob_loot(eid: i32, etype: i64, facts: MobLootFacts) -> Vec<Stack> {
+        mob_loot_roll(
+            Some(eid),
+            DimId::Overworld,
+            etype,
+            [8.0, 40.0, 8.0],
+            facts,
+            MobLootCredit::KillingHit,
+        )
+    }
+
+    #[test]
+    fn mob_death_rolls_the_mounted_entity_table_not_the_fallback() {
+        let _guard = world_guard();
+        let _w = DimWorld::take();
+        set_test_region(HashSet::from([(0, 0)]), HashSet::new());
+        let etype = name_to_etype("zombie").expect("zombie");
+        let diamond = name_to_item("diamond").expect("diamond");
+        let body = r#"{"pools":[{"rolls":1.0,"entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]}]}"#;
+        let before = mob_loot_fallback_count();
+        let drops = with_entity_loot_table("minecraft:entities/zombie", body, || {
+            roll_mob_loot(910_100, etype, MobLootFacts::default())
+        });
+        assert_eq!(
+            mob_loot_fallback_count(),
+            before,
+            "a mounted table is the normal path, never the data-less fallback"
+        );
+        assert_eq!(drops.len(), 1, "one roll of the override pool: {drops:?}");
+        assert_eq!(drops[0].0, diamond, "the datapack body is what rolled");
+        assert_eq!(drops[0].1, 1);
+        // The body was injected, not copied: once restored, the same roll reads
+        // whatever the install mounts instead.
+        if crate::chest_loot::loot_table_available("minecraft:entities/zombie") {
+            let restored = roll_mob_loot(910_101, etype, MobLootFacts::default());
+            assert!(
+                !restored.iter().any(|stack| stack.0 == diamond),
+                "the override must not survive the restore: {restored:?}"
+            );
+        }
+    }
+
+    /// `/loot ... kill <target>` must be the same evaluator roll as a death,
+    /// with the command source entity supplying the vanilla "genericKill"
+    /// attacker facts: `LAST_DAMAGE_PLAYER` for a player source (that is what
+    /// `killed_by_player` tests), `ATTACKING_ENTITY` for the enchantment bonus,
+    /// and no `TOOL` (so `match_tool` stays closed).
+    #[test]
+    fn command_kill_rolls_with_the_command_source_attacker_facts() {
+        let _guard = world_guard();
+        let _w = DimWorld::take();
+        set_test_region(HashSet::from([(0, 0)]), HashSet::new());
+        let zombie = name_to_etype("zombie").expect("zombie");
+        let diamond = name_to_item("diamond").expect("diamond");
+        let emerald = name_to_item("emerald").expect("emerald");
+        let obsidian = name_to_item("obsidian").expect("obsidian");
+        // One pool per context fact, each impossible without that fact.
+        let body = r#"{"pools":[
+            {"rolls":1.0,"conditions":[{"condition":"minecraft:killed_by_player"}],"entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]},
+            {"rolls":1.0,"conditions":[{"condition":"minecraft:random_chance_with_enchanted_bonus","enchantment":"minecraft:looting","unenchanted_chance":0.0,"enchanted_chance":{"type":"minecraft:linear","base":1.0,"per_level_above_first":0.0}}],"entries":[{"type":"minecraft:item","name":"minecraft:emerald"}]},
+            {"rolls":1.0,"conditions":[{"condition":"minecraft:match_tool","predicate":{"items":"minecraft:diamond_sword"}}],"entries":[{"type":"minecraft:item","name":"minecraft:obsidian"}]}
+        ]}"#;
+        let (mut client, _rx) = client_pair();
+        client.eid = 930_806;
+        let client = Arc::new(client);
+        {
+            let mut inventory = lk(&client.inv);
+            inventory.insert(
+                held_player_menu_slot(*lk(&client.held)),
+                crate::p1_combat_tests::enchanted_stack(
+                    "diamond_sword",
+                    &[(enchant_id("minecraft:looting").expect("looting id"), 3)],
+                ),
+            );
+        }
+        // The attacker facts resolve through the live client registry, exactly as
+        // a real command source does.
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(client.clone());
+        with_entity_loot_table("minecraft:entities/zombie", body, || {
+            let from_player = mob_loot_from_command(
+                DimId::Overworld,
+                zombie,
+                [8.0, 40.0, 8.0],
+                MobLootFacts::default(),
+                Some(client.eid),
+            );
+            assert!(
+                from_player.iter().any(|stack| stack.0 == diamond),
+                "a player-run command kill earns killed_by_player loot: {from_player:?}"
+            );
+            assert!(
+                from_player.iter().any(|stack| stack.0 == emerald),
+                "the command source is ATTACKING_ENTITY, so its looting counts: {from_player:?}"
+            );
+            assert!(
+                !from_player.iter().any(|stack| stack.0 == obsidian),
+                "vanilla does not put the attacker's mainhand in TOOL: {from_player:?}"
+            );
+            let from_console = mob_loot_from_command(
+                DimId::Overworld,
+                zombie,
+                [8.0, 40.0, 8.0],
+                MobLootFacts::default(),
+                None,
+            );
+            assert!(
+                !from_console.iter().any(|stack| stack.0 == diamond),
+                "a console kill has no LAST_DAMAGE_PLAYER: {from_console:?}"
+            );
+        });
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|registered| registered.eid != client.eid);
+    }
+
+    #[test]
+    fn creeper_music_disc_needs_a_skeleton_attacker() {
+        let _guard = world_guard();
+        let _w = DimWorld::take();
+        set_test_region(HashSet::from([(0, 0)]), HashSet::new());
+        let creeper = name_to_etype("creeper").expect("creeper");
+        let body = r##"{"pools":[{"rolls":1.0,"entries":[{"type":"minecraft:item","name":"minecraft:gunpowder"}]},{"rolls":1.0,"conditions":[{"condition":"minecraft:entity_properties","entity":"attacker","predicate":{"type":"#minecraft:skeletons"}}],"entries":[{"type":"minecraft:tag","expand":true,"name":"minecraft:creeper_drop_music_discs"}]}]}"##;
+        with_entity_loot_table("minecraft:entities/creeper", body, || {
+            lk(mobs()).push(mob_in(
+                920_001,
+                (8.0, 40.0, 8.0),
+                DimId::Overworld,
+                "skeleton",
+            ));
+            lk(mobs()).push(mob_in(
+                920_002,
+                (8.0, 40.0, 8.0),
+                DimId::Overworld,
+                "zombie",
+            ));
+            let discs_after = |attacker: i32| {
+                record_mob_loot_attacker(920_010, attacker, MobLootDirect::Attacker);
+                roll_mob_loot(920_010, creeper, MobLootFacts::default())
+                    .into_iter()
+                    .filter(|stack| {
+                        item_to_name(stack.0).is_some_and(|name| name.starts_with("music_disc_"))
+                    })
+                    .count()
+            };
+            assert_eq!(
+                discs_after(920_001),
+                1,
+                "a skeleton's kill satisfies the vanilla attacker predicate"
+            );
+            assert_eq!(
+                discs_after(920_002),
+                0,
+                "a zombie attacker must leave the disc pool closed"
+            );
+        });
+    }
+
+    #[test]
+    fn the_mounted_vanilla_creeper_table_gates_the_disc_on_a_skeleton_attacker() {
+        let _guard = world_guard();
+        let _w = DimWorld::take();
+        set_test_region(HashSet::from([(0, 0)]), HashSet::new());
+        if crate::chest_loot::vanilla_loot_table_json("minecraft:entities/creeper").is_none() {
+            // This checkout mounts no vanilla data; the injected-body test above
+            // pins the same vanilla predicate shape through the datapack channel.
+            return;
+        }
+        let creeper = name_to_etype("creeper").expect("creeper");
+        lk(mobs()).push(mob_in(
+            920_101,
+            (8.0, 40.0, 8.0),
+            DimId::Overworld,
+            "skeleton",
+        ));
+        lk(mobs()).push(mob_in(
+            920_102,
+            (8.0, 40.0, 8.0),
+            DimId::Overworld,
+            "zombie",
+        ));
+        let discs_after = |attacker: i32, seed: u64| {
+            world_rng::seed(seed);
+            record_mob_loot_attacker(920_110, attacker, MobLootDirect::Attacker);
+            roll_mob_loot(920_110, creeper, MobLootFacts::default())
+                .into_iter()
+                .filter(|stack| {
+                    item_to_name(stack.0).is_some_and(|name| name.starts_with("music_disc_"))
+                })
+                .count()
+        };
+        let mut skeleton_discs = 0usize;
+        let mut zombie_discs = 0usize;
+        for seed in 0..32u64 {
+            skeleton_discs += discs_after(920_101, seed);
+            zombie_discs += discs_after(920_102, seed);
+        }
+        assert!(
+            skeleton_discs > 0,
+            "the mounted vanilla creeper table must drop a disc for a skeleton kill"
+        );
+        assert_eq!(
+            zombie_discs, 0,
+            "the mounted vanilla creeper table must keep the disc pool closed for other killers"
+        );
+    }
+
+    #[test]
+    fn looting_context_drives_the_bonus_loot_roll() {
+        let _guard = world_guard();
+        let _w = DimWorld::take();
+        set_test_region(HashSet::from([(0, 0)]), HashSet::new());
+        let zombie = name_to_etype("zombie").expect("zombie");
+        let iron = name_to_item("iron_ingot").expect("iron_ingot");
+        let body = r#"{"pools":[{"rolls":1.0,"conditions":[{"condition":"minecraft:killed_by_player"},{"condition":"minecraft:random_chance_with_enchanted_bonus","enchantment":"minecraft:looting","unenchanted_chance":0.0,"enchanted_chance":{"type":"minecraft:linear","base":1.0,"per_level_above_first":0.0}}],"entries":[{"type":"minecraft:item","name":"minecraft:iron_ingot"}]}]}"#;
+        with_entity_loot_table("minecraft:entities/zombie", body, || {
+            let iron_with = |looting: i32| {
+                remember_mob_loot_hit(930_001, |hit| {
+                    hit.attacker_is_player = true;
+                    hit.attacker_type = Some("minecraft:player".to_string());
+                    hit.enchantments.clear();
+                    if looting > 0 {
+                        hit.enchantments
+                            .insert("minecraft:looting".to_string(), looting);
+                    }
+                });
+                roll_mob_loot(930_001, zombie, MobLootFacts::default())
+                    .into_iter()
+                    .filter(|stack| stack.0 == iron)
+                    .count()
+            };
+            assert_eq!(iron_with(0), 0, "unenchanted_chance 0.0 must never fire");
+            assert_eq!(iron_with(3), 1, "looting 3 must satisfy the enchanted chance");
+        });
+    }
+
+    #[test]
+    fn burning_context_drives_furnace_smelt() {
+        let _guard = world_guard();
+        let _w = DimWorld::take();
+        set_test_region(HashSet::from([(0, 0)]), HashSet::new());
+        let zombie = name_to_etype("zombie").expect("zombie");
+        let potato = name_to_item("potato").expect("potato");
+        let baked = name_to_item("baked_potato").expect("baked_potato");
+        let body = r#"{"pools":[{"rolls":1.0,"entries":[{"type":"minecraft:item","name":"minecraft:potato","functions":[{"function":"minecraft:furnace_smelt","conditions":[{"condition":"minecraft:entity_properties","entity":"this","predicate":{"flags":{"is_on_fire":true}}}]}]}]}]}"#;
+        with_entity_loot_table("minecraft:entities/zombie", body, || {
+            let cool = roll_mob_loot(940_001, zombie, MobLootFacts::default());
+            assert_eq!(cool.len(), 1);
+            assert_eq!(cool[0].0, potato, "a mob that died unlit drops the raw item");
+            let burning = roll_mob_loot(
+                940_002,
+                zombie,
+                MobLootFacts {
+                    burning: true,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(burning.len(), 1);
+            assert_eq!(
+                burning[0].0, baked,
+                "`furnace_smelt` reads the on-fire context, not a parallel cooked table"
+            );
+        });
+    }
+
+    #[test]
+    fn slime_size_context_gates_the_slimeball_drop() {
+        let _guard = world_guard();
+        let _w = DimWorld::take();
+        set_test_region(HashSet::from([(0, 0)]), HashSet::new());
+        let slime = name_to_etype("slime").expect("slime");
+        let slime_ball = name_to_item("slime_ball").expect("slime_ball");
+        let body = r#"{"pools":[{"rolls":1.0,"conditions":[{"condition":"minecraft:entity_properties","entity":"this","predicate":{"type_specific":{"type":"minecraft:slime","size":1}}}],"entries":[{"type":"minecraft:item","name":"minecraft:slime_ball"}]}]}"#;
+        with_entity_loot_table("minecraft:entities/slime", body, || {
+            let small = roll_mob_loot(
+                945_001,
+                slime,
+                MobLootFacts {
+                    size: Some(1),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(small.len(), 1);
+            assert_eq!(small[0].0, slime_ball, "a size-1 slime drops slimeballs");
+            let large = roll_mob_loot(945_002, slime, MobLootFacts::default());
+            assert!(
+                large.is_empty(),
+                "a slime whose size context is absent fails the predicate closed: {large:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn equipment_enchantments_fold_into_the_loot_context() {
+        let looting = enchant_id("looting").expect("looting");
+        let sword = name_to_item("diamond_sword").expect("diamond_sword");
+        let main = vec![(
+            COMP_ENCHANTMENTS,
+            enchantments_data(&[(looting, 3)], true),
+        )];
+        let off = vec![(
+            COMP_ENCHANTMENTS,
+            enchantments_data(&[(looting, 2)], true),
+        )];
+        let mut levels = std::collections::BTreeMap::new();
+        loot_enchantment_levels(&[(sword, 1, main), (sword, 1, off)], &mut levels);
+        assert_eq!(
+            levels.get("minecraft:looting"),
+            Some(&3),
+            "`getEnchantmentLevel` is the max across equipped stacks"
+        );
+    }
+
+    #[test]
+    fn a_players_equipment_enchantments_reach_the_hit_record() {
+        
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
+        // Data-driven vanilla behaviour reads the dynamic registries; the
+        // harness never runs the boot scan, so mount the vanilla pack here.
+        crate::reload_datapacks(std::path::Path::new("datapacks"), None, false).expect("vanilla loads");
+        let _guard = world_guard();
+        let _w = DimWorld::take();
+        let looting = enchant_id("looting").expect("looting");
+        let sword = name_to_item("diamond_sword").expect("diamond_sword");
+        let (client, _socket) = crate::effect_tests::client_pair_with_eid(990_001);
+        *lk(&client.held) = 0;
+        lk(&client.inv).insert(
+            36,
+            (
+                sword,
+                1,
+                vec![(
+                    COMP_ENCHANTMENTS,
+                    enchantments_data(&[(looting, 3)], true),
+                )],
+            ),
+        );
+        let client = Arc::new(client);
+        lk(&client.effs).push(Eff {
+            id: name_to_effect("luck").expect("luck"),
+            amp: 1,
+            left: 100,
+        });
+        lk(clients()).push(client);
+        lk(mobs()).push(mob_in(
+            990_002,
+            (8.0, 40.0, 8.0),
+            DimId::Overworld,
+            "zombie",
+        ));
+        record_mob_loot_attacker(990_002, 990_001, MobLootDirect::Attacker);
+        let hit = take_mob_loot_hit(990_002).expect("the accepted hit leaves a context");
+        assert!(hit.attacker_is_player, "a client is a player attacker");
+        assert_eq!(hit.attacker_type.as_deref(), Some("minecraft:player"));
+        assert_eq!(
+            hit.enchantments.get("minecraft:looting"),
+            Some(&3),
+            "the mainhand's looting level reaches the roll"
+        );
+        assert_eq!(hit.tool_item.as_deref(), Some("diamond_sword"));
+        assert_eq!(
+            hit.luck, 2.0,
+            "Luck amplifier 1 is `generic.luck` 2.0 for bonus_rolls/quality"
+        );
+    }
+
+    /// `direct_attacker` equipment is the *direct* entity's. A melee hit's
+    /// direct entity is the attacker (Fire Aspect cooks), a projectile's is the
+    /// arrow/trident (not a living entity, so it never cooks even though the
+    /// shooter's mainhand has Fire Aspect).
+    #[test]
+    fn projectile_kills_do_not_cook_meat_with_the_shooters_fire_aspect() {
+        let _guard = world_guard();
+        let _w = DimWorld::take();
+        set_test_region(HashSet::from([(0, 0)]), HashSet::new());
+        if crate::chest_loot::vanilla_loot_table_json("minecraft:entities/cow").is_none() {
+            return;
+        }
+        let cow = name_to_etype("cow").expect("cow");
+        let beef = name_to_item("beef").expect("beef");
+        let cooked = name_to_item("cooked_beef").expect("cooked_beef");
+        let fire_aspect = enchant_id("fire_aspect").expect("fire_aspect");
+        let sword = name_to_item("diamond_sword").expect("diamond_sword");
+        let (client, _socket) = crate::effect_tests::client_pair_with_eid(991_001);
+        *lk(&client.held) = 0;
+        lk(&client.inv).insert(
+            held_player_menu_slot(0),
+            (
+                sword,
+                1,
+                vec![(
+                    COMP_ENCHANTMENTS,
+                    enchantments_data(&[(fire_aspect, 2)], true),
+                )],
+            ),
+        );
+        lk(clients()).push(Arc::new(client));
+        let roll = |direct: MobLootDirect, eid: i32, seed: u64| {
+            world_rng::seed(seed);
+            record_mob_loot_attacker(eid, 991_001, direct);
+            roll_mob_loot(eid, cow, MobLootFacts::default())
+        };
+        let mut melee_cooked = false;
+        for seed in 0..16u64 {
+            let drops = roll(MobLootDirect::Attacker, 991_100, seed);
+            assert!(
+                !drops.iter().any(|stack| stack.0 == beef),
+                "a melee kill with Fire Aspect smelts every beef roll: {drops:?}"
+            );
+            melee_cooked |= drops.iter().any(|stack| stack.0 == cooked);
+        }
+        assert!(melee_cooked, "the melee lane must cook at least one beef roll");
+        for seed in 0..16u64 {
+            let drops = roll(MobLootDirect::Projectile, 991_200, seed);
+            assert!(
+                !drops.iter().any(|stack| stack.0 == cooked),
+                "an arrow/trident kill must not cook off the shooter's Fire Aspect: {drops:?}"
+            );
+        }
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|registered| registered.eid != 991_001);
+    }
+
+    /// `/kill`, `/damage`, `/execute kill`, conduit and instant-damage magic all
+    /// name no attacking entity: the death roll keeps the `lastHurtByPlayer`
+    /// memory (`killed_by_player`) but must not apply Looting or equipment.
+    #[test]
+    fn admin_deaths_keep_the_memory_credit_but_lose_attacker_credit() {
+        let _guard = world_guard();
+        let _w = DimWorld::take();
+        set_test_region(HashSet::from([(0, 0)]), HashSet::new());
+        let zombie = name_to_etype("zombie").expect("zombie");
+        let diamond = name_to_item("diamond").expect("diamond");
+        let emerald = name_to_item("emerald").expect("emerald");
+        let body = r#"{"pools":[
+            {"rolls":1.0,"conditions":[{"condition":"minecraft:killed_by_player"}],"entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]},
+            {"rolls":1.0,"conditions":[{"condition":"minecraft:random_chance_with_enchanted_bonus","enchantment":"minecraft:looting","unenchanted_chance":0.0,"enchanted_chance":{"type":"minecraft:linear","base":1.0,"per_level_above_first":0.0}}],"entries":[{"type":"minecraft:item","name":"minecraft:emerald"}]}
+        ]}"#;
+        with_entity_loot_table("minecraft:entities/zombie", body, || {
+            let record_looting_hit = |eid: i32| {
+                lk(mobs()).push(mob_in(
+                    eid,
+                    (8.0, 40.0, 8.0),
+                    DimId::Overworld,
+                    "zombie",
+                ));
+                remember_mob_loot_hit(eid, |hit| {
+                    hit.attacker_is_player = true;
+                    hit.attacker_type = Some("minecraft:player".to_string());
+                    hit.enchantments
+                        .insert("minecraft:looting".to_string(), 3);
+                    hit.source_is_killing = false;
+                });
+            };
+            record_looting_hit(931_001);
+            kill_mob_memory_credit(931_001, zombie, 8.0, 40.0, 8.0);
+            let admin: Vec<i64> = lk(drops()).iter().map(|drop| drop.item).collect();
+            assert!(
+                admin.contains(&diamond),
+                "a recent player hit still earns killed_by_player loot: {admin:?}"
+            );
+            assert!(
+                !admin.contains(&emerald),
+                "`genericKill` names no ATTACKING_ENTITY, so Looting must not fire: {admin:?}"
+            );
+            lk(drops()).clear();
+            record_looting_hit(931_002);
+            kill_mob(931_002, zombie, 8.0, 40.0, 8.0);
+            let combat: Vec<i64> = lk(drops()).iter().map(|drop| drop.item).collect();
+            assert!(
+                combat.contains(&emerald),
+                "the killing-hit lane keeps its Looting credit: {combat:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn a_missing_entity_table_is_an_observable_last_resort() {
+        let _guard = world_guard();
+        let _w = DimWorld::take();
+        let before = mob_loot_fallback_count();
+        let drops = roll_mob_loot(950_001, 9_999, MobLootFacts::default());
+        assert!(drops.is_empty(), "no table, no invented drop: {drops:?}");
+        assert_eq!(
+            mob_loot_fallback_count(),
+            before + 1,
+            "the data-less path is counted instead of passing for a vanilla roll"
+        );
     }
 
     #[test]

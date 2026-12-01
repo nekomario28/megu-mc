@@ -7,10 +7,12 @@
 // intermediary + Yarn mapping files, which the caller supplies (see gen_vanilla_data.sh). The
 // jar is never modified and nothing from Mojang is downloaded by this tool.
 //
-//   java Extract.java [--candidates] [--queries FILE] <out-dir> <intermediary.tiny> <yarn.tiny> <classpath-entry>...
+//   java Extract.java [--candidates] [--queries FILE] [--items-only] <out-dir> <intermediary.tiny> <yarn.tiny> <classpath-entry>...
 //   `--candidates` prints extra candidate predicates for diagnosis.
 //   `--queries FILE` answers the queries in FILE (same line format as vanilla_vectors.tsv, without
 //   the answer) instead of the generated ones, to check some other table of points against the game.
+//   `--items-only` writes item_facts.tsv + instrument_registry.tsv and skips the world data, so the
+//   per-item facts can be re-checked without rerunning the data generator.
 import java.io.*;
 import java.lang.reflect.*;
 import java.net.*;
@@ -143,9 +145,11 @@ public class Extract {
     public static void main(String[] a) throws Exception {
         int ai = 0;
         boolean candidates = false;
+        boolean itemsOnly = false;
         Path queriesFile = null;
         while (a[ai].startsWith("--")) {
             if (a[ai].equals("--candidates")) { candidates = true; ai++; }
+            else if (a[ai].equals("--items-only")) { itemsOnly = true; ai++; }
             else if (a[ai].equals("--queries")) { queriesFile = Paths.get(a[ai + 1]); ai += 2; }
             else throw new IllegalArgumentException(a[ai]);
         }
@@ -164,6 +168,9 @@ public class Extract {
 
         method(cls("net/minecraft/SharedConstants"), "createGameVersion").invoke(null);
         method(cls("net/minecraft/Bootstrap"), "initialize").invoke(null);
+
+        extractItemFacts(out);
+        if (itemsOnly) return;
 
         Class<?> blockC = cls("net/minecraft/block/Block");
         Class<?> stateC = cls("net/minecraft/block/AbstractBlock$AbstractBlockState");
@@ -454,6 +461,67 @@ public class Extract {
                         w.println(kind + "\t" + seed + "\t" + bound + "\t" + draws + "\t" + Long.toUnsignedString(h) + "\t" + after);
                     }
                 }
+            }
+        }
+    }
+
+    /// Per-item facts every vanilla registry answers once its registries are bootstrapped:
+    /// the raw item id, the registry name, `Item.getMaxCount()`, the default stack's
+    /// `getMaxDamage()` (the `minecraft:max_damage` component) and `Item.getEnchantability()`.
+    /// The instrument registry is emitted in the same pass because `set_instrument` writes a
+    /// `Holder<Instrument>` whose wire id is that registry's raw id, not a tag position.
+    ///
+    /// Rows are written in raw-id order after checking the ids are a contiguous 0..n-1 range,
+    /// so a shifted registry fails the export instead of writing a plausible table.
+    static void extractItemFacts(Path out) throws Exception {
+        Class<?> indexedC = cls("net/minecraft/util/collection/IndexedIterable");
+        Class<?> regC = cls("net/minecraft/registry/Registry");
+        Class<?> registriesC = cls("net/minecraft/registry/Registries");
+        Method mName = method(regC, "getId", Object.class);
+        Method mRawId = method(indexedC, "getRawId", Object.class);
+        Class<?> itemC = cls("net/minecraft/item/Item");
+        Method mEnchantability = method(itemC, "getEnchantability");
+        Method mMaxCount = method(itemC, "getMaxCount");
+        Method mDefaultStack = method(itemC, "getDefaultStack");
+        Class<?> stackC = cls("net/minecraft/item/ItemStack");
+        Method mMaxDamage = method(stackC, "getMaxDamage");
+
+        Object itemReg = field(registriesC, "ITEM").get(null);
+        TreeMap<Integer, String> items = new TreeMap<>();
+        for (Object item : (Iterable<?>) itemReg) {
+            int id = (Integer) mRawId.invoke(itemReg, item);
+            String name = String.valueOf(mName.invoke(itemReg, item));
+            int maxCount = (Integer) mMaxCount.invoke(item);
+            int maxDamage = (Integer) mMaxDamage.invoke(mDefaultStack.invoke(item));
+            int enchantability = (Integer) mEnchantability.invoke(item);
+            if (maxCount < 1 || maxCount > 99)
+                throw new IllegalStateException("item " + name + " max count " + maxCount);
+            if (maxDamage < 0 || enchantability < 0)
+                throw new IllegalStateException("item " + name + " negative fact");
+            if (items.put(id, id + "\t" + name + "\t" + maxCount + "\t" + maxDamage + "\t" + enchantability) != null)
+                throw new IllegalStateException("duplicate item id " + id);
+        }
+        writeContiguous("item", out.resolve("item_facts.tsv"), items);
+
+        Object instrumentReg = field(registriesC, "INSTRUMENT").get(null);
+        TreeMap<Integer, String> instruments = new TreeMap<>();
+        for (Object instrument : (Iterable<?>) instrumentReg) {
+            int id = (Integer) mRawId.invoke(instrumentReg, instrument);
+            String name = String.valueOf(mName.invoke(instrumentReg, instrument));
+            if (instruments.put(id, id + "\t" + name) != null)
+                throw new IllegalStateException("duplicate instrument id " + id);
+        }
+        writeContiguous("instrument", out.resolve("instrument_registry.tsv"), instruments);
+    }
+
+    static void writeContiguous(String what, Path file, TreeMap<Integer, String> rows) throws IOException {
+        if (rows.isEmpty()) throw new IllegalStateException("empty " + what + " registry");
+        int next = 0;
+        try (PrintWriter w = new PrintWriter(Files.newBufferedWriter(file))) {
+            for (Map.Entry<Integer, String> row : rows.entrySet()) {
+                if (row.getKey() != next++)
+                    throw new IllegalStateException(what + " ids are not contiguous at " + row.getKey());
+                w.println(row.getValue());
             }
         }
     }

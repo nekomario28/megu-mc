@@ -1289,11 +1289,16 @@ mod tests {
                 }
             }
         }
-        // The beam axis is local +Y rotated onto +X: every quad spans x 0→6
-        // and every normal points along +X.
-        for quad in &quads {
-            let xs: Vec<f32> = quad.vertices.iter().map(|v| v.position[0]).collect();
+        // The beam axis is local +Y rotated onto +X: the two outer blades span
+        // x 0→6, the inner end cap sits wholly at the far end (all four
+        // vertices at y = beam_length), and every normal points along +X.
+        for blade in &quads[..2] {
+            let xs: Vec<f32> = blade.vertices.iter().map(|v| v.position[0]).collect();
             assert!(xs.iter().any(|x| *x < 0.5) && xs.iter().any(|x| *x > 5.5));
+        }
+        let cap_xs: Vec<f32> = quads[2].vertices.iter().map(|v| v.position[0]).collect();
+        assert!(cap_xs.iter().all(|x| *x > 5.5));
+        for quad in &quads {
             for v in &quad.vertices {
                 assert!((v.normal[0] - 1.0).abs() < 1e-5, "normal {:?}", v.normal);
             }

@@ -20665,6 +20665,9 @@ fn pet_collar_or_parrot_interact(client: &Client, target: i32, slot: i16) -> boo
                     left: PARROT_POISON_TICKS,
                 });
         }
+        // The cookie hit is a `playerAttack` from the clicker, so the death roll
+        // must see that player as its attacker (looting, `killed_by_player`).
+        record_mob_loot_attacker(target, client.eid, MobLootDirect::Attacker);
         let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
         kill_mob(target, mob.etype, x, y, z);
     }

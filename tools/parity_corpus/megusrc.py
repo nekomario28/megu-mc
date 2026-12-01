@@ -226,14 +226,19 @@ def recipe_serializers(root=None):
 
 
 def loot_registry(root=None):
-    """Megu's loot condition / function / entry type registries."""
+    """Megu's loot condition / function / entry type registries.
+
+    Entry-type dispatch lives in `expand_candidates` — the evaluator expands each
+    entry to weighted leaf candidates — so that is the registry to read. The
+    test-facing `expand_entry` wrapper only forwards to it.
+    """
     def arms(signature):
         return frozenset(match_arms(block_body("src/chest_loot.rs", signature, root), indent=8))
 
     return (
         arms("fn condition_holds("),
         arms("fn apply_one_function("),
-        arms("fn expand_entry("),
+        arms("fn expand_candidates<'a>("),
     )
 
 

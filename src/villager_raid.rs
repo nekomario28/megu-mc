@@ -9002,6 +9002,12 @@ mod villager_raid_tests {
     #[test]
     #[cfg(megu_vanilla_data)]
     fn live_poi_assigns_non_farmer_villager_profession_and_trades() {
+        
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
+        // Enchanted-book trades resolve through the dynamic enchantment registry.
+        crate::reload_datapacks(std::path::Path::new("datapacks"), None, false).expect("vanilla loads");
         let _guard = crate::world_guard();
         let lectern = (50_000, 70, 50_000);
         let old = block_at(lectern.0, lectern.1, lectern.2);

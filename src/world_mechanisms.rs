@@ -5137,7 +5137,7 @@ fn apply_conduit_magic_damage(eid: i32, amount: f32) {
     broadcast_seen(eid, |_| (0x24, hurt_anim(eid)));
     if hp <= 0.0 {
         let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
-        kill_mob(eid, mob.etype, mx, my, mz);
+        kill_mob_memory_credit(eid, mob.etype, mx, my, mz);
     }
 }
 

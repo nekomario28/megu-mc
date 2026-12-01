@@ -176,12 +176,25 @@ fn render_json_text(value: &J) -> String {
     out
 }
 
+/// One container slot filled from a rolled table, in the legacy entry shape.
+///
+/// This is **not** a production loot path: every live producer materializes
+/// [`LootItem`]s through the component-aware `loot_item_to_stack_logged`
+/// converter, because this entry type can only carry a slot, a count and one
+/// stored enchantment. It survives for two seams that are still exercised:
+/// the data-less `chest minecart` fallback ([`abandoned_mineshaft`]), which must
+/// keep working on an install that mounts no vanilla pack at all, and the
+/// pinned mineshaft oracle in `chest_loot_tests` that proves the mounted
+/// `minecraft:chests/abandoned_mineshaft` document rolls the same 19 seeds.
+/// Any new consumer must use [`evaluate_loot_table_by_id`] instead.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LootEntry {
     pub slot: i16,
-    pub item: &'static str,
+    /// Item id transported from the evaluated table. Runtime consumers validate
+    /// it against their registry; this pure layer must not silently censor ids.
+    pub item: String,
     pub count: u8,
-    pub enchantment: Option<(&'static str, i32)>,
+    pub enchantment: Option<(String, i32)>,
 }
 
 #[derive(Clone, Debug)]
@@ -510,20 +523,22 @@ fn shuffle_and_split_items(items: Vec<Stack>, empty_slots_count: usize, rng: &mu
     keep
 }
 
-/// A datapack override for the mineshaft table uses the same complete JSON
-/// evaluator as generated chest loot. The legacy entry type cannot carry
-/// arbitrary component patches (the caller historically supported only stored
-/// enchantments), but weights, roll providers, nested entries, splitting and
-/// slot placement all follow the overriding document instead of bypassing it.
+/// The legacy-entry bridge for a mounted mineshaft table: the same complete JSON
+/// evaluator as generated chest loot, lowered into [`LootEntry`].
+///
+/// Compatibility seam only. Live chest minecarts and container fills resolve the
+/// body themselves and materialize components (see
+/// `menus_and_items::unpack_loot_table_json_at`), so this runs only for the
+/// entry-shaped API: the pinned mineshaft oracle, and a data-less install whose
+/// consumer already decided to fall back. Entry conversion keeps the stored
+/// enchantment and drops other component patches by construction.
 fn datapack_abandoned_mineshaft(seed: i64) -> Option<Vec<LootEntry>> {
-    let json = crate::loot_table_json("minecraft:chests/abandoned_mineshaft")?;
+    let json = loot_table_body("minecraft:chests/abandoned_mineshaft")?;
     let table = jparse(json.as_bytes())?;
-    let resolvers = LootResolvers {
-        tags: &vanilla_loot_tags,
-        smelt: &vanilla_loot_smelt,
-        max_damage: &vanilla_loot_max_damage,
-    };
-    let mut rng = Lcg::new(catalogue_rng_seed(seed));
+    let resolvers = builtin_loot_resolvers();
+    // `RandomizableContainer.unpackLootTable` seeds `RandomSource` directly;
+    // the pinned 1.21.1 native rolls depend on that exact stream.
+    let mut rng = Lcg::new(seed as u64);
     let items = evaluate_loot_table(&table, &LootContext::default(), &mut rng, &resolvers);
     Some(loot_items_to_container_entries(items, &mut rng, true))
 }
@@ -531,6 +546,17 @@ fn datapack_abandoned_mineshaft(seed: i64) -> Option<Vec<LootEntry>> {
 pub(crate) fn abandoned_mineshaft(seed: i64) -> Vec<LootEntry> {
     if let Some(entries) = datapack_abandoned_mineshaft(seed) {
         return entries;
+    }
+    // The legacy hardcoded pools below only exist for a checkout with no
+    // mounted `minecraft:chests/abandoned_mineshaft` table. Make that
+    // exceptional state visible: a mounted pack is authoritative.
+    static LEGACY_ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if LEGACY_ONCE.set(()).is_ok() {
+        eprintln!(
+            "megu-server: loot: no mounted `minecraft:chests/abandoned_mineshaft` table; \
+             using the legacy hardcoded mineshaft pools. Mount `datapacks/vanilla` for the \
+             authoritative table"
+        );
     }
     let mut rng = Lcg::new(seed as u64);
     let mut items = Vec::new();
@@ -553,9 +579,11 @@ pub(crate) fn abandoned_mineshaft(seed: i64) -> Vec<LootEntry> {
         };
         out.push(LootEntry {
             slot,
-            item: item.item,
+            item: item.item.to_string(),
             count: item.count as u8,
-            enchantment: item.enchantment,
+            enchantment: item
+                .enchantment
+                .map(|(name, level)| (name.to_string(), level)),
         });
     }
     out.sort_by_key(|e| e.slot);
@@ -572,7 +600,8 @@ pub(crate) fn abandoned_mineshaft(seed: i64) -> Vec<LootEntry> {
 //   `ery`  Alternatives: first child whose conditions pass wins.
 //   `esl`  Sequence: children in order; stop at the first failure.
 //   `esd`  Group: every child that passes.
-//   `esm`  TagEntry: expand=true emits every tag item, false one random item.
+//   `esm`  TagEntry: expand=false is one candidate emitting every tag item;
+//          expand=true emits one candidate per tag item.
 //   `evi`  RandomChanceWithEnchantedBonus: level>0 uses the linear provider
 //          base + per_level_above_first * (level - 1), else the flat chance.
 //   `esw`  EnchantedCountIncrease: grow by round(level * count), optional limit.
@@ -589,15 +618,60 @@ pub(crate) fn abandoned_mineshaft(seed: i64) -> Vec<LootEntry> {
 //   rules their bytecode spells out.
 // ---------------------------------------------------------------------------
 
+/// One loaded enchantment definition, in the shape the loot enchantment
+/// algorithms read. `HolderSet` members are already expanded to ids.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LootEnchantmentFact {
+    pub weight: i32,
+    pub max_level: i32,
+    /// `(base, per_level_above_first)` for `min_cost` / `max_cost`.
+    pub min_cost: (i32, i32),
+    pub max_cost: (i32, i32),
+    /// `supported_items` members.
+    pub supported_items: Vec<String>,
+    /// `primary_items` members; `None` when the datapack leaves the field out.
+    pub primary_items: Option<Vec<String>>,
+    /// `exclusive_set` members.
+    pub exclusive_set: Vec<String>,
+}
+
+impl LootEnchantmentFact {
+    fn supports(&self, item: &str) -> bool {
+        self.supported_items
+            .iter()
+            .any(|member| member.as_str() == item)
+    }
+
+    /// `Enchantment.isPrimaryItem`: supported always, `primary_items` only when
+    /// the datapack defines it.
+    fn is_primary(&self, item: &str) -> bool {
+        self.supports(item)
+            && self
+                .primary_items
+                .as_ref()
+                .map_or(true, |members| {
+                    members.iter().any(|member| member.as_str() == item)
+                })
+    }
+}
+
 /// Registries the pure evaluator cannot know on its own. Callers supply
 /// callbacks so this module stays independent of runtime item/tag registries.
 pub(crate) struct LootResolvers<'a> {
     /// `minecraft:tag`: tag id -> item ids contained in the tag.
-    pub tags: &'a dyn Fn(&str) -> Vec<&'static str>,
+    pub tags: &'a dyn Fn(&str) -> Vec<String>,
     /// `minecraft:furnace_smelt`: item id -> smelted item id, if smeltable.
-    pub smelt: &'a dyn Fn(&str) -> Option<&'static str>,
+    pub smelt: &'a dyn Fn(&str) -> Option<String>,
     /// `minecraft:set_damage`: item id -> maximum damage (durability).
     pub max_damage: &'a dyn Fn(&str) -> i32,
+    /// One loaded `enchantment` definition by id.
+    pub enchantment: &'a dyn Fn(&str) -> Option<LootEnchantmentFact>,
+    /// Every registered enchantment id, in registry iteration order.
+    pub all_enchantments: &'a dyn Fn() -> Vec<String>,
+    /// `#tag` members from the `enchantment` tag registry.
+    pub enchantment_tag: &'a dyn Fn(&str) -> Vec<String>,
+    /// `Item.getEnchantmentValue` by item id.
+    pub item_enchantability: &'a dyn Fn(&str) -> i32,
 }
 
 /// Non-RNG inputs to condition and function evaluation.
@@ -620,6 +694,20 @@ pub(crate) struct LootContext {
     /// the caller cannot prove a type, so type predicates fail closed.
     pub this_entity_type: Option<String>,
     pub attacker_entity_type: Option<String>,
+    /// Entity-type predicate input for `entity: "direct_attacker"`: the
+    /// projectile/explosion entity `DamageSource.getDirectEntity()` names,
+    /// which is not the killer for ranged damage. `None` fails closed.
+    pub direct_attacker_entity_type: Option<String>,
+    /// `entity_properties` `predicate.equipment` for `entity: "direct_attacker"`:
+    /// the direct entity's equipment enchantment levels. `None` is vanilla's
+    /// "the direct entity is not a `LivingEntity`" — an arrow, thrown trident or
+    /// explosion carries no equipment, so `#minecraft:smelts_loot` must fail and
+    /// a projectile kill loots raw meat even when the shooter's Fire Aspect
+    /// sword is burning. Melee sets `Some(attacker equipment)`.
+    ///
+    /// `entity: "this"` equipment stays fail-closed: the death snapshot carries
+    /// no per-slot mob equipment, and no 1.21.1 table reads it.
+    pub direct_attacker_equipment: Option<BTreeMap<String, i32>>,
     /// `type_specific.size` for slime-like entities.
     pub this_entity_size: Option<i32>,
     /// `type_specific.in_open_water` for `minecraft:fishing_hook`.
@@ -685,9 +773,15 @@ pub(crate) struct LootItem {
     pub count: i32,
     pub enchantment: Option<(String, i32)>,
     pub damage: i32,
-    /// `set_potion` / `set_stew_effect` / `set_ominous_bottle_amplifier`
-    /// payload: the potion/effect id the stack carries, when one was rolled.
+    /// `set_potion` / `set_ominous_bottle_amplifier` payload: the potion id the
+    /// stack carries, when one was rolled.
     pub potion: Option<String>,
+    /// `set_stew_effect` payload: every `SuspiciousStewEffects.Entry` vanilla
+    /// adds — `(mob effect id, duration in ticks)`. This is the
+    /// `minecraft:suspicious_stew_effects` component, not a potion: vanilla's
+    /// `SetStewEffectFunction` writes the whole list the function names, not
+    /// just its first entry.
+    pub stew_effects: Vec<(String, i32)>,
     /// `exploration_map` parameters. The map id and target coordinates are
     /// container/player-context dependent, so the evaluator carries the recipe
     /// of the map and the fill layer materializes the real map record.
@@ -716,6 +810,7 @@ impl LootItem {
             enchantment: None,
             damage: 0,
             potion: None,
+            stew_effects: Vec::new(),
             exploration_map: None,
             components: BTreeMap::new(),
         }
@@ -813,23 +908,60 @@ const ENTITY_TYPE_SKELETONS: &[&str] = &[
 ];
 
 /// Enchantment tag `#minecraft:smelts_loot` (fire aspect) used by the
-/// `equipment.mainhand` predicate on cooked-drop functions.
+/// `equipment.mainhand` predicate on cooked-drop functions. This is only the
+/// fallback for a checkout with no mounted vanilla pack; a loaded
+/// `tags/enchantment` entry wins.
 const ENCHANTMENT_SMELTS_LOOT: &[&str] = &["minecraft:fire_aspect", "fire_aspect"];
 
-/// Enchantment id sets the 1.21.1 tables name by tag instead of by id. This is
-/// a registry lookup the evaluator cannot perform, so the tag members the
-/// vanilla tables query are carried as id lists — the same shape
-/// `#minecraft:skeletons` uses for entity types.
-fn enchantment_tag_members(tag: &str) -> &'static [&'static str] {
-    match tag {
-        "minecraft:smelts_loot" => ENCHANTMENT_SMELTS_LOOT,
-        _ => &[],
+/// One line the first time a loot tag needs the pinned table because no enabled
+/// pack defines that registry category. Mounted pack data is authoritative;
+/// this makes the fallback visible instead of silently approximating it.
+fn note_pinned_tag_fallback(category: &str, tag: &str) {
+    static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if ONCE.set(()).is_ok() {
+        eprintln!(
+            "megu-server: loot tag {tag} ({category}) resolved from the pinned 1.21.1 table \
+             because no enabled pack defines it; mount `datapacks/vanilla` for the \
+             authoritative tag"
+        );
     }
+}
+
+/// A `#tag` expansion: the mounted pack's members when the pack defines the tag
+/// (an empty loaded tag stays authoritative and empty), otherwise the pinned
+/// 1.21.1 list the vanilla tables need, logged once as a fallback.
+fn tag_members_or_pinned(
+    category: &str,
+    tag: &str,
+    pinned: &'static [&'static str],
+) -> Vec<String> {
+    let id = crate::dp_norm_id(tag);
+    if let Some(members) = crate::datapack_tag_members_loaded(category, &id) {
+        return members;
+    }
+    if pinned.is_empty() {
+        return Vec::new();
+    }
+    note_pinned_tag_fallback(category, &id);
+    pinned.iter().map(|member| (*member).to_string()).collect()
+}
+
+/// Enchantment id sets the 1.21.1 tables name by tag instead of by id. A loaded
+/// `tags/enchantment` entry is expanded through the pack; only a packless
+/// checkout falls back to the pinned `#minecraft:smelts_loot` member.
+fn enchantment_tag_members(tag: &str) -> Vec<String> {
+    let id = crate::dp_norm_id(tag);
+    let pinned = match id.as_str() {
+        "minecraft:smelts_loot" => ENCHANTMENT_SMELTS_LOOT,
+        _ => &[][..],
+    };
+    tag_members_or_pinned("enchantment", &id, pinned)
 }
 
 /// Instrument tags `set_instrument` can name. Goat horns are the only vanilla
 /// loot item carrying an instrument component, and both tag halves are
-/// declared by `data/minecraft/tags/instrument/*.json`.
+/// declared by `data/minecraft/tags/instrument/*.json`. The pinned lists are
+/// only the no-pack fallback; a mounted `tags/instrument` tag is expanded.
 const REGULAR_GOAT_HORNS: &[&str] = &[
     "minecraft:ponder_goat_horn",
     "minecraft:sing_goat_horn",
@@ -843,21 +975,33 @@ const SCREAMING_GOAT_HORNS: &[&str] = &[
     "minecraft:dream_goat_horn",
 ];
 
-fn instrument_tag_members(tag: &str) -> &'static [&'static str] {
-    match tag {
+fn instrument_tag_members(tag: &str) -> Vec<String> {
+    let id = crate::dp_norm_id(tag);
+    let pinned = match id.as_str() {
         "minecraft:regular_goat_horns" => REGULAR_GOAT_HORNS,
         "minecraft:screaming_goat_horns" => SCREAMING_GOAT_HORNS,
-        _ => &[],
-    }
+        _ => &[][..],
+    };
+    tag_members_or_pinned("instrument", &id, pinned)
+}
+
+/// Registry holder id (registry id + 1) for an instrument id the
+/// `set_instrument` tags name, so the stack materializer can write the same
+/// `Holder<Instrument>` the component wire carries. The order comes from the
+/// pinned instrument registry in `assets/item_facts_1211.json`, not from the
+/// tag list order: a pack may order or extend a tag freely, while the holder
+/// id is the registry raw id.
+pub(crate) fn instrument_holder_id(name: &str) -> Option<i64> {
+    crate::instrument_registry_id(name).map(|id| id + 1)
 }
 
 /// Expand an `ItemPredicate`/`HolderSet` style value — one id, one `#tag`, or a
 /// list of either — into the ids it names.
-fn id_set_members(value: &J, tag_members: fn(&str) -> &'static [&'static str]) -> Vec<String> {
-    fn extend(value: &J, tag_members: fn(&str) -> &'static [&'static str], out: &mut Vec<String>) {
+fn id_set_members(value: &J, tag_members: fn(&str) -> Vec<String>) -> Vec<String> {
+    fn extend(value: &J, tag_members: fn(&str) -> Vec<String>, out: &mut Vec<String>) {
         match value {
             J::Str(id) => match id.strip_prefix('#') {
-                Some(tag) => out.extend(tag_members(tag).iter().map(|id| (*id).to_string())),
+                Some(tag) => out.extend(tag_members(tag)),
                 None => out.push(id.clone()),
             },
             J::Arr(items) => items.iter().for_each(|item| extend(item, tag_members, out)),
@@ -892,11 +1036,14 @@ fn entity_type_matches(expected: &str, actual: Option<&str>) -> bool {
         return false;
     };
     if let Some(tag) = expected.strip_prefix('#') {
-        let members: &[&str] = match tag {
+        let id = crate::dp_norm_id(tag);
+        let pinned = match id.as_str() {
             "minecraft:skeletons" => ENTITY_TYPE_SKELETONS,
             _ => return false,
         };
-        members.contains(&actual)
+        tag_members_or_pinned("entity_type", &id, pinned)
+            .iter()
+            .any(|member| member == actual)
     } else {
         expected == actual
     }
@@ -950,11 +1097,17 @@ fn type_specific_matches(specific: &J, ctx: &LootContext, this_type: Option<&str
     true
 }
 
-/// `predicate.equipment.mainhand`: the attacker holds an item whose
-/// enchantments satisfy the nested item predicate. Only the
+/// `predicate.equipment.mainhand`: the selected participant holds an item whose
+/// enchantments satisfy the nested item predicate. `levels` is that
+/// participant's equipment enchantment map; `None` means the participant is not
+/// a living entity (a projectile direct attacker), which is exactly vanilla's
+/// `EntityPredicate` answering every equipment predicate `false`. Only the
 /// `minecraft:enchantments` tag form used by `#minecraft:smelts_loot` is
 /// evaluated; anything else fails closed.
-fn equipment_matches(equipment: &J, ctx: &LootContext) -> bool {
+fn equipment_matches(equipment: &J, levels: Option<&BTreeMap<String, i32>>) -> bool {
+    let Some(levels) = levels else {
+        return false;
+    };
     let Some(mainhand) = equipment.get("mainhand") else {
         return false;
     };
@@ -982,10 +1135,13 @@ fn equipment_matches(equipment: &J, ctx: &LootContext) -> bool {
             if members.is_empty() {
                 return false;
             }
-            let has = ctx
-                .enchantments
-                .keys()
-                .any(|held| members.contains(&held.as_str()));
+            let has = members.iter().any(|member| {
+                let bare = member.strip_prefix("minecraft:").unwrap_or(member);
+                levels
+                    .get(member)
+                    .or_else(|| levels.get(bare))
+                    .is_some_and(|level| *level > 0)
+            });
             if !has {
                 return false;
             }
@@ -996,7 +1152,8 @@ fn equipment_matches(equipment: &J, ctx: &LootContext) -> bool {
 
 /// `minecraft:entity_properties`: evaluates the `flags`, `type`,
 /// `type_specific` and `equipment` predicates the 1.21.1 tables use. `entity`
-/// selects `this` vs the attacker (`attacker`/`direct_attacker`); predicate
+/// selects `this`, the killer (`attacker`) or the projectile/explosion entity
+/// (`direct_attacker`); type predicates read the matching context field, and
 /// keys without context fail closed.
 fn entity_properties(condition: &J, ctx: &LootContext) -> bool {
     let entity = jstr(condition, "entity").unwrap_or_else(|| "this".to_string());
@@ -1019,6 +1176,8 @@ fn entity_properties(condition: &J, ctx: &LootContext) -> bool {
     if let Some(expected) = predicate.get("type") {
         let actual = if this_side {
             ctx.this_entity_type.as_deref()
+        } else if entity == "direct_attacker" {
+            ctx.direct_attacker_entity_type.as_deref()
         } else {
             ctx.attacker_entity_type.as_deref()
         };
@@ -1032,23 +1191,82 @@ fn entity_properties(condition: &J, ctx: &LootContext) -> bool {
         }
     }
     if let Some(equipment) = predicate.get("equipment") {
-        if !equipment_matches(equipment, ctx) {
+        // The selected participant owns the equipment predicate. `attacker`
+        // reads the killer's recorded equipment levels; `direct_attacker` reads
+        // the direct entity's row, which a projectile leaves `None`.
+        let participant = if this_side {
+            None
+        } else if entity == "direct_attacker" {
+            ctx.direct_attacker_equipment.as_ref()
+        } else {
+            Some(&ctx.enchantments)
+        };
+        if !equipment_matches(equipment, participant) {
             return false;
         }
     }
     true
 }
 
-/// `minecraft:damage_source_properties`: the 1.21.1 tables only query the
-/// `minecraft:is_lightning` damage-source tag (turtle defeat) and frog
-/// `source_entity` predicates (slime/magma cube). Source-entity identity has
-/// no context here, so those predicates fail closed.
+/// `DamageSourcePredicate`'s entity sub-predicate (`source_entity` /
+/// `direct_entity`): only the `type` key — the one slime/magma cube's
+/// frog-eaten arm uses — is evaluated; every other key needs item/flag context
+/// a damage source does not carry here and fails closed.
+///
+/// `type_specific` (the frog-variant gate on the magma cube `froglight` pools)
+/// needs the participant's variant state, which no damage-source fact carries
+/// yet. That is a fail-closed gap with real vanilla loot behind it, so say so
+/// once instead of silently never dropping a froglight.
+fn damage_source_entity_matches(predicate: &J, actual: Option<&str>) -> bool {
+    for (key, value) in match predicate {
+        J::Obj(fields) => fields.iter(),
+        _ => return false,
+    } {
+        if key.as_str() == "type_specific" {
+            note_damage_source_type_specific_missing();
+            return false;
+        }
+        if key.as_str() != "type" || !entity_type_matches(value.str(), actual) {
+            return false;
+        }
+    }
+    true
+}
+
+/// One-time note for the `type_specific` damage-source gap above.
+fn note_damage_source_type_specific_missing() {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    if ONCE.set(()).is_ok() {
+        eprintln!(
+            "megu-server: loot: `damage_source_properties` `type_specific` needs entity variant \
+             state this loot context does not carry; the frog-variant magma cube froglight pools \
+             fail closed"
+        );
+    }
+}
+
+/// `minecraft:damage_source_properties`: the 1.21.1 tables query the
+/// `minecraft:is_lightning` damage-source tag (turtle defeat) and the
+/// `source_entity`/`direct_entity` type predicates (frog-eaten slime/magma
+/// cube). The entity sides read the same context fields `entity_properties`
+/// uses: `attacker` is `DamageSource.getEntity()`, `direct_attacker`
+/// `getDirectEntity()`. A missing type fails the predicate closed.
 fn damage_source_properties(condition: &J, ctx: &LootContext) -> bool {
     let Some(predicate) = condition.get("predicate") else {
         return false;
     };
-    if predicate.get("source_entity").is_some() {
-        return false;
+    if let Some(source_entity) = predicate.get("source_entity") {
+        if !damage_source_entity_matches(source_entity, ctx.attacker_entity_type.as_deref()) {
+            return false;
+        }
+    }
+    if let Some(direct_entity) = predicate.get("direct_entity") {
+        if !damage_source_entity_matches(
+            direct_entity,
+            ctx.direct_attacker_entity_type.as_deref(),
+        ) {
+            return false;
+        }
     }
     for tag in predicate
         .get("tags")
@@ -1179,7 +1397,7 @@ fn block_state_property(condition: &J, ctx: &LootContext) -> bool {
 fn item_set_matches(items: &J, tool: &str, res: &LootResolvers<'_>) -> bool {
     match items {
         J::Str(id) => match id.strip_prefix('#') {
-            Some(tag) => (res.tags)(tag).contains(&tool),
+            Some(tag) => (res.tags)(tag).iter().any(|id| id == tool),
             None => id == tool,
         },
         J::Arr(list) => list
@@ -1397,6 +1615,7 @@ const _: fn(&str, CustomLootCondition) -> Result<(), String> = register_custom_l
 const _: fn(&str, CustomLootFunction) -> Result<(), String> = register_custom_loot_function;
 const _: fn(&str) -> bool = unregister_custom_loot_handlers;
 const _: fn() -> Vec<String> = unregistered_custom_loot_types;
+const _: fn() -> Vec<String> = missing_loot_enchantments;
 
 /// The registered handler for one condition id. The fast path is a single relaxed
 /// load: with nothing registered the table is never locked.
@@ -1432,6 +1651,29 @@ fn remember_unregistered_loot_type(id: &str) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remember_unregistered(id);
+}
+
+/// Enchantment ids a loot function named but the loaded registries could not
+/// describe. Bounded like the unregistered-type list and exposed so a missing
+/// datapack/registry fact is observable instead of silently shrinking the
+/// candidate pool.
+static MISSING_LOOT_ENCHANTMENTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+fn remember_missing_loot_enchantment(id: &str) {
+    let seen = MISSING_LOOT_ENCHANTMENTS.get_or_init(|| Mutex::new(Vec::new()));
+    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() < MAX_OBSERVED_LOOT_TYPES && !seen.iter().any(|held| held == id) {
+        seen.push(id.to_owned());
+    }
+}
+
+/// The enchantment ids no loaded registry entry described, in first-seen order.
+pub(crate) fn missing_loot_enchantments() -> Vec<String> {
+    MISSING_LOOT_ENCHANTMENTS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// Evaluate one loot condition. Unknown conditions consult the mod table, which fails
@@ -1542,7 +1784,7 @@ fn apply_one_function(
         }
         "furnace_smelt" => {
             if let Some(result) = (res.smelt)(&item.item) {
-                item.item = result.to_string();
+                item.item = result;
             }
         }
         "set_damage" => {
@@ -1595,23 +1837,8 @@ fn apply_one_function(
                 _ => item.count,
             };
         }
-        "enchant_randomly" => {
-            let (name, max) = roll_enchant_option(function.get("options"), rng);
-            let level = mth_next_int(rng, 1, max);
-            if item.item == "minecraft:book" {
-                item.item = "minecraft:enchanted_book".to_string();
-            }
-            item.enchantment = Some((name, level));
-        }
-        "enchant_with_levels" => {
-            let levels = number_i32(function.get("levels"), rng, 0);
-            let (name, max) = roll_enchant_option(function.get("options"), rng);
-            let level = mth_next_int(rng, 1, max.min(levels.max(1)));
-            if item.item == "minecraft:book" {
-                item.item = "minecraft:enchanted_book".to_string();
-            }
-            item.enchantment = Some((name, level));
-        }
+        "enchant_randomly" => enchant_randomly(item, function, rng, res),
+        "enchant_with_levels" => enchant_with_levels(item, function, rng, res),
         "set_potion" => {
             if let Some(id) = function.get("id") {
                 let id = id.str();
@@ -1620,14 +1847,22 @@ fn apply_one_function(
                 }
             }
         }
+        // `SetStewEffectFunction.run` rolls every listed effect's duration and
+        // adds each non-zero entry to `minecraft:suspicious_stew_effects`.
+        // Writing a potion component here (the old shape) lost all but the first
+        // effect and produced a component the stew never reads.
         "set_stew_effect" => {
-            if let Some(effect) = jarr(function, "effects")
-                .and_then(|list| list.first())
-                .and_then(|entry| entry.get("type"))
-            {
+            for entry in jarr(function, "effects").map(Vec::as_slice).unwrap_or(&[]) {
+                let Some(effect) = entry.get("type") else {
+                    continue;
+                };
                 let id = effect.str();
-                if !id.is_empty() {
-                    item.potion = Some(id.to_string());
+                if id.is_empty() {
+                    continue;
+                }
+                let duration = number_i32(entry.get("duration"), rng, 0);
+                if duration != 0 {
+                    item.stew_effects.push((id.to_string(), duration));
                 }
             }
         }
@@ -1635,14 +1870,25 @@ fn apply_one_function(
             let amplifier = number_i32(function.get("amplifier"), rng, 0);
             item.potion = Some(format!("ominous_bottle:{amplifier}"));
         }
+        // `SetEnchantmentsFunction.run`: apply the *whole* map. `add:false`
+        // starts from an empty `ItemEnchantments.Mutable`, `add:true` starts
+        // from the stack's current enchantments; each key is `set` (replaced),
+        // never upgraded, so a lower rolled level still wins over a higher
+        // pre-existing one.
         "set_enchantments" => {
-            if let Some(J::Obj(fields)) = function.get("enchantments") {
-                if let Some((name, level)) = fields.first() {
-                    if item.item == "minecraft:book" {
-                        item.item = "minecraft:enchanted_book".to_string();
-                    }
-                    item.enchantment = Some((name.clone(), level.num() as i32));
+            let Some(J::Obj(fields)) = function.get("enchantments") else {
+                return;
+            };
+            if !jbool(function, "add", false) {
+                let component = enchantment_level_component(&item.item);
+                item.components.remove(component);
+                item.enchantment = None;
+            }
+            for (name, level) in fields {
+                if !matches!(level, J::Num(_)) {
+                    continue;
                 }
+                stack_set_enchantment(item, name, level.num() as i32);
             }
         }
         "exploration_map" => {
@@ -1792,57 +2038,400 @@ fn apply_one_function(
     }
 }
 
-/// Maximum level for an enchantment id used by `enchant_randomly` /
-/// `enchant_with_levels`: the `ON_RANDOM_LOOT` table first, then the three
-/// treasure/curse ids the 1.21.1 tables name explicitly.
-fn enchant_max_level(name: &str) -> i32 {
-    let bare = name.strip_prefix("minecraft:").unwrap_or(name);
-    if let Some((_, max)) = ON_RANDOM_LOOT
-        .iter()
-        .find(|(known, _)| known.strip_prefix("minecraft:").unwrap_or(known) == bare)
-    {
-        return *max;
-    }
-    match bare {
-        "soul_speed" | "swift_sneak" | "wind_burst" => 3,
-        _ => 1,
+/// Normalize a resource id the way the loot JSON codec does: a bare path is
+/// `minecraft:`. Datapack holders may spell either form.
+fn loot_id(id: &str) -> String {
+    if id.contains(':') {
+        id.to_owned()
+    } else {
+        format!("minecraft:{id}")
     }
 }
 
-/// Pick `(enchantment id, max level)` for `enchant_randomly` /
-/// `enchant_with_levels`. `options` is absent (uniform over
-/// `#minecraft:on_random_loot`), a `#`-tag, a single id, or a list of ids.
-fn roll_enchant_option(options: Option<&J>, rng: &mut Lcg) -> (String, i32) {
-    match options {
-        None => {
-            let (name, max) =
-                ON_RANDOM_LOOT[rng.next_bound(ON_RANDOM_LOOT.len() as i32) as usize];
-            (name.to_string(), max)
+fn expand_item_tag_members(members: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for member in members {
+        match member.strip_prefix('#') {
+            Some(tag) => out.extend(crate::datapack_item_tag_members(tag)),
+            None => out.push(loot_id(member)),
         }
-        Some(J::Str(tag)) if tag.starts_with('#') => {
-            let (name, max) =
-                ON_RANDOM_LOOT[rng.next_bound(ON_RANDOM_LOOT.len() as i32) as usize];
-            (name.to_string(), max)
+    }
+    out
+}
+
+fn expand_enchantment_tag_members(members: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for member in members {
+        match member.strip_prefix('#') {
+            Some(tag) => out.extend(crate::datapack_enchantment_tag_members(tag)),
+            None => out.push(loot_id(member)),
         }
-        Some(J::Str(name)) => {
-            let id = name.trim_start_matches("minecraft:");
-            let full = if name.starts_with("minecraft:") {
-                name.clone()
-            } else {
-                format!("minecraft:{id}")
-            };
-            let max = enchant_max_level(&full);
-            (full, max)
+    }
+    out
+}
+
+/// Production enchantment fact resolver. A datapack `/reload` bumps the
+/// content revision, so the cache follows the published registry instead of
+/// pinning the first pack set. Misses are not cached: a bare test tree that
+/// loads its pack later must be able to resolve the same id.
+pub(crate) fn loot_enchantment_fact(id: &str) -> Option<LootEnchantmentFact> {
+    static CACHE: OnceLock<Mutex<HashMap<(u64, String), LootEnchantmentFact>>> = OnceLock::new();
+    const CAP: usize = 4096;
+    let key = (crate::content_revision(), loot_id(id));
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return Some(hit);
+    }
+    let facts = crate::datapack_enchantment_facts(&key.1)?;
+    let fact = LootEnchantmentFact {
+        weight: facts.weight.max(0),
+        max_level: facts.max_level.max(0),
+        min_cost: facts.min_cost,
+        max_cost: facts.max_cost,
+        supported_items: expand_item_tag_members(&facts.supported_items),
+        primary_items: facts.primary_items.as_deref().map(expand_item_tag_members),
+        exclusive_set: expand_enchantment_tag_members(&facts.exclusive_set),
+    };
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= CAP {
+        guard.clear();
+    }
+    guard.insert(key, fact.clone());
+    Some(fact)
+}
+
+pub(crate) fn loot_all_enchantments() -> Vec<String> {
+    crate::datapack_enchantment_ids()
+}
+
+pub(crate) fn loot_enchantment_tag_members(tag: &str) -> Vec<String> {
+    // Every `enchant_randomly`/`enchant_with_levels` `options:"#tag"` chest
+    // entry resolves through here, so it must share the condition-side pinned
+    // fallback instead of reading only the loaded pack registry: a packless
+    // tree still needs the pinned `#minecraft:smelts_loot` members, logged as
+    // the fallback it is.
+    let id = crate::dp_norm_id(tag);
+    let pinned = match id.as_str() {
+        "minecraft:smelts_loot" => ENCHANTMENT_SMELTS_LOOT,
+        _ => &[][..],
+    };
+    tag_members_or_pinned("enchantment", &id, pinned)
+}
+
+pub(crate) fn loot_item_enchantability(item: &str) -> i32 {
+    // `Item.getEnchantmentValue` is item code, so the pinned per-item facts
+    // artifact (`assets/item_facts_1211.json`, read by
+    // `item_registry::item_enchantability_value`) is its owner; this seam only
+    // strips the namespace.
+    crate::item_enchantability(item.strip_prefix("minecraft:").unwrap_or(item))
+}
+
+/// Resolve an `EnchantRandomlyFunction`/`EnchantWithLevelsFunction` `options`
+/// `HolderSet`: absent means every registered enchantment, a `#tag` expands
+/// through the enchantment tag registry, an id names itself, and a list keeps
+/// its members in file order (tags inside the list expand in place).
+fn loot_enchantment_options(options: Option<&J>, res: &LootResolvers<'_>) -> Vec<String> {
+    let Some(options) = options else {
+        return (res.all_enchantments)();
+    };
+    let mut out = Vec::new();
+    collect_enchantment_options(options, res, &mut out);
+    out
+}
+
+fn collect_enchantment_options(value: &J, res: &LootResolvers<'_>, out: &mut Vec<String>) {
+    match value {
+        J::Str(id) => match id.strip_prefix('#') {
+            Some(tag) => out.extend((res.enchantment_tag)(tag)),
+            None => out.push(loot_id(id)),
+        },
+        J::Arr(items) => {
+            for item in items {
+                collect_enchantment_options(item, res, out);
+            }
         }
-        Some(J::Arr(list)) if !list.is_empty() => {
-            let pick = &list[rng.next_bound(list.len() as i32) as usize];
-            roll_enchant_option(Some(pick), rng)
+        _ => {}
+    }
+}
+
+fn enchantment_cost((base, per_level): (i32, i32), level: i32) -> i32 {
+    base.wrapping_add(per_level.wrapping_mul(level.saturating_sub(1)))
+}
+
+/// `EnchantmentHelper.selectEnchantment`'s level expansion: two bounded
+/// enchantability draws, the `(nextFloat + nextFloat - 1) * 0.15` spread and
+/// Java `Math.round`. `Lcg::next_bound(1)` still consumes a draw, matching
+/// `Random.nextInt(1)`.
+fn enchantment_power(rng: &mut Lcg, levels: i32, enchantability: i32) -> i32 {
+    let bound = enchantability / 4 + 1;
+    let level = levels
+        .wrapping_add(1)
+        .wrapping_add(rng.next_bound(bound))
+        .wrapping_add(rng.next_bound(bound));
+    let spread = (rng.next_f32() + rng.next_f32() - 1.0) * 0.15;
+    let level = level as f32;
+    (level + level * spread).round().max(1.0) as i32
+}
+
+/// `EnchantmentHelper.getAvailableEnchantmentResults`: for each option in
+/// order, the highest level whose `[min_cost, max_cost]` contains `power`.
+/// Books skip the `isPrimaryItem` filter entirely.
+fn enchantment_candidates(
+    item: &LootItem,
+    is_book: bool,
+    power: i32,
+    options: &[String],
+    res: &LootResolvers<'_>,
+) -> Vec<(String, i32, i32)> {
+    let target = loot_id(&item.item);
+    let mut out = Vec::new();
+    for id in options {
+        let Some(fact) = (res.enchantment)(id) else {
+            remember_missing_loot_enchantment(id);
+            continue;
+        };
+        if !is_book && !fact.is_primary(&target) {
+            continue;
         }
-        _ => {
-            let (name, max) =
-                ON_RANDOM_LOOT[rng.next_bound(ON_RANDOM_LOOT.len() as i32) as usize];
-            (name.to_string(), max)
+        for level in (1..=fact.max_level).rev() {
+            if power >= enchantment_cost(fact.min_cost, level)
+                && power <= enchantment_cost(fact.max_cost, level)
+            {
+                out.push((id.clone(), level, fact.weight));
+                break;
+            }
         }
+    }
+    out
+}
+
+/// `WeightedRandom.getRandomItem`: one `nextInt(totalWeight)` even when a
+/// single candidate remains, then the subtract walk. A non-positive total
+/// weight yields no pick and consumes nothing, as in vanilla.
+fn weighted_enchantment_pick(
+    rng: &mut Lcg,
+    candidates: &[(String, i32, i32)],
+) -> Option<(String, i32)> {
+    let total: i64 = candidates.iter().map(|(_, _, weight)| i64::from(*weight)).sum();
+    if total <= 0 {
+        return None;
+    }
+    let total = i32::try_from(total).unwrap_or(i32::MAX);
+    let mut draw = rng.next_bound(total);
+    for (id, level, weight) in candidates {
+        draw -= *weight;
+        if draw < 0 {
+            return Some((id.clone(), *level));
+        }
+    }
+    None
+}
+
+/// `Enchantment.areCompatible`: different ids and neither `exclusive_set`
+/// names the other.
+fn enchantments_compatible(a: &str, b: &str, res: &LootResolvers<'_>) -> bool {
+    if a == b {
+        return false;
+    }
+    let (Some(left), Some(right)) = ((res.enchantment)(a), (res.enchantment)(b)) else {
+        remember_missing_loot_enchantment(if (res.enchantment)(a).is_none() { a } else { b });
+        return false;
+    };
+    !left.exclusive_set.iter().any(|id| id.as_str() == b)
+        && !right.exclusive_set.iter().any(|id| id.as_str() == a)
+}
+
+fn select_enchantments(
+    item: &LootItem,
+    levels: i32,
+    options: &[String],
+    rng: &mut Lcg,
+    res: &LootResolvers<'_>,
+) -> Vec<(String, i32)> {
+    let enchantability = (res.item_enchantability)(&item.item);
+    if enchantability <= 0 {
+        return Vec::new();
+    }
+    let is_book = item.item.strip_prefix("minecraft:").unwrap_or(item.item.as_str()) == "book";
+    let mut power = enchantment_power(rng, levels, enchantability);
+    let mut candidates = enchantment_candidates(item, is_book, power, options, res);
+    let mut selected = Vec::new();
+    if candidates.is_empty() {
+        return selected;
+    }
+    if let Some(pick) = weighted_enchantment_pick(rng, &candidates) {
+        selected.push(pick);
+    }
+    while rng.next_bound(50) <= power {
+        if let Some((last, _)) = selected.last() {
+            let last = last.clone();
+            candidates.retain(|(id, _, _)| enchantments_compatible(&last, id, res));
+        }
+        if candidates.is_empty() {
+            break;
+        }
+        if let Some(pick) = weighted_enchantment_pick(rng, &candidates) {
+            selected.push(pick);
+        }
+        power /= 2;
+    }
+    selected
+}
+
+/// `EnchantmentHelper.getComponentType`: enchanted books store their
+/// enchantments under `stored_enchantments`, every other stack under
+/// `enchantments`.
+fn enchantment_level_component(item: &str) -> &'static str {
+    if item.strip_prefix("minecraft:").unwrap_or(item) == "enchanted_book" {
+        "minecraft:stored_enchantments"
+    } else {
+        "minecraft:enchantments"
+    }
+}
+
+fn merge_enchantment_level(levels: &mut BTreeMap<String, i32>, id: &str, level: i32) -> i32 {
+    let entry = levels.entry(id.to_string()).or_insert(0);
+    *entry = (*entry).max(level).min(255);
+    *entry
+}
+
+/// `ItemStack.enchant` / `ItemEnchantments.Mutable.upgrade`: merge into the
+/// target component with `max(existing, new)` and the 255 clamp. The component
+/// map is the authoritative multi-enchantment transport; the single
+/// `enchantment` field stays in sync for the legacy container-entry path.
+fn stack_enchant(item: &mut LootItem, id: &str, level: i32) {
+    stack_enchant_level(item, id, level, true);
+}
+
+/// `SetEnchantmentsFunction`'s `ItemEnchantments.Mutable.set`: replace the
+/// entry's level instead of upgrading it, then write the same component.
+fn stack_set_enchantment(item: &mut LootItem, id: &str, level: i32) {
+    stack_enchant_level(item, id, level, false);
+}
+
+/// Shared component write for the two enchantment functions. `upgrade` selects
+/// `ItemEnchantments.Mutable.upgrade` (`enchant_randomly`, max) versus `set`
+/// (`set_enchantments`, replace).
+fn stack_enchant_level(item: &mut LootItem, id: &str, level: i32, upgrade: bool) {
+    let id = loot_id(id);
+    let component = enchantment_level_component(&item.item);
+    let mut levels = BTreeMap::new();
+    let mut show_in_tooltip = true;
+    if let Some(value) = item
+        .components
+        .get(component)
+        .and_then(|raw| jparse(raw.as_bytes()))
+    {
+        show_in_tooltip = jbool(&value, "show_in_tooltip", true);
+        let levels_value = value.get("levels").unwrap_or(&value);
+        if let J::Obj(pairs) = levels_value {
+            for (name, existing) in pairs {
+                if let J::Num(_) = existing {
+                    levels.insert(loot_id(name), existing.num() as i32);
+                }
+            }
+        }
+    }
+    if let Some((name, existing)) = item.enchantment.take() {
+        if upgrade {
+            merge_enchantment_level(&mut levels, &loot_id(&name), existing);
+        } else {
+            levels.insert(loot_id(&name), existing);
+        }
+    }
+    let effective = if upgrade {
+        merge_enchantment_level(&mut levels, &id, level)
+    } else {
+        let level = level.clamp(0, 255);
+        levels.insert(id.clone(), level);
+        level
+    };
+    let levels = J::Obj(
+        levels
+            .into_iter()
+            .map(|(id, level)| (id, J::Num(f64::from(level))))
+            .collect(),
+    );
+    let mut fields = vec![("levels".to_string(), levels)];
+    if !show_in_tooltip {
+        fields.push(("show_in_tooltip".to_string(), J::Num(0.0)));
+    }
+    item.components.insert(
+        component.to_string(),
+        render_json_text(&J::Obj(fields)),
+    );
+    item.enchantment = Some((id, effective));
+}
+
+/// `EnchantRandomlyFunction.run`: option resolution, non-book compatibility
+/// filter, one uniform pick, one `Mth.nextInt(1, max_level)` draw, then book
+/// conversion and merge. An empty option set warns and returns the stack with
+/// no further RNG.
+fn enchant_randomly(item: &mut LootItem, function: &J, rng: &mut Lcg, res: &LootResolvers<'_>) {
+    let is_book = item.item.strip_prefix("minecraft:").unwrap_or(item.item.as_str()) == "book";
+    let only_compatible = !is_book && jbool(function, "only_compatible", true);
+    let mut options = loot_enchantment_options(function.get("options"), res);
+    if only_compatible {
+        let target = loot_id(&item.item);
+        options.retain(|id| match (res.enchantment)(id) {
+            Some(fact) => fact.supports(&target),
+            None => {
+                remember_missing_loot_enchantment(id);
+                false
+            }
+        });
+    }
+    if options.is_empty() {
+        return;
+    }
+    let pick = &options[rng.next_bound(options.len() as i32) as usize];
+    let Some(fact) = (res.enchantment)(pick) else {
+        remember_missing_loot_enchantment(pick);
+        return;
+    };
+    let level = mth_next_int(rng, 1, fact.max_level);
+    if is_book {
+        item.item = "minecraft:enchanted_book".to_string();
+    }
+    stack_enchant(item, pick, level);
+}
+
+/// `EnchantWithLevelsFunction.run` -> `EnchantmentHelper.enchantItem`: the
+/// levels provider draws first, then the item enchantability drives level
+/// expansion, weighted selection, the compatibility loop and book conversion
+/// (which happens even when nothing was selected).
+fn enchant_with_levels(item: &mut LootItem, function: &J, rng: &mut Lcg, res: &LootResolvers<'_>) {
+    let levels = number_i32(function.get("levels"), rng, 0);
+    let options = loot_enchantment_options(function.get("options"), res);
+    let selected = select_enchantments(item, levels, &options, rng, res);
+    if item.item.strip_prefix("minecraft:").unwrap_or(item.item.as_str()) == "book" {
+        item.item = "minecraft:enchanted_book".to_string();
+    }
+    for (id, level) in selected {
+        stack_enchant(item, &id, level);
+    }
+}
+
+/// The resolver set every producer rolls with: datapack/mount item tags,
+/// recipe-backed smelting, item-facts durability, and the enchantment registry.
+///
+/// `pub(crate)` so the container fill and the mod GLM table roller reuse this
+/// exact set instead of assembling their own tag/smelt callbacks — two resolvers
+/// for one document is how a producer silently disagrees with the evaluator.
+pub(crate) fn builtin_loot_resolvers() -> LootResolvers<'static> {
+    LootResolvers {
+        tags: &vanilla_loot_tags,
+        smelt: &vanilla_loot_smelt,
+        max_damage: &vanilla_loot_max_damage,
+        enchantment: &loot_enchantment_fact,
+        all_enchantments: &loot_all_enchantments,
+        enchantment_tag: &loot_enchantment_tag_members,
+        item_enchantability: &loot_item_enchantability,
     }
 }
 
@@ -1874,15 +2463,41 @@ fn children_of(entry: &J) -> &[J] {
         .unwrap_or(&[])
 }
 
-/// Expand one entry into stacks. The bool result mirrors vanilla
-/// `LootPoolEntry.expand`: whether the entry's conditions passed, which is
-/// what alternatives/sequence use to decide whether to continue.
-fn expand_entry(
-    entry: &J,
+/// One leaf `LootPoolEntry` emitted by `LootPoolEntryContainer.expand`.
+/// Vanilla expands every top-level entry into these candidates *before*
+/// choosing a weight, so a composite entry's children compete individually
+/// rather than the composite competing once as a unit.
+#[derive(Clone)]
+enum CandidateKind {
+    /// `LootItem`: the entry's `name`.
+    Item,
+    /// `EmptyLootItem`: a weighted candidate that emits nothing.
+    Empty,
+    /// `DynamicLoot`: the entry's `name` selects the contextual payload.
+    Dynamic,
+    /// `TagEntry` with `expand=false`: one candidate emitting every tag item.
+    TagContents,
+    /// `TagEntry` with `expand=true`: one candidate per tag item.
+    TagExpanded(String),
+    /// `NestedLootTable`: the entry's `value`, then the entry functions.
+    Nested,
+}
+
+#[derive(Clone)]
+struct LootCandidate<'a> {
+    /// The singleton that owns this candidate's weight and functions.
+    entry: &'a J,
+    kind: CandidateKind,
+}
+
+/// Mirror `LootPoolEntryContainer.expand` into leaf candidates. The bool is the
+/// vanilla `expand` result used by alternatives/sequence composition.
+fn expand_candidates<'a>(
+    entry: &'a J,
     ctx: &LootContext,
     rng: &mut Lcg,
     res: &LootResolvers<'_>,
-    out: &mut Vec<LootItem>,
+    out: &mut Vec<LootCandidate<'a>>,
 ) -> bool {
     if !conditions_pass(entry.get("conditions"), ctx, rng, res) {
         return false;
@@ -1890,16 +2505,95 @@ fn expand_entry(
     let id = jstr(entry, "type").unwrap_or_default();
     match id.trim_start_matches("minecraft:") {
         "item" => {
+            out.push(LootCandidate {
+                entry,
+                kind: CandidateKind::Item,
+            });
+            true
+        }
+        "empty" => {
+            out.push(LootCandidate {
+                entry,
+                kind: CandidateKind::Empty,
+            });
+            true
+        }
+        "dynamic" => {
+            out.push(LootCandidate {
+                entry,
+                kind: CandidateKind::Dynamic,
+            });
+            true
+        }
+        "tag" => {
             let name = jstr(entry, "name").unwrap_or_default();
-            let mut item = LootItem::new(&name);
-            apply_functions(&mut item, entry.get("functions"), ctx, rng, res);
-            if item.count > 0 {
-                out.push(item);
+            if jbool(entry, "expand", false) {
+                // `TagEntry.expandTag`: every tag item is its own candidate,
+                // even though each one inherits the tag entry's weight.
+                for tag_item in (res.tags)(&name) {
+                    out.push(LootCandidate {
+                        entry,
+                        kind: CandidateKind::TagExpanded(tag_item),
+                    });
+                }
+            } else {
+                // `TagEntry.createItemStack`: one candidate whose production
+                // emits the whole tag.
+                out.push(LootCandidate {
+                    entry,
+                    kind: CandidateKind::TagContents,
+                });
             }
             true
         }
-        "empty" => true,
-        "dynamic" => {
+        "alternatives" => children_of(entry)
+            .iter()
+            .any(|child| expand_candidates(child, ctx, rng, res, out)),
+        "group" => {
+            for child in children_of(entry) {
+                expand_candidates(child, ctx, rng, res, out);
+            }
+            true
+        }
+        "sequence" => children_of(entry)
+            .iter()
+            .all(|child| expand_candidates(child, ctx, rng, res, out)),
+        "loot_table" => {
+            // `NestedLootTable` is a singleton: it always expands once when its
+            // conditions pass. A missing table resolves to vanilla's empty
+            // table and emits nothing when the candidate is produced.
+            out.push(LootCandidate {
+                entry,
+                kind: CandidateKind::Nested,
+            });
+            true
+        }
+        _ => true,
+    }
+}
+
+/// Materialize one chosen candidate, applying the singleton entry functions in
+/// the same place `LootPoolSingletonContainer`'s decorated consumer does.
+fn produce_candidate(
+    candidate: LootCandidate<'_>,
+    ctx: &LootContext,
+    rng: &mut Lcg,
+    res: &LootResolvers<'_>,
+    out: &mut Vec<LootItem>,
+) {
+    let entry = candidate.entry;
+    let functions = entry.get("functions");
+    match candidate.kind {
+        CandidateKind::Item => {
+            let name = jstr(entry, "name").unwrap_or_default();
+            let mut item = LootItem::new(&name);
+            apply_functions(&mut item, functions, ctx, rng, res);
+            if item.count > 0 {
+                out.push(item);
+            }
+        }
+        CandidateKind::Empty => {}
+        CandidateKind::Dynamic => {
             // `DynamicLoot`: the `name` selects which block-entity payload the
             // entry materializes. `minecraft:sherds` is the decorated pot's
             // four decoration slots — vanilla's `DecoratedPotBlock` always has
@@ -1925,73 +2619,76 @@ fn expand_entry(
                 _ => Vec::new(),
             };
             for item in produced.iter_mut() {
-                apply_functions(item, entry.get("functions"), ctx, rng, res);
+                apply_functions(item, functions, ctx, rng, res);
             }
             out.extend(produced.into_iter().filter(|item| item.count > 0));
-            true
         }
-        "tag" => {
+        CandidateKind::TagContents => {
             let name = jstr(entry, "name").unwrap_or_default();
-            let items = (res.tags)(&name);
-            if jbool(entry, "expand", false) {
-                for tag_item in items {
-                    let mut item = LootItem::new(tag_item);
-                    apply_functions(&mut item, entry.get("functions"), ctx, rng, res);
-                    if item.count > 0 {
-                        out.push(item);
-                    }
-                }
-            } else if !items.is_empty() {
-                let picked = items[rng.next_bound(items.len() as i32) as usize];
-                let mut item = LootItem::new(picked);
-                apply_functions(&mut item, entry.get("functions"), ctx, rng, res);
+            for tag_item in (res.tags)(&name) {
+                let mut item = LootItem::new(&tag_item);
+                apply_functions(&mut item, functions, ctx, rng, res);
                 if item.count > 0 {
                     out.push(item);
                 }
             }
-            true
         }
-        "alternatives" => children_of(entry)
-            .iter()
-            .any(|child| expand_entry(child, ctx, rng, res, out)),
-        "group" => {
-            for child in children_of(entry) {
-                expand_entry(child, ctx, rng, res, out);
-            }
-            true
+        CandidateKind::TagExpanded(item) => {
+            // `TagEntry.expandTag` builds a bare `EntryBase` whose
+            // `createItemStack` emits the item directly; it does not route
+            // through the singleton's decorated consumer, so entry functions
+            // are not applied on the expanded path.
+            out.push(LootItem::new(&item));
         }
-        "sequence" => children_of(entry)
-            .iter()
-            .all(|child| expand_entry(child, ctx, rng, res, out)),
-        "loot_table" => {
-            // `value` is either a table id resolved through the runtime
-            // datapack/JAR lookup or an inline table object.
+        CandidateKind::Nested => {
+            // `NestedLootTable.createItemStack` runs the nested table into the
+            // decorated consumer, so the nested table's own functions run
+            // first and this entry's functions decorate each resulting stack.
             let mut nested = Vec::new();
-            let expanded = match entry.get("value") {
-                Some(J::Str(name)) => loot_table_body(name)
-                    .and_then(|json| jparse(json.as_bytes()))
-                    .map(|table| {
+            match entry.get("value") {
+                Some(J::Str(name)) => {
+                    if let Some(table) =
+                        loot_table_body(name).and_then(|json| jparse(json.as_bytes()))
+                    {
                         roll_loot_pools(&table, ctx, rng, res, &mut nested);
-                        true
-                    })
-                    .unwrap_or(false),
+                    }
+                }
                 Some(value @ J::Obj(_)) => {
                     roll_loot_pools(value, ctx, rng, res, &mut nested);
-                    true
                 }
-                _ => false,
-            };
-            out.extend(nested);
-            expanded
+                _ => {}
+            }
+            for mut item in nested {
+                apply_functions(&mut item, functions, ctx, rng, res);
+                if item.count > 0 {
+                    out.push(item);
+                }
+            }
         }
-        _ => true,
     }
 }
 
-/// Roll every pool of a parsed table into `out`: each passing pool rolls
-/// `rolls` times plus `floor(bonus_rolls * luck)`, picks an entry by effective
-/// weight, expands it, then applies the pool's functions to every produced
-/// stack. Shared by `evaluate_loot_table` and nested `loot_table` entries.
+/// Expand one entry directly into stacks, bypassing pool weighting. This is the
+/// test-facing shape of `expand`; the evaluator itself expands to candidates
+/// first so weights are assigned at the vanilla leaf level.
+fn expand_entry(
+    entry: &J,
+    ctx: &LootContext,
+    rng: &mut Lcg,
+    res: &LootResolvers<'_>,
+    out: &mut Vec<LootItem>,
+) -> bool {
+    let mut candidates = Vec::new();
+    let expanded = expand_candidates(entry, ctx, rng, res, &mut candidates);
+    for candidate in candidates {
+        produce_candidate(candidate, ctx, rng, res, out);
+    }
+    expanded
+}
+
+/// `LootPool.addRandomItem`: expand every top-level entry into leaves, keep
+/// positive effective weights, then draw once among those leaves. A single
+/// positive candidate skips the selection draw entirely.
 fn roll_loot_pools(
     table: &J,
     ctx: &LootContext,
@@ -2012,30 +2709,42 @@ fn roll_loot_pools(
         let Some(entries) = jarr(pool, "entries") else {
             continue;
         };
-        let weights: Vec<i32> = entries
-            .iter()
-            .map(|entry| {
-                let weight = jint(entry, "weight", 1);
-                let quality = jint(entry, "quality", 0);
-                weight + (quality as f32 * ctx.luck).floor() as i32
-            })
-            .collect();
-        let total_weight: i32 = weights.iter().sum();
         let mut produced = Vec::new();
         for _ in 0..total_rolls.max(0) {
-            if total_weight <= 0 {
+            let mut candidates = Vec::new();
+            for entry in entries {
+                expand_candidates(entry, ctx, rng, res, &mut candidates);
+            }
+            let weighted_candidates: Vec<(LootCandidate<'_>, i32)> = candidates
+                .into_iter()
+                .filter_map(|candidate| {
+                    let weight = jint(candidate.entry, "weight", 1);
+                    let quality = jint(candidate.entry, "quality", 0);
+                    let effective = weight + (quality as f32 * ctx.luck).floor() as i32;
+                    (effective > 0).then_some((candidate, effective))
+                })
+                .collect();
+            let total_weight: i32 = weighted_candidates.iter().map(|(_, weight)| *weight).sum();
+            if weighted_candidates.is_empty() {
                 break;
             }
-            let mut pick = rng.next_bound(total_weight);
-            let mut chosen = 0;
-            for (idx, weight) in weights.iter().enumerate() {
-                pick -= *weight;
-                if pick < 0 {
-                    chosen = idx;
-                    break;
+            // `LootPool` skips the selection draw when exactly one positive
+            // candidate remains; even a bound-one draw would consume the stream.
+            let chosen = if weighted_candidates.len() == 1 {
+                weighted_candidates[0].0.clone()
+            } else {
+                let mut pick = rng.next_bound(total_weight);
+                let mut chosen = weighted_candidates[0].0.clone();
+                for (candidate, weight) in &weighted_candidates {
+                    pick -= *weight;
+                    if pick < 0 {
+                        chosen = candidate.clone();
+                        break;
+                    }
                 }
-            }
-            expand_entry(&entries[chosen], ctx, rng, res, &mut produced);
+                chosen
+            };
+            produce_candidate(chosen, ctx, rng, res, &mut produced);
         }
         for mut item in produced {
             apply_functions(&mut item, pool.get("functions"), ctx, rng, res);
@@ -2161,6 +2870,38 @@ fn loot_table_body(id: &str) -> Option<Cow<'static, str>> {
     vanilla_loot_table_json(id).map(Cow::Borrowed)
 }
 
+/// The same precedence as [`loot_table_body`], as an owned body for consumers
+/// that hand the document to [`evaluate_loot_table`] themselves (the container
+/// fill needs the body to keep its own seed/placement pass). One resolver, so
+/// no producer can accidentally read only the datapack half or only the mount.
+pub(crate) fn loot_table_body_json(id: &str) -> Option<String> {
+    loot_table_body(id).map(Cow::into_owned)
+}
+
+/// Producers that must fail closed because this install mounts no table for the
+/// id they were asked to roll. Counted and traceable so a data-less install can
+/// never pass for a vanilla answer, matching the mob-loot fallback contract.
+static UNMOUNTED_LOOT_TABLES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn note_unmounted_loot_table(producer: &str, id: &str) {
+    use std::sync::atomic::Ordering;
+    let count = UNMOUNTED_LOOT_TABLES.fetch_add(1, Ordering::Relaxed) + 1;
+    if count == 1 || crate::trace_env::env_flag!("LOOT_TRACE") {
+        eprintln!(
+            "megu-server: loot: {producer} found no mounted loot table `{id}` — \
+             dropping nothing; mount `datapacks/vanilla` for the authoritative table"
+        );
+    }
+}
+
+/// How many producer rolls had to fail closed for a missing table. Always
+/// compiled so the audit surface is a plain accessor, not a test-only fork.
+#[cfg_attr(not(test), allow(dead_code))] // read by the observability tests
+pub(crate) fn unmounted_loot_table_count() -> u64 {
+    UNMOUNTED_LOOT_TABLES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The loot-table id a block state rolls: `minecraft:diamond_ore` reads
 /// `data/minecraft/loot_table/blocks/diamond_ore.json`, addressed through the
 /// same resolver as every other table as `minecraft:blocks/diamond_ore`.
@@ -2169,12 +2910,13 @@ pub(crate) fn block_loot_table_id(block: &str) -> String {
     format!("{ns}:blocks/{path}")
 }
 
-/// Parsed block-table cache keyed by `(content_revision, table id)`: a
+/// Parsed loot-table cache keyed by `(content_revision, table id)`: a
 /// datapack `/reload` or pack swap bumps the revision so overrides re-parse on
-/// next use, while repeat breaks of the same block skip both the body clone
+/// next use, while a repeat roll of the same table skips both the body clone
 /// and the JSON parse. `None` entries cache "no such table" lookups too, so a
-/// modded block without a table does not re-probe the registries per break.
-fn parsed_block_loot_table(id: &str) -> Option<std::sync::Arc<J>> {
+/// modded block or entity without a table does not re-probe the registries per
+/// break/hit.
+fn parsed_loot_table(id: &str) -> Option<std::sync::Arc<J>> {
     use std::sync::Arc;
     static CACHE: OnceLock<Mutex<HashMap<(u64, String), Option<Arc<J>>>>> = OnceLock::new();
     const CAP: usize = 4096;
@@ -2199,6 +2941,29 @@ fn parsed_block_loot_table(id: &str) -> Option<std::sync::Arc<J>> {
     parsed
 }
 
+/// Evaluate the loot table `id` (`minecraft:entities/zombie`,
+/// `mymod:blocks/reactor_core`, …) under `ctx`. Returns `None` when no enabled
+/// datapack or vanilla data source provides the table — the caller keeps its
+/// own fallback — and `Some` (possibly empty) for the authoritative answer,
+/// including "this table rolls nothing here" (glass without Silk Touch, a
+/// sheared sheep's plain `entities/sheep`).
+pub(crate) fn evaluate_loot_table_by_id(
+    id: &str,
+    ctx: &LootContext,
+    rng: &mut Lcg,
+) -> Option<Vec<LootItem>> {
+    let table = parsed_loot_table(id)?;
+    let res = builtin_loot_resolvers();
+    Some(evaluate_loot_table(&table, ctx, rng, &res))
+}
+
+/// Cheap existence probe for [`evaluate_loot_table_by_id`]: callers use it to
+/// skip RNG setup and fallback bookkeeping entirely when no datapack or
+/// vanilla source mounts the table.
+pub(crate) fn loot_table_available(id: &str) -> bool {
+    parsed_loot_table(id).is_some()
+}
+
 /// Evaluate the vanilla `data/<ns>/loot_table/blocks/<name>.json` table for
 /// the block `block` (a `minecraft:diamond_ore`-style id) under `ctx`. Returns
 /// `None` when no enabled datapack or vanilla data source provides the table —
@@ -2210,439 +2975,19 @@ pub(crate) fn evaluate_block_loot_table(
     ctx: &LootContext,
     rng: &mut Lcg,
 ) -> Option<Vec<LootItem>> {
-    let table = parsed_block_loot_table(&block_loot_table_id(block))?;
-    let res = LootResolvers {
-        tags: &vanilla_loot_tags,
-        smelt: &vanilla_loot_smelt,
-        max_damage: &vanilla_loot_max_damage,
-    };
-    Some(evaluate_loot_table(&table, ctx, rng, &res))
+    evaluate_loot_table_by_id(&block_loot_table_id(block), ctx, rng)
 }
 
 /// Cheap existence probe for `evaluate_block_loot_table`: callers use it to
 /// skip RNG setup entirely when no datapack or vanilla source mounts the
 /// block's table, so fallback paths keep their old random-stream shape.
 pub(crate) fn block_loot_table_available(block: &str) -> bool {
-    parsed_block_loot_table(&block_loot_table_id(block)).is_some()
+    loot_table_available(&block_loot_table_id(block))
 }
 
-/// Every item id the built-in tables can emit (entry `name`s, tag expansions
-/// and function-produced items), sorted for binary-search interning into the
-/// `&'static str` `LootEntry.item` field. A datapack that emits an id this
-/// build does not register still drops out, so no unregistered name leaks.
-static VANILLA_LOOT_ITEMS: &[&str] = &[
-    "minecraft:acacia_log",
-    "minecraft:acacia_planks",
-    "minecraft:acacia_sapling",
-    "minecraft:amethyst_shard",
-    "minecraft:ancient_debris",
-    "minecraft:angler_pottery_sherd",
-    "minecraft:apple",
-    "minecraft:archer_pottery_sherd",
-    "minecraft:arms_up_pottery_sherd",
-    "minecraft:arrow",
-    "minecraft:baked_potato",
-    "minecraft:bamboo",
-    "minecraft:bamboo_hanging_sign",
-    "minecraft:bamboo_planks",
-    "minecraft:barrel",
-    "minecraft:beef",
-    "minecraft:beetroot_seeds",
-    "minecraft:beetroot_soup",
-    "minecraft:bell",
-    "minecraft:birch_log",
-    "minecraft:black_wool",
-    "minecraft:blackstone",
-    "minecraft:blade_pottery_sherd",
-    "minecraft:blaze_rod",
-    "minecraft:blue_dye",
-    "minecraft:blue_ice",
-    "minecraft:blue_stained_glass_pane",
-    "minecraft:blue_wool",
-    "minecraft:bolt_armor_trim_smithing_template",
-    "minecraft:bone",
-    "minecraft:bone_block",
-    "minecraft:bone_meal",
-    "minecraft:book",
-    "minecraft:bow",
-    "minecraft:bowl",
-    "minecraft:bread",
-    "minecraft:breeze_rod",
-    "minecraft:brewer_pottery_sherd",
-    "minecraft:brick",
-    "minecraft:brown_candle",
-    "minecraft:brown_mushroom",
-    "minecraft:brown_wool",
-    "minecraft:bucket",
-    "minecraft:burn_pottery_sherd",
-    "minecraft:cactus",
-    "minecraft:cake",
-    "minecraft:candle",
-    "minecraft:carrot",
-    "minecraft:chain",
-    "minecraft:chainmail_boots",
-    "minecraft:chainmail_chestplate",
-    "minecraft:chainmail_helmet",
-    "minecraft:chainmail_leggings",
-    "minecraft:chicken",
-    "minecraft:clay",
-    "minecraft:clay_ball",
-    "minecraft:clock",
-    "minecraft:coal",
-    "minecraft:coast_armor_trim_smithing_template",
-    "minecraft:cod",
-    "minecraft:compass",
-    "minecraft:cooked_beef",
-    "minecraft:cooked_chicken",
-    "minecraft:cooked_cod",
-    "minecraft:cooked_mutton",
-    "minecraft:cooked_porkchop",
-    "minecraft:cooked_rabbit",
-    "minecraft:cooked_salmon",
-    "minecraft:cookie",
-    "minecraft:copper_ingot",
-    "minecraft:crimson_fungus",
-    "minecraft:crimson_nylium",
-    "minecraft:crimson_roots",
-    "minecraft:crossbow",
-    "minecraft:crying_obsidian",
-    "minecraft:cyan_wool",
-    "minecraft:dandelion",
-    "minecraft:danger_pottery_sherd",
-    "minecraft:dark_oak_log",
-    "minecraft:dead_bush",
-    "minecraft:diamond",
-    "minecraft:diamond_axe",
-    "minecraft:diamond_block",
-    "minecraft:diamond_boots",
-    "minecraft:diamond_chestplate",
-    "minecraft:diamond_helmet",
-    "minecraft:diamond_hoe",
-    "minecraft:diamond_horse_armor",
-    "minecraft:diamond_leggings",
-    "minecraft:diamond_pickaxe",
-    "minecraft:diamond_shovel",
-    "minecraft:diamond_sword",
-    "minecraft:disc_fragment_5",
-    "minecraft:dune_armor_trim_smithing_template",
-    "minecraft:echo_shard",
-    "minecraft:egg",
-    "minecraft:emerald",
-    "minecraft:emerald_block",
-    "minecraft:enchanted_book",
-    "minecraft:enchanted_golden_apple",
-    "minecraft:ender_pearl",
-    "minecraft:experience_bottle",
-    "minecraft:explorer_pottery_sherd",
-    "minecraft:eye_armor_trim_smithing_template",
-    "minecraft:feather",
-    "minecraft:fern",
-    "minecraft:filled_map",
-    "minecraft:fire_charge",
-    "minecraft:fishing_rod",
-    "minecraft:flint",
-    "minecraft:flint_and_steel",
-    "minecraft:flow_armor_trim_smithing_template",
-    "minecraft:flow_banner_pattern",
-    "minecraft:flower_pot",
-    "minecraft:friend_pottery_sherd",
-    "minecraft:furnace",
-    "minecraft:ghast_tear",
-    "minecraft:gilded_blackstone",
-    "minecraft:glass_bottle",
-    "minecraft:glistering_melon_slice",
-    "minecraft:glow_berries",
-    "minecraft:glow_ink_sac",
-    "minecraft:glowstone",
-    "minecraft:glowstone_dust",
-    "minecraft:goat_horn",
-    "minecraft:gold_block",
-    "minecraft:gold_ingot",
-    "minecraft:gold_nugget",
-    "minecraft:golden_apple",
-    "minecraft:golden_axe",
-    "minecraft:golden_boots",
-    "minecraft:golden_carrot",
-    "minecraft:golden_chestplate",
-    "minecraft:golden_helmet",
-    "minecraft:golden_hoe",
-    "minecraft:golden_horse_armor",
-    "minecraft:golden_leggings",
-    "minecraft:golden_pickaxe",
-    "minecraft:golden_shovel",
-    "minecraft:golden_sword",
-    "minecraft:gravel",
-    "minecraft:gray_wool",
-    "minecraft:green_candle",
-    "minecraft:green_dye",
-    "minecraft:green_wool",
-    "minecraft:gunpowder",
-    "minecraft:guster_banner_pattern",
-    "minecraft:heart_of_the_sea",
-    "minecraft:heart_pottery_sherd",
-    "minecraft:heartbreak_pottery_sherd",
-    "minecraft:heavy_core",
-    "minecraft:honey_bottle",
-    "minecraft:honeycomb",
-    "minecraft:host_armor_trim_smithing_template",
-    "minecraft:howl_pottery_sherd",
-    "minecraft:ink_sac",
-    "minecraft:iron_axe",
-    "minecraft:iron_block",
-    "minecraft:iron_boots",
-    "minecraft:iron_chestplate",
-    "minecraft:iron_helmet",
-    "minecraft:iron_horse_armor",
-    "minecraft:iron_ingot",
-    "minecraft:iron_leggings",
-    "minecraft:iron_nugget",
-    "minecraft:iron_pickaxe",
-    "minecraft:iron_shovel",
-    "minecraft:iron_sword",
-    "minecraft:jungle_log",
-    "minecraft:lapis_lazuli",
-    "minecraft:large_fern",
-    "minecraft:lead",
-    "minecraft:leather",
-    "minecraft:leather_boots",
-    "minecraft:leather_chestplate",
-    "minecraft:leather_helmet",
-    "minecraft:leather_leggings",
-    "minecraft:light_blue_dye",
-    "minecraft:light_blue_stained_glass_pane",
-    "minecraft:light_blue_wool",
-    "minecraft:light_gray_wool",
-    "minecraft:light_weighted_pressure_plate",
-    "minecraft:lily_pad",
-    "minecraft:lime_wool",
-    "minecraft:lingering_potion",
-    "minecraft:lodestone",
-    "minecraft:magenta_stained_glass_pane",
-    "minecraft:magenta_wool",
-    "minecraft:magma_cream",
-    "minecraft:mangrove_log",
-    "minecraft:map",
-    "minecraft:melon_seeds",
-    "minecraft:milk_bucket",
-    "minecraft:miner_pottery_sherd",
-    "minecraft:moss_block",
-    "minecraft:mourner_pottery_sherd",
-    "minecraft:music_disc_11",
-    "minecraft:music_disc_13",
-    "minecraft:music_disc_blocks",
-    "minecraft:music_disc_cat",
-    "minecraft:music_disc_chirp",
-    "minecraft:music_disc_creator",
-    "minecraft:music_disc_creator_music_box",
-    "minecraft:music_disc_far",
-    "minecraft:music_disc_mall",
-    "minecraft:music_disc_mellohi",
-    "minecraft:music_disc_otherside",
-    "minecraft:music_disc_pigstep",
-    "minecraft:music_disc_precipice",
-    "minecraft:music_disc_relic",
-    "minecraft:music_disc_stal",
-    "minecraft:music_disc_strad",
-    "minecraft:music_disc_wait",
-    "minecraft:music_disc_ward",
-    "minecraft:mutton",
-    "minecraft:name_tag",
-    "minecraft:nautilus_shell",
-    "minecraft:nether_brick",
-    "minecraft:nether_wart",
-    "minecraft:netherite_ingot",
-    "minecraft:netherite_scrap",
-    "minecraft:netherite_upgrade_smithing_template",
-    "minecraft:oak_hanging_sign",
-    "minecraft:oak_log",
-    "minecraft:oak_planks",
-    "minecraft:oak_sapling",
-    "minecraft:obsidian",
-    "minecraft:ochre_froglight",
-    "minecraft:ominous_bottle",
-    "minecraft:ominous_trial_key",
-    "minecraft:orange_dye",
-    "minecraft:orange_wool",
-    "minecraft:packed_ice",
-    "minecraft:paper",
-    "minecraft:pearlescent_froglight",
-    "minecraft:phantom_membrane",
-    "minecraft:piglin_banner_pattern",
-    "minecraft:pink_stained_glass_pane",
-    "minecraft:pink_wool",
-    "minecraft:pitcher_pod",
-    "minecraft:plenty_pottery_sherd",
-    "minecraft:poisonous_potato",
-    "minecraft:poppy",
-    "minecraft:porkchop",
-    "minecraft:potato",
-    "minecraft:potion",
-    "minecraft:prismarine_crystals",
-    "minecraft:prismarine_shard",
-    "minecraft:prize_pottery_sherd",
-    "minecraft:pufferfish",
-    "minecraft:pumpkin",
-    "minecraft:pumpkin_pie",
-    "minecraft:pumpkin_seeds",
-    "minecraft:purple_candle",
-    "minecraft:purple_stained_glass_pane",
-    "minecraft:purple_wool",
-    "minecraft:quartz",
-    "minecraft:rabbit",
-    "minecraft:rabbit_foot",
-    "minecraft:rabbit_hide",
-    "minecraft:raiser_armor_trim_smithing_template",
-    "minecraft:red_candle",
-    "minecraft:red_mushroom",
-    "minecraft:red_stained_glass_pane",
-    "minecraft:red_wool",
-    "minecraft:redstone",
-    "minecraft:rib_armor_trim_smithing_template",
-    "minecraft:rotten_flesh",
-    "minecraft:saddle",
-    "minecraft:salmon",
-    "minecraft:sand",
-    "minecraft:scaffolding",
-    "minecraft:sculk",
-    "minecraft:sculk_catalyst",
-    "minecraft:sculk_sensor",
-    "minecraft:seagrass",
-    "minecraft:sentry_armor_trim_smithing_template",
-    "minecraft:shaper_armor_trim_smithing_template",
-    "minecraft:sheaf_pottery_sherd",
-    "minecraft:shears",
-    "minecraft:shelter_pottery_sherd",
-    "minecraft:shield",
-    "minecraft:short_grass",
-    "minecraft:shulker_shell",
-    "minecraft:silence_armor_trim_smithing_template",
-    "minecraft:skull_pottery_sherd",
-    "minecraft:slime_ball",
-    "minecraft:smooth_stone",
-    "minecraft:sniffer_egg",
-    "minecraft:snort_pottery_sherd",
-    "minecraft:snout_armor_trim_smithing_template",
-    "minecraft:snow_block",
-    "minecraft:snowball",
-    "minecraft:soul_sand",
-    "minecraft:soul_torch",
-    "minecraft:spectral_arrow",
-    "minecraft:spider_eye",
-    "minecraft:spire_armor_trim_smithing_template",
-    "minecraft:splash_potion",
-    "minecraft:spruce_hanging_sign",
-    "minecraft:spruce_log",
-    "minecraft:spruce_sapling",
-    "minecraft:spruce_sign",
-    "minecraft:stick",
-    "minecraft:stone",
-    "minecraft:stone_axe",
-    "minecraft:stone_bricks",
-    "minecraft:stone_hoe",
-    "minecraft:stone_pickaxe",
-    "minecraft:stone_shovel",
-    "minecraft:string",
-    "minecraft:sugar",
-    "minecraft:suspicious_stew",
-    "minecraft:sweet_berries",
-    "minecraft:tall_grass",
-    "minecraft:tide_armor_trim_smithing_template",
-    "minecraft:tipped_arrow",
-    "minecraft:tnt",
-    "minecraft:torch",
-    "minecraft:torchflower_seeds",
-    "minecraft:totem_of_undying",
-    "minecraft:trial_key",
-    "minecraft:trident",
-    "minecraft:tripwire_hook",
-    "minecraft:tropical_fish",
-    "minecraft:tuff",
-    "minecraft:verdant_froglight",
-    "minecraft:vex_armor_trim_smithing_template",
-    "minecraft:ward_armor_trim_smithing_template",
-    "minecraft:water_bucket",
-    "minecraft:wayfinder_armor_trim_smithing_template",
-    "minecraft:wet_sponge",
-    "minecraft:wheat",
-    "minecraft:wheat_seeds",
-    "minecraft:white_dye",
-    "minecraft:white_wool",
-    "minecraft:wild_armor_trim_smithing_template",
-    "minecraft:wind_charge",
-    "minecraft:wither_skeleton_skull",
-    "minecraft:wooden_axe",
-    "minecraft:wooden_hoe",
-    "minecraft:wooden_pickaxe",
-    "minecraft:yellow_dye",
-    "minecraft:yellow_stained_glass_pane",
-    "minecraft:yellow_wool",
-];
-
-fn vanilla_loot_item(name: &str) -> Option<&'static str> {
-    VANILLA_LOOT_ITEMS
-        .binary_search(&name)
-        .ok()
-        .map(|idx| VANILLA_LOOT_ITEMS[idx])
-}
-
-
-/// Enchantment ids the built-in tables can record, sorted for interning into
-/// `LootEntry.enchantment`.
-static VANILLA_ENCHANTMENT_IDS: &[&str] = &[
-    "minecraft:aqua_affinity",
-    "minecraft:bane_of_arthropods",
-    "minecraft:binding_curse",
-    "minecraft:blast_protection",
-    "minecraft:breach",
-    "minecraft:channeling",
-    "minecraft:density",
-    "minecraft:depth_strider",
-    "minecraft:efficiency",
-    "minecraft:feather_falling",
-    "minecraft:fire_aspect",
-    "minecraft:fire_protection",
-    "minecraft:flame",
-    "minecraft:fortune",
-    "minecraft:frost_walker",
-    "minecraft:impaling",
-    "minecraft:infinity",
-    "minecraft:knockback",
-    "minecraft:looting",
-    "minecraft:loyalty",
-    "minecraft:luck_of_the_sea",
-    "minecraft:lure",
-    "minecraft:mending",
-    "minecraft:multishot",
-    "minecraft:piercing",
-    "minecraft:power",
-    "minecraft:projectile_protection",
-    "minecraft:protection",
-    "minecraft:punch",
-    "minecraft:quick_charge",
-    "minecraft:respiration",
-    "minecraft:riptide",
-    "minecraft:sharpness",
-    "minecraft:silk_touch",
-    "minecraft:smite",
-    "minecraft:soul_speed",
-    "minecraft:sweeping_edge",
-    "minecraft:swift_sneak",
-    "minecraft:thorns",
-    "minecraft:unbreaking",
-    "minecraft:vanishing_curse",
-    "minecraft:wind_burst",
-];
-
-fn vanilla_loot_enchantment(name: &str) -> Option<&'static str> {
-    VANILLA_ENCHANTMENT_IDS
-        .binary_search(&name)
-        .ok()
-        .map(|idx| VANILLA_ENCHANTMENT_IDS[idx])
-}
-
-
-/// `#minecraft:creeper_drop_music_discs` item-tag expansion (the only
-/// `minecraft:tag` loot entry in the 1.21.1 tables).
+/// `#minecraft:creeper_drop_music_discs` item-tag expansion. The mounted pack's
+/// `tags/item` entry wins; this pinned list is only the no-pack fallback for
+/// the single `minecraft:tag` loot entry the 1.21.1 tables use.
 const CREEPER_DROP_MUSIC_DISCS: &[&str] = &[
     "minecraft:music_disc_11",
     "minecraft:music_disc_13",
@@ -2658,57 +3003,36 @@ const CREEPER_DROP_MUSIC_DISCS: &[&str] = &[
     "minecraft:music_disc_wait",
 ];
 
-/// Tag resolver for built-in table rolls: item tags only; unknown tags expand
-/// to nothing, matching a missing tag in vanilla.
-fn vanilla_loot_tags(tag: &str) -> Vec<&'static str> {
-    match tag {
-        "minecraft:creeper_drop_music_discs" => CREEPER_DROP_MUSIC_DISCS.to_vec(),
-        _ => Vec::new(),
-    }
+/// Item-tag resolver for built-in table rolls. A tag an enabled pack defines is
+/// expanded from `data/<ns>/tags/item/`; a packless checkout falls back to the
+/// one pinned tag the 1.21.1 tables name, and an unknown tag expands to
+/// nothing like a missing tag in vanilla.
+fn vanilla_loot_tags(tag: &str) -> Vec<String> {
+    let id = crate::dp_norm_id(tag);
+    let pinned = match id.as_str() {
+        "minecraft:creeper_drop_music_discs" => CREEPER_DROP_MUSIC_DISCS,
+        _ => &[][..],
+    };
+    tag_members_or_pinned("item", &id, pinned)
 }
 
-/// `furnace_smelt` results for the raw items the 1.21.1 tables actually smelt
-/// (meat/fish/potato/rabbit drops and kelp).
-fn vanilla_loot_smelt(item: &str) -> Option<&'static str> {
-    Some(match item {
-        "minecraft:beef" => "minecraft:cooked_beef",
-        "minecraft:chicken" => "minecraft:cooked_chicken",
-        "minecraft:cod" => "minecraft:cooked_cod",
-        "minecraft:mutton" => "minecraft:cooked_mutton",
-        "minecraft:porkchop" => "minecraft:cooked_porkchop",
-        "minecraft:potato" => "minecraft:baked_potato",
-        "minecraft:rabbit" => "minecraft:cooked_rabbit",
-        "minecraft:salmon" => "minecraft:cooked_salmon",
-        "minecraft:kelp" => "minecraft:dried_kelp",
-        _ => return None,
-    })
+/// `furnace_smelt`: the smelting result the loaded recipe registry answers. The
+/// 1.21.1 recipes come from `datapacks/vanilla/data/minecraft/recipe`; no
+/// hand-written item->item table remains. A packless checkout answers `None`,
+/// which leaves the stack unchanged exactly as vanilla does without a recipe.
+fn vanilla_loot_smelt(item: &str) -> Option<String> {
+    let bare = item.strip_prefix("minecraft:").unwrap_or(item);
+    let input = crate::name_to_item(bare)?;
+    let (output, _) = crate::smelt_out(input)?;
+    crate::item_to_name(output).map(str::to_owned)
 }
 
-/// `set_damage` maximum durability for the items the 1.21.1 tables damage.
-/// Items not listed return 0, which makes `set_damage` a no-op for them.
+/// `set_damage` maximum durability, through the pinned per-item facts
+/// (`ItemStack.getMaxDamage()` from `assets/item_facts_1211.json`). Items with
+/// no max damage return 0, which makes `set_damage` a no-op for them.
 fn vanilla_loot_max_damage(item: &str) -> i32 {
-    match item {
-        "minecraft:bow" => 384,
-        "minecraft:crossbow" => 465,
-        "minecraft:fishing_rod" => 64,
-        "minecraft:shield" => 336,
-        "minecraft:stone_pickaxe" | "minecraft:stone_axe" => 131,
-        "minecraft:iron_sword" | "minecraft:iron_axe" => 250,
-        "minecraft:golden_pickaxe" | "minecraft:golden_axe" => 32,
-        "minecraft:diamond_pickaxe"
-        | "minecraft:diamond_axe"
-        | "minecraft:diamond_shovel"
-        | "minecraft:diamond_hoe"
-        | "minecraft:diamond_sword" => 1561,
-        "minecraft:diamond_helmet" => 363,
-        "minecraft:diamond_chestplate" => 528,
-        "minecraft:diamond_leggings" => 495,
-        "minecraft:diamond_boots" => 429,
-        "minecraft:leather_boots" => 55,
-        _ => 0,
-    }
+    crate::item_max_durability(item).map_or(0, |damage| damage as i32)
 }
-
 
 /// Convert evaluated stacks into slot-assigned `LootEntry`s: a deterministic
 /// Fisher-Yates scatter over the 27 container slots, mirroring the chest-fill
@@ -2783,20 +3107,14 @@ fn loot_items_to_container_entries(
         if count == 0 {
             continue;
         }
-        let Some(name) = vanilla_loot_item(&item.item) else {
-            continue;
-        };
-        let enchantment = item
-            .enchantment
-            .and_then(|(ench, level)| vanilla_loot_enchantment(&ench).map(|id| (id, level)));
         let Some(slot) = slots.pop() else {
             break;
         };
         out.push(LootEntry {
             slot,
-            item: name,
+            item: item.item,
             count: count as u8,
-            enchantment,
+            enchantment: item.enchantment,
         });
     }
     out.sort_by_key(|entry| entry.slot);
@@ -2814,8 +3132,14 @@ pub(crate) fn catalogue_rng_seed(seed: i64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Roll a resolved vanilla table with caller supplied context (fishing luck,
-/// open-water predicates, and other context-sensitive loot conditions).
+/// Roll a resolved vanilla table with caller supplied context into the legacy
+/// [`LootEntry`] slot shape.
+///
+/// No production producer calls this: the live fishing/block/entity/container
+/// paths evaluate through [`evaluate_loot_table_by_id`] and materialize with the
+/// component-aware converter. It survives as the entry-shaped oracle seam the
+/// built-in table tests drive, so the conversion itself stays covered.
+#[cfg_attr(not(test), allow(dead_code))] // test-only entry oracle; see doc
 pub(crate) fn vanilla_loot_roll_with_context(
     id: &str,
     seed: i64,
@@ -2827,11 +3151,7 @@ pub(crate) fn vanilla_loot_roll_with_context(
     let Some(table) = jparse(json.as_bytes()) else {
         return Vec::new();
     };
-    let resolvers = LootResolvers {
-        tags: &vanilla_loot_tags,
-        smelt: &vanilla_loot_smelt,
-        max_damage: &vanilla_loot_max_damage,
-    };
+    let resolvers = builtin_loot_resolvers();
     let mut rng = Lcg::new(catalogue_rng_seed(seed));
     let items = evaluate_loot_table(&table, context, &mut rng, &resolvers);
     loot_items_to_entries(items, &mut rng)
@@ -2948,11 +3268,7 @@ impl TrialVaultState {
         let Some(table) = jparse(body.as_bytes()) else {
             return Some(Vec::new());
         };
-        let resolvers = LootResolvers {
-            tags: &vanilla_loot_tags,
-            smelt: &vanilla_loot_smelt,
-            max_damage: &vanilla_loot_max_damage,
-        };
+        let resolvers = builtin_loot_resolvers();
         let mut rng = Lcg::new(catalogue_rng_seed(seed));
         Some(evaluate_loot_table(&table, &LootContext::default(), &mut rng, &resolvers))
     }
@@ -2968,11 +3284,7 @@ mod audit1_loot_tests {
 
     fn evaluated_count(table_json: &str, seed: i64) -> usize {
         let table = jparse(table_json.as_bytes()).expect("test table parses");
-        let resolvers = LootResolvers {
-            tags: &vanilla_loot_tags,
-            smelt: &vanilla_loot_smelt,
-            max_damage: &vanilla_loot_max_damage,
-        };
+        let resolvers = builtin_loot_resolvers();
         let mut rng = Lcg::new(catalogue_rng_seed(seed));
         evaluate_loot_table(&table, &LootContext::default(), &mut rng, &resolvers).len()
     }
@@ -3019,13 +3331,25 @@ mod audit1_loot_tests {
 mod mod_loot_handler_tests {
     use super::*;
 
-    fn no_tags(_: &str) -> Vec<&'static str> {
+    fn no_tags(_: &str) -> Vec<String> {
         Vec::new()
     }
-    fn no_smelt(_: &str) -> Option<&'static str> {
+    fn no_smelt(_: &str) -> Option<String> {
         None
     }
     fn no_damage(_: &str) -> i32 {
+        0
+    }
+    fn no_enchantment(_: &str) -> Option<LootEnchantmentFact> {
+        None
+    }
+    fn no_enchantments() -> Vec<String> {
+        Vec::new()
+    }
+    fn no_enchantment_tag(_: &str) -> Vec<String> {
+        Vec::new()
+    }
+    fn no_enchantability(_: &str) -> i32 {
         0
     }
 
@@ -3034,6 +3358,10 @@ mod mod_loot_handler_tests {
             tags: &no_tags,
             smelt: &no_smelt,
             max_damage: &no_damage,
+            enchantment: &no_enchantment,
+            all_enchantments: &no_enchantments,
+            enchantment_tag: &no_enchantment_tag,
+            item_enchantability: &no_enchantability,
         };
         let mut rng = Lcg::new(11);
         evaluate_loot_table(table, &LootContext::default(), &mut rng, &resolvers)
@@ -3088,6 +3416,10 @@ mod mod_loot_handler_tests {
             tags: &no_tags,
             smelt: &no_smelt,
             max_damage: &no_damage,
+            enchantment: &no_enchantment,
+            all_enchantments: &no_enchantments,
+            enchantment_tag: &no_enchantment_tag,
+            item_enchantability: &no_enchantability,
         };
         let mut rng = Lcg::new(5);
         let mut item = LootItem::new("minecraft:diamond");
@@ -3109,6 +3441,10 @@ mod mod_loot_handler_tests {
             tags: &no_tags,
             smelt: &no_smelt,
             max_damage: &no_damage,
+            enchantment: &no_enchantment,
+            all_enchantments: &no_enchantments,
+            enchantment_tag: &no_enchantment_tag,
+            item_enchantability: &no_enchantability,
         };
         let mut rng = Lcg::new(5);
         let mut item = LootItem::new("minecraft:emerald");
@@ -3146,13 +3482,25 @@ mod mod_loot_handler_tests {
 mod w9_vanilla_loot_tests {
     use super::*;
 
-    fn no_tags(_: &str) -> Vec<&'static str> {
+    fn no_tags(_: &str) -> Vec<String> {
         Vec::new()
     }
-    fn no_smelt(_: &str) -> Option<&'static str> {
+    fn no_smelt(_: &str) -> Option<String> {
         None
     }
     fn no_damage(_: &str) -> i32 {
+        0
+    }
+    fn no_enchantment(_: &str) -> Option<LootEnchantmentFact> {
+        None
+    }
+    fn no_enchantments() -> Vec<String> {
+        Vec::new()
+    }
+    fn no_enchantment_tag(_: &str) -> Vec<String> {
+        Vec::new()
+    }
+    fn no_enchantability(_: &str) -> i32 {
         0
     }
 
@@ -3162,6 +3510,10 @@ mod w9_vanilla_loot_tests {
             tags: &no_tags,
             smelt: &no_smelt,
             max_damage: &no_damage,
+            enchantment: &no_enchantment,
+            all_enchantments: &no_enchantments,
+            enchantment_tag: &no_enchantment_tag,
+            item_enchantability: &no_enchantability,
         };
         let mut rng = Lcg::new(7);
         evaluate_loot_table(&table, ctx, &mut rng, &resolvers)

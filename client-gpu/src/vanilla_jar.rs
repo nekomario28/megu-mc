@@ -29,6 +29,8 @@ use megu_client_mesh::png_decode;
 use megu_core::hash::crc32_ieee;
 use megu_core::zip_archive::{inflate_raw_rfc1951_with_consumed, ZipError};
 
+use crate::world_facts;
+
 /// Total on-disk bytes the archive itself may occupy.
 pub const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 /// Central-directory entry count bound.
@@ -1496,13 +1498,20 @@ pub fn configured_resource_packs(game_dir: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Entity renderer texture facts the asset index cannot express: vanilla's
-/// `EntityRenderer.getTexture` returns for entities whose sprite is not
-/// derivable by directory convention (thrown items, the player skin, primed
-/// TNT, the thrown potion, ...). Every entry is still verified against the
-/// pack member index at resolve time, so a resource pack can override or
-/// remove it. Debt: `tools/vanilla_world_facts.py` should emit an
-/// `entity_default_textures` section and this table should be deleted.
+/// Atlas representative for a renderer whose vanilla `getTextureLocation`
+/// answers from entity state: the painting sheet, the player skin, primed TNT,
+/// the thrown-item model, the tropical-fish shape, the mushroom-cow variant.
+///
+/// `assets/vanilla_world_facts_1211.json` carries a row for every renderer and
+/// marks these nine `state` — the pinned bytecode has no constant to hand a
+/// caller that only knows an entity type. So this is the **no-state path only**:
+/// [`entity_texture_fact_member`] answers first and
+/// [`resolve_entity_texture_member`] never reaches this table for a `constant`
+/// row. `entity_texture_tables_only_cover_state_rows` fails the moment the
+/// extractor starts carrying a constant for one of these names (the four rows
+/// the artifact already covers — `giant`, `leash_knot`, `fishing_bobber`,
+/// `shulker_bullet` — were retired that way), so a stale row cannot shadow a
+/// fact.
 const ENTITY_TEXTURE_ALIASES: &[(&str, &str)] = &[
     ("painting", "assets/minecraft/textures/painting/kebab.png"),
     (
@@ -1521,24 +1530,8 @@ const ENTITY_TEXTURE_ALIASES: &[(&str, &str)] = &[
         "assets/minecraft/textures/item/ender_eye.png",
     ),
     (
-        "leash_knot",
-        "assets/minecraft/textures/entity/lead_knot.png",
-    ),
-    (
-        "fishing_bobber",
-        "assets/minecraft/textures/entity/fishing_hook.png",
-    ),
-    (
-        "giant",
-        "assets/minecraft/textures/entity/zombie/zombie.png",
-    ),
-    (
         "tropical_fish",
         "assets/minecraft/textures/entity/fish/tropical_a.png",
-    ),
-    (
-        "shulker_bullet",
-        "assets/minecraft/textures/entity/shulker/spark.png",
     ),
     (
         "mooshroom",
@@ -1546,13 +1539,18 @@ const ENTITY_TEXTURE_ALIASES: &[(&str, &str)] = &[
     ),
 ];
 
-/// Entities whose vanilla renderer binds no fixed texture at all: dropped and
+/// Entities whose vanilla renderer binds no entity sheet at all: dropped and
 /// displayed items draw their item model, the display/marker/interaction
 /// entities are logical only, lightning and the area-effect cloud are
-/// procedural, and the falling block renders its block state. This is a
-/// renderer-architecture fact (which `EntityRenderer` has no `getTexture`),
-/// not a texture-path table; when `tools/vanilla_world_facts.py` emits an
-/// `entity_default_textures` section this set should be deleted.
+/// procedural, and the falling block renders its block state.
+///
+/// This is a renderer-architecture fact (which `EntityRenderer` never binds a
+/// texture), not a texture-path table — and the artifact cannot express it yet:
+/// these rows are `state` with no texture, exactly like a state-driven sheet
+/// (`axolotl`, `player`), so `entity_default_textures` alone cannot tell "no
+/// sheet" from "sheet chosen by state". DEBT: `tools/vanilla_world_facts.py`
+/// must emit that distinction (whether the resolved `getTextureLocation`
+/// returns a texture at all) and this list must then be deleted.
 const ENTITY_NAMES_WITHOUT_FIXED_TEXTURE: &[&str] = &[
     "area_effect_cloud",
     "block_display",
@@ -1570,9 +1568,14 @@ const ENTITY_NAMES_WITHOUT_FIXED_TEXTURE: &[&str] = &[
 /// directory, consulted only when the directory fallback would otherwise
 /// pick an arbitrary variant sheet (alphabetical first). These are the same
 /// defaults `entity_appearance::variant_base_key` uses for an empty variant
-/// query — the
-/// registry bootstrap values live in bytecode, not JAR data, so they are
-/// pinned here as debt alongside [`ENTITY_TEXTURE_ALIASES`].
+/// query.
+///
+/// Every entity here is a `state` row: `mob_variants` says which variant
+/// sheets exist, but not the directory/stem convention a renderer joins a
+/// variant name with (`axolotl_<variant>`, `horse_<color>`, `<variant>_frog`),
+/// and `entity_default_textures` carries no candidates for them. Consistent
+/// with [`ENTITY_TEXTURE_ALIASES`], `entity_texture_tables_only_cover_state_rows`
+/// retires a row the artifact starts covering.
 const ENTITY_TEXTURE_DEFAULT_STEM: &[(&str, &str)] = &[
     ("axolotl", "axolotl_lucy"),
     ("boat", "oak"),
@@ -1586,7 +1589,9 @@ const ENTITY_TEXTURE_DEFAULT_STEM: &[(&str, &str)] = &[
 ];
 
 /// Directory segments under `textures/entity/` that hold accessories and
-/// per-variant sheets, never a mob's base texture.
+/// per-variant sheets, never a mob's base texture. Only the state-driven
+/// fallback scan reads these — an `entity_default_textures` constant is
+/// returned before any scan runs.
 const ENTITY_TEXTURE_SKIP_DIRS: &[&str] =
     &["decor", "armor", "profession", "profession_level", "type"];
 
@@ -1649,6 +1654,44 @@ fn intern_entity_texture_path(path: &str) -> &'static str {
     interned
 }
 
+/// The atlas member the artifact's `entity_default_textures` row fixes for
+/// `name`, when the renderer's `getTextureLocation` returns one constant.
+///
+/// This is the vanilla authority for a fixed entity sheet: the row's `texture`
+/// is `textures/`-relative without the extension (`entity/armorstand/wood`), so
+/// the member is that path under `assets/minecraft/textures/`. Only `constant`
+/// rows answer. A `choice` row is the ordered set a stateful renderer selects
+/// from — the artifact records the order the method reaches the candidates in,
+/// not which one a default entity gets — and a `state` row carries no constant
+/// at all; both continue to the state-gap table and the convention resolution,
+/// which are the documented no-fact path, never a second opinion about vanilla.
+fn entity_texture_fact_member(name: &str) -> Option<&'static str> {
+    match world_facts::active()?.entity_default_texture(name)? {
+        world_facts::EntityDefaultTexture::Constant(member) => Some(intern_entity_texture_path(
+            &format!("assets/minecraft/textures/{member}.png"),
+        )),
+        world_facts::EntityDefaultTexture::Candidates(_)
+        | world_facts::EntityDefaultTexture::StateDriven => None,
+    }
+}
+
+/// The atlas representative for an entity the artifact marks `state`-driven
+/// (see [`ENTITY_TEXTURE_ALIASES`]). Unconditional: the fact lookup runs first
+/// and this table never shadows a `constant` row.
+fn state_gap_alias_member(name: &str) -> Option<&'static str> {
+    ENTITY_TEXTURE_ALIASES
+        .iter()
+        .find(|&&(entity, _)| entity == name)
+        .map(|&(_, path)| path)
+}
+
+/// Whether vanilla binds no entity sheet for this type at all — the
+/// renderer-architecture exception list, not a texture path (see
+/// [`ENTITY_NAMES_WITHOUT_FIXED_TEXTURE`]).
+fn entity_binds_no_entity_texture(name: &str) -> bool {
+    ENTITY_NAMES_WITHOUT_FIXED_TEXTURE.contains(&name)
+}
+
 /// Last-resort member name when the index has not been scanned yet or no
 /// member matched: the conventional `entity/<name>/<name>.png` layout. The
 /// loader records this provisional path for texture-bearing entities so an
@@ -1660,15 +1703,15 @@ fn provisional_entity_texture_member(name: &str) -> String {
 
 /// Representative source texture for a protocol-767 entity.
 ///
-/// The answer is the member-verified resolution [`load_entity_atlas`] wrote
-/// into the registry after scanning the pack/JAR `assets/minecraft/textures/`
-/// index ([`resolve_entity_texture_member`]), falling back to the
-/// conventional `entity/<name>/<name>.png` layout when no member matches so
-/// an empty or partial pack still yields a stable slot. Before any atlas
-/// load the member index is unavailable and the same provisional layout is
-/// returned; every runtime caller runs after the atlas build. `None` is
-/// reserved for the entities with no fixed vanilla texture (item, displays,
-/// marker, lightning, ...) — see [`ENTITY_NAMES_WITHOUT_FIXED_TEXTURE`].
+/// The answer is, in order: the member-verified resolution [`load_entity_atlas`]
+/// wrote into the registry after scanning the pack/JAR
+/// `assets/minecraft/textures/` index ([`resolve_entity_texture_member`]); the
+/// artifact's `entity_default_textures` constant for the entity (available
+/// before any atlas load); the state-gap alias; the conventional
+/// `entity/<name>/<name>.png` layout, so an empty or partial pack still yields
+/// a stable slot. `None` is reserved for the entities with no fixed vanilla
+/// texture (item, displays, marker, lightning, ...) — see
+/// [`ENTITY_NAMES_WITHOUT_FIXED_TEXTURE`].
 pub fn entity_texture_path_for_id(entity_type_id: u16) -> Option<&'static str> {
     use megu_client_mesh::entity_rig::classify_entity_rig;
     let name = classify_entity_rig(entity_type_id)?
@@ -1681,29 +1724,37 @@ pub fn entity_texture_path_for_id(entity_type_id: u16) -> Option<&'static str> {
     if let Some(&resolved) = guard.get(&entity_type_id) {
         return resolved;
     }
-    if ENTITY_NAMES_WITHOUT_FIXED_TEXTURE.contains(&name) {
+    if entity_binds_no_entity_texture(name) {
         guard.insert(entity_type_id, None);
         return None;
     }
-    let provisional = intern_entity_texture_path(&provisional_entity_texture_member(name));
-    guard.insert(entity_type_id, Some(provisional));
-    Some(provisional)
+    let member = match entity_texture_fact_member(name).or_else(|| state_gap_alias_member(name)) {
+        Some(member) => member,
+        None => intern_entity_texture_path(&provisional_entity_texture_member(name)),
+    };
+    guard.insert(entity_type_id, Some(member));
+    Some(member)
 }
 
 /// Resolve one `minecraft:<entity>` name against the pack stack's
-/// `assets/minecraft/textures/` member index: alias facts first, then the
+/// `assets/minecraft/textures/` member index: the artifact's
+/// `entity_default_textures` constant first, then the state-gap alias, then the
 /// vanilla layout conventions, then a scored scan of `textures/entity/`
 /// (exact stem, flattened stem, token-set, suffix/subset matches, directory
-/// fallback), then the item/block/painting/map families. `None` means no
-/// member can be the entity's fixed texture.
+/// fallback), then the item/block/painting/map families. `None` means no member
+/// can be the entity's fixed texture.
+///
+/// Everything below the fact lookup (the state-gap alias, the layout
+/// conventions and the scored scan) is the no-fact path: the artifact calls
+/// those entities `state`-driven, so the caller only knows the entity type and
+/// the pick is a convention, not a vanilla constant.
+/// [`report_entity_texture_coverage`] says so once per process.
 fn resolve_entity_texture_member(name: &str, members: &BTreeSet<String>) -> Option<String> {
-    if let Some(path) = ENTITY_TEXTURE_ALIASES
-        .iter()
-        .find(|&&(entity, _)| entity == name)
-        .map(|&(_, path)| path)
-        .filter(|path| members.contains(*path))
-    {
-        return Some(path.to_owned());
+    if let Some(member) = entity_texture_fact_member(name) {
+        return Some(member.to_owned());
+    }
+    if let Some(member) = state_gap_alias_member(name) {
+        return Some(member.to_owned());
     }
     for candidate in [
         format!("assets/minecraft/textures/entity/{name}/{name}.png"),
@@ -1723,6 +1774,23 @@ fn resolve_entity_texture_member(name: &str, members: &BTreeSet<String>) -> Opti
         }
     }
     None
+}
+
+/// One line, once per process: how much of the entity atlas the artifact fixes
+/// outright and which entities took the state-driven convention fallback, so an
+/// approximate sheet is visible in the log instead of looking like a fact.
+fn report_entity_texture_coverage(from_facts: usize, state_driven: &[&str]) {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        eprintln!(
+            "megu-client: world facts: {from_facts}/130 entity textures carry an \
+             entity_default_textures constant; {} state-driven entities use the state-gap \
+             table or directory convention: {}",
+            state_driven.len(),
+            state_driven.join(", ")
+        );
+    });
 }
 
 /// Scored scan of `assets/minecraft/textures/entity/**` for `name`. Tiers, in
@@ -2687,18 +2755,25 @@ fn load_entity_atlas(
     // Resolved member per protocol id, before the block-model remap: the
     // registry (and therefore `entity_texture_path_for_id`) records this
     // canonical member while the sprite itself may come from a model slot.
-    // `None` — the no-fixed-texture entities — is recorded as `None`, exactly
-    // like the retired table answered.
+    // `None` — the no-fixed-texture entities — is recorded as `None`.
     let mut sprite_members: Vec<Option<String>> = Vec::with_capacity(130);
+    let mut fact_members = 0usize;
+    let mut state_driven: Vec<&'static str> = Vec::new();
     {
         let mut registry = entity_texture_path_registry()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for id in 0..130u16 {
-            let member = megu_client_mesh::entity_rig::classify_entity_rig(id)
-                .and_then(|spec| spec.name.strip_prefix("minecraft:"))
-                .filter(|name| !ENTITY_NAMES_WITHOUT_FIXED_TEXTURE.contains(name))
+            let name = megu_client_mesh::entity_rig::classify_entity_rig(id)
+                .and_then(|spec| spec.name.strip_prefix("minecraft:"));
+            let member = name
+                .filter(|name| !entity_binds_no_entity_texture(name))
                 .map(|name| {
+                    if entity_texture_fact_member(name).is_some() {
+                        fact_members += 1;
+                    } else {
+                        state_driven.push(name);
+                    }
                     resolve_entity_texture_member(name, &members)
                         .unwrap_or_else(|| provisional_entity_texture_member(name))
                 });
@@ -2719,6 +2794,7 @@ fn load_entity_atlas(
             sprite_members.push(sprite);
         }
     }
+    report_entity_texture_coverage(fact_members, &state_driven);
     let sprites = textures_from_stack(base, packs, sprite_paths, false);
     let (width, height, rgba, rects) = pack_texture_map(sprites);
     let entity_uvs = sprite_members
@@ -3336,66 +3412,173 @@ mod tests {
         63, 0, 5, 140, 2, 178, 39, 213, 187, 120, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
     ];
 
+    /// Every `entity_default_textures` constant is exactly the member
+    /// production resolves, even when the pack index also holds the
+    /// convention-shaped sheet the retired scan would have preferred. This
+    /// fails against the hand-table path for every row whose fact is not
+    /// `entity/<name>/<name>.png` (`armor_stand`, `giant`, `shulker_bullet`,
+    /// the minecart family, ...).
     #[test]
-    fn entity_texture_paths_match_protocol_767_golden_table() {
-        const EXPECTED: &str = concat!(
-            "assets/minecraft/textures/entity/allay/allay.png;;assets/minecraft/textures/entity/armadillo.png;assets/minecraft/textures/entity/armorstand/wood.png;assets/minecraft/textures/entity/projectiles/arrow.png;assets/minecraft/textures/entity/axolotl/axolotl_lucy.png;assets/minecraft/textures/entity/bat.png;assets/minecraft/textures/entity/bee/bee.png;assets/minecraft/textures/entity/blaze.png;;assets/minecraft/textures/e",
-            "ntity/boat/oak.png;assets/minecraft/textures/entity/skeleton/bogged.png;assets/minecraft/textures/entity/breeze/breeze.png;assets/minecraft/textures/entity/projectiles/wind_charge.png;assets/minecraft/textures/entity/camel/camel.png;assets/minecraft/textures/entity/cat/tabby.png;assets/minecraft/textures/entity/spider/cave_spider.png;assets/minecraft/textures/entity/chest_boat/oak.png;assets/minecraft/textures/entity",
-            "/minecart.png;assets/minecraft/textures/entity/chicken.png;assets/minecraft/textures/entity/fish/cod.png;assets/minecraft/textures/entity/minecart.png;assets/minecraft/textures/entity/cow/cow.png;assets/minecraft/textures/entity/creeper/creeper.png;assets/minecraft/textures/entity/dolphin.png;assets/minecraft/textures/entity/horse/donkey.png;assets/minecraft/textures/entity/enderdragon/dragon_fireball.png;assets/mine",
-            "craft/textures/entity/zombie/drowned.png;assets/minecraft/textures/item/egg.png;assets/minecraft/textures/entity/guardian_elder.png;assets/minecraft/textures/entity/end_crystal/end_crystal.png;assets/minecraft/textures/entity/enderdragon/dragon.png;assets/minecraft/textures/item/ender_pearl.png;assets/minecraft/textures/entity/enderman/enderman.png;assets/minecraft/textures/entity/endermite.png;assets/minecraft/textu",
-            "res/entity/illager/evoker.png;assets/minecraft/textures/entity/illager/evoker_fangs.png;assets/minecraft/textures/item/experience_bottle.png;assets/minecraft/textures/entity/experience_orb.png;assets/minecraft/textures/item/ender_eye.png;;assets/minecraft/textures/item/firework_rocket.png;assets/minecraft/textures/entity/fox/fox.png;assets/minecraft/textures/entity/frog/temperate_frog.png;assets/minecraft/textures/en",
-            "tity/minecart.png;assets/minecraft/textures/entity/ghast/ghast.png;assets/minecraft/textures/entity/zombie/zombie.png;assets/minecraft/textures/block/glow_item_frame.png;assets/minecraft/textures/entity/squid/glow_squid.png;assets/minecraft/textures/entity/goat/goat.png;assets/minecraft/textures/entity/guardian.png;assets/minecraft/textures/entity/hoglin/hoglin.png;assets/minecraft/textures/entity/minecart.png;assets",
-            "/minecraft/textures/entity/horse/horse_chestnut.png;assets/minecraft/textures/entity/zombie/husk.png;assets/minecraft/textures/entity/illager/illusioner.png;;assets/minecraft/textures/entity/iron_golem/iron_golem.png;;;assets/minecraft/textures/block/item_frame.png;;assets/minecraft/textures/item/fire_charge.png;assets/minecraft/textures/entity/lead_knot.png;;assets/minecraft/textures/entity/llama/creamy.png;assets/m",
-            "inecraft/textures/entity/llama/spit.png;assets/minecraft/textures/entity/slime/magmacube.png;;assets/minecraft/textures/entity/minecart.png;assets/minecraft/textures/entity/cow/red_mooshroom.png;assets/minecraft/textures/entity/horse/mule.png;assets/minecraft/textures/entity/cat/ocelot.png;assets/minecraft/textures/painting/kebab.png;assets/minecraft/textures/entity/panda/panda.png;assets/minecraft/textures/entity/pa",
-            "rrot/parrot_red_blue.png;assets/minecraft/textures/entity/phantom.png;assets/minecraft/textures/entity/pig/pig.png;assets/minecraft/textures/entity/piglin/piglin.png;assets/minecraft/textures/entity/piglin/piglin_brute.png;assets/minecraft/textures/entity/illager/pillager.png;assets/minecraft/textures/entity/bear/polarbear.png;assets/minecraft/textures/item/splash_potion.png;assets/minecraft/textures/entity/fish/puff",
-            "erfish.png;assets/minecraft/textures/entity/rabbit/black.png;assets/minecraft/textures/entity/illager/ravager.png;assets/minecraft/textures/entity/fish/salmon.png;assets/minecraft/textures/entity/sheep/sheep.png;assets/minecraft/textures/entity/shulker/shulker.png;assets/minecraft/textures/entity/shulker/spark.png;assets/minecraft/textures/entity/silverfish.png;assets/minecraft/textures/entity/skeleton/skeleton.png;a",
-            "ssets/minecraft/textures/entity/horse/horse_skeleton.png;assets/minecraft/textures/entity/slime/slime.png;assets/minecraft/textures/item/fire_charge.png;assets/minecraft/textures/entity/sniffer/sniffer.png;assets/minecraft/textures/entity/snow_golem.png;assets/minecraft/textures/item/snowball.png;assets/minecraft/textures/entity/minecart.png;assets/minecraft/textures/entity/projectiles/spectral_arrow.png;assets/minec",
-            "raft/textures/entity/spider/spider.png;assets/minecraft/textures/entity/squid/squid.png;assets/minecraft/textures/entity/skeleton/stray.png;assets/minecraft/textures/entity/strider/strider.png;assets/minecraft/textures/entity/tadpole/tadpole.png;;assets/minecraft/textures/block/tnt_side.png;assets/minecraft/textures/entity/minecart.png;assets/minecraft/textures/entity/llama/creamy.png;assets/minecraft/textures/entity",
-            "/trident.png;assets/minecraft/textures/entity/fish/tropical_a.png;assets/minecraft/textures/entity/turtle/big_sea_turtle.png;assets/minecraft/textures/entity/illager/vex.png;assets/minecraft/textures/entity/villager/villager.png;assets/minecraft/textures/entity/illager/vindicator.png;assets/minecraft/textures/entity/wandering_trader.png;assets/minecraft/textures/entity/warden/warden.png;assets/minecraft/textures/enti",
-            "ty/projectiles/wind_charge.png;assets/minecraft/textures/entity/witch.png;assets/minecraft/textures/entity/wither/wither.png;assets/minecraft/textures/entity/skeleton/wither_skeleton.png;assets/minecraft/textures/entity/wither/wither.png;assets/minecraft/textures/entity/wolf/wolf.png;assets/minecraft/textures/entity/hoglin/zoglin.png;assets/minecraft/textures/entity/zombie/zombie.png;assets/minecraft/textures/entity/",
-            "horse/horse_zombie.png;assets/minecraft/textures/entity/zombie_villager/zombie_villager.png;assets/minecraft/textures/entity/piglin/zombified_piglin.png;assets/minecraft/textures/entity/player/wide/steve.png;assets/minecraft/textures/entity/fishing_hook.png;",
-        );
-        let expected: Vec<_> = EXPECTED.split(';').collect();
-        assert_eq!(expected.len(), 131);
-        // Accessory sheets, other entities' own textures and skipped
-        // sub-directories must never win a resolution.
-        const DISTRACTORS: &[&str] = &[
-            "assets/minecraft/textures/entity/cat/cat_collar.png",
-            "assets/minecraft/textures/entity/horse/horse_markings_blackdots.png",
-            "assets/minecraft/textures/entity/horse/armor/horse_armor.png",
-            "assets/minecraft/textures/entity/horse/donkey.png",
-            "assets/minecraft/textures/entity/sheep/sheep_fur.png",
-            "assets/minecraft/textures/entity/pig/pig_saddle.png",
-            "assets/minecraft/textures/entity/creeper/creeper_armor.png",
-            "assets/minecraft/textures/entity/enderdragon/dragon_exploding.png",
-            "assets/minecraft/textures/entity/enderdragon/dragon_eyes.png",
-            "assets/minecraft/textures/entity/enderman/enderman_eyes.png",
-            "assets/minecraft/textures/entity/bee/bee_nectar.png",
-            "assets/minecraft/textures/entity/illager/vex_charging.png",
-            "assets/minecraft/textures/entity/skeleton/stray_overlay.png",
-            "assets/minecraft/textures/entity/llama/decor/brown.png",
-            "assets/minecraft/textures/entity/villager/profession/armorer.png",
-            "assets/minecraft/textures/entity/zombie_villager/profession/none.png",
-            "assets/minecraft/textures/entity/player/wide/alex.png",
-        ];
-        let members: BTreeSet<String> = EXPECTED
-            .split(';')
-            .filter(|path| !path.is_empty())
-            .map(str::to_owned)
-            .chain(DISTRACTORS.iter().map(|path| path.to_string()))
-            .collect();
-        for (id, path) in expected[..130].iter().enumerate() {
-            let name = megu_client_mesh::entity_rig::classify_entity_rig(id as u16)
+    fn entity_texture_facts_beat_the_directory_convention() {
+        let facts = world_facts::active()
+            .expect("assets/vanilla_world_facts_1211.json must be generated for the wave build");
+        let mut checked = 0usize;
+        for id in 0..130u16 {
+            let name = megu_client_mesh::entity_rig::classify_entity_rig(id)
                 .and_then(|spec| spec.name.strip_prefix("minecraft:"))
-                .unwrap();
+                .expect("ids 0..130 classify");
+            let Some(world_facts::EntityDefaultTexture::Constant(member)) =
+                facts.entity_default_texture(name)
+            else {
+                continue;
+            };
+            checked += 1;
+            let expected = format!("assets/minecraft/textures/{member}.png");
+            // Traps: every convention-shaped member the fallback would try
+            // before the artifact's own answer.
+            let members: BTreeSet<String> = [
+                expected.clone(),
+                format!("assets/minecraft/textures/entity/{name}/{name}.png"),
+                format!("assets/minecraft/textures/entity/{name}.png"),
+                format!("assets/minecraft/textures/block/{name}.png"),
+                format!("assets/minecraft/textures/item/{name}.png"),
+                format!("assets/minecraft/textures/painting/{name}.png"),
+                format!("assets/minecraft/textures/map/{name}.png"),
+            ]
+            .into_iter()
+            .collect();
             assert_eq!(
                 resolve_entity_texture_member(name, &members).as_deref(),
-                (!path.is_empty()).then_some(*path),
-                "entity {name} (id {id})",
+                Some(expected.as_str()),
+                "entity {name} (id {id}) must resolve to its entity_default_textures constant"
+            );
+            // No pack index at all: the fact still answers, which is what
+            // `entity_texture_path_for_id` needs before the atlas is built.
+            assert_eq!(
+                resolve_entity_texture_member(name, &BTreeSet::new()).as_deref(),
+                Some(expected.as_str()),
+                "entity {name} (id {id}) needs no member index for a fixed sheet"
             );
         }
+        assert!(
+            checked >= 70,
+            "the artifact carried only {checked} constant entity textures"
+        );
         assert_eq!(entity_texture_path_for_id(130), None);
         assert_eq!(entity_texture_path_for_id(u16::MAX), None);
+    }
+
+    /// Small oracle rows: the four hand aliases the artifact already covers
+    /// (retired from `ENTITY_TEXTURE_ALIASES`), the armor-stand sheet whose
+    /// directory is not its entity name, and the allay constant. Each answer
+    /// comes from `entity_default_textures`, not from a scan.
+    #[test]
+    fn fact_covered_sheets_are_the_pinned_vanilla_members() {
+        for (name, expected) in [
+            (
+                "armor_stand",
+                "assets/minecraft/textures/entity/armorstand/wood.png",
+            ),
+            (
+                "giant",
+                "assets/minecraft/textures/entity/zombie/zombie.png",
+            ),
+            (
+                "leash_knot",
+                "assets/minecraft/textures/entity/lead_knot.png",
+            ),
+            (
+                "fishing_bobber",
+                "assets/minecraft/textures/entity/fishing_hook.png",
+            ),
+            (
+                "shulker_bullet",
+                "assets/minecraft/textures/entity/shulker/spark.png",
+            ),
+            (
+                "mooshroom",
+                "assets/minecraft/textures/entity/cow/red_mooshroom.png",
+            ),
+            ("allay", "assets/minecraft/textures/entity/allay/allay.png"),
+        ] {
+            assert_eq!(
+                resolve_entity_texture_member(name, &BTreeSet::new()).as_deref(),
+                Some(expected),
+                "entity {name}"
+            );
+        }
+    }
+
+    /// Where the artifact says `state`/`choice`, vanilla resolves the sheet
+    /// from entity state and the load-time caller has none: resolution keeps
+    /// the artifact's ordered candidates intact but never guesses one as the
+    /// default, and the rabbit row (a fixed sheet contradicted by
+    /// `mob_variants.rabbit`) is never taken as the killer-bunny sheet.
+    #[test]
+    fn state_driven_entities_do_not_guess_among_candidates() {
+        let facts = world_facts::active()
+            .expect("assets/vanilla_world_facts_1211.json must be generated for the wave build");
+        let Some(world_facts::EntityDefaultTexture::Candidates(candidates)) =
+            facts.entity_default_texture("arrow")
+        else {
+            panic!("arrow must stay a choice row with its ordered candidates");
+        };
+        assert_eq!(
+            candidates.iter().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "entity/projectiles/tipped_arrow",
+                "entity/projectiles/arrow"
+            ],
+            "candidate order is the artifact's, untouched"
+        );
+        let arrow_members: BTreeSet<String> = [
+            "assets/minecraft/textures/entity/projectiles/tipped_arrow.png",
+            "assets/minecraft/textures/entity/projectiles/arrow.png",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(
+            resolve_entity_texture_member("arrow", &arrow_members).as_deref(),
+            Some("assets/minecraft/textures/entity/projectiles/arrow.png"),
+            "the first candidate is not a default; the convention finds the plain arrow sheet"
+        );
+
+        assert_eq!(
+            facts.entity_default_texture("rabbit"),
+            Some(world_facts::EntityDefaultTexture::StateDriven),
+            "a constant row contradicted by mob_variants.rabbit is downgraded"
+        );
+        let rabbit_members: BTreeSet<String> = ["black", "brown", "toast", "white"]
+            .into_iter()
+            .map(|stem| format!("assets/minecraft/textures/entity/rabbit/{stem}.png"))
+            .collect();
+        assert_ne!(
+            resolve_entity_texture_member("rabbit", &rabbit_members).as_deref(),
+            Some("assets/minecraft/textures/entity/rabbit/toast.png"),
+            "the killer-bunny sheet is not every rabbit's texture"
+        );
+    }
+
+    /// The hand tables may only name entities the artifact leaves
+    /// state-driven. A row the artifact starts covering must be deleted from
+    /// the table, so the two can never disagree about vanilla.
+    #[test]
+    fn entity_texture_tables_only_cover_state_rows() {
+        let facts = world_facts::active()
+            .expect("assets/vanilla_world_facts_1211.json must be generated for the wave build");
+        for (name, _) in ENTITY_TEXTURE_ALIASES
+            .iter()
+            .chain(ENTITY_TEXTURE_DEFAULT_STEM.iter())
+        {
+            match facts.entity_default_texture(name) {
+                Some(world_facts::EntityDefaultTexture::Constant(member)) => panic!(
+                    "{name} is covered by entity_default_textures ({member}); delete the hand row"
+                ),
+                Some(_) => {}
+                None => panic!("{name} has no entity_default_textures row"),
+            }
+        }
     }
 
     #[test]

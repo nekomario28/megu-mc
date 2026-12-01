@@ -8,8 +8,8 @@ use megu_client_gpu::atmosphere::{
 };
 use megu_client_gpu::crack_overlay_pass::CrackTarget;
 use megu_client_gpu::renderer::{
-    block_selection_outline_lines, request_gpu_device, screenshot_output_path, write_rgba_png,
-    skip_without_gpu, ComposedFrame, FirstPersonViewmodel, GameplayScreenOverlay, GpuRenderer,
+    block_selection_outline_lines, request_gpu_device, screenshot_output_path, skip_without_gpu,
+    write_rgba_png, ComposedFrame, FirstPersonViewmodel, GameplayScreenOverlay, GpuRenderer,
     OFFSCREEN_FORMAT,
 };
 use megu_client_gpu::subworld_render::SubWorldRenderBank;
@@ -34,11 +34,9 @@ fn selection_outline_follows_the_targeting_shape() {
 
     let unshaped = block_selection_outline_lines([2, 3, 4], &[]);
     assert_eq!(unshaped.len(), 12, "an unshaped state keeps the full voxel");
-    assert!(
-        unshaped
-            .iter()
-            .all(|line| line.start[1] >= 3.0 && line.end[1] <= 4.0)
-    );
+    assert!(unshaped
+        .iter()
+        .all(|line| line.start[1] >= 3.0 && line.end[1] <= 4.0));
 }
 
 #[test]
@@ -74,15 +72,8 @@ fn missing_local_assets_build_a_diagnostic_fallback_bundle() {
 }
 
 fn visual_renderer() -> Option<GpuRenderer> {
-    match request_gpu_device(
-        RenderBackendPreference::Auto,
-        None,
-        None,
-    ) {
-        Ok(ctx) => Some(GpuRenderer::new(
-            ctx,
-            OFFSCREEN_FORMAT,
-        )),
+    match request_gpu_device(RenderBackendPreference::Auto, None, None) {
+        Ok(ctx) => Some(GpuRenderer::new(ctx, OFFSCREEN_FORMAT)),
         Err(error) => {
             skip_without_gpu(format!(
                 "renderer visual GPU test: no wgpu adapter available ({error})"
@@ -92,14 +83,9 @@ fn visual_renderer() -> Option<GpuRenderer> {
     }
 }
 
-fn render_visual_frame(
-    renderer: &mut GpuRenderer,
-    camera: &Camera,
-) -> Vec<u8> {
+fn render_visual_frame(renderer: &mut GpuRenderer, camera: &Camera) -> Vec<u8> {
     let mut bank = SubWorldRenderBank::new();
-    let atmosphere = BiomeAtmosphereBlender::new(
-        AtmosphereParams::default(),
-    );
+    let atmosphere = BiomeAtmosphereBlender::new(AtmosphereParams::default());
     let fades = ChunkFadeTracker::new();
     renderer
         .render_offscreen_composed_frame(
@@ -157,33 +143,63 @@ fn upload_fallback_world_assets(renderer: &mut GpuRenderer) {
 /// Six outward-counterclockwise unit-cube decal quads — the geometry Vanilla
 /// re-tessellates for a full block, already projected onto the crack texture.
 fn crack_target(pos: [i32; 3], stage: u8) -> CrackTarget {
-    use megu_client_gpu::crack_overlay_pass::{CrackQuad, crack_decal_uv};
+    use megu_client_gpu::crack_overlay_pass::{crack_decal_uv, CrackQuad};
     use megu_client_mesh::Direction;
 
     let faces = [
         (
             Direction::Down,
-            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+            [
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 0.0, 1.0],
+                [0.0, 0.0, 1.0],
+            ],
         ),
         (
             Direction::Up,
-            [[0.0, 1.0, 0.0], [1.0, 1.0, 0.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]],
+            [
+                [0.0, 1.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [1.0, 1.0, 1.0],
+                [0.0, 1.0, 1.0],
+            ],
         ),
         (
             Direction::North,
-            [[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0]],
+            [
+                [1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [1.0, 1.0, 0.0],
+            ],
         ),
         (
             Direction::South,
-            [[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]],
+            [
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 1.0],
+                [1.0, 1.0, 1.0],
+                [0.0, 1.0, 1.0],
+            ],
         ),
         (
             Direction::West,
-            [[0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 1.0], [0.0, 1.0, 0.0]],
+            [
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [0.0, 1.0, 1.0],
+                [0.0, 1.0, 0.0],
+            ],
         ),
         (
             Direction::East,
-            [[1.0, 0.0, 1.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [1.0, 1.0, 1.0]],
+            [
+                [1.0, 0.0, 1.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [1.0, 1.0, 1.0],
+            ],
         ),
     ];
     let quads: Vec<CrackQuad> = faces
@@ -503,7 +519,10 @@ fn gpu_both_hands_keep_their_side_and_texture_when_drawn_together() {
             right_red += 1;
         }
     }
-    assert!(left_green > 16 && right_red > 16, "left green: {left_green}, right red: {right_red}");
+    assert!(
+        left_green > 16 && right_red > 16,
+        "left green: {left_green}, right red: {right_red}"
+    );
 
     renderer.set_offhand_viewmodel(FirstPersonViewmodel {
         swing_progress: 0.5,
@@ -515,7 +534,7 @@ fn gpu_both_hands_keep_their_side_and_texture_when_drawn_together() {
 
 #[test]
 fn gpu_day_sky_matches_between_f32_and_f16() {
-    use megu_client_gpu::renderer::{AdapterReport, GpuDevice};
+    use megu_client_gpu::renderer::AdapterReport;
 
     let Ok(ctx) = request_gpu_device(RenderBackendPreference::Auto, None, None) else {
         skip_without_gpu("sky readback: no wgpu adapter");
@@ -526,16 +545,10 @@ fn gpu_day_sky_matches_between_f32_and_f16() {
         return;
     }
 
-    let f32_ctx = GpuDevice {
-        instance: ctx.instance.clone(),
-        adapter: ctx.adapter.clone(),
-        device: ctx.device.clone(),
-        queue: ctx.queue.clone(),
-        report: AdapterReport {
-            shader_f16: false,
-            ..ctx.report.clone()
-        },
-    };
+    let f32_ctx = ctx.clone_with_report(AdapterReport {
+        shader_f16: false,
+        ..ctx.report.clone()
+    });
     let camera = Camera {
         pitch_deg: 25.0,
         ..visual_camera()
@@ -552,5 +565,8 @@ fn gpu_day_sky_matches_between_f32_and_f16() {
         .map(|(a, b)| a.abs_diff(*b))
         .max()
         .unwrap();
-    assert!(max_delta <= 2, "day sky precision delta was {max_delta} LSB");
+    assert!(
+        max_delta <= 2,
+        "day sky precision delta was {max_delta} LSB"
+    );
 }

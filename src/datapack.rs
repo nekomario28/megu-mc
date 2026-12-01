@@ -274,6 +274,16 @@ fn tag_expand_into(
     visiting.remove(id);
 }
 
+/// Fully expanded member list of one item tag id (`ns:name` without `#`).
+pub(crate) fn datapack_item_tag_members(tag: &str) -> Vec<String> {
+    datapack_tag_members("item", &dp_norm_id(tag))
+}
+
+/// Fully expanded member list of one enchantment tag id (`ns:name` without `#`).
+pub(crate) fn datapack_enchantment_tag_members(tag: &str) -> Vec<String> {
+    datapack_tag_members("enchantment", &dp_norm_id(tag))
+}
+
 /// Fully expanded member list of one tag id (`ns:name` without `#`).
 fn datapack_tag_members(category: &str, id: &str) -> Vec<String> {
     let registry = datapack_registry().lock().unwrap_or_else(|e| e.into_inner());
@@ -282,6 +292,21 @@ fn datapack_tag_members(category: &str, id: &str) -> Vec<String> {
         tag_expand_into(map, id, &mut HashSet::new(), &mut HashSet::new(), &mut out);
     }
     out
+}
+
+/// Members of a tag only when an enabled pack defines it, `None` otherwise.
+/// The distinction matters to callers that keep a pinned vanilla fallback: a
+/// loaded tag is authoritative even when it is empty, while an absent tag means
+/// no pack supplied that registry category at all.
+fn datapack_tag_members_loaded(category: &str, id: &str) -> Option<Vec<String>> {
+    let registry = datapack_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let map = registry.tags.get(category)?;
+    if !map.contains_key(id) {
+        return None;
+    }
+    let mut out = Vec::new();
+    tag_expand_into(map, id, &mut HashSet::new(), &mut HashSet::new(), &mut out);
+    Some(out)
 }
 
 fn tag_contains_rec(
@@ -3799,9 +3824,12 @@ struct DatapackEnchantment {
     #[cfg(test)]
     description: String,
     supported_items: Vec<String>,
+    primary_items: Option<Vec<String>>,
     exclusive_set: Vec<String>,
     weight: i64,
     max_level: i64,
+    min_cost: (i32, i32),
+    max_cost: (i32, i32),
     anvil_cost: i64,
     slots: Vec<String>,
 }
@@ -3858,6 +3886,61 @@ pub(crate) struct DamageTypeProfile {
     pub(crate) effects: Option<String>,
     /// Vanilla `message_id`, the `death.attack.<id>` translation key suffix.
     pub(crate) message_id: String,
+}
+
+/// The loot/enchanting view of one loaded `enchantment` entry. `HolderSet`
+/// members stay unexpanded so the consumer chooses the registry tag category.
+#[derive(Clone, Debug)]
+pub(crate) struct EnchantmentFacts {
+    pub weight: i32,
+    pub max_level: i32,
+    pub min_cost: (i32, i32),
+    pub max_cost: (i32, i32),
+    pub supported_items: Vec<String>,
+    pub primary_items: Option<Vec<String>>,
+    pub exclusive_set: Vec<String>,
+}
+
+/// One loaded `enchantment` entry (`ns:path` or a bare path, `minecraft:`
+/// implied). `None` when no enabled pack defines it.
+fn expand_datapack_holders(category: &str, members: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for member in members {
+        if let Some(tag) = member.strip_prefix('#') {
+            out.extend(datapack_tag_members(category, &dp_norm_id(tag)));
+        } else {
+            out.push(dp_norm_id(member));
+        }
+    }
+    out
+}
+
+pub(crate) fn datapack_enchantment_facts(id: &str) -> Option<EnchantmentFacts> {
+    let entry = {
+        let registry = dynamic_registries().lock().unwrap_or_else(|e| e.into_inner());
+        registry.enchantment.get(&dp_norm_id(id)).cloned()?
+    };
+    Some(EnchantmentFacts {
+        weight: i32::try_from(entry.weight).unwrap_or(i32::MAX),
+        max_level: i32::try_from(entry.max_level).unwrap_or(i32::MAX),
+        min_cost: entry.min_cost,
+        max_cost: entry.max_cost,
+        supported_items: expand_datapack_holders("item", &entry.supported_items),
+        primary_items: entry
+            .primary_items
+            .as_ref()
+            .map(|members| expand_datapack_holders("item", members)),
+        exclusive_set: expand_datapack_holders("enchantment", &entry.exclusive_set),
+    })
+}
+
+/// Every loaded enchantment id in the registry map's iteration order. Vanilla
+/// absent-`options` loot functions walk the jar registry holders; that order
+/// needs a pinned registry-order artifact this tree does not extract yet, so
+/// the loaded map's sorted ids are the deterministic substitute.
+pub(crate) fn datapack_enchantment_ids() -> Vec<String> {
+    let registry = dynamic_registries().lock().unwrap_or_else(|e| e.into_inner());
+    registry.enchantment.keys().cloned().collect()
 }
 
 /// A loaded `damage_type` entry (`ns:path` or a bare path, `minecraft:`
@@ -3985,14 +4068,24 @@ impl DynamicDataRegistries {
 /// instead of reserializing typed fields. Missing fields keep the same
 /// zero/empty defaults the inline reader used.
 fn dyn_enchantment(body: &str, j: &J) -> DatapackEnchantment {
+    let level_cost = |key: &str| {
+        j.get(key).map_or((0, 0), |cost| {
+            (dpj_i32(cost, "base"), dpj_i32(cost, "per_level_above_first"))
+        })
+    };
     DatapackEnchantment {
         raw: body.to_owned(),
         #[cfg(test)]
         description: dyn_jtext(j, "description"),
         supported_items: dyn_jstr_list(j, "supported_items"),
+        primary_items: j
+            .get("primary_items")
+            .map(|_| dyn_jstr_list(j, "primary_items")),
         exclusive_set: dyn_jstr_list(j, "exclusive_set"),
         weight: dpj_i64(j, "weight"),
         max_level: dpj_i64(j, "max_level"),
+        min_cost: level_cost("min_cost"),
+        max_cost: level_cost("max_cost"),
         anvil_cost: dpj_i64(j, "anvil_cost"),
         slots: dyn_jstr_list(j, "slots"),
     }
@@ -5601,6 +5694,87 @@ mod p5g_datapack_tests {
         // With no damage_type tags loaded at all, the pinned table answers.
         assert!(crate::damage_type_flags("falling_stalactite").bypasses_shield);
         assert!(crate::damage_type_flags("fall").is_fall);
+    }
+
+    #[test]
+    fn p18_enchantment_holder_sets_expand_through_public_facts() {
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
+        with_pack(
+            &[
+                (
+                    "a/data/test/enchantment/zap.json".to_owned(),
+                    r##"{"description":{"text":"Zap"},"supported_items":"#test:zap_support","primary_items":"#test:zap_primary","exclusive_set":"#test:zap_exclusive","weight":5,"max_level":3,"anvil_cost":4,"slots":["mainhand"]}"##.to_owned(),
+                ),
+                (
+                    "a/data/test/enchantment/other.json".to_owned(),
+                    r#"{"description":{"text":"Other"},"supported_items":[],"weight":1,"max_level":1,"anvil_cost":1,"slots":[]}"#.to_owned(),
+                ),
+                (
+                    "a/data/test/tags/item/zap_support.json".to_owned(),
+                    r##"{"values":["#test:zap_primary","minecraft:stone"]}"##.to_owned(),
+                ),
+                (
+                    "a/data/test/tags/item/zap_primary.json".to_owned(),
+                    r#"{"values":["minecraft:wooden_sword"]}"#.to_owned(),
+                ),
+                (
+                    "a/data/test/tags/enchantment/zap_exclusive.json".to_owned(),
+                    r#"{"values":["test:other"]}"#.to_owned(),
+                ),
+            ],
+            || {
+                let facts = datapack_enchantment_facts("test:zap").expect("loaded enchantment");
+                assert_eq!(
+                    facts.supported_items,
+                    ["minecraft:wooden_sword", "minecraft:stone"]
+                );
+                assert_eq!(
+                    facts.primary_items,
+                    Some(vec!["minecraft:wooden_sword".to_owned()])
+                );
+                assert_eq!(facts.exclusive_set, ["test:other"]);
+                assert!(!facts.supported_items.iter().any(|id| id.starts_with('#')));
+                assert!(!facts.exclusive_set.iter().any(|id| id.starts_with('#')));
+            },
+        );
+    }
+
+    #[test]
+    fn p19_real_vanilla_enchantment_holders_expand_to_concrete_items() {
+        crate::test_support::require_vanilla_data();
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
+        // cwd is the repo root: the real `datapacks/vanilla` tree loads.
+        crate::reload_datapacks(Path::new("datapacks"), None, false).expect("vanilla loads");
+        let facts = datapack_enchantment_facts("minecraft:sharpness")
+            .expect("vanilla sharpness enchantment");
+        assert!(
+            facts.supported_items.iter().any(|id| id.ends_with("_sword")),
+            "sharpness supports swords: {:?}",
+            facts.supported_items
+        );
+        assert!(
+            facts.supported_items.iter().any(|id| id.ends_with("_axe")),
+            "sharpness supports axes: {:?}",
+            facts.supported_items
+        );
+        assert!(
+            !facts.supported_items.iter().any(|id| id.starts_with('#')),
+            "holder tags expand to concrete item ids: {:?}",
+            facts.supported_items
+        );
+        assert!(
+            !facts.exclusive_set.iter().any(|id| id.starts_with('#')),
+            "the exclusive set expands too: {:?}",
+            facts.exclusive_set
+        );
+        // The loot seam reads the same expanded facts.
+        let via_loot = crate::chest_loot::loot_enchantment_fact("minecraft:sharpness")
+            .expect("sharpness through the loot resolver");
+        assert_eq!(via_loot.supported_items, facts.supported_items);
     }
 }
 

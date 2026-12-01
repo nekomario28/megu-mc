@@ -211,21 +211,23 @@ fn combat_enchantment_targets_and_critical_gates_follow_vanilla_sets() {
 }
 
 /// Isolate the mutable entity and crop registries for round-trip regression tests.
+///
+/// The entity half reuses the loader's own [`WorldOwnedEntityState`]: the
+/// pools a save load replaces are exactly the pools a test must restore, so a
+/// test that forgets a local reset (the XP orb append was the proven leak)
+/// cannot strand rows in the next test. `crops` and `next_eid` are live runtime
+/// state outside that owner and stay explicit here.
 struct RuntimeRegistrySnapshot {
-    mobs: Vec<Arc<Mob>>,
+    entities: WorldOwnedEntityState,
     crops: HashMap<DimBlockPos, u8>,
-    sheared: HashSet<i32>,
-    tags: HashMap<String, HashSet<String>>,
     next_eid: i32,
 }
 
 impl RuntimeRegistrySnapshot {
     fn take() -> Self {
         Self {
-            mobs: std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner())),
+            entities: WorldOwnedEntityState::take(),
             crops: std::mem::take(&mut *crops().lock().unwrap_or_else(|e| e.into_inner())),
-            sheared: std::mem::take(&mut *sheared().lock().unwrap_or_else(|e| e.into_inner())),
-            tags: std::mem::take(&mut *tags().lock().unwrap_or_else(|e| e.into_inner())),
             next_eid: NEXT_EID.load(Ordering::SeqCst),
         }
     }
@@ -233,10 +235,8 @@ impl RuntimeRegistrySnapshot {
 
 impl std::ops::Drop for RuntimeRegistrySnapshot {
     fn drop(&mut self) {
-        *mobs().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.mobs);
+        std::mem::take(&mut self.entities).restore();
         *crops().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.crops);
-        *sheared().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.sheared);
-        *tags().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.tags);
         NEXT_EID.store(self.next_eid, Ordering::SeqCst);
     }
 }
@@ -310,6 +310,102 @@ fn d1_reload_saved_drop_eid_does_not_collide_with_mob() {
     assert_eq!(drop_ids, [1000]);
     assert_ne!(mob_ids[0], drop_ids[0]);
     assert!(NEXT_EID.load(Ordering::SeqCst) > mob_ids[0].max(drop_ids[0]));
+}
+
+/// A save load replaces the world-owned entity pools; it never appends to a
+/// runtime that already holds a world. The old loader appended, so a single
+/// save/load cycle doubled every pooled entity (the XP orb pool was the
+/// measured case: repeated cycles reached tens of millions of orbs before the
+/// gravity test even ran, and the retained payloads serialized the backlog).
+#[cfg(megu_vanilla_data)]
+#[test]
+fn save_load_replaces_world_entity_pools_instead_of_appending() {
+    let _guard = world_guard();
+    crate::test_support::require_vanilla_data();
+    let _world = WorldSnapshot::take();
+    let _runtime = RuntimeRegistrySnapshot::take();
+
+    xps().lock().unwrap_or_else(|e| e.into_inner()).push(Xp {
+        eid: 7001,
+        x: 0.5,
+        y: 70.0,
+        z: 0.5,
+        val: 3,
+        age: 0,
+    });
+    arrows().lock().unwrap_or_else(|e| e.into_inner()).push(Arrow {
+        eid: 7002,
+        owner: 1,
+        x: 2.5,
+        y: 70.0,
+        z: 2.5,
+        dx: 0.5,
+        dy: 0.0,
+        dz: 0.5,
+        ttl: 200,
+        dmg: 6.0,
+        fire: 0,
+        punch: 0,
+        kind: 0,
+        loy: 0,
+        ret_item: 0,
+        ret_comps: Vec::new(),
+        pierce: 0,
+        last_hit: -1,
+        stuck: false,
+        dmg_base: 0.0,
+        crit: false,
+        shake: 0,
+        pickup: 1,
+    });
+    drops().lock().unwrap_or_else(|e| e.into_inner()).push(Drop {
+        eid: 7003,
+        x: 4.5,
+        y: 70.0,
+        z: 4.5,
+        item: name_to_item("stone").unwrap(),
+        cnt: 1,
+        comps: Vec::new(),
+        age: 0,
+        target: None,
+        thrower: None,
+    });
+
+    let mut payload = Vec::new();
+    save_world_into(&mut payload);
+
+    // Existing save tests clear the runtime before the first load; keep that
+    // shape so the first cycle is not doing the replacement's work for it.
+    xps().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    arrows().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    drops().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    load_world_from(&payload).unwrap();
+    assert_eq!(xps().lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
+    assert_eq!(arrows().lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
+    assert_eq!(drops().lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
+
+    // Loading into the now-populated runtime must replace, not append. An
+    // append-only loader doubles the pools on every cycle.
+    for cycle in 0..3 {
+        let mut next = Vec::new();
+        save_world_into(&mut next);
+        load_world_from(&next).unwrap();
+        assert_eq!(
+            xps().lock().unwrap_or_else(|e| e.into_inner()).len(),
+            1,
+            "xp orbs doubled on save/load cycle {cycle}"
+        );
+        assert_eq!(
+            arrows().lock().unwrap_or_else(|e| e.into_inner()).len(),
+            1,
+            "arrows doubled on save/load cycle {cycle}"
+        );
+        assert_eq!(
+            drops().lock().unwrap_or_else(|e| e.into_inner()).len(),
+            1,
+            "drops doubled on save/load cycle {cycle}"
+        );
+    }
 }
 
 #[test]
@@ -414,7 +510,9 @@ fn m2_crafting_log_to_planks_uses_item_registry_ids() {
         assert_eq!(planks_for_log(log_id), Some(plank_id), "{log}");
         assert!(tag_planks(plank_id), "{plank}");
         let grid = HashMap::from([(1i16, (log_id, 1u8, Vec::new()))]);
-        assert_eq!(craft_result(&grid), Some((plank_id, 4, Vec::new())), "{log}");
+        // Vanilla yields 4 planks per log but only 2 per bamboo block.
+        let want = if log == "bamboo_block" { 2 } else { 4 };
+        assert_eq!(craft_result(&grid), Some((plank_id, want, Vec::new())), "{log}");
     }
     assert!(!tag_planks(name_to_item("tuff_wall").unwrap()));
 }
@@ -764,6 +862,7 @@ struct WorldSnapshot {
     generated_fluids: Option<GeneratedFluidOwner>,
     pending_block_loot: HashMap<DimBlockPos, PendingBlockLoot>,
     generated_leaves: Vec<worldgen::GeneratedTick>,
+    generation_effects: worldgen::GenerationEffectsIsolationSnapshot,
     gen_seq: u64,
 }
 impl WorldSnapshot {
@@ -774,7 +873,11 @@ impl WorldSnapshot {
             drops: std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner())),
             clients: std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner())),
             forced: std::mem::take(&mut *forceloaded().lock().unwrap_or_else(|e| e.into_inner())),
-            region: test_region(),
+            region: {
+                let region = test_region();
+                set_test_region(HashSet::new(), HashSet::new());
+                region
+            },
             scheduled_blocks: std::mem::replace(
                 &mut *block_ticks().lock().unwrap_or_else(|e| e.into_inner()),
                 scheduled_ticks::ScheduledTicks::new(),
@@ -789,6 +892,7 @@ impl WorldSnapshot {
             // chunk-generation storm. The generator keeps the drained half parked for the
             // snapshot's lifetime so the test runs against a clean scheduled-tick queue.
             generated_leaves: worldgen::take_generated_leaf_ticks(),
+            generation_effects: worldgen::take_generation_effects_for_isolation(),
             gen_seq: worldgen::generation_seq(),
         }
     }
@@ -820,9 +924,16 @@ impl std::ops::Drop for WorldSnapshot {
         // bumps `generation_seq` and swaps the published queues, so leaves parked under a
         // different generator are dropped rather than queued into a world they never
         // belonged to.
+        let same_generation = worldgen::generation_seq() == self.gen_seq;
         let leaves = std::mem::take(&mut self.generated_leaves);
-        if !leaves.is_empty() && worldgen::generation_seq() == self.gen_seq {
+        if !leaves.is_empty() && same_generation {
             worldgen::with_gen(|g| g.append_generated_ticks(leaves, vec![]));
+        }
+        if same_generation {
+            worldgen::restore_generation_effects_for_isolation(std::mem::replace(
+                &mut self.generation_effects,
+                worldgen::GenerationEffectsIsolationSnapshot::empty(),
+            ));
         }
     }
 }
@@ -3741,6 +3852,9 @@ fn a_periodic_system_expresses_its_backoff_in_invocations() {
 #[test]
 fn a_backoff_past_the_queue_cap_waits_for_its_real_deadline() {
     let _world_guard = world_guard();
+    if crate::test_support::isolated_world_test() {
+        return;
+    }
     // This test drives 700 production `game_tick`s. Without parking the live
     // world/client/entity state, earlier tests turn every one of those ticks
     // into unrelated chunk/entity work and the backoff probe itself becomes a
@@ -4388,8 +4502,9 @@ fn a_save_concurrent_with_falling_conserves_every_block() {
     crate::test_support::require_vanilla_data();
     let _snap = WorldSnapshot::take();
     // Earlier tests can leave mobs in the global registry; every save/load
-    // round-trip here serialises `mobs()` wholesale and the loader appends, so a
-    // leaked baseline is re-saved and re-loaded until it crosses MOB_CAP.
+    // round-trip here serialises `mobs()` wholesale. The loader now replaces
+    // the pools instead of appending, but the guard still keeps a leaked
+    // baseline from being re-saved by this test at all.
     let _runtime = RuntimeRegistrySnapshot::take();
     let (_, ow) = test_region();
     let mut warm = ow.clone();
@@ -4533,11 +4648,15 @@ fn a_save_concurrent_with_falling_conserves_every_block() {
 #[test]
 fn a_saved_below_world_drop_is_not_duplicated() {
     let _world_guard = world_guard();
+    if crate::test_support::isolated_world_test() {
+        return;
+    }
     crate::test_support::require_vanilla_data();
     let _snap = WorldSnapshot::take();
     // Earlier tests can leave mobs in the global registry; every save/load
-    // round-trip here serialises `mobs()` wholesale and the loader appends, so a
-    // leaked baseline is re-saved and re-loaded until it crosses MOB_CAP.
+    // round-trip here serialises `mobs()` wholesale. The loader now replaces
+    // the pools instead of appending, but the guard still keeps a leaked
+    // baseline from being re-saved by this test at all.
     let _runtime = RuntimeRegistrySnapshot::take();
     let (_, ow) = test_region();
     let mut warm = ow.clone();
@@ -5305,8 +5424,9 @@ fn a_support_placed_under_a_falling_entity_is_landed_on() {
     crate::test_support::require_vanilla_data();
     let _snap = WorldSnapshot::take();
     // Earlier tests can leave mobs in the global registry; every save/load
-    // round-trip here serialises `mobs()` wholesale and the loader appends, so a
-    // leaked baseline is re-saved and re-loaded until it crosses MOB_CAP.
+    // round-trip here serialises `mobs()` wholesale. The loader now replaces
+    // the pools instead of appending, but the guard still keeps a leaked
+    // baseline from being re-saved by this test at all.
     let _runtime = RuntimeRegistrySnapshot::take();
     let (_, ow) = test_region();
     let mut warm = ow.clone();
@@ -5395,8 +5515,9 @@ fn a_knockout_and_a_save_in_the_same_tick_conserve_the_block() {
     let _world_guard = world_guard();
     let _snap = WorldSnapshot::take();
     // Earlier tests can leave mobs in the global registry; every save/load
-    // round-trip here serialises `mobs()` wholesale and the loader appends, so a
-    // leaked baseline is re-saved and re-loaded until it crosses MOB_CAP.
+    // round-trip here serialises `mobs()` wholesale. The loader now replaces
+    // the pools instead of appending, but the guard still keeps a leaked
+    // baseline from being re-saved by this test at all.
     let _runtime = RuntimeRegistrySnapshot::take();
     let (_, ow) = test_region();
     let mut warm = ow.clone();
@@ -5540,8 +5661,9 @@ fn a_save_during_entity_conversion_has_no_duplicate_drop() {
     crate::test_support::require_vanilla_data();
     let _snap = WorldSnapshot::take();
     // Earlier tests can leave mobs in the global registry; every save/load
-    // round-trip here serialises `mobs()` wholesale and the loader appends, so a
-    // leaked baseline is re-saved and re-loaded until it crosses MOB_CAP.
+    // round-trip here serialises `mobs()` wholesale. The loader now replaces
+    // the pools instead of appending, but the guard still keeps a leaked
+    // baseline from being re-saved by this test at all.
     let _runtime = RuntimeRegistrySnapshot::take();
     let (_, ow) = test_region();
     let mut warm = ow.clone();
@@ -7570,8 +7692,9 @@ fn a_saved_snapshot_never_holds_an_unbooked_gravity_block() {
     crate::test_support::require_vanilla_data();
     let _snap = WorldSnapshot::take();
     // Earlier tests can leave mobs in the global registry; every save/load
-    // round-trip here serialises `mobs()` wholesale and the loader appends, so a
-    // leaked baseline is re-saved and re-loaded until it crosses MOB_CAP.
+    // round-trip here serialises `mobs()` wholesale. The loader now replaces
+    // the pools instead of appending, but the guard still keeps a leaked
+    // baseline from being re-saved by this test at all.
     let _runtime = RuntimeRegistrySnapshot::take();
     let (oh, ow) = test_region();
     let mut warm = ow.clone();
@@ -9086,8 +9209,9 @@ fn chest_contract_3d_block_loot_stays_lazy_until_first_open() {
     crate::test_support::require_vanilla_data();
     let _snapshot = WorldSnapshot::take();
     // Earlier tests can leave mobs in the global registry; every save/load
-    // round-trip here serialises `mobs()` wholesale and the loader appends, so a
-    // leaked baseline is re-saved and re-loaded until it crosses MOB_CAP.
+    // round-trip here serialises `mobs()` wholesale. The loader now replaces
+    // the pools instead of appending, but the guard still keeps a leaked
+    // baseline from being re-saved by this test at all.
     let _runtime = RuntimeRegistrySnapshot::take();
 
     let reg = breg().expect("block registry");

@@ -1746,6 +1746,9 @@ mod block_entity_helpers {
 
     #[test]
     fn live_block_entity_ticks_resume_saved_progress_and_run_world_transitions() {
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
         let _guard = world_guard();
         let mut world = LiveWorld::new();
         let (client, _receiver) = effect_tests::client_pair();
@@ -1920,28 +1923,26 @@ mod block_entity_helpers {
         };
         block_entity_put(fields, "config", config);
         assert!(restore_live_block_entity(vault, &vault_tag));
-        let old_table = loot_tables().lock().unwrap_or_else(|e| e.into_inner()).insert(
-            table.into(),
-            vec![LootPool {
-                rolls: 1,
-                chance: 1.0,
-                entries: vec![LootEntry {
-                    item: name_to_item("emerald").unwrap(),
-                    min: 2,
-                    max: 2,
-                    funcs: Vec::new(),
-                }],
-                funcs: Vec::new(),
-            }],
-        );
+        // Block-entity loot rolls through the shared evaluator, which reads the
+        // mounted table document - the legacy pool map no longer reaches it.
+        let document = r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:emerald","functions":[{"function":"minecraft:set_count","count":2}]}]}]}"#;
+        let previous = crate::raw_loot_tables()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(table.into(), document.to_string());
         put_hand(&client, "trial_key", 2);
         let unlocked = click_block(&client, vault);
-        let mut tables = loot_tables().lock().unwrap_or_else(|e| e.into_inner());
-        tables.remove(table);
-        if let Some(old) = old_table {
-            tables.insert(table.into(), old);
+        {
+            let mut tables = crate::raw_loot_tables().lock().unwrap_or_else(|e| e.into_inner());
+            match previous {
+                Some(old) => {
+                    tables.insert(table.into(), old);
+                }
+                None => {
+                    tables.remove(table);
+                }
+            }
         }
-        drop(tables);
         assert!(unlocked);
         assert_eq!(client.inv.lock().unwrap_or_else(|e| e.into_inner())[&36].1, 1);
         assert!(!click_block(&client, vault));

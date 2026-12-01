@@ -212,8 +212,7 @@ fn poll_submits_distant_sections_off_thread() {
     // and past the 1-per-poll inline budget. The remaining dirty tail
     // must go to the SectionMesh worker pool and publish accepted
     // payloads via external_sections.
-    let mut live =
-        session_with_dirty_stone_chunks(&[(4, 0), (5, 0), (6, 0), (7, 0)]);
+    let mut live = session_with_dirty_stone_chunks(&[(4, 0), (5, 0), (6, 0), (7, 0)]);
     live.governor_rebuild_cap = 1;
     let camera = [8.0, 20.0, 24.0];
     // Prime the lane: first poll submits bounded jobs.
@@ -315,7 +314,11 @@ fn naga_validates_f32_terrain_shader() {
     Validator::new(ValidationFlags::all(), Capabilities::empty())
         .validate(&module)
         .expect("f32 terrain WGSL validates");
-    let names: Vec<&str> = module.entry_points.iter().map(|e| e.name.as_str()).collect();
+    let names: Vec<&str> = module
+        .entry_points
+        .iter()
+        .map(|e| e.name.as_str())
+        .collect();
     assert!(names.iter().any(|n| n.contains("vs")));
     assert!(names.iter().any(|n| n.contains("fs")));
 }
@@ -335,7 +338,11 @@ fn naga_validates_f16_terrain_shader_with_float16_capability() {
     Validator::new(ValidationFlags::all(), Capabilities::SHADER_FLOAT16)
         .validate(&module)
         .expect("f16 terrain WGSL validates with SHADER_FLOAT16");
-    let names: Vec<&str> = module.entry_points.iter().map(|e| e.name.as_str()).collect();
+    let names: Vec<&str> = module
+        .entry_points
+        .iter()
+        .map(|e| e.name.as_str())
+        .collect();
     assert!(names.iter().any(|n| n.contains("vs")));
     assert!(names.iter().any(|n| n.contains("fs")));
 }
@@ -348,7 +355,11 @@ fn naga_validates_f16_sky_shader_with_float16_capability() {
     Validator::new(ValidationFlags::all(), Capabilities::SHADER_FLOAT16)
         .validate(&module)
         .expect("f16 sky WGSL validates with SHADER_FLOAT16");
-    let names: Vec<&str> = module.entry_points.iter().map(|e| e.name.as_str()).collect();
+    let names: Vec<&str> = module
+        .entry_points
+        .iter()
+        .map(|e| e.name.as_str())
+        .collect();
     assert!(names.iter().any(|n| n.contains("vs")));
     assert!(names.iter().any(|n| n.contains("fs")));
     // The f32 sky variant stays the zero-capability default.

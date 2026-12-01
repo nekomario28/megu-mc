@@ -2,6 +2,8 @@
 # Regenerate every Minecraft 1.21.1 data file megu reads, from the vanilla server jar:
 #
 #   assets/block_states_1211.json               per-state light, flags, solid faces and collision boxes
+#   assets/item_facts_1211.json                 per-item max count / max damage / enchantability and the
+#                                               instrument registry order (Extract.java + build_vanilla_data.py)
 #   datapacks/vanilla/data/minecraft/           the complete runtime vanilla datapack: worldgen,
 #                                               recipes, loot tables, advancements, registries and
 #                                               tags. Existing worldgen members still come from the
@@ -126,8 +128,9 @@ CP="$(find "$WORK/run/libraries" -name '*.jar' | tr '\n' ' ')"
 # shellcheck disable=SC2086
 java "$HERE/Extract.java" "$WORK/out" "$WORK/map/inter/mappings/mappings.tiny" "$WORK/map/yarn/mappings/mappings.tiny" \
   "$WORK/run/versions/1.21.1/server-1.21.1.jar" $CP
-# Writes assets/block_states_1211.json and the four tests/data/*.tsv files, and refuses to write
-# anything unless every cross-check against the data generator's reports passes.
+# Writes assets/block_states_1211.json, assets/item_facts_1211.json and the four tests/data/*.tsv
+# files, and refuses to write anything unless every cross-check against the data generator's reports
+# passes.
 python3 "$HERE/build_vanilla_data.py" "$WORK/out" "$WORK/run/gen/reports" "$ROOT" "$JAR_SHA1"
 
 # ---- the datapack, staged and verified -------------------------------------------------------

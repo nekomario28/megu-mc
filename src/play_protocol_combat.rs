@@ -955,7 +955,7 @@ fn sweep_mobs_for_melee(
         let Some(raw) = melee_sweep_damage(env, candidate, Some(other.etype)) else {
             continue;
         };
-        if !live_mob_hit_allowed(other, me.eid, BossHit::Other) {
+        if !live_mob_hit_allowed(other, me.eid, BossHit::Other, MobLootDirect::Attacker) {
             continue;
         }
         let Some(accepted) = mob_melee_hurt_gate(other, raw) else {
@@ -1333,13 +1333,23 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
         }
     }
     {
-        let ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        // Snapshot the world list instead of holding `mobs()` across the hit:
+        // the loot capture the hurt gate now runs takes `clients()`/inventory/
+        // effects and re-probes `mobs()` for a mob attacker, so keeping the
+        // guard here would add a `mobs -> clients` acquisition edge and can
+        // self-lock. Every other hit site already snapshots first.
+        let ms: Vec<Arc<Mob>> = mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect();
         if let Some(m) = ms.iter().find(|m| m.eid == target) {
             if m.dim != *me.dim.lock().unwrap_or_else(|e| e.into_inner()) {
                 return PlayPacketControl::Skip;
             }
             let fresh = true;
-            if !live_mob_hit_allowed(m, me.eid, BossHit::Other) {
+            if !live_mob_hit_allowed(m, me.eid, BossHit::Other, MobLootDirect::Attacker) {
                 return PlayPacketControl::Skip;
             }
             if fresh {
@@ -1537,16 +1547,16 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
             let line = system_chat(&format!("{} was slain by {}", mn, me.name));
             broadcast_packet(-1, 0x6c, &line);
         }
+        // Snapshot the loot-facing entity state before `remove_live_mob` drops
+        // the per-eid registries (`sheared`, the synched-data memo) it reads.
+        let mut facts = mob_loot_facts(deid, false);
         let Some((mob, state)) = remove_live_mob(deid) else {
             continue;
         };
-        let burn_kill = *mob.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()) > 0;
+        facts.burning = *mob.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()) > 0;
+        facts.size = mob_state_size(&state);
         live_mob_death(&mob, state, [mx, my, mz]);
         broadcast_seen_destroy(deid);
-        let was_sheared = sheared()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&deid);
         // A dead vehicle drops its riders, a dead rider leaves
         // its seat, and the mob's equipment record dies with it.
         live_mount_forget(deid);
@@ -1554,41 +1564,17 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&deid);
-        // looting: +0..level extra count per drop
-        let held2 = {
-            let i2 = me.inv.lock().unwrap_or_else(|e| e.into_inner());
-            i2.get(&held_player_menu_slot(held_slot))
-                .cloned()
-                .unwrap_or((0, 0, Vec::new()))
-        };
-        let loot = enchant_level(&held2.2, 18).clamp(0, 3) as u64;
-        // A sheared sheep drops no wool at all, whichever colour it carried.
-        let sheep_wool = sheep_wool_item(deid);
-        for (item, cnt, comps) in mob_loot(etype, burn_kill)
-            .into_iter()
-            .filter(|st| !(was_sheared && st.0 == sheep_wool))
-            .filter(|_| GR_MOB_LOOT.load(Ordering::Relaxed) == 1)
-        {
-            let extra = if loot > 0 {
-                (world_rng::next_u64() % (loot + 1)) as u8
-            } else {
-                0
-            };
-            let d = Drop {
-                eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
-                x: mx,
-                y: my,
-                z: mz,
-                item,
-                cnt: cnt + extra,
-                comps,
-                age: 0,
-                target: None,
-                thrower: None,
-            }
-            .world_scatter(mob.dim);
-            drops().lock().unwrap_or_else(|e| e.into_inner()).push(d);
-        }
+        // The vanilla table owns looting (`enchanted_count_increase`,
+        // `random_chance_with_enchanted_bonus`) through the attacker context the
+        // hurt gate recorded, so this path adds no parallel +0..level count.
+        mob_death_drops(
+            deid,
+            mob.dim,
+            etype,
+            [mx, my, mz],
+            facts,
+            MobLootCredit::KillingHit,
+        );
         xp_spawn_dim(mob.dim, mx, my, mz, mob_xp(etype));
         // spawn streams via interest_tick
     }

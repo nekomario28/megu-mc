@@ -381,7 +381,9 @@ fn golden_fingerprints_cover_all_eight_templates() {
             15085160042208170496,
             10736852550645372078,
             8493232011285385773,
-            10887454203213746611,
+            // Slime (93) moved when the rig grew vanilla's `SlimeOuterLayer`
+            // translucent shell quads — the pin now covers them.
+            6103862331236024879,
             6875287801684049146,
             41524942627765577,
             14271231537484498720,

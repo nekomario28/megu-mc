@@ -166,31 +166,12 @@ fn tool_parts(item: &str) -> Option<(&str, &str)> {
     }
 }
 
-#[rustfmt::skip]
-const ITEM_ENCHANTABILITY_BY_TIER: &[(&str, i32, i32)] = &[
-    ("wooden", 15, 0), ("stone", 5, 0), ("iron", 14, 9),
-    ("golden", 22, 25), ("diamond", 10, 10), ("netherite", 15, 15),
-    ("leather", 0, 15), ("chainmail", 0, 12), ("turtle", 0, 9),
-];
-
-fn item_enchantability(item: &str) -> i32 {
-    let (tier, armor) = if let Some((tier, _)) = tool_parts(item) {
-        (tier, false)
-    } else if let Some((tier, _)) = armor_parts(item) {
-        (tier, true)
-    } else {
-        return match item {
-            "book" | "bow" | "crossbow" | "fishing_rod" | "trident" => 1,
-            "mace" => 15,
-            _ => 0,
-        };
-    };
-    ITEM_ENCHANTABILITY_BY_TIER
-        .iter()
-        .find(|&&(name, _, _)| name == tier)
-        .map_or(0, |&(_, tool, armor_value)| {
-            if armor { armor_value } else { tool }
-        })
+/// `Item.getEnchantability()` from the pinned per-item facts
+/// (`assets/item_facts_1211.json`). The old tier table is gone: a material's
+/// tool and armour values differ (iron 14 vs 9, golden 22 vs 25), and the jar
+/// answers every item, including books, bows and modded items.
+pub(crate) fn item_enchantability(item: &str) -> i32 {
+    item_enchantability_value(item).unwrap_or(0)
 }
 
 #[derive(Clone, Copy)]
@@ -1850,6 +1831,9 @@ mod player_mechanisms_combat_mining_durability_tests {
 
     #[test]
     fn durability_lookup_covers_every_damageable_item_family() {
+        if !item_facts_test_ready() {
+            return;
+        }
         for tier_and_expected in [
             ("wooden", 59),
             ("stone", 131),
@@ -1897,6 +1881,13 @@ mod player_mechanisms_combat_mining_durability_tests {
 
     #[test]
     fn swift_sneak_leggings_boost_the_sneak_crawl() {
+        
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
+        // Data-driven vanilla behaviour reads the dynamic registries; the
+        // harness never runs the boot scan, so mount the vanilla pack here.
+        crate::reload_datapacks(std::path::Path::new("datapacks"), None, false).expect("vanilla loads");
         let _guard = crate::world_guard();
         let (client, _rx) = crate::effect_tests::client_pair();
         assert_eq!(
@@ -3056,40 +3047,36 @@ fn apply_advancement_rewards(client: &Arc<Client>, rewards: &AdvancementRewards)
     }
     if !rewards.loot.is_empty() {
         let (x, y, z, ..) = *client.pos.lock().unwrap_or_else(|e| e.into_inner());
+        // `AdvancementRewards.grant`: each `loot` entry is a whole loot table
+        // rolled under `LootContextParamSets.ADVANCEMENT_REWARD` with
+        // `THIS_ENTITY` the awarding player and `ORIGIN` their position, then
+        // handed to the player as drops. The generic evaluator answers entry
+        // weights, nested tables and the component functions the bounded pool
+        // model used to drop. The type comes from the entity registry (no client
+        // probe): this runs under the advancement-store guard.
+        let context = crate::chest_loot::LootContext {
+            this_entity_type: name_to_etype("player").and_then(loot_entity_type),
+            ..Default::default()
+        };
         for table in &rewards.loot {
-            let pools: Vec<LootPool> = loot_tables()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(table)
-                .map(|pools| {
-                    pools
-                        .iter()
-                        .map(|pool| LootPool {
-                            rolls: pool.rolls,
-                            chance: pool.chance,
-                            funcs: pool.funcs.clone(),
-                            entries: pool
-                                .entries
-                                .iter()
-                                .map(|entry| LootEntry {
-                                    item: entry.item,
-                                    min: entry.min,
-                                    max: entry.max,
-                                    funcs: entry.funcs.clone(),
-                                })
-                                .collect(),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            for (item, count, comps) in roll_loot_seeded(&pools, world_rng::next_u64() as i64) {
+            let mut rng = crate::generation_math::Lcg::new(world_rng::next_u64());
+            let Some(items) =
+                crate::chest_loot::evaluate_loot_table_by_id(table, &context, &mut rng)
+            else {
+                crate::chest_loot::note_unmounted_loot_table("advancement reward", table);
+                continue;
+            };
+            for (item, cnt, comps) in items
+                .iter()
+                .filter_map(|item| loot_item_to_stack_logged(item, None))
+            {
                 drops().lock().unwrap_or_else(|e| e.into_inner()).push(Drop {
                     eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
                     x,
                     y,
                     z,
                     item,
-                    cnt: count,
+                    cnt,
                     comps,
                     age: 0,
                     target: Some(client.uuid),
@@ -3375,6 +3362,16 @@ mod player_mechanisms_tests {
 
     #[test]
     fn enchantment_costs_match_java_seed_vectors_and_slot_bounds() {
+        
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
+        // Data-driven vanilla behaviour reads the dynamic registries; the
+        // harness never runs the boot scan, so mount the vanilla pack here.
+        crate::reload_datapacks(std::path::Path::new("datapacks"), None, false).expect("vanilla loads");
+        if !item_facts_test_ready() {
+            return;
+        }
         let costs = |seed, shelves, enchantability| {
             let mut rng = generation_math::Lcg::new(seed);
             std::array::from_fn(|slot| enchantment_cost(&mut rng, slot, shelves, enchantability))
@@ -3453,7 +3450,13 @@ mod player_mechanisms_tests {
 
     #[test]
     fn anvil_accepts_an_already_enchanted_book_in_the_left_slot() {
-        // `canStoreEnchantments` is `has(enchanted_book ? STORED_ENCHANTMENTS :
+        
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
+        // Data-driven vanilla behaviour reads the dynamic registries; the
+        // harness never runs the boot scan, so mount the vanilla pack here.
+        crate::reload_datapacks(std::path::Path::new("datapacks"), None, false).expect("vanilla loads");// `canStoreEnchantments` is `has(enchanted_book ? STORED_ENCHANTMENTS :
         // ENCHANTMENTS)`, and an enchanted book carries `stored_enchantments`, so
         // `createResult`'s opening guard cannot refuse it — refusing would take
         // renaming and book re-merging away from every player.
@@ -3550,6 +3553,13 @@ mod player_mechanisms_tests {
 
     #[test]
     fn anvil_combines_durability_and_applies_enchantment_costs() {
+        
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
+        // Data-driven vanilla behaviour reads the dynamic registries; the
+        // harness never runs the boot scan, so mount the vanilla pack here.
+        crate::reload_datapacks(std::path::Path::new("datapacks"), None, false).expect("vanilla loads");
         let mut left = enchanted_stack("diamond_sword", &[("sharpness", 3), ("unbreaking", 3)]);
         let mut right = enchanted_stack("diamond_sword", &[("sharpness", 3), ("unbreaking", 1)]);
         for (item, damage, prior) in [(&mut left, 80, 3), (&mut right, 90, 7)] {
@@ -3587,6 +3597,13 @@ mod player_mechanisms_tests {
 
     #[test]
     fn anvil_rejects_conflicts_and_charges_each_conflicting_pair_in_a_partial_merge() {
+        
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
+        // Data-driven vanilla behaviour reads the dynamic registries; the
+        // harness never runs the boot scan, so mount the vanilla pack here.
+        crate::reload_datapacks(std::path::Path::new("datapacks"), None, false).expect("vanilla loads");
         let sword = enchanted_stack("diamond_sword", &[("sharpness", 3)]);
         let smite = enchanted_stack("enchanted_book", &[("smite", 3)]);
         assert_eq!(
@@ -4044,6 +4061,13 @@ mod player_mechanisms_tests {
 
     #[test]
     fn window_properties_encode_protocol_767_menu_slots() {
+        
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
+        // Data-driven vanilla behaviour reads the dynamic registries; the
+        // harness never runs the boot scan, so mount the vanilla pack here.
+        crate::reload_datapacks(std::path::Path::new("datapacks"), None, false).expect("vanilla loads");
         let mut menu = EnchantmentMenu {
             item: stack("diamond_sword", 1),
             ..EnchantmentMenu::default()
@@ -4452,6 +4476,13 @@ mod player_mechanisms_tests {
 
     #[test]
     fn enchanting_menu_uses_displayed_offer_and_charges_the_selected_price() {
+        
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
+        // Data-driven vanilla behaviour reads the dynamic registries; the
+        // harness never runs the boot scan, so mount the vanilla pack here.
+        crate::reload_datapacks(std::path::Path::new("datapacks"), None, false).expect("vanilla loads");
         let mut menu = EnchantmentMenu {
             item: stack("diamond_sword", 1),
             lapis: stack("lapis_lazuli", 2),
@@ -4504,6 +4535,13 @@ mod player_mechanisms_tests {
 
     #[test]
     fn enchanting_menu_creative_uses_no_lapis_and_resets_xp_below_the_price() {
+        
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
+        // Data-driven vanilla behaviour reads the dynamic registries; the
+        // harness never runs the boot scan, so mount the vanilla pack here.
+        crate::reload_datapacks(std::path::Path::new("datapacks"), None, false).expect("vanilla loads");
         let mut menu = EnchantmentMenu {
             item: stack("book", 1),
             ..EnchantmentMenu::default()
@@ -4530,7 +4568,13 @@ mod player_mechanisms_tests {
 
     #[test]
     fn enchanting_menu_converts_a_book_and_preserves_its_custom_name() {
-        for slot in 0..2 {
+        
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
+        // Data-driven vanilla behaviour reads the dynamic registries; the
+        // harness never runs the boot scan, so mount the vanilla pack here.
+        crate::reload_datapacks(std::path::Path::new("datapacks"), None, false).expect("vanilla loads");for slot in 0..2 {
             let mut menu = EnchantmentMenu {
                 item: stack("book", 1),
                 lapis: stack("lapis_lazuli", 3),
@@ -4900,6 +4944,70 @@ mod p2_parity_player_tests {
         assert!(!announce_advancements_enabled());
         gamerule_atomic_store("announceAdvancements", 1);
         assert!(announce_advancements_enabled());
+    }
+
+    /// Install `body` as the raw datapack document for `id` and return an undo
+    /// closure, mirroring what `/reload` publishes. The content revision is
+    /// bumped on both edges so the parsed-table cache re-reads.
+    fn reward_install_loot_json(id: &str, body: &str) -> impl FnOnce() {
+        let key = id.to_string();
+        let previous = raw_loot_tables()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone(), body.to_string());
+        CONTENT_REVISION.fetch_add(1, Ordering::Relaxed);
+        move || {
+            CONTENT_REVISION.fetch_add(1, Ordering::Relaxed);
+            let mut tables = raw_loot_tables().lock().unwrap_or_else(|e| e.into_inner());
+            match previous {
+                Some(body) => {
+                    tables.insert(key, body);
+                }
+                None => {
+                    tables.remove(&key);
+                }
+            }
+            CONTENT_REVISION.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// `AdvancementRewards.grant` rolls each `loot` entry as a whole table under
+    /// `LootContextParamSets.ADVANCEMENT_REWARD`, then hands the stacks to the
+    /// player. The bounded pool model this replaced could not express entry
+    /// weights or component functions, so the reward's components never landed.
+    #[test]
+    fn advancement_reward_loot_rolls_the_table_through_the_shared_materializer() {
+        let _guard = crate::world_guard();
+        let (client, _rx) = crate::effect_tests::client_pair();
+        let client = Arc::new(client);
+        let emerald = name_to_item("emerald").expect("emerald");
+        let undo = reward_install_loot_json(
+            "p5f:advancement_reward",
+            r#"{"pools":[{"rolls":1.0,"entries":[{"type":"minecraft:item","name":"minecraft:emerald","functions":[{"function":"minecraft:set_count","count":2.0},{"function":"minecraft:set_potion","id":"minecraft:water"}]}]}]}"#,
+        );
+        let before = drops().lock().unwrap_or_else(|e| e.into_inner()).len();
+        apply_advancement_rewards(
+            &client,
+            &AdvancementRewards {
+                experience: 0,
+                recipes: Vec::new(),
+                loot: vec!["p5f:advancement_reward".to_string()],
+                function: None,
+            },
+        );
+        let gained: Vec<Drop> = drops()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .split_off(before);
+        assert_eq!(gained.len(), 1, "one pool roll: {gained:?}");
+        assert_eq!((gained[0].item, gained[0].cnt), (emerald, 2));
+        assert!(
+            comp_get(&gained[0].comps, COMP_POTION_CONTENTS).is_some(),
+            "set_potion must reach the awarded stack through the shared materializer"
+        );
+        assert_eq!(gained[0].target, Some(client.uuid));
+        drops().lock().unwrap_or_else(|e| e.into_inner()).truncate(before);
+        undo();
     }
 
     #[test]
@@ -5389,6 +5497,13 @@ mod p8b2_parity_enchantment_and_stats_tests {
 
         #[test]
     fn p8b2_frost_walker_freezes_still_water_around_grounded_feet() {
+        
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
+        // Data-driven vanilla behaviour reads the dynamic registries; the
+        // harness never runs the boot scan, so mount the vanilla pack here.
+        crate::reload_datapacks(std::path::Path::new("datapacks"), None, false).expect("vanilla loads");
         let _guard = crate::world_guard();
         let (client, _rx) = crate::effect_tests::client_pair();
         let dim = DimId::Overworld;

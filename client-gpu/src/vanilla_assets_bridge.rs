@@ -165,6 +165,14 @@ impl VanillaRuntimeAssets {
                     .unwrap_or("unavailable; tint, dye and mob-effect facts are off")
             )
         });
+        // The world-facts artifact (`entity_default_textures`,
+        // `entity_shadow_radii`, biome visuals, mob variants) ships beside the
+        // graphics one. Install it at the same seam, before the atlas build
+        // below: `load_entity_atlas` reads the entity texture rows, so the first
+        // `active()` must already see the game-dir assets.
+        if let Some(dir) = assets_dir {
+            crate::world_facts::install_from_assets_dir(dir);
+        }
         let (admitted_packs, pack_notes) = admit_resource_packs_with_notes(resource_packs);
         let resource_packs = admitted_packs.as_slice();
         let (entity_atlas, particle_atlas) =

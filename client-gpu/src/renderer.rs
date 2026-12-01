@@ -17,8 +17,6 @@ use megu_client::shaders::{
     validate_wgsl_module, WgslStage, TERRAIN_OPAQUE_WGSL, TERRAIN_TRANSLUCENT_WGSL,
 };
 use megu_client::world::WorldState;
-use megu_client_mesh::color::SrgbRgb8;
-use megu_client_mesh::wgsl_common::{SRGB_DECODE_WGSL, SRGB_ENCODE_WGSL};
 use megu_client_mesh::atlas::{
     blend_frame_pixels, extract_sprite_levels, AtlasMip, AtlasTileRect, PackedAtlas,
     SpriteAnimation, SpritePixelLevels,
@@ -34,6 +32,7 @@ use megu_client_mesh::builtin_shadow_wgsl::{
     MEGU_SPATIAL_SHARPEN_WGSL, MEGU_STAINED_GLASS_SHADOW_COLOR_WGSL, MEGU_TERRAIN_LIT_WGSL,
     MEGU_WATER_SURFACE_WGSL,
 };
+use megu_client_mesh::color::SrgbRgb8;
 use megu_client_mesh::compact_vertex::{
     CompactVoxelVertex, COMPACT_VERTEX_MAX_EDGE, COMPACT_VERTEX_MAX_STATE_ID,
     COMPACT_VERTEX_MAX_TINT, COMPACT_VERTEX_MAX_Y_FIXED, COMPACT_VERTEX_WGSL_UNPACK,
@@ -44,6 +43,7 @@ use megu_client_mesh::vanilla_plus_nature::{
     evaluate_weather_cloud_conditions, WeatherForecastState,
 };
 use megu_client_mesh::vfx_engine::DynamicColoredLight;
+use megu_client_mesh::wgsl_common::{SRGB_DECODE_WGSL, SRGB_ENCODE_WGSL};
 use megu_client_mesh::{
     ao_brightness, box_in_frustum, face_dir_direction, BakedTerrainFace, ChunkUploadBudget,
     Direction, DirectionBuckets, HiZPyramid, Layer, Quad, RenderRegions, SectionCoord,
@@ -82,23 +82,28 @@ use crate::atmosphere::{
     VolumetricLightConfig, VolumetricLightPass,
 };
 use crate::crack_overlay_pass::{BlockBreakCrackPass, CrackTarget};
-use crate::hdr_tonemap::{HdrPostPipeline, HdrTonemapConfig, HDR_INPUT_FORMAT};
-use crate::menu_blur::MenuBlur;
-use crate::post_chain::{
-    PostChainInput, PostChainRuntime, PostChainSpec, ProgramSpec, VANILLA_ENTITY_OUTLINE_POST_JSON,
-};
 use crate::gpu_hiz::{CullStats, CullUniforms, GpuHizCuller, IndirectArgs, SectionGpuRecord};
+use crate::gpu_texture::{
+    block_atlas_sampler, create_linear_data_texture, create_srgb_color_texture,
+    linear_color_sampler, pixel_art_sampler, shadow_compare_sampler, vanilla_lightmap_sampler,
+    write_rgba8_subresource,
+};
+use crate::hdr_tonemap::{HdrPostPipeline, HdrTonemapConfig, HDR_INPUT_FORMAT};
 use crate::live_session::hw_adaptive_engine::{
     detect_universal_hardware_profile, select_compute_strategy, ComputeStrategy,
     GpuComputeParadigm, MemoryFootprintClass, MemoryTransferStrategy,
 };
 use crate::live_session::{is_cloud_subworld_id, ExternalSectionsDelta, LiveSession};
 use crate::mat4_mul;
+use crate::menu_blur::MenuBlur;
 use crate::mesh_pool::{
     build_hiz_stream, compute_opaque_bucket_ranges, HiZSplatSection, MeshJob, MeshJobPool,
     MeshResult,
 };
 use crate::panorama_pass::TitlePanoramaPass;
+use crate::post_chain::{
+    PostChainInput, PostChainRuntime, PostChainSpec, ProgramSpec, VANILLA_ENTITY_OUTLINE_POST_JSON,
+};
 use crate::subworld_render::{
     lit_wgsl, pack_particle_billboard, CompositeDrawUniforms, CompositeEnvUniforms,
     DebugLineVertex, ParticleBillboardPack, ParticleInstance, SubWorldGpuCache, SubWorldRenderBank,
@@ -107,15 +112,10 @@ use crate::subworld_render::{
     PARTICLE_BILLBOARD_CORNERS, PARTICLE_BILLBOARD_INDICES, PARTICLE_INSTANCE_LAYOUT,
     PARTICLE_QUAD_LAYOUT, PART_INSTANCE_LAYOUT,
 };
+use crate::vanilla_jar::VanillaParticleTextureAtlas;
 use crate::vanilla_world_assets::{
     DecodedRgbaTexture, VanillaEnvTexture, VanillaMiscOverlay, VanillaWorldAssets,
 };
-use crate::gpu_texture::{
-    block_atlas_sampler, create_linear_data_texture, create_srgb_color_texture,
-    linear_color_sampler, pixel_art_sampler, shadow_compare_sampler, vanilla_lightmap_sampler,
-    write_rgba8_subresource,
-};
-use crate::vanilla_jar::VanillaParticleTextureAtlas;
 use crate::viewmodel_pass::{draws_hand, FirstPersonViewmodelPass, HandSide};
 use crate::world_env_pass::{
     sample_cloud_shadow_attenuation_with, stellar_sky_gpu_uniform, CelestialWeatherFrame,
@@ -322,6 +322,21 @@ pub struct GpuDevice {
 }
 
 impl GpuDevice {
+    /// Clone the shared device handles with a replaced adapter report; the
+    /// negotiated pipeline cache rides along. Tests use this to exercise a
+    /// precision path the adapter report gates without rebuilding the device.
+    pub fn clone_with_report(&self, report: AdapterReport) -> Self {
+        Self {
+            instance: self.instance.clone(),
+            adapter: self.adapter.clone(),
+            device: self.device.clone(),
+            queue: self.queue.clone(),
+            report,
+            pipeline_cache: self.pipeline_cache.clone(),
+            pipeline_cache_store: self.pipeline_cache_store.clone(),
+        }
+    }
+
     /// The negotiated pipeline cache for `RenderPipelineDescriptor::cache` /
     /// `ComputePipelineDescriptor::cache`, or `None` when the feature was
     /// not granted.
@@ -650,7 +665,6 @@ mod gpu_require_tests {
 /// offered anyway) — the session warns once at adapter negotiation.
 fn adapter_is_software_fallback(device_type: wgpu::DeviceType) -> bool {
     device_type == wgpu::DeviceType::Cpu
-
 }
 
 /// Clamp a `wgpu::Limits` request to the ceilings the renderer actually
@@ -720,9 +734,7 @@ pub fn negotiated_device_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
 /// adapters lacking any of them.
 pub fn optional_device_features(supported: wgpu::Features) -> wgpu::Features {
     supported
-        & (wgpu::Features::SHADER_F16
-            | wgpu::Features::SUBGROUP
-            | wgpu::Features::PIPELINE_CACHE)
+        & (wgpu::Features::SHADER_F16 | wgpu::Features::SUBGROUP | wgpu::Features::PIPELINE_CACHE)
 }
 
 /// Depth-store policy for the final world pass. Tile-based deferred
@@ -1984,7 +1996,6 @@ fn decode_water_vertex(vertex: &PackedVertex, origin_blocks: [f32; 3]) -> WaterV
         tint: vertex.tint,
     }
 }
-
 
 /// World-space vertex for `MEGU_TERRAIN_LIT_WGSL`: position, normal,
 /// albedo and the packed light word (`block_light` bits 5..8,
@@ -5410,10 +5421,8 @@ pub fn build_portal_camera_uniforms(
     ];
     let proj = clip_camera.projection_matrix(aspect);
     let view_proj = mat4_mul(&proj, &view);
-    let clipped = oblique_clip_projection(
-        view_proj_row_major(&view_proj),
-        vcam.near_clip_plane_view,
-    );
+    let clipped =
+        oblique_clip_projection(view_proj_row_major(&view_proj), vcam.near_clip_plane_view);
     // Back to column-major for the WGSL `mat4x4<f32>` upload.
     let mut view_proj_out = [[0.0f32; 4]; 4];
     for col in 0..4 {
@@ -5435,19 +5444,13 @@ pub fn build_portal_camera_uniforms(
     {
         let corner = [
             frame.center[0]
-                + f64::from(frame.right[0])
-                    * f64::from(frame.half_width)
-                    * f64::from(*sx)
+                + f64::from(frame.right[0]) * f64::from(frame.half_width) * f64::from(*sx)
                 + f64::from(frame.up[0]) * f64::from(frame.half_height) * f64::from(*sy),
             frame.center[1]
-                + f64::from(frame.right[1])
-                    * f64::from(frame.half_width)
-                    * f64::from(*sx)
+                + f64::from(frame.right[1]) * f64::from(frame.half_width) * f64::from(*sx)
                 + f64::from(frame.up[1]) * f64::from(frame.half_height) * f64::from(*sy),
             frame.center[2]
-                + f64::from(frame.right[2])
-                    * f64::from(frame.half_width)
-                    * f64::from(*sx)
+                + f64::from(frame.right[2]) * f64::from(frame.half_width) * f64::from(*sx)
                 + f64::from(frame.up[2]) * f64::from(frame.half_height) * f64::from(*sy),
         ];
         let clip = mat4_mul_vec4(
@@ -5506,7 +5509,11 @@ pub fn block_selection_outline_lines(pos: [i32; 3], boxes: &[Aabb]) -> Vec<Debug
     voxel_shape_edges(shape)
         .into_iter()
         .map(|(start, end)| DebugLine {
-            start: [start[0] + origin[0], start[1] + origin[1], start[2] + origin[2]],
+            start: [
+                start[0] + origin[0],
+                start[1] + origin[1],
+                start[2] + origin[2],
+            ],
             end: [end[0] + origin[0], end[1] + origin[1], end[2] + origin[2]],
             rgba: SELECTION_OUTLINE_RGBA,
         })
@@ -5834,34 +5841,14 @@ impl PostFxGpu {
         });
         let (_, src_view) =
             post_fx_target_texture(device, "post-fx-world-src", width, height, target_format);
-        let (_, ldr_a_view) = post_fx_target_texture(
-            device,
-            "post-fx-ldr-a",
-            width,
-            height,
-            OFFSCREEN_FORMAT,
-        );
-        let (_, ldr_b_view) = post_fx_target_texture(
-            device,
-            "post-fx-ldr-b",
-            width,
-            height,
-            OFFSCREEN_FORMAT,
-        );
-        let (_, hdr_view) = post_fx_target_texture(
-            device,
-            "post-fx-hdr",
-            width,
-            height,
-            HDR_INPUT_FORMAT,
-        );
-        let (outline_texture, outline_view) = post_fx_target_texture(
-            device,
-            "post-fx-outline",
-            width,
-            height,
-            OFFSCREEN_FORMAT,
-        );
+        let (_, ldr_a_view) =
+            post_fx_target_texture(device, "post-fx-ldr-a", width, height, OFFSCREEN_FORMAT);
+        let (_, ldr_b_view) =
+            post_fx_target_texture(device, "post-fx-ldr-b", width, height, OFFSCREEN_FORMAT);
+        let (_, hdr_view) =
+            post_fx_target_texture(device, "post-fx-hdr", width, height, HDR_INPUT_FORMAT);
+        let (outline_texture, outline_view) =
+            post_fx_target_texture(device, "post-fx-outline", width, height, OFFSCREEN_FORMAT);
         Self {
             src_view,
             ldr_a_view,
@@ -5904,8 +5891,7 @@ impl PostFxGpu {
                 pipeline_cache,
             ),
             layout,
-            sampler: device
-                .create_sampler(&linear_color_sampler(wgpu::AddressMode::ClampToEdge)),
+            sampler: device.create_sampler(&linear_color_sampler(wgpu::AddressMode::ClampToEdge)),
             size,
         }
     }
@@ -5917,11 +5903,12 @@ impl PostFxGpu {
         device: &wgpu::Device,
         target_format: wgpu::TextureFormat,
         size: (u32, u32),
+        pipeline_cache: Option<&wgpu::PipelineCache>,
     ) -> bool {
         if self.size == size {
             return false;
         }
-        *self = Self::new(device, target_format, size);
+        *self = Self::new(device, target_format, size, pipeline_cache);
         true
     }
 
@@ -6647,28 +6634,27 @@ struct MapOut {
 }
 "#;
 
-const MAP_STAGE_VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> =
-    wgpu::VertexBufferLayout {
-        array_stride: std::mem::size_of::<MapStageVertex>() as wgpu::BufferAddress,
-        step_mode: wgpu::VertexStepMode::Vertex,
-        attributes: &[
-            wgpu::VertexAttribute {
-                format: wgpu::VertexFormat::Float32x3,
-                offset: 0,
-                shader_location: 0,
-            },
-            wgpu::VertexAttribute {
-                format: wgpu::VertexFormat::Float32x2,
-                offset: 12,
-                shader_location: 1,
-            },
-            wgpu::VertexAttribute {
-                format: wgpu::VertexFormat::Float32x4,
-                offset: 20,
-                shader_location: 2,
-            },
-        ],
-    };
+const MAP_STAGE_VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+    array_stride: std::mem::size_of::<MapStageVertex>() as wgpu::BufferAddress,
+    step_mode: wgpu::VertexStepMode::Vertex,
+    attributes: &[
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x3,
+            offset: 0,
+            shader_location: 0,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x2,
+            offset: 12,
+            shader_location: 1,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x4,
+            offset: 20,
+            shader_location: 2,
+        },
+    ],
+};
 
 /// GPU state for [`MAP_STAGE_WGSL`]: one grow-only vertex buffer, one
 /// 128-byte MVP uniform and a `{texture, sampler}` group per staged map.
@@ -6692,48 +6678,45 @@ struct MapStageGpu {
 
 impl MapStageGpu {
     fn new(device: &wgpu::Device, pipeline_cache: Option<&wgpu::PipelineCache>) -> Self {
-        let uniform_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("map-stage-uniform-layout"),
-                entries: &[wgpu::BindGroupLayoutEntry {
+        let uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("map-stage-uniform-layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let tex_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("map-stage-tex-layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
                     },
                     count: None,
-                }],
-            });
-        let tex_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("map-stage-tex-layout"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                        count: None,
-                    },
-                ],
-            });
-        let pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("map-stage-pipeline-layout"),
-                bind_group_layouts: &[Some(&uniform_layout), Some(&tex_layout)],
-                immediate_size: 0,
-            });
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("map-stage-pipeline-layout"),
+            bind_group_layouts: &[Some(&uniform_layout), Some(&tex_layout)],
+            immediate_size: 0,
+        });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("map-stage"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(MAP_STAGE_WGSL)),
@@ -6752,8 +6735,7 @@ impl MapStageGpu {
                 resource: uniform.as_entire_binding(),
             }],
         });
-        let sampler = device
-            .create_sampler(&linear_color_sampler(wgpu::AddressMode::ClampToEdge));
+        let sampler = device.create_sampler(&linear_color_sampler(wgpu::AddressMode::ClampToEdge));
         let vertices = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("map-stage-vertices"),
             size: 4096,
@@ -7772,11 +7754,13 @@ pub fn lit_subworld_mesh(
 /// `0.502` where the correct factor is `0.216`. The result stays in the
 /// `unorm8x4` albedo lane, which is a quantisation of a linear value and
 /// packs/unpacks symmetrically.
-fn entity_quad_tint(tint_index: i32, base_tint: [f32; 3]) -> [f32; 3] {
+pub(crate) fn entity_quad_tint(tint_index: i32, base_tint: [f32; 3]) -> [f32; 3] {
     const PACKED_RGB_FLAGS: u32 = 0x0100_0000 | (1 << 30);
     let packed = tint_index as u32;
     if tint_index >= 0 && packed & PACKED_RGB_FLAGS != 0 {
-        let rgb = SrgbRgb8::from_packed_rgb(packed & 0x00ff_ffff).to_linear().0;
+        let rgb = SrgbRgb8::from_packed_rgb(packed & 0x00ff_ffff)
+            .to_linear()
+            .0;
         [
             rgb[0] * base_tint[0],
             rgb[1] * base_tint[1],
@@ -7900,7 +7884,14 @@ mod entity_lighting_tests {
         let mut geometry = EntityBerGeometry::default();
         build_entity_ber_geometry_mapped_into(
             &mut geometry,
-            [(&mesh, [0.0; 3], [1.0; 3], Some([0.2, 0.3, 0.6, 0.9]), None, None)],
+            [(
+                &mesh,
+                [0.0; 3],
+                [1.0; 3],
+                Some([0.2, 0.3, 0.6, 0.9]),
+                None,
+                None,
+            )],
             &mut |_, _, _| (0, 15),
             1.0,
         );
@@ -7916,13 +7907,7 @@ mod entity_lighting_tests {
     #[test]
     fn vanilla_box_sheet_uvs_compose_into_atlas_rect_without_rescaling() {
         let mut mesh = ExtrudedMesh::new();
-        mesh.push_vanilla_box(
-            [0.0; 3],
-            [0.5, 0.5, 0.5],
-            0.0,
-            BoxUv::new(0, 0, 64, 64),
-            -1,
-        );
+        mesh.push_vanilla_box([0.0; 3], [0.5, 0.5, 0.5], 0.0, BoxUv::new(0, 0, 64, 64), -1);
         let atlas_rect = [0.2, 0.3, 0.6, 0.9];
         let mut geometry = EntityBerGeometry::default();
         build_entity_ber_geometry_mapped_into(
@@ -8165,11 +8150,7 @@ mod entity_lighting_tests {
             1.0,
         );
         assert_eq!(geometry.vertices.len(), 20);
-        let windows: Vec<[f32; 2]> = geometry
-            .vertices
-            .chunks(4)
-            .map(|quad| quad[0].uv)
-            .collect();
+        let windows: Vec<[f32; 2]> = geometry.vertices.chunks(4).map(|quad| quad[0].uv).collect();
         // Quad UVs are all zero, so the composed corner is the window's origin.
         assert!((windows[0][0] - 0.0).abs() < 1e-6);
         assert!((windows[1][0] - 0.25).abs() < 1e-6);
@@ -8236,10 +8217,7 @@ mod entity_lighting_tests {
         // The dye lane is a material id, not a packed colour, so a plain dye
         // id must not be mistaken for one.
         assert_eq!(
-            entity_quad_tint(
-                BerDyeColor::Blue.tint_index(),
-                [1.0; 3]
-            ),
+            entity_quad_tint(BerDyeColor::Blue.tint_index(), [1.0; 3]),
             [1.0; 3]
         );
     }
@@ -10679,9 +10657,10 @@ impl SkyGpu {
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Uniform,
                             has_dynamic_offset: false,
-                            min_binding_size: wgpu::BufferSize::new(
-                                std::mem::size_of::<ShadowUniforms>() as u64,
-                            ),
+                            min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<
+                                ShadowUniforms,
+                            >()
+                                as u64),
                         },
                         count: None,
                     },
@@ -10694,9 +10673,10 @@ impl SkyGpu {
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Uniform,
                             has_dynamic_offset: false,
-                            min_binding_size: wgpu::BufferSize::new(
-                                std::mem::size_of::<SkyFrameUniforms>() as u64,
-                            ),
+                            min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<
+                                SkyFrameUniforms,
+                            >()
+                                as u64),
                         },
                         count: None,
                     },
@@ -11382,7 +11362,8 @@ impl GpuRenderer {
             let Some(source) = extract_sprite_levels(atlas, mips, name) else {
                 continue;
             };
-            if source.width != animation.sprite_width() || source.height != animation.sprite_height()
+            if source.width != animation.sprite_width()
+                || source.height != animation.sprite_height()
             {
                 continue;
             }
@@ -11452,11 +11433,16 @@ impl GpuRenderer {
                 continue;
             }
             let origin = (entry.source.x, entry.source.y);
-            let current = entry.animation.frame_upload_rects(origin, key.0, mip_levels);
+            let current = entry
+                .animation
+                .frame_upload_rects(origin, key.0, mip_levels);
             // A quantised zero weight is vanilla's "no interpolation this
             // tick" case (frame boundary), so the second fetch is skipped.
-            let next = (key.2 > 0)
-                .then(|| entry.animation.frame_upload_rects(origin, key.1, mip_levels));
+            let next = (key.2 > 0).then(|| {
+                entry
+                    .animation
+                    .frame_upload_rects(origin, key.1, mip_levels)
+            });
             for (level_index, rect) in current.iter().enumerate() {
                 let Some(pixels) = entry.source.frame_pixels(rect) else {
                     continue;
@@ -11467,7 +11453,12 @@ impl GpuRenderer {
                     .and_then(|rect| entry.source.frame_pixels(rect))
                 {
                     Some(next_pixels) => {
-                        blend_frame_pixels(&pixels, &next_pixels, key.2 as f32 / 256.0, &mut blended);
+                        blend_frame_pixels(
+                            &pixels,
+                            &next_pixels,
+                            key.2 as f32 / 256.0,
+                            &mut blended,
+                        );
                         blended.as_slice()
                     }
                     None => pixels.as_slice(),
@@ -11958,9 +11949,10 @@ impl GpuRenderer {
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Uniform,
                             has_dynamic_offset: false,
-                            min_binding_size: wgpu::BufferSize::new(
-                                std::mem::size_of::<DebugLineUniforms>() as u64
-                            ),
+                            min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<
+                                DebugLineUniforms,
+                            >()
+                                as u64),
                         },
                         count: None,
                     }],
@@ -11971,16 +11963,14 @@ impl GpuRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let debug_line_uniform_bg =
-            ctx.device
-                .create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("debug-line-uniform-bg"),
-                    layout: &debug_line_layout,
-                    entries: &[wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: debug_line_uniform.as_entire_binding(),
-                    }],
-                });
+        let debug_line_uniform_bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("debug-line-uniform-bg"),
+            layout: &debug_line_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: debug_line_uniform.as_entire_binding(),
+            }],
+        });
         let debug_line_pipeline_layout =
             ctx.device
                 .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -12085,12 +12075,8 @@ impl GpuRenderer {
             DEPTH_FORMAT,
             ctx.pipeline_cache(),
         );
-        let panorama_pass = TitlePanoramaPass::new(
-            &ctx.device,
-            &ctx.queue,
-            target_format,
-            ctx.pipeline_cache(),
-        );
+        let panorama_pass =
+            TitlePanoramaPass::new(&ctx.device, &ctx.queue, target_format, ctx.pipeline_cache());
         let celestial_weather_pass = TexturedCelestialWeatherPass::new(
             &ctx.device,
             &ctx.queue,
@@ -13172,13 +13158,13 @@ impl GpuRenderer {
         }
     }
 
-    /// Quad counts the overlay lane currently holds, `(armor glint, emissive)`.
-    pub fn entity_overlay_quad_counts(&self) -> (usize, usize) {
+    /// Quad counts the overlay lane currently holds, `(armor glint, emissive, energy swirl)`.
+    pub fn entity_overlay_quad_counts(&self) -> (usize, usize, usize) {
         self.entity_overlay_pass.quad_counts()
     }
 
-    /// Index counts the overlay lane currently holds, `(armor glint, emissive)`.
-    pub fn entity_overlay_index_counts(&self) -> (u32, u32) {
+    /// Index counts the overlay lane currently holds, `(armor glint, emissive, energy swirl)`.
+    pub fn entity_overlay_index_counts(&self) -> (u32, u32, u32) {
         self.entity_overlay_pass.index_counts()
     }
 
@@ -13412,7 +13398,8 @@ impl GpuRenderer {
                     uv_dv: [0.0, v0 - v1],
                     color: color.map(|c| c.clamp(0.0, 1.0)),
                 });
-                self.particle_instance_terrain.push(particle.terrain.is_some());
+                self.particle_instance_terrain
+                    .push(particle.terrain.is_some());
             }
             self.stage_billboard_scratch();
         } else {
@@ -17171,34 +17158,33 @@ impl GpuRenderer {
             depth_fail_op: wgpu::StencilOperation::Keep,
             pass_op: wgpu::StencilOperation::Replace,
         };
-        let stencil_pipeline =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("portal-stencil"),
-                layout: Some(&stencil_pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &stencil_module,
-                    entry_point: Some("vs_main"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
+        let stencil_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("portal-stencil"),
+            layout: Some(&stencil_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &stencil_module,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: None,
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth24PlusStencil8,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: wgpu::StencilState {
+                    front: replace_face,
+                    back: replace_face,
+                    read_mask: 0xff,
+                    write_mask: 0xff,
                 },
-                fragment: None,
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth24PlusStencil8,
-                    depth_write_enabled: Some(false),
-                    depth_compare: Some(wgpu::CompareFunction::Always),
-                    stencil: wgpu::StencilState {
-                        front: replace_face,
-                        back: replace_face,
-                        read_mask: 0xff,
-                        write_mask: 0xff,
-                    },
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: Default::default(),
-                multiview_mask: None,
-                cache: self.ctx.pipeline_cache(),
-            });
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: self.ctx.pipeline_cache(),
+        });
         let stencil_uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("portal-stencil-uniforms"),
             size: std::mem::size_of::<PortalPassUniformBlock>() as u64,
@@ -17250,43 +17236,42 @@ impl GpuRenderer {
             depth_fail_op: wgpu::StencilOperation::Keep,
             pass_op: wgpu::StencilOperation::Keep,
         };
-        let composite_pipeline =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("portal-composite"),
-                layout: Some(&composite_pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &composite_module,
-                    entry_point: Some("vs_main"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
+        let composite_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("portal-composite"),
+            layout: Some(&composite_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &composite_module,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &composite_module,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: self.target_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth24PlusStencil8,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: wgpu::StencilState {
+                    front: equal_face,
+                    back: equal_face,
+                    read_mask: 0xff,
+                    write_mask: 0x00,
                 },
-                fragment: Some(wgpu::FragmentState {
-                    module: &composite_module,
-                    entry_point: Some("fs_main"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: self.target_format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth24PlusStencil8,
-                    depth_write_enabled: Some(false),
-                    depth_compare: Some(wgpu::CompareFunction::Always),
-                    stencil: wgpu::StencilState {
-                        front: equal_face,
-                        back: equal_face,
-                        read_mask: 0xff,
-                        write_mask: 0x00,
-                    },
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: Default::default(),
-                multiview_mask: None,
-                cache: self.ctx.pipeline_cache(),
-            });
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: self.ctx.pipeline_cache(),
+        });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("portal-composite-sampler"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -17358,20 +17343,23 @@ impl GpuRenderer {
                 view_formats: &[],
             });
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            let bind_group = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("portal-target-bind-group"),
-                layout: &layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&sampler),
-                    },
-                ],
-            });
+            let bind_group = self
+                .ctx
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("portal-target-bind-group"),
+                    layout: &layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&sampler),
+                        },
+                    ],
+                });
             let target = PortalTargetGpu {
                 view,
                 bind_group,
@@ -17876,10 +17864,7 @@ impl GpuRenderer {
     /// [`Self::set_glowing_entity_count`] still gates whether the chain
     /// runs at all.
     pub fn set_entity_outline_mask(&mut self, width: u32, height: u32, rgba: Vec<u8>) {
-        if width == 0
-            || height == 0
-            || rgba.len() != width as usize * height as usize * 4
-        {
+        if width == 0 || height == 0 || rgba.len() != width as usize * height as usize * 4 {
             self.entity_outline_mask = None;
             return;
         }
@@ -17901,16 +17886,12 @@ impl GpuRenderer {
         self.pending_map_stages.clear();
         for request in requests {
             let (vertices, model) = match request.kind {
-                LiveMapSurfaceKind::FirstPerson => first_person_map_quads(
-                    request.pose_ops,
-                    &request.parent,
-                    request.light_rgb,
-                ),
-                LiveMapSurfaceKind::ItemFrame => item_frame_map_quads(
-                    request.pose_ops,
-                    &request.parent,
-                    request.light_rgb,
-                ),
+                LiveMapSurfaceKind::FirstPerson => {
+                    first_person_map_quads(request.pose_ops, &request.parent, request.light_rgb)
+                }
+                LiveMapSurfaceKind::ItemFrame => {
+                    item_frame_map_quads(request.pose_ops, &request.parent, request.light_rgb)
+                }
             };
             if vertices.is_empty() {
                 continue;
@@ -18016,16 +17997,20 @@ impl GpuRenderer {
         let size = (width.max(1), height.max(1));
         match &mut self.post_fx {
             Some(fx) => {
-                fx.ensure_size(&self.ctx.device, self.target_format, size);
+                fx.ensure_size(
+                    &self.ctx.device,
+                    self.target_format,
+                    size,
+                    self.ctx.pipeline_cache(),
+                );
             }
             None => {
-                self.post_fx =
-                    Some(PostFxGpu::new(
-                        &self.ctx.device,
-                        self.target_format,
-                        size,
-                        self.ctx.pipeline_cache(),
-                    ));
+                self.post_fx = Some(PostFxGpu::new(
+                    &self.ctx.device,
+                    self.target_format,
+                    size,
+                    self.ctx.pipeline_cache(),
+                ));
             }
         }
     }
@@ -18333,12 +18318,12 @@ impl GpuRenderer {
             .expect("post fx ensured")
             .bind_group(&self.ctx.device, &src_view);
         {
-            let mut encoder = self
-                .ctx
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("post-fx-ingest"),
-                });
+            let mut encoder =
+                self.ctx
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("post-fx-ingest"),
+                    });
             if plan.hdr {
                 let hdr_view = self
                     .post_fx
@@ -18478,9 +18463,7 @@ impl GpuRenderer {
             let mask_len = (width * height * 4) as usize;
             let mask_storage;
             let mask_rgba: &[u8] = match &self.entity_outline_mask {
-                Some((mw, mh, rgba))
-                    if *mw == width && *mh == height && rgba.len() == mask_len =>
-                {
+                Some((mw, mh, rgba)) if *mw == width && *mh == height && rgba.len() == mask_len => {
                     rgba.as_slice()
                 }
                 _ => {
@@ -18499,10 +18482,7 @@ impl GpuRenderer {
             }];
             match runtime.run(&self.ctx.device, &self.ctx.queue, &inputs) {
                 Ok(output) => {
-                    let has_ink = output
-                        .rgba
-                        .chunks_exact(4)
-                        .any(|texel| texel[3] != 0);
+                    let has_ink = output.rgba.chunks_exact(4).any(|texel| texel[3] != 0);
                     if has_ink {
                         let extent = wgpu::Extent3d {
                             width,
@@ -18545,12 +18525,11 @@ impl GpuRenderer {
                             .as_ref()
                             .expect("post fx ensured")
                             .bind_group(&self.ctx.device, &outline_view);
-                        let mut encoder = self
-                            .ctx
-                            .device
-                            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        let mut encoder = self.ctx.device.create_command_encoder(
+                            &wgpu::CommandEncoderDescriptor {
                                 label: Some("post-fx-outline"),
-                            });
+                            },
+                        );
                         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                             label: Some("post-fx-outline-overlay"),
                             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -19332,18 +19311,13 @@ impl GpuRenderer {
                 );
                 self.ctx.queue.submit([encoder.finish()]);
                 self.encode_window_post_chain(view, (width, height), world_time_ticks);
-                let mut overlay_encoder = self
-                    .ctx
-                    .device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("post-fx-ui"),
-                    });
-                self.encode_gameplay_screen_overlay(
-                    &mut overlay_encoder,
-                    view,
-                    width,
-                    height,
-                );
+                let mut overlay_encoder =
+                    self.ctx
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("post-fx-ui"),
+                        });
+                self.encode_gameplay_screen_overlay(&mut overlay_encoder, view, width, height);
                 self.record_ui_overlay(&mut overlay_encoder, view, width, height);
                 self.ctx.queue.submit([overlay_encoder.finish()]);
                 return;
@@ -19715,11 +19689,7 @@ impl GpuRenderer {
                     record_live_maps: true,
                 },
             );
-            self.encode_seamless_portal_masked_passes(
-                encoder,
-                &target_view,
-                (world_w, world_h),
-            );
+            self.encode_seamless_portal_masked_passes(encoder, &target_view, (world_w, world_h));
             self.encode_sharpen_upscale(encoder, view, (world_w, world_h));
         } else {
             self.encode_composed_world(
@@ -19953,12 +19923,7 @@ impl GpuRenderer {
     /// Night Vision, the Darkness effect and the boss-fight world darkening.
     /// [`crate::live_session::LiveSession::light_effect_lanes`] derives all
     /// three.
-    pub fn set_light_effect_state(
-        &mut self,
-        night_vision: f32,
-        darkness: f32,
-        darken_world: f32,
-    ) {
+    pub fn set_light_effect_state(&mut self, night_vision: f32, darkness: f32, darken_world: f32) {
         self.light_night_vision = if night_vision.is_finite() {
             night_vision.clamp(0.0, 1.0)
         } else {
@@ -21124,7 +21089,9 @@ impl GpuRenderer {
             });
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("water-surface"),
-                source: wgpu::ShaderSource::Wgsl(Cow::Owned(water_surface_wgsl(self.target_format))),
+                source: wgpu::ShaderSource::Wgsl(Cow::Owned(water_surface_wgsl(
+                    self.target_format,
+                ))),
             });
             let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("water-surface"),
@@ -21967,7 +21934,10 @@ impl GpuRenderer {
         // brighten terrain. Additive `SRC_ALPHA, ONE` composites the
         // Milky Way/aurora emitters over the resolved dome colour.
         if stellar_draw {
-            let gpu = self.stellar_sky_gpu.as_ref().expect("stellar pass prepared above");
+            let gpu = self
+                .stellar_sky_gpu
+                .as_ref()
+                .expect("stellar pass prepared above");
             pass.set_pipeline(&gpu.pipeline);
             pass.set_bind_group(0, &gpu.bind_group, &[]);
             pass.draw(0..3, 0..1);
@@ -22275,11 +22245,14 @@ impl GpuRenderer {
             .scene
             .iter()
             .map(|scene| (scene, &self.frame_bind_group, 1.0));
-        let live = self.translucent_sort_scratch.iter().filter_map(|(_, coord)| {
-            let section = self.live_sections.get(coord)?;
-            let fade = target.chunk_fades.fade_alpha(coord.0, coord.2);
-            Some((&section.terrain, &section.bind_group, fade))
-        });
+        let live = self
+            .translucent_sort_scratch
+            .iter()
+            .filter_map(|(_, coord)| {
+                let section = self.live_sections.get(coord)?;
+                let fade = target.chunk_fades.fade_alpha(coord.0, coord.2);
+                Some((&section.terrain, &section.bind_group, fade))
+            });
         let mut glass = scene
             .chain(live)
             .filter(|(terrain, _, _)| terrain.translucent_index_count > 0)
@@ -22917,10 +22890,7 @@ mod tests {
         assert_eq!(centers, vec![1.0, 3.0, 0.0, 2.0]);
         // An all-particle frame and an all-terrain frame are left untouched.
         let mut plain = vec![instance(0.0), instance(1.0)];
-        assert_eq!(
-            partition_terrain_instances(&mut plain, &[false, false]),
-            0
-        );
+        assert_eq!(partition_terrain_instances(&mut plain, &[false, false]), 0);
         assert_eq!(plain[0].center[0], 0.0);
         let mut debris = vec![instance(0.0), instance(1.0)];
         assert_eq!(partition_terrain_instances(&mut debris, &[true, true]), 2);
@@ -22965,8 +22935,14 @@ mod tests {
         renderer.upload_entity_texture_atlas(&entities);
         renderer.upload_particle_texture_atlas(&particles);
         for (texture, size) in [
-            (&renderer.entity_atlas_texture, (entities.width, entities.height)),
-            (&renderer.particle_atlas_texture, (particles.width, particles.height)),
+            (
+                &renderer.entity_atlas_texture,
+                (entities.width, entities.height),
+            ),
+            (
+                &renderer.particle_atlas_texture,
+                (particles.width, particles.height),
+            ),
         ] {
             assert_eq!((texture.width(), texture.height()), size);
             assert_eq!(texture.format(), wgpu::TextureFormat::Rgba8UnormSrgb);
@@ -22976,11 +22952,13 @@ mod tests {
     #[test]
     fn water_streams_keep_biome_colors_on_upload_and_resort() {
         let attributes = 1 | (15 << 9) | (3 << 13) | (1 << 15);
-        let quad = |tint| [PackedVertex {
-            attributes,
-            tint,
-            ..PackedVertex::default()
-        }; 4];
+        let quad = |tint| {
+            [PackedVertex {
+                attributes,
+                tint,
+                ..PackedVertex::default()
+            }; 4]
+        };
         let mut packed = Vec::from(quad(0x3f76e4));
         packed.extend(quad(0x617b64));
         let loaded = section_geometry(&packed, &[0, 1], [0.0; 3], FluidSurface::Stylised);
@@ -23758,12 +23736,12 @@ mod tests {
         assert_eq!(slab.len(), 12, "a slab keeps its own 12 edges");
         assert!(slab.iter().all(|line| line.rgba == [0, 0, 0, 115]));
         assert!(
-            slab.iter().all(|line| line.start[1] <= 64.5 && line.end[1] <= 64.5),
+            slab.iter()
+                .all(|line| line.start[1] <= 64.5 && line.end[1] <= 64.5),
             "the slab outline must not reach the full block height: {slab:?}"
         );
         assert!(
-            slab.iter()
-                .all(|line| (3.0..=4.0).contains(&line.start[0])),
+            slab.iter().all(|line| (3.0..=4.0).contains(&line.start[0])),
             "edges are placed in the targeted cell: {slab:?}"
         );
 
@@ -23823,7 +23801,10 @@ mod tests {
             "start + end + color, no padding"
         );
         let attrs = DEBUG_LINE_VERTEX_LAYOUT.attributes;
-        assert_eq!(DEBUG_LINE_VERTEX_LAYOUT.step_mode, wgpu::VertexStepMode::Vertex);
+        assert_eq!(
+            DEBUG_LINE_VERTEX_LAYOUT.step_mode,
+            wgpu::VertexStepMode::Vertex
+        );
         assert_eq!(attrs.len(), 3, "both endpoints travel per vertex");
         assert_eq!(
             attrs
@@ -23968,7 +23949,9 @@ mod color_space_boundary_tests {
             ("lit", COMPOSITE_LIT_WGSL, 1),
         ] {
             assert_eq!(
-                source.matches("fn grade(color: vec3<f32>) -> vec3<f32>").count(),
+                source
+                    .matches("fn grade(color: vec3<f32>) -> vec3<f32>")
+                    .count(),
                 1,
                 "{name}: the grade must have exactly one definition"
             );
@@ -24063,10 +24046,7 @@ mod color_space_boundary_tests {
         let mut shuffled = entries.clone();
         shuffled.reverse();
         shuffled.sort_by(translucent_section_order);
-        assert_eq!(
-            shuffled.iter().map(|(_, c)| *c).collect::<Vec<_>>(),
-            order
-        );
+        assert_eq!(shuffled.iter().map(|(_, c)| *c).collect::<Vec<_>>(), order);
     }
 
     /// `RenderType.lines()` layers its geometry with
@@ -24209,7 +24189,11 @@ mod color_space_boundary_tests {
             0.0,
         );
         let water = renderer.resolve_frame_sky(6_000, rd, 64.0);
-        assert!(water.fog_rgb.iter().any(|c| *c > 0.5), "{:?}", water.fog_rgb);
+        assert!(
+            water.fog_rgb.iter().any(|c| *c > 0.5),
+            "{:?}",
+            water.fog_rgb
+        );
     }
 
     /// W11 live wiring: `set_camera` stages the camera look vector into
@@ -24390,7 +24374,10 @@ mod color_space_boundary_tests {
 
     /// A gate spec on the `+Z` source frame dead ahead of the camera —
     /// the same canonical shape `SeamlessGateSpec::new` produces.
-    fn portal_test_gate(gate_id: u64, target_dim: &str) -> megu_proto::seamless_portal::SeamlessGateSpec {
+    fn portal_test_gate(
+        gate_id: u64,
+        target_dim: &str,
+    ) -> megu_proto::seamless_portal::SeamlessGateSpec {
         megu_proto::seamless_portal::SeamlessGateSpec::new(
             gate_id,
             "minecraft:overworld",
@@ -24473,12 +24460,12 @@ mod color_space_boundary_tests {
 
     use super::{
         env_tone_wetness, first_person_map_quads, item_frame_map_quads, map_pose_matrix,
-        post_frame_plan_for, PostFramePlan, Mat4, MAP_SURFACE_VERTS, MAP_SURFACE_Z, MapPoseOp,
+        post_frame_plan_for, MapPoseOp, Mat4, PostFramePlan, MAP_SURFACE_VERTS, MAP_SURFACE_Z,
     };
-    use crate::hdr_tonemap::HdrTonemapConfig;
-    use crate::post_chain::{PostChainSpec, VANILLA_ENTITY_OUTLINE_POST_JSON};
     use crate::atmosphere::VolumetricLightConfig;
+    use crate::hdr_tonemap::HdrTonemapConfig;
     use crate::mat4_mul_vec4;
+    use crate::post_chain::{PostChainSpec, VANILLA_ENTITY_OUTLINE_POST_JSON};
     use megu_ui::state::VisualStylePreset;
 
     #[test]
@@ -24523,7 +24510,10 @@ mod color_space_boundary_tests {
         assert_eq!(env_tone_wetness(VisualStylePreset::MeguNatural, 0.6), 0.6);
         assert_eq!(env_tone_wetness(VisualStylePreset::MeguNatural, 1.7), 1.0);
         assert_eq!(env_tone_wetness(VisualStylePreset::MeguNatural, -0.4), 0.0);
-        assert_eq!(env_tone_wetness(VisualStylePreset::MeguNatural, f32::NAN), 0.0);
+        assert_eq!(
+            env_tone_wetness(VisualStylePreset::MeguNatural, f32::NAN),
+            0.0
+        );
     }
 
     #[test]

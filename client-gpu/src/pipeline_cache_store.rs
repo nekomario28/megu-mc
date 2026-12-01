@@ -163,6 +163,7 @@ fn take_string(cursor: &mut &[u8]) -> Option<String> {
 /// Not thread-affine; cloning is cheap-free so share one `&` or wrap in
 /// `Arc` — concurrent `save_atomic` calls use distinct temp names and
 /// last-writer-wins renames, matching the OS's atomicity guarantees.
+#[derive(Clone)]
 pub struct PipelineCacheStore {
     dir: PathBuf,
     max_entries: usize,

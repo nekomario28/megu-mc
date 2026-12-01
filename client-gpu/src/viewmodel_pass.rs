@@ -44,10 +44,12 @@ impl HeldFaceUvs {
 
     /// Build from six rects, rejecting non-finite or inverted entries.
     pub fn new(rects: [[f32; 4]; 6]) -> Option<Self> {
-        rects.iter().all(|rect| {
-            rect.iter().all(|v| v.is_finite()) && rect[0] <= rect[2] && rect[1] <= rect[3]
-        })
-        .then_some(Self(rects))
+        rects
+            .iter()
+            .all(|rect| {
+                rect.iter().all(|v| v.is_finite()) && rect[0] <= rect[2] && rect[1] <= rect[3]
+            })
+            .then_some(Self(rects))
     }
 
     /// `true` when every face samples the same rect.
@@ -2080,7 +2082,11 @@ pub fn stage_builtin_entity_held_item(
     vertices: &mut [ViewmodelVertex],
     indices: &mut [u16],
 ) -> Option<ViewmodelGeometryInfo> {
-    let side = if offhand { HandSide::Off } else { HandSide::Main };
+    let side = if offhand {
+        HandSide::Off
+    } else {
+        HandSide::Main
+    };
     if !draws_hand(vm, side) {
         return None;
     }
@@ -2089,8 +2095,7 @@ pub fn stage_builtin_entity_held_item(
     // canonical right-hand item placement and mirrors X once below for the
     // left arm (`hand_draws_left_arm`), matching vanilla's two reflections.
     let left_arm = hand_draws_left_arm(vm, offhand);
-    let transform =
-        viewmodel_transform_chain_with(vm, ArmModel::Wide, left_arm, model).compose();
+    let transform = viewmodel_transform_chain_with(vm, ArmModel::Wide, left_arm, model).compose();
     let color = held_color(vm);
     let mut writer = GeometryWriter {
         vertices,
@@ -2179,6 +2184,8 @@ fn build_hand_geometry(
     let kind = classify_held_model(vm, model);
     let left_arm = hand_draws_left_arm(vm, offhand);
     let transform = viewmodel_transform_chain_with(vm, arm_model, left_arm, model).compose();
+    let vertex_capacity = vertices.len();
+    let index_capacity = indices.len();
     let mut writer = GeometryWriter {
         vertices,
         indices,
@@ -2194,8 +2201,8 @@ fn build_hand_geometry(
     // empty overlay texels invisible, matching vanilla's translucent pass.
     if kind == ViewmodelGeometryKind::BareArm
         && sleeve_part_shown(vm.skin_parts, left_arm)
-        && writer.vertex_count + 24 <= vertices.len()
-        && writer.index_count + 36 <= indices.len()
+        && writer.vertex_count + 24 <= vertex_capacity
+        && writer.index_count + 36 <= index_capacity
     {
         let _ = writer.append_box(
             arm_model.half_extents(),
@@ -3009,14 +3016,9 @@ mod tests {
         let mut indices = [0; VIEWMODEL_MAX_INDICES];
         for (skin_parts, expected) in [(0x08u8, (48, 72)), (0x04, (24, 36)), (0x00, (24, 36))] {
             vm.skin_parts = skin_parts;
-            let info = build_offhand_viewmodel_geometry(
-                &vm,
-                16.0 / 9.0,
-                0.0,
-                &mut vertices,
-                &mut indices,
-            )
-            .unwrap();
+            let info =
+                build_offhand_viewmodel_geometry(&vm, 16.0 / 9.0, 0.0, &mut vertices, &mut indices)
+                    .unwrap();
             assert_eq!(
                 (info.vertex_count, info.index_count),
                 expected,
@@ -3187,7 +3189,9 @@ mod tests {
     fn skin_upload_and_draw_keep_the_arm_and_item_atlas_independent() {
         let backend = RenderBackendPreference::Auto;
         if probe_adapters(backend).is_empty() {
-            crate::renderer::skip_without_gpu("viewmodel arm texture test: no wgpu adapter available");
+            crate::renderer::skip_without_gpu(
+                "viewmodel arm texture test: no wgpu adapter available",
+            );
             return;
         }
         let ctx = request_gpu_device(backend, None, None).expect("request viewmodel test device");
@@ -3414,10 +3418,7 @@ mod tests {
     fn builtin_entity_models_never_glint() {
         assert!(held_item_glint_enabled(true, None));
         assert!(held_item_glint_enabled(true, Some(&solid_model())));
-        assert!(held_item_glint_enabled(
-            true,
-            Some(&generated_model(None))
-        ));
+        assert!(held_item_glint_enabled(true, Some(&generated_model(None))));
         assert!(!held_item_glint_enabled(true, Some(&block_entity_model())));
         assert!(!held_item_glint_enabled(
             false,
@@ -3441,7 +3442,8 @@ mod tests {
         assert_eq!(uniforms.glint_matrix[1], 0.0);
         // Half of the U period advances the translation by -0.5; the V phase
         // keeps its own (faster) period.
-        let half_u = megu_client_mesh::glint::GLINT_U_PERIOD_MILLIS as f32 / 2.0
+        let half_u = megu_client_mesh::glint::GLINT_U_PERIOD_MILLIS as f32
+            / 2.0
             / (megu_client_mesh::glint::DEFAULT_GLINT_SPEED * 8.0)
             / 1000.0;
         let advanced = make_uniforms(
@@ -3788,11 +3790,8 @@ mod tests {
     #[test]
     fn third_person_chain_matches_vanilla_block_display() {
         use crate::item_visuals_3d::BLOCK_THIRD_PERSON_RIGHT_HAND;
-        let chain = third_person_held_item_chain(
-            HandArm::Right,
-            Some(BLOCK_THIRD_PERSON_RIGHT_HAND),
-            None,
-        );
+        let chain =
+            third_person_held_item_chain(HandArm::Right, Some(BLOCK_THIRD_PERSON_RIGHT_HAND), None);
         let ops = chain.ops();
         assert_eq!(
             ops,
@@ -3817,10 +3816,9 @@ mod tests {
     #[test]
     fn third_person_left_hand_mirrors_the_display_transform() {
         use crate::item_visuals_3d::BLOCK_THIRD_PERSON_RIGHT_HAND;
-        let ops =
-            third_person_held_item_chain(HandArm::Left, None, None)
-                .ops()
-                .to_vec();
+        let ops = third_person_held_item_chain(HandArm::Left, None, None)
+            .ops()
+            .to_vec();
         // No display entries at all: identity transform, so the chain is the
         // arm pose plus the centring translate only.
         assert_eq!(
@@ -3836,7 +3834,10 @@ mod tests {
             third_person_held_item_chain(HandArm::Left, Some(BLOCK_THIRD_PERSON_RIGHT_HAND), None)
                 .ops()
                 .to_vec();
-        assert_eq!(ops[2], HandTransformOp::Translate([-1.0 / 16.0, 0.125, -0.625]));
+        assert_eq!(
+            ops[2],
+            HandTransformOp::Translate([-1.0 / 16.0, 0.125, -0.625])
+        );
         // `for_hand(true)` negates y/z rotations: 45° becomes -45°, x stays.
         assert_eq!(ops[4], HandTransformOp::RotateX(75.0_f32.to_radians()));
         assert_eq!(ops[5], HandTransformOp::RotateY((-45.0_f32).to_radians()));
@@ -3886,7 +3887,11 @@ mod tests {
             let mut indices = [0u16; VIEWMODEL_MAX_INDICES];
             stage_builtin_entity_held_item(vm, None, None, offhand, &mut vertices, &mut indices)
         };
-        for name in ["minecraft:diamond", "minecraft:iron_ingot", "minecraft:stone"] {
+        for name in [
+            "minecraft:diamond",
+            "minecraft:iron_ingot",
+            "minecraft:stone",
+        ] {
             let item = FirstPersonViewmodel {
                 visible: true,
                 held_item_name: Some(name.to_owned()),
@@ -3945,12 +3950,18 @@ mod tests {
             .iter()
             .zip(left.0[..left_info.vertex_count].iter())
         {
-            assert!((main.position[0] + off.position[0]).abs() < 1.0e-5, "x mirrors");
+            assert!(
+                (main.position[0] + off.position[0]).abs() < 1.0e-5,
+                "x mirrors"
+            );
             assert_eq!(main.position[1], off.position[1]);
             assert_eq!(main.position[2], off.position[2]);
             assert_eq!(main.uv, off.uv);
         }
-        assert_ne!(right.1[..right_info.index_count], left.1[..left_info.index_count]);
+        assert_ne!(
+            right.1[..right_info.index_count],
+            left.1[..left_info.index_count]
+        );
 
         // Two quads fit an eight-vertex / twelve-index buffer.
         let mut small_vertices = [ViewmodelVertex::ZERO; 8];

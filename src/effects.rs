@@ -577,7 +577,7 @@ pub(super) fn hero_trade_discount(level: i32) -> f32 {
 /// The inverse of [`effect_internal_id`]: the legacy `Eff.id` is the zero-based
 /// registry index for every effect except Hunger, which rides the
 /// `HUNGER_EFFECT` sentinel.
-fn effect_registry_id_of_internal(internal: i32) -> Option<i32> {
+pub(super) fn effect_registry_id_of_internal(internal: i32) -> Option<i32> {
     if internal == HUNGER_EFFECT {
         return effect_registry_id("hunger");
     }

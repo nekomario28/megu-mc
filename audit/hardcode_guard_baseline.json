@@ -22,8 +22,6 @@
     "client-ui/src/qol_helpers.rs": 1,
     "src/anticheat.rs": 1,
     "src/block_registry.rs": 6,
-    "src/chest_loot.rs": 2,
-    "src/combat_and_health.rs": 1,
     "src/commands_core.rs": 2,
     "src/commands_execute.rs": 1,
     "src/datapack.rs": 1,

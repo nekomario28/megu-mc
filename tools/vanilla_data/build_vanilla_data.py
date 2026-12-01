@@ -5,9 +5,11 @@ after checking it against the data generator's own reports.
   build_vanilla_data.py <extract-dir> <datagen-reports-dir> <repo-root> <jar-sha1>
 
 Reads   <extract-dir>/{state_facts.tsv,state_shapes.tsv,biome_tree.json,biome_probe.tsv,biome_probe_ties.tsv,
-        random_next_int.tsv,vanilla_vectors.tsv}   (Extract.java)
-        <datagen-reports-dir>/{blocks.json,biome_parameters/minecraft/*.json}  (vanilla --reports)
+        random_next_int.tsv,vanilla_vectors.tsv,item_facts.tsv,instrument_registry.tsv}   (Extract.java)
+        <datagen-reports-dir>/{blocks.json,registries.json,biome_parameters/minecraft/*.json}  (vanilla --reports)
 Writes  assets/block_states_1211.json        per-state light / flag / face / collision facts, our schema
+        assets/item_facts_1211.json          per-item max count / max damage / enchantability and the
+                                             instrument registry order, cross-checked against the report
         tests/data/biome_probe_1211.tsv      points looked up through the game's tree
         tests/data/vanilla_vectors_1211.tsv  questions put to the game (xoroshiro draws, climate noise,
                                              biome lookups, aquifer helpers) and its answers
@@ -108,6 +110,75 @@ facts["about"] += (" `shapes` is the deduplicated collision-box table and `colli
                    "lists, per state, the indices it collides with, both from "
                    "getCollisionShape(EmptyBlockView, BlockPos.ORIGIN).getBoundingBoxes().")
 
+# ---- item facts -----------------------------------------------------------------------------
+# One row per raw item id: `id  name  max_count  max_damage  enchantability`, answered by the
+# bootstrapped game (`Item.getMaxCount`, the default stack's `ItemStack.getMaxDamage` and
+# `Item.getEnchantability`). The data generator's registries.json is the independent claim about
+# the same registry, so the names, the count and every raw id are checked against it before the
+# table is written. The instrument registry goes through the same check: `set_instrument` writes
+# a `Holder<Instrument>`, whose wire id is that registry's raw id.
+registries = json.loads((reports / "registries.json").read_text())
+
+def report_entries(registry):
+    record = registries.get(registry)
+    assert isinstance(record, dict) and isinstance(record.get("entries"), dict), \
+        f"registries.json has no {registry} entries"
+    return record["entries"]
+
+def read_registry_tsv(name, columns):
+    rows = []
+    for line in (ex / name).read_text().splitlines():
+        fields = line.split("\t")
+        assert len(fields) == columns, f"{name}: invalid row {line!r}"
+        assert all(f.isdigit() for f in fields[0:1]), f"{name}: invalid id {line!r}"
+        rows.append(fields)
+    return rows
+
+item_entries = report_entries("minecraft:item")
+items = []
+for fields in read_registry_tsv("item_facts.tsv", 5):
+    raw_id, name, max_count, max_damage, enchantability = fields
+    raw_id, max_count, max_damage, enchantability = map(
+        int, (raw_id, max_count, max_damage, enchantability))
+    assert raw_id == len(items), f"item {name}: raw id {raw_id} is out of order"
+    assert name in item_entries, f"item {name} is not in the data generator's item registry"
+    assert item_entries[name]["protocol_id"] == raw_id, \
+        f"item {name}: game says {raw_id}, report says {item_entries[name]['protocol_id']}"
+    assert 1 <= max_count <= 99, f"item {name}: max count {max_count}"
+    assert 0 <= max_damage <= 0xFFFF, f"item {name}: max damage {max_damage}"
+    assert 0 <= enchantability <= 100, f"item {name}: enchantability {enchantability}"
+    items.append([raw_id, name, max_count, max_damage, enchantability])
+assert len(items) == len(item_entries), \
+    f"game has {len(items)} items, the data generator reports {len(item_entries)}"
+
+instrument_entries = report_entries("minecraft:instrument")
+instruments = []
+for fields in read_registry_tsv("instrument_registry.tsv", 2):
+    raw_id, name = int(fields[0]), fields[1]
+    assert raw_id == len(instruments), f"instrument {name}: raw id {raw_id} is out of order"
+    assert name in instrument_entries, \
+        f"instrument {name} is not in the data generator's instrument registry"
+    assert instrument_entries[name]["protocol_id"] == raw_id, \
+        f"instrument {name}: game says {raw_id}, report says {instrument_entries[name]['protocol_id']}"
+    instruments.append([raw_id, name])
+assert len(instruments) == len(instrument_entries), \
+    f"game has {len(instruments)} instruments, the data generator reports {len(instrument_entries)}"
+
+item_facts = {
+    "format": 1,
+    "minecraft": "1.21.1",
+    "jar_sha1": jar_sha1,
+    "extractor": "tools/vanilla_data/Extract.java",
+    "generated_by": "tools/vanilla_data/gen_vanilla_data.sh",
+    "about": "Per item, as the vanilla 1.21.1 server answers it once its registries are "
+             "bootstrapped: the raw registry id, the registry name, Item.getMaxCount(), the "
+             "default stack's getMaxDamage() and Item.getEnchantability(). `instruments` is the "
+             "instrument registry in raw-id order, the ids `Holder<Instrument>` is written with. "
+             "Not derived from any other implementation.",
+    "items": items,
+    "instruments": instruments,
+}
+
 # ---- biome trees ----------------------------------------------------------------------------
 tree = json.loads((ex / "biome_tree.json").read_text())
 
@@ -166,10 +237,14 @@ def dump_compact(obj):
 
 (root / "assets").mkdir(exist_ok=True)
 (root / "assets" / "block_states_1211.json").write_text(dump_compact(facts))
+item_body = (json.dumps(item_facts, separators=(",", ":")) + "\n")
+(root / "assets" / "item_facts_1211.json").write_text(item_body)
 (root / "tests" / "data").mkdir(parents=True, exist_ok=True)
 (root / "tests" / "data" / "biome_probe_1211.tsv").write_text((ex / "biome_probe.tsv").read_text())
 (root / "tests" / "data" / "vanilla_vectors_1211.tsv").write_text((ex / "vanilla_vectors.tsv").read_text())
 # Small reference vectors for the differential tests (numbers only, read from the running game).
 (root / "tests" / "data" / "biome_probe_ties_1211.tsv").write_text((ex / "biome_probe_ties.tsv").read_text())
 (root / "tests" / "data" / "random_next_int_1211.tsv").write_text((ex / "random_next_int.tsv").read_text())
-print("wrote assets/block_states_1211.json, tests/data/biome_probe_1211.tsv, tests/data/vanilla_vectors_1211.tsv, tests/data/biome_probe_ties_1211.tsv, tests/data/random_next_int_1211.tsv")
+print("wrote assets/block_states_1211.json, assets/item_facts_1211.json, "
+      "tests/data/biome_probe_1211.tsv, tests/data/vanilla_vectors_1211.tsv, "
+      "tests/data/biome_probe_ties_1211.tsv, tests/data/random_next_int_1211.tsv")

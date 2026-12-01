@@ -6,8 +6,8 @@
 //! post-upload opaque CPU-mesh release.
 
 use megu_client_mesh::{
-    mesh_section, Block, ChunkUploadBudget, CompressedSection, Light, MeshCache, Quad, Section,
-    SectionBlocks, SectionCoord, UploadBudget, UploadBudgetProfile, WorldState,
+    mesh_section, Block, ChunkUploadBudget, CompressedSection, Light, MeshCache, MissingNeighbor,
+    Quad, Section, SectionBlocks, SectionCoord, UploadBudget, UploadBudgetProfile,
     HARD_FLOOR_1000FPS_MAX_UPLOADS_PER_FRAME, HARD_FLOOR_1000FPS_MAX_UPLOAD_BYTES_PER_FRAME,
     HARD_FLOOR_1000FPS_MAX_UPLOAD_WORK_US_PER_FRAME, PRIORITY_ZERO_NEAR_RADIUS_BLOCKS,
     SECTION_CELLS, TRANSLUCENT,
@@ -34,7 +34,7 @@ fn glass() -> Block {
 #[test]
 fn uniform_section_compression_uses_zero_heap_blocks_and_promotes_losslessly() {
     // One hundred uniform air/stone sections: zero block heap bytes each.
-    let mut world = WorldState::new();
+    let mut world = MeshCache::new(MissingNeighbor::Air);
     for i in 0..50 {
         assert!(world.insert_compressed(
             SectionCoord(i, 0, 0),
@@ -111,7 +111,7 @@ fn uniform_section_compression_uses_zero_heap_blocks_and_promotes_losslessly() {
 /// lane rebuilds only the near-player section before any distant work.
 #[test]
 fn dirty_mesh_coords_queue_is_o1_and_priority_zero_rebuilds_near_player_first() {
-    let mut world = WorldState::new();
+    let mut world = MeshCache::new(MissingNeighbor::Air);
     let camera = [8.0, 8.0, 8.0]; // inside section (0, 0, 0)
     let near = SectionCoord(0, 0, 0);
     // 50 distant dirty sections (x = 160.. blocks away) + 1 near edit.
@@ -218,9 +218,9 @@ fn hard_floor_1000fps_budget_caps_burst_and_cpu_drop_frees_opaque_bytes() {
 
     // MEM-1 §3.1 + §4-②: releasing an uploaded opaque mesh frees its CPU
     // quad bytes and keeps full metadata.
-    let mut world = WorldState::new();
+    let mut world = MeshCache::new(MissingNeighbor::Air);
     let opaque = SectionCoord(0, 0, 0);
-    world.insert_section(opaque, Section::filled(stone(), SKY_LIT));
+    world.insert(opaque, Section::filled(stone(), SKY_LIT));
     world.rebuild_dirty(usize::MAX);
     let opaque_quads = world.mesh(opaque).unwrap().len();
     let opaque_mesh_bytes = std::mem::size_of_val(world.mesh(opaque).unwrap());
@@ -246,7 +246,7 @@ fn hard_floor_1000fps_budget_caps_burst_and_cpu_drop_frees_opaque_bytes() {
     // Translucent sections keep their re-sort quads; opaque-only sections in
     // a mixed mesh drop just the opaque share.
     let translucent = SectionCoord(4, 0, 0);
-    world.insert_section(translucent, Section::filled(glass(), SKY_LIT));
+    world.insert(translucent, Section::filled(glass(), SKY_LIT));
     world.rebuild_dirty(usize::MAX);
     let t_quads = world.mesh(translucent).unwrap().len();
     assert!(t_quads > 0);
@@ -265,7 +265,7 @@ fn hard_floor_1000fps_budget_caps_burst_and_cpu_drop_frees_opaque_bytes() {
         }
     }
     let mixed = SectionCoord(8, 0, 0);
-    world.insert_section(mixed, mixed_section);
+    world.insert(mixed, mixed_section);
     world.rebuild_dirty(usize::MAX);
     let total = world.mesh(mixed).unwrap().len();
     let freed = world.release_uploaded_opaque_cpu_mesh(mixed);
@@ -281,7 +281,7 @@ fn hard_floor_1000fps_budget_caps_burst_and_cpu_drop_frees_opaque_bytes() {
     );
 
     // MEM-1 §3.2 distance governor: a 7x7 column grid, evict to radius 2.
-    let mut far_world = WorldState::new();
+    let mut far_world = MeshCache::new(MissingNeighbor::Air);
     for cx in -3..=3 {
         for cz in -3..=3 {
             far_world.insert_compressed(

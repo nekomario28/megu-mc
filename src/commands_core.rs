@@ -2131,7 +2131,7 @@ fn run_effect_command_parity(args: &[&str], me: Option<&Arc<Client>>) -> String 
                                                 mob.pos.lock().unwrap_or_else(|e| e.into_inner());
                                             (p.0, p.1, p.2)
                                         };
-                                        kill_mob(*eid, mob.etype, x, y, z);
+                                        kill_mob_memory_credit(*eid, mob.etype, x, y, z);
                                     }
                                 }
                             }
@@ -3740,9 +3740,9 @@ fn raw_loot_tables() -> &'static Mutex<HashMap<String, String>> {
     R.get_or_init(|| Mutex::new(HashMap::new()))
 }
 /// The raw JSON body of the loot table `ns:path` (a bare path reads as
-/// `minecraft:`), or `None` when no enabled datapack provides it.
-// #197 seam: menus_and_items/chest_loot consume this once generic loot-table
-// lookup lands; until then only tests exercise it.
+/// `minecraft:`), or `None` when no enabled datapack provides it. This is what
+/// `chest_loot`'s datapack-override half reads on every roll, so a `/reload` is
+/// visible immediately.
 fn loot_table_json(id: &str) -> Option<String> {
     let id = if id.contains(':') {
         id.to_owned()
@@ -3751,6 +3751,13 @@ fn loot_table_json(id: &str) -> Option<String> {
     };
     raw_loot_tables().lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned()
 }
+/// `entities/<mob>` tables in the bounded pool shape, keyed by entity type.
+///
+/// No roll path reads this any more: mob death, `/loot kill`, and every other
+/// entity producer resolve the raw document through
+/// `chest_loot::evaluate_loot_table_by_id`. It survives as the datapack-load
+/// seam the reload test observes (and the mod-underlay publish target), so the
+/// entity-table parser stays covered; new consumers must not roll from it.
 fn mob_loot_tables() -> &'static Mutex<HashMap<i64, Vec<LootPool>>> {
     static R: OnceLock<Mutex<HashMap<i64, Vec<LootPool>>>> = OnceLock::new();
     R.get_or_init(|| Mutex::new(HashMap::new()))
@@ -7103,38 +7110,281 @@ fn run_teleport_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -
 }
 
 // ---------- /loot (#176) ----------
-fn loot_table_pools(id: &str) -> Option<Vec<LootPool>> {
-    let id = if id.contains(':') {
-        id.to_owned()
-    } else {
-        format!("minecraft:{id}")
+
+/// The `TOOL` stack a `/loot` source clause names. `mainhand`/`offhand` read the
+/// executing player's equipment — vanilla's `getHeldItem(source, slot)` — an
+/// item id materializes a plain stack, and no token leaves `TOOL` absent.
+fn loot_source_tool(tool: Option<&str>, me: Option<&Arc<Client>>) -> Option<Stack> {
+    let tool = tool?;
+    match tool {
+        "mainhand" | "offhand" => {
+            let client = me?;
+            let slot = if tool == "offhand" {
+                OFFHAND_MENU_SLOT
+            } else {
+                held_player_menu_slot(*client.held.lock().unwrap_or_else(|e| e.into_inner()))
+            };
+            let stack = client
+                .inv
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&slot)
+                .cloned();
+            // A bare hand is an empty stack, which is still an *absent* TOOL
+            // for every condition that reads it.
+            stack.filter(|stack| stack.0 != 0)
+        }
+        id => name_to_item(id.trim_start_matches("minecraft:"))
+            .filter(|&item| item != 0)
+            .map(|item| (item, 1, Vec::new())),
+    }
+}
+
+/// Fill the tool half of a `LootContext`: `match_tool` reads the item id and
+/// `EnchantedCountIncreaseFunction`/`RandomChanceWithEnchantedBonus` read the
+/// max level of one enchantment across the stack.
+fn loot_context_set_tool(context: &mut crate::chest_loot::LootContext, tool: &Stack) {
+    context.tool_item = item_to_name(tool.0).map(|name| {
+        if name.contains(':') {
+            name.to_string()
+        } else {
+            format!("minecraft:{name}")
+        }
+    });
+    for (id, level) in enchantments_get(&tool.2) {
+        if let Some(name) = enchant_name(id) {
+            context
+                .enchantments
+                .insert(name.to_string(), level.clamp(0, i64::from(i32::MAX)) as i32);
+        }
+    }
+}
+
+/// `LootContextParams.ORIGIN`-relative block data for `location_check`: the loot
+/// position plus the six face neighbours, resolved by the caller that can see
+/// the world. The block-break context uses the same shape, so a `/loot` source
+/// answers the same location predicates a break would.
+fn loot_context_set_origin_blocks(
+    context: &mut crate::chest_loot::LootContext,
+    dim: DimId,
+    x: i32,
+    y: i32,
+    z: i32,
+) {
+    let Some(reg) = crate::block_registry::breg() else {
+        return;
     };
-    loot_tables().lock().unwrap_or_else(|e| e.into_inner()).get(&id).map(|pools| {
-        pools
-            .iter()
-            .map(|pl| LootPool {
-                rolls: pl.rolls,
-                chance: pl.chance,
-                funcs: pl.funcs.clone(),
-                entries: pl
-                    .entries
-                    .iter()
-                    .map(|e| LootEntry {
-                        item: e.item,
-                        min: e.min,
-                        max: e.max,
-                        funcs: e.funcs.clone(),
-                    })
-                    .collect(),
-            })
-            .collect()
-    })
+    for (dx, dy, dz) in [
+        (0, 0, 0),
+        (0, -1, 0),
+        (0, 1, 0),
+        (-1, 0, 0),
+        (1, 0, 0),
+        (0, 0, -1),
+        (0, 0, 1),
+    ] {
+        let st = block_at_dim(dim, x + dx, y + dy, z + dz);
+        if reg.is_air(st) && (dx, dy, dz) != (0, 0, 0) {
+            continue;
+        }
+        let props = reg
+            .properties_of(st)
+            .map(|props| props.into_iter().collect())
+            .unwrap_or_default();
+        context
+            .location_blocks
+            .insert((dx, dy, dz), (reg.name_of(st).to_string(), props));
+    }
+}
+
+/// `LootContextParams.THIS_ENTITY` type for a player command source. `/loot`
+/// holds no client-registry lock while it rolls, so the type comes from the
+/// entity registry rather than a live-client probe.
+fn loot_source_entity_type() -> Option<String> {
+    name_to_etype("player").and_then(loot_entity_type)
 }
 
 /// `/loot <slot>` spec shared by the `replace` targets — the same window-0
 /// keys `/item` understands.
 fn loot_slot_of(spec: &str, held: i16) -> Option<i16> {
     entity_window_slot(spec, held)
+}
+
+/// Roll one `/loot` source clause into item stacks.
+///
+/// Every source evaluates a real loot table through
+/// `chest_loot::evaluate_loot_table_by_id` (or the block wrapper, which is the
+/// same evaluator) under the vanilla parameter set the source uses, then hands
+/// the rolled items to the shared component-aware materializer. Nothing here
+/// re-derives loot from the bounded pool model.
+fn loot_roll_source(
+    ctx: &CmdCtx,
+    source: &[&str],
+    me: Option<&Arc<Client>>,
+) -> Result<Vec<Stack>, String> {
+    const USAGE: &str = "usage: /loot ... (loot <table>|kill <entity>|mine <x> <y> <z> [<tool>]|fish <table> <x> <y> <z> [<tool>])";
+    let Some((&kind, rest)) = source.split_first() else {
+        return Err(USAGE.into());
+    };
+    let dim = cmd_dim(ctx);
+    match kind {
+        // `LootTableSource`: `LootContextParamSets.CHEST` — ORIGIN is the
+        // command source position and THIS_ENTITY the optional source entity.
+        "loot" => {
+            let [id] = rest else { return Err(USAGE.into()) };
+            if !crate::chest_loot::loot_table_available(id) {
+                return Err(format!("Unknown loot table '{id}'"));
+            }
+            let mut context = crate::chest_loot::LootContext::default();
+            if me.is_some() {
+                context.this_entity_type = loot_source_entity_type();
+            }
+            loot_context_set_origin_blocks(
+                &mut context,
+                dim,
+                ctx.x.floor() as i32,
+                ctx.y.floor() as i32,
+                ctx.z.floor() as i32,
+            );
+            let mut rng = crate::generation_math::Lcg::new(world_rng::next_u64());
+            let items = crate::chest_loot::evaluate_loot_table_by_id(id, &context, &mut rng)
+                .ok_or_else(|| format!("Unknown loot table '{id}'"))?;
+            let stacks: Vec<Stack> = items
+                .iter()
+                .filter_map(|item| loot_item_to_stack_logged(item, None))
+                .collect();
+            Ok(apply_live_mod_loot_modifiers(
+                id,
+                dim,
+                Some((ctx.x as i32, ctx.y as i32, ctx.z as i32)),
+                false,
+                None,
+                stacks,
+                TICK_IDX.load(Ordering::Relaxed),
+            ))
+        }
+        "kill" => {
+            let [entity] = rest else { return Err(USAGE.into()) };
+            // A selector or entity name resolves through the same path as
+            // execute's entity args; a bare type name falls back to the
+            // registry like the old subset did.
+            if entity.starts_with('@') {
+                match tp_single_entity(ctx, entity) {
+                    Ok(ExecuteEntity::Mob(mob)) => {
+                        let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                        let burning =
+                            *mob.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()) > 0;
+                        Ok(mob_loot_from_command(
+                            dim,
+                            mob.etype,
+                            [mx, my, mz],
+                            mob_loot_facts(mob.eid, burning),
+                            me.map(|client| client.eid),
+                        ))
+                    }
+                    Ok(_) => Err("Entity has no loot table".into()),
+                    Err(e) => Err(e),
+                }
+            } else {
+                match name_to_etype(entity.trim_start_matches("minecraft:")) {
+                    Some(etype) => Ok(mob_loot_from_command(
+                        dim,
+                        etype,
+                        [ctx.x, ctx.y, ctx.z],
+                        mob_loot_facts(-1, false),
+                        me.map(|client| client.eid),
+                    )),
+                    None => Err(format!("Unknown entity '{entity}'")),
+                }
+            }
+        }
+        // `BlockPosArgument` + `ItemArgument`: vanilla rolls the block state's own
+        // loot table (`state.getDrops`) with BLOCK_STATE/ORIGIN/BLOCK_ENTITY/
+        // THIS_ENTITY/TOOL set, so Silk Touch and `block_state_property` see the
+        // real state and the named tool.
+        "mine" => {
+            if !(3..=4).contains(&rest.len()) {
+                return Err(USAGE.into());
+            }
+            let (x, y, z) = (
+                coord(rest[0], ctx.x) as i32,
+                coord(rest[1], ctx.y) as i32,
+                coord(rest[2], ctx.z) as i32,
+            );
+            if let Some(&tool) = rest.get(3) {
+                let known = matches!(tool, "mainhand" | "offhand")
+                    || name_to_item(tool.trim_start_matches("minecraft:")).is_some();
+                if !known {
+                    return Err(format!("Unknown item '{tool}'"));
+                }
+            }
+            let st = block_at_dim(dim, x, y, z);
+            let held = loot_source_tool(rest.get(3).copied(), me);
+            // The shared block-drop path keeps the asset `block_drops` fallback
+            // for a checkout that mounts no vanilla data, exactly as the break
+            // path does; a mounted table always wins.
+            Ok(
+                block_loot_drop_stacks(st, held.as_ref(), Some((dim, x, y, z))).unwrap_or_else(
+                    || {
+                        block_drops(st)
+                            .into_iter()
+                            .map(|item| (item, 1u8, Vec::new()))
+                            .collect()
+                    },
+                ),
+            )
+        }
+        // `FishingLootSource`: `LootContextParamSets.FISHING` — ORIGIN at the
+        // given position, TOOL the named tool, THIS_ENTITY the optional source
+        // entity. Vanilla passes no luck here (the hook's own luck is not the
+        // command source's), so the table rolls with `luck = 0`.
+        "fish" => {
+            if !(4..=5).contains(&rest.len()) {
+                return Err(USAGE.into());
+            }
+            let id = rest[0];
+            let (x, y, z) = (
+                coord(rest[1], ctx.x) as i32,
+                coord(rest[2], ctx.y) as i32,
+                coord(rest[3], ctx.z) as i32,
+            );
+            if let Some(&tool) = rest.get(4) {
+                let known = matches!(tool, "mainhand" | "offhand")
+                    || name_to_item(tool.trim_start_matches("minecraft:")).is_some();
+                if !known {
+                    return Err(format!("Unknown item '{tool}'"));
+                }
+            }
+            if !crate::chest_loot::loot_table_available(id) {
+                return Err(format!("Unknown loot table '{id}'"));
+            }
+            let mut context = crate::chest_loot::LootContext::default();
+            if let Some(tool) = loot_source_tool(rest.get(4).copied(), me) {
+                loot_context_set_tool(&mut context, &tool);
+            }
+            if me.is_some() {
+                context.this_entity_type = loot_source_entity_type();
+            }
+            loot_context_set_origin_blocks(&mut context, dim, x, y, z);
+            let mut rng = crate::generation_math::Lcg::new(world_rng::next_u64());
+            let items = crate::chest_loot::evaluate_loot_table_by_id(id, &context, &mut rng)
+                .ok_or_else(|| format!("Unknown loot table '{id}'"))?;
+            let stacks: Vec<Stack> = items
+                .iter()
+                .filter_map(|item| loot_item_to_stack_logged(item, None))
+                .collect();
+            Ok(apply_live_mod_loot_modifiers(
+                id,
+                dim,
+                Some((x, y, z)),
+                false,
+                None,
+                stacks,
+                TICK_IDX.load(Ordering::Relaxed),
+            ))
+        }
+        _ => Err(USAGE.into()),
+    }
 }
 
 /// Give a stack to a player exactly like `/give`: merge into a matching
@@ -7180,107 +7430,6 @@ fn loot_container_capacity(dim: DimId, x: i32, y: i32, z: i32) -> Option<i16> {
     container_kind(block_at_dim(dim, x, y, z)).map(|_| 27)
 }
 
-/// Roll one `/loot` source clause into item stacks.
-fn loot_roll_source(
-    ctx: &CmdCtx,
-    source: &[&str],
-) -> Result<Vec<Stack>, String> {
-    const USAGE: &str = "usage: /loot ... (loot <table>|kill <entity>|mine <x> <y> <z> [<tool>]|fish <table> <x> <y> <z> [<tool>])";
-    let Some((&kind, rest)) = source.split_first() else {
-        return Err(USAGE.into());
-    };
-    match kind {
-        "loot" => {
-            let [id] = rest else { return Err(USAGE.into()) };
-            loot_table_pools(id)
-                .map(|pools| {
-                    apply_live_mod_loot_modifiers(
-                        id,
-                        cmd_dim(ctx),
-                        Some((ctx.x as i32, ctx.y as i32, ctx.z as i32)),
-                        false,
-                        None,
-                        roll_loot(&pools),
-                        TICK_IDX.load(Ordering::Relaxed),
-                    )
-                })
-                .ok_or_else(|| format!("Unknown loot table '{id}'"))
-        }
-        "kill" => {
-            let [entity] = rest else { return Err(USAGE.into()) };
-            // A selector or entity name resolves through the same path as
-            // execute's entity args; a bare type name falls back to the
-            // registry like the old subset did.
-            if entity.starts_with('@') {
-                match tp_single_entity(ctx, entity) {
-                    Ok(ExecuteEntity::Mob(mob)) => {
-                        let burning = *mob.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()) > 0;
-                        Ok(mob_loot(mob.etype, burning))
-                    }
-                    Ok(_) => Err("Entity has no loot table".into()),
-                    Err(e) => Err(e),
-                }
-            } else {
-                match name_to_etype(entity.trim_start_matches("minecraft:")) {
-                    Some(etype) => Ok(mob_loot(etype, false)),
-                    None => Err(format!("Unknown entity '{entity}'")),
-                }
-            }
-        }
-        "mine" => {
-            if !(3..=4).contains(&rest.len()) {
-                return Err(USAGE.into());
-            }
-            let (x, y, z) = (
-                coord(rest[0], ctx.x) as i32,
-                coord(rest[1], ctx.y) as i32,
-                coord(rest[2], ctx.z) as i32,
-            );
-            // Vanilla accepts `mainhand`/`offhand`/an item id; the drop table
-            // here is the registry's, which already encodes silk-touch rules.
-            if let Some(&tool) = rest.get(3) {
-                let known = matches!(tool, "mainhand" | "offhand")
-                    || name_to_item(tool.trim_start_matches("minecraft:")).is_some();
-                if !known {
-                    return Err(format!("Unknown item '{tool}'"));
-                }
-            }
-            Ok(block_drops(block_at_dim(cmd_dim(ctx), x, y, z))
-                .into_iter()
-                .map(|item| (item, 1u8, Vec::new()))
-                .collect())
-        }
-        "fish" => {
-            if !(4..=5).contains(&rest.len()) {
-                return Err(USAGE.into());
-            }
-            let id = rest[0];
-            // rest[1..4] is the fishing position; rest[4] an optional tool.
-            if let Some(&tool) = rest.get(4) {
-                let known = matches!(tool, "mainhand" | "offhand")
-                    || name_to_item(tool.trim_start_matches("minecraft:")).is_some();
-                if !known {
-                    return Err(format!("Unknown item '{tool}'"));
-                }
-            }
-            loot_table_pools(id)
-                .map(|pools| {
-                    apply_live_mod_loot_modifiers(
-                        id,
-                        cmd_dim(ctx),
-                        Some((ctx.x as i32, ctx.y as i32, ctx.z as i32)),
-                        false,
-                        None,
-                        roll_loot(&pools),
-                        TICK_IDX.load(Ordering::Relaxed),
-                    )
-                })
-                .ok_or_else(|| format!("Unknown loot table '{id}'"))
-        }
-        _ => Err(USAGE.into()),
-    }
-}
-
 /// `replace` consumes an optional <count> between the slot spec and the
 /// source: a bare integer token, which cannot itself start a source clause.
 fn loot_take_count<'a>(rest: &'a [&'a str]) -> (Option<usize>, &'a [&'a str]) {
@@ -7319,7 +7468,7 @@ fn run_loot_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> St
             if players.is_empty() {
                 return "No players found".into();
             }
-            let items = match loot_roll_source(ctx, source) {
+            let items = match loot_roll_source(ctx, source, me) {
                 Ok(items) => items,
                 Err(e) => return e,
             };
@@ -7351,7 +7500,7 @@ fn run_loot_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> St
             let Some(capacity) = loot_container_capacity(dim, bx, by, bz) else {
                 return "The target block is not a container".into();
             };
-            let items = match loot_roll_source(ctx, source) {
+            let items = match loot_roll_source(ctx, source, me) {
                 Ok(items) => items,
                 Err(e) => return e,
             };
@@ -7407,7 +7556,7 @@ fn run_loot_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> St
                     let Some(capacity) = loot_container_capacity(dim, bx, by, bz) else {
                         return "The target block is not a container".into();
                     };
-                    let items = match loot_roll_source(ctx, source) {
+                    let items = match loot_roll_source(ctx, source, me) {
                         Ok(items) => items,
                         Err(e) => return e,
                     };
@@ -7434,7 +7583,7 @@ fn run_loot_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> St
                     if source.is_empty() {
                         return USAGE.into();
                     }
-                    let items = match loot_roll_source(ctx, source) {
+                    let items = match loot_roll_source(ctx, source, me) {
                         Ok(items) => items,
                         Err(e) => return e,
                     };
@@ -7487,7 +7636,7 @@ fn run_loot_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> St
                 return USAGE.into();
             }
             let (lx, ly, lz) = (coord(x, ctx.x), coord(y, ctx.y), coord(z, ctx.z));
-            let items = match loot_roll_source(ctx, source) {
+            let items = match loot_roll_source(ctx, source, me) {
                 Ok(items) => items,
                 Err(e) => return e,
             };
@@ -8742,7 +8891,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     let info = mobs().lock().unwrap_or_else(|e| e.into_inner()).iter()
                         .find(|m| m.eid == eid)
                         .map(|m| (m.etype, *m.pos.lock().unwrap_or_else(|e| e.into_inner())));
-                    if let Some((et, (mx, my, mz, ..))) = info { kill_mob(eid, et, mx, my, mz); }
+                    if let Some((et, (mx, my, mz, ..))) = info { kill_mob_memory_credit(eid, et, mx, my, mz); }
                     killed += 1;
                 } else if let Some(eid) = t.strip_prefix("d:").and_then(|e| e.parse::<i32>().ok()) {
                     drops().lock().unwrap_or_else(|e| e.into_inner()).retain(|d| d.eid != eid);
@@ -10360,6 +10509,31 @@ mod p5f_parity_tests {
         }]
     }
 
+    /// Install `body` as the raw datapack document for `id` — the channel
+    /// `/reload` publishes — and return an undo closure. The content revision is
+    /// bumped on both edges so the parsed-table cache re-reads.
+    fn p5f_install_loot_json(id: &str, body: &str) -> impl FnOnce() {
+        let key = id.to_string();
+        let previous = raw_loot_tables()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone(), body.to_string());
+        CONTENT_REVISION.fetch_add(1, Ordering::Relaxed);
+        move || {
+            CONTENT_REVISION.fetch_add(1, Ordering::Relaxed);
+            let mut tables = raw_loot_tables().lock().unwrap_or_else(|e| e.into_inner());
+            match previous {
+                Some(body) => {
+                    tables.insert(key, body);
+                }
+                None => {
+                    tables.remove(&key);
+                }
+            }
+            CONTENT_REVISION.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     // #96/#173 — vanilla `/weather` reads a TimeArgument whose bare number is
     // SECONDS (*20 ticks), and an omitted duration is a seeded roll in the
     // per-mode vanilla range.
@@ -10753,10 +10927,10 @@ mod p5f_parity_tests {
         let ctx = p5f_ctx(None);
         let diamond = name_to_item("diamond").unwrap();
         let emerald = name_to_item("emerald").unwrap();
-        loot_tables()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert("p5f:fixed".to_owned(), p5f_loot_table(diamond));
+        let undo_fixed = p5f_install_loot_json(
+            "p5f:fixed",
+            r#"{"pools":[{"rolls":1.0,"entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]}]}"#,
+        );
 
         // spawn + loot table source
         let before = drops().lock().unwrap_or_else(|e| e.into_inner()).len();
@@ -10819,10 +10993,10 @@ mod p5f_parity_tests {
             .any(|(it, cnt, _)| *it == diamond && *cnt == 1));
 
         // replace entity <slot> writes the first rolled stack
-        loot_tables()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert("p5f:emerald".to_owned(), p5f_loot_table(emerald));
+        let undo_emerald = p5f_install_loot_json(
+            "p5f:emerald",
+            r#"{"pools":[{"rolls":1.0,"entries":[{"type":"minecraft:item","name":"minecraft:emerald"}]}]}"#,
+        );
         assert_eq!(
             p5f_run(&ctx, "/loot replace entity p5f-loot weapon.mainhand loot p5f:emerald"),
             "Replaced 1 slot(s)"
@@ -10834,8 +11008,8 @@ mod p5f_parity_tests {
         );
         clients().lock().unwrap_or_else(|e| e.into_inner()).retain(|cl| cl.eid != c.eid);
         mobs().lock().unwrap_or_else(|e| e.into_inner()).retain(|m| m.eid != peid);
-        loot_tables().lock().unwrap_or_else(|e| e.into_inner()).remove("p5f:fixed");
-        loot_tables().lock().unwrap_or_else(|e| e.into_inner()).remove("p5f:emerald");
+        undo_emerald();
+        undo_fixed();
 
         // unknown table / entity fail closed
         assert_eq!(
@@ -10850,6 +11024,98 @@ mod p5f_parity_tests {
         assert!(p5f_run(&ctx, "/loot spawn 0 64 0").starts_with("usage:"));
     }
 
+    /// `/loot ... loot <table>` must evaluate the datapack document, not the
+    /// bounded legacy pool model, and materialize every rolled component.
+    ///
+    /// The legacy `loot_tables()` entry for the same id names a diamond; the raw
+    /// document (the channel `/reload` publishes) names two emeralds carrying a
+    /// potion patch. A producer still reading the pool model drops the diamond;
+    /// one that converts entries by hand drops the potion.
+    #[test]
+    fn p5f_parity_loot_source_uses_the_datapack_document_and_materializer() {
+        let _world = world_guard();
+        let ctx = p5f_ctx(None);
+        let diamond = name_to_item("diamond").unwrap();
+        let emerald = name_to_item("emerald").unwrap();
+        loot_tables()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert("p5f:probe".to_owned(), p5f_loot_table(diamond));
+        let undo = p5f_install_loot_json(
+            "p5f:probe",
+            r#"{"pools":[{"rolls":1.0,"entries":[{"type":"minecraft:item","name":"minecraft:emerald","functions":[{"function":"minecraft:set_count","count":2.0},{"function":"minecraft:set_potion","id":"minecraft:water"}]}]}]}"#,
+        );
+        let before = drops().lock().unwrap_or_else(|e| e.into_inner()).len();
+        assert_eq!(
+            p5f_run(&ctx, "/loot spawn 5 64 5 loot p5f:probe"),
+            "Dropped 1 item stack(s)"
+        );
+        let dropped: Vec<Drop> =
+            drops().lock().unwrap_or_else(|e| e.into_inner()).split_off(before);
+        assert_eq!(dropped.len(), 1, "one pool roll: {dropped:?}");
+        assert_eq!(
+            (dropped[0].item, dropped[0].cnt),
+            (emerald, 2),
+            "the raw document's item and set_count are what rolled"
+        );
+        assert!(
+            comp_get(&dropped[0].comps, COMP_POTION_CONTENTS).is_some(),
+            "set_potion must reach the dropped stack through the shared materializer"
+        );
+        undo();
+        loot_tables()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove("p5f:probe");
+    }
+
+    /// `/loot ... mine <pos> [<tool>]` rolls the block state's own loot table
+    /// with the named tool in `TOOL`: a tool-gated entry fires only when that
+    /// tool is the source's, and the fallback asset table never sees the roll.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn p5f_parity_loot_mine_rolls_the_block_table_with_the_named_tool() {
+        let _guard = crate::world_guard();
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
+        let ctx = p5f_ctx(None);
+        let diamond = name_to_item("diamond").unwrap();
+        let emerald = name_to_item("emerald").unwrap();
+        assert!(p5f_run(&ctx, "/setblock 44 80 44 minecraft:granite").starts_with("Set block"));
+        let undo = p5f_install_loot_json(
+            "minecraft:blocks/granite",
+            r#"{"pools":[
+                {"rolls":1.0,"entries":[{"type":"minecraft:item","name":"minecraft:emerald"}]},
+                {"rolls":1.0,"conditions":[{"condition":"minecraft:match_tool","predicate":{"items":"minecraft:diamond_pickaxe"}}],"entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]}
+            ]}"#,
+        );
+        let before = drops().lock().unwrap_or_else(|e| e.into_inner()).len();
+        assert!(p5f_run(&ctx, "/loot spawn 45 80 44 mine 44 80 44").starts_with("Dropped"));
+        let bare: Vec<Drop> =
+            drops().lock().unwrap_or_else(|e| e.into_inner()).split_off(before);
+        assert!(!bare.iter().any(|d| d.item == diamond), "no tool, no tool-gated drop: {bare:?}");
+        assert!(bare.iter().any(|d| d.item == emerald), "the plain pool still rolls: {bare:?}");
+        drops().lock().unwrap_or_else(|e| e.into_inner()).truncate(before);
+        assert!(p5f_run(
+            &ctx,
+            "/loot spawn 45 80 44 mine 44 80 44 minecraft:diamond_pickaxe"
+        )
+        .starts_with("Dropped"));
+        let tooled: Vec<Drop> =
+            drops().lock().unwrap_or_else(|e| e.into_inner()).split_off(before);
+        assert!(
+            tooled.iter().any(|d| d.item == diamond),
+            "the named tool is TOOL, so the tool-gated entry fires: {tooled:?}"
+        );
+        assert!(
+            tooled.iter().any(|d| d.item == emerald),
+            "the unconditional pool fires either way: {tooled:?}"
+        );
+        drops().lock().unwrap_or_else(|e| e.into_inner()).truncate(before);
+        undo();
+    }
+
     #[test]
     #[cfg(megu_vanilla_data)]
     fn p5f_parity_loot_insert_replace_block_and_mine() {
@@ -10859,10 +11125,10 @@ mod p5f_parity_tests {
         }
         let ctx = p5f_ctx(None);
         let diamond = name_to_item("diamond").unwrap();
-        loot_tables()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert("p5f:chest".to_owned(), p5f_loot_table(diamond));
+        let undo_chest = p5f_install_loot_json(
+            "p5f:chest",
+            r#"{"pools":[{"rolls":1.0,"entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]}]}"#,
+        );
 
         // insert requires a real container block
         assert_eq!(
@@ -10912,7 +11178,7 @@ mod p5f_parity_tests {
             "Unknown item 'minecraft:not_a_tool'"
         );
 
-        loot_tables().lock().unwrap_or_else(|e| e.into_inner()).remove("p5f:chest");
+        undo_chest();
     }
 
     // Bonus — `execute store result` now sees 1 vs 0 for /forceload query.

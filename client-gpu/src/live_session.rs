@@ -6,104 +6,104 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use megu_client::audio_out::{
     AudioCmd, AudioCmdRing, AudioRuntime, AudioSessionConfig, AudioSinkKind,
 };
 use megu_client::kinetic_sync::{
-    CHANNEL_CREATE_KINETIC_SYNC, CHANNEL_CREATE_KINETIC_UPDATE, KineticSyncPayload,
-    KineticSyncReassembler, KineticSyncRecord, KineticSyncStore, decode_kinetic_sync_payload,
+    decode_kinetic_sync_payload, KineticSyncPayload, KineticSyncReassembler, KineticSyncRecord,
+    KineticSyncStore, CHANNEL_CREATE_KINETIC_SYNC, CHANNEL_CREATE_KINETIC_UPDATE,
 };
 use megu_client::mod_assets_meta::{
-    CHANNEL_MOD_REGISTRY_SYNC, ClientModRegistry, ModMetaReport, ModTranslationTable,
-    decode_mrs1_frame,
+    decode_mrs1_frame, ClientModRegistry, ModMetaReport, ModTranslationTable,
+    CHANNEL_MOD_REGISTRY_SYNC,
 };
 use megu_client::online_auth::OnlineAuthOptions;
 use megu_client::protocol::{
+    decode_boss_bar_action, decode_item_stack_components, handle_transfer_packet, offline_uuid,
+    pack_position, parse_entity_metadata, parse_uuid, write_string, write_varint,
     ClientCustomChannelEvent, ClientPlayEvent, CustomPayloadInbox, DecodedBossBarAction,
     DecodedMagicCastState, DecodedMagicSync, DecodedMotionTrigger, DecodedParticleOptions,
     DimensionMeta, EntityMetaValue, ItemStackComponents, PlayEvent, PlayerInfoUpdateEntry,
     ProtocolClient, SeasonWireSync, TeleportSync, TransferTarget, VibrationSource, WireReader,
-    WireSoundEvent, WireStopSound, decode_boss_bar_action, decode_item_stack_components,
-    handle_transfer_packet, offline_uuid, pack_position, parse_entity_metadata, parse_uuid,
-    write_string, write_varint,
+    WireSoundEvent, WireStopSound,
 };
 use megu_client::render::ClientVfxHost;
 use megu_client::render_graph::GpuPipelineKind;
 use megu_client::session::{AudioStats, DeathLoopState, WorldAcousticSnapshot};
 use megu_client::sound_assets::{
-    MUSIC_UNDER_WATER, MusicCommand, MusicContext, MusicDimension, MusicManager, situational_music,
+    situational_music, MusicCommand, MusicContext, MusicDimension, MusicManager, MUSIC_UNDER_WATER,
 };
 use megu_client::spatial_audio::{SpatialAudioPreset, SpatialSubtitleCue, SubtitleDirection};
 use megu_client::visual_facts;
 use megu_client::world::{
-    BlockAtlasSpriteLookup, BlockTable, RESPAWN_KEEP_ALL, RESPAWN_KEEP_ATTRIBUTES,
-    RESPAWN_KEEP_TRACKED_DATA, WorldState, block_state_base_name, is_cutout_mipped_block,
-    pack_vertices, protocol_767_entity_name, sort_translucent,
+    block_state_base_name, is_cutout_mipped_block, pack_vertices, protocol_767_entity_name,
+    sort_translucent, BlockAtlasSpriteLookup, BlockTable, WorldState, RESPAWN_KEEP_ALL,
+    RESPAWN_KEEP_ATTRIBUTES, RESPAWN_KEEP_TRACKED_DATA,
 };
 use megu_client_mesh::asset_pipeline::{CompiledAssetBundle, ResourcePackLayer};
 use megu_client_mesh::atlas::{AtlasMip, PackedAtlas, SpriteAnimation, SpritePlacement};
 use megu_client_mesh::ber_instancing::{
-    VanillaLevelParticleBurst, VanillaParticleKind, VanillaParticlePayload, VanillaParticleWorld,
-    vanilla_particle_unit,
+    vanilla_particle_unit, VanillaLevelParticleBurst, VanillaParticleKind, VanillaParticlePayload,
+    VanillaParticleWorld,
 };
 use megu_client_mesh::builtin_shadow_wgsl::BuiltinShadowQuality;
 use megu_client_mesh::dynamic_light_resolver::{
-    BlockLightInput, LightModulation, ResolvedLightEmitter, evaluate_modulated_intensity,
-    resolve_block_light_emitter, resolve_entity_light_emitter, resolve_item_light_emitter,
+    evaluate_modulated_intensity, resolve_block_light_emitter, resolve_entity_light_emitter,
+    resolve_item_light_emitter, BlockLightInput, LightModulation, ResolvedLightEmitter,
 };
-use megu_client_mesh::entity_rig::{EntityRigArchetype, EntityRigSpec, classify_entity_rig};
-use megu_client_mesh::vanilla_plus_3d::ExtrudedQuad;
+use megu_client_mesh::entity_rig::{classify_entity_rig, EntityRigArchetype, EntityRigSpec};
 use megu_client_mesh::firework_particles::{
-    FAR_BLAST_DISTANCE_SQUARED, FireworkCue, FireworkExplosion, FireworkRng,
+    FireworkCue, FireworkExplosion, FireworkRng, FAR_BLAST_DISTANCE_SQUARED,
 };
-use megu_proto::item_components::VerifiedComponent;
 use megu_client_mesh::mesher::{
-    BlockVisualEnhancementResult, BlockVisualInput, VanillaPlusPipelineConfig, torch_flame_kind,
-    torch_flame_world_offset,
+    torch_flame_kind, torch_flame_world_offset, BlockVisualEnhancementResult, BlockVisualInput,
+    VanillaPlusPipelineConfig,
 };
 use megu_client_mesh::model_baker::blockstate::{self, BlockStateDef, BlockStateResolution};
-use megu_client_mesh::model_baker::{ResourcePackModelStack, bake_model};
+use megu_client_mesh::model_baker::{bake_model, ResourcePackModelStack};
 use megu_client_mesh::tactile_effects::{
-    CameraMicroOffset, EnvironmentAudioHint, FluidEntryEvent, GroundSurfaceKind, ImpactMaterial,
-    LeafCanopyKind, NightSkyDrama, TactileEffectsConfig, TactileEffectsSim,
-    compute_environment_audio_hint, evaluate_night_sky_drama,
+    compute_environment_audio_hint, evaluate_night_sky_drama, CameraMicroOffset,
+    EnvironmentAudioHint, FluidEntryEvent, GroundSurfaceKind, ImpactMaterial, LeafCanopyKind,
+    NightSkyDrama, TactileEffectsConfig, TactileEffectsSim,
 };
-use megu_client_mesh::vanilla_block_models::{VanillaBlockModelCatalog, parse_block_state_name};
+use megu_client_mesh::vanilla_block_models::{parse_block_state_name, VanillaBlockModelCatalog};
+use megu_client_mesh::vanilla_plus_3d::ExtrudedQuad;
 use megu_client_mesh::vanilla_plus_nature::{
-    ActiveSeasonKind, CLOUD_CELL_BLOCKS, CLOUD_SCROLL_BLOCKS_PER_TICK, CloudLighting,
-    NatureAmbienceEnv, NatureAmbienceState, NatureModRegistry, SeasonAmbienceInput,
     compute_cloud_lighting, generate_layered_voxel_clouds_with_atmosphere, tick_nature_ambience,
+    ActiveSeasonKind, CloudLighting, NatureAmbienceEnv, NatureAmbienceState, NatureModRegistry,
+    SeasonAmbienceInput, CLOUD_CELL_BLOCKS, CLOUD_SCROLL_BLOCKS_PER_TICK,
 };
 use megu_client_mesh::{
-    BakedTerrainFace, BuiltSectionMesh, DIRECTION_BUCKETS, Direction, DirectionBuckets, Quad,
-    SECTION_CELLS, SectionCoord, box_in_frustum, section_index,
+    box_in_frustum, section_index, BakedTerrainFace, BuiltSectionMesh, Direction, DirectionBuckets,
+    Quad, SectionCoord, DIRECTION_BUCKETS, SECTION_CELLS,
+};
+use megu_kernel::player_physics::{
+    step_player_physics, PlayerInputState, PlayerPhysicsState, SurfaceKind,
+};
+use megu_kernel::qol_gameplay::{
+    evaluate_looking_at_hud, HarvestTool, LookingAtBlock, LookingAtEntity, LookingAtHudInfo,
+    LookingAtTarget,
+};
+use megu_kernel::raycast::{
+    raycast_blocks, raycast_entities, EntityRayHit, FluidClipMode, RayBlockShapes, RayHit,
 };
 use megu_kernel::Aabb;
 use megu_kernel::CommandDispatcher;
-use megu_kernel::player_physics::{
-    PlayerInputState, PlayerPhysicsState, SurfaceKind, step_player_physics,
-};
-use megu_kernel::qol_gameplay::{
-    HarvestTool, LookingAtBlock, LookingAtEntity, LookingAtHudInfo, LookingAtTarget,
-    evaluate_looking_at_hud,
-};
-use megu_kernel::raycast::{
-    EntityRayHit, FluidClipMode, RayBlockShapes, RayHit, raycast_blocks, raycast_entities,
-};
+use megu_proto::item_components::VerifiedComponent;
 use megu_proto::mod_wire as proto_mod_wire;
 use megu_proto::seamless_portal::SEAMLESS_PORTAL_CHANNEL;
 use megu_ui::block_inspector_hud::BlockInspectorTelemetry;
 use megu_ui::death_screen::DeathScreenState;
 use megu_ui::magic_hud::{CastBarState, CooldownSlotState, MagicHudState, StatusBadgeState};
 use megu_ui::state::{
-    CompactDebugHudData, CompactDebugHudPreset, HudCombat, HudMap, HudMapIcon, HudState, HudSubtitle,
-    UiLang, UiState, tr,
+    tr, CompactDebugHudData, CompactDebugHudPreset, HudCombat, HudMap, HudMapIcon, HudState,
+    HudSubtitle, UiLang, UiState,
 };
-use megu_ui::subtitle_hud::{DEFAULT_TTL_SECS, SubtitleArrow};
+use megu_ui::subtitle_hud::{SubtitleArrow, DEFAULT_TTL_SECS};
 
 // Re-exported so embedders and tests keep the historical
 // `live_session::{hw_adaptive_engine,sys_metrics}` paths while the crate
@@ -114,36 +114,35 @@ use megu_core::math_opt_engine::{
     DiscountedUcbAutotuner, P2QuantileEstimator, PidBudgetController,
 };
 
-use crate::SecretString;
 use crate::atmosphere::{
-    AtmosphereParams, BiomeAtmosphereBlender, CLOUD_RENDER_ALPHA, ChunkFadeTracker,
-    voxel_clouds_to_geometry_flagged,
+    voxel_clouds_to_geometry_flagged, AtmosphereParams, BiomeAtmosphereBlender, ChunkFadeTracker,
+    CLOUD_RENDER_ALPHA,
 };
 use crate::subworld_render::{
-    InstancedPartBatch, InstancedPartRecord, MAT_FLAG_CLOUD, SubWorldRenderBank,
-    SubWorldRenderEntry, SubWorldTransform, SubworldOwner, TerrainVertex, box_mesh,
-    quat_from_axis_angle,
+    box_mesh, quat_from_axis_angle, InstancedPartBatch, InstancedPartRecord, SubWorldRenderBank,
+    SubWorldRenderEntry, SubWorldTransform, SubworldOwner, TerrainVertex, MAT_FLAG_CLOUD,
 };
 use crate::subworld_sync::{
-    SUBWORLD_HELM_CHANNEL, SUBWORLD_SYNC_CHANNEL, SUBWORLD_SYNC_MAGIC, SubWorldHelmCmd,
-    decode_sync_frame, encode_helm_cmd,
+    decode_sync_frame, encode_helm_cmd, SubWorldHelmCmd, SUBWORLD_HELM_CHANNEL,
+    SUBWORLD_SYNC_CHANNEL, SUBWORLD_SYNC_MAGIC,
 };
+use crate::SecretString;
 use hw_adaptive_engine::{
-    ComputeKernelMode, ComputeStrategy, DomainKind, DomainSpecializationPlan, HostHardwareCaps,
-    KernelAutotuner, PagedSectionPool, SpeculativeChunkPrefetcher, SpeculativeState,
-    UnifiedOptimizationPlan, build_unified_optimization_plan, detect_host_hardware_caps,
-    detect_universal_hardware_profile, select_compute_strategy,
+    build_unified_optimization_plan, detect_host_hardware_caps, detect_universal_hardware_profile,
+    select_compute_strategy, ComputeKernelMode, ComputeStrategy, DomainKind,
+    DomainSpecializationPlan, HostHardwareCaps, KernelAutotuner, PagedSectionPool,
+    SpeculativeChunkPrefetcher, SpeculativeState, UnifiedOptimizationPlan,
 };
-use sys_metrics::{CpuSampler, FrameTimingStats, sample_host_metrics};
+use sys_metrics::{sample_host_metrics, CpuSampler, FrameTimingStats};
 
 use crate::crack_overlay_pass::{
-    CRACK_STAGE_MAX, CrackQuad, CrackTarget, crack_fallback_cube, crack_quads,
+    crack_fallback_cube, crack_quads, CrackQuad, CrackTarget, CRACK_STAGE_MAX,
 };
 use crate::mesh_pool::{BakedSectionMeshResult, MeshJob, MeshJobPool, MeshResult, SectionMeshLane};
 use crate::renderer::{
-    ExternalSectionMesh, FACE_CUTOUT_MIPPED, FACE_TINT_GRASS_TOP, FirstPersonUseKind,
-    FirstPersonViewmodel, GameplayScreenOverlay, GpuRenderer, external_packed_digest,
-    translucent_order_digest,
+    external_packed_digest, translucent_order_digest, ExternalSectionMesh, FirstPersonUseKind,
+    FirstPersonViewmodel, GameplayScreenOverlay, GpuRenderer, FACE_CUTOUT_MIPPED,
+    FACE_TINT_GRASS_TOP,
 };
 use crate::Camera;
 
@@ -2078,11 +2077,13 @@ fn fluid_face_sprites(
     }
     let mut faces = FaceSprites::default();
     for (direction, face) in faces.iter_mut().enumerate() {
-        *face = Some(match Direction::ALL[direction] {
-            Direction::Down | Direction::Up => still,
-            _ => flow,
-        }
-        .to_string());
+        *face = Some(
+            match Direction::ALL[direction] {
+                Direction::Down | Direction::Up => still,
+                _ => flow,
+            }
+            .to_string(),
+        );
     }
     Some(faces)
 }
@@ -2803,153 +2804,21 @@ const MAX_ENTITY_SHADOW_QUADS: usize = 8192;
 /// a radius-32 entity scans ~140k cells; real radii stay far below.
 const MAX_ENTITY_SHADOW_CELLS: usize = 4096;
 
-/// Vanilla `EntityRenderer.shadowRadius` (`gki.e`) per protocol-767 entity
-/// type id — the literal each yarn `*EntityRenderer` constructor passes to
-/// `LivingEntityRenderer`/`EntityRenderer`, resolved through
-/// `EntityRenderers.register` (e.g. `ZombieEntityRenderer` ->
-/// `ZombieBaseEntityRenderer` -> `0.5F`, `BoatEntityRenderer` sets the field
-/// to `0.8F`, `GiantEntityRenderer` passes `0.5F * 6.0F scale`). Non-living
-/// renderers never multiply by `entity.getScale()`; the baby `0.5` scale is
-/// applied by the caller only for baby-flagged rigs.
+/// Vanilla `EntityRenderer.shadowRadius` for one staged entity, from
+/// `entity_shadow_radii` in `assets/vanilla_world_facts_1211.json`.
 ///
-/// DEBT: this is renderer-constructor content that belongs in the
-/// graphics-facts extractor (`tools/vanilla_graphics_facts.py`, outside this
-/// lane's file ownership); until it lands here the table is the pinned
-/// vanilla evidence itself, indexed by the same protocol id
-/// [`EntityRigSpec::entity_type_id`] carries. Ids `>= 130` (modded entities,
-/// `GenericProxy` rigs) have no vanilla renderer and emit no shadow.
-const ENTITY_SHADOW_RADII: [f32; 130] = [
-    0.4,  // 0 allay
-    0.0,  // 1 area_effect_cloud (EmptyEntityRenderer)
-    0.4,  // 2 armadillo
-    0.0,  // 3 armor_stand
-    0.0,  // 4 arrow
-    0.5,  // 5 axolotl
-    0.25, // 6 bat
-    0.4,  // 7 bee
-    0.5,  // 8 blaze
-    0.0,  // 9 block_display
-    0.8,  // 10 boat
-    0.5,  // 11 bogged
-    0.5,  // 12 breeze
-    0.0,  // 13 breeze_wind_charge
-    0.7,  // 14 camel
-    0.4,  // 15 cat
-    0.8,  // 16 cave_spider
-    0.8,  // 17 chest_boat
-    0.7,  // 18 chest_minecart
-    0.3,  // 19 chicken
-    0.3,  // 20 cod
-    0.7,  // 21 command_block_minecart
-    0.7,  // 22 cow
-    0.5,  // 23 creeper
-    0.7,  // 24 dolphin
-    0.75, // 25 donkey
-    0.0,  // 26 dragon_fireball
-    0.5,  // 27 drowned
-    0.0,  // 28 egg
-    1.2,  // 29 elder_guardian
-    0.5,  // 30 end_crystal
-    0.5,  // 31 ender_dragon
-    0.0,  // 32 ender_pearl
-    0.5,  // 33 enderman
-    0.3,  // 34 endermite
-    0.5,  // 35 evoker
-    0.0,  // 36 evoker_fangs
-    0.0,  // 37 experience_bottle
-    0.15, // 38 experience_orb
-    0.0,  // 39 eye_of_ender
-    0.0,  // 40 falling_block
-    0.0,  // 41 firework_rocket
-    0.4,  // 42 fox
-    0.3,  // 43 frog
-    0.7,  // 44 furnace_minecart
-    1.5,  // 45 ghast
-    3.0,  // 46 giant (0.5 * 6.0 scale)
-    0.0,  // 47 glow_item_frame
-    0.7,  // 48 glow_squid
-    0.7,  // 49 goat
-    0.5,  // 50 guardian
-    0.7,  // 51 hoglin
-    0.7,  // 52 hopper_minecart
-    0.75, // 53 horse
-    0.5,  // 54 husk
-    0.5,  // 55 illusioner
-    0.0,  // 56 interaction
-    0.7,  // 57 iron_golem
-    0.15, // 58 item
-    0.0,  // 59 item_display
-    0.0,  // 60 item_frame
-    0.0,  // 61 ominous_item_spawner
-    0.0,  // 62 fireball
-    0.0,  // 63 leash_knot
-    0.0,  // 64 lightning_bolt
-    0.7,  // 65 llama
-    0.0,  // 66 llama_spit
-    0.25, // 67 magma_cube
-    0.0,  // 68 marker
-    0.7,  // 69 minecart
-    0.7,  // 70 mooshroom
-    0.75, // 71 mule
-    0.4,  // 72 ocelot
-    0.0,  // 73 painting
-    0.9,  // 74 panda
-    0.3,  // 75 parrot
-    0.75, // 76 phantom
-    0.7,  // 77 pig
-    0.5,  // 78 piglin
-    0.5,  // 79 piglin_brute
-    0.5,  // 80 pillager
-    0.9,  // 81 polar_bear
-    0.0,  // 82 potion
-    0.2,  // 83 pufferfish
-    0.3,  // 84 rabbit
-    1.1,  // 85 ravager
-    0.4,  // 86 salmon
-    0.7,  // 87 sheep
-    0.0,  // 88 shulker
-    0.0,  // 89 shulker_bullet
-    0.3,  // 90 silverfish
-    0.5,  // 91 skeleton
-    0.75, // 92 skeleton_horse
-    0.25, // 93 slime
-    0.0,  // 94 small_fireball
-    1.1,  // 95 sniffer
-    0.5,  // 96 snow_golem
-    0.0,  // 97 snowball
-    0.7,  // 98 spawner_minecart
-    0.0,  // 99 spectral_arrow
-    0.8,  // 100 spider
-    0.7,  // 101 squid
-    0.5,  // 102 stray
-    0.5,  // 103 strider
-    0.14, // 104 tadpole
-    0.0,  // 105 text_display
-    0.5,  // 106 tnt
-    0.7,  // 107 tnt_minecart
-    0.7,  // 108 trader_llama
-    0.0,  // 109 trident
-    0.15, // 110 tropical_fish
-    0.7,  // 111 turtle
-    0.3,  // 112 vex
-    0.5,  // 113 villager
-    0.5,  // 114 vindicator
-    0.5,  // 115 wandering_trader
-    0.9,  // 116 warden
-    0.0,  // 117 wind_charge
-    0.5,  // 118 witch
-    1.0,  // 119 wither
-    0.5,  // 120 wither_skeleton
-    0.0,  // 121 wither_skull
-    0.5,  // 122 wolf
-    0.7,  // 123 zoglin
-    0.5,  // 124 zombie
-    0.75, // 125 zombie_horse
-    0.5,  // 126 zombie_villager
-    0.5,  // 127 zombified_piglin
-    0.5,  // 128 player
-    0.0,  // 129 fishing_bobber
-];
+/// The artifact follows each `EntityRenderers.register` provider's constructor
+/// chain to the `EntityRenderer.shadowRadius` store it performs, with every
+/// float scaled by the arithmetic the subclass applies (`GiantEntityRenderer`
+/// stores `0.5F * 6.0F`, `BoatEntityRenderer` `0.8F`), so the answer is the
+/// field vanilla holds — never a guess. A `0.0` radius is a fact (the renderer
+/// casts no shadow); an entity the artifact does not name — modded types and
+/// `GenericProxy` rigs — has no vanilla renderer and emits no shadow, and a
+/// missing artifact is reported once by [`crate::world_facts`] rather than
+/// silently approximated here.
+fn vanilla_entity_shadow_radius(entity: &str) -> Option<f32> {
+    crate::world_facts::active()?.entity_shadow_radius(entity)
+}
 
 // ---------------------------------------------------------------------------
 // Enchantment glint (foil) predicate
@@ -4398,6 +4267,7 @@ impl LiveSession {
         };
         let (tx, incoming) = mpsc::sync_channel(1024);
         let (outgoing, rx) = mpsc::sync_channel(8);
+        let worker_client_information = client_information.clone();
         std::thread::spawn(move || {
             run_worker(
                 host,
@@ -4409,7 +4279,7 @@ impl LiveSession {
                 tx,
                 rx,
                 view_distance,
-                client_information,
+                worker_client_information,
             )
         });
         let mut session =
@@ -5790,9 +5660,7 @@ impl LiveSession {
         camera: [f64; 3],
         staged: &std::collections::HashSet<i32>,
     ) -> Vec<EntityShadowQuad> {
-        use megu_client_mesh::entity_aux_visuals::{
-            entity_shadow_cell_quad, entity_shadow_scan,
-        };
+        use megu_client_mesh::entity_aux_visuals::{entity_shadow_cell_quad, entity_shadow_scan};
         let mut out = Vec::new();
         let mut boxes: Vec<Aabb> = Vec::new();
         let ambient = crate::lightmap::dimension_ambient_light(self.dimension_kind());
@@ -5808,11 +5676,9 @@ impl LiveSession {
             {
                 continue;
             }
-            let type_index = usize::from(rig.entity_type_id);
-            if type_index >= ENTITY_SHADOW_RADII.len() {
+            let Some(base_radius) = vanilla_entity_shadow_radius(rig.name) else {
                 continue;
-            }
-            let base_radius = ENTITY_SHADOW_RADII[type_index];
+            };
             if base_radius <= 0.0 {
                 continue;
             }
@@ -5854,8 +5720,8 @@ impl LiveSession {
                         if state == 0 {
                             continue;
                         }
-                        let is_full_cube = self
-                            .entity_shadow_cell_is_full_cube(state, sx, sy - 1, sz, &mut boxes);
+                        let is_full_cube =
+                            self.entity_shadow_cell_is_full_cube(state, sx, sy - 1, sz, &mut boxes);
                         if !is_full_cube {
                             continue;
                         }
@@ -5864,8 +5730,7 @@ impl LiveSession {
                             continue;
                         }
                         let brightness = crate::lightmap::get_brightness(ambient, raw_light);
-                        if let Some(quad) =
-                            entity_shadow_cell_quad(&scan, [sx, sy, sz], brightness)
+                        if let Some(quad) = entity_shadow_cell_quad(&scan, [sx, sy, sz], brightness)
                         {
                             out.push(EntityShadowQuad {
                                 entity_id: eid,
@@ -5921,7 +5786,8 @@ impl LiveSession {
         for (eid, meta) in &self.entity_metadata {
             let fall_flying =
                 meta.pose == Some(1) || meta.flags.is_some_and(|flags| flags & 0x80 != 0);
-            let swimming = meta.pose == Some(3) || meta.flags.is_some_and(|flags| flags & 0x10 != 0);
+            let swimming =
+                meta.pose == Some(3) || meta.flags.is_some_and(|flags| flags & 0x10 != 0);
             let facts = motion.entry(*eid).or_default();
             facts.fall_fly_ticks = if fall_flying {
                 (facts.fall_fly_ticks + ticks as f32).min(10_000.0)
@@ -6704,8 +6570,8 @@ impl LiveSession {
                 || !self.nature_ambience.particles().is_empty();
             let tactile_active =
                 self.tactile_sim.config().preset.is_active() || !self.tactile_sim.is_empty();
-            let particles_active = !self.vanilla_particles.is_empty()
-                || !self.vanilla_particles.firework().is_empty();
+            let particles_active =
+                !self.vanilla_particles.is_empty() || !self.vanilla_particles.firework().is_empty();
             for _ in 0..elapsed_ticks.min(4) {
                 // Time each client sim-tick step so the Compact Debug HUD's MSPT/TPS
                 // segments get a live reading — `FrameTimingStats::push_tick`
@@ -6741,8 +6607,12 @@ impl LiveSession {
                             .into_iter()
                             .map(|aabb| {
                                 [
-                                    aabb.min[0], aabb.min[1], aabb.min[2], aabb.max[0],
-                                    aabb.max[1], aabb.max[2],
+                                    aabb.min[0],
+                                    aabb.min[1],
+                                    aabb.min[2],
+                                    aabb.max[0],
+                                    aabb.max[1],
+                                    aabb.max[2],
                                 ]
                             })
                             .collect()
@@ -7061,6 +6931,11 @@ impl LiveSession {
                 .expect("worker pool initialized above");
             if workers.try_submit(MeshJob::SectionMesh { input }) {
                 debug_assert_eq!(self.section_mesh_lane.note_submitted(coord), revision);
+                // The snapshot now owns this content epoch: lift the coord
+                // out of the inline rebuild queue so the next poll's
+                // budgeted drain cannot publish the same content first and
+                // doom the worker result to the already-published guard.
+                self.world.mesh_cache.unmark_dirty(coord);
                 self.offthread_mesh_submitted += 1;
                 submitted += 1;
             }
@@ -7363,11 +7238,7 @@ impl LiveSession {
     /// previous 20 Hz tick and this one (alpha from the physics accumulator).
     /// Every pose owner ends here, so whichever writer owned the tick is
     /// interpolated exactly once; nothing else may re-interpolate its result.
-    fn interpolated_physics_output(
-        &mut self,
-        yaw: f32,
-        pitch: f32,
-    ) -> Option<LocalPhysicsOutput> {
+    fn interpolated_physics_output(&mut self, yaw: f32, pitch: f32) -> Option<LocalPhysicsOutput> {
         const STEP: f32 = 0.05;
         let mut pose = self.pose?;
         pose.yaw = yaw;
@@ -8178,10 +8049,7 @@ impl LiveSession {
                 "megu-client item use facts: {} ({} items, jar {}...)",
                 source.path.display(),
                 facts.len(),
-                source
-                    .jar_sha1
-                    .get(..8)
-                    .unwrap_or(source.jar_sha1.as_str())
+                source.jar_sha1.get(..8).unwrap_or(source.jar_sha1.as_str())
             ),
             _ => eprintln!(
                 "megu-client item use facts: unavailable ({}); the hand draws no \
@@ -8382,11 +8250,7 @@ impl LiveSession {
     fn ride_setback_offset(&self, feet: [f64; 3]) -> Option<[f64; 3]> {
         let vehicle = self.riding_vehicle?;
         let mount = self.riding_vehicle_position()?;
-        let offset = [
-            feet[0] - mount[0],
-            feet[1] - mount[1],
-            feet[2] - mount[2],
-        ];
+        let offset = [feet[0] - mount[0], feet[1] - mount[1], feet[2] - mount[2]];
         let reach = self
             .entity_rig(vehicle)
             .map_or(4.0, |spec| f64::from(spec.height) + 1.0);
@@ -9469,8 +9333,7 @@ impl LiveSession {
                 ];
                 let min = min.map(|v| v.clamp(0.0, 1.0));
                 let max = max.map(|v| v.clamp(0.0, 1.0));
-                (min[0] < max[0] && min[1] < max[1] && min[2] < max[2])
-                    .then_some(Aabb { min, max })
+                (min[0] < max[0] && min[1] < max[1] && min[2] < max[2]).then_some(Aabb { min, max })
             })
             .collect();
         if boxes.is_empty() {
@@ -11282,7 +11145,9 @@ impl LiveSession {
             self.request_respawn();
         }
         match event {
-            PlayEvent::EntityEvent { eid, status } if Some(eid) == self.player_entity_id && (24..=28).contains(&status) => {
+            PlayEvent::EntityEvent { eid, status }
+                if Some(eid) == self.player_entity_id && (24..=28).contains(&status) =>
+            {
                 self.permission_level = (status - 24) as u8;
             }
             // `FireworkRocketEntity.handleEntityEvent((byte) 17)`
@@ -11624,8 +11489,8 @@ impl LiveSession {
             "Statistics: {} entries ({}); largest {}#{}={}",
             self.world.statistics.len(),
             parts.join(", "),
-            top.0.0,
-            top.0.1,
+            top.0 .0,
+            top.0 .1,
             top.1
         )
     }
@@ -11980,9 +11845,8 @@ impl LiveSession {
                     // `MobEffectInstance.update` merges into the live
                     // instance and keeps its `BlendState`; only a genuinely
                     // new effect starts the ramp at `factor = 0`.
-                    let (blend_factor, blend_factor_previous) = effects
-                        .get(&effect_id)
-                        .map_or((0.0, 0.0), |old| {
+                    let (blend_factor, blend_factor_previous) =
+                        effects.get(&effect_id).map_or((0.0, 0.0), |old| {
                             (old.blend_factor, old.blend_factor_previous)
                         });
                     effects.insert(
@@ -13155,7 +13019,9 @@ impl LiveSession {
                             effect.blend_factor = 1.0;
                             continue;
                         }
-                        let target = if effect.duration < 0 || effect.duration > i32::from(DARKNESS_BLEND_TICKS) {
+                        let target = if effect.duration < 0
+                            || effect.duration > i32::from(DARKNESS_BLEND_TICKS)
+                        {
                             1.0
                         } else {
                             0.0
@@ -13275,7 +13141,11 @@ impl LiveSession {
     /// camera that dips into water therefore fogs like vanilla even while the
     /// player's own eye stays dry. `aspect` is the framebuffer aspect; the
     /// offsets come from [`Camera::near_plane_offsets`].
-    pub fn camera_fluid_kind(&self, camera: &Camera, aspect: f32) -> crate::atmosphere::CameraFluid {
+    pub fn camera_fluid_kind(
+        &self,
+        camera: &Camera,
+        aspect: f32,
+    ) -> crate::atmosphere::CameraFluid {
         use crate::atmosphere::CameraFluid;
         use megu_kernel::FluidKind;
 
@@ -13531,19 +13401,18 @@ impl LiveSession {
         // One advancing stream per packet: vanilla draws from the shared
         // client `RandomSource`, so two identical packets still differ.
         let seed = self.next_particle_seed(pos);
-        self.vanilla_particles
-            .spawn_level_particle_with_sprite(
-                VanillaLevelParticleBurst {
-                    protocol_id,
-                    pos,
-                    spread,
-                    max_speed,
-                    count,
-                    seed,
-                    payload,
-                },
-                block_sprite,
-            );
+        self.vanilla_particles.spawn_level_particle_with_sprite(
+            VanillaLevelParticleBurst {
+                protocol_id,
+                pos,
+                spread,
+                max_speed,
+                count,
+                seed,
+                payload,
+            },
+            block_sprite,
+        );
         if count == 0 {
             return;
         }
@@ -14103,7 +13972,11 @@ fn encode_custom_payload_body(channel: &str, payload: &[u8]) -> Vec<u8> {
 }
 
 fn play_custom_payload_packet_id(protocol_number: i32) -> i32 {
-    if protocol_number == 777 { 0x16 } else { 0x12 }
+    if protocol_number == 777 {
+        0x16
+    } else {
+        0x12
+    }
 }
 
 /// Best-effort `data_kept` for a decoded `respawn`: the typed `PlayEvent`
@@ -16766,22 +16639,22 @@ fn use_kind_from_name(name: &str) -> FirstPersonUseKind {
 mod tests {
     use super::survival_wiring_tests::live_flat_session;
     use super::*;
-    use crate::Camera;
     use crate::renderer::{
-        FluidSurface, GpuRenderer, OFFSCREEN_FORMAT, RendererError, probe_adapters,
-        request_gpu_device, section_geometry,
+        probe_adapters, request_gpu_device, section_geometry, FluidSurface, GpuRenderer,
+        RendererError, OFFSCREEN_FORMAT,
     };
+    use crate::Camera;
     use megu_client::protocol::{
-        CHANNEL_ANIM_V1, CHANNEL_MAGIC_V1, CHANNEL_MOTION_V1, CHANNEL_SEASON_V1, CHANNEL_VFX_V1,
-        DecodedMotionPhase, EquipmentEntry,
-        SSN1_MAGIC, SSN1_VERSION, WireReader, decode_chunk_packet, decode_custom_payload_packet,
-        decode_packet_body, encode_packet, write_varint,
+        decode_chunk_packet, decode_custom_payload_packet, decode_packet_body, encode_packet,
+        write_varint, DecodedMotionPhase, EquipmentEntry, WireReader, CHANNEL_ANIM_V1,
+        CHANNEL_MAGIC_V1, CHANNEL_MOTION_V1, CHANNEL_SEASON_V1, CHANNEL_VFX_V1, SSN1_MAGIC,
+        SSN1_VERSION,
     };
-    use megu_client_mesh::RenderBackendPreference;
     use megu_client_mesh::tactile_effects::{FluidEntryBody, TactileParticleKind, TactilePreset};
     use megu_client_mesh::vanilla_plus_nature::{ActiveSeasonKind, NatureParticleKind};
     use megu_client_mesh::vfx_engine::{DynamicColoredLight, Vfx1Packet, VfxCommand};
-    use megu_kernel::skeletal_anim::{AnimationTrigger, LoopMode, encode_animation_trigger};
+    use megu_client_mesh::RenderBackendPreference;
+    use megu_kernel::skeletal_anim::{encode_animation_trigger, AnimationTrigger, LoopMode};
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
 
@@ -16916,16 +16789,16 @@ mod tests {
             )
             .expect("pink_petals bakes through the flowerbed models");
         assert!(
-            petals.iter().any(|quad| quad.texture
-                == "minecraft:block/pink_petals_stem"
-                && quad.tintindex == 1),
+            petals
+                .iter()
+                .any(|quad| quad.texture == "minecraft:block/pink_petals_stem"
+                    && quad.tintindex == 1),
             "the flowerbed stem keeps tint index 1"
         );
         assert!(
             petals
                 .iter()
-                .any(|quad| quad.texture == "minecraft:block/pink_petals"
-                    && quad.tintindex == -1),
+                .any(|quad| quad.texture == "minecraft:block/pink_petals" && quad.tintindex == -1),
             "the petals stay untinted"
         );
     }
@@ -16961,7 +16834,9 @@ mod tests {
         assert!(fluid_face_sprites("minecraft", "chocolate", &all_present).is_none());
         assert!(fluid_face_sprites("create", "water", &all_present).is_none());
         // A pack without the flow sprite falls back instead of dropping faces.
-        assert!(fluid_face_sprites("minecraft", "water", &|name| name.ends_with("still")).is_none());
+        assert!(
+            fluid_face_sprites("minecraft", "water", &|name| name.ends_with("still")).is_none()
+        );
     }
 
     fn session() -> (LiveSession, SyncSender<WorkerMessage>) {
@@ -17021,9 +16896,7 @@ mod tests {
         // Container slot 5 is the helmet. `item_name_for_id` maps the item
         // registry, so plant a carved pumpkin by name.
         let carved = (0..=u32::from(u16::MAX))
-            .find(|id| {
-                crate::recipe_ingest::item_name_for_id(*id) == "minecraft:carved_pumpkin"
-            })
+            .find(|id| crate::recipe_ingest::item_name_for_id(*id) == "minecraft:carved_pumpkin")
             .expect("the item registry must know carved_pumpkin");
         live.player_inventory.insert(
             5,
@@ -17038,7 +16911,10 @@ mod tests {
         assert!(live.hud.screen_overlay.pumpkin_blur);
         assert_eq!(live.gameplay_screen_overlay(true, false).pumpkin_alpha, 1.0);
         // Third person and the spyglass scope both suppress the blur.
-        assert_eq!(live.gameplay_screen_overlay(false, false).pumpkin_alpha, 0.0);
+        assert_eq!(
+            live.gameplay_screen_overlay(false, false).pumpkin_alpha,
+            0.0
+        );
         assert_eq!(live.gameplay_screen_overlay(true, true).pumpkin_alpha, 0.0);
     }
 
@@ -17189,8 +17065,8 @@ mod tests {
     fn block_particle_sprite_resolves_the_particle_material_and_atlas_rect() {
         use megu_client_mesh::model_baker::RawModelJson;
 
-        let stone = RawModelJson::parse(r##"{"textures":{"particle":"stone","all":"stone"}}"##)
-            .unwrap();
+        let stone =
+            RawModelJson::parse(r##"{"textures":{"particle":"stone","all":"stone"}}"##).unwrap();
         let meta = CompiledAssetMeta {
             atlas_width: 256,
             atlas_height: 128,
@@ -17248,7 +17124,11 @@ mod tests {
         let mut frames = Vec::new();
         let mut packet_frames = Vec::new();
         for frame in 0..125 {
-            let yaw = if frame < 6 { 180.0 } else { 180.0 + frame as f32 };
+            let yaw = if frame < 6 {
+                180.0
+            } else {
+                180.0 + frame as f32
+            };
             let output = live
                 .step_local_player_physics(0.016, 0.0, 1.0, false, true, false, yaw, -5.0)
                 .unwrap();
@@ -18636,11 +18516,11 @@ mod tests {
         let (mut live, _tx) = session();
         live.ingest_custom_channel_payload_for_test("mymod:sync", &[1, 2, 3]);
         assert_eq!(live.custom_payload_inbox.queued_len(), 1);
+        assert_eq!(live.custom_payload_inbox.entries()[0].channel, "mymod:sync");
         assert_eq!(
-            live.custom_payload_inbox.entries()[0].channel,
-            "mymod:sync"
+            live.custom_payload_inbox.entries()[0].payload,
+            vec![1, 2, 3]
         );
-        assert_eq!(live.custom_payload_inbox.entries()[0].payload, vec![1, 2, 3]);
         // `minecraft:register` is tracked as channel negotiation, not queued.
         live.ingest_custom_channel_payload_for_test("minecraft:register", b"mymod:sync\0");
         assert!(live.custom_payload_inbox.is_registered("mymod:sync"));
@@ -19642,7 +19522,13 @@ mod tests {
         live.sneaking = true;
         assert!(live.hands_empty());
         assert!(!live.skips_block_use());
-        live.use_item_on(LiveSession::MAIN_HAND, [10, 64, -3], 3, [0.5, 0.0, 0.5], false);
+        live.use_item_on(
+            LiveSession::MAIN_HAND,
+            [10, 64, -3],
+            3,
+            [0.5, 0.0, 0.5],
+            false,
+        );
         let sequence = live.use_item_sequence;
         assert_eq!(
             live.pending_interaction_seqs.get(&sequence),
@@ -19654,7 +19540,13 @@ mod tests {
         live.hud.hotbar[0] = Some("minecraft:stone".to_owned());
         assert!(!live.hands_empty());
         assert!(live.skips_block_use());
-        live.use_item_on(LiveSession::MAIN_HAND, [10, 64, -3], 3, [0.5, 0.0, 0.5], false);
+        live.use_item_on(
+            LiveSession::MAIN_HAND,
+            [10, 64, -3],
+            3,
+            [0.5, 0.0, 0.5],
+            false,
+        );
         let sequence = live.use_item_sequence;
         assert_eq!(
             live.pending_interaction_seqs.get(&sequence),
@@ -19665,7 +19557,13 @@ mod tests {
         // Not sneaking: the block interaction runs again.
         live.sneaking = false;
         assert!(!live.skips_block_use());
-        live.use_item_on(LiveSession::MAIN_HAND, [10, 64, -3], 3, [0.5, 0.0, 0.5], false);
+        live.use_item_on(
+            LiveSession::MAIN_HAND,
+            [10, 64, -3],
+            3,
+            [0.5, 0.0, 0.5],
+            false,
+        );
         let sequence = live.use_item_sequence;
         assert_eq!(
             live.pending_interaction_seqs.get(&sequence),
@@ -19774,11 +19672,9 @@ mod tests {
                 "dig status {status} missing"
             );
         }
-        assert!(
-            commands
+        assert!(commands
             .iter()
-                .any(|c| matches!(c, WorkerCommand::SetCarriedItem { slot: 4 }))
-        );
+            .any(|c| matches!(c, WorkerCommand::SetCarriedItem { slot: 4 })));
         for action in [0, 3] {
             assert!(commands.iter().any(|c| matches!(
                 c,
@@ -19789,21 +19685,15 @@ mod tests {
                 } if *a == action
             )));
         }
-        assert!(
-            commands
+        assert!(commands
             .iter()
-                .any(|c| matches!(c, WorkerCommand::UseItem { .. }))
-        );
-        assert!(
-            commands
+            .any(|c| matches!(c, WorkerCommand::UseItem { .. })));
+        assert!(commands
             .iter()
-                .any(|c| matches!(c, WorkerCommand::UseItemOn { .. }))
-        );
-        assert!(
-            commands
+            .any(|c| matches!(c, WorkerCommand::UseItemOn { .. })));
+        assert!(commands
             .iter()
-                .any(|c| matches!(c, WorkerCommand::Swing { hand: 0 }))
-        );
+            .any(|c| matches!(c, WorkerCommand::Swing { hand: 0 })));
 
         // Movement carries the sneak bit through to `player_input`.
         live.send_movement(PlayerMovement {
@@ -20128,13 +20018,12 @@ mod tests {
             vz: 0.0,
         }))
         .unwrap();
-        assert!(
-            live.world
+        assert!(live
+            .world
             .animations
             .evaluate_entity_pose(10)
             .unwrap()
-                .is_some()
-        );
+            .is_some());
         // An entity with no registered CEM model stays unbound.
         live.apply_event(ClientPlayEvent::Play(PlayEvent::AddEntity {
             eid: 11,
@@ -20152,13 +20041,12 @@ mod tests {
             vz: 0.0,
         }))
         .unwrap();
-        assert!(
-            live.world
+        assert!(live
+            .world
             .animations
             .evaluate_entity_pose(11)
             .unwrap()
-                .is_none()
-        );
+            .is_none());
     }
 
     #[test]
@@ -20281,10 +20169,9 @@ mod tests {
         // nor physics prediction advance.
         live.send_movement(move_cmd([1.0, 64.0, 3.0]));
         assert!(rx.try_recv().is_err(), "dead player must not move");
-        assert!(
-            live.predict_movement(0.0, 1.0, false, false, false, 0.0, 0.0)
-                .is_none()
-        );
+        assert!(live
+            .predict_movement(0.0, 1.0, false, false, false, 0.0, 0.0)
+            .is_none());
 
         // The kill packet enriches the snapshot with the death message.
         live.apply_event(ClientPlayEvent::Play(PlayEvent::PlayerCombatKill {
@@ -20654,8 +20541,7 @@ mod tests {
             allow_server_listings: false,
         };
         // Protocol 767 has no `split_particle_status` tail.
-        let payload =
-            encode_client_information(12, &options, megu_proto::ProtocolVersion::V1_21_1);
+        let payload = encode_client_information(12, &options, megu_proto::ProtocolVersion::V1_21_1);
         let mut expected = vec![0x05];
         expected.extend_from_slice(b"ja_jp");
         expected.extend_from_slice(&[12, 0x02, 0x00, 0x41, 0x00, 0x00, 0x00]);
@@ -20806,10 +20692,9 @@ mod tests {
         let ring = live.prefetch_boost_map();
         assert_eq!(ring.len(), 8);
         let base = ((100.0f64 / 16.0).floor() as i32, 0);
-        assert!(
-            ring.keys()
-                .all(|&(cx, cz)| { (cx - base.0).abs().max((cz - base.1).abs()) == 1 })
-        );
+        assert!(ring
+            .keys()
+            .all(|&(cx, cz)| { (cx - base.0).abs().max((cz - base.1).abs()) == 1 }));
         assert!(ring.keys().any(|&(cx, _)| cx < base.0));
         assert!(ring.keys().any(|&(cx, _)| cx > base.0));
         assert!(ring.keys().any(|&(_, cz)| cz < base.1));
@@ -21383,10 +21268,9 @@ mod tests {
         assert!(live.vanilla_particles.is_empty());
         // The world decoder rejects a negative palette id before the render
         // half ever sees it.
-        assert!(
-            live.apply_event(level_particles(-1, 8, [0.0, 64.0, 0.0]))
-                .is_err()
-        );
+        assert!(live
+            .apply_event(level_particles(-1, 8, [0.0, 64.0, 0.0]))
+            .is_err());
         // Vanilla spawns nothing for a negative count either.
         live.apply_event(level_particles(31, -3, [0.0, 64.0, 0.0]))
             .unwrap();
@@ -22259,11 +22143,8 @@ mod tests {
         {
             use megu_client::world::StoredSection;
             let floor = StoredSection {
-                palette: megu_kernel::PalettedSection::new_single_bounded(
-                    floor_state,
-                    state_count,
-                )
-                .unwrap(),
+                palette: megu_kernel::PalettedSection::new_single_bounded(floor_state, state_count)
+                    .unwrap(),
                 block_light: [0xff; megu_client_mesh::LIGHT_BYTES],
                 sky_light: [0x00; megu_client_mesh::LIGHT_BYTES],
                 biomes: [0; 64],
@@ -22300,9 +22181,9 @@ mod tests {
         }
         // The centre cell under the entity is the darkest; a radius-0.5
         // kernel never reaches the (2,*,*) column.
-        assert!(quads.iter().any(|quad| {
-            quad.quad.positions[0][0] == 0.0 && quad.quad.positions[0][2] == 0.0
-        }));
+        assert!(quads
+            .iter()
+            .any(|quad| { quad.quad.positions[0][0] == 0.0 && quad.quad.positions[0][2] == 0.0 }));
 
         // Render-gate drop: an unstaged entity leaves no shadow behind.
         assert!(live
@@ -22359,7 +22240,10 @@ mod tests {
             live.tick_gameplay_frame(0.05);
         }
         let (_, _, blend) = live.fog_mob_effect_state();
-        assert!((blend - 1.0).abs() < 1e-3, "sustained darkness reads 1.0: {blend}");
+        assert!(
+            (blend - 1.0).abs() < 1e-3,
+            "sustained darkness reads 1.0: {blend}"
+        );
         // Drain past expiry: the last-22-tick window chases the factor to 0
         // and the retained-out effect leaves the neutral blend.
         for _ in 0..400 {
@@ -22406,19 +22290,20 @@ mod tests {
         // Mid-tick the lerp moves toward the current factor.
         live.status_effect_accumulator = 0.025;
         let (_, _, blend) = live.fog_mob_effect_state();
-        assert!((blend - 0.375).abs() < 1e-6, "partialTick 0.5 lerp: {blend}");
+        assert!(
+            (blend - 0.375).abs() < 1e-6,
+            "partialTick 0.5 lerp: {blend}"
+        );
     }
 
     #[test]
     fn the_foil_predicate_follows_the_bytecode() {
         let enchanted = {
             let mut stack = stack(item_id("minecraft:diamond_sword"));
-            stack
-                .added
-                .push(megu_client::protocol::ItemComponentPatch {
-                    type_id: 9, // minecraft:enchantments
-                    data: vec![1, 0x1d, 0x05, 0x00],
-                });
+            stack.added.push(megu_client::protocol::ItemComponentPatch {
+                type_id: 9, // minecraft:enchantments
+                data: vec![1, 0x1d, 0x05, 0x00],
+            });
             stack
         };
         let plain = stack(item_id("minecraft:diamond_sword"));
@@ -22451,11 +22336,10 @@ mod tests {
         // `minecraft:stored_enchantments` (23) is the enchanted book's
         // prototype-override proxy, never a glint for a plain stack.
         let mut book = stack(item_id("minecraft:enchanted_book"));
-        book.added
-            .push(megu_client::protocol::ItemComponentPatch {
-                type_id: 23,
-                data: vec![1, 0x1d, 0x05, 0x00],
-            });
+        book.added.push(megu_client::protocol::ItemComponentPatch {
+            type_id: 23,
+            data: vec![1, 0x1d, 0x05, 0x00],
+        });
         assert!(item_stack_has_foil(&book));
         let mut blank_book = stack(item_id("minecraft:enchanted_book"));
         blank_book
@@ -22474,12 +22358,10 @@ mod tests {
     fn dyed_tint_reads_the_component_and_fails_closed() {
         let mut stack = stack(item_id("minecraft:leather_chestplate"));
         assert_eq!(item_stack_dyed_tint(&stack), None);
-        stack
-            .added
-            .push(megu_client::protocol::ItemComponentPatch {
-                type_id: 24, // minecraft:dyed_color: rgb + show_in_tooltip
-                data: vec![0x00, 0x40, 0x80, 0xc0, 0x01],
-            });
+        stack.added.push(megu_client::protocol::ItemComponentPatch {
+            type_id: 24, // minecraft:dyed_color: rgb + show_in_tooltip
+            data: vec![0x00, 0x40, 0x80, 0xc0, 0x01],
+        });
         let tint = item_stack_dyed_tint(&stack).unwrap();
         assert!((tint[0] - 64.0 / 255.0).abs() < 1e-6);
         assert!((tint[1] - 128.0 / 255.0).abs() < 1e-6);
@@ -22688,11 +22570,9 @@ mod cloud_deck_tests {
     #[test]
     fn cloud_subworlds_clean_up_on_disable_or_dimension_swap() {
         let mut live = hybrid_session();
-        assert!(
-            CLOUD_DECK_IDS
+        assert!(CLOUD_DECK_IDS
             .iter()
-                .all(|&id| live.subworlds.get(id).is_some())
-        );
+            .all(|&id| live.subworlds.get(id).is_some()));
 
         // Clouds: Off removes all three decks at once.
         live.cloud_deck_mode = CloudDeckMode::Off;
@@ -23285,10 +23165,7 @@ mod ride_pose_owner_tests {
         // The seat transition is published to the network half exactly once:
         // from here the worker sends `move_player_rot`, never a position.
         assert!(
-            matches!(
-                rx.try_recv(),
-                Ok(WorkerCommand::RideSeat { seated: true })
-            ),
+            matches!(rx.try_recv(), Ok(WorkerCommand::RideSeat { seated: true })),
             "taking a seat must retarget the movement packet"
         );
 
@@ -23307,8 +23184,7 @@ mod ride_pose_owner_tests {
             "held movement input must not walk the camera off the seat"
         );
         assert_eq!(
-            live.physics_state.vel,
-            [0.0; 3],
+            live.physics_state.vel, [0.0; 3],
             "`Entity.rideTick` zeroes a passenger's delta movement every tick"
         );
         assert_eq!(
@@ -23359,7 +23235,10 @@ mod ride_pose_owner_tests {
             teleport_id: 7,
         })))
         .expect("player position packet");
-        assert_eq!(live.ride_setbacks, 1, "a correction while riding is counted");
+        assert_eq!(
+            live.ride_setbacks, 1,
+            "a correction while riding is counted"
+        );
         assert_eq!(
             live.pose.expect("pose").feet,
             [4.5, 64.0, 0.5],

@@ -612,9 +612,16 @@ impl<M> ContentHashMeshCache<M> {
     /// Shared mesh for `fp` without building, `None` on a miss. Unlike
     /// [`get_or_build`](Self::get_or_build) this never runs a builder, so
     /// callers can keep the expensive build outside a lock and publish the
-    /// result afterwards.
+    /// result afterwards. The lookup still feeds the hit/miss counters —
+    /// the counters observability contract counts every lookup, and a
+    /// counter that never moved hid the mesh-pool dedupe lane's behaviour.
     #[must_use]
-    pub fn get(&self, fp: SectionContentFingerprint) -> Option<Arc<M>> {
+    pub fn get(&mut self, fp: SectionContentFingerprint) -> Option<Arc<M>> {
+        if self.entries.contains_key(&fp) {
+            self.hits = self.hits.saturating_add(1);
+        } else {
+            self.misses = self.misses.saturating_add(1);
+        }
         self.entries.get(&fp).map(|(mesh, _)| Arc::clone(mesh))
     }
 

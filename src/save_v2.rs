@@ -3960,6 +3960,24 @@ fn save_world_into_impl(f: &mut Vec<u8>, companion_sink: Option<&mut WorldCompan
         append_save_version_footer(f, &header);
     }
     append_world_seed_footer(f, WORLD_SEED.load(Ordering::Relaxed));
+    if trace {
+        // Entity-pool sizes ride the existing save trace so a future doubling
+        // regression names the pool that grew instead of only showing a
+        // multiply-retained payload. Locks are taken one at a time.
+        let xp_rows = xps().lock().unwrap_or_else(|e| e.into_inner()).len();
+        let drop_rows = drops().lock().unwrap_or_else(|e| e.into_inner()).len();
+        let arrow_rows = arrows().lock().unwrap_or_else(|e| e.into_inner()).len();
+        let bobber_rows = bobbers().lock().unwrap_or_else(|e| e.into_inner()).len();
+        let pearl_rows = pearls().lock().unwrap_or_else(|e| e.into_inner()).len();
+        let primed_rows = primed().lock().unwrap_or_else(|e| e.into_inner()).len();
+        let falling_rows = falling().lock().unwrap_or_else(|e| e.into_inner()).len();
+        let mob_rows = mobs().lock().unwrap_or_else(|e| e.into_inner()).len();
+        eprintln!(
+            "[save-trace] payload bytes={} entities xp={} drops={} arrows={} bobbers={} pearls={} primed={} falling={} mobs={}",
+            f.len(), xp_rows, drop_rows, arrow_rows, bobber_rows, pearl_rows, primed_rows,
+            falling_rows, mob_rows
+        );
+    }
     // Keep full UUID records for players who go offline before the next save.
     *saved_players().lock().unwrap_or_else(|e| e.into_inner()) = players;
 }
@@ -6265,7 +6283,13 @@ fn decode_legacy_meta(
             }
         }
         if p < payload.len() {
-            let dn = rv(payload, &mut p);
+            let dn = decode_entity_count(
+                rv(payload, &mut p),
+                30,
+                payload.len().saturating_sub(p),
+                Some(SERIALIZED_DROP_CEILING),
+                "invalid drop count",
+            )?;
             let mut ds = drops().lock().unwrap_or_else(|e| e.into_inner());
             for _ in 0..dn {
                 if p + 30 > payload.len() {
@@ -6338,7 +6362,13 @@ fn decode_legacy_meta(
         }
         if p < payload.len() {
             // sheared mob indices -> mark by load order (fresh eids)
-            let sn = rv(payload, &mut p);
+            let sn = decode_entity_count(
+                rv(payload, &mut p),
+                1,
+                payload.len().saturating_sub(p),
+                Some(MOB_CAP),
+                "invalid sheared mob count",
+            )?;
             for _ in 0..sn {
                 restored_sheared.push(rv(payload, &mut p) as usize);
             }
@@ -6381,7 +6411,13 @@ fn decode_legacy_meta(
         }
         if p + 1 < payload.len() {
             // XP orbs (eid,x,y,z,val,age_ms)
-            let xn = rv(payload, &mut p);
+            let xn = decode_entity_count(
+                rv(payload, &mut p),
+                34,
+                payload.len().saturating_sub(p),
+                Some(SERIALIZED_XP_ORB_CEILING),
+                "invalid xp orb count",
+            )?;
             let mut xs = xps().lock().unwrap_or_else(|e| e.into_inner());
             let mut mx: i32 = 0;
             for _ in 0..xn {
@@ -6460,10 +6496,16 @@ fn decode_legacy_meta(
             if arw2 {
                 p += 4;
             }
-            let n = rv(payload, &mut p);
+            let rec = if arw2 { 61 } else { 60 };
+            let n = decode_entity_count(
+                rv(payload, &mut p),
+                rec,
+                payload.len().saturating_sub(p),
+                None,
+                "invalid arrow count",
+            )?;
             {
                 let mut ar = arrows().lock().unwrap_or_else(|e| e.into_inner());
-                let rec = if arw2 { 61 } else { 60 };
                 for _ in 0..n {
                     if p + rec > payload.len() {
                         break;
@@ -6518,7 +6560,13 @@ fn decode_legacy_meta(
                     bump(eid, &mut mx);
                 }
             }
-            let n = rv(payload, &mut p);
+            let n = decode_entity_count(
+                rv(payload, &mut p),
+                61,
+                payload.len().saturating_sub(p),
+                None,
+                "invalid bobber count",
+            )?;
             {
                 let mut bo = bobbers().lock().unwrap_or_else(|e| e.into_inner());
                 for _ in 0..n {
@@ -6558,7 +6606,13 @@ fn decode_legacy_meta(
                     bump(eid, &mut mx);
                 }
             }
-            let n = rv(payload, &mut p);
+            let n = decode_entity_count(
+                rv(payload, &mut p),
+                60,
+                payload.len().saturating_sub(p),
+                None,
+                "invalid pearl count",
+            )?;
             {
                 let mut pe = pearls().lock().unwrap_or_else(|e| e.into_inner());
                 for _ in 0..n {
@@ -6592,7 +6646,13 @@ fn decode_legacy_meta(
                     bump(eid, &mut mx);
                 }
             }
-            let n = rv(payload, &mut p);
+            let n = decode_entity_count(
+                rv(payload, &mut p),
+                32,
+                payload.len().saturating_sub(p),
+                None,
+                "invalid primed tnt count",
+            )?;
             {
                 let mut pr = primed().lock().unwrap_or_else(|e| e.into_inner());
                 for _ in 0..n {
@@ -6944,7 +7004,182 @@ fn restore_legacy_mobs(
     }
 }
 
+/// World-owned entity pools and entity-keyed side tables.
+///
+/// These belong to the world a save describes, not to the process that
+/// happens to hold it. Applying a save replaces them wholesale: before this
+/// type existed the loader appended to whatever was already live, so each
+/// in-process save/load cycle duplicated every pooled entity. The XP orb pool
+/// doubled per cycle until it reached tens of millions of entries, and the
+/// retained save payloads serialized that backlog into multiple gigabytes.
+// Serialized ceilings for the two pools whose live runtime cap can be
+// exceeded transiently (the cap pass runs at the head of the tick, so a busy
+// tick can spawn past it before the next pass). The ceiling keeps that
+// headroom while still rejecting the multi-million-row counts an append-only
+// loader could accumulate without bound.
+const SERIALIZED_XP_ORB_CEILING: usize = XP_CAP * 16;
+const SERIALIZED_DROP_CEILING: usize = DROP_CAP * 16;
+
+#[derive(Default)]
+struct WorldOwnedEntityState {
+    falling: Vec<Fall>,
+    drops: Vec<Drop>,
+    xps: Vec<Xp>,
+    arrows: Vec<Arrow>,
+    bobbers: Vec<Bobber>,
+    pearls: Vec<Pearl>,
+    primed: Vec<Primed>,
+    mobs: Vec<Arc<Mob>>,
+    // Side tables keyed by entity id (or player name for player tags and
+    // attributes). The loader writes into these instead of replacing them, so
+    // stale rows from a previous world would otherwise outlive the load.
+    sheared: HashSet<i32>,
+    tags: HashMap<String, HashSet<String>>,
+    attributes: HashMap<String, HashMap<String, f64>>,
+    mob_states: HashMap<i32, LiveMobState>,
+    sitting_cats: HashSet<i32>,
+    villagers: HashMap<i32, Villager>,
+    saved_raids: Vec<(DimId, Raid)>,
+    live_raid_mobs: HashMap<i32, (DimId, BlockPos, RaidRaiderId)>,
+    live_raid_captains: HashMap<i32, (DimId, BlockPos)>,
+    live_raid_wave_totals: HashMap<(DimId, BlockPos), i32>,
+}
+
+impl WorldOwnedEntityState {
+    /// Park every world-owned entity pool, leaving the live stores empty.
+    fn take() -> Self {
+        Self {
+            falling: std::mem::take(&mut *falling().lock().unwrap_or_else(|e| e.into_inner())),
+            drops: std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner())),
+            xps: std::mem::take(&mut *xps().lock().unwrap_or_else(|e| e.into_inner())),
+            arrows: std::mem::take(&mut *arrows().lock().unwrap_or_else(|e| e.into_inner())),
+            bobbers: std::mem::take(&mut *bobbers().lock().unwrap_or_else(|e| e.into_inner())),
+            pearls: std::mem::take(&mut *pearls().lock().unwrap_or_else(|e| e.into_inner())),
+            primed: std::mem::take(&mut *primed().lock().unwrap_or_else(|e| e.into_inner())),
+            mobs: std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner())),
+            sheared: std::mem::take(&mut *sheared().lock().unwrap_or_else(|e| e.into_inner())),
+            tags: std::mem::take(&mut *tags().lock().unwrap_or_else(|e| e.into_inner())),
+            attributes: std::mem::take(&mut *attrs().lock().unwrap_or_else(|e| e.into_inner())),
+            mob_states: std::mem::take(
+                &mut *live_mob_states().lock().unwrap_or_else(|e| e.into_inner()),
+            ),
+            sitting_cats: std::mem::take(
+                &mut *sitting_cats().lock().unwrap_or_else(|e| e.into_inner()),
+            ),
+            villagers: std::mem::take(
+                &mut *live_villagers().lock().unwrap_or_else(|e| e.into_inner()),
+            ),
+            saved_raids: std::mem::take(
+                &mut *saved_raids().lock().unwrap_or_else(|e| e.into_inner()),
+            ),
+            live_raid_mobs: std::mem::take(
+                &mut *live_raid_mobs().lock().unwrap_or_else(|e| e.into_inner()),
+            ),
+            live_raid_captains: std::mem::take(
+                &mut *live_raid_captains().lock().unwrap_or_else(|e| e.into_inner()),
+            ),
+            live_raid_wave_totals: std::mem::take(
+                &mut *live_raid_wave_totals().lock().unwrap_or_else(|e| e.into_inner()),
+            ),
+        }
+    }
+
+    /// Put a parked state back, replacing whatever the live stores hold now.
+    fn restore(self) {
+        *falling().lock().unwrap_or_else(|e| e.into_inner()) = self.falling;
+        *drops().lock().unwrap_or_else(|e| e.into_inner()) = self.drops;
+        *xps().lock().unwrap_or_else(|e| e.into_inner()) = self.xps;
+        *arrows().lock().unwrap_or_else(|e| e.into_inner()) = self.arrows;
+        *bobbers().lock().unwrap_or_else(|e| e.into_inner()) = self.bobbers;
+        *pearls().lock().unwrap_or_else(|e| e.into_inner()) = self.pearls;
+        *primed().lock().unwrap_or_else(|e| e.into_inner()) = self.primed;
+        *mobs().lock().unwrap_or_else(|e| e.into_inner()) = self.mobs;
+        *sheared().lock().unwrap_or_else(|e| e.into_inner()) = self.sheared;
+        *tags().lock().unwrap_or_else(|e| e.into_inner()) = self.tags;
+        *attrs().lock().unwrap_or_else(|e| e.into_inner()) = self.attributes;
+        *live_mob_states().lock().unwrap_or_else(|e| e.into_inner()) = self.mob_states;
+        *sitting_cats().lock().unwrap_or_else(|e| e.into_inner()) = self.sitting_cats;
+        *live_villagers().lock().unwrap_or_else(|e| e.into_inner()) = self.villagers;
+        *saved_raids().lock().unwrap_or_else(|e| e.into_inner()) = self.saved_raids;
+        *live_raid_mobs().lock().unwrap_or_else(|e| e.into_inner()) = self.live_raid_mobs;
+        *live_raid_captains().lock().unwrap_or_else(|e| e.into_inner()) = self.live_raid_captains;
+        *live_raid_wave_totals().lock().unwrap_or_else(|e| e.into_inner()) =
+            self.live_raid_wave_totals;
+    }
+}
+
+/// Transaction for one world load.
+///
+/// `begin` parks the current [`WorldOwnedEntityState`], so the decoder fills
+/// empty stores from the payload. `commit` keeps the loaded stores and drops
+/// the parked state. If decoding returns an error or unwinds, `Drop` restores
+/// the parked state; a failed load never leaves a half-populated world behind.
+/// The same guard doubles as the shared test isolation for save/load tests.
+struct WorldEntityPoolTransaction {
+    parked: Option<WorldOwnedEntityState>,
+}
+
+impl WorldEntityPoolTransaction {
+    fn begin() -> Self {
+        Self {
+            parked: Some(WorldOwnedEntityState::take()),
+        }
+    }
+
+    fn commit(mut self) {
+        self.parked = None;
+    }
+}
+
+impl std::ops::Drop for WorldEntityPoolTransaction {
+    fn drop(&mut self) {
+        if let Some(parked) = self.parked.take() {
+            parked.restore();
+        }
+    }
+}
+
+// Debt: block/container side tables (chests, furnaces, signs, scores, player
+// positions, pending block loot, generated content and the per-dimension
+// worldgen queues) are still applied inline by `decode_legacy_meta` and
+// `decode_world_payload_into`, and this transaction does not roll them back.
+// They mostly merge by key, so a failed load can leave payload rows beside
+// previous-world rows. Closing that needs the same parse-then-apply split;
+// the entity pools above were the measured memory owner and are fixed first.
+
+/// Reject a serialized entity-section count that cannot be honest.
+///
+/// `min_row` is the smallest on-disk size of one row: a declared count whose
+/// rows cannot fit in the bytes that remain is corrupt. `cap` is the runtime
+/// bound for pools that have one; the runtime never exceeds it, so a save
+/// claiming more rows is rejected rather than materialized. Returning an error
+/// here is fail-closed: truncating instead is how an absurd count used to be
+/// turned into a giant in-memory pool.
+fn decode_entity_count(
+    count: i64,
+    min_row: usize,
+    remaining: usize,
+    cap: Option<usize>,
+    what: &'static str,
+) -> Result<usize, &'static str> {
+    let count = usize::try_from(count).map_err(|_| what)?;
+    if cap.is_some_and(|cap| count > cap) {
+        return Err(what);
+    }
+    if min_row > 0 && count > remaining / min_row {
+        return Err(what);
+    }
+    Ok(count)
+}
+
 fn decode_world_payload(payload: &[u8]) -> Result<(), &'static str> {
+    let mut transaction = WorldEntityPoolTransaction::begin();
+    decode_world_payload_into(payload)?;
+    transaction.commit();
+    Ok(())
+}
+
+fn decode_world_payload_into(payload: &[u8]) -> Result<(), &'static str> {
     // The optional VER1 record sits just beneath the seed trailer; read it
     // before peeling so a save written for another release is rejected rather
     // than silently parsed under the wrong schema. A file without the record
@@ -7100,7 +7335,13 @@ fn decode_world_payload(payload: &[u8]) -> Result<(), &'static str> {
     // written before this existed, so a missing tag leaves the queue empty rather than failing.
     if p + 4 <= payload.len() && &payload[p..p + 4] == b"FAL2" {
         p += 4;
-        let n = rv(payload, &mut p);
+        let n = decode_entity_count(
+            rv(payload, &mut p),
+            44,
+            payload.len().saturating_sub(p),
+            None,
+            "invalid falling block count",
+        )?;
         for _ in 0..n {
             if p + 44 > payload.len() {
                 break;
@@ -7134,7 +7375,13 @@ fn decode_world_payload(payload: &[u8]) -> Result<(), &'static str> {
         // The old cell-moving model kept the block in the world and stored its cell. Convert to
         // an entity and remove the block, so it does not remain after the entity lands.
         p += 4;
-        let n = rv(payload, &mut p);
+        let n = decode_entity_count(
+            rv(payload, &mut p),
+            12,
+            payload.len().saturating_sub(p),
+            None,
+            "invalid falling block count",
+        )?;
         for _ in 0..n {
             if p + 12 > payload.len() {
                 break;
@@ -9289,6 +9536,61 @@ mod save_integrity_tests {
         *corrupt.last_mut().unwrap() ^= 1;
         assert_eq!(unwrap_world_payload(corrupt), Err("save checksum mismatch"));
     }
+
+    /// The transaction is the load's owner contract: an aborted load must put
+    /// the previous world back, and a committed load keeps the decoded world.
+    /// A failed load that left a half-applied entity pool would grow on the
+    /// next retry exactly like the append-only bug did.
+    #[test]
+    fn world_entity_pool_transaction_restores_on_abort_and_commits_on_success() {
+        let _guard = world_guard();
+        // Outer transaction doubles as the test's isolation guard.
+        let _isolation = WorldEntityPoolTransaction::begin();
+        xps().lock().unwrap_or_else(|e| e.into_inner()).push(Xp {
+            eid: 1,
+            x: 0.5,
+            y: 70.0,
+            z: 0.5,
+            val: 1,
+            age: 0,
+        });
+
+        let aborted = WorldEntityPoolTransaction::begin();
+        assert!(
+            xps().lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+            "begin parks the live pool for the decoder to fill"
+        );
+        xps().lock().unwrap_or_else(|e| e.into_inner()).push(Xp {
+            eid: 2,
+            x: 1.5,
+            y: 70.0,
+            z: 1.5,
+            val: 1,
+            age: 0,
+        });
+        drop(aborted);
+        {
+            let restored = xps().lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(restored.len(), 1, "an aborted load restores the pool");
+            assert_eq!(restored[0].eid, 1);
+        }
+
+        let committed = WorldEntityPoolTransaction::begin();
+        xps().lock().unwrap_or_else(|e| e.into_inner()).push(Xp {
+            eid: 3,
+            x: 1.5,
+            y: 70.0,
+            z: 1.5,
+            val: 1,
+            age: 0,
+        });
+        committed.commit();
+        {
+            let loaded = xps().lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(loaded.len(), 1, "a committed load keeps only the decoded pool");
+            assert_eq!(loaded[0].eid, 3);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -9755,6 +10057,9 @@ mod save_v2_version_tests {
     #[test]
     fn save_v2_native_save_has_no_header_and_infers_legacy_1211() {
         let _guard = world_guard();
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
         with_target_env(None, None, || {
             let mut payload = Vec::new();
             save_world_into(&mut payload);

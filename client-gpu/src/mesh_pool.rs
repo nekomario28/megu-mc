@@ -145,7 +145,10 @@ struct WorkerMeshEntry {
 /// under the cache lock.
 type WorkerMeshDedupe = Arc<Mutex<ContentHashMeshCache<WorkerMeshEntry>>>;
 
-fn worker_mesh_fingerprint(input: &SectionMeshInput, epoch: Option<u64>) -> SectionContentFingerprint {
+fn worker_mesh_fingerprint(
+    input: &SectionMeshInput,
+    epoch: Option<u64>,
+) -> SectionContentFingerprint {
     match epoch {
         Some(epoch) => section_mesh_input_fingerprint_with_key(
             input,
@@ -461,7 +464,7 @@ fn execute(
             // the occluder pass all skip. The catalog epoch inside the key
             // invalidates every entry the moment the baked configuration
             // changes.
-            if let Ok(dedupe) = mesh_dedupe.lock() {
+            if let Ok(mut dedupe) = mesh_dedupe.lock() {
                 if let Some(entry) = dedupe.get(fp) {
                     let mut built = entry.built.clone();
                     built.coord = input.coord;
@@ -875,9 +878,7 @@ fn extract_splat_quads(sections: &mut Vec<HiZSplatSection>, scratch: &mut HiZScr
                     );
                 }
             }
-            None => {
-                extract_quad_range(&section.positions, 0, quad_total, &mut scratch.quads)
-            }
+            None => extract_quad_range(&section.positions, 0, quad_total, &mut scratch.quads),
         }
         if scratch.quads.len() > first {
             scratch.spans.push(SplatSpan {
@@ -1052,9 +1053,9 @@ mod tests {
                         );
                     }
                 }
-                None => legacy_splat_quad_range(
-                    &mut depth, width, height, &rows, entry, 0, quad_total,
-                ),
+                None => {
+                    legacy_splat_quad_range(&mut depth, width, height, &rows, entry, 0, quad_total)
+                }
             }
         }
         depth
@@ -1097,14 +1098,10 @@ mod tests {
             let ly = (vertex.position >> 10) as f32 / 1024.0;
             let world = [origin[0] + lx, origin[1] + ly, origin[2] + lz];
             let clip = [
-                rows[0][0] * world[0] + rows[0][1] * world[1] + rows[0][2] * world[2]
-                    + rows[0][3],
-                rows[1][0] * world[0] + rows[1][1] * world[1] + rows[1][2] * world[2]
-                    + rows[1][3],
-                rows[2][0] * world[0] + rows[2][1] * world[1] + rows[2][2] * world[2]
-                    + rows[2][3],
-                rows[3][0] * world[0] + rows[3][1] * world[1] + rows[3][2] * world[2]
-                    + rows[3][3],
+                rows[0][0] * world[0] + rows[0][1] * world[1] + rows[0][2] * world[2] + rows[0][3],
+                rows[1][0] * world[0] + rows[1][1] * world[1] + rows[1][2] * world[2] + rows[1][3],
+                rows[2][0] * world[0] + rows[2][1] * world[1] + rows[2][2] * world[2] + rows[2][3],
+                rows[3][0] * world[0] + rows[3][1] * world[1] + rows[3][2] * world[2] + rows[3][3],
             ];
             let w = clip[3];
             if !w.is_finite() || w <= 0.0 {
@@ -1338,7 +1335,12 @@ mod tests {
                     (1 + rng.below(127)) as u8,
                 ),
             };
-            entries.push(SceneEntry { origin, quads, buckets, draw_mask });
+            entries.push(SceneEntry {
+                origin,
+                quads,
+                buckets,
+                draw_mask,
+            });
         }
         // Empty section: contributes no span on either path.
         entries.push(SceneEntry {
@@ -1394,8 +1396,8 @@ mod tests {
                 .map(|e| make_section(e.origin, &e.quads, e.buckets, e.draw_mask))
                 .collect();
             let mut scratch = HiZScratch::default();
-            let pyramid = build_hiz_pyramid(vp, &mut sections, &mut scratch)
-                .expect("pyramid builds");
+            let pyramid =
+                build_hiz_pyramid(vp, &mut sections, &mut scratch).expect("pyramid builds");
             assert_eq!(
                 scratch.depth, legacy,
                 "case {case}: compact splat grid diverged from legacy"
@@ -1471,9 +1473,9 @@ mod tests {
     fn masked_buckets_and_translucent_quads_never_splat() {
         let vp = test_view_proj(1.0, 0.5);
         let quads = [
-            xy_quad(0.0, 0.0, 16.0, 16.0, 8.0, OPAQUE),       // bucket 0 (masked)
-            xy_quad(0.0, 0.0, 16.0, 16.0, 9.0, TRANSLUCENT),  // translucent
-            xy_quad(0.0, 0.0, 16.0, 16.0, 10.0, WATER),       // water
+            xy_quad(0.0, 0.0, 16.0, 16.0, 8.0, OPAQUE), // bucket 0 (masked)
+            xy_quad(0.0, 0.0, 16.0, 16.0, 9.0, TRANSLUCENT), // translucent
+            xy_quad(0.0, 0.0, 16.0, 16.0, 10.0, WATER), // water
         ];
         let mut sections = vec![make_section(
             [-8.0, -8.0, 8.0],
@@ -1545,7 +1547,10 @@ mod tests {
             if let Some(result) = out {
                 return result;
             }
-            assert!(std::time::Instant::now() < deadline, "pool result timed out");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pool result timed out"
+            );
             // Sleep, not yield: under the full test harness many tests
             // wait on their own pools at once — busy-yielding waiters can
             // starve the single worker thread past the deadline.
@@ -1576,7 +1581,8 @@ mod tests {
             view_proj,
             pyramid,
             sections,
-        } = next_result(&pool) else {
+        } = next_result(&pool)
+        else {
             panic!("expected HiZDepth result");
         };
         assert_eq!(view_proj, vp);
@@ -1705,10 +1711,8 @@ mod tests {
             xy_quad(0.0, 0.0, 1.0, 1.0, 8.0, WATER),
         ];
         let packed: Vec<PackedVertex> = quads.iter().flatten().copied().collect();
-        let ranges = compute_opaque_bucket_ranges(
-            &packed,
-            buckets_with_counts([2, 0, 2, 0, 0, 0, 0]),
-        );
+        let ranges =
+            compute_opaque_bucket_ranges(&packed, buckets_with_counts([2, 0, 2, 0, 0, 0, 0]));
         assert_eq!(
             ranges,
             [(0, 6), (6, 0), (6, 6), (12, 0), (12, 0), (12, 0), (12, 0)]

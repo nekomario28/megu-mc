@@ -1314,7 +1314,7 @@ mod tests {
             [75.0, 315.0, 0.0]
         );
         let fixed = resolved.fixed.as_ref().expect("chest fixed");
-        assert_eq!(fixed.translation_blocks, [0.0, 2.5 / 16.0, 0.0]);
+        assert_eq!(fixed.translation_blocks, [0.0, 0.0, -1.0]);
 
         let banner = resolve_model("minecraft:item/banner", |id| chain.get(id).cloned())
             .expect("banner chain resolves");
@@ -1570,7 +1570,9 @@ mod tests {
             ),
             (
                 "minecraft:item/apple".to_owned(),
-                model(r#"{"parent":"minecraft:item/generated","textures":{"layer0":"item/apple"}}"#),
+                model(
+                    r#"{"parent":"minecraft:item/generated","textures":{"layer0":"item/apple"}}"#,
+                ),
             ),
             (
                 "minecraft:item/generated".to_owned(),

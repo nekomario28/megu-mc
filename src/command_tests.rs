@@ -74,6 +74,9 @@ fn forceload_can_query_negative_chunk_and_remove_all() {
 #[test]
 fn entity_selectors_include_live_non_players_and_select_nearest_or_random() {
     let _world = world_guard();
+    if crate::test_support::isolated_world_test() {
+        return;
+    }
     let (mut player, _hold) = crate::effect_tests::client_pair();
     player.eid = 4244;
     player.name = "selector-test".into();

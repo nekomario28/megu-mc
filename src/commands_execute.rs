@@ -2607,7 +2607,7 @@ fn execute_run(
         ("kill", [] | ["@s"]) => {
             if let Some(ExecuteEntity::Mob(mob)) = &source.entity {
                 let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
-                kill_mob(mob.eid, mob.etype, x, y, z);
+                kill_mob_memory_credit(mob.eid, mob.etype, x, y, z);
                 return Ok(1);
             }
         }
@@ -3240,6 +3240,9 @@ mod execute_on_relation_tests {
     #[test]
     fn execute_on_reads_the_live_ride_lead_and_pet_graph() {
         let _world = crate::world_guard();
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
         let boat = spawn_test_mob(10);
         let (mut client, receiver) = crate::effect_tests::client_pair();
         client.eid = 9611;

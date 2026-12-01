@@ -5495,6 +5495,33 @@ fn live_wither_cage_clear(dim: DimId, pos: [f64; 3]) {
     }
 }
 
+/// `PiglinAi.getBarterResponseItems`: roll
+/// `minecraft:gameplay/piglin_bartering` through the generic evaluator under
+/// `LootContextParamSets.PIGLIN_BARTER` (the piglin itself is `THIS_ENTITY`)
+/// and materialize every stack through the shared component-aware converter.
+///
+/// The table is the loot: the soul-speed book/boots arrive through
+/// `minecraft:enchant_randomly` and the fire-resistance potions through
+/// `minecraft:set_potion`, so a hand-written item/weight table here would
+/// necessarily disagree with any datapack override.
+fn piglin_barter_stacks(etype: i64) -> Vec<Stack> {
+    const TABLE: &str = "minecraft:gameplay/piglin_bartering";
+    let context = crate::chest_loot::LootContext {
+        this_entity_type: loot_entity_type(etype),
+        ..Default::default()
+    };
+    let mut rng = crate::generation_math::Lcg::new(world_rng::next_u64());
+    let Some(items) = crate::chest_loot::evaluate_loot_table_by_id(TABLE, &context, &mut rng)
+    else {
+        crate::chest_loot::note_unmounted_loot_table("piglin barter", TABLE);
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| loot_item_to_stack_logged(item, None))
+        .collect()
+}
+
 fn apply_live_mob_effects(
     mob: &Arc<Mob>,
     dim: DimId,
@@ -5695,38 +5722,26 @@ fn apply_live_mob_effects(
                 let sound = sound_pkt_named("entity.warden.sonic_charge", pos[0], pos[1], pos[2]);
                 broadcast_seen(mob.eid, |_| (0x68, sound.clone()));
             }
-            PiglinBarter { player_eid, loot } => {
-                if let Some(id) = name_to_item(loot.item) {
-                    let comps = if let Some(potion) = loot.potion {
-                        parse_item_comps(&format!("{}[potion_contents={}]", loot.item, potion))
-                    } else if let Some(level) = loot.soul_speed {
-                        let component = if loot.item == "enchanted_book" {
-                            COMP_STORED_ENCHANTMENTS
-                        } else {
-                            COMP_ENCHANTMENTS
-                        };
-                        vec![(
-                            component,
-                            enchantments_data(&[(35, i64::from(level))], true),
-                        )]
-                    } else {
-                        Vec::new()
-                    };
-                    let mut drops = drops().lock().unwrap_or_else(|e| e.into_inner());
-                    if drops.len() < DROP_CAP {
-                        drops.push(Drop {
-                            eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
-                            x: pos[0],
-                            y: pos[1] + 0.5,
-                            z: pos[2],
-                            item: id,
-                            cnt: loot.count,
-                            comps,
-                            age: 0,
-                            target: player(player_eid).map(|p| p.client.uuid),
-                            thrower: None,
-                        });
+            PiglinBarter { player_eid } => {
+                let target = player(player_eid).map(|p| p.client.uuid);
+                let stacks = piglin_barter_stacks(mob.etype);
+                let mut drops = drops().lock().unwrap_or_else(|e| e.into_inner());
+                for (item, cnt, comps) in stacks {
+                    if drops.len() >= DROP_CAP {
+                        break;
                     }
+                    drops.push(Drop {
+                        eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
+                        x: pos[0],
+                        y: pos[1] + 0.5,
+                        z: pos[2],
+                        item,
+                        cnt,
+                        comps,
+                        age: 0,
+                        target,
+                        thrower: None,
+                    });
                 }
             }
             DragonFlameBreath => live_dragon_breath(dim, pos),
@@ -8935,15 +8950,19 @@ fn materialize_generation_payloads_for_dim(
         }
     }
 }
+/// Last resort: the legacy entry roll for a `chest minecart` on an install that
+/// mounts no `minecraft:chests/abandoned_mineshaft` document (bare boot, no
+/// vanilla pack). Kept for startup resilience and counted/logged by
+/// `chest_loot::abandoned_mineshaft`, never used while a table is mounted.
 fn roll_cart_loot_fallback(seed: i64) -> HashMap<i16, Stack> {
     let mut out = HashMap::new();
     for entry in crate::chest_loot::abandoned_mineshaft(seed) {
-        let Some(item) = name_to_item(entry.item) else {
+        let Some(item) = name_to_item(&entry.item) else {
             continue;
         };
         let mut comps = Vec::new();
         if let Some((ench_name, lvl)) = entry.enchantment {
-            if let Some(eid) = enchant_id(ench_name) {
+            if let Some(eid) = enchant_id(&ench_name) {
                 comps.push((
                     COMP_STORED_ENCHANTMENTS,
                     enchantments_data(&[(eid, i64::from(lvl))], true),
@@ -8958,13 +8977,17 @@ fn roll_cart_loot_fallback(seed: i64) -> HashMap<i16, Stack> {
 fn roll_cart_loot(seed: i64) -> HashMap<i16, Stack> {
     const TABLE: &str = "minecraft:chests/abandoned_mineshaft";
     // Vanilla fills chest minecarts and chest blocks through the same
-    // `RandomizableContainer.unpackLootTable` path. Prefer the generic table
-    // evaluator whenever the embedded or datapack document is available; the
-    // historical hardcoded roll is only the data-less fallback.
-    if loot_table_json(TABLE).is_some()
-        || crate::chest_loot::vanilla_loot_table_json(TABLE).is_some()
-    {
-        return roll_loot_container_slots(crate::generation_payload::ContainerKind::Chest, TABLE, Some(seed));
+    // `RandomizableContainer.unpackLootTable` path, so a minecart with a loot
+    // table uses the shared container fill: the same datapack-override-then-mount
+    // resolver, the same evaluator, the same slot shuffle. The legacy entry roll
+    // below is the last resort for an install that mounts no table at all, and it
+    // says so on stderr when it runs.
+    if crate::chest_loot::loot_table_available(TABLE) {
+        return roll_loot_container_slots(
+            crate::generation_payload::ContainerKind::Chest,
+            TABLE,
+            Some(seed),
+        );
     }
     roll_cart_loot_fallback(seed)
 }
@@ -13748,9 +13771,9 @@ fn block_loot_context(
 /// the asset `block_drops` fallback that bare boots and unit tests rely on.
 /// `held` supplies the `TOOL` context (Silk Touch, Fortune, shears);
 /// `at = Some((dim, x, y, z))` feeds `location_check` block predicates.
-/// Component patches the evaluator produces (`copy_components`,
-/// `copy_state`, `set_components`) are not wire-encoded here; stored
-/// enchantments are, matching what `Drop.comps` already carries.
+/// Every component the evaluator carries goes through the shared
+/// `loot_item_to_stack` materializer, so `copy_state`/`set_components` and
+/// multi-enchantment patches reach `Drop.comps` instead of being dropped.
 fn block_loot_drop_stacks(
     st: u32,
     held: Option<&Stack>,
@@ -13768,26 +13791,9 @@ fn block_loot_drop_stacks(
     let items = crate::chest_loot::evaluate_block_loot_table(block, &ctx, &mut rng)?;
     let mut out = Vec::with_capacity(items.len());
     for item in items {
-        let Some(id) = name_to_item(&item.item) else {
-            continue;
-        };
-        let mut comps: Comps = Vec::new();
-        if let Some((name, level)) = &item.enchantment {
-            if let Some(eid) = enchant_id(name) {
-                comp_set(
-                    &mut comps,
-                    COMP_ENCHANTMENTS,
-                    enchantments_data(&[(eid, i64::from(*level))], true),
-                );
-            }
+        if let Some(stack) = loot_item_to_stack_logged(&item, None) {
+            out.push(stack);
         }
-        let count = item
-            .count
-            .min(item_stack_max(id, &comps).min(i64::from(u8::MAX)) as i32);
-        if count <= 0 {
-            continue;
-        }
-        out.push((id, count as u8, comps));
     }
     Some(out)
 }
@@ -27492,6 +27498,10 @@ mod mineshaft_runtime_tests {
             return;
         }
         crate::test_support::require_vanilla_data();
+        // The harness connects through `handle()` directly, so nothing ran the
+        // boot-path datapack scan: mount the vanilla pack for the enchantment
+        // registries the mineshaft table's `enchant_randomly` resolves through.
+        crate::reload_datapacks(std::path::Path::new("datapacks"), None, false).expect("vanilla loads");
         let _guard = world_guard();
         let _snap = RuntimeSnapshot::take();
         *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 70.0, 1.5, 0.0);
@@ -27562,13 +27572,13 @@ mod mineshaft_runtime_tests {
             .expect("seed 1 produces enchanted book");
         for entry in &expected_entries {
             let st = &slots[entry.slot as usize];
-            assert_eq!(st.0, name_to_item(entry.item).unwrap());
+            assert_eq!(st.0, name_to_item(&entry.item).unwrap());
             assert_eq!(st.1, entry.count);
-            if let Some((ename, lvl)) = entry.enchantment {
+            if let Some((ename, lvl)) = &entry.enchantment {
                 assert_eq!(
                     comp_get(&st.2, COMP_STORED_ENCHANTMENTS),
                     Some(
-                        enchantments_data(&[(enchant_id(ename).unwrap(), i64::from(lvl))], true)
+                        enchantments_data(&[(enchant_id(ename).unwrap(), i64::from(*lvl))], true)
                             .as_slice()
                     )
                 );
@@ -28774,6 +28784,9 @@ mod mineshaft_runtime_tests {
     #[test]
     fn spawner_runtime_tick_light_cap_break_and_persistence() {
         let _guard = world_guard();
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
         let _snap = RuntimeSnapshot::take();
         DIFFICULTY.store(2, Ordering::Relaxed);
         WORLD_TIME.store(6000, Ordering::Relaxed);

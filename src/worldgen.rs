@@ -10982,6 +10982,87 @@ pub(crate) type GenerationEffectsSaveSnapshot = (
     HashSet<(i32, i32, usize)>,
 );
 
+#[cfg(test)]
+pub(crate) struct GenerationEffectsIsolationSnapshot {
+    entries: Vec<(
+        DimId,
+        GenerationPayloads,
+        HashSet<(i32, i32)>,
+        HashSet<(i32, i32, usize)>,
+        HashSet<(i32, i32)>,
+    )>,
+}
+
+#[cfg(test)]
+impl GenerationEffectsIsolationSnapshot {
+    pub(crate) fn empty() -> Self {
+        Self { entries: Vec::new() }
+    }
+}
+
+/// Park every runtime-bound generation effect for a world test. Save capture drains and
+/// materializes `staged_payloads`; leaving a prior test's backlog here lets the next save
+/// test inherit a structure-generation storm inside what should be an empty world.
+#[cfg(test)]
+pub(crate) fn take_generation_effects_for_isolation() -> GenerationEffectsIsolationSnapshot {
+    let handles: Vec<_> = PER_DIM_EFFECT_QUEUES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(dim, handle)| (*dim, handle.clone()))
+        .collect();
+    let entries = handles
+        .into_iter()
+        .map(|(dim, handle)| {
+            let mut effects = handle.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                dim,
+                std::mem::take(&mut effects.staged_payloads),
+                std::mem::take(&mut effects.payload_sources),
+                std::mem::take(&mut effects.mineshaft_spawners),
+                std::mem::take(&mut effects.tick_sources),
+            )
+        })
+        .collect();
+    GenerationEffectsIsolationSnapshot { entries }
+}
+
+/// Restore parked generation effects and clear any effect state produced by the isolated
+/// test itself. The world snapshot restores the matching blocks/entities, so retaining
+/// test-produced payloads here would re-apply a world that no longer exists.
+#[cfg(test)]
+pub(crate) fn restore_generation_effects_for_isolation(
+    snapshot: GenerationEffectsIsolationSnapshot,
+) {
+    let parked: HashMap<DimId, _> = snapshot
+        .entries
+        .into_iter()
+        .map(|(dim, staged, sources, spawners, tick_sources)| {
+            (dim, (staged, sources, spawners, tick_sources))
+        })
+        .collect();
+    let current: Vec<_> = PER_DIM_EFFECT_QUEUES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(dim, handle)| (*dim, handle.clone()))
+        .collect();
+    for (dim, handle) in current {
+        let mut effects = handle.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((staged, sources, spawners, tick_sources)) = parked.get(&dim) {
+            effects.staged_payloads = staged.clone();
+            effects.payload_sources = sources.clone();
+            effects.mineshaft_spawners = spawners.clone();
+            effects.tick_sources = tick_sources.clone();
+        } else {
+            effects.staged_payloads.clear();
+            effects.payload_sources.clear();
+            effects.mineshaft_spawners.clear();
+            effects.tick_sources.clear();
+        }
+    }
+}
+
 pub(crate) type GenerationTickSaveSnapshot = (
     HashSet<(i32, i32)>,
     Vec<GeneratedTick>,

@@ -11,9 +11,8 @@ use megu_core::mesh_elision::{
     SectionContentFingerprint, SectionOcclusionMask,
 };
 use megu_core::render_cs::{
-    compute_section_visibility, BinaryGreedyMesher, DrawBucket, GreedyQuad,
-    SectionRenderMetadata, SectionVisBits, SixAxisBuckets, SortOutcome, TranslucentQuadKey,
-    TranslucentSortCache,
+    compute_section_visibility, BinaryGreedyMesher, DrawBucket, GreedyQuad, SectionRenderMetadata,
+    SectionVisBits, SixAxisBuckets, SortOutcome, TranslucentQuadKey, TranslucentSortCache,
 };
 
 use crate::cull::box_in_frustum;
@@ -22,9 +21,9 @@ use crate::upload_budget::ChunkUploadBudget;
 use crate::vanilla_block_models::BakedBlockStateCache;
 use crate::visibility::{blocks_sight, direction_face_dir, face_dir_direction};
 use crate::{
-    edge_corner_index, mesh_section, mesh_section_with_baked_models, section_index, Block,
-    BakedTerrainFace, CompressedSection, Direction, DirectionBuckets, Light, MissingNeighbor,
-    Quad, Sample, Section, SectionBlocks, SectionView, DIRECTION_BUCKETS,
+    edge_corner_index, mesh_section, mesh_section_with_baked_models, section_index,
+    BakedTerrainFace, Block, CompressedSection, Direction, DirectionBuckets, Light,
+    MissingNeighbor, Quad, Sample, Section, SectionBlocks, SectionView, DIRECTION_BUCKETS,
     DIRECTION_BUCKET_UNASSIGNED, EDGE, EDGE_CORNER_CELLS, FACE_CELLS, NO_FLUID, SECTION_CELLS,
 };
 
@@ -105,8 +104,7 @@ const fn neighbor_slots() -> [[[usize; 3]; 3]; 3] {
     let mut slot = 0usize;
     while slot < NEIGHBOR_OFFSETS.len() {
         let offset = NEIGHBOR_OFFSETS[slot];
-        slots[(offset[0] + 1) as usize][(offset[1] + 1) as usize][(offset[2] + 1) as usize] =
-            slot;
+        slots[(offset[0] + 1) as usize][(offset[1] + 1) as usize][(offset[2] + 1) as usize] = slot;
         slot += 1;
     }
     slots
@@ -1089,6 +1087,19 @@ impl MeshCache {
     /// deferral gauge and tests read this; the drains own removal.
     pub fn dirty_coords(&self) -> impl Iterator<Item = SectionCoord> + '_ {
         self.dirty.iter().copied()
+    }
+
+    /// Lift `coord` out of the inline rebuild queue without meshing it:
+    /// the off-thread `SectionMesh` lane owns the content epoch once its
+    /// snapshot is submitted, and leaving the flag set let the budgeted
+    /// inline drain re-mesh the same content first — every worker result
+    /// then lost to the "already published" guard, so the off-thread lane
+    /// could never complete anything. A later block edit simply re-marks
+    /// the coord dirty through the ordinary paths. Returns `true` when
+    /// the coord was queued.
+    pub fn unmark_dirty(&mut self, coord: SectionCoord) -> bool {
+        self.subtile_masks.remove(&coord);
+        self.dirty.remove(&coord)
     }
 
     /// Mark every loaded section dirty without discarding its current mesh.

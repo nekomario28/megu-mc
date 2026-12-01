@@ -5,10 +5,9 @@ use megu_client_gpu::renderer::{
     probe_adapters, request_gpu_device, skip_without_gpu, FirstPersonUseKind, FirstPersonViewmodel,
 };
 use megu_client_gpu::viewmodel_pass::{
-    build_viewmodel_geometry, viewmodel_pose, viewmodel_transform_chain,
-    ArmModel, FirstPersonViewmodelPass, HandTransformOp, ViewmodelGeometryInfo,
-    ViewmodelGeometryKind, ViewmodelPose, ViewmodelVertex, VIEWMODEL_MAX_INDICES,
-    VIEWMODEL_MAX_VERTICES, VIEWMODEL_WGSL,
+    build_viewmodel_geometry, viewmodel_pose, viewmodel_transform_chain, ArmModel,
+    FirstPersonViewmodelPass, HandTransformOp, ViewmodelGeometryInfo, ViewmodelGeometryKind,
+    ViewmodelPose, ViewmodelVertex, VIEWMODEL_MAX_INDICES, VIEWMODEL_MAX_VERTICES, VIEWMODEL_WGSL,
 };
 use megu_client_mesh::RenderBackendPreference;
 use wgpu::naga::front::wgsl;
@@ -38,6 +37,8 @@ fn has_entry_point(module: &wgpu::naga::Module, stage: ShaderStage, name: &str) 
 
 fn viewmodel(held_item_name: Option<&str>, is_block: bool) -> FirstPersonViewmodel {
     FirstPersonViewmodel {
+        main_hand_left: false,
+        skin_parts: 0,
         visible: true,
         held_item_name: held_item_name.map(str::to_string),
         held_color_rgb: [1.0; 3],
@@ -639,6 +640,8 @@ fn offhand_geometry_reflects_the_held_item_and_preserves_winding() {
     use megu_client_gpu::viewmodel_pass::build_offhand_viewmodel_geometry;
 
     let mut vm = FirstPersonViewmodel {
+        main_hand_left: false,
+        skin_parts: 0,
         visible: true,
         held_item_name: Some("minecraft:shield".into()),
         equip_progress: 1.0,
@@ -658,14 +661,9 @@ fn offhand_geometry_reflects_the_held_item_and_preserves_winding() {
         &mut right_indices,
     )
     .unwrap();
-    let left = build_offhand_viewmodel_geometry(
-        &vm,
-        aspect,
-        0.0,
-        &mut left_vertices,
-        &mut left_indices,
-    )
-    .unwrap();
+    let left =
+        build_offhand_viewmodel_geometry(&vm, aspect, 0.0, &mut left_vertices, &mut left_indices)
+            .unwrap();
     assert_eq!(left.vertex_count, right.vertex_count);
     assert_eq!(left.index_count, right.index_count);
     assert!(left.pose.translation[0] < 0.0);
@@ -690,14 +688,9 @@ fn offhand_geometry_reflects_the_held_item_and_preserves_winding() {
 
     vm.using_kind = FirstPersonUseKind::ShieldBlock;
     vm.use_ticks = 25.0;
-    let raised = build_offhand_viewmodel_geometry(
-        &vm,
-        aspect,
-        0.0,
-        &mut left_vertices,
-        &mut left_indices,
-    )
-    .unwrap();
+    let raised =
+        build_offhand_viewmodel_geometry(&vm, aspect, 0.0, &mut left_vertices, &mut left_indices)
+            .unwrap();
     // Vanilla's `BLOCK` branch adds only `applyItemArmTransform` and draws the
     // raised shield from `ShieldModel`, so the left-hand chain still lands on
     // the rest pose instead of an invented raise.
