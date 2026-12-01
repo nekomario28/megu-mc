@@ -370,6 +370,39 @@ impl<'m> Vm<'m, '_> {
                 let status = self.kv_call(b, args)?;
                 Ok(vec![Value::I32(status)])
             }
+            HostBinding::EventGetI32 => Ok(vec![Value::I32(self.host.event_get_i32(
+                args.first().map_or(0, |v| v.i32()),
+                args.get(1).map_or(0, |v| v.i32()),
+            ))]),
+            HostBinding::EventSetI32 => Ok(vec![Value::I32(self.host.event_set_i32(
+                args.first().map_or(0, |v| v.i32()),
+                args.get(1).map_or(0, |v| v.i32()),
+                args.get(2).map_or(0, |v| v.i32()),
+            ))]),
+            HostBinding::EventGetF32 => Ok(vec![Value::F32(self.host.event_get_f32(
+                args.first().map_or(0, |v| v.i32()),
+                args.get(1).map_or(0, |v| v.i32()),
+            ))]),
+            HostBinding::EventSetF32 => Ok(vec![Value::I32(self.host.event_set_f32(
+                args.first().map_or(0, |v| v.i32()),
+                args.get(1).map_or(0, |v| v.i32()),
+                args.get(2).map_or(0.0, |v| v.f32()),
+            ))]),
+            HostBinding::EventCancel => Ok(vec![Value::I32(
+                self.host.event_cancel(args.first().map_or(0, |v| v.i32())),
+            )]),
+            HostBinding::EntityGetHealth => Ok(vec![Value::F32(
+                self.host
+                    .entity_get_health(args.first().map_or(0, |v| v.i32())),
+            )]),
+            HostBinding::EntitySetHealth => Ok(vec![Value::I32(self.host.entity_set_health(
+                args.first().map_or(0, |v| v.i32()),
+                args.get(1).map_or(0.0, |v| v.f32()),
+            ))]),
+            HostBinding::EntityHurt => Ok(vec![Value::I32(self.host.entity_hurt(
+                args.first().map_or(0, |v| v.i32()),
+                args.get(1).map_or(0.0, |v| v.f32()),
+            ))]),
         }
     }
 

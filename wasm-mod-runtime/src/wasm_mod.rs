@@ -4,7 +4,7 @@
 
 use crate::abi::{
     CapabilitySet, HostBinding, MeguHost, ABI_VERSION, BASE_CONTRACT_REV, CURRENT_CONTRACT_REV,
-    EXPORT_ABI_VERSION, EXPORT_ON_BLOCK_INTERACT, EXPORT_ON_LOAD, EXPORT_ON_TICK,
+    EXPORT_ABI_VERSION, EXPORT_ON_BLOCK_INTERACT, EXPORT_ON_EVENT, EXPORT_ON_LOAD, EXPORT_ON_TICK,
 };
 use crate::decode::decode_module;
 use crate::epoch::EpochCheckpoint;
@@ -66,6 +66,7 @@ fn expected_sig(name: &str) -> Option<(&'static [ValType], &'static [ValType])> 
         EXPORT_ON_LOAD => Some((&[], &[I32])),
         EXPORT_ON_TICK => Some((&[I64], &[I32])),
         EXPORT_ON_BLOCK_INTERACT => Some((&[I32, I32, I32, I32], &[I32])),
+        EXPORT_ON_EVENT => Some((&[I32, I32], &[I32])),
         _ => None,
     }
 }
@@ -148,6 +149,23 @@ impl WasmMod {
                 Value::I32(z),
                 Value::I32(player_id),
             ],
+            self.guest.config.fuel_per_event,
+        )
+    }
+
+    /// `megu_on_event(hook_id, ctx_handle)` — one lifted event hook
+    /// (contract rev 3).
+    ///
+    /// A non-negative status lets the event continue, `1`
+    /// (`EVENT_RESULT_CANCEL`) asks the host to cancel it and a negative
+    /// status is a mod soft error. A missing export is a no-op returning
+    /// `0`, so a mod may serve only the hooks it was lifted for. The call
+    /// runs under the plugin's KV transaction: a trap rolls the whole call
+    /// back and quarantines this mod.
+    pub fn on_event(&mut self, hook_id: i32, ctx_handle: i32) -> Result<i32, ModFault> {
+        self.call(
+            EXPORT_ON_EVENT,
+            &[Value::I32(hook_id), Value::I32(ctx_handle)],
             self.guest.config.fuel_per_event,
         )
     }
@@ -251,6 +269,22 @@ impl Guest {
             EXPORT_ON_TICK,
             &[Value::I64(tick)],
             self.config.fuel_per_tick,
+            context,
+        )
+    }
+
+    /// One lifted event hook (contract rev 3), metered by
+    /// `ModConfig::fuel_per_event`.
+    pub(crate) fn on_event(
+        &mut self,
+        hook_id: i32,
+        ctx_handle: i32,
+        context: &mut CallContext<'_, '_>,
+    ) -> Result<i32, ModFault> {
+        self.call_optional(
+            EXPORT_ON_EVENT,
+            &[Value::I32(hook_id), Value::I32(ctx_handle)],
+            self.config.fuel_per_event,
             context,
         )
     }

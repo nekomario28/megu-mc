@@ -10,6 +10,18 @@
 //! Import modules accepted: `env` (default wasm convention) and
 //! `megu_v1` (explicit namespacing). Names and signatures must match
 //! exactly; anything else is rejected at instantiation.
+//!
+//! The contract evolves by revision, negotiated from the imports a binary
+//! actually declares ([`EVENT_HOOK_CONTRACT_REV`] is the newest):
+//!
+//! * rev 1 — the base `megu_v1` exports/hostcalls.
+//! * rev 2 — the transactional plugin KV store (`host_kv_*`).
+//! * rev 3 — lifted event/entity hooks: the `megu_on_event` guest export
+//!   plus the `host_event_*` / `host_entity_*` imports gated by
+//!   [`Capability::EntityEvents`].
+//!
+//! A module that declares no rev-N symbol keeps negotiating the lower
+//! revision, so rev 1 and rev 2 binaries stay byte-for-byte compatible.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -38,6 +50,14 @@ pub const EXPORT_ABI_VERSION: &str = "megu_abi_version";
 pub const EXPORT_ON_LOAD: &str = "megu_on_load";
 pub const EXPORT_ON_TICK: &str = "megu_on_tick";
 pub const EXPORT_ON_BLOCK_INTERACT: &str = "megu_on_block_interact";
+/// Lifted event hook (contract rev 3):
+/// `megu_on_event(hook_id: i32, ctx_handle: i32) -> i32`.
+///
+/// Return [`EVENT_RESULT_ALLOW`] (`0`) to let the event continue,
+/// [`EVENT_RESULT_CANCEL`] (`1`) to cancel it, or a negative value for a
+/// mod soft error. The export is optional: a missing one is a no-op
+/// returning `0`.
+pub const EXPORT_ON_EVENT: &str = "megu_on_event";
 
 // Host import names.
 pub const IMPORT_LOG: &str = "host_log";
@@ -65,13 +85,79 @@ pub const IMPORT_KV_SET: &str = "host_kv_set";
 /// removed and 0 if it was absent.
 pub const IMPORT_KV_DELETE: &str = "host_kv_delete";
 
+// Lifted event-context / entity imports (contract rev 3). Every one of them
+// is gated by [`Capability::EntityEvents`]; an undeclared call fails closed
+// with [`Trap::CapabilityDenied`]. The `ctx` argument is the opaque handle
+// the host passed to `megu_on_event`, never a guest-chosen pointer.
+/// `host_event_get_i32(ctx: i32, field_id: i32) -> i32`.
+pub const IMPORT_EVENT_GET_I32: &str = "host_event_get_i32";
+/// `host_event_set_i32(ctx: i32, field_id: i32, value: i32) -> i32`.
+pub const IMPORT_EVENT_SET_I32: &str = "host_event_set_i32";
+/// `host_event_get_f32(ctx: i32, field_id: i32) -> f32`.
+pub const IMPORT_EVENT_GET_F32: &str = "host_event_get_f32";
+/// `host_event_set_f32(ctx: i32, field_id: i32, value: f32) -> i32`.
+pub const IMPORT_EVENT_SET_F32: &str = "host_event_set_f32";
+/// `host_event_cancel(ctx: i32) -> i32`.
+pub const IMPORT_EVENT_CANCEL: &str = "host_event_cancel";
+/// `host_entity_get_health(entity_handle: i32) -> f32`.
+pub const IMPORT_ENTITY_GET_HEALTH: &str = "host_entity_get_health";
+/// `host_entity_set_health(entity_handle: i32, health: f32) -> i32`.
+pub const IMPORT_ENTITY_SET_HEALTH: &str = "host_entity_set_health";
+/// `host_entity_hurt(entity_handle: i32, amount: f32) -> i32`.
+pub const IMPORT_ENTITY_HURT: &str = "host_entity_hurt";
+
+// Well-known event-context field ids. These are ABI identifiers, not
+// content: a lifted hook asks the host for a field by number so the guest
+// stays free of any block/entity/item table.
+/// Incoming damage amount (`f32`).
+pub const EVENT_FIELD_DAMAGE: i32 = 1;
+/// Event position, X component (`f32`).
+pub const EVENT_FIELD_X: i32 = 2;
+/// Event position, Y component (`f32`).
+pub const EVENT_FIELD_Y: i32 = 3;
+/// Event position, Z component (`f32`).
+pub const EVENT_FIELD_Z: i32 = 4;
+/// Subject entity handle (`i32`).
+pub const EVENT_FIELD_ENTITY_HANDLE: i32 = 5;
+/// Acting player handle (`i32`).
+pub const EVENT_FIELD_PLAYER_HANDLE: i32 = 6;
+/// Event cancellation flag (`i32`); write it with
+/// [`IMPORT_EVENT_SET_I32`] or [`IMPORT_EVENT_CANCEL`].
+pub const EVENT_FIELD_CANCELLED: i32 = 7;
+/// Interacted/changed item count (`i32`).
+pub const EVENT_FIELD_ITEM_COUNT: i32 = 8;
+/// Current game time in ticks (`i32`).
+pub const EVENT_FIELD_GAME_TIME: i32 = 9;
+/// Stored energy of the involved block entity (`i32`).
+pub const EVENT_FIELD_ENERGY_STORED: i32 = 10;
+/// Fluid amount of the involved block entity (`i32`).
+pub const EVENT_FIELD_FLUID_AMOUNT: i32 = 11;
+
+/// Contract revision 1: the base `megu_v1` exports and hostcalls.
 pub(crate) const BASE_CONTRACT_REV: u32 = 1;
+/// Contract revision 2: the transactional plugin KV store.
 pub(crate) const KV_CONTRACT_REV: u32 = 2;
-pub(crate) const CURRENT_CONTRACT_REV: u32 = KV_CONTRACT_REV;
+/// Contract revision 3: lifted event/entity hooks — [`EXPORT_ON_EVENT`]
+/// plus the `host_event_*` / `host_entity_*` imports gated by
+/// [`Capability::EntityEvents`].
+pub const EVENT_HOOK_CONTRACT_REV: u32 = 3;
+/// Newest revision this runtime can drive. A module negotiates the highest
+/// revision among the symbols it actually imports, never this ceiling, so
+/// rev-1 and rev-2 binaries keep their own lower revision.
+pub(crate) const CURRENT_CONTRACT_REV: u32 = EVENT_HOOK_CONTRACT_REV;
 
 /// Guest return-code convention: `>= 0` is success, `< 0` is a
 /// mod-reported soft error (logged, not trapped).
 pub const STATUS_OK: i32 = 0;
+
+/// `megu_on_event` result: let the event continue unchanged.
+pub const EVENT_RESULT_ALLOW: i32 = STATUS_OK;
+/// `megu_on_event` result: cancel the event. The guest must also call
+/// [`IMPORT_EVENT_CANCEL`] on the same context handle; the returned status
+/// is how the host learns that the hook cancelled, and
+/// [`PluginSupervisor::dispatch_event`](crate::PluginSupervisor::dispatch_event)
+/// aggregates it into `cancelled`.
+pub const EVENT_RESULT_CANCEL: i32 = 1;
 
 /// A declared mod capability from `megu-mod.toml`'s `[capabilities]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -84,7 +170,8 @@ pub enum Capability {
     RegisterRecipes,
     /// `host_emit_chat`.
     ChatBroadcast,
-    /// Reserved: entity event subscriptions (no v1 import yet).
+    /// `host_event_*` / `host_entity_*` — lifted event hooks and entity
+    /// reads/writes (contract rev 3). Undeclared calls fail closed.
     EntityEvents,
     /// `megu_ui_mark_dirty` for mod-owned HUD/overlay surfaces.
     UiSurface,
@@ -256,6 +343,59 @@ pub trait MeguHost {
     fn ui_mark_dirty(&mut self, _layer: UiLayer) -> i32 {
         -1
     }
+
+    // Lifted event/entity seam (contract rev 3). Every method is
+    // default-implemented so hosts that predate the event contract keep
+    // compiling unchanged: the read defaults answer `0`, the mutation
+    // defaults answer `-1` (unsupported), the same "infallible host, negative
+    // status" convention as the rest of this trait. A host that serves real
+    // event hooks overrides them. All are gated by
+    // [`Capability::EntityEvents`]; the `ctx` argument is the opaque handle
+    // the host itself passed to `megu_on_event`, so a guest can never forge a
+    // context it was not given.
+
+    /// `host_event_get_i32(ctx, field_id) -> i32` — read an integer field of
+    /// the event the host is currently dispatching. The default `0` keeps a
+    /// pre-event host readable instead of trapping the guest.
+    fn event_get_i32(&mut self, _ctx: i32, _field_id: i32) -> i32 {
+        0
+    }
+    /// `host_event_set_i32(ctx, field_id, value) -> i32` — write an integer
+    /// field. Returns `0` on success; the default `-1` reports unsupported.
+    fn event_set_i32(&mut self, _ctx: i32, _field_id: i32, _value: i32) -> i32 {
+        -1
+    }
+    /// `host_event_get_f32(ctx, field_id) -> f32` — read a float field. The
+    /// default `0.0` keeps a pre-event host readable.
+    fn event_get_f32(&mut self, _ctx: i32, _field_id: i32) -> f32 {
+        0.0
+    }
+    /// `host_event_set_f32(ctx, field_id, value) -> i32` — write a float
+    /// field. Returns `0` on success; the default `-1` reports unsupported.
+    fn event_set_f32(&mut self, _ctx: i32, _field_id: i32, _value: f32) -> i32 {
+        -1
+    }
+    /// `host_event_cancel(ctx) -> i32` — mark the dispatched event cancelled.
+    /// Returns `0` on success; the default `-1` reports unsupported.
+    fn event_cancel(&mut self, _ctx: i32) -> i32 {
+        -1
+    }
+    /// `host_entity_get_health(entity_handle) -> f32` — current health of a
+    /// live entity. The default `0.0` reports unknown.
+    fn entity_get_health(&mut self, _entity_handle: i32) -> f32 {
+        0.0
+    }
+    /// `host_entity_set_health(entity_handle, health) -> i32`. Returns `0` on
+    /// success; the default `-1` reports unsupported.
+    fn entity_set_health(&mut self, _entity_handle: i32, _health: f32) -> i32 {
+        -1
+    }
+    /// `host_entity_hurt(entity_handle, amount) -> i32` — apply vanilla damage
+    /// bookkeeping to an entity. Returns `0` on success; the default `-1`
+    /// reports unsupported.
+    fn entity_hurt(&mut self, _entity_handle: i32, _amount: f32) -> i32 {
+        -1
+    }
 }
 
 /// `MeguHost` decorator wiring one shared canonical
@@ -316,6 +456,30 @@ impl<H: MeguHost> MeguHost for SpineRevHost<H> {
     fn spine_bump_block(&mut self, dim: DimIndex, x: i32, y: i32, z: i32) -> Option<u64> {
         Some(self.table.borrow_mut().bump_block(dim, x, y, z).0)
     }
+    fn event_get_i32(&mut self, ctx: i32, field_id: i32) -> i32 {
+        self.inner.event_get_i32(ctx, field_id)
+    }
+    fn event_set_i32(&mut self, ctx: i32, field_id: i32, value: i32) -> i32 {
+        self.inner.event_set_i32(ctx, field_id, value)
+    }
+    fn event_get_f32(&mut self, ctx: i32, field_id: i32) -> f32 {
+        self.inner.event_get_f32(ctx, field_id)
+    }
+    fn event_set_f32(&mut self, ctx: i32, field_id: i32, value: f32) -> i32 {
+        self.inner.event_set_f32(ctx, field_id, value)
+    }
+    fn event_cancel(&mut self, ctx: i32) -> i32 {
+        self.inner.event_cancel(ctx)
+    }
+    fn entity_get_health(&mut self, entity_handle: i32) -> f32 {
+        self.inner.entity_get_health(entity_handle)
+    }
+    fn entity_set_health(&mut self, entity_handle: i32, health: f32) -> i32 {
+        self.inner.entity_set_health(entity_handle, health)
+    }
+    fn entity_hurt(&mut self, entity_handle: i32, amount: f32) -> i32 {
+        self.inner.entity_hurt(entity_handle, amount)
+    }
 }
 
 /// A bound host import.
@@ -332,6 +496,14 @@ pub(crate) enum HostBinding {
     KvGet,
     KvSet,
     KvDelete,
+    EventGetI32,
+    EventSetI32,
+    EventGetF32,
+    EventSetF32,
+    EventCancel,
+    EntityGetHealth,
+    EntitySetHealth,
+    EntityHurt,
 }
 
 impl HostBinding {
@@ -348,18 +520,51 @@ impl HostBinding {
             Self::KvGet => IMPORT_KV_GET,
             Self::KvSet => IMPORT_KV_SET,
             Self::KvDelete => IMPORT_KV_DELETE,
+            Self::EventGetI32 => IMPORT_EVENT_GET_I32,
+            Self::EventSetI32 => IMPORT_EVENT_SET_I32,
+            Self::EventGetF32 => IMPORT_EVENT_GET_F32,
+            Self::EventSetF32 => IMPORT_EVENT_SET_F32,
+            Self::EventCancel => IMPORT_EVENT_CANCEL,
+            Self::EntityGetHealth => IMPORT_ENTITY_GET_HEALTH,
+            Self::EntitySetHealth => IMPORT_ENTITY_SET_HEALTH,
+            Self::EntityHurt => IMPORT_ENTITY_HURT,
         }
     }
 
     pub(crate) fn contract_rev(self) -> u32 {
         match self {
             Self::KvGet | Self::KvSet | Self::KvDelete => KV_CONTRACT_REV,
+            Self::EventGetI32
+            | Self::EventSetI32
+            | Self::EventGetF32
+            | Self::EventSetF32
+            | Self::EventCancel
+            | Self::EntityGetHealth
+            | Self::EntitySetHealth
+            | Self::EntityHurt => EVENT_HOOK_CONTRACT_REV,
             _ => BASE_CONTRACT_REV,
         }
     }
 
+    /// Host mutation is any call that changes live world/event state. During
+    /// isolated staging such a call traps with
+    /// [`Trap::StagedHostMutation`] rather than letting a candidate edit a
+    /// half-loaded world: event field writes, cancellation and the entity
+    /// mutators are therefore mutations, while the event/entity readers are
+    /// not.
     pub(crate) fn mutates_host(self) -> bool {
-        matches!(self, Self::SetBlock | Self::EmitChat | Self::BumpBlock | Self::UiMarkDirty)
+        matches!(
+            self,
+            Self::SetBlock
+                | Self::EmitChat
+                | Self::BumpBlock
+                | Self::UiMarkDirty
+                | Self::EventSetI32
+                | Self::EventSetF32
+                | Self::EventCancel
+                | Self::EntitySetHealth
+                | Self::EntityHurt
+        )
     }
 
     /// Capability that gates this import; `None` for `host_log`, which
@@ -376,6 +581,14 @@ impl HostBinding {
             HostBinding::KvGet | HostBinding::KvSet | HostBinding::KvDelete => {
                 Some(Capability::KvStore)
             }
+            HostBinding::EventGetI32
+            | HostBinding::EventSetI32
+            | HostBinding::EventGetF32
+            | HostBinding::EventSetF32
+            | HostBinding::EventCancel
+            | HostBinding::EntityGetHealth
+            | HostBinding::EntitySetHealth
+            | HostBinding::EntityHurt => Some(Capability::EntityEvents),
         }
     }
 
@@ -403,6 +616,14 @@ impl HostBinding {
             IMPORT_KV_GET => (HostBinding::KvGet, &[I32, I32, I32, I32], &[I32]),
             IMPORT_KV_SET => (HostBinding::KvSet, &[I32, I32, I32, I32], &[I32]),
             IMPORT_KV_DELETE => (HostBinding::KvDelete, &[I32, I32], &[I32]),
+            IMPORT_EVENT_GET_I32 => (HostBinding::EventGetI32, &[I32, I32], &[I32]),
+            IMPORT_EVENT_SET_I32 => (HostBinding::EventSetI32, &[I32, I32, I32], &[I32]),
+            IMPORT_EVENT_GET_F32 => (HostBinding::EventGetF32, &[I32, I32], &[F32]),
+            IMPORT_EVENT_SET_F32 => (HostBinding::EventSetF32, &[I32, I32, F32], &[I32]),
+            IMPORT_EVENT_CANCEL => (HostBinding::EventCancel, &[I32], &[I32]),
+            IMPORT_ENTITY_GET_HEALTH => (HostBinding::EntityGetHealth, &[I32], &[F32]),
+            IMPORT_ENTITY_SET_HEALTH => (HostBinding::EntitySetHealth, &[I32, F32], &[I32]),
+            IMPORT_ENTITY_HURT => (HostBinding::EntityHurt, &[I32, F32], &[I32]),
             _ => return Err(format!("unknown import `{module}.{name}`")),
         };
         if params != want_p || results != want_r {

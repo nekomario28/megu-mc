@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 
-use crate::abi::CURRENT_CONTRACT_REV;
+use crate::abi::{CURRENT_CONTRACT_REV, EVENT_RESULT_CANCEL};
 use crate::wasm_mod::{CallContext, Guest};
 use crate::{inspect_archive, CapabilitySet, MeguHost, ModConfig, ModFault};
 
@@ -100,6 +100,28 @@ pub struct SupervisorTickReport {
     /// One outcome per attempted tick, in mod ID order. Plugins already
     /// quarantined when the tick started are omitted.
     pub outcomes: Vec<PluginTickOutcome>,
+}
+
+/// One plugin's `megu_on_event` outcome (contract rev 3).
+#[derive(Debug, PartialEq)]
+pub struct PluginEventOutcome {
+    pub mod_id: String,
+    pub generation: u64,
+    pub result: Result<i32, ModFault>,
+}
+
+/// Every live plugin's outcome for one dispatched host event, plus the
+/// aggregate cancel decision the host applies afterwards.
+#[derive(Debug, Default, PartialEq)]
+pub struct SupervisorEventReport {
+    /// One outcome per plugin that was live when the dispatch started, in
+    /// mod ID order. Plugins already quarantined are omitted.
+    pub outcomes: Vec<PluginEventOutcome>,
+    /// `true` when at least one plugin returned `EVENT_RESULT_CANCEL`
+    /// (`1`). Dispatching continues past a cancel so every subscriber sees
+    /// the event; the host cancels once, after the whole fan-out. A plugin
+    /// that traps is reported in its own outcome and cannot cancel.
+    pub cancelled: bool,
 }
 
 struct Generation {
@@ -258,6 +280,56 @@ impl PluginSupervisor {
                 transaction.commit();
             }
             report.outcomes.push(PluginTickOutcome {
+                mod_id: mod_id.clone(),
+                generation: slot.active.number,
+                result,
+            });
+        }
+        report
+    }
+
+    /// Dispatch one lifted event hook (contract rev 3) to every live plugin.
+    ///
+    /// Each plugin runs `megu_on_event(hook_id, ctx_handle)` in its own KV
+    /// transaction under `ModConfig::fuel_per_event`: a successful call
+    /// commits, and a trap — [`Trap::CapabilityDenied`](crate::Trap::CapabilityDenied)
+    /// for a plugin without [`Capability::EntityEvents`](crate::Capability::EntityEvents),
+    /// fuel exhaustion, a guest trap — rolls back that plugin's pending
+    /// writes and quarantines only that plugin. The active generation, the
+    /// other plugins and their committed KV stay untouched.
+    ///
+    /// Dispatch continues past a cancel so all subscribers observe the event;
+    /// the caller applies the aggregate decision the plugin fleet reported in
+    /// [`SupervisorEventReport::cancelled`].
+    pub fn dispatch_event(
+        &mut self,
+        host: &mut dyn MeguHost,
+        hook_id: i32,
+        ctx_handle: i32,
+    ) -> SupervisorEventReport {
+        let mut report = SupervisorEventReport::default();
+        for (mod_id, slot) in &mut self.plugins {
+            if slot.active.guest.quarantined().is_some() {
+                continue;
+            }
+            let mut transaction = slot.kv.transaction();
+            let mut context = CallContext {
+                host,
+                kv: &mut transaction,
+                epoch: Some(slot.epoch.checkpoint()),
+                isolated: false,
+            };
+            let result = slot
+                .active
+                .guest
+                .on_event(hook_id, ctx_handle, &mut context);
+            if result.is_ok() {
+                transaction.commit();
+            }
+            if matches!(&result, Ok(status) if *status == EVENT_RESULT_CANCEL) {
+                report.cancelled = true;
+            }
+            report.outcomes.push(PluginEventOutcome {
                 mod_id: mod_id.clone(),
                 generation: slot.active.number,
                 result,

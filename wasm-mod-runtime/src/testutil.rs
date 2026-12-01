@@ -264,6 +264,13 @@ pub fn i64_const(v: i64) -> Vec<u8> {
     o.extend_from_slice(&sv(v));
     o
 }
+/// `f32.const` — the four little-endian bytes the binary format requires
+/// for an IEEE-754 single.
+pub fn f32_const(v: f32) -> Vec<u8> {
+    let mut o = vec![0x43];
+    o.extend_from_slice(&v.to_le_bytes());
+    o
+}
 pub fn call(f: u32) -> Vec<u8> {
     let mut o = vec![0x10];
     o.extend_from_slice(&uv32(f));

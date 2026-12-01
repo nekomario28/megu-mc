@@ -22,7 +22,9 @@
 //!
 //! Guest exports: `megu_abi_version() -> i32` (required, must return `1`),
 //! `megu_on_load() -> i32`, `megu_on_tick(tick: i64) -> i32`,
-//! `megu_on_block_interact(x, y, z, player: i32) -> i32`.
+//! `megu_on_block_interact(x, y, z, player: i32) -> i32` and, from
+//! contract revision 3, `megu_on_event(hook_id, ctx: i32) -> i32` for lifted
+//! event hooks (`0` allow, `1` cancel, `< 0` mod soft error).
 //!
 //! Host imports (module `env` or `megu_v1`): `host_log(ptr, len)`,
 //! `host_get_block(x, y, z) -> i32`, `host_set_block(x, y, z, state) -> i32`,
@@ -34,7 +36,13 @@
 //! [`SpineRevHost`]), plus `megu_ui_mark_dirty(layer) -> i32` for
 //! capability-gated retained mod-HUD/overlay invalidation. Scoped binary
 //! state is available through host_kv_get, host_kv_set and host_kv_delete.
-//! See the plugin supervisor for staged reload and watchdog interruption.
+//! Contract revision 3 adds the [`Capability::EntityEvents`]-gated
+//! `host_event_get_i32` / `host_event_set_i32` / `host_event_get_f32` /
+//! `host_event_set_f32` / `host_event_cancel` and `host_entity_get_health` /
+//! `host_entity_set_health` / `host_entity_hurt` imports, with well-known
+//! [`EVENT_FIELD_DAMAGE`]-style field ids instead of a hardcoded per-hook
+//! content table. See the plugin supervisor for staged reload and watchdog
+//! interruption.
 //!
 //! See `docs/rust-native-mods.md` for the full spec and packaging guide.
 
@@ -60,19 +68,24 @@ pub mod supervisor;
 pub mod testutil;
 
 pub use abi::{
-    Capability, CapabilitySet, MeguHost, SpineRevHost, ABI_VERSION, EXPORT_ABI_VERSION,
-    EXPORT_ON_BLOCK_INTERACT, EXPORT_ON_LOAD, EXPORT_ON_TICK, IMPORT_BUMP_BLOCK,
-    IMPORT_CHUNK_REV, IMPORT_EMIT_CHAT, IMPORT_GET_BLOCK, IMPORT_KV_DELETE, IMPORT_KV_GET,
-    IMPORT_KV_SET, IMPORT_LOG, IMPORT_MODULES,
-    IMPORT_SECTION_REV, IMPORT_SET_BLOCK, IMPORT_UI_MARK_DIRTY, MANIFEST_ENTRY, MOD_WASM_ENTRY,
-    STATUS_OK,
+    Capability, CapabilitySet, MeguHost, SpineRevHost, ABI_VERSION, EVENT_FIELD_CANCELLED,
+    EVENT_FIELD_DAMAGE, EVENT_FIELD_ENERGY_STORED, EVENT_FIELD_ENTITY_HANDLE,
+    EVENT_FIELD_FLUID_AMOUNT, EVENT_FIELD_GAME_TIME, EVENT_FIELD_ITEM_COUNT,
+    EVENT_FIELD_PLAYER_HANDLE, EVENT_FIELD_X, EVENT_FIELD_Y, EVENT_FIELD_Z,
+    EVENT_HOOK_CONTRACT_REV, EVENT_RESULT_ALLOW, EVENT_RESULT_CANCEL, EXPORT_ABI_VERSION,
+    EXPORT_ON_BLOCK_INTERACT, EXPORT_ON_EVENT, EXPORT_ON_LOAD, EXPORT_ON_TICK, IMPORT_BUMP_BLOCK,
+    IMPORT_CHUNK_REV, IMPORT_EMIT_CHAT, IMPORT_ENTITY_GET_HEALTH, IMPORT_ENTITY_HURT,
+    IMPORT_ENTITY_SET_HEALTH, IMPORT_EVENT_CANCEL, IMPORT_EVENT_GET_F32, IMPORT_EVENT_GET_I32,
+    IMPORT_EVENT_SET_F32, IMPORT_EVENT_SET_I32, IMPORT_GET_BLOCK, IMPORT_KV_DELETE,
+    IMPORT_KV_GET, IMPORT_KV_SET, IMPORT_LOG, IMPORT_MODULES, IMPORT_SECTION_REV,
+    IMPORT_SET_BLOCK, IMPORT_UI_MARK_DIRTY, MANIFEST_ENTRY, MOD_WASM_ENTRY, STATUS_OK,
 };
 pub use archive::{inspect_archive, ArchiveMod};
 pub use error::{LoadError, ModFault, Trap};
 pub use module::{ValType, Value};
 pub use supervisor::{
-    decode_kv_snapshot, encode_kv_snapshot, EpochGuard, KvError, PluginConfig, PluginKvLimits,
-    PluginKvStore, PluginSupervisor, PluginTickOutcome, ReloadError, ReloadReceipt,
-    SupervisorTickReport, TransactionalKvStore,
+    decode_kv_snapshot, encode_kv_snapshot, EpochGuard, KvError, PluginConfig, PluginEventOutcome,
+    PluginKvLimits, PluginKvStore, PluginSupervisor, PluginTickOutcome, ReloadError, ReloadReceipt,
+    SupervisorEventReport, SupervisorTickReport, TransactionalKvStore,
 };
 pub use wasm_mod::{ModConfig, WasmMod};
