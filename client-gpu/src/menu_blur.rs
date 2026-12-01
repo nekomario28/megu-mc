@@ -5,7 +5,21 @@
 //! `assets/minecraft/shaders/post/blur.json`: six alternating horizontal /
 //! vertical `box_blur` passes applied to three H/V pairs. The blur radius
 //! comes from the `menu_background_blurriness` option (fed to the `Radius`
-//! uniform); `0` is a passthrough blit.
+//! uniform); the chain only runs at `radius >= 1.0`, and `0` is a passthrough
+//! blit.
+//!
+//! Bytecode references for the values this module pins, taken from the
+//! 1.21.1 client jar:
+//! * `GameRenderer.processBlurEffect` (`ges.class` offsets 0-44) sets
+//!   `Radius` to the option value itself — there is no `* 3.0` scaling — via
+//!   `PostChain.setUniform(String, float)`, which forwards the value to every
+//!   pass in the chain (`gfc.class` offsets 892-914).
+//! * `PostChain.parseUniformNode` (`gfc.class` offsets 512-640) reads only the
+//!   `name` and `values` keys of a pass uniform entry, which is why the
+//!   `"RadiusMultiplier"` siblings in `blur.json` never reach the shader.
+//! * `box_blur.json` declares the program defaults
+//!   `Radius = 5.0`, `RadiusMultiplier = 1.0`, so every one of the six passes
+//!   runs at multiplier `1.0`.
 //!
 //! `blur.json` carries inert `"RadiusMultiplier"` sibling keys (`0.5`,
 //! `0.25`) inside its `BlurDir` uniform entries, but vanilla's
@@ -38,11 +52,19 @@ pub const MENU_BLUR_PASSES: [(f32, f32, f32); 6] = [
 ];
 
 /// Effective blur radius for a raw `menu_background_blurriness` value.
-/// Non-finite or negative input collapses to `0` (passthrough); software
-/// adapters additionally halve the radius because their working
+///
+/// Vanilla `GameRenderer.processBlurEffect` (`ges.class` offsets 0-22) reads
+/// the option as an `int`, converts it with `i2f`, and only runs the chain
+/// when `value >= 1.0`: a sub-1.0 value is not a one-texel blur in vanilla,
+/// it is "no blur at all". The option itself is an
+/// `OptionInstance.intRange(0, 10)` defaulting to `5` (`fgs.class` offsets
+/// 595-636), so every reachable value is already whole.
+///
+/// Non-finite input and the disabled case collapse to `0` (passthrough);
+/// software adapters additionally halve the radius because their working
 /// resolution is already halved.
 pub fn effective_blur_radius(blurriness: f32, software_adapter: bool) -> f32 {
-    if !blurriness.is_finite() || blurriness <= 0.0 {
+    if !blurriness.is_finite() || blurriness < 1.0 {
         return 0.0;
     }
     let radius = if software_adapter {
@@ -53,7 +75,7 @@ pub fn effective_blur_radius(blurriness: f32, software_adapter: bool) -> f32 {
     radius.max(0.0)
 }
 
-/// `true` when `blurriness` asks for real blur work (radius > 0).
+/// `true` when `blurriness` asks for real blur work (radius >= 1.0).
 pub fn blur_active(blurriness: f32, software_adapter: bool) -> bool {
     effective_blur_radius(blurriness, software_adapter) > 0.0
 }
@@ -206,9 +228,10 @@ impl MenuBlur {
         }
     }
 
-    /// Set the raw `menu_background_blurriness` option value. `<= 0` (or
-    /// non-finite) disables the effect; [`Self::apply`] then degrades to a
-    /// passthrough blit.
+    /// Set the raw `menu_background_blurriness` option value. A value below
+    /// `1.0` (or a non-finite one) disables the effect, matching vanilla's
+    /// `radius >= 1.0` gate; [`Self::apply`] then degrades to a passthrough
+    /// blit.
     pub fn set_blurriness(&mut self, blurriness: f32) {
         self.blurriness = if blurriness.is_finite() {
             blurriness.max(0.0)
@@ -428,3 +451,77 @@ impl MenuBlur {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The reachable option range is `intRange(0, 10)` with default `5`
+    /// (`fgs.class` offsets 618-624). Hardware radius is the option value
+    /// itself — `processBlurEffect` (`ges.class` offset 33) feeds it to the
+    /// `Radius` uniform with no scaling.
+    #[test]
+    fn radius_is_the_option_value_without_scaling() {
+        for value in 0..=10 {
+            let blurriness = value as f32;
+            let radius = effective_blur_radius(blurriness, false);
+            if value == 0 {
+                assert_eq!(radius, 0.0, "0 disables the blur entirely");
+            } else {
+                assert_eq!(radius, blurriness, "radius {value} must not be rescaled");
+            }
+        }
+        // Vanilla's own default (`options.accessibility.menu_background_blurriness`).
+        assert_eq!(effective_blur_radius(5.0, false), 5.0);
+    }
+
+    /// `processBlurEffect` guards the chain with `value >= 1.0`
+    /// (`ges.class` offsets 19-22: `fload_2`, `fconst_1`, `fcmpl`, `iflt`).
+    #[test]
+    fn sub_one_blurriness_is_passthrough() {
+        for value in [0.0, 0.25, 0.5, 0.999] {
+            assert_eq!(effective_blur_radius(value, false), 0.0);
+            assert!(!blur_active(value, false));
+        }
+        assert!(blur_active(1.0, false));
+        assert_eq!(effective_blur_radius(f32::NAN, false), 0.0);
+        assert_eq!(effective_blur_radius(f32::INFINITY, false), 0.0);
+        assert_eq!(effective_blur_radius(-3.0, false), 0.0);
+    }
+
+    /// Software adapters halve the working resolution and the radius together,
+    /// so the blur keeps the same screen-space footprint. (The matching
+    /// `work_size` halving is covered by the GPU probe in
+    /// `tests/post_chain_and_blur_tests.rs`, which needs a real device.)
+    #[test]
+    fn software_adapter_halves_radius() {
+        assert_eq!(effective_blur_radius(6.0, true), 3.0);
+        assert_eq!(effective_blur_radius(1.0, true), 0.5);
+        // Halving happens after the vanilla `>= 1.0` gate, so a disabled
+        // option stays disabled on every adapter class.
+        assert_eq!(effective_blur_radius(0.0, true), 0.0);
+    }
+
+    /// `blur.json` runs `box_blur` three times per axis with the program
+    /// default `RadiusMultiplier = 1.0`; the `0.5`/`0.25` JSON keys are dead
+    /// (`gfc.class` `parseUniformNode` offsets 512-640).
+    #[test]
+    fn pass_table_is_three_separable_hv_pairs() {
+        assert_eq!(MENU_BLUR_PASSES.len(), 6);
+        for (index, (dir_x, dir_y, multiplier)) in MENU_BLUR_PASSES.iter().enumerate() {
+            assert_eq!(*multiplier, 1.0, "pass {index} multiplier");
+            if index % 2 == 0 {
+                assert_eq!(
+                    (*dir_x, *dir_y),
+                    (1.0, 0.0),
+                    "pass {index} must be horizontal"
+                );
+            } else {
+                assert_eq!(
+                    (*dir_x, *dir_y),
+                    (0.0, 1.0),
+                    "pass {index} must be vertical"
+                );
+            }
+        }
+    }
+}

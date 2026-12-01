@@ -42,8 +42,8 @@ fn title_panorama_wgsl_validates_with_real_naga() {
         TITLE_PANORAMA_WGSL
             .matches("textureSample(panorama_cube")
             .count(),
-        5,
-        "the softening filter must remain exactly a center tap plus four neighbors"
+        4,
+        "vanilla's four-pass jitter averaged in one pass"
     );
     assert!(TITLE_PANORAMA_WGSL.contains("@builtin(vertex_index)"));
 }
@@ -162,13 +162,14 @@ fn vanilla_angles_are_finite_continuous_and_unwrapped() {
     assert!((pitch0 - 10.0_f32.to_radians()).abs() < 1e-6);
 
     let (yaw10, pitch10) = vanilla_panorama_angles(10.0);
-    assert!((yaw10 - 30.0_f32.to_radians()).abs() < 1e-5);
+    assert!((yaw10 - 20.0_f32.to_radians()).abs() < 1e-5);
     assert!((pitch10 - 10.0_f32.to_radians()).abs() < 1e-6);
 
-    // One revolution takes 120 seconds at 3 deg/s. The helper returns a
-    // continuous angle rather than wrapping and introducing a 2π jump.
-    let (yaw120, _) = vanilla_panorama_angles(120.0);
-    assert!((yaw120 - std::f32::consts::TAU).abs() < 1e-3);
+    // One revolution takes 180 seconds at 2 deg/s (0.1 deg/tick × 20 ticks/s).
+    // The helper returns a continuous angle rather than wrapping and
+    // introducing a 2π jump.
+    let (yaw180, _) = vanilla_panorama_angles(180.0);
+    assert!((yaw180 - std::f32::consts::TAU).abs() < 1e-3);
 
     let mut previous = vanilla_panorama_angles(0.0);
     for step in 1..=2_000 {

@@ -1520,6 +1520,14 @@ fn write_hand_model_geometry(
 /// `equip_progress` is vanilla's `equipProgress`: `1.0` is the fully lowered
 /// swap pose and `0.0` the settled hand, i.e. the inverse of
 /// [`FirstPersonViewmodel::equip_progress`].
+///
+/// Bytecode (`gev.class`, `renderPlayerArm` offsets 0-266): the sign is
+/// `arm == HumanoidArm.RIGHT ? 1 : -1`, the swing terms are
+/// `-0.3*sin(sqrt(p)*PI)`, `0.4*sin(sqrt(p)*TAU)` and `-0.4*sin(p*PI)`
+/// translated by `(f*0.64, -0.6 + equip*-0.6, -0.72)`, then
+/// `Y(f*45)`, `Y(f*sin(sqrt(p)*PI)*70)`, `Z(f*sin(p*p*PI)*-20)`,
+/// `translate(f*-1.0, 3.6, 3.5)`, `Z(f*120)`, `X(200)`, `Y(f*-135)` and
+/// `translate(f*5.6, 0, 0)`.
 pub fn render_player_arm_chain(
     arm: HandArm,
     equip_progress: f32,
@@ -1563,7 +1571,9 @@ pub fn render_player_arm_chain(
     chain
 }
 
-/// Vanilla `ItemInHandRenderer.applyItemArmTransform`.
+/// Vanilla `ItemInHandRenderer.applyItemArmTransform` (`gev.class` method `b`,
+/// offsets 0-33): `translate(f*0.56, -0.52 + equip*-0.6, -0.72)` with
+/// `f = arm == HumanoidArm.RIGHT ? 1 : -1`.
 fn push_item_arm_transform(chain: &mut HandTransformChain, sign: f32, equip_progress: f32) {
     chain.push(HandTransformOp::Translate([
         sign * ITEM_POS_X,
@@ -1572,7 +1582,9 @@ fn push_item_arm_transform(chain: &mut HandTransformChain, sign: f32, equip_prog
     ]));
 }
 
-/// Vanilla `ItemInHandRenderer.applyItemArmAttackTransform`.
+/// Vanilla `ItemInHandRenderer.applyItemArmAttackTransform` (`gev.class`
+/// method `a`, offsets 0-118): `Y(f*(45 + sin(p*p*PI)*-20))`,
+/// `Z(f*sin(sqrt(p)*PI)*-20)`, `X(sin(sqrt(p)*PI)*-80)`, `Y(f*-45)`.
 fn push_item_arm_attack_transform(chain: &mut HandTransformChain, sign: f32, swing: f32) {
     let preswing = (swing * swing * PI).sin();
     let rooted_sin = (swing.sqrt() * PI).sin();
@@ -1728,8 +1740,13 @@ pub fn render_arm_with_item_chain(
             push_item_arm_attack_transform(&mut chain, sign, swing);
         }
         HandUseAnim::Eat | HandUseAnim::Drink => {
-            // Vanilla counts down from `getUseItemRemainingTicks()`, so the
-            // curve runs on the remaining ticks, not the elapsed ones.
+            // Vanilla `applyEatTransform` (`gev.class` method `a` at offsets
+            // 0-170) counts down from `getUseItemRemainingTicks()`, so the
+            // curve runs on the remaining ticks, not the elapsed ones: the
+            // extra bob is `abs(cos(remaining/4*PI)*0.1)` while
+            // `remaining/duration < 0.8`, and the jiggle is
+            // `1 - pow(fraction, 27)` scaled by `(0.6*f, -0.5, 0.0)` and
+            // `Y(f*90)`, `X(10)`, `Z(f*30)`.
             if let Some(duration) = anim.duration_ticks(finite_or(use_duration_ticks, 0.0)) {
                 let remaining = (duration - use_ticks).clamp(0.0, duration);
                 let fraction = remaining / duration;
@@ -2476,6 +2493,14 @@ fn make_uniforms(
     }
 }
 
+/// First-person hand projection.
+///
+/// Vanilla renders the hands with `GameRenderer.getProjectionMatrix(
+/// getFov(camera, partialTick, false))`: the `useFovSetting = false` branch
+/// starts from the literal `70.0` (`ges.class` `getFov` offsets 11-17, `ldc2_w
+/// 70.0d`, only overridden by the death/zoom modifiers), so the hand FOV is
+/// `70°` whatever the player's `options.fov` is set to. Half of that is the
+/// `35.0` tangent below.
 fn viewmodel_projection(aspect: f32) -> [[f32; 4]; 4] {
     let aspect = finite_or(aspect, 16.0 / 9.0).clamp(0.25, 8.0);
     let near = 0.05;

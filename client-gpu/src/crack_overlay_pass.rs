@@ -24,6 +24,15 @@
 //! synced registry draw no crack; a session with no block-model catalog at all
 //! falls back to [`crack_fallback_cube`], since Vanilla itself always has
 //! models and dropping the overlay entirely would hide break progress.
+//!
+//! Pipeline state, bytecode-verified against the 1.21.1 client jar
+//! (`RenderType.crumbling`, `gfh.class` method `F`): shader
+//! `rendertype_crumbling`, the destroy-stage texture, `CRUMBLING_TRANSPARENCY`
+//! (`gfg$p` field `g`), `COLOR_WRITE` (`gfg$q` field `aB` — colour yes, depth
+//! no) and `POLYGON_OFFSET_LAYERING` (`gfg$f` field `aE`). Cull stays at the
+//! builder default `gfg$c` field `au` (`CullStateShard(true)`) and depth test
+//! at `gfg$d` field `ay` (`<=`), so back-face culling and `LessEqual` are
+//! vanilla, not local choices.
 
 use std::sync::{Arc, OnceLock};
 
@@ -36,8 +45,17 @@ use crate::vanilla_world_assets::{DecodedRgbaTexture, VanillaWorldAssets};
 /// Number of Vanilla block-destruction stages in the horizontal strip.
 pub const CRACK_STAGE_COUNT: u32 = 10;
 /// Highest stage index the overlay accepts (`ModelBakery.DESTROY_TYPES` has 10).
+///
+/// `LevelRenderer` indexes that list with the block's destruction progress
+/// verbatim — no `progress * 10` scaling: `Long2ObjectMap.get(pos.asLong())`
+/// → `SortedSet.last()` → `BlockDestructionProgress.getProgress()`
+/// (`gex.class` offsets 1278-1325) → `DESTROY_TYPES.get(progress)` (offsets
+/// 1350-1363). Stage `9` is the highest value the progress counter produces.
 pub const CRACK_STAGE_MAX: u8 = (CRACK_STAGE_COUNT - 1) as u8;
-/// Vanilla `rendertype_crumbling.fsh` coverage test: `if (color.a < 0.1) discard;`.
+/// Vanilla `rendertype_crumbling.fsh` coverage test: `if (color.a < 0.1) discard;`
+/// (the fragment shader multiplies the texel by `vertexColor`, whose alpha
+/// `ModelBlockRenderer.putQuadData` writes as `1.0`, so the texel alpha alone
+/// decides the discard).
 pub const CRACK_ALPHA_DISCARD: f32 = 0.1;
 
 /// WGSL for the block-model crack decal. Every vertex already carries its
@@ -118,10 +136,11 @@ const CRACK_VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBuffe
 };
 
 /// Vanilla `CRUMBLING_TRANSPARENCY`
-/// (`RenderStateShard.lambda$static$8`): `blendFuncSeparate(DST_COLOR,
-/// SRC_COLOR, ONE, ZERO)`. GL blends `src·Fsrc + dst·Fdst`, so the crack texel
-/// and the lit destination multiply each other (`2·src·dst`) while the alpha
-/// channel passes the texel through untouched.
+/// (`RenderStateShard.lambda$static$8`, `gfg.class` method `J`, offsets
+/// 0-18): `enableBlend` then `blendFuncSeparate(DST_COLOR, SRC_COLOR, ONE,
+/// ZERO)`. GL blends `src·Fsrc + dst·Fdst`, so the crack texel and the lit
+/// destination multiply each other (`2·src·dst`) while the alpha channel
+/// passes the texel through untouched.
 pub const CRACK_BLEND: wgpu::BlendState = wgpu::BlendState {
     color: wgpu::BlendComponent {
         src_factor: wgpu::BlendFactor::Dst,
@@ -136,8 +155,12 @@ pub const CRACK_BLEND: wgpu::BlendState = wgpu::BlendState {
 };
 
 /// Vanilla `POLYGON_OFFSET_LAYERING`: `RenderSystem.polygonOffset(-1.0F,
-/// -10.0F)`. The decal keeps the block's own geometry, so the depth bias — not
-/// an inflated hull — resolves the coplanar z-fight.
+/// -10.0F)` (`gfg.class` method `x`, offsets 0-12: `ldc_w -1.0f`, `ldc_w
+/// -10.0f`, `polygonOffset`, `enablePolygonOffset`). GL calls the pair
+/// `(factor, units)`, so the slope factor is `-1.0` and the constant units
+/// `-10` — the two `DepthBiasState` lanes below. The decal keeps the block's
+/// own geometry, so the depth bias — not an inflated hull — resolves the
+/// coplanar z-fight.
 pub const CRACK_DEPTH_BIAS: wgpu::DepthBiasState = wgpu::DepthBiasState {
     constant: -10,
     slope_scale: -1.0,
@@ -234,6 +257,16 @@ fn direction_rotation(vector: [f32; 3], face: Direction) -> [f32; 3] {
 /// `Direction.getRotation()`, and the negated `x`/`y` components become the
 /// texture coordinate with `textureScale = 1.0`. The result is unbounded: one
 /// texture period per block, independent of the model's own UV layout.
+///
+/// Bytecode (`fbj.class`, `setNormal` offsets 74-132): `rotateY(PI)`,
+/// `rotateX(-PI/2)`, `rotate(Direction.getNearest(normal).getRotation())`,
+/// then `setUv(-x * textureScale, -y * textureScale)`. `LevelRenderer`
+/// constructs the generator with `textureScale = 1.0F` (`gex.class` offset
+/// 1368, `fconst_1`). The `Matrix4f` it inverts is the *fresh* identity
+/// `PoseStack` at `gex.class` offset 732 carrying only
+/// `translate(pos - cameraPos)` (offsets 1241-1275), so the inverse pose is a
+/// pure block-local translation and the decal stays locked to the block —
+/// it is not a screen-space projection.
 pub fn crack_decal_uv(position: [f32; 3], face: Direction) -> [f32; 2] {
     use std::f32::consts::{FRAC_PI_2, PI};
     let rotated = direction_rotation(rotate_x(rotate_y(position, PI), -FRAC_PI_2), face);
@@ -1057,5 +1090,89 @@ mod tests {
         let ctx = request_gpu_device(backend, None, None).expect("request crack test device");
         let strip = create_strip_texture(&ctx.device, CRACK_STAGE_COUNT, 1);
         assert_eq!(strip.format(), wgpu::TextureFormat::Rgba8UnormSrgb);
+    }
+
+    /// `CRUMBLING_TRANSPARENCY` is `blendFuncSeparate(GL_DST_COLOR,
+    /// GL_SRC_COLOR, GL_ONE, GL_ZERO)` (`gfg.class` method `J`), i.e. a
+    /// multiplicative colour blend with an untouched alpha channel.
+    #[test]
+    fn crumbling_blend_is_multiplicative() {
+        assert_eq!(CRACK_BLEND.color.src_factor, wgpu::BlendFactor::Dst);
+        assert_eq!(CRACK_BLEND.color.dst_factor, wgpu::BlendFactor::Src);
+        assert_eq!(CRACK_BLEND.color.operation, wgpu::BlendOperation::Add);
+        assert_eq!(CRACK_BLEND.alpha.src_factor, wgpu::BlendFactor::One);
+        assert_eq!(CRACK_BLEND.alpha.dst_factor, wgpu::BlendFactor::Zero);
+    }
+
+    /// `POLYGON_OFFSET_LAYERING` is `polygonOffset(-1.0F, -10.0F)`
+    /// (`gfg.class` method `x`): slope factor `-1.0`, constant units `-10`,
+    /// and GL clamps nothing (wgpu's `clamp: 0.0`).
+    #[test]
+    fn layering_polygon_offset_matches_vanilla() {
+        assert_eq!(CRACK_DEPTH_BIAS.slope_scale, -1.0);
+        assert_eq!(CRACK_DEPTH_BIAS.constant, -10);
+        assert_eq!(CRACK_DEPTH_BIAS.clamp, 0.0);
+    }
+
+    /// `LevelRenderer` indexes `ModelBakery.DESTROY_TYPES` with the progress
+    /// value directly (`gex.class` offsets 1312-1363), so the overlay accepts
+    /// `0..=9` and clamps anything above the last stage onto `9`.
+    #[test]
+    fn stage_indexes_map_onto_the_ten_tile_strip() {
+        assert_eq!(CRACK_STAGE_COUNT, 10);
+        assert_eq!(CRACK_STAGE_MAX, 9);
+        let strip_of = |stage: u8| crack_strip_uv([0.0, 0.0], stage)[0];
+        for stage in 0..=CRACK_STAGE_MAX {
+            let expected = f32::from(stage) / CRACK_STAGE_COUNT as f32;
+            assert!((strip_of(stage) - expected).abs() < 1e-6, "stage {stage}");
+        }
+        // Values past the last stage clamp onto the final tile rather than
+        // sampling past the strip.
+        assert_eq!(strip_of(10), strip_of(CRACK_STAGE_MAX));
+        assert_eq!(strip_of(200), strip_of(CRACK_STAGE_MAX));
+    }
+
+    /// The decal UV is one texture period per block and wraps, because the
+    /// crumbling texture state leaves GL's default `REPEAT` wrap in place.
+    #[test]
+    fn decal_uv_wraps_inside_one_block_period() {
+        assert_eq!(decal_fract(0.25), 0.25);
+        assert_eq!(decal_fract(0.0), 0.0);
+        assert!((decal_fract(-0.25) - 0.75).abs() < 1e-6);
+        assert_eq!(decal_fract(1.0), 0.0);
+        // The vertical axis is the raw wrapped coordinate; the stage only
+        // selects the horizontal tile.
+        let uv = crack_strip_uv([-0.25, 1.5], 3);
+        assert!((uv[0] - (3.0 + 0.75) / 10.0).abs() < 1e-6);
+        assert!((uv[1] - 0.5).abs() < 1e-6);
+    }
+
+    /// `SheetedDecalTextureGenerator.setNormal` (`fbj.class` offsets 74-132):
+    /// rotate `Y(π)`, `X(−π/2)`, then the face rotation, then negate `x`/`y`.
+    /// The origin is fixed by every rotation, and the `+X` corner of a south
+    /// face lands on `u = 1`.
+    #[test]
+    fn decal_uv_follows_the_sheeted_decal_rotations() {
+        let origin = crack_decal_uv([0.0, 0.0, 0.0], Direction::South);
+        assert_eq!(origin, [0.0, 0.0]);
+        let corner = crack_decal_uv([1.0, 0.0, 0.0], Direction::South);
+        assert!((corner[0] - 1.0).abs() < 1e-6, "u: {corner:?}");
+        assert!(corner[1].abs() < 1e-6, "v: {corner:?}");
+        // Every face keeps the origin at the block centre of the decal.
+        for face in Direction::ALL {
+            assert_eq!(crack_decal_uv([0.0, 0.0, 0.0], face), [0.0, 0.0]);
+        }
+    }
+
+    /// `Direction.getNearest` resolves an axis-aligned normal to that face and
+    /// leaves a zero normal on `Down` (`Float.MIN_VALUE` seed keeps `0` from
+    /// beating any face).
+    #[test]
+    fn face_selection_uses_the_largest_axis_dot() {
+        assert_eq!(crack_face_for_normal([0.0, 1.0, 0.0]), Direction::Up);
+        assert_eq!(crack_face_for_normal([0.0, -1.0, 0.0]), Direction::Down);
+        assert_eq!(crack_face_for_normal([1.0, 0.0, 0.0]), Direction::East);
+        assert_eq!(crack_face_for_normal([0.0, 0.0, -1.0]), Direction::North);
+        assert_eq!(crack_face_for_normal([0.0, 0.0, 0.0]), Direction::Down);
     }
 }

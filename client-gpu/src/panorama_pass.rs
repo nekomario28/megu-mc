@@ -25,7 +25,49 @@ pub const MINECRAFT_PANORAMA_TO_WGPU_LAYER: [usize; 6] = [5, 0, 4, 1, 2, 3];
 pub const WGPU_LAYER_TO_MINECRAFT_PANORAMA: [usize; 6] = [1, 3, 4, 5, 2, 0];
 
 /// Vertical field of view used by vanilla's `CubeMap.render` perspective.
+///
+/// `CubeMap.render` (`gen.class` offset 12) pushes the literal `1.4835298f`
+/// into `Matrix4f.setPerspective(fovY, aspect, 0.05f, 10.0f)`; that radian
+/// value is exactly `85°`.
 pub const TITLE_PANORAMA_VERTICAL_FOV_DEG: f32 = 85.0;
+
+/// Fixed downward pitch of the title camera, in degrees.
+///
+/// `PanoramaRenderer.render` passes `10.0f` as `CubeMap.render`'s pitch
+/// argument (`gfb.class` offset 72), which `gen.class` applies as
+/// `rotateX(pitch * 0.017453292f)`. Vanilla also accumulates a
+/// `spin * 0.001` radian counter into `PanoramaRenderer.spinDelta`
+/// (`gfb.class` offsets 45-61) but never reads it back — there is no pitch
+/// oscillation in 1.21.1, so the title camera pitch is constant.
+pub const TITLE_PANORAMA_PITCH_DEG: f32 = 10.0;
+
+/// Degrees of panorama spin per client tick at `panoramaSpeed = 1.0`.
+///
+/// `PanoramaRenderer.render` (`gfb.class` offsets 0-42) computes
+/// `f = delta * options.panoramaSpeed().get()` and then
+/// `spin = wrap(spin + f * 0.1f, 360.0f)`, where `delta` is the title
+/// screen's partial tick. A partial tick sweeps `0..1` once per client tick,
+/// so one tick advances the spin by exactly `0.1 * panoramaSpeed` degrees.
+pub const TITLE_PANORAMA_SPIN_DEG_PER_TICK: f32 = 0.1;
+
+/// Vanilla's `options.panoramaSpeed` default (`fgs.aM`, `dconst_1` in the
+/// `Options` constructor at offset 694).
+pub const TITLE_PANORAMA_DEFAULT_SPEED: f32 = 1.0;
+
+/// Client ticks per second — the unit bridge between vanilla's per-partial-
+/// tick spin and the seconds this pass is driven with.
+pub const TITLE_PANORAMA_TICKS_PER_SECOND: f32 = 20.0;
+
+/// Eye-space sub-texel step of vanilla's four-pass panorama jitter.
+///
+/// `CubeMap.render` draws the cube four times, translating the model-view by
+/// `((i % 2) / 2f - 0.5f) / 256f` on `x` and `((i / 2) / 2f - 0.5f) / 256f`
+/// on `y` (`gen.class` offsets 106-146) and blending each pass at alpha
+/// `round(255 * alpha) / (i + 1)` (offset 207-220). With `SRC_ALPHA`
+/// blending those weights accumulate to the mean of the four jittered
+/// samples, so the pass reproduces vanilla's antialiasing by averaging the
+/// same four sub-texel offsets. `0.5 / 256 == 1 / 512`.
+pub const TITLE_PANORAMA_JITTER_STEP_EYE: f32 = 1.0 / 512.0;
 
 /// Return the `(horizontal, vertical)` texel flip needed before uploading a
 /// Minecraft panorama face into wgpu's cube-layer texel convention.
@@ -154,22 +196,43 @@ pub fn panorama_overlay_from_extras(extras: &VanillaOfficialExtras) -> Option<(&
 
 /// Continuous title-panorama camera angles in radians `(yaw, pitch)`.
 ///
-/// The yaw is deliberately unwrapped (a continuous `3 deg/s` progression),
-/// while pitch is Vanilla's fixed 10 degree downward title-camera pitch.
+/// The yaw is deliberately unwrapped (a continuous progression at
+/// `TITLE_PANORAMA_SPIN_DEG_PER_TICK * TITLE_PANORAMA_TICKS_PER_SECOND` =
+/// `2°/s` at the default `panoramaSpeed` of `1.0`), while pitch is Vanilla's
+/// fixed `TITLE_PANORAMA_PITCH_DEG` downward title-camera pitch.
 /// Non-finite input falls back to the `t = 0` pose rather than contaminating
 /// a uniform buffer with NaN.
 pub fn vanilla_panorama_angles(elapsed_secs: f32) -> (f32, f32) {
+    vanilla_panorama_angles_with_speed(elapsed_secs, TITLE_PANORAMA_DEFAULT_SPEED)
+}
+
+/// [`vanilla_panorama_angles`] for an explicit `options.panoramaSpeed` value
+/// (Vanilla's `0..1` accessibility slider). Non-finite or negative speeds
+/// collapse to `0`, which is Vanilla's own "panorama does not spin" setting.
+pub fn vanilla_panorama_angles_with_speed(elapsed_secs: f32, panorama_speed: f32) -> (f32, f32) {
     let t = if elapsed_secs.is_finite() {
         f64::from(elapsed_secs)
     } else {
         0.0
     };
-    let yaw_rad = t * 3.0_f64.to_radians();
-    (yaw_rad as f32, 10_f32.to_radians())
+    let speed = if panorama_speed.is_finite() {
+        f64::from(panorama_speed.max(0.0))
+    } else {
+        0.0
+    };
+    let degrees_per_second = f64::from(TITLE_PANORAMA_SPIN_DEG_PER_TICK)
+        * f64::from(TITLE_PANORAMA_TICKS_PER_SECOND)
+        * speed;
+    let yaw_rad = t * degrees_per_second.to_radians();
+    (yaw_rad as f32, TITLE_PANORAMA_PITCH_DEG.to_radians())
 }
 
 /// WGSL for the one-draw panorama pass. Bindings are intentionally stable:
 /// `0` uniform, `1` cubemap, `2` sampler, `3` overlay.
+///
+/// `params.x` is `tan(fovY / 2)` for the 85° vanilla perspective, `params.y`
+/// is the [`TITLE_PANORAMA_JITTER_STEP_EYE`] sub-texel step and `params.z` is
+/// `1.0` once an official overlay is bound.
 pub const TITLE_PANORAMA_WGSL: &str = r#"
 struct PanoramaUniform {
     resolution: vec4<f32>,
@@ -228,21 +291,20 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOut {
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let ray = normalize(in.ray);
-    var up_reference = vec3<f32>(0.0, 1.0, 0.0);
-    if abs(ray.y) > 0.98 {
-        up_reference = vec3<f32>(1.0, 0.0, 0.0);
-    }
-    let tangent = normalize(cross(up_reference, ray));
-    let bitangent = normalize(cross(ray, tangent));
-    let radius = panorama.params.y;
 
-    // Center plus four small tangent-plane taps: the same softening role as
-    // vanilla's jittered multi-pass panorama draw, but in one shader pass.
-    var color = textureSample(panorama_cube, panorama_sampler, ray).rgb * 0.4;
-    color += textureSample(panorama_cube, panorama_sampler, ray + tangent * radius).rgb * 0.15;
-    color += textureSample(panorama_cube, panorama_sampler, ray - tangent * radius).rgb * 0.15;
-    color += textureSample(panorama_cube, panorama_sampler, ray + bitangent * radius).rgb * 0.15;
-    color += textureSample(panorama_cube, panorama_sampler, ray - bitangent * radius).rgb * 0.15;
+    // Vanilla draws the cube four times with a sub-texel model-view translate
+    // and accumulates `alpha / (i + 1)` per pass, which is the mean of four
+    // jittered samples (see `TITLE_PANORAMA_JITTER_STEP_EYE`). Reproduce the
+    // same four offsets in one pass instead of inventing a blur kernel.
+    let step = panorama.params.y;
+    let jitter_x_y = vec3<f32>(step, -step, 0.0);
+    let jitter_y = vec3<f32>(0.0, -step, 0.0);
+    let jitter_x = vec3<f32>(step, 0.0, 0.0);
+    var color = textureSample(panorama_cube, panorama_sampler, normalize(ray + jitter_x_y)).rgb
+        + textureSample(panorama_cube, panorama_sampler, normalize(ray + jitter_y)).rgb
+        + textureSample(panorama_cube, panorama_sampler, normalize(ray + jitter_x)).rgb
+        + textureSample(panorama_cube, panorama_sampler, ray).rgb;
+    color = color * 0.25;
 
     let overlay_uv = in.position.xy / max(panorama.resolution.xy, vec2<f32>(1.0));
     var overlay = textureSample(panorama_overlay, panorama_sampler, overlay_uv);
@@ -657,13 +719,12 @@ impl TitlePanoramaPass {
         let yaw = finite_or(yaw_rad, 0.0);
         let pitch = finite_or(pitch_rad, 0.0);
         let fade = finite_or(fade_alpha, 1.0).clamp(0.0, 1.0);
-        let blur_radius = (0.75 / self.face_size.max(1) as f32).min(0.002);
         let uniform = TitlePanoramaUniform {
             resolution: [width, height, width / height, fade],
             rotation: [yaw.sin(), yaw.cos(), pitch.sin(), pitch.cos()],
             params: [
                 (TITLE_PANORAMA_VERTICAL_FOV_DEG * 0.5).to_radians().tan(),
-                blur_radius,
+                TITLE_PANORAMA_JITTER_STEP_EYE,
                 if self.overlay_size.is_some() {
                     1.0
                 } else {
@@ -693,5 +754,100 @@ impl TitlePanoramaPass {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, Some(&self.bind_group), &[]);
         pass.draw(0..3, 0..1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f32::consts::PI;
+
+    /// Vanilla 1.21.1 pins: 85° perspective (`gen.class` offset 12) and a
+    /// constant 10° pitch (`gfb.class` offset 72). Both are literal values in
+    /// the client jar, not tunables.
+    #[test]
+    fn vanilla_camera_constants_match_the_client_jar() {
+        assert_eq!(TITLE_PANORAMA_VERTICAL_FOV_DEG, 85.0);
+        assert!((TITLE_PANORAMA_VERTICAL_FOV_DEG.to_radians() - 1.483_529_8).abs() < 1e-6);
+        assert_eq!(TITLE_PANORAMA_PITCH_DEG, 10.0);
+    }
+
+    /// `gfb.class` offsets 0-42 add `delta * panoramaSpeed * 0.1` degrees per
+    /// partial tick; one tick sweeps `delta` over `0..1`, so a full second at
+    /// the default `panoramaSpeed = 1.0` advances the spin by 2°.
+    #[test]
+    fn spin_rate_is_two_degrees_per_second_at_the_default_speed() {
+        let (yaw0, pitch0) = vanilla_panorama_angles(0.0);
+        assert!(yaw0.abs() < 1e-7);
+        assert!((pitch0 - TITLE_PANORAMA_PITCH_DEG.to_radians()).abs() < 1e-6);
+
+        let (yaw1, pitch1) = vanilla_panorama_angles(1.0);
+        assert!((yaw1 - 2.0_f32.to_radians()).abs() < 1e-6);
+        assert_eq!(pitch0, pitch1);
+
+        // A 90° quarter turn therefore takes 45 seconds, not 30.
+        let (yaw45, _) = vanilla_panorama_angles(45.0);
+        assert!((yaw45 - (PI / 2.0)).abs() < 1e-5);
+        // A full unwrapped revolution takes 180 seconds.
+        let (yaw180, _) = vanilla_panorama_angles(180.0);
+        assert!((yaw180 - 2.0 * PI).abs() < 1e-4);
+    }
+
+    #[test]
+    fn panorama_speed_scales_the_spin_and_zero_freezes_it() {
+        let (slow, _) = vanilla_panorama_angles_with_speed(1.0, 0.5);
+        assert!((slow - 1.0_f32.to_radians()).abs() < 1e-6);
+        let (frozen, _) = vanilla_panorama_angles_with_speed(1_000.0, 0.0);
+        assert!(frozen.abs() < 1e-7);
+        assert_eq!(
+            vanilla_panorama_angles(2.5),
+            vanilla_panorama_angles_with_speed(2.5, TITLE_PANORAMA_DEFAULT_SPEED)
+        );
+    }
+
+    #[test]
+    fn non_finite_inputs_fall_back_to_the_rest_pose() {
+        assert_eq!(
+            vanilla_panorama_angles(f32::NAN),
+            vanilla_panorama_angles(0.0)
+        );
+        assert_eq!(
+            vanilla_panorama_angles(f32::INFINITY),
+            vanilla_panorama_angles(0.0)
+        );
+        assert_eq!(
+            vanilla_panorama_angles_with_speed(1.0, f32::NAN),
+            vanilla_panorama_angles_with_speed(1.0, 0.0)
+        );
+        let (yaw, pitch) = vanilla_panorama_angles_with_speed(1.0, -4.0);
+        assert!(yaw.abs() < 1e-7 && pitch.is_finite());
+    }
+
+    /// `gen.class` offsets 106-146 translate the model-view by
+    /// `((i % 2) / 2f - 0.5f) / 256f` on `x` and `((i / 2) / 2f - 0.5f) / 256f`
+    /// on `y`, i.e. one quadrant of a sub-texel cell, never a symmetric
+    /// `±step` kernel.
+    #[test]
+    fn jitter_offsets_match_the_vanilla_quadrant() {
+        assert_eq!(TITLE_PANORAMA_JITTER_STEP_EYE, 1.0 / 512.0);
+        assert_eq!(0.5 / 256.0, TITLE_PANORAMA_JITTER_STEP_EYE);
+        let mut offsets = Vec::new();
+        for i in 0..4 {
+            let x = ((i % 2) as f32 / 2.0 - 0.5) / 256.0 / TITLE_PANORAMA_JITTER_STEP_EYE;
+            let y = ((i / 2) as f32 / 2.0 - 0.5) / 256.0 / TITLE_PANORAMA_JITTER_STEP_EYE;
+            offsets.push((x, y));
+        }
+        assert_eq!(
+            offsets,
+            [(-1.0, -1.0), (0.0, -1.0), (-1.0, 0.0), (0.0, 0.0)],
+            "vanilla's four jittered passes cover one quadrant, not a symmetric cross"
+        );
+        // The pass averages exactly those four samples and nothing else.
+        assert_eq!(
+            TITLE_PANORAMA_WGSL
+                .matches("textureSample(panorama_cube")
+                .count(),
+            4
+        );
     }
 }
