@@ -281,13 +281,18 @@ struct Loaded {
     mob_air: i32,
 }
 
+/// Drive the production save/load pair over a minimal world and return what came back.
+///
+/// [`test_support::WorldStateSnapshot`] owns the restore, and it is taken here rather than in
+/// the test bodies for two reasons: `save_world_into` / `load_world_from` move the loader's
+/// whole store roster (not the six globals this helper used to hand-restore), and
+/// `negative_drop_age…` calls this helper once per age, so every iteration must start from the
+/// world the test found rather than from the previous iteration's fixture. The snapshot holds
+/// `world_guard()`, so a caller must not hold it.
 fn round_trip(legacy_tail: Option<&[u8; 4]>, mob_air: i32, drop_age: i32) -> Loaded {
-    let old_world = world().take_all();
-    let old_drops = std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner()));
-    let old_mobs = std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner()));
-    let old_time = WORLD_TIME.swap(555, Ordering::Relaxed);
-    let old_forced_chunk = std::mem::take(&mut *forceloaded().lock().unwrap_or_else(|e| e.into_inner()));
-    let old_rng = world_rng::saved_state();
+    test_support::require_vanilla_data();
+    let _snapshot = test_support::WorldStateSnapshot::take();
+    WORLD_TIME.store(555, Ordering::Relaxed);
     forceloaded().lock().unwrap_or_else(|e| e.into_inner()).insert((0, 0));
     world()
         .write(&(DimId::Overworld, 0, 0))
@@ -367,21 +372,11 @@ fn round_trip(legacy_tail: Option<&[u8; 4]>, mob_air: i32, drop_age: i32) -> Loa
             mob_air: m.as_ref().map(|m| *m.air.lock().unwrap_or_else(|e| e.into_inner())).unwrap_or(-1),
         }
     };
-    world().restore_all(old_world);
-    *forceloaded().lock().unwrap_or_else(|e| e.into_inner()) = old_forced_chunk;
-    *drops().lock().unwrap_or_else(|e| e.into_inner()) = old_drops;
-    *mobs().lock().unwrap_or_else(|e| e.into_inner()) = old_mobs;
-    WORLD_TIME.store(old_time, Ordering::Relaxed);
-    world_rng::restore(old_rng);
     loaded
 }
 
 #[test]
 fn met4_round_trip_preserves_drop_components_age_and_mob_air() {
-    if test_support::isolated_world_test() {
-        return;
-    }
-    let _world_guard = world_guard();
     let full_air = server_ticks(300) as i32;
     let loaded = round_trip(None, 150, 3);
     assert_eq!(
@@ -407,10 +402,6 @@ fn met4_round_trip_preserves_drop_components_age_and_mob_air() {
 
 #[test]
 fn met2_without_mob_air_falls_back_to_a_full_supply() {
-    if test_support::isolated_world_test() {
-        return;
-    }
-    let _world_guard = world_guard();
     // MET2 never carried air. The loader must substitute the vanilla air supply
     // rather than a zero that would drown the mob on its first tick.
     let loaded = round_trip(Some(b"MET2"), 0, 3);
@@ -420,10 +411,6 @@ fn met2_without_mob_air_falls_back_to_a_full_supply() {
 
 #[test]
 fn legacy_met3_millisecond_ages_convert_to_ticks_instead_of_despawning() {
-    if test_support::isolated_world_test() {
-        return;
-    }
-    let _world_guard = world_guard();
     // The 20TPS cutover made one tick 50ms. A MET3 file that stored a drop age of
     // 300000 ms read as ticks would sit at 300000 ticks against a 6000 tick life
     // and despawn on the first tick, destroying every saved drop.
@@ -438,10 +425,6 @@ fn legacy_met3_millisecond_ages_convert_to_ticks_instead_of_despawning() {
 
 #[test]
 fn negative_drop_age_survives_a_save_reload_round_trip() {
-    if test_support::isolated_world_test() {
-        return;
-    }
-    let _world_guard = world_guard();
     // A container close records the pickup-delay marker as a negative age. The
     // old loader clamped it to a full lifespan, so the drop despawned on the
     // next tick after every restart.
@@ -531,10 +514,6 @@ fn legacy_persisted_durations_resume_with_their_original_wall_time() {
 
 #[test]
 fn met4_round_trip_leaves_persisted_durations_untouched() {
-    if test_support::isolated_world_test() {
-        return;
-    }
-    let _world_guard = world_guard();
     // A MET4 save writes server ticks, so loading it must not rescale anything.
     let loaded = round_trip(None, 150, 600);
     assert_eq!(

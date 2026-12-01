@@ -251,3 +251,202 @@ pub(crate) fn isolated_world_test() -> bool {
     );
     true
 }
+
+/// The process-global state a world-save fixture mutates, parked around the test body and
+/// restored through the loader when it drops.
+///
+/// `persistence_tests`' MET2/MET3/MET4 fixtures drive `save_world_into` / `load_world_from`
+/// over the live stores, so they touch far more than the world overlay: the entity pools, the
+/// scheduled-tick and generated-fluid queues, the column/leaf backlogs, the pending block-loot
+/// table, generated content, the world RNG, crop ages and `NEXT_EID` all move, and the payload
+/// rewrite also re-applies every container, advancement, team, bossbar, statistic, recipe and
+/// block-entity store it names. Hand-listing that inside each fixture is what the MET group did,
+/// and it restored on the straight-line path only — a failing assertion left the fixture world
+/// in every later test. The roster is therefore split by owner instead of re-derived:
+///
+/// * the stores whose save/load pair is asymmetric (drained by the capture, merged instead of
+///   replaced by the load, monotonic, or a bare scalar) are parked in the fields below;
+/// * everything else is restored by handing `load_world_from` the payload the world had before
+///   the test, because `save_v2.rs` is the only owner that knows the whole layout.
+///
+/// The guard is a field, not a parameter: the snapshot owns the one mutex every world test
+/// serializes on, so a caller cannot take it twice and deadlock on the non-reentrant lock.
+#[cfg(megu_vanilla_data)]
+pub(crate) struct WorldStateSnapshot {
+    /// Held for the snapshot's whole lifetime and released last: every store below is
+    /// process-global, so the parking and the restore must not interleave with another test.
+    _guard: std::sync::MutexGuard<'static, ()>,
+    /// The world before the test, captured after the parking below so the payload records the
+    /// parked (empty) half instead of duplicating it. Replayed on `drop`.
+    baseline: Vec<u8>,
+    world: std::collections::HashMap<crate::DimChunkKey, std::collections::HashMap<u32, u32>>,
+    /// The loader's own parked entity pools ([`crate::WorldOwnedEntityState`]): falling blocks,
+    /// drops, XP orbs, arrows, bobbers, pearls, primed TNT, mobs and the entity-keyed side tables.
+    /// This is the loader's owner of exactly these stores, so a fixture cannot forget a pool.
+    entities: crate::WorldOwnedEntityState,
+    clients: Vec<std::sync::Arc<crate::Client>>,
+    region: crate::RegionSets,
+    forced: std::collections::HashSet<(i32, i32)>,
+    scheduled_blocks: crate::scheduled_ticks::ScheduledTicks,
+    tick_idx: u64,
+    block_tick_order: i64,
+    /// The Overworld owner is only parked when a test already forced it into existence: a
+    /// snapshot must not initialize a store the suite never touched.
+    generated_fluids: Option<crate::GeneratedFluidOwner>,
+    dim_generated_fluids:
+        Option<std::collections::HashMap<crate::worldgen::DimId, crate::GeneratedFluidOwner>>,
+    pending_block_loot: std::collections::HashMap<crate::DimBlockPos, crate::PendingBlockLoot>,
+    generated_content: crate::generated_content::Content,
+    generated_leaves: Vec<crate::worldgen::GeneratedTick>,
+    generation_effects: crate::worldgen::GenerationEffectsIsolationSnapshot,
+    gen_seq: u64,
+    crops: std::collections::HashMap<crate::DimBlockPos, u8>,
+    next_eid: i32,
+    world_time: u64,
+    rng: u64,
+}
+
+#[cfg(megu_vanilla_data)]
+impl WorldStateSnapshot {
+    /// Park every global the save fixtures mutate and capture the payload `drop` replays.
+    ///
+    /// Caller supplies nothing: the snapshot takes [`crate::world_guard`] itself, so the
+    /// calling test must not hold it.
+    pub(crate) fn take() -> WorldStateSnapshot {
+        use std::sync::atomic::Ordering;
+        let guard = crate::world_guard();
+        // Parking first is what makes the capture honest: `save_world_into` drains the
+        // generation-effect queues and materializes their staged payloads, so a payload
+        // captured over live state would both mutate the state it is capturing and
+        // serialize a backlog the parked half already owns.
+        let mut snapshot = WorldStateSnapshot {
+            world: crate::world().take_all(),
+            entities: crate::WorldOwnedEntityState::take(),
+            clients: std::mem::take(
+                &mut *crate::clients().lock().unwrap_or_else(|e| e.into_inner()),
+            ),
+            region: {
+                let region = crate::test_region();
+                crate::set_test_region(Default::default(), Default::default());
+                region
+            },
+            forced: std::mem::take(
+                &mut *crate::forceloaded()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            ),
+            scheduled_blocks: std::mem::replace(
+                &mut *crate::block_ticks()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+                crate::scheduled_ticks::ScheduledTicks::new(),
+            ),
+            tick_idx: crate::TICK_IDX.swap(0, Ordering::Relaxed),
+            block_tick_order: crate::BLOCK_TICK_ORDER.swap(0, Ordering::Relaxed),
+            generated_fluids: crate::GENERATED_FLUID_OWNER.get().map(|owner| {
+                std::mem::replace(
+                    &mut *owner.lock().unwrap_or_else(|e| e.into_inner()),
+                    crate::GeneratedFluidOwner::new(),
+                )
+            }),
+            dim_generated_fluids: crate::DIM_GENERATED_FLUID_OWNERS.get().map(|owners| {
+                std::mem::take(&mut *owners.lock().unwrap_or_else(|e| e.into_inner()))
+            }),
+            pending_block_loot: std::mem::take(
+                &mut *crate::pending_block_loot()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            ),
+            generated_content: std::mem::take(
+                &mut *crate::generated_content()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            ),
+            generated_leaves: crate::worldgen::take_generated_leaf_ticks(),
+            generation_effects: crate::worldgen::take_generation_effects_for_isolation(),
+            gen_seq: crate::worldgen::generation_seq(),
+            crops: std::mem::take(&mut *crate::crops().lock().unwrap_or_else(|e| e.into_inner())),
+            next_eid: crate::NEXT_EID.load(Ordering::SeqCst),
+            world_time: crate::WORLD_TIME.swap(0, Ordering::Relaxed),
+            rng: crate::world_rng::saved_state(),
+            baseline: Vec::new(),
+            _guard: guard,
+        };
+        crate::save_world_into(&mut snapshot.baseline);
+        snapshot
+    }
+}
+
+/// Restore on every unwind path, which is the property the hand-written MET restores lacked.
+///
+/// Poison-tolerant throughout: an assertion that fails while holding one of these mutexes poisons
+/// it, and an `unwrap()` here would panic inside a destructor and abort the binary before the rest
+/// of the state came back.
+#[cfg(megu_vanilla_data)]
+impl std::ops::Drop for WorldStateSnapshot {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        // The loader first: replaying the pre-test payload rewrites every store the layout
+        // names (containers, advancements, teams, bossbars, statistics, recipes, block
+        // entities, world config, gamerules, spawn, saved players) to the state the test
+        // found. A failure is reported rather than swallowed — the payload came from this
+        // same process, so a decode error is a real defect, not a fixture artifact.
+        if let Err(error) = crate::load_world_from(&self.baseline) {
+            eprintln!("[test-isolation] world baseline restore failed: {error}");
+        }
+        // Then the asymmetric half the payload can only approximate: overlay entries merge
+        // instead of replacing, the tick/leaf/fluid queues and the generation effects are
+        // owned per dimension (the capture records the Overworld only), the RNG stream only
+        // moves forward, and `NEXT_EID` never decreases.
+        crate::world().restore_all(std::mem::take(&mut self.world));
+        std::mem::take(&mut self.entities).restore();
+        *crate::clients().lock().unwrap_or_else(|e| e.into_inner()) =
+            std::mem::take(&mut self.clients);
+        crate::set_test_region(self.region.0.clone(), self.region.1.clone());
+        *crate::forceloaded()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.forced);
+        *crate::block_ticks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = std::mem::replace(
+            &mut self.scheduled_blocks,
+            crate::scheduled_ticks::ScheduledTicks::new(),
+        );
+        crate::TICK_IDX.store(self.tick_idx, Ordering::Relaxed);
+        crate::BLOCK_TICK_ORDER.store(self.block_tick_order, Ordering::Relaxed);
+        if let Some(owner) = crate::GENERATED_FLUID_OWNER.get() {
+            *owner.lock().unwrap_or_else(|e| e.into_inner()) = self
+                .generated_fluids
+                .take()
+                .unwrap_or_else(crate::GeneratedFluidOwner::new);
+        }
+        if let Some(owners) = crate::DIM_GENERATED_FLUID_OWNERS.get() {
+            *owners.lock().unwrap_or_else(|e| e.into_inner()) =
+                self.dim_generated_fluids.take().unwrap_or_default();
+        }
+        *crate::pending_block_loot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.pending_block_loot);
+        *crate::generated_content()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.generated_content);
+        *crate::crops().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.crops);
+        crate::NEXT_EID.store(self.next_eid, Ordering::SeqCst);
+        crate::WORLD_TIME.store(self.world_time, Ordering::Relaxed);
+        crate::world_rng::restore(self.rng);
+        // A re-`init` bumps `generation_seq` and swaps the published queues, so leaves parked
+        // under a different generator are dropped instead of queued into a world they never
+        // belonged to.
+        let same_generation = crate::worldgen::generation_seq() == self.gen_seq;
+        let leaves = std::mem::take(&mut self.generated_leaves);
+        if !leaves.is_empty() && same_generation {
+            crate::worldgen::with_gen(|g| g.append_generated_ticks(leaves, vec![]));
+        }
+        if same_generation {
+            crate::worldgen::restore_generation_effects_for_isolation(std::mem::replace(
+                &mut self.generation_effects,
+                crate::worldgen::GenerationEffectsIsolationSnapshot::empty(),
+            ));
+        }
+    }
+}
