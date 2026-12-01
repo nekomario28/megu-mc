@@ -35,7 +35,7 @@ use jni::{
 use std::{
     ffi::c_void,
     panic::{catch_unwind, AssertUnwindSafe},
-    path::Path,
+    path::{Path, PathBuf},
     sync::OnceLock,
     thread::{self, ThreadId},
 };
@@ -963,6 +963,160 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Which JVM footprint the option builder targets, resolved from the operator's
+/// environment before the VM is created.
+///
+/// This process creates its VM in-process (`JavaVM::new`), so the runtime image
+/// is whatever `libjvm` the binary already links: there is no image path to
+/// inspect and no "small image" to infer from a directory name. The compact set
+/// is therefore an explicit switch, never a path heuristic.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct JvmFootprintProfile {
+    /// `MEGU_JVM_COMPACT=1`: serial GC, RAM-percentage heap, no perf data.
+    compact: bool,
+    /// `MEGU_JVM_MAX_HEAP_MB`, already bounded to `32..=4096`.
+    max_heap_mb: Option<u32>,
+    /// `MEGU_APPCDS_ARCHIVE`, validated non-empty with no NUL byte.
+    appcds_archive: Option<PathBuf>,
+    /// `MEGU_APPCDS_RECORD=1`: write the archive on the run that has none.
+    appcds_record: bool,
+}
+
+/// The delegate heap window `tools/build_mini_jre.py` enforces, so the in-process
+/// worker and the mini-JRE launcher cannot disagree about a safe bound.
+const JVM_MIN_HEAP_MB: u32 = 32;
+const JVM_MAX_HEAP_MB: u32 = 4096;
+
+/// `MEGU_JVM_MAX_HEAP_MB` parsing, bounded. An out-of-range or non-numeric value
+/// is refused rather than clamped: the operator asked for a heap the worker may
+/// not take, and silently substituting another bound hides that.
+fn parse_max_heap_mb(raw: &str) -> Result<u32, String> {
+    let value = raw.trim();
+    let mib: u32 = value
+        .parse()
+        .map_err(|_| format!("MEGU_JVM_MAX_HEAP_MB is not an integer: {value}"))?;
+    if !(JVM_MIN_HEAP_MB..=JVM_MAX_HEAP_MB).contains(&mib) {
+        return Err(format!(
+            "MEGU_JVM_MAX_HEAP_MB must be within {JVM_MIN_HEAP_MB}..={JVM_MAX_HEAP_MB}: {mib}"
+        ));
+    }
+    Ok(mib)
+}
+
+/// `MEGU_APPCDS_ARCHIVE` parsing. A NUL byte would truncate the option the VM
+/// reads, so the path is refused rather than passed through.
+fn parse_appcds_archive(raw: &std::ffi::OsStr) -> Result<PathBuf, String> {
+    let path = PathBuf::from(raw);
+    if path.as_os_str().is_empty() {
+        return Err("MEGU_APPCDS_ARCHIVE must not be empty".into());
+    }
+    if path.to_string_lossy().contains('\0') {
+        return Err("MEGU_APPCDS_ARCHIVE contains a NUL byte".into());
+    }
+    Ok(path)
+}
+
+/// The `MEGU_*` boolean spelling. Each module keeps its own copy
+/// (`src/play_protocol.rs::env_flag`, `src/tick_workers.rs::env_flag`,
+/// `src/landing.rs::flag_set`) because the module-layer policy allows only the
+/// `landing -> java_compat` direction; importing landing's helper here would add
+/// the reverse edge and close a dependency cycle.
+fn env_flag(name: &str) -> bool {
+    std::env::var(name).ok().is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+impl JvmFootprintProfile {
+    /// Resolve the operator's footprint knobs. A value that is present but
+    /// invalid is refused with a log line and the knob left at its pinned
+    /// default — never passed to the VM as-is and never silently accepted.
+    pub(crate) fn from_env() -> Self {
+        let compact = env_flag("MEGU_JVM_COMPACT");
+        let max_heap_mb = match std::env::var("MEGU_JVM_MAX_HEAP_MB") {
+            Ok(raw) => match parse_max_heap_mb(&raw) {
+                Ok(mib) => Some(mib),
+                Err(error) => {
+                    eprintln!("[java-compat] {error}; keeping the pinned heap");
+                    None
+                }
+            },
+            Err(_) => None,
+        };
+        let appcds_record = env_flag("MEGU_APPCDS_RECORD");
+        let mut appcds_archive = match std::env::var_os("MEGU_APPCDS_ARCHIVE") {
+            Some(raw) => match parse_appcds_archive(&raw) {
+                Ok(path) => Some(path),
+                Err(error) => {
+                    eprintln!("[java-compat] {error}; AppCDS stays off");
+                    None
+                }
+            },
+            None => None,
+        };
+        // A configured archive that neither exists nor is being recorded can
+        // never produce an option, so say why instead of staying quiet.
+        if let Some(path) = &appcds_archive {
+            if !path.is_file() && !appcds_record {
+                eprintln!(
+                    "[java-compat] MEGU_APPCDS_ARCHIVE names no existing archive ({}); \
+                     AppCDS stays off (set MEGU_APPCDS_RECORD=1 to create it)",
+                    path.display()
+                );
+                appcds_archive = None;
+            }
+        }
+        Self {
+            compact,
+            max_heap_mb,
+            appcds_archive,
+            appcds_record,
+        }
+    }
+}
+
+/// The JVM option vector the owner boots with, in the order the VM reads it.
+///
+/// Order is semantic, not cosmetic: `-Xmx` overrides `-XX:MaxRAMPercentage` when
+/// both are present, so an explicit heap is always appended last, and the compact
+/// profile leaves the pinned `-Xmx` out so its RAM-percentage bound is the one
+/// that applies. The pinned probe options (`-Xcheck:jni`, the headless flag and
+/// the 16 MiB initial heap) survive every profile.
+pub(crate) fn build_jvm_options(classpath: &str, profile: &JvmFootprintProfile) -> Vec<String> {
+    let mut options = Vec::with_capacity(8);
+    options.push("-Xms16m".to_owned());
+    options.push("-Xcheck:jni".to_owned());
+    options.push("-Djava.awt.headless=true".to_owned());
+    if profile.compact {
+        options.push("-XX:+UseSerialGC".to_owned());
+        options.push("-XX:MaxRAMPercentage=15".to_owned());
+        options.push("-XX:MinHeapFreeRatio=10".to_owned());
+        options.push("-XX:MaxHeapFreeRatio=20".to_owned());
+        options.push("-XX:-UsePerfData".to_owned());
+    }
+    // AppCDS: load the shared archive when it exists, otherwise record it on
+    // this run when the operator asked for that. Neither case applies to an
+    // archive that is missing and not being recorded, so it contributes nothing.
+    if let Some(archive) = &profile.appcds_archive {
+        if archive.is_file() {
+            options.push("-Xshare:auto".to_owned());
+            options.push(format!("-XX:SharedArchiveFile={}", archive.display()));
+        } else if profile.appcds_record {
+            options.push(format!("-XX:ArchiveClassesAtExit={}", archive.display()));
+        }
+    }
+    match (profile.max_heap_mb, profile.compact) {
+        (Some(mib), _) => options.push(format!("-Xmx{mib}m")),
+        (None, false) => options.push("-Xmx128m".to_owned()),
+        (None, true) => {}
+    }
+    options.push(format!("-Djava.class.path={}", classpath.trim()));
+    options
+}
+
 fn create_jvm(classpath: &str) -> Result<JavaVM, Box<dyn std::error::Error>> {
     let game_jar = classpath
         .trim()
@@ -972,15 +1126,12 @@ fn create_jvm(classpath: &str) -> Result<JavaVM, Box<dyn std::error::Error>> {
     if !Path::new(game_jar).is_absolute() {
         return Err("Classpath must contain absolute paths".into());
     }
-    let cp_option = format!("-Djava.class.path={}", classpath.trim());
-    let init = InitArgsBuilder::new()
-        .version(JNIVersion::V8)
-        .option("-Xms16m")
-        .option("-Xmx128m")
-        .option("-Xcheck:jni")
-        .option("-Djava.awt.headless=true")
-        .option(&cp_option)
-        .build()?;
+    let profile = JvmFootprintProfile::from_env();
+    let mut builder = InitArgsBuilder::new().version(JNIVersion::V8);
+    for option in build_jvm_options(classpath, &profile) {
+        builder = builder.option(option);
+    }
+    let init = builder.build()?;
     OWNER
         .set(thread::current().id())
         .map_err(|_| "JVM owner already initialized")?;
@@ -1258,6 +1409,15 @@ impl NeoForgeRuntime {
             }))
             .map_err(|_| "NeoForge JVM owner stopped")?;
         receive.recv().map_err(|_| "NeoForge callback terminated")?
+    }
+
+    /// Frozen `javaCallbacks()` census: `false` means the bootstrap proved no
+    /// post-freeze Java listener can run, so dispatch answers from Rust with no
+    /// JNI crossing. `landing::commit` reads it to count those commits as
+    /// dormant shortcuts; the metric owner stays `landing` because only it
+    /// knows whether the callback was answered natively or by an owner thread.
+    pub(crate) fn java_callbacks(&self) -> bool {
+        self.java_callbacks
     }
 
     pub(crate) fn cleanup_staged_mods(&self) {
@@ -1981,6 +2141,177 @@ fn register_host(env: &mut JNIEnv, host: JObject) -> Result<(), jni::errors::Err
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A scratch directory shaped like the rest of the suite's temp fixtures
+    /// (`megu-<tag>-<pid>`), so parallel test binaries never collide.
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!("megu-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("scratch directory");
+        directory
+    }
+
+    /// The default footprint is the pinned probe one, unchanged: a JVM created
+    /// without any `MEGU_JVM_*` knob sees exactly the options it saw before the
+    /// builder existed.
+    #[test]
+    fn default_footprint_keeps_the_pinned_probe_options() {
+        let options = build_jvm_options(
+            "/opt/mc/game.jar:/opt/mc/mods",
+            &JvmFootprintProfile::default(),
+        );
+        assert_eq!(
+            options,
+            vec![
+                "-Xms16m".to_owned(),
+                "-Xcheck:jni".to_owned(),
+                "-Djava.awt.headless=true".to_owned(),
+                "-Xmx128m".to_owned(),
+                "-Djava.class.path=/opt/mc/game.jar:/opt/mc/mods".to_owned(),
+            ]
+        );
+        // The classpath is trimmed exactly as the old inline builder trimmed it.
+        assert_eq!(
+            build_jvm_options(" /opt/mc/game.jar\n", &JvmFootprintProfile::default())
+                .last()
+                .map(String::as_str),
+            Some("-Djava.class.path=/opt/mc/game.jar")
+        );
+    }
+
+    /// The compact footprint is exactly the low-RAM set, and it drops the pinned
+    /// `-Xmx` so `-XX:MaxRAMPercentage` is the bound the VM actually reads.
+    #[test]
+    fn compact_footprint_bounds_the_heap_with_ram_percentage() {
+        let profile = JvmFootprintProfile {
+            compact: true,
+            ..Default::default()
+        };
+        let options = build_jvm_options("/opt/mc/game.jar", &profile);
+        for expected in [
+            "-XX:+UseSerialGC",
+            "-XX:MaxRAMPercentage=15",
+            "-XX:MinHeapFreeRatio=10",
+            "-XX:MaxHeapFreeRatio=20",
+            "-XX:-UsePerfData",
+        ] {
+            assert!(
+                options.iter().any(|option| option == expected),
+                "{expected} missing from {options:?}"
+            );
+        }
+        assert!(
+            !options.iter().any(|option| option.starts_with("-Xmx")),
+            "a fixed -Xmx would override the RAM percentage: {options:?}"
+        );
+        // The pinned probe options still hold.
+        assert!(options.iter().any(|option| option == "-Xms16m"));
+        assert!(options.iter().any(|option| option == "-Xcheck:jni"));
+    }
+
+    /// `MEGU_JVM_MAX_HEAP_MB` is bounded and, when set, is the last heap bound.
+    #[test]
+    fn explicit_heap_is_bounded_and_applied_last() {
+        for (raw, expected) in [("32", 32), ("4096", 4096), (" 512 ", 512)] {
+            assert_eq!(parse_max_heap_mb(raw), Ok(expected), "{raw:?}");
+        }
+        for raw in ["", "0", "31", "4097", "8192", "-1", "abc", "32m"] {
+            assert!(parse_max_heap_mb(raw).is_err(), "{raw:?} must be refused");
+        }
+
+        let standard = JvmFootprintProfile {
+            max_heap_mb: Some(512),
+            ..Default::default()
+        };
+        let options = build_jvm_options("/opt/mc/game.jar", &standard);
+        assert!(options.iter().any(|option| option == "-Xmx512m"));
+        assert!(!options.iter().any(|option| option == "-Xmx128m"));
+
+        // With the RAM percentage in play the explicit heap must still be the
+        // value the VM reads last.
+        let compact = JvmFootprintProfile {
+            compact: true,
+            max_heap_mb: Some(512),
+            ..Default::default()
+        };
+        let options = build_jvm_options("/opt/mc/game.jar", &compact);
+        let heap = options
+            .iter()
+            .position(|option| option == "-Xmx512m")
+            .expect("explicit heap option");
+        let percentage = options
+            .iter()
+            .position(|option| option == "-XX:MaxRAMPercentage=15")
+            .expect("RAM percentage option");
+        assert!(
+            heap > percentage,
+            "-Xmx must come after the RAM percentage: {options:?}"
+        );
+    }
+
+    /// AppCDS loads an archive that exists, records one that does not when asked,
+    /// and contributes nothing when neither applies.
+    #[test]
+    fn appcds_loads_an_existing_archive_and_records_a_missing_one() {
+        let directory = scratch_dir("appcds");
+        let archive = directory.join("megu.jsa");
+        std::fs::write(&archive, b"archive").expect("archive file");
+
+        let load = JvmFootprintProfile {
+            appcds_archive: Some(archive.clone()),
+            ..Default::default()
+        };
+        let options = build_jvm_options("/opt/mc/game.jar", &load);
+        assert!(options.iter().any(|option| option == "-Xshare:auto"));
+        let expected = format!("-XX:SharedArchiveFile={}", archive.display());
+        assert!(
+            options.iter().any(|option| *option == expected),
+            "{options:?}"
+        );
+        assert!(!options
+            .iter()
+            .any(|option| option.starts_with("-XX:ArchiveClassesAtExit")));
+
+        let missing = directory.join("fresh.jsa");
+        let record = JvmFootprintProfile {
+            appcds_archive: Some(missing.clone()),
+            appcds_record: true,
+            ..Default::default()
+        };
+        let options = build_jvm_options("/opt/mc/game.jar", &record);
+        let expected = format!("-XX:ArchiveClassesAtExit={}", missing.display());
+        assert!(
+            options.iter().any(|option| *option == expected),
+            "{options:?}"
+        );
+        assert!(!options.iter().any(|option| option == "-Xshare:auto"));
+
+        let idle = JvmFootprintProfile {
+            appcds_archive: Some(missing.clone()),
+            ..Default::default()
+        };
+        assert!(!build_jvm_options("/opt/mc/game.jar", &idle)
+            .iter()
+            .any(|option| {
+                option.starts_with("-Xshare")
+                    || option.contains("ArchiveFile")
+                    || option.contains("AtExit")
+            }));
+
+        std::fs::remove_file(&archive).expect("remove archive");
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    /// An AppCDS path that cannot be expressed as one option is refused instead
+    /// of being handed to the VM.
+    #[test]
+    fn appcds_archive_parsing_fails_closed() {
+        assert!(parse_appcds_archive(std::ffi::OsStr::new("")).is_err());
+        assert!(parse_appcds_archive(std::ffi::OsStr::new("bad\0path")).is_err());
+        assert_eq!(
+            parse_appcds_archive(std::ffi::OsStr::new("/opt/mc/megu.jsa")),
+            Ok(PathBuf::from("/opt/mc/megu.jsa"))
+        );
+    }
 
     #[cfg(feature = "neoforge-events")]
     #[test]
