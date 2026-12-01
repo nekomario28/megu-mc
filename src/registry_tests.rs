@@ -1744,6 +1744,10 @@ fn a_panicking_scene_fixture_leaves_the_parent_untouched() {
 #[cfg(megu_vanilla_data)]
 #[test]
 fn deep_state_memo_returns_the_value_it_computed() {
+    // Touches process-global server state; serialized on the world guard.
+
+    let _guard = crate::world_guard();
+
     crate::test_support::require_vanilla_data();
     let _guard = crate::worldgen::lock_gen_for_tests();
     let _measurement = crate::worldgen::M3_TEST_LOCK

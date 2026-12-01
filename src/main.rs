@@ -120,6 +120,10 @@ mod main_wire_subsystem_tests {
     #[cfg(feature = "create-offload")]
     #[test]
     fn subworld_sync_payload_uses_the_registered_play_channel_and_tick_drains() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let body = subworld_sync_custom_payload(&[1, 2, 3]);
         let channel_len = body[0] as usize;
         assert_eq!(&body[1..1 + channel_len], b"megu:subworld_sync_v1");
@@ -12089,6 +12093,10 @@ mod server_lighting_parity_tests {
     #[cfg(all(test, megu_vanilla_data))]
     #[test]
     fn motion_blocking_heightmap_follows_live_roof() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let Some(reg) = breg() else { return };
         let stone = reg.state_of("minecraft:stone", None);
         let air = reg.state_of("minecraft:air", None);
@@ -24877,6 +24885,10 @@ mod main_admin_tui_wire_tests {
 
     #[test]
     fn lifecycle_controller_sleeps_when_empty_and_wakes_on_join() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let now = Instant::now();
         let mut controller = ServerLifecycleController::new(3, None);
         assert_eq!(controller.update(now, 0), LifecycleAction::None);
@@ -28780,10 +28792,11 @@ mod mineshaft_runtime_tests {
 
     #[test]
     fn spawner_runtime_tick_light_cap_break_and_persistence() {
-        let _guard = world_guard();
         if crate::test_support::isolated_world_test() {
             return;
         }
+    let _guard = world_guard();
+
         let _snap = RuntimeSnapshot::take();
         DIFFICULTY.store(2, Ordering::Relaxed);
         WORLD_TIME.store(6000, Ordering::Relaxed);
@@ -31838,6 +31851,10 @@ mod directional_shadow_live_tests {
 
     #[test]
     fn directional_shadow_toggle_defaults_off_and_setter_roundtrips() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         // Vanilla parity is the built-in default: the config and the atomic
         // both start dark.
         assert!(!DirectionalShadowConfig::default().enabled);
@@ -32484,6 +32501,10 @@ mod p0_vanilla_parity_tests {
 
     #[test]
     fn block_destroy_drops_suppresses_only_shulker_states() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         if breg().is_none() {
             return;
         }

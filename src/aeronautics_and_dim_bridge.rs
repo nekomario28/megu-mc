@@ -2888,6 +2888,10 @@ mod aeronautics_and_dim_bridge_tests {
 
     #[test]
     fn empty_fleet_with_stale_passenger_is_zero_work() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _serial = ADB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         *adb_lock() = AeronauticsRuntimeBridge::new();
         adb_lock().passengers.insert(77, (999, [0.0; 3]));
@@ -3061,6 +3065,10 @@ mod aeronautics_and_dim_bridge_tests {
 
     #[test]
     fn flying_airship_pilot_carry_passes_anticheat_move_and_fall_checks() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _serial = ADB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         *adb_lock() = AeronauticsRuntimeBridge::new();
         let dim = DimId::from_raw(9);
@@ -3169,6 +3177,10 @@ mod aeronautics_and_dim_bridge_tests {
 
     #[test]
     fn dimension_mod_jar_auto_registers_live_track2_dim_and_portal_teleport_passes_anticheat() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _serial = ADB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         *dim_lock() = DimensionModRuntimeBridge::new();
         ac_test_set_anti_xray(Some(true));
@@ -3392,6 +3404,10 @@ mod aeronautics_and_dim_bridge_tests {
 
     #[test]
     fn aeronautics_multi_ship_save_load_roundtrip_and_unknown_addon_discovery() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _serial = ADB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         *adb_lock() = AeronauticsRuntimeBridge::new();
 
@@ -3518,6 +3534,10 @@ mod aeronautics_and_dim_bridge_tests {
 
     #[test]
     fn bundled_aeronautics_jarjar_discovers_all_three_real_namespaces() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _serial = ADB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         *adb_lock() = AeronauticsRuntimeBridge::new();
         let aero = test_stored_zip(&[(
@@ -3993,6 +4013,10 @@ mod aeronautics_and_dim_bridge_tests {
 
     #[test]
     fn helm_lease_identity_expiry_disconnect_and_disassembly_permission() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut bridge = AeronauticsRuntimeBridge::new();
         bridge
             .assemble_ship_atomic(42, 0, [0, 64, 0], &audit_cells([0, 64, 0], false), None, 100.0)

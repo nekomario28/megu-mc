@@ -8055,6 +8055,10 @@ mod sent_chunks_bound_tests {
 
     #[test]
     fn sent_chunk_set_is_explicitly_bounded_by_the_window() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         // The bounding-box side extends one chunk past the nominal radius.
         assert_eq!(sent_chunks_bound(0), 9);
         assert_eq!(sent_chunks_bound(2), 49);
@@ -8100,6 +8104,10 @@ mod chunk_sock_tests {
     /// `peer_socket_open == false` while an open quiet peer stays `true`.
     #[test]
     fn peer_socket_open_tracks_peer_close() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let (client, server) = socket_pair();
         // Keep the probe itself bounded: a quiet open peer answers
         // WouldBlock/TimedOut, which still counts as alive.
@@ -11000,6 +11008,10 @@ mod spawn_info_dim_tests {
 
     #[test]
     fn spawn_info_is_flat_only_for_flat_generators() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         for dim in DimId::all_registered() {
             assert_eq!(
                 flag_bytes(&spawn_info_dim(dim, 0)),
@@ -19088,6 +19100,10 @@ mod gamemode_interaction_tests {
 
     #[test]
     fn sneaking_skips_block_use_only_if_either_hand_has_an_item() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let (me, _peer) = crate::effect_tests::client_pair();
         let stack = (name_to_item("stone").unwrap(), 1, Vec::new());
         assert!(!skip_block_use(&me, 0));
@@ -19808,6 +19824,10 @@ mod dimension_ceiling_and_border_wire_tests {
     /// size, warning blocks and warning time as `VarInt`s.
     #[test]
     fn initialize_border_packet_matches_the_1211_wire_layout() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         // `WorldBorder`'s defaults: a 59 999 968-block border, absolute max 29 999 984,
         // 5 warning blocks and 15 warning seconds, not lerping.
         let mut want = Vec::new();
@@ -19870,6 +19890,10 @@ mod play_protocol_opt_s2_tests {
 
     #[test]
     fn hotbar_slot_and_player_menu_slot_boundaries_round_trip() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         use megu_core::slot_coords::{HotbarSlot, PlayerMenuSlot};
 
         for (hotbar_index, menu_index) in [(0, 36), (8, 44)] {
@@ -19957,6 +19981,10 @@ mod play_protocol_opt_s2_tests {
 
     #[test]
     fn credits_state_is_persistent_identity_based_and_sleep_status_requires_deep_sleep() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let uuid = [0xA5; 16];
         assert!(!has_seen_credits(uuid));
         mark_seen_credits(uuid);
@@ -21090,6 +21118,10 @@ mod connection_slot_tests {
 
     #[test]
     fn panic_does_not_leak_connection_slot() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let count = AtomicUsize::new(1);
         let result = std::panic::catch_unwind(|| {
             let _slot = ConnectionSlot(&count);
@@ -21169,6 +21201,10 @@ mod handshake_security_tests {
 
     #[test]
     fn protocol767_play_coordinates_and_entity_packets() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut experience = vec![2];
         for coord in [1.0f64, -2.0, 3.5] {
             experience.extend_from_slice(&coord.to_be_bytes());
@@ -21332,6 +21368,10 @@ mod handshake_security_tests {
 
     #[test]
     fn valid_handshake_and_login_identity() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut h = Vec::new();
         write_varint(&mut h, 767);
         write_str(&mut h, "localhost");
@@ -21349,6 +21389,10 @@ mod handshake_security_tests {
     }
     #[test]
     fn malformed_handshake_is_rejected_without_panicking() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut h = Vec::new();
         write_varint(&mut h, 767);
         write_varint(&mut h, i64::MAX);
@@ -21368,6 +21412,10 @@ mod handshake_security_tests {
 
     #[test]
     fn status_and_login_handshakes_preserve_unsupported_protocol() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         for next in [1, 2] {
             let mut hs = Vec::new();
             write_varint(&mut hs, 766);
@@ -21379,6 +21427,10 @@ mod handshake_security_tests {
     }
     #[test]
     fn malformed_login_does_not_assume_zero_uuid() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut short = Vec::new();
         write_str(&mut short, "Alice");
         assert!(login_identity(&short).is_none());
@@ -21399,6 +21451,10 @@ mod skin_cache_tests {
 
     #[test]
     fn the_cache_never_exceeds_its_cap_and_evicts_the_oldest() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut c = HashMap::new();
         let t0 = Instant::now();
         for i in 0..10u8 {
@@ -21427,6 +21483,10 @@ mod skin_cache_tests {
 
     #[test]
     fn entries_expire_and_misses_expire_sooner_than_hits() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut c = HashMap::new();
         let t0 = Instant::now();
         skin_cache_put(&mut c, "hit".into(), skin(1), t0, 8);
@@ -21443,6 +21503,10 @@ mod skin_cache_tests {
 
     #[test]
     fn lookups_in_flight_are_bounded() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut held = Vec::new();
         while let Some(slot) = SkinLookupSlot::try_acquire() {
             held.push(slot);
@@ -21464,6 +21528,10 @@ mod connection_limits_wire_tests {
 
     #[test]
     fn login_negotiation_and_play_framing_use_the_same_threshold() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         for threshold in [-1, 0, 256] {
             let (client, mut peer) = effect_tests::client_pair();
             let mut login_socket = client.sock.lock().unwrap_or_else(|e| e.into_inner()).try_clone().unwrap();
@@ -21504,6 +21572,10 @@ mod connection_limits_wire_tests {
 
     #[test]
     fn tracking_spawn_delta_and_removal_follow_the_observers_loaded_chunks() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let (client, mut peer) = effect_tests::client_pair();
         let client = Arc::new(client);
         client.enter_play_wire(None, Default::default());
@@ -21683,6 +21755,10 @@ mod connection_limits_wire_tests {
 
     #[test]
     fn chunk_feedback_seeds_the_vanilla_nine_per_tick_pace_and_backpressures() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         // `PlayerChunkSender` opens at 9.0 chunks/tick; the view window only
         // bounds `pendingChunks`, it does not lift the seeded rate.
         let mut feedback = ChunkFeedback::new(VANILLA_SEED_CHUNKS_PER_TICK);
@@ -21746,6 +21822,10 @@ mod connection_limits_wire_tests {
 
     #[test]
     fn chunk_light_uses_empty_bits_and_keeps_only_nonzero_section_arrays() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         for dim in [DimId::Overworld, DimId::Nether] {
             let sky_count = if dim.has_skylight() {
                 dim.light_sections()
@@ -21812,6 +21892,10 @@ mod connection_limits_wire_tests {
 
     #[test]
     fn config_sends_datapack_nbt_under_0x07_with_stable_vanilla_ids() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut config = captured_config_packets().unwrap();
         let damage_id = player_attack_damage_wire_id(&config).unwrap();
         let files = [
@@ -21870,6 +21954,10 @@ mod connection_limits_wire_tests {
     /// packet's own radius receive it.
     #[test]
     fn broadcast_near_in_culls_out_of_range_and_wrong_dimension_clients() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         use std::io::Read as _;
         fn arrived(r: &mut TcpStream) -> usize {
             let mut buf = [0u8; 4096];
@@ -22073,6 +22161,10 @@ mod sleep_protocol_parity_tests {
     /// at dusk.
     #[test]
     fn bed_gate_reads_the_vanilla_sleep_window() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _serial = SLEEP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let old_time = WORLD_TIME.load(Ordering::Relaxed);
         let old_raining = RAINING.load(Ordering::Relaxed);
@@ -22113,6 +22205,10 @@ mod sleep_protocol_parity_tests {
 
     #[test]
     fn protocol_sends_view_and_sim_distance_and_validates_container_state_id() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _serial = SLEEP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Vanilla 1.21.1 default: 256; `0`/negative disables; positive is the
         // negotiated threshold.
@@ -22153,6 +22249,10 @@ mod sleep_protocol_parity_tests {
 
     #[test]
     fn chunk_pairing_spawns_eligible_entities_with_their_chunk() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let (client, mut peer) = effect_tests::client_pair();
         client.enter_play_wire(None, Default::default());
         // One mob standing in chunk (0, 0), inside the player's view.
@@ -22230,6 +22330,10 @@ mod sleep_protocol_parity_tests {
 
     #[test]
     fn light_gate_waits_for_the_three_by_three_emitters() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let gen = GenSources::new();
         // Every 3x3 neighbour recorded: the chunk's fallback light is final.
         let mut full = GenSources::new();
@@ -23208,6 +23312,10 @@ mod fix_tame_rejoin_tests {
     #[test]
     #[cfg(megu_vanilla_data)]
     fn fix_tame_rejoin_chunk_cache_center_uses_saved_position() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let uuid = fx_offline_uuid("FarRejoin");
         fx_save(uuid, (DimId::Overworld, 1000.5, 70.0, -640.2, 0.0, 0.0));
         let (cli, server, _me, center) = fx_connect("FarRejoin", uuid);
@@ -23232,6 +23340,10 @@ mod fix_tame_rejoin_tests {
     #[test]
     #[cfg(megu_vanilla_data)]
     fn fix_tame_rejoin_disconnect_clears_spectator_camera() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let (cli, server, me, _center) = fx_connect("SpecCam", [0x66u8; 16]);
         {
             let mut cams = spectator_cameras().lock().unwrap_or_else(|e| e.into_inner());
@@ -23259,7 +23371,9 @@ mod fix_tame_rejoin_tests {
 
     #[test]
     fn fix_tame_rejoin_wolf_tame_sit_dye_stranger_rejected() {
-        let (mut owner, _os) = effect_tests::client_pair();
+                // Mutates shared entity registries; the guard keeps concurrent tests out.
+        let _guard = crate::world_guard();
+let (mut owner, _os) = effect_tests::client_pair();
         owner.uuid = [0x11u8; 16];
         let (mut stranger, _ss) = effect_tests::client_pair();
         stranger.uuid = [0x22u8; 16];
@@ -23371,7 +23485,9 @@ mod fix_tame_rejoin_tests {
 
     #[test]
     fn fix_tame_rejoin_parrot_seed_tame_and_owner_sit() {
-        let (mut owner, _os) = effect_tests::client_pair();
+                // Mutates shared entity registries; the guard keeps concurrent tests out.
+        let _guard = crate::world_guard();
+let (mut owner, _os) = effect_tests::client_pair();
         owner.uuid = [0x33u8; 16];
         let (mut stranger, _ss) = effect_tests::client_pair();
         stranger.uuid = [0x44u8; 16];
@@ -24431,6 +24547,10 @@ mod p5c_live_tests {
 
     #[test]
     fn block_entity_client_nbt_omits_private_fields_on_wire() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut fields = BlockEntityNbtFields::new();
         for key in ["LootTable", "LootTableSeed", "server_data", "Items", "front_text"] {
             block_entity_put(&mut fields, key, block_entity_string("value"));
@@ -24693,6 +24813,10 @@ mod p5c_live_tests {
 
     #[test]
     fn p5c_live_player_equipment_wire_round_trip() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         crate::test_support::require_vanilla_data();
         let (me, _peer) = loopback_client("GearCheck", 42001);
         let (sword, shield, boots, pants, chest, helm) = (
@@ -24878,6 +25002,10 @@ mod p5c_live_tests {
 
     #[test]
     fn p5c_live_teleport_confirm_without_an_awaited_position_disconnects() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         // `handleAcceptTeleportPacket`: an id that matches `awaitingTeleport`
         // (0 on a fresh connection) with no awaited position behind it is a
         // protocol break, and vanilla answers it with this translation key.
@@ -24906,7 +25034,9 @@ mod p5c_live_tests {
 
     #[test]
     fn p5c_live_an_unconfirmed_teleport_is_resent_after_twenty_ticks() {
-        // `updateAwaitingTeleport`: while the client has not confirmed, every
+                // Writes process-global tick state shared with every live test.
+        let _guard = crate::world_guard();
+// `updateAwaitingTeleport`: while the client has not confirmed, every
         // movement frame is thrown away, and once more than twenty ticks have
         // passed since the send the same transform goes out again under a
         // fresh id. Without the retry a lost confirm froze the player.
@@ -25109,6 +25239,10 @@ mod p5c_live_tests {
 
     #[test]
     fn p5c_live_adventure_can_break_and_place_on_predicates() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         crate::test_support::require_vanilla_data();
         let reg = crate::block_registry::breg().unwrap();
         let stone = reg.state_of("minecraft:stone", None);
@@ -25208,6 +25342,10 @@ mod p5c_live_tests {
 
     #[test]
     fn p5c_pick_item_suitable_hotbar_slot_order() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let dirt = name_to_item("dirt").unwrap();
         let mut inv = HashMap::new();
         // Held slot itself empty -> stays put.
@@ -28452,6 +28590,10 @@ mod bot_net2_tests {
 
     #[test]
     fn bot_net2_broadcast_compresses_once_and_fans_out_byte_identical_frames() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let payload = broadcast_payload();
         let (a, mut ra) = bot_client(1);
         let (b, mut rb) = bot_client(2);
@@ -28488,6 +28630,10 @@ mod bot_net2_tests {
 
     #[test]
     fn bot_net2_broadcast_to_one_compression_class_encodes_a_single_frame() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let payload = broadcast_payload();
         let (a, mut ra) = bot_client(11);
         let (b, mut rb) = bot_client(12);
@@ -28520,6 +28666,10 @@ mod bot_net2_tests {
 
     #[test]
     fn bot_net3_tx_queue_encrypts_mixed_play_sends_in_producer_order() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         use std::io::{ErrorKind, Read};
 
         let (client, mut peer) = bot_client(31);
@@ -29010,6 +29160,10 @@ mod parity_58_c2s_tests {
     /// carry — one row per new decoder.
     #[test]
     fn parity_58_c2s_decoders_accept_wire_shapes() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         // block_entity_tag_query: VarInt tx + packed BlockPos.
         let mut p = Vec::new();
         write_varint(&mut p, 7);
@@ -29107,6 +29261,10 @@ mod parity_58_c2s_tests {
     /// bools/enums and trailing garbage — never a partial accept.
     #[test]
     fn parity_58_c2s_decoders_fail_closed() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         assert!(decode_block_entity_tag_query(&[]).is_none());
         assert!(decode_block_entity_tag_query(&[0x07]).is_none());
         assert!(decode_chat_ack(&[]).is_none());
@@ -29204,6 +29362,10 @@ mod parity_58_c2s_tests {
     /// (0x36) — pin the wire round-trip through the same send path.
     #[test]
     fn parity_58_c2s_ping_request_echoes_payload_on_pong_response() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let (me, mut peer) = p58_client("P58Ping", 58001);
         let payload = 0x1122334455667788i64;
         let body = payload.to_be_bytes();
@@ -29461,6 +29623,10 @@ mod parity_58_c2s_tests {
     /// the function every new gate calls.
     #[test]
     fn parity_58_c2s_gamerules_read_live() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _keep = P58Guard::take(&[
             "disableElytraMovementCheck",
             "enderPearlsVanishOnDeath",
@@ -29573,6 +29739,10 @@ mod parity_58_c2s_tests {
     /// open menu is a quiet no-op (never a panic or a state write).
     #[test]
     fn parity_58_c2s_crafter_slot_state_no_menu_noop() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let (me, _peer) = p58_client("P58Crafter", 58013);
         c2s_apply_container_slot_state(&me, 4, 1, true); // must not panic
     }
@@ -30121,6 +30291,10 @@ mod play_protocol_drag_paint_tests {
     /// the first painted slot only and the cursor empties.
     #[test]
     fn right_drag_single_item_over_many_slots_never_underflows() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let (client, _peer) = client_pair();
         let dirt = name_to_item("dirt").unwrap();
         *client.cursor.lock().unwrap_or_else(|e| e.into_inner()) = (dirt, 1, Vec::new());
@@ -30159,6 +30333,10 @@ mod play_protocol_drag_paint_tests {
     /// across UNIQUE slots only.
     #[test]
     fn drag_paint_dedups_repeated_window_slots() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let (client, _peer) = client_pair();
         let dirt = name_to_item("dirt").unwrap();
 
@@ -30233,11 +30411,19 @@ mod gap_s2c_18_tests {
 
     #[test]
     fn gap_s2c_18_start_configuration_empty() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         assert_eq!(encode_play_start_configuration(), (0x69, Vec::new()));
     }
 
     #[test]
     fn gap_s2c_18_level_chunk_with_light_tuple() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         // The encoder owns the block-entity splice + light cull on top of the
         // assembled lane payload; with no live entities and a payload too
         // short to carry the light suffix both transforms pass through and
@@ -30259,6 +30445,10 @@ mod gap_s2c_18_tests {
 
     #[test]
     fn gap_s2c_18_chunk_biome_data_applies_override() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let dim = DimId::Overworld;
         let qy = dim.min_y() >> 2;
         let mut overrides = HashMap::new();
@@ -30463,6 +30653,10 @@ mod gap_s2c_18_tests {
 
     #[test]
     fn gap_s2c_18_update_tags_decode_merge_round_trip() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         // One registry, one tag, members [1, 2].
         let mut body = Vec::new();
         write_varint(&mut body, 1);
@@ -30652,6 +30846,10 @@ mod interest_sync_tests {
 
     #[test]
     fn chunk_gap_prefilter_keeps_boundary_entities_in_range() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let (client, mut peer) = tracked_client();
         // The player stands at the far corner of chunk (0,0) while the entity
         // sits in chunk (2,1): two cells over and one over, yet only ~16
@@ -30725,6 +30923,10 @@ mod admin_wire_play_tests {
     #[cfg(feature = "create-offload")]
     #[test]
     fn helm_custom_payload_dispatches_to_the_bridge() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let (client, _peer) = parity_58_c2s_tests::p58_client("helm_tester", 991001);
         let mut body = Vec::new();
         write_varint(&mut body, i64::from("megu:subworld_helm_v1".len() as i32));
@@ -31149,6 +31351,10 @@ mod audit1_finish_tests {
 
     #[test]
     fn portal_ticks_advance_only_on_game_tick_edges() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let uuid = [0x5bu8; 16];
         clear_portal_game_ticks(uuid);
         assert_eq!(advance_portal_game_ticks(uuid, 100), 1);
@@ -32269,7 +32475,9 @@ mod block_use_parity_tests {
     /// the glow reaches 48 blocks for 60 ticks.
     #[test]
     fn bell_rings_on_a_proper_hit_and_glows_raiders_within_forty_eight() {
-        let reg = breg().unwrap();
+                // Writes the shared live world; the guard keeps concurrent tests out.
+        let _guard = crate::world_guard();
+let reg = breg().unwrap();
         let base = reg.state_of("minecraft:bell", None);
         assert_ne!(base, 0);
         let floor = reg
@@ -32713,6 +32921,10 @@ mod portal_entity_and_sleep_rule_tests {
     /// zeroed row so the table stays proportional to the entities in portals.
     #[test]
     fn non_player_portal_cooldowns_are_pruned_once_zeroed() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let eid = 77_777_001;
         assert!(non_player_portal_cooldown(eid, true, 7));
         assert!(!non_player_portal_cooldown(eid, true, 7));
@@ -32975,6 +33187,10 @@ mod update_recipes_wire_tests {
 
     #[test]
     fn datapack_recipe_file_entries_scopes_to_recipe_directories() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let files = datapack_recipe_file_entries(std::path::Path::new("datapacks/rectest"));
         assert!(files.iter().any(|(path, _)| path == "data/rectest/recipe/blend.json"));
         assert!(files.iter().all(|(path, _)| {

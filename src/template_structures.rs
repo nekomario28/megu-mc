@@ -7274,6 +7274,10 @@ mod template_structures_tests {
     /// fence's own `updateShape` answers in that direction.
     #[test]
     fn shape_passes_connect_an_existing_fence_to_a_newly_written_neighbour() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let reg = breg().expect("block registry");
         let scene = SceneSpec::parse(None, reg);
         let mut world = TestWorld::new(scene);
@@ -7309,6 +7313,10 @@ mod template_structures_tests {
 
     #[test]
     fn shape_passes_remove_tall_seagrass_upper_when_template_breaks_its_lower_half() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let reg = breg().expect("block registry");
         let scene = SceneSpec::parse(None, reg);
         let mut world = TestWorld::new(scene);
@@ -7339,6 +7347,10 @@ mod template_structures_tests {
     /// untouched, which is how native keeps the stale bits it is known to keep.
     #[test]
     fn shape_passes_recompute_a_written_fence_from_the_final_world() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let reg = breg().expect("block registry");
         let scene = SceneSpec::parse(None, reg);
         let mut world = TestWorld::new(scene);
@@ -7458,6 +7470,10 @@ mod template_structures_tests {
     /// (or later replacing it with stone) must be visible on the grass below.
     #[test]
     fn shape_passes_flip_the_grass_below_a_written_snow_block() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let reg = breg().expect("block registry");
         let mut world = TestWorld::new(SceneSpec::parse(None, reg));
         let below = (0, 70, 0);
@@ -7537,6 +7553,10 @@ mod template_structures_tests {
     /// cell — with no face left — becomes air.
     #[test]
     fn postprocess_clears_a_multiface_face_whose_support_is_gone() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let reg = breg().expect("block registry");
         let full_cube = reg.state_of("minecraft:deepslate", None);
         assert!(
@@ -7582,6 +7602,10 @@ mod template_structures_tests {
     /// does and drives the real pass over a marked source.
     #[test]
     fn postprocess_ticks_a_marked_source_fluid_into_its_neighbour() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let reg = breg().expect("block registry");
         // The seam is process-global (`register_fluid_ticker`), so the case that installs a
         // ticker must not overlap another test that runs the pass.
@@ -7686,6 +7710,10 @@ mod template_structures_tests {
     /// a multiface block with every property `false`. `sculk_vein` shares the rule.
     #[test]
     fn postprocess_removes_a_multiface_cell_whose_last_face_is_gone() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let reg = breg().expect("block registry");
         let scene = SceneSpec::parse(None, reg);
         let mut world = TestWorld::new(scene);
@@ -7708,6 +7736,10 @@ mod template_structures_tests {
     /// LiquidBlock)`) instead of being shape-updated into air.
     #[test]
     fn postprocess_recomputes_a_marked_fence_and_skips_liquid() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let reg = breg().expect("block registry");
         let scene = SceneSpec::parse(None, reg);
         let mut world = TestWorld::new(scene);
@@ -7741,6 +7773,10 @@ mod template_structures_tests {
     /// brightness test entirely.
     #[test]
     fn postprocess_removes_a_mushroom_only_where_the_lit_engine_reaches_it() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let reg = breg().expect("block registry");
         let scene = SceneSpec::parse(None, reg);
         let air = reg.state_of("minecraft:air", None);
@@ -7778,6 +7814,10 @@ mod template_structures_tests {
     /// arm copied from the mushrooms would turn this cell into air.
     #[test]
     fn postprocess_leaves_a_marked_magma_block_unchanged() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let reg = breg().expect("block registry");
         let scene = SceneSpec::parse(None, reg);
         let mut world = TestWorld::new(scene);
@@ -8581,6 +8621,10 @@ mod template_structures_tests {
     /// promotion rewrites them when a later carver/lake removes their neighbour.
     #[test]
     fn place_in_world_marks_transformed_shape_check_block_on_fc() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let reg = breg().expect("block registry");
         let mut g = crate::worldgen::Gen::load(0, crate::name_to_state).expect("gen");
         let mut ctx = crate::generation_context::FC::new(&mut g);
@@ -8631,6 +8675,10 @@ mod template_structures_tests {
     /// (e.g. `fern` above `dirt_path` at `(82,69,-500)`).
     #[test]
     fn postprocess_shape_marks_removes_unsupported_bush_blocks_only_at_promotion() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let reg = breg().expect("block registry");
         let mut g = crate::worldgen::Gen::load(0, crate::name_to_state).expect("gen");
         let mut ctx = crate::generation_context::FC::new(&mut g);
@@ -9897,6 +9945,10 @@ mod support_shape_matrix_tests {
 
         #[test]
         fn generic_jigsaw_expands_multi_piece_without_overlap() {
+            // Touches process-global server state; serialized on the world guard.
+
+            let _guard = crate::world_guard();
+
             let Some(reg) = breg() else { return };
             let (defs, templates) = fixture_defs(reg);
             let loader = |id: &str| templates.get(id).cloned();
@@ -9951,6 +10003,10 @@ mod support_shape_matrix_tests {
 
         #[test]
         fn generic_processor_list_matches_vanilla_semantics() {
+            // Touches process-global server state; serialized on the world guard.
+
+            let _guard = crate::world_guard();
+
             let Some(reg) = breg() else { return };
             let (defs, templates) = fixture_defs(reg);
             let loader = |id: &str| templates.get(id).cloned();
@@ -10032,6 +10088,10 @@ mod support_shape_matrix_tests {
 
         #[test]
         fn generic_packs_later_pack_wins() {
+            // Touches process-global server state; serialized on the world guard.
+
+            let _guard = crate::world_guard();
+
             let Some(reg) = breg() else { return };
             static TEMPDIR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let root = std::env::temp_dir().join(format!(

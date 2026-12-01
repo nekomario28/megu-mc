@@ -116,6 +116,10 @@ fn aquifer_matches_the_pinned_chunk_through_its_public_api() {
 
 #[test]
 fn aquifer_deep_level_reads_erosion_and_depth_in_f32() {
+    // Touches process-global server state; serialized on the world guard.
+
+    let _guard = crate::world_guard();
+
     let mut g = Gen::load(0, crate::name_to_state).unwrap();
     let c = g.climate.expect("climate router");
     g.dfs.push(DF::C(0.5));

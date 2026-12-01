@@ -5466,6 +5466,10 @@ mod anvil_slot_conversion_tests {
 
     #[test]
     fn anvil_slot_nbt_slot_roundtrip_covers_all_41_player_slots() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let slots = all_player_inventory_slots();
         assert_eq!(slots.len(), 41);
         let mut menu_raws = std::collections::HashSet::new();
@@ -7329,7 +7333,9 @@ mod anvil_io_transaction_tests {
 
     #[test]
     fn a04_concurrent_level_rotations_leave_valid_live_and_backup_files() {
-        let dir = anvil_tmp_dir("a04-level-race");
+                // Touches shared world-time or dimension-registry state.
+        let _guard = crate::world_guard();
+let dir = anvil_tmp_dir("a04-level-race");
         let path = dir.join("level.dat");
         let initial = anvil_level_dat_from_state("initial", ANVIL_DATA_VERSION);
         write_level_dat_rotating(&path, &initial).unwrap();
@@ -7421,7 +7427,9 @@ mod anvil_io_tests {
     #[cfg(feature = "mod-suite")]
     #[test]
     fn anvil_take_world_snapshot_roundtrip() {
-        let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                // Touches shared world-time or dimension-registry state.
+        let _guard = crate::world_guard();
+let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("target/tmp")
             .join(format!("anvil-world-snapshot-{}", std::process::id()));
         let world_root = scratch.join("world");
@@ -7487,6 +7495,10 @@ mod anvil_io_tests {
 
     #[test]
     fn anvil_nbt_roundtrip_all_13_tag_types_and_rejects_truncation() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let empty_name = crate::nbt::NbtString(Vec::new());
         // TAG_End as a bare root: id byte 0, no name, no payload.
         let end_bytes = crate::nbt::write_named(&empty_name, &AnvilNbt::End).unwrap();
@@ -7545,6 +7557,10 @@ mod anvil_io_tests {
 
     #[test]
     fn anvil_bitpack_matches_vanilla_1_16_non_spanning_layout() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         // Width rule: max(4, ceillog2(len)) for blockstates, max(1, ...) for biomes.
         assert_eq!(anvil_bits_for(1, 4), 4);
         assert_eq!(anvil_bits_for(2, 4), 4);
@@ -7630,6 +7646,10 @@ mod anvil_io_tests {
 
     #[test]
     fn anvil_mca_region_roundtrips_positive_and_negative_chunks_zlib_gzip_raw() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let dir = anvil_tmp_dir("region");
         // r.-1.-1.mca: only chunk (-1,-1) belongs; r.0.0.mca: (0,0) and (31,31).
         assert_eq!(
@@ -7728,7 +7748,9 @@ mod anvil_io_tests {
 
     #[test]
     fn anvil_level_dat_gzip_nbt_roundtrips_seed_gamerules_border_spawn_time() {
-        let mut rules = Vec::new();
+                // Touches shared world-time or dimension-registry state.
+        let _guard = crate::world_guard();
+let mut rules = Vec::new();
         for &(name, is_bool, default) in COMMAND_GAMERULE_DEFAULTS {
             rules.push((name, anvil_s(&anvil_gamerule_string(is_bool, default))));
         }
@@ -8152,6 +8174,10 @@ mod anvil_io_tests {
 
     #[test]
     fn anvil_data_version_table_classifies_every_known_milestone() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         use AnvilSchemaVersion as V;
         for (schema, dv, name) in [
             (V::V1_20_4, 3700, "1.20.4"),
@@ -9147,6 +9173,10 @@ mod anvil_io_tests {
     /// guarantees the full synchronous drain.
     #[test]
     fn perf_disk_save_incremental_queue_bounded_slices_and_flush_all() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut queue = IncrementalSaveQueue::new(IncrementalSaveBudget {
             max_chunks_per_tick: 7,
             max_bytes_per_tick: usize::MAX,
@@ -9289,7 +9319,9 @@ mod anvil_io_tests {
     /// folded back on reopen without clobbering the committed file.
     #[test]
     fn perf_disk_save_corrupt_tmp_staging_never_clobbers_committed_file() {
-        let dir = anvil_tmp_dir("perf-staging");
+                // Touches shared world-time or dimension-registry state.
+        let _guard = crate::world_guard();
+let dir = anvil_tmp_dir("perf-staging");
         let mut region = AnvilRegion::default();
         region.chunks.insert(
             (0, 0),
@@ -9347,6 +9379,10 @@ mod anvil_io_tests {
     /// valid neighbor still decodes; the strict reader stays fatal.
     #[test]
     fn perf_disk_save_tolerant_region_read_keeps_neighbors_of_corrupt_slot() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let dir = anvil_tmp_dir("perf-tolerant");
         let mut region = AnvilRegion::default();
         for slot in [(0i32, 0i32), (1, 0)] {
@@ -9434,6 +9470,10 @@ mod anvil_bit_packing_tests {
 
     #[test]
     fn anvil_canonical_unpack_still_rejects_bad_widths_and_truncation() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let words = vec![0i64; 64];
         assert!(anvil_unpack_longs(&words, 0, 8).is_err());
         assert!(anvil_unpack_longs(&words, 33, 8).is_err());
@@ -9455,6 +9495,10 @@ mod anvil_bit_packing_tests {
 
     #[test]
     fn anvil_fingerprints_match_fnv1a_reference_stream() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         for payload in [&b""[..], b"a", b"level.dat", &[0xffu8; 257][..]] {
             assert_eq!(
                 anvil_bytes_fingerprint(payload),
@@ -9517,6 +9561,10 @@ mod anvil_raw_region_tests {
 
     #[test]
     fn raw_region_update_copies_untouched_chunk_sectors_verbatim() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let dir = raw_tmp_dir("update");
         let region_path = dir.join("r.0.0.mca");
         let mut region = AnvilRegion::default();
@@ -10372,7 +10420,7 @@ mod anvil_lossless_tests {
     /// while symlinked and invalid directory names never import.
     #[test]
     fn custom_dimension_import_and_export_roundtrip() {
-        let _f = LosslessFixture::new();
+let _f = LosslessFixture::new();
         let dir = tmp_dir("custom-dim");
         let level = AnvilLevelDat {
             data: anvil_obj(&[(
@@ -10981,6 +11029,10 @@ mod anvil_save_interop_tests {
     /// refused instead of trusted.
     #[test]
     fn lz4_type4_chunk_decompresses_reencodes_and_rejects_bombs() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let dir = tmp_dir("lz4");
         let nbt = sample_chunk_nbt();
         let raw = crate::nbt::write_named(&crate::nbt::NbtString(Vec::new()), &nbt).unwrap();
@@ -11047,6 +11099,10 @@ mod anvil_save_interop_tests {
     /// its effects instead of losing them on the upgrade.
     #[test]
     fn playerdata_active_effects_1211_roundtrips_and_upgrades_legacy_ids() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let uuid = [0x5au8; 16];
         let save = PlayerSave {
             position: (DimId::Overworld, 0.5, 64.0, 0.5, 90.0, 0.0),
@@ -11129,7 +11185,9 @@ mod anvil_save_interop_tests {
     /// (`DayTime`) instead of one counter standing in for both.
     #[test]
     fn level_dat_unknown_root_keys_survive_and_time_stays_apart_from_day_time() {
-        let _guard = LevelWriteGuard::new();
+                // Reads and writes shared world-time state through the level.dat round trip.
+        let _guard = crate::world_guard();
+let _guard = LevelWriteGuard::new();
         let loaded = AnvilLevelDat {
             data: anvil_obj(&[
                 ("DataVersion", AnvilNbt::Int(ANVIL_DATA_VERSION)),
@@ -11278,6 +11336,9 @@ mod anvil_mod_extras_tests {
 
     #[test]
     fn saved_data_round_trips_through_scan_and_write() {
+        // The import/export pass runs over the process-global saved-data store;
+        // a concurrent test mutating it would dirty the rewrite accounting.
+        let _guard = crate::world_guard();
         let dir = tmp_dir("round-trip");
         let world = dir.join("world");
         let data = world.join("data");
@@ -11342,7 +11403,9 @@ mod anvil_mod_extras_tests {
 
     #[test]
     fn saved_data_scan_preserves_what_it_cannot_model() {
-        let dir = tmp_dir("preserve");
+                // Shares the process-global saved-data store with sibling tests.
+        let _guard = crate::world_guard();
+let dir = tmp_dir("preserve");
         let world = dir.join("world");
         let data = world.join("data");
         std::fs::create_dir_all(&data).unwrap();
@@ -11407,7 +11470,9 @@ mod anvil_mod_extras_tests {
 
     #[test]
     fn saved_data_is_per_dimension() {
-        let dir = tmp_dir("per-dimension");
+                // Shares the process-global saved-data store with sibling tests.
+        let _guard = crate::world_guard();
+let dir = tmp_dir("per-dimension");
         let world = dir.join("world");
         // The same file stem in two dimensions, with different payloads.
         for (rel, uses) in [("data", 1), ("DIM-1/data", 2)] {
@@ -11466,7 +11531,9 @@ mod anvil_mod_extras_tests {
 
     #[test]
     fn saved_data_stamps_the_export_data_version() {
-        let dir = tmp_dir("stamp");
+                // Shares the process-global saved-data store with sibling tests.
+        let _guard = crate::world_guard();
+let dir = tmp_dir("stamp");
         let world = dir.join("world");
         let data = world.join("data");
         std::fs::create_dir_all(&data).unwrap();
@@ -11517,7 +11584,9 @@ mod anvil_mod_extras_tests {
 
     #[test]
     fn saved_data_preserves_documents_from_other_releases() {
-        let dir = tmp_dir("mismatched");
+                // Shares the process-global saved-data store with sibling tests.
+        let _guard = crate::world_guard();
+let dir = tmp_dir("mismatched");
         let world = dir.join("world");
         let data = world.join("data");
         std::fs::create_dir_all(&data).unwrap();
@@ -11554,7 +11623,9 @@ mod anvil_mod_extras_tests {
 
     #[test]
     fn saved_data_limits_are_configurable() {
-        let dir = tmp_dir("limits");
+                // Shares the process-global saved-data store with sibling tests.
+        let _guard = crate::world_guard();
+let dir = tmp_dir("limits");
         let world = dir.join("world");
         let data = world.join("data");
         std::fs::create_dir_all(&data).unwrap();
@@ -11597,6 +11668,10 @@ mod anvil_mod_extras_tests {
 
     #[test]
     fn sign_extras_survive_the_export_rewrite() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let key: DimBlockPos = (DimId::Overworld, 12, 64, -5);
         let imported = anvil_obj(&[
             ("id", anvil_s("minecraft:sign")),

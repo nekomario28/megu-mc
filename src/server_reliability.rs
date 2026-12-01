@@ -2586,6 +2586,10 @@ mod server_reliability_tests {
     /// latest atomically, drains on drop, and backup rotation prunes to `max_keep`.
     #[test]
     fn async_save_worker_coalesces_writes_and_rotates_backups_cleanly() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
             "megu-reliability-{}-{}",
@@ -2730,6 +2734,10 @@ mod server_reliability_tests {
     /// byte-exact.
     #[test]
     fn ops2_dwal_recovers_only_post_checkpoint_records_and_roundtrips_fields() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let dir = ops2_temp_dir("wal-replay");
         let path = dir.join("delta.wal");
         let block = ops2_block(12, -4, 700, 0x00ab_cdef);
@@ -2786,6 +2794,10 @@ mod server_reliability_tests {
     /// fails closed.
     #[test]
     fn ops2_dwal_tolerates_torn_tail_and_fails_closed_on_corruption() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let dir = ops2_temp_dir("wal-torn");
         let path = dir.join("delta.wal");
         let r1 = ops2_block(1, 2, 3, 0xbeef);
@@ -2869,6 +2881,10 @@ mod server_reliability_tests {
     /// atomically; sequence numbers keep climbing across the rotation.
     #[test]
     fn ops2_dwal_compact_after_checkpoint_truncates_and_keeps_monotonic_seq() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let dir = ops2_temp_dir("wal-compact");
         let path = dir.join("delta.wal");
         let rec = ops2_block(1, 2, 3, 5);
@@ -2897,6 +2913,10 @@ mod server_reliability_tests {
     /// control characters before any file is touched.
     #[test]
     fn ops2_wal_and_quarantine_paths_reject_traversal_and_control_chars() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let dir = ops2_temp_dir("wal-paths");
         assert!(DeltaWalJournal::open(dir.join("..").join("escape.wal")).is_err());
         assert!(DeltaWalJournal::open(dir.join("bad\nname.wal")).is_err());
@@ -3036,6 +3056,10 @@ mod server_reliability_tests {
     /// crash-looping target stays frozen across a restart.
     #[test]
     fn ops2_quarantine_persist_roundtrip_keeps_targets_frozen() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let dir = ops2_temp_dir("quar-persist");
         let path = dir.join("quarantine.txt");
         let q = TickFaultQuarantine::default();

@@ -1695,6 +1695,10 @@ mod mod_offload_bridge_tests {
 
     #[test]
     fn mod_offload_bridge_glue_actors_and_checked_disassembly() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         struct StoneAt([i32; 3]);
         impl ContraptionWorldQuery for StoneAt {
             fn cell_at(&self, pos: [i32; 3]) -> ActorCell {
@@ -1850,6 +1854,10 @@ mod mod_offload_bridge_tests {
     /// exceeds it, so a missing grant would flag on the first move.
     #[test]
     fn mod_offload_belt_and_contraption_carry_prevents_ac_rubberband() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _serial = MOB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_bridge();
         let dim = DimId::from_raw(9);
@@ -1956,6 +1964,10 @@ mod mod_offload_bridge_tests {
 
     #[test]
     fn mod_offload_config_wire_roundtrips_create_and_universal_profiles() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _serial = MOB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         {
             let mut b = mod_offload_bridge().lock().unwrap_or_else(|e| e.into_inner());
@@ -2098,6 +2110,10 @@ mod mod_offload_bridge_tests {
 
     #[test]
     fn mod_offload_empty_bridge_emits_zero_vanilla_packets() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _serial = MOB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_bridge();
         assert!(mod_offload_config_payloads().is_empty());
@@ -2118,6 +2134,10 @@ mod mod_offload_bridge_tests {
 
     #[test]
     fn mod_offload_rejects_non_create_states_and_roundtrips_create_state() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut bridge = ModOffloadBridge::new();
         let shaft = create_shaft_state(&mut bridge);
         let pos = ModBlockPos::new(0, 40, 64, 40);
@@ -2141,6 +2161,10 @@ mod mod_offload_bridge_tests {
 
     #[test]
     fn mod_offload_failed_restore_leaves_running_bridge_bit_for_bit_unchanged() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut bridge = ModOffloadBridge::new();
         let shaft = create_shaft_state(&mut bridge);
         let pos = ModBlockPos::new(0, 50, 64, 50);
@@ -2182,6 +2206,10 @@ mod mod_offload_bridge_tests {
 
     #[test]
     fn mod_offload_restore_replaces_stale_factory_nodes_atomically() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut saved = ModOffloadBridge::new();
         let shaft = create_shaft_state(&mut saved);
         let kept = ModBlockPos::new(0, 60, 64, 60);
@@ -2203,6 +2231,10 @@ mod mod_offload_bridge_tests {
 
     #[test]
     fn mod_offload_save_load_roundtrips_contraption_state() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _serial = MOB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut src = ModOffloadBridge::new();
         src.enable_create();
@@ -2403,6 +2435,10 @@ mod mod_offload_bridge_tests {
 
     #[test]
     fn staged_actor_finalize_is_failure_atomic_and_surfaces_overflow_once() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         struct StoneAt;
         impl ContraptionWorldQuery for StoneAt {
             fn cell_at(&self, pos: [i32; 3]) -> ActorCell {

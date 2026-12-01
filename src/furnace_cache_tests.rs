@@ -296,10 +296,11 @@ fn cached_tick_matches_v237_with_input_output_recipe_and_tag_changes() {
     if !crate::block_behaviour_facts_test_ready() {
         return;
     }
-    let _world_guard = world_guard();
     if crate::test_support::isolated_world_test() {
         return;
     }
+    let _world_guard = world_guard();
+
     let _legacy_guard = LegacySmeltFixtureGuard::enter();
     for scenario in 0..3 {
         let expected = run(scenario, reference_tick);
@@ -393,10 +394,11 @@ fn nether_furnace_ticks_and_keeps_its_dimension_key() {
 /// its single exit.
 #[test]
 fn a_content_reload_invalidates_cached_smelting() {
-    let _guard = world_guard();
     if crate::test_support::isolated_world_test() {
         return;
     }
+    let _guard = world_guard();
+
     let _legacy_guard = LegacySmeltFixtureGuard::enter();
     // `Ingr` is not Clone, so the pack recipe is appended and then truncated off
     // rather than saved and restored.
@@ -441,10 +443,11 @@ fn a_content_reload_invalidates_cached_smelting() {
 /// which is why the cache holds several entries now.
 #[test]
 fn cached_smelting_beats_rescanning_datapack_recipes() {
-    let _guard = world_guard();
     if crate::test_support::isolated_world_test() {
         return;
     }
+    let _guard = world_guard();
+
     let _legacy_guard = LegacySmeltFixtureGuard::enter();
     let len_before = json_smelts().lock().unwrap_or_else(|e| e.into_inner()).len();
     // Recipes that match nothing under test, so every scan runs to the end.

@@ -7673,6 +7673,10 @@ mod locate_structure_placement_tests {
 
     #[test]
     fn region_cell_spiral_matches_vanilla_potential_structure_chunk() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let village = structure_placement::RandomSpread::new(
             VILLAGE_SPACING,
             8,
@@ -7781,6 +7785,10 @@ mod locate_structure_placement_tests {
 
     #[test]
     fn ring_admission_reads_relocated_candidates() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         // `ConcentricRingsStructurePlacement.isPlacementChunk` is membership in
         // `ChunkGeneratorStructureState.generateRingPositions`, i.e. in the
         // biome-relocated list. Drive both halves through the same
@@ -7993,6 +8001,10 @@ mod teams_and_commands_tests {
     /// byte for a fresh team is `0b11`, not `0b01`.
     #[test]
     fn team_new_defaults_see_friendly_invisibles_true() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let team = Team::new("fresh", None);
         assert!(team.see_friendly_invisibles);
         assert_eq!(team.friendly_flags(), 0b11);
@@ -8068,6 +8080,10 @@ mod teams_and_commands_tests {
 
     #[test]
     fn tick_controller_freeze_step_sprint_rate_and_0x71_0x72_wire_roundtrip() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut c = TickController::new();
         assert_eq!(c.tick_rate, 20.0);
         assert_eq!(c.tick_interval_nanos(), 50_000_000);
@@ -12170,10 +12186,11 @@ mod parity_51_gr_tests {
     /// and must stop cleanly at the gamerule instead of pinning the tick.
     #[test]
     fn parity_51_gr_max_command_fork_count_caps_execute_fanout() {
-        let _world = world_guard();
         if crate::test_support::isolated_world_test() {
             return;
         }
+    let _world = world_guard();
+
         let _entities = P51Entities::take();
         let players: Vec<Arc<Client>> = (0..3)
             .map(|i| p51_client(95_120 + i, &format!("p51_gr_fork{i}")).0)
@@ -13119,10 +13136,11 @@ mod damage_type_tests {
 
     #[test]
     fn damage_command_applies_type_flags_and_reports_death() {
-        let _world = world_guard();
         if crate::test_support::isolated_world_test() {
             return;
         }
+    let _world = world_guard();
+
         let prev_gr = GR_SHOW_DEATH_MESSAGES.swap(1, Ordering::Relaxed);
         let ctx = dt_ctx(None);
 

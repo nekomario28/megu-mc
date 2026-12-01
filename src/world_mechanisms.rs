@@ -3878,6 +3878,10 @@ mod scoreboard_cap_tests {
 
     #[test]
     fn owner_name_over_limit_is_rejected_on_every_write_path() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut board = board_with_objective();
         let long = "o".repeat(SCOREBOARD_OWNER_NAME_MAX + 1);
         assert_eq!(
@@ -3900,6 +3904,10 @@ mod scoreboard_cap_tests {
 
     #[test]
     fn objective_entry_count_is_capped() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut board = board_with_objective();
         for i in 0..SCOREBOARD_ENTRY_LIMIT {
             board.set(&format!("p{i}"), "obj", i as i32).unwrap();
@@ -10196,6 +10204,10 @@ mod world_mechanisms_tests {
 
     #[test]
     fn scoreboard_operations_wrap_and_use_signed_floor_division() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut board = ScoreboardEngine::default();
         board
             .add_objective(objective("a", ScoreboardCriteria::Dummy))
@@ -10254,6 +10266,10 @@ mod world_mechanisms_tests {
 
     #[test]
     fn scoreboard_objectives_display_and_scores_have_consistent_lifecycle() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut board = ScoreboardEngine::default();
         for (name, criteria) in [
             ("dummy", ScoreboardCriteria::Dummy),
@@ -10350,6 +10366,10 @@ mod world_mechanisms_tests {
     /// `dummy`, and only the six player-stat read-outs may be read-only.
     #[test]
     fn scoreboard_criteria_vanilla_registry_names_survive_parse() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         for (name, criteria, read_only, render) in [
             ("dummy", ScoreboardCriteria::Dummy, false, ScoreboardRenderType::Integer),
             ("trigger", ScoreboardCriteria::Trigger, false, ScoreboardRenderType::Integer),
@@ -12062,6 +12082,10 @@ mod p2_parity_world_tests {
 
     #[test]
     fn p2_parity_source_conversion_rules_stay_live() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _rules = Rules::take(&["waterSourceConversion", "lavaSourceConversion"]);
         gamerule_atomic_store("waterSourceConversion", 0);
         assert!(!source_conversion_enabled(flowing_fluid::Kind::Water));
@@ -12080,6 +12104,10 @@ mod p2_parity_world_tests {
 
     #[test]
     fn p2_parity_explosion_drop_decay_rules_and_roll() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _stored = StoredRules::take(&[
             "blockExplosionDropDecay",
             "mobExplosionDropDecay",
@@ -12111,6 +12139,10 @@ mod p2_parity_world_tests {
 
     #[test]
     fn p2_parity_world_griefing_rule_reads_the_live_atomic() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _rules = Rules::take(&["mobGriefing"]);
         gamerule_atomic_store("mobGriefing", 0);
         assert!(!world_griefing_enabled());
@@ -15715,6 +15747,10 @@ mod block_overlay {
 
         #[test]
         fn weather_sunlight_tick_is_inert_until_a_mod_arms_it() {
+            // Touches process-global server state; serialized on the world guard.
+
+            let _guard = crate::world_guard();
+
             disarm_weather_sunlight_rule();
             assert!(!weather_sunlight_tick_armed());
             // Unarmed: even with overlays present the pass must not touch

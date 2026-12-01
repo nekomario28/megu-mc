@@ -2071,6 +2071,10 @@ mod single_piece_tests {
 
     #[test]
     fn single_piece_structures_match_all_1211_native_oracle_vectors() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let reg = breg().expect("block registry initialized");
         let data = include_str!("../tests/data/single_piece_structures_1211.tsv");
         let mut count = 0usize;

@@ -1643,6 +1643,10 @@ mod server_ops_tests {
 
     #[test]
     fn ops_commands_ban_pardon_banlist_whitelist_work_end_to_end() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let dir = tmp_dir("cmds");
         let mut bans = BanRegistry::default();
         let mut whitelist = WhitelistRegistry::default();
@@ -2027,6 +2031,10 @@ mod server_ops_tests {
 
     #[test]
     fn p7a_parity_mutex_poison_never_cascades_into_server_ops() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         // A panicked handler poisons whatever lock it held. Recovery keeps the
         // registries serving: `exec_server_ops_command` sees the same entries
         // the panic left behind.
@@ -2428,7 +2436,9 @@ mod admin_wire_ops_tests {
     /// Vanilla's `1..=4`; unset keeps the `4` default.
     #[test]
     fn op_permission_level_clamps_and_defaults() {
-        let previous = std::env::var_os("MEGU_OP_PERMISSION_LEVEL");
+                // Mutates process-wide env vars; the guard keeps concurrent tests out.
+        let _guard = crate::world_guard();
+let previous = std::env::var_os("MEGU_OP_PERMISSION_LEVEL");
         std::env::remove_var("MEGU_OP_PERMISSION_LEVEL");
         assert_eq!(live_op_permission_level(), 4);
         for (raw, want) in [("1", 1u8), ("2", 2), ("4", 4), ("9", 4), ("0", 1), ("bad", 4)] {

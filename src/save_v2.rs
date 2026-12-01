@@ -9657,6 +9657,10 @@ mod save_backup_tests {
 
     #[test]
     fn async_save_batch_writes_snapshot_paths_and_rotates_backups() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let dir = scratch("batch");
         let overworld = dim_overlay_path(&dir, DimId::Overworld);
         let nether = dim_overlay_path(&dir, DimId::Nether);
@@ -9789,6 +9793,10 @@ mod save_backup_tests {
 
     #[test]
     fn a_corrupt_snapshot_manifest_is_preserved_and_a_later_save_succeeds() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let dir = scratch("manifest-corrupt");
         let worker = AsyncSaveWorker::spawn();
         let snapshot = || WorldSaveSnapshot {
@@ -10056,10 +10064,11 @@ mod save_v2_version_tests {
 
     #[test]
     fn save_v2_native_save_has_no_header_and_infers_legacy_1211() {
-        let _guard = world_guard();
         if crate::test_support::isolated_world_test() {
             return;
         }
+    let _guard = world_guard();
+
         with_target_env(None, None, || {
             let mut payload = Vec::new();
             save_world_into(&mut payload);
@@ -12434,6 +12443,10 @@ mod raid_save_regression_tests {
 
     #[test]
     fn legacy_uuidless_raider_table_loads_to_the_bounded_slot_limit() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut remaining = HashSet::new();
         for slot in 0..64 {
             remaining.insert(RaidRaiderId { wave: 1, slot });
@@ -12631,6 +12644,10 @@ mod dim_fluid_persistence_tests {
 
     #[test]
     fn sync_directory_maps_empty_path_to_current_directory() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         // `world_save_dir()` returns an empty `PathBuf` for bare relative file
         // names such as `world.bin`; syncing it must target `.` rather than
         // failing with ENOENT on `""`.

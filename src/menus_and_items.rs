@@ -200,6 +200,10 @@ mod alpha4_fishing_loot_tests {
 
     #[test]
     fn empty_datapack_catalogue_fills_vanilla_structure_chests_and_dispenser() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         if crate::chest_loot::vanilla_loot_table_json("minecraft:chests/simple_dungeon").is_none() {
             return;
         }
@@ -6222,6 +6226,10 @@ mod loot_materializer_tests {
 
     #[test]
     fn materializer_merges_multiple_enchantments_and_keeps_book_distinction() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let item = component(
             {
                 let mut item = loot("minecraft:diamond_sword", 1);
@@ -6254,6 +6262,10 @@ mod loot_materializer_tests {
 
     #[test]
     fn materializer_encodes_name_lore_and_block_state() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let item = component(
             component(
                 component(
@@ -6288,6 +6300,10 @@ mod loot_materializer_tests {
 
     #[test]
     fn materializer_encodes_potion_instrument_damage_and_stack_cap() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut potion = loot("minecraft:potion", 1);
         potion.potion = Some("minecraft:swiftness".to_string());
         let (_, _, comps) = loot_item_to_stack(&potion, None).unwrap();
@@ -6330,6 +6346,10 @@ mod loot_materializer_tests {
 
     #[test]
     fn materializer_encodes_container_contents_and_extra_components() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let item = component(
             loot("minecraft:shulker_box", 1),
             "minecraft:container",
@@ -6355,6 +6375,10 @@ mod loot_materializer_tests {
 
     #[test]
     fn materializer_encodes_every_suspicious_stew_effect() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut item = loot("minecraft:suspicious_stew", 1);
         item.stew_effects = vec![
             ("minecraft:night_vision".to_string(), 9),
@@ -6383,6 +6407,10 @@ mod loot_materializer_tests {
 
     #[test]
     fn materializer_keeps_the_armour_stack_when_a_trim_cannot_encode() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let item = component(
             loot("minecraft:chainmail_chestplate", 1),
             "minecraft:trim",
@@ -6425,6 +6453,10 @@ mod loot_materializer_tests {
     /// chamber armour has to keep both its trim and its whole enchantment map.
     #[test]
     fn vanilla_loot_tables_materialize_through_the_production_converter() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut checked_stew = false;
         for table in [
             "minecraft:chests/shipwreck_supply",
@@ -6506,6 +6538,10 @@ mod loot_materializer_tests {
 
     #[test]
     fn materializer_rejects_unsupported_and_malformed_components() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let unsupported = component(loot("minecraft:stick", 1), "minecraft:bees", "[]");
         assert_eq!(
             loot_item_to_stack(&unsupported, None),
@@ -8030,6 +8066,10 @@ mod menus_and_items_item_table_tests {
 
     #[test]
     fn menus_and_items_every_protocol_item_id_round_trips_bare_and_prefixed() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         assert_eq!(ITEM_NAMES.len(), 1333);
         let mut names = HashSet::new();
         for (index, name) in ITEM_NAMES.iter().enumerate() {
@@ -8051,6 +8091,10 @@ mod menus_and_items_item_table_tests {
 
     #[test]
     fn menus_and_items_dye_item_ids_are_derived_from_the_item_table() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         for color in megu_core::dye_and_items::DyeColor::ALL {
             let id = item_id_by_name(color.item_id())
                 .unwrap_or_else(|| panic!("missing dye item {}", color.item_id()));
@@ -12557,12 +12601,20 @@ mod creative_slot_wire_tests {
 
     #[test]
     fn creative_unknown_item_is_rejected_and_empty_stack_is_allowed() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         assert!(!creative_slot_acceptable(&(i64::MAX, 1, Vec::new())));
         assert!(creative_slot_acceptable(&(0, 0, Vec::new())));
     }
 
     #[test]
     fn creative_count_uses_item_and_component_maximum() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut sixty_four = (name_to_item("stone").unwrap(), 127, Vec::new());
         assert!(creative_slot_acceptable(&sixty_four));
         creative_slot_clamp(&mut sixty_four);
@@ -15035,6 +15087,10 @@ fn send_live_contents(
 #[cfg(test)]
 #[test]
 fn crafter_contents_put_inventory_before_read_only_preview() {
+    // Touches process-global server state; serialized on the world guard.
+
+    let _guard = crate::world_guard();
+
     let (client, mut receiver) = crate::effect_tests::client_pair();
     let grid_item = (name_to_item("oak_planks").unwrap(), 1, Vec::new());
     let inventory_item = (name_to_item("stone").unwrap(), 1, Vec::new());
@@ -18210,6 +18266,10 @@ mod p1_combat_item_tests {
 
     #[test]
     fn p1_combat_attribute_modifiers_slot_wire_roundtrip() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let sword = name_to_item("diamond_sword").unwrap();
         let comp = AttributeModifiersComponent {
             modifiers: vec![
@@ -18234,6 +18294,10 @@ mod p1_combat_item_tests {
 
     #[test]
     fn p1_combat_attribute_modifiers_nbt_roundtrip() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let sword = name_to_item("diamond_sword").unwrap();
         let comp = AttributeModifiersComponent {
             modifiers: vec![am_mod(
@@ -18500,6 +18564,10 @@ mod p5a_beacon_tests {
     // a maximum of one (vanilla `Slot.getMaxStackSize() == 1`).
     #[test]
     fn p5a_parity_beacon_payment_slot_accepts_only_tag_items() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let menu = LiveMenu::Beacon(BeaconMenu::default());
         for item in [
             "iron_ingot",
@@ -18564,6 +18632,10 @@ mod p5a_beacon_tests {
     // consumes exactly one payment item.
     #[test]
     fn p5a_parity_beacon_apply_consumes_one_payment() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let diamond = name_to_item("diamond").unwrap();
         let mut menu = BeaconMenu {
             payment: (diamond, 3, Vec::new()),
@@ -18995,6 +19067,10 @@ mod p6c_hopper_parity_tests {
 
     #[test]
     fn p6c_parity_sleeping_engine_eager_pair_and_eight_tick_cooldown() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         // The live path and the canonical engine must agree on the vanilla
         // shape: two items per activation, then eight ticks of cooldown.
         let mut engine = SleepingHopperEngine::default();
@@ -19633,6 +19709,10 @@ mod qol_death_restore_tests {
     /// main grid — with nothing left on the ground.
     #[test]
     fn qol_death_restore_empty_inventory_returns_full_kit_to_original_slots() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let sword = item("diamond_sword");
         let pickaxe = item("diamond_pickaxe");
         let helmet = item("diamond_helmet");
@@ -19776,6 +19856,10 @@ mod qol_death_restore_tests {
     /// or the wrong armor slot falls back to the normal insert (hotbar first).
     #[test]
     fn qol_death_restore_bad_slot_and_wrong_armor_fall_back_to_normal_insert() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let helmet = item("diamond_helmet");
         let dirt = item("dirt");
         for slot in [-1i16, 0, 2, 4, 46, 100] {
@@ -19920,6 +20004,10 @@ mod qol_death_restore_tests {
     /// invalid-slot cases in every proportion.
     #[test]
     fn qol_death_restore_stress_500_steps_conserves_every_multiset() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let dirt = item("dirt");
         let cobble = item("cobblestone");
         let apple = item("apple");
@@ -23784,6 +23872,10 @@ mod v1211_comp_tests {
 
     #[test]
     fn v1211_comp_max_stack_size_caps_stacking() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let stone = item("stone");
         let no_comps: Comps = Vec::new();
         assert_eq!(item_stack_max(stone, &no_comps), 64);
@@ -23801,6 +23893,10 @@ mod v1211_comp_tests {
 
     #[test]
     fn v1211_comp_unbreakable_skips_durability() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let pick = item("diamond_pickaxe");
         let mut st = (pick, 1, vec![(COMP_UNBREAKABLE, vec![1])]);
         assert!(!damage_stack(&mut st, 0.5));
@@ -23813,6 +23909,10 @@ mod v1211_comp_tests {
 
     #[test]
     fn v1211_comp_fire_resistant_survives_lava() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let stone = item("stone");
         let no_comps: Comps = Vec::new();
         assert!(!drop_fireproof(stone, &no_comps));
@@ -23826,6 +23926,10 @@ mod v1211_comp_tests {
 
     #[test]
     fn v1211_comp_food_custom_nutrition_and_effects() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         if !crate::block_behaviour_facts_test_ready() {
             return;
         }
@@ -23872,6 +23976,10 @@ mod v1211_comp_tests {
     #[test]
     #[cfg(megu_vanilla_data)]
     fn v1211_comp_tool_custom_speed_and_damage() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let reg = breg().unwrap();
         let stone_state = reg.state_of("minecraft:stone", None);
         let stone_id = i64::from(reg.block_id_of(stone_state).unwrap());
@@ -23905,6 +24013,10 @@ mod v1211_comp_tests {
 
     #[test]
     fn v1211_comp_bundle_weight_insert_extract() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let bundle_item = item("bundle");
         let stone = item("stone");
         let mut contents: Vec<Stack> = Vec::new();
@@ -23934,6 +24046,10 @@ mod v1211_comp_tests {
 
     #[test]
     fn v1211_comp_lock_blocks_without_named_key() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         // `lock` stored as a bare NBT string = `custom_name` key predicate.
         let chest_st = (
             item("chest"),
@@ -23960,6 +24076,10 @@ mod v1211_comp_tests {
 
     #[test]
     fn v1211_comp_charged_projectiles_load_release() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let crossbow = item("crossbow");
         let arrow = item("arrow");
         let payload = encode_stack_list(&[(arrow, 3, Vec::new())]);
@@ -23985,6 +24105,10 @@ mod v1211_comp_tests {
 
     #[test]
     fn v1211_comp_dyed_color_and_container_roundtrip() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         use crate::nbt::Tag;
         let shulker = item("white_shulker_box");
         let apple = item("apple");
@@ -24011,6 +24135,10 @@ mod v1211_comp_tests {
     #[test]
     #[cfg(megu_vanilla_data)]
     fn v1211_comp_can_place_can_break_predicates() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let reg = breg().unwrap();
         let stone_state = reg.state_of("minecraft:stone", None);
         let dirt_state = reg.state_of("minecraft:dirt", None);
@@ -24039,6 +24167,10 @@ mod v1211_comp_tests {
     #[test]
     #[cfg(megu_vanilla_data)]
     fn v1211_comp_block_state_override() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let reg = breg().unwrap();
         let base = reg.state_of("minecraft:furnace", None);
         assert_eq!(reg.get_prop(base, "lit").as_deref(), Some("false"));
@@ -25043,6 +25175,10 @@ mod xmod1_hopper_cap_tests {
     /// verbatim, and a blob that merely borrows the prefix stays opaque.
     #[test]
     fn hopper_cap_comps_codec_roundtrip() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let comps: Comps = vec![(COMP_CUSTOM_NAME, vec![1, 2, 3]), (COMP_LORE, vec![4, 5])];
         let raw = hopper_cap_comps_encode(&comps);
         assert_eq!(&raw[..4], HOPPER_CAP_COMPS_TAG);
@@ -25270,6 +25406,10 @@ mod audit1_s3_tests {
 
     #[test]
     fn audit_structure_loot_weights_empty_entries_and_uniform_rolls() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let weighted = r#"{"type":"minecraft:chest","pools":[{"rolls":1.0,"entries":[{"type":"minecraft:empty","weight":4},{"type":"minecraft:item","name":"minecraft:stone","weight":1}]}]}"#;
         let stone = name_to_item("stone").unwrap();
         let mut stone_rolls = 0usize;
@@ -25298,6 +25438,10 @@ mod audit1_s3_tests {
 
     #[test]
     fn audit_exploration_map_loot_allocates_map_id_and_decoration() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let table = r##"{"type":"minecraft:chest","pools":[{"rolls":1.0,"entries":[{"type":"minecraft:item","name":"minecraft:map","functions":[{"function":"minecraft:exploration_map","destination":"#minecraft:on_treasure_maps","decoration":"minecraft:red_x","zoom":2}]}]}]}"##;
         let rolled = unpack_loot_table_json(table, 991, 27);
         let stack = rolled.values().find(|stack| item_to_name(stack.0) == Some("filled_map")).expect("exploration_map emits a filled_map");
@@ -25377,6 +25521,10 @@ mod audit1_s3_tests {
 
     #[test]
     fn audit_special_recipes_maps_repair_fireworks_and_shapeless_cases() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut filled = item_stack("filled_map");
         filled.2.push((COMP_MAP_ID, varint_payload(77)));
         let matched = special_craft_match(&grid(&[(1, filled.clone()), (2, item_stack("map"))]), 2)
@@ -25437,6 +25585,10 @@ mod audit1_s3_tests {
 
     #[test]
     fn audit_special_recipes_positional_cases_and_crafter_remainder() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut potion = item_stack("lingering_potion");
         potion.2.push((COMP_POTION_CONTENTS, vec![1, 7]));
         let mut arrows = HashMap::new();
@@ -25591,6 +25743,10 @@ mod surv2_trials_furnaces_potions_tests {
 
     #[test]
     fn menus_and_items_trial_spawner_initializes_spawn_data_and_persists_reward_table() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let nbt = nbt_compound([(
             "normal_config",
             trial_config("minecraft:zombie", "minecraft:spawners/trial_chamber/key"),
@@ -25674,6 +25830,10 @@ mod surv2_trials_furnaces_potions_tests {
 
     #[test]
     fn menus_and_items_furnace_family_filters_recipes_and_uses_fast_station_cook_times() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let beef = name_to_item("beef").unwrap();
         let iron = name_to_item("raw_iron").unwrap();
         assert!(furnace_recipe_out(FurnaceKind::Smoker, beef).is_some());
@@ -25733,6 +25893,10 @@ mod surv2_trials_furnaces_potions_tests {
 
     #[test]
     fn menus_and_items_potion_effects_and_firework_boost_math_cover_survival_uses() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         assert!(potion_effect_specs(PotionKind::Swiftness)
             .iter()
             .any(|spec| spec.effect == "speed" && spec.game_ticks == 3600));
@@ -25767,10 +25931,11 @@ mod surv2_trials_furnaces_potions_tests {
 
     #[test]
     fn menus_and_items_live_item_use_uses_exact_hand_potions_shield_milk_and_vehicles() {
-        let _guard = world_guard();
         if crate::test_support::isolated_world_test() {
             return;
         }
+    let _guard = world_guard();
+
         let (client, _rx) = client_pair();
         let client = Arc::new(client);
         let bread = name_to_item("bread").unwrap();
@@ -26196,6 +26361,10 @@ mod jukebox_song_table_and_potion_anvil_wiring_tests {
     /// "Too Expensive!" instead of a 0-level cost.
     #[test]
     fn refused_anvil_repair_syncs_its_level_cost_to_property_zero() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let sword = name_to_item("diamond_sword").expect("diamond_sword");
         let worn = || -> Stack {
             let mut stack: Stack = (sword, 1, Vec::new());
@@ -26218,6 +26387,10 @@ mod jukebox_song_table_and_potion_anvil_wiring_tests {
 
     #[test]
     fn affordable_anvil_preview_still_syncs_its_own_cost() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let sword = name_to_item("diamond_sword").expect("diamond_sword");
         let (client, mut receiver) = crate::effect_tests::client_pair();
         let mut session =
@@ -28538,6 +28711,10 @@ mod a3_click_type_parity_tests {
 
     #[test]
     fn move_item_stack_to_reverse_scan_fills_the_hotbar_first() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut map = HashMap::new();
         let mut source = stack(1, 5);
         assert!(move_item_stack_to(
@@ -28556,6 +28733,10 @@ mod a3_click_type_parity_tests {
 
     #[test]
     fn move_item_stack_to_forward_scan_starts_at_the_low_end() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut map = HashMap::new();
         let mut source = stack(1, 3);
         assert!(move_item_stack_to(
@@ -28570,6 +28751,10 @@ mod a3_click_type_parity_tests {
 
     #[test]
     fn move_item_stack_to_merges_before_using_an_empty_slot() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut map = HashMap::new();
         map.insert(10, stack(1, 32));
         map.insert(11, stack(2, 5));
@@ -28590,6 +28775,10 @@ mod a3_click_type_parity_tests {
 
     #[test]
     fn move_item_stack_to_reports_no_move_when_the_range_is_full() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut map = HashMap::new();
         for key in LIVE_MAIN_SLOTS {
             map.insert(key, stack(9, 64));
@@ -28606,6 +28795,10 @@ mod a3_click_type_parity_tests {
 
     #[test]
     fn live_slot_click_throw_takes_one_or_all() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut inventory: HashMap<i16, Stack> = HashMap::new();
         let mut cursor = Stack::default();
         let thrown = RefCell::new(Vec::new());
@@ -28658,6 +28851,10 @@ mod a3_click_type_parity_tests {
 
     #[test]
     fn live_slot_click_clone_needs_creative_and_an_empty_cursor() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut inventory: HashMap<i16, Stack> = HashMap::new();
         let mut cursor = Stack::default();
         let dropped = RefCell::new(Vec::new());
@@ -28705,6 +28902,10 @@ mod a3_click_type_parity_tests {
 
     #[test]
     fn live_slot_click_swap_moves_the_hotbar_stack_both_ways() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut inventory: HashMap<i16, Stack> = HashMap::new();
         inventory.insert(37, stack(3, 12));
         let mut cursor = Stack::default();
@@ -28762,6 +28963,10 @@ mod a3_click_type_parity_tests {
 
     #[test]
     fn live_slot_click_swap_exchanges_two_occupied_slots() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut inventory: HashMap<i16, Stack> = HashMap::new();
         inventory.insert(38, stack(5, 4));
         let mut cursor = Stack::default();
@@ -28786,6 +28991,10 @@ mod a3_click_type_parity_tests {
 
     #[test]
     fn live_slot_click_swap_drops_the_displaced_stack_when_full() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         // A full inventory cannot take the displaced stack, so vanilla's
         // `Inventory.add` failure turns into `Player.drop`.
         let mut inventory: HashMap<i16, Stack> = HashMap::new();
@@ -28816,6 +29025,10 @@ mod a3_click_type_parity_tests {
 
     #[test]
     fn pickup_all_gathers_matching_stacks_and_skips_foreign_ones() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut inventory: HashMap<i16, Stack> = HashMap::new();
         inventory.insert(20, stack(6, 3));
         inventory.insert(21, stack(9, 7));
@@ -28839,6 +29052,10 @@ mod a3_click_type_parity_tests {
 
     #[test]
     fn pickup_all_walks_backwards_on_the_secondary_button() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut inventory: HashMap<i16, Stack> = HashMap::new();
         inventory.insert(20, stack(6, 3));
         inventory.insert(40, stack(6, 4));
@@ -28873,6 +29090,10 @@ mod vanilla_behaviour_facts_wiring_tests {
 
     #[test]
     fn food_nutrition_and_saturation_come_from_the_pinned_facts() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         if !crate::block_behaviour_facts_test_ready() {
             return;
         }

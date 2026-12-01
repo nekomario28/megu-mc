@@ -4896,6 +4896,10 @@ mod mob_ai_tests {
     #[test]
     #[cfg(megu_vanilla_data)]
     fn world_path_uses_collision_tops_for_floor_and_waypoints() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let stone = state("stone", &[]);
         let slab = state("oak_slab", &[("type", "bottom")]);
         let fence = state("oak_fence", &[]);
@@ -4935,6 +4939,10 @@ mod mob_ai_tests {
     #[test]
     #[cfg(megu_vanilla_data)]
     fn world_path_routes_zombie_around_lava_and_through_open_door() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let reg = crate::block_registry::breg().unwrap();
         let stone = state("stone", &[]);
         let lava = state("lava", &[]);
@@ -4983,6 +4991,10 @@ mod mob_ai_tests {
     #[test]
     #[cfg(megu_vanilla_data)]
     fn live_adapter_dimension_bounds_and_real_collision_shapes() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let reg = crate::block_registry::breg().expect("1.21.1 block registry");
         let stone = reg.state_of("stone", None);
         let air = reg.state_of("air", None);
@@ -5867,6 +5879,10 @@ mod mob_ai_tests {
 
     #[test]
     fn v1211_veh_ai_skeleton_strafe_and_bow_draw_run_through_live_step() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut profile = MobAiProfile::new(91);
         let ctx = GoalContext {
             position: (0.0, 1.0, 0.0),

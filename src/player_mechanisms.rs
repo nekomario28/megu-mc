@@ -4916,6 +4916,10 @@ mod p2_parity_player_tests {
 
     #[test]
     fn p2_parity_portal_delays_and_spawn_radius_read_live() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _stored = StoredRules::take(&[
             "playersNetherPortalDefaultDelay",
             "playersNetherPortalCreativeDelay",
@@ -6721,10 +6725,11 @@ mod player_mechanisms_random_tick_tests {
 
     #[test]
     fn brushable_dispatch_ticks_decay_and_keeps_the_map_to_live_entries() {
-        let _guard = crate::world_guard();
         if crate::test_support::isolated_world_test() {
             return;
         }
+    let _guard = crate::world_guard();
+
         let key = (DimId::Nether, 8, 40, -3);
         {
             let mut states = brushable_tick_states()

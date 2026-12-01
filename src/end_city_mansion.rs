@@ -2885,6 +2885,10 @@ mod end_city_mansion_tests {
     /// per-piece diagnostics ahead of the hashes.
     #[test]
     fn end_city_mansion_match_1211_native_fixture() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let reg = breg().expect("block registry");
         let cases = load_cases();
         let case_list = jarr(cases, "structures").expect("structures");

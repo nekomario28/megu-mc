@@ -1621,6 +1621,10 @@ mod tests {
 
     #[test]
     fn v1211_tick_effects_composes_invisible_glowing_flag_byte_live() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let (client, _receiver) = crate::effect_tests::client_pair();
         effect_runtime_states()
             .lock()
@@ -1637,7 +1641,9 @@ mod tests {
 
     #[test]
     fn v1211_tick_effects_death_edge_runs_oozing_and_weaving_live() {
-        let (client, _receiver) = crate::effect_tests::client_pair();
+                // Writes the shared live world; the guard keeps concurrent tests out.
+        let _guard = crate::world_guard();
+let (client, _receiver) = crate::effect_tests::client_pair();
         effect_runtime_states()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1712,6 +1718,10 @@ mod tests {
 
     #[test]
     fn v1211_tick_effects_fall_from_tracks_slow_falling_and_levitation() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let (client, _receiver) = crate::effect_tests::client_pair();
         effect_runtime_states()
             .lock()
@@ -1752,7 +1762,9 @@ mod tests {
 
     #[test]
     fn v1211_infested_spawn_releases_the_rolled_silverfish_count() {
-        let (client, _receiver) = crate::effect_tests::client_pair();
+                // Mutates shared entity registries; the guard keeps concurrent tests out.
+        let _guard = crate::world_guard();
+let (client, _receiver) = crate::effect_tests::client_pair();
         *client.pos.lock().unwrap_or_else(|e| e.into_inner()) =
             (48_000.5, 210.0, 48_000.5, 0.0, 0.0, false);
         let before: HashSet<i32> = mobs()
@@ -1785,7 +1797,9 @@ mod tests {
 
     #[test]
     fn v1211_wind_charged_death_burst_knocks_back_live_mobs() {
-        let mob = new_live_mob(
+                // Mutates shared entity registries; the guard keeps concurrent tests out.
+        let _guard = crate::world_guard();
+let mob = new_live_mob(
             SLIME_ETYPE,
             DimId::Overworld,
             (49_001.5, 200.0, 49_000.5, 0.0, 0.0),
@@ -1836,7 +1850,10 @@ mod tests {
 
     #[test]
     fn v1211_health_boost_and_absorption_drive_live_attributes() {
-        // A dedicated entity id: the Absorption start edge is recorded per
+                // Drives the shared per-name attribute store; the guard keeps concurrent
+        // attribute-mutating tests out even though the entity id is dedicated.
+        let _guard = crate::world_guard();
+// A dedicated entity id: the Absorption start edge is recorded per
         // client, so this test must not share one with another test.
         let (client, _receiver) = crate::effect_tests::client_pair_with_eid(5105);
         lk(equip_attrs()).remove(&client.name);

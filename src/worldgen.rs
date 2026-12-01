@@ -12078,6 +12078,10 @@ mod bg_pool_tests {
     /// fallback producing identical output (rules CV1).
     #[test]
     fn bg_scope_executes_on_resident_pool() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let before = bg_task_pool().tasks_executed();
         let (tx, rx) = std::sync::mpsc::channel::<u8>();
         bg_scope!(|s| {
@@ -18715,6 +18719,10 @@ mod wg_tests {
     /// failed".
     #[test]
     fn p8b1_issue199_surface_rule_failures_are_recorded_not_dropped() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         crate::test_support::require_vanilla_data();
         let mut g = Gen::load(0, crate::name_to_state).expect("pinned pack");
         let empty = HashMap::default();
@@ -18758,6 +18766,10 @@ mod wg_tests {
     /// without a single recorded failure.
     #[test]
     fn p8b1_issue199_vanilla_gen_load_has_clean_surface_rules() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         crate::test_support::require_vanilla_data();
         let before = last_worldgen_parse_report().of_kind("surface_rule").count();
         let g = Gen::load(0, crate::name_to_state).expect("pinned pack loads");
@@ -19060,6 +19072,10 @@ mod wg_tests {
 
     #[test]
     fn nether_carvers_match_all_native_fixture_states() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         use std::io::Read;
         let mut expected = Vec::new();
         flate2::read::GzDecoder::new(
@@ -19097,6 +19113,10 @@ mod wg_tests {
 
     #[test]
     fn dimension_terrain_matches_all_native_fixture_states() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         use std::io::Read;
         type TerrainCase = (NoisePreset, u64, i32, i32, i32, &'static [u8]);
         let cases: &[TerrainCase] = &[
@@ -19174,6 +19194,10 @@ mod wg_tests {
     /// named in the provenance rather than tolerated here.
     #[test]
     fn overworld_chunk_matches_native_capture_state_for_state() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         use std::io::Read;
         let mut expected_text = String::new();
         flate2::read::GzDecoder::new(
@@ -19263,6 +19287,10 @@ mod wg_tests {
     /// `MultifaceBlock.updateShape` clears the face and then the cell.
     #[test]
     fn structure_chunk_matches_native_capture_state_for_state() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         use std::io::Read;
         let mut expected_text = String::new();
         flate2::read::GzDecoder::new(
@@ -19344,6 +19372,10 @@ mod wg_tests {
 
     #[test]
     fn nether_cave_surfaces_and_lava_match_native_negative_seed() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut g = Gen::load_preset(u64::MAX, crate::name_to_state, NoisePreset::Nether).unwrap();
         assert_eq!(g.def_fl, crate::name_to_state("minecraft:lava").unwrap());
         assert!(g.aq.is_none());
@@ -19358,6 +19390,10 @@ mod wg_tests {
 
     #[test]
     fn nether_surface_depth_and_named_random_match_native() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut current = None;
         let mut generator = None;
         for row in include_str!("../tests/data/nether_surface_1211.tsv").lines() {
@@ -19389,6 +19425,10 @@ mod wg_tests {
 
     #[test]
     fn nether_biome_source_matches_native_nether_random_state() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut current = None;
         let mut generator = None;
         let mut names = std::collections::BTreeSet::new();
@@ -19428,6 +19468,10 @@ mod wg_tests {
 
     #[test]
     fn end_biome_source_matches_native_end_random_state() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut current = None;
         let mut generator = None;
         let mut names = std::collections::BTreeSet::new();
@@ -19475,6 +19519,10 @@ mod wg_tests {
 
     #[test]
     fn end_island_density_node_uses_the_generators_seed() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         for seed in [0u64, 42] {
             let mut g = Gen::load(seed, crate::name_to_state).expect("pinned datapack");
             let config = jparse(br#"{"type":"minecraft:end_islands"}"#).unwrap();
@@ -19502,6 +19550,10 @@ mod wg_tests {
 
     #[test]
     fn unsupported_density_types_fail_closed_at_every_reference_boundary() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut g = Gen::load(0, crate::name_to_state).expect("pinned datapack");
         let empty = HashMap::default();
 
@@ -19536,6 +19588,10 @@ mod wg_tests {
 
     #[test]
     fn shifted_noise_preserves_y_and_rejects_invalid_required_shifts() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut g = Gen::load(0, crate::name_to_state).expect("pinned datapack");
         let empty = HashMap::default();
         let good = jparse(
@@ -19583,6 +19639,10 @@ mod wg_tests {
     /// flag is enough" wrong.
     #[test]
     fn the_fill_marks_a_settled_aquifer_fluid_and_nothing_else() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         assert!(init(4242, crate::name_to_state));
         let Some(data) = data_snapshot() else {
@@ -19659,6 +19719,10 @@ mod wg_tests {
     /// can fail at all is `tools/mutation_check.sh`'s business, not this test's.
     #[test]
     fn compiled_density_matches_interpreter_per_block() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         let mut compared = 0usize;
         for (preset, seed) in COMPILE_CASES {
@@ -19705,6 +19769,10 @@ mod wg_tests {
     /// when there is no chunk to wrap.
     #[test]
     fn compiled_density_matches_interpreter_without_chunk_grids() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         let mut compared = 0usize;
         let mut compiled = 0usize;
@@ -19757,6 +19825,10 @@ mod wg_tests {
     /// hoisted prefix rather than comparing the reference against itself.
     #[test]
     fn bot_df_batch_parity_and_bench() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         struct Restore;
         impl Drop for Restore {
@@ -19871,6 +19943,10 @@ mod wg_tests {
     /// keeps the measurement off the shared `GenData` flight caches.
     #[test]
     fn perf_worldgen_speed_16chunk_bit_identical_and_bench() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         let local = Gen::load_preset_uncached(0, crate::name_to_state, NoisePreset::Overworld)
             .expect("generator for the 16-chunk bench");
@@ -19984,6 +20060,10 @@ mod wg_tests {
     /// different block somewhere.
     #[test]
     fn df4_ops_match_the_scalar_ops_over_edge_values() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         let _measurement = M3_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let g = Gen::load_preset(0, crate::name_to_state, NoisePreset::Overworld)
@@ -20117,6 +20197,10 @@ mod wg_tests {
     /// chunk origins inside and outside the origin cells, and at a seed other than 0.
     #[test]
     fn df4_density_matches_block_density_per_column() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         let _measurement = M3_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         df4_test_force_scalar(false);
@@ -20179,6 +20263,10 @@ mod wg_tests {
     /// (both of which evaluate four columns per pass) to the one-column order.
     #[test]
     fn df4_columns_match_the_scalar_density_path() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         let mut compared = 0usize;
         for (preset, seed) in [
@@ -20248,6 +20336,10 @@ mod wg_tests {
     /// included), for sections above, through and below the surface.
     #[test]
     fn df4_section_fill_matches_the_scalar_cell_rule() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         let mut g = Gen::load_preset(0, crate::name_to_state, NoisePreset::Overworld).unwrap();
         if DfProg::compile_inner(&g).is_none() {
@@ -20317,6 +20409,10 @@ mod wg_tests {
     }
     #[test]
     fn poisoned_test_lock_does_not_cascade() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let failed = std::panic::catch_unwind(|| {
             let _guard = lock_gen();
             panic!("intentional test failure");
@@ -20885,6 +20981,10 @@ mod wg_tests {
 
     #[test]
     fn biome_vectors() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         // seed, quart pos, params
         fn stub(_: &str) -> Option<u32> {
@@ -20907,6 +21007,10 @@ mod wg_tests {
     /// smaller distance, so equally near leaves resolve to the first one reached.
     #[test]
     fn biome_tree_breaks_ties_the_way_vanilla_scans_children() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         fn stub(_: &str) -> Option<u32> {
             Some(1)
@@ -20953,6 +21057,10 @@ mod wg_tests {
 
     #[test]
     fn material_rules_load() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         fn stub(_: &str) -> Option<u32> {
             Some(1)
@@ -20992,6 +21100,10 @@ mod wg_tests {
 
     #[test]
     fn material_rules_real_ids() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         assert!(init(0, crate::name_to_state));
         let cc = chunk_cols(0, 0).unwrap();
@@ -22177,6 +22289,10 @@ mod wg_tests {
 
     #[test]
     fn aquifer_vectors() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         let mut g = Gen::load(0, crate::name_to_state).expect("datapack");
         let mut miss = 0u32;
@@ -22235,6 +22351,10 @@ mod wg_tests {
 
     #[test]
     fn aqdist() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         if std::env::var("WGAQ").is_err() {
             return;
@@ -22268,6 +22388,10 @@ mod wg_tests {
 
     #[test]
     fn perf_probe() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         if std::env::var("WGPERF").is_err() {
             return;
@@ -22313,6 +22437,10 @@ mod wg_tests {
     /// by the build-only maps being empty on both generators.
     #[test]
     fn perf_df_constant_fold_counts_and_benchmarks_chunk_terrain() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         crate::test_support::require_vanilla_data();
         let mut folded = Gen::load_preset_uncached(0, crate::name_to_state, NoisePreset::Overworld)
             .expect("folded generator");
@@ -22414,6 +22542,10 @@ mod wg_tests {
     /// dimension-aware reader would be wrong).
     #[test]
     fn published_gen_facts_match_the_generator() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         assert!(init_preset(0, crate::name_to_state, NoisePreset::End));
         let f = facts().expect("facts published at init");
@@ -22456,6 +22588,10 @@ mod wg_tests {
     /// the file the two sides disagree.
     #[test]
     fn dimension_type_declares_a_world_window_containing_the_generator() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         for (preset, file, gen, world) in [
             (
@@ -22519,6 +22655,10 @@ mod wg_tests {
     /// sky layer for the Overworld — and asking one does not disturb another.
     #[test]
     fn p2_3_s1_three_dimensions_answer_independently() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         assert!(init(0, crate::name_to_state));
         assert!(init_dim(DimId::Nether, 0, crate::name_to_state));
@@ -22648,6 +22788,10 @@ mod wg_tests {
     /// property and the End's a content property.
     #[test]
     fn nether_and_end_dumps_cover_the_world_window_with_air_above_the_generator() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         let reg = crate::block_registry::breg().expect("block registry");
         for preset in [NoisePreset::Nether, NoisePreset::End] {
@@ -22696,6 +22840,10 @@ mod wg_tests {
     /// terrain cannot be parallelised without changing the parity contract.
     #[test]
     fn scratch_terrain_matches_the_shared_generator_at_any_worker_count() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         assert!(init(0, crate::name_to_state));
         let data = data_snapshot().expect("data published");
@@ -22744,6 +22892,10 @@ mod wg_tests {
     /// *different* chunk's columns would still produce rows, but not these bytes.
     #[test]
     fn prefetched_terrain_rows_match_the_serial_fill_at_any_worker_count() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         // A local generator, not `init`: these tests only need `GenData`, and re-initialising
         // the process generator here (or holding its test lock) makes an unrelated
         // wall-clock tick test flake when the suite runs with `--test-threads=8`.
@@ -22808,6 +22960,10 @@ mod wg_tests {
     /// bit-for-bit.
     #[test]
     fn worldgen_pool_batch_matches_serial_bit_for_bit() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         crate::test_support::require_vanilla_data();
         // A local generator, not `init`: the fixture needs only `GenData`, and a
         // process-wide re-init here would flake unrelated tests (see the
@@ -22888,6 +23044,10 @@ mod wg_tests {
     /// they pass `feature::beard_resolver` as a **per-generator** override.)
     #[test]
     fn a_prefetched_section_is_identical_to_the_serial_section_with_features() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let local = Gen::load_preset(0, crate::name_to_state, NoisePreset::Overworld)
             .expect("generator for the fixture seed");
         let data = std::sync::Arc::clone(&local.data);
@@ -22931,6 +23091,10 @@ mod wg_tests {
     /// `a_prefetched_section_is_identical_to_the_serial_section_with_features`).
     #[test]
     fn m3_p1b_64chunk_dump_is_bit_identical_across_worker_counts() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let resolver = crate::feature::beard_resolver;
         let lo = min_y();
         let hi = min_y() + (max_y() + 1 - min_y()) / 16 * 16 - 16;
@@ -23167,6 +23331,10 @@ mod wg_tests {
     /// early. Without the small arm this would pin an invariant nothing could violate.
     #[test]
     fn terrain_store_bound_changes_retention_not_bytes() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _measurement = M3_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let local = Gen::load_preset(0, crate::name_to_state, NoisePreset::Overworld)
             .expect("generator for the fixture seed");
@@ -23229,6 +23397,10 @@ mod wg_tests {
     /// in this thread's meter.
     #[test]
     fn m3_counters_are_deterministic_across_runs() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _measurement = M3_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let local = Gen::load_preset(0, crate::name_to_state, NoisePreset::Overworld)
             .expect("generator for the fixture seed");
@@ -23296,6 +23468,10 @@ mod wg_tests {
     /// that rounds down would silently leave the last chunks to the serial path.
     #[test]
     fn terrain_prefetch_fills_more_than_one_chunk_at_a_time() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let local = Gen::load_preset(0, crate::name_to_state, NoisePreset::Overworld)
             .expect("generator for the fixture seed");
         let data = std::sync::Arc::clone(&local.data);
@@ -23334,6 +23510,10 @@ mod wg_tests {
     /// measurement: it isolates `cols` (no populate, no delivery, no lock).
     #[test]
     fn terrain_parallel_throughput() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         if !env_flag!("FEAT_PROFILE") {
             return;
@@ -23458,6 +23638,10 @@ mod wg_tests {
 
     #[test]
     fn feat_populate_perf() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         let seed = 0u64;
         init(seed, crate::name_to_state);
@@ -23495,6 +23679,10 @@ mod wg_tests {
     /// and in a different order; the golden is what turns that into a failure instead of a story.
     #[test]
     fn default_dispatch_runs_the_named_population_order() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         let mut g = Gen::load(0, crate::name_to_state).expect("datapack");
         let mut visited = Vec::new();
@@ -23516,6 +23704,10 @@ mod wg_tests {
     /// min corner's window is the first batch.
     #[test]
     fn named_population_order_scales_to_a_three_by_three_request_box() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         let order = population_discipline_order(&request_box(0, 0, 2, 2));
         assert_eq!(
@@ -23530,6 +23722,10 @@ mod wg_tests {
     /// step answers to: `FEATURES` is level 34, so demanders sit at levels 31..=33.
     #[test]
     fn population_discipline_decorates_the_request_set_plus_three_rings() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         for (x0, z0, x1, z1, want) in [(0, 0, 0, 0, 49), (-3, 5, -3, 5, 49), (0, 0, 2, 2, 81)] {
             let requests = request_box(x0, z0, x1, z1);
@@ -23562,6 +23758,10 @@ mod wg_tests {
     /// write window, which is why it is the only part identical across runs.
     #[test]
     fn population_discipline_first_block_is_the_min_corner_window() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         for (x0, z0, x1, z1) in [(0, 0, 0, 0), (7, -4, 9, -2), (-25, 19, -25, 19)] {
             let requests = request_box(x0, z0, x1, z1);
@@ -23597,6 +23797,10 @@ mod wg_tests {
     /// staircase native shows (`[1,0,1,2,3]` runs over levels {0..3} for one chunk).
     #[test]
     fn population_discipline_pops_in_level_order() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         for (x0, z0, x1, z1) in [(0, 0, 0, 0), (0, 0, 2, 2), (-2, 6, 1, 9)] {
             let requests = request_box(x0, z0, x1, z1);
@@ -23693,6 +23897,10 @@ mod wg_tests {
 
     #[test]
     fn default_dispatch_keeps_discipline_order_and_cached_overrides() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         let mut g = Gen::load(0, crate::name_to_state).expect("datapack");
         let mut visited = Vec::new();
@@ -23716,6 +23924,10 @@ mod wg_tests {
 
     #[test]
     fn lazy_population_preserves_direct_feature_outputs() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         // Preserve population results through the default dispatch, including writes
         // outside the queried chunk. This is a refactor control, not a vanilla oracle.
@@ -23798,6 +24010,10 @@ mod wg_tests {
 
     #[test]
     fn vertical_gradient_seed_reads_the_name_hash_big_endian() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         // vanilla StringHash.fromString = Guava Longs.fromBytes, i.e. big-endian,
         // then PositionalRandomFactory.fromHashOf XORs those words with the
@@ -23823,6 +24039,10 @@ mod wg_tests {
 
     #[test]
     fn not_underwater_is_grass_only_above_the_water_surface() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         // vanilla's WaterCondition (SurfaceRules$WaterConditionSource$1WaterCondition)
         // is already "not underwater": waterHeight == MIN (no fluid), or
@@ -23851,6 +24071,10 @@ mod wg_tests {
 
     #[test]
     fn surface_density_follows_vanillas_interpolated_order() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         // vanilla samples `interpolated` over its input at 4x8x4 cell corners and
         // interpolates that, then applies squeeze/min/add per block. Interpolating
@@ -23863,6 +24087,10 @@ mod wg_tests {
 
     #[test]
     fn beardifier_applies_before_surface_rules() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         // vanilla 1.21.1 orders `NoiseChunk.fillFromNoise` (density *with* Beardifier)
         // before `SurfaceSystem.buildSurface`, and `preliminarySurfaceLevel` samples the
@@ -23984,6 +24212,10 @@ mod wg_tests {
 
     #[test]
     fn ordered_population_claims_once_without_reordering_callbacks() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut g = Gen::load(0, crate::name_to_state).unwrap();
         let mut seen = Vec::new();
         let count = g.populate_in_order([(2, 1), (-3, 4), (2, 1)], |g, x, z| {
@@ -24006,6 +24238,10 @@ mod wg_tests {
     /// plan there is no window to narrow the question, so every neighbour is required.
     #[test]
     fn shape_marks_wait_for_the_whole_three_by_three_and_are_consumed_once() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut g = Gen::load(4242, crate::name_to_state).unwrap();
         g.store_shape_mark(-1521, -21, 560);
         assert_eq!(
@@ -24051,6 +24287,10 @@ mod wg_tests {
     /// recorded plan covers 5x5).
     #[test]
     fn a_recorded_plan_window_answers_for_the_neighbours_it_does_not_cover() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut g = Gen::load(4242, crate::name_to_state).unwrap();
         let order: Vec<(i32, i32)> = (-1..=1)
             .flat_map(|x| (-1..=1).map(move |z| (x, z)))
@@ -24133,6 +24373,10 @@ mod wg_tests {
 
     #[test]
     fn feature_population_output_matches_the_pre_refactor_capture() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         // Unlike the lazy-vs-direct comparison, this pins the values against a
         // digest recorded before the shared contracts moved, so a change made on
@@ -24334,6 +24578,10 @@ mod wg_tests {
 
     #[test]
     fn bundled_carver_configs_are_the_1_21_1_shapes() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         // The four configured carvers the overworld's biomes reference. They were missing
         // entirely, so no cave could ever be carved; this keeps them present and shaped like
@@ -24366,6 +24614,10 @@ mod wg_tests {
 
     #[test]
     fn the_ore_vein_geometry_matches_vanillas_own_output() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         // Vanilla's OreFeature.place (called through tools/vanilla-probe) writes these 666
         // cells for seed 60007, position (7,49,13) and size 64. Pinning them means the Rust
@@ -24416,6 +24668,10 @@ mod wg_tests {
 
     #[test]
     fn feat_determinism() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         // same seed -> identical override maps; and feature writes must cross
         // chunk boundaries (e.g. a tree rooted in a neighbor must appear here)
@@ -24513,6 +24769,10 @@ mod wg_tests {
     /// the only other way to get them back is the pass the latch suppresses.
     #[test]
     fn carve_output_and_its_latch_share_one_lifetime() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut g = Gen::load(4242, crate::name_to_state).expect("datapack");
         // The real FEATURES entry point on the real schedule: chunk (6,7) alone. Its 3x3
         // is carved but not populated, exactly as `feature::populate` does it.
@@ -24830,6 +25090,10 @@ mod wg_tests {
 
     #[test]
     fn a1a_aq_chunk_grid_geometry_and_flat_index_identity() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         let g = Gen::load_preset(0, crate::name_to_state, NoisePreset::Overworld).unwrap();
         let (min_y, height) = (g.min_y, g.height);
@@ -24887,6 +25151,10 @@ mod wg_tests {
 
     #[test]
     fn a1a_aq_state_matches_uncached_overworld_and_nether() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         for (preset, seed, label) in [
             (NoisePreset::Overworld, 0, "overworld"),
@@ -24932,6 +25200,10 @@ mod wg_tests {
 
     #[test]
     fn a1a_aq_near3_tie_break_matches_four_slot_selection() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         let mut g = Gen::load_preset(0, crate::name_to_state, NoisePreset::Overworld).unwrap();
         let mut ties = 0usize;
@@ -25000,6 +25272,10 @@ mod wg_tests {
     /// at negative chunk origins, and across the full negative-to-positive `y` range.
     #[test]
     fn a2a_flat_corner_memo_matches_hashmap_bit_for_bit() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         for (preset, seed) in [
             (NoisePreset::Overworld, 0u64),
@@ -25078,6 +25354,10 @@ mod wg_tests {
     /// `DfProg::run` bit for bit, including NaN, `-0.0` and the branch boundaries.
     #[test]
     fn a2a_run4_avx2_shifted_noise_and_branches_match_scalar_bit_for_bit() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         let _measurement = M3_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let g = Gen::load_preset(0, crate::name_to_state, NoisePreset::Overworld).unwrap();
@@ -25275,6 +25555,10 @@ mod wg_tests {
     /// the pair across all edge values covers the same IEEE-754 corner cases.
     #[test]
     fn a2c_run8_ops_match_scalar_over_edge_values() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         let _measurement = M3_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let g = Gen::load_preset(0, crate::name_to_state, NoisePreset::Overworld).unwrap();
@@ -25388,6 +25672,10 @@ mod wg_tests {
     /// it falls back to must still answer all eight positions bit for bit.
     #[test]
     fn a2c_run8_mixed_branches_fall_back_to_eval_x4_bit_for_bit() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         let _measurement = M3_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let g = Gen::load_preset(0, crate::name_to_state, NoisePreset::Overworld).unwrap();
@@ -25525,6 +25813,10 @@ mod wg_tests {
     /// including `Noise`, `Weird`, `Interp`, the three branches and signed-zero `Min`/`Max`.
     #[test]
     fn a2c_run8_avx512_matches_scalar_bit_for_bit() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = lock_gen();
         let _measurement = M3_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         df4_test_force_scalar(false);
@@ -25587,6 +25879,10 @@ mod wg_tests {
     /// both see `beard = None`, which is the premise of the fast path.
     #[test]
     fn a2b_single_column_top_ws_and_top_oc_match_full_cols_bit_for_bit() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         type TopColCase = (NoisePreset, u64, &'static [(i32, i32)]);
         let cases: [TopColCase; 4] = [
             (
@@ -25916,6 +26212,10 @@ mod dim_biome_registry_tests {
     /// — does not collapse into the plains fallback.
     #[test]
     fn dynamic_biome_registration_is_stable_and_round_trips() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let first = register_dynamic_biome("megu_test:dynamic_one").expect("a valid name");
         assert!(
             first >= BIOME_DYNAMIC_BASE,
@@ -25954,6 +26254,10 @@ mod dim_biome_registry_tests {
     /// registers.
     #[test]
     fn vanilla_biome_lookups_stay_dense() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         assert_eq!(biome_id_any("minecraft:plains"), Some(39));
         assert_eq!(biome_id_any("plains"), Some(39));
         assert_eq!(biome_id("minecraft:plains"), PLAINS_BIOME_ID);
@@ -26029,7 +26333,9 @@ mod dim_biome_registry_tests {
     /// rules exactly like a built-in row — no dimension list, no `match dim` arm.
     #[test]
     fn custom_dimension_row_drives_every_fact_accessor() {
-        let _gen = lock_gen_for_tests();
+                // Touches shared world-time or dimension-registry state.
+        let _guard = crate::world_guard();
+let _gen = lock_gen_for_tests();
         let sources = vec![DatapackDimensionSource::Entries(vec![
             (
                 "data/megu_test/dimension_type/realm_type.json".to_string(),
@@ -26583,6 +26889,10 @@ mod world_preset_tests {
 
     #[test]
     fn wgs1_record_round_trips_every_generator_kind() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let cases = [
             OverworldGenerator::Noise {
                 settings: "minecraft:large_biomes".into(),

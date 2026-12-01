@@ -2127,10 +2127,11 @@ mod tests {
     /// generation layer and empty in game.
     #[test]
     fn staged_container_contents_reach_the_store_and_survive_a_save() {
-        let _guard = crate::world_guard();
         if crate::test_support::isolated_world_test() {
             return;
         }
+    let _guard = crate::world_guard();
+
         let reg = crate::block_registry::breg().unwrap();
         let chest = reg.state_of("minecraft:chest", None);
         let mut items = std::collections::BTreeMap::new();

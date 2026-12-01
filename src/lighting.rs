@@ -1334,6 +1334,10 @@ mod incremental_lighting_tests {
 
     #[test]
     fn torch_and_lantern_emission_propagates_and_stops_at_fifteen_steps() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut engine = world(48, &[(0, 0), (1, 0)]);
         engine.edit(p(4, 20, 4), TORCH).unwrap();
         expect_level(&engine, LightKind::Block, p(4, 20, 4), 14);
@@ -1362,6 +1366,10 @@ mod incremental_lighting_tests {
 
     #[test]
     fn light_and_packet_masks_cross_vertical_section_boundary() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut engine = world(48, &[(0, 0)]);
         let update = engine.edit(p(5, 15, 5), LANTERN).unwrap();
         expect_level(&engine, LightKind::Block, p(5, 16, 5), 14);
@@ -1380,6 +1388,10 @@ mod incremental_lighting_tests {
 
     #[test]
     fn last_emitter_removal_clears_exactly_the_previously_lit_sections() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let chunks = [(0, 0), (1, 0)];
         let mut engine = world(48, &chunks);
         let at = p(15, 20, 8);
@@ -1453,6 +1465,10 @@ mod incremental_lighting_tests {
 
     #[test]
     fn shape_only_edits_relight_vertical_sky_and_lateral_light() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut engine = world(32, &[(0, 0)]);
         let center = p(8, 16, 8);
         let below = p(8, 15, 8);
@@ -1533,6 +1549,10 @@ mod incremental_lighting_tests {
 
     #[test]
     fn light_crosses_chunk_boundaries_in_both_axes_and_negative_coordinates() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut engine = world(32, &[(0, 0), (1, 0), (0, 1), (-1, 0), (0, -1)]);
         engine.edit(p(15, 12, 15), LANTERN).unwrap();
         expect_level(&engine, LightKind::Block, p(16, 12, 15), 14);
@@ -1545,6 +1565,10 @@ mod incremental_lighting_tests {
 
     #[test]
     fn water_leaves_ice_and_solid_opacity_follow_registry_values() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut engine = world(32, &[(0, 0)]);
         engine.edit(p(4, 8, 5), LANTERN).unwrap();
         for (opacity, expected) in [(0, 14), (1, 14), (2, 13), (3, 12), (15, 0)] {
@@ -1693,6 +1717,10 @@ mod incremental_lighting_tests {
 
     #[test]
     fn repeated_emitter_toggle_is_idempotent_and_never_leaks() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut engine = world(32, &[(0, 0), (1, 0)]);
         let at = p(15, 12, 8);
         for _ in 0..12 {
@@ -1714,6 +1742,10 @@ mod incremental_lighting_tests {
     /// queues stay empty and no section is snapshotted or rebuilt.
     #[test]
     fn no_op_edit_batch_is_dormant() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut engine = world(32, &[(0, 0)]);
         let settled = engine.edit_batch([(p(8, 8, 8), AIR)], [(0, 0)]);
         assert!(settled.chunks.is_empty() && settled.invalidated_cells == 0);
@@ -1727,6 +1759,10 @@ mod incremental_lighting_tests {
 
     #[test]
     fn unloaded_chunk_is_hard_boundary_and_edits_do_no_work() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut engine = world(32, &[(0, 0)]);
         engine.edit(p(15, 12, 8), LANTERN).unwrap();
         expect_level(&engine, LightKind::Block, p(16, 12, 8), 0);
@@ -1740,6 +1776,10 @@ mod incremental_lighting_tests {
 
     #[test]
     fn batched_emitter_move_in_dark_dimension_matches_settled_chunks() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let chunks = [(0, 0), (1, 0)];
         let before = p(15, 12, 8);
         let after = p(16, 12, 8);
@@ -1767,6 +1807,10 @@ mod incremental_lighting_tests {
 
     #[test]
     fn opacity_toggle_darkens_and_relit_via_alternate_path() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut engine = world(32, &[(0, 0)]);
         engine.edit(p(5, 12, 5), LANTERN).unwrap();
         let obstacle = p(6, 12, 5);
@@ -1807,6 +1851,10 @@ mod incremental_lighting_tests {
 
     #[test]
     fn mixed_randomized_edits_match_rebuilt_light_and_exact_section_masks() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut engine = world(32, &[(0, 0), (1, 0)]);
         let mut state = 0x4154_2189u32;
         for step in 0..48 {
@@ -1977,6 +2025,10 @@ mod incremental_lighting_tests {
     /// on both trees prints the before/after µs/chunk lines.
     #[test]
     fn perf_mem_lighting_scratch_bench() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let chunks: Vec<Chunk> = (0..5)
             .flat_map(|cx| (0..5).map(move |cz| (cx, cz)))
             .collect();

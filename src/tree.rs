@@ -3818,6 +3818,10 @@ mod tests {
 
     #[test]
     fn a_tree_at_the_build_bounds_returns_false_before_writing() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let tree = pinned_tree("oak");
         for y in [-64, 320] {
             let mut g = crate::worldgen::Gen::load(0, crate::name_to_state).unwrap();

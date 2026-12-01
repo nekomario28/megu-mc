@@ -171,6 +171,10 @@ pub(super) fn client_pair_with_eid(eid: i32) -> (Client, TcpStream) {
 
 #[test]
 fn death_protection_updates_state_and_sends_effect_changes() {
+    // Touches process-global server state; serialized on the world guard.
+
+    let _guard = crate::world_guard();
+
     let (client, mut receiver) = client_pair();
     let totem = name_to_item("totem_of_undying").unwrap();
     client

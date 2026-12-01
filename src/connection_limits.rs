@@ -2268,6 +2268,10 @@ mod tests {
 
     #[test]
     fn per_ip_slots_are_capped_and_released() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         static T: IpConnections = IpConnections::new();
         let a = ip(203, 0, 113, 1);
         let b = ip(203, 0, 113, 2);
@@ -2288,6 +2292,10 @@ mod tests {
 
     #[test]
     fn a_panicking_handler_still_releases_its_ip_slot() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         static T: IpConnections = IpConnections::new();
         let a = ip(198, 51, 100, 7);
         let r = std::panic::catch_unwind(|| {
@@ -2300,6 +2308,10 @@ mod tests {
 
     #[test]
     fn mapped_ipv6_counts_as_the_same_ipv4_peer() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         static T: IpConnections = IpConnections::new();
         let v4 = ip(203, 0, 113, 50);
         let mapped: IpAddr = "::ffff:203.0.113.50".parse().unwrap();
@@ -2309,6 +2321,10 @@ mod tests {
 
     #[test]
     fn duplicate_name_or_uuid_is_refused_until_the_first_session_ends() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         static R: LoginRegistry = LoginRegistry::new();
         let first = R.reserve("Steve", [1; 16]).unwrap();
         assert_eq!(
@@ -2681,6 +2697,10 @@ mod tests {
 
     #[test]
     fn p7a_parity_mutex_poison_never_cascades_into_connection_limits() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         // A handler that panics while holding the mutex leaves it poisoned.
         // Every acquisition in this module goes through `lock()`, which recovers
         // the guard, so the next unrelated request is served instead of

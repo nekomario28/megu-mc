@@ -242,6 +242,10 @@ fn weird_sampler_production_evaluation_scales_all_axes_with_real_normal() {
 
 #[test]
 fn weird_sampler_input_is_reachable_through_the_interpolated_node() {
+    // Touches process-global server state; serialized on the world guard.
+
+    let _guard = crate::world_guard();
+
     let mut g = Gen::load(0, crate::name_to_state).expect("pinned pack must load");
     assert!(!g.noises.is_empty(), "pinned pack loaded no noises");
     let value = g.dfs.len();
@@ -465,6 +469,10 @@ fn weird_sampler_converted_noise_is_unchanged() {
 
 #[test]
 fn weird_sampler_uses_the_callers_interpolation_context() {
+    // Touches process-global server state; serialized on the world guard.
+
+    let _guard = crate::world_guard();
+
     let mut g = Gen::load(0, crate::name_to_state).unwrap();
     let ni = g.noise_id("minecraft:spaghetti_3d_1").unwrap();
     let value = g.dfs.len();

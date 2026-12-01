@@ -3376,6 +3376,10 @@ mod mod_loot_handler_tests {
 
     #[test]
     fn registered_custom_condition_gates_the_pool() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let table = table_gated_by("mymod:always_true");
         register_custom_loot_condition(
             "mymod:always_true",
@@ -3404,6 +3408,10 @@ mod mod_loot_handler_tests {
 
     #[test]
     fn registered_custom_function_rewrites_the_stack() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         register_custom_loot_function(
             "mymod:triple_drop",
             std::sync::Arc::new(
@@ -3462,6 +3470,10 @@ mod mod_loot_handler_tests {
 
     #[test]
     fn bare_type_ids_land_in_the_minecraft_namespace() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         register_custom_loot_condition(
             "bare_condition",
             std::sync::Arc::new(|_: &J, _: &LootContext, _: &mut Lcg| true),

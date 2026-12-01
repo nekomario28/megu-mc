@@ -1149,6 +1149,10 @@ mod operator_ux_tests {
     #[test]
     #[cfg(megu_vanilla_data)]
     fn safe_spawn_finder_avoids_ocean_and_lava_and_finds_dry_land() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let (grass, dirt, stone) = (st("grass_block"), st("dirt"), st("stone"));
         let (water, lava) = (st("water"), st("lava"));
         let (cactus, magma, powder) = (
@@ -5498,6 +5502,10 @@ mod operator_ux_admin_core_tests {
 
     #[test]
     fn remote_control_token_scopes_and_actions() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut srv = RemoteControlServer::bind(
             "127.0.0.1:0",
             "admin-secret",
@@ -5579,6 +5587,10 @@ mod operator_ux_admin_core_tests {
 
     #[test]
     fn remote_control_page_renders_four_buttons() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut srv =
             RemoteControlServer::bind("127.0.0.1:0", "admin-secret", None).unwrap();
         let (reply, _) = remote_request(

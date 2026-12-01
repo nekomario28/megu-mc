@@ -2598,6 +2598,10 @@ mod pipeline_tests {
     /// resolves each index with `last = None`. On this seed they agree for all 128.
     #[test]
     fn lazy_ring_indices_match_eager_concentric_rings() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         reset_cache();
         let d = defs().expect("structure definitions load");
         let &set = d.by_id.get("minecraft:strongholds").expect("strongholds set");
@@ -2692,6 +2696,10 @@ mod pipeline_tests {
     /// full-start path, while never generating a start from a non-adapting set.
     #[test]
     fn beard_chunk_data_matches_full_start_reference_without_non_adapting() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         reset_cache();
         let d = defs().expect("structure definitions load");
         let mut g = Gen::load(4242, crate::name_to_state).expect("overworld gen");
@@ -2934,6 +2942,10 @@ mod pipeline_tests {
 
     #[test]
     fn live_stronghold_rings_admit_generate_and_beardify() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         reset_cache();
         let d = defs().expect("structure definitions load");
         let &set = d.by_id.get("minecraft:strongholds").expect("strongholds set");
@@ -2982,6 +2994,10 @@ mod pipeline_tests {
     /// dividing twice returns a wrong chunk instead of an error.
     #[test]
     fn random_spread_locate_chunks_match_native_1211() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         reset_cache();
         let d = defs().expect("structure definitions load");
         let mut g = Gen::load(4242, crate::name_to_state).expect("overworld gen");
@@ -3150,6 +3166,10 @@ mod pipeline_tests {
     /// `/locate structure minecraft:stronghold` never finds one.
     #[test]
     fn stronghold_rings_admit_the_native_1211_chunks() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         reset_cache();
         let d = defs().expect("structure definitions load");
         let &set = d.by_id.get("minecraft:strongholds").expect("strongholds set");
@@ -3282,6 +3302,10 @@ mod pipeline_tests {
 
     #[test]
     fn live_jigsaw_beard_chunk_data_collects_rigids_and_junctions() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         reset_cache();
         let d = defs().expect("structure definitions load");
         let &village_set = d.by_id.get("minecraft:villages").expect("villages set");
@@ -3332,6 +3356,10 @@ mod pipeline_tests {
 
     #[test]
     fn live_pipeline_dispatches_single_piece_wave3a_and_seed_4242_chunk() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         reset_cache();
         let d = defs().expect("structure definitions load");
 
@@ -3506,6 +3534,10 @@ mod pipeline_tests {
     /// chunk (-24,20) holds no fossil at all.
     #[test]
     fn nether_fossil_scans_the_noise_column_not_the_live_world() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         reset_cache();
         let mut nether =
             Gen::load_preset(4242, crate::name_to_state, worldgen::NoisePreset::Nether)
@@ -3581,6 +3613,10 @@ mod pipeline_tests {
     /// and its `beard_thin` reshaped chunk (-25,22)'s +x columns.
     #[test]
     fn nether_fossil_biome_gate_reads_the_start_not_the_chunk_centre() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         reset_cache();
         let mut nether =
             Gen::load_preset(4242, crate::name_to_state, worldgen::NoisePreset::Nether)
@@ -3630,6 +3666,10 @@ mod pipeline_tests {
 
     #[test]
     fn dimension_populate_runs_that_dimensions_decorations_only() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         reset_cache();
         let d = defs().expect("structure definitions load");
 
@@ -3794,6 +3834,10 @@ mod pipeline_tests {
     /// pins the cells, not the window arithmetic.
     #[test]
     fn end_city_stores_cells_above_the_generator_top() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         reset_cache();
         let mut end = Gen::load_preset(4242, crate::name_to_state, worldgen::NoisePreset::End)
             .expect("end gen");
@@ -3880,6 +3924,10 @@ mod pipeline_tests {
 
     #[test]
     fn structure_spawner_and_entity_payloads_reach_fc() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         use crate::generation_payload::GenerationPayload;
         reset_cache();
         let d = defs().expect("structure definitions load");
@@ -4062,6 +4110,10 @@ mod pipeline_tests {
     /// placement, read at the chunks native generates them for seed 4242.
     #[test]
     fn structure_container_payloads_reach_fc() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         use crate::generation_context::{ContainerKind, GenerationPayload};
         reset_cache();
         let d = defs().expect("structure definitions load");

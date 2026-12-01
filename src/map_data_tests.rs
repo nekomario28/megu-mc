@@ -49,6 +49,9 @@ mod map_data_tests {
     /// the world is what a map pixel votes with, at the pixel the geometry says.
     #[test]
     fn live_world_adapter_reads_the_server_heightmap_and_block_store() {
+        // Placing the sand block writes the shared live world; without the
+        // guard a concurrent test's writes can win the heightmap pixel.
+        let _guard = crate::world_guard();
         let dim = DimId::Overworld;
         // Pixel (69, 69) of a map centred on (0, 0) at scale 0 covers block (5, 5).
         let (x, z, y) = (5, 5, 200);

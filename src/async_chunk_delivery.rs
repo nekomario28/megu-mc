@@ -434,6 +434,10 @@ mod tests {
 
     #[test]
     fn racing_requests_build_the_key_once_and_share_the_outcome() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let builds = Arc::new(AtomicUsize::new(0));
         let pool = Pool::<u64, Job, u64>::new(2, 64, run);
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
@@ -465,6 +469,10 @@ mod tests {
 
     #[test]
     fn wait_timeout_reports_pending_then_resolution() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         // The connection thread slices frame waits so it can re-probe its
         // socket: a parked build must surface as `None` (still pending),
         // then resolve once the gate opens — never an unbounded park.
@@ -497,6 +505,10 @@ mod tests {
 
     #[test]
     fn request_never_blocks_while_a_build_is_parked() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         // Two workers: one stays parked inside the gate while the other proves
         // a queued request is claimed and resolved independently. A single
         // worker could never run the second job until the gate opened.
@@ -528,6 +540,10 @@ mod tests {
 
     #[test]
     fn dropped_waiter_does_not_leak_the_in_flight_entry() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let pool = Pool::<u64, Job, u64>::new(1, 64, run);
         let ticket = pool.request(9, job(9)).unwrap();
         drop(ticket);
@@ -547,6 +563,10 @@ mod tests {
 
     #[test]
     fn different_keys_build_independently() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         // The dimension-switch case: same column under another dimension key
         // is a separate job, never deduped against the old dimension's.
         let builds = Arc::new(AtomicUsize::new(0));
@@ -577,6 +597,10 @@ mod tests {
 
     #[test]
     fn cap_declines_and_failed_jobs_fall_back() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let pool = Pool::<u64, Job, u64>::new(1, 2, run);
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let a = pool

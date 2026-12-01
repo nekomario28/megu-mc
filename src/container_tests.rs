@@ -31,6 +31,10 @@ fn slot_map(value: &J) -> HashMap<i16, Stack> {
 #[cfg(megu_vanilla_data)]
 #[test]
 fn container_transfers_match_real_1_21_1_classes() {
+    // Touches process-global server state; serialized on the world guard.
+
+    let _guard = crate::world_guard();
+
     let fixture = jparse(include_bytes!(
         "../evidence/gameplay/containers/vanilla.json"
     ))
@@ -139,6 +143,10 @@ fn inventory_slots(value: &J) -> HashMap<i16, Stack> {
 #[cfg(megu_vanilla_data)]
 #[test]
 fn pickup_inventory_matches_real_1_21_1_classes() {
+    // Touches process-global server state; serialized on the world guard.
+
+    let _guard = crate::world_guard();
+
     let fixture = jparse(include_bytes!(
         "../evidence/gameplay/inventory-pickup/vanilla.json"
     ))
@@ -274,6 +282,10 @@ fn container_item_totals(stacks: impl IntoIterator<Item = Stack>) -> HashMap<(i6
 
 #[test]
 fn container_left_right_clicks_conserve_items_at_stack_limits() {
+    // Touches process-global server state; serialized on the world guard.
+
+    let _guard = crate::world_guard();
+
     let stone = name_to_item("stone").unwrap();
     let mut slots = HashMap::new();
     let mut cursor = (stone, 70, vec![]);
@@ -756,6 +768,10 @@ mod block_entity_helpers {
 
     #[test]
     fn campfire_resumes_four_slots_and_cools_twice_as_fast_as_it_cooks() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let fixture = compound([
             (
                 "Items",
@@ -816,6 +832,10 @@ mod block_entity_helpers {
 
     #[test]
     fn lectern_preserves_book_components_and_signals_only_real_page_turns() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let book = compound([
             ("id", string("minecraft:written_book")),
             ("count", Tag::Int(1)),

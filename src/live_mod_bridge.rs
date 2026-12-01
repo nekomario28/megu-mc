@@ -575,6 +575,10 @@ mod live_server_perf_bridge_tests {
 
     #[test]
     fn live_perf_bridge_crowd_ai_strides_without_skipping_physics() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         use megu_core::server_perf_governors::{EntityTickClass, TickDecision};
 
         let entity_id = 203;
@@ -12223,6 +12227,10 @@ mod wire_mods_stub_tests {
 
     #[test]
     fn wire_mods_stubs_compile_and_noop() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         live_mod_suite_boot();
         assert!(live_mod_custom_payload_frame("megu:magic_v1", b"MAG1").is_empty());
         assert_eq!(live_mod_magic_tick_player([1; 16]), None);
@@ -12312,6 +12320,10 @@ mod live_mod_bridge_magic_tests {
 
     #[test]
     fn live_mod_bridge_mana_regen_and_sync_deltas() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = MAGIC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_magic();
         let uuid = [1; 16];
@@ -12349,6 +12361,10 @@ mod live_mod_bridge_magic_tests {
 
     #[test]
     fn live_mod_bridge_spell_cast_cooldown_and_silence() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = MAGIC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_magic();
         let uuid = [2; 16];
@@ -12411,6 +12427,10 @@ mod live_mod_bridge_magic_tests {
 
     #[test]
     fn live_mod_bridge_channel_pulse_and_out_of_mana() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = MAGIC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_magic();
         let uuid = [3; 16];
@@ -12478,6 +12498,10 @@ mod live_mod_bridge_magic_tests {
 
     #[test]
     fn live_mod_bridge_status_dot_hot_shield_and_cc() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = MAGIC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_magic();
         let uuid = [4; 16];
@@ -12549,6 +12573,10 @@ mod live_mod_bridge_magic_tests {
 
     #[test]
     fn live_mod_bridge_mag1_and_motion_vfx_anim_wire_frames() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = MAGIC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_magic();
         let uuid = [5; 16];
@@ -12580,6 +12608,10 @@ mod live_mod_bridge_magic_tests {
 
     #[test]
     fn live_mod_bridge_disconnect_cleanup_and_player_limit() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _guard = MAGIC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_magic();
         let uuid = [6; 16];
@@ -13167,6 +13199,10 @@ mod wire_mods_tests {
 
     #[test]
     fn m3c_mod_loot_overlay_glm_and_provenance_are_admitted() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
         let dir = lmb_temp_dir("m3c-loot-glm");
@@ -13218,6 +13254,10 @@ mod wire_mods_tests {
 
     #[test]
     fn m3c_missing_dependency_blocks_loot_tags_recipes_and_hooks() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
         let dir = lmb_temp_dir("m3c-missing-dep");
@@ -13551,6 +13591,10 @@ mod wire_mods_tests {
 
     #[test]
     fn wire_mods_boot_scan_supersedes_loads_culinary_and_classifies() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
         let dir = lmb_temp_dir("scan");
@@ -13652,6 +13696,10 @@ mod wire_mods_tests {
 
     #[test]
     fn wire_mods_classify_data_only_and_unverified_bytecode() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let options = AutoAdaptOptions {
             target: LIVE_MOD_MC_TARGET,
@@ -13701,6 +13749,10 @@ mod wire_mods_tests {
 
     #[test]
     fn live_mod_bridge_renamed_superseded_mod_auto_skips() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
         let dir = lmb_temp_dir("renamed-superseded");
@@ -13747,6 +13799,10 @@ mod wire_mods_tests {
 
     #[test]
     fn live_mod_bridge_synthesized_and_standalone_bundles_live_after_boot() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
         let dir = lmb_temp_dir("synth-register");
@@ -14179,6 +14235,10 @@ mod wire_mods_tests {
 
     #[test]
     fn wire_mods_progression_json_parses_rules() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let json = br#"{"rules":[{
             "id":"gate:a","dimension":"twilightforest:twilight_forest",
@@ -14300,6 +14360,10 @@ mod wire_mods_tests {
 
     #[test]
     fn wire_mods_inject_sites_lift_and_redirects_fail_closed() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let jar = lmb_inject_jar(
             "com/safemod",
@@ -14332,6 +14396,10 @@ mod wire_mods_tests {
 
     #[test]
     fn w_mod_live_mixed_loader_boot_and_manifest_diagnostics() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
         let dir = lmb_temp_dir("dual-loader");
@@ -14698,6 +14766,10 @@ version="3.0.0"
 
     #[test]
     fn w_mod_live_pot_sleep_completion_and_unknown_addon_cutting() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
         let dir = lmb_temp_dir("pot-cutting");
@@ -14762,6 +14834,10 @@ version="3.0.0"
 
     #[test]
     fn w_mod_live_accessory_aggregation_and_msh1_probe() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         use mod_adapter_core::ecosystem_compat::{AttributeModifier, ModifierOperation};
 
         let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());

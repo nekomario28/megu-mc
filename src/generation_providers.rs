@@ -1919,6 +1919,10 @@ mod tests {
 
     #[test]
     fn p_rt_parses_rule_tests_that_need_no_registry() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         assert!(matches!(
             p_rt(&j(r#"{"predicate_type":"always_true"}"#)),
             Some(RT::True)

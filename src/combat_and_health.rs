@@ -9322,6 +9322,10 @@ mod p1_combat_tests {
 
     #[test]
     fn p1_combat_apply_item_attribute_modifiers_vanilla_order() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let sword = attr_stack(&[
             attr_mod(ATTR_ATTACK_DAMAGE, 2.0, ItemAttrOp::AddValue, ItemAttrSlotGroup::MainHand),
             attr_mod(ATTR_ATTACK_DAMAGE, 0.5, ItemAttrOp::AddMultipliedBase, ItemAttrSlotGroup::Any),
@@ -9362,6 +9366,10 @@ mod p1_combat_tests {
 
     #[test]
     fn p1_combat_armor_group_and_piece_defaults() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         // A helmet whose modifier is declared for the armor group counts on any
         // armor slot; a piece with an explicit component replaces its vanilla
         // default points entirely.
@@ -9958,6 +9966,10 @@ mod p5a_parity_tests {
     // #81 — Smite's undead family: every tag member pays +2.5/level.
     #[test]
     fn p5a_parity_smite_covers_full_undead_family() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut smite_v = Vec::new();
         comp_set(
             &mut smite_v,
@@ -9985,6 +9997,10 @@ mod p5a_parity_tests {
     // #81 — Bane's arthropod family plus the Slowness IV rider.
     #[test]
     fn p5a_parity_bane_covers_arthropods_and_slowness_iv() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut bane_iii = Vec::new();
         comp_set(
             &mut bane_iii,
@@ -10009,6 +10025,10 @@ mod p5a_parity_tests {
     // #81 — Impaling's aquatic family (vanilla `#minecraft:sensitive_to_impaling`).
     #[test]
     fn p5a_parity_impaling_covers_full_aquatic_family() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut impaling_ii = Vec::new();
         comp_set(
             &mut impaling_ii,
@@ -10490,6 +10510,10 @@ mod vanilla_combat2_tests {
 
     #[test]
     fn vanilla_combat2_shield_durability_math() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         // hurtCurrentlyUsedShield: nothing under 3 damage, else 1 + floor.
         assert_eq!(vanilla_shield_attempts(0.0), 0);
         assert_eq!(vanilla_shield_attempts(2.9), 0);
@@ -10519,6 +10543,10 @@ mod vanilla_combat2_tests {
 
     #[test]
     fn vanilla_combat2_shield_unbreaking_rolls_per_attempt() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let (c, _r) = client_pair();
         let c = Arc::new(c);
         let sh = name_to_item("shield").unwrap();
@@ -12227,6 +12255,10 @@ mod dim_entity_tests {
 
     #[test]
     fn equipment_enchantments_fold_into_the_loot_context() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let looting = enchant_id("looting").expect("looting");
         let sword = name_to_item("diamond_sword").expect("diamond_sword");
         let main = vec![(
@@ -13012,6 +13044,10 @@ mod damage_source_tests {
 
     #[test]
     fn damage_source_flags_follow_vanilla_tag_sets() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let drown = damage_source_flags(&DamageSource::new("drown"));
         assert!(drown.bypasses_armor && drown.bypasses_shield);
         assert!(!drown.is_fire && !drown.is_projectile);
@@ -13053,6 +13089,10 @@ mod damage_source_tests {
 
     #[test]
     fn damage_source_totem_kind_gates_only_void_and_kill_sources() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let (client, _receiver) = client_pair();
         assert_eq!(
             damage_source_totem_kind(&client, &DamageSource::new("mob_attack")),
@@ -13077,6 +13117,10 @@ mod damage_source_tests {
 
     #[test]
     fn damage_source_mitigated_skips_armor_only_for_bypassing_sources() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let (client, _receiver) = client_pair();
         *lk(&client.armor_pts) = 20;
         let client = Arc::new(client);
@@ -13300,6 +13344,10 @@ mod fix_p0_trident_tests {
     /// 250 is spent.
     #[test]
     fn trident_is_too_damaged_at_249_of_250() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         assert_eq!(TRIDENT_MAX_DAMAGE, 250);
         let mut comps = Vec::new();
         for (damage, spent) in [(0_i64, false), (248, false), (249, true), (250, true)] {
@@ -13312,6 +13360,10 @@ mod fix_p0_trident_tests {
     /// `#minecraft:sensitive_to_impaling`, decide the live damage.
     #[test]
     fn thrown_trident_impaling_is_tag_gated() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let cod = name_to_etype("cod").unwrap();
         let cow = name_to_etype("cow").unwrap();
 
@@ -13583,6 +13635,10 @@ mod fix_p0_trident_tests {
     /// an over-full map back to it.
     #[test]
     fn mob_combat_side_tables_stay_bounded() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut hurt_amount: HashMap<i32, f32> = HashMap::new();
         for eid in 0..(MAX_MOB_LAST_HURT_ENTRIES as i32 + 8) {
             hurt_amount.insert(eid, 1.0);
@@ -13659,6 +13715,10 @@ mod fix_p0_trident_tests {
     /// sky light can never answer true.
     #[test]
     fn channeling_needs_sky_at_the_victim() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let a = Arrow {
             eid: 910_040,
             owner: 42,

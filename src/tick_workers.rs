@@ -1244,6 +1244,10 @@ mod tests {
 
     #[test]
     fn err_slot_falls_back_and_counts_failure() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let before = TICKPAR_FAILED.load(Ordering::Relaxed);
         let (_batch, mut set) = make_set(vec![None], vec![Some(Slot::Failed)]);
         assert!(set.take_valid(0, (0.0, 0.0, 0.0)).is_none());
@@ -1252,6 +1256,10 @@ mod tests {
 
     #[test]
     fn skipped_slot_falls_back_without_counting_failure() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let before = TICKPAR_FAILED.load(Ordering::Relaxed);
         let (_batch, mut set) = make_set(vec![None], vec![Some(Slot::Skipped)]);
         assert!(set.take_valid(0, (0.0, 0.0, 0.0)).is_none());
@@ -1260,6 +1268,10 @@ mod tests {
 
     #[test]
     fn moved_mob_stales_the_plan() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let before = TICKPAR_STALE.load(Ordering::Relaxed);
         let plan_pos = (1.0, 65.0, 1.0);
         let (_batch, mut set) =
@@ -1272,6 +1284,10 @@ mod tests {
 
     #[test]
     fn block_write_stales_every_plan_in_the_batch() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let plan_pos = (1.0, 65.0, 1.0);
         let (_batch, mut set) =
             make_set(vec![None], vec![Some(Slot::Done(Box::new(stub_plan(plan_pos))))]);
@@ -1285,6 +1301,10 @@ mod tests {
 
     #[test]
     fn lost_slot_stalls_the_batch_not_the_tick() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         // A slot that never resolves must not hang the commit: after the
         // timeout the whole batch is marked dead and later slots resolve
         // instantly as fallbacks.
@@ -1300,6 +1320,10 @@ mod tests {
 
     #[test]
     fn serial_mode_resolves_nothing() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut set = MobPlanSet {
             batch: None,
             len: 4,
@@ -1354,6 +1378,10 @@ mod tests {
 
     #[test]
     fn kill_switch_makes_every_slot_inline() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         set_parallel_override(Some(false));
         let mobs: Vec<Arc<Mob>> = Vec::new();
         let players: Vec<LiveMobPlayer<'_>> = Vec::new();

@@ -1454,6 +1454,10 @@ fn perf2a_rng(seed: u64) -> impl FnMut() -> u64 {
 #[cfg(test)]
 #[test]
 fn perf2a_flat_wr_differential_parity() {
+    // Touches process-global server state; serialized on the world guard.
+
+    let _guard = crate::world_guard();
+
     let mut rng = perf2a_rng(0x9E37_79B9_7F4A_7C15);
     let mut flat = FlatChunkWriteMap::new();
     // Anchor on chunk (0,0): in-window x,z in -16..=31, within the build band.
@@ -1639,6 +1643,10 @@ fn perf2a_flat_wr_view_stays_authoritative() {
 #[cfg(test)]
 #[test]
 fn perf2a_flat_wr_ore_vein_bench() {
+    // Touches process-global server state; serialized on the world guard.
+
+    let _guard = crate::world_guard();
+
     use std::hint::black_box;
     use std::time::Instant;
 

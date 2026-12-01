@@ -1974,6 +1974,10 @@ mod tests {
     #[cfg(feature = "neoforge-events")]
     #[test]
     fn s4_jni_fixture() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         use crate::landing_types::build_config_registry_sync_packets;
         use crate::landing_types::{S4BlockSide, S4ItemStack, S4SlotMutation, S4SlotResult};
 
@@ -2201,6 +2205,10 @@ mod tests {
     #[cfg(feature = "neoforge-events")]
     #[test]
     fn s3_direct_jni_fixture() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         use crate::landing_types::S3Activation::*;
 
         // The Python suite builds and supplies the audited mod and Java 21 classpath.
@@ -2847,6 +2855,10 @@ mod tests {
     #[cfg(feature = "neoforge-events")]
     #[test]
     fn jni_contract_zero_listeners_makes_zero_jvm_calls() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         use crate::landing_types::S3Activation;
 
         let (send, receive) = std::sync::mpsc::sync_channel::<NeoForgeJob>(1024);
@@ -3055,6 +3067,10 @@ mod tests {
     #[cfg(feature = "neoforge-events")]
     #[test]
     fn jni_contract_callback_census_matches_fixture() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let (Some(directory), Some(expected)) = (
             std::env::var_os("MEGU_JNI_FIXTURE"),
             std::env::var_os("MEGU_JNI_EXPECT_CALLBACKS"),

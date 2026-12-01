@@ -73,10 +73,11 @@ fn forceload_can_query_negative_chunk_and_remove_all() {
 
 #[test]
 fn entity_selectors_include_live_non_players_and_select_nearest_or_random() {
-    let _world = world_guard();
     if crate::test_support::isolated_world_test() {
         return;
     }
+    let _world = world_guard();
+
     let (mut player, _hold) = crate::effect_tests::client_pair();
     player.eid = 4244;
     player.name = "selector-test".into();
@@ -162,10 +163,11 @@ fn unknown_setblock_name_does_not_resolve_to_air() {
 
 #[test]
 fn summon_uses_the_mobs_initial_health() {
-    let _guard = crate::world_guard();
     if crate::test_support::isolated_world_test() {
         return;
     }
+    let _guard = crate::world_guard();
+
     let ctx = CmdCtx {
         me: None,
         x: 0.0,
@@ -387,10 +389,11 @@ fn zip_datapack_bounds_claimed_sizes_and_inflated_output() {
 
 #[test]
 fn operators_persist_and_gate_player_commands() {
-    let _guard = crate::world_guard();
     if crate::test_support::isolated_world_test() {
         return;
     }
+    let _guard = crate::world_guard();
+
     let _directory = CommandDirectory::enter();
     std::env::remove_var("MEGU_ALLOW_PLAYER_ADMIN_COMMANDS");
     let (mut client, _socket) = crate::effect_tests::client_pair();
@@ -438,10 +441,11 @@ fn operators_persist_and_gate_player_commands() {
 
 #[test]
 fn datapack_reload_replaces_caches_and_replays_the_load_hook() {
-    let _guard = crate::world_guard();
     if crate::test_support::isolated_world_test() {
         return;
     }
+    let _guard = crate::world_guard();
+
     let _directory = CommandDirectory::enter();
     let root = std::path::Path::new(DATAPACK_DIRECTORY);
     std::fs::create_dir_all(root.join("folder/data/test/item_modifiers")).unwrap();

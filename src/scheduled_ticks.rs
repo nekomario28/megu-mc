@@ -473,6 +473,10 @@ mod tests {
     /// input fails closed on every structural check.
     #[test]
     fn tick_state_roundtrip_is_byte_stable_and_decode_fails_closed() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut queue = ScheduledTicks::new();
         queue.unpack_generated(vec![((-1, 0, -1), 9), ((17, 0, 17), 8)], 40);
         assert!(queue.schedule(ScheduledTick {
@@ -942,6 +946,10 @@ mod tests {
     /// pin exactly one stream.
     #[test]
     fn save_reload_preserves_relative_delays_and_merge_order() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let spec: [(Pos, i64, i8); 7] = [
             ((0, 64, 0), 10, 0),
             ((1, 64, 0), 11, -3),

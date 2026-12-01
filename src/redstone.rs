@@ -2845,6 +2845,10 @@ mod redstone_tests {
 
     #[test]
     fn wire_decays_to_zero_and_clears_after_source_removal() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut grid = RedstoneSimGrid::default();
         for x in (1..=16).rev() {
             grid.set_block(RsPos(x, 0, 0), wire());
@@ -2870,6 +2874,10 @@ mod redstone_tests {
 
     #[test]
     fn strong_power_crosses_one_conductor_but_weak_power_does_not() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut grid = RedstoneSimGrid::default();
         let source = RsPos(-1, 0, 0);
         let output = RsPos(1, 0, 0);
@@ -2909,6 +2917,10 @@ mod redstone_tests {
 
     #[test]
     fn dust_can_power_a_consumer_through_a_solid_block_without_feeding_dust() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut grid = RedstoneSimGrid::default();
         let input = RsPos(-1, 0, 0);
         let output = RsPos(1, 0, 0);
@@ -2926,6 +2938,10 @@ mod redstone_tests {
 
     #[test]
     fn wire_steps_both_ways_and_the_lower_cover_controls_the_connection() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut grid = RedstoneSimGrid::default();
         let upper_support = RsPos(1, 0, 0);
         let upper = upper_support.above();
@@ -2964,6 +2980,10 @@ mod redstone_tests {
 
     #[test]
     fn floor_and_wall_torches_invert_the_attachment_after_two_ticks() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut grid = RedstoneSimGrid::default();
         let floor = ORIGIN.above();
         let wall = ORIGIN.relative(RsDir::East);
@@ -3011,6 +3031,10 @@ mod redstone_tests {
 
     #[test]
     fn torch_wire_oscillator_burns_out_on_the_eighth_shutoff() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut grid = RedstoneSimGrid::default();
         let torch = ORIGIN.above();
         let circuit = [
@@ -3058,6 +3082,10 @@ mod redstone_tests {
 
     #[test]
     fn torch_burnout_window_includes_tick_sixty_and_expires_afterward() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let torch = ORIGIN.above();
         let input = ORIGIN.relative(RsDir::West);
         let on = RsBlock::Source {
@@ -3093,6 +3121,10 @@ mod redstone_tests {
 
     #[test]
     fn repeater_delay_and_pulse_extension_cover_all_settings() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let rear = ORIGIN.relative(RsDir::West);
         let front = ORIGIN.relative(RsDir::East);
         let wire_after_front = front.relative(RsDir::East);
@@ -3137,6 +3169,10 @@ mod redstone_tests {
 
     #[test]
     fn perpendicular_diodes_lock_the_repeater_in_either_state() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut grid = RedstoneSimGrid::default();
         let data = ORIGIN.relative(RsDir::West);
         let lock = ORIGIN.relative(RsDir::North);
@@ -3185,6 +3221,10 @@ mod redstone_tests {
 
     #[test]
     fn side_lock_wins_over_a_rising_edge_due_on_the_same_tick() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut grid = RedstoneSimGrid::default();
         let data = ORIGIN.relative(RsDir::West);
         let lock = ORIGIN.relative(RsDir::North);
@@ -3211,6 +3251,10 @@ mod redstone_tests {
 
     #[test]
     fn comparator_modes_read_wire_sides_and_container_rear_through_one_solid() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut grid = RedstoneSimGrid::default();
         let rear = ORIGIN.relative(RsDir::West);
         let side = ORIGIN.relative(RsDir::North);
@@ -3304,6 +3348,10 @@ mod redstone_tests {
 
     #[test]
     fn piston_quasi_connectivity_and_lamp_off_delay() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut grid = RedstoneSimGrid::default();
         let front = ORIGIN.relative(RsDir::East);
         grid.set_block(front, RsBlock::RedstoneBlock);
@@ -3372,6 +3420,10 @@ mod redstone_tests {
 
     #[test]
     fn hopper_inverts_neighbor_power_and_dispensers_trigger_on_edges() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut grid = RedstoneSimGrid::default();
         let hopper = RsPos(0, 0, 1);
         let dropper = RsPos(2, 0, 0);
@@ -3452,6 +3504,10 @@ mod redstone_tests {
 
     #[test]
     fn scheduled_ticks_order_by_due_tick_priority_and_sequence() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut grid = RedstoneSimGrid::default();
         let later = RsPos(0, 0, 0);
         let second = RsPos(1, 0, 0);
@@ -5964,6 +6020,10 @@ mod p4b_parity_tests {
 
     #[test]
     fn p4b_parity_observer_two_tick_pulse() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut grid = RedstoneSimGrid::default();
         let obs = RsPos(0, 0, 0);
         grid.set_block(
@@ -6059,6 +6119,10 @@ mod p6c_redstone_parity_tests {
 
     #[test]
     fn p6c_parity_comparator_reads_analog_source_through_canonical_engine() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         // A host-provided analog source flows through
         // `container_analog_signal` -> `rs_comparator_signal` -> `evaluate`,
         // so a jukebox-like read lands on the canonical comparator tick.
@@ -6090,6 +6154,10 @@ mod p6c_redstone_parity_tests {
 
     #[test]
     fn p6c_parity_update_neighbour_for_output_signal_wakes_comparators() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         // `Level.updateNeighbourForOutputSignal`: a comparator beside the
         // changed cell and one hidden behind a solid conductor both get their
         // tick scheduled; a comparator beyond the conductor's reach is never
@@ -6146,6 +6214,10 @@ mod p6c_redstone_parity_tests {
 
     #[test]
     fn p6c_parity_observer_pulses_when_sim_block_changes() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         // `set_block` -> `rs_notify_block_update` ->
         // `rs_observer_neighbor_update` -> `rs_run_tick`: the observer rides
         // the normal entry path instead of a direct helper call.
@@ -6189,6 +6261,10 @@ mod p6c_redstone_parity_tests {
 
     #[test]
     fn observer_neighbor_notifications_follow_vanilla_update_order() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut grid = RedstoneSimGrid::default();
         let changed = RsPos(0, 0, 0);
         for dir in RS_NEIGHBOR_UPDATE_ORDER {
@@ -6226,6 +6302,10 @@ mod p6c_redstone_parity_tests {
 
     #[test]
     fn observer_notifies_downstream_before_scheduling_its_off_tick() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut grid = RedstoneSimGrid::default();
         let source = RsPos(0, 0, 0);
         let downstream = RsPos(1, 0, 0);
@@ -6273,6 +6353,10 @@ mod p6c_redstone_parity_tests {
 
     #[test]
     fn p6c_parity_target_hit_stores_power_and_ticks_off() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         // `rs_target_projectile_hit` writes the radial signal and queues the
         // off tick; `rs_run_tick` clears it — 8 ticks non-arrow, 20 for arrows.
         let mut grid = RedstoneSimGrid::default();
@@ -6297,6 +6381,10 @@ mod p6c_redstone_parity_tests {
 
     #[test]
     fn p6c_parity_piston_extends_pushes_and_retracts_through_engine() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         // `set_block` powers the piston -> `rs_update_device` queues the
         // block event -> `rs_run_tick` -> `rs_piston_apply` ->
         // `rs_piston_resolve` -> `apply_piston_plan`. The piston flag only
@@ -6342,6 +6430,10 @@ mod p6c_redstone_parity_tests {
 
     #[test]
     fn p6c_parity_sticky_piston_pulls_pushed_block_back() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut grid = RedstoneSimGrid::default();
         let piston = RsPos(0, 0, 0);
         grid.set_block(
@@ -6370,6 +6462,10 @@ mod p6c_redstone_parity_tests {
 
     #[test]
     fn p6c_parity_sensors_route_through_canonical_engine() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         // Daylight detector: `rs_update_device` -> `rs_daylight_eval` ->
         // `rs_daylight_detector_signal`, rescheduling its own 1-tick refresh.
         let mut grid = RedstoneSimGrid::default();
@@ -6493,6 +6589,10 @@ mod p6c_redstone_parity_tests {
 
     #[test]
     fn bedrock_dust_connects_to_observer_on_every_side() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         // Vanilla Java 1.21.1 `RedStoneWireBlock.shouldConnectTo`: an observer
         // connects dust only when `dir == observer.facing` (dust behind the
         // observer's output face), never on its watched front or side faces.
@@ -6537,6 +6637,10 @@ mod p6c_redstone_parity_tests {
 
     #[test]
     fn bedrock_sticky_piston_one_tick_pulse_drops_block() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         // The classic sticky-piston pulse: power for a single game tick and
         // the pushed block is left at its destination — the mid-flight
         // `moving_piston` check fires event 2 (drop), not a pull.
@@ -6588,6 +6692,10 @@ mod p6c_redstone_parity_tests {
 
     #[test]
     fn bedrock_sticky_piston_zero_tick_pulse_also_drops() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         // Powered and unpowered within the same game tick — the strongest
         // form of the same bedrock rule (progress < 0.5).
         let mut grid = RedstoneSimGrid::default();
@@ -6612,6 +6720,10 @@ mod p6c_redstone_parity_tests {
 
     #[test]
     fn bedrock_piston_thirteen_block_line_refuses_to_extend() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         // `PistonBaseBlock#MAX_PUSH` end-to-end: a powered piston facing a
         // 13-block line stays retracted — the resolver fails and `extended`
         // never flips. At exactly 12 it extends and moves the whole line.

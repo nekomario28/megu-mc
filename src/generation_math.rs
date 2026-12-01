@@ -2091,6 +2091,10 @@ mod tests {
 
     #[test]
     fn draw_trace_separates_wrapped_and_raw_sources() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         const CHILD: &str = "MEGU_DRAW_TRACE_CHILD";
         if std::env::var_os(CHILD).is_some() {
             DTRACE.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -2165,6 +2169,10 @@ mod tests {
     }
     #[test]
     fn xoroshiro_parity() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         // Xoroshiro128++ seed/split regression pins.
         let mut x = Xor::seed(0);
         eprintln!("DBG seed0 lo={:#x} hi={:#x}", x.lo, x.hi);
@@ -2199,6 +2207,10 @@ mod tests {
     /// draw of the same stream.
     #[test]
     fn legacy_next_long_sign_extends_like_javas() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut r = Lcg::new(0);
         assert_eq!(r.next_i64(), -4962768465676381896, "seed 0, first nextLong");
         assert_eq!(r.next_i64(), 4437113781045784766, "seed 0, second nextLong");
@@ -2332,6 +2344,10 @@ mod next_int_vs_vanilla_tests {
     #[test]
     #[cfg(megu_vanilla_data)]
     fn next_int_streams_match_the_game_for_every_class_seed_and_bound() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let data = std::fs::read_to_string("tests/data/random_next_int_1211.tsv")
             .expect("vanilla nextInt vectors");
         let (mut n, mut wrong) = (0usize, Vec::new());
@@ -2588,6 +2604,10 @@ mod next_int_vs_vanilla_tests {
 
     #[test]
     fn normal_partial_cache_batches_match_scalar_bits() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         fn check<const N: usize>(
             normal: &Normal,
             x: [f64; N],

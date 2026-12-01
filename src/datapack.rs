@@ -1297,6 +1297,10 @@ mod bot_boot_cache_tests {
 
     #[test]
     fn bot_boot_cache_sha256_vectors() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         for (input, expected) in [
             (
                 "",
@@ -1326,6 +1330,10 @@ mod bot_boot_cache_tests {
 
     #[test]
     fn bot_boot_cache_cold_warm_identical_registry_and_auxiliary_data() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let f = Fixture::new();
         populate(&f);
         let names = order(&["a"]);
@@ -1356,6 +1364,10 @@ mod bot_boot_cache_tests {
 
     #[test]
     fn bot_boot_cache_disabled_uses_builder_every_time() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let f = Fixture::new();
         populate(&f);
         let root = f.root();
@@ -1370,6 +1382,10 @@ mod bot_boot_cache_tests {
 
     #[test]
     fn bot_boot_cache_snapshot_cold_warm_timing() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let f = Fixture::new();
         f.put("datapacks/a/pack.mcmeta", br#"{"pack":{"pack_format":48}}"#);
         for index in 0..500 {
@@ -1413,6 +1429,10 @@ mod bot_boot_cache_tests {
 
     #[test]
     fn bot_boot_cache_single_byte_edit_add_remove_and_metadata() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let f = Fixture::new();
         populate(&f);
         let names = order(&["a"]);
@@ -1466,6 +1486,10 @@ mod bot_boot_cache_tests {
 
     #[test]
     fn bot_boot_cache_zip_raw_bytes_invalidation() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let f = Fixture::new();
         populate(&f);
         f.put("datapacks/extra.zip", b"raw archive A");
@@ -1478,6 +1502,10 @@ mod bot_boot_cache_tests {
 
     #[test]
     fn bot_boot_cache_order_change_and_disabled_pack() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let f = Fixture::new();
         populate(&f);
         f.put(
@@ -1515,6 +1543,10 @@ mod bot_boot_cache_tests {
 
     #[test]
     fn bot_boot_cache_every_byte_corruption_and_truncation_falls_back() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let f = Fixture::new();
         populate(&f);
         let names = order(&["a"]);
@@ -1562,6 +1594,10 @@ mod bot_boot_cache_tests {
     #[cfg(unix)]
     #[test]
     fn bot_boot_cache_symlink_escape_fails_closed() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let f = Fixture::new();
         populate(&f);
         std::os::unix::fs::symlink("/etc/passwd", f.root().join("a/data/test/escape.json"))
@@ -5024,6 +5060,10 @@ mod p5g_datapack_tests {
 
     #[test]
     fn p5g_parity_pack_mcmeta_real_datapacks() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         // Every pack.mcmeta shipped with the repo declares format 48 and must
         // classify Compatible for the 1.21.1 target.
         for entry in [
@@ -5105,6 +5145,10 @@ mod p5g_datapack_tests {
 
     #[test]
     fn p5g_parity_loot_group_and_sequence_expansion() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut ctx = LootEvalContext::seeded(1);
         // group emits every child whose conditions pass.
         let group = loot_entry_node(
@@ -5291,6 +5335,10 @@ mod p5g_datapack_tests {
 
     #[test]
     fn p5g_parity_loot_functions_set_damage_and_bonus() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         // set_damage 0.5 (no add): damage = floor((1 - 0.5) * max_damage).
         let mut ctx = LootEvalContext::seeded(1);
         let mut drop = drop_at("minecraft:diamond_pickaxe", 1);
@@ -5554,6 +5602,10 @@ mod p5g_datapack_tests {
     /// panicking, and every registry id must come out sorted.
     #[test]
     fn p5g_parity_dynamic_registries_real_vanilla_pack() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         if !Path::new("datapacks/vanilla").is_dir() {
             return;
         }
@@ -5785,6 +5837,10 @@ mod mod_recipe_type_tests {
 
     #[test]
     fn custom_recipe_types_are_retained_verbatim() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut content = DatapackContent::default();
         let body = r#"{"type":"mymod:crushing","ingredient":{"item":"minecraft:iron_ore"},"result":{"id":"mymod:iron_dust","count":2},"energy":400}"#;
         // `false` keeps the legacy loose parser in play; the file is retained either way.

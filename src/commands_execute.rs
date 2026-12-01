@@ -2897,6 +2897,10 @@ mod execute_dimension_tests {
     /// `/return` produced, the `ExecuteCommand.IfFunction` contract.
     #[test]
     fn execute_if_function_reads_the_return_value() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let base = {
             let mut live = crate::packs().lock().unwrap_or_else(|e| e.into_inner());
             let base = live.len();
@@ -3239,10 +3243,11 @@ mod execute_on_relation_tests {
 
     #[test]
     fn execute_on_reads_the_live_ride_lead_and_pet_graph() {
-        let _world = crate::world_guard();
         if crate::test_support::isolated_world_test() {
             return;
         }
+    let _world = crate::world_guard();
+
         let boat = spawn_test_mob(10);
         let (mut client, receiver) = crate::effect_tests::client_pair();
         client.eid = 9611;

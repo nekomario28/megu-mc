@@ -410,10 +410,11 @@ fn save_load_replaces_world_entity_pools_instead_of_appending() {
 
 #[test]
 fn gp2_saved_mob_dimensions_follow_legacy_record_order() {
-    let _guard = crate::world_guard();
     if crate::test_support::isolated_world_test() {
         return;
     }
+    let _guard = crate::world_guard();
+
     WORLD_SEED.store(4242, Ordering::Relaxed);
     WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner()).3 = 45.0;
     world_border().lock().unwrap_or_else(|e| e.into_inner()).center_x = 12.5;
@@ -444,10 +445,11 @@ fn gp2_saved_mob_dimensions_follow_legacy_record_order() {
 
 #[test]
 fn gp2_mismatched_mob_dimension_footer_does_not_apply_overlay() {
-    let _guard = crate::world_guard();
     if crate::test_support::isolated_world_test() {
         return;
     }
+    let _guard = crate::world_guard();
+
 
     let chunk: DimChunkKey = (DimId::Overworld, 2, 3);
     let cell = local_idx(32, 70, 48);
@@ -3851,10 +3853,11 @@ fn a_periodic_system_expresses_its_backoff_in_invocations() {
 /// touching that counter.
 #[test]
 fn a_backoff_past_the_queue_cap_waits_for_its_real_deadline() {
-    let _world_guard = world_guard();
     if crate::test_support::isolated_world_test() {
         return;
     }
+    let _world_guard = world_guard();
+
     // This test drives 700 production `game_tick`s. Without parking the live
     // world/client/entity state, earlier tests turn every one of those ticks
     // into unrelated chunk/entity work and the backoff probe itself becomes a
@@ -4647,10 +4650,11 @@ fn a_save_concurrent_with_falling_conserves_every_block() {
 #[cfg(megu_vanilla_data)]
 #[test]
 fn a_saved_below_world_drop_is_not_duplicated() {
-    let _world_guard = world_guard();
     if crate::test_support::isolated_world_test() {
         return;
     }
+    let _world_guard = world_guard();
+
     crate::test_support::require_vanilla_data();
     let _snap = WorldSnapshot::take();
     // Earlier tests can leave mobs in the global registry; every save/load
@@ -6018,10 +6022,11 @@ fn nightly_driver_invariant_failures(
 /// invariant every insertion keeps.
 #[test]
 fn gp2_nightly_hostiles_spawn_packs_and_stop_at_the_cap() {
-    let _guard = crate::world_guard();
     if crate::test_support::isolated_world_test() {
         return;
     }
+    let _guard = crate::world_guard();
+
 
     let reg = crate::block_registry::breg().unwrap();
     let stone = reg.state_of("minecraft:stone", None);
@@ -6243,10 +6248,11 @@ fn gp2_nightly_hostiles_spawn_packs_and_stop_at_the_cap() {
 /// refusal, not a light the type rules would have caught anyway.
 #[test]
 fn gp2_nightly_hostiles_reject_a_glowing_floor() {
-    let _guard = crate::world_guard();
     if crate::test_support::isolated_world_test() {
         return;
     }
+    let _guard = crate::world_guard();
+
 
     let reg = crate::block_registry::breg().unwrap();
     let stone = reg.state_of("minecraft:stone", None);
@@ -6305,10 +6311,11 @@ fn gp2_nightly_hostiles_reject_a_glowing_floor() {
 /// the same non-spectator player set the pass derives its anchors and spawn-chunk union from.
 #[test]
 fn gp2_nightly_hostiles_respect_player_distance_and_dimension() {
-    let _guard = crate::world_guard();
     if crate::test_support::isolated_world_test() {
         return;
     }
+    let _guard = crate::world_guard();
+
 
     assert_eq!(SPAWN_MIN_PLAYER_DIST_SQ, 576.0, "24 blocks");
     assert_eq!(MobCategory::Monster.despawn_distance(), 128.0);
@@ -6470,10 +6477,11 @@ fn gp2_nightly_hostiles_respect_player_distance_and_dimension() {
 /// count is that dimension's monsters only, and `MOB_CAP` is the separate hard limit.
 #[test]
 fn gp2_nightly_monster_cap_uses_the_union_of_eligible_player_chunks() {
-    let _guard = crate::world_guard();
     if crate::test_support::isolated_world_test() {
         return;
     }
+    let _guard = crate::world_guard();
+
 
     // The formula against the unions below: 17x17 = 289 chunks, so a lone player owns the full
     // 70 monsters, an adjacent chunk adds 17 (74) and a disjoint one a second square (140).
@@ -6662,10 +6670,11 @@ fn gp2_nightly_monster_cap_uses_the_union_of_eligible_player_chunks() {
 
 #[test]
 fn gp2_nightly_placement_respects_support_and_entity_collision() {
-    let _guard = crate::world_guard();
     if crate::test_support::isolated_world_test() {
         return;
     }
+    let _guard = crate::world_guard();
+
 
     let reg = crate::block_registry::breg().unwrap();
     let stone = reg.state_of("minecraft:stone", None);
@@ -6878,10 +6887,11 @@ fn gp2_nightly_placement_respects_support_and_entity_collision() {
 /// The platform keeps real world light, so every case below reads the same numbers the pass does.
 #[test]
 fn gp2_nightly_hostiles_respect_spawn_light() {
-    let _guard = crate::world_guard();
     if crate::test_support::isolated_world_test() {
         return;
     }
+    let _guard = crate::world_guard();
+
 
     let reg = crate::block_registry::breg().unwrap();
     let stone = reg.state_of("minecraft:stone", None);
@@ -7251,10 +7261,11 @@ fn chunk_delivery_digest() {
 /// budget (filtered `tick_tests::`: 5.5 s green without this test, 28 s and one failure with it).
 #[test]
 fn p2_3_s1_overworld_streaming_path_keeps_its_bytes() {
-    let _guard = world_guard();
     if crate::test_support::isolated_world_test() {
         return;
     }
+    let _guard = world_guard();
+
     const PINNED: &str = "9591b6dadd9bc27eb0e198f66f284615";
     let _gen_guard = crate::worldgen::lock_gen_for_tests();
     fn hex(bytes: &[u8]) -> String {
@@ -10119,6 +10130,10 @@ fn travel_contract_4d_horizontal_collision_lift_and_climbable() {
 
 #[test]
 fn travel_contract_4d_lava_push_scale_dimension() {
+    // Touches process-global server state; serialized on the world guard.
+
+    let _guard = crate::world_guard();
+
     // `Entity.bm()` (`bsr.bm()`, offsets 9–35): `dimensionType().ultraWarm() ? 0.007 :
     // 0.0023333333333333335`. The ultra-warm dimension is the one with the larger push.
     assert_eq!(fluid_push_scale(EntityFluidKind::Water, false), 0.014);
@@ -10669,10 +10684,11 @@ fn s3_parse_map_chunk(bytes: &[u8]) -> S3Packet {
 #[cfg(megu_vanilla_data)]
 #[test]
 fn p2_3_s3_nether_and_end_chunk_packets_emit_16_sections_and_zero_sky_mask() {
-    let _guard = world_guard();
     if crate::test_support::isolated_world_test() {
         return;
     }
+    let _guard = world_guard();
+
     crate::test_support::require_vanilla_data();
     let _gen_guard = crate::worldgen::lock_gen_for_tests();
     assert!(worldgen::init(0, crate::name_to_state), "overworld");
@@ -10726,10 +10742,11 @@ fn p2_3_s3_nether_and_end_chunk_packets_emit_16_sections_and_zero_sky_mask() {
 #[cfg(megu_vanilla_data)]
 #[test]
 fn p2_3_s3_nether_and_end_block_light_anchors_at_light_min_y_minus_16() {
-    let _guard = world_guard();
     if crate::test_support::isolated_world_test() {
         return;
     }
+    let _guard = world_guard();
+
     crate::test_support::require_vanilla_data();
     let _gen_guard = crate::worldgen::lock_gen_for_tests();
     assert!(worldgen::init(0, crate::name_to_state), "overworld");
@@ -10823,10 +10840,11 @@ fn p2_3_s3_nether_and_end_block_light_anchors_at_light_min_y_minus_16() {
 #[cfg(megu_vanilla_data)]
 #[test]
 fn p2_3_s3_chunk_caches_isolate_dimensions_on_same_coords() {
-    let _guard = world_guard();
     if crate::test_support::isolated_world_test() {
         return;
     }
+    let _guard = world_guard();
+
     crate::test_support::require_vanilla_data();
     let _gen_guard = crate::worldgen::lock_gen_for_tests();
     assert!(worldgen::init(0, crate::name_to_state), "overworld");
@@ -10997,10 +11015,11 @@ fn p2_3_s4_join_game_declares_all_three_dimensions_and_names_spawn_dim() {
 #[cfg(megu_vanilla_data)]
 #[test]
 fn p2_3_s4_switch_client_dimension_emits_respawn_clears_chunks_and_syncs_position() {
-    let _guard = world_guard();
     if crate::test_support::isolated_world_test() {
         return;
     }
+    let _guard = world_guard();
+
     crate::test_support::require_vanilla_data();
     let _gen_guard = crate::worldgen::lock_gen_for_tests();
     assert!(worldgen::init(0, crate::name_to_state), "overworld");
@@ -11120,10 +11139,11 @@ fn p2_3_s4_broadcast_chunk_dim_filters_other_dimensions() {
 #[cfg(megu_vanilla_data)]
 #[test]
 fn m3_p5_map_chunk_cache_hit_and_invalidation() {
-    let _guard = world_guard();
     if crate::test_support::isolated_world_test() {
         return;
     }
+    let _guard = world_guard();
+
     crate::test_support::require_vanilla_data();
     let _gen_guard = crate::worldgen::lock_gen_for_tests();
     assert!(worldgen::init(0, crate::name_to_state), "overworld");
@@ -11212,10 +11232,11 @@ fn m3_p5_map_chunk_cache_hit_and_invalidation() {
 #[cfg(megu_vanilla_data)]
 #[test]
 fn perf_sky_floors_fast_matches_reference_cell_for_cell() {
-    let _guard = world_guard();
     if crate::test_support::isolated_world_test() {
         return;
     }
+    let _guard = world_guard();
+
     crate::test_support::require_vanilla_data();
     let _gen_guard = crate::worldgen::lock_gen_for_tests();
     assert!(worldgen::init(0, crate::name_to_state), "overworld");
@@ -11327,10 +11348,11 @@ fn perf_sky_floors_fast_matches_reference_cell_for_cell() {
 #[cfg(megu_vanilla_data)]
 #[test]
 fn p2_c_uniform_sections_emitters_match_cell_by_cell() {
-    let _guard = world_guard();
     if crate::test_support::isolated_world_test() {
         return;
     }
+    let _guard = world_guard();
+
     crate::test_support::require_vanilla_data();
     let _gen_guard = crate::worldgen::lock_gen_for_tests();
     assert!(worldgen::init(0, crate::name_to_state), "overworld");

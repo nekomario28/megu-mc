@@ -893,7 +893,10 @@ fn netherrack_replace_blobs_matches_native_cells_and_rng() {
 #[cfg(megu_vanilla_data)]
 #[test]
 fn end_gateway_matches_native_cells() {
-    let reg = breg().unwrap();
+        // Generation reads the shared dimension/biome registries; concurrent datapack
+        // registration mutates them mid-generation.
+    let _guard = crate::world_guard();
+let reg = breg().unwrap();
     let stone = reg.state_of("minecraft:stone", None);
     let dirt = reg.state_of("minecraft:dirt", None);
     let cf = super::p_cf(
@@ -2613,6 +2616,10 @@ fn feature_context_sees_carver_writes() {
 #[cfg(megu_vanilla_data)]
 #[test]
 fn ore_air_exposure_matches_native_decisions_and_rng() {
+    // Touches process-global server state; serialized on the world guard.
+
+    let _guard = crate::world_guard();
+
     let reg = breg().unwrap();
     let mut g = Gen::load(0, crate::name_to_state).expect("datapack");
     let stone = reg.state_of("minecraft:stone", None);
@@ -3396,6 +3403,10 @@ fn normal_noise_legacy_source_matches_native_create() {
 #[cfg(megu_vanilla_data)]
 #[test]
 fn ore_uses_frozen_worldgen_floor() {
+    // Touches process-global server state; serialized on the world guard.
+
+    let _guard = crate::world_guard();
+
     let mut g = Gen::load(0, crate::name_to_state).expect("data pack");
     let reg = breg().expect("blocks");
     let fr = freg();
@@ -3435,6 +3446,10 @@ fn ore_uses_frozen_worldgen_floor() {
 #[cfg(megu_vanilla_data)]
 #[test]
 fn ore_vein_writes_bypass_live_heightmap_update() {
+    // Touches process-global server state; serialized on the world guard.
+
+    let _guard = crate::world_guard();
+
     let mut g = Gen::load(0, crate::name_to_state).expect("data pack");
     let reg = breg().expect("blocks");
     let mut ctx = context(&mut g);
@@ -4039,6 +4054,10 @@ fn clamped_normal_int_provider_truncates_toward_zero_like_f2i() {
 
 #[test]
 fn provider_values_and_following_rng_match_pre_extraction() {
+    // Touches process-global server state; serialized on the world guard.
+
+    let _guard = crate::world_guard();
+
     let mut trace = Vec::new();
     let ints = [
         "3",

@@ -7210,6 +7210,10 @@ mod villager_raid_tests {
 
     #[test]
     fn golem_dual_summon_gate_needs_no_bell_and_detection_suppresses_all_voters() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let now = 1_000;
         let mut positions = HashMap::new();
         let mut villagers = HashMap::new();
@@ -7340,6 +7344,10 @@ mod villager_raid_tests {
 
     #[test]
     fn vanilla_mobs2_axolotl_hydration_play_dead_healing_and_player_reward() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut axolotl = AxolotlState::new(14.0);
         let mut hp = 14.0;
         // Out of water the air-supply timer drains 1/tick from 6000 and only
@@ -7383,6 +7391,10 @@ mod villager_raid_tests {
 
     #[test]
     fn vanilla_mobs2_allay_delivery_matching_notes_and_jukebox_duplication() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut allay = AllayState::default();
         assert!(!allay.give_item(PLAYER, stack(WHEAT, 0)));
         assert!(allay.give_item(PLAYER, stack(WHEAT, 9)));
@@ -7577,6 +7589,10 @@ mod villager_raid_tests {
     #[test]
     #[cfg(megu_vanilla_data)]
     fn poi_box_scanner_reconciles_head_and_deleted_sites() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let reg = crate::block_registry::breg().expect("BReg");
         let property = |part: &str| vec![("part".to_string(), part.to_string())];
         let head = reg
@@ -7608,6 +7624,10 @@ mod villager_raid_tests {
 
     #[test]
     fn all_workstations_assign_their_profession() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         use VillagerProfession::*;
         let mut pois = PoiRegistry::default();
         for (name, profession) in [
@@ -7653,6 +7673,10 @@ mod villager_raid_tests {
 
     #[test]
     fn claims_exclude_other_villagers_and_nitwits_cannot_work() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let (mut pois, mut first) = village();
         let mut second = Villager::new([4; 16], VillagerProfession::None);
         let mut nitwit = Villager::new([5; 16], VillagerProfession::Nitwit);
@@ -7671,6 +7695,10 @@ mod villager_raid_tests {
 
     #[test]
     fn a_broken_job_site_only_resets_an_untraded_villager() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let (mut pois, mut villager) = village();
         villager.offers.push(offer());
         pois.remove(JOB_SITE);
@@ -7707,6 +7735,10 @@ mod villager_raid_tests {
 
     #[test]
     fn successful_trades_consume_both_costs_and_unlock_levels_at_the_xp_boundaries() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let (pois, mut villager) = village();
         villager.offers.push(offer());
         assert!(villager.start_trading(&pois, PLAYER, None));
@@ -7818,6 +7850,10 @@ mod villager_raid_tests {
 
     #[test]
     fn cure_and_hero_discounts_are_customer_specific_and_price_is_clamped() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let (pois, mut villager) = village();
         villager.offers.push(offer());
         villager.gossip.cure(PLAYER);
@@ -7922,6 +7958,10 @@ mod villager_raid_tests {
 
     #[test]
     fn merchant_offers_protocol_767_round_trip_all_fields() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut sold_out = offer();
         sold_out.uses = sold_out.max_uses;
         sold_out.special_price_diff = -7;
@@ -7977,6 +8017,10 @@ mod villager_raid_tests {
 
     #[test]
     fn merchant_offers_varint_list_length_and_malformed_payloads() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut packet = MerchantOffersPacket {
             window_id: 1,
             offers: vec![
@@ -8052,6 +8096,10 @@ mod villager_raid_tests {
 
     #[test]
     fn trade_transaction_validates_items_discounts_and_levels() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let (pois, mut villager) = village();
         villager.offers.push(offer());
         villager.gossip.cure(PLAYER);
@@ -8342,6 +8390,10 @@ mod villager_raid_tests {
 
     #[test]
     fn trade_consumes_the_opening_price_with_demand_and_customer_discounts() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let (pois, mut villager) = village();
         villager.offers.push(MerchantOffer {
             demand: 3,
@@ -8383,6 +8435,10 @@ mod villager_raid_tests {
 
     #[test]
     fn gossip_at_a_shared_bell_transfers_rumors_and_applies_daily_decay() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let (mut pois, mut villager) = village();
         let mut neighbor = Villager::new([4; 16], VillagerProfession::None);
         assert!(neighbor.claim_poi(&mut pois, BELL));
@@ -8694,6 +8750,10 @@ mod villager_raid_tests {
 
     #[test]
     fn trigger_consumes_raid_omen_only_near_claimed_pois_and_averages_their_positions() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut pois = PoiRegistry::default();
         let west = (-48, 64, -1);
         let east = (32, 66, -1);
@@ -8855,6 +8915,10 @@ mod villager_raid_tests {
 
     #[test]
     fn hero_discount_is_session_scoped_and_reopening_never_stacks_it() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let (pois, mut villager) = village();
         villager.offers.push(offer());
         villager.gossip.cure(PLAYER);
@@ -9124,6 +9188,10 @@ mod villager_raid_tests {
     /// killing them advances the raid to its next wave.
     #[test]
     fn baby_schedule_food_willingness_sharing_and_bed_gate_follow_vanilla() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         use VillagerActivity::*;
         assert_eq!(VillagerActivity::baby_at(2_999), Idle);
         assert_eq!(VillagerActivity::baby_at(3_000), Play);
@@ -9224,6 +9292,10 @@ mod villager_raid_tests {
 
     #[test]
     fn level_up_trade_sampler_draws_two_distinct_offers_without_replacement() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         // `Villager.updateTrades` asks for exactly two listings per level;
         // pools smaller than two yield what they have.
         let first = sample_trade_pool(VillagerProfession::Farmer, VillagerLevel::Novice, 2, |_| 0, || 0);
@@ -10308,6 +10380,10 @@ mod perf1_villager_lod_tests {
 
     #[test]
     fn perf1_sleeping_villager_keeps_full_trade_interaction() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let (pois, mut villager, mut lod) = lod_villager(9);
         let senses = confined();
         let (state, _) = step_villager_with_lod(&mut villager, &mut lod, &pois, CELL, 3_000, senses);
@@ -10338,6 +10414,10 @@ mod perf1_villager_lod_tests {
 
     #[test]
     fn perf1_unsettled_profession_and_open_cells_never_sleep() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         // A confined villager with no profession never sleeps: it has nothing
         // settled to preserve.
         let mut pois = PoiRegistry::default();
@@ -10623,10 +10703,11 @@ mod villager_raid_interact_dispatch_tests {
 
     #[test]
     fn interact_routes_iron_ingot_to_golem_repair() {
-        let _guard = crate::world_guard();
         if crate::test_support::isolated_world_test() {
             return;
         }
+    let _guard = crate::world_guard();
+
         let golem = push_test_mob("iron_golem", DimId::Overworld, 50.0);
         assert_eq!(
             villager_raid_interact_mob(DimId::Overworld, golem.eid, "iron_golem", "iron_ingot", 7),
@@ -10672,10 +10753,11 @@ mod villager_raid_interact_dispatch_tests {
 
     #[test]
     fn interact_routes_shears_to_snow_golem_pumpkin() {
-        let _guard = crate::world_guard();
         if crate::test_support::isolated_world_test() {
             return;
         }
+    let _guard = crate::world_guard();
+
         let golem = push_test_mob("snow_golem", DimId::Overworld, 4.0);
         let drops_before = drops().lock().unwrap_or_else(|e| e.into_inner()).len();
         assert_eq!(
@@ -10708,10 +10790,11 @@ mod villager_raid_interact_dispatch_tests {
 
     #[test]
     fn interact_routes_allay_give_and_empty_hand_take() {
-        let _guard = crate::world_guard();
         if crate::test_support::isolated_world_test() {
             return;
         }
+    let _guard = crate::world_guard();
+
         let allay = push_test_mob("allay", DimId::End, 20.0);
         let owner: VillageUuid = [9; 16];
         let _client = push_test_client(55_001, owner);
@@ -10837,6 +10920,10 @@ mod villager_raid_interact_dispatch_tests {
 
     #[test]
     fn silent_shrieker_proximity_ticks_fabricate_no_warnings_or_wardens() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut state = SpecialSpawnState::default();
         let player: VillageUuid = [41; 16];
         for tick in 0..200 {
@@ -10853,6 +10940,10 @@ mod villager_raid_interact_dispatch_tests {
 
     #[test]
     fn cooldown_spaced_shrieker_vibrations_summon_one_warden_without_duplicate() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut state = SpecialSpawnState::default();
         let player: VillageUuid = [42; 16];
         let shrieker = (20, 55, -7);
@@ -10989,6 +11080,10 @@ mod villager_raid_interact_dispatch_tests {
 
     #[test]
     fn wither_pattern_matches_upright_x_soul_sand_and_returns_exact_consumption() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut blocks = HashMap::new();
         place_upright_wither_x(&mut blocks, (10, 60, 20), "minecraft:soul_sand");
         let found = detect_wither_pattern(wither_lookup(&blocks), (11, 62, 20))
@@ -11009,6 +11104,10 @@ mod villager_raid_interact_dispatch_tests {
 
     #[test]
     fn wither_pattern_matches_upright_z_soul_soil() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut blocks = HashMap::new();
         let (x, y, z) = (-30, 70, 40);
         for dz in 0..3 {
@@ -11041,6 +11140,10 @@ mod villager_raid_interact_dispatch_tests {
 
     #[test]
     fn wither_pattern_matches_every_vanilla_rotation_including_horizontal() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         const DIRECTIONS: [[i32; 3]; 6] = [
             [0, 1, 0], [0, -1, 0], [0, 0, -1], [0, 0, 1], [-1, 0, 0], [1, 0, 0],
         ];
@@ -11122,6 +11225,10 @@ mod villager_raid_interact_dispatch_tests {
 
     #[test]
     fn wither_pattern_rejects_missing_air_or_incomplete_construction() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut blocks = HashMap::new();
         place_upright_wither_x(&mut blocks, (0, 60, 0), "minecraft:soul_sand");
         blocks.insert((0, 60, 0), "minecraft:stone");

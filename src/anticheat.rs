@@ -2685,6 +2685,10 @@ mod anticheat_unit_tests {
 
     #[test]
     fn carried_contraption_motion_grants_exact_allowance_without_allowing_teleports() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let eid = 900_777;
         {
             let mut map = ac_players().lock().unwrap_or_else(|e| e.into_inner());

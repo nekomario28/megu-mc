@@ -5957,6 +5957,10 @@ mod mob_behaviors_tests {
 
     #[test]
     fn enderman_rejects_projectiles_and_retries_wet_teleport_destinations() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let escape = enderman_escape(
             EndermanHazard::Projectile,
             [0.0, 64.0, 0.0],
@@ -6164,6 +6168,10 @@ mod mob_behaviors_tests {
 
     #[test]
     fn v1211_veh_ai_dragon_heals_only_from_spike_anchored_crystals() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         use MobBehaviorEffect::*;
 
         let old_seed = WORLD_SEED.swap(4242, Ordering::Relaxed);
@@ -7018,6 +7026,10 @@ mod mob_behaviors_tests {
 
     #[test]
     fn enderman_escape_rejects_world_edge_and_below_minimum_ground() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         // The chosen y is origin + 63 - 32 = 95; feet at 96 leave no headroom in
         // a world ending at 96, so the destination is rejected.
         let escape = enderman_escape(
@@ -7551,6 +7563,10 @@ mod p6a_parity_tests {
 
     #[test]
     fn p6a_parity_enderman_stare_angle_pumpkin_and_teleport_bounds() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let eye = [0.0, 1.62, 0.0];
         let enderman = [10.0, 2.55, 0.0];
         // A direct stare inside 64 blocks aggroes; a carved pumpkin blinds it.

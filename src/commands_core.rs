@@ -8001,6 +8001,10 @@ mod aero_command_tests {
 
     #[test]
     fn aero_tick_and_duct_commands_reject_invalid_arguments() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let ctx = context();
         assert!(run_aero_command(&ctx, &["tick", "NaN"]).contains("must be finite"));
         assert!(run_aero_command(&ctx, &["tick", "0.5"]).contains("within 0.001..=0.1"));
@@ -10612,10 +10616,11 @@ mod p5f_parity_tests {
     #[test]
     #[cfg(megu_vanilla_data)]
     fn p5f_parity_setblock_keep_destroy_replace_and_snbt() {
-        let _guard = crate::world_guard();
         if crate::test_support::isolated_world_test() {
             return;
         }
+    let _guard = crate::world_guard();
+
         let ctx = p5f_ctx(None);
         let stone = name_to_state("minecraft:stone").unwrap();
         let gold = name_to_state("minecraft:gold_block").unwrap();
@@ -11074,10 +11079,11 @@ mod p5f_parity_tests {
     #[test]
     #[cfg(megu_vanilla_data)]
     fn p5f_parity_loot_mine_rolls_the_block_table_with_the_named_tool() {
-        let _guard = crate::world_guard();
         if crate::test_support::isolated_world_test() {
             return;
         }
+    let _guard = crate::world_guard();
+
         let ctx = p5f_ctx(None);
         let diamond = name_to_item("diamond").unwrap();
         let emerald = name_to_item("emerald").unwrap();
@@ -11118,10 +11124,11 @@ mod p5f_parity_tests {
     #[test]
     #[cfg(megu_vanilla_data)]
     fn p5f_parity_loot_insert_replace_block_and_mine() {
-        let _guard = crate::world_guard();
         if crate::test_support::isolated_world_test() {
             return;
         }
+    let _guard = crate::world_guard();
+
         let ctx = p5f_ctx(None);
         let diamond = name_to_item("diamond").unwrap();
         let undo_chest = p5f_install_loot_json(
@@ -12832,6 +12839,10 @@ mod admin_wire_tests {
     /// report; `/megu snapshot` saves through the same path `/stop` uses.
     #[test]
     fn megu_status_carries_summary_and_hotspots() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let ctx = aw_ctx(None);
         let reply = run_command_ctx(&ctx, "/megu status", &mut None);
         assert!(reply.contains("TPS:"), "{reply}");
@@ -13289,6 +13300,10 @@ mod stage12_lane1_gamerule_tests {
     /// default for all 51 rules — the registry is the authoritative layer.
     #[test]
     fn command_gamerule_defaults_table_matches_the_vanilla_registry() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         assert_eq!(COMMAND_GAMERULE_DEFAULTS.len(), VANILLA_GAMERULE_COUNT);
         assert_eq!(COMMAND_GAMERULE_DEFAULTS.len(), 51);
         for &(name, is_bool, default) in COMMAND_GAMERULE_DEFAULTS {

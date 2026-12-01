@@ -6401,6 +6401,10 @@ mod empty_registry_tests {
     /// — and stays pinned by the unchanged `expect` inside the loop.
     #[test]
     fn load_freg_without_datapacks_builds_empty_registry() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let _gen = crate::worldgen::lock_gen_for_tests();
         // Restore cwd even if `load_freg` panics, so the pre-fix failure does
         // not corrupt the next test's relative paths.
@@ -7512,6 +7516,10 @@ pub(crate) fn ore_cells_for_test(
 #[cfg(all(test, megu_vanilla_data))]
 #[test]
 fn perf_ore_parity_and_timing() {
+    // Touches process-global server state; serialized on the world guard.
+
+    let _guard = crate::world_guard();
+
     use std::time::{Duration, Instant};
 
     crate::test_support::require_vanilla_data();
@@ -12539,6 +12547,10 @@ mod mark_above_tests {
     #[test]
     #[cfg(megu_vanilla_data)]
     fn disk_feature_marks_above_for_post_processing_stopping_on_air() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let reg = breg().expect("block registry");
         let fr = freg();
         let mut g = Gen::load(0, crate::name_to_state).expect("gen");
@@ -12601,6 +12613,10 @@ mod mark_above_tests {
     #[test]
     #[cfg(megu_vanilla_data)]
     fn lake_feature_marks_above_at_cave_air_and_barrier_sites() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let reg = breg().expect("block registry");
         let fr = freg();
         let mut g = Gen::load(0, crate::name_to_state).expect("gen");
@@ -12754,6 +12770,10 @@ mod carver_parity_tests {
     /// cannot be re-pointed inside a process, which is why the count is a parameter).
     #[test]
     fn m3_p3a_carver_serial_vs_parallel_bit_identical() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         crate::test_support::require_vanilla_data();
         let _gen = lock_gen_for_tests();
         let (sx, sz) = (0, 0);
@@ -12813,6 +12833,10 @@ mod carver_parity_tests {
     /// is the one the mark gate reads.
     #[test]
     fn m3_p3a_prefetch_refuses_out_of_chunk_and_lava_level_cells() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         crate::test_support::require_vanilla_data();
         let _gen = lock_gen_for_tests();
         let (cx, cz) = (0, 0);
@@ -12940,6 +12964,10 @@ mod carver_parity_tests {
     /// tested range, including the ids past the real registry's 26_684 states (both answer false).
     #[test]
     fn carver_replaceable_bitset_matches_in_tag() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         crate::test_support::require_vanilla_data();
         let _gen = lock_gen_for_tests();
         let br = crate::block_registry::breg().expect("block registry");
@@ -12962,6 +12990,10 @@ mod carver_parity_tests {
     /// mark order for every chunk.
     #[test]
     fn carve_batch_matches_serial_bit_for_bit() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         crate::test_support::require_vanilla_data();
         let _gen = lock_gen_for_tests();
         let coords: Vec<(i32, i32)> = (0..4)
@@ -13372,6 +13404,10 @@ mod a3a_tests {
     /// `--wgdump` plan uses; the env-cached `MEGU_GEN_JOBS` is whatever the harness set.
     #[test]
     fn populate_in_order_dispatches_to_waves_bit_for_bit() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         crate::test_support::require_vanilla_data();
         let _guard = lock_gen_for_tests();
         let order = window(5);
@@ -13403,6 +13439,10 @@ mod a3a_tests {
     /// owner in the serial state, bit for bit.
     #[test]
     fn populate_in_order_without_round_dispatches_to_waves_bit_for_bit() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         crate::test_support::require_vanilla_data();
         let _guard = lock_gen_for_tests();
         let order = window(5);
@@ -13429,6 +13469,10 @@ mod a3a_tests {
     /// The conservative spacing from the Layer A3 plan (`% 4`) must be bit-identical too.
     #[test]
     fn populate_wave_spacing_four_matches_serial_bit_for_bit() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         crate::test_support::require_vanilla_data();
         let _guard = lock_gen_for_tests();
         super::set_pop_wave_spacing(4);
@@ -13448,6 +13492,10 @@ mod a3a_tests {
     /// green.
     #[test]
     fn populate_waves_run_on_multiple_worker_threads() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         crate::test_support::require_vanilla_data();
         let _guard = lock_gen_for_tests();
         let order = window(6);
@@ -13511,7 +13559,9 @@ mod p8b1_issue199_tests {
 
     #[test]
     fn p8b1_issue199_configured_feature_failures_are_recorded_not_dropped() {
-        let mut rep = WorldgenParseReport::default();
+                // Mutates process-wide env vars; the guard keeps concurrent tests out.
+        let _guard = crate::world_guard();
+let mut rep = WorldgenParseReport::default();
         let mut reg = empty_freg();
 
         let e = load_cf_entry(&mut reg, "test:bad_json", b"{", &mut rep).unwrap_err();
@@ -13547,7 +13597,9 @@ mod p8b1_issue199_tests {
 
     #[test]
     fn p8b1_issue199_placed_feature_failures_are_recorded_not_dropped() {
-        let mut rep = WorldgenParseReport::default();
+                // Mutates process-wide env vars; the guard keeps concurrent tests out.
+        let _guard = crate::world_guard();
+let mut rep = WorldgenParseReport::default();
         let mut raw: Vec<(String, Pf)> = Vec::new();
         let mut idx: HashMap<String, usize> = HashMap::new();
 
@@ -13586,7 +13638,9 @@ mod p8b1_issue199_tests {
 
     #[test]
     fn p8b1_issue199_configured_carver_failures_are_recorded_not_dropped() {
-        let mut rep = WorldgenParseReport::default();
+                // Mutates process-wide env vars; the guard keeps concurrent tests out.
+        let _guard = crate::world_guard();
+let mut rep = WorldgenParseReport::default();
         let mut reg = empty_creg();
         let mut by_name = HashMap::new();
 
@@ -13624,7 +13678,9 @@ mod p8b1_issue199_tests {
     /// kind leaves exactly four `{kind, id, reason}` entries, none dropped.
     #[test]
     fn p8b1_issue199_one_report_collects_all_four_kinds() {
-        let mut rep = WorldgenParseReport::default();
+                // Mutates process-wide env vars; the guard keeps concurrent tests out.
+        let _guard = crate::world_guard();
+let mut rep = WorldgenParseReport::default();
         let mut fr = empty_freg();
         let _ = load_cf_entry(&mut fr, "test:cf", b"{", &mut rep);
         let mut raw = Vec::new();
@@ -13652,7 +13708,9 @@ mod p8b1_issue199_tests {
 
     #[test]
     fn p8b1_issue199_default_mode_continues_strict_mode_refuses() {
-        let bad_cf = HashMap::from([
+                // Mutates process-wide env vars; the guard keeps concurrent tests out.
+        let _guard = crate::world_guard();
+let bad_cf = HashMap::from([
             ("test:bad1".to_string(), b"{".to_vec()),
             ("test:bad2".to_string(), b"{".to_vec()),
         ]);
@@ -13692,7 +13750,9 @@ mod p8b1_issue199_tests {
 
     #[test]
     fn p8b1_issue199_strict_flag_is_read_per_load() {
-        std::env::set_var("MEGU_STRICT_WORLDGEN", "1");
+                // Mutates process-wide env vars; the guard keeps concurrent tests out.
+        let _guard = crate::world_guard();
+std::env::set_var("MEGU_STRICT_WORLDGEN", "1");
         assert!(strict_worldgen_parse());
         std::env::set_var("MEGU_STRICT_WORLDGEN", "0");
         assert!(!strict_worldgen_parse());

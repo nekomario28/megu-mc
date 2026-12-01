@@ -834,10 +834,11 @@ mod mob_despawn_tests {
 
     #[test]
     fn live_discard_ignores_spectators_and_frees_the_cap_and_tracker() {
-        let _guard = crate::world_guard();
         if crate::test_support::isolated_world_test() {
             return;
         }
+    let _guard = crate::world_guard();
+
         DIFFICULTY.store(1, Ordering::Relaxed);
         tick_natural_hostile_despawn();
 
@@ -888,10 +889,11 @@ mod mob_despawn_tests {
 
     #[test]
     fn live_random_despawn_waits_for_601_ai_steps() {
-        let _guard = crate::world_guard();
         if crate::test_support::isolated_world_test() {
             return;
         }
+    let _guard = crate::world_guard();
+
         DIFFICULTY.store(1, Ordering::Relaxed);
         crate::WORLD_TIME.store(18000, Ordering::Relaxed);
         crate::set_test_region([(0, 0)].into(), Default::default());
@@ -928,10 +930,11 @@ mod mob_despawn_tests {
 
     #[test]
     fn bughunt_root_despawn_custom_dimension_hostile_keeps_ticking() {
-        let _guard = crate::world_guard();
         if crate::test_support::isolated_world_test() {
             return;
         }
+    let _guard = crate::world_guard();
+
         DIFFICULTY.store(1, Ordering::Relaxed);
         tick_natural_hostile_despawn();
         let (player, _) = client_pair();
@@ -954,10 +957,11 @@ mod mob_despawn_tests {
         // A same-dimension player beyond 128 blocks discards an unprotected
         // hostile — the distance check runs in the mob's own dimension, not
         // just the three vanilla ones.
-        let _guard = crate::world_guard();
         if crate::test_support::isolated_world_test() {
             return;
         }
+    let _guard = crate::world_guard();
+
         DIFFICULTY.store(1, Ordering::Relaxed);
         tick_natural_hostile_despawn();
         let (player, _sock) = client_pair();
@@ -983,10 +987,11 @@ mod mob_despawn_tests {
 
     #[test]
     fn live_peaceful_discard_runs_without_players() {
-        let _guard = crate::world_guard();
         if crate::test_support::isolated_world_test() {
             return;
         }
+    let _guard = crate::world_guard();
+
         DIFFICULTY.store(0, Ordering::Relaxed);
         tick_natural_hostile_despawn();
         push_natural_hostile(&mut mobs().lock().unwrap_or_else(|e| e.into_inner()), zombie(40, (0.0, 70.0, 0.0)));
@@ -996,6 +1001,10 @@ mod mob_despawn_tests {
 
     #[test]
     fn named_pickup_and_leashed_mobs_survive_the_instant_despawn_radius() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         // Past 128 blocks an unprotected monster discards immediately.
         let far = Some(200.0_f64.powi(2));
 
@@ -1068,6 +1077,10 @@ mod mob_despawn_tests {
 
     #[test]
     fn item_pickup_gates_on_type_and_clears_with_the_mob() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         for name in [
             "zombie",
             "zombie_villager",
@@ -1595,10 +1608,11 @@ mod mob_despawn_tests {
 
     #[test]
     fn all_mob_pass_applies_each_types_category_despawn_distance() {
-        let _guard = crate::world_guard();
         if crate::test_support::isolated_world_test() {
             return;
         }
+    let _guard = crate::world_guard();
+
         DIFFICULTY.store(1, Ordering::Relaxed);
         crate::WORLD_TIME.store(18000, Ordering::Relaxed);
         place_despawn_player_at((0.0, 70.0, 0.0));
@@ -1631,10 +1645,11 @@ mod mob_despawn_tests {
 
     #[test]
     fn named_and_bucket_fish_survive_past_every_radius() {
-        let _guard = crate::world_guard();
         if crate::test_support::isolated_world_test() {
             return;
         }
+    let _guard = crate::world_guard();
+
         DIFFICULTY.store(1, Ordering::Relaxed);
         crate::WORLD_TIME.store(18000, Ordering::Relaxed);
         place_despawn_player_at((0.0, 70.0, 0.0));
@@ -1675,10 +1690,11 @@ mod mob_despawn_tests {
 
     #[test]
     fn live_spawn_registration_routes_each_type_to_its_despawn_owner() {
-        let _guard = crate::world_guard();
         if crate::test_support::isolated_world_test() {
             return;
         }
+    let _guard = crate::world_guard();
+
         DIFFICULTY.store(0, Ordering::Relaxed);
         crate::clients()
             .lock()

@@ -1204,6 +1204,10 @@ mod s4_tests {
 
     #[test]
     fn payload_batch_rejects_every_truncation_and_invalid_fields() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let channel = "fixture:echo";
         let envelopes = [
             CustomPayloadEnvelope {

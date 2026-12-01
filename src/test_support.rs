@@ -134,10 +134,25 @@ const CHILD_ENV_SCRUB: &[&str] = &[
 pub(crate) fn run_isolated_child(name: &str) -> (std::process::ExitStatus, String) {
     let receipt = receipt_path(name);
     let _ = std::fs::remove_file(&receipt);
+    // The child keeps the parent's cwd: vanilla assets and datapacks resolve
+    // cwd-relative (`Path::new("assets")`, `Path::new("datapacks")`), so pinning
+    // the cwd would break resource loading. cwd-anchored *writes*
+    // (`world_overlay.bin` rotation) therefore remain shared across children —
+    // documented contamination debt until those paths become configurable.
+    // TMPDIR is pinned per child: anything resolving through `std::env::temp_dir`
+    // (scratch worlds, receipts, anvil fixtures) is genuinely isolated.
+    let tag: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let child_home = std::env::temp_dir().join(format!("megu-child-home-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&child_home);
+    std::fs::create_dir_all(&child_home).expect("create isolated child home");
     let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
     cmd.args(["--exact", name, "--test-threads=1", "--nocapture"])
         .env("MEGU_TEST_CHILD", name)
-        .env("MEGU_TEST_RECEIPT", &receipt);
+        .env("MEGU_TEST_RECEIPT", &receipt)
+        .env("TMPDIR", &child_home);
     for var in CHILD_ENV_SCRUB {
         cmd.env_remove(var);
     }
@@ -170,6 +185,7 @@ pub(crate) fn run_isolated_child(name: &str) -> (std::process::ExitStatus, Strin
     let body = std::fs::read_to_string(&receipt).unwrap_or_default();
     let _ = std::fs::remove_file(&receipt);
     let _ = std::fs::remove_file(&log_path);
+    let _ = std::fs::remove_dir_all(&child_home);
     (status, body)
 }
 

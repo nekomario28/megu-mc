@@ -184,6 +184,10 @@ mod tests {
     use crate::scheduled_ticks::ScheduledTick;
     #[test]
     fn queue_snapshot_preserves_order_and_tick_state_rejects_truncation() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut blocks = ScheduledTicks::new();
         for x in -3..=3 {
             for z in -3..=3 {
@@ -254,6 +258,10 @@ mod tests {
     #[cfg(megu_vanilla_data)]
     #[test]
     fn native_callback_metadata_after_block_and_fluid_reload() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         use crate::scheduled_ticks::delivery_fixture;
 
         let cases = delivery_fixture::replay(true, |now, blocks, fluids| {
@@ -284,6 +292,10 @@ mod tests {
     /// rejected it.
     #[test]
     fn a_footer_that_frames_no_body_is_refused_by_both_consumers() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut payload = Vec::new();
         payload.extend_from_slice(&0u64.to_be_bytes());
         payload.extend_from_slice(MAGIC);
@@ -299,6 +311,10 @@ mod tests {
     /// the shifted body no longer parses.
     #[test]
     fn prefix_and_read_take_the_section_start_from_the_same_footer() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut good = Vec::new();
         empty_state().append(&mut good);
         assert!(prefix(&good).unwrap().is_empty());
@@ -331,6 +347,10 @@ mod tests {
     /// error, which names a different problem.
     #[test]
     fn a_fluid_tick_id_out_of_range_is_named_as_such() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut state = empty_state();
         state.generated_fluids = vec![((0, 64, 0), 4)];
         let mut payload = Vec::new();

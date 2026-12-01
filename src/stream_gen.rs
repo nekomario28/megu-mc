@@ -765,6 +765,10 @@ mod tests {
 
     #[test]
     fn commits_run_off_the_requester_in_request_order() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let job = TestJob::new();
         let q = Arc::new(Queue::new(job, 2, 64));
         let caller = std::thread::current().id();
@@ -816,6 +820,10 @@ mod tests {
 
     #[test]
     fn failed_prepare_resolves_ticket_so_waiter_falls_back() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let mut job = TestJob::new();
         job.fail_prepare.insert(key(2));
         let q = Arc::new(Queue::new(job, 1, 64));
@@ -830,6 +838,10 @@ mod tests {
 
     #[test]
     fn unresolved_cap_declines_new_requests() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let mut job = TestJob::new();
         job.gate = Some(gate.clone());
@@ -847,6 +859,10 @@ mod tests {
 
     #[test]
     fn wait_timeout_reports_pending_then_resolution() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         // The connection thread slices ticket waits so it can re-probe its
         // socket: a parked prepare must surface as `None` (still pending),
         // then resolve `Some` once the gate opens — never an unbounded park.
@@ -870,6 +886,10 @@ mod tests {
 
     #[test]
     fn generation_reset_requeues_stale_keys() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
         let job = TestJob::new();
         let q = Arc::new(Queue::new(job, 1, 64));
         assert!(q.request(key(1), 1).unwrap().wait());
