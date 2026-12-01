@@ -78,6 +78,70 @@ const META_SERIALIZER_CAT_VARIANT: u8 = 22; // 22 — `cat_variant` holder
 const META_SERIALIZER_WOLF_VARIANT: u8 = 23; // 23 — `wolf_variant` holder
 const META_SERIALIZER_FROG_VARIANT: u8 = 24; // 24 — `frog_variant` holder
 const META_SERIALIZER_PAINTING_VARIANT: u8 = 26; // 26 — `painting_variant` holder
+const META_SERIALIZER_VECTOR3: u8 = 29; // 29 — `vector3`, three big-endian floats
+const META_SERIALIZER_QUATERNION: u8 = 30; // 30 — `quaternion`, four big-endian floats
+
+/// The whole protocol 767 `EntityDataSerializers` registration order, as
+/// `(id, canonical variant name)`.
+///
+/// The ids are not the field declaration order: `ajy.<clinit>` constructs every
+/// serializer into a field and only then calls `EntityDataSerializers.register`
+/// on them in the sequence that assigns the wire ordinals. Read from the
+/// pinned 1.21.1 server jar (`ajy`, `javap -p -c`), the `register` calls run
+/// `a b c d e f g h k n o p q r i j t l m u v w x y z s A C B D E`, i.e.
+/// `byte int long float string component optional_component item_stack boolean
+/// rotations block_pos optional_block_pos direction optional_uuid block_state
+/// optional_block_state compound_tag particle particles villager_data
+/// optional_unsigned_int pose cat_variant wolf_variant frog_variant
+/// optional_global_pos painting_variant sniffer_state armadillo_state vector3
+/// quaternion`.
+///
+/// A serializer id is the version's contract, so every id this binary can
+/// encode is named by its own constant above and the rows this binary has no
+/// producer for carry the bare id: a body must never name an id past this
+/// table, and [`meta_serializer_registered`] is the check that says so.
+const META_SERIALIZER_REGISTRATION: &[(u8, &str)] = &[
+    (META_SERIALIZER_BYTE, "Byte"),
+    (META_SERIALIZER_INT, "Int"),
+    (2, "Long"),
+    (META_SERIALIZER_FLOAT, "Float"),
+    (META_SERIALIZER_STRING, "String"),
+    (5, "Component"),
+    (META_SERIALIZER_OPTIONAL_COMPONENT, "OptionalComponent"),
+    (META_SERIALIZER_ITEM_STACK, "ItemStack"),
+    (META_SERIALIZER_BOOLEAN, "Boolean"),
+    (META_SERIALIZER_ROTATIONS, "Rotations"),
+    (10, "BlockPos"),
+    (META_SERIALIZER_OPTIONAL_BLOCK_POS, "OptionalBlockPos"),
+    (META_SERIALIZER_DIRECTION, "Direction"),
+    (META_SERIALIZER_OPTIONAL_UUID, "OptionalUuid"),
+    (14, "BlockState"),
+    (15, "OptionalBlockState"),
+    (16, "CompoundTag"),
+    (17, "Particle"),
+    (18, "Particles"),
+    (META_SERIALIZER_VILLAGER_DATA, "VillagerData"),
+    (META_SERIALIZER_OPTIONAL_UNSIGNED_INT, "OptionalUnsignedInt"),
+    (META_SERIALIZER_POSE, "Pose"),
+    (META_SERIALIZER_CAT_VARIANT, "CatVariant"),
+    (META_SERIALIZER_WOLF_VARIANT, "WolfVariant"),
+    (META_SERIALIZER_FROG_VARIANT, "FrogVariant"),
+    (25, "OptionalGlobalPos"),
+    (META_SERIALIZER_PAINTING_VARIANT, "PaintingVariant"),
+    (27, "SnifferState"),
+    (28, "ArmadilloState"),
+    (META_SERIALIZER_VECTOR3, "Vector3"),
+    (META_SERIALIZER_QUATERNION, "Quaternion"),
+];
+
+/// Whether `id` is a serializer protocol 767 registers. The serializer byte is
+/// derived from the payload, so the way a wrong id reaches a client is a
+/// hand-written row — which this refuses in tests and debug builds.
+fn meta_serializer_registered(id: u8) -> bool {
+    META_SERIALIZER_REGISTRATION
+        .iter()
+        .any(|&(row, _)| row == id)
+}
 
 /// The 1.21.1 class-tree index of every entity-data field this binary writes,
 /// named for the class that owns it (the rows of
@@ -366,6 +430,17 @@ fn encode_set_entity_data_checked(eid: i32, entries: &[MetaEntry]) -> Vec<u8> {
             .iter()
             .filter(|entry| !entry.is_known_field())
             .map(|entry| (entry.index, entry.value.serializer()))
+            .collect::<Vec<_>>()
+    );
+    debug_assert!(
+        entries
+            .iter()
+            .all(|entry| meta_serializer_registered(entry.value.serializer())),
+        "set_entity_data serializer is not in the 1.21.1 registration order: {:?}",
+        entries
+            .iter()
+            .map(|entry| entry.value.serializer())
+            .filter(|serializer| !meta_serializer_registered(*serializer))
             .collect::<Vec<_>>()
     );
     encode_set_entity_data(eid, entries)
@@ -9262,6 +9337,32 @@ fn reconfigure_acked() -> &'static Mutex<HashSet<i32>> {
     ACKED.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+/// `JigsawBlockEntity.JointType` ordinals and their wire spelling. The enum is
+/// `ROLLABLE("rollable") = 0`, `ALIGNED("aligned") = 1` in the pinned 1.21.1
+/// server jar (`dri$a.<clinit>`), and the packet's decoder answers `ALIGNED`
+/// for a name it cannot match.
+const JIGSAW_JOINT_ROLLABLE: &str = "rollable";
+const JIGSAW_JOINT_ALIGNED: u8 = 1;
+
+/// `StructureBlockEntity.MAX_OFFSET` and `MAX_SIZE` (`drx.a`/`drx.b` in the
+/// pinned 1.21.1 server jar, both 48). The packet's decode constructor clamps
+/// the offset into `-MAX_OFFSET..=MAX_OFFSET` and the size into
+/// `0..=MAX_SIZE` instead of refusing the packet, so the box a client sends
+/// outside those bounds is the boundary box vanilla applies.
+const STRUCTURE_BLOCK_MAX_OFFSET: i32 = 48;
+const STRUCTURE_BLOCK_MAX_SIZE: i32 = 48;
+
+/// `Mth.clamp(readByte(), -MAX_OFFSET, MAX_OFFSET)` for one offset axis.
+fn structure_offset_byte(b: u8) -> i32 {
+    i32::from(b as i8).clamp(-STRUCTURE_BLOCK_MAX_OFFSET, STRUCTURE_BLOCK_MAX_OFFSET)
+}
+
+/// `Mth.clamp(readByte(), 0, MAX_SIZE)` for one size axis: a negative byte is
+/// the empty box, not a refusal.
+fn structure_size_byte(b: u8) -> i32 {
+    i32::from(b as i8).clamp(0, STRUCTURE_BLOCK_MAX_SIZE)
+}
+
 /// Jigsaw-block edit metadata an OP+creative client committed, keyed by the
 /// edited block position like the command-block lane's records.
 struct JigsawBlockUpdate {
@@ -9535,17 +9636,27 @@ fn decode_seen_advancements(body: &[u8]) -> Option<(i64, Option<String>)> {
 /// `set_jigsaw_block` (C2S 0x33): position + the `JigsawBlockEntity` fields the
 /// editor round-trips — name/target/pool/final-state, `joint` enum and the two
 /// priority VarInts.
+///
+/// Vanilla `ServerboundSetJigsawBlockPacket`'s decode constructor reads, in
+/// order, `FriendlyByteBuf.readBlockPos`, three `readResourceLocation`
+/// (`readUtf(32767)` through `ResourceLocation.parse`, which throws on a
+/// malformed identifier), `readUtf(32767)` for `finalState`, `readUtf(32767)`
+/// mapped through `JointType.byName(...).orElse(JointType.ALIGNED)` — an
+/// unknown joint name is **not** refused, it decodes as `ALIGNED` — then two
+/// `readVarInt` priorities (`selectionPriority`, then `placementPriority`).
 fn decode_set_jigsaw_block(body: &[u8]) -> Option<((i32, i32, i32), JigsawBlockUpdate)> {
     let mut r = C2sReader::new(body);
     let pos = decode_block_pos(r.bytes(8)?)?;
-    let name = r.utf(32767)?;
-    let target = r.utf(32767)?;
-    let pool = r.utf(32767)?;
+    let name = decode_resource_location(&mut r)?;
+    let target = decode_resource_location(&mut r)?;
+    let pool = decode_resource_location(&mut r)?;
     let final_state = r.utf(32767)?;
+    // `JigsawBlockEntity.JointType`: `ROLLABLE` at ordinal 0 and `ALIGNED` at
+    // ordinal 1; `dri$a.a("...")` matches the `toString` name, so the wire
+    // spelling is lowercase and anything else falls to the `ALIGNED` default.
     let joint = match r.utf(32767)?.as_str() {
-        "rollable" => 0u8,
-        "aligned" => 1u8,
-        _ => return None,
+        JIGSAW_JOINT_ROLLABLE => 0u8,
+        _ => JIGSAW_JOINT_ALIGNED,
     };
     let selection_priority = r.varint()?;
     let placement_priority = r.varint()?;
@@ -9566,9 +9677,36 @@ fn decode_set_jigsaw_block(body: &[u8]) -> Option<((i32, i32, i32), JigsawBlockU
     ))
 }
 
+/// `FriendlyByteBuf.readResourceLocation` (`vw.q()`): `readUtf(32767)` followed
+/// by `ResourceLocation.parse`, which throws on an identifier the grammar
+/// rejects. The parse rules are the same ones `brigadier_wire` already carries,
+/// so a body carrying `"NOT A NAME"` fails closed here exactly where vanilla
+/// drops the connection.
+fn decode_resource_location(r: &mut C2sReader<'_>) -> Option<String> {
+    let raw = r.utf(32767)?;
+    if crate::brigadier_wire::ResourceLocation::parse(&raw).is_err() {
+        return None;
+    }
+    Some(raw)
+}
+
 /// `set_structure_block` (C2S 0x34): `UpdateType`, `StructureMode`, name, the
 /// `i8` offset/size box vanilla clamps to 48 cells, `Mirror`, `Rotation`,
 /// metadata, the integrity float, VarLong seed and the flags byte.
+///
+/// Vanilla `ServerboundSetStructureBlockPacket`'s decode constructor reads
+/// `readBlockPos`, `readEnum(UpdateType)`, `readEnum(StructureMode)`,
+/// `readUtf(32767)` for the name, three `readByte` through
+/// `Mth.clamp(b, -MAX_OFFSET, MAX_OFFSET)` (`StructureBlockEntity.MAX_OFFSET`
+/// is 48) for the offset, three `readByte` through `Mth.clamp(b, 0, MAX_SIZE)`
+/// (48) for the size, `readEnum(Mirror)`, `readEnum(Rotation)`, `readUtf(128)`
+/// for the metadata, `Mth.clamp(readFloat, 0.0F, 1.0F)` for the integrity,
+/// `readVarLong` for the seed and one raw byte of flags (`0x01`
+/// ignoreEntities, `0x02` showAir, `0x04` showBoundingBox). The two clamps are
+/// **accepting** not refusing: a byte outside the box is pulled into it, so a
+/// decoder that rejects the packet drops an edit vanilla applies. The enums are
+/// the opposite — `readEnum` indexes `values()`, so an out-of-range ordinal
+/// throws, which is the fail-closed arm kept here.
 fn decode_set_structure_block(body: &[u8]) -> Option<((i32, i32, i32), StructureBlockUpdate)> {
     let mut r = C2sReader::new(body);
     let pos = decode_block_pos(r.bytes(8)?)?;
@@ -9579,24 +9717,15 @@ fn decode_set_structure_block(body: &[u8]) -> Option<((i32, i32, i32), Structure
     }
     let name = r.utf(32767)?;
     let offset = (
-        r.byte()? as i8 as i32,
-        r.byte()? as i8 as i32,
-        r.byte()? as i8 as i32,
+        structure_offset_byte(r.byte()?),
+        structure_offset_byte(r.byte()?),
+        structure_offset_byte(r.byte()?),
     );
-    if [offset.0, offset.1, offset.2]
-        .iter()
-        .any(|v| !(-48..=48).contains(v))
-    {
-        return None;
-    }
     let size = (
-        r.byte()? as i8 as i32,
-        r.byte()? as i8 as i32,
-        r.byte()? as i8 as i32,
+        structure_size_byte(r.byte()?),
+        structure_size_byte(r.byte()?),
+        structure_size_byte(r.byte()?),
     );
-    if [size.0, size.1, size.2].iter().any(|v| !(0..=48).contains(v)) {
-        return None;
-    }
     let mirror = r.varint()?;
     let rotation = r.varint()?;
     if !(0..=2).contains(&mirror) || !(0..=3).contains(&rotation) {
@@ -9639,6 +9768,91 @@ fn decode_teleport_to_entity(body: &[u8]) -> Option<[u8; 16]> {
 fn sender_gamemaster_permitted(me: &Client) -> bool {
     client_permission_level(me) >= 2
         && *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1
+}
+
+/// `BuiltInRegistries.BLOCK_ENTITY_TYPE` names of the two blocks whose editor
+/// packets this section owns. The packet handlers ask the pinned
+/// `block_entity_facts` table which type the cell's state carries, because
+/// vanilla's gate is `level.getBlockEntity(pos) instanceof JigsawBlockEntity`
+/// (and `StructureBlockEntity` for the sibling arm) — an edit aimed at any
+/// other cell changes nothing.
+const JIGSAW_BLOCK_ENTITY_TYPE: &str = "minecraft:jigsaw";
+const STRUCTURE_BLOCK_ENTITY_TYPE: &str = "minecraft:structure_block";
+
+/// Whether the block at `(dim, x, y, z)` carries the block entity type `name`
+/// — vanilla's `instanceof` arm of `handleSetJigsawBlock` /
+/// `handleSetStructureBlock`.
+///
+/// The type comes from the `block_entity_facts` pack (`state_entry` is the
+/// same `BLOCK_ENTITY_TYPE` id `ClientboundLevelChunkPacketData` writes), not
+/// from a list of block names. A checkout without the generated pack can only
+/// read the registry name, and that answer is the state's own name rather than
+/// a silent "yes"; for both families the block name and the block entity type
+/// name are the same identifier.
+fn block_cell_carries_block_entity(dim: DimId, (x, y, z): BlockPos, name: &str) -> bool {
+    let state = block_at_dim(dim, x, y, z);
+    let Some(facts) = crate::block_registry::block_entity_facts() else {
+        let Some(reg) = breg() else {
+            return false;
+        };
+        let block = reg.canonical_state(state);
+        let block = block
+            .split_once('[')
+            .map_or(block.as_str(), |(block, _)| block);
+        return block == name;
+    };
+    matches!(
+        (facts.type_id_of(name), facts.state_entry(state)),
+        (Some(wanted), Some((cell, _))) if wanted == cell
+    )
+}
+
+/// `ServerGamePacketListenerImpl.handleSetJigsawBlock`: after the
+/// `canUseGameMasterBlocks` gate the handler writes the seven
+/// `JigsawBlockEntity` fields into the block entity at the packet's position,
+/// calls `setChanged()` and `level.sendBlockUpdated(pos, state, state, 3)`.
+///
+/// The `instanceof JigsawBlockEntity` arm is the type gate; the fields the
+/// packet carries are kept in [`jigsaw_block_updates`], which is the live
+/// record these two families have in this binary. The `SetBlock` notification
+/// is the block-update fanout vanilla's `sendBlockUpdated` performs — it is a
+/// state echo (the state did not change) that tells every viewer of the chunk
+/// the block entity was rewritten.
+fn apply_set_jigsaw_block(
+    dim: DimId,
+    pos: BlockPos,
+    update: JigsawBlockUpdate,
+) -> bool {
+    if !block_cell_carries_block_entity(dim, pos, JIGSAW_BLOCK_ENTITY_TYPE) {
+        return false;
+    }
+    jigsaw_block_updates()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((dim, pos.0, pos.1, pos.2), update);
+    let state = block_at_dim(dim, pos.0, pos.1, pos.2);
+    broadcast_block_update_dim(&client_snapshot(), dim, pos, state);
+    true
+}
+
+/// `ServerGamePacketListenerImpl.handleSetStructureBlock`: the same gate and
+/// notification shape as the jigsaw arm, over the `StructureBlockEntity`
+/// fields the packet carries.
+fn apply_set_structure_block(
+    dim: DimId,
+    pos: BlockPos,
+    update: StructureBlockUpdate,
+) -> bool {
+    if !block_cell_carries_block_entity(dim, pos, STRUCTURE_BLOCK_ENTITY_TYPE) {
+        return false;
+    }
+    structure_block_updates()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((dim, pos.0, pos.1, pos.2), update);
+    let state = block_at_dim(dim, pos.0, pos.1, pos.2);
+    broadcast_block_update_dim(&client_snapshot(), dim, pos, state);
+    true
 }
 
 /// `ClientboundTagQueryPacket` (S2C 0x6e): transaction VarInt + one anonymous
@@ -29886,7 +30100,10 @@ mod parity_58_c2s_tests {
         write_str(&mut eb4, &"t".repeat(EDIT_BOOK_MAX_TITLE_CHARS + 1));
         assert!(decode_edit_book(&eb4).is_none());
 
-        // set_structure_block: out-of-range enums/offsets refused.
+        // set_structure_block: an out-of-range enum ordinal is refused the way
+        // `readEnum` throws, and a truncated box never half-decodes. The
+        // offset/size bytes are *not* a refusal case — vanilla clamps them,
+        // pinned in `gamemaster_editor_packet_tests`.
         let mut sb = Vec::new();
         write_pos(&mut sb, 0, 0, 0);
         write_varint(&mut sb, 4); // action > 3
@@ -29897,10 +30114,15 @@ mod parity_58_c2s_tests {
         write_varint(&mut sb2, 0);
         write_str(&mut sb2, "n");
         sb2.extend_from_slice(&[0, 0, 0]);
-        sb2.extend_from_slice(&[49, 0, 0]); // size > 48
-        assert!(decode_set_structure_block(&sb2).is_none());
+        sb2.extend_from_slice(&[49, 0, 0]);
+        assert!(
+            decode_set_structure_block(&sb2).is_none(),
+            "the body stops before mirror/rotation/metadata/integrity/seed/flags"
+        );
 
-        // set_jigsaw_block: bad joint enum refused.
+        // set_jigsaw_block: an unknown joint name is not a refusal — vanilla
+        // decodes it as `JointType.ALIGNED` — but a malformed identifier is
+        // (`readResourceLocation` parses and throws).
         let mut jb = Vec::new();
         write_pos(&mut jb, 0, 0, 0);
         for s in ["a", "b", "c", "d"] {
@@ -29909,7 +30131,17 @@ mod parity_58_c2s_tests {
         write_str(&mut jb, "bogus");
         write_varint(&mut jb, 0);
         write_varint(&mut jb, 0);
-        assert!(decode_set_jigsaw_block(&jb).is_none());
+        let (_, bogus_joint) = decode_set_jigsaw_block(&jb).expect("unknown joint decodes");
+        assert_eq!(bogus_joint.joint, JIGSAW_JOINT_ALIGNED);
+        let mut jb2 = Vec::new();
+        write_pos(&mut jb2, 0, 0, 0);
+        for s in ["a", "b", "NOT A NAME", "d"] {
+            write_str(&mut jb2, s);
+        }
+        write_str(&mut jb2, "aligned");
+        write_varint(&mut jb2, 0);
+        write_varint(&mut jb2, 0);
+        assert!(decode_set_jigsaw_block(&jb2).is_none(), "pool is not a resource location");
 
         // chat_session_update: oversized key material refused.
         let mut cs = vec![0u8; 16 + 8];
@@ -32481,6 +32713,21 @@ mod entity_metadata_parity_tests {
             ("Float", META_SERIALIZER_FLOAT),
             ("OptionalBlockPos", META_SERIALIZER_OPTIONAL_BLOCK_POS),
             ("Pose", META_SERIALIZER_POSE),
+            ("OptionalComponent", META_SERIALIZER_OPTIONAL_COMPONENT),
+            ("String", META_SERIALIZER_STRING),
+            ("ItemStack", META_SERIALIZER_ITEM_STACK),
+            ("Boolean", META_SERIALIZER_BOOLEAN),
+            ("Rotations", META_SERIALIZER_ROTATIONS),
+            ("Direction", META_SERIALIZER_DIRECTION),
+            ("OptionalUuid", META_SERIALIZER_OPTIONAL_UUID),
+            ("VillagerData", META_SERIALIZER_VILLAGER_DATA),
+            ("OptionalUnsignedInt", META_SERIALIZER_OPTIONAL_UNSIGNED_INT),
+            ("CatVariant", META_SERIALIZER_CAT_VARIANT),
+            ("WolfVariant", META_SERIALIZER_WOLF_VARIANT),
+            ("FrogVariant", META_SERIALIZER_FROG_VARIANT),
+            ("PaintingVariant", META_SERIALIZER_PAINTING_VARIANT),
+            ("Vector3", META_SERIALIZER_VECTOR3),
+            ("Quaternion", META_SERIALIZER_QUATERNION),
         ] {
             assert_eq!(canonical_serializer(variant), Some(id), "{variant}");
         }
@@ -32499,6 +32746,138 @@ mod entity_metadata_parity_tests {
                 Some(index),
                 "meta_index::{module}::{name}"
             );
+        }
+    }
+
+    /// The registration table is the id set the encoder refuses to step out of.
+    /// Ids are append-only in vanilla, so the order is `0..=30` with no holes
+    /// and no id past `quaternion`; `vector3` and `quaternion` are the two rows
+    /// this binary has no producer for, and they still have to be named here so
+    /// a display-entity spawn cannot invent 31 or 32.
+    #[test]
+    fn serializer_registration_is_the_canonical_zero_to_thirty_order() {
+        let ids: Vec<u8> = META_SERIALIZER_REGISTRATION
+            .iter()
+            .map(|&(id, _)| id)
+            .collect();
+        assert_eq!(ids, (0..=30u8).collect::<Vec<_>>());
+        for &(id, name) in META_SERIALIZER_REGISTRATION {
+            assert_eq!(canonical_serializer(name), Some(id), "{name}");
+            assert!(meta_serializer_registered(id), "{name} at {id}");
+        }
+        assert_eq!(META_SERIALIZER_VECTOR3, 29);
+        assert_eq!(META_SERIALIZER_QUATERNION, 30);
+        assert!(
+            !meta_serializer_registered(31),
+            "1.21.1 registers 31 serializers (0..=30)"
+        );
+    }
+
+    /// Every payload this binary can build, written out and compared with the
+    /// layout its serializer owns: the id is derived from the value, so a
+    /// variant mapped to the wrong serializer would put a readable payload
+    /// under a layout the client parses differently. The expected bytes are
+    /// written from the 1.21.1 codec (`ByteBufCodecs`/`BlockPos`/holder
+    /// reference kinds), not from `MetaValue::encode`'s output.
+    #[test]
+    fn every_meta_value_writes_its_serializer_id_and_payload_layout() {
+        let mut packed_pos = Vec::new();
+        write_pos(&mut packed_pos, 1, 2, 3);
+        let mut some_pos = vec![1];
+        some_pos.extend_from_slice(&packed_pos);
+
+        let mut varint_300 = Vec::new();
+        write_varint(&mut varint_300, 300);
+        let mut varint_8 = Vec::new();
+        write_varint(&mut varint_8, 8);
+        let mut string_brown = Vec::new();
+        write_str(&mut string_brown, "brown");
+        let mut villager = Vec::new();
+        for field in [1i64, 2, 3] {
+            write_varint(&mut villager, field);
+        }
+        let mut cat_id = Vec::new();
+        write_varint(&mut cat_id, 4);
+        let mut holder_id = Vec::new();
+        write_varint(&mut holder_id, 5);
+        let mut some_uuid = vec![1];
+        some_uuid.extend_from_slice(&[0xabu8; 16]);
+
+        let cases: Vec<(MetaValue, &str, Vec<u8>)> = vec![
+            (MetaValue::Byte(0x2a), "Byte", vec![0x2a]),
+            (MetaValue::Int(300), "Int", varint_300),
+            (MetaValue::Float(13.5), "Float", 13.5f32.to_be_bytes().to_vec()),
+            (
+                MetaValue::OptionalBlockPos(Some((1, 2, 3))),
+                "OptionalBlockPos",
+                some_pos,
+            ),
+            (MetaValue::OptionalBlockPos(None), "OptionalBlockPos", vec![0]),
+            (MetaValue::Pose(POSE_SLEEPING), "Pose", vec![2]),
+            (
+                MetaValue::OptionalComponent(Some(vec![0x08, 0x00])),
+                "OptionalComponent",
+                vec![1, 0x08, 0x00],
+            ),
+            (
+                MetaValue::OptionalComponent(None),
+                "OptionalComponent",
+                vec![0],
+            ),
+            (MetaValue::String("brown".into()), "String", string_brown),
+            (MetaValue::ItemStack(vec![0x01, 0x02]), "ItemStack", vec![1, 2]),
+            (MetaValue::Boolean(true), "Boolean", vec![1]),
+            (
+                MetaValue::Rotations([1.0, 2.0, 3.0]),
+                "Rotations",
+                [
+                    1.0f32.to_be_bytes(),
+                    2.0f32.to_be_bytes(),
+                    3.0f32.to_be_bytes(),
+                ]
+                .concat(),
+            ),
+            (MetaValue::Direction(3), "Direction", vec![3]),
+            (
+                MetaValue::OptionalUuid(Some([0xabu8; 16])),
+                "OptionalUuid",
+                some_uuid,
+            ),
+            (MetaValue::OptionalUuid(None), "OptionalUuid", vec![0]),
+            (
+                MetaValue::VillagerData {
+                    kind: 1,
+                    profession: 2,
+                    level: 3,
+                },
+                "VillagerData",
+                villager,
+            ),
+            (
+                MetaValue::OptionalUnsignedInt(Some(7)),
+                "OptionalUnsignedInt",
+                varint_8,
+            ),
+            (
+                MetaValue::OptionalUnsignedInt(None),
+                "OptionalUnsignedInt",
+                vec![0],
+            ),
+            (MetaValue::CatVariant(4), "CatVariant", cat_id),
+            (MetaValue::FrogVariant(4), "FrogVariant", vec![4]),
+            // `ByteBufCodecs.holder` reference kind: registry id + 1.
+            (MetaValue::WolfVariant(4), "WolfVariant", holder_id.clone()),
+            (
+                MetaValue::PaintingVariant(4),
+                "PaintingVariant",
+                holder_id,
+            ),
+        ];
+        for (value, name, payload) in cases {
+            assert_eq!(canonical_serializer(name), Some(value.serializer()), "{name}");
+            let mut encoded = Vec::new();
+            value.encode(&mut encoded);
+            assert_eq!(encoded, payload, "{name} payload");
         }
     }
 
@@ -34325,5 +34704,463 @@ mod vp2_item_use_entity_component_tests {
         me.inv.lock().unwrap_or_else(|e| e.into_inner()).clear();
         clear_mob_persistence_state(released.eid);
         remove_live_mob(released.eid);
+    }
+}
+
+// ---------------- gamemaster block-editor packets (C2S 0x33 / 0x34) --------
+//
+// `ServerboundSetJigsawBlockPacket` and `ServerboundSetStructureBlockPacket`
+// are the two block-editor writes a creative operator makes. Every expectation
+// below comes from the pinned 1.21.1 server jar: the packet decode constructors
+// (`ahz`, `aia`) for the wire order and the clamps, and
+// `ServerGamePacketListenerImpl` (`aru`) method 1546 / 1771 for the gate, the
+// `instanceof` arm and the `sendBlockUpdated(pos, state, state, 3)` fanout.
+
+#[cfg(all(test, megu_vanilla_data))]
+mod gamemaster_editor_packet_tests {
+    use super::*;
+    use std::io::Read;
+
+    /// Two far cells over generated air, sixteen blocks apart so the jigsaw and
+    /// structure fixtures never share a chunk.
+    const JIGSAW_CELL: BlockPos = (30_400, 80, 30_400);
+    const STRUCTURE_CELL: BlockPos = (30_400, 80, 30_416);
+
+    /// The process globals these tests replace, put back on drop so a failure
+    /// cannot leak an operator or an edit record into the next test.
+    struct EditorWorld {
+        clients: Vec<Arc<Client>>,
+        ops: OpsRegistry,
+        jigsaw: HashMap<DimBlockPos, JigsawBlockUpdate>,
+        structure: HashMap<DimBlockPos, StructureBlockUpdate>,
+    }
+
+    impl EditorWorld {
+        fn take() -> Self {
+            let ops = ops_registry().lock().unwrap_or_else(|e| e.into_inner()).clone();
+            Self {
+                clients: std::mem::take(
+                    &mut *clients().lock().unwrap_or_else(|e| e.into_inner()),
+                ),
+                ops,
+                jigsaw: std::mem::take(
+                    &mut *jigsaw_block_updates().lock().unwrap_or_else(|e| e.into_inner()),
+                ),
+                structure: std::mem::take(
+                    &mut *structure_block_updates()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()),
+                ),
+            }
+        }
+    }
+
+    impl Drop for EditorWorld {
+        fn drop(&mut self) {
+            *clients().lock().unwrap_or_else(|e| e.into_inner()) =
+                std::mem::take(&mut self.clients);
+            *ops_registry().lock().unwrap_or_else(|e| e.into_inner()) = self.ops.clone();
+            *jigsaw_block_updates().lock().unwrap_or_else(|e| e.into_inner()) =
+                std::mem::take(&mut self.jigsaw);
+            *structure_block_updates()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.structure);
+        }
+    }
+
+    fn block_state(name: &str) -> u32 {
+        let state = breg().map_or(0, |reg| reg.state_of(name, None));
+        let state = if state != 0 {
+            state
+        } else {
+            name_to_state(name).unwrap_or(0)
+        };
+        assert_ne!(state, 0, "{name} must be in the block registry");
+        state
+    }
+
+    /// One player standing on `cell`, with that cell's chunk loaded and a peer
+    /// socket the notify frames can be drained from.
+    fn editor_player(
+        name: &str,
+        eid: i32,
+        gamemode: u8,
+        operator: bool,
+        cell: BlockPos,
+    ) -> (Arc<Client>, std::net::TcpStream) {
+        let (mut client, peer) = crate::effect_tests::client_pair();
+        client.eid = eid;
+        client.name = name.to_string();
+        client.uuid = [0x60u8; 16];
+        *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = gamemode;
+        *client.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Overworld;
+        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (
+            f64::from(cell.0) + 0.5,
+            f64::from(cell.1),
+            f64::from(cell.2) + 0.5,
+            0.0,
+            0.0,
+            true,
+        );
+        client
+            .chunks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((cell.0 >> 4, cell.2 >> 4));
+        if operator {
+            ops_registry()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set(name, 4, false);
+        }
+        let me = Arc::new(client);
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::clone(&me));
+        (me, peer)
+    }
+
+    /// Every frame the server wrote to the peer so far.
+    fn drain_frames(peer: &mut std::net::TcpStream) -> Vec<(i64, Vec<u8>)> {
+        peer.set_read_timeout(Some(Duration::from_millis(50))).ok();
+        let mut pending = Vec::new();
+        let mut buf = [0u8; 8192];
+        while let Ok(n) = peer.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            pending.extend_from_slice(&buf[..n]);
+        }
+        let mut out = Vec::new();
+        let mut s = &pending[..];
+        while !s.is_empty() {
+            let Some(len) = read_varint(&mut s) else { break };
+            let Ok(len) = usize::try_from(len) else { break };
+            if s.len() < len {
+                break;
+            }
+            let mut frame = &s[..len];
+            s = &s[len..];
+            if let Some(id) = read_varint(&mut frame) {
+                out.push((id, frame.to_vec()));
+            }
+        }
+        out
+    }
+
+    /// The body `ServerboundSetJigsawBlockPacket::new(FriendlyByteBuf)` reads:
+    /// packed position, `name`, `target`, `pool`, `finalState`, `joint`, then
+    /// `selectionPriority` and `placementPriority`.
+    fn jigsaw_body(
+        pos: BlockPos,
+        name: &str,
+        target: &str,
+        pool: &str,
+        final_state: &str,
+        joint: &str,
+        selection_priority: i64,
+        placement_priority: i64,
+    ) -> Vec<u8> {
+        let mut body = Vec::new();
+        write_pos(&mut body, pos.0, pos.1, pos.2);
+        for text in [name, target, pool, final_state, joint] {
+            write_str(&mut body, text);
+        }
+        write_varint(&mut body, selection_priority);
+        write_varint(&mut body, placement_priority);
+        body
+    }
+
+    /// The body `ServerboundSetStructureBlockPacket::new(FriendlyByteBuf)`
+    /// reads: position, `UpdateType`, `StructureMode`, name, the three offset
+    /// bytes, the three size bytes, `Mirror`, `Rotation`, metadata, integrity,
+    /// seed and the flags byte.
+    fn structure_body(
+        pos: BlockPos,
+        action: i64,
+        mode: i64,
+        name: &str,
+        offset: [i8; 3],
+        size: [i8; 3],
+        mirror: i64,
+        rotation: i64,
+        data: &str,
+        integrity: f32,
+        seed: i64,
+        flags: u8,
+    ) -> Vec<u8> {
+        let mut body = Vec::new();
+        write_pos(&mut body, pos.0, pos.1, pos.2);
+        write_varint(&mut body, action);
+        write_varint(&mut body, mode);
+        write_str(&mut body, name);
+        for byte in offset {
+            body.push(byte as u8);
+        }
+        for byte in size {
+            body.push(byte as u8);
+        }
+        write_varint(&mut body, mirror);
+        write_varint(&mut body, rotation);
+        write_str(&mut body, data);
+        body.extend_from_slice(&integrity.to_be_bytes());
+        // `writeVarLong`: the seed is a signed 64-bit code, not a VarInt.
+        megu_core::varint::write_varlong_i64(seed, &mut body);
+        body.push(flags);
+        body
+    }
+
+    /// `handleSetJigsawBlock`: an operator in creative writes the seven
+    /// `JigsawBlockEntity` fields into the block entity at the packet position,
+    /// and the chunk's viewers get the `sendBlockUpdated(pos, state, state, 3)`
+    /// echo.
+    #[test]
+    fn jigsaw_edit_lands_on_the_block_entity_and_notifies_the_chunk() {
+        crate::test_support::require_vanilla_data();
+        let _guard = world_guard();
+        let _world = EditorWorld::take();
+        let previous = block_at_dim(DimId::Overworld, JIGSAW_CELL.0, JIGSAW_CELL.1, JIGSAW_CELL.2);
+        set_block(
+            JIGSAW_CELL.0,
+            JIGSAW_CELL.1,
+            JIGSAW_CELL.2,
+            block_state("jigsaw"),
+        );
+        let (me, mut peer) = editor_player("VP6JigsawOp", 42660, 1, true, JIGSAW_CELL);
+        assert!(
+            sender_gamemaster_permitted(&me),
+            "OP>=2 plus creative is canUseGameMasterBlocks"
+        );
+
+        let body = jigsaw_body(
+            JIGSAW_CELL,
+            "minecraft:village/plains/houses",
+            "minecraft:bottom",
+            "minecraft:village/plains/houses",
+            "minecraft:oak_planks",
+            "rollable",
+            3,
+            9,
+        );
+        let (pos, update) = decode_set_jigsaw_block(&body).expect("packet decodes");
+        assert_eq!(pos, JIGSAW_CELL);
+        assert!(apply_set_jigsaw_block(DimId::Overworld, pos, update));
+
+        let record = jigsaw_block_updates()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(DimId::Overworld, pos.0, pos.1, pos.2))
+            .cloned()
+            .expect("the edit is the cell's live block-entity state");
+        assert_eq!(record.name, "minecraft:village/plains/houses");
+        assert_eq!(record.target, "minecraft:bottom");
+        assert_eq!(record.pool, "minecraft:village/plains/houses");
+        assert_eq!(record.final_state, "minecraft:oak_planks");
+        assert_eq!(record.joint, 0, "rollable is JointType ordinal 0");
+        assert_eq!(record.selection_priority, 3);
+        assert_eq!(record.placement_priority, 9);
+
+        let frames = drain_frames(&mut peer);
+        let echoes: Vec<Vec<u8>> = frames
+            .into_iter()
+            .filter(|entry| entry.0 == 0x09)
+            .map(|(_, body)| body)
+            .collect();
+        assert_eq!(echoes.len(), 1, "one block-update echo");
+        let mut frame = &echoes[0][..];
+        assert_eq!(
+            decode_block_pos(frame),
+            Some(JIGSAW_CELL),
+            "the echo names the edited cell"
+        );
+        frame = &frame[8..];
+        assert_eq!(
+            read_varint(&mut frame),
+            Some(i64::from(block_at_dim(
+                DimId::Overworld,
+                JIGSAW_CELL.0,
+                JIGSAW_CELL.1,
+                JIGSAW_CELL.2
+            ))),
+            "sendBlockUpdated echoes the cell's state"
+        );
+
+        set_block(
+            JIGSAW_CELL.0,
+            JIGSAW_CELL.1,
+            JIGSAW_CELL.2,
+            previous,
+        );
+    }
+
+    /// `handleSetStructureBlock`: the same gate and echo over the
+    /// `StructureBlockEntity` fields, with the decode-side bounds vanilla
+    /// applies — an offset past `±MAX_OFFSET`, a size past `MAX_SIZE` or an
+    /// integrity past `1.0` is pulled into range, never refused.
+    #[test]
+    fn structure_edit_clamps_the_box_and_lands_on_the_block_entity() {
+        crate::test_support::require_vanilla_data();
+        let _guard = world_guard();
+        let _world = EditorWorld::take();
+        let previous = block_at_dim(
+            DimId::Overworld,
+            STRUCTURE_CELL.0,
+            STRUCTURE_CELL.1,
+            STRUCTURE_CELL.2,
+        );
+        set_block(
+            STRUCTURE_CELL.0,
+            STRUCTURE_CELL.1,
+            STRUCTURE_CELL.2,
+            block_state("structure_block"),
+        );
+        let (me, mut peer) = editor_player("VP6StructureOp", 42661, 1, true, STRUCTURE_CELL);
+        assert!(sender_gamemaster_permitted(&me));
+
+        let body = structure_body(
+            STRUCTURE_CELL,
+            1, // SaveArea
+            0, // Save
+            "megu:probe",
+            [100, -100, 7],
+            [100, -1, 5],
+            1, // FrontBack
+            2, // Clockwise180
+            "author=megu",
+            2.5,
+            -7,
+            0x07,
+        );
+        let (pos, update) = decode_set_structure_block(&body).expect("packet decodes");
+        assert_eq!(pos, STRUCTURE_CELL);
+        assert_eq!(
+            update.offset, (48, -48, 7),
+            "Mth.clamp(byte, -MAX_OFFSET, MAX_OFFSET)"
+        );
+        assert_eq!(update.size, (48, 0, 5), "Mth.clamp(byte, 0, MAX_SIZE)");
+        assert_eq!(update.integrity, 1.0, "Mth.clamp(float, 0.0, 1.0)");
+        assert_eq!(update.seed, -7, "signed VarLong");
+        assert_eq!((update.action, update.mode), (1, 0));
+        assert_eq!(update.flags, 0x07);
+        assert!(apply_set_structure_block(DimId::Overworld, pos, update));
+
+        let record = structure_block_updates()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(DimId::Overworld, pos.0, pos.1, pos.2))
+            .cloned()
+            .expect("the edit is the cell's live block-entity state");
+        assert_eq!(record.offset, (48, -48, 7));
+        assert_eq!(record.size, (48, 0, 5));
+        assert_eq!(record.name, "megu:probe");
+        assert_eq!(record.data, "author=megu");
+        assert_eq!((record.mirror, record.rotation), (1, 2));
+        assert!((record.integrity - 1.0).abs() < f32::EPSILON);
+        assert_eq!(record.seed, -7);
+
+        let frames = drain_frames(&mut peer);
+        assert_eq!(
+            frames.iter().filter(|entry| entry.0 == 0x09).count(),
+            1,
+            "one block-update echo"
+        );
+
+        set_block(
+            STRUCTURE_CELL.0,
+            STRUCTURE_CELL.1,
+            STRUCTURE_CELL.2,
+            previous,
+        );
+    }
+
+    /// The `instanceof` arm: the same packet aimed at a cell whose block entity
+    /// is not the one the packet edits changes nothing and notifies nobody.
+    #[test]
+    fn editor_edits_are_refused_on_a_cell_without_that_block_entity() {
+        crate::test_support::require_vanilla_data();
+        let _guard = world_guard();
+        let _world = EditorWorld::take();
+        let stone = block_state("stone");
+        for cell in [JIGSAW_CELL, STRUCTURE_CELL] {
+            set_block(cell.0, cell.1, cell.2, stone);
+        }
+        // A creative operator: the only thing that refuses these edits is the
+        // block-entity type of the cell.
+        let (me, mut peer) = editor_player("VP6RefusedOp", 42662, 1, true, JIGSAW_CELL);
+        assert!(sender_gamemaster_permitted(&me));
+
+        let jigsaw = jigsaw_body(
+            JIGSAW_CELL,
+            "minecraft:empty",
+            "minecraft:bottom",
+            "minecraft:empty",
+            "minecraft:air",
+            "aligned",
+            0,
+            0,
+        );
+        let (pos, update) = decode_set_jigsaw_block(&jigsaw).expect("decodes");
+        assert!(
+            !apply_set_jigsaw_block(DimId::Overworld, pos, update),
+            "stone carries no JigsawBlockEntity"
+        );
+        let structure = structure_body(
+            STRUCTURE_CELL,
+            0,
+            0,
+            "megu:probe",
+            [0, 0, 0],
+            [1, 1, 1],
+            0,
+            0,
+            "",
+            1.0,
+            0,
+            0,
+        );
+        let (pos, update) = decode_set_structure_block(&structure).expect("decodes");
+        assert!(
+            !apply_set_structure_block(DimId::Overworld, pos, update),
+            "stone carries no StructureBlockEntity"
+        );
+        assert!(jigsaw_block_updates()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty());
+        assert!(structure_block_updates()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty());
+        assert!(
+            drain_frames(&mut peer).iter().all(|entry| entry.0 != 0x09),
+            "a refused edit notifies nobody"
+        );
+    }
+
+    /// `Player.canUseGameMasterBlocks` is `hasPermissions(2) &&
+    /// gameMode.isCreative()`: neither half alone opens the editor.
+    #[test]
+    fn editor_edits_require_an_operator_in_creative() {
+        crate::test_support::require_vanilla_data();
+        let _guard = world_guard();
+        let _world = EditorWorld::take();
+        let (plain, _peer) = editor_player("VP6Plain", 42663, 1, false, JIGSAW_CELL);
+        assert!(
+            !sender_gamemaster_permitted(&plain),
+            "creative without OP>=2 is refused"
+        );
+        let (survival, _peer) = editor_player("VP6SurvivalOp", 42664, 0, true, JIGSAW_CELL);
+        assert!(
+            !sender_gamemaster_permitted(&survival),
+            "an operator in survival is refused"
+        );
+        let (editor, _peer) = editor_player("VP6CreativeOp", 42665, 1, true, JIGSAW_CELL);
+        assert!(sender_gamemaster_permitted(&editor));
+        let (spectator, _peer) = editor_player("VP6SpectatorOp", 42666, 3, true, JIGSAW_CELL);
+        assert!(
+            !sender_gamemaster_permitted(&spectator),
+            "creative-only: spectator is gamemode 3"
+        );
     }
 }

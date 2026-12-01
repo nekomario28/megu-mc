@@ -151,15 +151,13 @@ fn play_c2s_set_command_minecart(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> Pl
 
 fn play_c2s_set_jigsaw_block(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacketControl {
     let me = Arc::clone(cx.me);
-    // set_jigsaw_block: OP>=2 + creative; the edit metadata is
-    // recorded against the block position.
+    // set_jigsaw_block: OP>=2 + creative, then vanilla's
+    // `instanceof JigsawBlockEntity` arm decides whether the edit
+    // lands; the apply writes the fields and notifies the chunk.
     if let Some((pos, update)) = decode_set_jigsaw_block(b) {
         if sender_gamemaster_permitted(&me) {
             let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
-            jigsaw_block_updates()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert((dim, pos.0, pos.1, pos.2), update);
+            apply_set_jigsaw_block(dim, pos, update);
         }
     }
     PlayPacketControl::Handled
@@ -167,15 +165,12 @@ fn play_c2s_set_jigsaw_block(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPa
 
 fn play_c2s_set_structure_block(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacketControl {
     let me = Arc::clone(cx.me);
-    // set_structure_block: OP>=2 + creative; same recorded-edit
-    // contract as the jigsaw arm.
+    // set_structure_block: OP>=2 + creative; same gate and
+    // recorded-edit contract as the jigsaw arm.
     if let Some((pos, update)) = decode_set_structure_block(b) {
         if sender_gamemaster_permitted(&me) {
             let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
-            structure_block_updates()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert((dim, pos.0, pos.1, pos.2), update);
+            apply_set_structure_block(dim, pos, update);
         }
     }
     PlayPacketControl::Handled
