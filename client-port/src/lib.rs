@@ -34,6 +34,7 @@ pub mod inflate;
 pub mod hiz_culler;
 mod lod;
 mod mesh;
+pub mod media_canvas_cache;
 pub mod mesher;
 pub mod model_baker;
 mod packed;
