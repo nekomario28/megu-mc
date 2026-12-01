@@ -5878,8 +5878,8 @@ fn resolve_cf(
 
 /// Best-effort reason a `configured_feature` body refused to parse: an absent
 /// `type` is a missing-field failure, anything else that reaches this point is
-/// a body `p_cf` rejected (an unimplemented type resolves to `Cf::Unknown`,
-/// never `None`).
+/// a body `p_cf` rejected. An unported `type` is not a `None` here: it keeps
+/// its `Cf::Unknown` slot and is reported by [`load_cf_entry`] itself.
 fn cf_fail_reason(j: &J) -> String {
     match jstr(j, "type") {
         Some(ty) => format!("malformed configured_feature body (type {ty:?})"),
@@ -5889,7 +5889,9 @@ fn cf_fail_reason(j: &J) -> String {
 
 /// Parse one `configured_feature` file into `reg`. A failure is recorded in
 /// `rep` (one stderr line, queryable after the load) and returned so a strict
-/// load can refuse instead of dropping the entry.
+/// load can refuse instead of dropping the entry. The one failure that keeps its
+/// entry is an unported `type`: it is recorded and returned, and its `Cf::Unknown`
+/// slot stays in the registry so a lenient load still has the index.
 fn load_cf_entry(
     reg: &mut FReg,
     name: &str,
@@ -5901,10 +5903,27 @@ fn load_cf_entry(
     };
     match p_cf(&j) {
         Some(cf) => {
+            // A `type` this port does not implement is the one failure that stays in the
+            // registry: vanilla fails the `configured_feature` registry decode for an
+            // unregistered type, so a load that keeps going past it has to say so. The entry
+            // keeps its `Cf::Unknown` slot (executed as an empty body), and only a strict load
+            // turns the record into a refusal — the same split `load_carver_entry` makes, except
+            // there the carver never enters the registry.
+            let unsupported = match &cf {
+                Cf::Unknown(kind) => Some(kind.clone()),
+                _ => None,
+            };
             let idx = reg.cfg_vec.len();
             reg.cfg_vec.push(cf);
             reg.cfg.insert(name.to_string(), idx);
-            Ok(())
+            match unsupported {
+                Some(kind) => Err(rep.fail(
+                    "configured_feature",
+                    name,
+                    format!("unsupported feature type: {kind}"),
+                )),
+                None => Ok(()),
+            }
         }
         None => {
             if env_flag!("CF_UNPARSED") {
@@ -9663,11 +9682,163 @@ struct CarverDef {
     // CanyonCarverConfiguration
     rotation: FProv,
     canyon: Option<CanyonShape>,
+    /// `CarverDebugSettings`: `debug_mode` and the four states it substitutes. Off for every
+    /// vanilla 1.21.1 carver, so the normal carve resolves nothing.
+    debug: CarverDebug,
     /// Flat bitmap of the state ids the `#replaceable` tag accepts. Resolved once, lazily,
     /// from `breg()` on the first carve that reaches this carver: asking `in_tag` for every
     /// candidate cell was one of the carver hot loop's costs. `OnceLock` keeps `creg()`
     /// independent of `breg()`'s initialisation order.
     replaceable_bits: std::sync::OnceLock<Box<[u64]>>,
+}
+
+/// `CarverDebugSettings` (`eay`) as one configured carver carries it.
+///
+/// The four state bodies stay as the parsed `{"Name","Properties"}` JSON and resolve on the
+/// first debug carve, so `creg()` still never initialises `breg()` — the same reason
+/// [`CarverDef::replaceable_bits`] is lazy.
+struct CarverDebug {
+    /// `debug_mode` (`eay.a()`), the one predicate behind all three of vanilla's uses: the
+    /// carving-mask bypass, the replaceable bypass and the state substitution.
+    mode: bool,
+    /// `air_state`, `water_state`, `lava_state`, `barrier_state`, in the codec's order.
+    bodies: [Option<J>; 4],
+    /// The four ids plus the three vanilla states `mapDebugState` compares against.
+    ids: std::sync::OnceLock<DebugIds>,
+}
+
+impl CarverDebug {
+    /// `CarverDebugSettings.DEFAULT`: `debug_mode` absent, which is every vanilla carver.
+    fn off() -> Self {
+        Self {
+            mode: false,
+            bodies: [None, None, None, None],
+            ids: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Parse a carver `config.debug_settings` object (`None`: the key is absent and the codec's
+    /// default applies). A `debug_settings` that is not an object fails the carver, as the
+    /// codec does.
+    fn parse(j: Option<&J>) -> Option<Self> {
+        let Some(j) = j else {
+            return Some(Self::off());
+        };
+        if !matches!(j, J::Obj(_)) {
+            return None;
+        }
+        Some(Self {
+            mode: jbool(j, "debug_mode", false),
+            bodies: [
+                js(j, "air_state").cloned(),
+                js(j, "water_state").cloned(),
+                js(j, "lava_state").cloned(),
+                js(j, "barrier_state").cloned(),
+            ],
+            ids: std::sync::OnceLock::new(),
+        })
+    }
+
+    /// `WorldCarver#isDebug(config)`: the carving-mask bypass and the replaceable bypass need
+    /// only the flag, so they never pay for the four state lookups.
+    #[inline]
+    fn on(&self) -> bool {
+        self.mode
+    }
+
+    /// The resolved substitutions, or `None` when the flag is off.
+    fn states(&self) -> Option<&DebugIds> {
+        if !self.mode {
+            return None;
+        }
+        Some(self.ids.get_or_init(|| DebugIds::resolve(&self.bodies)))
+    }
+}
+
+/// The state ids one `debug_mode` carver substitutes.
+#[derive(Clone, Copy)]
+struct DebugIds {
+    /// `air_state`, `water_state` (already `waterlogged=true`), `lava_state`, `barrier_state`.
+    states: [u32; 4],
+    /// `Blocks.AIR`, `Blocks.WATER`, `Blocks.LAVA`: the three branches `mapDebugState` tests.
+    compares: [u32; 3],
+}
+
+impl DebugIds {
+    const AIR: usize = 0;
+    const WATER: usize = 1;
+    const LAVA: usize = 2;
+    const BARRIER: usize = 3;
+
+    fn resolve(bodies: &[Option<J>; 4]) -> Self {
+        let Some(br) = breg() else {
+            return Self {
+                states: [0; 4],
+                compares: [0; 3],
+            };
+        };
+        // All four `optionalFieldOf` fallbacks in `CarverDebugSettings.CODEC` read the *same*
+        // default: `eay.<clinit>`, where `DEFAULT = new CarverDebugSettings(false,
+        // Blocks.gz, Blocks.pL, Blocks.ej, Blocks.aQ)` (`ACACIA_BUTTON`, `CANDLE`,
+        // `ORANGE_STAINED_GLASS`, `GLASS`), and every one of the four codec entries loads
+        // `Field a` + `b()` (= `DEFAULT.airState()`), so an omitted state is the *air* state, not
+        // the state its own key names. `DEFAULT.airState()` is `Blocks.gz` = `ACACIA_BUTTON`
+        // (`server.txt`); `tools/bytecode_probe.sh net.minecraft.world.level.levelgen.carver.CarverDebugSettings`
+        // reproduces both.
+        //
+        // DEBT (AGENTS.md exception): this one literal is the carver codec's own default, and no
+        // pinned artifact carries it — there is no `CarverDebugSettings` row in `assets/` or in a
+        // `tools/*_oracle.py` output. The missing piece is an extractor that emits
+        // `DEFAULT.airState()` (or the whole `DEFAULT` record) beside the other pinned worldgen
+        // facts; until it exists this name is typed in here. It is unreachable for vanilla (no
+        // pack sets `debug_mode`, so nothing resolves) and only a `debug_mode: true` datapack that
+        // also omits a state can observe it.
+        let default = br.state_of("minecraft:acacia_button", None);
+        let mut states = [0u32; 4];
+        for (slot, body) in states.iter_mut().zip(bodies.iter()) {
+            *slot = match body {
+                Some(j) => bs_state(j).unwrap_or(0),
+                None => default,
+            };
+        }
+        // `mapDebugState` turns a water cell into the configured `water_state` and, when that
+        // state carries the property, sets `WATERLOGGED=true` on it.
+        if br.get_prop(states[Self::WATER], "waterlogged").is_some() {
+            states[Self::WATER] = br.with_prop(states[Self::WATER], "waterlogged", "true");
+        }
+        Self {
+            states,
+            compares: [
+                br.state_of("minecraft:air", None),
+                br.state_of("minecraft:water", None),
+                br.state_of("minecraft:lava", None),
+            ],
+        }
+    }
+
+    /// `WorldCarver#mapDebugState` (`ebe.b(Leax;Ldtc;)`): the carve state is compared by *block*
+    /// (`state.is(...)`), so every state of water/lava takes its branch.
+    fn map(&self, br: &BReg, st: u32) -> u32 {
+        let Some(at) = br.block_id_of(st) else {
+            return st;
+        };
+        if at == br.block_id_of(self.compares[0]).unwrap_or(-1) {
+            self.states[Self::AIR]
+        } else if at == br.block_id_of(self.compares[1]).unwrap_or(-1) {
+            self.states[Self::WATER]
+        } else if at == br.block_id_of(self.compares[2]).unwrap_or(-1) {
+            self.states[Self::LAVA]
+        } else {
+            st
+        }
+    }
+
+    /// `config.debugSettings().barrierState()`: what `getCarveState` writes where the aquifer
+    /// has no substance, instead of refusing the cell.
+    #[inline]
+    fn barrier(&self) -> u32 {
+        self.states[Self::BARRIER]
+    }
 }
 
 /// One carver name in a biome's list, resolved to its index in [`CarverReg::defs`]. The index is
@@ -9920,6 +10091,7 @@ fn p_carver(j: &J) -> Option<CarverDef> {
         vert: fprov(cfg, "vertical_radius_multiplier"),
         canyon,
         rotation: fprov(cfg, "vertical_rotation"),
+        debug: CarverDebug::parse(js(cfg, "debug_settings"))?,
         replaceable_bits: std::sync::OnceLock::new(),
     })
 }
@@ -10055,6 +10227,30 @@ fn replaceable_bits<'a>(c: &'a CarverDef, br: &BReg) -> &'a [u64] {
         }
         bits.into_boxed_slice()
     })
+}
+
+/// The block a state belongs to, or `-1` when the registry does not know the state.
+///
+/// `WorldCarver#carveBlock` predicates are `BlockState#is(Block::...)`, a *block* test: every
+/// state of `grass_block` matches, `snowy=true` included, and a state-id comparison would miss
+/// exactly those variants.
+#[inline]
+fn block_of(br: &BReg, st: u32) -> i32 {
+    br.block_id_of(st).unwrap_or(-1)
+}
+
+/// Resolve a block's default state and answer its block id (`-1` for a missing block).
+fn block_id_named(br: &BReg, name: &str) -> i32 {
+    block_of(br, br.state_of(name, None))
+}
+
+/// `WorldCarver#carveBlock`'s surface predicate (`ebe.a(...)`): the cell the carve is about to
+/// replace is a `grass_block` (`Blocks.i`) or a `mycelium` (`Blocks.fl`), so the carve broke
+/// through the surface and the top material has to be restored under it.
+#[inline]
+fn carve_reached_surface(br: &BReg, st: u32, grass: i32, mycelium: i32) -> bool {
+    let at = block_of(br, st);
+    at != -1 && (at == grass || at == mycelium)
 }
 
 /// Whether state `st` is in `c.replaceable`, answered from a flat bitmap instead of two hash
@@ -10369,15 +10565,27 @@ struct CarveRun<'a, 's> {
     probe_lava: u32,
     /// `minecraft:stone`, for the probe read; resolved once per run.
     stone_state: u32,
-    /// `grass_block` / `podzol` / `dirt`, for the surface-restore check in `carve_block`.
-    grass_state: u32,
-    podzol_state: u32,
-    dirt_state: u32,
+    /// `grass_block` / `mycelium` / `dirt` as *block* ids (`Blocks.i`, `Blocks.fl`, `Blocks.j`):
+    /// the two blocks `WorldCarver#carveBlock` reads as "this carve reached the surface" and the
+    /// one it then restores the top material onto. `BlockState#is(...)` is a block test, so every
+    /// state of the block matches; podzol is not a surface top there.
+    grass_block: i32,
+    mycelium_block: i32,
+    dirt_block: i32,
     /// `MEGU_NOFOLD`, hoisted out of the per-cell `carve_block`.
     nofold: bool,
     /// First cell the current source chunk wrote, for the `SRC` trace that is
     /// compared against the real server's carve agent.
     mark: Option<(i32, i32, i32)>,
+}
+
+/// The two blocks `WorldCarver#carveBlock` reads as a broken-through surface, resolved from the
+/// registry the carve writes into: `grass_block` (`Blocks.i`) and `mycelium` (`Blocks.fl`).
+fn surface_tops(br: &BReg) -> (i32, i32) {
+    (
+        block_id_named(br, "minecraft:grass_block"),
+        block_id_named(br, "minecraft:mycelium"),
+    )
 }
 
 impl<'a, 's> CarveRun<'a, 's> {
@@ -10392,6 +10600,7 @@ impl<'a, 's> CarveRun<'a, 's> {
         let (min_y, height) = (g.min_y, g.height);
         scratch.reset_for(height as usize);
         let br = breg();
+        let (grass_block, mycelium_block) = br.map_or((-1, -1), surface_tops);
         Self {
             tx,
             tz,
@@ -10407,9 +10616,9 @@ impl<'a, 's> CarveRun<'a, 's> {
             probe_air: br.map_or(12959, |b| b.state_of("minecraft:cave_air", None)),
             probe_lava: br.map_or(96, |b| b.state_of("minecraft:lava", None)),
             stone_state: br.map_or(1, |b| b.state_of("minecraft:stone", None)),
-            grass_state: br.map_or(0, |b| b.state_of("minecraft:grass_block", None)),
-            podzol_state: br.map_or(0, |b| b.state_of("minecraft:podzol", None)),
-            dirt_state: br.map_or(0, |b| b.state_of("minecraft:dirt", None)),
+            grass_block,
+            mycelium_block,
+            dirt_block: br.map_or(-1, |b| block_id_named(b, "minecraft:dirt")),
             nofold: env_flag!("MEGU_NOFOLD"),
             mark: None,
         }
@@ -12001,10 +12210,12 @@ impl CarveRun<'_, '_> {
                     // `i2d; ldc 0.5; dsub`). Using +0.5 lifts every ellipsoid by
                     // one cell at its top edge.
                     let ny = (yy as f64 - 0.5 - y) / vr;
-                    // `skip`: at or below the floor level, or outside the sphere
+                    // `skip`: at or below the floor level, or outside the sphere. A cell the
+                    // mask already claimed is skipped unless `debug_mode` is on — vanilla's
+                    // `if (mask.get(x,y,z) && !isDebug(config)) continue;`.
                     if ny > self.floor
                         && nx * nx + ny * ny + nz * nz < 1.0
-                        && !self.mask_get(lx, yy, lz)
+                        && (!self.mask_get(lx, yy, lz) || c.debug.on())
                     {
                         self.mask_set(lx, yy, lz);
                         carved |= self.carve_block(g, cc, c, bx, yy, bz);
@@ -12037,8 +12248,11 @@ impl CarveRun<'_, '_> {
             Some(br) => br,
             None => return false,
         };
-        let reached_surface = cur == self.grass_state || cur == self.podzol_state;
-        if !is_replaceable(c, br, cur) {
+        let reached_surface =
+            carve_reached_surface(br, cur, self.grass_block, self.mycelium_block);
+        // `if (!canReplaceBlock(config, state) && !isDebug(config)) return false;`
+        let debug = c.debug.states();
+        if debug.is_none() && !is_replaceable(c, br, cur) {
             return false;
         }
         let lava_level = self.lava;
@@ -12058,8 +12272,14 @@ impl CarveRun<'_, '_> {
         } else {
             g.carve_state(x, y, z, lava_level)
         };
-        let Some(st) = probed else {
-            return false;
+        // `WorldCarver#getCarveState`'s debug half: a state the aquifer produced is mapped
+        // through `debug_settings`, and a cell with no substance becomes the barrier state
+        // instead of ending the carve. Both live in [`DebugIds`] so they cannot drift apart.
+        let st = match (probed, debug) {
+            (Some(st), Some(d)) => d.map(br, st),
+            (Some(st), None) => st,
+            (None, Some(d)) => d.barrier(),
+            (None, None) => return false,
         };
         // vanilla writes with the *target* chunk and lets the position fold
         // (`x & 15`), so a tunnel from a source chunk up to 8 chunks away paints
@@ -12083,7 +12303,12 @@ impl CarveRun<'_, '_> {
                 .shape_marks
                 .push((self.tx * 16 + (x & 15), y, self.tz * 16 + (z & 15)));
         }
-        if reached_surface && self.read(g, cc, x, y - 1, z) == self.dirt_state {
+        // `chunk.getBlockState(pos.below()).is(Blocks.j)`: a block comparison, so every state of
+        // `dirt` restores the top material under the cave mouth.
+        if reached_surface
+            && self.dirt_block != -1
+            && block_of(br, self.read(g, cc, x, y - 1, z)) == self.dirt_block
+        {
             let fluid = g.is_fluid_state(st);
             if let Some(top) = g.top_material_at(x, y - 1, z, fluid) {
                 self.put(x, y - 1, z, top);
@@ -13812,6 +14037,49 @@ std::env::set_var("MEGU_STRICT_WORLDGEN", "1");
         );
         assert!(!reg.defs.is_empty());
     }
+
+    /// An unported `configured_feature` `type` is not a silent no-op: vanilla fails the
+    /// registry decode for a type it has no `Feature` registered for, so a lenient load records
+    /// the miss (keeping the entry's `Cf::Unknown` slot, which executes as an empty body and
+    /// lets the placement modifiers consume their draws) and a strict load refuses the file.
+    #[test]
+    fn p8b1_issue199_unsupported_feature_type_is_recorded() {
+        let _guard = crate::world_guard();
+        let body = br#"{"type":"minecraft:not_a_feature","config":{}}"#;
+        let files: HashMap<String, Vec<u8>> =
+            HashMap::from([("test:unknown_type".to_string(), body.to_vec())]);
+        let empty: HashMap<String, Vec<u8>> = HashMap::new();
+
+        let mut rep = WorldgenParseReport::default();
+        let reg = load_freg_report(&mut rep, false, &files, &empty, &empty)
+            .expect("a lenient load keeps going past an unported type");
+        assert_eq!(rep.of_kind("configured_feature").count(), 1);
+        let e = &rep.errors[0];
+        assert_eq!(
+            (e.kind, e.id.as_str()),
+            ("configured_feature", "test:unknown_type")
+        );
+        assert!(
+            e.reason.contains("unsupported feature type") && e.reason.contains("not_a_feature"),
+            "the reason must name the unported type: {e}"
+        );
+        let idx = *reg
+            .cfg
+            .get("test:unknown_type")
+            .expect("the reported entry keeps its slot");
+        assert!(
+            matches!(reg.cfg_vec[idx], Cf::Unknown(_)),
+            "the reported entry stays a `Cf::Unknown` no-op"
+        );
+
+        // Strict: the same record is the refusal.
+        let mut rep = WorldgenParseReport::default();
+        let e = load_freg_report(&mut rep, true, &files, &empty, &empty)
+            .err()
+            .expect("a strict load refuses an unported type");
+        assert_eq!((e.kind, e.id.as_str()), ("configured_feature", "test:unknown_type"));
+        assert_eq!(rep.errors.len(), 1, "strict aborts at the first failure");
+    }
 }
 
 #[cfg(all(test, megu_vanilla_data))]
@@ -14009,5 +14277,182 @@ mod audit1_feature_tests {
         stage_end_crystal(row);
         assert_eq!(take_staged_end_crystals(), vec![row]);
         assert!(drain_generated_end_crystals().is_empty());
+    }
+}
+
+/// Carver parity for the two seams the bytecode pins exactly: the surface-reached predicate
+/// (`WorldCarver#carveBlock`) and `CarverDebugSettings`.
+#[cfg(all(test, megu_vanilla_data))]
+mod wg_terrain_fix_carver_tests {
+    use super::*;
+
+    /// `WorldCarver#carveBlock` restores the top material when the cell it replaces is a
+    /// `grass_block` (`Blocks.i`) or a `mycelium` (`Blocks.fl`); podzol is not in that predicate.
+    /// Both halves matter: `podzol` firing where vanilla does not writes a wrong block under a
+    /// cave mouth in the old-growth/snowy-taiga surfaces, and a `mycelium` top (mushroom fields,
+    /// converted surfaces) never firing leaves the cave mouth unrestored.
+    ///
+    /// The predicate is `BlockState#is(...)`, a *block* test, so `grass_block[snowy=true]` — a
+    /// different state id — must fire as well.
+    #[test]
+    fn surface_restore_predicate_is_grass_and_mycelium_not_podzol() {
+        // Touches the process-global block registry; serialized on the world guard.
+        let _guard = crate::world_guard();
+        crate::test_support::require_vanilla_data();
+        let br = breg().expect("block registry");
+        let (grass, mycelium) = surface_tops(br);
+        let podzol = br.state_of("minecraft:podzol", None);
+        assert_eq!(grass, block_id_named(br, "minecraft:grass_block"));
+        assert_eq!(mycelium, block_id_named(br, "minecraft:mycelium"));
+        assert_ne!(mycelium, grass);
+        assert_ne!(block_of(br, podzol), grass);
+        assert!(carve_reached_surface(
+            br,
+            br.state_of("minecraft:grass_block", None),
+            grass,
+            mycelium
+        ));
+        assert!(carve_reached_surface(
+            br,
+            br.state_of("minecraft:mycelium", None),
+            grass,
+            mycelium
+        ));
+        let snowy = jparse(
+            br#"{"Name":"minecraft:grass_block","Properties":{"snowy":"true"}}"#,
+        )
+        .expect("block state json");
+        let snowy = bs_state(&snowy).expect("snowy grass");
+        assert_ne!(
+            snowy,
+            br.state_of("minecraft:grass_block", None),
+            "the snowy variant must be a distinct state id for this test to mean anything"
+        );
+        assert!(
+            carve_reached_surface(br, snowy, grass, mycelium),
+            "`state.is(Blocks.GRASS_BLOCK)` matches every state of the block, `snowy=true` too"
+        );
+        assert!(
+            !carve_reached_surface(br, podzol, grass, mycelium),
+            "podzol must not be read as a surface top"
+        );
+        assert!(
+            !carve_reached_surface(br, br.state_of("minecraft:stone", None), grass, mycelium),
+            "stone is not a surface top"
+        );
+        assert!(
+            !carve_reached_surface(br, u32::MAX, grass, mycelium),
+            "an unknown state id is not a surface top"
+        );
+    }
+
+    /// `CarverDebugSettings` is data: `debug_mode` plus the four states a debug carver
+    /// substitutes, resolved through `mapDebugState` (`ebe.b(Leax;Ldtc;)`).
+    #[test]
+    fn debug_settings_map_the_four_states_like_map_debug_state() {
+        // Touches the process-global block registry; serialized on the world guard.
+        let _guard = crate::world_guard();
+        crate::test_support::require_vanilla_data();
+        let br = breg().expect("block registry");
+        let state = |body: &[u8]| bs_state(&jparse(body).expect("block state json")).unwrap();
+        let body = br##"{
+          "type": "minecraft:cave",
+          "config": {
+            "debug_settings": {
+              "debug_mode": true,
+              "air_state": {"Name": "minecraft:crimson_button",
+                "Properties": {"face": "wall", "facing": "north", "powered": "false"}},
+              "water_state": {"Name": "minecraft:candle",
+                "Properties": {"candles": "1", "lit": "false", "waterlogged": "false"}},
+              "lava_state": {"Name": "minecraft:orange_stained_glass"},
+              "barrier_state": {"Name": "minecraft:glass"}
+            },
+            "lava_level": {"above_bottom": 8},
+            "probability": 0.15,
+            "replaceable": "#minecraft:overworld_carver_replaceables",
+            "y": {"type": "minecraft:uniform",
+              "max_inclusive": {"absolute": 180}, "min_inclusive": {"above_bottom": 8}},
+            "yScale": {"type": "minecraft:uniform", "max_exclusive": 0.9, "min_inclusive": 0.1}
+          }
+        }"##;
+        let def = p_carver(&jparse(body).expect("carver json")).expect("cave carver parses");
+        assert!(def.debug.on(), "debug_mode must be read from the pack");
+        let ids = def.debug.states().expect("debug mode resolves the states");
+        assert_eq!(
+            ids.states[DebugIds::AIR],
+            state(br#"{"Name":"minecraft:crimson_button","Properties":{"face":"wall","facing":"north","powered":"false"}}"#)
+        );
+        assert_eq!(ids.states[DebugIds::LAVA], state(br#"{"Name":"minecraft:orange_stained_glass"}"#));
+        assert_eq!(ids.states[DebugIds::BARRIER], state(br#"{"Name":"minecraft:glass"}"#));
+        // A water cell becomes the configured water state with `WATERLOGGED=true` set on it.
+        assert_eq!(br.name_of(ids.states[DebugIds::WATER]), "minecraft:candle");
+        assert_eq!(
+            br.get_prop(ids.states[DebugIds::WATER], "waterlogged").as_deref(),
+            Some("true"),
+            "mapDebugState sets the waterlogged property on the substituted water state"
+        );
+        // The three comparisons are `state.is(...)`, so a default water/lava state takes its
+        // branch and anything else is left alone.
+        assert_eq!(
+            ids.map(br, br.state_of("minecraft:water", None)),
+            ids.states[DebugIds::WATER]
+        );
+        assert_eq!(
+            ids.map(br, br.state_of("minecraft:lava", None)),
+            ids.states[DebugIds::LAVA]
+        );
+        assert_eq!(
+            ids.map(br, br.state_of("minecraft:air", None)),
+            ids.states[DebugIds::AIR]
+        );
+        let stone = br.state_of("minecraft:stone", None);
+        assert_eq!(ids.map(br, stone), stone);
+        assert_eq!(ids.barrier(), ids.states[DebugIds::BARRIER]);
+    }
+
+    /// Every one of the codec's four `optionalFieldOf` fallbacks reads `DEFAULT.airState()` —
+    /// `eay.<clinit>` loads `Field a` + `b()` at all four sites — so a `debug_settings` that
+    /// names only `debug_mode` substitutes the air state for water and lava too. That quirk is
+    /// vanilla, not a port shortcut, and it must not be "fixed" into per-key defaults.
+    #[test]
+    fn debug_settings_default_every_omitted_state_to_the_air_state() {
+        // Touches the process-global block registry; serialized on the world guard.
+        let _guard = crate::world_guard();
+        crate::test_support::require_vanilla_data();
+        let br = breg().expect("block registry");
+        let body = br##"{
+          "type": "minecraft:cave",
+          "config": {
+            "debug_settings": {"debug_mode": true},
+            "lava_level": {"above_bottom": 8},
+            "probability": 0.15,
+            "replaceable": "#minecraft:overworld_carver_replaceables",
+            "y": {"type": "minecraft:uniform",
+              "max_inclusive": {"absolute": 180}, "min_inclusive": {"above_bottom": 8}},
+            "yScale": {"type": "minecraft:uniform", "max_exclusive": 0.9, "min_inclusive": 0.1}
+          }
+        }"##;
+        let def = p_carver(&jparse(body).expect("carver json")).expect("cave carver parses");
+        let ids = def.debug.states().expect("debug mode resolves the states");
+        let air = br.state_of("minecraft:acacia_button", None);
+        assert_eq!(ids.states, [air; 4], "`CarverDebugSettings.DEFAULT.airState()`");
+        // No `debug_settings` at all is the codec default: the flag is off and nothing resolves.
+        let off = p_carver(&jparse(br##"{
+          "type": "minecraft:cave",
+          "config": {
+            "lava_level": {"above_bottom": 8},
+            "probability": 0.15,
+            "replaceable": "#minecraft:overworld_carver_replaceables",
+            "y": {"type": "minecraft:uniform",
+              "max_inclusive": {"absolute": 180}, "min_inclusive": {"above_bottom": 8}},
+            "yScale": {"type": "minecraft:uniform", "max_exclusive": 0.9, "min_inclusive": 0.1}
+          }
+        }"##).expect("carver json"))
+        .expect("cave carver parses");
+        assert!(!off.debug.on());
+        assert!(off.debug.states().is_none(), "the normal carve resolves nothing");
+        // A `debug_settings` that is not an object fails the carver, as the codec does.
+        assert!(CarverDebug::parse(Some(&J::Num(1.0))).is_none());
+        assert!(CarverDebug::parse(None).is_some_and(|d| !d.on()));
     }
 }

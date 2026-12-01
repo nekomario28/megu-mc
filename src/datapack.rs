@@ -1880,90 +1880,20 @@ fn dp_smithing(body: &str, with_result: bool) -> Option<SmithingRecipe> {
 // /fillbiome — quart-cell overrides + known-biome validation.
 // ---------------------------------------------------------------------------
 
-/// Vanilla 1.21.1 `minecraft:worldgen/biome` registry order — identical to
-/// `worldgen.rs`'s `BIOME64`, so `worldgen::biome_at`'s `i64` indexes this
-/// list. Copied because `BIOME64` is private to the worldgen owner file.
-///
-/// DEBT (AGENTS.md exception): the data path exists twice over — the extracted
-/// `datapacks/vanilla/data/minecraft/worldgen/biome/` registry (which the guard's own
-/// vocabulary reads) and the pinned `assets/vanilla_world_facts_1211.json`
-/// `biome_visuals` section — but neither is reachable *from this file* as an ordered
-/// registry: `worldgen.rs` owns `biome_at`/`BIOME64` and is outside this lane, and a
-/// directory listing cannot stand in for registry ids. The missing piece is not an
-/// extractor; it is exposing the worldgen biome registry (or loading the artifact's
-/// biome order here) so `biome_at`'s index and this table cannot drift.
-const VANILLA_BIOMES: [&str; 64] = [
-    "badlands",
-    "bamboo_jungle",
-    "basalt_deltas",
-    "beach",
-    "birch_forest",
-    "cherry_grove",
-    "cold_ocean",
-    "crimson_forest",
-    "dark_forest",
-    "deep_cold_ocean",
-    "deep_dark",
-    "deep_frozen_ocean",
-    "deep_lukewarm_ocean",
-    "deep_ocean",
-    "desert",
-    "dripstone_caves",
-    "end_barrens",
-    "end_highlands",
-    "end_midlands",
-    "eroded_badlands",
-    "flower_forest",
-    "forest",
-    "frozen_ocean",
-    "frozen_peaks",
-    "frozen_river",
-    "grove",
-    "ice_spikes",
-    "jagged_peaks",
-    "jungle",
-    "lukewarm_ocean",
-    "lush_caves",
-    "mangrove_swamp",
-    "meadow",
-    "mushroom_fields",
-    "nether_wastes",
-    "ocean",
-    "old_growth_birch_forest",
-    "old_growth_pine_taiga",
-    "old_growth_spruce_taiga",
-    "plains",
-    "river",
-    "savanna",
-    "savanna_plateau",
-    "small_end_islands",
-    "snowy_beach",
-    "snowy_plains",
-    "snowy_slopes",
-    "snowy_taiga",
-    "soul_sand_valley",
-    "sparse_jungle",
-    "stony_peaks",
-    "stony_shore",
-    "sunflower_plains",
-    "swamp",
-    "taiga",
-    "the_end",
-    "the_void",
-    "warm_ocean",
-    "warped_forest",
-    "windswept_forest",
-    "windswept_gravelly_hills",
-    "windswept_hills",
-    "windswept_savanna",
-    "wooded_badlands",
-];
+// The 64 vanilla 1.21.1 biomes are owned by `worldgen::BIOME64`, the dense table
+// `worldgen::biome_at` indexes; the `/fillbiome` checks below read that table instead of
+// keeping a second copy of it.
+//
+// One crate-root spelling remains: `play_protocol.rs`'s tag resolver reads `VANILLA_BIOMES`, so
+// this file re-exports the worldgen constant under that name. It is a rename, not a table — the
+// 64 ids are still written once.
+use crate::worldgen::BIOME64 as VANILLA_BIOMES;
 
-/// `true` for a known 1.21.1 biome: the 64 vanilla names plus any datapack
-/// `worldgen/biome` file (any namespace). `/fillbiome` fails closed on `false`.
+/// `true` for a known 1.21.1 biome: the 64 vanilla names (see [`VANILLA_BIOMES`]) plus any
+/// datapack `worldgen/biome` file (any namespace). `/fillbiome` fails closed on `false`.
 fn known_biome(id: &str) -> bool {
     let path = id.rsplit(':').next().unwrap_or(id);
-    VANILLA_BIOMES.contains(&path) || worldgen::Gen::dp_files("biome").contains_key(id)
+    worldgen::BIOME64.contains(&path) || worldgen::Gen::dp_files("biome").contains_key(id)
 }
 
 /// `/fillbiome` writes: per-dimension quart-position overrides, consulted by
@@ -1989,7 +1919,7 @@ fn effective_biome_name(dim: DimId, qx: i32, qy: i32, qz: i32) -> Option<String>
     }
     worldgen::biome_at(qx, qy, qz)
         .and_then(|id| usize::try_from(id).ok())
-        .and_then(|i| VANILLA_BIOMES.get(i))
+        .and_then(|i| worldgen::BIOME64.get(i))
         .map(|n| format!("minecraft:{n}"))
 }
 
@@ -4536,7 +4466,7 @@ pub(crate) fn datapack_custom_biomes() -> std::collections::BTreeMap<String, Dat
             // pack's override of one already wins inside the merged files.
             let vanilla_id = id
                 .strip_prefix("minecraft:")
-                .is_some_and(|p| VANILLA_BIOMES.contains(&p));
+                .is_some_and(|p| worldgen::BIOME64.contains(&p));
             if vanilla_id {
                 continue;
             }

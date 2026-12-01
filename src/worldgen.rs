@@ -3402,6 +3402,10 @@ pub struct GenData {
     ore_split: Option<Split>,
     pub def_st: u32,
     pub def_fl: u32,
+    /// The resolved `minecraft:lava` state: the fluid the lava-level carve branch and the
+    /// disabled-aquifer picker both answer with (`Fluids.LAVA.defaultFluidState()`'s legacy
+    /// block), so neither has to invent a state id of its own.
+    lava_st: u32,
     // resolved once from the caller's state lookup; a generation module must not
     // reach the crate root for a block state (see tools/layers_check.sh).
     bedrock_st: u32,
@@ -3944,7 +3948,6 @@ struct Aqd {
     lava: usize,
     split: Split,
     water: u32,
-    lava_st: u32,
 }
 
 /// Chunks whose post-carve WG heightmaps stay resident. A value is a deterministic scan
@@ -5493,6 +5496,7 @@ impl Gen {
             ore_split: None,
             def_st: 1,
             def_fl: 0,
+            lava_st: res("minecraft:lava").unwrap_or(0),
             bedrock_st: res("minecraft:bedrock").unwrap_or(1),
             aq: None,
             vein: None,
@@ -6002,6 +6006,7 @@ impl Gen {
         self.ore_split = Some(self.factory.of_str("minecraft:ore").splitter());
         self.def_st = Self::block_state(ns.get("default_block")?, res)?;
         self.def_fl = Self::block_state(ns.get("default_fluid")?, res)?;
+        self.lava_st = res("minecraft:lava").unwrap_or(0);
         self.bands = create_bands(&mut self.factory.of_str("minecraft:clay_bands"), res);
         // Vanilla NoiseChunk computes the preliminary surface from
         // `noise_router.initial_density_without_jaggedness` in code (threshold
@@ -6080,7 +6085,6 @@ impl Gen {
                     lava,
                     split: self.factory.of_str("minecraft:aquifer").splitter(),
                     water: res("minecraft:water").unwrap_or(80),
-                    lava_st: res("minecraft:lava").unwrap_or(1),
                 });
             }
         }
@@ -16220,19 +16224,20 @@ impl Gen {
     }
     /// Water or lava, as the aquifer decided it for this cell.
     pub(crate) fn is_fluid_state(&self, st: u32) -> bool {
-        if st == self.def_fl {
-            return true;
-        }
-        self.aq.as_ref().is_some_and(|a| st == a.lava_st)
+        st == self.def_fl || st == self.lava_st
     }
 
     /// Vanilla `WorldCarver.getCarveState`: at or below the lava level the cell
     /// becomes lava, otherwise the aquifer's substance at density 0. `None` is
     /// the aquifer's barrier (the material rule keeps the cell solid) and means
     /// "do not carve here".
+    ///
+    /// The lava branch is unconditional in vanilla — it never asks the aquifer — so it reads the
+    /// generator's resolved lava state rather than the aquifer's copy, which is absent on a
+    /// dimension that disables aquifers (`noise_settings/nether.json`).
     pub(crate) fn carve_state(&mut self, x: i32, y: i32, z: i32, lava_level: i32) -> Option<u32> {
         if y <= lava_level {
-            return Some(self.aq.as_ref().map(|a| a.lava_st).unwrap_or(0));
+            return Some(self.lava_st);
         }
         self.aq_state(x, y, z, 0.0)
     }
@@ -16509,14 +16514,49 @@ impl AqChunkCache {
 /// it. Keeping three produces the exact same `near[0..3]`.
 type AqNear = [((i32, i32, i32), i64, usize); 3];
 
+/// The lava level `NoiseBasedChunkGenerator#createFluidPicker` keeps its lava status at.
+const LAVA_FLOOR_Y: i32 = -54;
+
+/// `createFluidPicker`'s status for `y`, as `(exclusive max y, kind)` so
+/// [`Gen::lvl_block`] can answer `.at(y)` without a second table: below
+/// `Math.min(LAVA_FLOOR_Y, sea)` the lava status applies, at or above it the default-fluid
+/// status does. The two status *positions* stay `LAVA_FLOOR_Y` and `sea`, not the cut, because
+/// `.at(y)` compares `y` against each status's own position.
+#[inline]
+fn aq_fluid_status(sea: i32, y: i32) -> (i32, u8) {
+    if y < LAVA_FLOOR_Y.min(sea) {
+        (LAVA_FLOOR_Y, 2)
+    } else {
+        (sea, 1)
+    }
+}
+
 // fluid level = (max_y exclusive, kind); kind: 1=water, 2=lava
 impl Gen {
+    /// `NoiseBasedChunkGenerator#createFluidPicker`'s status for `y`: the lava status sits at
+    /// `-54` and the default fluid at `sea_level`, and the cut between them is
+    /// `Math.min(-54, sea)` — a pack that sinks its sea below the lava floor floods lava only
+    /// below *it*.
     #[inline]
     fn aq_pick(&self, y: i32) -> (i32, u8) {
-        if y < -54 {
-            (-54, 2)
-        } else {
-            (self.sea, 1)
+        aq_fluid_status(self.sea, y)
+    }
+    /// `Aquifer#createDisabled(picker)`: with no aquifer installed the fluid at `y` is the
+    /// picker's own status, so the answer is the resolved `default_fluid` / `lava` state that
+    /// [`Gen::carve_state`] already hands out — never a bare state id.
+    ///
+    /// `_` is `Fluids.EMPTY.defaultFluidState().createLegacyBlock()`, which is the air state
+    /// (`minecraft:air`'s default state is id 0 in the pinned registry), so a registry that could
+    /// not resolve `minecraft:lava` degrades to the same "no fluid" answer instead of inventing a
+    /// state. `lava_st` comes from `res("minecraft:lava")` in `load`; the state id it falls back
+    /// to there is `0` for the same reason.
+    #[inline]
+    fn aq_disabled(&self, y: i32) -> u32 {
+        let (max_y, kind) = self.aq_pick(y);
+        match Gen::lvl_block(max_y, kind, y) {
+            1 => self.def_fl,
+            2 => self.lava_st,
+            _ => 0,
         }
     }
     #[inline]
@@ -17215,18 +17255,11 @@ impl Gen {
         if self.aq.is_none() {
             m3_inc(M3_AQUIFER_CELLS);
             self.aq_sched = false;
-            return Some(Some(if y < -54 {
-                1
-            } else if y < self.sea {
-                self.def_fl
-            } else {
-                0
-            }));
+            return Some(Some(self.aq_disabled(y)));
         }
-        let (water, lava) = {
-            let a = self.aq.as_ref().unwrap();
-            (a.water, a.lava_st)
-        };
+        let water = self.aq.as_ref().unwrap().water;
+        // One owner for the lava state: the generator resolves it once at load.
+        let lava = self.lava_st;
         let def = self.aq_pick(y);
         if Gen::lvl_block(def.0, def.1, y) == 2 {
             m3_inc(M3_AQUIFER_CELLS);
@@ -17292,21 +17325,14 @@ impl Gen {
         }
         if g.aq.is_none() {
             g.aq_sched = false;
-            return Some(if y < -54 {
-                1
-            } else if y < g.sea {
-                g.def_fl
-            } else {
-                0
-            });
+            return Some(g.aq_disabled(y));
         }
         // One OnceLock load per cell, not one per return branch: tracing is almost
         // always off, and this is the hottest function in the terrain fill.
         let trace = aq_trace_at(x, z);
-        let (water, lava) = {
-            let a = g.aq.as_ref().unwrap();
-            (a.water, a.lava_st)
-        };
+        let water = g.aq.as_ref().unwrap().water;
+        // One owner for the lava state: the generator resolves it once at load.
+        let lava = g.lava_st;
         let def = g.aq_pick(y);
         let def_blk = Gen::lvl_block(def.0, def.1, y);
         if def_blk == 2 {
@@ -17430,7 +17456,9 @@ impl Gen {
 
 // vanilla 1.21.1 overworld biome registry order — matches the captured
 // registry_data sent to clients in config phase (alphabetical, 64 entries).
-const BIOME64: [&str; 64] = [
+// `datapack.rs` reads it too (`/fillbiome` validation and the override name), so
+// this table is the only copy of the 64 vanilla biome ids in the crate.
+pub(crate) const BIOME64: [&str; 64] = [
     "badlands",
     "bamboo_jungle",
     "basalt_deltas",
@@ -25089,21 +25117,13 @@ mod wg_tests {
             return (None, false);
         }
         if g.aq.is_none() {
-            return (
-                Some(if y < -54 {
-                    1
-                } else if y < g.sea {
-                    g.def_fl
-                } else {
-                    0
-                }),
-                false,
-            );
+            // The disabled picker has nothing to recompute: it reads the same helper the
+            // production `aq_state` does, so the two cannot answer differently.
+            return (Some(g.aq_disabled(y)), false);
         }
-        let (water, lava) = {
-            let a = g.aq.as_ref().unwrap();
-            (a.water, a.lava_st)
-        };
+        let water = g.aq.as_ref().unwrap().water;
+        // One owner for the lava state: the generator resolves it once at load.
+        let lava = g.lava_st;
         let def = g.aq_pick(y);
         if Gen::lvl_block(def.0, def.1, y) == 2 {
             return (Some(lava), false);
@@ -26301,6 +26321,94 @@ mod audit1_worldgen_tests {
         assert!(tree.nodes.len() > names.len());
         let nether = fallback_climate_tree(NoisePreset::Nether);
         assert_eq!(nether.0.len(), 5);
+    }
+}
+
+/// The terrain-fix lane's worldgen parity tests: the fluid picker's lava cut, the disabled
+/// aquifer's answer, and the stone-depth sentinel.
+#[cfg(all(test, megu_vanilla_data))]
+mod wg_terrain_fix_tests {
+    use super::*;
+
+    /// `NoiseBasedChunkGenerator#createFluidPicker` returns two `FluidStatus`es and picks with
+    /// `y < Math.min(-54, seaLevel)`. The status *positions* stay `-54` (lava) and `sea`
+    /// (default fluid), because `FluidStatus.at(y)` compares `y` against each one.
+    #[test]
+    fn fluid_picker_lava_cut_is_min_of_the_floor_and_the_sea() {
+        // Every vanilla preset: the lava floor is the cut.
+        assert_eq!(aq_fluid_status(63, -55), (LAVA_FLOOR_Y, 2));
+        assert_eq!(aq_fluid_status(63, -54), (63, 1));
+        assert_eq!(aq_fluid_status(0, -54), (0, 1));
+        assert_eq!(Gen::lvl_block(63, 1, 0), 1, "the sea status floods up to sea");
+        // A pack that sinks its sea below the floor moves the cut down to the sea …
+        assert_eq!(aq_fluid_status(-60, -62), (LAVA_FLOOR_Y, 2));
+        assert_eq!(aq_fluid_status(-60, -58), (-60, 1));
+        // … where the sea status still refuses lava: `-58 < -60` is false, so the cell is
+        // `Fluids.EMPTY` (air), not lava. The pre-fix `y < -54` cut answered lava here.
+        assert_eq!(Gen::lvl_block(-60, 1, -58), 0);
+        assert_ne!(aq_fluid_status(-60, -56), (LAVA_FLOOR_Y, 2));
+    }
+
+    /// `Aquifer#createDisabled(picker)` answers the picker's own fluid, so a dimension with
+    /// `aquifers_enabled: false` and a negative `min_y` hands back the *resolved* `lava` state.
+    /// The branch used to return the bare state id `1`, which is not lava in any pinned registry
+    /// order, and the lava-level carve branch used to answer `0` when no aquifer was installed.
+    #[test]
+    fn disabled_aquifer_answers_the_resolved_fluid_states() {
+        // Touches process-global registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
+        crate::test_support::require_vanilla_data();
+        let _gen = lock_gen_for_tests();
+        let mut g = Gen::load_preset(0, crate::name_to_state, NoisePreset::Nether)
+            .expect("nether preset");
+        assert!(g.aq.is_none(), "the nether noise settings disable the aquifer");
+        let lava = crate::name_to_state("minecraft:lava").expect("lava state");
+        assert_eq!(g.lava_st, lava, "`minecraft:lava` is resolved once, at load");
+        assert_eq!(g.aq_state(0, -60, 0, 0.0), Some(lava));
+        assert_ne!(g.aq_state(0, -60, 0, 0.0), Some(1));
+        assert_eq!(g.aq_state_if_nonpos_independent(0, -60, 0), Some(Some(lava)));
+        // At or above the sea the picker's own status has run out: `Fluids.EMPTY`'s legacy
+        // block, which this port spells `0`.
+        let sea = g.sea;
+        assert_eq!(g.aq_state(0, sea, 0, 0.0), Some(0));
+        assert_eq!(g.aq_state_if_nonpos_independent(0, sea, 0), Some(Some(0)));
+        // `getCarveState` never asks the aquifer for a cell at or below the lava level.
+        assert_eq!(g.carve_state(0, 0, 0, 10), Some(lava));
+        assert!(g.is_fluid_state(lava), "a carved lava cell is a fluid cell");
+    }
+
+    /// `SurfaceSystem#buildSurface`'s `stoneDepthAbove` starts at `Integer.MAX_VALUE` and resets
+    /// to `DimensionType.WAY_BELOW_MIN_Y` (`-32512`) when a solid run's top is reached, then
+    /// scans down to `minY - 1`. The `BlockColumn` there is a real chunk (`dzq$1.a(int)` ->
+    /// `ProtoChunk.a_(jd)`), which answers VOID_AIR outside the world, and VOID_AIR is air
+    /// (`BlockBehaviour$Properties.isAir`), so the scan always stops at `minY` and sets
+    /// `stoneDepthAbove = minY`. A column solid all the way down therefore reports
+    /// `stone_depth_below = y - min_y + 1`, never `y - (-32512) + 1`.
+    #[test]
+    fn surface_scan_keeps_stone_depth_at_the_world_floor() {
+        let _guard = crate::world_guard();
+        crate::test_support::require_vanilla_data();
+        let _gen = lock_gen_for_tests();
+        let mut g = Gen::load(0, crate::name_to_state).expect("datapack");
+        let min_y = g.min_y;
+        let stone = crate::name_to_state("minecraft:stone").expect("stone");
+        g.rules.push(Rule::Block(stone));
+        let root = g.rules.len() - 1;
+        let cells: Vec<SurfaceCell> = (0..8).map(|_| SurfaceCell::Solid).collect();
+        let mut c = SC::new();
+        c.run_depth = 0;
+        c.sec_ok = true;
+        c.est_min = min_y;
+        let mat = g
+            .scan_surface_column(root, &mut c, min_y, &cells, &[0i16; 256])
+            .expect("surface column");
+        assert!(mat.vals.iter().all(|v| *v != u16::MAX));
+        // The scan runs top-down, so the context still holds the bottom cell's answer.
+        assert_eq!(
+            c.sdb,
+            1,
+            "the last scanned cell is `min_y`: `min_y - min_y + 1`, not `min_y + 32513`"
+        );
     }
 }
 
