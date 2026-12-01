@@ -312,6 +312,52 @@ fn d1_reload_saved_drop_eid_does_not_collide_with_mob() {
     assert!(NEXT_EID.load(Ordering::SeqCst) > mob_ids[0].max(drop_ids[0]));
 }
 
+/// The disk save the server runs lands in `MEGU_OVERLAY_DIR`, never in the working directory.
+///
+/// Isolated parallel test children keep the parent's cwd — they must, or `assets/` and
+/// `datapacks/` stop resolving — so a cwd-anchored overlay makes sibling children rotate the same
+/// `world_overlay.bin.bak*` chain, and no in-process mutex can serialize that. `run_isolated_child`
+/// pins the variable per child; this proves the pin reaches the production save path
+/// (`save_world` → `world_save_dir`), not only the resolver the unit tests cover.
+#[test]
+fn save_world_writes_into_the_configured_overlay_dir_and_never_the_cwd() {
+    let _guard = world_guard();
+    let dir = std::env::temp_dir().join(format!("megu-overlay-dir-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // Every writer of the cwd overlay holds this same guard, so nothing else in this process can
+    // create or remove it while the test runs — the sample is sound.
+    let cwd_overlay = std::path::PathBuf::from(WORLD_FILE);
+    let cwd_existed = cwd_overlay.exists();
+    let state = name_to_state("stone").unwrap_or(1);
+    let dir_text = dir.to_string_lossy().into_owned();
+
+    crate::test_support::with_overlay_dir_env(Some(&dir_text), || {
+        set_block_dim(DimId::Overworld, 40, 90, 40, state);
+        save_world();
+
+        let written = dim_overlay_path(&dir, DimId::Overworld);
+        assert!(
+            written.is_file(),
+            "the configured overlay dir holds the save: {}",
+            written.display()
+        );
+        // The snapshot index the save publishes beside the overlay follows the same base.
+        assert!(
+            world_snapshot_manifest_path(&dir).is_file(),
+            "the snapshot manifest follows the overlay base"
+        );
+        assert_eq!(
+            cwd_overlay.exists(),
+            cwd_existed,
+            "a pinned save must not write {WORLD_FILE} into the working directory"
+        );
+    });
+
+    world().remove(&(DimId::Overworld, 40 >> 4, 40 >> 4));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A save load replaces the world-owned entity pools; it never appends to a
 /// runtime that already holds a world. The old loader appended, so a single
 /// save/load cycle doubled every pooled entity (the XP orb pool was the

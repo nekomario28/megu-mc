@@ -1705,16 +1705,64 @@ fn dim_overlay_name(dim: DimId) -> Option<&'static str> {
     }
 }
 
+/// One dimension's overlay file inside `dir`. `dir` is the resolved base from [`world_save_dir`]
+/// (or an explicit fixture directory), so every dimension's file — and its `.bak` siblings — is
+/// anchored on the same place.
 fn dim_overlay_path(dir: &std::path::Path, dim: DimId) -> std::path::PathBuf {
     dir.join(dim_overlay_name(dim).unwrap_or(WORLD_FILE))
 }
 
-/// The directory the world save lives in: `WORLD_FILE`'s own, so the default bare file name means
-/// the process's working directory — the same place the legacy save has always been read from.
+/// `MEGU_OVERLAY_DIR`: the directory every overlay file of this run is anchored on.
+///
+/// The default (unset) keeps the legacy anchoring — `WORLD_FILE` is a bare file name, so the
+/// process's working directory holds the save, exactly where older builds read it. Setting it
+/// moves the whole file family (overlays, companions, `.bak` rotations, the snapshot manifest and
+/// its generations) to one explicit directory without moving the cwd, which vanilla `assets/` and
+/// `datapacks/` reads still resolve against.
+///
+/// Inter-process isolation needs this: two processes sharing a cwd rotate the *same*
+/// `world_overlay.bin.bak*` siblings, which no in-process guard can serialize.
+const OVERLAY_DIR_ENV: &str = "MEGU_OVERLAY_DIR";
+
+/// `MEGU_OVERLAY_DIR` when it names a directory. Naming and whitespace handling follow
+/// `MEGU_ANVIL_WORLD_DIR` (`src/anvil_io.rs`), with one difference on purpose: the value is read
+/// as an `OsString`, so a directory name that is not valid UTF-8 is still a directory instead of
+/// silently reading as unset and sending the save back to the cwd.
+///
+/// Whitespace-only counts as unset: a shell placeholder must not silently relocate a world.
+fn overlay_dir_from_env() -> Option<std::path::PathBuf> {
+    let raw = std::env::var_os(OVERLAY_DIR_ENV)?;
+    // `to_str` fails only for a non-UTF-8 name, which cannot be trimmed — and must not be
+    // mistaken for an unset variable.
+    let trimmed = raw.to_str().map(|text| text.trim().to_owned());
+    match trimmed.as_deref() {
+        Some("") => None,
+        Some(text) => Some(std::path::PathBuf::from(text)),
+        None => Some(std::path::PathBuf::from(raw)),
+    }
+}
+
+/// The one place the overlay base directory is decided.
+///
+/// Pure on purpose: the anchoring has to be auditable and testable without mutating the process
+/// environment, which is global. `None` means "no override configured", not "no directory".
+fn resolve_world_save_dir(override_dir: Option<std::path::PathBuf>) -> std::path::PathBuf {
+    match override_dir {
+        Some(dir) => dir,
+        None => std::path::Path::new(WORLD_FILE)
+            .parent()
+            .map_or_else(std::path::PathBuf::new, std::path::Path::to_path_buf),
+    }
+}
+
+/// The directory the world save lives in: `MEGU_OVERLAY_DIR` when set, otherwise `WORLD_FILE`'s
+/// own — for the default bare file name that is the process's working directory, the same place
+/// the legacy save has always been read from.
+///
+/// Every overlay path in this build resolves through here, so "which directory does this process
+/// write its world into" has exactly one answer.
 fn world_save_dir() -> std::path::PathBuf {
-    std::path::Path::new(WORLD_FILE)
-        .parent()
-        .map_or_else(std::path::PathBuf::new, std::path::Path::to_path_buf)
+    resolve_world_save_dir(overlay_dir_from_env())
 }
 
 /// Serialized chunk tables for a set of dimensions, captured from one whole-map
@@ -2451,9 +2499,7 @@ fn sync_directory(path: &std::path::Path) -> Result<(), String> {
 /// parent directory. Unlike `write_world_file` this keeps no rotating backups;
 /// generation members and their manifest are immutable records.
 fn write_atomic_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-    let mut tmp_name = path.as_os_str().to_owned();
-    tmp_name.push(".tmp");
-    let tmp = std::path::PathBuf::from(tmp_name);
+    let tmp = sibling_path(path, ".tmp");
     {
         let mut file = std::fs::File::create(&tmp)
             .map_err(|error| format!("cannot create {}: {error}", tmp.display()))?;
@@ -2625,9 +2671,7 @@ fn install_snapshot_member(
     role: SnapshotMemberRole,
 ) -> Result<(), String> {
     let final_path = generation_dir.join(role.canonical_file());
-    let mut tmp_name = final_path.as_os_str().to_owned();
-    tmp_name.push(".tmp");
-    let tmp = std::path::PathBuf::from(tmp_name);
+    let tmp = sibling_path(&final_path, ".tmp");
     if !source.is_file() {
         return Err(format!("snapshot member source {} is missing", source.display()));
     }
@@ -2825,12 +2869,26 @@ impl WorldSaveSnapshot {
     }
 }
 
+/// Every sibling `write_world_file` may leave beside an overlay file: the live file, its staged
+/// `.tmp`, and the three `.bak` rotation generations.
+const WORLD_SAVE_SUFFIXES: &[&str] = &["", ".tmp", ".bak", ".bak.1", ".bak.2"];
+
+/// `path` with `suffix` appended to the file name — the single place the `.tmp`/`.bak` sibling
+/// names are built, so a rotation or a staged write can never run against a differently-anchored
+/// path than the live file it belongs to.
+fn sibling_path(path: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+    if suffix.is_empty() {
+        return path.to_path_buf();
+    }
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    std::path::PathBuf::from(name)
+}
+
 /// Remove a save and every sibling `write_world_file` may have left beside it.
 fn remove_world_save(path: &std::path::Path) -> Result<(), String> {
-    for suffix in ["", ".tmp", ".bak", ".bak.1", ".bak.2"] {
-        let mut name = path.as_os_str().to_owned();
-        name.push(suffix);
-        let target = std::path::PathBuf::from(name);
+    for suffix in WORLD_SAVE_SUFFIXES {
+        let target = sibling_path(path, suffix);
         match std::fs::remove_file(&target) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -2846,17 +2904,25 @@ fn remove_world_save(path: &std::path::Path) -> Result<(), String> {
 /// least `interval` old, so three generations span more than a few autosaves.
 /// Every failure is returned with the path involved; the live file is only
 /// replaced after the tmp file is complete.
+///
+/// The base directory is the caller's, never the cwd: `path` comes from
+/// [`world_save_dir`] (or an explicit fixture directory), and a missing base is
+/// created here so a configured `MEGU_OVERLAY_DIR` needs no separate mkdir.
 fn write_world_file(
     path: &std::path::Path,
     framed: &[u8],
     interval: Duration,
 ) -> Result<(), String> {
-    let with = |suffix: &str| {
-        let mut o = path.as_os_str().to_owned();
-        o.push(suffix);
-        std::path::PathBuf::from(o)
-    };
-    let (tmp, bak, bak1, bak2) = (with(".tmp"), with(".bak"), with(".bak.1"), with(".bak.2"));
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    let (tmp, bak, bak1, bak2) = (
+        sibling_path(path, ".tmp"),
+        sibling_path(path, ".bak"),
+        sibling_path(path, ".bak.1"),
+        sibling_path(path, ".bak.2"),
+    );
     {
         let mut f = std::fs::File::create(&tmp)
             .map_err(|e| format!("cannot create {}: {e}", tmp.display()))?;
@@ -9846,6 +9912,130 @@ mod save_backup_tests {
         );
         drop(worker);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Where a run's overlay files live is one decision — [`resolve_world_save_dir`], reached from the
+/// environment by [`overlay_dir_from_env`]. These tests pin both halves: unset keeps the legacy
+/// cwd anchoring byte for byte, the override moves the whole file family (companions, `.bak`
+/// generations, snapshot manifest), and two writers configured with different bases never touch
+/// each other's files.
+///
+/// The last one is the inter-process collision class reduced to its two-writer core: two overlay
+/// owners rotating `world_overlay.bin.bak*` in one directory corrupt each other's save chain, no
+/// matter which process or thread they run in.
+#[cfg(test)]
+mod overlay_dir_tests {
+    // `with_overlay_dir_env` restores the previous value — including "unset" — even when an
+    // assertion panics: a leaked override would redirect every later save in this process into a
+    // scratch directory.
+    use crate::test_support::with_overlay_dir_env;
+
+    use super::*;
+
+    /// A scratch base directory unique to this test and process.
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("spine-overlay-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn overlay_dir_defaults_to_the_working_directory_when_unset() {
+        // Mutates the process-global override; serialized on the world guard.
+        let _guard = world_guard();
+        with_overlay_dir_env(None, || {
+            // The legacy anchoring is the empty base: `WORLD_FILE` is a bare name, so the
+            // resolved path is the cwd-relative one every earlier build wrote.
+            assert_eq!(world_save_dir(), resolve_world_save_dir(None));
+            assert_eq!(
+                world_save_dir().join(WORLD_FILE),
+                std::path::PathBuf::from(WORLD_FILE)
+            );
+        });
+        // Whitespace is a shell placeholder, not a directory: it must not relocate the world.
+        with_overlay_dir_env(Some("   "), || {
+            assert_eq!(overlay_dir_from_env(), None);
+            assert_eq!(world_save_dir(), resolve_world_save_dir(None));
+        });
+    }
+
+    #[test]
+    fn overlay_dir_override_relocates_every_overlay_file() {
+        // Mutates the process-global override; serialized on the world guard.
+        let _guard = world_guard();
+        let dir = scratch("override");
+        let dir_text = dir.to_string_lossy().into_owned();
+        with_overlay_dir_env(Some(&dir_text), || {
+            assert_eq!(overlay_dir_from_env(), Some(dir.clone()));
+            assert_eq!(world_save_dir(), dir);
+            // Every member of the overlay file family follows the same base: the live overlays,
+            // their `.bak` rotation, and the snapshot index the save publishes beside them.
+            let base = world_save_dir();
+            assert_eq!(
+                dim_overlay_path(&base, DimId::Overworld),
+                dir.join(WORLD_FILE)
+            );
+            assert_eq!(
+                dim_overlay_path(&base, DimId::Nether),
+                dir.join("world_overlay_nether.bin")
+            );
+            assert_eq!(
+                sibling_path(&dim_overlay_path(&base, DimId::Overworld), ".bak"),
+                dir.join("world_overlay.bin.bak")
+            );
+            assert!(world_snapshot_manifest_path(&base).starts_with(&dir));
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_concurrent_writers_with_different_base_dirs_keep_their_own_rotation() {
+        // No globals: each writer owns a resolved base and its own files.
+        let root = scratch("concurrent");
+        // Both bases come from the runtime resolver, not a hand-built path, so this fails if the
+        // anchoring ever stops keying off the configured directory.
+        let first = resolve_world_save_dir(Some(root.join("first")));
+        let second = resolve_world_save_dir(Some(root.join("second")));
+        std::thread::scope(|scope| {
+            for (dir, base) in [(&first, 1u8), (&second, 101u8)] {
+                scope.spawn(move || {
+                    let path = dim_overlay_path(dir, DimId::Overworld);
+                    for n in 0..6u8 {
+                        write_world_file(&path, &[base + n], Duration::ZERO).unwrap();
+                    }
+                });
+            }
+        });
+        for (dir, base) in [(&first, 1u8), (&second, 101u8)] {
+            let read = |name: &str| std::fs::read(dir.join(name)).unwrap();
+            assert_eq!(read(WORLD_FILE), [base + 5], "{}: live save", dir.display());
+            assert_eq!(
+                read("world_overlay.bin.bak"),
+                [base + 4],
+                "{}: `.bak` is the previous save",
+                dir.display()
+            );
+            assert_eq!(
+                read("world_overlay.bin.bak.1"),
+                [base + 3],
+                "{}: `.bak.1` is two saves back",
+                dir.display()
+            );
+            assert_eq!(
+                read("world_overlay.bin.bak.2"),
+                [base + 2],
+                "{}: `.bak.2` is three saves back",
+                dir.display()
+            );
+            assert!(
+                !dir.join("world_overlay.bin.tmp").exists(),
+                "{}: a completed save leaves no staging file",
+                dir.display()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

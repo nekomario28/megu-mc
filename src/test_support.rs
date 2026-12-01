@@ -104,7 +104,10 @@ pub(crate) fn child_note(note: &str) {
 /// `MEGU_*` variables that in-process tests mutate. A child spawned while such a
 /// mutation is live inherits it — `MEGU_ONLINE_MODE=1` mid-flip makes the child's own
 /// loopback login demand an encryption response — so the child starts from defaults.
-/// Harness variables are not here: `Command::env` sets them after this list is applied.
+///
+/// A variable listed here cannot also be pinned below: `Command` records `env` and
+/// `env_remove` in order and a later removal wins, so a scrubbed variable that
+/// `run_isolated_child` sets would silently arrive unset in the child.
 const CHILD_ENV_SCRUB: &[&str] = &[
     "MEGU_ALLOW_CAVE_MAP",
     "MEGU_ALLOW_ENTITY_RADAR",
@@ -128,6 +131,19 @@ const CHILD_ENV_SCRUB: &[&str] = &[
     "MEGU_WAL_PATH",
 ];
 
+/// The child's overlay directory, inside the per-child home `TMPDIR` already names.
+///
+/// Sibling children share one cwd, so a cwd-anchored `world_overlay.bin` makes them rotate the
+/// same `.bak` siblings: whichever child saves last wins the file, and a rotation can rename
+/// another child's live save out from under it. Pinning `MEGU_OVERLAY_DIR` per child moves the
+/// whole overlay family (companions, `.bak` generations, the snapshot manifest and its
+/// generations) into a directory no other process writes. The cwd stays the parent's: vanilla
+/// `assets/` and `datapacks/` reads resolve against it and must keep working, which is why this
+/// is a directory pin and not a `chdir`.
+fn child_overlay_dir(child_home: &std::path::Path) -> std::path::PathBuf {
+    child_home.join("overlay")
+}
+
 /// Run exactly `name` in a child and return its status with the receipt it left. Bounded: a
 /// fixture that hangs is a failure of that fixture, not a hung suite. A caller whose fixture is
 /// *expected* to fail decides what the status means; the receipt and the bound are not weaker for it.
@@ -136,9 +152,10 @@ pub(crate) fn run_isolated_child(name: &str) -> (std::process::ExitStatus, Strin
     let _ = std::fs::remove_file(&receipt);
     // The child keeps the parent's cwd: vanilla assets and datapacks resolve
     // cwd-relative (`Path::new("assets")`, `Path::new("datapacks")`), so pinning
-    // the cwd would break resource loading. cwd-anchored *writes*
-    // (`world_overlay.bin` rotation) therefore remain shared across children —
-    // documented contamination debt until those paths become configurable.
+    // the cwd would break resource loading. Its overlay *writes* are isolated
+    // instead: `MEGU_OVERLAY_DIR` is the one place `world_save_dir()` resolves,
+    // so every overlay file, `.bak` generation and snapshot generation the child
+    // writes lands under its own home and no sibling child can rotate it.
     // TMPDIR is pinned per child: anything resolving through `std::env::temp_dir`
     // (scratch worlds, receipts, anvil fixtures) is genuinely isolated.
     let tag: String = name
@@ -148,11 +165,16 @@ pub(crate) fn run_isolated_child(name: &str) -> (std::process::ExitStatus, Strin
     let child_home = std::env::temp_dir().join(format!("megu-child-home-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&child_home);
     std::fs::create_dir_all(&child_home).expect("create isolated child home");
+    let overlay_dir = child_overlay_dir(&child_home);
+    std::fs::create_dir_all(&overlay_dir).expect("create isolated child overlay dir");
     let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
     cmd.args(["--exact", name, "--test-threads=1", "--nocapture"])
         .env("MEGU_TEST_CHILD", name)
         .env("MEGU_TEST_RECEIPT", &receipt)
-        .env("TMPDIR", &child_home);
+        .env("TMPDIR", &child_home)
+        // Never added to `CHILD_ENV_SCRUB`: a scrubbed variable is removed again
+        // below, which would drop the child back onto the shared cwd overlay.
+        .env(crate::OVERLAY_DIR_ENV, &overlay_dir);
     for var in CHILD_ENV_SCRUB {
         cmd.env_remove(var);
     }
@@ -187,6 +209,30 @@ pub(crate) fn run_isolated_child(name: &str) -> (std::process::ExitStatus, Strin
     let _ = std::fs::remove_file(&log_path);
     let _ = std::fs::remove_dir_all(&child_home);
     (status, body)
+}
+
+/// Set `MEGU_OVERLAY_DIR` for the duration of `run`, restoring the previous value — including
+/// "unset" — even when an assertion panics: a leaked override would redirect every later save in
+/// this process into a scratch directory.
+///
+/// Process-global, so the caller holds [`global_world_test_guard`]. Shared by every fixture that
+/// pins or clears the overlay base rather than each one re-deriving the restore.
+pub(crate) fn with_overlay_dir_env<R>(value: Option<&str>, run: impl FnOnce() -> R) -> R {
+    struct Restore(Option<std::ffi::OsString>);
+    impl std::ops::Drop for Restore {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(value) => std::env::set_var(crate::OVERLAY_DIR_ENV, value),
+                None => std::env::remove_var(crate::OVERLAY_DIR_ENV),
+            }
+        }
+    }
+    let _restore = Restore(std::env::var_os(crate::OVERLAY_DIR_ENV));
+    match value {
+        Some(value) => std::env::set_var(crate::OVERLAY_DIR_ENV, value),
+        None => std::env::remove_var(crate::OVERLAY_DIR_ENV),
+    }
+    run()
 }
 
 pub(crate) fn isolated_world_test() -> bool {
