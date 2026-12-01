@@ -6044,9 +6044,9 @@ mod w7_datapack_overlay_tests {
 // Pinned block/item behaviour facts (`assets/block_behaviour_facts_1211.json`).
 //
 // Vanilla owns these facts in code, not in a datapack: `BlockBehaviour.Properties
-// .pushReaction(...)`/`.instrument(...)`, the `BlockEntityType` valid-block sets, the
-// `Container` a block entity type creates, the `FoodProperties` an item's `food`
-// component default carries, `ComposterBlock.COMPOSTABLES` and
+// .pushReaction(...)`/`.instrument(...)`/`.friction(...)`, the `BlockEntityType`
+// valid-block sets, the `Container` a block entity type creates, the `FoodProperties`
+// an item's `food` component default carries, `ComposterBlock.COMPOSTABLES` and
 // `AbstractFurnaceBlockEntity.getFuel()`. The server used to spell each of them as a
 // hand-written Rust table, which is the defect class the data-driven rule targets: a
 // partial copy cannot fail, it just answers wrongly for the blocks it forgot.
@@ -6060,9 +6060,12 @@ static BLOCK_BEHAVIOUR_FACTS: OnceLock<Option<BlockBehaviourFacts>> = OnceLock::
 /// The generator, pinned in the artifact header so a hand-written or stale file is
 /// rejected instead of being read as data.
 const BEHAVIOUR_FACTS_GENERATOR: &str = "tools/block_behaviour_facts.py";
-/// Format and extractor versions the loader understands.
+/// Format and extractor versions the loader understands. The `friction` column is
+/// additive — a row without it still loads and answers the builder's own default — so
+/// `format` stays 1; `extractor_version` moves to 2 so an artifact written before the
+/// column existed cannot pass as one whose every block carries default friction.
 const BEHAVIOUR_FACTS_FORMAT: u64 = 1;
-const BEHAVIOUR_FACTS_EXTRACTOR_VERSION: u64 = 1;
+const BEHAVIOUR_FACTS_EXTRACTOR_VERSION: u64 = 2;
 /// The 1.21.1 server jar every fact was read from, the same digest
 /// `tools/vanilla_java.py` pins.
 const BEHAVIOUR_FACTS_JAR_SHA1: &str = "59353fb40c36d304f2035d51e7d6e6baa98dc05c";
@@ -6071,6 +6074,13 @@ const BEHAVIOUR_FACTS_MINECRAFT: &str = "1.21.1";
 /// matching file the same way `block_registry`'s pack files do (`blocks_1211.json` /
 /// `blocks.json` -> `block_behaviour_facts_1211.json` / `block_behaviour_facts.json`).
 const BEHAVIOUR_FACTS_STEM: &str = "block_behaviour_facts";
+
+/// `BlockBehaviour.Properties`' own friction default, the answer for a block the artifact
+/// carries no value for (a row written before the column, or a block outside the vanilla
+/// registry). The physics crate already owns that number, so this names it instead of
+/// repeating the literal.
+const BEHAVIOUR_FACTS_DEFAULT_FRICTION: f32 =
+    megu_core::vanilla_physics::VANILLA_GROUND_FRICTION_DEFAULT;
 
 /// The per-block behaviour facts a consumer needs, in the artifact's own vocabulary.
 pub(crate) struct BlockBehaviourFact {
@@ -6085,6 +6095,10 @@ pub(crate) struct BlockBehaviourFact {
     /// `Container` (a beacon or a campfire has a block entity and slots but is not a
     /// `Container`, which is the question the container paths ask).
     pub(crate) container_slots: u16,
+    /// `BlockBehaviour.getFriction()`: the ground friction `Entity.move` multiplies the
+    /// horizontal delta by. `None` only when the row predates the column, which
+    /// [`BlockBehaviourFacts::friction_of`] answers with the builder default.
+    pub(crate) friction: Option<f32>,
 }
 
 /// The per-item behaviour facts a consumer needs.
@@ -6116,6 +6130,28 @@ impl BlockBehaviourFacts {
     /// The facts for an item id, bare or `minecraft:`-prefixed.
     pub(crate) fn item(&self, name: &str) -> Option<&ItemBehaviourFact> {
         self.items.get(behaviour_fact_key(name)?)
+    }
+
+    /// `BlockBehaviour.getFriction()` for a block id, bare or `minecraft:`-prefixed,
+    /// answering only what the artifact extracted.
+    ///
+    /// `None` means the artifact has no value for this block: a row written before the
+    /// `friction` column existed, or an id outside the vanilla registry. Callers that need
+    /// a number use [`Self::friction_of`]; callers that must not silently substitute the
+    /// default (for example one that logs a missing fact) ask here.
+    pub(crate) fn explicit_friction_of(&self, name: &str) -> Option<f32> {
+        self.block(name).and_then(|fact| fact.friction)
+    }
+
+    /// `BlockBehaviour.getFriction()` for a block id, with `BlockBehaviour.Properties`'
+    /// own default for a block the artifact carries no value for.
+    ///
+    /// Vanilla reads this from the block the entity stands on (`Entity.move`), so every
+    /// caller already has the block; the default covers a modded block and a stale
+    /// artifact, never a vanilla block that loaded successfully.
+    pub(crate) fn friction_of(&self, name: &str) -> f32 {
+        self.explicit_friction_of(name)
+            .unwrap_or(BEHAVIOUR_FACTS_DEFAULT_FRICTION)
     }
 
     /// Parse one artifact document. Header fields are checked here, not at the call
@@ -6153,11 +6189,20 @@ impl BlockBehaviourFacts {
             if !(0.0..=64.0).contains(&slots) || slots.fract() != 0.0 {
                 return Err(format!("{name}: containerSlots {slots} out of range"));
             }
+            // `friction` is additive: a row written before the column existed answers
+            // `None` and the accessor supplies the builder default. A present value is
+            // held to the vanilla range instead of being clamped.
+            let friction = match behaviour_number(row, "friction") {
+                Some(value) if (0.0..=1.0).contains(&value) => Some(value as f32),
+                Some(value) => return Err(format!("{name}: friction {value} out of range")),
+                None => None,
+            };
             let fact = BlockBehaviourFact {
                 push_reaction: leak_str(push_reaction),
                 instrument: leak_str(instrument),
                 block_entity_type: behaviour_text(row, "blockEntityType").map(leak_str),
                 container_slots: slots as u16,
+                friction,
             };
             if blocks.insert(leak_str(name), fact).is_some() {
                 return Err("artifact repeats a block name".to_string());
@@ -6296,14 +6341,16 @@ mod block_behaviour_facts_tests {
     use super::*;
 
     /// A minimal provenance-valid document with two blocks and two items, used to prove
-    /// the loader's header and key handling without the generated artifact.
+    /// the loader's header and key handling without the generated artifact. Only `stone`
+    /// carries `friction`, so the same document pins both the column and the answer for a
+    /// row written before it existed.
     fn fixture() -> String {
-        r#"{"format":1,"extractor_version":1,
+        r#"{"format":1,"extractor_version":2,
             "generated_by":"tools/block_behaviour_facts.py","minecraft":"1.21.1",
             "jar_sha1":"59353fb40c36d304f2035d51e7d6e6baa98dc05c",
             "blocks":[
               {"name":"stone","pushReaction":"normal","instrument":"basedrum",
-               "blockEntityType":null,"containerSlots":0},
+               "blockEntityType":null,"containerSlots":0,"friction":0.98},
               {"name":"chest","pushReaction":"normal","instrument":"bass",
                "blockEntityType":"minecraft:chest","containerSlots":27}],
             "items":[
@@ -6338,6 +6385,26 @@ mod block_behaviour_facts_tests {
         let edited = fixture().replace("tools/block_behaviour_facts.py", "hand-written");
         assert!(BlockBehaviourFacts::parse(edited.as_bytes()).is_err(),
                 "a hand-written table is not read as data");
+    }
+
+    #[test]
+    fn facts_loader_reads_friction_and_defaults_only_where_the_column_is_absent() {
+        let facts = BlockBehaviourFacts::parse(fixture().as_bytes()).expect("fixture parses");
+        // The row's own value, not the builder default.
+        assert_eq!(facts.explicit_friction_of("stone"), Some(0.98));
+        assert_eq!(facts.friction_of("stone"), 0.98);
+        assert_eq!(facts.friction_of("minecraft:stone"), 0.98);
+        // A row written before the column answers no value, and the accessor supplies
+        // `BlockBehaviour.Properties`' default instead of inventing a slippery block.
+        assert_eq!(facts.explicit_friction_of("chest"), None);
+        assert_eq!(facts.friction_of("chest"), 0.6);
+        assert_eq!(facts.explicit_friction_of("create:stone"), None);
+        assert_eq!(facts.friction_of("create:stone"), 0.6);
+
+        // A present value outside the vanilla range is a broken row, not a clamp.
+        let edited = fixture().replace("\"friction\":0.98", "\"friction\":1.5");
+        assert!(BlockBehaviourFacts::parse(edited.as_bytes()).is_err(),
+                "friction above 1 is not a BlockBehaviour property");
     }
 
     #[test]
@@ -6377,6 +6444,31 @@ mod block_behaviour_facts_tests {
         assert_eq!(facts.item("wheat_seeds").and_then(|f| f.composter_chance), Some(0.3));
         assert_eq!(facts.item("coal").map(|f| f.burn_ticks), Some(1600));
         assert_eq!(facts.item("diamond").map(|f| f.burn_ticks), Some(0));
+    }
+
+    #[test]
+    fn pinned_artifact_carries_the_block_friction() {
+        if !block_behaviour_facts_test_ready() {
+            return;
+        }
+        let facts = block_behaviour_facts().expect("artifact loaded");
+        // `BlockBehaviour.Properties.friction(...)`: the five blocks that leave the
+        // builder's `0.6F` default, read through the accessor a consumer calls.
+        for (block, friction) in [("ice", 0.98f32), ("packed_ice", 0.98),
+                                  ("frosted_ice", 0.98), ("blue_ice", 0.989),
+                                  ("slime_block", 0.8)] {
+            assert_eq!(facts.block(block).and_then(|f| f.friction), Some(friction), "{block}");
+            assert_eq!(facts.friction_of(block), friction, "{block}");
+        }
+        // `getSpeedFactor` and `getJumpFactor` are different builder floats: soul sand and
+        // honey answer their defaults there and the plain friction default here.
+        for block in ["stone", "soul_sand", "honey_block", "oak_planks"] {
+            assert_eq!(facts.explicit_friction_of(block), Some(0.6), "{block}");
+            assert_eq!(facts.friction_of(block), 0.6, "{block}");
+        }
+        // The default is not a substitute for a block the artifact does carry.
+        assert_eq!(facts.explicit_friction_of("not_a_block"), None);
+        assert_eq!(facts.friction_of("not_a_block"), BEHAVIOUR_FACTS_DEFAULT_FRICTION);
     }
 
     #[test]

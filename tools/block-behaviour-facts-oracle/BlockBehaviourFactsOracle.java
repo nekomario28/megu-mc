@@ -25,6 +25,9 @@ import java.util.*;
  *   <li>{@code containerSlots} — {@code Container.getContainerSize()} on the block entity the
  *       type creates, or 0 when the block entity is not a {@code Container} or the block has
  *       no block entity.</li>
+ *   <li>{@code friction} — {@code BlockBehaviour.getFriction()}, the value
+ *       {@code BlockBehaviour.Properties.friction(...)} sets and {@code Entity.move} reads as
+ *       the ground friction. Blocks that never set one answer the builder's own {@code 0.6F}.</li>
  *   <li>{@code nutrition}/{@code saturation} — the {@code FoodProperties} record the item's
  *       {@code DataComponents.FOOD} default carries.</li>
  *   <li>{@code composterChance} — {@code ComposterBlock.COMPOSTABLES}'s value for the item.</li>
@@ -41,7 +44,7 @@ import java.util.*;
  * {@code dhj} = ComposterBlock, {@code dpv} = AbstractFurnaceBlockEntity) are spelled here.
  *
  * <p>Row format: {@code B TAB name TAB pushReaction TAB instrument TAB blockEntityType[-]
- * TAB containerSlots} and
+ * TAB containerSlots TAB friction} and
  * {@code I TAB protocolId TAB name TAB nutrition[-] TAB saturation[-] TAB composterChance[-]
  * TAB burnTicks[-]}. Item rows are emitted in {@code Item.getId} order, i.e. the protocol item
  * registry order, so the extractor can check the exported ids are dense.
@@ -83,6 +86,7 @@ public class BlockBehaviourFactsOracle {
         // ---- blocks: one row per block, in Block.BLOCK_STATE_REGISTRY id order ----
         Object stateRegistry = blockClass.getField("q").get(null);
         LinkedHashMap<String, Object> states = new LinkedHashMap<>();
+        LinkedHashMap<String, Object> blocksByName = new LinkedHashMap<>();
         IdentityHashMap<Object, String> blocks = new IdentityHashMap<>();
         for (Object state : (Iterable<?>) stateRegistry) {
             String text = state.toString();
@@ -90,6 +94,7 @@ public class BlockBehaviourFactsOracle {
             String name = text.substring("Block{minecraft:".length(), text.indexOf('}', 6));
             Object block = getBlock.invoke(state);
             blocks.putIfAbsent(block, name);
+            blocksByName.putIfAbsent(name, block);
             Object previous = states.putIfAbsent(name, state);
             if (previous != null) {
                 require(pushField.get(previous).toString().equals(pushField.get(state).toString()),
@@ -101,6 +106,9 @@ public class BlockBehaviourFactsOracle {
         }
         require(states.size() == BLOCK_COUNT, "block count " + states.size());
         require(blocks.size() == BLOCK_COUNT, "block identity count " + blocks.size());
+        // The two state columns come off `BlockStateBase`; friction is a block-level fact, so
+        // the accessor is resolved against the block objects and answered per block.
+        FRICTION_ACCESSOR = frictionAccessor(blockClass, blocksByName);
 
         // ---- block entity types: valid-block sets, their registry ids, container size ----
         Object betRegistry = builtin.getField("j").get(null);
@@ -236,6 +244,23 @@ public class BlockBehaviourFactsOracle {
         require(instrument(states, "glowstone").equals("PLING"), "glowstone instrument");
         require(instrument(states, "zombie_head").equals("ZOMBIE"), "zombie_head instrument");
         require(instrument(states, "player_head").equals("CUSTOM_HEAD"), "player_head instrument");
+        // `Properties.friction(...)`: exactly five blocks leave the builder's `0.6F` default —
+        // ice, packed ice and frosted ice at `0.98F`, blue ice at `0.989F`, slime at `0.8F`.
+        // Soul sand and honey set the *speed* factor instead, so they stay at `0.6F` here and
+        // are the anchors that separate this column from `getSpeedFactor`/`getJumpFactor`.
+        int frictionOverrides = 0;
+        for (String name : states.keySet())
+            if (friction(blocksByName, name) != 0.6f)
+                frictionOverrides++;
+        require(frictionOverrides == 5, "friction overrides " + frictionOverrides);
+        require(friction(blocksByName, "ice") == 0.98f, "ice friction");
+        require(friction(blocksByName, "packed_ice") == 0.98f, "packed_ice friction");
+        require(friction(blocksByName, "frosted_ice") == 0.98f, "frosted_ice friction");
+        require(friction(blocksByName, "blue_ice") == 0.989f, "blue_ice friction");
+        require(friction(blocksByName, "slime_block") == 0.8f, "slime_block friction");
+        require(friction(blocksByName, "stone") == 0.6f, "stone friction");
+        require(friction(blocksByName, "soul_sand") == 0.6f, "soul_sand friction");
+        require(friction(blocksByName, "honey_block") == 0.6f, "honey_block friction");
         require("minecraft:chest".equals(blockEntityType.get("chest")), "chest type");
         require("minecraft:hopper".equals(blockEntityType.get("hopper")), "hopper type");
         require("minecraft:campfire".equals(blockEntityType.get("soul_campfire")),
@@ -285,7 +310,8 @@ public class BlockBehaviourFactsOracle {
             String name = entry.getKey();
             rows.add("B\t" + name + "\t" + push(states, name) + "\t" + instrument(states, name)
                     + "\t" + blockEntityType.getOrDefault(name, "-")
-                    + "\t" + containerSlots.getOrDefault(name, 0));
+                    + "\t" + containerSlots.getOrDefault(name, 0)
+                    + "\t" + friction(blocksByName, name));
         }
         for (int id = 0; id < ITEM_COUNT; id++) {
             Object[] f = itemFacts.get(items[id]);
@@ -298,6 +324,46 @@ public class BlockBehaviourFactsOracle {
     }
 
     static final Map<String, Object[]> itemFacts = new HashMap<>();
+
+    /**
+     * {@code BlockBehaviour.getFriction()}, found by its answers rather than by its obfuscated
+     * name: the zero-arg {@code float} method on the block hierarchy that returns the builder
+     * default {@code 0.6F} for every block except the five {@code Properties.friction(...)}
+     * callers. The neighbouring builder floats — {@code getSpeedFactor} ({@code soul_sand}
+     * {@code 0.4F}) and {@code getJumpFactor} ({@code honey_block} {@code 0.5F}) — fail their
+     * non-default answers, and a second method passing the anchors fails the run.
+     */
+    static Method frictionAccessor(Class<?> blockClass, Map<String, Object> blocksByName)
+            throws Exception {
+        Method found = null;
+        for (Method method : blockClass.getMethods()) {
+            if (method.getParameterCount() != 0 || method.getReturnType() != float.class)
+                continue;
+            if (!answers(method, blocksByName, "stone", 0.6f)
+                    || !answers(method, blocksByName, "ice", 0.98f)
+                    || !answers(method, blocksByName, "blue_ice", 0.989f)
+                    || !answers(method, blocksByName, "slime_block", 0.8f)
+                    || !answers(method, blocksByName, "soul_sand", 0.6f)
+                    || !answers(method, blocksByName, "honey_block", 0.6f))
+                continue;
+            require(found == null, "ambiguous Block.getFriction: "
+                    + (found == null ? "" : found.getName()) + " and " + method.getName());
+            found = method;
+        }
+        require(found != null, "no zero-arg float method answers the friction anchors");
+        return found;
+    }
+
+    static boolean answers(Method method, Map<String, Object> blocksByName, String name,
+            float expected) throws Exception {
+        Object block = blocksByName.get(name);
+        require(block != null, "no block " + name);
+        return (float) method.invoke(block) == expected;
+    }
+
+    static float friction(Map<String, Object> blocksByName, String name) throws Exception {
+        return (float) FRICTION_ACCESSOR.invoke(blocksByName.get(name));
+    }
 
     static String push(Map<String, Object> states, String name) throws IllegalAccessException {
         return String.valueOf(pushOf(states.get(name)));
@@ -317,6 +383,7 @@ public class BlockBehaviourFactsOracle {
 
     static Field PUSH_FIELD;
     static Field INSTRUMENT_FIELD;
+    static Method FRICTION_ACCESSOR;
 
     static String dash(Object value) {
         return value == null ? "-" : value.toString();

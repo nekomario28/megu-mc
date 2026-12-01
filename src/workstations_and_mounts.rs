@@ -1281,16 +1281,15 @@ const WM_BOAT_SUBMERGED_LIFT: f64 = 0.01;
 /// rest depth is `water_level - 0.65 * bb_height`.
 const WM_BOAT_REST_D1: f64 = 0.65;
 
-/// Vanilla block `getFriction` (BlockBehaviour.Properties#friction): the
-/// support-block value an ON_LAND boat slides on.
+/// Vanilla block `getFriction` (`BlockBehaviour.Properties#friction`): the
+/// support-block value an ON_LAND boat slides on, loaded from the extracted
+/// `block_behaviour_facts_1211.json` column (vanilla default `0.6F`).
 fn wm_support_friction(block: &str) -> f64 {
-    match block {
-        "ice" | "packed_ice" | "frosted_ice" => 0.98,
-        "blue_ice" => 0.989,
-        "slime_block" => 0.8,
-        "honey_block" | "soul_sand" => 0.4,
-        _ => 0.6,
-    }
+    block_behaviour_facts()
+        .map(|facts| f64::from(facts.friction_of(block)))
+        .unwrap_or(f64::from(
+            megu_core::vanilla_physics::VANILLA_GROUND_FRICTION_DEFAULT,
+        ))
 }
 
 /// `floatBoat` (cov.I) `invFriction` per status. ON_LAND uses the support
@@ -2592,15 +2591,18 @@ mod workstations_and_mounts_tests {
         }
         assert_eq!(wm_boat_friction(WmBoatStatus::UnderWater, 0.6), 0.45);
         assert_eq!(wm_boat_friction(WmBoatStatus::OnLand, 0.6), 0.6);
-        // Support-block friction table: water < land < ice < blue ice speed.
-        assert_eq!(wm_support_friction("ice"), 0.98);
-        assert_eq!(wm_support_friction("packed_ice"), 0.98);
-        assert_eq!(wm_support_friction("frosted_ice"), 0.98);
-        assert_eq!(wm_support_friction("blue_ice"), 0.989);
-        assert_eq!(wm_support_friction("slime_block"), 0.8);
-        assert_eq!(wm_support_friction("honey_block"), 0.4);
-        assert_eq!(wm_support_friction("soul_sand"), 0.4);
-        assert_eq!(wm_support_friction("stone"), 0.6);
+        // Support-block `BlockBehaviour.getFriction()` values from extracted facts:
+        // soul_sand and honey_block override `speedFactor` (0.4), NOT `friction` (0.6).
+        if block_behaviour_facts().is_some() {
+            assert!((wm_support_friction("ice") - f64::from(0.98f32)).abs() < 1e-6);
+            assert!((wm_support_friction("packed_ice") - f64::from(0.98f32)).abs() < 1e-6);
+            assert!((wm_support_friction("frosted_ice") - f64::from(0.98f32)).abs() < 1e-6);
+            assert!((wm_support_friction("blue_ice") - f64::from(0.989f32)).abs() < 1e-6);
+            assert!((wm_support_friction("slime_block") - f64::from(0.8f32)).abs() < 1e-6);
+        }
+        assert!((wm_support_friction("honey_block") - f64::from(0.6f32)).abs() < 1e-6);
+        assert!((wm_support_friction("soul_sand") - f64::from(0.6f32)).abs() < 1e-6);
+        assert!((wm_support_friction("stone") - f64::from(0.6f32)).abs() < 1e-6);
         // Paddled terminal = 0.04 / (1 - f): 0.4 water, 0.1 land, 2.0 ice.
         assert!((wm_boat_terminal_speed(0.9) - 0.4).abs() < 1e-9);
         assert!((wm_boat_terminal_speed(0.6) - 0.1).abs() < 1e-9);

@@ -2534,10 +2534,8 @@ fn tick_environment_xp_orbs(region: &Region) {
 ///
 /// Each answer names the vanilla owner: `Entity.isInWater`/`isInLava`/
 /// `getFluidState(blockPosition())`, `Level.noCollision`, `Entity.move` and
-/// `BlockBehaviour.Properties.friction`. `block_friction` is deliberately not
-/// overridden: [`xp_orbs::OrbTerrain::block_friction`]'s documentation names the
-/// missing extractor column, and answering `None` keeps that gap at the seam
-/// instead of claiming the block's own value.
+/// `BlockBehaviour.getFriction()` (from the extracted
+/// `block_behaviour_facts_1211.json` column).
 struct XpOrbTerrain {
     dim: DimId,
 }
@@ -2617,6 +2615,17 @@ impl xp_orbs::OrbTerrain for XpOrbTerrain {
         // lava arm's jitter is its only reader, so the shared world RNG supplies
         // the same `[0, 1)` range.
         ((world_rng::next_u64() >> 40) as f32) / (1u64 << 24) as f32
+    }
+
+    fn block_friction(&mut self, cell: [i32; 3]) -> Option<f64> {
+        // `BlockBehaviour.getFriction()` of the block `getOnPos(0.999999f)`
+        // selected, straight from the extracted column; `None` only when the
+        // artifact has no row.
+        let st = block_at_cached_dim(self.dim, cell[0], cell[1], cell[2]);
+        let name = breg()?.name_of(st);
+        block_behaviour_facts()?
+            .explicit_friction_of(name)
+            .map(f64::from)
     }
 }
 

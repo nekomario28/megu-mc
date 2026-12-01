@@ -22,6 +22,9 @@ The facts, and the vanilla object each one is read from by
   blockEntityType    the BlockEntityType whose validBlocks set lists the block
   containerSlots     Container.getContainerSize() of the block entity that type creates,
                      or 0 when it is not a Container
+  friction           BlockBehaviour.getFriction(), the value
+                     BlockBehaviour.Properties.friction(...) sets and Entity.move reads as the
+                     ground friction (0.6 when the block never sets one)
   nutrition          FoodProperties.nutrition() from the item's DataComponents.FOOD
   saturation         FoodProperties.saturation(), already nutrition * modifier * 2
   composterChance    ComposterBlock.COMPOSTABLES' value for the item
@@ -60,7 +63,11 @@ PROTO = ROOT / "proto/src/data_v767.rs"
 ORACLE = ROOT / "tools/block-behaviour-facts-oracle/BlockBehaviourFactsOracle.java"
 MAIN = "dev.megu.tools.BlockBehaviourFactsOracle"
 EXTRACTOR = "tools/block_behaviour_facts.py"
-EXTRACTOR_VERSION = 1
+# 2: the block rows carry `friction`. The artifact `format` stays 1 because the column is
+# additive and a reader may omit it (answering the `Properties` default); the extractor
+# version moves so a stale artifact that predates the column is distinguishable from a
+# current one instead of looking like a table whose every block has default friction.
+EXTRACTOR_VERSION = 2
 FORMAT = 1
 MINECRAFT = "1.21.1"
 PREFIX = "minecraft:"
@@ -72,10 +79,15 @@ INSTRUMENTS = (
     "xylophone", "iron_xylophone", "cow_bell", "didgeridoo", "bit", "banjo", "pling",
     "zombie", "skeleton", "creeper", "dragon", "wither_skeleton", "piglin", "custom_head",
 )
+# `BlockBehaviour.Properties.friction` is a multiplier on the block's horizontal velocity,
+# so the pinned jar answers inside `0.0 .. 1.0`; the anchor test lives in the oracle, this
+# is only the range a row may carry.
+FRICTION_RANGE = (0.0, 1.0)
 DERIVATION = {
     "bytecode": (
         "tools/block_behaviour_facts.py runs BlockBehaviourFactsOracle against the pinned "
         "server jar's live registries: Block.BLOCK_STATE_REGISTRY for the state fields, "
+        "BlockBehaviour.getFriction() for the friction column, "
         "BuiltInRegistries.BLOCK_ENTITY_TYPE validBlocks plus Container.getContainerSize() on "
         "the type's own block entity for the container columns, and "
         "BuiltInRegistries.ITEM's DataComponents.FOOD / ComposterBlock.COMPOSTABLES / "
@@ -138,9 +150,9 @@ def parse(rows, blocks, proto_items):
     for row in rows.splitlines():
         fields = row.split("\t")
         if fields[0] == "B":
-            if len(fields) != 6:
+            if len(fields) != 7:
                 fail("invalid block row: " + row)
-            _, name, push, instrument, entity_type, slots = fields
+            _, name, push, instrument, entity_type, slots, friction = fields
             if name in by_block:
                 fail("duplicate block row: " + name)
             if push.lower() not in PUSH_REACTIONS:
@@ -149,12 +161,19 @@ def parse(rows, blocks, proto_items):
                 fail(f"{name}: unexpected instrument {instrument}")
             if not (slots.isdigit() and int(slots) <= 64):
                 fail(f"{name}: invalid containerSlots {slots}")
+            try:
+                block_friction = float(friction)
+            except ValueError:
+                fail(f"{name}: invalid friction {friction}")
+            if not FRICTION_RANGE[0] <= block_friction <= FRICTION_RANGE[1]:
+                fail(f"{name}: friction {friction} outside {FRICTION_RANGE}")
             by_block[name] = {
                 "name": name,
                 "pushReaction": push.lower(),
                 "instrument": instrument.lower(),
                 "blockEntityType": None if entity_type == "-" else entity_type,
                 "containerSlots": int(slots),
+                "friction": block_friction,
             }
         elif fields[0] == "I":
             if len(fields) != 7:
