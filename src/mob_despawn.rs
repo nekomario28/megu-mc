@@ -75,7 +75,6 @@ pub(crate) fn mark_mob_named_persistent(eid: i32) {
 /// the classes that override it, so a mob a bucket placed never despawns. The
 /// item paths call this at placement time; `live_despawn_exempt` keeps the
 /// flag to the types whose class carries the override.
-#[cfg_attr(not(test), allow(dead_code))] // no consumer yet: the bucket item path lands later.
 pub(crate) fn mark_mob_bucket_spawned(eid: i32) {
     update_mob_persistence_flags(eid, |flags| flags.from_bucket = true);
 }
