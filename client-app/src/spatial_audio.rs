@@ -191,6 +191,14 @@ fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 /// Quality preset controlling ray count, bounce depth, reverb width, and the
 /// optional Ultra-only physical extras. `Off` is a hard bypass: no voxel
 /// queries, no DSP state touched, bit-exact mono→stereo passthrough.
+///
+/// Distance attenuation is the one audible property *every* enabled preset
+/// changes: vanilla's single linear curve (`Channel.linearAttenuation` →
+/// OpenAL `AL_LINEAR_DISTANCE`, i.e. `clamp(1 - d / range, 0, 1)`, rendered by
+/// [`vanilla_spatial_gains`]) is replaced with an inverse-distance ×
+/// linear-range product (see `SpatialAudioEngine::update_geometry`). An enabled
+/// preset is therefore **not** vanilla audio and must stay behind an explicit
+/// opt-in; `Off` is the parity path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SpatialAudioPreset {
     /// Zero raycasts and bit-exact passthrough — for minimal clients and to
@@ -3348,7 +3356,17 @@ impl SpatialAudioEngine {
         self.gain_l = gain_l;
         self.gain_r = gain_r;
 
-        // Distance rolloff (linear, 1 m reference) and propagation delay.
+        // Distance rolloff at a 1 m reference, plus the propagation delay.
+        //
+        // NON-VANILLA, opt-in only: `1 / (1 + (d - 1))` is an inverse-distance
+        // law. Vanilla's only distance model is OpenAL `AL_LINEAR_DISTANCE`
+        // (`Channel.linearAttenuation`, rolloff 1 / reference 0 / max = the
+        // audible range), i.e. `clamp(1 - d / range, 0, 1)` — a straight line
+        // with no inverse term. Multiplying it by `range_atten` below yields
+        // 1/8 × 0.5 = 0.0625 at 8 of 16 blocks where vanilla is 0.5, which is
+        // the divergence recorded for audit lane PSA-1 (P2-8). It is reachable
+        // only through an enabled preset: `Off` renders through
+        // `vanilla_spatial_gains`, which carries the vanilla curve alone.
         let rolloff = if dist > ROLLOFF_REF_M {
             ROLLOFF_REF_M / (ROLLOFF_REF_M + (dist - ROLLOFF_REF_M))
         } else {
@@ -3899,10 +3917,23 @@ fn listener_basis(yaw_deg: f32, pitch_deg: f32) -> ([f32; 3], [f32; 3], [f32; 3]
 /// no head shadow, no occlusion filters, no reverb). Returns
 /// `(left_gain, right_gain)` already scaled by `voice_gain`.
 ///
+/// This is the **default** (vanilla) distance law. Vanilla owner:
+/// `Channel.linearAttenuation` switches the source to
+/// `AL_DISTANCE_MODEL = AL_LINEAR_DISTANCE` and sets rolloff 1, reference
+/// distance 0 and max distance to the range `SoundEngine.play` derived
+/// (`max(volume, 1.0) * Sound.getAttenuationDistance()`, default 16), which
+/// OpenAL evaluates as `clamp(1 - d / range, 0, 1)`. Java only clamps the gain
+/// (`clamp(volume * categoryVolume, 0, 1)`) and the pitch
+/// (`clamp(pitch, 0.5, 2.0)`). There is no inverse-distance term on this path;
+/// the enhanced presets' `1 / (1 + d)` curve lives in
+/// `SpatialAudioEngine::update_geometry` and is opt-in only.
+///
 /// A source due right (`az = +pi/2`) produces `R > L`, due left `L > R`,
 /// and dead ahead/behind an identical `L == R` pair; `max_range_m`
 /// non-finite or non-positive means "no range fade" (the same rule
-/// `SpatialAudioEngine::set_max_range` applies).
+/// `SpatialAudioEngine::set_max_range` applies). A source coincident with the
+/// listener returns `voice_gain` on both channels (no pan, no fade) instead of
+/// the equal-power split.
 pub fn vanilla_spatial_gains(
     listener: &ListenerPose,
     source_pos: [f32; 3],
@@ -4286,6 +4317,82 @@ mod dsp_root_cause_tests {
         // Non-finite range disables fading entirely (unbounded voice).
         let (l, r) = vanilla_spatial_gains(&listener, [0.0, 0.0, 4.0], f32::INFINITY, 1.0);
         assert!(l > 0.6 && r > 0.6, "unbounded range must not fade: {l} {r}");
+    }
+
+    /// Vanilla's default distance law, sample-exact at 0, 8, 16 and 32 blocks
+    /// for both volume regimes the wire can carry. The audible range is
+    /// `attenuation_distance * max(volume, 1)` (16 × 1 = 16 for
+    /// `volume = 1.0`, 16 × 2 = 32 for `volume = 2.0`) while the linear gain
+    /// saturates at `clamp(volume * categoryVolume, 0, 1)` — so a `volume = 2.0`
+    /// event keeps gain 1.0 and only reaches twice as far. Those two scalars are
+    /// computed by the caller (`audio_out::sound_scalars` / `admit_voice`);
+    /// this test feeds them in exactly as production does.
+    #[test]
+    fn vanilla_default_attenuation_is_the_openal_linear_rolloff() {
+        let listener = listener_at(0.0, 0.0); // faces +Z ⇒ dead ahead, right = -X
+        for (volume, range) in [(1.0_f32, 16.0_f32), (2.0_f32, 32.0_f32)] {
+            let gain = volume.clamp(0.0, 1.0);
+            // Coincident source: vanilla keeps full gain on both channels.
+            let (l, r) = vanilla_spatial_gains(&listener, [0.0, 0.0, 0.0], range, gain);
+            assert_eq!((l, r), (gain, gain), "coincident source, volume {volume}");
+            for dist in [8.0_f32, 16.0, 32.0] {
+                let fade = (1.0 - dist / range).clamp(0.0, 1.0);
+                let expected = gain * fade * std::f32::consts::FRAC_1_SQRT_2;
+                let (l, r) = vanilla_spatial_gains(&listener, [0.0, 0.0, dist], range, gain);
+                assert!(
+                    (l - r).abs() < 1e-6,
+                    "dead-ahead source must pan center: {dist} m, volume {volume}"
+                );
+                assert!(
+                    (l - expected).abs() < 1e-6 && (r - expected).abs() < 1e-6,
+                    "vanilla linear rolloff at {dist} m, volume {volume}: \
+                     got l={l} r={r}, want {expected}"
+                );
+            }
+        }
+        // The opt-in enhanced curve must never leak onto this path: at 8 of 16
+        // blocks vanilla is exactly 0.5 linear, while the preset path's
+        // inverse-distance × range product lands on 1/8 × 0.5.
+        let (l, _) = vanilla_spatial_gains(&listener, [0.0, 0.0, 8.0], 16.0, 1.0);
+        let vanilla = 0.5 * std::f32::consts::FRAC_1_SQRT_2;
+        assert!(
+            (l - vanilla).abs() < 1e-6,
+            "vanilla default must be the linear fade: {l}"
+        );
+        assert!(
+            (l - 0.0625 * std::f32::consts::FRAC_1_SQRT_2).abs() > 0.1,
+            "vanilla path must not use the opt-in inverse-distance law: {l}"
+        );
+    }
+
+    /// The enhanced distance laws stay opt-in: `Off` is the parity path,
+    /// `Standard` voices are a strict passthrough for the caller's vanilla
+    /// bound, and the inverse-distance law is a documented non-vanilla curve.
+    #[test]
+    fn enhanced_distance_laws_are_opt_in_only() {
+        assert!(!SpatialAudioPreset::Off.enabled());
+        for preset in [
+            SpatialAudioPreset::Performance,
+            SpatialAudioPreset::Realistic,
+            SpatialAudioPreset::Ultra,
+        ] {
+            assert!(preset.enabled(), "{preset:?} is an opt-in tier");
+        }
+        // `Standard` must not attenuate on its own: the vanilla linear bound is
+        // applied by [`vanilla_spatial_gains`] instead.
+        assert_eq!(
+            long_range_attenuation(8.0, SoundAcousticClass::Standard),
+            1.0
+        );
+        assert_eq!(SoundAcousticClass::Standard.attenuation(8.0), 1.0);
+        // The inverse-distance curve is explicitly non-vanilla: at 8 m the
+        // linear law gives 0.5, this one gives 1 / (1 + 8 / 16) = 2/3.
+        let long = SoundAcousticClass::LongRange {
+            max_range_blocks: 16.0,
+            ref_distance: 16.0,
+        };
+        assert!((long.attenuation(8.0) - 2.0 / 3.0).abs() < 1e-5);
+        assert!((long.attenuation(8.0) - 0.5).abs() > 0.1);
     }
 
     /// Task 1: the free-range propagation law is exact — no delay inside

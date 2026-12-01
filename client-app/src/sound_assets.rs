@@ -47,45 +47,79 @@ const MAX_DECODED_SAMPLES: usize = MIX_SAMPLE_RATE as usize * 300;
 /// keeping long music tracks from ballooning RSS without bound.
 pub const DEFAULT_SOUND_PCM_CACHE_CAP_BYTES: usize = 32 * 1024 * 1024;
 
-/// The `minecraft:sound_event` registry ids megu's server can emit.
-/// `id -> name`; mirrors the `sound_id` table in `src/play_protocol.rs`
-/// (minecraft-data 1.21.1 registration order). Events arriving with an id
-/// outside this subset are still played — labelled `sound.<id>` — and
-/// counted as `unknown_sound_id` by the caller.
+/// Built-in, deliberately partial `minecraft:sound_event` ordinal → name
+/// fallback for events whose packet carries a registry holder instead of an
+/// inline identifier.
+///
+/// Vanilla owner: `BuiltInRegistries.SOUND_EVENT`, a *static* registry filled
+/// by `net.minecraft.sounds.SoundEvents` (`avp`)'s class initializer — exactly
+/// 1603 `Registry.register` calls, whose insertion order is the protocol id.
+/// `Registry.writeById` puts `id + 1` on the wire (holder `0` means
+/// "inline identifier"), and the client decodes `holder - 1`
+/// ([`crate::protocol::WireSoundEvent::registry_id`]) — i.e. the value handed
+/// to [`sound_name_for_id`] is a **zero-based ordinal**, which is what the keys
+/// below are.
+///
+/// Vanilla never sends this registry: it is not one of the dynamic registries
+/// `registry_data` synchronizes, so [`SoundEventRegistry`] stays empty against
+/// a vanilla server and this table is the only name source for holder-form
+/// packets. Keys were verified against the pinned 1.21.1 client jar by reading
+/// `SoundEvents.<clinit>`'s `ldc_w` string sequence in order.
+///
+/// AGENTS.md debt — this literal is not a data path and must not grow:
+/// - the authoritative owner is the extracted
+///   `minecraft:sound_event` registry table, which the existing extractor
+///   pipeline already produces: `tools/vanilla_data/version_pack.py build`
+///   copies *every* registry from the server jar's `reports/registries.json`
+///   into `registry_ids.json` (no allowlist, so `minecraft:sound_event`
+///   rides along), and [`SoundEventRegistry::load_registries_json`] already
+///   loads the vanilla shape;
+/// - what is missing is the pinned artifact (`assets/versions/<ver>/`), not an
+///   extractor. Until it lands, this subset stays a hand-maintained table and
+///   any id outside it is still played — labelled `sound.<id>` and counted as
+///   `unknown_sound_id` by the caller.
+///
+/// Do not renumber this from the `src/play_protocol.rs` `sound_id` table: that
+/// one carries `writeById` holder numbers (`ordinal + 1`) and is itself stale by
+/// eight entries past `entity.item_frame.place`, so copying it here would shift
+/// every lookup onto the neighbouring event again.
 const SOUND_ID_TO_NAME: &[(u32, &str)] = &[
-    (8, "ambient.cave"),
-    (51, "block.anvil.land"),
-    (303, "block.chest.open"),
-    (375, "entity.creeper.primed"),
-    (456, "entity.egg.throw"),
-    (470, "entity.ender_dragon.death"),
-    (483, "entity.enderman.teleport"),
-    (502, "entity.experience_orb.pickup"),
-    (506, "entity.firework_rocket.blast"),
-    (510, "entity.firework_rocket.launch"),
-    (577, "entity.generic.explode"),
-    (629, "block.grass.break"),
-    (759, "entity.item_frame.place"),
-    (763, "entity.item.pickup"),
-    (783, "entity.lightning_bolt.thunder"),
-    (989, "block.note_block.bell"),
-    (993, "block.note_block.harp"),
-    (995, "block.note_block.pling"),
-    (1110, "entity.player.hurt"),
-    (1115, "entity.player.levelup"),
-    (1133, "block.portal.travel"),
-    (1256, "entity.skeleton.ambient"),
-    (1344, "entity.spider.ambient"),
-    (1362, "block.stone.break"),
-    (1434, "ui.toast.challenge_complete"),
-    (1461, "entity.villager.yes"),
-    (1548, "entity.wither.spawn"),
-    (1586, "entity.zombie.ambient"),
-    (1591, "entity.zombie.death"),
-    (84, "entity.arrow.hit_player"),
+    (7, "ambient.cave"),
+    (50, "block.anvil.land"),
+    (83, "entity.arrow.hit_player"),
+    (302, "block.chest.open"),
+    (374, "entity.creeper.primed"),
+    (455, "entity.egg.throw"),
+    (469, "entity.ender_dragon.death"),
+    (482, "entity.enderman.teleport"),
+    (501, "entity.experience_orb.pickup"),
+    (505, "entity.firework_rocket.blast"),
+    (509, "entity.firework_rocket.launch"),
+    (576, "entity.generic.explode"),
+    (628, "block.grass.break"),
+    (750, "entity.item_frame.place"),
+    (754, "entity.item.pickup"),
+    (774, "entity.lightning_bolt.thunder"),
+    (980, "block.note_block.bell"),
+    (984, "block.note_block.harp"),
+    (986, "block.note_block.pling"),
+    (1101, "entity.player.hurt"),
+    (1106, "entity.player.levelup"),
+    (1124, "block.portal.travel"),
+    (1247, "entity.skeleton.ambient"),
+    (1335, "entity.spider.ambient"),
+    (1353, "block.stone.break"),
+    (1425, "ui.toast.challenge_complete"),
+    (1452, "entity.villager.yes"),
+    (1539, "entity.wither.spawn"),
+    (1577, "entity.zombie.ambient"),
+    (1582, "entity.zombie.death"),
 ];
 
-/// Registry id → event name for the ids megu emits.
+/// Zero-based `minecraft:sound_event` ordinal → event name for the ids the
+/// built-in fallback table knows (`SOUND_ID_TO_NAME`). `id` is the decoded
+/// wire ordinal (`Registry.writeById`'s holder id minus one), never the holder
+/// number itself.
 pub fn sound_name_for_id(id: u32) -> Option<&'static str> {
     SOUND_ID_TO_NAME
         .iter()
@@ -205,9 +239,10 @@ pub fn sound_name_hash(name: &str) -> u64 {
 pub struct SoundVariant {
     /// Logical object key in the index (`"minecraft/sounds/x/y.ogg"`).
     pub object_key: String,
-    /// Per-variant volume multiplier (default 1.0).
+    /// Per-variant volume multiplier (default 1.0) — the sampled value of
+    /// vanilla's `SampledFloat` field `Sound.c` (see `parse_sampled_float`).
     pub volume: f32,
-    /// Per-variant pitch multiplier (default 1.0).
+    /// Per-variant pitch multiplier (default 1.0) — `Sound.d`.
     pub pitch: f32,
     /// Selection weight (default 1). The packet `seed` picks within the
     /// cumulative weights the way vanilla's `seed`-seeded RNG does.
@@ -366,7 +401,10 @@ impl SoundLibrary {
     /// Load `indexes/<asset_index>.json` plus `minecraft/sounds.json` out of
     /// `assets_dir`. `asset_index` may be passed with or without `.json`.
     /// Errors are descriptive strings; callers fall back to placeholder
-    /// tones.
+    /// tones. A `sounds.json` document that parses but is semantically invalid
+    /// (for example a zero/negative `volume`) is logged and skipped — vanilla's
+    /// per-pack granularity — so it does not cost the session the rest of the
+    /// library.
     pub fn load(assets_dir: &Path, asset_index: &str) -> Result<Self, String> {
         let index_name = if asset_index.ends_with(".json") {
             asset_index.to_string()
@@ -427,8 +465,14 @@ impl SoundLibrary {
         };
         for (namespace, sounds_path) in sounds_documents {
             let raw = read_capped(&sounds_path, MAX_ASSET_JSON_BYTES)?;
-            let defs = parse_sounds_json_bytes(&raw, &sounds_path)?;
-            library.merge_defs(&namespace, defs);
+            // Vanilla drops only the offending document: `SoundManager` logs
+            // `Invalid sounds.json in resourcepack: '<pack>'` and keeps every
+            // other pack, so one malformed Mod/named document must not cost
+            // the session its whole vanilla library.
+            match parse_sounds_json_bytes(&raw, &sounds_path) {
+                Ok(defs) => library.merge_defs(&namespace, defs),
+                Err(e) => eprintln!("megu-client audio: skipping sounds.json: {e}"),
+            }
         }
         Ok(library)
     }
@@ -474,14 +518,17 @@ impl SoundLibrary {
                 let sj = ns_entry.path().join("sounds.json");
                 if sj.is_file() {
                     let ns = ns_entry.file_name().to_string_lossy().into_owned();
-                    self.merge_defs(
-                        ns.as_str(),
-                        parse_sounds_json_bytes(
-                            &read_capped(&sj, MAX_ASSET_JSON_BYTES)?,
-                            &sj,
-                        )?,
-                    );
-                    count += 1;
+                    let raw = read_capped(&sj, MAX_ASSET_JSON_BYTES)?;
+                    // Per-document granularity, like `SoundManager`: an invalid
+                    // layer document is logged and skipped, the rest of the
+                    // layer still merges.
+                    match parse_sounds_json_bytes(&raw, &sj) {
+                        Ok(defs) => {
+                            self.merge_defs(ns.as_str(), defs);
+                            count += 1;
+                        }
+                        Err(e) => eprintln!("megu-client audio: skipping sounds.json: {e}"),
+                    }
                 }
             }
             self.layers.push(SoundLayer {
@@ -506,8 +553,13 @@ impl SoundLibrary {
                 .read_entry(&name, MAX_ASSET_JSON_BYTES as usize)?
                 .ok_or_else(|| format!("{name} vanished from archive"))?;
             let ns = name.split('/').nth(1).unwrap_or_default();
-            self.merge_defs(ns, parse_sounds_json_bytes(&bytes, &PathBuf::from(&name))?);
-            count += 1;
+            match parse_sounds_json_bytes(&bytes, &PathBuf::from(&name)) {
+                Ok(defs) => {
+                    self.merge_defs(ns, defs);
+                    count += 1;
+                }
+                Err(e) => eprintln!("megu-client audio: skipping sounds.json: {e}"),
+            }
         }
         self.layers.push(SoundLayer {
             dir: None,
@@ -916,6 +968,11 @@ fn resample_stereo(pcm: &[[f32; 2]], rate: u32) -> Vec<[f32; 2]> {
 }
 
 /// Parse one `sounds.json` document into `(event, def)` pairs.
+///
+/// A single invalid variant rejects the whole document, matching vanilla's
+/// granularity: `SoundEventRegistrationSerializer` throws for the document and
+/// `SoundManager` keeps the other packs, logging
+/// `Invalid sounds.json in resourcepack: '<pack>'`.
 fn parse_sounds_json_bytes(
     raw: &[u8],
     origin: &Path,
@@ -927,21 +984,81 @@ fn parse_sounds_json_bytes(
     let JsonValue::Obj(top) = doc else {
         return Err(format!("{} is not a sounds.json object", origin.display()));
     };
-    Ok(top
-        .iter()
-        .map(|(event, def)| (event.clone(), parse_sound_event_def(def)))
-        .collect())
+    let mut out = Vec::with_capacity(top.len());
+    for (event, def) in &top {
+        let def = parse_sound_event_def(def)
+            .map_err(|e| format!("{}: event `{event}`: {e}", origin.display()))?;
+        out.push((event.clone(), def));
+    }
+    Ok(out)
+}
+
+/// One `sounds.json` variant's `volume`/`pitch` — vanilla's `SampledFloat`.
+///
+/// Vanilla owner: `SoundEventRegistrationSerializer` (`gtz`), method `b`
+/// (`deserializeSound`). Both keys are read with
+/// `GsonHelper.getAsFloat(obj, key, 1.0F)`, i.e. **a bare JSON number or the
+/// key's absence**, then checked with `Validate.isTrue(v > 0.0F, "Invalid
+/// volume" / "Invalid pitch")`, and the value is stored as
+/// `ConstantFloat.of(v)` in `Sound.c`/`Sound.d`, whose declared type is
+/// `net.minecraft.util.valueproviders.SampledFloat` (`bpz`).
+///
+/// `SampledFloat` is the runtime interface (`sample(RandomSource)`), not the
+/// JSON shape. The `{"type":…}` object encodings belong to the
+/// `ConstantFloat`/`UniformFloat` *MapCodecs*: `ConstantFloat` is
+/// `{"value": float}` and `UniformFloat` is
+/// `{"min_inclusive": float, "max_exclusive": float}` validated `max > min`.
+/// Those codecs are reached by loot tables and worldgen data, never by
+/// `sounds.json`: an object under `volume`/`pitch` hits
+/// `GsonHelper.getAsFloat(JsonElement)`'s
+/// `isJsonPrimitive() && getAsJsonPrimitive().isNumber()` guard, throws
+/// `JsonSyntaxException`, and `SoundManager` drops that pack's entire
+/// `sounds.json` with `LOGGER.warn("Invalid {} in resourcepack: '{}'")`.
+/// The vanilla asset agrees — all 1,946 `volume` and 794 `pitch` values in
+/// 1.21.1 are bare floats — so accepting a `{"type":"uniform",…}` range here
+/// would *broaden* the vanilla format instead of matching it.
+///
+/// Consequence: every value this loader can produce is a `ConstantFloat`, whose
+/// `sample` is the identity, which is why [`SoundVariant::volume`] and
+/// [`SoundVariant::pitch`] stay `f32`. A range-shaped requirement has to come
+/// from vanilla data first, not from a Megu-invented JSON form.
+///
+/// Deliberate hardening (documented divergence): `GsonHelper.getAsFloat`
+/// parses through `Float.parseFloat`, so `1e40` yields `Infinity` and passes
+/// `Validate`, leaving `SoundEngine` with an infinite audible range. Non-finite
+/// values are rejected here together with the zero/negative case, and the
+/// rejection is reported to the caller instead of silently becoming `1.0` (the
+/// old `unwrap_or(1.0)` behaviour, which was a silent approximate fallback).
+fn parse_sampled_float(entry: &JsonValue, key: &str) -> Result<f32, String> {
+    let Some(value) = entry.get(key) else {
+        return Ok(1.0);
+    };
+    let Some(raw) = value.as_f64() else {
+        return Err(format!(
+            "{key} must be a JSON number (`SampledFloat` is a bare float in sounds.json)"
+        ));
+    };
+    let sampled = raw as f32;
+    if !sampled.is_finite() {
+        return Err(format!("{key} {raw} is not representable as a finite f32"));
+    }
+    if sampled <= 0.0 {
+        return Err(format!(
+            "{key} {raw} must be > 0 (vanilla rejects zero/negative volume and pitch)"
+        ));
+    }
+    Ok(sampled)
 }
 
 /// One parsed `sounds.json` event: `{sounds: [...], subtitle?, replace?}`.
-fn parse_sound_event_def(value: &JsonValue) -> SoundEventDef {
+fn parse_sound_event_def(value: &JsonValue) -> Result<SoundEventDef, String> {
     let mut def = SoundEventDef::default();
     if let Some(subtitle) = value.get("subtitle").and_then(JsonValue::as_str) {
         def.subtitle = Some(subtitle.to_string());
     }
     def.replace = matches!(value.get("replace"), Some(JsonValue::Bool(true)));
     let Some(JsonValue::Arr(sounds)) = value.get("sounds") else {
-        return def;
+        return Ok(def);
     };
     for entry in sounds {
         // Bare-string shorthand: {"sounds": ["entity/levelup"]}.
@@ -970,16 +1087,8 @@ fn parse_sound_event_def(value: &JsonValue) -> SoundEventDef {
             } else {
                 sound_object_key(name)
             },
-            volume: entry
-                .get("volume")
-                .and_then(JsonValue::as_f64)
-                .map(|v| v as f32)
-                .unwrap_or(1.0),
-            pitch: entry
-                .get("pitch")
-                .and_then(JsonValue::as_f64)
-                .map(|v| v as f32)
-                .unwrap_or(1.0),
+            volume: parse_sampled_float(entry, "volume")?,
+            pitch: parse_sampled_float(entry, "pitch")?,
             weight: entry
                 .get("weight")
                 .and_then(JsonValue::as_i64)
@@ -998,7 +1107,7 @@ fn parse_sound_event_def(value: &JsonValue) -> SoundEventDef {
             stream: matches!(entry.get("stream"), Some(JsonValue::Bool(true))),
         });
     }
-    def
+    Ok(def)
 }
 
 /// `"entity/levelup"` → `"minecraft/sounds/entity/levelup.ogg"`;
@@ -1988,17 +2097,132 @@ mod tests {
     }
 
     #[test]
-    fn registry_table_covers_what_the_server_emits() {
-        // Every name the server's `sound_id()` table can emit resolves back.
-        for (id, name) in [
-            (1115, "entity.player.levelup"),
-            (8, "ambient.cave"),
-            (629, "block.grass.break"),
-            (84, "entity.arrow.hit_player"),
+    fn registry_table_keys_are_zero_based_wire_ordinals() {
+        // `Registry.writeById` writes `ordinal + 1` and the decoder stores
+        // `holder - 1` in `WireSoundEvent::registry_id`, so the fallback must be
+        // keyed by ordinals. The previous table held the neighbouring number
+        // (the +1 holder form for its first half, an eight-entry-shifted list
+        // for the rest), so every holder-form lookup named a different event.
+        for (ordinal, name) in [
+            (7, "ambient.cave"),
+            (83, "entity.arrow.hit_player"),
+            (628, "block.grass.break"),
+            (750, "entity.item_frame.place"),
+            (1106, "entity.player.levelup"),
+            (1353, "block.stone.break"),
+            (1577, "entity.zombie.ambient"),
+            (1582, "entity.zombie.death"),
         ] {
-            assert_eq!(sound_name_for_id(id), Some(name));
+            assert_eq!(sound_name_for_id(ordinal), Some(name), "ordinal {ordinal}");
         }
+        // The holder form must not resolve — this is the old off-by-one
+        // convention, and it is what this test now fails against.
+        assert!(sound_name_for_id(8).is_none(), "holder ids are not keys");
+        assert!(
+            sound_name_for_id(1107).is_none(),
+            "ordinal 1107 is entity.player.small_fall, not levelup"
+        );
         assert!(sound_name_for_id(999_999).is_none());
         let _ = std::io::stdout().flush();
+    }
+
+    /// Parse a single `sounds.json` event body through the production path.
+    fn def_of(body: &str) -> Result<SoundEventDef, String> {
+        let doc = parse_json(body, MAX_ASSET_JSON_NODES).expect("fixture is valid JSON");
+        parse_sound_event_def(&doc)
+    }
+
+    #[test]
+    fn sampled_float_reads_bare_floats_and_defaults_to_one() {
+        // Vanilla `SoundEventRegistrationSerializer`: `GsonHelper.getAsFloat`
+        // for both keys, `1.0` when the key is absent.
+        let def = def_of(r#"{"sounds":[{"name":"a/b","volume":0.8,"pitch":1.2}]}"#).unwrap();
+        assert_eq!(def.variants.len(), 1);
+        assert!((def.variants[0].volume - 0.8).abs() < 1e-6);
+        assert!((def.variants[0].pitch - 1.2).abs() < 1e-6);
+
+        let def = def_of(r#"{"sounds":[{"name":"a/b"}]}"#).unwrap();
+        assert_eq!(def.variants[0].volume, 1.0);
+        assert_eq!(def.variants[0].pitch, 1.0);
+    }
+
+    #[test]
+    fn sampled_float_rejects_codec_object_forms() {
+        // `ConstantFloat`/`UniformFloat` are the *codec* shapes for loot tables
+        // and worldgen; `sounds.json` reads a bare float, so an object is a
+        // `JsonSyntaxException` in vanilla and must fail closed here instead of
+        // silently becoming 1.0 — or of being accepted as a range Megu invented.
+        for body in [
+            r#"{"sounds":[{"name":"a/b","volume":{"type":"constant","value":0.8}}]}"#,
+            r#"{"sounds":[{"name":"a/b","volume":{"type":"uniform","value":{"min_inclusive":0.8,"max_exclusive":1.2}}}]}"#,
+            r#"{"sounds":[{"name":"a/b","pitch":{"min_inclusive":0.8,"max_exclusive":1.2}}]}"#,
+        ] {
+            let err = def_of(body).expect_err("object form must be rejected");
+            assert!(
+                err.contains("volume") || err.contains("pitch"),
+                "diagnostic must name the key: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn sampled_float_rejects_zero_negative_and_overflowing_values() {
+        // `Validate.isTrue(value > 0)` in vanilla; the finite check is Megu's
+        // documented hardening (`Float.parseFloat("1e40")` is positive
+        // infinity and would otherwise give an infinite audible range).
+        for body in [
+            r#"{"sounds":[{"name":"a/b","volume":0}]}"#,
+            r#"{"sounds":[{"name":"a/b","volume":-0.5}]}"#,
+            r#"{"sounds":[{"name":"a/b","pitch":0}]}"#,
+            r#"{"sounds":[{"name":"a/b","volume":1e40}]}"#,
+        ] {
+            assert!(
+                def_of(body).is_err(),
+                "invalid SampledFloat must fail closed: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_sounds_document_is_skipped_without_losing_the_library() {
+        // Vanilla granularity: `SoundManager` logs the offending pack's
+        // `sounds.json` and keeps the rest, so one bad Mod namespace must not
+        // turn the whole session into placeholder tones.
+        let dir = std::env::temp_dir().join(format!("mc-assets-invalid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("indexes")).unwrap();
+        for prefix in ["ab", "cd", "ef"] {
+            std::fs::create_dir_all(dir.join("objects").join(prefix)).unwrap();
+        }
+        let good = "ab".repeat(20);
+        let bad = "cd".repeat(20);
+        let ogg = "ef".repeat(20);
+        std::fs::write(
+            dir.join("objects/ab").join(&good),
+            r#"{"entity.player.levelup":{"sounds":[{"name":"entity/levelup","volume":0.8}]}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("objects/cd").join(&bad),
+            r#"{"brokenmod.boom":{"sounds":[{"name":"brokenmod:boom","volume":0}]}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("objects/ef").join(&ogg), b"OggS fake").unwrap();
+        std::fs::write(
+            dir.join("indexes/invalid.json"),
+            format!(
+                r#"{{"objects":{{"minecraft/sounds.json":{{"hash":"{good}"}},"minecraft/sounds/entity/levelup.ogg":{{"hash":"{ogg}"}},"brokenmod/sounds.json":{{"hash":"{bad}"}}}}}}"#
+            ),
+        )
+        .unwrap();
+
+        let lib = SoundLibrary::load(&dir, "invalid").expect("the valid document still loads");
+        assert_eq!(lib.event_count(), 1, "only the valid document merged");
+        let resolved = lib
+            .resolve("entity.player.levelup", 0)
+            .expect("vanilla event still resolves");
+        assert!((resolved.volume - 0.8).abs() < 1e-6);
+        assert!(lib.resolve("brokenmod:boom", 0).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

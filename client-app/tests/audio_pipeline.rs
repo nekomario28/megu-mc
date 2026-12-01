@@ -98,7 +98,8 @@ fn sound_effect_decodes_registry_holder() {
     assert_eq!(ev.registry_id, Some(6));
     // Registry ids the megu server emits map to event names; a
     // pinned spot-check plus coverage of unknown ids.
-    assert_eq!(sound_name_for_id(1362), Some("block.stone.break"));
+    // Verified 1.21.1 SoundEvents zero-based ordinal for `block.stone.break` is 1353.
+    assert_eq!(sound_name_for_id(1353), Some("block.stone.break"));
     assert_eq!(sound_name_for_id(6), None);
 }
 
