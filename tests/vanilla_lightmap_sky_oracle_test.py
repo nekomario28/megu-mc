@@ -360,14 +360,17 @@ class DriftControls(unittest.TestCase):
         self.assertTrue(any("DimensionType.timeOfDay" in problem for problem in problems),
                         problems)
 
-    def test_the_registered_end_ambient_divergence_is_not_fatal(self):
-        # The datapack says 0.0 and the module carries the registered 0.25, so
-        # the ledger owns it instead of the check failing twice.
+    def test_end_ambient_matches_datapack_and_drift_fails(self):
+        # The datapack says 0.0 and lightmap.rs now matches 0.0 directly, so
+        # no registered divergence remains and drifting back to 0.25 fails.
         self.assertEqual(oracle.check_lightmap_rust(self.source, self.facts), [])
-        entry = oracle.registered_mismatch("END_AMBIENT_LIGHT", 0.25)
-        self.assertIsNotNone(entry)
-        self.assertIsNone(oracle.registered_mismatch("END_AMBIENT_LIGHT", 0.5))
-        # Any *other* value is not covered by the ledger and must fail.
+        self.assertIsNone(oracle.registered_mismatch("END_AMBIENT_LIGHT", 0.25))
+        drifted = self.source.replace(
+            "pub const END_AMBIENT_LIGHT: f32 = 0.0;",
+            "pub const END_AMBIENT_LIGHT: f32 = 0.25;",
+            1,
+        )
+        self.assertNotEqual(oracle.check_lightmap_rust(drifted, self.facts), [])
         facts = synthetic_facts()
         facts["light_texture"]["values"]["end_tint_r"] = 0.98
         self.assertNotEqual(oracle.check_lightmap_rust(self.source, facts), [])
@@ -488,10 +491,10 @@ class PinnedJar(unittest.TestCase):
         self.assertEqual(status, 0, stderr)
         self.assertNotIn("lightmap:", stderr)
 
-    def test_strict_fails_on_the_registered_divergence(self):
+    def test_strict_passes_with_zero_divergences(self):
         status, _stdout, stderr = self.run_cli("--verify", "--strict")
-        self.assertEqual(status, 1, stderr)
-        self.assertIn("end-ambient-light", stderr)
+        self.assertEqual(status, 0, stderr)
+        self.assertEqual(stderr.strip(), "")
 
     def test_missing_inputs_fail_closed(self):
         missing = str(ROOT / "does-not-exist.jar")

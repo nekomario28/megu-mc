@@ -9,7 +9,8 @@
 //!
 //! * [`light_curve`] — the ramp `l / (4 - 3l)` for `l = level / 15`.
 //! * [`get_brightness`] — that ramp blended toward `1.0` by the dimension's
-//!   ambient light (Overworld `0.0`, Nether `0.1`, End `0.25`).
+//!   ambient light (Overworld `0.0`, Nether `0.1`, End `0.0` — the End's
+//!   brightness is `forceBrightLightmap`, not an ambient floor).
 //! * [`gamma_curve`] — `c(x) = 1 - (1 - x)^4`, the shoulder the gamma
 //!   setting lerps against.
 //! * [`LightTexture`] — the 16×16 table: `x` is block light, `y` is sky
@@ -35,7 +36,15 @@ pub const OVERWORLD_AMBIENT_LIGHT: f32 = 0.0;
 /// `DimensionType.ambientLight()` — Nether floor.
 pub const NETHER_AMBIENT_LIGHT: f32 = 0.1;
 /// `DimensionType.ambientLight()` — The End floor.
-pub const END_AMBIENT_LIGHT: f32 = 0.25;
+///
+/// `data/minecraft/dimension_type/the_end.json` declares `ambient_light: 0.0`
+/// (the pinned client and server jars agree), so the End has **no** ambient
+/// floor: its brightness comes entirely from `forceBrightLightmap` below
+/// ([`END_CONSTANT_AMBIENT_TINT`] / [`END_CONSTANT_AMBIENT_BLEND`]). The
+/// retired `0.25` floor made every unlit End texel a quarter-bright instead of
+/// black, which is a whole-dimension brightness lift `LightTexture`'s
+/// `Mth.lerp(ambient, curve, 1.0)` never applied.
+pub const END_AMBIENT_LIGHT: f32 = 0.0;
 
 /// Per-channel tint a constant-ambient dimension (The End) lerps its whole
 /// light map toward.
@@ -558,7 +567,9 @@ mod tests {
     fn brightness_floors_at_the_dimension_ambient_light() {
         approx(get_brightness(OVERWORLD_AMBIENT_LIGHT, 0), 0.0);
         approx(get_brightness(NETHER_AMBIENT_LIGHT, 0), 0.1);
-        approx(get_brightness(END_AMBIENT_LIGHT, 0), 0.25);
+        // `dimension_type/the_end.json` says `ambient_light: 0.0`: the End's
+        // brightness is the `forceBrightLightmap` lerp, never a floor.
+        approx(get_brightness(END_AMBIENT_LIGHT, 0), 0.0);
         for ambient in [
             OVERWORLD_AMBIENT_LIGHT,
             NETHER_AMBIENT_LIGHT,

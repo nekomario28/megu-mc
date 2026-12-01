@@ -79,10 +79,12 @@ fn lightmap_ramp_is_the_vanilla_four_minus_three_curve() {
     assert!((light_curve(0.5) - 0.20).abs() < 1.0e-6);
     assert!((light_curve(0.0)).abs() < 1.0e-6);
     assert!((light_curve(1.0) - 1.0).abs() < 1.0e-6);
-    // Per-dimension ambient floors.
+    // Per-dimension ambient floors: `dimension_type/*.json`
+    // `ambient_light` (Overworld `0.0`, Nether `0.1`, End **`0.0`** — the
+    // End's brightness is `forceBrightLightmap`, not a floor).
     assert!((get_brightness(OVERWORLD_AMBIENT_LIGHT, 0)).abs() < 1.0e-6);
     assert!((get_brightness(NETHER_AMBIENT_LIGHT, 0) - 0.1).abs() < 1.0e-6);
-    assert!((get_brightness(END_AMBIENT_LIGHT, 0) - 0.25).abs() < 1.0e-6);
+    assert!((get_brightness(END_AMBIENT_LIGHT, 0)).abs() < 1.0e-6);
     assert!((get_brightness(END_AMBIENT_LIGHT, 15) - 1.0).abs() < 1.0e-6);
     // `c(x) = 1 - (1 - x)^4`.
     assert!((gamma_curve(0.5) - 0.9375).abs() < 1.0e-6);
@@ -92,7 +94,7 @@ fn lightmap_ramp_is_the_vanilla_four_minus_three_curve() {
             dimension_ambient_light(1),
             dimension_ambient_light(2)
         ],
-        [0.0, 0.1, 0.25]
+        [0.0, 0.1, 0.0]
     );
     // LGHT-3: the light map's brightening flag is the End's
     // `forceBrightLightmap`; `constantAmbientLight` is the Nether's and
@@ -124,6 +126,19 @@ fn light_texture_is_sixteen_square_and_end_tinted() {
         ..LightTextureParams::default()
     });
     assert!(end.brightness(0, 0) > 0.0);
+    // The End has **no** `ambient_light` floor (`the_end.json` declares
+    // `0.0`): unlit End texels sit at the lightmap's own `0.04` grey floor
+    // (~1/255 stored) and only `forceBrightLightmap` lifts them. The retired
+    // `0.25` floor read `0.25` here.
+    let unlit_end = LightTexture::new(LightTextureParams {
+        ambient_light: END_AMBIENT_LIGHT,
+        ..LightTextureParams::default()
+    });
+    assert!(
+        unlit_end.brightness(0, 0) < 0.01,
+        "the End must have no ambient floor: {}",
+        unlit_end.brightness(0, 0)
+    );
     assert!((END_CONSTANT_AMBIENT_BLEND - 0.25).abs() < 1.0e-6);
     assert_eq!(END_CONSTANT_AMBIENT_TINT, [0.99, 1.12, 1.0]);
     // Vanilla sky brightness: 1.0 at noon, 0.2 at midnight.

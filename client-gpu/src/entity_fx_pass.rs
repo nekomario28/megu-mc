@@ -870,19 +870,169 @@ pub const TRANSLUCENT_BLEND: wgpu::BlendState = wgpu::BlendState {
     },
 };
 
-/// One lit-lane vertex: world position, world normal, atlas UV, vertex colour
-/// and the packed `LightTexture.pack` word — the `ENTITY` vertex format's
-/// `POSITION / NORMAL / UV0 / COLOR / UV2` reduced to what the shader reads.
-/// `light` rides a `Float32` attribute: the bits are the packed word and the
-/// shader `bitcast`s them back, keeping the vertex stage integer-free.
+/// `OverlayTexture` (`gqc`) sheet edge length.
+pub const OVERLAY_EDGE: i32 = 16;
+/// Rows `v < 8` of the sheet are one constant red: `gqc.<init>` stores
+/// `ldc #36 // int -1308622593` for every cell of those rows.
+pub const OVERLAY_RED_ROWS: i32 = 8;
+/// `OverlayTexture.HURT_V` — `gqc.a(boolean)` returns `3` for a hurt entity.
+pub const OVERLAY_HURT_V: i32 = 3;
+/// `OverlayTexture.NORMAL_V` — `gqc.a(boolean)` returns `10` for a healthy
+/// entity, and `NO_OVERLAY` (`gqc.d`) is `pack(0, 10)`.
+pub const OVERLAY_NORMAL_V: i32 = 10;
+/// `OverlayTexture.u(float)`: `(int)(f * 15.0f)`.
+pub const OVERLAY_U_SCALE: f32 = 15.0;
+/// `gqc.<init>`'s white-row alpha gain: `1.0f - u / 15.0f * 0.75f`.
+pub const OVERLAY_WHITE_ALPHA_GAIN: f32 = 0.75;
+/// The no-op overlay: the white `(0, 10)` `NO_OVERLAY` texel, whose
+/// `mix(overlay.rgb, color.rgb, 1.0)` is the identity.
+pub const OVERLAY_NO_OVERLAY: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+
+/// `OverlayTexture.u(float whiteOverlayProgress)` (`gqc.a(F)`, offsets 0..5):
+/// `(int)(f * 15.0f)` — Java's cast truncates, so `0.999` still reads `14`.
+pub fn overlay_u(white_overlay_progress: f32) -> i32 {
+    let progress = if white_overlay_progress.is_finite() {
+        white_overlay_progress.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (progress * OVERLAY_U_SCALE) as i32
+}
+
+/// `OverlayTexture.v(boolean hurt)` (`gqc.a(Z)`, offsets 0..10):
+/// `hurt ? 3 : 10`. `EntityRenderer.getOverlayCoords` passes
+/// `hurtTime > 0 || deathTime > 0`.
+pub fn overlay_v(hurt: bool) -> i32 {
+    if hurt {
+        OVERLAY_HURT_V
+    } else {
+        OVERLAY_NORMAL_V
+    }
+}
+
+/// `OverlayTexture.pack(int u, int v)` (`gqc.a(II)`, offsets 0..6):
+/// `u | (v << 16)`. `NO_OVERLAY` (`gqc.d`) is `pack(0, 10) = 0x000a0000`.
+pub fn overlay_pack(u: i32, v: i32) -> i32 {
+    u | (v << 16)
+}
+
+/// The 16×16 `OverlayTexture` sheet's texel at `(u, v)` as the vertex colour
+/// vanilla fetches it (`texelFetch(Sampler1, UV1, 0)`).
+///
+/// `gqc.<init>` fills the sheet in place (offsets 28..91): rows `v < 8` are
+/// the constant `0xB20000FF`; rows `v >= 8` are white with
+/// `alpha = (int)((1.0f - u / 15.0f * 0.75f) * 255.0f)`. The packed word is
+/// `NativeImage`'s little-endian `ABGR`, so `0xB20000FF` is red `0xFF0000` at
+/// alpha `0xB2` — the hurt tint, not a white one.
+pub fn overlay_texel(u: i32, v: i32) -> [f32; 4] {
+    let u = u.clamp(0, OVERLAY_EDGE - 1);
+    let v = v.clamp(0, OVERLAY_EDGE - 1);
+    let byte = |value: u8| f32::from(value) / 255.0;
+    if v < OVERLAY_RED_ROWS {
+        // `0xB20000FF` as ABGR: red `255`, green `0`, blue `0`, alpha `178`.
+        [byte(255), byte(0), byte(0), byte(178)]
+    } else {
+        // `((int)((1.0f - (float)u / 15.0f * 0.75f) * 255.0f)) << 24 | 0xFFFFFF`.
+        let alpha = (1.0 - (u as f32 / OVERLAY_U_SCALE) * OVERLAY_WHITE_ALPHA_GAIN) * 255.0;
+        [byte(255), byte(255), byte(255), byte(alpha as u8)]
+    }
+}
+
+/// `EntityRenderer.getOverlayCoords(entity, whiteOverlayProgress)` resolved
+/// through the sheet: the overlay colour one entity's vertices carry for a
+/// given hurt state and white-flash progress.
+pub fn overlay_color(white_overlay_progress: f32, hurt: bool) -> [f32; 4] {
+    let packed = overlay_pack(overlay_u(white_overlay_progress), overlay_v(hurt));
+    overlay_texel(packed & 0xffff, packed >> 16)
+}
+
+/// `EntityRenderer.getOverlayCoords(entity, whiteOverlayProgress)` from the two
+/// live entity facts a caller has: `hurt_ticks` is
+/// `LivingEntity.hurtTime` (vanilla passes `hurtTime > 0 || deathTime > 0`) and
+/// `white_overlay_progress` is `Creeper`/`PrimedTnt.getWhiteOverlayProgress`.
+/// The hurt row ignores the progress (it has no `u` ramp), so a hurt entity is
+/// the same red at every swell stage.
+pub fn entity_overlay(hurt_ticks: u8, white_overlay_progress: f32) -> [f32; 4] {
+    overlay_color(white_overlay_progress, hurt_ticks > 0)
+}
+
+/// `rendertype_entity_solid.fsh`: `color.rgb = mix(overlayColor.rgb,
+/// color.rgb, overlayColor.a)`. The CPU twin of the shader term, used by the
+/// tests that pin the hurt red and the white flash.
+pub fn overlay_mix(overlay: [f32; 4], color: [f32; 3]) -> [f32; 3] {
+    let alpha = if overlay[3].is_finite() {
+        overlay[3].clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    // `mix(rgb, color, 1.0) == color` bit-exactly, and the shader skips the
+    // transfer-function round trip on the same predicate, so the no-op case is
+    // the identity on both sides.
+    if alpha >= 1.0 {
+        return color;
+    }
+    [
+        overlay[0] + (color[0] - overlay[0]) * alpha,
+        overlay[1] + (color[1] - overlay[1]) * alpha,
+        overlay[2] + (color[2] - overlay[2]) * alpha,
+    ]
+}
+
+/// The hurt overlay colour every lit entity vertex carries while
+/// `hurtTime > 0`: the sheet's red row (`0xB20000FF`, i.e. `(1, 0, 0, 178/255)`)
+/// — read from [`overlay_texel`] so the red cannot drift from the sheet.
+pub fn overlay_hurt_red() -> [f32; 4] {
+    overlay_texel(0, OVERLAY_HURT_V)
+}
+
+/// Clamp one entity's overlay colour into the sheet's `0.0..=1.0` range, so an
+/// alpha above `1.0` cannot extrapolate the `mix` past the albedo. A
+/// non-finite channel fails closed to [`OVERLAY_NO_OVERLAY`] — the identity —
+/// rather than letting a corrupt colour reach the shared vertex buffer.
+fn sanitize_overlay(overlay: [f32; 4]) -> [f32; 4] {
+    if !overlay.iter().all(|value| value.is_finite()) {
+        return OVERLAY_NO_OVERLAY;
+    }
+    let mut out = OVERLAY_NO_OVERLAY;
+    for (channel, value) in overlay.iter().enumerate() {
+        out[channel] = value.clamp(0.0, 1.0);
+    }
+    out
+}
+
+/// One lit-lane vertex: world position, world normal, atlas UV, vertex colour,
+/// the packed `LightTexture.pack` word and the vanilla `OverlayTexture`
+/// colour — the `ENTITY` vertex format's `POSITION / NORMAL / UV0 / COLOR /
+/// UV2 / UV1` reduced to what the shader reads. `light` rides a `Float32`
+/// attribute: the bits are the packed word and the shader `bitcast`s them
+/// back, keeping the vertex stage integer-free.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct EntityFxLitVertex {
     pub position: [f32; 3],
     pub normal: [f32; 3],
     pub uv: [f32; 2],
     pub color: [f32; 4],
     pub light: u32,
+    /// [`OVERLAY_NO_OVERLAY`] for an unhurt, unflashing entity (the identity
+    /// `mix`), [`OVERLAY_HURT_RED`] while `hurtTime > 0`, or the white flash
+    /// row for creeper swell / TNT ignition.
+    pub overlay: [f32; 4],
+}
+
+impl Default for EntityFxLitVertex {
+    /// The no-op overlay, not the all-zero one: `vec4(0.0)` would `mix` the
+    /// albedo to black (`mix(rgb, color, 0.0) == rgb`).
+    fn default() -> Self {
+        Self {
+            position: [0.0; 3],
+            normal: [0.0; 3],
+            uv: [0.0; 2],
+            color: [0.0; 4],
+            light: 0,
+            overlay: OVERLAY_NO_OVERLAY,
+        }
+    }
 }
 
 /// Vertex layout of [`EntityFxLitVertex`].
@@ -915,6 +1065,11 @@ pub const ENTITY_FX_LIT_VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> =
                 format: wgpu::VertexFormat::Float32,
                 offset: 48,
                 shader_location: 4,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 52,
+                shader_location: 5,
             },
         ],
     };
@@ -1148,6 +1303,7 @@ impl EntityFxLitGeometry {
                     uv: atlas_uv,
                     color: vertex.color,
                     light: vertex.light,
+                    overlay: OVERLAY_NO_OVERLAY,
                 });
             }
             indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
@@ -1160,6 +1316,9 @@ impl EntityFxLitGeometry {
     /// `resolve_tint` is the same `entity_quad_tint` rule the lit entity
     /// stream applies, and `packed_light` the entity's single
     /// `LightTexture.pack` word vanilla forwards to every layer.
+    ///
+    /// The overlay lane is [`OVERLAY_NO_OVERLAY`];
+    /// [`Self::build_mesh_with_overlay`] carries a hurt/white-flash colour.
     pub fn build_mesh(
         &mut self,
         lane: EntityFxLitLane,
@@ -1170,9 +1329,40 @@ impl EntityFxLitGeometry {
         uv: [f32; 4],
         packed_light: u32,
     ) {
+        self.build_mesh_with_overlay(
+            lane,
+            mesh,
+            origin,
+            tint,
+            resolve_tint,
+            uv,
+            packed_light,
+            OVERLAY_NO_OVERLAY,
+        );
+    }
+
+    /// [`Self::build_mesh`] with the vanilla `OverlayTexture` colour the
+    /// entity's `getOverlayCoords` resolved —
+    /// [`overlay_hurt_red`] while `hurtTime > 0`, [`overlay_color`] for a
+    /// creeper-swell / TNT white flash, [`OVERLAY_NO_OVERLAY`] otherwise.
+    /// Vanilla forwards one `UV1` overlay word to every layer of one entity, so
+    /// the colour is per mesh, not per quad.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_mesh_with_overlay(
+        &mut self,
+        lane: EntityFxLitLane,
+        mesh: &ExtrudedMesh,
+        origin: [f32; 3],
+        tint: [f32; 3],
+        resolve_tint: &dyn Fn(i32, [f32; 3]) -> [f32; 3],
+        uv: [f32; 4],
+        packed_light: u32,
+        overlay: [f32; 4],
+    ) {
         if !origin.iter().all(|v| v.is_finite()) || !tint.iter().all(|v| v.is_finite()) {
             return;
         }
+        let overlay = sanitize_overlay(overlay);
         let [u0, v0, u1, v1] = uv;
         let (vertices, indices) = self.lane_mut(lane);
         for quad in &mesh.quads {
@@ -1204,6 +1394,7 @@ impl EntityFxLitGeometry {
                     uv: [u0 + (u1 - u0) * u, v0 + (v1 - v0) * v],
                     color: [quad_tint[0], quad_tint[1], quad_tint[2], 1.0],
                     light: packed_light,
+                    overlay,
                 });
             }
             indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
@@ -1221,11 +1412,14 @@ impl EntityFxLitGeometry {
 /// floor and a fully lit face reaches `1.0`, exactly like vanilla.
 /// `lightMapColor` is vanilla's
 /// `texelFetch(Sampler2, UV2 / 16)` — the packed light word decodes to
-/// `(block, sky)` nibbles and `textureLoad`s the 16x16 table; the overlay
-/// stage is the identity because every staged draw emits `NO_OVERLAY`
-/// (white `(0, 0)` texel) — the same value vanilla produces; `linear_fog` is
-/// `fog.glsl`'s colour-mix fog on the cylindrical metric.
-pub const ENTITY_FX_LIT_WGSL: &str = r#"
+/// `(block, sky)` nibbles and `textureLoad`s the 16x16 table; the overlay stage
+/// is `rendertype_entity_solid.fsh`'s
+/// `color.rgb = mix(overlayColor.rgb, color.rgb, overlayColor.a)` on the
+/// per-vertex `OverlayTexture` colour ([`overlay_color`]), where
+/// [`OVERLAY_NO_OVERLAY`] is the identity; `linear_fog` is `fog.glsl`'s
+/// colour-mix fog on the cylindrical metric.
+pub const ENTITY_FX_LIT_WGSL: &str = megu_client_mesh::wgsl_with_srgb_decode!(
+    r#"
 struct FxLitFrame {
     view_proj: mat4x4<f32>,
     camera_pos: vec4<f32>,
@@ -1236,6 +1430,17 @@ struct FxLitFrame {
     light0: vec4<f32>,
     light1: vec4<f32>,
 };
+
+// The encode half of the sRGB transfer pair. `wgsl_with_srgb_decode!` supplies
+// `srgb_to_linear_rgb`; the hurt/flash overlay needs the other direction
+// because vanilla mixes it against gamma-space pixels. Kept inline so this
+// module stays one self-contained literal (`builtin_wgsl_naga_tests` compiles
+// it standalone) and identical to `megu_client_mesh::wgsl_common`'s encoder.
+fn linear_to_srgb_rgb(rgb: vec3<f32>) -> vec3<f32> {
+    let power_base = max(rgb, vec3<f32>(0.0));
+    return select(1.055 * pow(power_base, vec3<f32>(1.0 / 2.4)) - 0.055,
+                  rgb * 12.92, rgb <= vec3<f32>(0.0031308));
+}
 
 @group(0) @binding(0) var<uniform> frame: FxLitFrame;
 @group(1) @binding(0) var atlas_tex: texture_2d<f32>;
@@ -1248,6 +1453,9 @@ struct LitVertexIn {
     @location(2) uv: vec2<f32>,
     @location(3) color: vec4<f32>,
     @location(4) light: f32,
+    // Vanilla `UV1` resolved to the `OverlayTexture` texel
+    // (`texelFetch(Sampler1, UV1, 0)`).
+    @location(5) overlay: vec4<f32>,
 };
 
 struct LitFragment {
@@ -1257,6 +1465,7 @@ struct LitFragment {
     @location(2) normal: vec3<f32>,
     @interpolate(flat) @location(3) light: u32,
     @location(4) distance: f32,
+    @location(5) overlay: vec4<f32>,
 };
 
 @vertex
@@ -1267,6 +1476,7 @@ fn lit_vs(vertex: LitVertexIn) -> LitFragment {
     out.color = vertex.color;
     out.normal = normalize(vertex.normal);
     out.light = bitcast<u32>(vertex.light);
+    out.overlay = vertex.overlay;
     let relative = vertex.position - frame.camera_pos.xyz;
     out.distance = max(length(relative.xz), abs(relative.y));
     return out;
@@ -1300,8 +1510,20 @@ fn lit_fs(in: LitFragment) -> @location(0) vec4<f32> {
         discard;
     }
     color = color * mix_light(frame.light0.xyz, frame.light1.xyz, in.normal, in.color);
-    // `NO_OVERLAY`: overlay texel `(0, 0)` is white, so the vanilla
-    // `mix(overlayColor.rgb, color.rgb, overlayColor.a)` is the identity.
+    // `rendertype_entity_solid.fsh`:
+    // `color.rgb = mix(overlayColor.rgb, color.rgb, overlayColor.a);` — after
+    // the vertex colour, before `color *= lightMapColor`. Vanilla mixes gamma
+    // bytes (the overlay sheet and the entity atlas are both `GL_RGBA8`);
+    // Megu's atlas is `Rgba8UnormSrgb`, so the round trip through the transfer
+    // function is what keeps a hurt mob's red the red vanilla draws instead of
+    // a linear-light approximation of it. `NO_OVERLAY` (white, alpha 1) is the
+    // identity, so an unhurt entity pays no pow at all.
+    if (!all(in.overlay == vec4<f32>(1.0))) {
+        color = vec4<f32>(
+            srgb_to_linear_rgb(mix(in.overlay.rgb, linear_to_srgb_rgb(color.rgb), in.overlay.a)),
+            color.a,
+        );
+    }
     let light_uv = vec2<i32>(
         i32((in.light >> 4u) & 15u),
         i32((in.light >> 20u) & 15u),
@@ -1309,7 +1531,8 @@ fn lit_fs(in: LitFragment) -> @location(0) vec4<f32> {
     color = color * textureLoad(lightmap_tex, light_uv, 0);
     return linear_fog(color, in.distance, frame.fog.x, frame.fog.y, frame.fog_color);
 }
-"#;
+"#
+);
 
 struct EntityFxLitRing {
     vertices: wgpu::Buffer,
@@ -1574,6 +1797,188 @@ mod tests {
         assert!((staged.uv[0] - 0.6).abs() < 1e-6);
         assert!((staged.uv[1] - 0.2).abs() < 1e-6);
         assert_eq!(geometry.translucent_indices.len(), 6);
+    }
+
+    // -----------------------------------------------------------------
+    // Vanilla `OverlayTexture` (`gqc`) — hurt red + white flash
+    // -----------------------------------------------------------------
+
+    /// `gqc`'s sheet, cell by cell: rows `v < 8` are the constant
+    /// `0xB20000FF` (red `0xFF0000`, alpha `178/255 = 0.698`) with **no** `u`
+    /// ramp, rows `v >= 8` are white with
+    /// `alpha = (int)((1.0f - u/15.0f * 0.75f) * 255.0f)`. `NO_OVERLAY` is
+    /// `pack(0, 10) = 0x000a0000` and the hurt/normal `v`s are `3`/`10`.
+    #[test]
+    fn overlay_texture_rows_match_the_pinned_bytecode() {
+        assert_eq!(OVERLAY_EDGE, 16);
+        assert_eq!(OVERLAY_RED_ROWS, 8);
+        assert_eq!(overlay_v(true), 3);
+        assert_eq!(overlay_v(false), 10);
+        assert_eq!(overlay_pack(0, 10), 0x000a_0000);
+        assert_eq!(overlay_pack(7, 3), 7 | (3 << 16));
+        // `u(float)` is `(int)(f * 15)` — a truncating cast, not a round.
+        assert_eq!(overlay_u(0.0), 0);
+        assert_eq!(overlay_u(0.5), 7);
+        assert_eq!(overlay_u(1.0), 15);
+        assert_eq!(overlay_u(0.999), 14);
+        assert_eq!(overlay_u(f32::NAN), 0);
+        // The red rows: one constant texel, identical in every column.
+        let hurt = [1.0, 0.0, 0.0, 178.0 / 255.0];
+        for u in 0..16 {
+            assert_eq!(overlay_texel(u, 3), hurt, "hurt row column {u}");
+        }
+        assert_eq!(overlay_hurt_red(), hurt);
+        // The white rows: alpha falls as the flash progresses.
+        assert_eq!(overlay_texel(0, 10), [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(
+            overlay_texel(15, 10),
+            [1.0, 1.0, 1.0, 63.0 / 255.0],
+            "u = 15 -> (1 - 0.75) * 255 = 63"
+        );
+        assert!((overlay_texel(15, 10)[3] - 0.247_058_82).abs() < 1.0e-6);
+        // `getOverlayCoords`: healthy at progress 0 is the identity, hurt is
+        // the red row whatever the flash progress is.
+        assert_eq!(overlay_color(0.0, false), OVERLAY_NO_OVERLAY);
+        assert_eq!(overlay_color(1.0, true), hurt);
+        assert_eq!(overlay_color(1.0, false), overlay_texel(15, 10));
+        // A hurt entity is the same red at every swell stage, and a healthy
+        // one follows the white row.
+        for step in 0..=10 {
+            let progress = step as f32 / 10.0;
+            assert_eq!(entity_overlay(10, progress), hurt);
+            assert_eq!(entity_overlay(0, progress), overlay_color(progress, false));
+        }
+        assert_eq!(entity_overlay(0, 0.0), OVERLAY_NO_OVERLAY);
+    }
+
+    /// `rendertype_entity_solid.fsh`'s `mix(overlay.rgb, color.rgb,
+    /// overlay.a)`: a hurt mob keeps `69.8%` albedo and gains `30.2%` pure red
+    /// (the retired albedo *multiply* `[1, 0.45, 0.45]` made it dark pink),
+    /// and the creeper/TNT white flash whitens by the `(1 - u/15 * 0.75)`
+    /// complement.
+    #[test]
+    fn overlay_mix_is_vanilla_hurt_red_and_white_flash() {
+        // Identity: `mix(white, color, 1.0) == color`.
+        assert_eq!(
+            overlay_mix(OVERLAY_NO_OVERLAY, [0.25, 0.5, 0.75]),
+            [0.25, 0.5, 0.75]
+        );
+        // Hurt: `0.69803923` albedo + `0.30196078` red.
+        let hurt = overlay_mix(overlay_hurt_red(), [0.5, 0.5, 0.5]);
+        let alpha = 178.0 / 255.0;
+        assert!((hurt[0] - (1.0 - 0.5 * alpha)).abs() < 1.0e-6, "{hurt:?}");
+        assert!((hurt[1] - 0.5 * alpha).abs() < 1.0e-6, "{hurt:?}");
+        assert!((hurt[2] - 0.5 * alpha).abs() < 1.0e-6, "{hurt:?}");
+        // A black albedo becomes `30.2%` red, never black: the overlay is a
+        // lerp toward red, not a multiply.
+        let dark = overlay_mix(overlay_hurt_red(), [0.0, 0.0, 0.0]);
+        assert!((dark[0] - (1.0 - alpha)).abs() < 1.0e-6, "{dark:?}");
+        assert!(dark[0] > 0.29 && dark[0] < 0.31, "{dark:?}");
+        // White flash at full swell: `alpha = 63/255` leaves `24.7%` albedo and
+        // `75.3%` white.
+        let flash = overlay_mix(overlay_color(1.0, false), [0.0, 0.0, 0.0]);
+        let white = 63.0 / 255.0;
+        assert!((flash[0] - (1.0 - white)).abs() < 1.0e-6, "{flash:?}");
+        assert!((flash[1] - flash[0]).abs() < 1.0e-9);
+        // No flash progress: the overlay is white with alpha 1 -> identity.
+        assert_eq!(
+            overlay_mix(overlay_color(0.0, false), [0.1, 0.2, 0.3]),
+            [0.1, 0.2, 0.3]
+        );
+    }
+
+    /// The staging path, not just the model: `build_mesh_with_overlay` stamps
+    /// the hurt colour on every vertex of the mesh while `build_mesh` keeps
+    /// `NO_OVERLAY`, and the vertex layout carries the new attribute at
+    /// `@location(5)` so the shader can read it.
+    #[test]
+    fn lit_staging_carries_the_overlay_colour_per_vertex() {
+        use megu_client_mesh::vanilla_plus_3d::{ExtrudedMesh, ExtrudedQuad};
+        let mesh = ExtrudedMesh {
+            quads: vec![ExtrudedQuad {
+                positions: [
+                    [0.0, 0.0, 0.0],
+                    [1.0, 0.0, 0.0],
+                    [1.0, 1.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                ],
+                normal: [0.0, 1.0, 0.0],
+                uv: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+                tint_index: -1,
+            }],
+        };
+        let resolve = |_index: i32, base: [f32; 3]| base;
+        let mut plain = EntityFxLitGeometry::default();
+        plain.build_mesh(
+            EntityFxLitLane::Translucent,
+            &mesh,
+            [0.0; 3],
+            [1.0; 3],
+            &resolve,
+            [0.0, 0.0, 1.0, 1.0],
+            0,
+        );
+        assert!(
+            plain
+                .translucent_vertices
+                .iter()
+                .all(|vertex| vertex.overlay == OVERLAY_NO_OVERLAY),
+            "an unhurt shell must not gain an overlay"
+        );
+        let mut hurt = EntityFxLitGeometry::default();
+        hurt.build_mesh_with_overlay(
+            EntityFxLitLane::Translucent,
+            &mesh,
+            [0.0; 3],
+            [1.0; 3],
+            &resolve,
+            [0.0, 0.0, 1.0, 1.0],
+            0,
+            overlay_hurt_red(),
+        );
+        assert_eq!(hurt.translucent_vertices.len(), 4);
+        assert!(
+            hurt.translucent_vertices
+                .iter()
+                .all(|vertex| vertex.overlay == overlay_hurt_red()),
+            "every vertex of a hurt mesh carries the red row"
+        );
+        // A non-finite overlay fails closed to the identity rather than
+        // poisoning the shared vertex buffer.
+        let mut sanitized = EntityFxLitGeometry::default();
+        sanitized.build_mesh_with_overlay(
+            EntityFxLitLane::Translucent,
+            &mesh,
+            [0.0; 3],
+            [1.0; 3],
+            &resolve,
+            [0.0, 0.0, 1.0, 1.0],
+            0,
+            [f32::NAN, 0.0, 0.0, 1.0],
+        );
+        assert!(sanitized
+            .translucent_vertices
+            .iter()
+            .all(|vertex| vertex.overlay == OVERLAY_NO_OVERLAY));
+        // The vertex stream carries the attribute the shader reads.
+        let overlay_attr = ENTITY_FX_LIT_VERTEX_LAYOUT
+            .attributes
+            .iter()
+            .find(|attr| attr.shader_location == 5)
+            .expect("the overlay attribute must exist");
+        assert_eq!(overlay_attr.format, wgpu::VertexFormat::Float32x4);
+        assert_eq!(overlay_attr.offset, 52);
+        assert_eq!(
+            std::mem::size_of::<EntityFxLitVertex>(),
+            ENTITY_FX_LIT_VERTEX_LAYOUT.array_stride as usize
+        );
+        for needle in [
+            "@location(5) overlay: vec4<f32>;",
+            "mix(in.overlay.rgb, linear_to_srgb_rgb(color.rgb), in.overlay.a)",
+            "out.overlay = vertex.overlay;",
+        ] {
+            assert!(ENTITY_FX_LIT_WGSL.contains(needle), "WGSL lost `{needle}`");
+        }
     }
 
     // -----------------------------------------------------------------

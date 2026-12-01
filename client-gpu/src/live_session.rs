@@ -4982,9 +4982,17 @@ impl LiveSession {
     ///
     /// * night vision — `GameRenderer.getNightVisionScale`, the
     ///   `0.7 + 0.3 sin` fade over the effect's last 200 ticks;
-    /// * darkness — `updateLightTexture`'s `f6` (`darknessEffectScale *
-    ///   DARKNESS.getBlendFactor`); the accessibility scale is not modelled
-    ///   so an active effect reads `1.0`, matching the slider's default;
+    /// * darkness — `updateLightTexture`'s `f6`, i.e.
+    ///   `getDarknessGamma(partialTick) * Options.darknessEffectScale`:
+    ///   `MobEffectInstance.getBlendFactor(entity, partialTick)` — the
+    ///   22-tick `BlendState` fade-in/fade-out ramp — times the accessibility
+    ///   slider. The slider is not modelled here, so the lane reads the
+    ///   blend factor alone (the slider's `1.0` default); the retired
+    ///   `1.0`-whenever-present value skipped the ramp, so a Darkness effect
+    ///   snapped the whole light map dark instead of fading in over 22 ticks
+    ///   and fading back out over the last 22. [`Self::darkness_blend_factor`]
+    ///   is the one owner of that ramp, shared with
+    ///   [`Self::fog_mob_effect_state`]'s `ger$b` lane;
     /// * darken world — `GameRenderer.getDarkenWorldAmount`, the boss bars'
     ///   darken-sky flag (the per-frame lerp is not modelled).
     pub fn light_effect_lanes(&self) -> (f32, f32, f32) {
@@ -5000,9 +5008,16 @@ impl LiveSession {
             .map_or(0.0, |effect| {
                 crate::lightmap::night_vision_scale(effect.duration, 0.0)
             });
-        let darkness = effects
-            .and_then(|effects| effects.get(&DARKNESS_EFFECT_ID))
-            .map_or(0.0, |_| 1.0);
+        // `getDarknessGamma` returns `0.0` without the effect, so the lane is
+        // dark-free rather than neutral-blended.
+        let darkness = if effects
+            .and_then(|effects| effects.get(&self.darkness_effect_id()))
+            .is_some()
+        {
+            self.darkness_blend_factor()
+        } else {
+            0.0
+        };
         let darken_world = if self
             .boss_bars
             .values()
@@ -5015,16 +5030,46 @@ impl LiveSession {
         (night_vision, darkness, darken_world)
     }
 
+    /// The `MobEffects.DARKNESS` registry id: the graphics-facts artifact's
+    /// `effect_ordinal("darkness")` when loaded, the `MobEffects.<clinit>`
+    /// literal otherwise — one resolution shared by every darkness lane.
+    fn darkness_effect_id(&self) -> i32 {
+        visual_facts::active()
+            .and_then(|facts| facts.effect_ordinal("darkness"))
+            .unwrap_or(DARKNESS_EFFECT_ID)
+    }
+
+    /// `MobEffectInstance.getBlendFactor(entity, partialTick)` for the local
+    /// player's Darkness instance — the `Mth.lerp(partialTick,
+    /// factorPreviousFrame, factor)` of the `BlendState` pair
+    /// [`Self::tick_gameplay_frame`] advances, with `partialTick` read from
+    /// the 50 ms status-effect accumulator the way vanilla's frame does.
+    ///
+    /// `1.0` (the neutral blend `BlendState` pins every other effect at, and
+    /// the fully faded-in value) when the player carries no Darkness effect.
+    /// Both consumers — `updateLightTexture`'s `f6`
+    /// ([`Self::light_effect_lanes`]) and `ger$b`'s fog lerp
+    /// ([`Self::fog_mob_effect_state`]) — read this one function, so the light
+    /// map and the fog can never fade on different ramps.
+    fn darkness_blend_factor(&self) -> f32 {
+        let partial_tick = (self.status_effect_accumulator / 0.05).clamp(0.0, 1.0) as f32;
+        self.player_entity_id
+            .and_then(|id| self.mob_effects.get(&id))
+            .and_then(|effects| effects.get(&self.darkness_effect_id()))
+            .map_or(1.0, |effect| {
+                effect.blend_factor_previous
+                    + (effect.blend_factor - effect.blend_factor_previous) * partial_tick
+            })
+    }
+
     /// `FogRenderer.setupFog`'s `MobEffectFogFunction` inputs for the local
     /// player — the `(blindness ticks, darkness ticks, darkness blend)`
     /// triple `GpuRenderer::set_fog_mob_effects` consumes.
     ///
     /// Blindness (`ger$a`) reads `min(1, duration / 20)` off the remaining
     /// ticks, `u32::MAX` for the infinite sentinel; darkness (`ger$b`) reads
-    /// `MobEffectInstance.getBlendFactor(entity, partialTick)` — the
-    /// `BlendState` pair ticked in [`Self::tick_gameplay_frame`], lerped by
-    /// the frame's position inside the 50 ms tick
-    /// (`status_effect_accumulator / 0.05`). Effect ids resolve through the
+    /// `MobEffectInstance.getBlendFactor(entity, partialTick)` —
+    /// [`Self::darkness_blend_factor`]. Effect ids resolve through the
     /// graphics-facts artifact (`effect_ordinal`) with the
     /// `MobEffects.<clinit>` literals as fallback.
     pub fn fog_mob_effect_state(&self) -> (Option<u32>, Option<u32>, f32) {
@@ -5047,17 +5092,108 @@ impl LiveSession {
             .and_then(|effects| effects.get(&ordinal("blindness", BLINDNESS_EFFECT_ID)))
             .map(ticks);
         let darkness = effects
-            .and_then(|effects| effects.get(&ordinal("darkness", DARKNESS_EFFECT_ID)))
+            .and_then(|effects| effects.get(&self.darkness_effect_id()))
             .map(ticks);
-        let partial_tick = (self.status_effect_accumulator / 0.05).clamp(0.0, 1.0) as f32;
-        let blend = effects
-            .and_then(|effects| effects.get(&ordinal("darkness", DARKNESS_EFFECT_ID)))
-            .map_or(1.0, |effect| {
-                // `Mth.lerp(partialTick, factorPreviousFrame, factor)`.
-                effect.blend_factor_previous
-                    + (effect.blend_factor - effect.blend_factor_previous) * partial_tick
-            });
+        let blend = self.darkness_blend_factor();
         (blindness, darkness, blend)
+    }
+
+    /// Vanilla `LevelRenderer.renderSnowAndRain`'s per-column world facts for
+    /// one column of its 21×21 window (`gex.a(gey, float, double, double,
+    /// double)`).
+    ///
+    /// `(x, z)` are absolute block columns and `light_y` is the Y vanilla
+    /// samples the column's light at (`l2 = max(i2, j)` — the surface or the
+    /// camera's own layer, whichever is higher; bytecode 295..308). `None`
+    /// means the column has no loaded chunk or one of its cells cannot be read,
+    /// which is the only case the caller must treat as "no column": an
+    /// unloaded column draws no precipitation and is counted, never guessed.
+    ///
+    /// The three facts, each from its own owner:
+    ///
+    /// * `surface_y` — `level.getHeight(Heightmap.Types.MOTION_BLOCKING, x, z)`:
+    ///   the first Y above the highest cell whose block `blocksMotion()`
+    ///   (a non-empty collision shape) **or** whose fluid state is non-empty
+    ///   (`Heightmap.Types.MOTION_BLOCKING`'s predicate). `renderSnowAndRain`
+    ///   clamps the quad's bottom onto it (245..293), which is what stops rain
+    ///   and snow under roofs and overhangs;
+    /// * `kind` — `biome.getPrecipitationAt(pos)` (`ddw.a(jd)`): `NONE` when
+    ///   `climateSettings.hasPrecipitation()` is false, else `SNOW` when
+    ///   `getTemperature(pos) < 0.15` (`ddw.c(jd)` is the `>= 0.15` rain test)
+    ///   and `RAIN` otherwise. The biome registry id comes from the section's
+    ///   `biomes` quart cell, the flag/temperature from the pinned
+    ///   `vanilla_world_facts_1211.json` artifact;
+    /// * `block_light`/`sky_light` — `getLightColor(level, pos)`'s nibbles at
+    ///   `(x, max(surface_y, light_y), z)`, which the pass turns into the
+    ///   light-map tint with [`crate::lightmap::lightmap_rgb`].
+    ///
+    /// `scratch` is caller-owned so the 441-column window scans without
+    /// allocating.
+    pub fn precipitation_column(
+        &self,
+        x: i32,
+        z: i32,
+        light_y: i32,
+        scratch: &mut Vec<Aabb>,
+    ) -> Option<PrecipitationColumnFacts> {
+        let column = self
+            .world
+            .columns
+            .get(&(x.div_euclid(16), z.div_euclid(16)))?;
+        let min_section = self.world.dimension.min_section_y();
+        let local_x = x.rem_euclid(16) as usize;
+        let local_z = z.rem_euclid(16) as usize;
+        // `MOTION_BLOCKING` scan, top-down. `has_non_air` skips the all-air
+        // sections above the surface in one compare, so a surface column costs
+        // a handful of cell probes rather than the full height.
+        let mut surface_y = None;
+        for (index, section) in column.sections.iter().enumerate().rev() {
+            if !section.has_non_air {
+                continue;
+            }
+            let base_y = (min_section + index as i32) * 16;
+            for local_y in (0..16usize).rev() {
+                let state = section
+                    .palette
+                    .get(section_index(local_x, local_y, local_z))
+                    .ok()?;
+                if cell_blocks_motion(&self.world, state, scratch) {
+                    surface_y = Some(base_y + local_y as i32 + 1);
+                    break;
+                }
+            }
+            if surface_y.is_some() {
+                break;
+            }
+        }
+        // An all-air column's heightmap value is the dimension floor: vanilla
+        // `Heightmap.getFirstAvailable` never returns less than the minimum Y.
+        let surface_y = surface_y.unwrap_or(self.world.dimension.min_y);
+        // `l2 = max(i2, j)`: the light sample is at the column's surface or the
+        // camera's own layer, whichever is higher.
+        let sample_y = surface_y.max(light_y);
+        let sample_index = sample_y.div_euclid(16) - min_section;
+        let section = usize::try_from(sample_index)
+            .ok()
+            .and_then(|index| column.sections.get(index))?;
+        let local_y = sample_y.rem_euclid(16) as usize;
+        let cell = section_index(local_x, local_y, local_z);
+        let biome_id = section.biomes[(local_y / 4) * 16 + (local_z / 4) * 4 + local_x / 4];
+        Some(PrecipitationColumnFacts {
+            surface_y,
+            kind: column_precipitation(biome_id),
+            block_light: light_nibble(&section.block_light, cell),
+            sky_light: light_nibble(&section.sky_light, cell),
+        })
+    }
+
+    /// `true` when the pinned `vanilla_world_facts_1211.json` biome data is
+    /// loaded, i.e. when [`Self::precipitation_column`] can answer
+    /// `hasPrecipitation`/`temperature` instead of falling back to `NONE`.
+    /// The renderer counts this once per column-window rebuild so a missing
+    /// artifact is visible rather than silent.
+    pub fn biome_precipitation_facts_available(&self) -> bool {
+        megu_client::visual_facts::active_world_facts().is_some()
     }
 
     /// Current VFX1 dynamic colored lights for the frame's light UBO.
@@ -16546,6 +16682,89 @@ fn preferred_harvest_tool(block_id: &str) -> Option<HarvestTool> {
     None
 }
 
+/// Vanilla `LevelRenderer.renderSnowAndRain`'s per-column world facts, as
+/// [`LiveSession::precipitation_column`] reads them from the loaded voxel
+/// columns. The light nibbles are kept raw so the renderer resolves the tint
+/// against the *current* light map (day/night, weather) at encode time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PrecipitationColumnFacts {
+    /// `level.getHeight(Heightmap.Types.MOTION_BLOCKING, x, z)`.
+    pub surface_y: i32,
+    /// `biome.getPrecipitationAt(pos)`.
+    pub kind: crate::world_env_pass::ColumnPrecipitation,
+    /// `getLightColor(level, pos)` block nibble at `(x, sample_y, z)`.
+    pub block_light: u8,
+    /// The same sample's sky nibble.
+    pub sky_light: u8,
+}
+
+/// Vanilla `Biome.getPrecipitationAt(BlockPos)` (`ddw.a(jd)`): `NONE` unless
+/// the biome's `climateSettings.hasPrecipitation()` is set, then `SNOW` when
+/// `getTemperature(pos) < 0.15` (`ddw.c(jd)` is the `>= 0.15` rain test,
+/// `ldc_w float 0.15f`) and `RAIN` otherwise.
+///
+/// The registry id is the chunk palette's biome index, which for the 64
+/// built-in 1.21.1 biomes is the alphabetical datapack/registry order the
+/// `vanilla_world_facts_1211.json` `biome_visuals` entries are emitted in —
+/// the same order `VANILLA_BIOME_CLIMATES_1_21_1` pins ids for. A biome id
+/// outside the artifact, or a build without the artifact, reads `NONE`
+/// (no precipitation) and is counted by the renderer rather than guessed.
+///
+/// Debt: vanilla evaluates `getTemperature(pos)` (`temperature_modifier`
+/// applied); the artifact carries the biome's base `temperature`. Every
+/// vanilla biome with a modifier (`frozen_ocean`, `deep_frozen_ocean`) is
+/// already below `0.15`, so the rain/snow split is identical, but a modded
+/// `temperature_modifier` would need the modifier carried too.
+fn column_precipitation(biome_id: u32) -> crate::world_env_pass::ColumnPrecipitation {
+    use crate::world_env_pass::ColumnPrecipitation;
+    /// `Biome.coldEnoughToSnow`: `getTemperature(pos) < 0.15f`.
+    const COLD_ENOUGH_TO_SNOW: f32 = 0.15;
+    let Some(facts) = megu_client::visual_facts::active_world_facts() else {
+        return ColumnPrecipitation::None;
+    };
+    let Some((_, biome)) = facts.biomes().nth(biome_id as usize) else {
+        return ColumnPrecipitation::None;
+    };
+    if !biome.has_precipitation {
+        return ColumnPrecipitation::None;
+    }
+    if biome.temperature < COLD_ENOUGH_TO_SNOW {
+        ColumnPrecipitation::Snow
+    } else {
+        ColumnPrecipitation::Rain
+    }
+}
+
+/// `Heightmap.Types.MOTION_BLOCKING`'s cell predicate:
+/// `blockState.blocksMotion() || !blockState.getFluidState().isEmpty()`.
+///
+/// `blocksMotion()` is "the collision shape is non-empty", which is exactly
+/// what [`BlockTable::push_collision_aabbs`] enumerates
+/// (`megu_client::world::BlockTable`), and `!getFluidState().isEmpty()` is a
+/// [`FluidCell`](megu_client::world::FluidCell) with a fluid kind. Using the
+/// loaded shape bounds keeps fences, slabs and stairs blocking — an `is_solid`
+/// cube test would let rain through them.
+fn cell_blocks_motion(world: &WorldState, state: u32, scratch: &mut Vec<Aabb>) -> bool {
+    scratch.clear();
+    world.blocks.push_collision_aabbs(state, 0, 0, 0, scratch);
+    if !scratch.is_empty() {
+        return true;
+    }
+    world.blocks.fluid_cell(state).kind.is_some()
+}
+
+/// One light level out of a section's packed nibble array — the
+/// `client-port` `LIGHT_BYTES` layout (`SectionView`'s `sample_local`): even
+/// cell indices sit in the low nibble of their byte, odd in the high.
+fn light_nibble(bytes: &[u8; megu_client_mesh::LIGHT_BYTES], index: usize) -> u8 {
+    let byte = bytes[index >> 1];
+    if index & 1 == 0 {
+        byte & 0x0f
+    } else {
+        byte >> 4
+    }
+}
+
 /// Resolve the vanilla `SurfaceKind` for the block at `pos`, consulting the
 /// version-pack registry name first and falling back to the built-in 1.21.1
 /// state-id table — the same two-tier rule `sim.rs` applies.
@@ -21822,6 +22041,94 @@ mod tests {
         );
     }
 
+    /// Vanilla `LevelRenderer.renderSnowAndRain`'s per-column facts come from
+    /// the loaded voxel columns: a single solid roof block clamps
+    /// `MOTION_BLOCKING` to its top face in that column only (the neighbouring
+    /// column keeps the dimension floor), the light nibbles ride through at
+    /// `max(surface, camera layer)`, and an unloaded column answers `None`
+    /// rather than inventing a surface.
+    #[test]
+    fn precipitation_columns_clip_at_the_motion_blocking_surface() {
+        let (mut live, _tx) = session();
+        let state_count = live.world.state_count;
+        seed_air_column(&mut live, state_count);
+        // `Heightmap.Types.MOTION_BLOCKING` counts any non-empty collision
+        // shape; pick a full-cube state out of the loaded table instead of
+        // pinning an id.
+        let mut scratch = Vec::new();
+        let solid = (1..state_count as u32)
+            .find(|&state| live.entity_shadow_cell_is_full_cube(state, 0, 63, 0, &mut scratch))
+            .expect("the block table has a full-cube state");
+        {
+            use megu_client::world::StoredSection;
+            // `min_y = -64`, so section 7 spans y 48..=63. One solid block at
+            // local `(0, 15, 0)` = world `(0, 63, 0)`: a one-block roof.
+            let mut palette =
+                megu_kernel::PalettedSection::new_single_bounded(0, state_count).unwrap();
+            palette
+                .set(megu_client_mesh::section_index(0, 15, 0), solid)
+                .expect("the roof cell must fit the palette bound");
+            let roof = StoredSection {
+                palette,
+                block_light: [0; megu_client_mesh::LIGHT_BYTES],
+                sky_light: [0xff; megu_client_mesh::LIGHT_BYTES],
+                // Plains: `has_precipitation`, temperature 0.8.
+                biomes: [39; 64],
+                has_non_air: true,
+            };
+            live.world.columns.get_mut(&(0, 0)).unwrap().sections[7] = roof;
+        }
+        let mut scratch = Vec::new();
+        // Under the roof: the column's `getFirstAvailable` is the roof's top
+        // face, so the quad's bottom lands on it and nothing is drawn indoors.
+        let roofed = live
+            .precipitation_column(0, 0, 40, &mut scratch)
+            .expect("column loaded");
+        assert_eq!(
+            roofed.surface_y, 64,
+            "MOTION_BLOCKING surface above the roof"
+        );
+        assert_eq!(
+            (roofed.block_light, roofed.sky_light),
+            (0, 15),
+            "the light sample is the roof column's own nibbles"
+        );
+        // The neighbouring column has no roof, so its surface is the dimension
+        // floor: the scan is column-local, not section-wide.
+        let open = live
+            .precipitation_column(1, 0, 40, &mut scratch)
+            .expect("column loaded");
+        assert_eq!(open.surface_y, live.world.dimension.min_y);
+        // `l2 = max(i2, j)`: a camera layer above the surface moves the light
+        // sample up the column, not down onto the roof.
+        let above = live
+            .precipitation_column(0, 0, 70, &mut scratch)
+            .expect("column loaded");
+        assert_eq!(above.surface_y, 64);
+        assert_eq!((above.block_light, above.sky_light), (0, 15));
+        // An unloaded chunk answers `None` — the renderer counts it and draws
+        // no column there, exactly like vanilla drawing nothing above nothing.
+        assert!(live
+            .precipitation_column(200, 5, 70, &mut scratch)
+            .is_none());
+        // `Biome.getPrecipitationAt`: plains is rain once the pinned world
+        // facts are loaded, `NONE` (observable via
+        // `biome_precipitation_facts_available`) when the artifact is absent.
+        if live.biome_precipitation_facts_available() {
+            assert_eq!(
+                roofed.kind,
+                crate::world_env_pass::ColumnPrecipitation::Rain,
+                "plains precipitation is rain"
+            );
+        } else {
+            assert_eq!(
+                roofed.kind,
+                crate::world_env_pass::ColumnPrecipitation::None,
+                "no biome artifact means no precipitation, never a guess"
+            );
+        }
+    }
+
     #[test]
     fn collect_dynamic_lights_scans_placed_luminous_blocks() {
         let (mut live, _tx) = session();
@@ -22263,6 +22570,68 @@ mod tests {
         let (_, darkness, blend) = live.fog_mob_effect_state();
         assert_eq!(darkness, None, "the effect expired and was retained out");
         assert_eq!(blend, 1.0, "no darkness effect -> neutral blend");
+    }
+
+    /// `updateLightTexture`'s `f6` is the Darkness `getBlendFactor` ramp, not
+    /// a flat `1.0`: a freshly applied Darkness effect reads `0` on the light
+    /// lane, rises at `1/22` per tick to `1.0`, and fades back out over the
+    /// effect's last 22 ticks. The retired implementation returned `1.0` from
+    /// the first frame, so the light map snapped dark instead of fading.
+    #[test]
+    fn light_effect_lanes_carry_the_darkness_blend_ramp() {
+        let (mut live, _tx) = session();
+        let player = 7;
+        live.player_entity_id = Some(player);
+        live.mob_effects.entry(player).or_default().insert(
+            DARKNESS_EFFECT_ID,
+            LiveMobEffect {
+                amplifier: 0,
+                duration: 400,
+                flags: 0,
+                blend_factor: 0.0,
+                blend_factor_previous: 0.0,
+            },
+        );
+        // Frame 0: the effect exists, its `BlendState` has not ramped yet.
+        let (_, darkness, _) = live.light_effect_lanes();
+        assert!(
+            darkness.abs() < 1.0e-6,
+            "a fresh Darkness effect must fade in, not snap the light map dark: {darkness}"
+        );
+        // Eleven ticks in, `getBlendFactor` at a tick boundary reads the
+        // previous frame's `10/22`.
+        for _ in 0..11 {
+            live.tick_gameplay_frame(0.05);
+        }
+        let (_, darkness, _) = live.light_effect_lanes();
+        assert!(
+            (darkness - (10.0 / 22.0)).abs() < 1.0e-3,
+            "11 ticks into the 22-tick ramp: {darkness}"
+        );
+        // Mid-tick the light lane and the fog lane lerp the same pair.
+        live.status_effect_accumulator = 0.025;
+        let (_, darkness, _) = live.light_effect_lanes();
+        let (_, _, blend) = live.fog_mob_effect_state();
+        assert_eq!(
+            darkness, blend,
+            "the light map and the fog read one Darkness ramp"
+        );
+        assert!((darkness - (21.0 / 44.0)).abs() < 1.0e-3);
+        live.status_effect_accumulator = 0.0;
+        // The ramp completes at tick 22 and holds while the duration is
+        // outside the fade window.
+        for _ in 0..30 {
+            live.tick_gameplay_frame(0.05);
+        }
+        let (_, darkness, _) = live.light_effect_lanes();
+        assert!(
+            (darkness - 1.0).abs() < 1.0e-3,
+            "a sustained Darkness effect reads the full blend: {darkness}"
+        );
+        // An effect with no Darkness instance leaves the lane at `0.0`
+        // (`getDarknessGamma` returns `0` without the effect).
+        live.mob_effects.get_mut(&player).unwrap().clear();
+        assert_eq!(live.light_effect_lanes().1, 0.0);
     }
 
     /// Blindness rides its own lane: remaining ticks (or `u32::MAX` for the

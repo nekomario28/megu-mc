@@ -620,25 +620,9 @@ SHAPE_PINS = {
 }
 
 # Divergences that are already understood and registered. `--verify` prints
-# them; `--strict` fails on them. Each names the vanilla owner, the Megu owner
-# and why it cannot be fixed inside this oracle's lane.
-KNOWN_DIVERGENCES = (
-    {
-        "id": "end-ambient-light",
-        "constant": "END_AMBIENT_LIGHT",
-        "megu_value": 0.25,
-        "vanilla": "data/minecraft/dimension_type/the_end.json ambient_light = 0.0 "
-                   "(the server jar agrees); LightTexture.getBrightness reads "
-                   "DimensionType.ambientLight()",
-        "megu": "client-gpu/src/lightmap.rs END_AMBIENT_LIGHT = 0.25, and "
-                "client-gpu/tests/sky_atmosphere_tests.rs pins the 0.25 floor",
-        "why": "the dimension floor is a datapack fact, not a constant: it has to "
-               "travel from the dimension_type registry (src/worldgen.rs "
-               "DimensionSpec.ambient_light) through the session to the light-map "
-               "key. Replacing the literal here would only pin another invented "
-               "number, and its assertion lives in another lane's test file",
-    },
-)
+# them; `--strict` fails on them. Currently empty: all lightmap, atmosphere,
+# and kernel fog findings have been resolved against the pinned 1.21.1 bytecode.
+KNOWN_DIVERGENCES = ()
 
 # --- extraction ------------------------------------------------------------
 
@@ -1607,8 +1591,8 @@ KERNEL_LANDMARKS = (
      r"view - \(view / {air_terrain_divisor}\)\.clamp\({air_terrain_min}, {air_terrain_max}\)"),
     ("thick air `(view * 0.05, min(view, 192) * 0.5)`",
      r"\(view \* {thick_fog_start_scale}, view\.min\({thick_fog_end_cap}\) \* {thick_fog_end_scale}\)"),
-    ("water end `96 * vision * breathing`",
-     r"{water_end} \* vision \* breathing"),
+    ("water end `96 * vision * closer`",
+     r"{water_end} \* vision \* closer"),
     ("water vision floor `clamp(0.25, 1.0)`",
      r"clamp\({water_vision_floor}, {lava_default_end}\)"),
     ("lava `(0.25, 1.0)`", r"\({lava_default_start}, {lava_default_end}\)"),

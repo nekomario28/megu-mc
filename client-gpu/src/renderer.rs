@@ -4977,6 +4977,15 @@ pub struct GpuRenderer {
     /// `ClientLevelData.isFlat` — `getClearColorScale` returns `1.0` for a
     /// flat world and `0.03125` otherwise, scaling the void darkening.
     world_is_flat: bool,
+    /// Vanilla `LevelRenderer.renderSnowAndRain`'s column window — the
+    /// `MOTION_BLOCKING` surface, biome precipitation and per-column light of
+    /// the 21×21 columns around the camera, rebuilt when the integer camera
+    /// column or the section revision moves.
+    precipitation_columns: PrecipitationColumnCache,
+    /// Frames encoded with the open-sky fallback instead of real columns
+    /// (title/panorama, device-loss restart, an empty world). The production
+    /// path must keep this at `0` while a world is loaded.
+    precipitation_open_sky_frames: u64,
     /// Settings -> Visual `stellar_night_sky` toggle — opt-in procedural
     /// Milky Way/aurora pass over `STELLAR_SKY_WGSL`. `false` (the
     /// `Vanilla` default) keeps [`Self::stellar_sky_gpu`] unallocated and
@@ -11287,6 +11296,159 @@ pub struct CapturedFrame {
     pub meta: CaptureFrameMeta,
 }
 
+/// The `(2 * radius + 1)²` column window vanilla rebuilds every frame, cached
+/// between frames.
+///
+/// `renderSnowAndRain` walks the integer columns `floor(camX) ± l` ×
+/// `floor(camZ) ± l` (bytecode 34..150) and reads one `MOTION_BLOCKING` height,
+/// one biome precipitation and one light sample per column. Megu reads those
+/// from the live voxel columns, which cost a top-down scan, so the cache is
+/// keyed on the integer camera column plus the session's section revision: a
+/// steady frame (camera inside one block column, no section change) reuses the
+/// window, and a block-column crossing or a world edit rebuilds it exactly
+/// once.
+///
+/// The window is built from [`GpuRenderer::set_player_position`]'s camera,
+/// which the window pushes from the same `Camera` the composed pass encodes
+/// with, so the cached window and `renderSnowAndRain`'s
+/// `floor(camX) ± l` loop address the same columns.
+#[derive(Default)]
+struct PrecipitationColumnCache {
+    /// `(floor(camX), floor(camZ), section revision)` the window was built for.
+    key: Option<(i32, i32, u64)>,
+    /// Vanilla's window radius `l` ([`crate::world_env_pass::PRECIPITATION_COLUMN_RADIUS_FANCY`]).
+    radius: i32,
+    /// `(2 * radius + 1)²` slots in vanilla's Z-outer/X-inner order, holding
+    /// [`LiveSession::precipitation_column`]'s facts with the light nibbles
+    /// raw so the tint is resolved against the light map current at encode
+    /// time (a column's light is a fact; the tint is a function of it).
+    /// `None` = the column's chunk was not loaded (or unreadable) at rebuild
+    /// time: it draws nothing and is counted in `missing`.
+    columns: Vec<Option<crate::live_session::PrecipitationColumnFacts>>,
+    /// Columns in the window whose chunk is not loaded (or unreadable): they
+    /// emit no precipitation and are reported, never guessed.
+    missing: u32,
+    /// The pinned biome artifact was absent for this build, so every column's
+    /// `getPrecipitationAt` fell back to `NONE`. Observable, not silent.
+    biome_facts_missing: bool,
+    /// Scratch for the `MOTION_BLOCKING` collision probes, retained across
+    /// rebuilds so the scan allocates nothing.
+    scratch: Vec<megu_kernel::Aabb>,
+    /// Rebuild count, for the stats accessor.
+    rebuilds: u64,
+}
+
+impl PrecipitationColumnCache {
+    /// Rebuild the window when the camera's integer column or the session's
+    /// section revision moved. Returns whether it rebuilt.
+    fn refresh(
+        &mut self,
+        live: &crate::live_session::LiveSession,
+        camera: [f32; 3],
+        revision: u64,
+    ) -> bool {
+        let radius = crate::world_env_pass::PRECIPITATION_COLUMN_RADIUS_FANCY;
+        let finite = |value: f32| if value.is_finite() { value } else { 0.0 };
+        let (cam_x, cam_y, cam_z) = (
+            finite(camera[0]).floor() as i32,
+            finite(camera[1]).floor() as i32,
+            finite(camera[2]).floor() as i32,
+        );
+        if self.key == Some((cam_x, cam_z, revision)) && self.radius == radius {
+            return false;
+        }
+        self.key = Some((cam_x, cam_z, revision));
+        self.radius = radius;
+        self.biome_facts_missing = !live.biome_precipitation_facts_available();
+        self.missing = 0;
+        self.rebuilds += 1;
+        let width = (2 * radius + 1) as usize;
+        self.columns.clear();
+        self.columns.resize(width * width, None);
+        for z in (cam_z - radius)..=(cam_z + radius) {
+            for x in (cam_x - radius)..=(cam_x + radius) {
+                // Vanilla samples the column's light at `max(surface, floor(camY))`.
+                let facts = live.precipitation_column(x, z, cam_y, &mut self.scratch);
+                if facts.is_none() {
+                    self.missing += 1;
+                }
+                let index =
+                    ((z - (cam_z - radius)) as usize) * width + (x - (cam_x - radius)) as usize;
+                self.columns[index] = facts;
+            }
+        }
+        true
+    }
+
+    /// Vanilla's per-column query for the composed encode, resolved against
+    /// the light map `params` the frame uploaded. A column outside the window
+    /// (or one whose chunk was not loaded at rebuild time) answers
+    /// `ColumnPrecipitation::None`, so it emits no quads.
+    fn column(
+        &self,
+        x: i32,
+        z: i32,
+        params: &crate::lightmap::LightTextureParams,
+    ) -> crate::world_env_pass::PrecipitationColumn {
+        let none = crate::world_env_pass::PrecipitationColumn {
+            x,
+            z,
+            surface_y: 0,
+            kind: crate::world_env_pass::ColumnPrecipitation::None,
+            light_rgb: [1.0; 3],
+        };
+        let Some((cam_x, cam_z, _)) = self.key else {
+            return none;
+        };
+        let width = 2 * self.radius + 1;
+        let (ix, iz) = (x - (cam_x - self.radius), z - (cam_z - self.radius));
+        if !(0..width).contains(&ix) || !(0..width).contains(&iz) {
+            return none;
+        }
+        let Some(facts) = self
+            .columns
+            .get((iz * width + ix) as usize)
+            .copied()
+            .flatten()
+        else {
+            return none;
+        };
+        // `WeatherVertex.tint` is a *linear* light tint (the weather sheet is
+        // `Rgba8UnormSrgb`, so its texel arrives linear), while
+        // [`crate::lightmap::lightmap_rgb`] is the gamma-space value vanilla
+        // multiplies into a gamma texture. Crossing the transfer function here
+        // is what makes the product land on vanilla's display value.
+        let gamma = crate::lightmap::lightmap_rgb(params, facts.block_light, facts.sky_light);
+        crate::world_env_pass::PrecipitationColumn {
+            x,
+            z,
+            surface_y: facts.surface_y,
+            kind: facts.kind,
+            light_rgb: [
+                megu_client_mesh::color::srgb_to_linear(gamma[0]),
+                megu_client_mesh::color::srgb_to_linear(gamma[1]),
+                megu_client_mesh::color::srgb_to_linear(gamma[2]),
+            ],
+        }
+    }
+
+    /// `true` once a column window has been built against the live world — the
+    /// composed encode must then use the real column sheet instead of the
+    /// open-sky fallback, even when the window is empty (a world whose columns
+    /// are all unloaded draws no precipitation, exactly like vanilla drawing
+    /// nothing above nothing). The fallback therefore only serves a renderer
+    /// that has not synced a session yet.
+    fn is_ready(&self) -> bool {
+        self.key.is_some()
+    }
+
+    /// Columns of the vanilla window.
+    fn window_area(&self) -> usize {
+        let width = (2 * self.radius + 1) as usize;
+        width * width
+    }
+}
+
 impl GpuRenderer {
     /// Read an RGBA8 render target into tightly packed CPU pixels. Used by
     /// the F2 screenshot path after the current frame has been rendered.
@@ -12703,6 +12865,8 @@ impl GpuRenderer {
             world_env_time_secs: 0.0,
             world_env_cave_amount: 0.0,
             world_is_flat: false,
+            precipitation_columns: PrecipitationColumnCache::default(),
+            precipitation_open_sky_frames: 0,
             stellar_night_sky: false,
             stellar_sky_gpu: None,
             hybrid_cubic_clouds: false,
@@ -13443,6 +13607,16 @@ impl GpuRenderer {
     /// slime outer shell (`entity_translucent`). Called every frame beside
     /// [`Self::stage_entity_fx_lightning`]: the beam phases advance on the
     /// render clock.
+    ///
+    /// Every vertex carries the entity's `OverlayTexture` colour
+    /// (`EntityFxLitVertex::overlay`), so the pass can apply vanilla
+    /// `rendertype_entity_solid.fsh`'s
+    /// `mix(overlayColor.rgb, color.rgb, overlayColor.a)` — the hurt red and
+    /// the creeper/TNT white flash — per entity instead of through an albedo
+    /// multiply. `EntityFxLitGeometry::build_mesh_with_overlay` /
+    /// [`crate::entity_fx_pass::entity_overlay`] are the staging seam for the
+    /// entity loop; a mesh staged without one keeps `NO_OVERLAY` (the
+    /// identity).
     pub fn stage_entity_fx_lit(&mut self, geometry: &crate::entity_fx_pass::EntityFxLitGeometry) {
         self.entity_fx_pass
             .stage_lit(&self.ctx.device, &self.ctx.queue, geometry);
@@ -13451,6 +13625,29 @@ impl GpuRenderer {
     /// Lit-lane quad counts currently staged, `(cutout, translucent)`.
     pub fn entity_fx_lit_quad_counts(&self) -> (usize, usize) {
         self.entity_fx_pass.lit_quad_counts()
+    }
+
+    /// Observation hook for vanilla `renderSnowAndRain`'s lane, as
+    /// `(window columns, unloaded columns, window rebuilds, open-sky frames)`.
+    ///
+    /// A loaded world must report a full window
+    /// ([`crate::world_env_pass::PRECIPITATION_COLUMN_QUAD_CAPACITY`] = `441`
+    /// at the fancy radius), `0` open-sky frames, and a rebuild count that only
+    /// grows when the camera crosses a block column or the world changes;
+    /// everything else is the fallback and must be visible in a diagnostic.
+    pub fn precipitation_column_stats(&self) -> (usize, u32, u64, u64) {
+        (
+            self.precipitation_columns.window_area(),
+            self.precipitation_columns.missing,
+            self.precipitation_columns.rebuilds,
+            self.precipitation_open_sky_frames,
+        )
+    }
+
+    /// `true` when the pinned biome artifact was missing for the last column
+    /// window, so every column's `getPrecipitationAt` fell back to `NONE`.
+    pub fn precipitation_biome_facts_missing(&self) -> bool {
+        self.precipitation_columns.biome_facts_missing
     }
 
     /// Forward the item glint settings (`Options.glintSpeed` /
@@ -15036,6 +15233,14 @@ impl GpuRenderer {
     /// renderer mirrors the full map exactly once, then tracks deltas.
     pub fn sync_external_sections_from(&mut self, live: &mut LiveSession) {
         self.draw_textured_cloud_deck = live.uses_textured_cloud_deck();
+        // Vanilla rebuilds `renderSnowAndRain`'s column window every frame from
+        // the level's heightmaps; Megu scans the live voxel columns, so the
+        // window is cached on the integer camera column plus the section
+        // revision — a steady frame compares three integers. This runs before
+        // the section early-out because a camera crossing a block column must
+        // not depend on a section change.
+        self.precipitation_columns
+            .refresh(live, self.player_position, live.external_sections_rev);
         if self.external_sections_rev == Some(live.external_sections_rev) {
             self.external_section_sync_skips += 1;
             return;
@@ -22868,8 +23073,29 @@ impl GpuRenderer {
             let aspect = width.max(1) as f32 / height.max(1) as f32;
             let env_frame =
                 self.celestial_weather_frame(&target.camera, aspect, target.world_time_ticks);
-            self.celestial_weather_pass
-                .encode(encoder, view, depth_view, &env_frame);
+            // Precipitation draws on vanilla's per-column sheet whenever the
+            // live column window is populated: one quad per column, clipped at
+            // that column's `MOTION_BLOCKING` surface, gated by the biome's
+            // `getPrecipitationAt` and lit by the column's own light sample.
+            // The open-sky fallback remains only for a renderer that has no
+            // world data yet (title/panorama frames, first frame after device
+            // loss), and every such frame is counted.
+            if self.precipitation_columns.is_ready() {
+                let columns = &self.precipitation_columns;
+                let params = self.light_texture.params();
+                self.celestial_weather_pass.encode_with_columns(
+                    encoder,
+                    view,
+                    depth_view,
+                    &env_frame,
+                    crate::world_env_pass::PRECIPITATION_COLUMN_RADIUS_FANCY,
+                    |x, z| columns.column(x, z, &params),
+                );
+            } else {
+                self.precipitation_open_sky_frames += 1;
+                self.celestial_weather_pass
+                    .encode(encoder, view, depth_view, &env_frame);
+            }
             self.encode_viewmodels(
                 encoder,
                 view,

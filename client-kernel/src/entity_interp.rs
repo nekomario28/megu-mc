@@ -356,11 +356,20 @@ pub struct SkyFogOutput {
 pub enum VanillaFogKind {
     /// Ordinary air. `thick_fog` is the Nether/Closed fog mode.
     Air { thick_fog: bool },
-    /// Underwater, with the Water Vision scale and Water Breathing flag that
-    /// shrink the range.
+    /// Underwater, with the Water Vision scale that shrinks the range and the
+    /// `BiomeTags.HAS_CLOSER_WATER_FOG` membership that tightens it by
+    /// `0.85`.
+    ///
+    /// `closer_water_fog` is `this.minecraft.level.getBiome(player
+    /// blockPosition()).is(BiomeTags.HAS_CLOSER_WATER_FOG)` — the tag
+    /// `swamp`/`mangrove_swamp` are in. It has **nothing** to do with the
+    /// Water Breathing effect (`FogRenderer.setupFog` 282..320 only
+    /// `invokeinterface TagKey`); Water Breathing reaches the range solely
+    /// through `LocalPlayer.getWaterVision()`, which the caller folds into
+    /// `water_vision`.
     Water {
         water_vision: f32,
-        water_breathing: bool,
+        closer_water_fog: bool,
     },
     /// Inside lava: spectator, Fire Resistance, or the near-opaque default.
     Lava {
@@ -443,8 +452,9 @@ pub fn vanilla_sky_fog_params(
 /// * the resolved mob-effect fog (`ger$a` blindness / `ger$b` darkness, called
 ///   at 173-220) writes `start`/`end` only — those two functions never touch
 ///   `ger$c.d`, so the effect keeps the `SPHERE` seed.
-/// * water (223-347) sets `end = 96.0 * max(0.25, waterVision) * (breathing ?
-///   0.85 : 1)` and only inside the clamp at 323-347
+/// * water (223-347) sets
+///   `end = 96.0 * max(0.25, waterVision) * (closerWaterFog ? 0.85 : 1)` and
+///   only inside the clamp at 323-347
 ///   (`if (end > renderDistance) { end = renderDistance; shape = fav.b }`)
 ///   does it publish `CYLINDER` — an unclamped water range stays `SPHERE`.
 /// * the Nether's thick-fog band (350-379) writes `start`/`end` only, so it
@@ -470,9 +480,9 @@ fn fog_setup_shape(kind: VanillaFogKind, view: f32) -> VanillaFogShape {
         }
         VanillaFogKind::Water {
             water_vision,
-            water_breathing,
+            closer_water_fog,
         } => {
-            if fog_water_end(water_vision, water_breathing) > view {
+            if fog_water_end(water_vision, closer_water_fog) > view {
                 VanillaFogShape::Cylindrical
             } else {
                 VanillaFogShape::Spherical
@@ -487,18 +497,26 @@ fn fog_setup_shape(kind: VanillaFogKind, view: f32) -> VanillaFogShape {
     }
 }
 
-/// The water branch's `96.0 * max(0.25, waterVision) * (breathing ? 0.85 : 1)`
-/// fog end *before* the render-distance clamp — the one value both the range
-/// and the `Cylinder` decision read, so a divergence between them is
-/// impossible.
-fn fog_water_end(water_vision: f32, water_breathing: bool) -> f32 {
+/// The water branch's
+/// `96.0 * max(0.25, waterVision) * (closerWaterFog ? 0.85 : 1)` fog end
+/// *before* the render-distance clamp — the one value both the range and the
+/// `Cylinder` decision read, so a divergence between them is impossible.
+///
+/// Pinned bytecode (`ger.a(ffy, ger$d, float, boolean, float)`, 223..320):
+/// `end = 96.0f` (241), `end *= Math.max(0.25f, player.getWaterVision())`
+/// (262..279), then — inside `if (camera.getEntity() instanceof LocalPlayer)`
+/// — `biome = level.getBiome(player.blockPosition())` (282..295) and
+/// `if (biome.is(BiomeTags.HAS_CLOSER_WATER_FOG)) end *= 0.85f` (297..320).
+/// `MobEffects.WATER_BREATHING` appears nowhere in the branch: it only lifts
+/// `getWaterVision()`, which the caller already measured into `water_vision`.
+fn fog_water_end(water_vision: f32, closer_water_fog: bool) -> f32 {
     let vision = if water_vision.is_finite() {
         water_vision.clamp(0.25, 1.0)
     } else {
         1.0
     };
-    let breathing = if water_breathing { 0.85 } else { 1.0 };
-    96.0 * vision * breathing
+    let closer = if closer_water_fog { 0.85 } else { 1.0 };
+    96.0 * vision * closer
 }
 
 /// Vanilla `LevelRenderer.renderLevel` floor on the render distance it hands
@@ -539,8 +557,11 @@ fn fog_setup_distances(kind: VanillaFogKind, view: f32, sky: bool) -> (f32, f32)
         }
         VanillaFogKind::Water {
             water_vision,
-            water_breathing,
-        } => (-8.0, fog_water_end(water_vision, water_breathing).min(view)),
+            closer_water_fog,
+        } => (
+            -8.0,
+            fog_water_end(water_vision, closer_water_fog).min(view),
+        ),
         VanillaFogKind::Lava {
             spectator,
             fire_resistance,
@@ -1035,9 +1056,11 @@ pub fn evaluate_sky_and_fog(input: &SkyFogInput) -> SkyFogOutput {
     } else if input.powder_snow {
         VanillaFogKind::PowderSnow { spectator: false }
     } else if input.underwater {
+        // The closer-water-fog tag is a biome fact this input does not
+        // carry; `false` is vanilla's non-swamp default (no `0.85`).
         VanillaFogKind::Water {
             water_vision: 1.0,
-            water_breathing: false,
+            closer_water_fog: false,
         }
     } else if level(input.blindness) > 0.0 {
         // `ger$a`: `min(1, duration / 20)` lerp delta — a fully-strength
@@ -1430,32 +1453,35 @@ mod tests {
             vanilla_fog_distances(VanillaFogKind::PowderSnow { spectator: true }, 128.0),
             (-8.0, 64.0),
         );
-        // Water: `-8 .. min(96 * waterVision, rd)`, Water Breathing `* 0.85`.
+        // Water: `-8 .. min(96 * waterVision * (closer ? 0.85 : 1), rd)`.
         close(
             vanilla_fog_distances(
                 VanillaFogKind::Water {
                     water_vision: 1.0,
-                    water_breathing: false,
+                    closer_water_fog: false,
                 },
                 128.0,
             ),
             (-8.0, 96.0),
         );
+        // `BiomeTags.HAS_CLOSER_WATER_FOG` (`swamp`, `mangrove_swamp`) pulls
+        // the end in by the pinned `0.85` (offset 316).
         close(
             vanilla_fog_distances(
                 VanillaFogKind::Water {
                     water_vision: 1.0,
-                    water_breathing: true,
+                    closer_water_fog: true,
                 },
                 128.0,
             ),
             (-8.0, 81.6),
         );
+        // The Water Vision floor is `0.25`, so `96 * 0.25 = 24`.
         close(
             vanilla_fog_distances(
                 VanillaFogKind::Water {
                     water_vision: 0.1,
-                    water_breathing: false,
+                    closer_water_fog: false,
                 },
                 128.0,
             ),
@@ -1465,7 +1491,7 @@ mod tests {
             vanilla_fog_distances(
                 VanillaFogKind::Water {
                     water_vision: 1.0,
-                    water_breathing: false,
+                    closer_water_fog: false,
                 },
                 48.0,
             ),
@@ -1549,18 +1575,18 @@ mod tests {
         // the strict-comparison boundary.
         let water = VanillaFogKind::Water {
             water_vision: 1.0,
-            water_breathing: false,
+            closer_water_fog: false,
         };
         assert_eq!(vanilla_fog_params(water, 95.0).2, Cylindrical);
         assert_eq!(vanilla_fog_params(water, 96.0).2, Spherical);
         assert_eq!(vanilla_fog_params(water, 128.0).2, Spherical);
-        // Water breathing scales the end to `81.6`.
-        let breathing = VanillaFogKind::Water {
+        // The closer-water-fog tag scales the end to `81.6`.
+        let closer = VanillaFogKind::Water {
             water_vision: 1.0,
-            water_breathing: true,
+            closer_water_fog: true,
         };
-        assert_eq!(vanilla_fog_params(breathing, 81.0).2, Cylindrical);
-        assert_eq!(vanilla_fog_params(breathing, 82.0).2, Spherical);
+        assert_eq!(vanilla_fog_params(closer, 81.0).2, Cylindrical);
+        assert_eq!(vanilla_fog_params(closer, 82.0).2, Spherical);
 
         // The pair and the triple can never disagree about the range.
         for kind in [
@@ -1924,7 +1950,7 @@ mod tests {
         let air = VanillaFogKind::Air { thick_fog: false };
         let water = VanillaFogKind::Water {
             water_vision: 1.0,
-            water_breathing: false,
+            closer_water_fog: false,
         };
         let lava = VanillaFogKind::Lava {
             spectator: false,

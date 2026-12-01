@@ -355,7 +355,7 @@ fn vanilla_fog_kind(
         VanillaFogOverride::None => VanillaFogKind::Air { thick_fog },
         VanillaFogOverride::Underwater { .. } => VanillaFogKind::Water {
             water_vision: 1.0,
-            water_breathing: false,
+            closer_water_fog: false,
         },
         VanillaFogOverride::Lava => VanillaFogKind::Lava {
             spectator: false,
