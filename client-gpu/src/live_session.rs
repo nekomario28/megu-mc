@@ -79,7 +79,7 @@ use megu_client_mesh::vanilla_plus_nature::{
 };
 use megu_client_mesh::{
     box_in_frustum, section_index, BakedTerrainFace, BuiltSectionMesh, Direction, DirectionBuckets,
-    Quad, SectionCoord, DIRECTION_BUCKETS, SECTION_CELLS,
+    Quad, SectionCoord, DIRECTION_BUCKETS, EDGE, SECTION_CELLS,
 };
 use megu_kernel::player_physics::{
     step_player_physics, PlayerInputState, PlayerPhysicsState, SurfaceKind,
@@ -93,6 +93,7 @@ use megu_kernel::raycast::{
 };
 use megu_kernel::Aabb;
 use megu_kernel::CommandDispatcher;
+use megu_proto::entity_metadata::{flags as shared_flag, meta_index};
 use megu_proto::item_components::VerifiedComponent;
 use megu_proto::mod_wire as proto_mod_wire;
 use megu_proto::seamless_portal::SEAMLESS_PORTAL_CHANNEL;
@@ -110,6 +111,7 @@ use megu_ui::subtitle_hud::{SubtitleArrow, DEFAULT_TTL_SECS};
 // compiles the canonical `megu-core` sources exactly once.
 pub use megu_core::{hw_adaptive_engine, sys_metrics};
 
+use megu_core::dye_and_items::{parse_dye_family_item, DyeFamily};
 use megu_core::math_opt_engine::{
     DiscountedUcbAutotuner, P2QuantileEstimator, PidBudgetController,
 };
@@ -141,8 +143,8 @@ use crate::crack_overlay_pass::{
 use crate::mesh_pool::{BakedSectionMeshResult, MeshJob, MeshJobPool, MeshResult, SectionMeshLane};
 use crate::renderer::{
     external_packed_digest, translucent_order_digest, ExternalSectionMesh, FirstPersonUseKind,
-    FirstPersonViewmodel, GameplayScreenOverlay, GpuRenderer, FACE_CUTOUT_MIPPED,
-    FACE_TINT_GRASS_TOP,
+    FirstPersonViewmodel, GameplayScreenOverlay, GpuRenderer, StainedCasterVertex,
+    FACE_CUTOUT_MIPPED, FACE_TINT_GRASS_TOP,
 };
 use crate::Camera;
 
@@ -1138,6 +1140,9 @@ pub struct LiveEntityMeta {
     pub name_visible: Option<bool>,
     /// Index-6 pose id.
     pub pose: Option<i32>,
+    /// Index-7 `Entity.ticksFrozen` (`DATA_TICKS_FROZEN`) — the counter
+    /// `getPercentFrozen()` and `isFullyFrozen()` derive from.
+    pub ticks_frozen: Option<i32>,
     /// Index-9 living-entity health float when a float record lands
     /// there.
     pub living_health: Option<f32>,
@@ -1884,6 +1889,77 @@ fn state_block_name<'a>(
         return Some(name);
     }
     mod_registry.and_then(|registry| registry.block_state_name(state))
+}
+
+/// The vanilla `DyeColor` id a stained-glass block state encodes, `None` for
+/// every other state.
+///
+/// `megu_core::dye_and_items` owns the dye-name/family table and the dye
+/// registry ids, so this only maps a registry name onto that owner. Results are
+/// memoized per state id: a section scan asks the same handful of palette
+/// states once per cell, and the name resolution allocates.
+fn stained_glass_state_dye(
+    state: u32,
+    world: &WorldState,
+    mod_registry: Option<&ClientModRegistry>,
+    dye_of: &mut BTreeMap<u32, Option<u32>>,
+) -> Option<u32> {
+    if let Some(cached) = dye_of.get(&state) {
+        return *cached;
+    }
+    let dye = state_block_name(world, mod_registry, state)
+        .map(block_state_base_name)
+        .and_then(parse_dye_family_item)
+        .and_then(|(color, family)| {
+            matches!(
+                family,
+                DyeFamily::StainedGlass | DyeFamily::StainedGlassPane
+            )
+            .then_some(u32::from(color.id()))
+        });
+    dye_of.insert(state, dye);
+    dye
+}
+
+/// Append the two triangles of one unit-cube face of `block` to `out`, tagged
+/// with the dye id the block's glass transmits. `axis` is the face normal's
+/// axis and `sign` its direction; the caller has already proven the face is
+/// exposed (no same-dye neighbour behind it).
+fn push_stained_caster_face(
+    out: &mut Vec<StainedCasterVertex>,
+    block: [i32; 3],
+    axis: usize,
+    sign: i32,
+    dye: u32,
+    max_vertices: usize,
+) {
+    const VERTICES_PER_FACE: usize = 6;
+    if out.len() + VERTICES_PER_FACE > max_vertices {
+        return;
+    }
+    let axis = axis.min(2);
+    let u_axis = (axis + 1) % 3;
+    let v_axis = (axis + 2) % 3;
+    let plane = if sign > 0 { 1.0 } else { 0.0 };
+    let corner = |u: f32, v: f32| {
+        let mut point = block.map(|value| value as f32);
+        point[axis] += plane;
+        point[u_axis] += u;
+        point[v_axis] += v;
+        point
+    };
+    let quad = [
+        corner(0.0, 0.0),
+        corner(1.0, 0.0),
+        corner(1.0, 1.0),
+        corner(0.0, 1.0),
+    ];
+    for position in [quad[0], quad[1], quad[2], quad[0], quad[2], quad[3]] {
+        out.push(StainedCasterVertex {
+            position,
+            color_idx: dye,
+        });
+    }
 }
 
 // Vanilla `game_event` ids beyond the weather quad `world.rs` already
@@ -3090,6 +3166,13 @@ pub struct LiveSession {
     attack_cooldown: f32,
     attack_speed: f32,
     hurt_flash_alpha: f32,
+    /// Local player's `Entity.ticksFrozen` (`DATA_TICKS_FROZEN`, metadata
+    /// index 7, `0..=140`). Vanilla derives both frost channels from it:
+    /// `getPercentFrozen()` (`Gui`'s powder-snow camera outline) and
+    /// `isFullyFrozen()` (the frozen heart family). It is carried here
+    /// because a respawn creates a new player entity whose counter starts at
+    /// zero — see [`Self::reset_dimension`].
+    pub ticks_frozen: i32,
     /// Local player's `hurt_animation` play event — vanilla
     /// `LivingEntity.hurtTime`/`hurtDuration` plus the attack direction the
     /// window's `GameRenderer.bobHurt` tilt reads.
@@ -4565,6 +4648,7 @@ impl LiveSession {
             attack_cooldown: 1.0,
             attack_speed: 4.0,
             hurt_flash_alpha: 0.0,
+            ticks_frozen: 0,
             local_hurt: None,
             thunder_flash: 0.0,
             screen_effects: megu_ui::screen_effects::ScreenEffectsState::default(),
@@ -8878,6 +8962,195 @@ impl LiveSession {
             .then(|| self.team_label(member, label))
     }
 
+    /// `Entity.getColor()`'s team half on the client: the scoreboard team's
+    /// `ChatFormatting` colour, `None` when the entity has no team or the team
+    /// is `ChatFormatting.RESET` (wire colour `-1`).
+    fn entity_team_color(&self, eid: i32) -> Option<[u8; 3]> {
+        let entity = self.world.entities.get(&eid)?;
+        let uuid;
+        let member = match self
+            .player_info
+            .get(&entity.uuid)
+            .and_then(|entry| entry.name.as_deref())
+        {
+            Some(name) => name,
+            None => {
+                // `Entity.getScoreboardName()` is `getStringUUID()` for every
+                // non-player entity.
+                uuid = scoreboard_uuid(entity.uuid);
+                &uuid
+            }
+        };
+        let team = self.world.team_for_member(member)?;
+        vanilla_team_color(u32::try_from(team.info.color).ok()?)
+    }
+
+    /// Vanilla `Entity.isCurrentlyGlowing()` as the client evaluates it:
+    /// `getSharedFlag(6)` (`DATA_SHARED_FLAGS_ID` bit `0x40`) or a scoreboard
+    /// team whose colour is not `ChatFormatting.RESET`.
+    pub fn is_entity_glowing(&self, eid: i32) -> bool {
+        self.entity_metadata
+            .get(&eid)
+            .and_then(|meta| meta.flags)
+            .is_some_and(|flags| flags & shared_flag::SHARED_GLOWING != 0)
+            || self.entity_team_color(eid).is_some()
+    }
+
+    /// `Entity.getTeamColor()`: the colour the entity's outline is drawn in —
+    /// white when the glow is not a team colour.
+    pub fn entity_glow_color(&self, eid: i32) -> [u8; 3] {
+        self.entity_team_color(eid).unwrap_or([u8::MAX; 3])
+    }
+
+    /// Collect the glowing entity ids the entity pass staged into `out`,
+    /// sorted by id, returning how many were written.
+    ///
+    /// `staged` is the draw set the entity/BER pass accepted this refresh, so
+    /// an off-screen or gate-rejected mob can never arm the outline chain.
+    pub fn glowing_entity_ids_into(
+        &self,
+        staged: impl IntoIterator<Item = i32>,
+        out: &mut Vec<i32>,
+    ) -> usize {
+        out.clear();
+        for eid in staged {
+            if self.is_entity_glowing(eid) {
+                out.push(eid);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out.len()
+    }
+
+    /// Collect this scene's stained-glass shadow casters: one unit-cube face
+    /// per *exposed* face of every stained-glass block in the loaded columns,
+    /// tagged with the vanilla `DyeColor` id the block name encodes.
+    ///
+    /// `megu_core::dye_and_items` owns the colour/family table, so no dye list
+    /// lives here; a face shared with a block of the same dye is interior and
+    /// is skipped, which makes a solid window cast only its outer shell.
+    ///
+    /// Vanilla has no colour-transmission shadow channel — this pass is a Megu
+    /// enhancement (`MEGU_STAINED_GLASS_SHADOW_COLOR_WGSL`) and the caller only
+    /// runs it on the `MeguNatural` + enhanced-shadow opt-in. Dynamic (modded)
+    /// states live in the world's sparse overlay, so they read as the palette's
+    /// air here and cast nothing.
+    pub fn stained_glass_casters_into(
+        &self,
+        out: &mut Vec<StainedCasterVertex>,
+        max_vertices: usize,
+    ) {
+        out.clear();
+        let world = &self.world;
+        let registry = self.mod_registry.as_ref();
+        let min_section = world.dimension.min_section_y();
+        // `EDGE` is a `usize` in `client-port`; the neighbour walk is signed.
+        let edge = i32::try_from(EDGE).unwrap_or(16);
+        // One name resolution per distinct state — a section scan asks the same
+        // handful of palette states once per cell.
+        let mut dye_of: BTreeMap<u32, Option<u32>> = BTreeMap::new();
+        // Reuse the last chunk column across the boundary probes instead of
+        // re-hashing the column map per cell.
+        let mut column_cache = None;
+        for (&(cx, cz), column) in &world.columns {
+            for (index, section) in column.sections.iter().enumerate() {
+                if out.len() >= max_vertices {
+                    return;
+                }
+                // Palette-level gate: a section whose palette holds no
+                // stained-glass state skips the 4096-cell scan entirely. A
+                // `Direct` palette answers `true` and falls through to the
+                // scan, which is the conservative direction.
+                if !section.palette.any_palette_entry(|state| {
+                    stained_glass_state_dye(state, world, registry, &mut dye_of).is_some()
+                }) {
+                    continue;
+                }
+                let Ok(section_y) = i32::try_from(index) else {
+                    continue;
+                };
+                let base_y = min_section.saturating_add(section_y).saturating_mul(16);
+                for ly in 0..EDGE {
+                    for lz in 0..EDGE {
+                        for lx in 0..EDGE {
+                            let state = section.palette.get(section_index(lx, ly, lz));
+                            let Some(dye) =
+                                stained_glass_state_dye(state, world, registry, &mut dye_of)
+                            else {
+                                continue;
+                            };
+                            let block = [
+                                cx.saturating_mul(16).saturating_add(lx as i32),
+                                base_y.saturating_add(ly as i32),
+                                cz.saturating_mul(16).saturating_add(lz as i32),
+                            ];
+                            for axis in 0..3 {
+                                for sign in [-1i32, 1] {
+                                    // An in-section neighbour reads this
+                                    // palette directly; only the section's six
+                                    // outer shells pay a world probe.
+                                    let mut local = [lx as i32, ly as i32, lz as i32];
+                                    local[axis] += sign;
+                                    let neighbor_dye = if local
+                                        .iter()
+                                        .all(|value| (0..edge).contains(value))
+                                    {
+                                        let cell = section_index(
+                                            local[0] as usize,
+                                            local[1] as usize,
+                                            local[2] as usize,
+                                        );
+                                        stained_glass_state_dye(
+                                            section.palette.get(cell),
+                                            world,
+                                            registry,
+                                            &mut dye_of,
+                                        )
+                                    } else {
+                                        let mut neighbor = block;
+                                        neighbor[axis] = neighbor[axis].saturating_add(sign);
+                                        world
+                                            .get_block_state_column_cached(
+                                                neighbor[0],
+                                                neighbor[1],
+                                                neighbor[2],
+                                                &mut column_cache,
+                                            )
+                                            .and_then(|neighbor_state| {
+                                                stained_glass_state_dye(
+                                                    neighbor_state,
+                                                    world,
+                                                    registry,
+                                                    &mut dye_of,
+                                                )
+                                            })
+                                    };
+                                    // A face backed by the same dye is interior:
+                                    // a solid window casts only its shell.
+                                    if neighbor_dye == Some(dye) {
+                                        continue;
+                                    }
+                                    push_stained_caster_face(
+                                        out,
+                                        block,
+                                        axis,
+                                        sign,
+                                        dye,
+                                        max_vertices,
+                                    );
+                                    if out.len() >= max_vertices {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Mirror the decoded boss bars into `hud.bossbars` (`(title,
     /// fraction)` rows the HUD draws top-of-screen).
     fn sync_hud_bossbars(&mut self) {
@@ -11827,6 +12100,7 @@ impl LiveSession {
             self.hud.chunk_batch_last_ms,
             self.hud.server_motd.clone(),
             self.hud.server_enforces_secure_chat,
+            self.hud.fully_frozen,
         );
         let magic_changed = self.hud.magic != self.magic;
         let pose = self.pose;
@@ -11861,6 +12135,11 @@ impl LiveSession {
         self.hud.chunk_batch_last_ms = self.chunk_batch_last_ms;
         self.hud.server_motd = self.world.server_motd.clone();
         self.hud.server_enforces_secure_chat = self.world.server_enforces_secure_chat;
+        // `Entity.isFullyFrozen()`: `ticksFrozen >= getTicksRequiredToFreeze()`
+        // (140). It selects the frozen heart family, and is a different
+        // question from `HudScreenOverlay::freezing_alpha`'s partial frost.
+        self.hud.fully_frozen =
+            self.ticks_frozen >= megu_ui::screen_effects::TICKS_REQUIRED_TO_FREEZE;
         self.hud.magic = self.magic.clone();
         let after = (
             self.hud.world_border_warning_intensity,
@@ -11875,6 +12154,7 @@ impl LiveSession {
             self.hud.chunk_batch_last_ms,
             self.hud.server_motd.clone(),
             self.hud.server_enforces_secure_chat,
+            self.hud.fully_frozen,
         );
         if before != after || magic_changed {
             self.bump_hud_revision();
@@ -12229,6 +12509,11 @@ impl LiveSession {
                             meta.name_visible = Some(visible);
                         }
                         (6, EntityMetaValue::VarInt(pose)) => meta.pose = Some(pose),
+                        // `Entity.DATA_TICKS_FROZEN` — the `Int` counter behind
+                        // `getPercentFrozen()` / `isFullyFrozen()`.
+                        (meta_index::entity::TICKS_FROZEN, EntityMetaValue::VarInt(ticks)) => {
+                            meta.ticks_frozen = Some(ticks)
+                        }
                         (8, EntityMetaValue::Slot(bytes)) => {
                             meta.item_stack = decode_item_stack_components(&bytes)
                                 .ok()
@@ -12265,6 +12550,18 @@ impl LiveSession {
                     // physics step, which clears the flag on ground contact.
                     if let Some(flags) = shared_flags {
                         self.physics_state.elytra_flying = flags & 0x80 != 0;
+                    }
+                    // `Entity.tick`'s powder-snow counter is the local
+                    // player's own `ticksFrozen`; both frost channels
+                    // (`getPercentFrozen()` for the camera outline,
+                    // `isFullyFrozen()` for the frozen hearts) read this
+                    // single value.
+                    if let Some(ticks) = self
+                        .entity_metadata
+                        .get(&eid)
+                        .and_then(|meta| meta.ticks_frozen)
+                    {
+                        self.ticks_frozen = ticks.max(0);
                     }
                 }
                 self.bump_hud_revision();
@@ -13152,7 +13449,12 @@ impl LiveSession {
                     }
                 }
             }
-            PlayEvent::Disconnect(reason) => self.status = SessionStatus::Disconnected(reason),
+            PlayEvent::Disconnect(reason) => {
+                // The next connection builds a fresh player entity, so no
+                // frost state may survive the dead session.
+                self.ticks_frozen = 0;
+                self.status = SessionStatus::Disconnected(reason);
+            }
             _ => {}
         }
     }
@@ -13353,11 +13655,10 @@ impl LiveSession {
     }
 
     /// This frame's `HudScreenOverlay` from the session's real state. Every
-    /// field has a production writer; the two vanilla channels that have no
-    /// live source are pinned to their documented zero rather than faked:
-    /// `freezing_alpha` needs `Entity.ticksFrozen` (absent — audit OVL-4) and
-    /// the portal alpha curve needs `PortalProcessor` (absent — audit OVL-2,
-    /// so the portal channel is driven off the sampled portal block instead).
+    /// field has a production writer; the one vanilla channel that still has
+    /// no live source is pinned to its documented zero rather than faked: the
+    /// portal alpha curve needs `PortalProcessor` (absent — audit OVL-2, so
+    /// the portal channel is driven off the sampled portal block instead).
     fn hud_screen_overlay(&self) -> megu_ui::state::HudScreenOverlay {
         let flags = self
             .player_entity_id
@@ -13396,10 +13697,11 @@ impl LiveSession {
                 spinning,
                 confusion.is_some(),
             ),
-            // `Gui.renderCameraOverlays` draws the powder-snow outline from
-            // `player.getPercentFrozen()`, which needs a `ticksFrozen`
-            // counter the session does not track yet.
-            freezing_alpha: 0.0,
+            // `Gui.renderCameraOverlays` draws the powder-snow outline at
+            // `player.getPercentFrozen()` (`Mth.clamp(ticksFrozen, 0, 140) /
+            // 140`); `megu_ui::screen_effects` owns that curve, so this only
+            // carries the live counter.
+            freezing_alpha: megu_ui::screen_effects::powder_snow_outline_alpha(self.ticks_frozen),
             // Helmet state only: the first-person/scoping gate is vanilla's,
             // and the window applies it through
             // `megu_ui::state::pumpkin_blur_alpha`.
@@ -13972,6 +14274,9 @@ impl LiveSession {
         }
         self.hurt_flash_alpha = 0.0;
         self.local_hurt = None;
+        // A respawn builds a fresh player entity, so its powder-snow counter
+        // starts at zero (`Entity.tick` only accumulates on the new entity).
+        self.ticks_frozen = 0;
         self.pending_end_credits = false;
         self.bump_hud_revision();
     }
@@ -23780,6 +24085,82 @@ mod nature_ambience_cache_tests {
 mod survival_wiring_tests {
     use super::*;
     use megu_client::world::BlockBreakProgress;
+
+    /// `set_entity_data` body for one `Entity.DATA_TICKS_FROZEN` entry: the
+    /// index, the `Int` serializer id and a VarInt payload, followed by the
+    /// list terminator. The indices and serializer ids come from the protocol
+    /// owners, so this pins the wire shape rather than re-spelling it.
+    fn ticks_frozen_entries(ticks: i32) -> Vec<u8> {
+        let mut bytes = vec![
+            meta_index::entity::TICKS_FROZEN,
+            megu_proto::entity_metadata::MetaSerializer::Int as u8,
+        ];
+        let mut value = ticks as u32;
+        loop {
+            let byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value == 0 {
+                bytes.push(byte);
+                break;
+            }
+            bytes.push(byte | 0x80);
+        }
+        bytes.push(0xff);
+        bytes
+    }
+
+    #[test]
+    fn powder_snow_ticks_drive_the_frost_overlay_and_frozen_hearts() {
+        let mut live = LiveSession::offline_with_null_audio();
+        let player = 7;
+        live.player_entity_id = Some(player);
+
+        // No exposure yet: vanilla draws neither the frost outline nor the
+        // frozen hearts, so the vanilla default is exactly zero.
+        live.tick_gameplay_frame(0.05);
+        assert_eq!(live.hud.screen_overlay.freezing_alpha, 0.0);
+        assert!(!live.hud.fully_frozen);
+
+        // `getPercentFrozen()` = `clamp(ticksFrozen, 0, 140) / 140`; the heart
+        // family flips at `isFullyFrozen()` (`>= 140`), not at 50%.
+        for (ticks, alpha, fully_frozen) in [(70, 0.5, false), (139, 139.0 / 140.0, false)] {
+            live.apply_event(ClientPlayEvent::Play(PlayEvent::SetEntityData {
+                eid: player,
+                raw_entries: ticks_frozen_entries(ticks),
+            }))
+            .expect("entity data applies");
+            live.tick_gameplay_frame(0.05);
+            assert!(
+                (live.hud.screen_overlay.freezing_alpha - alpha).abs() < 1e-6,
+                "ticksFrozen {ticks} produced freezing_alpha {}",
+                live.hud.screen_overlay.freezing_alpha
+            );
+            assert_eq!(live.hud.fully_frozen, fully_frozen, "ticksFrozen {ticks}");
+        }
+
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::SetEntityData {
+            eid: player,
+            raw_entries: ticks_frozen_entries(140),
+        }))
+        .expect("entity data applies");
+        live.tick_gameplay_frame(0.05);
+        assert_eq!(live.hud.screen_overlay.freezing_alpha, 1.0);
+        assert!(live.hud.fully_frozen);
+        // The camera overlay the renderer consumes is the same value.
+        assert_eq!(
+            live.gameplay_screen_overlay(true, false).freezing_alpha,
+            1.0
+        );
+
+        // A respawn builds a fresh player entity, so the frost clears.
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::Respawn {
+            dimension: live.world.dimension.clone(),
+        }))
+        .expect("respawn applies");
+        live.tick_gameplay_frame(0.05);
+        assert_eq!(live.hud.screen_overlay.freezing_alpha, 0.0);
+        assert!(!live.hud.fully_frozen);
+    }
 
     #[test]
     fn player_look_at_turns_camera_toward_world_target_smoothly() {

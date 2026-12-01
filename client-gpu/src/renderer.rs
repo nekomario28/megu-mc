@@ -5818,6 +5818,92 @@ fn post_frame_plan_for(
     }
 }
 
+/// One screen-space triangle of a glowing entity's silhouette, in framebuffer
+/// pixels (`x` right, `y` down), plus the colour that entity's outline is drawn
+/// in.
+///
+/// Vanilla (`WorldRenderer.renderLevel`) draws every `Entity.isCurrentlyGlowing()`
+/// entity into `OutlineBufferSource` during the world render and hands that
+/// buffer to the `entity_outline` post chain as its `final` input, tinted with
+/// `Entity.getTeamColor()`. This client's chain stage consumes a CPU mask
+/// ([`GpuRenderer::set_entity_outline_mask`]), so the producer side is the
+/// projected rig silhouette rather than the GPU outline buffer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EntityOutlineTriangle {
+    /// Vertex positions in framebuffer pixels.
+    pub screen: [[f32; 2]; 3],
+    /// `getTeamColor()` bytes written wherever the triangle covers a texel;
+    /// the Sobel stage accumulates `rgb * a`, so this is the glow colour.
+    pub rgb: [u8; 3],
+}
+
+/// Fill every mask texel whose center lies inside `triangle` with the
+/// triangle's colour at full alpha.
+///
+/// Winding is ignored on purpose: the mask is the *union* of an entity's
+/// projected quads, so a front and a back face of the same model have to cover
+/// the same texels. Degenerate and non-finite triangles write nothing.
+fn rasterize_outline_triangle(
+    mask: &mut [u8],
+    width: u32,
+    height: u32,
+    triangle: &EntityOutlineTriangle,
+) {
+    let [a, b, c] = triangle.screen;
+    if !a
+        .iter()
+        .chain(b.iter())
+        .chain(c.iter())
+        .all(|value| value.is_finite())
+    {
+        return;
+    }
+    let area = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
+    if !area.is_finite() || area == 0.0 {
+        return;
+    }
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = (a[0], a[0], a[1], a[1]);
+    for point in [b, c] {
+        min_x = min_x.min(point[0]);
+        max_x = max_x.max(point[0]);
+        min_y = min_y.min(point[1]);
+        max_y = max_y.max(point[1]);
+    }
+    // `f32 as i64` saturates, so a wild projection clips instead of wrapping.
+    let x0 = min_x.max(0.0).floor() as i64;
+    let y0 = min_y.max(0.0).floor() as i64;
+    let x1 = (max_x.ceil() as i64).min(i64::from(width));
+    let y1 = (max_y.ceil() as i64).min(i64::from(height));
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let winding = if area < 0.0 { -1.0 } else { 1.0 };
+    let edge = |from: [f32; 2], to: [f32; 2], x: f32, y: f32| {
+        (to[0] - from[0]) * (y - from[1]) - (to[1] - from[1]) * (x - from[0])
+    };
+    let stride = width as usize;
+    for py in y0..y1 {
+        let sample_y = py as f32 + 0.5;
+        for px in x0..x1 {
+            let sample_x = px as f32 + 0.5;
+            if edge(a, b, sample_x, sample_y) * winding < 0.0
+                || edge(b, c, sample_x, sample_y) * winding < 0.0
+                || edge(c, a, sample_x, sample_y) * winding < 0.0
+            {
+                continue;
+            }
+            let offset = (py as usize * stride + px as usize) * 4;
+            let Some(texel) = mask.get_mut(offset..offset + 4) else {
+                continue;
+            };
+            texel[0] = triangle.rgb[0];
+            texel[1] = triangle.rgb[1];
+            texel[2] = triangle.rgb[2];
+            texel[3] = u8::MAX;
+        }
+    }
+}
+
 /// `env.tone.y` wetness lane: live rain wetness reaches the Wave-7
 /// wet-rock specular ONLY under `MeguNatural`; `Vanilla` is pinned to
 /// `0.0` so no invented sheen can reach a vanilla frame. Non-finite
@@ -18370,6 +18456,54 @@ impl GpuRenderer {
         self.glowing_entity_count = count;
     }
 
+    /// The count [`Self::set_glowing_entity_count`] last published — the
+    /// staged glowing set the `entity_outline` chain is armed for.
+    pub fn glowing_entity_count(&self) -> usize {
+        self.glowing_entity_count
+    }
+
+    /// Rasterize this frame's glowing-entity silhouette into the mask the
+    /// `entity_outline` chain consumes.
+    ///
+    /// `triangles` are the glowing entities' projected rig quads (see
+    /// [`EntityOutlineTriangle`]). The staged allocation is reused while the
+    /// frame size holds, and an empty set clears the mask so the chain falls
+    /// back to its transparent input — vanilla's default, where a world with
+    /// no glowing entity never allocates or fills an outline buffer at all.
+    pub fn stage_entity_outline_silhouette(
+        &mut self,
+        width: u32,
+        height: u32,
+        triangles: &[EntityOutlineTriangle],
+    ) {
+        if triangles.is_empty() || width == 0 || height == 0 {
+            self.clear_entity_outline_mask();
+            return;
+        }
+        let len = width as usize * height as usize * 4;
+        let mut mask = match self.entity_outline_mask.take() {
+            Some((mask_w, mask_h, rgba))
+                if mask_w == width && mask_h == height && rgba.len() == len =>
+            {
+                rgba
+            }
+            _ => vec![0u8; len],
+        };
+        mask.fill(0);
+        for triangle in triangles {
+            rasterize_outline_triangle(&mut mask, width, height, triangle);
+        }
+        self.set_entity_outline_mask(width, height, mask);
+    }
+
+    /// The staged silhouette mask and its dimensions, or `None` while no
+    /// glowing entity is visible.
+    pub fn entity_outline_mask(&self) -> Option<(u32, u32, &[u8])> {
+        self.entity_outline_mask
+            .as_ref()
+            .map(|(width, height, rgba)| (*width, *height, rgba.as_slice()))
+    }
+
     /// Stage the CPU silhouette mask the `entity_outline` chain consumes
     /// as its `final` input: `width*height*4` RGBA texels whose alpha is
     /// entity coverage. Wrong sizes are rejected (the mask clears).
@@ -25444,6 +25578,109 @@ mod color_space_boundary_tests {
         // stage uploads back to `PostFxGpu::outline_texture`.
         let last = spec.passes.last().expect("passes exist");
         assert_eq!(last.outtarget, "final");
+    }
+
+    #[test]
+    fn entity_outline_silhouette_rasterizes_coverage_and_colour() {
+        // 8x8 frame, one right triangle covering the whole screen. The mask
+        // starts empty because vanilla allocates no outline for a world with
+        // no glowing entity, and the rasterizer is what fills it.
+        let mut mask = vec![0u8; 8 * 8 * 4];
+        let rgb = [255u8, 85, 85];
+        rasterize_outline_triangle(
+            &mut mask,
+            8,
+            8,
+            &EntityOutlineTriangle {
+                screen: [[0.0, 0.0], [8.0, 0.0], [0.0, 8.0]],
+                rgb,
+            },
+        );
+        let texel = |x: usize, y: usize| mask[(y * 8 + x) * 4..(y * 8 + x) * 4 + 4].to_vec();
+        assert_eq!(texel(0, 0), vec![rgb[0], rgb[1], rgb[2], 255]);
+        // Lower-right of the diagonal is outside the triangle.
+        assert_eq!(texel(7, 7), vec![0, 0, 0, 0]);
+        // Winding is irrelevant: the reversed triangle covers the same texels.
+        let mut reversed = vec![0u8; 8 * 8 * 4];
+        rasterize_outline_triangle(
+            &mut reversed,
+            8,
+            8,
+            &EntityOutlineTriangle {
+                screen: [[0.0, 8.0], [8.0, 0.0], [0.0, 0.0]],
+                rgb,
+            },
+        );
+        assert_eq!(reversed[3], 255);
+        assert_eq!(reversed[(7 * 8 + 7) * 4 + 3], 0);
+        // Off-screen and degenerate triangles write nothing.
+        let mut clipped = vec![0u8; 8 * 8 * 4];
+        rasterize_outline_triangle(
+            &mut clipped,
+            8,
+            8,
+            &EntityOutlineTriangle {
+                screen: [[-64.0, -64.0], [-8.0, -8.0], [-8.0, -64.0]],
+                rgb,
+            },
+        );
+        assert!(clipped.iter().all(|byte| *byte == 0));
+        rasterize_outline_triangle(
+            &mut clipped,
+            8,
+            8,
+            &EntityOutlineTriangle {
+                screen: [[1.0, 1.0], [2.0, 2.0], [3.0, 3.0]],
+                rgb,
+            },
+        );
+        assert!(clipped.iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn staging_a_glowing_entity_arms_the_outline_chain() {
+        // The production path used to define these setters with zero callers,
+        // so vanilla glowing entities never produced an outline at all. This
+        // pins the wired contract: count > 0 arms the chain, and the staged
+        // silhouette is a sized, non-empty mask that the compose stage reads.
+        let Ok(ctx) = request_gpu_device(RenderBackendPreference::Auto, None, None) else {
+            skip_without_gpu("glowing outline staging: no wgpu adapter");
+            return;
+        };
+        let mut renderer = GpuRenderer::new(ctx, OFFSCREEN_FORMAT);
+        // Vanilla default: nothing glowing, no outline stage, no mask.
+        assert_eq!(renderer.glowing_entity_count(), 0);
+        assert!(renderer.entity_outline_mask().is_none());
+        assert!(!renderer.post_frame_plan().outline);
+        renderer.stage_entity_outline_silhouette(4, 4, &[]);
+        assert!(renderer.entity_outline_mask().is_none());
+
+        renderer.set_glowing_entity_count(1);
+        renderer.stage_entity_outline_silhouette(
+            4,
+            4,
+            &[EntityOutlineTriangle {
+                screen: [[0.0, 0.0], [4.0, 0.0], [0.0, 4.0]],
+                rgb: [255, 255, 255],
+            }],
+        );
+        assert_eq!(renderer.glowing_entity_count(), 1);
+        assert!(renderer.post_frame_plan().outline);
+        let (width, height, rgba) = renderer
+            .entity_outline_mask()
+            .expect("silhouette staged a mask");
+        assert_eq!((width, height), (4, 4));
+        assert_eq!(rgba.len(), 4 * 4 * 4);
+        assert!(
+            rgba.chunks_exact(4).any(|texel| texel[3] != 0),
+            "staged silhouette covered no texel"
+        );
+
+        // Dropping back to "nothing glowing" clears the mask as well.
+        renderer.set_glowing_entity_count(0);
+        renderer.stage_entity_outline_silhouette(4, 4, &[]);
+        assert!(renderer.entity_outline_mask().is_none());
+        assert!(!renderer.post_frame_plan().outline);
     }
 
     #[test]

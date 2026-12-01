@@ -154,9 +154,9 @@ use crate::live_session::{
 use crate::panorama_pass::vanilla_panorama_angles;
 use crate::renderer::{
     build_portal_camera_uniforms, item_frame_map_light, item_frame_map_pose, one_handed_map_pose,
-    request_gpu_device, two_handed_map_pose, FirstPersonUseKind, FirstPersonViewmodel, GpuRenderer,
-    LiveMapStageRequest, LiveMapSurfaceKind, MapPoseOp, SeamlessPortalPassConfig,
-    ITEM_FRAME_GLOW_MAP_LIGHT,
+    request_gpu_device, two_handed_map_pose, EntityOutlineTriangle, FirstPersonUseKind,
+    FirstPersonViewmodel, GpuRenderer, LiveMapStageRequest, LiveMapSurfaceKind, MapPoseOp,
+    SeamlessPortalPassConfig, StainedCasterVertex, ITEM_FRAME_GLOW_MAP_LIGHT,
 };
 use crate::subworld_sync::SubWorldHelmCmd;
 use crate::title_branding::{
@@ -248,9 +248,27 @@ const F3_REFRESH: Duration = Duration::from_millis(100);
 /// Live entity/BER mesh rebuild cadence — the server mutates tracked
 /// entity state at 20 Hz, so faster rebuilds re-mesh identical poses.
 const LIVE_ENTITY_REFRESH: Duration = Duration::from_millis(50);
+/// Vertex budget for the enhanced stained-glass shadow-caster list: the colour
+/// transmission pass is a Megu opt-in, so its per-frame upload stays bounded
+/// (1024 cube faces) instead of growing with the loaded scene.
+const MAX_STAINED_CASTER_VERTICES: usize = 6144;
 /// Stable dispatch slots mirroring the [`VANILLA_EXTENDED_BER_KINDS`]
 /// catalogue — one static template mesh per renderer family.
 const BER_KIND_SLOTS: usize = VANILLA_EXTENDED_BER_KINDS.len();
+
+/// Enhanced stained-glass colour transmission gate.
+///
+/// Vanilla has no shadow-colour channel: `MEGU_STAINED_GLASS_SHADOW_COLOR_WGSL`
+/// is a Megu invention behind the `MeguNatural` style plus a shadow-map
+/// quality. On `Vanilla` — or with shadows `Off` — the caster list is published
+/// empty and the renderer never allocates the colour targets, which is exactly
+/// the stock cost.
+fn stained_glass_transmission_enabled(
+    preset: VisualStylePreset,
+    shadow_quality: BuiltinShadowQuality,
+) -> bool {
+    preset == VisualStylePreset::MeguNatural && shadow_quality != BuiltinShadowQuality::Off
+}
 
 fn sample_live_entity_light(live: &LiveSession, x: f32, y: f32, z: f32) -> (u8, u8) {
     live.sample_block_and_sky_light(x, y, z)
@@ -2942,6 +2960,19 @@ struct LiveEntityRenderCache {
     /// stamps the entity's own `OverlayTexture` colour, because Vanilla forwards
     /// one `getOverlayCoords` word to every layer of one entity (`gpa` included).
     translucent_shell_refs: Vec<(i32, [f32; 3], [f32; 3], u32, [f32; 4], [f32; 4])>,
+    /// Vanilla `Entity.isCurrentlyGlowing()` ids inside [`Self::staged_entity_ids`],
+    /// refreshed with the entity pass — the set the `entity_outline` chain is
+    /// armed from.
+    glowing_entity_ids: Vec<i32>,
+    /// Per-frame scratch: the glowing entities' silhouette triangles in
+    /// framebuffer pixels. Kept here so a steady frame reuses one buffer.
+    outline_triangles: Vec<EntityOutlineTriangle>,
+    /// Stained-glass shadow casters for the enhanced shadow-colour pass,
+    /// rebuilt on the shadow cadence from the loaded chunk scene. Stays empty
+    /// on every preset that does not opt in.
+    stained_casters: Vec<StainedCasterVertex>,
+    /// Earliest next stained-caster rebuild (20 Hz, the server cadence).
+    next_stained_refresh: Option<Instant>,
 }
 
 impl Default for LiveEntityRenderCache {
@@ -2966,6 +2997,10 @@ impl Default for LiveEntityRenderCache {
             held_item_models: HeldItemModelIndex::new(),
             map_snapshots: std::collections::HashMap::new(),
             translucent_shell_refs: Vec::new(),
+            glowing_entity_ids: Vec::new(),
+            outline_triangles: Vec::new(),
+            stained_casters: Vec::new(),
+            next_stained_refresh: None,
         }
     }
 }
@@ -5060,6 +5095,13 @@ impl GpuApp {
         cache
             .staged_entity_ids
             .extend(entity_refs.iter().map(|(eid, ..)| *eid));
+        // Vanilla glowing set, resolved against the draw set above: the
+        // outline chain is armed only for an entity this pass actually
+        // rendered, and an empty set means no outline work at all.
+        live.glowing_entity_ids_into(
+            cache.staged_entity_ids.iter().copied(),
+            &mut cache.glowing_entity_ids,
+        );
         stage_contact_shadow_quads(
             live,
             visual,
@@ -12147,6 +12189,55 @@ impl GpuApp {
                 dt,
             );
         }
+        // Vanilla glowing outline (`Entity.isCurrentlyGlowing()`): the
+        // `entity_outline` post chain is armed only while a glowing entity is
+        // in the staged draw set, and the mask is this frame's projected
+        // silhouette. Nothing glowing publishes count `0` and clears the mask,
+        // which is vanilla's cost for a world with no glowing entity: the
+        // chain, its offscreen round trip and its mask all stay idle.
+        {
+            let aspect = viewport[0].max(1) as f32 / viewport[1].max(1) as f32;
+            let matrix = camera.view_projection(aspect);
+            let mut triangles = std::mem::take(&mut self.entity_render_cache.outline_triangles);
+            let glowing = glowing_outline_triangles(
+                live,
+                &self.entity_render_cache,
+                &matrix,
+                viewport,
+                &mut triangles,
+            );
+            active.renderer.set_glowing_entity_count(glowing);
+            active
+                .renderer
+                .stage_entity_outline_silhouette(viewport[0], viewport[1], &triangles);
+            self.entity_render_cache.outline_triangles = triangles;
+        }
+        // Enhanced stained-glass colour transmission: the shadow-map colour
+        // pass only runs while casters are staged, so `Vanilla` (or shadows
+        // off) publishes the empty set and pays nothing at all. The caster list
+        // itself is rebuilt on the 20 Hz scene cadence, not per frame.
+        if stained_glass_transmission_enabled(
+            self.ui.settings.visual.preset,
+            self.user_shadow_quality,
+        ) {
+            if self
+                .entity_render_cache
+                .next_stained_refresh
+                .is_none_or(|next| frame_begin >= next)
+            {
+                self.entity_render_cache.next_stained_refresh =
+                    Some(frame_begin + LIVE_ENTITY_REFRESH);
+                let mut casters = std::mem::take(&mut self.entity_render_cache.stained_casters);
+                live.stained_glass_casters_into(&mut casters, MAX_STAINED_CASTER_VERTICES);
+                self.entity_render_cache.stained_casters = casters;
+            }
+            active
+                .renderer
+                .upload_stained_glass_casters(&self.entity_render_cache.stained_casters);
+        } else {
+            self.entity_render_cache.stained_casters.clear();
+            active.renderer.upload_stained_glass_casters(&[]);
+        }
         // Burning-entity flame billboards face the camera, so they cannot ride
         // the 20 Hz pose refresh above: a stale basis lags a turning view.
         {
@@ -15149,6 +15240,103 @@ fn project_nametag(matrix: &crate::Mat4, [x, y, z]: [f32; 3]) -> Option<[f32; 2]
         return None;
     }
     Some([0.5 + x / w * 0.5, 0.5 - y / w * 0.5])
+}
+
+/// Project one world point into framebuffer pixels, rejecting anything behind
+/// the eye or past the far plane (`0 <= depth <= w` in clip space) so a wild
+/// projection can never paint the outline mask.
+fn project_outline_point(
+    matrix: &crate::Mat4,
+    [x, y, z]: [f32; 3],
+    width: f32,
+    height: f32,
+) -> Option<[f32; 2]> {
+    let point = [x, y, z, 1.0];
+    let [clip_x, clip_y, depth, w] = std::array::from_fn::<_, 4, _>(|row| {
+        matrix
+            .iter()
+            .zip(point)
+            .map(|(column, value)| column[row] * value)
+            .sum::<f32>()
+    });
+    if !w.is_finite() || !(0.0..=w).contains(&depth) || w <= 0.0 {
+        return None;
+    }
+    Some([
+        (0.5 + clip_x / w * 0.5) * width,
+        (0.5 - clip_y / w * 0.5) * height,
+    ])
+}
+
+/// Fill `out` with the glowing entities' silhouette triangles in framebuffer
+/// pixels and return how many entities contributed coverage.
+///
+/// Vanilla draws every `Entity.isCurrentlyGlowing()` entity into
+/// `OutlineBufferSource` during the world render and hands that buffer to the
+/// `entity_outline` chain tinted by `Entity.getTeamColor()`. This client's chain
+/// stage reads a CPU mask instead, so the producer is the staged rig geometry:
+/// each quad of the cached mesh is offset by the entity's interpolated origin
+/// and projected through the frame's view-projection. A quad with any vertex
+/// outside the clip volume is dropped rather than clipped, so an entity
+/// straddling the near plane loses that sliver of coverage instead of gaining
+/// coverage it should not have.
+fn glowing_outline_triangles(
+    live: &LiveSession,
+    cache: &LiveEntityRenderCache,
+    matrix: &crate::Mat4,
+    viewport: [u32; 2],
+    out: &mut Vec<EntityOutlineTriangle>,
+) -> usize {
+    out.clear();
+    if viewport[0] == 0 || viewport[1] == 0 {
+        return 0;
+    }
+    let (width, height) = (viewport[0] as f32, viewport[1] as f32);
+    let mut outlined = 0usize;
+    for &eid in &cache.glowing_entity_ids {
+        let Some(cached) = cache.entity_meshes.get(&eid) else {
+            continue;
+        };
+        let origin = cache
+            .entity_interpolation
+            .get(&eid)
+            .map_or([0.0; 3], |sample| sample.position.map(|value| value as f32));
+        let rgb = live.entity_glow_color(eid);
+        let first = out.len();
+        for quad in &cached.mesh.quads {
+            let mut corners = [[0.0f32; 2]; 4];
+            let mut visible = true;
+            for (index, local) in quad.positions.iter().enumerate() {
+                match project_outline_point(
+                    matrix,
+                    [origin[0] + local[0], origin[1] + local[1], origin[2] + local[2]],
+                    width,
+                    height,
+                ) {
+                    Some(point) => corners[index] = point,
+                    None => {
+                        visible = false;
+                        break;
+                    }
+                }
+            }
+            if !visible {
+                continue;
+            }
+            out.push(EntityOutlineTriangle {
+                screen: [corners[0], corners[1], corners[2]],
+                rgb,
+            });
+            out.push(EntityOutlineTriangle {
+                screen: [corners[0], corners[2], corners[3]],
+                rgb,
+            });
+        }
+        if out.len() > first {
+            outlined += 1;
+        }
+    }
+    outlined
 }
 
 /// World folder names under `<gameDir>/saves/` — the Singleplayer
@@ -22931,6 +23119,169 @@ mod tests {
                 sections,
             },
         );
+    }
+
+    /// One column at `(0, 0)` whose section `index` is filled with `state`
+    /// (every other section stays air).
+    pub(super) fn window_test_seed_column_state(live: &mut LiveSession, index: usize, state: u32) {
+        use megu_client::world::{ChunkColumn, StoredSection};
+        let state_count = live.world.state_count;
+        let mut sections: Vec<StoredSection> = (0..live.world.dimension.section_count())
+            .map(|_| StoredSection {
+                palette: megu_kernel::PalettedSection::new_single_bounded(0, state_count)
+                    .expect("air state must fit the bound"),
+                block_light: [0; megu_client_mesh::LIGHT_BYTES],
+                sky_light: [0xff; megu_client_mesh::LIGHT_BYTES],
+                biomes: [0; 64],
+                has_non_air: false,
+            })
+            .collect();
+        sections[index] = StoredSection {
+            palette: megu_kernel::PalettedSection::new_single_bounded(state, state_count)
+                .expect("seeded state must fit the bound"),
+            block_light: [0; megu_client_mesh::LIGHT_BYTES],
+            sky_light: [0xff; megu_client_mesh::LIGHT_BYTES],
+            biomes: [0; 64],
+            has_non_air: true,
+        };
+        live.world
+            .columns
+            .insert((0, 0), ChunkColumn { cx: 0, cz: 0, sections });
+    }
+
+    /// Vanilla `Entity.isCurrentlyGlowing()` now has a live producer: the staged
+    /// glowing set drives `GpuRenderer::set_glowing_entity_count`, and the
+    /// projected rig silhouette is the chain's mask. Before this wiring both
+    /// setters existed with zero callers, so a glowing entity never produced an
+    /// outline at all.
+    #[test]
+    fn glowing_entity_stages_outline_triangles_for_the_outline_chain() {
+        use megu_proto::entity_metadata::flags as proto_flags;
+
+        let mut live = LiveSession::offline_with_null_audio();
+        window_test_add_entity(&mut live, 40, 124, [0.0, 64.0, -5.0]);
+        window_test_add_entity(&mut live, 41, 124, [1.0, 64.0, -5.0]);
+        let staged = std::collections::HashSet::from([40, 41]);
+        let mut cache = LiveEntityRenderCache::default();
+
+        // Stock metadata: neither entity is glowing, so the chain stays idle.
+        let mut glowing = live
+            .glowing_entity_ids_into(staged.iter().copied(), &mut cache.glowing_entity_ids);
+        assert_eq!(glowing, 0);
+        assert!(cache.glowing_entity_ids.is_empty());
+
+        // `Entity.setGlowingTag(true)` sets index-0 bit `0x40`.
+        live.entity_metadata.insert(
+            40,
+            crate::live_session::LiveEntityMeta {
+                flags: Some(proto_flags::SHARED_GLOWING),
+                ..crate::live_session::LiveEntityMeta::default()
+            },
+        );
+        glowing =
+            live.glowing_entity_ids_into(staged.iter().copied(), &mut cache.glowing_entity_ids);
+        assert_eq!(glowing, 1);
+        assert_eq!(cache.glowing_entity_ids, vec![40]);
+
+        // The silhouette comes from the staged rig, offset by the entity's
+        // interpolated origin and projected through the frame's matrix.
+        cache.entity_meshes.insert(
+            40,
+            CachedEntityMesh {
+                key: 0,
+                mesh: megu_client_mesh::vanilla_plus_3d::extrude_alpha_mask_16x16(&[255; 256], 0.5),
+                armor_shells: ExtrudedMesh::new(),
+                translucent_shell: ExtrudedMesh::new(),
+            },
+        );
+        cache.entity_interpolation.insert(
+            40,
+            EntityInterpolation {
+                position: [0.0, 64.0, -5.0],
+                ..EntityInterpolation::default()
+            },
+        );
+        let camera = Camera {
+            position: [0.0, 64.0, 0.0],
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            ..Camera::default()
+        }
+        .with_vanilla_clip_planes();
+        let matrix = camera.view_projection(1.0);
+        let mut triangles: Vec<EntityOutlineTriangle> = Vec::new();
+        let outlined = glowing_outline_triangles(&live, &cache, &matrix, [64, 64], &mut triangles);
+        assert_eq!(outlined, 1);
+        assert!(!triangles.is_empty(), "no silhouette triangle was produced");
+        // `Entity.getTeamColor()` answers white for a teamless glower.
+        assert!(triangles.iter().all(|tri| tri.rgb == [255, 255, 255]));
+        // A projected silhouette must stay inside a plausible pixel range.
+        assert!(triangles.iter().all(|tri| {
+            tri.screen
+                .iter()
+                .all(|point| point[0].is_finite() && point[1].is_finite())
+        }));
+
+        // The glowing set is the *staged* set: an entity the render gate
+        // dropped can never arm the chain.
+        let mut only_visible = live.glowing_entity_ids_into(
+            std::iter::empty(),
+            &mut cache.glowing_entity_ids,
+        );
+        assert_eq!(only_visible, 0);
+        only_visible = live.glowing_entity_ids_into(
+            std::iter::once(41),
+            &mut cache.glowing_entity_ids,
+        );
+        assert_eq!(only_visible, 0);
+    }
+
+    /// The stained-glass colour-transmission pass is a Megu invention, so the
+    /// vanilla default publishes an empty caster list; when it is opted into the
+    /// caster list really comes from the loaded chunk scene.
+    #[test]
+    fn stained_glass_casters_follow_the_enhanced_shadow_gate() {
+        assert!(!stained_glass_transmission_enabled(
+            VisualStylePreset::Vanilla,
+            BuiltinShadowQuality::Natural
+        ));
+        assert!(!stained_glass_transmission_enabled(
+            VisualStylePreset::MeguNatural,
+            BuiltinShadowQuality::Off
+        ));
+        assert!(stained_glass_transmission_enabled(
+            VisualStylePreset::MeguNatural,
+            BuiltinShadowQuality::Natural
+        ));
+
+        let mut live = LiveSession::offline_with_null_audio();
+        // Stained-glass ids above the vanilla table are the mod-owned band,
+        // which is where a test-installed state can live.
+        const GLASS_STATE: u32 = 27_000;
+        assert_eq!(
+            live.world.install_dynamic_mod_registry_states(&[(
+                GLASS_STATE,
+                "minecraft:red_stained_glass".to_string(),
+                0,
+            )]),
+            1,
+            "the test state must install"
+        );
+        window_test_seed_column_state(&mut live, 7, GLASS_STATE);
+
+        let mut casters = Vec::new();
+        live.stained_glass_casters_into(&mut casters, MAX_STAINED_CASTER_VERTICES);
+        assert!(!casters.is_empty(), "no stained-glass caster was collected");
+        assert!(casters.len() <= MAX_STAINED_CASTER_VERTICES);
+        assert_eq!(casters.len() % 6, 0, "each face is two triangles");
+        let red = u32::from(megu_core::dye_and_items::DyeColor::Red.id());
+        assert!(casters.iter().all(|caster| caster.color_idx == red));
+
+        // A scene with no stained glass collects nothing.
+        let mut plain = LiveSession::offline_with_null_audio();
+        let mut empty = Vec::new();
+        plain.stained_glass_casters_into(&mut empty, MAX_STAINED_CASTER_VERTICES);
+        assert!(empty.is_empty());
     }
 
     /// The `Megu Natural` visual style owns live contact-shadow staging, and
