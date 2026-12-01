@@ -3257,18 +3257,34 @@ fn place_single_or_legacy<D: JigsawData>(
                     );
                     continue;
                 }
+                // A frame whose `Facing` is missing or vertical is not a hanging spawn
+                // this payload can express; `loadEntityRecursive` would answer empty
+                // for it too. Traced so the drop is never assumed.
+                if crate::trace_env::env_flag!("SPIPE_PAYLOAD") {
+                    eprintln!("SPIPE_PAYLOAD unrouted jigsaw frame {id} at {block_pos:?}");
+                }
+                continue;
             }
-            if matches!(
-                id.as_str(),
-                "minecraft:armor_stand"
-                    | "minecraft:item_frame"
-                    | "minecraft:glow_item_frame"
-                    | "minecraft:painting"
-            ) {
+            if id == "minecraft:painting" {
+                // `HangingEntity` covers paintings too, but a painting's identity is its
+                // `variant`, which no payload carries: `ItemFrame` holds `glow`/`facing`/
+                // `item` only, so staging a painting through it would place a bare frame.
+                // `minecraft:armor_stand` is NOT in this class and must not be filtered
+                // here: it is an ordinary placed entity whose `ArmorItems`/`Pose` are its
+                // own compound, so it routes through the entity seam like any other.
                 if crate::trace_env::env_flag!("SPIPE_PAYLOAD") {
                     eprintln!("SPIPE_PAYLOAD unrouted jigsaw entity {id} at {block_pos:?}");
                 }
                 continue;
+            }
+            // `GenerationPayload::Entity` carries `id`/`pos`/`yaw` and no compound (see its
+            // doc for why the wire cannot grow here): the template's `ArmorItems`,
+            // `VillagerData`, `CannotHunt`, ... stop at this seam, so name it under the
+            // trace flag rather than letting the spawn look complete.
+            if crate::trace_env::env_flag!("SPIPE_PAYLOAD") {
+                eprintln!(
+                    "SPIPE_PAYLOAD jigsaw entity {id} at {block_pos:?} stages id/pos/yaw only"
+                );
             }
             ctx.push_entity(&id, placed_entity.pos, placed_entity.yaw);
         }
@@ -3734,6 +3750,95 @@ pub(crate) mod jigsaw_structures {
                     yaw: 110.0,
                 }
             )]
+        );
+    }
+
+    /// `StructureTemplate.placeEntities` places armor stands too.
+    ///
+    /// `village/taiga/houses/taiga_armorer_2.nbt` stores two `minecraft:armor_stand`
+    /// entities, both with `ArmorItems`/`Pose`/`DisabledSlots`. The jigsaw owner refused
+    /// `armor_stand` by name together with item frames and paintings, so a taiga armorer's
+    /// shop staged no stands at all. This fails against that code: it stages zero entity
+    /// payloads for this template.
+    #[test]
+    fn taiga_armorer_template_stages_both_armor_stands() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
+        use crate::generation_payload::GenerationPayload;
+        let reg = breg().expect("block registry");
+        let bytes = crate::worldgen::Gen::dp_resource(
+            "structure",
+            "minecraft:village/taiga/houses/taiga_armorer_2",
+            "nbt",
+        )
+        .expect("armorer template bytes");
+        let (_name, root) = crate::nbt::read_gzip(&bytes, 16 * 1024 * 1024).expect("template nbt");
+        let template = Template::load(&root, reg).expect("armorer template");
+        assert_eq!(template.entities.len(), 2, "two armor stands");
+        for info in &template.entities {
+            assert_eq!(
+                nbt_str(&info.nbt, "id").as_deref(),
+                Some("minecraft:armor_stand")
+            );
+            assert!(
+                info.nbt.get("ArmorItems").is_some(),
+                "each stand's armor is in its own compound"
+            );
+        }
+        let mut repo = empty_repo();
+        repo.templates.insert(
+            ns_name("spinetest:taiga_armorer_2"),
+            std::sync::Arc::new(template),
+        );
+
+        let mut g = crate::worldgen::Gen::load(0, crate::name_to_state).expect("gen");
+        let mut ctx = FC::new(&mut g);
+        ctx.test_default_air = true;
+        let mut rng = Xor::seed_worldgen(23);
+        let piece_pos = (0, 70, 0);
+        let clip: BBox = [-1, 69, -1, 8, 78, 8];
+        let mut target = JigsawTarget::Live(&mut ctx);
+        place_single_or_legacy(
+            &mut repo,
+            "spinetest:taiga_armorer_2",
+            &ProcessorRef::Named("minecraft:empty".to_owned()),
+            Projection::Rigid,
+            None,
+            false,
+            piece_pos,
+            piece_pos,
+            Rotation::None,
+            clip,
+            LiquidSettings::IgnoreWaterlogging,
+            7,
+            &mut target,
+            &mut rng,
+            reg,
+        )
+        .expect("armorer piece places");
+
+        let mut staged: Vec<f32> = ctx
+            .payloads
+            .iter()
+            .filter_map(|(pos, payload)| match payload {
+                GenerationPayload::Entity { id, pos: entity_pos, yaw } => {
+                    assert_eq!(id, "minecraft:armor_stand");
+                    assert_eq!(entity_pos[1], 71.0, "the stand keeps its stored y");
+                    assert_eq!(
+                        [entity_pos[0].floor(), entity_pos[2].floor()],
+                        [pos.0 as f64, pos.2 as f64],
+                        "the payload key is the placed block"
+                    );
+                    Some(*yaw)
+                }
+                _ => None,
+            })
+            .collect();
+        staged.sort_by(|a, b| a.partial_cmp(b).expect("yaw order"));
+        assert_eq!(
+            staged,
+            vec![45.0, 90.0],
+            "both stands reach the seam, each with its template `Rotation` yaw"
         );
     }
 

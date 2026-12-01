@@ -741,6 +741,11 @@ impl<'a> FC<'a> {
             crate::generation_payload::GenerationPayload::SpawnerEntity(entity_id.to_owned()),
         ));
     }
+    /// One `StructureTemplate.placeEntities` spawn: the entity id, the `Entity.moveTo`
+    /// triple and its yaw. The template's own compound is not part of this call — see
+    /// `GenerationPayload::Entity`'s doc for the wire reason and for where the loss is
+    /// traced; the structure owners that read a template's `nbt` are the ones that hold
+    /// it, so they are the ones that must hand it over when the payload grows the field.
     pub(crate) fn push_entity(&mut self, id: &str, pos: [f64; 3], yaw: f32) {
         let block_pos = (
             pos[0].floor() as i32,

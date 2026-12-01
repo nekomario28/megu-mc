@@ -82,7 +82,23 @@ pub(crate) enum GenerationPayload {
     Spawner,
     /// A freshly configured spawner for a specific entity id (e.g. `minecraft:blaze`, `minecraft:silverfish`).
     SpawnerEntity(String),
-    /// A living structure-spawned entity (`id` like `minecraft:elder_guardian`, `minecraft:witch`, etc.).
+    /// A living structure-spawned entity (`id` like `minecraft:elder_guardian`,
+    /// `minecraft:witch`, `minecraft:villager`, `minecraft:armor_stand`, ...). `pos`
+    /// is the triple `Entity.moveTo` reads, `yaw` its `Rotation` yaw after the
+    /// placement's mirror/rotation (`StructureTemplate.placeEntities`), and the tuple's
+    /// block position is `pos` floored.
+    ///
+    /// Vanilla owner: `StructureTemplate.placeEntities`, which constructs each entity
+    /// from the compound the template stored (`EntityType.loadEntityRecursive`) — so a
+    /// villager carries `VillagerData`, a piglin its equipment, an armor stand
+    /// `ArmorItems`/`Pose`, a bastion mob `CannotHunt`. This variant has no field for
+    /// that compound, and it cannot grow one from here: it is destructured *without*
+    /// `..` in `src/main.rs` (the payload materializer) and
+    /// `src/single_piece_structures.rs`, so a new field is a cross-owner wire change that
+    /// has to land together with the consumer that parses the bytes. Until that lands
+    /// the structure owners stage `id`/`pos`/`yaw` and no compound, which is a known and
+    /// named gap, not a silent substitution: the placing owners trace every template
+    /// entity they stage under `SPIPE_PAYLOAD`.
     Entity {
         id: String,
         pos: [f64; 3],

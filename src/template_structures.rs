@@ -1177,7 +1177,17 @@ fn saved_items(tag: &Tag) -> Option<Tag> {
 }
 
 /// Native `placeEntities`: transform the stored doubles, filter by the clip
-/// box and add each entity that this harness can construct.
+/// box and stage every entity the template lists.
+///
+/// Vanilla owns this as `StructureTemplate.placeEntities`, which loads each entry
+/// from its own stored compound (`EntityType.loadEntityRecursive`) and places it
+/// whenever the type resolves — no entry is filtered by name. `minecraft:villager`
+/// used to be skipped here because the pinned oracle harness cannot construct one
+/// (`minimalWorldServerLevel` has no dynamic registries, so the villager-type and
+/// profession holders never resolve). That is a property of the *harness*, not of
+/// vanilla, so the limit now lives in the oracle comparison (`entity_lines`) and the
+/// production path stages the villager: `igloo/bottom.nbt` carries a villager and a
+/// zombie villager, and both spawn.
 fn place_entities<W: TemplateWorld>(
     _world: &mut W,
     template: &Template,
@@ -1205,16 +1215,14 @@ fn place_entities<W: TemplateWorld>(
         let Some(id) = nbt_str(&info.nbt, "id") else {
             continue;
         };
-        // Measured limit of the native oracle harness: it builds entities
-        // against `minimalWorldServerLevel`, whose registry access has no
-        // dynamic registries. A villager's read path resolves the villager
-        // type/profession holders and the entity is never constructed (the
-        // igloo basement's two entities produce exactly one spawn), while
-        // zombie_villager stores the record un-resolved.
-        if id == "minecraft:villager" {
-            continue;
-        }
         let hanging = hanging_spawn(&info.nbt, settings.mirror, settings.rotation);
+        // `GenerationPayload::Entity` carries `id`/`pos`/`yaw` and no compound (see its
+        // doc for why the wire cannot grow here). The template's own `VillagerData`,
+        // `ArmorItems`, `Offers`, `PersistenceRequired`, ... stop at this seam, so say so
+        // under the trace flag instead of letting the spawn look complete.
+        if crate::trace_env::env_flag!("SPIPE_PAYLOAD") {
+            eprintln!("SPIPE_PAYLOAD template entity {id} at {block:?} stages id/pos/yaw only");
+        }
         out.entities.push(EntitySpawn {
             pos: block,
             id,
@@ -3354,6 +3362,14 @@ fn nether_fossil_find<W: TemplateWorld>(
     ctx: &mut FindCtx<'_>,
     reg: &BReg,
 ) -> Result<Option<(Pos, PieceBuilder)>, &'static str> {
+    // Vanilla owner: `NetherFossilPieces` (`elz`), which names its 14 templates as
+    // code constants and picks with one `nextInt(14)`. The 1.21.1 datapack checked
+    // into `datapacks/vanilla` ships no `template_pool` for `nether_fossil` (only
+    // `ancient_city`, `bastion`, `pillager_outpost`, `trail_ruins`, `trial_chambers`
+    // and `village` have one), so this list has no data path to come from: it is the
+    // vanilla content table itself, carried as code because vanilla carries it as
+    // code. If that ever changes, extend the extractor and load the generated
+    // artifact rather than editing this array.
     const FOSSILS: [&str; 14] = [
         "minecraft:nether_fossils/fossil_1",
         "minecraft:nether_fossils/fossil_2",
@@ -3419,6 +3435,11 @@ fn nether_fossil_find<W: TemplateWorld>(
     Ok(Some((pos, builder)))
 }
 
+// Vanilla owner: `ShipwreckPieces` (`emh`), whose `ShipwreckPiece` constructor names
+// these two template arrays as code constants (ocean 20, beached 11) and picks with one
+// `nextInt(length)`. As with `nether_fossil`, the checked-in 1.21.1 datapack ships no
+// `template_pool` for `shipwreck`/`shipwreck_beached`, so there is no data path: the
+// arrays are the vanilla content table, kept as code because vanilla keeps it as code.
 const SHIPWRECK_OCEAN: [&str; 20] = [
     "minecraft:shipwreck/with_mast",
     "minecraft:shipwreck/upsidedown_full",
@@ -8007,9 +8028,28 @@ mod template_structures_tests {
         }
     }
 
+    /// The one entity class the pinned native vectors cannot report.
+    ///
+    /// The vectors were recorded through the oracle harness, which builds entities
+    /// against `minimalWorldServerLevel`: its registry access carries no dynamic
+    /// registries, so `Villager`'s read path resolves the villager-type and
+    /// profession holders and `EntityType.loadEntityRecursive` answers empty. A
+    /// native row therefore holds no villager for any template — measured on
+    /// `igloo/bottom.nbt`, whose two entities produce exactly one spawn — while
+    /// `zombie_villager` only *stores* the record and does spawn.
+    ///
+    /// Production is not filtered (`place_entities` stages the villager), so the
+    /// limit belongs to the comparison, next to the harness that could not build the
+    /// entity. Re-record the vectors against a level with dynamic registries before
+    /// removing it.
+    fn oracle_harness_skips_entity(id: &str) -> bool {
+        id == "minecraft:villager"
+    }
+
     fn entity_lines(entities: &[EntitySpawn]) -> Vec<String> {
         let mut lines: Vec<String> = entities
             .iter()
+            .filter(|spawn| !oracle_harness_skips_entity(&spawn.id))
             .map(|spawn| {
                 format!(
                     "{}@{},{},{}",
@@ -9455,6 +9495,82 @@ mod template_structures_tests {
         assert_eq!(postprocess_bush_shape(reg, upper, &mut world, pos), Some(upper));
         world.set(pos.0, pos.1 - 1, pos.2, reg.state_of("minecraft:stone", None));
         assert_eq!(postprocess_bush_shape(reg, upper, &mut world, pos), Some(air));
+    }
+
+    /// `StructureTemplate.placeEntities` places *every* entity a template stores.
+    ///
+    /// `igloo/bottom.nbt` is the measured case: its basement holds a `minecraft:villager`
+    /// (cleric, with `VillagerData`/`Offers`/`Inventory`) and a `minecraft:zombie_villager`
+    /// (with its conversion state), both `PersistenceRequired`. The production path used
+    /// to skip the villager by name because the pinned native oracle harness cannot
+    /// construct one, so the cellar spawned a zombie villager and no victim. This fails
+    /// against that code: it stages one entity, not two.
+    #[test]
+    fn igloo_bottom_stages_the_villager_and_the_zombie_villager() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
+        use crate::generation_payload::GenerationPayload;
+        let reg = breg().expect("block registry");
+        let templates =
+            Templates::new(|id| crate::worldgen::Gen::dp_resource("structure", id, "nbt"));
+        let template = templates
+            .get("minecraft:igloo/bottom", reg)
+            .expect("igloo bottom template");
+        assert_eq!(template.entities.len(), 2, "igloo/bottom carries two entities");
+        let villager = template
+            .entities
+            .iter()
+            .find(|info| nbt_str(&info.nbt, "id").as_deref() == Some("minecraft:villager"))
+            .expect("the cellar's villager is in the template");
+        for field in ["VillagerData", "Offers", "PersistenceRequired"] {
+            assert!(
+                villager.nbt.get(field).is_some(),
+                "the skipped villager carries `{field}`: that is what the name filter discarded"
+            );
+        }
+        let zombie = template
+            .entities
+            .iter()
+            .find(|info| nbt_str(&info.nbt, "id").as_deref() == Some("minecraft:zombie_villager"))
+            .expect("the cellar's zombie villager is in the template");
+        assert!(zombie.nbt.get("VillagerData").is_some());
+
+        let mut g = crate::worldgen::Gen::load(0, crate::name_to_state).expect("gen");
+        let mut ctx = crate::generation_context::FC::new(&mut g);
+        ctx.test_no_terrain = true;
+        ctx.test_default_air = true;
+        let settings = Settings::new(Mirror::None, Rotation::None, (0, 0, 0));
+        let mut rng = Xor::seed_worldgen(3);
+        let out = place_in_world(
+            &mut ctx,
+            &template,
+            (0, 70, 0),
+            (0, 0, 0),
+            &settings,
+            &mut rng,
+            0,
+            reg,
+        )
+        .expect("igloo bottom places");
+        stage_payloads(&mut ctx, out);
+
+        let mut staged: Vec<(Pos, String)> = ctx
+            .payloads
+            .iter()
+            .filter_map(|(pos, payload)| match payload {
+                GenerationPayload::Entity { id, .. } => Some((*pos, id.clone())),
+                _ => None,
+            })
+            .collect();
+        staged.sort();
+        assert_eq!(
+            staged,
+            vec![
+                ((2, 71, 1), "minecraft:villager".to_string()),
+                ((4, 71, 1), "minecraft:zombie_villager".to_string()),
+            ],
+            "both template entities reach the payload seam at their placed block"
+        );
     }
 }
 

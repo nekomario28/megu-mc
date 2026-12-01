@@ -618,6 +618,19 @@ impl CappedLimit {
     }
 }
 
+/// `BlackstoneReplaceProcessor`'s `ImmutableMap<Block, Block>`.
+///
+/// Vanilla owner: `BlackstoneReplaceProcessor`, which builds the map in a static
+/// initializer from code — no `processor_list` document, datapack entry or registry file
+/// expresses it, so there is no extractor to point at and the pairs are vanilla content
+/// itself. Per `AGENTS.md` that makes this debt, not parity completion: it stays a code
+/// table because vanilla keeps it as a code table. The *opt-in* is data-driven already: a
+/// `ruined_portal` variant's `setups[].replace_with_blackstone` flag (read by
+/// `PortalSetup::parse`) is what selects the `BlackstoneReplace` processor for a
+/// placement.
+///
+/// Keep it a table: do not spread these pairs into per-block conditionals, and do not
+/// widen it — the map's membership is a bytecode fact, not a heuristic.
 fn blackstone_replacement(name: &str) -> Option<&'static str> {
     Some(match name {
         "minecraft:cobblestone" | "minecraft:mossy_cobblestone" => "minecraft:blackstone",
@@ -1641,17 +1654,14 @@ impl Template {
         Ok(crate::generation_payload::GenerationPayload::BlockEntityNbt(bytes))
     }
 
-    /// The general template contract: no template entities yet, and NBT limited to
-    /// container `Items`/`LootTable`, signs, a spawner's `SpawnData`, or passthrough
-    /// structural block entities. Callers add their own restrictions on top (the fossil path
-    /// requires full cubes), so admission is not baked into placement and one owner
-    /// serves every caller.
+    /// The general template contract: NBT limited to container `Items`/`LootTable`,
+    /// signs, a spawner's `SpawnData`, or passthrough structural block entities, and
+    /// template entities admitted (they place through the shared entity seam). Callers add
+    /// their own restrictions on top (the fossil path requires full cubes and no entities),
+    /// so admission is not baked into placement and one owner serves every caller.
     #[cfg(all(test, megu_vanilla_data))]
     pub(crate) fn validate_placement(&self) -> Result<(), &'static str> {
         let reg = crate::block_registry::breg().ok_or("missing block registry")?;
-        if !self.entities.is_empty() {
-            return Err("template placement does not handle template entities");
-        }
         for info in self.palettes.iter().flatten() {
             if let Some(tag) = &info.nbt {
                 if !Self::is_passthrough_block_entity(info.state, tag, reg) {
@@ -1720,12 +1730,11 @@ impl Template {
         processors: &[Processor],
         clip: [i32; 6],
     ) -> Result<bool, &'static str> {
-        // `StructureTemplate.placeInWorld` also places the entity list through
-        // `placeEntities`; this entry point has no entity seam, so a template
-        // carrying one is refused rather than silently dropping the spawn.
-        if !self.entities.is_empty() {
-            return Err("template placement does not handle template entities");
-        }
+        // `StructureTemplate.placeInWorld` places the entity list through
+        // `placeEntities` for every caller. This entry point used to refuse a
+        // template that carried one, which made "place this template" mean three
+        // different things depending on the owner; it now converges on the shared
+        // entity seam like the jigsaw and template owners do.
         if self.palettes.is_empty() {
             return Ok(false);
         }
@@ -1751,7 +1760,58 @@ impl Template {
         let written = write_template_blocks(ctx, reg, placement, blocks, clip)?;
         finalize_exposed_faces(ctx, reg, &written);
         finalize_neighbour_shapes(ctx, reg, &written);
+        self.place_entity_payloads(ctx, placement, clip)?;
         Ok(true)
+    }
+
+    /// `StructureTemplate.placeEntities` for this entry point.
+    ///
+    /// Vanilla runs the same `placeEntities` for every template placement: the
+    /// mirror/rotation transform of the stored doubles (the `pos` `moveTo` reads), of
+    /// the anchor block (the clip filter's input) and of the `Rotation` yaw, then the
+    /// entity itself. The jigsaw and template owners already share that transform
+    /// through `transformed_entities`; this entry point converges on it and on the same
+    /// `push_entity`/`push_item_frame` payload seam, so a template's entities cannot
+    /// depend on which owner placed it. Nothing was filtered by entity name here and
+    /// nothing is now.
+    ///
+    /// Returns how many entities reached the payload seam.
+    fn place_entity_payloads(
+        &self,
+        ctx: &mut crate::generation_context::FC,
+        placement: Placement,
+        clip: [i32; 6],
+    ) -> Result<usize, &'static str> {
+        if self.entities.is_empty() {
+            return Ok(0);
+        }
+        let placed = self.transformed_entities(placement)?;
+        let mut staged = 0;
+        for (info, entity) in self.entities.iter().zip(placed) {
+            if !bb_inside(&clip, entity.block_pos) {
+                continue;
+            }
+            let framed = entity.id == "minecraft:item_frame"
+                || entity.id == "minecraft:glow_item_frame";
+            if framed {
+                // A frame owns no free position: it hangs in the block the template
+                // names, faced by its own `Facing` rotated with the placement.
+                if let Some(hanging) = hanging_spawn(&info.nbt, placement.mirror, placement.rotation)
+                {
+                    ctx.push_item_frame(
+                        entity.block_pos,
+                        entity.id == "minecraft:glow_item_frame",
+                        hanging.facing,
+                        hanging.item,
+                    );
+                    staged += 1;
+                }
+                continue;
+            }
+            ctx.push_entity(&entity.id, entity.pos, entity.yaw);
+            staged += 1;
+        }
+        Ok(staged)
     }
 
     /// Transformation-only preview. Processors and world placement side effects
@@ -4525,12 +4585,21 @@ mod tests {
         );
     }
 
-    /// This entry point has no entity seam, so a template whose `entities` list
-    /// is populated is refused rather than silently dropping the spawns.
+    /// This entry point carries the shared entity seam, so a template whose `entities`
+    /// list is populated places — it is not refused.
+    ///
+    /// Vanilla runs `StructureTemplate.placeEntities` for every caller of
+    /// `placeInWorld`, so "this template carries an entity" was never a reason to fail;
+    /// refusing made this the third owner with its own entity behaviour. The template
+    /// below pins the two facts a fabricated block-centre anchor would get wrong: the
+    /// stored doubles (`[0.5, 0.0, 0.25]`, not the block centre) and the `Rotation` yaw.
+    /// This fails against the old code: the call answered
+    /// `Err("template placement does not handle template entities")` and staged nothing.
     #[test]
-    fn place_blocks_refuses_a_template_carrying_entities() {
+    fn place_blocks_stages_a_template_carrying_entities() {
         // Touches process-global generator/registry state; serialized on the world guard.
         let _guard = crate::world_guard();
+        use crate::generation_payload::GenerationPayload;
         let reg = crate::block_registry::breg().unwrap();
         let template = Template {
             size: (1, 1, 1),
@@ -4540,12 +4609,25 @@ mod tests {
                 nbt: None,
             }]],
             entities: vec![EntityInfo {
-                pos: [0.5, 0.0, 0.5],
+                pos: [0.5, 0.0, 0.25],
                 block_pos: (0, 0, 0),
-                nbt: Tag::Compound(BTreeMap::from([(
-                    NbtString::text("id"),
-                    Tag::String(NbtString::text("minecraft:pig")),
-                )])),
+                nbt: Tag::Compound(BTreeMap::from([
+                    (
+                        NbtString::text("id"),
+                        Tag::String(NbtString::text("minecraft:pig")),
+                    ),
+                    (
+                        NbtString::text("Rotation"),
+                        Tag::List(
+                            5,
+                            vec![Tag::Float(90.0f32.to_bits()), Tag::Float(0.0f32.to_bits())],
+                        ),
+                    ),
+                    (
+                        NbtString::text("PersistenceRequired"),
+                        Tag::Byte(1),
+                    ),
+                ])),
             }],
         };
         let mut g = crate::worldgen::Gen::load(0, crate::name_to_state).unwrap();
@@ -4564,12 +4646,25 @@ mod tests {
                 &[],
                 [0, 0, 0, 31, 255, 31],
             ),
-            Err("template placement does not handle template entities"),
+            Ok(true),
+            "a template carrying entities places instead of being refused",
         );
         assert_eq!(
             ctx.get(8, 72, 8),
-            reg.state_of("minecraft:air", None),
-            "a refused template wrote nothing"
+            reg.state_of("minecraft:bone_block", None),
+            "the placement wrote its blocks"
+        );
+        assert_eq!(
+            ctx.payloads,
+            vec![(
+                (8, 72, 8),
+                GenerationPayload::Entity {
+                    id: "minecraft:pig".to_string(),
+                    pos: [8.5, 72.0, 8.25],
+                    yaw: 90.0,
+                }
+            )],
+            "the entity reaches the payload seam with its stored doubles and its `Rotation` yaw"
         );
     }
 
