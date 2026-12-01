@@ -391,6 +391,42 @@ pub(crate) struct LootContext {
     /// `LootContextParams.EXPLOSION_RADIUS`: `None` outside an explosion, which
     /// is what makes `survives_explosion` and `explosion_decay` inert.
     pub explosion_radius: Option<f32>,
+    /// `minecraft:time_check`: `Level.getDayTime()` at the moment the condition
+    /// is evaluated. Vanilla reads it off the `LootContext`'s level, so this is
+    /// a level fact and not a param; `None` means no level can be read and the
+    /// condition fails closed.
+    pub world_time: Option<i64>,
+    /// `minecraft:weather_check`: `Level.isRaining()` / `isThundering()`.
+    pub raining: Option<bool>,
+    pub thundering: Option<bool>,
+    /// `minecraft:enchantment_active_check`:
+    /// `LootContextParams.ENCHANTMENT_ACTIVE`, which only the trial-chamber
+    /// vault param set defines.
+    pub enchantment_active: Option<bool>,
+    /// `minecraft:entity_scores`: scoreboard scores by `LootContext.EntityTarget`
+    /// id (`this`, `attacker`, `direct_attacker`, `killer`, `killer_player`) and
+    /// then objective. A target with no entry is an entity the context does not
+    /// carry, which fails the condition closed exactly like `getParamOrNull`
+    /// returning `null`; a target with an empty map is a present entity that
+    /// holds no score.
+    pub entity_scores: BTreeMap<String, BTreeMap<String, i32>>,
+    /// `minecraft:copy_name`: the display name behind each
+    /// `CopyNameFunction.NameSource` id (`this`, `killer`, `block_entity`).
+    pub entity_names: BTreeMap<String, String>,
+    /// `minecraft:fill_player_head`: `THIS_ENTITY`'s game profile, already
+    /// rendered as the `minecraft:profile` component JSON.
+    pub this_game_profile: Option<String>,
+    /// `minecraft:copy_custom_data` `source: "this"`: the looted entity's own
+    /// `minecraft:custom_data` payload. `source: "block_entity"` reads the same
+    /// component out of [`LootContext::source_components`] instead.
+    pub this_custom_data: Option<String>,
+    /// `entity_properties` `flags` a caller could not prove for `this` entity —
+    /// vanilla's flag keys (`is_on_fire`, `is_baby`). A predicate that names one
+    /// of them is answered `false` *and* traced, so a projection that drops the
+    /// live entity state (an `/execute` source keeps the type but not the fire
+    /// clock) is visible instead of silently narrowing the predicate to the two
+    /// defaulted booleans above.
+    pub unproven_entity_flags: Vec<String>,
     /// `minecraft:match_tool`: the tool/item the roll was made with.
     pub tool_item: Option<String>,
     /// `minecraft:copy_components`: components (`id -> JSON value`) the looted
@@ -757,6 +793,20 @@ fn int_bounds_hold(bounds: Option<&J>, actual: i32, default_min: i32) -> bool {
     }
 }
 
+/// One-time note that an `entity_properties` flag had no fact behind it.
+fn note_unproven_entity_flag(key: &str) {
+    static SEEN: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+    let seen = SEEN.get_or_init(|| Mutex::new(Vec::new()));
+    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.iter().any(|held| held == key) {
+        seen.push(key.to_owned());
+        eprintln!(
+            "megu-server: loot: `entity_properties` flag `{key}` is not provable for this \
+             context's `this` entity; the predicate fails closed"
+        );
+    }
+}
+
 /// Match an entity `type` predicate value: a plain id or a `#`-prefixed tag.
 /// Unknown tags and absent context fail closed.
 fn entity_type_matches(expected: &str, actual: Option<&str>) -> bool {
@@ -890,6 +940,15 @@ fn entity_properties(condition: &J, ctx: &LootContext) -> bool {
     };
     let this_side = entity == "this";
     if let Some(flags) = predicate.get("flags") {
+        for key in ["is_on_fire", "is_baby"] {
+            if flags.get(key).is_some()
+                && this_side
+                && ctx.unproven_entity_flags.iter().any(|held| held == key)
+            {
+                note_unproven_entity_flag(key);
+                return false;
+            }
+        }
         let (on_fire, is_baby) = if this_side {
             (ctx.this_on_fire, ctx.this_is_baby)
         } else {
@@ -1022,6 +1081,12 @@ fn damage_source_properties(condition: &J, ctx: &LootContext) -> bool {
 /// predicate name plain ids), and `state` lists the properties the block at
 /// the offset must carry. An absent `blocks` matches any block.
 fn location_block_matches(block_pred: &J, condition: &J, ctx: &LootContext) -> bool {
+    if block_pred.get("blocks").is_some_and(names_block_tag) {
+        // A `#tag` needs the block-tag registry, which a loot roll's context
+        // does not carry; recorded once so a pack that relies on one is visible
+        // instead of silently never matching.
+        note_block_predicate_tag_missing();
+    }
     let offset = (
         jint(condition, "offsetX", 0),
         jint(condition, "offsetY", 0),
@@ -1052,6 +1117,26 @@ fn location_block_matches(block_pred: &J, condition: &J, ctx: &LootContext) -> b
             .get(name)
             .is_some_and(|actual| state_value_matches(allowed, actual))
     })
+}
+
+/// Whether a `BlockPredicate.blocks` value names a `#tag` instead of plain ids.
+fn names_block_tag(blocks: &J) -> bool {
+    match blocks {
+        J::Str(id) => id.starts_with('#'),
+        J::Arr(list) => list.iter().any(names_block_tag),
+        _ => false,
+    }
+}
+
+/// One-time note for a `location_check` block tag this context cannot expand.
+fn note_block_predicate_tag_missing() {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    if ONCE.set(()).is_ok() {
+        eprintln!(
+            "megu-server: loot: `location_check` names a `#block` tag, and this loot context \
+             carries no block-tag registry; the predicate fails closed"
+        );
+    }
 }
 
 /// `minecraft:location_check`: block loot tables (tall grass, large fern)
@@ -1207,6 +1292,82 @@ fn table_bonus(condition: &J, ctx: &LootContext, rng: &mut Lcg) -> bool {
     rng.next_f32() < chance
 }
 
+/// `minecraft:weather_check`: `raining` and `thundering` are optional sides, and
+/// a side the pack names must equal the level's state. Without a level (a pure
+/// evaluator call) a named side fails closed; a condition that names no side is
+/// vacuously true, as in vanilla.
+fn weather_check(condition: &J, ctx: &LootContext) -> bool {
+    for (key, actual) in [
+        ("raining", ctx.raining),
+        ("thundering", ctx.thundering),
+    ] {
+        let Some(expected) = condition.get(key) else {
+            continue;
+        };
+        let expected = match expected {
+            J::Num(n) => *n != 0.0,
+            J::Str(s) => s == "true",
+            _ => return false,
+        };
+        if actual != Some(expected) {
+            return false;
+        }
+    }
+    true
+}
+
+/// `minecraft:entity_scores`: the `entity` target must be in context at all
+/// (`getParamOrNull` null returns `false`), and then every objective/range pair
+/// must be satisfied by that entity's score. An objective the entity holds no
+/// score in fails the condition, matching `Scoreboard.getPlayerScoreInfo`
+/// answering `null`.
+fn entity_scores(condition: &J, ctx: &LootContext) -> bool {
+    let Some(scores) = condition.get("scores") else {
+        return false;
+    };
+    let target = jstr(condition, "entity").unwrap_or_else(|| "this".to_string());
+    let Some(held) = ctx.entity_scores.get(target.as_str()) else {
+        return false;
+    };
+    let J::Obj(objectives) = scores else {
+        return false;
+    };
+    objectives.iter().all(|(objective, range)| {
+        held.get(objective)
+            .is_some_and(|value| int_bounds_hold(Some(range), *value, i32::MIN))
+    })
+}
+
+/// Integer number provider with the context-carrying types `value_check` can
+/// name (`minecraft:score`, `minecraft:enchantment_level`) resolved against
+/// [`LootContext`]. The plain providers delegate to [`number_i32`], so a
+/// provider that needs no context keeps its draw sequence unchanged.
+fn context_number_i32(j: Option<&J>, ctx: &LootContext, rng: &mut Lcg, level: i32) -> i32 {
+    let Some(j) = j else { return 0 };
+    let ty = match j {
+        J::Obj(_) => jstr(j, "type").unwrap_or_default(),
+        _ => return number_i32(Some(j), rng, level),
+    };
+    match ty.trim_start_matches("minecraft:") {
+        // `ScoreboardNameProvider.getScore`: the target entity's score in the
+        // named objective, 0 when it holds none.
+        "score" => {
+            let target = jstr(j, "target").unwrap_or_else(|| "this".to_string());
+            let objective = jstr(j, "score").unwrap_or_default();
+            ctx.entity_scores
+                .get(target.as_str())
+                .and_then(|scores| scores.get(&objective))
+                .copied()
+                .unwrap_or(0)
+        }
+        "enchantment_level" => {
+            let amount = jnum(j, "amount").unwrap_or(0.0) as i32;
+            amount * ctx.enchantment_level(&jstr(j, "enchantment").unwrap_or_default())
+        }
+        _ => number_i32(Some(j), rng, level),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Modded loot conditions and functions — a pluggable table instead of a silent
 // `_ => false` / `_ => {}`.
@@ -1344,6 +1505,16 @@ const _: fn(&str, CustomLootFunction) -> Result<(), String> = register_custom_lo
 const _: fn(&str) -> bool = unregister_custom_loot_handlers;
 const _: fn() -> Vec<String> = unregistered_custom_loot_types;
 const _: fn() -> Vec<String> = missing_loot_enchantments;
+// The publishing half of the two reference registries, and the
+// document-shaped modifier entry points, are called by the datapack loader and
+// by `/item modify` — a follow-up commit that owns those files. Pinning each
+// signature keeps the published seam type-checked instead of letting an
+// unused-function warning hide a broken one.
+const _: fn(HashMap<String, String>) = publish_predicate_bodies;
+const _: fn(HashMap<String, String>) = publish_item_modifier_bodies;
+const _: fn(&str, &str) = note_item_modifier_body;
+const _: fn(&str) -> Option<String> = item_modifier_body;
+const _: fn(&str) -> Option<String> = predicate_body;
 
 /// The registered handler for one condition id. The fast path is a single relaxed
 /// load: with nothing registered the table is never locked.
@@ -1404,9 +1575,160 @@ pub(crate) fn missing_loot_enchantments() -> Vec<String> {
         .clone()
 }
 
+// ---------------------------------------------------------------------------
+// `reference` resolution. `minecraft:reference` names another document in the
+// same registry (`data/<ns>/predicate/` for conditions,
+// `data/<ns>/item_modifier/` for functions), so both registries live here: the
+// evaluator that resolves a reference is the one that must own the store.
+// ---------------------------------------------------------------------------
+
+/// `data/<ns>/predicate/*.json` bodies keyed `ns:path`. The datapack loader
+/// publishes this map; every `predicate/*` consumer — the command executor's
+/// `execute if predicate`, a loot table's `reference` — reads the one map.
+pub(crate) fn predicate_bodies() -> &'static Mutex<HashMap<String, String>> {
+    static B: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    B.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Replace the whole predicate registry. The loader builds a fresh map per pack
+/// set and publishes it once, so a `/reload` that drops a predicate cannot leave
+/// the previous body behind.
+pub(crate) fn publish_predicate_bodies(bodies: HashMap<String, String>) {
+    *predicate_bodies().lock().unwrap_or_else(|e| e.into_inner()) = bodies;
+}
+
+/// The raw JSON body of predicate `ns:path` (a bare path reads as `minecraft:`).
+pub(crate) fn predicate_body(id: &str) -> Option<String> {
+    predicate_bodies()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&loot_id(id))
+        .cloned()
+}
+
+/// `data/<ns>/item_modifier/*.json` bodies keyed `ns:path`.
+fn item_modifier_bodies() -> &'static Mutex<HashMap<String, String>> {
+    static B: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    B.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Replace the whole item-modifier registry, with the same reload semantics as
+/// [`publish_predicate_bodies`].
+pub(crate) fn publish_item_modifier_bodies(bodies: HashMap<String, String>) {
+    *item_modifier_bodies().lock().unwrap_or_else(|e| e.into_inner()) = bodies;
+}
+
+/// Record one `data/<ns>/item_modifier/*.json` body. The incremental form exists
+/// for a loader that walks packs file by file; [`publish_item_modifier_bodies`]
+/// is the whole-set form a `/reload` uses.
+pub(crate) fn note_item_modifier_body(id: &str, body: &str) {
+    item_modifier_bodies()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(loot_id(id), body.to_owned());
+}
+
+/// The raw JSON body of item modifier `ns:path`.
+pub(crate) fn item_modifier_body(id: &str) -> Option<String> {
+    item_modifier_bodies()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&loot_id(id))
+        .cloned()
+}
+
+/// Bound on nested `reference` resolution. Vanilla's own guard is a visited-set
+/// hash of the condition/function instances it is already evaluating
+/// (`ConditionReference` logs "Detected infinite loop in loot tables"); a name
+/// stack plus a depth cap answers the same question without needing identity
+/// hashes.
+const MAX_REFERENCE_DEPTH: usize = 16;
+
+thread_local! {
+    /// The `reference` ids currently being resolved on this thread, spelled
+    /// `predicate:ns:path` / `item_modifier:ns:path` so the two registries share
+    /// one cycle detector.
+    static REFERENCE_STACK: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Run `body` while `key` is on the reference stack. `None` means the id is
+/// already being resolved (a cycle) or the nesting cap is reached; the caller
+/// fails that reference closed and the drop guard restores the stack.
+fn with_reference_frame<R>(key: String, body: impl FnOnce() -> R) -> Option<R> {
+    let entered = REFERENCE_STACK.with(|stack| {
+        let mut stack = stack.borrow_mut();
+        if stack.len() >= MAX_REFERENCE_DEPTH || stack.iter().any(|held| *held == key) {
+            note_loot_reference_cycle(&key);
+            return false;
+        }
+        stack.push(key);
+        true
+    });
+    if !entered {
+        return None;
+    }
+    let out = body();
+    REFERENCE_STACK.with(|stack| {
+        stack.borrow_mut().pop();
+    });
+    Some(out)
+}
+
+/// One-time-per-id note that a `reference` chain looped or nested too deep. A
+/// loop is a pack bug, but it must be visible instead of evaluating to `false`
+/// with no trace.
+fn note_loot_reference_cycle(key: &str) {
+    let seen = LOOT_REFERENCE_CYCLES.get_or_init(|| Mutex::new(Vec::new()));
+    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() < MAX_OBSERVED_LOOT_TYPES && !seen.iter().any(|held| held == key) {
+        seen.push(key.to_owned());
+        eprintln!(
+            "megu-server: loot: `reference` cycle or `{MAX_REFERENCE_DEPTH}`-deep chain at \
+             `{key}`; the reference fails closed"
+        );
+    }
+}
+
+static LOOT_REFERENCE_CYCLES: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+/// Every `reference` id that looped or exceeded [`MAX_REFERENCE_DEPTH`], in
+/// first-seen order.
+#[cfg_attr(not(test), allow(dead_code))] // read by the reference-cycle tests
+pub(crate) fn loot_reference_cycles() -> Vec<String> {
+    LOOT_REFERENCE_CYCLES
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Evaluate the condition document `id` names, one level into a `reference`.
+fn referenced_condition_holds(
+    id: &str,
+    ctx: &LootContext,
+    rng: &mut Lcg,
+    res: &LootResolvers<'_>,
+) -> bool {
+    let key = loot_id(id);
+    with_reference_frame(format!("predicate:{key}"), || {
+        match predicate_body(&key).and_then(|body| jparse(body.as_bytes())) {
+            Some(condition) => condition_holds(&condition, ctx, rng, res),
+            None => {
+                // A reference to a predicate no enabled pack defines is a
+                // missing fact, not a `false` verdict: record it like any other
+                // unregistered type so the absent document is observable.
+                remember_unregistered_loot_type(&format!("predicate:{key}"));
+                false
+            }
+        }
+    })
+    .unwrap_or(false)
+}
+
 /// Evaluate one loot condition. Unknown conditions consult the mod table, which fails
 /// closed (and records the type) when no handler answers.
-fn condition_holds(
+pub(crate) fn condition_holds(
     condition: &J,
     ctx: &LootContext,
     rng: &mut Lcg,
@@ -1446,6 +1768,39 @@ fn condition_holds(
         "block_state_property" => block_state_property(condition, ctx),
         "match_tool" => match_tool(condition, ctx, res),
         "table_bonus" => table_bonus(condition, ctx, rng),
+        // `TimeCheck.test`: the level's day time, reduced modulo `period` when
+        // the pack names one, tested against the `value` int range.
+        "time_check" => {
+            let Some(day_time) = ctx.world_time else {
+                return false;
+            };
+            let reduced = match jnum(condition, "period") {
+                Some(period) if period as i64 != 0 => day_time.rem_euclid(period as i64),
+                _ => day_time,
+            };
+            condition
+                .get("value")
+                .is_some_and(|range| int_bounds_hold(Some(range), reduced as i32, i32::MIN))
+        }
+        // `WeatherCheck.test`: every named side must equal the level's state;
+        // an absent side is not checked.
+        "weather_check" => weather_check(condition, ctx),
+        "entity_scores" => entity_scores(condition, ctx),
+        "value_check" => {
+            let Some(range) = condition.get("range") else {
+                return false;
+            };
+            let value = context_number_i32(condition.get("value"), ctx, rng, 0);
+            int_bounds_hold(Some(range), value, i32::MIN)
+        }
+        "enchantment_active_check" => match ctx.enchantment_active {
+            Some(active) => jbool(condition, "active", false) == active,
+            None => false,
+        },
+        "reference" => match jstr(condition, "name") {
+            Some(name) => referenced_condition_holds(&name, ctx, rng, res),
+            None => false,
+        },
         _ => {
             let key = custom_loot_type_id(&id);
             match custom_loot_condition(&key) {
@@ -1761,6 +2116,111 @@ fn apply_one_function(
                 );
             }
         }
+        // `SequenceFunction`: the members run in order, each still behind its own
+        // `conditions` gate.
+        "sequence" => {
+            if let Some(members) = jarr(function, "functions") {
+                for member in members {
+                    apply_gated_function(item, member, ctx, rng, res);
+                }
+            }
+        }
+        // `FunctionReference`: another `data/<ns>/item_modifier/*.json`
+        // document, resolved through the same cycle guard the condition side
+        // uses.
+        "reference" => {
+            if let Some(name) = jstr(function, "name") {
+                apply_referenced_modifier(&name, item, ctx, rng, res);
+            }
+        }
+        // `FilteredFunction`: `modifier` is itself a `ROOT_CODEC` document, so it
+        // accepts one function or a list; it runs only when `item_filter`
+        // matches the stack first.
+        "filtered" => {
+            let matches = function
+                .get("item_filter")
+                .is_some_and(|filter| item_predicate_matches(filter, item, res));
+            if matches {
+                if let Some(modifier) = function.get("modifier") {
+                    apply_modifier_document(item, modifier, ctx, rng, res);
+                }
+            }
+        }
+        "set_lore" => set_lore(item, function),
+        // `SetCustomDataFunction`: the `tag` compound replaces the stack's
+        // `minecraft:custom_data` outright.
+        "set_custom_data" => {
+            if let Some(tag) = function.get("tag") {
+                item.components
+                    .insert("minecraft:custom_data".to_string(), render_json_text(tag));
+            }
+        }
+        // `SetCustomModelDataFunction`: `value` is a *number provider* in
+        // 1.21.1 and the component is a plain int (`CustomModelData` does not
+        // gain its floats/flags/strings until 1.21.4).
+        "set_custom_model_data" => {
+            let value = number_i32(function.get("value"), rng, 0);
+            item.components.insert(
+                "minecraft:custom_model_data".to_string(),
+                json_number_text(f64::from(value)),
+            );
+        }
+        "set_attributes" => set_attributes(item, function),
+        "copy_name" => {
+            if let Some(name) = jstr(function, "source")
+                .and_then(|source| ctx.entity_names.get(source.as_str()).cloned())
+            {
+                item.components
+                    .insert("minecraft:custom_name".to_string(), name);
+            }
+        }
+        "copy_custom_data" => copy_custom_data(item, function, ctx),
+        // `SetItemFunction`: the item id replaces the stack's type; the count and
+        // every component the stack already carries survive the type swap.
+        "set_item" => {
+            if let Some(id) = jstr(function, "item").filter(|id| !id.is_empty()) {
+                item.item = loot_id(&id);
+            }
+        }
+        "set_contents" => set_contents(item, function, ctx, rng, res),
+        "modify_contents" => modify_contents(item, function, ctx, rng, res),
+        "toggle_tooltips" => toggle_tooltips(item, function),
+        "set_fireworks" => set_fireworks(item, function, rng),
+        "set_firework_explosion" => set_firework_explosion(item, function),
+        "set_banner_pattern" => set_banner_pattern(item, function),
+        "set_book_cover" => set_book_cover(item, function),
+        "set_writable_book_pages" => set_book_pages(item, function, true),
+        "set_written_book_pages" => set_book_pages(item, function, false),
+        // `SetContainerLootTable`: the stack's container now rolls `name` with
+        // `seed`. The legacy `type` field only ever selected a block-entity
+        // default and does not reach `SeededContainerLoot`, so it is not read.
+        "set_loot_table" => {
+            if let Some(name) = jstr(function, "name").filter(|name| !name.is_empty()) {
+                let loot_table = J::Str(loot_id(&name));
+                let seed = jnum(function, "seed").map_or(J::Null, J::Num);
+                let payload = J::Obj(vec![
+                    ("loot_table".to_string(), loot_table),
+                    ("seed".to_string(), seed),
+                ]);
+                item.components.insert(
+                    "minecraft:container_loot".to_string(),
+                    render_json_text(&payload),
+                );
+            }
+        }
+        // `FillPlayerHead`: only a player carries a game profile, and this
+        // context carries one for `THIS_ENTITY` alone.
+        "fill_player_head" => {
+            let target = jstr(function, "entity").unwrap_or_else(|| "this".to_string());
+            if target == "this" {
+                if let Some(profile) = &ctx.this_game_profile {
+                    item.components
+                        .insert("minecraft:profile".to_string(), profile.clone());
+                }
+            } else {
+                note_fill_player_head_target_missing(&target);
+            }
+        }
         _ => {
             let key = custom_loot_type_id(&id);
             match custom_loot_function(&key) {
@@ -1769,6 +2229,574 @@ fn apply_one_function(
             }
         }
     }
+}
+
+/// The stack's component `id` as parsed JSON, when the stack carries it in JSON
+/// spelling. A wire payload (`copy_components` of a live block entity) is not
+/// JSON and answers `None`: a function that has to *rewrite* such a component
+/// cannot do so without decoding it, and inventing a decode here is the second
+/// projection the wire marker exists to prevent.
+fn component_json(item: &LootItem, id: &str) -> Option<J> {
+    item.components
+        .get(id)
+        .and_then(|raw| jparse(raw.as_bytes()))
+}
+
+/// `ListOperation.apply`: `append` keeps the existing entries in front, every
+/// other spelling (and the codec default) replaces the list outright.
+fn list_operation(function: &J, existing: Vec<J>, new: Vec<J>) -> Vec<J> {
+    let mode = jstr(function, "mode").unwrap_or_default();
+    match mode.trim_start_matches("minecraft:") {
+        "append" => {
+            let mut out = existing;
+            out.extend(new);
+            out
+        }
+        _ => new,
+    }
+}
+
+fn json_true(value: &J) -> bool {
+    match value {
+        J::Num(n) => *n != 0.0,
+        J::Str(s) => s == "true",
+        _ => false,
+    }
+}
+
+/// One-time note for a `fill_player_head` whose `entity` target is not
+/// `THIS_ENTITY`: the loot context carries one game profile, not one per
+/// `LootContext.EntityTarget`.
+fn note_fill_player_head_target_missing(target: &str) {
+    let seen = FILL_PLAYER_HEAD_TARGETS.get_or_init(|| Mutex::new(Vec::new()));
+    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() < MAX_OBSERVED_LOOT_TYPES && !seen.iter().any(|held| held == target) {
+        seen.push(target.to_owned());
+        eprintln!(
+            "megu-server: loot: `fill_player_head` names the `{target}` entity target, and this \
+             loot context carries only `this`'s game profile; the function writes no profile"
+        );
+    }
+}
+
+static FILL_PLAYER_HEAD_TARGETS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+/// `SetLoreFunction`: the `lore` list, replacing or appending to the stack's
+/// `minecraft:lore` component. The optional `entity` field selects a loot
+/// context entity for nothing this function writes in 1.21.1 — the lore entries
+/// come from `lore` alone — so it is not read.
+fn set_lore(item: &mut LootItem, function: &J) {
+    let lore = jarr(function, "lore").cloned().unwrap_or_default();
+    let existing = component_json(item, "minecraft:lore")
+        .and_then(|value| value.as_arr().cloned())
+        .unwrap_or_default();
+    let merged = list_operation(function, existing, lore);
+    item.components.insert(
+        "minecraft:lore".to_string(),
+        render_json_text(&J::Arr(merged)),
+    );
+}
+
+/// `SetAttributesFunction`: `replace:true` (the codec default) builds a fresh
+/// `AttributeModifiers`; `replace:false` prepends the function's modifiers and
+/// drops a same-`id` entry the stack already carried, which is what
+/// `AttributeModifiers.Builder.add` answers for a repeated id.
+fn set_attributes(item: &mut LootItem, function: &J) {
+    const COMPONENT: &str = "minecraft:attribute_modifiers";
+    let modifiers = jarr(function, "modifiers").cloned().unwrap_or_default();
+    let replace = jbool(function, "replace", true);
+    let existing = component_json(item, COMPONENT);
+    let (mut held, show) = if replace {
+        (Vec::new(), true)
+    } else {
+        (
+            existing
+                .as_ref()
+                .and_then(|value| jarr(value, "modifiers").cloned())
+                .unwrap_or_default(),
+            existing
+                .as_ref()
+                .map(|value| jbool(value, "show_in_tooltip", true))
+                .unwrap_or(true),
+        )
+    };
+    let new_ids: Vec<String> = modifiers
+        .iter()
+        .filter_map(|modifier| jstr(modifier, "id"))
+        .collect();
+    held.retain(|held_entry| {
+        jstr(held_entry, "id").is_none_or(|id| !new_ids.iter().any(|new| *new == id))
+    });
+    let mut out = modifiers;
+    out.extend(held);
+    let mut fields = vec![("modifiers".to_string(), J::Arr(out))];
+    if !show {
+        fields.push(("show_in_tooltip".to_string(), J::Num(0.0)));
+    }
+    item.components
+        .insert(COMPONENT.to_string(), render_json_text(&J::Obj(fields)));
+}
+
+/// The compound-key steps of one `copy_custom_data` path. `NbtPathArgument`
+/// also spells list indices, wildcards and filters; this reader follows only the
+/// dotted compound keys the function is used with, and records the first path it
+/// cannot follow instead of writing a plausible-looking wrong value.
+fn custom_data_path_steps(path: &str) -> Option<Vec<String>> {
+    static UNSUPPORTED: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+    let supported = !path.is_empty()
+        && path
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b':'));
+    if !supported {
+        let seen = UNSUPPORTED.get_or_init(|| Mutex::new(Vec::new()));
+        let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.len() < MAX_OBSERVED_LOOT_TYPES && !seen.iter().any(|held| held == path) {
+            seen.push(path.to_owned());
+            eprintln!(
+                "megu-server: loot: `copy_custom_data` path `{path}` needs a list index, \
+                 wildcard or filter this evaluator does not follow; the operation is skipped"
+            );
+        }
+        return None;
+    }
+    Some(path.split('.').map(str::to_owned).collect())
+}
+
+fn custom_data_path_get(root: &J, path: &str) -> Option<J> {
+    let mut current = root;
+    for step in custom_data_path_steps(path)? {
+        current = current.get(&step)?;
+    }
+    Some(current.clone())
+}
+
+/// `CustomDataCopyOperation`'s three ops. `replace` overwrites the target,
+/// `append` adds to a list, `merge` folds a compound into a compound. A target
+/// whose shape does not accept the op is left alone, which is the fail-closed
+/// half of `NbtPathArgument.NbtPath.put`.
+fn custom_data_apply_op(existing: &mut J, value: J, op: &str) {
+    match op.trim_start_matches("minecraft:") {
+        "append" => {
+            if let J::Arr(list) = existing {
+                list.push(value);
+            }
+        }
+        "merge" => {
+            let (J::Obj(into), J::Obj(from)) = (&mut *existing, value) else {
+                return;
+            };
+            for (key, item) in from {
+                match into.iter_mut().find(|(held, _)| *held == key) {
+                    Some((_, slot)) => *slot = item,
+                    None => into.push((key, item)),
+                }
+            }
+        }
+        _ => *existing = value,
+    }
+}
+
+fn custom_data_set_at(node: &mut J, steps: &[String], value: J, op: &str) {
+    let Some((key, rest)) = steps.split_first() else {
+        return;
+    };
+    let J::Obj(fields) = node else {
+        return;
+    };
+    if rest.is_empty() {
+        match fields.iter_mut().find(|(held, _)| held == key) {
+            Some((_, existing)) => custom_data_apply_op(existing, value, op),
+            None => fields.push((key.clone(), value)),
+        }
+        return;
+    }
+    if !fields.iter().any(|(held, _)| held == key) {
+        fields.push((key.clone(), J::Obj(Vec::new())));
+    }
+    if let Some((_, child)) = fields.iter_mut().find(|(held, _)| held == key) {
+        custom_data_set_at(child, rest, value, op);
+    }
+}
+
+/// `CopyCustomDataFunction`: copy the `ops` paths out of the source's
+/// `minecraft:custom_data` into the stack's, one operation at a time. `source`
+/// names the participant: `block_entity` reads the looted block entity's
+/// components, `this` the looted entity's own custom data.
+fn copy_custom_data(item: &mut LootItem, function: &J, ctx: &LootContext) {
+    const COMPONENT: &str = "minecraft:custom_data";
+    let source = jstr(function, "source").unwrap_or_else(|| "this".to_string());
+    let raw = match source.as_str() {
+        "block_entity" => ctx.source_components.get(COMPONENT).cloned(),
+        _ => ctx.this_custom_data.clone(),
+    };
+    let Some(from) = raw.and_then(|body| jparse(body.as_bytes())) else {
+        return;
+    };
+    let mut into = component_json(item, COMPONENT).unwrap_or(J::Obj(Vec::new()));
+    for op in jarr(function, "ops").map(Vec::as_slice).unwrap_or(&[]) {
+        let Some(path) = jstr(op, "source") else {
+            continue;
+        };
+        let Some(value) = custom_data_path_get(&from, &path) else {
+            continue;
+        };
+        let target = jstr(op, "target").unwrap_or_else(|| path.clone());
+        let Some(steps) = custom_data_path_steps(&target) else {
+            continue;
+        };
+        let kind = jstr(op, "op").unwrap_or_else(|| "replace".to_string());
+        custom_data_set_at(&mut into, &steps, value, &kind);
+    }
+    item.components
+        .insert(COMPONENT.to_string(), render_json_text(&into));
+}
+
+/// `ItemPredicate`: the `items` holder set (an id, a `#tag`, or a list of
+/// either), the `count` range and the `components` map. `predicates`
+/// (`ItemSubPredicates`) needs each component type's own predicate schema, which
+/// this intermediate does not model; a stack filter that names one is recorded
+/// once and fails closed rather than matching on the components alone.
+fn item_predicate_matches(filter: &J, item: &LootItem, res: &LootResolvers<'_>) -> bool {
+    if let Some(items) = filter.get("items") {
+        let empty = matches!(items, J::Arr(list) if list.is_empty());
+        if !empty && !item_set_matches(items, &item.item, res) {
+            return false;
+        }
+    }
+    if let Some(count) = filter.get("count") {
+        if !int_bounds_hold(Some(count), item.count, i32::MIN) {
+            return false;
+        }
+    }
+    if let Some(J::Obj(components)) = filter.get("components") {
+        for (id, expected) in components {
+            let Some(actual) = component_json(item, id) else {
+                return false;
+            };
+            if render_json_text(&actual) != render_json_text(expected) {
+                return false;
+            }
+        }
+    }
+    if let Some(J::Obj(predicates)) = filter.get("predicates") {
+        if predicates.is_empty() {
+            return true;
+        }
+        note_item_sub_predicate_missing();
+        return false;
+    }
+    true
+}
+
+/// One-time note that an `ItemSubPredicates` filter asked for a stack
+/// sub-predicate this evaluator cannot answer.
+fn note_item_sub_predicate_missing() {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    if ONCE.set(()).is_ok() {
+        eprintln!(
+            "megu-server: loot: an item filter's `predicates` sub-predicate needs a \
+             per-component predicate schema this evaluator does not carry; the filter \
+             fails closed"
+        );
+    }
+}
+
+/// `ItemContainerContents` in its codec spelling: one entry per occupied slot,
+/// each `{slot, item:{id, count, components}}`.
+fn container_items_json(items: &[(i32, LootItem)]) -> J {
+    let entries = items
+        .iter()
+        .map(|(slot, item)| {
+            let components: Vec<(String, J)> = item
+                .components
+                .iter()
+                .filter_map(|(id, raw)| jparse(raw.as_bytes()).map(|value| (id.clone(), value)))
+                .collect();
+            let mut stack = vec![
+                ("id".to_string(), J::Str(loot_id(&item.item))),
+                ("count".to_string(), J::Num(f64::from(item.count))),
+            ];
+            if !components.is_empty() {
+                stack.push(("components".to_string(), J::Obj(components)));
+            }
+            J::Obj(vec![
+                ("slot".to_string(), J::Num(f64::from(*slot))),
+                ("item".to_string(), J::Obj(stack)),
+            ])
+        })
+        .collect();
+    J::Obj(vec![("items".to_string(), J::Arr(entries))])
+}
+
+/// The inverse of [`container_items_json`], for the functions that rewrite the
+/// stacks a container component already holds.
+fn container_items_from(value: &J) -> Vec<(i32, LootItem)> {
+    let Some(entries) = jarr(value, "items") else {
+        return Vec::new();
+    };
+    let mut slots: Vec<(i32, LootItem)> = entries
+        .iter()
+        .filter_map(|entry| {
+            let slot = jnum(entry, "slot").unwrap_or(0.0) as i32;
+            let stack = entry.get("item")?;
+            let id = jstr(stack, "id").filter(|id| !id.is_empty())?;
+            let mut item = LootItem::new(&id);
+            item.count = jnum(stack, "count").unwrap_or(1.0) as i32;
+            if let Some(J::Obj(components)) = stack.get("components") {
+                for (name, component) in components {
+                    item.components
+                        .insert(name.clone(), render_json_text(component));
+                }
+            }
+            Some((slot, item))
+        })
+        .collect();
+    slots.sort_by_key(|(slot, _)| *slot);
+    slots
+}
+
+/// Expand every `set_contents` entry into the stacks it contributes, in entry
+/// order, through the same candidate expansion a loot pool uses. Nested
+/// conditions, weights and functions therefore behave identically inside a
+/// container payload and at the top level of a table.
+fn container_entry_items(
+    entries: &[J],
+    ctx: &LootContext,
+    rng: &mut Lcg,
+    res: &LootResolvers<'_>,
+) -> Vec<LootItem> {
+    let mut out = Vec::new();
+    for entry in entries {
+        let mut candidates = Vec::new();
+        expand_candidates(entry, ctx, rng, res, &mut candidates);
+        for candidate in candidates {
+            produce_candidate(candidate, ctx, rng, res, &mut out);
+        }
+    }
+    out
+}
+
+/// `SetContainerContents`: roll `entries` and store the stacks in the named
+/// component (`minecraft:container` when the function leaves it out).
+fn set_contents(
+    item: &mut LootItem,
+    function: &J,
+    ctx: &LootContext,
+    rng: &mut Lcg,
+    res: &LootResolvers<'_>,
+) {
+    let component = loot_id(&jstr(function, "component").unwrap_or_else(|| "minecraft:container".into()));
+    let entries = jarr(function, "entries").map(Vec::as_slice).unwrap_or(&[]);
+    let produced: Vec<(i32, LootItem)> = container_entry_items(entries, ctx, rng, res)
+        .into_iter()
+        .enumerate()
+        .map(|(slot, item)| (slot as i32, item))
+        .collect();
+    item.components
+        .insert(component, render_json_text(&container_items_json(&produced)));
+}
+
+/// `ModifyContainerContents`: run `modifier` (a `ROOT_CODEC` document) over every
+/// stack the named component already holds.
+fn modify_contents(
+    item: &mut LootItem,
+    function: &J,
+    ctx: &LootContext,
+    rng: &mut Lcg,
+    res: &LootResolvers<'_>,
+) {
+    let component =
+        loot_id(&jstr(function, "component").unwrap_or_else(|| "minecraft:container".into()));
+    let (Some(payload), Some(modifier)) = (component_json(item, &component), function.get("modifier"))
+    else {
+        return;
+    };
+    let mut stacks = container_items_from(&payload);
+    for (_, stack) in &mut stacks {
+        apply_modifier_document(stack, modifier, ctx, rng, res);
+    }
+    item.components
+        .insert(component, render_json_text(&container_items_json(&stacks)));
+}
+
+/// `TOGGLE_TOOLTIPS`: `toggles` maps a component id to whether it may show in the
+/// tooltip. The stack's `minecraft:tooltip_display` keeps its `hide_tooltip`
+/// flag and gains or loses the named components in `hidden_components`.
+fn toggle_tooltips(item: &mut LootItem, function: &J) {
+    const COMPONENT: &str = "minecraft:tooltip_display";
+    let existing = component_json(item, COMPONENT);
+    let mut hidden: Vec<J> = existing
+        .as_ref()
+        .and_then(|value| jarr(value, "hidden_components").cloned())
+        .unwrap_or_default();
+    let hide_tooltip = existing
+        .as_ref()
+        .is_some_and(|value| jbool(value, "hide_tooltip", false));
+    if let Some(J::Obj(toggles)) = function.get("toggles") {
+        for (id, show) in toggles {
+            let show = json_true(show);
+            hidden.retain(|held| !(show && held.str() == id.as_str()));
+            if !show && !hidden.iter().any(|held| held.str() == id.as_str()) {
+                hidden.push(J::Str(loot_id(id)));
+            }
+        }
+    }
+    let mut fields = vec![("hidden_components".to_string(), J::Arr(hidden))];
+    if hide_tooltip {
+        fields.push(("hide_tooltip".to_string(), J::Num(1.0)));
+    }
+    item.components
+        .insert(COMPONENT.to_string(), render_json_text(&J::Obj(fields)));
+}
+
+/// `SetFireworksFunction`: `flight_duration` (a number provider) and
+/// `explosions`; a side the function leaves out keeps the stack's current value,
+/// which is `SetFireworksFunction`'s `Optional.orElse(existing)`.
+fn set_fireworks(item: &mut LootItem, function: &J, rng: &mut Lcg) {
+    const COMPONENT: &str = "minecraft:fireworks";
+    let existing = component_json(item, COMPONENT);
+    let flight = match function.get("flight_duration") {
+        Some(provider) => number_i32(Some(provider), rng, 0),
+        None => existing
+            .as_ref()
+            .map(|value| jint(value, "flight_duration", 0))
+            .unwrap_or(0),
+    };
+    let explosions = match function.get("explosions") {
+        Some(value) => value.clone(),
+        None => existing
+            .as_ref()
+            .and_then(|value| value.get("explosions"))
+            .cloned()
+            .unwrap_or_else(|| J::Arr(Vec::new())),
+    };
+    let fields = vec![
+        ("flight_duration".to_string(), J::Num(f64::from(flight))),
+        ("explosions".to_string(), explosions),
+    ];
+    item.components
+        .insert(COMPONENT.to_string(), render_json_text(&J::Obj(fields)));
+}
+
+/// `SetFireworkExplosionFunction`: each of `shape`, `colors`, `fade_colors`,
+/// `trail` and `twinkle` is optional, and a missing side keeps the stack's
+/// current `minecraft:firework_explosion` value.
+fn set_firework_explosion(item: &mut LootItem, function: &J) {
+    const COMPONENT: &str = "minecraft:firework_explosion";
+    let existing = component_json(item, COMPONENT);
+    let mut fields: Vec<(String, J)> = Vec::new();
+    for (key, default) in [
+        ("shape", J::Str("small_ball".to_string())),
+        ("colors", J::Arr(Vec::new())),
+        ("fade_colors", J::Arr(Vec::new())),
+        ("trail", J::Num(0.0)),
+        ("twinkle", J::Num(0.0)),
+    ] {
+        let value = function
+            .get(key)
+            .or_else(|| existing.as_ref().and_then(|held| held.get(key)))
+            .cloned()
+            .unwrap_or(default);
+        fields.push((key.to_string(), value));
+    }
+    item.components
+        .insert(COMPONENT.to_string(), render_json_text(&J::Obj(fields)));
+}
+
+/// The layer list of a `set_banner_pattern` `patterns` value. Vanilla's field is
+/// a `BannerPatternLayers`, whose only member is the layer list, so the codec
+/// spelling is `{layers:[…]}`; a pack that writes the bare list is accepted too
+/// because that is what the 1.21.1 codec's `ListCodec` body amounts to.
+fn banner_layers(value: Option<&J>) -> Vec<J> {
+    let Some(value) = value else {
+        return Vec::new();
+    };
+    match value {
+        J::Arr(list) => list.clone(),
+        J::Obj(_) => jarr(value, "layers").cloned().unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// `SetBannerPatternFunction`: `patterns` replaces the stack's
+/// `minecraft:banner_patterns` layer list, or, with `append:true`, extends it.
+fn set_banner_pattern(item: &mut LootItem, function: &J) {
+    const COMPONENT: &str = "minecraft:banner_patterns";
+    let layers = banner_layers(function.get("patterns"));
+    let merged = if jbool(function, "append", false) {
+        let mut held = component_json(item, COMPONENT)
+            .map(|value| banner_layers(Some(&value)))
+            .unwrap_or_default();
+        held.extend(layers);
+        held
+    } else {
+        layers
+    };
+    let payload = J::Obj(vec![("layers".to_string(), J::Arr(merged))]);
+    item.components
+        .insert(COMPONENT.to_string(), render_json_text(&payload));
+}
+
+/// `SetBookCoverFunction`: it rewrites `title`, `author` and `generation` on a
+/// `minecraft:written_book_content` the stack already carries, and is a no-op on
+/// a stack without one (`WrittenBookContent` is never created from nothing).
+fn set_book_cover(item: &mut LootItem, function: &J) {
+    const COMPONENT: &str = "minecraft:written_book_content";
+    let Some(existing) = component_json(item, COMPONENT) else {
+        return;
+    };
+    let J::Obj(mut fields) = existing else {
+        return;
+    };
+    for key in ["title", "author", "generation"] {
+        let Some(value) = function.get(key) else {
+            continue;
+        };
+        match fields.iter_mut().find(|(held, _)| held == key) {
+            Some((_, slot)) => *slot = value.clone(),
+            None => fields.push((key.to_string(), value.clone())),
+        }
+    }
+    item.components
+        .insert(COMPONENT.to_string(), render_json_text(&J::Obj(fields)));
+}
+
+/// `SetWritableBookPagesFunction` / `SetWrittenBookPagesFunction`. The writable
+/// form replaces `minecraft:writable_book_content`'s `pages`; the written form
+/// rewrites `pages` inside the existing `minecraft:written_book_content` and
+/// keeps its title, author, generation and resolved flag.
+fn set_book_pages(item: &mut LootItem, function: &J, writable: bool) {
+    let pages = jarr(function, "pages").cloned().unwrap_or_default();
+    if writable {
+        const COMPONENT: &str = "minecraft:writable_book_content";
+        let existing = component_json(item, COMPONENT)
+            .and_then(|value| jarr(&value, "pages").cloned())
+            .unwrap_or_default();
+        let merged = list_operation(function, existing, pages);
+        let payload = J::Obj(vec![("pages".to_string(), J::Arr(merged))]);
+        item.components
+            .insert(COMPONENT.to_string(), render_json_text(&payload));
+        return;
+    }
+    const COMPONENT: &str = "minecraft:written_book_content";
+    let Some(existing) = component_json(item, COMPONENT) else {
+        return;
+    };
+    let J::Obj(mut fields) = existing else {
+        return;
+    };
+    let held = fields
+        .iter()
+        .find(|(key, _)| key == "pages")
+        .and_then(|(_, value)| value.as_arr().cloned())
+        .unwrap_or_default();
+    let merged = list_operation(function, held, pages);
+    match fields.iter_mut().find(|(key, _)| key == "pages") {
+        Some((_, slot)) => *slot = J::Arr(merged),
+        None => fields.push(("pages".to_string(), J::Arr(merged))),
+    }
+    item.components
+        .insert(COMPONENT.to_string(), render_json_text(&J::Obj(fields)));
 }
 
 /// Normalize a resource id the way the loot JSON codec does: a bare path is
@@ -2181,11 +3209,100 @@ fn apply_functions(
         return;
     };
     for function in list {
-        if !conditions_pass(function.get("conditions"), ctx, rng, res) {
-            continue;
-        }
-        apply_one_function(item, function, ctx, rng, res);
+        apply_gated_function(item, function, ctx, rng, res);
     }
+}
+
+/// One function behind its own `conditions` gate. Every path that applies a
+/// function document — a pool's `functions` array, `sequence`, `filtered`,
+/// `reference`, `/item modify` — goes through here, so a `conditions` list can
+/// never be honored by one caller and skipped by another.
+fn apply_gated_function(
+    item: &mut LootItem,
+    function: &J,
+    ctx: &LootContext,
+    rng: &mut Lcg,
+    res: &LootResolvers<'_>,
+) {
+    if !conditions_pass(function.get("conditions"), ctx, rng, res) {
+        return;
+    }
+    apply_one_function(item, function, ctx, rng, res);
+}
+
+/// `LootItemFunctions.ROOT_CODEC`: a single function object, or the list form
+/// that `SequenceFunction`'s codec alternative turns into one sequence. Every
+/// document-shaped entry point (`/item modify`, `filtered.modifier`,
+/// `reference`, a `sequence` member) accepts both spellings because vanilla's
+/// own codec does.
+fn apply_modifier_document(
+    item: &mut LootItem,
+    document: &J,
+    ctx: &LootContext,
+    rng: &mut Lcg,
+    res: &LootResolvers<'_>,
+) {
+    match document {
+        J::Obj(_) => apply_gated_function(item, document, ctx, rng, res),
+        J::Arr(list) => {
+            for function in list {
+                apply_gated_function(item, function, ctx, rng, res);
+            }
+        }
+        _ => remember_unregistered_loot_type("item_modifier:<not a function document>"),
+    }
+}
+
+/// Apply one `data/<ns>/item_modifier/*.json` body to `item`. Returns `false`
+/// when the body is not JSON at all, so `/item modify` can refuse the id
+/// instead of silently leaving the stack untouched.
+#[cfg_attr(not(test), allow(dead_code))] // /item modify's follow-up entry point
+pub(crate) fn apply_item_modifier_json(
+    body: &str,
+    item: &mut LootItem,
+    ctx: &LootContext,
+    rng: &mut Lcg,
+    res: &LootResolvers<'_>,
+) -> bool {
+    let Some(document) = jparse(body.as_bytes()) else {
+        return false;
+    };
+    apply_modifier_document(item, &document, ctx, rng, res);
+    true
+}
+
+/// Apply the item modifier `id` names. `None` means no enabled pack defines it,
+/// which is the one case `/item modify` reports as an unknown modifier; a
+/// modifier that exists but does not parse applies nothing and answers
+/// `Some(false)`.
+#[cfg_attr(not(test), allow(dead_code))] // /item modify's follow-up entry point
+pub(crate) fn apply_item_modifier(
+    id: &str,
+    item: &mut LootItem,
+    ctx: &LootContext,
+    rng: &mut Lcg,
+    res: &LootResolvers<'_>,
+) -> Option<bool> {
+    let body = item_modifier_body(id)?;
+    Some(apply_item_modifier_json(&body, item, ctx, rng, res))
+}
+
+/// `FunctionReference`: the body of the item modifier `name` names, one level
+/// into a `reference`, behind the shared cycle guard.
+fn apply_referenced_modifier(
+    name: &str,
+    item: &mut LootItem,
+    ctx: &LootContext,
+    rng: &mut Lcg,
+    res: &LootResolvers<'_>,
+) {
+    let key = loot_id(name);
+    let _ = with_reference_frame(format!("item_modifier:{key}"), || {
+        match item_modifier_body(&key).and_then(|body| jparse(body.as_bytes())) {
+            Some(document) => apply_modifier_document(item, &document, ctx, rng, res),
+            None => remember_unregistered_loot_type(&format!("item_modifier:{key}")),
+        }
+    });
 }
 
 /// Composite entries use `children`; pools use `entries`.
@@ -3777,5 +4894,368 @@ mod loot_wire_component_tests {
         let mut rng = Lcg::new(3);
         let items = evaluate_loot_table(&excluded, &ctx, &mut rng, &builtin_loot_resolvers());
         assert!(items[0].components.is_empty());
+    }
+}
+
+/// The single-owner contract: every 1.21.1 `LootItemConditions` type and every
+/// `LootItemFunctions` type is answered here, and the two composite families
+/// (`sequence`/`reference`/`filtered`) resolve through the same registries the
+/// datapack loader publishes.
+#[cfg(test)]
+mod loot_unification_tests {
+    use super::*;
+
+    fn resolvers() -> LootResolvers<'static> {
+        builtin_loot_resolvers()
+    }
+
+    fn apply(body: &str, item: &mut LootItem, ctx: &LootContext) {
+        let res = resolvers();
+        let mut rng = Lcg::new(3);
+        assert!(
+            apply_item_modifier_json(body, item, ctx, &mut rng, &res),
+            "the modifier document parses: {body}"
+        );
+    }
+
+    fn holds(body: &str, ctx: &LootContext) -> bool {
+        let condition = jparse(body.as_bytes()).expect("condition parses");
+        let res = resolvers();
+        let mut rng = Lcg::new(9);
+        condition_holds(&condition, ctx, &mut rng, &res)
+    }
+
+    /// One minimal document per `LootItemConditions` member, spelled exactly as
+    /// the 1.21.1 registry names it (`eve.<clinit>`).
+    fn vanilla_condition_documents() -> Vec<(&'static str, String)> {
+        vec![
+            (
+                "inverted",
+                r#"{"condition":"minecraft:inverted","term":{"condition":"minecraft:random_chance","chance":0.0}}"#.to_string(),
+            ),
+            ("any_of", r#"{"condition":"minecraft:any_of","terms":[]}"#.to_string()),
+            ("all_of", r#"{"condition":"minecraft:all_of","terms":[]}"#.to_string()),
+            (
+                "random_chance",
+                r#"{"condition":"minecraft:random_chance","chance":0.0}"#.to_string(),
+            ),
+            (
+                "random_chance_with_enchanted_bonus",
+                r#"{"condition":"minecraft:random_chance_with_enchanted_bonus","enchantment":"minecraft:looting","unenchanted_chance":0.0,"enchanted_chance":{"type":"minecraft:linear","base":0.1,"per_level_above_first":0.1}}"#.to_string(),
+            ),
+            (
+                "entity_properties",
+                r#"{"condition":"minecraft:entity_properties","entity":"this","predicate":{}}"#.to_string(),
+            ),
+            ("killed_by_player", r#"{"condition":"minecraft:killed_by_player"}"#.to_string()),
+            (
+                "entity_scores",
+                r#"{"condition":"minecraft:entity_scores","entity":"this","scores":{"points":{"min":1}}}"#.to_string(),
+            ),
+            (
+                "block_state_property",
+                r#"{"condition":"minecraft:block_state_property","block":"minecraft:oak_log"}"#.to_string(),
+            ),
+            (
+                "match_tool",
+                r#"{"condition":"minecraft:match_tool","predicate":{}}"#.to_string(),
+            ),
+            (
+                "table_bonus",
+                r#"{"condition":"minecraft:table_bonus","enchantment":"minecraft:looting","chances":[0.0]}"#.to_string(),
+            ),
+            (
+                "survives_explosion",
+                r#"{"condition":"minecraft:survives_explosion"}"#.to_string(),
+            ),
+            (
+                "damage_source_properties",
+                r#"{"condition":"minecraft:damage_source_properties","predicate":{}}"#.to_string(),
+            ),
+            (
+                "location_check",
+                r#"{"condition":"minecraft:location_check","predicate":{}}"#.to_string(),
+            ),
+            ("weather_check", r#"{"condition":"minecraft:weather_check"}"#.to_string()),
+            (
+                "reference",
+                r#"{"condition":"minecraft:reference","name":"a9f:absent_predicate"}"#.to_string(),
+            ),
+            (
+                "time_check",
+                r#"{"condition":"minecraft:time_check","value":0}"#.to_string(),
+            ),
+            (
+                "value_check",
+                r#"{"condition":"minecraft:value_check","value":0,"range":0}"#.to_string(),
+            ),
+            (
+                "enchantment_active_check",
+                r#"{"condition":"minecraft:enchantment_active_check","active":true}"#.to_string(),
+            ),
+        ]
+    }
+
+    /// All 19 types are owned by this evaluator: none of them falls through to
+    /// the unregistered-type record, and a genuinely unknown id still does.
+    #[test]
+    fn all_nineteen_vanilla_condition_types_are_owned_here() {
+        let _guard = crate::world_guard();
+        let documents = vanilla_condition_documents();
+        assert_eq!(documents.len(), 19, "every LootItemConditions member is listed");
+        let ctx = LootContext::default();
+        for (id, body) in documents {
+            let _ = holds(&body, &ctx);
+            assert!(
+                !unregistered_custom_loot_types().contains(&format!("minecraft:{id}")),
+                "`{id}` must be dispatched, not recorded as an unknown type"
+            );
+            assert!(
+                !unregistered_custom_loot_types().contains(&id.to_string()),
+                "`{id}` must be dispatched, not recorded as an unknown type"
+            );
+        }
+        // The same channel still reports a type nothing answers, so the
+        // assertions above are not vacuous.
+        let _ = holds(r#"{"condition":"mymod:absent_condition"}"#, &ctx);
+        assert!(unregistered_custom_loot_types().contains(&"mymod:absent_condition".to_string()));
+    }
+
+    /// `minecraft:reference` resolves another `data/<ns>/predicate/*.json`
+    /// through the registry the datapack loader publishes.
+    #[test]
+    fn a_condition_reference_resolves_the_published_predicate() {
+        let _guard = crate::world_guard();
+        predicate_bodies()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                "a9f:raining_or_not".to_string(),
+                r#"{"condition":"minecraft:weather_check"}"#.to_string(),
+            );
+        let referenced = holds(
+            r#"{"condition":"minecraft:reference","name":"a9f:raining_or_not"}"#,
+            &LootContext::default(),
+        );
+        predicate_bodies()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove("a9f:raining_or_not");
+        assert!(referenced, "a nameless weather_check holds vacuously");
+    }
+
+    /// A `reference` cycle fails closed and is recorded instead of recursing.
+    #[test]
+    fn a_condition_reference_cycle_is_recorded() {
+        let _guard = crate::world_guard();
+        {
+            let mut bodies = predicate_bodies().lock().unwrap_or_else(|e| e.into_inner());
+            bodies.insert(
+                "a9f:cycle_a".to_string(),
+                r#"{"condition":"minecraft:reference","name":"a9f:cycle_b"}"#.to_string(),
+            );
+            bodies.insert(
+                "a9f:cycle_b".to_string(),
+                r#"{"condition":"minecraft:reference","name":"a9f:cycle_a"}"#.to_string(),
+            );
+        }
+        let verdict = holds(
+            r#"{"condition":"minecraft:reference","name":"a9f:cycle_a"}"#,
+            &LootContext::default(),
+        );
+        let cycles = loot_reference_cycles();
+        {
+            let mut bodies = predicate_bodies().lock().unwrap_or_else(|e| e.into_inner());
+            bodies.remove("a9f:cycle_a");
+            bodies.remove("a9f:cycle_b");
+        }
+        assert!(!verdict, "a cycle is not a satisfied predicate");
+        assert!(
+            cycles.iter().any(|id| id == "predicate:a9f:cycle_a"),
+            "the cycle is recorded: {cycles:?}"
+        );
+    }
+
+    /// `sequence` applies its members in document order through the same gate
+    /// every other function path uses.
+    #[test]
+    fn sequence_applies_its_members_in_order() {
+        let mut item = LootItem::new("minecraft:diamond");
+        apply(
+            r#"{"function":"sequence","functions":[{"function":"set_count","count":4},{"function":"set_item","item":"minecraft:stone"}]}"#,
+            &mut item,
+            &LootContext::default(),
+        );
+        assert_eq!(item.item, "minecraft:stone", "the later `set_item` wins");
+        assert_eq!(item.count, 4, "the earlier `set_count` survives the type swap");
+    }
+
+    /// `filtered` gates its `modifier` on `item_filter`, which is the only reason
+    /// the composite exists.
+    #[test]
+    fn filtered_gates_its_modifier_on_the_item_filter() {
+        let body = r#"{"function":"filtered","item_filter":{"items":["minecraft:diamond"]},"modifier":{"function":"set_count","count":7}}"#;
+        let mut diamond = LootItem::new("minecraft:diamond");
+        apply(body, &mut diamond, &LootContext::default());
+        assert_eq!(diamond.count, 7);
+        let mut emerald = LootItem::new("minecraft:emerald");
+        apply(body, &mut emerald, &LootContext::default());
+        assert_eq!(emerald.count, 1, "the filter rejected the emerald");
+    }
+
+    /// A `reference` applies another `data/<ns>/item_modifier/*.json` body, and
+    /// a cycle between two of them is recorded rather than recursing.
+    #[test]
+    fn an_item_modifier_reference_resolves_and_guards_cycles() {
+        let _guard = crate::world_guard();
+        note_item_modifier_body(
+            "a9f:precious",
+            r#"{"function":"set_name","name":{"text":"Precious"}}"#,
+        );
+        note_item_modifier_body(
+            "a9f:modifier_loop_a",
+            r#"{"function":"reference","name":"a9f:modifier_loop_b"}"#,
+        );
+        note_item_modifier_body(
+            "a9f:modifier_loop_b",
+            r#"{"function":"reference","name":"a9f:modifier_loop_a"}"#,
+        );
+        let mut item = LootItem::new("minecraft:diamond");
+        apply(
+            r#"{"function":"reference","name":"a9f:precious"}"#,
+            &mut item,
+            &LootContext::default(),
+        );
+        assert_eq!(
+            item.components.get("minecraft:custom_name").map(String::as_str),
+            Some(r#"{"text":"Precious"}"#)
+        );
+        let mut looped = LootItem::new("minecraft:emerald");
+        apply(
+            r#"{"function":"reference","name":"a9f:modifier_loop_a"}"#,
+            &mut looped,
+            &LootContext::default(),
+        );
+        let cycles = loot_reference_cycles();
+        assert!(
+            cycles.iter().any(|id| id == "item_modifier:a9f:modifier_loop_a"),
+            "the cycle is recorded: {cycles:?}"
+        );
+        assert!(looped.components.is_empty(), "a cycle writes nothing");
+    }
+
+    /// Each modifier writes the component the 1.21.1 style spells for it; a
+    /// wrong component id here is a stack a client silently drops.
+    #[test]
+    fn the_modifier_components_match_the_vanilla_component_ids() {
+        let ctx = LootContext::default();
+        let mut item = LootItem::new("minecraft:diamond_sword");
+        apply(
+            r#"{"function":"set_lore","lore":[{"text":"first"}]}"#,
+            &mut item,
+            &ctx,
+        );
+        assert_eq!(
+            item.components.get("minecraft:lore").map(String::as_str),
+            Some(r#"[{"text":"first"}]"#)
+        );
+        apply(
+            r#"{"function":"set_custom_data","tag":{"a":1}}"#,
+            &mut item,
+            &ctx,
+        );
+        assert_eq!(
+            item.components.get("minecraft:custom_data").map(String::as_str),
+            Some(r#"{"a":1}"#)
+        );
+        apply(
+            r#"{"function":"set_custom_model_data","value":42}"#,
+            &mut item,
+            &ctx,
+        );
+        assert_eq!(
+            item
+                .components
+                .get("minecraft:custom_model_data")
+                .map(String::as_str),
+            Some("42")
+        );
+        apply(
+            r#"{"function":"set_attributes","modifiers":[{"id":"minecraft:base_attack_damage","attribute":"minecraft:attack_damage","operation":"add_value","amount":3.0,"slot":"mainhand"}]}"#,
+            &mut item,
+            &ctx,
+        );
+        let attributes = item
+            .components
+            .get("minecraft:attribute_modifiers")
+            .cloned()
+            .expect("set_attributes writes the modifier list");
+        assert!(
+            attributes.contains("minecraft:base_attack_damage"),
+            "{attributes}"
+        );
+        apply(
+            r#"{"function":"toggle_tooltips","toggles":{"minecraft:enchantments":false}}"#,
+            &mut item,
+            &ctx,
+        );
+        let tooltip = item
+            .components
+            .get("minecraft:tooltip_display")
+            .cloned()
+            .expect("toggle_tooltips writes the display component");
+        assert!(tooltip.contains("minecraft:enchantments"), "{tooltip}");
+        apply(
+            r#"{"function":"set_item","item":"minecraft:stone"}"#,
+            &mut item,
+            &ctx,
+        );
+        assert_eq!(item.item, "minecraft:stone");
+    }
+
+    /// A stack already carrying components, a per-slot container and a merge
+    /// mode all have to survive `modify_contents`/`set_contents`.
+    #[test]
+    fn container_functions_round_trip_the_slot_list() {
+        let ctx = LootContext::default();
+        let mut item = LootItem::new("minecraft:shulker_box");
+        apply(
+            r#"{"function":"set_contents","entries":[{"type":"minecraft:item","name":"minecraft:diamond","functions":[{"function":"set_count","count":2}]}]}"#,
+            &mut item,
+            &ctx,
+        );
+        let container = item
+            .components
+            .get("minecraft:container")
+            .cloned()
+            .expect("set_contents writes minecraft:container");
+        assert!(container.contains("minecraft:diamond"), "{container}");
+        assert!(container.contains("\"count\":2"), "{container}");
+        apply(
+            r#"{"function":"modify_contents","component":"minecraft:container","modifier":{"function":"set_count","count":5}}"#,
+            &mut item,
+            &ctx,
+        );
+        let modified = item
+            .components
+            .get("minecraft:container")
+            .cloned()
+            .expect("modify_contents rewrites the same component");
+        assert!(modified.contains("\"count\":5"), "{modified}");
+        assert!(modified.contains("\"slot\":0"), "{modified}");
+    }
+
+    /// An unknown function id reaches the same observable record an unknown
+    /// condition id does, instead of the retired `_ => {}`.
+    #[test]
+    fn an_unknown_function_id_is_recorded() {
+        let _guard = crate::world_guard();
+        let mut item = LootItem::new("minecraft:emerald");
+        apply(
+            r#"{"function":"mymod:absent_function"}"#,
+            &mut item,
+            &LootContext::default(),
+        );
+        assert!(unregistered_custom_loot_types().contains(&"mymod:absent_function".to_string()));
     }
 }

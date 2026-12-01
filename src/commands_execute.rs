@@ -19,96 +19,167 @@ fn cmd_dim(ctx: &CmdCtx) -> DimId {
         .unwrap_or(DimId::Overworld)
 }
 
-// datapack predicate eval — subset: random_chance, inverted, any_of/all_of
-// (alternative), time_check, weather_check, entity_properties(type only),
-// location_check(block only); top-level array = all_of. Unknown -> false.
-fn pred_eval(body: &str, source: &ExecuteSource, depth: usize) -> bool {
-    let ctx = &source.ctx;
-    if depth > 8 {
+// datapack `predicate/*.json` evaluation. The evaluator is
+// `crate::chest_loot::condition_holds` — one owner for the whole 1.21.1
+// `LootItemConditions` registry — and this module only projects an
+// `/execute` source into the loot context vanilla seeds for it.
+/// One datapack `predicate/*.json` document, evaluated by the single loot
+/// condition owner in [`crate::chest_loot`].
+///
+/// Vanilla's `execute if predicate` seeds exactly two loot params — see
+/// `ExecuteCommand.lambda$static$..(CommandSourceStack, Holder<LootItemCondition>)`:
+/// `new LootParams.Builder(source.getLevel())
+///      .withParameter(LootContextParams.ORIGIN, source.getPosition())
+///      .withOptionalParameter(LootContextParams.THIS_ENTITY, source.getEntity())
+///      .create(LootContextParamSets.COMMAND)` — so a condition needing any other
+/// param (`TOOL`, `BLOCK_STATE`, `EXPLOSION_RADIUS`, the damage-source params,
+/// `ENCHANTMENT_ACTIVE`) fails closed here exactly as it does in vanilla.
+/// Everything the level supplies — `location_check` blocks and biomes,
+/// `time_check`, `weather_check` — is read from the live world.
+fn pred_eval(body: &str, source: &ExecuteSource) -> bool {
+    let Some(condition) = crate::chest_loot::jparse(body.as_bytes()) else {
         return false;
+    };
+    let ctx = execute_loot_context(&condition, source);
+    let resolvers = crate::chest_loot::builtin_loot_resolvers();
+    // `new LootContext.Builder(params).create(Optional.empty())` leaves the
+    // random source unseeded, so each evaluation draws fresh. The retired private
+    // evaluator instead hashed the source position and the tick into a pseudo
+    // probability, which made `random_chance` depend on where the command ran.
+    let mut rng = crate::generation_math::Lcg::new(world_rng::next_u64());
+    crate::chest_loot::condition_holds(&condition, &ctx, &mut rng, &resolvers)
+}
+
+/// The loot context `/execute if predicate` evaluates against:
+/// `LootContextParamSets.COMMAND`'s `ORIGIN` + `THIS_ENTITY` on top of the level
+/// facts the same `LootContext` reaches through `getLevel()`.
+fn execute_loot_context(
+    condition: &crate::chest_loot::J,
+    source: &ExecuteSource,
+) -> crate::chest_loot::LootContext {
+    let mut ctx = crate::chest_loot::LootContext::default();
+    let [x, y, z] = source.position();
+    let (bx, by, bz) = execute_block_pos([x, y, z]);
+    let dim = source.dimension;
+    ctx.world_time = Some(WORLD_TIME.load(Ordering::Relaxed) as i64);
+    ctx.raining = Some(RAINING.load(Ordering::Relaxed) > 0);
+    ctx.thundering = Some(THUNDERING.load(Ordering::Relaxed) > 0);
+    // `location_check.predicate.biomes` reads the biome at `ORIGIN`; the world
+    // keeps biomes on the 4x4x4 quart grid, the same cell `/fillbiome` writes.
+    ctx.biome = effective_biome_name(dim, bx >> 2, by >> 2, bz >> 2);
+    // `LocationCheck` reads `level.getBlockState(ORIGIN.offset(offsetX, offsetY,
+    // offsetZ))`, so resolve exactly the offsets the document names plus the
+    // origin itself.
+    let mut offsets = std::collections::BTreeSet::new();
+    offsets.insert((0, 0, 0));
+    collect_location_offsets(condition, &mut offsets);
+    for (ox, oy, oz) in offsets {
+        if let Some(block) = execute_location_block(dim, bx + ox, by + oy, bz + oz) {
+            ctx.location_blocks.insert((ox, oy, oz), block);
+        }
     }
-    let b = body.trim();
-    if b.starts_with('[') {
-        if let Some(inner) = b.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
-            return jobjects(inner)
+    let Some(entity) = source.entity.as_ref() else {
+        return ctx;
+    };
+    // `THIS_ENTITY`.
+    ctx.this_entity_type = Some(entity.kind().to_string());
+    ctx.entity_scores
+        .insert("this".to_string(), execute_scores_of(&entity.score_holder()));
+    match entity {
+        // `Player.isBaby()` is always false; the execute source's player
+        // projection carries no `remainingFireTicks`, so that one flag stays
+        // unprovable and a predicate naming it fails closed with a trace.
+        ExecuteEntity::Player(_) => ctx.unproven_entity_flags.push("is_on_fire".to_string()),
+        ExecuteEntity::Mob(mob) => {
+            ctx.this_on_fire =
+                *mob.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()) > 0;
+            ctx.this_is_baby = is_baby(mob.eid);
+        }
+        // Drops, projectiles and the other tracked non-living entities carry
+        // neither fact.
+        ExecuteEntity::Other { .. } => {
+            ctx.unproven_entity_flags.push("is_on_fire".to_string());
+            ctx.unproven_entity_flags.push("is_baby".to_string());
+        }
+    }
+    ctx
+}
+
+/// Bound on the block offsets one predicate may probe. `LocationCheck` offsets
+/// are tiny in practice, and a document naming thousands of them is a pack bug
+/// rather than a reason to fence a level read per offset.
+const MAX_LOCATION_OFFSETS: usize = 64;
+
+/// Every `(offsetX, offsetY, offsetZ)` triple a predicate document names.
+///
+/// Deliberately structural: it reads those three keys wherever they appear
+/// instead of re-dispatching on condition ids, so what a condition *means* stays
+/// in the one evaluator while what it needs from the world is one level up.
+fn collect_location_offsets(
+    value: &crate::chest_loot::J,
+    out: &mut std::collections::BTreeSet<(i32, i32, i32)>,
+) {
+    use crate::chest_loot::J;
+    if out.len() >= MAX_LOCATION_OFFSETS {
+        return;
+    }
+    match value {
+        J::Obj(fields) => {
+            let offset = |key: &str| {
+                fields
+                    .iter()
+                    .find(|(name, _)| name == key)
+                    .map_or(0.0, |(_, held)| held.num()) as i32
+            };
+            if fields
                 .iter()
-                .all(|o| pred_eval(o, source, depth + 1));
-        }
-        return false;
-    }
-    let cond = jstr(b, "condition")
-        .unwrap_or("")
-        .trim_start_matches("minecraft:");
-    match cond {
-        "inverted" => jblock(b, "term")
-            .map(|t| !pred_eval(t, source, depth + 1))
-            .unwrap_or(false),
-        "any_of" | "alternative" => jarray(b, "terms")
-            .map(|a| jobjects(a).iter().any(|o| pred_eval(o, source, depth + 1)))
-            .unwrap_or(false),
-        "all_of" => jarray(b, "terms")
-            .map(|a| jobjects(a).iter().all(|o| pred_eval(o, source, depth + 1)))
-            .unwrap_or(false),
-        "random_chance" => {
-            let c = jnum(b, "chance")
-                .map(|n| n as f64 / 100.0)
-                .or_else(|| jstr(b, "chance").and_then(|x| x.parse::<f64>().ok()))
-                .unwrap_or(0.0);
-            let h = ctx.x.to_bits().wrapping_mul(2862933555777941757)
-                ^ ctx.z.to_bits().wrapping_mul(3202034522624059733)
-                ^ TICK.load(Ordering::Relaxed);
-            (h % 10000) as f64 / 10000.0 < c
-        }
-        "time_check" => {
-            let period = jnum(b, "period").filter(|p| *p > 0).unwrap_or(24000) as u64;
-            let t = WORLD_TIME.load(Ordering::Relaxed) % period;
-            match jblock(b, "value") {
-                Some(v) => {
-                    let lo = jnum(v, "min").unwrap_or(i64::MIN);
-                    let hi = jnum(v, "max").unwrap_or(i64::MAX);
-                    t as i64 >= lo && t as i64 <= hi
-                }
-                None => jnum(b, "value").map(|v| t as i64 == v).unwrap_or(false),
+                .any(|(name, _)| matches!(name.as_str(), "offsetX" | "offsetY" | "offsetZ"))
+            {
+                out.insert((offset("offsetX"), offset("offsetY"), offset("offsetZ")));
+            }
+            for (_, held) in fields {
+                collect_location_offsets(held, out);
             }
         }
-        "weather_check" => {
-            let want_rain = jstr(b, "raining").map(|v| v == "true");
-            want_rain
-                .map(|w| (RAINING.load(Ordering::Relaxed) > 0) == w)
-                .unwrap_or(true)
+        J::Arr(items) => {
+            for item in items {
+                collect_location_offsets(item, out);
+            }
         }
-        "entity_properties" => match jblock(b, "predicate").and_then(|p| jstr(p, "type")) {
-            Some(t) => source.entity.as_ref().is_some_and(|entity| {
-                t.trim_start_matches("minecraft:") == entity.kind().trim_start_matches("minecraft:")
-            }),
-            None => source.entity.is_some(),
-        },
-        "location_check" => {
-            let (x, y, z) = execute_block_pos([ctx.x, ctx.y - 1.0, ctx.z]);
-            let st = block_at_dim(source.dimension, x, y, z);
-            jblock(b, "predicate")
-                .and_then(|p| jblock(p, "block"))
-                .map(|bb| {
-                    if let Some(arr) = jarray(bb, "blocks") {
-                        jstr_all(arr).iter().any(|n| block_pred_match(st, n))
-                    } else {
-                        jstr(bb, "blocks")
-                            .map(|n| block_pred_match(st, n))
-                            .unwrap_or(false)
-                    }
-                })
-                .unwrap_or(false)
-        }
-        _ => false,
+        _ => {}
     }
 }
-fn jstr_all(arr: &str) -> Vec<String> {
-    arr.split('"')
-        .skip(1)
-        .step_by(2)
-        .map(|x| x.to_string())
-        .collect()
+
+/// `LocationCheck`'s `BlockPredicate` input at one world position: the block id
+/// and the state properties the block registry reports for that state.
+fn execute_location_block(
+    dim: DimId,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Option<(String, std::collections::BTreeMap<String, String>)> {
+    let state = block_at_dim(dim, x, y, z);
+    let reg = breg()?;
+    Some((
+        reg.name_of(state).to_string(),
+        reg.properties_of(state)?.into_iter().collect(),
+    ))
 }
+
+/// `EntityHasScoreCondition`'s input: every objective the holder actually holds
+/// a score in. An objective it holds none in is absent from the map, which the
+/// evaluator reads as `Scoreboard.getPlayerScoreInfo` answering `null`.
+fn execute_scores_of(holder: &str) -> std::collections::BTreeMap<String, i32> {
+    let board = scoreboard().lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = std::collections::BTreeMap::new();
+    for (objective, scores) in &board.scores {
+        if let Some(score) = scores.get(holder) {
+            out.insert(objective.clone(), score.value);
+        }
+    }
+    out
+}
+
 const EXECUTE_DEPTH_LIMIT: u32 = 16;
 
 thread_local! {
@@ -871,7 +942,7 @@ fn execute_chunk_loaded(dim: DimId, x: i32, z: i32) -> bool {
 
 fn execute_predicate(id: &str, source: &ExecuteSource) -> Option<bool> {
     let body = predicates().lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned()?;
-    Some(pred_eval(&body, source, 0))
+    Some(pred_eval(&body, source))
 }
 
 /// `/execute if function`: Vanilla runs the function and accepts it when the
@@ -2756,10 +2827,14 @@ fn execute_data_result(path: &ExecuteNbtPath, data: &ExecTag) -> Result<i32, Str
     })
 }
 
-// datapack predicates: id -> raw json (parsed at eval — files are small)
+/// `data/<ns>/predicate/*.json` bodies keyed `ns:path`.
+///
+/// The registry belongs to the loot-condition owner (`chest_loot`), because
+/// `minecraft:reference` resolves a predicate id from the very evaluator that
+/// tests it; this accessor is only the datapack loader's handle on it, so both
+/// consumers read one map instead of two that can drift.
 fn predicates() -> &'static Mutex<HashMap<String, String>> {
-    static R: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-    R.get_or_init(|| Mutex::new(HashMap::new()))
+    crate::chest_loot::predicate_bodies()
 }
 
 fn block_tag_has(tag: &str, st: u32, depth: usize) -> bool {
@@ -3522,5 +3597,184 @@ mod execute_function_frame_tests {
         assert_eq!(failed, "Function a9f:greet could not be instantiated");
         assert_eq!(stored, "Stored 5 in a9f for holder");
         assert_eq!(score, Some(5));
+    }
+}
+
+/// `predicate/*.json` has one owner. These tests pin that `commands_execute`
+/// projects a source into the loot context and evaluates with
+/// `chest_loot::condition_holds`, rather than carrying a second table that can
+/// disagree with the loot tables about what a predicate means.
+#[cfg(test)]
+mod execute_predicate_owner_tests {
+    use super::*;
+
+    fn console() -> CmdCtx {
+        CmdCtx {
+            me: None,
+            x: 0.5,
+            y: 80.0,
+            z: 0.5,
+        }
+    }
+
+    fn console_source() -> ExecuteSource {
+        ExecuteSource::new(&console())
+    }
+
+    /// The level facts the same world state produces, assembled here so the
+    /// comparison target is `chest_loot` and not the adapter quoting itself.
+    fn world_context() -> crate::chest_loot::LootContext {
+        let mut ctx = crate::chest_loot::LootContext::default();
+        ctx.world_time = Some(WORLD_TIME.load(Ordering::Relaxed) as i64);
+        ctx.raining = Some(RAINING.load(Ordering::Relaxed) > 0);
+        ctx.thundering = Some(THUNDERING.load(Ordering::Relaxed) > 0);
+        ctx
+    }
+
+    fn chest_loot_verdict(body: &str) -> bool {
+        let condition = crate::chest_loot::jparse(body.as_bytes()).expect("predicate parses");
+        let resolvers = crate::chest_loot::builtin_loot_resolvers();
+        let mut rng = crate::generation_math::Lcg::new(7);
+        crate::chest_loot::condition_holds(&condition, &world_context(), &mut rng, &resolvers)
+    }
+
+    /// One document, two entry points, one verdict — including the condition
+    /// types the retired private table never had.
+    #[test]
+    fn one_predicate_json_gets_one_verdict_from_both_owners() {
+        let _world = crate::world_guard();
+        let source = console_source();
+        let day_time = WORLD_TIME.load(Ordering::Relaxed) as i64;
+        let raining = RAINING.load(Ordering::Relaxed) > 0;
+        let thundering = THUNDERING.load(Ordering::Relaxed) > 0;
+        let cases: Vec<(String, bool)> = vec![
+            (
+                r#"{"condition":"minecraft:inverted","term":{"condition":"minecraft:random_chance","chance":0.0}}"#.to_string(),
+                true,
+            ),
+            (
+                r#"{"condition":"minecraft:random_chance","chance":0.0}"#.to_string(),
+                false,
+            ),
+            (
+                r#"{"condition":"minecraft:any_of","terms":[]}"#.to_string(),
+                false,
+            ),
+            (
+                r#"{"condition":"minecraft:all_of","terms":[]}"#.to_string(),
+                true,
+            ),
+            (
+                format!(r#"{{"condition":"minecraft:weather_check","raining":{raining}}}"#),
+                true,
+            ),
+            (
+                format!(r#"{{"condition":"minecraft:weather_check","thundering":{thundering}}}"#),
+                true,
+            ),
+            (
+                format!(
+                    r#"{{"condition":"minecraft:time_check","value":{{"min":{day_time},"max":{day_time}}}}}"#
+                ),
+                true,
+            ),
+            // Previously absent from *both* evaluators.
+            (
+                r#"{"condition":"minecraft:enchantment_active_check","active":true}"#.to_string(),
+                false,
+            ),
+            (
+                r#"{"condition":"minecraft:value_check","value":3,"range":{"min":3,"max":3}}"#
+                    .to_string(),
+                true,
+            ),
+            // Needs a `BLOCK_STATE` param the COMMAND param set does not seed,
+            // which is exactly vanilla's answer for `execute if predicate`.
+            (
+                r#"{"condition":"minecraft:block_state_property","block":"minecraft:stone"}"#
+                    .to_string(),
+                false,
+            ),
+        ];
+        for (body, expected) in cases {
+            let loot = chest_loot_verdict(&body);
+            let execute = pred_eval(&body, &source);
+            assert_eq!(loot, execute, "the two owners disagree on `{body}`");
+            assert_eq!(loot, expected, "verdict for `{body}`");
+        }
+    }
+
+    /// An unknown condition id is recorded on the one observable channel instead
+    /// of the retired silent `_ => false`.
+    #[test]
+    fn an_unknown_condition_id_is_recorded_not_silently_false() {
+        let _world = crate::world_guard();
+        let source = console_source();
+        assert!(!pred_eval(
+            r#"{"condition":"mymod:not_installed"}"#,
+            &source
+        ));
+        assert!(
+            crate::chest_loot::unregistered_custom_loot_types()
+                .contains(&"mymod:not_installed".to_string()),
+            "the unknown type must be observable"
+        );
+    }
+
+    /// `execute if predicate <id>` resolves `<id>` from the same registry a loot
+    /// table's `reference` reads, because there is only one.
+    #[test]
+    fn execute_if_predicate_resolves_through_the_one_registry() {
+        let _world = crate::world_guard();
+        predicates()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                "a9f:always".to_string(),
+                r#"{"condition":"minecraft:inverted","term":{"condition":"minecraft:random_chance","chance":0.0}}"#
+                    .to_string(),
+            );
+        let reply = run_command_ctx(&console(), "/execute if predicate a9f:always", &mut None);
+        predicates()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove("a9f:always");
+        assert_eq!(reply, "Test passed");
+    }
+
+    /// A `reference` loop between two predicates fails closed and is recorded, so
+    /// a pack bug is visible instead of a silent `false`.
+    #[test]
+    fn a_predicate_reference_cycle_is_recorded() {
+        let _world = crate::world_guard();
+        {
+            let mut bodies = predicates().lock().unwrap_or_else(|e| e.into_inner());
+            bodies.insert(
+                "a9f:loop_a".to_string(),
+                r#"{"condition":"minecraft:reference","name":"a9f:loop_b"}"#.to_string(),
+            );
+            bodies.insert(
+                "a9f:loop_b".to_string(),
+                r#"{"condition":"minecraft:reference","name":"a9f:loop_a"}"#.to_string(),
+            );
+        }
+        let source = console_source();
+        let verdict = pred_eval(
+            r#"{"condition":"minecraft:reference","name":"a9f:loop_a"}"#,
+            &source,
+        );
+        let cycles = crate::chest_loot::loot_reference_cycles();
+        {
+            let mut bodies = predicates().lock().unwrap_or_else(|e| e.into_inner());
+            bodies.remove("a9f:loop_a");
+            bodies.remove("a9f:loop_b");
+        }
+        assert!(!verdict);
+        assert!(
+            cycles
+                .iter()
+                .any(|id| id == "predicate:a9f:loop_a" || id == "predicate:a9f:loop_b"),
+            "the cycle is recorded: {cycles:?}"
+        );
     }
 }
