@@ -46,6 +46,15 @@ graphics lanes need, so production Rust never carries a hand-written table:
                        renderers sample outside the model JSON pipeline (the entity
                        flame billboards read `FIRE_0`/`FIRE_1` directly), so nothing
                        else can resolve them
+  item_color_providers `ItemColors.createDefault()` registrations: which item ids take
+                       which `ItemColor` provider, the `tintIndex` the provider owns,
+                       the default colour it answers with no component (`leather`'s
+                       `0xFFA06540`, the water potion colour, `MapItemColor`'s
+                       default, the firework star fallback, `GrassColor`'s colormap
+                       default) and, for spawn eggs, the background/highlight pair
+                       that item's own `SpawnEggItem` construction carries. Vanilla's
+                       item tint is a registry, so the id list is content and never
+                       retyped by a consumer
 
 Two derivation tiers, both reproducible from pinned inputs:
 
@@ -73,6 +82,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -114,6 +124,17 @@ OBF = {
     "FireworkParticles$Starter": "gbx$e",
     "FireworkParticles$1": "gbx$1",
     "FireworkExplosion$Shape": "cxl$a",
+    "FireworkExplosion": "cxl",
+    "ItemColors": "fhu",
+    "DyedItemColor": "cxk",
+    "PotionContents": "cwu",
+    "MapItemColor": "cxs",
+    "SpawnEggItem": "cwa",
+    "GrassColor": "dcu",
+    "FoliageColor": "dcq",
+    "FastColor$ARGB32": "axy$b",
+    "GrassColorReloadListener": "grf",
+    "FoliageColorReloadListener": "gre",
 }
 
 DEFAULT_JAR = Path(os.environ.get(
@@ -1380,6 +1401,629 @@ def item_use_facts(bytecode, mappings):
     }
 
 
+# --- `ItemColors.createDefault()` ------------------------------------------
+#
+# Vanilla's item tint provider (`fhu` = `client.color.item.ItemColors`) is a
+# registry of `ItemColor` implementations looked up by item id, and
+# `createDefault(BlockColors)` (`fhu.a(fhq)`) is the one place that decides
+# *which* item uses *which* provider with *which* default colour. Both halves
+# are content: the provider algorithms are vanilla behaviour, but the id list,
+# the `tintIndex` gate and every default colour are literals in that method and
+# in the lambdas it bootstraps, so this tier reads them instead of retyping
+# them.
+#
+# A registration is `<invokedynamic #N:getColor>` followed by `anewarray` and
+# N `getstatic` operands (`Items.*` or `Blocks.*`), then `ItemColors.register`.
+# `Blocks.*` reaches `ItemColors.register` because `register` takes `ItemLike`
+# and maps a block through `Block.asItem()`, whose registry id is the block's
+# own name (`Items.<field> = register(Blocks.<field>)` in `Items.<clinit>`).
+
+# The kind vocabulary the artifact and the Rust consumer share. A provider that
+# does not match one of these markers fails the extraction instead of being
+# written under a guess: the consumer switches on this name.
+ITEM_COLOR_MARKERS = (
+    ("dyed", "DyedItemColor"),
+    ("potion", "PotionContents"),
+    ("map", "MapItemColor"),
+    ("firework", "FireworkExplosion"),
+    ("spawn_egg", "SpawnEggItem"),
+    ("block_tint", "BlockColors"),
+    ("grass", "GrassColor"),
+    ("foliage", "FoliageColor"),
+)
+
+ITEM_COLOR_MARKER_NOTES = {
+    "dyed": "DyedItemColor.getOrDefault(stack, <default>) at tintIndex 0",
+    "wolf_armor": "DyedItemColor.getOrDefault(stack, <default>) at tintIndex 1",
+    "potion": "PotionContents.getColor() or its empty-contents default",
+    "map": "MapItemColor.rgb() of the minecraft:map_color component",
+    "firework": "FireworkExplosion.getColors() per-channel mean",
+    "spawn_egg": "SpawnEggItem.getColor(tintIndex): background then highlight",
+    "block_tint": "BlockColors.getColor(state, null, null, tintIndex)",
+    "grass": "GrassColor.get(<temperature>, <downfall>) over the grass colormap",
+    "foliage": "FoliageColor's own constant for the requested lane",
+}
+
+# 255.0 is the colormap coordinate scale in `GrassColor.get`/`FoliageColor.get`.
+COLORMAP_SCALE = 255.0
+
+
+def int_operand(instruction):
+    """The int one instruction pushes, whether `iconst_N`, `bipush` or `ldc`."""
+    value = pushed_int(instruction)
+    if value is not None:
+        return value
+    if instruction[0] in LOADS:
+        kind, value = constant(instruction[1])
+        if kind == "int":
+            return value
+    return None
+
+
+def png_rgb(payload):
+    """(width, height, [0xRRGGBB]) for an 8-bit non-interlaced RGB(A) PNG.
+
+    The colormaps are the only jar members this tier decodes; they are 8-bit
+    truecolour, so the general PNG feature set (palettes, 16-bit channels,
+    interlacing) is refused rather than half-supported.
+    """
+    if payload[:8] != b"\x89PNG\r\n\x1a\n":
+        fail("colormap member is not a PNG")
+    header = None
+    compressed = bytearray()
+    index = 8
+    while index < len(payload):
+        length = struct.unpack(">I", payload[index:index + 4])[0]
+        kind = payload[index + 4:index + 8]
+        data = payload[index + 8:index + 8 + length]
+        index += 12 + length
+        if kind == b"IHDR":
+            header = struct.unpack(">IIBBBBB", data)
+        elif kind == b"IDAT":
+            compressed += data
+        elif kind == b"IEND":
+            break
+    if header is None:
+        fail("colormap PNG has no IHDR chunk")
+    width, height, depth, color_type, compression, filter_method, interlace = header
+    if depth != 8 or color_type not in (2, 6) or compression or filter_method or interlace:
+        fail(f"colormap PNG is depth {depth} colour type {color_type} interlace "
+             f"{interlace}; only 8-bit non-interlaced truecolour is supported")
+    channels = 3 if color_type == 2 else 4
+    raw = zlib.decompress(bytes(compressed))
+    stride = width * channels
+    if len(raw) != height * (stride + 1):
+        fail("colormap PNG payload does not match its declared size")
+    rows = []
+    previous = bytearray(stride)
+    offset = 0
+    for _ in range(height):
+        filter_type = raw[offset]
+        offset += 1
+        line = bytearray(raw[offset:offset + stride])
+        offset += stride
+        unfilter_png_row(filter_type, line, previous, channels)
+        rows.append(bytes(line))
+        previous = line
+    pixels = []
+    for line in rows:
+        for column in range(0, stride, channels):
+            pixels.append((line[column] << 16) | (line[column + 1] << 8) | line[column + 2])
+    return width, height, pixels
+
+
+def unfilter_png_row(filter_type, line, previous, channels):
+    """Undo one PNG scanline filter in place (PNG spec 9.2)."""
+    for index in range(len(line)):
+        left = line[index - channels] if index >= channels else 0
+        up = previous[index]
+        upper_left = previous[index - channels] if index >= channels else 0
+        if filter_type == 0:
+            continue
+        if filter_type == 1:
+            line[index] = (line[index] + left) & 0xFF
+        elif filter_type == 2:
+            line[index] = (line[index] + up) & 0xFF
+        elif filter_type == 3:
+            line[index] = (line[index] + ((left + up) >> 1)) & 0xFF
+        elif filter_type == 4:
+            estimate = left + up - upper_left
+            nearest = min((abs(estimate - left), abs(estimate - up),
+                           abs(estimate - upper_left)))
+            predictor = (left if nearest == abs(estimate - left)
+                        else up if nearest == abs(estimate - up)
+                        else upper_left)
+            line[index] = (line[index] + predictor) & 0xFF
+        else:
+            fail(f"colormap PNG uses unknown scanline filter {filter_type}")
+
+
+def colormap_texture(bytecode, color_obf):
+    """The `textures/colormap/*.png` member a colour class is initialised from.
+
+    The jar installs the colour array through a reload listener
+    (`GrassColorReloadListener`) whose `apply` calls
+    `<GrassColor>.init(int[])`; its `<clinit>` names the PNG. Both halves are
+    read, so the path is the jar's, not a guess from the class name.
+    """
+    installer = re.compile(re.escape(color_obf) + r"\.\w+:\(\[I\)V")
+    for named in ("GrassColorReloadListener", "FoliageColorReloadListener"):
+        listener = OBF[named]
+        text = bytecode.text(listener)
+        if not installer.search(text):
+            continue
+        paths = re.findall(r"// String (textures/colormap/[\w/]+\.png)", text)
+        if len(paths) != 1:
+            fail(f"{named} names {paths} colormap textures")
+        return paths[0]
+    fail(f"no colormap reload listener installs into {color_obf}")
+
+
+def colormap_formula(bytecode, color_obf):
+    """Verify the colour class's `get(double, double)` shape, and return its body.
+
+    The formula below is ported (AGENTS.md allows porting the algorithm, not the
+    table it indexes), so the bytecode it was read from is checked here: two
+    `255.0` scale pushes, the `dimension * temperature` product, the
+    `row << 8 | column` packing and one `iaload`.
+    """
+    bodies = [body for signature, body in bytecode.methods(color_obf).items()
+              if re.search(r"int \w+\(double, double\)$", signature)]
+    if len(bodies) != 1:
+        fail(f"{color_obf} has {len(bodies)} int(double, double) methods")
+    body = bodies[0]
+    opcodes_used = opcodes(body)
+    required = {"dmul", "dconst_1", "dsub", "d2i", "ishl", "ior", "if_icmplt",
+                "iaload", "ireturn"}
+    missing = sorted(required - set(opcodes_used))
+    if missing:
+        fail(f"{color_obf} colormap lookup lost {missing}")
+    if not any(opcode.startswith("dstore") for opcode in opcodes_used):
+        fail(f"{color_obf} colormap lookup stores no double")
+    scales = [step for step in body if pushed_double(step) == COLORMAP_SCALE]
+    if len(scales) != 2:
+        fail(f"{color_obf} colormap lookup scales by {len(scales)} pushes of "
+             f"{COLORMAP_SCALE}, expected 2")
+    return body
+
+
+def colormap_color(pixels, width, temperature, downfall):
+    """`GrassColor.get(temperature, downfall)` over a decoded colormap.
+
+    Ported from the verified `int get(double, double)` body:
+    `downfall *= temperature`, `column = (int) ((1 - temperature) * 255)`,
+    `row = (int) ((1 - downfall) * 255)`, `pixels[row << 8 | column]`.
+    """
+    product = downfall * temperature
+    column = int((1.0 - temperature) * COLORMAP_SCALE)
+    row = int((1.0 - product) * COLORMAP_SCALE)
+    index = (row << 8) | column
+    if index < 0 or index >= len(pixels):
+        fail(f"colormap index {index} is outside {len(pixels)} pixels")
+    if width != 256:
+        fail(f"colormap is {width} wide; the jar indexes it as 256")
+    return 0xFF000000 | pixels[index]
+
+
+def int_call_answer(bytecode, body, ref, colormap):
+    """The colour a `GrassColor`/`FoliageColor` call answers, from its bytecode.
+
+    Two shapes occur. A zero-argument constant (`FoliageColor.getMangroveColor`,
+    `GrassColor.getDefaultColor`) answers a pushed int or delegates to the
+    colormap lookup; the lookup itself (`int get(double, double)`) is evaluated
+    at the temperatures the *caller* pushes, so `body` is the calling body.
+    """
+    owner, member, descriptor = ref
+    if descriptor == "(DD)I":
+        numbers = [pushed_double(step) for step in body]
+        numbers = [value for value in numbers if value is not None]
+        if len(numbers) != 2:
+            fail(f"{owner}.{member}{descriptor} is asked with {numbers}")
+        colormap_formula(bytecode, owner)
+        entry = colormap(owner)
+        return colormap_color(entry["pixels"], entry["width"], numbers[0], numbers[1])
+    if descriptor != "()I":
+        fail(f"{owner}.{member}{descriptor} is not a colour-provider call")
+    answer = bytecode.method(owner, member, "()")
+    if len(answer) == 2 and answer[1][0] == "ireturn":
+        value = int_operand(answer[0])
+        if value is not None:
+            return value & 0xFFFFFFFF
+    nested = [method_ref(operand, owner) for opcode, operand in answer
+              if opcode == "invokestatic"]
+    if len(nested) == 1 and nested[0] is not None and answer[-1][0] == "ireturn":
+        return int_call_answer(bytecode, answer, nested[0], colormap)
+    fail(f"{owner}.{member}{descriptor} answers {[step for step in answer]}")
+
+
+def item_tint_gate(body):
+    """The `tintIndex` values one provider owns, or `None` when it owns every one."""
+    for index, (opcode, _operand) in enumerate(body):
+        if opcode != "iload_1":
+            continue
+        following = [op for op, _ in body[index + 1:index + 3]]
+        if following[:1] == ["ifne"]:
+            # `tintIndex != 0` answers -1: only index 0 reaches the provider.
+            return 0
+        if following[:1] == ["ifle"]:
+            # `tintIndex > 0` answers -1 (a negative index never occurs).
+            return 0
+        if following[:2] == ["iconst_1", "if_icmpeq"]:
+            return 1
+        fail(f"item colour lambda gates tintIndex with {following}, not a known shape")
+    return None
+
+
+def potion_empty_colour(bytecode):
+    """`PotionContents.getColorFromEffects()`'s empty-effects constant."""
+    owner = OBF["PotionContents"]
+    found = []
+    for signature, body in bytecode.methods(owner).items():
+        for index, (opcode, operand) in enumerate(body):
+            if "OptionalInt.orElse:" not in operand:
+                continue
+            value = int_operand(body[index - 1]) if index else None
+            if value is None:
+                fail(f"{owner}.{signature} falls back to a non-constant colour")
+            found.append(value)
+    if len(found) != 1:
+        fail(f"{owner} names {found} potion fallback colours")
+    return found[0] & 0xFFFFFFFF
+
+
+def record_int_default(bytecode, owner, named):
+    """The int one record's `static {}` default instance is constructed with."""
+    body = bytecode.methods(owner).get("static {}")
+    if body is None:
+        fail(f"{named} has no static initializer")
+    found = []
+    for index, (opcode, operand) in enumerate(body):
+        if opcode != "new" or class_ref(operand) != owner:
+            continue
+        for step in body[index + 1:index + 5]:
+            value = int_operand(step)
+            if value is not None:
+                found.append(value)
+                break
+    if len(found) != 1:
+        fail(f"{named} static initializer builds {found} int defaults")
+    return found[0] & 0xFFFFFFFF
+
+
+def null_world_answer(bytecode, lambda_obf, colormap):
+    """The colour a `BlockColors` provider answers with no level or position.
+
+    `ItemColors` asks `BlockColors.getColor(state, null, null, tintIndex)`, so the
+    item icon's tint is the provider's *no-world* arm — the one the
+    `if level == null` guard selects in every `BlockColors` lambda.
+    """
+    owner = OBF["BlockColors"]
+    body = bytecode.method(owner, lambda_obf)
+    arm = None
+    for index, (opcode, _operand) in enumerate(body):
+        if opcode != "ifnonnull":
+            continue
+        arm = []
+        closed = False
+        for opcode, operand in body[index + 1:]:
+            if opcode == "ireturn":
+                closed = True
+                break
+            arm.append((opcode, operand))
+        if not closed:
+            fail(f"{owner}.{lambda_obf} has no ireturn after its guards")
+        break
+    if arm is None:
+        # A provider that ignores the world answers the same colour everywhere,
+        # so its whole body is the answer: `spruce_leaves` returns
+        # `FoliageColor.getEvergreenColor()` with no guard at all.
+        if body[-1][0] != "ireturn":
+            fail(f"{owner}.{lambda_obf} does not end in ireturn")
+        arm = list(body[:-1])
+    if not arm:
+        fail(f"{owner}.{lambda_obf} has no no-world arm")
+    if len(arm) == 1:
+        value = int_operand(arm[0])
+        if value is not None:
+            return value & 0xFFFFFFFF
+        if arm[0][0] == "invokestatic":
+            ref = method_ref(arm[0][1], owner)
+            if ref is None:
+                fail(f"{owner}.{lambda_obf} no-world arm calls {arm[0][1]}")
+            return int_call_answer(bytecode, arm, ref, colormap)
+    fail(f"{owner}.{lambda_obf} no-world arm is {arm}")
+
+
+def spawn_egg_colours(bytecode):
+    """[(registry id, background, highlight)] for every `SpawnEggItem`.
+
+    `Items.<clinit>` registers each egg as
+    `<field> = registerItem("x_spawn_egg", new SpawnEggItem(EntityType.X,
+    <background>, <highlight>, new Item$Properties()))`, and
+    `SpawnEggItem.getColor(tintIndex)` answers those two ints.
+    """
+    items = OBF["Items"]
+    eggs = OBF["SpawnEggItem"]
+    body = bytecode.methods(items).get("static {}")
+    if body is None:
+        fail("Items has no static initializer")
+    rows = []
+    segment = {"names": [], "ints": [], "egg": False}
+    for opcode, operand in body:
+        if opcode in LOADS or opcode in ICONST or opcode in ("bipush", "sipush"):
+            kind, value = constant(operand) if opcode in LOADS else (None, None)
+            if kind == "string" and re.fullmatch(r"[a-z0-9_.-]+", value or ""):
+                segment["names"].append(value)
+            else:
+                pushed = int_operand((opcode, operand))
+                if pushed is not None:
+                    segment["ints"].append(pushed)
+            continue
+        if opcode == "invokespecial":
+            call = constructor_ref(operand, items)
+            if call and call[0] == eggs:
+                segment["egg"] = True
+            continue
+        if opcode != "putstatic":
+            continue
+        field = field_ref(operand, items)
+        if field is None or field[0] != items:
+            continue
+        if not re.search(r":L" + OBF["Item"] + r";$", operand):
+            continue
+        if segment["egg"]:
+            if len(segment["names"]) != 1 or len(segment["ints"]) != 2:
+                fail(f"a SpawnEggItem entry names {segment['names']} with "
+                     f"{segment['ints']}")
+            rows.append((segment["names"][0], segment["ints"][0], segment["ints"][1]))
+        segment = {"names": [], "ints": [], "egg": False}
+    if not rows:
+        fail("Items registered no SpawnEggItem")
+    return rows
+
+
+def item_color_lambda_body(bytecode, owner, lambda_obf, descriptor):
+    """The `ItemColor` lambda one bootstrap entry installs.
+
+    The bootstrap table only names the method (`a`, `b`, …), and `createDefault`
+    bootstraps two different `a` lambdas — the spawn-egg one captures a
+    `SpawnEggItem`, the block one a `BlockColors` — so the invokedynamic's own
+    captured parameter list is what selects the method.
+    """
+    captured = re.findall(r"L([\w/$]+);", re.match(r"\([^)]*\)", descriptor).group(0))
+    prefix = ", ".join([path.split("/")[-1] for path in captured]
+                       + [OBF["ItemStack"], "int"])
+    bodies = [body for signature, body in bytecode.methods(owner).items()
+              if f"{lambda_obf}({prefix})" in signature]
+    if len(bodies) != 1:
+        fail(f"{owner}.{lambda_obf}({prefix}) is not a single lambda")
+    return bodies[0]
+
+
+def item_color_registrations(bytecode, mappings):
+    """`ItemColors.createDefault()` -> [(lambda obf, body, [(owner, field)])]."""
+    owner = OBF["ItemColors"]
+    obf = mappings.method_obf(owner, "createDefault")
+    body = bytecode.method(owner, obf, "(" + OBF["BlockColors"] + ")")
+    lambdas = bootstrap_lambdas(bytecode.verbose(owner))
+    registrations = []
+    target = None
+    fields = None
+    for opcode, operand in body:
+        if opcode == "invokedynamic":
+            handle = re.search(r"InvokeDynamic #(\d+):\w+:(\([^)]*\)\S+)", operand)
+            if handle:
+                target = lambdas.get(int(handle.group(1)))
+                if target is None:
+                    fail(f"ItemColors bootstrap #{handle.group(1)} has no static lambda")
+                target = (target, item_color_lambda_body(bytecode, owner, target,
+                                                        handle.group(2)))
+                fields = []
+            continue
+        if target is None:
+            continue
+        if opcode == "getstatic":
+            field = field_ref(operand, owner)
+            if field and field[0] in (OBF["Items"], OBF["Blocks"]):
+                fields.append(field)
+        elif opcode in ("invokevirtual", "invokeinterface"):
+            ref = method_ref(operand, owner)
+            if ref and ref[0] == owner:
+                registrations.append((target, fields))
+                target = None
+                fields = None
+    if not registrations:
+        fail("ItemColors.createDefault() registered no item colours")
+    return registrations
+
+
+def item_color_provider(bytecode, lambda_obf, body):
+    """Classify one `ItemColor` lambda: (marker kind, gate, default, highlight)."""
+    owner = OBF["ItemColors"]
+    owners = set()
+    for opcode, operand in body:
+        if opcode in ("invokestatic", "invokevirtual", "invokeinterface"):
+            ref = method_ref(operand, owner)
+            if ref:
+                owners.add(ref[0])
+        elif opcode == "getstatic":
+            ref = field_ref(operand, owner)
+            if ref:
+                owners.add(ref[0])
+    markers = [kind for kind, named in ITEM_COLOR_MARKERS if OBF[named] in owners]
+    if len(markers) != 1:
+        fail(f"ItemColors.{lambda_obf} touches providers {sorted(owners)}; "
+             f"markers {markers}")
+    kind = markers[0]
+    gate = item_tint_gate(body)
+    # `ItemColor` answers are passed through `ARGB32.opaque` where the lambda
+    # does it (`MapItemColor.rgb()` and `SpawnEggItem.getColor` carry no alpha);
+    # the layers that already are ARGB (leather's `DyedItemColor`, the foliage
+    # constants) do not call it and keep their own alpha.
+    opaque = OBF["FastColor$ARGB32"] in owners
+    kind, gate, default, highlight = item_color_source(bytecode, lambda_obf, body,
+                                                       kind, gate)
+    if opaque and default is not None:
+        default |= 0xFF000000
+    return kind, gate, default, highlight
+
+
+def item_color_source(bytecode, lambda_obf, body, kind, gate):
+    """The marker kind's own default and highlight, from the lambda body."""
+    owner = OBF["ItemColors"]
+    if kind == "dyed":
+        # The dyed layer's own default: `h` passes the leather colour, `g` passes 0.
+        default = None
+        for index, (opcode, operand) in enumerate(body):
+            if opcode != "invokestatic":
+                continue
+            ref = method_ref(operand, owner)
+            if ref is None or ref[0] != OBF["DyedItemColor"]:
+                continue
+            default = int_operand(body[index - 1])
+        if default is None:
+            fail(f"ItemColors.{lambda_obf} has no DyedItemColor default")
+        # Wolf armour is the second dyed layer (`tintIndex == 1`); leather is the
+        # first. The default is carried either way, so the name is cosmetic.
+        kind = "wolf_armor" if gate == 1 else "dyed"
+        return kind, gate, default & 0xFFFFFFFF, None
+    if kind == "potion":
+        return kind, gate, potion_empty_colour(bytecode), None
+    if kind == "map":
+        return kind, gate, record_int_default(bytecode, OBF["MapItemColor"],
+                                             "MapItemColor"), None
+    if kind == "firework":
+        # `if (colors.size() == 0) return 0xFF8A8A8A;` — the only colour pushed
+        # straight into an `ireturn` behind a branch.
+        answers = []
+        for index in range(1, len(body) - 1):
+            if body[index + 1][0] != "ireturn":
+                continue
+            if not body[index - 1][0].startswith("if"):
+                continue
+            value = int_operand(body[index])
+            if value is None or value == -1:
+                continue
+            answers.append(value)
+        if len(answers) != 1:
+            fail(f"ItemColors.{lambda_obf} carries empty-colour answers {answers}")
+        return kind, gate, answers[0] & 0xFFFFFFFF, None
+    if kind in ("grass", "foliage"):
+        refs = []
+        for opcode, operand in body:
+            if opcode != "invokestatic":
+                continue
+            ref = method_ref(operand, owner)
+            if ref and ref[0] == OBF["GrassColor" if kind == "grass" else "FoliageColor"]:
+                refs.append(ref)
+        if len(refs) != 1:
+            fail(f"ItemColors.{lambda_obf} calls {refs} colour constants")
+        colormap = lambda color: colormap_member(bytecode, color)
+        return kind, gate, int_call_answer(bytecode, body, refs[0], colormap), None
+    return kind, gate, None, None
+
+
+def colormap_member(bytecode, color_obf):
+    """The decoded colormap of one colour class, for [`static_int_answer`]."""
+    path = colormap_texture(bytecode, color_obf)
+    width, _height, pixels = png_rgb(bytecode.jar.read(ASSETS + path))
+    return {"width": width, "pixels": pixels}
+
+
+def item_color_providers(bytecode, mappings, block_registry, item_registry):
+    """The `item_color_providers` section: one row per provider registration.
+
+    Rows are grouped by `(kind, gate, default, highlight)` because the artifact
+    is data, not a call trace: every item in a row takes the same tint answer.
+    Spawn eggs are one row each, because each egg carries its own pair.
+    """
+    # Every registration first, so the block-tint rows know which blocks they
+    # delegate to before any block provider is evaluated: only the providers the
+    # item registry actually asks for have a no-world arm to read (redstone wire
+    # and the stem age gradients have none, and nothing asks them for one).
+    registrations = []
+    for (lambda_name, body), fields in item_color_registrations(bytecode, mappings):
+        kind, gate, default, highlight = item_color_provider(bytecode, lambda_name,
+                                                            body)
+        names = []
+        for field_owner, field in fields:
+            if field_owner == OBF["Items"]:
+                name = mappings.named_field(OBF["Items"], field).lower()
+                if name not in item_registry:
+                    fail(f"ItemColors names an item the registry lacks: {name}")
+            else:
+                name = mappings.named_field(OBF["Blocks"], field).lower()
+                if name not in block_registry:
+                    fail(f"ItemColors names a block the registry lacks: {name}")
+            names.append((field_owner, "minecraft:" + name))
+        registrations.append((lambda_name, kind, gate, default, highlight, names))
+    wanted = {name for _lambda, kind, _gate, _default, _highlight, names
+              in registrations if kind == "block_tint" for _owner, name in names}
+    block_defaults = {}
+    for lambda_name, block_fields in block_color_registrations(bytecode, mappings):
+        blocks = {"minecraft:" + mappings.named_field(OBF["Blocks"], field).lower()
+                  for field in block_fields}
+        if not blocks & wanted:
+            continue
+        answer = null_world_answer(bytecode, lambda_name,
+                                   lambda color: colormap_member(bytecode, color))
+        for block in blocks:
+            block_defaults[block] = answer
+    missing = sorted(wanted - set(block_defaults))
+    if missing:
+        fail(f"blocks with an item tint but no BlockColors default: {missing}")
+    eggs = spawn_egg_colours(bytecode)
+    egg_ids = {"minecraft:" + name: (background, highlight)
+               for name, background, highlight in eggs}
+    rows = {}
+    for lambda_name, kind, gate, default, highlight, names in registrations:
+        note = ITEM_COLOR_MARKER_NOTES[kind]
+        if kind == "spawn_egg":
+            for item, (background, other) in sorted(egg_ids.items()):
+                source = (f"ItemColors.createDefault {OBF['ItemColors']}."
+                          f"{lambda_name}: {note} = ({argb_hex(background)}, "
+                          f"{argb_hex(other)})")
+                key = (kind, gate, 0xFF000000 | background, 0xFF000000 | other, source)
+                rows.setdefault(key, []).append(item)
+            continue
+        if kind == "block_tint":
+            # One registration covers blocks whose own providers answer different
+            # no-world colours (the leaf/grass/fern family, lily pad), and the
+            # artifact carries the answer, so it is split per colour.
+            by_answer = {}
+            for _owner, item in names:
+                by_answer.setdefault(block_defaults[item], []).append(item)
+            for answer, covered in by_answer.items():
+                source = (f"ItemColors.createDefault {OBF['ItemColors']}."
+                          f"{lambda_name}: {note}; default is those blocks' own "
+                          f"no-world arm")
+                key = (kind, gate, answer, highlight, source)
+                rows.setdefault(key, []).extend(covered)
+            continue
+        source = f"ItemColors.createDefault {OBF['ItemColors']}.{lambda_name}: {note}"
+        key = (kind, gate, default, highlight, source)
+        rows.setdefault(key, []).extend(item for _owner, item in names)
+    for (kind, gate, default, _highlight, _source), items in rows.items():
+        if default is None:
+            fail(f"ItemColors {kind} registration carries no default colour")
+    out = []
+    for (kind, gate, default, highlight, source), items in rows.items():
+        unique = sorted(set(items))
+        if len(unique) != len(items):
+            fail(f"item colour row {kind} names an item twice: {items}")
+        row = {"items": unique, "kind": kind, "gate": gate,
+               "default": argb_hex(default), "source": source}
+        if highlight is not None:
+            row["highlight"] = argb_hex(highlight)
+        out.append(row)
+    out.sort(key=lambda row: (row["kind"], -1 if row["gate"] is None else row["gate"],
+                              row["default"], row["items"]))
+    if len({item for row in out for item in row["items"]}) != sum(
+            len(row["items"]) for row in out):
+        fail("item colour rows name an item twice")
+    return out
+
+
 # --- resource facts --------------------------------------------------------
 
 def resolve_source(jar, source):
@@ -1620,6 +2264,11 @@ DERIVATION = {
     "model_materials": "bytecode: ModelBakery.<clinit> static Material fields, each one's "
                        "atlas field and the ResourceLocation.withDefaultNamespace sprite "
                        "name it is constructed with",
+    "item_color_providers": "bytecode: ItemColors.createDefault()'s invokedynamic registrations "
+                            "and their lambda bodies, the Items/Blocks fields each one takes "
+                            "as ItemLike, SpawnEggItem's per-entry constructor colours, the "
+                            "colour classes' zero-argument constants, and the GrassColor/"
+                            "FoliageColor colormap PNG the class's own reload listener installs",
     "firework": "bytecode: FireworkExplosion$Shape.<clinit> declaration order, ids and "
                 "serialized names; FireworkParticles$1.<clinit>'s $SwitchMap case per "
                 "shape; FireworkParticles$Starter.tick's per-case createParticle* "
@@ -1630,7 +2279,7 @@ DERIVATION = {
 # Sections that need the bytecode tier and therefore the pinned mappings input.
 BYTECODE_SECTIONS = ("mob_effects", "dyes", "dyed_entity_textures",
                      "redstone_wire_tint", "block_tint_providers", "block_tint_models",
-                     "item_use", "model_materials", "firework")
+                     "item_use", "model_materials", "firework", "item_color_providers")
 
 
 def block_registry_names():
@@ -2001,6 +2650,9 @@ def bytecode_sections(jar, payload, mappings, work):
     facts["block_tint_models"] = model_tint_blocks(
         jar, {block for row in providers for block in row["blocks"]})
     facts["item_use"] = item_use_facts(bytecode, mappings)
+    facts["item_color_providers"] = item_color_providers(
+        bytecode, mappings, registry,
+        {name for _field, name, _class, _food in item_classes(bytecode) if name})
     facts["model_materials"] = model_materials(bytecode, mappings)
     facts["firework"] = {"shapes": firework_shapes(bytecode, mappings)}
     return facts
@@ -2113,6 +2765,26 @@ def validate(facts):
                 fail(f"artifact firework outline {row['name']} is not [[x, y]]")
         elif row["spawn"] != "burst":
             fail(f"artifact firework shape {row['name']} has an unknown spawn family")
+    kinds = set()
+    items = []
+    for row in facts["item_color_providers"]:
+        kinds.add(row["kind"])
+        if row["kind"] not in ITEM_COLOR_MARKER_NOTES:
+            fail(f"artifact item colour row {row['kind']} is not a known provider kind")
+        if row["gate"] not in (None, 0, 1):
+            fail(f"artifact item colour row {row['kind']} gates tintIndex {row['gate']}")
+        if not re.fullmatch(r"#[0-9A-F]{8}", row["default"] or ""):
+            fail(f"artifact item colour row {row['kind']} has a malformed default")
+        if "highlight" in row and not re.fullmatch(r"#[0-9A-F]{8}", row["highlight"]):
+            fail(f"artifact item colour row {row['kind']} has a malformed highlight")
+        if not row["source"] or not row["items"]:
+            fail(f"artifact item colour row {row['kind']} carries no items or derivation")
+        items.extend(row["items"])
+    if len(items) != len(set(items)):
+        fail("artifact item colour rows name an item twice")
+    for required in ("dyed", "potion", "map", "firework", "spawn_egg", "block_tint"):
+        if required not in kinds:
+            fail(f"artifact item colour providers miss the {required} registration")
     return facts
 
 

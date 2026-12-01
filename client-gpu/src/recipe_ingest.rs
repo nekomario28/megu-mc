@@ -515,6 +515,10 @@ pub struct ItemIconResolutionReport {
     pub builtin_entity: usize,
     /// Layers whose `ItemColors` tint was applied.
     pub tinted_layers: usize,
+    /// `ItemColors` rules the registry held. Zero means no tint registration was
+    /// available at all (an artifact without `item_color_providers`), which is a
+    /// defect to report rather than a vanilla look.
+    pub tint_rules: usize,
 }
 
 impl ItemIconResolutionReport {
@@ -551,14 +555,18 @@ struct IconModelChain {
 /// block atlas pipeline assembled (zero extra JAR reads). Highest-priority
 /// layer wins per id, matching resource-pack semantics.
 ///
-/// Tints are the no-fact path here: the caller that holds the graphics facts
-/// should use [`build_item_icon_atlas_with_colors`] instead, because
-/// `assets/vanilla_graphics_facts_1211.json` is read by exactly one production
-/// module (`megu_client::visual_facts`), not by this crate.
+/// The tints are the live `ItemColors` registrations: `ItemColors::from_live_facts`
+/// takes them from `megu_client::visual_facts`, the one production reader of the
+/// graphics facts, so a vanilla grass block, leaf block, spawn egg, potion or
+/// dyed armour icon is tinted without this crate carrying an item table. An
+/// absent section leaves the registry empty and is counted in
+/// [`ItemIconResolutionReport::tint_rules`], never silently untinted.
+/// [`build_item_icon_atlas_with_colors`] is the seam for a caller that already
+/// holds the registry.
 pub fn build_item_icon_atlas(
     layers: &[megu_client_mesh::asset_pipeline::ResourcePackLayer],
 ) -> megu_ui::draw::ItemIconAtlas {
-    build_item_icon_atlas_with_colors(layers, &ItemColors::default()).0
+    build_item_icon_atlas_with_colors(layers, &ItemColors::from_live_facts()).0
 }
 
 /// [`build_item_icon_atlas`] with the jar's `ItemColors` registrations applied
@@ -584,6 +592,7 @@ pub fn build_item_icon_atlas_with_colors(
     }
     let mut report = ItemIconResolutionReport {
         models: model_texts.len(),
+        tint_rules: colors.len(),
         ..ItemIconResolutionReport::default()
     };
     let mut ids: BTreeSet<String> = BTreeSet::new();
@@ -1023,6 +1032,7 @@ mod icon_tests {
         );
         assert!(report.generated >= 1, "the chain is the generated path");
         assert!(report.tinted_layers >= 1, "layer0 carries the background tint");
+        assert_eq!(report.tint_rules, 1, "the report names the registry it used");
         assert!(
             !report.is_complete() || report.sprite_fallbacks == 0,
             "the spawn egg is model-backed, not a sprite lookup: {report:?}"
@@ -1038,8 +1048,66 @@ mod icon_tests {
         let (untinted, report) = build_item_icon_atlas_with_colors(&[pack], &ItemColors::default());
         assert!(report.generated >= 1);
         assert_eq!(
+            report.tint_rules, 0,
+            "an empty registry is a reported gap, not a vanilla look"
+        );
+        assert_eq!(
             icon_pixel(&untinted, "minecraft:zombie_spawn_egg"),
             [200, 200, 200, 255]
+        );
+    }
+
+    /// The production entry point takes the registrations from the loader, so a
+    /// vanilla grass block, leaf block, spawn egg, potion or dyed armour icon is
+    /// tinted without this crate holding an item table.
+    ///
+    /// The assertion is against the live registry, not a fixed count: the
+    /// artifact is a gitignored local output, so a host without it must report
+    /// `tint_rules == 0` instead of failing — and a host with it must resolve the
+    /// jar's own rows.
+    #[test]
+    fn the_production_icon_path_takes_the_live_item_colours() {
+        let live = ItemColors::from_live_facts();
+        let expected = megu_client::visual_facts::active()
+            .filter(|facts| facts.item_color_providers_present())
+            .map_or(0, |facts| facts.item_color_providers().len());
+        assert_eq!(live.len(), expected, "the registry is the loader's rows");
+        assert_eq!(live.is_empty(), expected == 0);
+        if expected == 0 {
+            return;
+        }
+        let components = ItemColorComponents::default();
+        // The jar's own registration list, not a table: each of these is a
+        // `ItemColors.createDefault()` row.
+        assert_eq!(
+            live.tint_rgb("minecraft:grass_block", 0, &components),
+            Some([0x7C, 0xBD, 0x6B]),
+            "grass blocks take `GrassColor.getDefaultColor()`"
+        );
+        assert_eq!(
+            live.tint_rgb("minecraft:oak_leaves", 0, &components),
+            Some([0x48, 0xB5, 0x18]),
+            "leaves take the foliage default"
+        );
+        assert_eq!(
+            live.tint_rgb("minecraft:leather_helmet", 0, &components),
+            Some([0xA0, 0x65, 0x40]),
+            "leather armour takes the leather default"
+        );
+        assert_eq!(
+            live.tint_rgb("minecraft:potion", 0, &components),
+            Some([0x38, 0x5D, 0xC6]),
+            "potions take the water fallback"
+        );
+        assert_eq!(
+            live.tint_rgb("minecraft:creeper_spawn_egg", 0, &components),
+            Some([0x0D, 0xA7, 0x0B]),
+            "a spawn egg takes its own background colour"
+        );
+        assert_eq!(
+            live.tint_rgb("minecraft:creeper_spawn_egg", 1, &components),
+            Some([0x00, 0x00, 0x00]),
+            "and its own highlight"
         );
     }
 

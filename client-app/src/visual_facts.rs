@@ -222,6 +222,133 @@ pub struct Dye {
     pub srgb: u32,
 }
 
+/// Which vanilla `ItemColor` implementation one registration selects.
+///
+/// The names are the artifact's (`item_color_providers[].kind`), and the type is
+/// closed on purpose: a `kind` the extractor starts emitting has to be handled
+/// here and in the GPU crate's provider switch, instead of silently reading as
+/// "no tint". The algorithms live in `megu_client_gpu::item_visuals_3d`; this
+/// enum only carries the row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemColorProviderKind {
+    /// `DyedItemColor.getOrDefault(stack, 0xFFA06540)` at leather's `tintIndex`.
+    Dyed,
+    /// The same provider on wolf armour's dyed layer (`tintIndex == 1`, default 0).
+    WolfArmor,
+    /// `PotionContents.getColor()` or its empty-contents fallback.
+    Potion,
+    /// `SpawnEggItem.getColor(tintIndex)`: background, then highlight.
+    SpawnEgg,
+    /// `FireworkExplosion.getColors()`'s per-channel mean.
+    Firework,
+    /// `MapItemColor.rgb()` of the `minecraft:map_color` component.
+    Map,
+    /// `GrassColor`'s answer, including the colormap default.
+    Grass,
+    /// `FoliageColor`'s answer (default, evergreen, birch or mangrove).
+    Foliage,
+    /// `BlockColors.getColor(state, null, null, tintIndex)` for the item's block.
+    BlockTint,
+    /// A colour the provider answers unconditionally.
+    Constant,
+}
+
+impl ItemColorProviderKind {
+    /// The name the artifact spells this kind with.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dyed => "dyed",
+            Self::WolfArmor => "wolf_armor",
+            Self::Potion => "potion",
+            Self::SpawnEgg => "spawn_egg",
+            Self::Firework => "firework",
+            Self::Map => "map",
+            Self::Grass => "grass",
+            Self::Foliage => "foliage",
+            Self::BlockTint => "block_tint",
+            Self::Constant => "constant",
+        }
+    }
+
+    /// Parse the artifact's kind name.
+    pub fn parse(name: &str) -> Option<Self> {
+        [
+            Self::Dyed,
+            Self::WolfArmor,
+            Self::Potion,
+            Self::SpawnEgg,
+            Self::Firework,
+            Self::Map,
+            Self::Grass,
+            Self::Foliage,
+            Self::BlockTint,
+            Self::Constant,
+        ]
+        .into_iter()
+        .find(|kind| kind.as_str() == name)
+    }
+}
+
+/// One `ItemColors.createDefault()` registration, as the jar's bytecode states it.
+///
+/// Vanilla's item tint registry is content, not an algorithm: which item id takes
+/// which provider, the `tintIndex` that provider owns and the colour it answers
+/// when the stack carries no component are all literals in `fhu.a(fhq)` and the
+/// lambdas it bootstraps. They are read from the pinned jar by
+/// `tools/vanilla_graphics_facts.py`, so no consumer carries them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ItemColorProvider {
+    /// Every item id this registration covers, sorted.
+    pub items: Vec<String>,
+    pub kind: ItemColorProviderKind,
+    /// The one `tintIndex` the provider owns; `None` when it owns every index.
+    pub gate: Option<u32>,
+    /// `0xAARRGGBB` the provider answers with no colour component.
+    pub default_argb: u32,
+    /// Second colour of a two-colour provider (spawn eggs only).
+    pub highlight_argb: Option<u32>,
+    /// The bytecode this row was derived from, for a diagnostic.
+    pub source: String,
+}
+
+/// `item_color_providers`: every vanilla item tint registration.
+///
+/// Empty when the artifact predates the section — [`VisualFacts::item_color_providers_present`]
+/// distinguishes that from an artifact that genuinely registers nothing, so an
+/// untinted icon is never mistaken for vanilla.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ItemColorProviders {
+    rows: Vec<ItemColorProvider>,
+    by_item: BTreeMap<String, usize>,
+}
+
+impl ItemColorProviders {
+    /// Every registration, in the artifact's order.
+    pub fn rows(&self) -> &[ItemColorProvider] {
+        &self.rows
+    }
+
+    /// The registration covering one item id.
+    pub fn for_item(&self, item: &str) -> Option<&ItemColorProvider> {
+        self.by_item.get(item).map(|index| &self.rows[*index])
+    }
+
+    /// Number of registrations.
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// `true` when no registration is present.
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// Number of item ids covered.
+    pub fn item_count(&self) -> usize {
+        self.by_item.len()
+    }
+}
+
 /// Vanilla's three `MobEffectCategory` constants.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EffectCategory {
@@ -518,6 +645,10 @@ pub struct VisualFacts {
     tint_providers: Vec<TintProvider>,
     tint_by_block: BTreeMap<String, usize>,
     item_use: ItemUseFacts,
+    item_colors: ItemColorProviders,
+    /// `false` for an artifact generated before `item_color_providers` existed:
+    /// the rows are empty and every consumer reports the gap.
+    item_colors_present: bool,
     model_materials: BTreeMap<String, ModelMaterial>,
     atlases: BTreeMap<String, AtlasFacts>,
     firework: FireworkFacts,
@@ -632,6 +763,25 @@ impl VisualFacts {
             None => BTreeMap::new(),
         };
         let firework = parse_firework(root.get("firework").unwrap())?;
+        // `item_color_providers` is additive: an artifact written before the
+        // section existed stays readable, and `item_color_providers_present`
+        // makes the gap observable instead of leaving untinted item icons that
+        // look like vanilla's.
+        let (item_colors, item_colors_present) = match root.get("item_color_providers") {
+            Some(section) => {
+                let named = derivation.iter().any(|(name, value)| {
+                    name == "item_color_providers"
+                        && value.as_str().is_some_and(|tier| !tier.is_empty())
+                });
+                if !named {
+                    return Err(FactsError::new(
+                        "section item_color_providers names no derivation",
+                    ));
+                }
+                (parse_item_colors(section)?, true)
+            }
+            None => (ItemColorProviders::default(), false),
+        };
         Ok(Self {
             source,
             dyes,
@@ -643,6 +793,8 @@ impl VisualFacts {
             tint_providers,
             tint_by_block,
             item_use,
+            item_colors,
+            item_colors_present,
             model_materials,
             atlases,
             firework,
@@ -792,6 +944,30 @@ impl VisualFacts {
     /// The per-item use duration and animation facts, from the same document.
     pub fn item_use(&self) -> &ItemUseFacts {
         &self.item_use
+    }
+
+    /// Every vanilla `ItemColors.createDefault()` registration.
+    pub fn item_color_providers(&self) -> &[ItemColorProvider] {
+        self.item_colors.rows()
+    }
+
+    /// The registration index, for a consumer that asks per item id.
+    pub fn item_colors(&self) -> &ItemColorProviders {
+        &self.item_colors
+    }
+
+    /// The tint registration covering one item id (`"minecraft:grass_block"`).
+    pub fn item_color_provider(&self, item: &str) -> Option<&ItemColorProvider> {
+        self.item_colors.for_item(item)
+    }
+
+    /// `false` when the artifact predates `item_color_providers`.
+    ///
+    /// Every consumer has to report that state rather than render untinted icons
+    /// that look like vanilla's, so the loader logs it once at install time and
+    /// the icon path counts it in its resolution report.
+    pub fn item_color_providers_present(&self) -> bool {
+        self.item_colors_present
     }
 
     /// One atlas's resolved sources, by atlas name (`paintings`, `gui`,
@@ -1250,6 +1426,96 @@ fn wire_colour(power: u8) -> u32 {
     (channel(red) << 16) | (channel(green) << 8) | channel(blue)
 }
 
+/// `#AARRGGBB`: an item tint keeps its alpha, so [`hex_color`]'s RGB-only
+/// contract is not what this section uses.
+fn argb_color(text: &str, what: &str) -> Result<u32, FactsError> {
+    let digits = text
+        .strip_prefix('#')
+        .filter(|digits| digits.len() == 8)
+        .ok_or_else(|| FactsError::new(format!("{what} {text:?} is not #AARRGGBB")))?;
+    u32::from_str_radix(digits, 16)
+        .map_err(|_| FactsError::new(format!("{what} {text:?} is not hexadecimal")))
+}
+
+fn parse_item_colors(section: &JsonValue) -> Result<ItemColorProviders, FactsError> {
+    let rows = section
+        .as_array()
+        .ok_or_else(|| FactsError::new("item_color_providers: not an array"))?;
+    let mut providers = ItemColorProviders::default();
+    for row in rows {
+        let mut items = Vec::new();
+        for item in row
+            .get("items")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| FactsError::new("item_color_providers: row has no items"))?
+        {
+            let item = item
+                .as_str()
+                .ok_or_else(|| FactsError::new("item_color_providers: item is not a string"))?;
+            if !item.starts_with("minecraft:") {
+                return Err(FactsError::new(format!(
+                    "item_color_providers: {item:?} is not a namespaced item id"
+                )));
+            }
+            items.push(item.to_owned());
+        }
+        if items.is_empty() {
+            return Err(FactsError::new("item_color_providers: row covers no item"));
+        }
+        let kind = row
+            .get("kind")
+            .and_then(JsonValue::as_str)
+            .and_then(ItemColorProviderKind::parse)
+            .ok_or_else(|| FactsError::new("item_color_providers: unknown provider kind"))?;
+        let gate = match row.get("gate") {
+            None | Some(JsonValue::Null) => None,
+            Some(gate) => Some(
+                gate.as_u64()
+                    .filter(|gate| *gate <= u64::from(u32::MAX))
+                    .ok_or_else(|| {
+                        FactsError::new("item_color_providers: gate is not a tint index")
+                    })? as u32,
+            ),
+        };
+        let default_argb = argb_color(
+            row.get("default")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| FactsError::new("item_color_providers: row has no default"))?,
+            "item_color_providers: default",
+        )?;
+        let highlight_argb = match row.get("highlight") {
+            None | Some(JsonValue::Null) => None,
+            Some(highlight) => Some(argb_color(
+                highlight.as_str().ok_or_else(|| {
+                    FactsError::new("item_color_providers: highlight is not a string")
+                })?,
+                "item_color_providers: highlight",
+            )?),
+        };
+        let source = row
+            .get("source")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| FactsError::new("item_color_providers: row names no derivation"))?;
+        let index = providers.rows.len();
+        for item in &items {
+            if providers.by_item.insert(item.clone(), index).is_some() {
+                return Err(FactsError::new(format!(
+                    "item_color_providers: {item} is registered twice"
+                )));
+            }
+        }
+        providers.rows.push(ItemColorProvider {
+            items,
+            kind,
+            gate,
+            default_argb,
+            highlight_argb,
+            source: source.to_owned(),
+        });
+    }
+    Ok(providers)
+}
+
 fn parse_tint_providers(
     section: &JsonValue,
 ) -> Result<(Vec<TintProvider>, BTreeMap<String, usize>), FactsError> {
@@ -1525,7 +1791,16 @@ fn install(extra: &[PathBuf]) -> &'static Slot {
                 continue;
             }
             return match VisualFacts::load(&candidate) {
-                Ok(facts) => Slot::Loaded(Box::leak(Box::new(facts))),
+                Ok(facts) => {
+                    if !facts.item_color_providers_present() {
+                        report(
+                            "item_color_providers is absent from this artifact; item icons \
+                             render untinted until it is regenerated with \
+                             tools/vanilla_graphics_facts.py --write",
+                        );
+                    }
+                    Slot::Loaded(Box::leak(Box::new(facts)))
+                }
                 Err(error) => {
                     let reason = format!("{}: {error}", candidate.display());
                     report(&reason);
@@ -2217,6 +2492,34 @@ pub(crate) mod test_fixture {
     /// artifact's own `trunc(eat_seconds * 20)` rule applied, `sentry_override`
     /// is a class that answers its own duration, and `sentry_charge` is a charge
     /// duration plus the tail. The ids are sorted, as the extractor emits them.
+    /// `item_color_providers`, spelled the way the extractor emits it.
+    ///
+    /// Every id and default is a sentinel: a consumer that kept a hand-written
+    /// item-to-colour table cannot produce `sentry_leather` at `0xFFA06540` or
+    /// `sentry_grass` at `0xFF7CBD6B`, so a test that asserts them is asserting
+    /// the data path. One row per provider kind keeps `kind` a closed vocabulary.
+    const ITEM_COLOR_SECTION: &str = r##",
+         "item_color_providers": [
+           {"items": ["minecraft:sentry_leather"], "kind": "dyed", "gate": 0,
+            "default": "#FFA06540", "source": "sentry: DyedItemColor.getOrDefault"},
+           {"items": ["minecraft:sentry_wolf"], "kind": "wolf_armor", "gate": 1,
+            "default": "#00000000", "source": "sentry: the second dyed layer"},
+           {"items": ["minecraft:sentry_splash", "minecraft:sentry_potion"],
+            "kind": "potion", "gate": 0, "default": "#FF385DC6",
+            "source": "sentry: PotionContents empty colour"},
+           {"items": ["minecraft:sentry_egg"], "kind": "spawn_egg",
+            "default": "#FF7A9A2E", "highlight": "#FF5E7A26",
+            "source": "sentry: SpawnEggItem background/highlight"},
+           {"items": ["minecraft:sentry_star"], "kind": "firework", "gate": 1,
+            "default": "#FF8A8A8A", "source": "sentry: the empty explosion colour"},
+           {"items": ["minecraft:sentry_map"], "kind": "map", "gate": 0,
+            "default": "#FF46402E", "source": "sentry: MapItemColor.DEFAULT"},
+           {"items": ["minecraft:sentry_grass"], "kind": "block_tint",
+            "default": "#FF7CBD6B", "source": "sentry: the block provider"},
+           {"items": ["minecraft:sentry_fern"], "kind": "grass",
+            "default": "#FF7CBD6B", "source": "sentry: GrassColor.get(0.5, 1.0)"}
+         ]"##;
+
     const ITEM_USE_SECTIONS: &str = r#",
          "item_use": {
            "food": {"default_eat_seconds": 1.6, "fast_eat_seconds": 0.8,
@@ -2287,7 +2590,8 @@ pub(crate) mod test_fixture {
          \"dyed_entity_textures\":\"resource\",\"redstone_wire_tint\":\"bytecode\",\
          \"block_tint_providers\":\"bytecode\",\"item_use\":\"bytecode\",\
          \"crossbow_charge_enchantments\":\"resource\",\
-         \"model_materials\":\"bytecode\",\"firework\":\"bytecode\"}},\
+         \"model_materials\":\"bytecode\",\"firework\":\"bytecode\",\
+         \"item_color_providers\":\"bytecode: ItemColors.createDefault()\"}},\
          \"dyes\":{{\"order\":[],\"entries\":[{}]}},\
          \"mob_effects\":{{\"entries\":[{}]}},\
          \"dyed_entity_textures\":{{\"bed\":{{\"pattern\":\"entity/bed/{{dye}}\",\"by_dye\":{{{}}}}},\
@@ -2300,13 +2604,14 @@ pub(crate) mod test_fixture {
          {{\"blocks\":[\"test_lily\"],\"kinds\":[\"constant\"],\"constants\":[\"#FF71C35C\",\"#FF208030\"],\"tint_index_gate\":false,\"returns_missing\":false}},\
          {{\"blocks\":[\"test_wire\"],\"kinds\":[\"redstone_power\"],\"constants\":[],\"tint_index_gate\":false,\"returns_missing\":false}},\
          {{\"blocks\":[\"test_petals\"],\"kinds\":[\"grass\",\"tint_index_negative\"],\"constants\":[],\"tint_index_gate\":true,\"returns_missing\":true}},\
-         {{\"blocks\":[\"test_stem\"],\"kinds\":[\"stem_age\"],\"constants\":[],\"tint_index_gate\":false,\"returns_missing\":false}}]{item_use_sections}}}",
+         {{\"blocks\":[\"test_stem\"],\"kinds\":[\"stem_age\"],\"constants\":[],\"tint_index_gate\":false,\"returns_missing\":false}}]{item_use_sections}{item_color_section}}}",
         dyes.join(","),
         effects.join(","),
         beds.join(","),
         shulkers.join(","),
         wire.join(","),
-        item_use_sections = ITEM_USE_SECTIONS
+        item_use_sections = ITEM_USE_SECTIONS,
+        item_color_section = ITEM_COLOR_SECTION
     )
     }
 }
@@ -2336,6 +2641,119 @@ mod tests {
         let no_section =
             artifact().replace("\"dyes\":{\"order\":[],", "\"dyes_unused\":{\"order\":[],");
         assert!(VisualFacts::parse(&no_section, Path::new("x")).is_err());
+    }
+
+    /// `item_color_providers` is the jar's `ItemColors.createDefault()`
+    /// registration list; the fixture spells sentinel ids so only the data path
+    /// can answer them.
+    #[test]
+    fn item_colour_registrations_read_the_artifact() {
+        let facts = parsed();
+        assert!(facts.item_color_providers_present());
+        assert_eq!(facts.item_color_providers().len(), 8);
+        assert_eq!(facts.item_colors().item_count(), 9);
+
+        let leather = facts
+            .item_color_provider("minecraft:sentry_leather")
+            .expect("the dyed registration");
+        assert_eq!(leather.kind, ItemColorProviderKind::Dyed);
+        assert_eq!(leather.gate, Some(0));
+        assert_eq!(leather.default_argb, 0xFFA0_6540);
+        assert_eq!(leather.highlight_argb, None);
+
+        let wolf = facts
+            .item_color_provider("minecraft:sentry_wolf")
+            .expect("the wolf armour registration");
+        assert_eq!(wolf.kind, ItemColorProviderKind::WolfArmor);
+        assert_eq!(wolf.gate, Some(1));
+        // `DyedItemColor.getOrDefault(stack, 0)`: no dyed layer, no colour.
+        assert_eq!(wolf.default_argb, 0x0000_0000);
+
+        // One row covers several items when they share the answer.
+        let splash = facts
+            .item_color_provider("minecraft:sentry_splash")
+            .expect("the potion registration");
+        assert_eq!(splash.kind, ItemColorProviderKind::Potion);
+        assert_eq!(splash.default_argb, 0xFF38_5DC6);
+        assert_eq!(
+            facts
+                .item_color_provider("minecraft:sentry_potion")
+                .map(|row| row.items.clone()),
+            Some(vec![
+                "minecraft:sentry_splash".to_owned(),
+                "minecraft:sentry_potion".to_owned()
+            ])
+        );
+
+        let egg = facts
+            .item_color_provider("minecraft:sentry_egg")
+            .expect("the spawn egg registration");
+        assert_eq!(egg.kind, ItemColorProviderKind::SpawnEgg);
+        assert_eq!(egg.gate, None, "a spawn egg owns both tint indices");
+        assert_eq!(egg.default_argb, 0xFF7A_9A2E);
+        assert_eq!(egg.highlight_argb, Some(0xFF5E_7A26));
+
+        // A `BlockColors`-backed row keeps the block provider's no-world answer.
+        let grass = facts
+            .item_color_provider("minecraft:sentry_grass")
+            .expect("the block item registration");
+        assert_eq!(grass.kind, ItemColorProviderKind::BlockTint);
+        assert_eq!(grass.default_argb, 0xFF7C_BD6B);
+
+        assert!(facts.item_color_provider("minecraft:absent").is_none());
+    }
+
+    /// An artifact generated before the section existed still loads, and the gap
+    /// is observable: `item_color_providers_present` is what a consumer reports.
+    #[test]
+    fn an_artifact_without_item_colours_reports_the_gap() {
+        let text = artifact().replace(
+            ",\n         \"item_color_providers\": [",
+            ",\n         \"item_color_providers_unused\": [",
+        );
+        let facts = VisualFacts::parse(&text, Path::new("x")).expect("still readable");
+        assert!(!facts.item_color_providers_present());
+        assert!(facts.item_color_providers().is_empty());
+        assert_eq!(facts.item_colors().item_count(), 0);
+        assert!(facts.item_color_provider("minecraft:sentry_leather").is_none());
+    }
+
+    /// A malformed row is refused, not skipped: a silently dropped registration
+    /// is an item that renders untinted and looks vanilla.
+    #[test]
+    fn malformed_item_colour_rows_are_refused() {
+        let cases = [
+            // An unknown provider kind is a schema change, not a default.
+            ("\"kind\": \"dyed\"", "\"kind\": \"not_a_provider\""),
+            // Colours are `#AARRGGBB`; a short or non-hex colour is a bug upstream.
+            ("\"default\": \"#FFA06540\"", "\"default\": \"#A06540\""),
+            ("\"default\": \"#FF385DC6\"", "\"default\": \"#zzzzzzzz\""),
+            // The same item twice means the extractor emitted two answers for it.
+            (
+                "\"minecraft:sentry_wolf\"",
+                "\"minecraft:sentry_leather\"",
+            ),
+            // Every row has to name the bytecode it came from.
+            (
+                "\"source\": \"sentry: MapItemColor.DEFAULT\"",
+                "\"provenance\": \"sentry: MapItemColor.DEFAULT\"",
+            ),
+        ];
+        for (from, to) in cases {
+            let text = artifact().replace(from, to);
+            assert_ne!(text, artifact(), "{from} is not in the fixture");
+            assert!(
+                VisualFacts::parse(&text, Path::new("x")).is_err(),
+                "a malformed item colour row must be refused: {from} -> {to}"
+            );
+        }
+        // The section is provenance-checked like the rest of the document.
+        let undeclared = artifact().replace(
+            "\"item_color_providers\":\"bytecode: ItemColors.createDefault()\"",
+            "\"item_color_providers_unused\":\"bytecode\"",
+        );
+        assert_ne!(undeclared, artifact());
+        assert!(VisualFacts::parse(&undeclared, Path::new("x")).is_err());
     }
 
     #[test]

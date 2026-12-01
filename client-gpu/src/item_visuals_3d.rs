@@ -9,8 +9,9 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
-use megu_core::json::{parse_json_with_limits, JsonLimits, JsonValue};
+use megu_client::visual_facts::{ItemColorProvider, ItemColorProviderKind};
 
 use crate::held_item_model::{ItemDisplayPose, ItemDisplayTransform, MODEL_UNITS_PER_BLOCK};
 use crate::vanilla_i18n_data::VanillaTextsAndFonts;
@@ -103,14 +104,17 @@ fn in_unit_range(value: f32) -> bool {
 //   `GrassColor.getDefaultColor` and `FoliageColor.getDefaultColor`.
 //
 // The *algorithms* above live here. Which item id uses which provider — and
-// each provider's default colour — is vanilla **code**, so it is content: the
-// pinned jar's `ItemColors.createDefault` registration list has to come from
-// `assets/vanilla_graphics_facts_1211.json` (`item_color_providers`), which
-// `tools/vanilla_graphics_facts.py` owns. An artifact without that section
-// yields an empty registry, i.e. the documented no-fact path: icons render
-// untinted rather than guessing leather/brown for a name that merely looks like
-// armour. Consumers that have a craft-report counter must surface
-// [`ItemColors::is_empty`] so the missing rows are visible instead of silent.
+// each provider's default colour — is vanilla **code**, so it is content, and it
+// is transported: the pinned jar's `ItemColors.createDefault` registration list
+// is extracted into the `item_color_providers` section of the graphics facts by
+// `tools/vanilla_graphics_facts.py`, parsed by `megu_client::visual_facts` (the
+// one production reader of that artifact), and handed to
+// [`ItemColors::from_providers`]. [`ItemColors::from_live_facts`] is the
+// production path: it takes the process-wide facts, and an artifact that
+// predates the section yields an empty registry — the documented no-fact path,
+// reported once — rather than guessing leather/brown for a name that merely
+// looks like armour. Callers with a report must surface
+// [`ItemColors::is_empty`] so missing rows are visible instead of silent.
 
 /// Which vanilla `ItemColor` implementation a rule selects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,42 +141,6 @@ pub enum ItemColorKind {
     /// A fixed colour the jar's registration returns unconditionally (lily pad,
     /// melon/pumpkin stem).
     Constant,
-}
-
-impl ItemColorKind {
-    /// The name this kind is written with in the facts artifact.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Dyed => "dyed",
-            Self::WolfArmor => "wolf_armor",
-            Self::Potion => "potion",
-            Self::SpawnEgg => "spawn_egg",
-            Self::Firework => "firework",
-            Self::Map => "map",
-            Self::Grass => "grass",
-            Self::Foliage => "foliage",
-            Self::BlockTint => "block_tint",
-            Self::Constant => "constant",
-        }
-    }
-
-    /// Parse the artifact's kind name.
-    pub fn from_name(name: &str) -> Option<Self> {
-        [
-            Self::Dyed,
-            Self::WolfArmor,
-            Self::Potion,
-            Self::SpawnEgg,
-            Self::Firework,
-            Self::Map,
-            Self::Grass,
-            Self::Foliage,
-            Self::BlockTint,
-            Self::Constant,
-        ]
-        .into_iter()
-        .find(|kind| kind.as_str() == name)
-    }
 }
 
 /// `tintIndex` gate of one registration: `ItemColor.getColor` answers `-1`
@@ -331,53 +299,73 @@ impl ItemColors {
         ])
     }
 
-    /// Read the `item_color_providers` section of
-    /// `assets/vanilla_graphics_facts_1211.json`.
+    /// Build the registry from the loader's rows
+    /// (`megu_client::visual_facts::ItemColorProviders`).
     ///
-    /// `Some(empty)` when the artifact predates the section (nothing to read,
-    /// nothing broken); `None` when the section is present but malformed, so a
-    /// broken row is reported instead of silently untinting an item.
-    pub fn from_facts(value: &JsonValue) -> Option<Self> {
-        let Some(rows) = value.get("item_color_providers") else {
-            return Some(Self::new());
-        };
-        let rows = rows.as_array()?;
+    /// The *schema* is the loader's: `client-app/src/visual_facts.rs` is the one
+    /// production parser of the graphics artifact, and this crate only owns the
+    /// provider algorithms. Two parsers of one section is how a `kind` gets added
+    /// at the extractor and silently read as "no tint" by one of them.
+    pub fn from_providers(rows: &[ItemColorProvider]) -> Self {
         let mut colors = Self::new();
         for row in rows {
-            let items = row.get("items")?.as_array()?;
-            let kind = ItemColorKind::from_name(row.get("kind")?.as_str()?)?;
-            let gate = match row.get("gate") {
+            let kind = match row.kind {
+                ItemColorProviderKind::Dyed => ItemColorKind::Dyed,
+                ItemColorProviderKind::WolfArmor => ItemColorKind::WolfArmor,
+                ItemColorProviderKind::Potion => ItemColorKind::Potion,
+                ItemColorProviderKind::SpawnEgg => ItemColorKind::SpawnEgg,
+                ItemColorProviderKind::Firework => ItemColorKind::Firework,
+                ItemColorProviderKind::Map => ItemColorKind::Map,
+                ItemColorProviderKind::Grass => ItemColorKind::Grass,
+                ItemColorProviderKind::Foliage => ItemColorKind::Foliage,
+                ItemColorProviderKind::BlockTint => ItemColorKind::BlockTint,
+                ItemColorProviderKind::Constant => ItemColorKind::Constant,
+            };
+            let gate = match row.gate {
                 None => ItemTintGate::Any,
-                Some(JsonValue::Null) => ItemTintGate::Any,
-                Some(gate) => ItemTintGate::Index(u32::try_from(gate.as_u64()?).ok()?),
+                Some(index) => ItemTintGate::Index(index),
             };
-            let default_argb = parse_argb(row.get("default")?.as_str()?)?;
-            let highlight_argb = match row.get("highlight") {
-                None => None,
-                Some(value) => Some(parse_argb(value.as_str()?)?),
-            };
-            for item in items {
+            for item in &row.items {
                 colors.register(ItemTintRule {
-                    item: item.as_str()?.to_owned(),
+                    item: item.clone(),
                     kind,
                     gate,
-                    default_argb,
-                    highlight_argb,
+                    default_argb: row.default_argb,
+                    highlight_argb: row.highlight_argb,
                 });
             }
         }
-        Some(colors)
+        colors
     }
 
-    /// [`Self::from_facts`] over artifact text.
-    pub fn from_facts_text(text: &str) -> Option<Self> {
-        const LIMITS: JsonLimits = JsonLimits {
-            max_depth: 16,
-            max_nodes: 400_000,
-            max_bytes: 4 * 1024 * 1024,
+    /// The process-wide facts' registrations.
+    ///
+    /// An artifact that predates `item_color_providers`, or a host with no
+    /// artifact at all, gives the documented no-fact path — an empty registry —
+    /// and says so once: untinted item icons must never pass for vanilla's.
+    /// Callers with a counter should additionally report [`Self::is_empty`].
+    pub fn from_live_facts() -> Self {
+        static REPORTED: OnceLock<()> = OnceLock::new();
+        let report = |reason: &str| {
+            if REPORTED.set(()).is_ok() {
+                eprintln!("megu-client-gpu: item colours: {reason}");
+            }
         };
-        let value = parse_json_with_limits(text, LIMITS, true).ok()?;
-        Self::from_facts(&value)
+        match megu_client::visual_facts::active() {
+            Some(facts) if facts.item_color_providers_present() => {
+                Self::from_providers(facts.item_color_providers())
+            }
+            Some(_) => {
+                report("the graphics artifact predates item_color_providers; item \
+                        icons render untinted until it is regenerated");
+                Self::new()
+            }
+            None => {
+                report(megu_client::visual_facts::unavailable_reason()
+                    .unwrap_or("no graphics facts; item icons render untinted"));
+                Self::new()
+            }
+        }
     }
 }
 
@@ -434,15 +422,6 @@ fn firework_color_average(colors: &[u32]) -> Option<u32> {
         blue += color & 0xFF;
     }
     Some(0xFF00_0000 | ((red / count) << 16) | ((green / count) << 8) | (blue / count))
-}
-
-/// `#AARRGGBB` (the spelling the facts artifact already uses for its colours).
-fn parse_argb(text: &str) -> Option<u32> {
-    let digits = text.strip_prefix('#').unwrap_or(text);
-    if digits.len() != 8 {
-        return None;
-    }
-    u32::from_str_radix(digits, 16).ok()
 }
 
 // Vanilla's GUI item transform is the block model's `display.gui`:
@@ -2445,41 +2424,132 @@ mod item_color_tests {
         );
     }
 
-    /// An artifact without the section leaves the documented no-fact path; a
-    /// malformed section is refused instead of half-read.
-    #[test]
-    fn the_facts_reader_is_fail_closed_and_accepts_the_registration_schema() {
-        let empty = ItemColors::from_facts_text("{\"format\":1}").expect("absent section");
-        assert!(empty.is_empty());
-        assert_eq!(empty.tint_rgb("minecraft:potion", 0, &ItemColorComponents::default()), None);
+    fn provider(
+        item: &str,
+        kind: ItemColorProviderKind,
+        gate: Option<u32>,
+        default_argb: u32,
+        highlight_argb: Option<u32>,
+    ) -> ItemColorProvider {
+        ItemColorProvider {
+            items: vec![item.to_owned()],
+            kind,
+            gate,
+            default_argb,
+            highlight_argb,
+            source: format!("sentry: {item}"),
+        }
+    }
 
-        let text = "{\"item_color_providers\":[\
-            {\"items\":[\"minecraft:potion\",\"minecraft:splash_potion\"],\
-             \"kind\":\"potion\",\"gate\":0,\"default\":\"#FF385DC6\"},\
-            {\"items\":[\"minecraft:zombie_spawn_egg\"],\"kind\":\"spawn_egg\",\
-             \"default\":\"#FF7A9A2E\",\"highlight\":\"#FF5E7A26\"},\
-            {\"items\":[\"minecraft:oak_leaves\"],\"kind\":\"foliage\",\"default\":\"#FF59AE30\"}]}";
-        let colors = ItemColors::from_facts_text(text).expect("valid section");
-        assert_eq!(colors.len(), 4);
+    /// The registry is built from the loader's rows, so every provider kind the
+    /// extractor can emit has to reach an [`ItemColorKind`] here, and every tint
+    /// answer is the row's. The ids are sentinels: no hand-written table in this
+    /// crate can answer them.
+    #[test]
+    fn the_loader_rows_build_the_tint_registry() {
+        let rows = [
+            provider("minecraft:sentry_leather", ItemColorProviderKind::Dyed,
+                     Some(0), 0xFFA0_6540, None),
+            provider("minecraft:sentry_wolf", ItemColorProviderKind::WolfArmor,
+                     Some(1), 0x0000_0000, None),
+            provider("minecraft:sentry_potion", ItemColorProviderKind::Potion,
+                     Some(0), 0xFF38_5DC6, None),
+            provider("minecraft:sentry_egg", ItemColorProviderKind::SpawnEgg,
+                     None, 0xFF7A_9A2E, Some(0xFF5E_7A26)),
+            provider("minecraft:sentry_star", ItemColorProviderKind::Firework,
+                     Some(1), 0xFF8A_8A8A, None),
+            provider("minecraft:sentry_map", ItemColorProviderKind::Map,
+                     Some(0), 0xFF46_402E, None),
+            provider("minecraft:sentry_grass", ItemColorProviderKind::BlockTint,
+                     None, 0xFF7C_BD6B, None),
+            provider("minecraft:sentry_fern", ItemColorProviderKind::Grass,
+                     None, 0xFF7C_BD6B, None),
+            provider("minecraft:sentry_leaves", ItemColorProviderKind::Foliage,
+                     None, 0xFF48_B518, None),
+            provider("minecraft:sentry_pad", ItemColorProviderKind::Constant,
+                     None, 0xFF71_C35C, None),
+        ];
+        let colors = ItemColors::from_providers(&rows);
+        assert_eq!(colors.len(), rows.len());
         let components = ItemColorComponents::default();
+        // Leather: `tintIndex == 0` and the `DyedItemColor` default.
         assert_eq!(
-            colors.tint_rgb("minecraft:splash_potion", 0, &components),
+            colors.tint_rgb("minecraft:sentry_leather", 0, &components),
+            Some([0xA0, 0x65, 0x40])
+        );
+        assert_eq!(colors.tint_rgb("minecraft:sentry_leather", 1, &components), None);
+        // Wolf armour: the second dyed layer, and a zero default is a colour.
+        assert_eq!(
+            colors.tint_rgb("minecraft:sentry_wolf", 1, &components),
+            Some([0x00, 0x00, 0x00])
+        );
+        assert_eq!(colors.tint_rgb("minecraft:sentry_wolf", 0, &components), None);
+        // Potions: `0xFF385DC6` when the stack names no effect colour.
+        assert_eq!(
+            colors.tint_rgb("minecraft:sentry_potion", 0, &components),
             Some([0x38, 0x5D, 0xC6])
         );
+        // Spawn eggs answer both indices from the row's pair.
         assert_eq!(
-            colors.tint_rgb("minecraft:oak_leaves", 3, &components),
-            Some([0x59, 0xAE, 0x30]),
-            "a BlockColors-backed rule answers every tint index"
+            colors.tint_rgb("minecraft:sentry_egg", 0, &components),
+            Some([0x7A, 0x9A, 0x2E])
         );
-        // `kind` is a closed vocabulary: an unknown provider is a broken row.
-        assert!(ItemColors::from_facts_text(
-            "{\"item_color_providers\":[{\"items\":[\"minecraft:x\"],\"kind\":\"nope\",\"default\":\"#FF000000\"}]}"
-        )
-        .is_none());
-        assert!(ItemColors::from_facts_text(
-            "{\"item_color_providers\":[{\"items\":[\"minecraft:x\"],\"kind\":\"potion\",\"default\":\"#zz\"}]}"
-        )
-        .is_none());
+        assert_eq!(
+            colors.tint_rgb("minecraft:sentry_egg", 1, &components),
+            Some([0x5E, 0x7A, 0x26])
+        );
+        assert_eq!(colors.tint_rgb("minecraft:sentry_egg", 2, &components), None);
+        // A firework star's empty explosion colour, on `tintIndex == 1` only.
+        assert_eq!(
+            colors.tint_rgb("minecraft:sentry_star", 1, &components),
+            Some([0x8A, 0x8A, 0x8A])
+        );
+        assert_eq!(colors.tint_rgb("minecraft:sentry_star", 0, &components), None);
+        assert_eq!(
+            colors.tint_rgb("minecraft:sentry_map", 0, &components),
+            Some([0x46, 0x40, 0x2E])
+        );
+        // A block item and a grass item answer every index: the block provider
+        // owns the tint index, not the item.
+        assert_eq!(
+            colors.tint_rgb("minecraft:sentry_grass", 7, &components),
+            Some([0x7C, 0xBD, 0x6B])
+        );
+        assert_eq!(
+            colors.tint_rgb("minecraft:sentry_leaves", 0, &components),
+            Some([0x48, 0xB5, 0x18])
+        );
+        assert_eq!(
+            colors.tint_rgb("minecraft:sentry_pad", 0, &components),
+            Some([0x71, 0xC3, 0x5C])
+        );
+        // A dyed stack wins over the row's default.
+        let dyed = ItemColorComponents {
+            dyed_argb: Some(0xFF12_3456),
+            ..ItemColorComponents::default()
+        };
+        assert_eq!(
+            colors.tint_rgb("minecraft:sentry_leather", 0, &dyed),
+            Some([0x12, 0x34, 0x56])
+        );
+    }
+
+    /// No rows — an artifact that predates the section — leaves every item
+    /// untinted: the documented no-fact path, which the icon report counts.
+    #[test]
+    fn no_registration_rows_leave_every_item_untinted() {
+        let colors = ItemColors::from_providers(&[]);
+        assert!(colors.is_empty());
+        assert_eq!(colors.len(), 0);
+        let components = ItemColorComponents::default();
+        for item in [
+            "minecraft:sentry_leather",
+            "minecraft:sentry_grass",
+            "minecraft:sentry_egg",
+            "minecraft:sentry_potion",
+        ] {
+            assert_eq!(colors.tint_rgb(item, 0, &components), None, "{item}");
+        }
     }
 
     /// The isometric icon's side overlay is tinted before it is composited, so a

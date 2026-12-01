@@ -35,6 +35,7 @@ GATES = (
     "tests/gpu_skip_audit_test.py",
     "tests/cargo_test_contract_test.py",
     "tests/vanilla_graphics_facts_test.py",
+    "tests/item_color_providers_test.py",
     "tools/cfg_fork_audit.py",
     "tests/cfg_fork_audit_test.py",
     "tools/lock_order_audit.py",

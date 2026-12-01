@@ -64,6 +64,7 @@ python3 tests/java_toolchain_test.py
 python3 tests/vanilla_java_test.py
 python3 tests/export_block_registry_assets_test.py
 python3 tests/vanilla_graphics_facts_test.py
+python3 tests/item_color_providers_test.py
 python3 tests/vanilla_graphics_facts_gate_test.py
 python3 tests/vanilla_world_facts_test.py
 python3 tests/prepare_vanilla_1211_test.py
