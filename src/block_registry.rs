@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Item-id base for dynamically registered items, shared by every loader.
 ///
-/// One number owns the dynamic item space: the legacy single-adapter (`create:*`) table
+/// One number owns the dynamic item space: the loader-agnostic modded item table
 /// below is a thin alias of this base and indexes `DYNAMIC_MOD_ITEM_BASE + i`, while
 /// [`register_dynamic_mod_item`] starts a loader's first item at
 /// `DYNAMIC_MOD_ITEM_BASE + ADAPTER_ITEM_RANGE` so the two ranges cannot collide.
@@ -27,8 +27,8 @@ pub(crate) const DYNAMIC_MOD_ITEM_BASE: i64 = 1_000_000;
 /// magnitude as a whole mod's item list, so a loader's ids start above any adapter's.
 const ADAPTER_ITEM_RANGE: i64 = 1 << 16;
 
-/// Item-id base for the `create:*` BlockItem/wrench table, kept as the name the
-/// `mod-suite` adapter lane spells. It is the loader-agnostic base, aliased.
+/// Item-id base for the modded item table, kept as the name the `mod-suite`
+/// adapter lane spells. It is the loader-agnostic base, aliased.
 #[cfg(feature = "mod-suite")]
 pub(crate) const LIVE_CREATE_ITEM_BASE: i64 = DYNAMIC_MOD_ITEM_BASE;
 
@@ -134,51 +134,94 @@ fn toml_declares_create_mod_id(toml: &[u8]) -> bool {
     false
 }
 
-/// The `create:*` item table: `(item_name, Option<block_id>)` sorted by name
-/// so item ids are deterministic across runs. `None` marks the wrench —
-/// an item with no corresponding block.
+/// The modded item table: `(item id, Option<placed block id>)`, sorted by item
+/// id, so item ids are `LIVE_CREATE_ITEM_BASE + index` and deterministic across
+/// runs and across consumers.
+///
+/// The content is the JAR-extracted item registry
+/// ([`create_adapter::blockstates::create_jar_first_item_table`]): every block of
+/// the published JAR-first block table plus every
+/// `assets/<ns>/models/item/**` / `assets/<ns>/items/**` declaration the admitted
+/// JARs ship. The built-in Create catalog is only the declared, counted
+/// `ItemProvenance::NameFallback` arm that answers when no JAR declares an item;
+/// [`live_create_item_registry`] logs that table once so a catalog-derived item
+/// id can never be read as JAR knowledge.
+///
+/// `None` marks an item that places no block (`create:wrench`, a processed
+/// material); `Some(block)` is the block its `BlockItem` places.
 #[cfg(feature = "mod-suite")]
 pub(crate) fn live_create_item_table() -> &'static [(String, Option<String>)] {
-    static TABLE: std::sync::OnceLock<Vec<(String, Option<String>)>> = std::sync::OnceLock::new();
+    live_create_item_registry().entries()
+}
+
+/// The [`create_adapter::blockstates::JarFirstItemRegistry`] behind
+/// [`live_create_item_table`], built and frozen once per process.
+///
+/// Built from the published JAR-first block table
+/// ([`crate::live_mod_bridge::live_mod_block_registry`], which the boot scan
+/// publishes before the dense registry loads) plus
+/// [`live_mod_jar_declared_items`]. It deliberately does **not** consult
+/// [`breg`]: [`live_create_block_item_id`] runs *inside* `BReg::load`, so
+/// reaching for the dense table here would re-enter the `BREG` `OnceLock`.
+#[cfg(feature = "mod-suite")]
+fn live_create_item_registry() -> &'static create_adapter::blockstates::JarFirstItemRegistry {
+    static TABLE: std::sync::OnceLock<create_adapter::blockstates::JarFirstItemRegistry> =
+        std::sync::OnceLock::new();
     TABLE.get_or_init(|| {
-        let mut items: Vec<(String, Option<String>)> =
-            create_adapter::blockstates::core_create_block_defs()
-                .into_iter()
-                .map(|def| {
-                    let id = def.id.clone();
-                    (id.clone(), Some(id))
-                })
-                .collect();
-        items.push((
-            "create:mechanical_belt".to_string(),
-            Some("create:belt".to_string()),
-        ));
-        items.push(("create:wrench".to_string(), None));
-        // Processed material items: press/mixer outputs and mixing inputs.
-        // `None` like the wrench — they never place a block.
-        for item in [
-            "create:andesite_alloy",
-            "create:brass_ingot",
-            "create:brass_sheet",
-            "create:copper_sheet",
-            "create:gold_sheet",
-            "create:iron_sheet",
-            "create:zinc_ingot",
-        ] {
-            items.push((item.to_string(), None));
-        }
-        items.sort();
-        items
+        let block_registry = crate::live_mod_bridge::live_mod_block_registry();
+        let table = live_create_item_registry_from(
+            block_registry.as_deref(),
+            &live_mod_jar_declared_items(),
+        );
+        eprintln!("[live-mods] item registry: {}", table.summary());
+        table
     })
+}
+
+/// [`create_adapter::blockstates::create_jar_first_item_table`] over explicit
+/// sources — the pure form of [`live_create_item_registry`], so the JAR-first
+/// arm can be pinned without the process-global freeze.
+#[cfg(feature = "mod-suite")]
+fn live_create_item_registry_from(
+    jar_blocks: Option<&create_adapter::blockstates::CreateBlockRegistry>,
+    jar_items: &create_adapter::blockstates::JarDeclaredItems,
+) -> create_adapter::blockstates::JarFirstItemRegistry {
+    create_adapter::blockstates::create_jar_first_item_table(jar_blocks, jar_items)
+}
+
+/// Item ids the JARs in `MEGU_MODS_DIR` declare through their
+/// `assets/<ns>/models/item/**` and `assets/<ns>/items/**` tables.
+///
+/// The `MRS1` plan carries the same ids (`UnifiedModRegistryPlan::items`), but
+/// they are published behind the live-suite mutex, which the dense registry
+/// build and the sync frame both read from outside; the item table therefore
+/// reads the same JAR declarations directly
+/// ([`create_adapter::blockstates::jar_declared_items`], central directory only,
+/// once per process). When that seam grows a lock-free item publication, this
+/// scan is what it must replace.
+#[cfg(feature = "mod-suite")]
+fn live_mod_jar_declared_items() -> create_adapter::blockstates::JarDeclaredItems {
+    let Some(dir) = std::env::var_os("MEGU_MODS_DIR") else {
+        return create_adapter::blockstates::JarDeclaredItems::default();
+    };
+    create_adapter::blockstates::jar_declared_items(Path::new(&dir))
 }
 
 /// Item id a block drop resolves to for `BReg::block_drop`; `-1` = no drop.
 #[cfg(feature = "mod-suite")]
 pub(crate) fn live_create_block_item_id(block_id: &str) -> i64 {
-    live_create_item_table()
+    create_item_id_in(live_create_item_table(), block_id, LIVE_CREATE_ITEM_BASE)
+}
+
+/// Resolve `block_id` to its item id inside `table` — the exact rule
+/// [`live_create_block_item_id`] applies, split out so the JAR-first table can
+/// be pinned without the process-global freeze.
+#[cfg(feature = "mod-suite")]
+fn create_item_id_in(table: &[(String, Option<String>)], block_id: &str, base: i64) -> i64 {
+    table
         .iter()
-        .position(|(n, _)| n == block_id)
-        .map(|i| LIVE_CREATE_ITEM_BASE + i as i64)
+        .position(|(name, _)| name == block_id)
+        .map(|index| base + index as i64)
         .unwrap_or(-1)
 }
 
@@ -4639,5 +4682,183 @@ mod mod_block_facts_tests {
         // A second extension appends nothing: these names already own states.
         assert_eq!(reg.extend_dynamic_blocks(), 0);
         super::clear_dynamic_mod_registry();
+    }
+}
+
+/// The modded item table's JAR-first contract: a synthetic mod that registers a
+/// block item and an item that places nothing gets deterministic item ids with
+/// zero hand-written `create:*` entry in the table, and the built-in catalog
+/// stays a declared, counted `ItemProvenance::NameFallback` arm.
+#[cfg(all(test, feature = "mod-suite"))]
+mod mod_item_table_tests {
+    use super::*;
+    use create_adapter::blockstates::{
+        create_jar_first_registry, CreateBlockRegistry, ItemProvenance, JarDeclaredItems,
+        PropertyDef, DEFAULT_BASE_STATE_ID,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    /// A synthetic `zzzmod` JAR: `assets/zzzmod/blockstates/gearbox.json`
+    /// declares one block and `assets/zzzmod/models/item/spanner.json` declares
+    /// one item that no block owns — the two facts the item table projects.
+    fn zzzmod_jar() -> (CreateBlockRegistry, JarDeclaredItems) {
+        let mut blockstates: BTreeMap<String, Vec<PropertyDef>> = BTreeMap::new();
+        blockstates.insert(
+            "zzzmod:gearbox".to_string(),
+            vec![PropertyDef::new("axis", &["x", "y", "z"])],
+        );
+        let registry = create_jar_first_registry(DEFAULT_BASE_STATE_ID, &[], &blockstates)
+            .expect("synthetic JAR block table")
+            .into_registry();
+        let declared = JarDeclaredItems {
+            items: ["zzzmod:gearbox", "zzzmod:spanner"]
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<BTreeSet<_>>(),
+            jars_indexed: 1,
+            jars_rejected: 0,
+        };
+        (registry, declared)
+    }
+
+    /// A JAR-registered block item and a JAR-registered item-only id resolve to
+    /// their frozen table index, and the table carries no `create:*` name at
+    /// all: the catalog is not consulted while a JAR declares items.
+    #[test]
+    fn jar_registered_mod_items_get_deterministic_ids_without_create_entries() {
+        let (registry, declared) = zzzmod_jar();
+        let table = live_create_item_registry_from(Some(&registry), &declared);
+        let entries = table.entries();
+
+        let names: Vec<&str> = entries.iter().map(|(item, _)| item.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["zzzmod:gearbox", "zzzmod:spanner"],
+            "the item table must be exactly what the JAR declared"
+        );
+
+        // The block owns the item of its own id; the item-only id places
+        // nothing. Both ids are `LIVE_CREATE_ITEM_BASE` + the sorted index.
+        assert_eq!(entries[0].1.as_deref(), Some("zzzmod:gearbox"));
+        assert_eq!(entries[1].1, None);
+        assert_eq!(
+            create_item_id_in(entries, "zzzmod:gearbox", LIVE_CREATE_ITEM_BASE),
+            LIVE_CREATE_ITEM_BASE
+        );
+        assert_eq!(
+            create_item_id_in(entries, "zzzmod:spanner", LIVE_CREATE_ITEM_BASE),
+            LIVE_CREATE_ITEM_BASE + 1
+        );
+        assert_eq!(
+            table.provenance_of("zzzmod:gearbox"),
+            Some(ItemProvenance::JarBlockItem)
+        );
+        assert_eq!(
+            table.provenance_of("zzzmod:spanner"),
+            Some(ItemProvenance::JarItemModel)
+        );
+        let provenance = table.provenance();
+        assert!(provenance.jar_items_loaded);
+        assert_eq!(provenance.name_fallback_items, 0);
+        assert_eq!(provenance.jar_item_models, 1);
+        assert_eq!(provenance.jars_indexed, 1);
+
+        // An id no JAR declared resolves to no item, and the same sources
+        // reproduce the same ids on a rebuild.
+        assert_eq!(
+            create_item_id_in(entries, "zzzmod:unregistered", LIVE_CREATE_ITEM_BASE),
+            -1
+        );
+        let again = live_create_item_registry_from(Some(&registry), &declared);
+        assert_eq!(again.entries(), entries);
+        assert_eq!(again.provenance(), provenance);
+    }
+
+    /// A JAR-declared id wins over the catalog even when the catalog knows the
+    /// same name, and the catalog's other item-only entries are not added
+    /// under a mounted JAR.
+    #[test]
+    fn a_jar_declared_item_supersedes_the_catalog_seed_entry() {
+        let (registry, mut declared) = zzzmod_jar();
+        declared.items.insert("create:wrench".to_string());
+        let table = live_create_item_registry_from(Some(&registry), &declared);
+
+        assert_eq!(
+            table.provenance_of("create:wrench"),
+            Some(ItemProvenance::JarItemModel),
+            "a JAR-declared wrench is JAR provenance, not the catalog seed"
+        );
+        assert_eq!(table.provenance().name_fallback_items, 0);
+        assert_eq!(
+            table.provenance_of("create:brass_ingot"),
+            None,
+            "the catalog seed must not add an item the mounted JAR did not declare"
+        );
+    }
+
+    /// With no published block table and no declared item the whole table is the
+    /// declared, counted `NameFallback` arm — and it says so.
+    #[test]
+    fn catalog_item_seed_is_a_counted_fallback_only_without_jar_items() {
+        let table = live_create_item_registry_from(None, &JarDeclaredItems::default());
+        let provenance = table.provenance();
+
+        assert!(!provenance.jar_items_loaded);
+        assert_eq!(provenance.jar_block_items, 0);
+        assert_eq!(provenance.jar_item_models, 0);
+        assert_eq!(provenance.alias_items, 1);
+        // 31 catalog block items + the legacy belt alias + 8 item-only ids.
+        assert_eq!(provenance.total_items, 40);
+        assert_eq!(provenance.name_fallback_items, 39);
+        assert!(table.summary().contains("no JAR-declared items"));
+
+        // The item-only catalog entries place nothing; the canonical belt block
+        // is what the legacy alias item places.
+        let placed = |item: &str| {
+            table
+                .entries()
+                .iter()
+                .find(|(name, _)| name == item)
+                .unwrap_or_else(|| panic!("missing item {item}"))
+                .1
+                .clone()
+        };
+        assert_eq!(placed("create:wrench"), None);
+        assert_eq!(placed("create:zinc_ingot"), None);
+        assert_eq!(placed("create:belt"), Some("create:belt".to_string()));
+        assert_eq!(
+            placed("create:mechanical_belt"),
+            Some("create:belt".to_string())
+        );
+        assert_eq!(
+            table.provenance_of("create:mechanical_belt"),
+            Some(ItemProvenance::BlockAlias)
+        );
+    }
+
+    /// The item ids the frozen table hands out are exactly its indices, so a
+    /// block drop and the `MRS1` item map can never disagree.
+    #[test]
+    fn frozen_table_index_is_the_item_id() {
+        let table = live_create_item_table();
+        let mut sorted = table.to_vec();
+        sorted.sort();
+        assert_eq!(
+            sorted, table,
+            "item ids must be sorted to stay deterministic"
+        );
+        for (index, (item, _)) in table.iter().enumerate() {
+            assert_eq!(
+                live_create_block_item_id(item),
+                LIVE_CREATE_ITEM_BASE + index as i64,
+                "{item}"
+            );
+            assert_eq!(
+                create_item_id_in(table, item, LIVE_CREATE_ITEM_BASE),
+                LIVE_CREATE_ITEM_BASE + index as i64,
+                "{item}"
+            );
+        }
+        assert_eq!(live_create_block_item_id("zzzmod:absent"), -1);
     }
 }

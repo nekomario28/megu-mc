@@ -2,8 +2,10 @@
 
 //! Create 1.21.1 block catalog on top of [`mod_adapter_core::blockstates::BlockRegistry`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
+use mod_adapter_core::blockstates::is_valid_resource_location;
 use mod_adapter_core::data_loader::LoadedModData;
 
 pub use mod_adapter_core::blockstates::{
@@ -237,6 +239,343 @@ pub fn create_registry_with_blockstates(
 ) -> Result<CreateBlockRegistry, RegistryError> {
     create_jar_first_registry(base_state_id, &core_create_block_defs(), blockstates)
         .map(JarFirstRegistry::into_registry)
+}
+
+// ---------- the modded item table ----------
+//
+// Item ids are the second half of the modded registry. Every registered block
+// that ships a `BlockItem` owns the item of its own id, and a JAR can declare
+// items that place nothing (`create:wrench`, processed materials). Both facts
+// are JAR facts: the block in `assets/<ns>/blockstates/**`, the item in
+// `assets/<ns>/models/item/**` or `assets/<ns>/items/**`. The table below is
+// therefore a projection of JAR data — never a hand-written list — and the
+// built-in catalog survives only as the declared, counted
+// [`ItemProvenance::NameFallback`] arm that answers when the JAR side does not
+// describe the table itself.
+
+/// The item ids the JARs in one directory declare through their
+/// `assets/<ns>/models/item/**` and `assets/<ns>/items/**` tables.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JarDeclaredItems {
+    /// Declared item ids, deduplicated across JARs and their nested JARs.
+    pub items: BTreeSet<String>,
+    /// Archives whose central directory was indexed.
+    pub jars_indexed: usize,
+    /// Archives the index refused (unreadable or malformed). Counted, never
+    /// silently dropped: a JAR that cannot be indexed is a visible gap in the
+    /// item table, not an empty one.
+    pub jars_rejected: usize,
+}
+
+/// The item id one `assets/...` archive member declares, if any.
+///
+/// This is the predicate `mod_adapter_core::auto_adapter`'s
+/// `ModDataBundle::items` applies to an archive member, verbatim:
+/// `assets/<ns>/models/item/<path>.json` and `assets/<ns>/items/<path>.json`
+/// declare an item (nested `<path>` allowed), `assets/<ns>/models/block/...`
+/// does not, and an id that is not a legal resource location is not an item.
+/// Keeping the two extractions identical is what lets the item table and the
+/// `MRS1` plan name the same items.
+fn declared_item_id(member: &str) -> Option<String> {
+    let rest = member.strip_prefix("assets/")?;
+    let stem = rest.strip_suffix(".json")?;
+    let (namespace, path) = stem.split_once('/')?;
+    if namespace.is_empty() {
+        return None;
+    }
+    let item = match path.split_once('/')?.0 {
+        "models" => path.strip_prefix("models/item/")?,
+        "items" => path.strip_prefix("items/")?,
+        _ => return None,
+    };
+    if item.is_empty() {
+        return None;
+    }
+    let id = format!("{namespace}:{item}");
+    is_valid_resource_location(&id).then_some(id)
+}
+
+/// Every item id the JARs in `dir` declare — see [`JarDeclaredItems`].
+///
+/// Reads each archive's central directory only
+/// ([`megu_core::zip_archive::LazyZipIndex::open_filtered`]), so the scan costs
+/// one index per JAR and inflates no member. A directory that does not exist
+/// answers an empty set: an operator with no `mods/` directory has no modded
+/// items, and that is a correct answer rather than a fallback.
+pub fn jar_declared_items(dir: &Path) -> JarDeclaredItems {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return JarDeclaredItems::default();
+    };
+    let mut jars: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
+        })
+        .collect();
+    // Deterministic archive order: the id set is a `BTreeSet`, but the
+    // rejection counter must not depend on `read_dir` order either.
+    jars.sort();
+    let mut declared = JarDeclaredItems::default();
+    for jar in &jars {
+        let Ok(index) = megu_core::zip_archive::LazyZipIndex::open_filtered(jar, |member| {
+            declared_item_id(member).is_some()
+        }) else {
+            declared.jars_rejected += 1;
+            continue;
+        };
+        declared.jars_indexed += 1;
+        for entry in index.entries() {
+            if let Some(id) = declared_item_id(&entry.name) {
+                declared.items.insert(id);
+            }
+        }
+    }
+    declared
+}
+
+/// Where one item of the modded item table came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemProvenance {
+    /// The item is a registered block: `<ns>:<path>` places the block of the
+    /// same id, harvested from `assets/<ns>/blockstates/**`.
+    JarBlockItem,
+    /// A JAR declares `assets/<ns>/models/item/<path>.json` (or
+    /// `assets/<ns>/items/<path>.json`) for an id no block of that name owns.
+    JarItemModel,
+    /// A declared legacy alias of a block (`create:mechanical_belt` →
+    /// `create:belt`), see [`core_create_block_aliases`].
+    BlockAlias,
+    /// No JAR declared the item; the built-in Create catalog supplied it.
+    NameFallback,
+}
+
+impl ItemProvenance {
+    /// Whether the item's definition came from JAR data.
+    pub fn is_jar(self) -> bool {
+        !matches!(self, Self::NameFallback)
+    }
+}
+
+/// Aggregate provenance of one [`JarFirstItemRegistry`] — the observable half
+/// of the item table's fallback contract.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ItemRegistryProvenance {
+    /// Items in the table.
+    pub total_items: usize,
+    /// Items that are registered blocks.
+    pub jar_block_items: usize,
+    /// Items a JAR's `models/item`/`items` table declares and no block owns.
+    pub jar_item_models: usize,
+    /// Items that only a block alias declares.
+    pub alias_items: usize,
+    /// Items only the built-in catalog knows.
+    pub name_fallback_items: usize,
+    /// Archives the item scan indexed.
+    pub jars_indexed: usize,
+    /// Archives the item scan refused.
+    pub jars_rejected: usize,
+    /// Whether any JAR contributed an item. `false` means the whole table is
+    /// [`ItemProvenance::NameFallback`].
+    pub jar_items_loaded: bool,
+}
+
+impl ItemRegistryProvenance {
+    /// One-line operator log / test-assertion string.
+    pub fn summary(&self) -> String {
+        format!(
+            "{} items ({} JAR block, {} JAR item model, {} alias, {} NameFallback; \
+             {} JARs indexed, {} rejected{})",
+            self.total_items,
+            self.jar_block_items,
+            self.jar_item_models,
+            self.alias_items,
+            self.name_fallback_items,
+            self.jars_indexed,
+            self.jars_rejected,
+            if self.jar_items_loaded {
+                ""
+            } else {
+                "; no JAR-declared items"
+            }
+        )
+    }
+}
+
+/// The modded item table plus the provenance of every item in it.
+///
+/// Entries are sorted by item id, so `LIVE_CREATE_ITEM_BASE + index` is a
+/// deterministic item id for a given JAR set and the same on every consumer.
+#[derive(Clone, Debug)]
+pub struct JarFirstItemRegistry {
+    entries: Vec<(String, Option<String>)>,
+    provenance: BTreeMap<String, ItemProvenance>,
+    stats: ItemRegistryProvenance,
+}
+
+impl JarFirstItemRegistry {
+    /// The frozen `(item id, placed block id)` table, sorted by item id.
+    pub fn entries(&self) -> &[(String, Option<String>)] {
+        &self.entries
+    }
+
+    /// Provenance of one item id; `None` for ids the table does not hold.
+    pub fn provenance_of(&self, item_id: &str) -> Option<ItemProvenance> {
+        self.provenance.get(item_id).copied()
+    }
+
+    /// Aggregate provenance counters.
+    pub fn provenance(&self) -> ItemRegistryProvenance {
+        self.stats
+    }
+
+    /// [`ItemRegistryProvenance::summary`] of this table.
+    pub fn summary(&self) -> String {
+        self.stats.summary()
+    }
+}
+
+/// Build the one authoritative modded item table from the JAR facts — see the
+/// module-level item-table note.
+///
+/// `jar_blocks` is the JAR-first block table the `MEGU_MODS_DIR` scan published
+/// ([`create_jar_first_registry`]); `jar_items` is what
+/// [`jar_declared_items`] read from the same JARs. Every published block
+/// contributes its own [`ItemProvenance::JarBlockItem`], every declared item no
+/// block owns contributes a [`ItemProvenance::JarItemModel`] that places
+/// nothing, and a declared alias contributes the block it names.
+///
+/// The whole built-in catalog — its block items and
+/// [`core_create_item_only_defs`] — participates only when the JAR side does not
+/// describe the table: no declared item (`jar_items` empty), or no published
+/// block table (`jar_blocks` `None`). The normal production shape — a mounted
+/// JAR set that declares both — therefore never reaches it, and a `create:*`
+/// item a JAR declares keeps [`ItemProvenance::JarBlockItem`] /
+/// [`ItemProvenance::JarItemModel`] rather than the catalog verdict. Every
+/// catalog entry is counted as [`ItemProvenance::NameFallback`] and the caller
+/// logs the table once, so a catalog-derived id can never be presented as JAR
+/// knowledge.
+pub fn create_jar_first_item_table(
+    jar_blocks: Option<&CreateBlockRegistry>,
+    jar_items: &JarDeclaredItems,
+) -> JarFirstItemRegistry {
+    let mut entries: BTreeMap<String, (Option<String>, ItemProvenance)> = BTreeMap::new();
+    match jar_blocks {
+        Some(registry) => {
+            for def in registry.blocks() {
+                entries.insert(
+                    def.id.clone(),
+                    (Some(def.id.clone()), ItemProvenance::JarBlockItem),
+                );
+            }
+        }
+        None => {
+            for def in core_create_block_defs() {
+                entries.insert(
+                    def.id.clone(),
+                    (Some(def.id.clone()), ItemProvenance::NameFallback),
+                );
+            }
+        }
+    }
+    for item in &jar_items.items {
+        if entries.contains_key(item) {
+            // A declared block owns the `BlockItem` of its own id, so the
+            // `JarBlockItem` verdict stands.
+            continue;
+        }
+        entries.insert(item.clone(), (None, ItemProvenance::JarItemModel));
+    }
+    for (alias, canonical) in core_create_block_aliases() {
+        if entries.contains_key(&alias) {
+            continue;
+        }
+        if entries
+            .get(&canonical)
+            .is_some_and(|(block, _)| block.is_some())
+        {
+            entries.insert(alias, (Some(canonical), ItemProvenance::BlockAlias));
+        }
+    }
+    // The catalog arm answers only when the JAR side does not describe the
+    // table: no declared item, or no published block table. It must never add
+    // a `create:*` item the mounted JARs did describe.
+    if jar_items.items.is_empty() || jar_blocks.is_none() {
+        for (item, placed) in core_create_item_only_defs() {
+            if entries.contains_key(&item) {
+                continue;
+            }
+            entries.insert(item, (placed, ItemProvenance::NameFallback));
+        }
+    }
+
+    let mut stats = ItemRegistryProvenance {
+        jars_indexed: jar_items.jars_indexed,
+        jars_rejected: jar_items.jars_rejected,
+        total_items: entries.len(),
+        ..ItemRegistryProvenance::default()
+    };
+    let mut provenance = BTreeMap::new();
+    let mut table = Vec::with_capacity(entries.len());
+    for (item, (placed, source)) in entries {
+        match source {
+            ItemProvenance::JarBlockItem => stats.jar_block_items += 1,
+            ItemProvenance::JarItemModel => stats.jar_item_models += 1,
+            ItemProvenance::BlockAlias => stats.alias_items += 1,
+            ItemProvenance::NameFallback => stats.name_fallback_items += 1,
+        }
+        provenance.insert(item.clone(), source);
+        table.push((item, placed));
+    }
+    stats.jar_items_loaded = stats.jar_block_items > 0 || stats.jar_item_models > 0;
+    JarFirstItemRegistry {
+        entries: table,
+        provenance,
+        stats,
+    }
+}
+
+/// Items the built-in Create catalog knows that no block of the same id
+/// places, and that only the [`ItemProvenance::NameFallback`] arm can supply.
+///
+/// # Structural exemption (AGENTS.md "Data-driven vanilla parity")
+///
+/// This is not a Vanilla fact and not a second copy of a loaded artifact: it is
+/// the mod-catalogue arm of the flagship adapter's `NameFallback` seed, and it
+/// lives in `create-adapter` — the crate `tools/hardcode_guard_audit.py` keeps
+/// outside `SCANNED_PREFIXES` precisely because an adapter may name the mods it
+/// adapts (`tools/hardcode_guard_audit.py:206-224`). The list is consulted only
+/// after the JAR-declared tables ([`create_jar_first_item_table`]), is counted in
+/// [`ItemRegistryProvenance::name_fallback_items`] and is logged by the live
+/// bridge when it is used, so a session with an admitted Create JAR never
+/// reaches it: Create 6.x ships `assets/create/models/item/<path>.json` for
+/// every id below.
+///
+/// The structural reason it cannot be deleted yet: dropping the arm would leave
+/// an offline session (`MEGU_ENABLE_CREATE=1`, no `MEGU_MODS_DIR`) without a
+/// wrench or a processed material, and the wrench-use seam in
+/// `src/live_mod_bridge.rs` plus the `/give` resolver both read item ids from
+/// this table. Deleting the arm needs `MEGU_MODS_DIR` to be the only supported
+/// arm, which is that seam's decision, not this table's.
+fn core_create_item_only_defs() -> Vec<(String, Option<String>)> {
+    let mut items: Vec<(String, Option<String>)> = Vec::new();
+    // The wrench is a tool: it never places a block.
+    items.push(("create:wrench".to_string(), None));
+    // Processed material items: press/mixer outputs and mixing inputs. They
+    // never place a block either.
+    for item in [
+        "create:andesite_alloy",
+        "create:brass_ingot",
+        "create:brass_sheet",
+        "create:copper_sheet",
+        "create:gold_sheet",
+        "create:iron_sheet",
+        "create:zinc_ingot",
+    ] {
+        items.push((item.to_string(), None));
+    }
+    items
 }
 
 /// Merge JAR-harvested blockstate property tables into `defs`. Blocks
@@ -722,6 +1061,8 @@ pub fn core_create_block_defs() -> Vec<BlockDef<CreateBlockRole>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
 
     /// Number of expanded blockstates for `block_id` in `registry`.
     fn state_count(registry: &CreateBlockRegistry, block_id: &str) -> usize {
@@ -1006,5 +1347,289 @@ mod tests {
             CreateBlockRole::Generator { driven_rpm: 256 }
         );
         assert_eq!(def.capacity_factor, 16384.0);
+    }
+
+    // ---------- the modded item table ----------
+
+    /// The JAR-first item table: a declared item that no block owns places
+    /// nothing, a declared block owns the item of its own id, and a JAR that
+    /// declares an id the catalog also knows wins over the catalog seed.
+    #[test]
+    fn jar_first_item_table_supersedes_the_name_fallback_seed() {
+        let mut table = BTreeMap::new();
+        table.insert(
+            "zzzmod:gearbox".to_string(),
+            vec![PropertyDef::new("axis", &["x", "y", "z"])],
+        );
+        let built = create_jar_first_registry(DEFAULT_BASE_STATE_ID, &[], &table)
+            .expect("synthetic JAR block table");
+        let declared = JarDeclaredItems {
+            items: [
+                "zzzmod:gearbox",
+                "zzzmod:spanner",
+                // The catalog seed knows this id too; the JAR verdict must win.
+                "create:wrench",
+            ]
+            .iter()
+            .map(|id| id.to_string())
+            .collect(),
+            jars_indexed: 1,
+            jars_rejected: 0,
+        };
+
+        let items = create_jar_first_item_table(Some(built.registry()), &declared);
+        let names: Vec<&str> = items.entries().iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["create:wrench", "zzzmod:gearbox", "zzzmod:spanner"],
+            "the table is exactly what the JAR declared, sorted by id"
+        );
+        assert_eq!(
+            items
+                .entries()
+                .iter()
+                .find(|(id, _)| id == "zzzmod:gearbox")
+                .map(|(_, block)| block.as_deref()),
+            Some(Some("zzzmod:gearbox")),
+            "a declared block owns the item of its own id"
+        );
+        assert_eq!(
+            items
+                .entries()
+                .iter()
+                .find(|(id, _)| id == "zzzmod:spanner")
+                .map(|(_, block)| block.is_none()),
+            Some(true),
+            "an item-only id places nothing"
+        );
+        assert_eq!(
+            items.provenance_of("zzzmod:gearbox"),
+            Some(ItemProvenance::JarBlockItem)
+        );
+        assert_eq!(
+            items.provenance_of("zzzmod:spanner"),
+            Some(ItemProvenance::JarItemModel)
+        );
+        assert_eq!(
+            items.provenance_of("create:wrench"),
+            Some(ItemProvenance::JarItemModel),
+            "a JAR-declared wrench is not the NameFallback seed"
+        );
+        let provenance = items.provenance();
+        assert!(provenance.jar_items_loaded);
+        assert_eq!(provenance.total_items, 3);
+        assert_eq!(provenance.jar_block_items, 1);
+        assert_eq!(provenance.jar_item_models, 2);
+        assert_eq!(provenance.alias_items, 0);
+        assert_eq!(provenance.name_fallback_items, 0);
+        assert_eq!(provenance.jars_indexed, 1);
+        // No `create:belt` block was published, so the legacy alias item has
+        // nothing to place and the catalog's item-only ids stay absent.
+        assert!(items.provenance_of("create:mechanical_belt").is_none());
+        assert!(items.provenance_of("create:brass_ingot").is_none());
+
+        // Determinism: the same sources reproduce the same table.
+        let again = create_jar_first_item_table(Some(built.registry()), &declared);
+        assert_eq!(again.entries(), items.entries());
+        assert_eq!(again.provenance(), items.provenance());
+    }
+
+    /// With no JAR data at all the table is the built-in catalog, every entry
+    /// carrying `NameFallback` provenance and the summary saying so.
+    #[test]
+    fn catalog_item_table_is_the_declared_name_fallback_arm() {
+        let items = create_jar_first_item_table(None, &JarDeclaredItems::default());
+        let provenance = items.provenance();
+        assert!(!provenance.jar_items_loaded);
+        assert_eq!(provenance.jar_block_items, 0);
+        assert_eq!(provenance.jar_item_models, 0);
+        // 31 catalog block items + the 8 item-only ids are the fallback arm;
+        // the legacy belt alias is its own verdict.
+        assert_eq!(provenance.total_items, 40);
+        assert_eq!(provenance.name_fallback_items, 39);
+        assert_eq!(provenance.alias_items, 1);
+        assert!(items.summary().contains("no JAR-declared items"));
+        for (id, _) in items.entries() {
+            let expected = if id == "create:mechanical_belt" {
+                ItemProvenance::BlockAlias
+            } else {
+                ItemProvenance::NameFallback
+            };
+            assert_eq!(items.provenance_of(id), Some(expected), "{id}");
+        }
+
+        let block_of = |id: &str| {
+            items
+                .entries()
+                .iter()
+                .find(|(name, _)| name == id)
+                .unwrap_or_else(|| panic!("missing item {id}"))
+                .1
+                .clone()
+        };
+        assert_eq!(block_of("create:wrench"), None);
+        assert_eq!(block_of("create:iron_sheet"), None);
+        assert_eq!(block_of("create:belt"), Some("create:belt".to_string()));
+        assert_eq!(
+            block_of("create:mechanical_belt"),
+            Some("create:belt".to_string()),
+            "the legacy alias item places the canonical belt block"
+        );
+        assert_eq!(
+            items.provenance_of("create:mechanical_belt"),
+            Some(ItemProvenance::BlockAlias)
+        );
+    }
+
+    /// An item id is a legal resource location and nothing else: the
+    /// `models/item`/`items` prefixes are the only item declarations, model
+    /// paths under `models/block/` are not items, and a malformed namespace
+    /// never becomes one.
+    #[test]
+    fn declared_item_id_matches_the_jar_item_predicate() {
+        assert_eq!(
+            declared_item_id("assets/create/models/item/belt.json"),
+            Some("create:belt".to_string())
+        );
+        assert_eq!(
+            declared_item_id("assets/create/models/item/foo/bar.json"),
+            Some("create:foo/bar".to_string()),
+            "nested item paths are legal resource locations"
+        );
+        assert_eq!(
+            declared_item_id("assets/zzzmod/items/spanner.json"),
+            Some("zzzmod:spanner".to_string())
+        );
+        assert_eq!(
+            declared_item_id("assets/create/models/block/shaft.json"),
+            None
+        );
+        assert_eq!(
+            declared_item_id("assets/create/models/item/belt.png"),
+            None,
+            "only JSON declarations are items"
+        );
+        assert_eq!(
+            declared_item_id("assets/create/blockstates/belt.json"),
+            None
+        );
+        assert_eq!(declared_item_id("data/create/recipe/belt.json"), None);
+        assert_eq!(declared_item_id("assets//items/x.json"), None);
+        assert_eq!(declared_item_id("assets/create/items/.json"), None);
+        assert_eq!(
+            declared_item_id("assets/Create/items/Belt.json"),
+            None,
+            "an id that is not a legal resource location is not an item"
+        );
+    }
+
+    /// `jar_declared_items` reads the declarations out of a real archive's
+    /// central directory, and reports an unreadable archive instead of
+    /// pretending it declared nothing.
+    #[test]
+    fn jar_declared_items_reads_a_stored_jar() {
+        let dir = temp_dir("jar-declared-items");
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let jar = stored_zip(&[
+            (
+                "assets/zzzmod/models/item/gearbox.json",
+                br#"{"parent":"zzzmod:block/gearbox"}"#.as_slice(),
+            ),
+            ("assets/zzzmod/models/item/spanner.json", b"{}".as_slice()),
+            ("assets/zzzmod/items/wrench.json", b"{}".as_slice()),
+            // Not item declarations: a block model, a blockstate table and a
+            // non-JSON member.
+            ("assets/zzzmod/models/block/gearbox.json", b"{}".as_slice()),
+            ("assets/zzzmod/blockstates/gearbox.json", b"{}".as_slice()),
+            (
+                "assets/zzzmod/models/item/readme.txt",
+                b"not an item".as_slice(),
+            ),
+        ]);
+        std::fs::write(dir.join("zzzmod.jar"), &jar).expect("write jar");
+        std::fs::write(dir.join("not-a-jar.txt"), b"ignored".as_slice()).expect("write noise");
+
+        let declared = jar_declared_items(&dir);
+        assert_eq!(declared.jars_indexed, 1);
+        assert_eq!(declared.jars_rejected, 0);
+        assert_eq!(
+            declared.items,
+            ["zzzmod:gearbox", "zzzmod:spanner", "zzzmod:wrench"]
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<BTreeSet<_>>()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A missing directory is an empty item set, not a failure.
+        let absent = jar_declared_items(Path::new("/nonexistent/megu/mods"));
+        assert!(absent.items.is_empty());
+        assert_eq!(absent.jars_indexed, 0);
+        assert_eq!(absent.jars_rejected, 0);
+    }
+
+    /// Minimal Stored-entry ZIP with a Central Directory and EOCD, the shape
+    /// [`megu_core::zip_archive::LazyZipIndex`] indexes.
+    fn stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, body) in entries {
+            let name_b = name.as_bytes();
+            let local_off = out.len() as u32;
+            let crc = megu_core::hash::crc32_ieee(body);
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_b);
+            out.extend_from_slice(body);
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&local_off.to_le_bytes());
+            central.extend_from_slice(name_b);
+        }
+        let cd_off = out.len() as u32;
+        let cd_size = central.len() as u32;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_off.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    /// A per-test scratch directory under the system temp dir.
+    fn temp_dir(tag: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let unique = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "megu-blockstates-{tag}-{}-{unique}",
+            std::process::id()
+        ))
     }
 }
