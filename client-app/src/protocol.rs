@@ -2954,6 +2954,27 @@ fn read_particle(r: &mut WireReader<'_>) -> Result<DecodedParticle, String> {
     Ok(DecodedParticle { id, options })
 }
 
+/// Read one `ByteBufCodecs.holder` registry reference — the form used by the
+/// `wolf_variant` (23) and `painting_variant` (26) serializers.
+///
+/// `ByteBufCodecs.holder(ResourceKey, StreamCodec)` writes `VarInt(id + 1)` for
+/// a registry reference and `VarInt(0)` followed by the inline value for a
+/// direct holder. This decoder models references only, so a direct payload has
+/// no width it can trust: consuming the zero alone would leave the inline value
+/// in the stream and shift every later entry of the same packet. It therefore
+/// fails closed, and a reference decodes to the zero-based registry id that
+/// registry-derived facts are indexed by.
+fn read_holder_reference(r: &mut WireReader<'_>, field: &str) -> Result<i32, String> {
+    let encoded = r.read_varint()?;
+    if encoded <= 0 {
+        return Err(format!(
+            "{field} carries the inline direct-holder payload (wire {encoded}), whose width this \
+             decoder does not model"
+        ));
+    }
+    Ok(encoded - 1)
+}
+
 /// Protocol 767 entity metadata value. The metadata index is retained
 /// separately so entity-specific fields (sheep color, creeper charge, etc.)
 /// can be interpreted using that entity's metadata layout.
@@ -2984,10 +3005,26 @@ pub enum DecodedEntityMetadataValue {
     },
     OptionalVarInt(Option<i32>),
     Pose(i32),
+    /// `cat_variant` (serializer 22). `CatVariant.STREAM_CODEC` is
+    /// `ByteBufCodecs.holderRegistry`, which writes the bare zero-based
+    /// registry id — no offset, unlike [`Self::WolfVariant`].
     CatVariant(i32),
+    /// `wolf_variant` (serializer 23): the zero-based `minecraft:wolf_variant`
+    /// registry id. `WolfVariant.STREAM_CODEC` is `ByteBufCodecs.holder`, whose
+    /// reference form is `VarInt(id + 1)`; zero is reserved for an inline
+    /// direct payload, which [`read_holder_reference`] rejects. Consumers index
+    /// registry facts with this id as-is — the wire offset is not part of the
+    /// decoded value.
     WolfVariant(i32),
+    /// `frog_variant` (serializer 24) — `ByteBufCodecs.holderRegistry`, a bare
+    /// zero-based registry id like [`Self::CatVariant`].
     FrogVariant(i32),
+    /// `optional_global_pos` (serializer 25): presence flag, dimension
+    /// identifier, packed position.
     OptionalGlobalPosition(Option<(String, [i32; 3])>),
+    /// `painting_variant` (serializer 26) — `ByteBufCodecs.holder`, the same
+    /// `VarInt(id + 1)` reference form as [`Self::WolfVariant`], decoded to the
+    /// zero-based `minecraft:painting_variant` registry id.
     PaintingVariant(i32),
     SnifferState(i32),
     ArmadilloState(i32),
@@ -3120,14 +3157,14 @@ fn read_entity_metadata_entry(
         }
         21 => Value::Pose(r.read_varint()?),
         22 => Value::CatVariant(r.read_varint()?),
-        23 => Value::WolfVariant(r.read_varint()?),
+        23 => Value::WolfVariant(read_holder_reference(r, "wolf variant")?),
         24 => Value::FrogVariant(r.read_varint()?),
         25 => Value::OptionalGlobalPosition(if r.read_bool()? {
             Some((r.read_string(32767 * 3)?, r.read_position()?))
         } else {
             None
         }),
-        26 => Value::PaintingVariant(r.read_varint()?),
+        26 => Value::PaintingVariant(read_holder_reference(r, "painting variant")?),
         27 => Value::SnifferState(r.read_varint()?),
         28 => Value::ArmadilloState(r.read_varint()?),
         29 => Value::Vector3([r.read_f32()?, r.read_f32()?, r.read_f32()?]),
@@ -8539,6 +8576,238 @@ mod tests {
         write_varint(&mut body, particle_id);
         body.extend_from_slice(tail);
         body
+    }
+
+    /// One `set_entity_data` body from `(index, serializer, payload)` triples,
+    /// terminated like the wire form.
+    fn metadata_body(entries: &[(u8, i32, Vec<u8>)]) -> Vec<u8> {
+        let mut raw = Vec::new();
+        for (index, serializer, payload) in entries {
+            raw.push(*index);
+            write_varint(&mut raw, *serializer);
+            raw.extend_from_slice(payload);
+        }
+        raw.push(0xff);
+        raw
+    }
+
+    fn floats(values: &[f32]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_be_bytes())
+            .collect()
+    }
+
+    /// The 1.21.1 (protocol 767) `EntityDataSerializers` registration order,
+    /// read out of `EntityDataSerializers.<clinit>`: `ajy.a`..`ajy.E` are
+    /// registered in the order `BYTE, INT, LONG, FLOAT, STRING, COMPONENT,
+    /// OPTIONAL_COMPONENT, ITEM_STACK, BOOLEAN, ROTATIONS, BLOCK_POS,
+    /// OPTIONAL_BLOCK_POS, DIRECTION, OPTIONAL_UUID, BLOCK_STATE,
+    /// OPTIONAL_BLOCK_STATE, COMPOUND_TAG, PARTICLE, PARTICLES, VILLAGER_DATA,
+    /// OPTIONAL_UNSIGNED_INT, POSE, CAT_VARIANT, WOLF_VARIANT, FROG_VARIANT,
+    /// OPTIONAL_GLOBAL_POS, PAINTING_VARIANT, SNIFFER_STATE, ARMADILLO_STATE,
+    /// VECTOR3, QUATERNION`, so `SNIFFER_STATE` is 27 and `ARMADILLO_STATE` is
+    /// 28 — not the other way round.
+    ///
+    /// Every id sits at its own index of a single body, with a payload whose
+    /// width the encoder must match exactly: a wrong width on entry *n* shifts
+    /// every later entry and the whole vector fails, not just one field.
+    #[test]
+    fn every_serializer_id_decodes_its_bytecode_verified_payload() {
+        use DecodedEntityMetadataValue as Value;
+
+        let packed = pack_position([3, 64, -2]);
+        let uuid = [0x11u8; 16];
+        let name_nbt = vec![0x08, 0x00, 0x02, b'h', b'i'];
+        let mut long_bytes = Vec::new();
+        write_varlong(&mut long_bytes, 300);
+        let mut optional_pos = vec![0x01];
+        optional_pos.extend_from_slice(&packed.to_be_bytes());
+        let mut optional_uuid = vec![0x01];
+        optional_uuid.extend_from_slice(&uuid);
+        let mut global_pos = vec![0x01];
+        write_string(&mut global_pos, "minecraft:overworld");
+        global_pos.extend_from_slice(&packed.to_be_bytes());
+
+        let entries: Vec<(u8, i32, Vec<u8>)> = vec![
+            (0, 0, vec![0x2a]),
+            (1, 1, vec![0xac, 0x02]),
+            (2, 2, long_bytes.clone()),
+            (3, 3, 1.5f32.to_be_bytes().to_vec()),
+            (4, 4, vec![0x02, b'h', b'i']),
+            (5, 5, name_nbt.clone()),
+            (6, 6, vec![0x00]),
+            (7, 7, vec![0x00]),
+            (8, 8, vec![0x01]),
+            (9, 9, floats(&[1.0, -1.0, 0.5])),
+            (10, 10, packed.to_be_bytes().to_vec()),
+            (11, 11, optional_pos),
+            (12, 12, vec![0x03]),
+            (13, 13, optional_uuid),
+            (14, 14, vec![0x09]),
+            (15, 15, vec![0x09]),
+            (16, 16, vec![0x0a, 0x00]),
+            (17, 17, vec![0x00]),
+            (18, 18, vec![0x00]),
+            (19, 19, vec![0x00, 0x02, 0x01]),
+            (20, 20, vec![0x2a]),
+            (21, 21, vec![0x05]),
+            (22, 22, vec![0x04]),
+            (23, 23, vec![0x03]),
+            (24, 24, vec![0x01]),
+            (25, 25, global_pos),
+            (26, 26, vec![0x02]),
+            (27, 27, vec![0x02]),
+            (28, 28, vec![0x01]),
+            (29, 29, floats(&[0.0, 0.5, 1.0])),
+            (30, 30, floats(&[0.0, 0.0, 0.0, 1.0])),
+        ];
+        let decoded = decode_entity_metadata(&metadata_body(&entries)).expect("vanilla table");
+
+        let expected = vec![
+            Value::Byte(0x2a),
+            Value::VarInt(300),
+            Value::Raw(300i64.to_be_bytes().to_vec()),
+            Value::Float(1.5),
+            Value::String("hi".to_string()),
+            Value::Component(name_nbt.clone()),
+            Value::OptionalComponent(None),
+            Value::ItemStack(vec![0x00]),
+            Value::Bool(true),
+            Value::Rotations([1.0, -1.0, 0.5]),
+            Value::Position([3, 64, -2]),
+            Value::OptionalPosition(Some([3, 64, -2])),
+            Value::Direction(3),
+            Value::OptionalUuid(Some(uuid)),
+            Value::BlockState(9),
+            Value::OptionalBlockState(Some(9)),
+            Value::Nbt(vec![0x0a, 0x00]),
+            Value::Particle(DecodedParticle {
+                id: 0,
+                options: DecodedParticleOptions::Empty,
+            }),
+            Value::Particles(Vec::new()),
+            Value::VillagerData {
+                kind: 0,
+                profession: 2,
+                level: 1,
+            },
+            Value::OptionalVarInt(Some(41)),
+            Value::Pose(5),
+            Value::CatVariant(4),
+            // Wire 3 and wire 2: the two `ByteBufCodecs.holder` serializers are
+            // the only ones that arrive offset by one.
+            Value::WolfVariant(2),
+            Value::FrogVariant(1),
+            Value::OptionalGlobalPosition(Some(("minecraft:overworld".to_string(), [3, 64, -2]))),
+            Value::PaintingVariant(1),
+            Value::SnifferState(2),
+            Value::ArmadilloState(1),
+            Value::Vector3([0.0, 0.5, 1.0]),
+            Value::Quaternion([0.0, 0.0, 0.0, 1.0]),
+        ];
+
+        assert_eq!(decoded.len(), expected.len());
+        for (offset, (entry, value)) in decoded.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(entry.index, offset as u8, "entry {offset} index");
+            assert_eq!(&entry.value, value, "entry {offset} value");
+        }
+    }
+
+    /// A body carrying the advanced 1.21.1 payloads (`Slot`, rotations,
+    /// global position, particle list, holder variants, armadillo/vector3/
+    /// quaternion) followed by a living entity's `Health` float and an entity's
+    /// `CustomName` component. A decoder that under- or over-reads any advanced
+    /// value lands on a shifted byte for the trailing fields instead of the
+    /// values vanilla encoded.
+    #[test]
+    fn advanced_metadata_entries_keep_the_trailing_health_and_custom_name() {
+        use DecodedEntityMetadataValue as Value;
+
+        let packed = pack_position([0, 65, 7]);
+        let mut global_pos = vec![0x01];
+        write_string(&mut global_pos, "minecraft:overworld");
+        global_pos.extend_from_slice(&packed.to_be_bytes());
+        let name_nbt = vec![0x08, 0x00, 0x04, b'W', b'o', b'l', b'f'];
+
+        let entries: Vec<(u8, i32, Vec<u8>)> = vec![
+            (16, 7, vec![0x01, 0x05, 0x00, 0x00]),
+            (17, 9, floats(&[0.0, 0.0, 0.0])),
+            (18, 25, global_pos),
+            (19, 18, vec![0x02, 0x00, 0x00]),
+            (20, 23, vec![0x03]),
+            (21, 26, vec![0x02]),
+            (22, 28, vec![0x01]),
+            (23, 29, floats(&[0.0, 0.5, 1.0])),
+            (24, 30, floats(&[0.0, 0.0, 0.0, 1.0])),
+            (9, 3, 20.0f32.to_be_bytes().to_vec()),
+            (2, 6, {
+                let mut payload = vec![0x01];
+                payload.extend_from_slice(&name_nbt);
+                payload
+            }),
+        ];
+        let raw = metadata_body(&entries);
+        let decoded = decode_entity_metadata(&raw).expect("advanced entries decode");
+
+        assert_eq!(decoded.len(), entries.len());
+        assert_eq!(decoded[8].value, Value::Quaternion([0.0, 0.0, 0.0, 1.0]));
+        // The two trailing scalars vanilla writes after the advanced payloads.
+        assert_eq!(decoded[9].index, 9);
+        assert_eq!(decoded[9].value, Value::Float(20.0));
+        assert_eq!(decoded[10].index, 2);
+        assert_eq!(
+            decoded[10].value,
+            Value::OptionalComponent(Some(name_nbt.clone()))
+        );
+
+        // The scalar projection keeps both trailing fields too.
+        let scalars = parse_entity_metadata(&raw);
+        assert_eq!(
+            scalars[scalars.len() - 2],
+            (9, 3, EntityMetaValue::Float(20.0))
+        );
+        assert_eq!(
+            scalars[scalars.len() - 1],
+            (
+                2,
+                6,
+                EntityMetaValue::OptionalText(Some("Wolf".to_string()))
+            )
+        );
+    }
+
+    /// `ByteBufCodecs.holder` (used by `wolf_variant` 23 and `painting_variant`
+    /// 26) reserves wire zero for an inline direct payload; `holderRegistry`
+    /// (used by `cat_variant` 22 and `frog_variant` 24) does not, so zero is a
+    /// real registry id there. A direct payload has no width this decoder can
+    /// trust, so it fails closed rather than leaving its value in the stream
+    /// and shifting every later entry of the packet.
+    #[test]
+    fn holder_variants_fail_closed_on_an_inline_direct_payload() {
+        use DecodedEntityMetadataValue as Value;
+
+        for (serializer, field) in [(23, "wolf variant"), (26, "painting variant")] {
+            let raw = metadata_body(&[(20, serializer, vec![0x00]), (6, 21, vec![0x05])]);
+            let error = decode_entity_metadata(&raw).expect_err("direct payload fails closed");
+            assert!(error.contains(field), "{error}");
+            assert!(error.contains("direct-holder"), "{error}");
+            // `parse_entity_metadata` stops at the failing entry instead of
+            // inventing a shifted pose entry after it.
+            assert!(parse_entity_metadata(&raw).is_empty());
+        }
+
+        // Registry id zero is a reference for the `holderRegistry` serializers,
+        // so the entry and the one after it both survive.
+        let decoded = decode_entity_metadata(&metadata_body(&[
+            (19, 22, vec![0x00]),
+            (17, 24, vec![0x00]),
+            (6, 21, vec![0x05]),
+        ]))
+        .expect("holderRegistry zero is a registry id");
+        assert_eq!(decoded[0].value, Value::CatVariant(0));
+        assert_eq!(decoded[1].value, Value::FrogVariant(0));
+        assert_eq!(decoded[2].value, Value::Pose(5));
     }
 
     /// The custom-codec registry is process-global, so tests that mutate it run

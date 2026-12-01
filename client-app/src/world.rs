@@ -6043,14 +6043,10 @@ impl WorldState {
                 visual.tame = as_byte(17).map(|flags| flags & 0x04 != 0);
                 visual.collar_color = as_varint(20);
                 visual.mob_variant = match value(22) {
-                    // `cgh.ck` serializes through `cgi.d`, a
-                    // `ByteBufCodecs.holder`-style codec: the wire varint is
-                    // the registry id + 1 (`write_varint_id_plus_one` in
-                    // proto's `MetaValue::WolfVariant`), so zero-based ids
-                    // arrive one high.
-                    Some(crate::protocol::DecodedEntityMetadataValue::WolfVariant(id)) => {
-                        Some(id.saturating_sub(1))
-                    }
+                    // `protocol::read_holder_reference` decodes the
+                    // `ByteBufCodecs.holder` `VarInt(id + 1)` wire form into
+                    // the zero-based registry id directly.
+                    Some(crate::protocol::DecodedEntityMetadataValue::WolfVariant(id)) => Some(*id),
                     _ => None,
                 };
             }
@@ -9570,7 +9566,7 @@ mod survival_wiring_tests {
         };
 
         // Wolf (entity_type 122): tame bit 0x04 in the TamableAnimal flags
-        // byte, collar dye 14, holder-codec variant wire value 2 -> id 1.
+        // byte, collar dye 14, decoded zero-based wolf variant registry id 1.
         spawn(&mut world, 1, 122);
         set_meta(
             &mut world,
@@ -9578,7 +9574,7 @@ mod survival_wiring_tests {
             vec![
                 (17, Meta::Byte(0x04)),
                 (20, Meta::VarInt(14)),
-                (22, Meta::WolfVariant(2)),
+                (22, Meta::WolfVariant(1)),
             ],
         );
         let wolf = world.entity_visual_state(1).unwrap();

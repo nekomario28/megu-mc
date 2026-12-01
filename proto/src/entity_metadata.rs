@@ -252,13 +252,16 @@ pub enum MetaValue {
     OptionalUnsignedInt(Option<u32>),
     /// `Pose` — `VarInt` pose ordinal.
     Pose(i32),
-    /// `CatVariant` — `VarInt` registry id.
+    /// `CatVariant` — `ByteBufCodecs.holderRegistry`, which writes the bare
+    /// zero-based registry id. Unlike [`Self::WolfVariant`] there is no offset,
+    /// so registry id zero is a real reference.
     CatVariant(i32),
     /// `WolfVariant` — a registry-reference holder. Vanilla's
     /// `ByteBufCodecs.holder` writes the registry id plus one; zero is
     /// reserved for an inline direct payload rather than registry id zero.
     WolfVariant(u32),
-    /// `FrogVariant` — `VarInt` registry id.
+    /// `FrogVariant` — `ByteBufCodecs.holderRegistry`, a bare zero-based
+    /// registry id like [`Self::CatVariant`].
     FrogVariant(i32),
     /// `OptionalGlobalPos` — the flag, then the dimension identifier and the
     /// packed position when set.
@@ -2304,6 +2307,62 @@ mod tests {
     #[should_panic(expected = "end-of-list terminator")]
     fn index_0xff_is_rejected() {
         let _ = MetaEntry::new(METADATA_TERMINATOR, MetaValue::Byte(0));
+    }
+
+    /// No entry count is on the wire, so an entry whose payload width is wrong
+    /// shifts every entry after it. Rebuild one body from the shared writer with
+    /// each serializer's payload at its own index, then walk it back: every
+    /// entry must keep its own index and serializer id, and each payload slice
+    /// must decode to the value that produced it. The opaque serializers
+    /// (`ItemStack`, `Particle`, `Particles`) are byte-pinned by their own
+    /// tests and cannot be re-decoded without the slot and particle codecs.
+    #[test]
+    fn one_body_carries_every_serializer_without_losing_an_entry() {
+        let values: Vec<MetaValue> = fixtures()
+            .into_iter()
+            .filter(|value| {
+                !matches!(
+                    value.serializer(),
+                    MetaSerializer::ItemStack
+                        | MetaSerializer::Particle
+                        | MetaSerializer::Particles
+                )
+            })
+            .collect();
+
+        let mut w = WireWriter::new();
+        w.write_varint(7);
+        let mut payloads = Vec::with_capacity(values.len());
+        for (offset, value) in values.iter().enumerate() {
+            let payload = payload_bytes(offset as u8, value.clone());
+            w.write_u8(offset as u8);
+            w.write_varint(i32::from(value.serializer().id()));
+            w.raw(&payload);
+            payloads.push(payload);
+        }
+        w.write_u8(METADATA_TERMINATOR);
+        let body = w.into_vec();
+
+        let mut r = WireReader::new(&body);
+        assert_eq!(r.read_varint().expect("entity id"), 7);
+        for (offset, value) in values.iter().enumerate() {
+            assert_eq!(r.read_u8().expect("index"), offset as u8, "entry {offset}");
+            let id = u8::try_from(r.read_varint().expect("serializer id")).expect("one-byte id");
+            assert_eq!(
+                MetaSerializer::from_id(id),
+                Some(value.serializer()),
+                "entry {offset} serializer"
+            );
+            let payload = r.take(payloads[offset].len()).expect("payload width");
+            assert_eq!(payload, &payloads[offset][..], "entry {offset} payload");
+            assert_eq!(
+                &decode_value(value.serializer(), payload),
+                value,
+                "entry {offset} value"
+            );
+        }
+        assert_eq!(r.read_u8().expect("terminator"), METADATA_TERMINATOR);
+        assert_eq!(r.remaining(), 0);
     }
 
     #[test]
