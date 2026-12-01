@@ -401,7 +401,12 @@ struct DatapackContent {
     loot: HashMap<String, Vec<LootPool>>,
     loot_raw: HashMap<String, String>,
     mob_loot: HashMap<i64, Vec<LootPool>>,
-    item_mods: HashMap<String, Vec<LootFunc>>,
+    /// `data/<ns>/item_modifier/*.json` bodies keyed `ns:path`, verbatim. The
+    /// owner that evaluates them (and resolves `reference` between them) is
+    /// `chest_loot`, so the loader only transports the document; `publish`
+    /// hands the whole set over in one call so a `/reload` that drops a file
+    /// cannot leave the previous body behind.
+    item_modifier_bodies: HashMap<String, String>,
     advancements: HashMap<String, Advancement>,
     advancement_extras: HashMap<String, AdvancementExtras>,
     predicates: HashMap<String, String>,
@@ -541,6 +546,13 @@ impl DatapackContent {
             .get("item")
             .cloned()
             .unwrap_or_default();
+        // Item modifiers are a reference registry like `predicate/*`: the
+        // evaluator that resolves `minecraft:reference` between `item_modifier`
+        // files must own the store, so the whole set is published at once,
+        // before the lock block below commits the rest of the content.
+        chest_loot::publish_item_modifier_bodies(std::mem::take(
+            &mut self.item_modifier_bodies,
+        ));
         // Recipes consult item tags while holding their own locks. Counts also
         // reads block tags under the recipe lock. Publish in that lock order.
         {
@@ -551,7 +563,6 @@ impl DatapackContent {
             let mut loot = loot_tables().lock().unwrap_or_else(|e| e.into_inner());
             let mut loot_raw = raw_loot_tables().lock().unwrap_or_else(|e| e.into_inner());
             let mut mob_loot = mob_loot_tables().lock().unwrap_or_else(|e| e.into_inner());
-            let mut mods = item_mods().lock().unwrap_or_else(|e| e.into_inner());
             let mut advs = advancements().lock().unwrap_or_else(|e| e.into_inner());
             let mut extras = advancement_extras().lock().unwrap_or_else(|e| e.into_inner());
             let mut conditions = predicates().lock().unwrap_or_else(|e| e.into_inner());
@@ -567,7 +578,6 @@ impl DatapackContent {
             *loot = self.loot;
             *loot_raw = self.loot_raw;
             *mob_loot = self.mob_loot;
-            *mods = self.item_mods;
             drop_orphaned_advancement_extras(&mut self.advancement_extras, &self.advancements);
             *advs = self.advancements;
             *extras = self.advancement_extras;
@@ -651,10 +661,13 @@ impl DatapackContent {
             }
             "loot_table" | "loot_tables" => self.read_loot(key, rel, body),
             "item_modifier" | "item_modifiers" => {
-                let funcs = parse_loot_funcs(body);
-                if !funcs.is_empty() {
-                    self.item_mods.insert(key, funcs);
-                }
+                // `data/<ns>/item_modifier/*.json` is `LootItemFunctions.ROOT_CODEC`
+                // territory: the single owner of that codec is `chest_loot`, so
+                // the loader records the body and `/item modify` (and
+                // `minecraft:reference` inside any modifier) evaluate it there.
+                // `note_item_modifier_body` keeps the document verbatim; the
+                // wholesale `publish` in this file replaces the set per reload.
+                chest_loot::note_item_modifier_body(&key, body);
             }
             "advancement" | "advancements" => self.read_advancement(key, rel, body),
             "predicate" | "predicates" => {
@@ -1140,10 +1153,26 @@ fn datapack_sources(base: &std::path::Path) -> Vec<(String, std::path::PathBuf, 
     sources
 }
 
-/// `(relative-path, body)` for every `data/**/*.json|mcfunction` file in a
-/// directory datapack, in the same sorted order `read_entry` used to consume.
-fn directory_datapack_entries(base: &std::path::Path) -> Vec<(String, String)> {
+/// `(pack-relative path, body)` for every `data/**/*.json|mcfunction` file a
+/// directory datapack contributes, the pack's own `data/` tree plus the `data/`
+/// tree of every `overlays` directory its `pack.mcmeta` declares for
+/// 1.21.1's data format.
+///
+/// Vanilla `MultiPackResourceManager` treats an applicable overlay as another
+/// resource root of the same pack, so an entry list that only walked the pack
+/// root could never express an overlay override. Readers that consume this list
+/// apply the layering themselves: `DynamicDataRegistries::read_pack_entries`
+/// strips the declared prefix and applies declaration order, while
+/// `DatapackContent::read_entry` ignores anything that does not start with
+/// `data/` (so overlay paths stay inert for the categories whose overlay support
+/// is a separate lane).
+fn directory_datapack_entries(
+    base: &std::path::Path,
+    mcmeta: Option<&str>,
+) -> Vec<(String, String)> {
     let mut dirs = vec![base.join("data")];
+    let rules = PackResourceRules::for_data_pack(mcmeta, DATAPACK_TARGET_PACK_FORMAT);
+    dirs.extend(rules.overlays().iter().map(|dir| base.join(dir).join("data")));
     let mut files = Vec::new();
     while let Some(dir) = dirs.pop() {
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -1312,9 +1341,14 @@ fn dpc1_snapshot_of(
             },
         );
         snapshot.pack_verdicts.insert(raw.name.clone(), verdict);
-        for (path, body) in &raw.entries {
-            snapshot.dynamic.read_entry(path, body);
-        }
+        // One fold per pack, through the `pack.mcmeta` reader that owns
+        // `overlays` + `filter.block` precedence: the dynamic registries then
+        // see the same layered entry list vanilla's
+        // `MultiPackResourceManager` resolves, and an overlay or a filter can no
+        // longer be silently ignored on this path.
+        snapshot
+            .dynamic
+            .read_pack_entries(raw.mcmeta.as_deref(), &raw.entries);
     }
     snapshot
 }
@@ -1466,10 +1500,11 @@ fn reload_datapacks(
             dim_sources.push(worldgen::DatapackDimensionSource::Directory(
                 path.clone(),
             ));
+            let mcmeta = std::fs::read_to_string(path.join("pack.mcmeta")).ok();
             raw_packs.push(RawDatapack {
+                entries: directory_datapack_entries(&path, mcmeta.as_deref()),
                 name,
-                mcmeta: std::fs::read_to_string(path.join("pack.mcmeta")).ok(),
-                entries: directory_datapack_entries(&path),
+                mcmeta,
             });
         }
     }
@@ -3240,8 +3275,12 @@ fn scoreboard_start_tracking_packets(
     let Some(objective) = board.objective(name) else {
         return Vec::new();
     };
+    // `ServerScoreboard.getStartTrackingPackets` builds the create packet from
+    // the live `Objective`, whose `numberFormat` is carried along, so a display
+    // slot bound *after* `modify … numberformat` still sends the format.
+    let wire = objective_number_format_wire(name);
     let mut packets = vec![encode_scoreboard_objective(
-        ScoreboardObjectivePacket::Create(objective, None),
+        ScoreboardObjectivePacket::Create(objective, wire.as_ref().map(ObjectiveNumberFormatWire::wire)),
     )];
     for slot in SCOREBOARD_SLOTS {
         if board.display(slot) == Some(name) {
@@ -3277,7 +3316,7 @@ fn scoreboard_entry_available(board: &ScoreboardEngine, owner: &str, objective: 
 
 /// `NumberFormat` (`Objective.numberFormat`) as `/scoreboard objectives modify
 /// <obj> numberformat` writes it. `Blank` is `NumberFormat.blank()`,
-/// `Styled`/`Fixed` carry the component JSON the argument parsed.
+/// `Styled`/`Fixed` carry the `Style`/`Component` JSON text the argument parsed.
 #[derive(Clone, Debug, Default, PartialEq)]
 enum ObjectiveNumberFormat {
     /// No override — the objective's own `NumberFormat` default.
@@ -3286,6 +3325,62 @@ enum ObjectiveNumberFormat {
     Blank,
     Styled(String),
     Fixed(String),
+}
+
+/// One stored `NumberFormat` in the shape the `0x5e` codec takes: the variant
+/// names the `minecraft:number_format_type` registry id and the payload is the
+/// anonymous NBT its stream codec writes. Owns the bytes because
+/// `ScoreboardNumberFormat` borrows them.
+#[derive(Clone, Debug, PartialEq)]
+enum ObjectiveNumberFormatWire {
+    Blank,
+    Styled(Vec<u8>),
+    Fixed(Vec<u8>),
+}
+
+impl ObjectiveNumberFormatWire {
+    /// The borrowed form the packet codec takes.
+    fn wire(&self) -> ScoreboardNumberFormat<'_> {
+        match self {
+            Self::Blank => ScoreboardNumberFormat::Blank,
+            Self::Styled(style) => ScoreboardNumberFormat::Styled(style),
+            Self::Fixed(component) => ScoreboardNumberFormat::Fixed(component),
+        }
+    }
+}
+
+/// Encode the parsed `styled`/`fixed` JSON as the anonymous NBT the vanilla
+/// stream codecs write, or report why it cannot be encoded.
+///
+/// Vanilla owners: `StyledFormat`'s codec is `Style.Serializer` and
+/// `FixedFormat`'s is `ComponentSerialization` (`yo$1`/`ys$1` `<clinit>`), both
+/// `StreamCodec.a(Codec)` over `NbtOps`, so the payload is the JSON shape
+/// re-spelled as NBT (`{"bold":true}` -> `{bold:1b}`, a literal -> TAG_String).
+/// [`loot_text_nbt`] is this repo's one component-text NBT encoder, so the
+/// scoreboard number format and an item's `custom_name`/`lore` cannot disagree
+/// about how a component is spelled.
+fn number_format_payload(json: &str) -> Option<Vec<u8>> {
+    // The component codec's own JSON reader: `loot_text_nbt` speaks
+    // `chest_loot::J`, the shape every loot/component document is parsed into.
+    let value = crate::chest_loot::jparse(json.as_bytes())?;
+    loot_text_nbt(&value).ok()
+}
+
+/// The `0x5e` form of the objective's stored number format, if it has one.
+fn objective_number_format_wire(name: &str) -> Option<ObjectiveNumberFormatWire> {
+    let formats = scoreboard_objective_number_formats()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match formats.get(name)? {
+        ObjectiveNumberFormat::Default => None,
+        ObjectiveNumberFormat::Blank => Some(ObjectiveNumberFormatWire::Blank),
+        ObjectiveNumberFormat::Styled(style) => Some(ObjectiveNumberFormatWire::Styled(
+            number_format_payload(style)?,
+        )),
+        ObjectiveNumberFormat::Fixed(component) => Some(ObjectiveNumberFormatWire::Fixed(
+            number_format_payload(component)?,
+        )),
+    }
 }
 
 /// `Objective.displayAutoUpdate`: a command-writable `Objective` field the
@@ -3303,25 +3398,36 @@ fn scoreboard_objective_number_formats(
     FORMATS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// `ScoreboardCommand.parseNumberFormat`'s three alternatives: a bare `blank`,
-/// a `styled <style>` JSON object, or a `fixed <component>` JSON text.
+/// `ScoreboardCommand.parseNumberFormat` / `ScoreboardCommand.addNumberFormats`:
+/// a bare `blank` (`BlankFormat`), `styled <style>` (`StyleArgument`, which is a
+/// JSON *object* — `Style.Serializer` is a map codec), or `fixed <component>`
+/// (`ComponentArgument`, any text component). No argument at all clears the
+/// override, because vanilla's `numberformat` literal itself executes with a
+/// null format (`aoe.a(ep, ArgumentBuilder, aoe$a)` bytecode).
 fn parse_objective_number_format(rest: &[&str]) -> Result<ObjectiveNumberFormat, String> {
     let (kind, payload) = match rest {
-        [] => return Err("usage: /scoreboard objectives modify <obj> numberformat <blank|styled <style>|fixed <component>>".into()),
+        [] => return Ok(ObjectiveNumberFormat::Default),
         [kind, rest @ ..] => (*kind, rest.join(" ")),
     };
-    let component = |text: &str| -> Result<String, String> {
+    let parsed = |text: &str| -> Result<J, String> {
         if text.trim().is_empty() {
             return Err("Expected a JSON text component".into());
         }
         match jparse(text.as_bytes()) {
-            Some(value) if !matches!(value, J::Null) => Ok(text.trim().to_owned()),
+            Some(value) if !matches!(value, J::Null) => Ok(value),
             _ => Err(format!("Invalid JSON text component '{text}'")),
         }
     };
+    let component = |text: &str| parsed(text).map(|_| text.trim().to_owned());
     match kind {
         "blank" if payload.is_empty() => Ok(ObjectiveNumberFormat::Blank),
-        "styled" => component(&payload).map(ObjectiveNumberFormat::Styled),
+        "styled" => match parsed(&payload)? {
+            // `Style.Serializer` is a map codec: a bare string or a list cannot
+            // decode client-side, so it is refused at parse time rather than
+            // sent as a payload the client would fail to read.
+            J::Obj(_) => Ok(ObjectiveNumberFormat::Styled(payload.trim().to_owned())),
+            _ => Err(format!("Expected a JSON style object '{payload}'")),
+        },
         "fixed" => component(&payload).map(ObjectiveNumberFormat::Fixed),
         other => Err(format!("Unknown number format '{other}'")),
     }
@@ -3413,21 +3519,22 @@ fn apply_scoreboard_command(board: &mut ScoreboardEngine, args: &[&str]) -> Resu
             if !board.objectives.contains_key(*name) {
                 return Err(format!("Unknown objective: {name}"));
             }
-            scoreboard_objective_number_formats()
+            // The payload the client receives has to exist before the store can
+            // report success: a `styled`/`fixed` text the NBT encoder cannot
+            // spell is refused here instead of leaving a format that can never
+            // reach `0x5e` (AGENTS.md: no unobservable fallback).
+            if let ObjectiveNumberFormat::Styled(text) | ObjectiveNumberFormat::Fixed(text) = &format {
+                if number_format_payload(text).is_none() {
+                    return Err(format!("Invalid number format payload '{text}'"));
+                }
+            }
+            let mut formats = scoreboard_objective_number_formats()
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert((*name).to_owned(), format);
-            // `encode_scoreboard_objective` writes the format through
-            // `world_mechanisms::write_number_format`, whose payload type is
-            // `Infallible` outside `cfg(test)` and whose objective record has no
-            // field for it, so the parsed format cannot reach `0x5e` yet.
-            // Observable once rather than silently dropped (AGENTS.md).
-            static WIRE_GAP_LOGGED: AtomicBool = AtomicBool::new(false);
-            if !WIRE_GAP_LOGGED.swap(true, Ordering::Relaxed) {
-                eprintln!(
-                    "[spine] scoreboard number format stored but not yet encoded on 0x5e \
-                     (world_mechanisms::ScoreboardNumberFormat is test-only)"
-                );
+                .unwrap_or_else(|e| e.into_inner());
+            if matches!(format, ObjectiveNumberFormat::Default) {
+                formats.remove(*name);
+            } else {
+                formats.insert((*name).to_owned(), format);
             }
             format!("Changed number format of objective {name}")
         }
@@ -3536,10 +3643,13 @@ fn apply_scoreboard_command(board: &mut ScoreboardEngine, args: &[&str]) -> Resu
             if !tracked(name) {
                 return Ok(reply);
             }
-            // mode 2: display name + render type changed in place.
+            // mode 2: display name, render type and `numberFormat` changed in
+            // place (`ClientboundSetObjectivePacket(Objective, METHOD_CHANGE)`
+            // reads all three off the `Objective`).
+            let wire = objective_number_format_wire(name);
             encode_scoreboard_objective(ScoreboardObjectivePacket::Update(
                 board.objective(name).unwrap(),
-                None,
+                wire.as_ref().map(ObjectiveNumberFormatWire::wire),
             ))
         }
         ["players", "reset", owner, objective @ ..] => {
@@ -3834,8 +3944,22 @@ fn builtin_block_tags() -> HashMap<String, Vec<String>> {
 }
 
 // datapack entity loot tables: data/<ns>/loot_table[s]/entities/<mob>.json
-// loot functions / item modifiers: the bounded subset with a real
-// consumer here. set_count folds into min/max at parse time.
+//
+// `LootFunc` is the bounded 5-function subset of the legacy *pool* model
+// (`loot_tables()`/`mob_loot_tables()`, lowered by `read_loot` and rolled by
+// `roll_loot_seeded`). It is NOT the loot-function owner any more: the evaluator
+// that applies a real `LootItemFunctions` document — 40/40 ids, `sequence`,
+// `filtered`, `reference`, `item_modifier/*` — is `crate::chest_loot`, reached
+// from `/item modify` through `apply_item_modifier_to_stack` and from every drop
+// path through `chest_loot::evaluate_loot_table_by_id`. Retiring this subset
+// means deleting `LootEntry.funcs`/`LootPool.funcs`, which `combat_and_health.rs`
+// (`roll_loot_seeded`), `container_tests.rs` and `primitives_tests.rs` still
+// name **and** which the live world-container fill still applies to real drops
+// (`menus_and_items.rs::roll_loot_container_slots_at`, reached from the
+// chest/barrel generation sites in `main.rs`), so it is a follow-up in those
+// files rather than a second parser here. That fill is the one remaining place
+// a rolled container sees only this 4-function subset instead of `chest_loot`.
+// `set_count` folds into min/max at parse time.
 #[derive(Clone)]
 // the variants are the vanilla loot-function ids (set_name, set_lore, set_enchantments,
 // set_damage); shortening them would hide which function each one is
@@ -4028,11 +4152,9 @@ fn mob_loot_tables() -> &'static Mutex<HashMap<i64, Vec<LootPool>>> {
     static R: OnceLock<Mutex<HashMap<i64, Vec<LootPool>>>> = OnceLock::new();
     R.get_or_init(|| Mutex::new(HashMap::new()))
 }
-// item modifiers: data/<ns>/item_modifier/*.json -> parsed func list
-fn item_mods() -> &'static Mutex<HashMap<String, Vec<LootFunc>>> {
-    static R: OnceLock<Mutex<HashMap<String, Vec<LootFunc>>>> = OnceLock::new();
-    R.get_or_init(|| Mutex::new(HashMap::new()))
-}
+// item modifiers: data/<ns>/item_modifier/*.json are owned by `chest_loot`
+// (`note_item_modifier_body` / `publish_item_modifier_bodies`), not by a
+// command-layer parsed list.
 
 // datapack advancements: id -> criteria set (name -> trigger[, entity type])
 struct Advancement {
@@ -8564,6 +8686,132 @@ fn loot_slot_of(spec: &str, held: i16) -> Option<i16> {
     entity_window_slot(spec, held)
 }
 
+/// Lift a live `Stack` into the loot evaluator's item shape.
+///
+/// `/item modify` applies a real `data/<ns>/item_modifier/*.json` document, and
+/// the one owner of `LootItemFunctions` is `chest_loot` — so the command has to
+/// hand the evaluator the actual stack instead of re-deriving it. The live
+/// component map is already wire-encoded, so each entry rides across through
+/// [`crate::chest_loot::wire_component_value`] and the materializer splices it
+/// back verbatim: no JSON round trip, and a function that replaces a component
+/// rewrites the real value instead of a re-derived one.
+///
+/// Documented gap (owned by the component codec, not by this adapter): a loot
+/// function that *reads* an existing component to rewrite it — `set_lore` with
+/// `mode: "append"`, `set_attributes` with `replace: false`, `toggle_tooltips` —
+/// goes through `chest_loot::component_json`, which answers `None` for a
+/// wire-spelled value on purpose (see its doc: decoding a wire payload into JSON
+/// here would be the second projection the marker exists to prevent). Such a
+/// function therefore starts from "no existing component" for a live stack and
+/// replaces instead of merging, exactly as it already does for
+/// `copy_components` of a live block entity. Only a wire→JSON component decoder
+/// in the codec owner closes that; inventing one in this shim would be the
+/// forbidden compensation.
+fn loot_item_of_stack(stack: &Stack) -> Option<crate::chest_loot::LootItem> {
+    let name = item_to_name(stack.0)?;
+    // The evaluator spells every item id namespaced (`loot_id` normalizes a bare
+    // name to `minecraft:`); the live item table stores the bare name.
+    let item = if name.contains(':') {
+        name.to_string()
+    } else {
+        format!("minecraft:{name}")
+    };
+    let mut components = std::collections::BTreeMap::new();
+    for (ty, payload) in &stack.2 {
+        // The key only labels the entry; a wire-spelled value is spliced by
+        // component id, so the registry name is cosmetic.
+        let key = match comp_wire_name(*ty) {
+            Some(name) => name.to_string(),
+            None => ty.to_string(),
+        };
+        components.insert(key, crate::chest_loot::wire_component_value(*ty, payload));
+    }
+    Some(crate::chest_loot::LootItem {
+        item,
+        count: i32::from(stack.1),
+        enchantment: None,
+        damage: 0,
+        potion: None,
+        stew_effects: Vec::new(),
+        exploration_map: None,
+        components,
+    })
+}
+
+/// `/item modify`'s loot context — vanilla `ItemCommands.modifyBlockItem` /
+/// `modifyEntityItem` (`and.a(et, jm<etf>, cuq)` bytecode):
+///
+/// ```text
+/// new LootParams.Builder(source.getLevel())
+///     .withParameter(LootContextParams.ORIGIN, source.getPosition())
+///     .withOptionalParameter(LootContextParams.THIS_ENTITY, source.getEntity())
+///     .create(LootContextParamSets.COMMAND)
+/// new LootContext.Builder(params).create(Optional.empty())
+/// ```
+///
+/// The `COMMAND` set carries no `TOOL`, `BLOCK_STATE`, `EXPLOSION_RADIUS` or
+/// damage-source param, so a condition that needs one fails closed here exactly
+/// as it does in vanilla; everything the level supplies (`time_check`,
+/// `weather_check`, `location_check`) is read from the live world.
+fn item_modifier_loot_context(
+    ctx: &CmdCtx,
+    me: Option<&Arc<Client>>,
+) -> crate::chest_loot::LootContext {
+    let dim = cmd_dim(ctx);
+    let (bx, by, bz) = (
+        ctx.x.floor() as i32,
+        ctx.y.floor() as i32,
+        ctx.z.floor() as i32,
+    );
+    // `withOptionalParameter(THIS_ENTITY, source.getEntity())`: a console source
+    // has no entity, so the param stays absent and type predicates fail closed.
+    let this_entity_type = me.is_some().then(loot_source_entity_type).flatten();
+    // `LootContext.getLevel()` facts, the same ones `/execute if predicate`
+    // fills: vanilla's context reaches the level, so these are not params.
+    let mut context = crate::chest_loot::LootContext {
+        world_time: Some(WORLD_TIME.load(Ordering::Relaxed) as i64),
+        raining: Some(RAINING.load(Ordering::Relaxed) > 0),
+        thundering: Some(THUNDERING.load(Ordering::Relaxed) > 0),
+        biome: effective_biome_name(dim, bx >> 2, by >> 2, bz >> 2),
+        this_entity_type,
+        ..crate::chest_loot::LootContext::default()
+    };
+    // `LootContextParams.ORIGIN`, resolved the same way `/loot` resolves it.
+    loot_context_set_origin_blocks(&mut context, dim, bx, by, bz);
+    context
+}
+
+/// Apply item modifier `mod_id` to one live stack through the one evaluator.
+///
+/// `Ok(Some(stack))` is the modified stack; `Ok(None)` is the empty
+/// `ItemStack.EMPTY` a modifier can produce (`set_count` 0), which a slot
+/// spells as removal. `Err` is what `/item modify` reports back: no enabled pack
+/// defines the id, or the stored body is not a function document.
+fn apply_item_modifier_to_stack(
+    stack: &Stack,
+    mod_id: &str,
+    context: &crate::chest_loot::LootContext,
+) -> Result<Option<Stack>, String> {
+    let mut item = loot_item_of_stack(stack)
+        .ok_or_else(|| format!("Unknown item: {}", item_to_name(stack.0).unwrap_or("")))?;
+    let resolvers = crate::chest_loot::builtin_loot_resolvers();
+    // `create(Optional.empty())` leaves the loot random source unseeded, so every
+    // `/item modify` draws fresh instead of replaying one sequence.
+    let mut rng = crate::generation_math::Lcg::new(world_rng::next_u64());
+    match crate::chest_loot::apply_item_modifier(mod_id, &mut item, context, &mut rng, &resolvers) {
+        None => Err(format!("Unknown item modifier: {mod_id}")),
+        Some(false) => Err(format!("Invalid item modifier: {mod_id}")),
+        Some(true) => match loot_item_to_stack(&item, None) {
+            Ok(stack) => Ok(Some(stack)),
+            Err(LootMaterializeError::EmptyStack) => Ok(None),
+            Err(err) => {
+                log_loot_materialize_rejection(&item.item, &err);
+                Err(format!("Could not apply item modifier: {mod_id}"))
+            }
+        },
+    }
+}
+
 /// Roll one `/loot` source clause into item stacks.
 ///
 /// Every source evaluates a real loot table through
@@ -10960,25 +11208,51 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     } else { "usage: /item replace entity|block ... with <item>[comps] [count]".into() }
                 }
                 "modify" => {
+                    // Both targets apply a real `item_modifier` document through
+                    // `apply_item_modifier_to_stack`, i.e. `chest_loot`'s whole
+                    // `LootItemFunctions` set (40/40, `sequence`/`reference`/
+                    // `filtered` included) — the command no longer has a
+                    // 4-function parser of its own.
                     if args.get(1) == Some(&"entity") && args.len() >= 5 {
                         let tgts = resolve_selector_in(ctx, args[2]);
                         let (slot_sp, mod_id) = (args[3], args[4]);
-                        let fns = item_mods().lock().unwrap_or_else(|e| e.into_inner()).get(mod_id).cloned();
-                        let Some(fns) = fns else { return format!("Unknown item modifier: {}", mod_id) };
+                        let context = item_modifier_loot_context(ctx, me);
                         let mut done = 0;
                         {
                             let cls: Vec<Arc<Client>> = client_snapshot();
                             for t in &tgts {
                                 let Some(c) = cls.iter().find(|c| c.eid.to_string() == *t) else { continue };
                                 let Some(slot) = slot_of(slot_sp, *c.held.lock().unwrap_or_else(|e| e.into_inner())) else { continue };
-                                let mut inv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
-                                if let Some(st) = inv.get_mut(&slot) { apply_loot_funcs(st, &fns); done += 1; }
-                                let ns = inv.get(&slot).cloned().unwrap_or((0, 0, Vec::new()));
-                                drop(inv);
-                                {   let mut p = vec![0u8]; write_varint(&mut p, i64::from(inv_state_next(c)));
+                                let current = c
+                                    .inv
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .get(&slot)
+                                    .cloned();
+                                let Some(current) = current else { continue };
+                                // `Ok(None)` is vanilla's empty stack: the slot
+                                // holds nothing afterwards.
+                                let next = match apply_item_modifier_to_stack(&current, mod_id, &context) {
+                                    Ok(Some(stack)) => stack,
+                                    Ok(None) => (0, 0, Vec::new()),
+                                    Err(message) => return message,
+                                };
+                                {
+                                    let mut inv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
+                                    if next.0 == 0 {
+                                        inv.remove(&slot);
+                                    } else {
+                                        inv.insert(slot, next.clone());
+                                        *c.armor_pts.lock().unwrap_or_else(|e| e.into_inner()) = armor_pts_of(&inv);
+                                    }
+                                }
+                                {   // resync the touched slot
+                                    let mut p = vec![0u8]; write_varint(&mut p, i64::from(inv_state_next(c)));
                                     p.extend_from_slice(&slot.to_be_bytes());
-                                    p.extend_from_slice(&slot_wire(&ns));
-                                    if let Ok(mut w) = c.sock.lock() { let _ = send_packet(&mut w, 0x15, p); } }
+                                    p.extend_from_slice(&slot_wire(&next));
+                                    if let Ok(mut w) = c.sock.lock() { let _ = send_packet(&mut w, 0x15, p); }
+                                }
+                                done += 1;
                             }
                         }
                         format!("Modified item on {} target(s)", done)
@@ -10989,14 +11263,22 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                         let dim = cmd_dim(ctx);
                         let (bx, by, bz) = (coord(args[2], ctx.x) as i32, coord(args[3], ctx.y) as i32, coord(args[4], ctx.z) as i32);
                         let mod_id = args[6];
-                        let fns = item_mods().lock().unwrap_or_else(|e| e.into_inner()).get(mod_id).cloned();
-                        let Some(fns) = fns else { return format!("Unknown item modifier: {}", mod_id) };
                         let cslot: i16 = args[5].trim_start_matches("container.").parse().unwrap_or(-1);
+                        let context = item_modifier_loot_context(ctx, me);
                         unpack_block_loot_if_needed((dim, bx, by, bz));
+                        let key = ContainerKey::at(dim, (bx, by, bz));
                         let mut ch = chests().lock().unwrap_or_else(|e| e.into_inner());
-                        let ok = ch.get_mut(&ContainerKey::at(dim, (bx, by, bz))).and_then(|m| m.get_mut(&cslot))
-                            .map(|st| { apply_loot_funcs(st, &fns); }).is_some();
-                        (if ok { "Modified item".to_string() } else { "No item in slot".to_string() }).to_string()
+                        let current = ch.get(&key).and_then(|slots| slots.get(&cslot)).cloned();
+                        let Some(current) = current else { return "No item in slot".to_string() };
+                        let next = match apply_item_modifier_to_stack(&current, mod_id, &context) {
+                            Ok(Some(stack)) => stack,
+                            Ok(None) => (0, 0, Vec::new()),
+                            Err(message) => return message,
+                        };
+                        if let Some(slots) = ch.get_mut(&key) {
+                            if next.0 == 0 { slots.remove(&cslot); } else { slots.insert(cslot, next); }
+                        }
+                        "Modified item".to_string()
                     } else { "usage: /item modify entity|block ... <modifier>".into() }
                 }
                 _ => "usage: /item modify|replace ...".into(),
@@ -15978,5 +16260,298 @@ mod gcmd2a_tests {
             tick.iter().map(|id| id.as_ref()).collect::<Vec<_>>(),
             vec!["demo:entry"]
         );
+    }
+}
+
+/// Lane GCMD-2C: the three seams that had a working owner but no live caller —
+/// `chest_loot`'s `item_modifier` registry plus `/item modify`,
+/// `DynamicDataRegistries::read_pack_entries` on the DPC1 path, and
+/// `Objective.numberFormat` on clientbound `0x5e`.
+#[cfg(test)]
+mod gcmd2c_tests {
+    use super::*;
+
+    /// A live client whose outbound bytes land on a socket this test reads: the
+    /// number format is a wire fact, so the assertions read frames.
+    fn gcmd2c_client(eid: i32, name: &str) -> (Arc<Client>, TcpStream) {
+        let (mut client, receiver) = crate::effect_tests::client_pair_with_eid(eid);
+        client.name = name.into();
+        client.uuid = [0x2cu8; 16];
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        (Arc::new(client), receiver)
+    }
+
+    /// Every frame already queued; the read stops at the deadline.
+    fn gcmd2c_frames(rx: &mut TcpStream) -> Vec<(i64, Vec<u8>)> {
+        let mut frames = Vec::new();
+        let deadline = Instant::now() + Duration::from_millis(400);
+        while let Some((id, body)) = read_packet(rx, deadline) {
+            frames.push((id, body));
+        }
+        frames
+    }
+
+    /// `ClientboundSetObjectivePacket` (0x5e) for a `dummy` objective: name,
+    /// method, the anonymous-NBT display name, the `INTEGER` render type id, then
+    /// the number-format presence byte plus its payload.
+    fn gcmd2c_objective_payload(name: &str, method: u8, number_format: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        write_str(&mut out, name);
+        out.push(method);
+        out.extend_from_slice(&nbt_string(name));
+        write_varint(&mut out, 0); // `ObjectiveCriteria.RenderType.INTEGER`
+        out.extend_from_slice(number_format);
+        out
+    }
+
+    /// A `sequence` document: `set_custom_model_data` (never in the retired
+    /// 4-function parser), `set_lore` and `set_name`, in that order.
+    const GCMD2C_MODIFIER: &str = r#"{
+        "function": "minecraft:sequence",
+        "functions": [
+            {"function": "minecraft:set_custom_model_data", "value": 7},
+            {"function": "minecraft:set_lore", "lore": [{"text": "marked"}, {"text": "second"}]},
+            {"function": "minecraft:set_name", "name": {"text": "Renamed"}}
+        ]
+    }"#;
+
+    /// The datapack loader transports an `item_modifier` body to the one owner
+    /// (`chest_loot`) and `/item modify` executes it there. Against the retired
+    /// architecture this cannot even resolve: `parse_loot_funcs` knew four
+    /// functions and no `sequence`, so the loader inserted nothing and the
+    /// command answered `Unknown item modifier`.
+    #[test]
+    fn item_modify_runs_a_sequence_modifier_through_chest_loot() {
+        let _world = world_guard();
+        let mut content = DatapackContent::default();
+        let mut pack = Datapack {
+            name: "gcmd2c".into(),
+            functions: HashMap::new(),
+            load: Vec::new(),
+            tick: Vec::new(),
+        };
+        content.read_entry(
+            &mut pack,
+            "data/gcmd2c/item_modifier/composite.json",
+            GCMD2C_MODIFIER,
+        );
+        assert_eq!(
+            crate::chest_loot::item_modifier_body("gcmd2c:composite").as_deref(),
+            Some(GCMD2C_MODIFIER),
+            "the loader has to hand the document over verbatim, not re-parse it"
+        );
+
+        let pos = (1271, 70, 1271);
+        let stone = name_to_item("stone").expect("stone is a registry item");
+        chests()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(ContainerKey::ow(pos), HashMap::from([(0, (stone, 3, Vec::new()))]));
+        let ctx = CmdCtx {
+            me: None,
+            x: 0.5,
+            y: 16.0,
+            z: 0.5,
+        };
+        assert_eq!(
+            run_command_ctx(
+                &ctx,
+                "/item modify block 1271 70 1271 container.0 gcmd2c:composite",
+                &mut None
+            ),
+            "Modified item"
+        );
+
+        let stack = chests()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&ContainerKey::ow(pos))
+            .and_then(|slots| slots.get(&0).cloned())
+            .expect("the modified stack stays in its slot");
+        assert_eq!(stack.0, stone, "the modifier only wrote components");
+        assert_eq!(stack.1, 3, "count is untouched");
+        assert_eq!(
+            comp_get(&stack.2, COMP_CUSTOM_MODEL_DATA),
+            Some(&[7u8][..]),
+            "`set_custom_model_data.value` is the plain int component of 1.21.1"
+        );
+        assert_eq!(
+            comp_get(&stack.2, COMP_CUSTOM_NAME),
+            Some(nbt_string("Renamed").as_slice())
+        );
+        let mut lore = Vec::new();
+        write_varint(&mut lore, 2);
+        lore.extend_from_slice(&nbt_string("marked"));
+        lore.extend_from_slice(&nbt_string("second"));
+        assert_eq!(
+            comp_get(&stack.2, COMP_LORE),
+            Some(lore.as_slice()),
+            "`sequence` applies its members in order"
+        );
+
+        // An id no enabled pack defines is still the command's own error text.
+        assert_eq!(
+            run_command_ctx(
+                &ctx,
+                "/item modify block 1271 70 1271 container.0 gcmd2c:missing",
+                &mut None
+            ),
+            "Unknown item modifier: gcmd2c:missing"
+        );
+        chests()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&ContainerKey::ow(pos));
+    }
+
+    /// The live DPC1 path folds each pack through `read_pack_entries`, so its
+    /// `pack.mcmeta` `overlays` and `filter.block` apply to the dynamic
+    /// registries: the overlay's `data/` tree wins over the pack root and a
+    /// blocked entry disappears instead of leaking to a lower layer.
+    #[test]
+    fn dpc1_snapshot_reads_pack_overlays_and_filter_block() {
+        let mcmeta = r#"{"pack":{"pack_format":48},
+            "overlays":{"entries":[{"formats":48,"directory":"v48"}]},
+            "filter":{"block":[{"namespace":"test","path":"hidden/.*"}]}}"#;
+        let body = |range: &str| {
+            format!(r#"{{"sound_event":"minecraft:admire_goat_horn","use_duration":7.0,"range":{range}}}"#)
+        };
+        let raw = RawDatapack {
+            name: "gcmd2c-overlay".into(),
+            mcmeta: Some(mcmeta.to_owned()),
+            entries: vec![
+                ("data/test/instrument/base.json".to_owned(), body("256.0")),
+                // Vanilla `MultiPackResourceManager` searches an overlay before
+                // the pack root, and the entry list is what carries it here.
+                ("v48/data/test/instrument/base.json".to_owned(), body("32.0")),
+                ("data/test/instrument/hidden/gone.json".to_owned(), body("1.0")),
+            ],
+        };
+        let mut content = DatapackContent::default();
+        let snapshot = dpc1_snapshot_of(&mut content, std::slice::from_ref(&raw));
+        let base = snapshot
+            .dynamic
+            .instrument
+            .get("test:base")
+            .expect("the pack root entry registers");
+        assert_eq!(
+            base.range, 32.0,
+            "the applicable overlay's file overrides the pack root"
+        );
+        assert!(
+            !snapshot.dynamic.instrument.contains_key("test:hidden/gone"),
+            "`filter.block` hides the entry on the DPC1 path too"
+        );
+    }
+
+    /// `/scoreboard objectives modify <obj> numberformat …` now emits the
+    /// `NumberFormat` on clientbound `0x5e`: presence byte, the
+    /// `minecraft:number_format_type` registry id, then the type's anonymous NBT.
+    #[test]
+    fn scoreboard_numberformat_emits_the_0x5e_wire_form() {
+        let _world = world_guard();
+        let (client, mut rx) = gcmd2c_client(19293, "gcmd2c_nf");
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(client.clone());
+        let ctx = CmdCtx {
+            me: None,
+            x: 0.5,
+            y: 16.0,
+            z: 0.5,
+        };
+        run_command_ctx(&ctx, "/scoreboard objectives add gcmd2c_nf dummy", &mut None);
+        run_command_ctx(
+            &ctx,
+            "/scoreboard objectives setdisplay sidebar gcmd2c_nf",
+            &mut None,
+        );
+        // The start-tracking create packet carries no override yet.
+        let start = gcmd2c_frames(&mut rx);
+        assert!(
+            start
+                .iter()
+                .any(|(id, body)| *id == 0x5e && *body == gcmd2c_objective_payload("gcmd2c_nf", 0, &[0])),
+            "a fresh objective has no number format: {start:?}"
+        );
+
+        let mut styled = vec![1u8, 1]; // present, `minecraft:styled`
+        styled.extend_from_slice(&[10, 1]);
+        nbt_str(&mut styled, "bold");
+        styled.extend_from_slice(&[1, 0]); // TAG_Byte 1, TAG_End
+        let mut fixed = vec![1u8, 2]; // present, `minecraft:fixed`
+        fixed.extend_from_slice(&nbt_string("7"));
+        for (line, number_format) in [
+            (
+                "/scoreboard objectives modify gcmd2c_nf numberformat blank",
+                vec![1u8, 0], // present, `minecraft:blank` (unit payload)
+            ),
+            (
+                "/scoreboard objectives modify gcmd2c_nf numberformat styled {\"bold\":true}",
+                styled,
+            ),
+            (
+                "/scoreboard objectives modify gcmd2c_nf numberformat fixed {\"text\":\"7\"}",
+                fixed,
+            ),
+        ] {
+            gcmd2c_frames(&mut rx); // drop whatever the previous step queued
+            assert_eq!(
+                run_command_ctx(&ctx, line, &mut None),
+                "Changed number format of objective gcmd2c_nf"
+            );
+            let frames = gcmd2c_frames(&mut rx);
+            let (_, body) = frames
+                .iter()
+                .find(|(id, _)| *id == 0x5e)
+                .unwrap_or_else(|| panic!("{line} must emit a 0x5e set_objective: {frames:?}"));
+            assert_eq!(
+                *body,
+                gcmd2c_objective_payload("gcmd2c_nf", 2, &number_format),
+                "{line}"
+            );
+        }
+
+        // `ServerScoreboard.getStartTrackingPackets` builds the create packet
+        // from the live `Objective`, so a display slot bound *after* the modify
+        // still receives the format.
+        run_command_ctx(&ctx, "/scoreboard objectives add gcmd2c_nf2 dummy", &mut None);
+        run_command_ctx(
+            &ctx,
+            "/scoreboard objectives modify gcmd2c_nf2 numberformat fixed {\"text\":\"7\"}",
+            &mut None,
+        );
+        let create = {
+            let board = scoreboard().lock().unwrap_or_else(|e| e.into_inner());
+            scoreboard_start_tracking_packets(&board, "gcmd2c_nf2")
+        };
+        let mut fixed_new = vec![1u8, 2];
+        fixed_new.extend_from_slice(&nbt_string("7"));
+        assert_eq!(
+            create[0],
+            (0x5e, gcmd2c_objective_payload("gcmd2c_nf2", 0, &fixed_new)),
+            "the create packet carries `Objective.numberFormat`"
+        );
+
+        // A `styled` payload the client's `Style.Serializer` could not decode is
+        // refused instead of being stored as a format that never reaches the wire.
+        assert!(
+            run_command_ctx(
+                &ctx,
+                "/scoreboard objectives modify gcmd2c_nf numberformat styled not-an-object",
+                &mut None
+            )
+            .starts_with("Invalid JSON text component")
+        );
+
+        run_command_ctx(&ctx, "/scoreboard objectives remove gcmd2c_nf", &mut None);
+        run_command_ctx(&ctx, "/scoreboard objectives remove gcmd2c_nf2", &mut None);
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|candidate| candidate.eid != client.eid);
     }
 }

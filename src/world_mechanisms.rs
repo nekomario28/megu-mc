@@ -4058,33 +4058,39 @@ fn execute_scoreboard_command(
     }
 }
 
+/// `Objective.numberFormat` as `ClientboundSetObjectivePacket` (0x5e) writes it.
+///
+/// Vanilla owner: `NumberFormatTypes.OPTIONAL_STREAM_CODEC` (`yr.d`) — a
+/// presence byte, the `minecraft:number_format_type` registry id, then the
+/// type's own payload. `BlankFormat` is `StreamCodec.unit` (empty payload);
+/// `StyledFormat` uses `Style.Serializer`'s stream codec (`xw$b.c`) and
+/// `FixedFormat` uses `ComponentSerialization`'s (`xb.d`), and both of those are
+/// `ByteBufCodecs`/`StreamCodec.a(Codec)` over `NbtOps` — so each payload is one
+/// *anonymous* NBT tag (tag id, then the payload; a root compound carries no
+/// name and ends with TAG_End). [`crate::nbt`]'s registry NBT writer and the
+/// component text encoder produce exactly that shape.
+///
+/// `/scoreboard objectives modify <objective> numberformat …` is the writer:
+/// `src/commands_core.rs` encodes the parsed `style`/`component` JSON into the
+/// payload and hands it here, so the format reaches the client instead of being
+/// stored server-side only.
 #[derive(Debug, Clone, Copy)]
-#[cfg(test)]
 enum ScoreboardNumberFormat<'a> {
     Blank,
     Styled(&'a [u8]), // Anonymous NBT for a Style.
     Fixed(&'a [u8]),  // Anonymous NBT for a text component.
 }
 
-/// Production builds never parse a scoreboard number format, so the variant
-/// payloads exist only for the test suite; `Infallible` keeps `Option<..>`
-/// signatures total while staying uninhabited.
-#[cfg(not(test))]
-type ScoreboardNumberFormat<'a> = std::convert::Infallible;
-
 fn write_number_format(out: &mut Vec<u8>, format: Option<ScoreboardNumberFormat<'_>>) {
     out.push(u8::from(format.is_some()));
     // Number format type IDs are from the vanilla 1.21.1 registry report.
     match format {
         None => {}
-        #[cfg(test)]
         Some(ScoreboardNumberFormat::Blank) => write_varint(out, 0),
-        #[cfg(test)]
         Some(ScoreboardNumberFormat::Styled(style)) => {
             write_varint(out, 1);
             out.extend_from_slice(style);
         }
-        #[cfg(test)]
         Some(ScoreboardNumberFormat::Fixed(component)) => {
             write_varint(out, 2);
             out.extend_from_slice(component);
