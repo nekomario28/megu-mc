@@ -1657,9 +1657,14 @@ fn debug_left_lines(d: &F3DebugOverlay) -> Vec<String> {
 /// Right debug column lines: platform / GPU / memory / render settings.
 fn debug_right_lines(d: &F3DebugOverlay) -> Vec<String> {
     let mut lines = Vec::new();
-    match &d.os {
-        Some(os) => lines.push(format!("Megu Native Rust ({})", clip_cells(os, 24))),
-        None => lines.push("Megu Native Rust".to_string()),
+    if custom_branding_enabled() {
+        match &d.os {
+            Some(os) => lines.push(format!("Megu Native Rust ({})", clip_cells(os, 24))),
+            None => lines.push("Megu Native Rust".to_string()),
+        }
+    } else if let Some(os) = &d.os {
+        // Vanilla `DebugScreenOverlay` prints the operating-system line here.
+        lines.push(clip_cells(os, 24));
     }
     if d.memory_used_mb.is_some() || d.memory_total_mb.is_some() {
         lines.push(format!(

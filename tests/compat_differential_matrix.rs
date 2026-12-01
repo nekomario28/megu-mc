@@ -136,7 +136,7 @@ fn signed_chunk_coordinates_round_trip_through_morton_order() {
 #[cfg(feature = "create-offload")]
 #[test]
 fn release_feature_adapters_expose_the_expected_create_and_generic_planners() {
-    use create_adapter::factorio_sim::{KineticKind, KineticNetworkPool};
+    use create_adapter::automation_sim::{KineticKind, KineticNetworkPool};
     use mod_adapter_core::mine_cut_all::{MineCutAllConfig, MineCutAllWorldData};
 
     let mut network = KineticNetworkPool::new();

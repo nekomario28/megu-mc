@@ -110,7 +110,7 @@ fn hud_furnace_chest_badges_and_mod_deference() {
     )
     .unwrap();
     assert_eq!(hud.name, "Tomato Crate");
-    assert_eq!(hud.mod_badge, "Farmer's Delight");
+    assert_eq!(hud.mod_badge, "Farmersdelight");
 
     let mut invalid_progress = block("minecraft:furnace");
     invalid_progress.break_progress = Some(f32::NAN);
@@ -147,7 +147,7 @@ fn hud_entity_health_armor_taming_owner_and_override() {
     let hud = evaluate_looking_at_hud(LookingAtTarget::Entity(target.clone()), None).unwrap();
     assert_eq!(hud.target, HudTarget::Entity(23));
     assert_eq!(hud.name, "Companion");
-    assert_eq!(hud.mod_badge, "Farmer's Delight");
+    assert_eq!(hud.mod_badge, "Farmersdelight");
     assert_eq!(
         hud.lines,
         ["HP: 18 / 20", "Armor: 3.5", "Tamed: Yes", "Owner: Player"]

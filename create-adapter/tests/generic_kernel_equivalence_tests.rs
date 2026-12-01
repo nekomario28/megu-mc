@@ -14,7 +14,7 @@ use create_adapter::blockstates::{
     core_create_registry, CreateBlockRegistry, DEFAULT_BASE_STATE_ID,
 };
 use create_adapter::contraption_adapter::{ContraptionKind, LiveContraption};
-use create_adapter::factorio_sim::{ActiveFactoryScheduler, CreateBeltLine, MachineKind};
+use create_adapter::automation_sim::{ActiveFactoryScheduler, CreateBeltLine, MachineKind};
 use create_adapter::factory::{CreateFactory, DimBlockPos};
 use create_adapter::offload_bridge::{
     AssemblyStress, CompanionRecord, OffloadBridge, OffloadBudget, OffloadTickReport,

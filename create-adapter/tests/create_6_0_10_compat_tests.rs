@@ -10,7 +10,7 @@ use create_adapter::create_compat::{
     CreateProcessingMachine, CreateProcessingRecipe, ProcessingMachineKind, ProcessorTickState,
 };
 use create_adapter::factory::{CreateFactory, DimBlockPos};
-use create_adapter::factorio_sim::{
+use create_adapter::automation_sim::{
     clamp_create_rpm_fp, ratio_fp, rpm_fp, rpm_to_belt_step, ActiveFactoryScheduler,
     CreateBeltLine, KineticKind, KineticNetworkPool, KineticStatus, MachineKind,
     CREATE_MAX_RPM_FP, RPM_FP_ONE, SUB_UNITS_PER_BLOCK,

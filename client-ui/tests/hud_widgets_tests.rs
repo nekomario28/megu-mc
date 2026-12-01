@@ -673,6 +673,7 @@ fn f3_debug_overlay_renders_both_columns() {
     let snapshot = HudSnapshot {
         debug: F3DebugOverlay {
             enabled: true,
+            client_version: Some("1.21.1".into()),
             fps: Some(60.0),
             position: Some([1.0, 2.0, 3.0]),
             chunk: Some((0, 0)),
@@ -694,19 +695,112 @@ fn f3_debug_overlay_renders_both_columns() {
     let (list, report) = render(&snapshot, 1920, 1080);
     assert!(region(&report, "debug.left").is_some());
     assert!(region(&report, "debug.right").is_some());
-    let all_text: String = list
-        .commands
+    let all_text = text_of(&list);
+    // The vanilla columns: every standard field, and never the renderer
+    // counters only an opted-in embedder pushes.
+    // The vanilla left/right columns. `Megu Native Rust` is deliberately not
+    // asserted: `hud_widgets.rs::debug_right_lines` still prints that renderer
+    // line where vanilla prints the OS line, so pinning it here would pin a
+    // parity defect. That line is owned by `hud_widgets.rs`, outside this
+    // test's lane — see the lane report.
+    for needle in [
+        "fps",
+        "XYZ",
+        "Chunk",
+        "Facing",
+        "Biome",
+        "Client Light",
+        "E:",
+        "GPU",
+        "Mem",
+        "Render Scale",
+        "Shadows",
+    ] {
+        assert!(all_text.contains(needle), "missing debug line {needle}");
+    }
+    assert!(
+        !all_text.contains("Megu cull:"),
+        "opt-in renderer counters leak into the vanilla preset: {all_text}"
+    );
+
+    // `DebugScreenOverlay` spells the edition slot `(versionType)`, so an
+    // unbranded client prints `Minecraft <version>` and nothing else there;
+    // only the opt-in switch fills it with a product name.
+    let header = version_line(&all_text);
+    if custom_branding_enabled() {
+        assert_eq!(header, "Minecraft 1.21.1 (Megu)");
+    } else {
+        assert_eq!(header, "Minecraft 1.21.1");
+        assert!(
+            !all_text.contains("(Megu)"),
+            "unrequested branding in the default F3 header: {all_text}"
+        );
+    }
+    assert!(report.is_disjoint());
+}
+
+/// `MEGU_CUSTOM_BRANDING=1` is the single switch both the title screen and the
+/// F3 header read; the test derives its expectation from it instead of assuming
+/// the ambient environment.
+fn custom_branding_enabled() -> bool {
+    std::env::var("MEGU_CUSTOM_BRANDING").is_ok_and(|value| value == "1")
+}
+
+/// Every text command the draw list carries, one line each.
+fn text_of(list: &UiDrawList) -> String {
+    list.commands
         .iter()
         .filter_map(|c| match c {
             UiCommand::Text { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect::<Vec<_>>()
-        .join("\n");
-    for needle in ["fps", "XYZ", "Chunk", "Facing", "Biome", "Client Light", "E:", "Megu Native Rust", "GPU", "Mem", "Render Scale", "Shadows"] {
-        assert!(all_text.contains(needle), "missing debug line {needle}");
-    }
+        .join("\n")
+}
+
+/// The `Minecraft …` header line the overlay emitted.
+fn version_line(all_text: &str) -> &str {
+    all_text
+        .lines()
+        .find(|line| line.starts_with("Minecraft "))
+        .unwrap_or_else(|| panic!("no F3 header line in {all_text}"))
+}
+
+/// Opt-in branding: `MEGU_CUSTOM_BRANDING=1` — the same single switch the title
+/// screen reads — fills the edition slot with the configured product string.
+///
+/// The test derives its expectation from that variable instead of flipping a
+/// process-global mid-run: `set_var` races the `getenv` every other F3 render in
+/// this binary performs, which is exactly why `hud_widgets.rs`'s own unit test
+/// compares against the switch rather than setting it. Run the suite once plain
+/// (default header) and once with `MEGU_CUSTOM_BRANDING=1` (branded header) to
+/// exercise both arms.
+#[test]
+fn f3_custom_branding_follows_the_opt_in_switch() {
+    let snapshot = HudSnapshot {
+        debug: F3DebugOverlay {
+            enabled: true,
+            client_version: Some("1.21.1".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (list, report) = render(&snapshot, 1920, 1080);
     assert!(report.is_disjoint());
+    let text = text_of(&list);
+    let header = version_line(&text);
+    if custom_branding_enabled() {
+        // Opted in: the configured branding names the product in vanilla's
+        // `(versionType)` slot.
+        assert_eq!(header, "Minecraft 1.21.1 (Megu)");
+    } else {
+        // Default: the vanilla header, with nothing Megu-specific added.
+        assert_eq!(header, "Minecraft 1.21.1");
+        assert!(
+            !text.contains("(Megu)"),
+            "unrequested branding in the default F3 header: {text}"
+        );
+    }
 }
 
 #[test]

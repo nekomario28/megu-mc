@@ -121,13 +121,51 @@ fn display_name(id: &str, localized: Option<&str>) -> String {
     title_case_words(path.rsplit('/').next().unwrap_or(path))
 }
 
-fn namespace_badge(namespace: &str) -> String {
-    match namespace {
-        "minecraft" => "Minecraft".into(),
-        "create" => "Create".into(),
-        "farmersdelight" | "farmers_delight" => "Farmer's Delight".into(),
-        other => title_case_words(other),
+/// `mod id → display name` gathered from the loader metadata a pack ships
+/// (`META-INF/neoforge.mods.toml` / `META-INF/mods.toml` `displayName`,
+/// `fabric.mod.json` / `quilt.mod.json` `name`), the same map
+/// `client-ui::mod_i18n::ModDisplayNames` carries for tooltips.
+///
+/// Attribution is data, never code: the badge is either the string the mod
+/// itself declared here, or the namespace humanized by [`title_case_words`].
+/// There is no per-mod arm in this module, so a newly installed mod reads
+/// correctly without a Megu change.
+pub type ModDisplayNames = BTreeMap<String, String>;
+
+fn namespace_badge(namespace: &str, mod_names: Option<&ModDisplayNames>) -> String {
+    mod_display_name(mod_names, namespace)
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| title_case_words(namespace))
+}
+
+/// Loader ids and content namespaces spell the same mod differently
+/// (`farmers-delight` vs `farmersdelight`), so the exact id wins and the
+/// separator-folded id is the second pass — a pure identity rule, not a per-mod
+/// table. Mirrors `client-ui::mod_i18n::mod_display_name`.
+fn mod_display_name<'a>(names: Option<&'a ModDisplayNames>, namespace: &str) -> Option<&'a str> {
+    let names = names?;
+    if let Some(name) = names
+        .get(namespace)
+        .map(String::as_str)
+        .filter(|name| !name.trim().is_empty())
+    {
+        return Some(name);
     }
+    let folded = fold_separators(namespace);
+    names
+        .iter()
+        .find(|(id, name)| fold_separators(id.as_str()) == folded && !name.trim().is_empty())
+        .map(|(_, name)| name.as_str())
+}
+
+/// Lowercase with `_`/`-` removed — the identity under which a loader id and a
+/// content namespace agree.
+fn fold_separators(id: &str) -> String {
+    id.chars()
+        .filter(|c| *c != '_' && *c != '-')
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 fn percentage(numerator: u64, denominator: u64) -> Option<u64> {
@@ -142,9 +180,26 @@ fn formatted_amount(amount: f32) -> String {
 
 /// Builds a display-only HUD snapshot; any installed-mod override yields `None`.
 /// The caller supplies authoritative registry metadata and translated names.
+///
+/// Without loader metadata the mod badge is the namespace humanized —
+/// [`evaluate_looking_at_hud_with_mod_names`] is the entry point for a host
+/// that read each mod's declared display name.
 pub fn evaluate_looking_at_hud(
     target: LookingAtTarget<'_>,
     deferred_to_mod: Option<&str>,
+) -> Option<LookingAtHudInfo> {
+    evaluate_looking_at_hud_with_mod_names(target, deferred_to_mod, None)
+}
+
+/// [`evaluate_looking_at_hud`] carrying the pack's loader-declared mod names.
+///
+/// `mod_names` is [`ModDisplayNames`] built from the jars the loader read; a
+/// namespace it does not name keeps the humanized label, so the data-free path
+/// is still correct for every mod.
+pub fn evaluate_looking_at_hud_with_mod_names(
+    target: LookingAtTarget<'_>,
+    deferred_to_mod: Option<&str>,
+    mod_names: Option<&ModDisplayNames>,
 ) -> Option<LookingAtHudInfo> {
     if deferred_to_mod.is_some() {
         return None;
@@ -199,7 +254,7 @@ pub fn evaluate_looking_at_hud(
             Some(LookingAtHudInfo {
                 target: HudTarget::Block(block.hit.block_pos),
                 name: display_name(block.block_id, block.display_name),
-                mod_badge: namespace_badge(namespace),
+                mod_badge: namespace_badge(namespace, mod_names),
                 lines,
             })
         }
@@ -230,7 +285,10 @@ pub fn evaluate_looking_at_hud(
             Some(LookingAtHudInfo {
                 target: HudTarget::Entity(entity.hit.entity_id),
                 name: display_name(entity.entity_type_id, entity.display_name),
-                mod_badge: namespace_badge(entity.mod_namespace.unwrap_or(namespace)),
+                mod_badge: namespace_badge(
+                    entity.mod_namespace.unwrap_or(namespace),
+                    mod_names,
+                ),
                 lines,
             })
         }
@@ -650,4 +708,93 @@ pub fn sort_and_merge_inventory(
     }
     slots[range].clone_from_slice(&packed);
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entity<'a>(namespace: &'a str) -> LookingAtEntity<'a> {
+        LookingAtEntity {
+            hit: EntityRayHit {
+                entity_id: 23,
+                hit_pos: [5.0, 64.0, -2.0],
+                distance: 2.0,
+            },
+            entity_type_id: "minecraft:wolf",
+            display_name: Some("Companion"),
+            health: None,
+            max_health: None,
+            armor: None,
+            owner: None,
+            tamed: None,
+            mod_namespace: Some(namespace),
+        }
+    }
+
+    fn display_names(entries: &[(&str, &str)]) -> ModDisplayNames {
+        entries
+            .iter()
+            .map(|(id, name)| ((*id).to_owned(), (*name).to_owned()))
+            .collect()
+    }
+
+    /// The badge is the mod's own loader-declared name when the host read one.
+    #[test]
+    fn loader_display_name_wins_over_the_humanized_namespace() {
+        let names = display_names(&[("farmersdelight", "Farmer's Delight")]);
+        let hud = evaluate_looking_at_hud_with_mod_names(
+            LookingAtTarget::Entity(entity("farmersdelight")),
+            None,
+            Some(&names),
+        )
+        .expect("no override");
+        assert_eq!(hud.mod_badge, "Farmer's Delight");
+        assert_eq!(hud.name, "Companion");
+    }
+
+    /// Without loader metadata every namespace humanizes — including mods Megu
+    /// has never heard of — because there is no per-mod arm to miss.
+    #[test]
+    fn every_namespace_humanizes_without_a_per_mod_arm() {
+        for (namespace, label) in [
+            ("minecraft", "Minecraft"),
+            ("create", "Create"),
+            ("farmersdelight", "Farmersdelight"),
+            ("farmers_delight", "Farmers Delight"),
+            ("some-new-mod", "Some New Mod"),
+            ("arbitrarymod", "Arbitrarymod"),
+        ] {
+            let hud = evaluate_looking_at_hud(
+                LookingAtTarget::Entity(entity(namespace)),
+                None,
+            )
+            .expect("no override");
+            assert_eq!(hud.mod_badge, label, "{namespace}");
+        }
+    }
+
+    /// A loader id and a content namespace that differ only by separators name
+    /// the same mod, and a map covering neither still humanizes.
+    #[test]
+    fn loader_id_and_namespace_agree_under_separator_folding() {
+        let names = display_names(&[("Farmers_Delight", "Farmer's Delight")]);
+        let hud = evaluate_looking_at_hud_with_mod_names(
+            LookingAtTarget::Entity(entity("farmersdelight")),
+            None,
+            Some(&names),
+        )
+        .expect("no override");
+        assert_eq!(hud.mod_badge, "Farmer's Delight");
+
+        let unrelated = display_names(&[("examplemod", "Example Mod")]);
+        let hud =
+            evaluate_looking_at_hud_with_mod_names(
+                LookingAtTarget::Entity(entity("unlisted_mod")),
+                None,
+                Some(&unrelated),
+            )
+            .expect("no override");
+        assert_eq!(hud.mod_badge, "Unlisted Mod");
+    }
 }

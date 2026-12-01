@@ -820,10 +820,18 @@ fn creative_panel_is_195_by_136_with_the_vanilla_grid_and_hotbar() {
     assert_eq!(trash, UiRect::new(395, 224, 18, 18));
     assert!(!trash.intersects(UiRect::new(375, 224, 18, 18)));
     assert!(trash.right() <= panel.right());
-    // Every interactive rect stays inside the panel it is drawn in.
+    // Top strip overlaps 4 px into the panel (`panel.y - 28`), bottom hangs below (`panel.y + 132`).
     for tab in megu_client_ui::creative_screen::CreativeTab::ALL {
-        let r = creative.tab_rect(tab, LW, LH).expect("tab rect");
-        assert!(r.y + r.h as i32 <= panel.y, "tab strips hang above the panel");
+        let drawn = creative.tab_rect(tab, LW, LH).expect("tab rect");
+        let hit = creative.tab_hit_rect(tab, LW, LH).expect("tab hit rect");
+        assert_eq!((drawn.w, drawn.h), (26, 32), "vanilla tab sprites are 26×32");
+        assert_eq!((hit.w, hit.h), (21, 27), "vanilla tab click box");
+        if tab.row() == megu_client_ui::creative_screen::CreativeTabRow::Top {
+            assert_eq!(drawn.y, panel.y - 28, "top strip hangs above the panel");
+            assert!(hit.y + hit.h as i32 <= panel.y, "top-tab clicks stay above the panel");
+        } else {
+            assert_eq!(drawn.y, panel.y + 136 - 4, "bottom strip hangs on the lower edge");
+        }
     }
     let search = creative.search_box_rect(LW, LH);
     assert!(search.y >= panel.y && search.bottom() <= panel.y + 18);

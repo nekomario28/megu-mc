@@ -11,7 +11,7 @@ use create_adapter::blockstates::{
 };
 use create_adapter::data_loader::{load_from_stored_zip, CreateRecipeKind, ItemFluidIdTable};
 use create_adapter::factory::{CreateFactory, DimBlockPos};
-use create_adapter::factorio_sim::{
+use create_adapter::automation_sim::{
     ratio_fp, rpm_fp, rpm_to_belt_step, KineticKind, KineticNetworkPool, SUB_UNITS_PER_BLOCK,
 };
 use mod_offload::kinetic_graph::NetworkStatus;
