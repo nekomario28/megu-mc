@@ -18776,6 +18776,18 @@ fn play_c2s_world_interaction(
                 let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
                 return PlayPacketControl::Skip;
             }
+            // `BottleItem.use`: a glass bottle on a `#minecraft:water` source
+            // (vanilla ray-traces `Fluid.SOURCE_ONLY`, then tests
+            // `fluidState.is(FluidTags.WATER)`) becomes a water bottle through
+            // `PotionContents.createItemStack(Items.POTION, Potions.WATER)`.
+            if try_fill_water_bottle(&me, dim, (x, y, z), held_slot) {
+                let _ = send_packet(
+                    &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                    0x05,
+                    ack(seq),
+                );
+                return PlayPacketControl::Skip;
+            }
             // buckets: empty fills from source; filled places liquid
             let held_b = {
                 let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
@@ -18783,6 +18795,54 @@ fn play_c2s_world_interaction(
             };
             if let Some((item, cnt, _hc)) = held_b {
                 let src = block_at_dim(dim, x, y, z);
+                // `MobBucketItem.use` -> `BucketItem.use` + `MobBucketItem.spawn`:
+                // the fluid empties into the clicked cell when it is a
+                // `LiquidBlock` (the water/lava block family), otherwise into
+                // the face-adjacent cell, and the bucket's `EntityType` spawns
+                // there with `bucket_entity_data` reloaded by
+                // `Bucketable.loadFromBucketTag`.
+                if let Some(etype) = mob_bucket_entity_type(item) {
+                    let liquid = crate::block_registry::breg().is_some_and(|reg| {
+                        matches!(reg.name_of(src), "minecraft:water" | "minecraft:lava")
+                    });
+                    let cell = if liquid { (x, y, z) } else { (tx, ty, tz) };
+                    let occupied = block_at_dim(dim, cell.0, cell.1, cell.2);
+                    let replaceable = crate::block_registry::breg()
+                        .is_some_and(|reg| reg.is_replaceable(occupied));
+                    if replaceable {
+                        if let Some(water) = name_to_state("water") {
+                            if place(cell, water) {
+                                if let Some(mob) =
+                                    spawn_item_entity(dim, cell, etype, &(item, cnt, _hc.clone()))
+                                {
+                                    if let Some(tag) = item_entity_data(
+                                        &(item, cnt, _hc.clone()),
+                                        COMP_BUCKET_ENTITY_DATA,
+                                    ) {
+                                        load_mob_bucket_tag(&mob, &tag);
+                                    }
+                                    mark_mob_bucket_spawned(mob.eid);
+                                }
+                                // `BucketItem.use` finishes with
+                                // `ItemUtils.createFilledResult(stack, player,
+                                // new ItemStack(Items.BUCKET), false)`.
+                                if let Some(bucket) = name_to_item("bucket") {
+                                    fill_held_result(
+                                        &me,
+                                        held_player_menu_slot(held_slot),
+                                        (bucket, 1, Vec::new()),
+                                    );
+                                }
+                            }
+                        }
+                        let _ = send_packet(
+                            &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                            0x05,
+                            ack(seq),
+                        );
+                        return PlayPacketControl::Skip;
+                    }
+                }
                 if item == 908 && (src == 80 || src == 96) {
                     // Persistent claims: filling a bucket removes the
                     // source cell — a block modification.
@@ -19106,6 +19166,20 @@ fn play_c2s_world_interaction(
                     held_slot,
                     item,
                     block_use,
+                ) {
+                    let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+                    return PlayPacketControl::Skip;
+                }
+                // `SpawnEggItem.useOn`: the egg's `EntityType` spawns in the
+                // clicked cell when the block's `getCollisionShape` is empty,
+                // otherwise in the face-adjacent cell, and `EntityType.spawn`
+                // applies the stack's `custom_name` and `minecraft:entity_data`.
+                if try_spawn_egg_use(
+                    &me,
+                    dim,
+                    (x, y, z),
+                    face.clamp(0, 5) as usize,
+                    held_slot,
                 ) {
                     let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
                     return PlayPacketControl::Skip;
@@ -20538,6 +20612,75 @@ fn consume_held_one(me: &Arc<Client>, slot: i16) {
     held_slot_resync(me);
 }
 
+/// `ItemUtils.createFilledResult`: with infinite materials (creative) the
+/// input stack stays in the hand and the result joins the inventory;
+/// otherwise one input is consumed and the emptied slot takes the result. A
+/// still-stacked input keeps the remainder and merges the result through the
+/// normal pickup path (dropping whatever does not fit).
+fn fill_held_result(me: &Client, menu_slot: i16, result: Stack) {
+    if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1 {
+        player_give_or_drop_dim(me, result);
+        return;
+    }
+    let mut emptied = false;
+    {
+        let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((item, count, comps)) = inv.get(&menu_slot).cloned() {
+            if count > 1 {
+                inv.insert(menu_slot, (item, count - 1, comps));
+            } else {
+                inv.insert(menu_slot, result.clone());
+                emptied = true;
+            }
+        }
+    }
+    inventory_slot_resync(me, menu_slot);
+    if !emptied {
+        player_give_or_drop_dim(me, result);
+    }
+}
+
+/// `BottleItem.use`'s water arm: a glass bottle on a `minecraft:water`
+/// *source* becomes a water bottle — `minecraft:potion` carrying
+/// `PotionContents.createItemStack(Items.POTION, Potions.WATER)`
+/// (`[1, 0, 0, 0]`) — through `ItemUtils.createFilledResult`. The fluid name is
+/// the source check: flowing cells keep `minecraft:flowing_water`, and the
+/// vanilla ray trace is `Fluid.SOURCE_ONLY`.
+fn try_fill_water_bottle(me: &Arc<Client>, dim: DimId, pos: BlockPos, held_slot: i16) -> bool {
+    let Some(reg) = crate::block_registry::breg() else {
+        return false;
+    };
+    if reg.fluid_name(block_at_dim(dim, pos.0, pos.1, pos.2)) != "minecraft:water" {
+        return false;
+    }
+    let menu_slot = held_player_menu_slot(held_slot);
+    let Some((item, _, _)) = me
+        .inv
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&menu_slot)
+        .cloned()
+    else {
+        return false;
+    };
+    let (Some(bottle), Some(potion)) = (name_to_item("glass_bottle"), name_to_item("potion")) else {
+        return false;
+    };
+    if item != bottle {
+        return false;
+    }
+    fill_held_result(
+        me,
+        menu_slot,
+        (
+            potion,
+            1,
+            vec![(COMP_POTION_CONTENTS, water_bottle_contents())],
+        ),
+    );
+    true
+}
+
 /// Push an allay's current main hand to every tracker: the live
 /// `EntityEquipment` row gets the sample the mob now holds (empty after a
 /// take) and the 0x5b SetEquipment broadcast rebuilds the hand client-side.
@@ -20849,7 +20992,51 @@ fn renamed_custom_name(comps: &Comps) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
-/// `LeadItem`/`NameTagItem` `mobInteract`. A lead toggles the tether to this
+/// `Bucketable.interactWithBucket` (`cfg.a(cmx, bqq, T)`): a `water_bucket`
+/// right-click on a live bucketable mob builds the mob's own bucket
+/// (`getBucketItemStack()` + `saveToBucketTag`, i.e. `minecraft:custom_name` and
+/// `minecraft:bucket_entity_data`), swaps the held water bucket for it through
+/// `ItemUtils.createFilledResult`, and discards the mob. Vanilla checks only
+/// `stack.getItem() == Items.WATER_BUCKET` and `entity.isAlive()`; the mob's
+/// `*_bucket` item is what fixes the bucketable membership.
+fn mob_bucket_capture_interact(client: &Client, target: i32, slot: i16) -> bool {
+    if *client.gm.lock().unwrap_or_else(|e| e.into_inner()) == 3 {
+        return false;
+    }
+    let held = client
+        .inv
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&slot)
+        .map(|stack| stack.0);
+    if held != name_to_item("water_bucket") {
+        return false;
+    }
+    let mob = mobs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|mob| mob.eid == target)
+        .cloned();
+    let Some(mob) = mob else { return false };
+    if *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 {
+        return false;
+    }
+    let Some(bucket) = mob_bucket_stack(&mob) else {
+        return false;
+    };
+    fill_held_result(client, slot, bucket);
+    // `Bucketable.interactWithBucket` ends with `entity.discard()`.
+    if remove_live_mob(target).is_some() {
+        live_mount_forget(target);
+        lk(mob_equipment()).remove(&target);
+        broadcast_seen_destroy(target);
+    }
+    true
+}
+
+/// `LeadItem`/`NameTagItem` `mobInteract`, plus the `Bucketable` capture arm
+/// that shares this first `mobInteract` seam. A lead toggles the tether to this
 /// player: attach (`0x59(mob, player)` + one lead consumed outside creative),
 /// or detach a mob that is already leashed (`0x59(mob, -1)` and the lead drops
 /// where it stood, exactly like vanilla `dropLeash(true, true)`). A renamed
@@ -20858,6 +21045,9 @@ fn renamed_custom_name(comps: &Comps) -> Option<String> {
 fn leash_name_tag_interact(client: &Client, target: i32, slot: i16) -> bool {
     if *client.gm.lock().unwrap_or_else(|e| e.into_inner()) == 3 {
         return false;
+    }
+    if mob_bucket_capture_interact(client, target, slot) {
+        return true;
     }
     let mob = mobs()
         .lock()
@@ -33741,5 +33931,399 @@ mod custom_biome_registry_0x07_tests {
             .find(|(id, _)| id.as_str() == "terralith:alpha_island")
             .unwrap();
         assert_eq!(entries.last().unwrap().1, custom.1.as_slice());
+    }
+}
+
+/// Lane VP-2: the item-use seams for `BottleItem` (water source → water
+/// bottle), `SpawnEggItem` (`custom_name` + `minecraft:entity_data`) and
+/// `MobBucketItem`/`Bucketable` (`bucket_entity_data` capture and release).
+#[cfg(all(test, megu_vanilla_data))]
+mod vp2_item_use_entity_component_tests {
+    use super::*;
+
+    const CELL: BlockPos = (2, 70, 1);
+
+    /// One `use_item_on` (0x38) body: hand, clicked block, face, cursor, the
+    /// inside-block flag and the sequence the ack echoes.
+    fn use_item_on_body(hand: i64, pos: BlockPos, face: i64, seq: i64) -> Vec<u8> {
+        let mut body = Vec::new();
+        write_varint(&mut body, hand);
+        write_pos(&mut body, pos.0, pos.1, pos.2);
+        write_varint(&mut body, face);
+        for _ in 0..3 {
+            body.extend_from_slice(&0.5f32.to_be_bytes());
+        }
+        body.push(1);
+        write_varint(&mut body, seq);
+        body
+    }
+
+    fn use_on(me: &Arc<Client>, held_slot: i16, pos: BlockPos, face: i64) {
+        let body = use_item_on_body(0, pos, face, 7);
+        let now = Instant::now();
+        let mut retry = false;
+        let mut keepalive = connection_limits::KeepaliveState::new(now);
+        let mut sent_at = None;
+        let mut view = 8;
+        let mut throttle = connection_limits::ChatThrottle::new(now);
+        let mut guard = ingress_guard::MovementFloodGuard::new();
+        let mut held = held_slot;
+        let mut cx = PlayPacketContext {
+            me,
+            retry_chunks: &mut retry,
+            keepalive: &mut keepalive,
+            keepalive_sent_at: &mut sent_at,
+            view: &mut view,
+            held_slot: &mut held,
+            chat_throttle: &mut throttle,
+            move_guard: &mut guard,
+        };
+        play_c2s_world_interaction(&mut cx, 0x38, &body);
+    }
+
+    /// The client plus its socket peer, which must stay alive for the packets
+    /// the use path writes.
+    fn fixture(eid: i32) -> (Arc<Client>, TcpStream) {
+        let (mut client, peer) = crate::effect_tests::client_pair_with_eid(eid);
+        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (
+            CELL.0 as f64 + 0.5,
+            CELL.1 as f64,
+            CELL.2 as f64 + 0.5,
+            0.0,
+            0.0,
+            true,
+        );
+        (Arc::new(client), peer)
+    }
+
+    fn held(me: &Arc<Client>, slot: i16) -> Stack {
+        me.inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&slot)
+            .cloned()
+            .unwrap_or((0, 0, Vec::new()))
+    }
+
+    fn inventory_stacks(me: &Arc<Client>) -> Vec<Stack> {
+        me.inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// `BottleItem.use`: a glass bottle on a `minecraft:water` source becomes
+    /// a `minecraft:potion` whose `potion_contents` is the full
+    /// `[1, 0, 0, 0]` payload, and one bottle is consumed
+    /// (`ItemUtils.createFilledResult`).
+    #[test]
+    fn glass_bottle_on_a_water_source_fills_a_water_bottle() {
+        crate::test_support::require_vanilla_data();
+        let _guard = world_guard();
+        let (me, _peer) = fixture(42_431);
+        let slot = held_player_menu_slot(0);
+        let water = name_to_state("water").expect("water block state");
+        let previous = block_at(CELL.0, CELL.1, CELL.2);
+        set_block(CELL.0, CELL.1, CELL.2, water);
+
+        me.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            slot,
+            (
+                name_to_item("glass_bottle").expect("glass bottle"),
+                2,
+                Vec::new(),
+            ),
+        );
+        use_on(&me, 0, CELL, 1);
+
+        let potion = name_to_item("potion").expect("potion item");
+        let filled = inventory_stacks(&me)
+            .into_iter()
+            .find(|stack| stack.0 == potion)
+            .expect("a water bottle entered the inventory");
+        assert_eq!(held(&me, slot).1, 1, "one glass bottle was consumed");
+        assert_eq!(
+            comp_get(&filled.2, COMP_POTION_CONTENTS),
+            Some(&[1u8, 0, 0, 0][..]),
+            "PotionContents.createItemStack(POTION, WATER)"
+        );
+        assert!(
+            live_potion_contents(&filled).is_some_and(|contents| {
+                contents.kind == Some(PotionKind::Water) && contents.custom_effects.is_empty()
+            }),
+            "the filled bottle decodes to water contents"
+        );
+
+        // A flowing cell is not a source (`Fluid.SOURCE_ONLY` + FluidTags.WATER);
+        // the liquid block's `level` property is what makes it flowing.
+        let flowing = crate::block_registry::breg()
+            .and_then(|reg| Some(reg.with_prop(water, "level", "4")))
+            .expect("block registry");
+        assert_eq!(
+            crate::block_registry::breg().map(|reg| reg.fluid_name(flowing)),
+            Some("minecraft:flowing_water")
+        );
+        set_block(CELL.0, CELL.1, CELL.2, flowing);
+        let bottles_before = inventory_stacks(&me)
+            .into_iter()
+            .filter(|stack| stack.0 == potion)
+            .count();
+        use_on(&me, 0, CELL, 1);
+        assert_eq!(
+            inventory_stacks(&me)
+                .into_iter()
+                .filter(|stack| stack.0 == potion)
+                .count(),
+            bottles_before,
+            "a flowing water block must not fill a bottle"
+        );
+
+        set_block(CELL.0, CELL.1, CELL.2, previous);
+        me.inv.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    /// With infinite materials the empty bottle stays in the hand and the
+    /// water bottle joins the inventory (`createFilledResult`'s creative arm).
+    #[test]
+    fn creative_bottle_fill_keeps_the_glass_bottle() {
+        crate::test_support::require_vanilla_data();
+        let _guard = world_guard();
+        let (me, _peer) = fixture(42_432);
+        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 1;
+        let slot = held_player_menu_slot(0);
+        let water = name_to_state("water").expect("water block state");
+        let previous = block_at(CELL.0, CELL.1, CELL.2);
+        set_block(CELL.0, CELL.1, CELL.2, water);
+        let bottle = name_to_item("glass_bottle").expect("glass bottle");
+        me.inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(slot, (bottle, 1, Vec::new()));
+
+        use_on(&me, 0, CELL, 1);
+        assert_eq!(held(&me, slot).0, bottle, "creative keeps the bottle");
+        assert!(
+            inventory_stacks(&me)
+                .iter()
+                .any(|stack| stack.0 == name_to_item("potion").unwrap()),
+            "and gains the water bottle"
+        );
+
+        set_block(CELL.0, CELL.1, CELL.2, previous);
+        me.inv.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    /// `SpawnEggItem.useOn` + `EntityType.spawn(level, stack, ...)`: the egg's
+    /// entity spawns in the face-adjacent cell (the clicked block collides),
+    /// `minecraft:custom_name` and `minecraft:entity_data` land on the live mob
+    /// (`CustomName` merged last, like `updateCustomEntityTag`), and one egg is
+    /// consumed.
+    #[test]
+    fn spawn_egg_applies_custom_name_and_entity_data() {
+        use crate::nbt::{NbtString, Tag};
+        crate::test_support::require_vanilla_data();
+        let _guard = world_guard();
+        let (me, _peer) = fixture(42_433);
+        let slot = held_player_menu_slot(0);
+        let stone = name_to_state("stone").expect("stone state");
+        let previous = block_at(CELL.0, CELL.1, CELL.2);
+        set_block(CELL.0, CELL.1, CELL.2, stone);
+
+        let mut fields = std::collections::BTreeMap::new();
+        fields.insert(
+            NbtString::text("CustomName"),
+            Tag::String(NbtString::text("Bessie")),
+        );
+        fields.insert(NbtString::text("Health"), Tag::Float(7.0f32.to_bits()));
+        fields.insert(NbtString::text("NoAI"), Tag::Byte(1));
+        fields.insert(NbtString::text("Silent"), Tag::Byte(1));
+        fields.insert(NbtString::text("Age"), Tag::Int(-24_000));
+        let entity_data = crate::nbt::write_network_nbt(&Tag::Compound(fields)).unwrap();
+        // `DataComponents.CUSTOM_NAME` is a serialized text component; a plain
+        // NBT string is the literal-text form `setCustomName` reads.
+        let custom_name = nbt_string("Egg Name");
+
+        let egg = name_to_item("cow_spawn_egg").expect("cow spawn egg");
+        me.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            slot,
+            (
+                egg,
+                2,
+                vec![
+                    (COMP_CUSTOM_NAME, custom_name),
+                    (COMP_ENTITY_DATA, entity_data),
+                ],
+            ),
+        );
+        let before: HashSet<i32> = mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|mob| mob.eid)
+            .collect();
+
+        use_on(&me, 0, CELL, 1);
+
+        let spawned = mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|mob| {
+                !before.contains(&mob.eid) && mob.etype == name_to_etype("minecraft:cow").unwrap()
+            })
+            .cloned()
+            .expect("the egg spawned a cow");
+        assert_eq!(held(&me, slot).1, 1, "one egg consumed");
+        let (x, y, z, ..) = *spawned.pos.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            (x.floor() as i32, y.floor() as i32, z.floor() as i32),
+            (CELL.0, CELL.1 + 1, CELL.2)
+        );
+        assert_eq!(
+            *spawned.hp.lock().unwrap_or_else(|e| e.into_inner()),
+            7.0,
+            "entity_data Health wins over the type default"
+        );
+        assert_eq!(
+            mob_custom_names()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&spawned.eid)
+                .map(String::as_str),
+            Some("Bessie"),
+            "entity_data CustomName merges last"
+        );
+        assert_eq!(
+            live_mob_ages()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&spawned.eid)
+                .copied(),
+            Some(-24_000),
+            "entity_data Age makes the newborn a baby"
+        );
+
+        set_block(CELL.0, CELL.1, CELL.2, previous);
+        me.inv.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        remove_live_mob(spawned.eid);
+    }
+
+    /// `Bucketable.interactWithBucket` with a `water_bucket`, then
+    /// `MobBucketItem.use`: the captured mob's `bucket_entity_data` (Health,
+    /// plus the class variant) and `custom_name` come back on the released mob,
+    /// which is also flagged as bucket-spawned (`Bucketable.requiresCustomPersistence`).
+    #[test]
+    fn mob_bucket_capture_and_release_round_trip_bucket_entity_data() {
+        crate::test_support::require_vanilla_data();
+        let _guard = world_guard();
+        let (me, _peer) = fixture(42_434);
+        let slot = held_player_menu_slot(0);
+        let water = name_to_state("water").expect("water block state");
+        let previous = block_at(CELL.0, CELL.1, CELL.2);
+        set_block(CELL.0, CELL.1, CELL.2, water);
+
+        let axolotl_type = name_to_etype("minecraft:axolotl").expect("axolotl");
+        let mob = insert_live_mob_entity(
+            axolotl_type,
+            DimId::Overworld,
+            (
+                CELL.0 as f64 + 0.5,
+                CELL.1 as f64,
+                CELL.2 as f64 + 0.5,
+                0.0,
+                0.0,
+            ),
+            4.0,
+            None,
+        )
+        .expect("mob cap allows one axolotl");
+        live_mob_ages()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(mob.eid, -12_000);
+        set_mob_variant(&mob, |rolls| rolls.axolotl_variant = Some(2));
+
+        me.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            slot,
+            (
+                name_to_item("water_bucket").expect("water bucket"),
+                1,
+                Vec::new(),
+            ),
+        );
+        assert!(
+            leash_name_tag_interact(&me, mob.eid, slot),
+            "a water bucket on a bucketable mob captures it"
+        );
+        assert!(
+            mobs()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .all(|live| live.eid != mob.eid),
+            "Bucketable.interactWithBucket discards the mob"
+        );
+        let bucket = held(&me, slot);
+        assert_eq!(bucket.0, name_to_item("axolotl_bucket").unwrap());
+        let captured = item_entity_data(&bucket, COMP_BUCKET_ENTITY_DATA)
+            .expect("bucket_entity_data component");
+        assert_eq!(nbt_int_val(captured.get("Variant").unwrap()), Some(2));
+        assert_eq!(nbt_int_val(captured.get("Age").unwrap()), Some(-12_000));
+        match captured.get("Health") {
+            Some(crate::nbt::Tag::Float(bits)) => assert_eq!(f32::from_bits(*bits), 4.0),
+            other => panic!("bucket Health must be a float, got {other:?}"),
+        }
+
+        // Release: the clicked cell is water (`LiquidBlock`), so the bucket
+        // empties into it and the axolotl spawns there.
+        let before: HashSet<i32> = mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|live| live.eid)
+            .collect();
+        use_on(&me, 0, CELL, 1);
+        assert_eq!(
+            held(&me, slot).0,
+            name_to_item("bucket").expect("empty bucket"),
+            "BucketItem.use returns the empty bucket"
+        );
+        let released = mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|live| !before.contains(&live.eid) && live.etype == axolotl_type)
+            .cloned()
+            .expect("the bucket released an axolotl");
+        assert_eq!(
+            *released.hp.lock().unwrap_or_else(|e| e.into_inner()),
+            4.0,
+            "Bucketable.loadDefaultDataFromBucketTag restores Health"
+        );
+        assert_eq!(
+            mob_meta_rolls_for(&released).axolotl_variant,
+            Some(2),
+            "Axolotl.loadFromBucketTag restores Variant"
+        );
+        assert_eq!(
+            live_mob_ages()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&released.eid)
+                .copied(),
+            Some(-12_000),
+            "Axolotl.loadFromBucketTag restores Age"
+        );
+        assert!(
+            live_despawn_exempt(&released),
+            "MobSpawnType.BUCKET sets fromBucket, so the mob never despawns"
+        );
+
+        set_block(CELL.0, CELL.1, CELL.2, previous);
+        me.inv.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        clear_mob_persistence_state(released.eid);
+        remove_live_mob(released.eid);
     }
 }

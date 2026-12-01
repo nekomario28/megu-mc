@@ -6002,15 +6002,243 @@ fn loot_enchantments_payload(
     Ok(enchantments_data(&list, show))
 }
 
+/// One `MobEffectInstance` of a `minecraft:potion_contents` component, in the
+/// shape `PotionContents.STREAM_CODEC` (`cwu.<clinit>`) writes it:
+/// `[varint effect holder id][MobEffectInstance.Details: varint amplifier,
+/// varint duration, ambient, show_particles, show_icon, optional hidden
+/// detail]`. `effect` is the **zero-based** `minecraft:mob_effect` registry id
+/// the wire carries (`MobEffect.STREAM_CODEC` is `ByteBufCodecs
+/// .holderRegistry`, i.e. `Registry.getId`) and is resolved to the live
+/// `Eff.id` only where an effect is applied; a `hidden` detail has no id of
+/// its own in the codec, so its `effect` stays 0. The flags are kept because a
+/// re-encode (`update_live_potion`) must reproduce them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CustomPotionEffect {
+    effect: i32,
+    amplifier: i32,
+    duration: i32,
+    ambient: bool,
+    visible: bool,
+    show_icon: bool,
+    hidden: Option<Box<CustomPotionEffect>>,
+}
+
+/// `MobEffectInstance.Details.STREAM_CODEC`: amplifier, duration, the three
+/// flags, then `optional(hidden detail)`.
+fn write_potion_effect_details(out: &mut Vec<u8>, effect: &CustomPotionEffect) {
+    write_varint(out, i64::from(effect.amplifier));
+    write_varint(out, i64::from(effect.duration));
+    out.push(u8::from(effect.ambient));
+    out.push(u8::from(effect.visible));
+    out.push(u8::from(effect.show_icon));
+    match &effect.hidden {
+        Some(hidden) => {
+            out.push(1);
+            write_potion_effect_details(out, hidden);
+        }
+        None => out.push(0),
+    }
+}
+
+fn write_potion_effect(out: &mut Vec<u8>, effect: &CustomPotionEffect) {
+    write_varint(out, i64::from(effect.effect));
+    write_potion_effect_details(out, effect);
+}
+
+/// The inbound half of [`write_potion_effect_details`]. The depth bound mirrors
+/// [`read_live_potion_effect_details`]: a hostile payload must not recurse.
+fn read_potion_effect_details(data: &mut &[u8], depth: usize) -> Option<CustomPotionEffect> {
+    if depth >= 16 {
+        return None;
+    }
+    let amplifier = read_protocol_i32(data)?;
+    let duration = read_protocol_i32(data)?;
+    let ambient = read_merchant_bool(data)?;
+    let visible = read_merchant_bool(data)?;
+    let show_icon = read_merchant_bool(data)?;
+    let hidden = if read_merchant_bool(data)? {
+        Some(Box::new(read_potion_effect_details(data, depth + 1)?))
+    } else {
+        None
+    };
+    Some(CustomPotionEffect {
+        effect: 0,
+        amplifier,
+        duration,
+        ambient,
+        visible,
+        show_icon,
+        hidden,
+    })
+}
+
+fn read_potion_effect_entry(data: &mut &[u8], depth: usize) -> Option<CustomPotionEffect> {
+    let effect = read_protocol_i32(data)?;
+    let mut entry = read_potion_effect_details(data, depth)?;
+    entry.effect = effect;
+    Some(entry)
+}
+
+/// The one `PotionContents.STREAM_CODEC` encoder. 1.21.1 carries
+/// `optional(potion holder)`, `optional(custom_color)` — `ByteBufCodecs.INT`,
+/// i.e. a **fixed 4-byte big-endian int**, not a VarInt — and
+/// `list(MobEffectInstance)`. A plain water bottle is therefore
+/// `[1, 0, 0, 0]`: potion present (holder 0 = `minecraft:water`), no custom
+/// colour, no custom effects. The truncated `[1, 0]` shape some callers used
+/// to emit makes a real client's `PotionContents` read run off the end.
+fn encode_potion_contents_payload(
+    potion: Option<i64>,
+    custom_color: Option<i32>,
+    custom_effects: &[CustomPotionEffect],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    match potion {
+        Some(id) => {
+            out.push(1);
+            write_varint(&mut out, id);
+        }
+        None => out.push(0),
+    }
+    match custom_color {
+        Some(color) => {
+            out.push(1);
+            out.extend_from_slice(&color.to_be_bytes());
+        }
+        None => out.push(0),
+    }
+    write_varint(&mut out, custom_effects.len() as i64);
+    for effect in custom_effects {
+        write_potion_effect(out, effect);
+    }
+    out
+}
+
+/// `PotionContents.createItemStack(Items.POTION, Potions.WATER)`:
+/// `minecraft:water` is potion holder 0, and the default contents carry no
+/// custom colour and no custom effects.
+fn water_bottle_contents() -> Vec<u8> {
+    encode_potion_contents_payload(Some(0), None, &[])
+}
+
+/// One datapack `custom_effects` entry: `MobEffectInstance.CODEC` takes a
+/// required `id` holder, then `MobEffectInstance.Details` — optional
+/// `amplifier` (0), `duration` (0), `ambient` (false), `show_particles` (true),
+/// `show_icon` (defaulting to `show_particles`) and a recursive
+/// `hidden_effect`. The nested `Details` codec carries no `id` (a
+/// `hidden_effect`'s home is `MobEffectInstance.Details`, not an
+/// `MobEffectInstance`), so only the top level requires one.
+fn loot_custom_potion_effect(
+    value: &crate::chest_loot::J,
+    component: &str,
+    depth: usize,
+    require_id: bool,
+) -> Result<CustomPotionEffect, LootMaterializeError> {
+    use crate::chest_loot::J;
+    if depth >= 16 {
+        return Err(loot_malformed(component, "hidden_effect nests too deep"));
+    }
+    let J::Obj(_) = value else {
+        return Err(loot_malformed(component, "custom effect must be an object"));
+    };
+    let effect = match value.get("id") {
+        // The datapack names the effect; the component stores the zero-based
+        // registry id. `loot_custom_potion_effect`'s [`effect`] field is the
+        // wire id, so the one-based table lookup is lowered once, here.
+        Some(J::Str(id)) => effects::effect_registry_id(id)
+            .map(|registry_id| registry_id - 1)
+            .ok_or_else(|| {
+                LootMaterializeError::UnsupportedComponent(format!("{component} effect={id}"))
+            })?,
+        Some(_) => {
+            return Err(loot_malformed(
+                component,
+                "custom effect id must be a registry id string",
+            ));
+        }
+        None if require_id => {
+            return Err(loot_malformed(component, "custom effect without an id"));
+        }
+        None => 0,
+    };
+    let number = |key: &str, default: i32| -> Result<i32, LootMaterializeError> {
+        match value.get(key) {
+            Some(raw) => {
+                let n = loot_int(raw).ok_or_else(|| {
+                    loot_malformed(component, "custom effect number field is not an integer")
+                })?;
+                i32::try_from(n).map_err(|_| {
+                    loot_malformed(component, "custom effect number field is out of range")
+                })
+            }
+            None => Ok(default),
+        }
+    };
+    let visible = crate::chest_loot::jbool(value, "show_particles", true);
+    let hidden = match value.get("hidden_effect") {
+        Some(raw) => Some(Box::new(loot_custom_potion_effect(
+            raw,
+            component,
+            depth + 1,
+            false,
+        )?)),
+        None => None,
+    };
+    Ok(CustomPotionEffect {
+        effect,
+        amplifier: number("amplifier", 0)?,
+        duration: number("duration", 0)?,
+        ambient: crate::chest_loot::jbool(value, "ambient", false),
+        visible,
+        show_icon: crate::chest_loot::jbool(value, "show_icon", visible),
+        hidden,
+    })
+}
+
 fn loot_potion_payload(
     j: &crate::chest_loot::J,
     component: &str,
 ) -> Result<Vec<u8>, LootMaterializeError> {
     use crate::chest_loot::J;
-    let id = match j {
-        J::Str(id) => id.clone(),
-        J::Obj(_) => crate::chest_loot::jstr(j, "potion")
-            .ok_or_else(|| loot_malformed(component, "potion_contents without a potion"))?,
+    // A bare string is the evaluator's `set_potion` shorthand for
+    // `{potion: <id>}`; a datapack `minecraft:potion_contents` is the object.
+    let (potion, custom_color, custom_effects) = match j {
+        J::Str(id) => (Some(id.clone()), None, Vec::new()),
+        J::Obj(_) => {
+            let potion = match j.get("potion") {
+                Some(J::Str(id)) => Some(id.clone()),
+                Some(_) => {
+                    return Err(LootMaterializeError::UnsupportedComponent(format!(
+                        "{component} inline potion definition"
+                    )));
+                }
+                None => None,
+            };
+            let custom_color = match j.get("custom_color") {
+                Some(raw) => {
+                    let color = loot_int(raw).ok_or_else(|| {
+                        loot_malformed(component, "custom_color must be an integer")
+                    })?;
+                    Some(i32::try_from(color).map_err(|_| {
+                        loot_malformed(component, "custom_color must fit a 32-bit int")
+                    })?)
+                }
+                None => None,
+            };
+            let custom_effects = match j.get("custom_effects") {
+                Some(J::Arr(entries)) => entries
+                    .iter()
+                    .map(|entry| loot_custom_potion_effect(entry, component, 0, true))
+                    .collect::<Result<Vec<_>, _>>()?,
+                Some(_) => {
+                    return Err(loot_malformed(
+                        component,
+                        "custom_effects must be a list",
+                    ));
+                }
+                None => Vec::new(),
+            };
+            (potion, custom_color, custom_effects)
+        }
         _ => {
             return Err(loot_malformed(
                 component,
@@ -6018,22 +6246,24 @@ fn loot_potion_payload(
             ));
         }
     };
-    if matches!(j, J::Obj(_)) && (j.get("custom_color").is_some() || j.get("custom_effects").is_some())
-    {
-        return Err(LootMaterializeError::UnsupportedComponent(format!(
-            "{component} custom effects/color"
-        )));
-    }
-    let bare = id.strip_prefix("minecraft:").unwrap_or(id.as_str());
-    let potion = LIVE_POTIONS
-        .iter()
-        .position(|(name, _)| *name == bare)
-        .ok_or_else(|| LootMaterializeError::UnsupportedComponent(format!("{component}={id}")))?;
-    let mut payload = vec![1u8];
-    write_varint(&mut payload, potion as i64);
-    payload.push(0);
-    write_varint(&mut payload, 0);
-    Ok(payload)
+    let potion = match potion {
+        Some(id) => {
+            let bare = id.strip_prefix("minecraft:").unwrap_or(id.as_str());
+            let holder = LIVE_POTIONS
+                .iter()
+                .position(|(name, _)| *name == bare)
+                .ok_or_else(|| {
+                    LootMaterializeError::UnsupportedComponent(format!("{component}={id}"))
+                })?;
+            Some(holder as i64)
+        }
+        None => None,
+    };
+    Ok(encode_potion_contents_payload(
+        potion,
+        custom_color,
+        &custom_effects,
+    ))
 }
 
 fn loot_container_payload(
@@ -18108,18 +18338,65 @@ const LIVE_POTIONS: &[(&str, PotionKind)] = &[
     ("infested", PotionKind::Infested),
 ];
 
-fn live_potion_stack(stack: &Stack) -> Option<BrewingPotion> {
+/// A live stack's `minecraft:potion_contents` decoded through
+/// `PotionContents.STREAM_CODEC`: the optional base potion holder (1.21.1's
+/// `potion` is `Optional<Holder<Potion>>`, so a datapack potion may carry only
+/// custom effects), the optional custom colour and the custom effect list.
+/// This is the one decoder for the component; [`live_potion_stack`] is the
+/// base-potion view of it.
+#[derive(Clone, Debug, PartialEq)]
+struct LivePotionContents {
+    form: PotionForm,
+    kind: Option<PotionKind>,
+    custom_color: Option<i32>,
+    custom_effects: Vec<CustomPotionEffect>,
+}
+
+fn live_potion_contents(stack: &Stack) -> Option<LivePotionContents> {
     let form = match item_to_name(stack.0)? {
         "potion" => PotionForm::Drinkable,
         "splash_potion" => PotionForm::Splash,
         "lingering_potion" => PotionForm::Lingering,
         _ => return None,
     };
-    let mut contents = comp_get(&stack.2, COMP_POTION_CONTENTS)?.strip_prefix(&[1])?;
-    let id = usize::try_from(read_protocol_i32(&mut contents)?).ok()?;
-    Some(BrewingPotion {
+    let mut data = comp_get(&stack.2, COMP_POTION_CONTENTS)?;
+    let kind = if read_merchant_bool(&mut data)? {
+        let id = usize::try_from(read_protocol_i32(&mut data)?).ok()?;
+        Some(LIVE_POTIONS.get(id)?.1)
+    } else {
+        None
+    };
+    let custom_color = if read_merchant_bool(&mut data)? {
+        let bytes = data.get(..4)?;
+        data = data.get(4..)?;
+        Some(i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    } else {
+        None
+    };
+    let count = read_protocol_i32(&mut data)?;
+    if !(0..=256).contains(&count) {
+        return None;
+    }
+    let mut custom_effects = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        custom_effects.push(read_potion_effect_entry(&mut data, 0)?);
+    }
+    if !data.is_empty() {
+        return None;
+    }
+    Some(LivePotionContents {
         form,
-        kind: LIVE_POTIONS.get(id)?.1,
+        kind,
+        custom_color,
+        custom_effects,
+    })
+}
+
+fn live_potion_stack(stack: &Stack) -> Option<BrewingPotion> {
+    let contents = live_potion_contents(stack)?;
+    Some(BrewingPotion {
+        form: contents.form,
+        kind: contents.kind?,
     })
 }
 
@@ -18150,19 +18427,24 @@ fn update_live_potion(stack: &mut Stack, potion: BrewingPotion) {
     else {
         return;
     };
-    let mut previous = comp_get(&stack.2, COMP_POTION_CONTENTS).unwrap_or(&[1, 0, 0, 0]);
-    previous = &previous[1..];
-    read_varint(&mut previous);
-    let mut contents = vec![1];
-    write_varint(&mut contents, id as i64);
-    contents.extend_from_slice(previous);
+    // Vanilla brewing replaces the base potion through
+    // `PotionContents.withPotion`, which keeps `customColor` and
+    // `customEffects`; a stack whose component does not decode is left alone
+    // rather than rewritten into a fabricated default.
+    let Some(existing) = live_potion_contents(stack) else {
+        return;
+    };
+    let contents = encode_potion_contents_payload(
+        Some(id as i64),
+        existing.custom_color,
+        &existing.custom_effects,
+    );
     let Some(item) = name_to_item(name) else {
         return;
     };
     stack.0 = item;
     comp_set(&mut stack.2, COMP_POTION_CONTENTS, contents);
 }
-
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct PotionEffectSpec {
@@ -18267,7 +18549,13 @@ fn potion_apply_instant(c: &Client, kind: PotionKind, scale: f32) {
     let Some(amount) = potion_instant_health(kind, false, scale) else {
         return;
     };
-    // Vanilla truncates the proximity-scaled instant amount at `x + 0.5`.
+    apply_instant_health_delta(c, amount);
+}
+
+/// The shared `LivingEntity.heal`/hurt tail of every instant effect: vanilla
+/// truncates the proximity-scaled amount at `x + 0.5` and a sub-half-point
+/// amount does nothing.
+fn apply_instant_health_delta(c: &Client, amount: f32) {
     let scaled = amount.round();
     if scaled.abs() < 0.5 {
         return;
@@ -18279,17 +18567,65 @@ fn potion_apply_instant(c: &Client, kind: PotionKind, scale: f32) {
     apply_signed_health_delta(c, scaled);
 }
 
-fn potion_apply_to_player(c: &Client, kind: PotionKind, duration_scale: f32, instant_scale: f32) {
-    for spec in potion_effect_specs(kind) {
-        let scaled = (f64::from(spec.game_ticks) * f64::from(duration_scale.max(0.0))).floor();
-        if scaled < 1.0 {
-            continue;
-        }
-        if let Some(id) = live_effect_id(spec.effect) {
-            live_grant_effect(c, id, spec.amplifier, server_ticks(scaled as u64) as i32);
-        }
+/// One `PotionContents.forEachEffect` entry. `forEachEffect` yields the base
+/// potion's effects and then the component's `custom_effects`; an
+/// instantaneous effect (`MobEffect.isInstantenous()`, the
+/// `HealOrHarmMobEffect` pair [`potion_instant_health`] models) applies its
+/// amount immediately, every other effect enters the live effect store scaled
+/// by the splash/lingering distance factor (`MobEffectInstance.mapDuration`).
+fn potion_apply_custom_effect(
+    c: &Client,
+    effect: &CustomPotionEffect,
+    duration_scale: f32,
+    instant_scale: f32,
+) {
+    // `InstantaneousMobEffect` membership is a class fact (`HealOrHarmMobEffect`
+    // is the only instantenous class pair in 1.21.1); the effect-facts artifact
+    // has no instant column yet, so the pair is read from the registry name the
+    // same way `potion_instant_health` keys its two kinds.
+    let registry_id = effect.effect + 1;
+    let instant = match effects::effect_registry_name(registry_id) {
+        Some("instant_health") => Some(false),
+        Some("instant_damage") => Some(true),
+        _ => None,
+    };
+    if let Some(harm) = instant {
+        // A player is never in `#minecraft:undead`.
+        let amount =
+            effects::instant_effect_health_delta(harm, effect.amplifier, false, instant_scale);
+        apply_instant_health_delta(c, amount);
+        return;
     }
-    potion_apply_instant(c, kind, instant_scale);
+    let scaled = (f64::from(effect.duration.max(0)) * f64::from(duration_scale.max(0.0))).floor();
+    if scaled < 1.0 {
+        return;
+    }
+    if let Some(id) = effects::effect_internal_id(registry_id) {
+        live_grant_effect(c, id, effect.amplifier, server_ticks(scaled as u64) as i32);
+    }
+}
+
+fn potion_apply_to_player(
+    c: &Client,
+    contents: &LivePotionContents,
+    duration_scale: f32,
+    instant_scale: f32,
+) {
+    if let Some(kind) = contents.kind {
+        for spec in potion_effect_specs(kind) {
+            let scaled = (f64::from(spec.game_ticks) * f64::from(duration_scale.max(0.0))).floor();
+            if scaled < 1.0 {
+                continue;
+            }
+            if let Some(id) = live_effect_id(spec.effect) {
+                live_grant_effect(c, id, spec.amplifier, server_ticks(scaled as u64) as i32);
+            }
+        }
+        potion_apply_instant(c, kind, instant_scale);
+    }
+    for effect in &contents.custom_effects {
+        potion_apply_custom_effect(c, effect, duration_scale, instant_scale);
+    }
 }
 
 fn consume_exact_hand_stack(me: &Client, slot: i16, item: i64) {
@@ -18359,12 +18695,14 @@ fn remember_use_item_hand(me: &Client, hand: i64) {
     hands.insert(me.eid, hand);
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct LivePotionProjectile {
     eid: i32,
     owner: i32,
     dim: DimId,
-    kind: PotionKind,
+    /// `ThrownPotion` carries the whole `PotionContents` (base potion +
+    /// `custom_color`/`custom_effects`) into `applySplash`/`applyWater`.
+    contents: LivePotionContents,
     lingering: bool,
     x: f64,
     y: f64,
@@ -18380,11 +18718,13 @@ fn live_potion_projectiles() -> &'static Mutex<Vec<LivePotionProjectile>> {
     PROJECTILES.get_or_init(Mutex::default)
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct LivePotionCloud {
     eid: i32,
     dim: DimId,
-    kind: PotionKind,
+    /// The lingering cloud's `PotionContents` (`AreaEffectCloud` keeps the
+    /// potion component, custom effects included).
+    contents: LivePotionContents,
     x: f64,
     y: f64,
     z: f64,
@@ -18415,7 +18755,15 @@ fn broadcast_simple_entity_spawn(
     broadcast_near(dim, x, y, z, -1, |_| (0x01, packet.clone()));
 }
 
-fn spawn_brewed_potion_projectile(me: &Arc<Client>, potion: BrewingPotion, slot: i16, item: i64) {
+/// `ThrownPotion` keeps the whole stack's `PotionContents`, so the projectile
+/// carries `custom_color`/`custom_effects` to its impact and to the
+/// `AreaEffectCloud` a lingering potion leaves behind.
+fn spawn_brewed_potion_projectile(
+    me: &Arc<Client>,
+    contents: LivePotionContents,
+    slot: i16,
+    item: i64,
+) {
     let (x, y, z, yaw, pitch, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
     let yr = f64::from(yaw).to_radians();
     let pr = f64::from(pitch + 20.0).to_radians();
@@ -18431,8 +18779,8 @@ fn spawn_brewed_potion_projectile(me: &Arc<Client>, potion: BrewingPotion, slot:
         eid,
         owner: me.eid,
         dim,
-        kind: potion.kind,
-        lingering: potion.form == PotionForm::Lingering,
+        lingering: contents.form == PotionForm::Lingering,
+        contents,
         x,
         y: y + 1.5,
         z,
@@ -18441,19 +18789,13 @@ fn spawn_brewed_potion_projectile(me: &Arc<Client>, potion: BrewingPotion, slot:
         dz: velocity[2],
         age: 0,
     };
+    let position = [projectile.x, projectile.y, projectile.z];
     live_potion_projectiles()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push(projectile);
     set_entity_dim(eid, dim);
-    broadcast_simple_entity_spawn(
-        dim,
-        eid,
-        "potion",
-        [projectile.x, projectile.y, projectile.z],
-        velocity,
-        i64::from(me.eid),
-    );
+    broadcast_simple_entity_spawn(dim, eid, "potion", position, velocity, i64::from(me.eid));
     consume_exact_hand_stack(me, slot, item);
     inventory_slot_resync(me, slot);
 }
@@ -18461,7 +18803,7 @@ fn spawn_brewed_potion_projectile(me: &Arc<Client>, potion: BrewingPotion, slot:
 fn potion_effect_area_apply(
     dim: DimId,
     pos: [f64; 3],
-    kind: PotionKind,
+    contents: &LivePotionContents,
     lingering: bool,
     players: &[Arc<Client>],
 ) {
@@ -18477,11 +18819,11 @@ fn potion_effect_area_apply(
         }
         let scale = if direct { 1.0 } else { (1.0 - distance / 4.0).max(0.0) };
         let duration_scale = scale * if lingering { 0.25 } else { 1.0 };
-        potion_apply_to_player(player, kind, duration_scale as f32, scale as f32);
+        potion_apply_to_player(player, contents, duration_scale as f32, scale as f32);
     }
 }
 
-fn spawn_brewed_potion_cloud(dim: DimId, pos: [f64; 3], kind: PotionKind) {
+fn spawn_brewed_potion_cloud(dim: DimId, pos: [f64; 3], contents: LivePotionContents) {
     let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
     live_potion_clouds()
         .lock()
@@ -18489,7 +18831,7 @@ fn spawn_brewed_potion_cloud(dim: DimId, pos: [f64; 3], kind: PotionKind) {
         .push(LivePotionCloud {
             eid,
             dim,
-            kind,
+            contents,
             x: pos[0],
             y: pos[1],
             z: pos[2],
@@ -18539,7 +18881,7 @@ fn tick_live_potion_projectiles(players: &[Arc<Client>]) {
                 pos[2].floor() as i32,
             ) != 0;
             if player_hit || blocked {
-                impacts.push(*projectile);
+                impacts.push(projectile.clone());
                 broadcast_seen_destroy(projectile.eid);
                 clear_entity_dim(projectile.eid);
                 return false;
@@ -18552,9 +18894,9 @@ fn tick_live_potion_projectiles(players: &[Arc<Client>]) {
     }
     for impact in impacts {
         let pos = [impact.x, impact.y, impact.z];
-        potion_effect_area_apply(impact.dim, pos, impact.kind, impact.lingering, players);
+        potion_effect_area_apply(impact.dim, pos, &impact.contents, impact.lingering, players);
         if impact.lingering {
-            spawn_brewed_potion_cloud(impact.dim, pos, impact.kind);
+            spawn_brewed_potion_cloud(impact.dim, pos, impact.contents);
         }
     }
     let mut expired = Vec::new();
@@ -18572,7 +18914,7 @@ fn tick_live_potion_projectiles(players: &[Arc<Client>]) {
                 potion_effect_area_apply(
                     cloud.dim,
                     [cloud.x, cloud.y, cloud.z],
-                    cloud.kind,
+                    &cloud.contents,
                     true,
                     players,
                 );
@@ -19162,8 +19504,12 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             inventory_slot_resync(me, use_slot);
             return;
         }
-        if let Some(potion) = live_potion_stack(&used_stack) {
-            match potion.form {
+        // `PotionItem.finishUsingItem` and `ThrownPotion` both read the whole
+        // `PotionContents`: 1.21.1 allows a potion with no base holder (a
+        // datapack `custom_effects`-only potion), so the arm must not require
+        // a base potion id the way `live_potion_stack` does.
+        if let Some(contents) = live_potion_contents(&used_stack) {
+            match contents.form {
                 PotionForm::Drinkable => {
                     if !eat_release {
                         remember_use_item_hand(me, use_hand);
@@ -19171,10 +19517,9 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                         ac_v2_note_use_item(me);
                         return;
                     }
-                    let kind = potion.kind;
                     let item = used_item;
                     drop(inv);
-                    potion_apply_to_player(me, kind, 1.0, 1.0);
+                    potion_apply_to_player(me, &contents, 1.0, 1.0);
                     consume_exact_hand_stack(me, use_slot, item);
                     if let Some(bottle) = name_to_item("glass_bottle") {
                         give_stack_or_drop(me, (bottle, 1, Vec::new()));
@@ -19188,7 +19533,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                     }
                     let item = used_item;
                     drop(inv);
-                    spawn_brewed_potion_projectile(me, potion, use_slot, item);
+                    spawn_brewed_potion_projectile(me, contents, use_slot, item);
                     return;
                 }
             }
@@ -22592,7 +22937,7 @@ mod xpoll_be_sleep_tests {
             (
                 name_to_item("potion").unwrap(),
                 1,
-                vec![(COMP_POTION_CONTENTS, vec![1, 0])],
+                vec![(COMP_POTION_CONTENTS, water_bottle_contents())],
             )
         };
 
@@ -23591,6 +23936,259 @@ fn item_block_entity_data(st: &Stack) -> Option<crate::nbt::Tag> {
     item_entity_data(st, COMP_BLOCK_ENTITY_DATA)
 }
 
+// ---------------------------------------------------------------- entity items
+//
+// `SpawnEggItem.useOn` and `MobBucketItem.emptyContents` both reach
+// `EntityType.spawn(level, stack, player, pos, spawnType, alignPosition,
+// invertY)`, which wraps the spawn consumer with
+// `Mob.setCustomName(stack.get(DataComponents.CUSTOM_NAME))` and
+// `EntityType.updateCustomEntityTag` for `minecraft:entity_data`, and a
+// `Bucketable` then loads `minecraft:bucket_entity_data` through
+// `loadFromBucketTag`.
+
+/// The entity type a `*_spawn_egg` item spawns. Vanilla answers from the
+/// item's own registration (`SpawnEggItem.BY_ID`, one constructor argument per
+/// egg); Megu's item registry is name-keyed, so the entity is the item path
+/// with the family suffix removed, resolved through the entity registry. The
+/// item registry is the gate: every one of the eighty 1.21.1 spawn eggs
+/// resolves this way, and the registry contains no other
+/// `*_spawn_egg` item, so no hand-maintained mob list is added (a test walks
+/// `assets/item_facts_1211.json` to prove the derivation stays complete).
+fn spawn_egg_entity_type(item: i64) -> Option<i64> {
+    let name = item_to_name(item)?;
+    let path = name.strip_prefix("minecraft:").unwrap_or(name);
+    let entity = path.strip_suffix("_spawn_egg")?;
+    Some(entity_spec_by_name(&format!("minecraft:{entity}"))?.id)
+}
+
+/// The entity type a `*_bucket` item releases. Same derivation as
+/// [`spawn_egg_entity_type`]: `MobBucketItem` records its `EntityType` at item
+/// construction, and the registry gates the suffix — the four non-mob buckets
+/// (`water`, `lava`, `milk`, `powder_snow`) have no entity of that name and
+/// therefore never resolve.
+fn mob_bucket_entity_type(item: i64) -> Option<i64> {
+    let name = item_to_name(item)?;
+    let path = name.strip_prefix("minecraft:").unwrap_or(name);
+    let entity = path.strip_suffix("_bucket")?;
+    Some(entity_spec_by_name(&format!("minecraft:{entity}"))?.id)
+}
+
+/// The bucket item `Bucketable.getBucketItemStack()` returns for a live mob:
+/// the reverse of [`mob_bucket_entity_type`]. `None` for every non-bucketable
+/// entity, which is what makes the capture arm inert for other mobs.
+fn mob_bucket_item_for_etype(etype: i64) -> Option<i64> {
+    let spec = entity_spec_by_id(etype)?;
+    let short = spec.name.strip_prefix("minecraft:").unwrap_or(spec.name);
+    let item = name_to_item(&format!("{short}_bucket"))?;
+    (mob_bucket_entity_type(item) == Some(etype)).then_some(item)
+}
+
+/// `EntityType.updateCustomEntityTag` merges the tag into the live record
+/// (`Entity.load`), which `/summon` already owns as [`summon_apply_mob_nbt`];
+/// `Age` is the one field with a live home of its own
+/// ([`live_mob_ages`], `AgeableMob.age`), so it is applied there.
+fn apply_live_entity_data(mob: &Arc<Mob>, tag: &crate::nbt::Tag) {
+    summon_apply_mob_nbt(mob, tag);
+    apply_live_entity_age(mob, tag);
+}
+
+/// `AgeableMob.readAdditionalSaveData`'s `Age`: negative is a baby counting up
+/// to zero, non-negative is an adult. The live age table holds babies only, so
+/// an adult age clears the entry.
+fn apply_live_entity_age(mob: &Arc<Mob>, tag: &crate::nbt::Tag) {
+    let Some(age) = tag.get("Age").and_then(nbt_int_val) else {
+        return;
+    };
+    let age = i32::try_from(age).unwrap_or(0);
+    let mut ages = live_mob_ages().lock().unwrap_or_else(|e| e.into_inner());
+    if age < 0 {
+        ages.insert(mob.eid, age);
+    } else {
+        ages.remove(&mob.eid);
+    }
+}
+
+/// The live variant home (`MobMetaRolls`, the memo `mob_metadata_entries`
+/// reads) for a mob spawned from an item. `or_default` avoids the lazy
+/// `roll_mob_meta` draw: vanilla `loadFromBucketTag` assigns the variant the
+/// bucket carried instead of rolling a fresh one.
+fn set_mob_variant(mob: &Arc<Mob>, update: impl FnOnce(&mut MobMetaRolls)) {
+    let mut rolls = mob_meta_rolls().lock().unwrap_or_else(|e| e.into_inner());
+    update(rolls.entry(mob.eid).or_default());
+}
+
+/// [`spawn_item_entity`] plus a `Bucketable`'s `loadFromBucketTag` half.
+/// `Bucketable.loadDefaultDataFromBucketTag` is the shared
+/// `NoAI`/`Silent`/`NoGravity`/`Glowing`/`Invulnerable`/`Health` merge (the
+/// same entity-tag loader `Entity.load` uses); each class then reads its own
+/// variant keys — `TropicalFish.loadFromBucketTag` takes `BucketVariantTag`,
+/// `Axolotl.loadFromBucketTag` takes `Variant` and `Age`. Axolotl's
+/// `HuntingCooldown` brain memory has no live home in Megu's mob model.
+fn load_mob_bucket_tag(mob: &Arc<Mob>, tag: &crate::nbt::Tag) {
+    summon_apply_mob_nbt(mob, tag);
+    match entity_spec_by_id(mob.etype).map(|spec| spec.name) {
+        Some("minecraft:axolotl") => {
+            if let Some(variant) = tag.get("Variant").and_then(nbt_int_val) {
+                set_mob_variant(mob, |rolls| {
+                    rolls.axolotl_variant = Some(i32::try_from(variant).unwrap_or(0));
+                });
+            }
+            apply_live_entity_age(mob, tag);
+        }
+        Some("minecraft:tropical_fish") => {
+            if let Some(variant) = tag.get("BucketVariantTag").and_then(nbt_int_val) {
+                set_mob_variant(mob, |rolls| {
+                    rolls.fish_variant = Some(i32::try_from(variant).unwrap_or(0));
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `EntityType.spawn(level, stack, player, pos, spawnType, alignPosition,
+/// invertY)`: the spawn both entity items share. `alignPosition`'s collision
+/// offset needs the entity's AABB, which the live `Mob` has no spawn-time
+/// home for, so the newborn stands on the cell floor — the same origin
+/// `/summon` and the spawner use. The stack's `minecraft:custom_name` and
+/// `minecraft:entity_data` are applied through their owning homes.
+fn spawn_item_entity(
+    dim: DimId,
+    cell: BlockPos,
+    etype: i64,
+    stack: &Stack,
+) -> Option<Arc<Mob>> {
+    let spec = entity_spec_by_id(etype)?;
+    let hp = default_mob_hp(spec.name);
+    let mob = insert_live_mob_entity(
+        etype,
+        dim,
+        (cell.0 as f64 + 0.5, cell.1 as f64, cell.2 as f64 + 0.5, 0.0, 0.0),
+        hp,
+        None,
+    )?;
+    if let Some(name) = renamed_custom_name(&stack.2) {
+        mob_custom_names()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(mob.eid, name.clone());
+        broadcast_mob_custom_name(mob.eid, &name);
+    }
+    if let Some(tag) = item_entity_data(stack, COMP_ENTITY_DATA) {
+        apply_live_entity_data(&mob, &tag);
+    }
+    Some(mob)
+}
+
+/// `SpawnEggItem.useOn`: pick the spawn cell from the clicked block's
+/// collision shape (`getCollisionShape(level, pos).isEmpty()`), spawn through
+/// [`spawn_item_entity`], and consume one egg (`stack.shrink(1)` — creative
+/// keeps it). `SpawnEggItem.useOn`'s spawner arm has no target in Megu yet:
+/// `minecraft:mob_spawner` has no live production block entity.
+fn try_spawn_egg_use(
+    me: &Arc<Client>,
+    dim: DimId,
+    clicked: BlockPos,
+    face: usize,
+    held_slot: i16,
+) -> bool {
+    let Some(reg) = breg() else { return false };
+    let menu_slot = held_player_menu_slot(held_slot);
+    let Some(stack) = me
+        .inv
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&menu_slot)
+        .cloned()
+    else {
+        return false;
+    };
+    let Some(etype) = spawn_egg_entity_type(stack.0) else {
+        return false;
+    };
+    let [dx, dy, dz] = FACE_OFF[face.min(5)];
+    let clicked_state = block_at_dim(dim, clicked.0, clicked.1, clicked.2);
+    let cell = if reg.is_collision_empty(clicked_state) {
+        clicked
+    } else {
+        (clicked.0 + dx, clicked.1 + dy, clicked.2 + dz)
+    };
+    // Persistent claims: the newborn occupies the spawn cell.
+    if !can_player_modify_block(
+        dim,
+        cell.0,
+        cell.2,
+        &me.name,
+        client_permission_level(me),
+    ) {
+        return false;
+    }
+    if spawn_item_entity(dim, cell, etype, &stack).is_none() {
+        return false;
+    }
+    consume_one_held_item(me, held_slot);
+    true
+}
+
+/// `Bucketable.saveToBucketTag` (`Bucketable.saveDefaultDataToBucketTag` plus
+/// the class half): the mob's `getCustomName()` moves to the bucket item's
+/// `minecraft:custom_name` component, `minecraft:bucket_entity_data` takes the
+/// persistence flags that are set, `Health` **always**, and the class variant
+/// (`Axolotl`: `Variant` + `Age`; `TropicalFish`: `BucketVariantTag`).
+fn mob_bucket_stack(mob: &Arc<Mob>) -> Option<Stack> {
+    use crate::nbt::{NbtString, Tag};
+    let item = mob_bucket_item_for_etype(mob.etype)?;
+    let mut comps: Comps = Vec::new();
+    if let Some(name) = mob_custom_names()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&mob.eid)
+        .cloned()
+    {
+        comp_set(&mut comps, COMP_CUSTOM_NAME, nbt_string(&name));
+    }
+    let root = data_entity_root(&ExecuteEntity::Mob(mob.clone()));
+    let mut fields = std::collections::BTreeMap::new();
+    for flag in ["NoAI", "Silent", "NoGravity", "Glowing", "Invulnerable"] {
+        if root
+            .get(flag)
+            .and_then(nbt_int_val)
+            .is_some_and(|value| value != 0)
+        {
+            fields.insert(NbtString::text(flag), Tag::Byte(1));
+        }
+    }
+    let hp = *mob.hp.lock().unwrap_or_else(|e| e.into_inner());
+    fields.insert(NbtString::text("Health"), Tag::Float(hp.to_bits()));
+    match entity_spec_by_id(mob.etype).map(|spec| spec.name) {
+        Some("minecraft:axolotl") => {
+            let rolls = mob_meta_rolls_for(mob);
+            fields.insert(
+                NbtString::text("Variant"),
+                Tag::Int(rolls.axolotl_variant.unwrap_or(0)),
+            );
+            let age = live_mob_ages()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&mob.eid)
+                .copied()
+                .unwrap_or(0);
+            fields.insert(NbtString::text("Age"), Tag::Int(age));
+        }
+        Some("minecraft:tropical_fish") => {
+            let rolls = mob_meta_rolls_for(mob);
+            fields.insert(
+                NbtString::text("BucketVariantTag"),
+                Tag::Int(rolls.fish_variant.unwrap_or(0)),
+            );
+        }
+        _ => {}
+    }
+    let tag = crate::nbt::write_network_nbt(&Tag::Compound(fields)).ok()?;
+    comp_set(&mut comps, COMP_BUCKET_ENTITY_DATA, tag);
+    Some((item, 1, comps))
+}
+
 /// `minecraft:block_state`: `{property: value}` overrides applied to the
 /// placed block state, like vanilla `BlockItem.updateCustomBlockEntityTag`'s
 /// state application.
@@ -24488,10 +25086,13 @@ fn cauldron_item_interact(
         _ => None,
     };
     // A `potion` item defaults to water contents; an explicit
-    // `potion_contents` must decode to `PotionKind::Water`.
+    // `potion_contents` must satisfy `PotionContents.is(Potions.WATER)`, which
+    // requires the water holder **and** an empty custom-effect list.
     let water_potion = match comp_get(&held.2, COMP_POTION_CONTENTS) {
         None => true,
-        Some(_) => live_potion_stack(held).is_some_and(|p| p.kind == PotionKind::Water),
+        Some(_) => live_potion_contents(held).is_some_and(|contents| {
+            contents.kind == Some(PotionKind::Water) && contents.custom_effects.is_empty()
+        }),
     };
     let mut washed: Option<Stack> = None;
     let mut result: Option<(CauldronState, Stack)> = match item {
@@ -24508,7 +25109,12 @@ fn cauldron_item_interact(
         },
         "glass_bottle" => match cauldron {
             CauldronState::Water(_) => lower_water(cauldron).map(|next| {
-                (next, (id("potion"), 1, vec![(COMP_POTION_CONTENTS, vec![1, 0])]))
+                // `CauldronInteractions` fills through
+                // `PotionContents.createItemStack(Items.POTION, Potions.WATER)`.
+                (
+                    next,
+                    (id("potion"), 1, vec![(COMP_POTION_CONTENTS, water_bottle_contents())]),
+                )
             }),
             _ => None,
         },
@@ -26918,7 +27524,8 @@ mod audit1_s3_tests {
         let _guard = crate::world_guard();
 
         let mut potion = item_stack("lingering_potion");
-        potion.2.push((COMP_POTION_CONTENTS, vec![1, 7]));
+        let contents = encode_potion_contents_payload(Some(7), None, &[]);
+        potion.2.push((COMP_POTION_CONTENTS, contents.clone()));
         let mut arrows = HashMap::new();
         for slot in 1..=9 {
             arrows.insert(slot, item_stack("arrow"));
@@ -26927,7 +27534,10 @@ mod audit1_s3_tests {
         let matched = special_craft_match(&arrows, 3).expect("lingering potion ringed by arrows matches tippedarrow");
         assert_eq!(item_to_name(matched.output.0), Some("tipped_arrow"));
         assert_eq!(matched.output.1, 8);
-        assert_eq!(comp_get(&matched.output.2, COMP_POTION_CONTENTS), Some(&[1, 7][..]));
+        assert_eq!(
+            comp_get(&matched.output.2, COMP_POTION_CONTENTS),
+            Some(contents.as_slice())
+        );
 
         let stew_grid = grid(&[
             (1, item_stack("bowl")),
@@ -27284,7 +27894,14 @@ mod surv2_trials_furnaces_potions_tests {
             .unwrap();
         client.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(
             45,
-            (potion_item, 1, vec![(COMP_POTION_CONTENTS, vec![1, swiftness as u8])]),
+            (
+                potion_item,
+                1,
+                vec![(
+                    COMP_POTION_CONTENTS,
+                    encode_potion_contents_payload(Some(swiftness as i64), None, &[]),
+                )],
+            ),
         );
         air_use_item(&client, 0, 0, Some(1), true);
         let speed = live_effect_id("speed").unwrap();
@@ -27304,7 +27921,14 @@ mod surv2_trials_furnaces_potions_tests {
         let splash_item = name_to_item("splash_potion").unwrap();
         client.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(
             45,
-            (splash_item, 1, vec![(COMP_POTION_CONTENTS, vec![1, swiftness as u8])]),
+            (
+                splash_item,
+                1,
+                vec![(
+                    COMP_POTION_CONTENTS,
+                    encode_potion_contents_payload(Some(swiftness as i64), None, &[]),
+                )],
+            ),
         );
         let before = live_potion_projectiles().lock().unwrap_or_else(|e| e.into_inner()).len();
         air_use_item(&client, 0, 0, Some(1), false);
@@ -27318,7 +27942,14 @@ mod surv2_trials_furnaces_potions_tests {
         let lingering_item = name_to_item("lingering_potion").unwrap();
         client.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(
             45,
-            (lingering_item, 1, vec![(COMP_POTION_CONTENTS, vec![1, swiftness as u8])]),
+            (
+                lingering_item,
+                1,
+                vec![(
+                    COMP_POTION_CONTENTS,
+                    encode_potion_contents_payload(Some(swiftness as i64), None, &[]),
+                )],
+            ),
         );
         air_use_item(&client, 0, 0, Some(1), false);
         assert!(live_potion_projectiles()
@@ -28458,7 +29089,11 @@ mod vanilla_1211_parity_tests {
         assert_eq!(after, CauldronState::Empty);
         let potion = held_at(&client, 36);
         assert_eq!(potion.0, item("potion"));
-        assert_eq!(comp_get(&potion.2, COMP_POTION_CONTENTS), Some(&[1u8, 0][..]));
+        assert_eq!(
+            comp_get(&potion.2, COMP_POTION_CONTENTS),
+            Some(&[1u8, 0, 0, 0][..]),
+            "PotionContents: water holder, no custom colour, no custom effects"
+        );
         // ... and at level 3 it only drops to 2.
         set_and_note_world_block(DimId::Overworld, pos, cauldron_state("minecraft:water_cauldron", Some(3)));
         let (_, after) = cauldron_click(&client, stack("glass_bottle"), cauldron_state("minecraft:water_cauldron", Some(3)), 36);
@@ -28472,8 +29107,19 @@ mod vanilla_1211_parity_tests {
 
         // A water potion raises the level (or fills an empty cauldron) and
         // returns the bottle; a non-water potion is a PASS.
-        let water_potion = (item("potion"), 1, vec![(COMP_POTION_CONTENTS, vec![1u8, 0])]);
-        let fire_potion = (item("potion"), 1, vec![(COMP_POTION_CONTENTS, vec![1u8, 11])]);
+        let water_potion = (
+            item("potion"),
+            1,
+            vec![(COMP_POTION_CONTENTS, water_bottle_contents())],
+        );
+        let fire_potion = (
+            item("potion"),
+            1,
+            vec![(
+                COMP_POTION_CONTENTS,
+                encode_potion_contents_payload(Some(11), None, &[]),
+            )],
+        );
         set_and_note_world_block(DimId::Overworld, pos, cauldron_state("minecraft:cauldron", None));
         let (_, after) = cauldron_click(&client, water_potion.clone(), cauldron_state("minecraft:cauldron", None), 36);
         assert_eq!(after, CauldronState::Water(1));
@@ -30470,5 +31116,364 @@ mod vanilla_behaviour_facts_wiring_tests {
         }
         // A single item the fuel map does not list is cold.
         assert_eq!(fuel_ticks(item("diamond")), 0);
+    }
+}
+
+/// Lane VP-2: `potion_contents` colour/effects, the water-bottle payload, and
+/// the entity-item (`entity_data` / `bucket_entity_data`) seams. Every
+/// expectation is derived from the vanilla owner named on the production
+/// helper, not from the helper's own output.
+#[cfg(test)]
+mod vp2_potion_and_entity_item_tests {
+    use super::*;
+
+    fn loot_item(name: &str, count: i32) -> crate::chest_loot::LootItem {
+        crate::chest_loot::LootItem {
+            item: name.to_string(),
+            count,
+            enchantment: None,
+            damage: 0,
+            potion: None,
+            stew_effects: Vec::new(),
+            exploration_map: None,
+            components: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn with_component(
+        mut item: crate::chest_loot::LootItem,
+        id: &str,
+        value: &str,
+    ) -> crate::chest_loot::LootItem {
+        item.components.insert(id.to_string(), value.to_string());
+        item
+    }
+
+    fn potion_stack(payload: Vec<u8>) -> Stack {
+        (
+            name_to_item("potion").expect("item registry has potion"),
+            1,
+            vec![(COMP_POTION_CONTENTS, payload)],
+        )
+    }
+
+    /// `PotionContents.STREAM_CODEC` read from the pinned jar: a water bottle is
+    /// `[1][varint holder 0][0][varint 0]` = `[1, 0, 0, 0]`. The truncated
+    /// `[1, 0]` shape a client cannot read is rejected by the same codec.
+    #[test]
+    fn water_bottle_contents_is_the_full_potion_contents_payload() {
+        let _guard = crate::world_guard();
+        let payload = water_bottle_contents();
+        assert_eq!(payload, vec![1u8, 0, 0, 0]);
+
+        let mut p = 0;
+        assert!(
+            slot_read_component(&payload, &mut p, COMP_POTION_CONTENTS, 0).is_some(),
+            "the shared inbound potion codec must accept the water bottle"
+        );
+        assert_eq!(p, payload.len(), "and consume exactly the payload");
+        let mut truncated = 0;
+        assert!(
+            slot_read_component(&[1u8, 0], &mut truncated, COMP_POTION_CONTENTS, 0).is_none(),
+            "the truncated [1, 0] shape must not validate"
+        );
+
+        let contents = live_potion_contents(&potion_stack(payload)).expect("water bottle decodes");
+        assert_eq!(contents.form, PotionForm::Drinkable);
+        assert_eq!(contents.kind, Some(PotionKind::Water));
+        assert_eq!(contents.custom_color, None);
+        assert!(contents.custom_effects.is_empty());
+        assert_eq!(
+            live_potion_stack(&potion_stack(water_bottle_contents())),
+            Some(BrewingPotion {
+                kind: PotionKind::Water,
+                form: PotionForm::Drinkable,
+            })
+        );
+    }
+
+    /// A datapack `minecraft:potion_contents` object with `custom_color` and
+    /// `custom_effects` must encode instead of being rejected, and every field
+    /// must survive the round trip through the wire decoder.
+    #[test]
+    fn loot_potion_payload_encodes_custom_color_and_effects() {
+        let _guard = crate::world_guard();
+        let item = with_component(
+            loot_item("minecraft:potion", 1),
+            "minecraft:potion_contents",
+            r#"{"potion":"minecraft:swiftness","custom_color":-13083194,"custom_effects":[{"id":"minecraft:regeneration","amplifier":1,"duration":200,"ambient":true,"show_particles":false}]}"#,
+        );
+        let (item_id, _, comps) = loot_item_to_stack(&item, None).expect("component encodes");
+        assert_eq!(item_id, name_to_item("potion").unwrap());
+        let payload = comp_get(&comps, COMP_POTION_CONTENTS).expect("potion_contents");
+        let mut p = 0;
+        assert!(slot_read_component(payload, &mut p, COMP_POTION_CONTENTS, 0).is_some());
+        assert_eq!(p, payload.len());
+
+        let contents = live_potion_contents(&(item_id, 1, comps)).expect("encoded contents decode");
+        assert_eq!(contents.kind, Some(PotionKind::Swiftness));
+        assert_eq!(contents.custom_color, Some(-13_083_194));
+        assert_eq!(contents.custom_effects.len(), 1);
+        let effect = &contents.custom_effects[0];
+        assert_eq!(
+            Some(effect.effect),
+            effects::effect_registry_id("regeneration").map(|id| id - 1),
+            "the component stores the zero-based mob_effect registry id"
+        );
+        assert_eq!(effect.amplifier, 1);
+        assert_eq!(effect.duration, 200);
+        assert!(effect.ambient);
+        assert!(!effect.visible, "show_particles false");
+        assert!(!effect.show_icon, "show_icon defaults to show_particles");
+    }
+
+    /// 1.21.1's `PotionContents.potion` is optional, so a potion carrying only
+    /// `custom_effects` encodes as `[0][0][varint 1][effect]`.
+    #[test]
+    fn potion_contents_without_a_base_potion_encodes_and_decodes() {
+        let _guard = crate::world_guard();
+        let item = with_component(
+            loot_item("minecraft:potion", 1),
+            "minecraft:potion_contents",
+            r#"{"custom_effects":[{"id":"minecraft:poison","duration":100}]}"#,
+        );
+        let (item_id, _, comps) = loot_item_to_stack(&item, None).expect("component encodes");
+        let payload = comp_get(&comps, COMP_POTION_CONTENTS).expect("potion_contents");
+        assert_eq!(payload[0], 0, "no base potion holder");
+        let contents = live_potion_contents(&(item_id, 1, comps)).expect("encoded contents decode");
+        assert_eq!(contents.kind, None);
+        assert_eq!(contents.custom_effects.len(), 1);
+        assert_eq!(contents.custom_effects[0].duration, 100);
+    }
+
+    /// `MobEffectInstance.CODEC`'s `hidden_effect` is a recursive
+    /// `Details` record — it carries no effect id of its own — and encoding /
+    /// re-decoding keeps the chain.
+    #[test]
+    fn potion_contents_hidden_effect_chain_nests() {
+        let _guard = crate::world_guard();
+        let item = with_component(
+            loot_item("minecraft:potion", 1),
+            "minecraft:potion_contents",
+            r#"{"potion":"minecraft:swiftness","custom_effects":[{"id":"minecraft:speed","duration":40,"hidden_effect":{"duration":20,"amplifier":2}}]}"#,
+        );
+        let (item_id, _, comps) = loot_item_to_stack(&item, None).expect("component encodes");
+        let contents = live_potion_contents(&(item_id, 1, comps)).expect("decodes");
+        let hidden = contents.custom_effects[0]
+            .hidden
+            .as_deref()
+            .expect("hidden effect survives");
+        assert_eq!(hidden.effect, 0, "a Details node has no effect id");
+        assert_eq!(hidden.duration, 20);
+        assert_eq!(hidden.amplifier, 2);
+    }
+
+    /// `PotionContents.forEachEffect` hands the component's `custom_effects` to
+    /// `LivingEntity.addEffect` after the base potion's own effects, so a
+    /// custom brew grants them for a drinking player.
+    #[test]
+    fn drinking_a_custom_potion_grants_its_custom_effect() {
+        let _guard = crate::world_guard();
+        let (client, _peer) = crate::effect_tests::client_pair_with_eid(42_902);
+        let item = with_component(
+            loot_item("minecraft:potion", 1),
+            "minecraft:potion_contents",
+            r#"{"potion":"minecraft:water","custom_effects":[{"id":"minecraft:regeneration","amplifier":1,"duration":200}]}"#,
+        );
+        let (item_id, _, comps) = loot_item_to_stack(&item, None).expect("component encodes");
+        let contents = live_potion_contents(&(item_id, 1, comps)).expect("decodes");
+        assert_eq!(contents.kind, Some(PotionKind::Water));
+        assert!(
+            potion_effect_specs(PotionKind::Water).is_empty(),
+            "water contributes no base effects: the grant must be the custom one"
+        );
+
+        potion_apply_to_player(&client, &contents, 1.0, 1.0);
+        let expected =
+            effects::effect_internal_id(effects::effect_registry_id("regeneration").unwrap())
+                .expect("regeneration has an internal id");
+        let effs = client.effs.lock().unwrap_or_else(|e| e.into_inner());
+        let granted = effs
+            .iter()
+            .find(|eff| eff.id == expected)
+            .expect("the custom effect is granted");
+        assert_eq!(granted.amp, 1);
+        assert_eq!(granted.left, server_ticks(200) as i32);
+    }
+
+    /// A custom instant effect goes through the same `HealOrHarmMobEffect`
+    /// amount as the base instant pair (`4 << amplifier` for instant health).
+    #[test]
+    fn custom_instant_effect_applies_the_vanilla_amount() {
+        let _guard = crate::world_guard();
+        let (client, _peer) = crate::effect_tests::client_pair_with_eid(42_903);
+        *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 4.0;
+        let item = with_component(
+            loot_item("minecraft:potion", 1),
+            "minecraft:potion_contents",
+            r#"{"custom_effects":[{"id":"minecraft:instant_health","amplifier":1,"duration":1}]}"#,
+        );
+        let (item_id, _, comps) = loot_item_to_stack(&item, None).expect("component encodes");
+        let contents = live_potion_contents(&(item_id, 1, comps)).expect("decodes");
+        potion_apply_to_player(&client, &contents, 1.0, 1.0);
+        assert_eq!(
+            *client.hp.lock().unwrap_or_else(|e| e.into_inner()),
+            12.0,
+            "instant health amplifier 1 restores 4 << 1 = 8 of the missing 16"
+        );
+    }
+
+    /// The two item→entity derivations are complete and exclusive over the
+    /// pinned item facts: all eighty 1.21.1 spawn eggs resolve to an entity,
+    /// and the only `*_bucket` items that resolve are the six `MobBucketItem`s.
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn item_entity_derivations_match_the_pinned_item_facts() {
+        crate::test_support::require_vanilla_data();
+        let _guard = crate::world_guard();
+        let bytes = crate::structure_transform::pinned_data_bytes("assets/item_facts_1211.json")
+            .expect("pinned item facts");
+        let facts = crate::chest_loot::jparse(&bytes).expect("item facts parse");
+        let items = facts
+            .get("items")
+            .and_then(|items| items.as_arr())
+            .expect("item list");
+        let mut eggs = 0;
+        let mut mob_buckets = Vec::new();
+        for entry in items {
+            let name = entry
+                .as_arr()
+                .and_then(|fields| fields.get(1))
+                .map(|name| name.str().to_string())
+                .unwrap_or_default();
+            let is_egg = name.ends_with("_spawn_egg");
+            let is_bucket = name.ends_with("_bucket");
+            if !is_egg && !is_bucket {
+                continue;
+            }
+            let item = name_to_item(&name).unwrap_or_else(|| panic!("{name} has no item id"));
+            if is_egg {
+                assert!(
+                    spawn_egg_entity_type(item).is_some(),
+                    "{name} must resolve to an entity type"
+                );
+                eggs += 1;
+            }
+            if is_bucket && mob_bucket_entity_type(item).is_some() {
+                mob_buckets.push(name);
+            }
+        }
+        assert_eq!(eggs, 80, "1.21.1 ships eighty spawn eggs");
+        assert_eq!(
+            {
+                mob_buckets.sort();
+                mob_buckets
+            },
+            vec![
+                "minecraft:axolotl_bucket",
+                "minecraft:cod_bucket",
+                "minecraft:pufferfish_bucket",
+                "minecraft:salmon_bucket",
+                "minecraft:tadpole_bucket",
+                "minecraft:tropical_fish_bucket",
+            ],
+            "MobBucketItem registers exactly these six"
+        );
+        // And the reverse map is the identity on each of them.
+        for name in [
+            "minecraft:axolotl_bucket",
+            "minecraft:cod_bucket",
+            "minecraft:pufferfish_bucket",
+            "minecraft:salmon_bucket",
+            "minecraft:tadpole_bucket",
+            "minecraft:tropical_fish_bucket",
+        ] {
+            let item = name_to_item(name).expect("bucket item");
+            let etype = mob_bucket_entity_type(item).expect("bucket entity");
+            assert_eq!(mob_bucket_item_for_etype(etype), Some(item));
+        }
+        assert_eq!(
+            mob_bucket_item_for_etype(name_to_etype("minecraft:cow").unwrap()),
+            None,
+            "a non-bucketable mob has no bucket item"
+        );
+    }
+
+    /// `Bucketable.saveToBucketTag`: the custom name moves to the bucket's
+    /// `minecraft:custom_name` component and `minecraft:bucket_entity_data`
+    /// carries `Health` plus the axolotl class keys (`Variant`, `Age`).
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn mob_bucket_stack_carries_custom_name_health_and_variant() {
+        crate::test_support::require_vanilla_data();
+        let _guard = crate::world_guard();
+        let axolotl = name_to_etype("minecraft:axolotl").expect("axolotl entity");
+        let mob = insert_live_mob_entity(
+            axolotl,
+            DimId::Overworld,
+            (7.5, 70.0, 7.5, 0.0, 0.0),
+            4.0,
+            None,
+        )
+        .expect("mob cap allows one axolotl");
+        mob_custom_names()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(mob.eid, "Axel".to_string());
+        live_mob_ages()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(mob.eid, -12_000);
+        set_mob_variant(&mob, |rolls| rolls.axolotl_variant = Some(2));
+
+        let bucket = mob_bucket_stack(&mob).expect("axolotl has a bucket");
+        assert_eq!(bucket.0, name_to_item("axolotl_bucket").unwrap());
+        assert_eq!(
+            renamed_custom_name(&bucket.2).as_deref(),
+            Some("Axel"),
+            "getCustomName goes to the custom_name component"
+        );
+        let tag = item_entity_data(&bucket, COMP_BUCKET_ENTITY_DATA).expect("bucket_entity_data");
+        assert_eq!(nbt_int_val(tag.get("Variant").unwrap()), Some(2));
+        assert_eq!(nbt_int_val(tag.get("Age").unwrap()), Some(-12_000));
+        match tag.get("Health") {
+            Some(crate::nbt::Tag::Float(bits)) => {
+                assert_eq!(f32::from_bits(*bits), 4.0);
+            }
+            other => panic!("bucket Health must be a float, got {other:?}"),
+        }
+
+        // Release through the same loader: the newborn takes the health, name,
+        // variant and baby age back.
+        let released = spawn_item_entity(DimId::Overworld, (8, 70, 8), axolotl, &bucket)
+            .expect("release spawns the mob");
+        load_mob_bucket_tag(&released, &tag);
+        assert_eq!(*released.hp.lock().unwrap_or_else(|e| e.into_inner()), 4.0);
+        assert_eq!(
+            mob_custom_names()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&released.eid)
+                .map(String::as_str),
+            Some("Axel")
+        );
+        assert_eq!(
+            mob_meta_rolls_for(&released).axolotl_variant,
+            Some(2),
+            "Axolotl.loadFromBucketTag restores Variant"
+        );
+        assert_eq!(
+            live_mob_ages()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&released.eid)
+                .copied(),
+            Some(-12_000),
+            "Axolotl.loadFromBucketTag restores Age"
+        );
+
+        for eid in [mob.eid, released.eid] {
+            remove_live_mob(eid);
+        }
     }
 }
