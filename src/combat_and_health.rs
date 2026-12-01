@@ -924,7 +924,6 @@ const ATTR_ARMOR: i32 = 0;
 const ATTR_ARMOR_TOUGHNESS: i32 = 1;
 const ATTR_ATTACK_DAMAGE: i32 = 2;
 const ATTR_ATTACK_SPEED: i32 = 4;
-const ATTR_EXPLOSION_KNOCKBACK_RESISTANCE: i32 = 8;
 const ATTR_KNOCKBACK_RESISTANCE: i32 = 15;
 const ATTR_MAX_HEALTH: i32 = 18;
 
@@ -983,15 +982,55 @@ fn equipped_pairs(c: &Client) -> Vec<(ItemAttrSlotGroup, Stack)> {
     out
 }
 
-/// Per-player cache of the (add_value sum, multiplied_base sum,
-/// multiplied_total product) triple for each attribute, computed from the
-/// equipped items. `attr_of` is reached from paths that already hold the
-/// health lock (main.rs player tick), so it must not take the inventory lock;
-/// the cache is refreshed on the exhaustion hook (per tick per client) and on
-/// every melee charge instead.
-type EquipAttributeModifiers = HashMap<i32, (f64, f64, f64)>;
-type EquippedAttributes = HashMap<String, EquipAttributeModifiers>;
+/// One live equipment-derived attribute modifier, in the shape the attribute
+/// sync carries: vanilla `AttributeModifier.STREAM_CODEC` (1.21.1 bytecode,
+/// `buu.<clinit>`) writes `ResourceLocation id, Double amount, VarInt
+/// operation`. The id is what makes a client-side copy of the same modifier
+/// replace instead of stack (`AttributeInstance.addOrUpdateTransientModifier`).
+#[derive(Clone, Debug, PartialEq)]
+struct EquipAttributeModifier {
+    /// Namespaced modifier id: an item component's `modifier_id` or an
+    /// enchantment effect's `id`.
+    id: String,
+    amount: f64,
+    operation: ItemAttrOp,
+}
 
+/// One player's live equipment attribute layer, rebuilt from the equipped
+/// stacks by `refresh_equip_attrs`.
+#[derive(Clone, Default)]
+struct EquipAttributeLayer {
+    /// Vanilla `AttributeInstance.calculateValue` fold of every equipped
+    /// modifier — `(base + Σ add_value) → + that × Σ multiply_base → ×
+    /// Π(1 + multiply_total)` — keyed by attribute id. This is what `attr_of`
+    /// resolves on top of the base value.
+    folded: HashMap<i32, (f64, f64, f64)>,
+    /// Modifiers that came from *enchantment* effects
+    /// (`effects.minecraft:attributes`), keyed by attribute id and carrying the
+    /// dataset's modifier id. Vanilla attaches them to the attribute instance
+    /// as transient modifiers, and a dirty instance syncs `(base, modifiers)`
+    /// to the tracking clients: this is the set `sync_equip_attribute_rows`
+    /// publishes. Item-component modifiers are not repeated here — the client
+    /// already holds the stack and its component.
+    enchantment: HashMap<i32, Vec<EquipAttributeModifier>>,
+}
+
+/// Fold one modifier into the `(add_value, multiply_base, multiply_total)`
+/// triple `attr_of` resolves, mirroring `AttributeInstance.calculateValue`.
+fn fold_equip_modifier(folded: &mut (f64, f64, f64), amount: f64, operation: ItemAttrOp) {
+    match operation {
+        ItemAttrOp::AddValue => folded.0 += amount,
+        ItemAttrOp::AddMultipliedBase => folded.1 += amount,
+        ItemAttrOp::AddMultipliedTotal => folded.2 *= 1.0 + amount,
+    }
+}
+
+type EquippedAttributes = HashMap<String, EquipAttributeLayer>;
+
+/// Per-player cache of each player's live equipment attribute layer. `attr_of`
+/// is reached from paths that already hold the health lock (main.rs player
+/// tick), so it must not take the inventory lock; the cache is refreshed on the
+/// exhaustion hook (per tick per client) and on every melee charge instead.
 static EQUIP_ATTRS: OnceLock<Mutex<EquippedAttributes>> = OnceLock::new();
 fn equip_attrs() -> &'static Mutex<EquippedAttributes> {
     EQUIP_ATTRS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -1000,37 +1039,59 @@ fn refresh_equip_attrs(c: &Client) {
     let equipped = equipped_pairs(c);
     let pairs: Vec<(ItemAttrSlotGroup, &Stack)> =
         equipped.iter().map(|(g, s)| (*g, s)).collect();
-    let mut m: HashMap<i32, (f64, f64, f64)> = HashMap::new();
-    for id in [
-        ATTR_ARMOR,
-        ATTR_ARMOR_TOUGHNESS,
-        ATTR_ATTACK_DAMAGE,
-        ATTR_ATTACK_SPEED,
-        ATTR_EXPLOSION_KNOCKBACK_RESISTANCE,
-        ATTR_KNOCKBACK_RESISTANCE,
-        ATTR_MAX_HEALTH,
-    ] {
-        let (mut add, mut mb, mut mt) = (0.0, 0.0, 1.0);
-        for (equipped_in, stack) in &pairs {
-            let Some(amc) = stack_attr_modifiers(&stack.2) else {
+    let mut layer = EquipAttributeLayer::default();
+    // Item `minecraft:attribute_modifiers` components: `getAttributeModifiers`
+    // offers them for any attribute, so the fold is not limited to the ids
+    // `attr_of` used to name.
+    for (equipped_in, stack) in &pairs {
+        let Some(amc) = stack_attr_modifiers(&stack.2) else {
+            continue;
+        };
+        for md in &amc.modifiers {
+            if !md.slot.applies_to(*equipped_in) {
                 continue;
-            };
-            for md in &amc.modifiers {
-                if md.attribute_id != id || !md.slot.applies_to(*equipped_in) {
+            }
+            let folded = layer
+                .folded
+                .entry(md.attribute_id)
+                .or_insert((0.0, 0.0, 1.0));
+            fold_equip_modifier(folded, md.amount, md.operation);
+        }
+    }
+    // `EnchantmentHelper.updateEnchantments`: the enchantment attribute
+    // effects of every equipped stack, gated by the enchantment's own `slots`
+    // and evaluated at the level the stack carries. `enchantment_attribute_effects`
+    // owns the datapack read, so no enchantment id or amount appears here.
+    for (slot, stack) in &pairs {
+        for (enchantment, level) in enchantments_get(&stack.2) {
+            for effect in enchantment_attribute_effects(enchantment, level, *slot) {
+                let Some(id) = attr_key_id(&effect.attribute) else {
                     continue;
-                }
-                match md.operation {
-                    ItemAttrOp::AddValue => add += md.amount,
-                    ItemAttrOp::AddMultipliedBase => mb += md.amount,
-                    ItemAttrOp::AddMultipliedTotal => mt *= 1.0 + md.amount,
+                };
+                let id = id as i32;
+                let folded = layer.folded.entry(id).or_insert((0.0, 0.0, 1.0));
+                fold_equip_modifier(folded, effect.amount, effect.operation);
+                let wire = EquipAttributeModifier {
+                    id: effect.modifier,
+                    amount: effect.amount,
+                    operation: effect.operation,
+                };
+                // One modifier per id (vanilla collects the enchantment once at
+                // its highest equipped level), so a repeated id keeps the
+                // larger amount instead of stacking twice.
+                let list = layer.enchantment.entry(id).or_default();
+                match list.iter_mut().find(|existing| existing.id == wire.id) {
+                    Some(existing) if wire.amount > existing.amount => *existing = wire,
+                    Some(_) => {}
+                    None => list.push(wire),
                 }
             }
         }
-        if add != 0.0 || mb != 0.0 || mt != 1.0 {
-            m.insert(id, (add, mb, mt));
-        }
     }
-    lk(equip_attrs()).insert(c.name.clone(), m);
+    layer
+        .folded
+        .retain(|_, (add, mb, mt)| *add != 0.0 || *mb != 0.0 || *mt != 1.0);
+    lk(equip_attrs()).insert(c.name.clone(), layer);
 }
 
 /// Vanilla `Player.currentItemAttackStrengthDelay` source: the effective
@@ -7889,6 +7950,11 @@ fn player_movement_exhaustion(c: &Client, (x, y, z): (f64, f64, f64)) -> f32 {
     // Once per client per tick, before the health lock is taken downstream:
     // keep the equipment attribute view attr_of reports current.
     refresh_equip_attrs(c);
+    // Publish the enchantment-derived attribute rows the refresh just rebuilt,
+    // once per change (vanilla syncs a dirty `AttributeInstance`). Runs here
+    // because this hook is the one place that refreshes outside every lock the
+    // melee path holds around the same call.
+    sync_equip_attribute_rows(c);
     let (lx, ly, lz) = std::mem::replace(&mut *lk(&c.lastp), (x, y, z));
     let (dx, dy, dz) = (x - lx, y - ly, z - lz);
     // Vanilla per-tick enchant consumers that ride the movement hook:
@@ -8025,6 +8091,7 @@ fn reset_player_food(c: &Client) {
     }
     lk(attack_tickers()).remove(&c.eid);
     lk(equip_attrs()).remove(&c.name);
+    lk(synced_equip_attrs()).remove(&c.eid);
     set_effect_max_health_bonus(&c.name, 0.0);
     let data = FoodData::default();
     *lk(&c.food) = data.food_level;
@@ -8743,19 +8810,25 @@ fn attr_key_name(id: i64) -> Option<&'static str> {
         .copied()
         .or_else(|| mod_attribute_spec_by_id(id).map(|spec| spec.name))
 }
-fn attr_of(key: &str, name: &str) -> f64 {
-    let base = lk(attrs())
+/// `AttributeInstance.getBaseValue` for `key`/`name`: the stored base, else the
+/// instance default (`attr_instance_default`). Equipment modifiers are never
+/// part of it.
+fn attr_base_value(key: &str, name: &str) -> f64 {
+    lk(attrs())
         .get(key)
         .and_then(|m| m.get(name))
         .copied()
-        .unwrap_or_else(|| attr_instance_default(key, name));
+        .unwrap_or_else(|| attr_instance_default(key, name))
+}
+fn attr_of(key: &str, name: &str) -> f64 {
+    let base = attr_base_value(key, name);
     // Vanilla attribute instances resolve equipment modifiers on top of the
     // base. The equipment side is cached (computed without taking locks here:
     // some callers hold the health lock, which orders after inventory).
     let resolved = if let (Some(id), Some(pname)) = (attr_key_id(name), key.strip_prefix("p:")) {
         match lk(equip_attrs())
             .get(pname)
-            .and_then(|m| m.get(&(id as i32)))
+            .and_then(|layer| layer.folded.get(&(id as i32)))
             .copied()
         {
             Some((add, mb, mt)) => (base + add) * (1.0 + mb) * mt,
@@ -8800,29 +8873,124 @@ fn max_hp_of(pname: &str) -> f32 {
             .copied()
             .unwrap_or(0.0)
 }
+/// `ClientboundUpdateAttributesPacket` body for rows already resolved to dense
+/// attribute ids. Vanilla `AttributeSnapshot.STREAM_CODEC` (1.21.1 bytecode,
+/// `aga$a.<clinit>`) writes `VarInt attribute id, Double base, VarInt
+/// modifier count, modifier[]`, and `AttributeModifier.STREAM_CODEC` (`buu`)
+/// writes `ResourceLocation id, Double amount, VarInt operation`.
+fn attrs_pkt_rows(eid: i32, rows: &[(i64, f64, Vec<EquipAttributeModifier>)]) -> Vec<u8> {
+    let mut p = Vec::new();
+    write_varint(&mut p, i64::from(eid));
+    write_varint(&mut p, rows.len() as i64);
+    for (id, base, modifiers) in rows {
+        write_varint(&mut p, *id);
+        p.extend_from_slice(&base.to_be_bytes());
+        write_varint(&mut p, modifiers.len() as i64);
+        for modifier in modifiers {
+            write_varint(&mut p, modifier.id.len() as i64);
+            p.extend_from_slice(modifier.id.as_bytes());
+            p.extend_from_slice(&modifier.amount.to_be_bytes());
+            write_varint(&mut p, modifier.operation as i64);
+        }
+    }
+    p
+}
+
 fn attrs_pkt(eid: i32, m: &HashMap<String, f64>) -> Vec<u8> {
     // Only the dense table has protocol ids: protocol 767's attribute registry ends at
     // the vanilla 31, so an extension attribute stays server-side instead of being sent
     // as an id the client cannot decode — and the entry count below has to agree with
     // what is actually written.
-    let dense: Vec<(i64, f64)> = m
+    let dense: Vec<(i64, f64, Vec<EquipAttributeModifier>)> = m
         .iter()
         .filter_map(|(k, v)| {
             attr_key_id(k)
                 .filter(|id| *id < ATTR_DYNAMIC_BASE)
-                .map(|id| (id, *v))
+                .map(|id| (id, *v, Vec::new()))
         })
         .collect();
-    let mut p = Vec::new();
-    write_varint(&mut p, eid as i64);
-    write_varint(&mut p, dense.len() as i64);
-    for (id, v) in dense {
-        write_varint(&mut p, id);
-        p.extend_from_slice(&v.to_be_bytes());
-        write_varint(&mut p, 0); // no modifiers
-    }
-    p
+    attrs_pkt_rows(eid, &dense)
 }
+
+/// Rows last pushed per entity, so the per-tick refresh only spends a packet
+/// when the enchantment layer really changed. Keyed by eid rather than name: a
+/// fresh session starts with no published state, so a re-login always receives
+/// its rows even when the previous session's gear was identical.
+type SyncedEquipAttrs = HashMap<i32, Vec<(i32, Vec<EquipAttributeModifier>)>>;
+static SYNCED_EQUIP_ATTRS: OnceLock<Mutex<SyncedEquipAttrs>> = OnceLock::new();
+fn synced_equip_attrs() -> &'static Mutex<SyncedEquipAttrs> {
+    SYNCED_EQUIP_ATTRS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Publish the enchantment half of the equipment attribute layer to the client
+/// through the same `0x75` `ClientboundUpdateAttributesPacket` the join burst
+/// and `/attribute` use. Vanilla syncs a dirty `AttributeInstance` as
+/// `(base, modifiers)`; sending the modifiers with their dataset ids (rather
+/// than folding them into the base) is what lets the client's own copy of the
+/// same enchantment effect replace instead of stack.
+///
+/// A row whose last modifier went away is re-sent with an empty modifier list
+/// (the packet replaces the instance's modifier set), so unequipping clears the
+/// effect instead of leaving a stale modifier on the client.
+///
+/// The two caches are read one after the other, never nested: `attr_of` reads
+/// `attrs()` before `equip_attrs()`, and this keeps that order.
+fn sync_equip_attribute_rows(c: &Client) {
+    let current: Vec<(i32, Vec<EquipAttributeModifier>)> = lk(equip_attrs())
+        .get(&c.name)
+        .map(|layer| {
+            let mut rows: Vec<(i32, Vec<EquipAttributeModifier>)> = layer
+                .enchantment
+                .iter()
+                .map(|(id, modifiers)| (*id, modifiers.clone()))
+                .collect();
+            rows.sort_by_key(|(id, _)| *id);
+            rows
+        })
+        .unwrap_or_default();
+    let previous: Vec<(i32, Vec<EquipAttributeModifier>)> = {
+        let mut published = lk(synced_equip_attrs());
+        let previous = published.get(&c.eid).cloned().unwrap_or_default();
+        if previous == current {
+            return;
+        }
+        published.insert(c.eid, current.clone());
+        previous
+    };
+    let key = format!("p:{}", c.name);
+    let mut ids: Vec<i32> = current
+        .iter()
+        .chain(previous.iter())
+        .map(|(id, _)| *id)
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let mut rows: Vec<(i64, f64, Vec<EquipAttributeModifier>)> = Vec::with_capacity(ids.len());
+    for id in ids {
+        // An extension attribute has no protocol id, so it stays server-side.
+        if i64::from(id) >= ATTR_DYNAMIC_BASE {
+            continue;
+        }
+        let Some(name) = attr_key_name(i64::from(id)) else {
+            continue;
+        };
+        let base = attr_base_value(&key, name.trim_start_matches("minecraft:"));
+        let modifiers = current
+            .iter()
+            .find(|(current_id, _)| *current_id == id)
+            .map(|(_, modifiers)| modifiers.clone())
+            .unwrap_or_default();
+        rows.push((i64::from(id), base, modifiers));
+    }
+    if rows.is_empty() {
+        return;
+    }
+    let packet = attrs_pkt_rows(c.eid, &rows);
+    if let Ok(mut sock) = c.sock.lock() {
+        let _ = send_packet(&mut sock, 0x75, packet);
+    }
+}
+
 // send a client's full attribute set to themselves (join/set paths)
 fn send_attrs(c: &Arc<Client>) {
     let m = lk(attrs())
@@ -8929,6 +9097,7 @@ mod p1_combat_tests {
             TICK_IDX.store(self.time, Ordering::Relaxed);
             lk(attack_tickers()).remove(&4242);
             lk(equip_attrs()).remove("totem-test");
+            lk(synced_equip_attrs()).remove(&4242);
             lk(mobs()).retain(|m| m.eid != 4242);
             lk(mace_smashes()).remove(&4242);
             lk(clients())
@@ -9478,6 +9647,84 @@ mod p1_combat_tests {
         );
         refresh_equip_attrs(&client);
         assert_eq!(max_hp_of(&client.name), 24.0);
+    }
+
+    /// Swift Sneak is a datapack enchantment attribute effect, so the only way
+    /// the value can move is through `refresh_equip_attrs` reading the loaded
+    /// `effects.minecraft:attributes` list. On the old architecture (equipment
+    /// folded from item components only) both assertions below see 0.3 and the
+    /// attribute sync never fires.
+    #[test]
+    fn p1_combat_swift_sneak_leggings_sync_the_sneaking_speed_attribute() {
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
+        // Data-driven vanilla behaviour reads the dynamic registries; the
+        // harness never runs the boot scan, so mount the vanilla pack here.
+        crate::reload_datapacks(std::path::Path::new("datapacks"), None, false)
+            .expect("vanilla loads");
+        let _guard = crate::world_guard();
+        let _g = CombatGuard::new();
+        let (client, mut receiver) = client_pair();
+        let key = format!("p:{}", client.name);
+        let swift_sneak = enchant_id("swift_sneak").expect("swift_sneak");
+        // A previous test's publish state must not decide this one's first diff.
+        lk(synced_equip_attrs()).remove(&client.eid);
+        refresh_equip_attrs(&client);
+        sync_equip_attribute_rows(&client);
+        assert_eq!(attr_of(&key, "player.sneaking_speed"), 0.3);
+        // Level III is `0.3 + 3 * 0.15`.
+        lk(&client.inv).insert(7, enchanted_stack("iron_leggings", &[(swift_sneak, 3)]));
+        refresh_equip_attrs(&client);
+        sync_equip_attribute_rows(&client);
+        assert_eq!(attr_of(&key, "player.sneaking_speed"), 0.75);
+        // The sync carries the enchantment's own modifier id rather than a
+        // pre-folded base, so a client that already derived the same effect
+        // replaces it instead of stacking a second copy.
+        let (id, packet) = read_packet(&mut receiver, Instant::now() + Duration::from_secs(1))
+            .expect("attribute sync packet");
+        assert_eq!(id, 0x75);
+        let modifier = "minecraft:enchantment.swift_sneak";
+        let mut expected = Vec::new();
+        write_varint(&mut expected, i64::from(client.eid));
+        write_varint(&mut expected, 1);
+        write_varint(
+            &mut expected,
+            attr_key_id("player.sneaking_speed").expect("dense attribute id"),
+        );
+        expected.extend_from_slice(&0.3f64.to_be_bytes());
+        write_varint(&mut expected, 1);
+        write_varint(&mut expected, modifier.len() as i64);
+        expected.extend_from_slice(modifier.as_bytes());
+        expected.extend_from_slice(&0.45f64.to_be_bytes());
+        write_varint(&mut expected, 0); // add_value
+        assert_eq!(packet, expected);
+        // An unchanged layer spends no packet (vanilla only syncs a dirty
+        // attribute instance).
+        sync_equip_attribute_rows(&client);
+        assert!(
+            read_packet(&mut receiver, Instant::now() + Duration::from_millis(50)).is_none(),
+            "an unchanged equipment layer must not re-sync"
+        );
+        // Unequipping restores the base value and clears the modifier on the
+        // client (the packet replaces the instance's modifier set).
+        lk(&client.inv).remove(&7);
+        refresh_equip_attrs(&client);
+        sync_equip_attribute_rows(&client);
+        assert_eq!(attr_of(&key, "player.sneaking_speed"), 0.3);
+        let (id, packet) = read_packet(&mut receiver, Instant::now() + Duration::from_secs(1))
+            .expect("attribute clear packet");
+        assert_eq!(id, 0x75);
+        let mut expected = Vec::new();
+        write_varint(&mut expected, i64::from(client.eid));
+        write_varint(&mut expected, 1);
+        write_varint(
+            &mut expected,
+            attr_key_id("player.sneaking_speed").expect("dense attribute id"),
+        );
+        expected.extend_from_slice(&0.3f64.to_be_bytes());
+        write_varint(&mut expected, 0); // no modifiers
+        assert_eq!(packet, expected);
     }
 
     #[test]

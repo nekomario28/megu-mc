@@ -431,6 +431,192 @@ fn enchant_effect_inv_slots(id: i64, held: i16, fallback: &[i16]) -> Vec<i16> {
     fallback.to_vec()
 }
 
+/// One entry of a loaded enchantment's `effects."minecraft:attributes"` list
+/// (vanilla `EnchantmentEffectComponents.ATTRIBUTES`, one
+/// `EnchantmentAttributeEffect` per entry): the attribute it targets, the
+/// modifier id that keys it on the attribute instance and the amount it adds at
+/// the level it was read at.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct EnchantmentAttributeEffect {
+    /// Namespaced attribute id the effect targets (`attribute`).
+    pub(crate) attribute: String,
+    /// `AttributeModifier` id the effect installs (`id`), which is also what
+    /// keeps a client-side copy of the same effect from stacking.
+    pub(crate) modifier: String,
+    /// Evaluated `amount`.
+    pub(crate) amount: f64,
+    /// `operation`.
+    pub(crate) operation: ItemAttrOp,
+}
+
+/// The effect-component key that carries attribute modifiers. Other `effects`
+/// keys (`minecraft:tick`, `minecraft:location_changed`, …) drive particles,
+/// sounds and conditional effects, never an unconditional attribute modifier.
+const ENCHANT_EFFECT_ATTRIBUTES: &str = "minecraft:attributes";
+
+/// Vanilla `LevelBasedValue` formulas an attribute effect can carry, kept as
+/// the formula so a level is an input instead of a parsed value: a bare number
+/// is a constant, `minecraft:linear` is
+/// `base + per_level_above_first * (level - 1)` and `minecraft:constant`
+/// carries `value`. A variant this reader has no formula for drops its effect
+/// instead of guessing a value.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LevelBasedAmount {
+    Constant(f64),
+    Linear { base: f64, step: f64 },
+}
+
+impl LevelBasedAmount {
+    /// `LevelBasedValue.calculate(level)`.
+    fn at(self, level: i64) -> f64 {
+        match self {
+            Self::Constant(value) => value,
+            Self::Linear { base, step } => base + step * level.saturating_sub(1).max(0) as f64,
+        }
+    }
+
+    fn parse(j: &J) -> Option<Self> {
+        match j {
+            J::Num(n) => Some(Self::Constant(*n)),
+            J::Obj(_) => match j.get("type").map(|t| t.str()) {
+                Some("minecraft:linear") => Some(Self::Linear {
+                    base: j.get("base").map_or(0.0, J::num),
+                    step: j.get("per_level_above_first").map_or(0.0, J::num),
+                }),
+                Some("minecraft:constant") => j.get("value").map(|v| Self::Constant(v.num())),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+/// One parsed `effects.minecraft:attributes` entry: the level-independent
+/// shape of an `EnchantmentAttributeEffect`.
+#[derive(Clone, Debug)]
+struct EnchantmentAttributeEffectDef {
+    attribute: String,
+    modifier: String,
+    operation: ItemAttrOp,
+    amount: LevelBasedAmount,
+}
+
+/// A loaded enchantment's parsed attribute effects plus the body they were
+/// parsed from. The equipment attribute layer is rebuilt every tick, so a
+/// definition is parsed once and re-parsed exactly when the registry's body
+/// differs from the one recorded here — a `/datapack reload` therefore cannot
+/// be answered by a stale memo, and no reload hook is needed.
+struct EnchantmentAttributeMemo {
+    body: String,
+    slots: Vec<String>,
+    effects: Vec<EnchantmentAttributeEffectDef>,
+}
+
+fn enchantment_attribute_memos() -> &'static Mutex<HashMap<i64, EnchantmentAttributeMemo>> {
+    static MEMOS: OnceLock<Mutex<HashMap<i64, EnchantmentAttributeMemo>>> = OnceLock::new();
+    MEMOS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Vanilla `EnchantmentHelper.updateEnchantments` attribute half: every
+/// attribute effect the loaded enchantment `enchantment` contributes to an item
+/// worn in `slot` at `level`. All three facts are datapack content — the effect
+/// list (`effects.minecraft:attributes`), the `slots` gate
+/// (`Enchantment.matchingSlot`) and the amount (`LevelBasedValue`) — so an
+/// enchantment no enabled pack defines contributes nothing instead of falling
+/// back to a hand table.
+fn enchantment_attribute_effects(
+    enchantment: i64,
+    level: i64,
+    slot: ItemAttrSlotGroup,
+) -> Vec<EnchantmentAttributeEffect> {
+    if level <= 0 {
+        return Vec::new();
+    }
+    let Some(name) = enchant_name(enchantment) else {
+        return Vec::new();
+    };
+    let mut memos = enchantment_attribute_memos()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let registry = dynamic_registries()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(entry) = registry.enchantment.get(name) else {
+        return Vec::new();
+    };
+    if !memos
+        .get(&enchantment)
+        .is_some_and(|memo| memo.body == entry.raw)
+    {
+        let memo = EnchantmentAttributeMemo {
+            body: entry.raw.clone(),
+            slots: entry.slots.clone(),
+            effects: parse_enchantment_attribute_effects(&entry.raw),
+        };
+        memos.insert(enchantment, memo);
+    }
+    let Some(memo) = memos.get(&enchantment) else {
+        return Vec::new();
+    };
+    if !memo
+        .slots
+        .iter()
+        .filter_map(|group| ItemAttrSlotGroup::from_snbt(group))
+        .any(|group| group.applies_to(slot))
+    {
+        return Vec::new();
+    }
+    memo.effects
+        .iter()
+        .map(|effect| EnchantmentAttributeEffect {
+            attribute: effect.attribute.clone(),
+            modifier: effect.modifier.clone(),
+            amount: effect.amount.at(level),
+            operation: effect.operation,
+        })
+        .collect()
+}
+
+/// Read the `effects.minecraft:attributes` list of one enchantment body.
+fn parse_enchantment_attribute_effects(body: &str) -> Vec<EnchantmentAttributeEffectDef> {
+    let Some(j) = jparse(body.as_bytes()) else {
+        return Vec::new();
+    };
+    let Some(list) = j
+        .get("effects")
+        .and_then(|effects| effects.get(ENCHANT_EFFECT_ATTRIBUTES))
+        .and_then(|attributes| attributes.as_arr())
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(list.len());
+    for entry in list {
+        let (Some(attribute), Some(modifier)) = (
+            entry.get("attribute").map(|v| v.str().to_owned()),
+            entry.get("id").map(|v| v.str().to_owned()),
+        ) else {
+            continue;
+        };
+        let Some(operation) = entry
+            .get("operation")
+            .map(|v| v.str())
+            .and_then(ItemAttrOp::from_snbt)
+        else {
+            continue;
+        };
+        let Some(amount) = entry.get("amount").and_then(LevelBasedAmount::parse) else {
+            continue;
+        };
+        out.push(EnchantmentAttributeEffectDef {
+            attribute,
+            modifier,
+            operation,
+            amount,
+        });
+    }
+    out
+}
+
 fn player_enchantments_conflict(a: i64, b: i64) -> bool {
     // The 1.21.1 riptide exclusive set applies only to Riptide itself.
     if matches!((a, b), (5, 19) | (19, 5)) {
@@ -1006,10 +1192,6 @@ fn soul_speed_multiplier(level: i32) -> f32 {
     1.0 + level.max(0) as f32 * 0.03
 }
 
-fn swift_sneak_speed_multiplier(level: i32) -> f32 {
-    (0.3 + level.max(0) as f32 * 0.15).min(1.0)
-}
-
 // 1.21.1 enchantment effects from Enchantments.bootstrap and the relevant
 // item implementations. These evaluators take the world conditions explicitly.
 #[cfg(all(test, megu_vanilla_data))]
@@ -1110,22 +1292,13 @@ fn channeling_strikes_lightning(
 
 // ---------- live enchant consumers (movement / fishing tick hooks) ----------
 
-/// Vanilla `generic.sneaking_speed` on the worn leggings (slot 7): Swift
-/// Sneak (id 37) lifts the 0.3 sneak crawl by `0.15 * level`, capped at 1.0
-/// by the attribute's range — I=0.45, II=0.60, III=0.75.
-fn sneak_movement_speed_multiplier(c: &Client) -> f32 {
-    let level = {
-        let inv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
-        let held = *c.held.lock().unwrap_or_else(|e| e.into_inner());
-        enchant_effect_inv_slots(37, held, &[7])
-            .iter()
-            .filter_map(|slot| inv.get(slot))
-            .map(|stack| enchant_level(&stack.2, 37))
-            .max()
-            .unwrap_or(0)
-    };
-    swift_sneak_speed_multiplier(level as i32)
-}
+// Vanilla's Swift Sneak movement half is *not* a consumer in this file: the
+// enchantment is an attribute effect on `minecraft:player.sneaking_speed`
+// (`effects.minecraft:attributes` -> `player.sneaking_speed`, `add_value`),
+// so `enchantment_attribute_effects` above feeds the attribute layer owned by
+// `combat_and_health::refresh_equip_attrs` and every reader goes through
+// `attr_of("player.sneaking_speed")`. A local multiplier here would be a second
+// parallel copy of the same datapack fact.
 
 /// Vanilla `FrostWalkerEnchantment.onEntityMoved`: while the player stands
 /// on solid ground, still (level 0) water sources within `min(16, 2 + level)`
@@ -1789,7 +1962,6 @@ mod player_mechanisms_combat_mining_durability_tests {
         assert_eq!(depth_strider_underwater_factor(2), 2.0 / 3.0);
         assert_eq!(depth_strider_underwater_factor(9), 1.0);
         assert!((soul_speed_multiplier(3) - 1.09).abs() < 0.0001);
-        assert!((swift_sneak_speed_multiplier(3) - 0.75).abs() < 0.0001);
     }
 
     #[test]
@@ -1880,40 +2052,71 @@ mod player_mechanisms_combat_mining_durability_tests {
     }
 
     #[test]
-    fn swift_sneak_leggings_boost_the_sneak_crawl() {
-        
+    fn swift_sneak_leggings_feed_the_sneaking_speed_attribute() {
         if crate::test_support::isolated_world_test() {
             return;
         }
         // Data-driven vanilla behaviour reads the dynamic registries; the
         // harness never runs the boot scan, so mount the vanilla pack here.
-        crate::reload_datapacks(std::path::Path::new("datapacks"), None, false).expect("vanilla loads");
+        crate::reload_datapacks(std::path::Path::new("datapacks"), None, false)
+            .expect("vanilla loads");
         let _guard = crate::world_guard();
         let (client, _rx) = crate::effect_tests::client_pair();
+        let key = format!("p:{}", client.name);
+        // Start from an empty equipment layer, whatever a previous test left.
+        refresh_equip_attrs(&client);
+        lk(synced_equip_attrs()).remove(&client.eid);
         assert_eq!(
-            sneak_movement_speed_multiplier(&client),
+            attr_of(&key, "player.sneaking_speed"),
             0.3,
             "no Swift Sneak keeps the vanilla 0.3 crawl"
         );
+        // The effect itself is datapack content: Swift Sneak's
+        // `effects.minecraft:attributes` entry, not a formula in this file.
+        let swift_sneak = enchant_id("swift_sneak").expect("swift_sneak");
+        let effects = enchantment_attribute_effects(swift_sneak, 3, ItemAttrSlotGroup::Legs);
+        assert_eq!(effects.len(), 1, "{effects:?}");
+        assert_eq!(effects[0].attribute, "minecraft:player.sneaking_speed");
+        assert_eq!(effects[0].modifier, "minecraft:enchantment.swift_sneak");
+        assert_eq!(effects[0].operation, ItemAttrOp::AddValue);
+        assert!(
+            (effects[0].amount - 0.45).abs() < 1e-9,
+            "{}",
+            effects[0].amount
+        );
+        // A legs-only enchantment worn anywhere else contributes nothing.
+        assert!(enchantment_attribute_effects(swift_sneak, 3, ItemAttrSlotGroup::Head).is_empty());
         for (level, want) in [(1, 0.45), (2, 0.60), (3, 0.75)] {
             client
                 .inv
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(7, enchanted_item("iron_leggings", &[(37, level)]));
-            let got = sneak_movement_speed_multiplier(&client);
+                .insert(7, enchanted_item("iron_leggings", &[(swift_sneak, level)]));
+            // The production hook refreshes the equipment attribute layer.
+            refresh_equip_attrs(&client);
+            let got = attr_of(&key, "player.sneaking_speed");
             assert!(
                 (got - want).abs() < 1e-6,
                 "Swift Sneak {level} must give {want}, got {got}"
             );
         }
-        // The attribute caps at 1.0 no matter how high the level.
+        // The attribute's own registry range caps it at 1.0 no matter how high
+        // the level is (level 5 is 0.3 + 0.75 = 1.05 before the clamp).
         client
             .inv
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(7, enchanted_item("iron_leggings", &[(37, 5)]));
-        assert_eq!(sneak_movement_speed_multiplier(&client), 1.0);
+            .insert(7, enchanted_item("iron_leggings", &[(swift_sneak, 5)]));
+        refresh_equip_attrs(&client);
+        assert_eq!(attr_of(&key, "player.sneaking_speed"), 1.0);
+        // Taking the leggings off restores the base sneak speed.
+        client
+            .inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&7);
+        refresh_equip_attrs(&client);
+        assert_eq!(attr_of(&key, "player.sneaking_speed"), 0.3);
         // Swift Sneak changes movement speed only. Vanilla's exhaustion
         // hook still multiplies crouched ground movement by zero.
         *client.sneaking.lock().unwrap_or_else(|e| e.into_inner()) = true;
@@ -5363,9 +5566,13 @@ mod p8b2_parity_enchantment_and_stats_tests {
         assert_eq!(depth_strider_underwater_factor(10), 1.0);
         assert_eq!(soul_speed_on_soul_block_bonus(3, false), 0.0);
         assert!((soul_speed_on_soul_block_bonus(3, true) - 0.0615).abs() < 1e-6);
-        assert_eq!(swift_sneak_speed_multiplier(0), 0.3);
-        assert_eq!(swift_sneak_speed_multiplier(3), 0.75);
-        assert_eq!(swift_sneak_speed_multiplier(10), 1.0);
+        // Swift Sneak's own contribution is datapack content
+        // (`enchantment/swift_sneak.json` -> `effects.minecraft:attributes`),
+        // so what stays pinned here is the attribute row it adds onto:
+        // `player.sneaking_speed` = 0.3, range [0.0, 1.0].
+        let sneak = vanilla_attr_spec("player.sneaking_speed").expect("sneaking_speed");
+        assert_eq!(sneak.default, 0.3);
+        assert_eq!((sneak.min, sneak.max), (0.0, 1.0));
         assert_eq!(frost_walker_freeze_radius(0), 0);
         assert_eq!(frost_walker_freeze_radius(1), 3);
         assert_eq!(frost_walker_freeze_radius(2), 4);
