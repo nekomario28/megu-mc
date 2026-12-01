@@ -211,7 +211,7 @@ fn experience_toggles_default_off_and_flip_two_way() {
             _ => None,
         })
         .collect();
-    assert!(texts.iter().any(|t| t.contains("Directional Audio: ON")));
+    assert!(texts.iter().any(|t| t.contains("3D Audio (Megu): ON")));
     assert!(texts.iter().all(|t| !t.contains("Perf")));
     assert!(texts.iter().all(|t| !t.contains("Realistic")));
 

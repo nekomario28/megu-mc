@@ -6997,7 +6997,7 @@ impl MapDecorationFacts {
         if number("format")? != WORLD_FACTS_FORMAT {
             return Err("format is not supported".into());
         }
-        if !(WORLD_FACTS_EXTRACTOR_VERSION..=2).contains(&number("extractor_version")?) {
+        if !(WORLD_FACTS_EXTRACTOR_VERSION..=3).contains(&number("extractor_version")?) {
             return Err("extractor_version is not supported".into());
         }
         let generated_by = root
@@ -7867,12 +7867,16 @@ pub fn world_border_walls(
     let (min_y, max_y) = (bounds.min_y, bounds.max_y);
     // (wall plane coordinate, the wall runs along z?, camera distance).
     let mut walls = Vec::with_capacity(4);
-    // A wall "runs along z" when it is one of the `x = const` pair.
+    // Distance from camera to each wall segment (clamped to the wall's
+    // perpendicular span so a camera far outside the border culls all 4 walls).
+    let clamped_x = camera[0].clamp(min_x, max_x);
+    let clamped_z = camera[2].clamp(min_z, max_z);
+    let seg_dist = |dx: f64, dz: f64| dx.hypot(dz) as f32;
     let candidates = [
-        (min_x, true, ((camera[0] - min_x) as f32).abs()),
-        (max_x, true, ((camera[0] - max_x) as f32).abs()),
-        (min_z, false, ((camera[2] - min_z) as f32).abs()),
-        (max_z, false, ((camera[2] - max_z) as f32).abs()),
+        (min_x, true, seg_dist(camera[0] - min_x, camera[2] - clamped_z)),
+        (max_x, true, seg_dist(camera[0] - max_x, camera[2] - clamped_z)),
+        (min_z, false, seg_dist(camera[0] - clamped_x, camera[2] - min_z)),
+        (max_z, false, seg_dist(camera[0] - clamped_x, camera[2] - max_z)),
     ];
     for (plane, runs_along_z, distance) in candidates {
         let alpha = world_border_wall_alpha(distance, margin_blocks);
@@ -9570,7 +9574,10 @@ mod translucent_ber_lane_tests {
         assert!(geometry.vertices.is_empty());
         assert!(geometry.lit_vertices.is_empty());
         assert_eq!(geometry.translucent_vertices.len(), 4);
-        assert_eq!(geometry.translucent_vertices[0].material_flags(), 64);
+        assert_eq!(
+            geometry.translucent_vertices[0].material_flags(),
+            megu_client_mesh::vanilla_plus_3d::quad_alpha_byte(with_quad_alpha(-1, 64))
+        );
     }
 
     /// A translucent quad still resolves its material slot. The alpha lane sits
@@ -24316,6 +24323,21 @@ impl GpuRenderer {
             pass.set_bind_group(0, &gpu.bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
+        // Vanilla `LevelRenderer.renderSky` paints the dark void plane below
+        // `horizon_height` inside the sky phase — after the sky dome (and
+        // opaque terrain's depth) but BEFORE entities, translucent terrain,
+        // and particles so alpha-blended world geometry composites over it.
+        if !self.title_panorama_active {
+            let aspect = target.size.0.max(1) as f32 / target.size.1.max(1) as f32;
+            let env_frame =
+                self.celestial_weather_frame(&target.camera, aspect, target.world_time_ticks);
+            self.celestial_weather_pass
+                .record_sky_void_plane(&mut pass, &env_frame);
+            pass.set_bind_group(2, &self.composite.env_bg, &[]);
+            if let Some(shadow) = self.active_shadow_gpu() {
+                pass.set_bind_group(3, &shadow.receiver_bg, &[]);
+            }
+        }
 
         // All depth-writing world objects precede glass and water. Alpha
         // sub-worlds, particles and debug lines draw over those surfaces.
@@ -24914,8 +24936,12 @@ impl GpuRenderer {
         let depth_view = self.depth_view.as_ref().expect("depth ensured");
         if !self.title_panorama_active {
             let aspect = width.max(1) as f32 / height.max(1) as f32;
-            let env_frame =
+            let mut env_frame =
                 self.celestial_weather_frame(&target.camera, aspect, target.world_time_ticks);
+            // The dark void plane already painted during the sky phase of
+            // `encode_composed_world_pass` (`LevelRenderer.renderSky`), before
+            // entities, translucent terrain, and particles.
+            env_frame.horizon_height = None;
             // Precipitation draws on vanilla's per-column sheet whenever the
             // live column window is populated: one quad per column, clipped at
             // that column's `MOTION_BLOCKING` surface, gated by the biome's
@@ -26397,7 +26423,10 @@ mod tests {
         assert!((see_through[3] - 32.0 / 255.0).abs() < 1.0e-6);
         assert_eq!(argb_to_rgba(VANILLA_NAME_TAG_OPAQUE_ARGB)[3], 1.0);
 
-        let camera = Camera::default();
+        let camera = Camera {
+            pitch_deg: 0.0,
+            ..Camera::default()
+        };
         let anchor = [8.0f64, 65.0 + 0.5, 24.0];
         let quads = nameplate_quads(
             &[EntityNameplate {
@@ -26438,13 +26467,14 @@ mod tests {
             max_y - min_y
         );
         // Centred on the anchor, sitting at `bb_height + 0.5`: the fill's mean
-        // `x`/`z` is the anchor and its top is the anchor's `y`.
+        // `x`/`z` is the anchor and its top sits 1 px above `anchor[1]` (the
+        // `y - 1` background pad of `Font.drawInBatch`).
         let mean = |f: fn(&NameplateQuad) -> f32| {
             fill.iter().map(f).sum::<f32>() / fill.len() as f32
         };
         assert!((mean(|quad| quad.position[0]) - anchor[0] as f32).abs() < 1.0e-4);
         assert!((mean(|quad| quad.position[2]) - anchor[2] as f32).abs() < 1.0e-4);
-        assert!((max_y - anchor[1] as f32).abs() < 1.0e-4);
+        assert!((max_y - (anchor[1] as f32 + VANILLA_NAME_TAG_SCALE)).abs() < 1.0e-4);
 
         // Both glyph passes are present, in that order, and no glyph vertex
         // carries the fill sentinel.

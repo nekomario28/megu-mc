@@ -1002,7 +1002,7 @@ mod icon_tests {
     fn a_spawn_egg_resolves_through_template_spawn_egg_with_its_tint() {
         let pack = layer(
             &[
-                ("minecraft:item/generated", r##"{"textures":{}}"#),
+                ("minecraft:item/generated", r##"{"textures":{}}"##),
                 (
                     "minecraft:item/template_spawn_egg",
                     r##"{"parent":"item/generated","textures":{"layer0":"item/spawn_egg","layer1":"item/spawn_egg_overlay"}}"##,
@@ -1069,9 +1069,15 @@ mod icon_tests {
     #[test]
     fn the_production_icon_path_takes_the_live_item_colours() {
         let live = ItemColors::from_live_facts();
-        let expected = megu_client::visual_facts::active()
+        let expected: usize = megu_client::visual_facts::active()
             .filter(|facts| facts.item_color_providers_present())
-            .map_or(0, |facts| facts.item_color_providers().len());
+            .map_or(0, |facts| {
+                facts
+                    .item_color_providers()
+                    .iter()
+                    .map(|p| p.items.len())
+                    .sum()
+            });
         assert_eq!(live.len(), expected, "the registry is the loader's rows");
         assert_eq!(live.is_empty(), expected == 0);
         if expected == 0 {
@@ -1119,7 +1125,7 @@ mod icon_tests {
     fn a_full_cube_block_icon_is_the_isometric_cube_of_its_own_faces() {
         let pack = layer(
             &[
-                ("minecraft:block/block", r##"{"display":{}}"#),
+                ("minecraft:block/block", r##"{"display":{}}"##),
                 (
                     "minecraft:block/test_cube",
                     r##"{"parent":"minecraft:block/block","textures":{"up":"block/test_top","east":"block/test_side","north":"block/test_front"},"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{"up":{"texture":"#up"},"east":{"texture":"#east"},"north":{"texture":"#north"},"down":{"texture":"#up"},"south":{"texture":"#north"},"west":{"texture":"#east"}}}]}"##,

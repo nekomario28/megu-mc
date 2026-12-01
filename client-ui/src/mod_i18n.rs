@@ -18,13 +18,16 @@ impl UiModStrings {
             .insert((normalize(locale), id.to_owned()), label.into());
     }
 
-    pub fn resolve(&self, id: &str, locale: &str) -> String {
+    pub fn lookup(&self, id: &str, locale: &str) -> Option<String> {
         let locale = normalize(locale);
         self.strings
             .get(&(locale, id.to_owned()))
             .or_else(|| self.strings.get(&("en_us".to_owned(), id.to_owned())))
             .cloned()
-            .unwrap_or_else(|| humanize(id))
+    }
+
+    pub fn resolve(&self, id: &str, locale: &str) -> String {
+        self.lookup(id, locale).unwrap_or_else(|| humanize(id))
     }
 }
 
@@ -70,7 +73,11 @@ pub fn format_item_tooltip_with_mod_names(
             .filter(|name| !name.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| {
-                mod_strings.resolve(&format!("item.{}", id.replace(':', ".")), locale)
+                let suffix = id.replace(':', ".");
+                mod_strings
+                    .lookup(&format!("item.{suffix}"), locale)
+                    .or_else(|| mod_strings.lookup(&format!("block.{suffix}"), locale))
+                    .unwrap_or_else(|| humanize(id))
             }),
         attribution,
     )

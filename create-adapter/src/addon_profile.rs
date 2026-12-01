@@ -2418,7 +2418,11 @@ fn classify_block(
                     class: DiscoveredClass::Processor,
                     provenance: binding_provenance(facts, id),
                 }
-            } else if properties.is_empty() {
+            } else if properties.is_empty()
+                || properties
+                    .iter()
+                    .all(|p| p.name.eq_ignore_ascii_case("facing"))
+            {
                 BlockVerdict {
                     class: name_class,
                     provenance: BehaviorProvenance::NameFallback,

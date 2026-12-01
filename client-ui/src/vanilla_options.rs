@@ -401,7 +401,7 @@ impl VanillaOptions {
             chat_visibility: i32::from(self.chat_visibility.min(2)),
             chat_colors: self.chat_colors,
             skin_parts: self.skin_parts_bitmask(),
-            main_hand: i32::from(!self.main_hand_right),
+            main_hand: i32::from(self.main_hand_right),
             enable_text_filtering: false,
             allow_server_listings: self.allow_server_listing,
         }

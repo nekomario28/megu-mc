@@ -420,7 +420,7 @@ const WORLD_FACTS_JAR_SHA1: &str = "30c73b1c5da787909b2f73340419fdf13b9def88";
 /// `tools/vanilla_world_facts.py`'s extractor revision. The pin records 2 and
 /// the `entity_types` row shape has not moved since 1, which is the window
 /// `client-gpu`'s world-facts reader accepts as well.
-const WORLD_FACTS_EXTRACTOR_VERSION: (u64, u64) = (1, 2);
+const WORLD_FACTS_EXTRACTOR_VERSION: (u64, u64) = (1, 3);
 const WORLD_FACTS_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 /// One `entity_types` row: the `EntityType.Builder` values that define one
@@ -7695,10 +7695,18 @@ mod experience_orb_renderer_tests {
 
         // `translate(0, 0.1, 0)` outside `scale(0.3, 0.3, 0.3)`, with the rig
         // front (`-Z`) fallback basis.
-        assert_eq!(quad.positions[0], [0.15, 0.025, 0.0]);
-        assert_eq!(quad.positions[1], [-0.15, 0.025, 0.0]);
-        assert_eq!(quad.positions[2], [-0.15, 0.325, 0.0]);
-        assert_eq!(quad.positions[3], [0.15, 0.325, 0.0]);
+        let approx3 = |actual: [f32; 3], expected: [f32; 3]| {
+            for i in 0..3 {
+                assert!(
+                    (actual[i] - expected[i]).abs() < 1e-6,
+                    "axis {i}: {actual:?} vs {expected:?}"
+                );
+            }
+        };
+        approx3(quad.positions[0], [0.15, 0.025, 0.0]);
+        approx3(quad.positions[1], [-0.15, 0.025, 0.0]);
+        approx3(quad.positions[2], [-0.15, 0.325, 0.0]);
+        approx3(quad.positions[3], [0.15, 0.325, 0.0]);
         assert_eq!(quad.normal, [0.0, 0.0, -1.0]);
         // Value 7 is frame 2; vertex 0 takes the frame's bottom-left texel.
         assert_eq!(quad.uv, [[0.5, 0.25], [0.75, 0.25], [0.75, 0.0], [0.5, 0.0]]);
@@ -7708,8 +7716,8 @@ mod experience_orb_renderer_tests {
         let camera = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
         let posed = build_entity_rig_mesh_with_pose(spec, orb_pose(7, Some(camera)));
         assert_eq!(posed.quads.len(), 1);
-        assert_eq!(posed.quads[0].positions[0], [-0.15, 0.025, 0.0]);
-        assert_eq!(posed.quads[0].positions[2], [0.15, 0.325, 0.0]);
+        approx3(posed.quads[0].positions[0], [-0.15, 0.025, 0.0]);
+        approx3(posed.quads[0].positions[2], [0.15, 0.325, 0.0]);
         assert_eq!(posed.quads[0].normal, [0.0, 0.0, 1.0]);
 
         // A degenerate basis falls back instead of emitting a sheared quad.

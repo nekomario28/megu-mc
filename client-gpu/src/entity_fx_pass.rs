@@ -1973,7 +1973,7 @@ mod tests {
             ENTITY_FX_LIT_VERTEX_LAYOUT.array_stride as usize
         );
         for needle in [
-            "@location(5) overlay: vec4<f32>;",
+            "@location(5) overlay: vec4<f32>,",
             "mix(in.overlay.rgb, linear_to_srgb_rgb(color.rgb), in.overlay.a)",
             "out.overlay = vertex.overlay;",
         ] {

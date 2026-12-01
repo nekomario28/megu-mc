@@ -54,6 +54,7 @@ const FORMAT: u64 = 1;
 /// carries them, and an epoch-2 document missing either is refused.
 const EXTRACTOR_VERSION: u64 = 1;
 const EXTRACTOR_VERSION_WITH_ENTITY_FACTS: u64 = 2;
+const EXTRACTOR_VERSION_MAX: u64 = 3;
 const MINECRAFT: &str = "1.21.1";
 /// The pinned 1.21.1 client jar `tools/vanilla_world_facts.py` and
 /// `tools/vanilla_graphics_facts.py` both extract from.
@@ -164,7 +165,7 @@ impl WorldFacts {
             .get("extractor_version")
             .and_then(JsonValue::as_u64)
             .unwrap_or(0);
-        if !(EXTRACTOR_VERSION..=EXTRACTOR_VERSION_WITH_ENTITY_FACTS).contains(&extractor) {
+        if !(EXTRACTOR_VERSION..=EXTRACTOR_VERSION_MAX).contains(&extractor) {
             return Err(format!("unsupported extractor_version {extractor}"));
         }
         if doc.get_str("minecraft") != Some(MINECRAFT) {

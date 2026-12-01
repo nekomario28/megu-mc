@@ -1627,7 +1627,7 @@ mod tests {
             (f64::from(flying.camera()[1]) - (flying.pos[1] + standing_eye)).abs() < 1e-6,
             "a flying player descending keeps the standing eye height"
         );
-        assert!((flying.aabb().max[1] - flying.pos[1] - 1.8).abs() < 1e-9);
+        assert!((flying.aabb().max[1] - flying.pos[1] - f64::from(1.8f32)).abs() < 1e-9);
         // The taller eye drops 1.62 blocks, one block further south.
         flying.pitch = 45.0;
         let standing_hit = flying

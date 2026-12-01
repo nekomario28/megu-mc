@@ -52,8 +52,8 @@ fn isometric_cube_has_hexagonal_mask_and_directional_face_lighting() {
     );
 
     assert_eq!(pixel(&icon, 32, 16, 8), [200, 200, 200, 255]);
-    assert_eq!(pixel(&icon, 32, 8, 19), [160, 160, 160, 255]);
-    assert_eq!(pixel(&icon, 32, 24, 19), [120, 120, 120, 255]);
+    assert_eq!(pixel(&icon, 32, 8, 19), [130, 130, 130, 255]);
+    assert_eq!(pixel(&icon, 32, 24, 19), [80, 80, 80, 255]);
 }
 
 #[test]
@@ -64,8 +64,8 @@ fn isometric_cube_applies_grass_top_tint_only_to_top_face() {
         render_isometric_block_icon_rgba(&sprite, &sprite, &sprite, 32, Some([100, 200, 50]));
 
     assert_eq!(pixel(&icon, 32, 16, 8), [78, 157, 39, 255]);
-    assert_eq!(pixel(&icon, 32, 8, 19), [160, 160, 160, 255]);
-    assert_eq!(pixel(&icon, 32, 24, 19), [120, 120, 120, 255]);
+    assert_eq!(pixel(&icon, 32, 8, 19), [130, 130, 130, 255]);
+    assert_eq!(pixel(&icon, 32, 24, 19), [80, 80, 80, 255]);
 }
 
 #[test]

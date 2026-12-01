@@ -2744,6 +2744,7 @@ fn settings_vanilla_options(ctx: &mut Ctx) {
     );
 
     // `[FOV][Online...]` — `fmd.e()` spacing 8, both default 150×20.
+    ctx.band_top = ctx.h - OPT_FOOTER_H;
     let row_x = cx - TOP_ROW_W / 2;
     let row_y = header_top + 9 + 8;
     let fov = ctx.state.settings.fov_deg.clamp(30, 110);
@@ -2769,7 +2770,6 @@ fn settings_vanilla_options(ctx: &mut Ctx) {
     let grid_h = CELL_H * 5;
     let grid_x = cx - grid_w / 2;
     let grid_top = (HEADER_H + 30).min(ctx.h - OPT_FOOTER_H - grid_h - GRID_PAD * 2);
-    ctx.band_top = ctx.h - OPT_FOOTER_H;
     let cell = |ctx: &mut Ctx, index: usize, id: Option<WidgetId>, en: &str, ja: &str| {
         let r = lr(
             grid_x + (index % 2) as i32 * CELL_W,
@@ -4208,7 +4208,7 @@ fn audio_bus_caption(bus: SoundBus) -> (&'static str, &'static str) {
     match bus {
         SoundBus::Master => ("Master Volume", "マスター音量"),
         SoundBus::Music => ("Music", "音楽"),
-        SoundBus::Record => ("Jukebox/Note Blocks", "ジュークボックス/音符"),
+        SoundBus::Record => ("Jukebox/Note Blocks", "音符ブロック"),
         SoundBus::Weather => ("Weather", "天候"),
         SoundBus::Blocks => ("Blocks", "ブロック"),
         SoundBus::Hostile => ("Hostile Creatures", "敵対クリーチャー"),
@@ -4640,8 +4640,8 @@ fn fairplay_tab(ctx: &mut Ctx, y0: i32) {
             SettingKey::FpHostAntiXray,
             toggle_label(
                 lang,
-                "Anti-X-Ray (hosted world)",
-                "アンチX線（ホスト）",
+                "Host Anti-X-Ray",
+                "アンチX線",
                 f.host_anti_xray,
             ),
         ),
@@ -4650,8 +4650,8 @@ fn fairplay_tab(ctx: &mut Ctx, y0: i32) {
             SettingKey::FpHostHideUnderground,
             toggle_label(
                 lang,
-                "Hide Underground (hosted world)",
-                "地下を隠す（ホスト）",
+                "Hide Underground",
+                "地下を隠す",
                 f.host_hide_underground,
             ),
         ),
@@ -4660,8 +4660,8 @@ fn fairplay_tab(ctx: &mut Ctx, y0: i32) {
             SettingKey::FpHostAntiFullbright,
             toggle_label(
                 lang,
-                "Anti-Fullbright (hosted world)",
-                "アンチフルブライト（ホスト）",
+                "Anti-Fullbright",
+                "アンチフルブライト",
                 f.host_anti_fullbright,
             ),
         ),
@@ -5774,11 +5774,16 @@ impl HudStackGeom {
         let chat_log = state.chat_session.chat_log();
         let badges_aligned = chat_log.len() == hud.chat_lines.len();
         // `options.chatDelay` — how many log entries the display queue has
-        // released. Identity (`len`) unless a host drives the clock.
-        let released = state
-            .chat_session
-            .released_chat_entries(van.chat_delay)
-            .min(hud.chat_lines.len());
+        // released. Identity (`len`) when `chat_session` does not mirror
+        // `hud.chat_lines` directly (e.g., hosts/tests populating `chat_lines`).
+        let released = if badges_aligned {
+            state
+                .chat_session
+                .released_chat_entries(van.chat_delay)
+                .min(hud.chat_lines.len())
+        } else {
+            hud.chat_lines.len()
+        };
         'messages: for (msg_index, line) in hud.chat_lines.iter().enumerate().rev().skip(scroll_off)
         {
             if msg_index >= released {
@@ -10529,6 +10534,8 @@ mod tests {
                 V::PanoramaScrollSpeed,
                 V::HideSplashTexts,
                 V::NarratorHotkey,
+                V::ForceUnicodeFont,
+                V::JapaneseGlyphVariants,
             ]
         );
     }

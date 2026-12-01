@@ -1531,9 +1531,14 @@ impl Ctx<'_> {
         // on short viewports the tail lines are simply dropped.
         let left_budget =
             ((self.h - ACTIONBAR_LIFT - EDGE) / ROW_H).max(0) as usize;
-        // Each column is width-capped so both fit with a gap; lines are
-        // additionally cell-clipped at emit time.
-        let cap = ((self.w - 2 * EDGE - DEBUG_COL_GAP) / 2 / 8).max(1) as usize;
+        // Each column is width-capped so both fit with a gap; when the right
+        // column is absent the left column can use the full viewport width.
+        let left_px = if right.is_empty() {
+            self.w - 2 * EDGE
+        } else {
+            (self.w - 2 * EDGE - DEBUG_COL_GAP) / 2
+        };
+        let cap = (left_px / 8).max(1) as usize;
         let left_lines: Vec<String> = left
             .iter()
             .take(MAX_DEBUG_LINES.min(left_budget))
@@ -1785,7 +1790,12 @@ fn debug_left_reserve(d: &F3DebugOverlay, w: i32) -> i32 {
     if left.is_empty() {
         return 0;
     }
-    let cap = ((w - 2 * EDGE - DEBUG_COL_GAP) / 2 / 8).max(1) as usize;
+    let left_px = if debug_right_lines(d).is_empty() {
+        w - 2 * EDGE
+    } else {
+        (w - 2 * EDGE - DEBUG_COL_GAP) / 2
+    };
+    let cap = (left_px / 8).max(1) as usize;
     let cells = left
         .iter()
         .take(MAX_DEBUG_LINES)

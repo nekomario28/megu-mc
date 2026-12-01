@@ -300,6 +300,13 @@ fn vs_main(
         world = environment.camera_cloud_range.xyz + rotated;
     }
     out.position = environment.view_proj * vec4<f32>(world, 1.0);
+    // `LevelRenderer.renderSky` draws the dark void plane behind all world
+    // geometry (depthMask false before terrain); pinning it to the far plane
+    // keeps `LessEqual` painting only untouched sky pixels instead of
+    // occluding terrain/floors below `camera.y - 4`.
+    if (texture_index == 8u) {
+        out.position.z = out.position.w;
+    }
     out.world_position = world;
     out.uv = data.xy;
     out.alpha = clamp(data.w, 0.0, 1.0);
@@ -1400,11 +1407,12 @@ fn write_sunrise_sunset_fan(
 /// is written as [`VOID_PLANE_QUAD_COUNT`] quad slots whose second triangle is
 /// degenerate — the same encoding [`write_sunrise_sunset_fan`] uses for its
 /// fan. Returns the number of quads written.
-fn write_void_plane(
-    vertices: &mut [WeatherVertex; TOTAL_VERTEX_COUNT],
+fn write_void_plane_slice(
+    vertices: &mut [WeatherVertex],
     quad_cursor: &mut usize,
     camera_position: [f32; 3],
 ) -> usize {
+    let max_quads = vertices.len() / 4;
     let y = camera_position[1] + VANILLA_DARK_SKY_TRANSLATE_Y + VANILLA_DARK_SKY_DISC_Y;
     // `buildSkyDisc` scales the rim x by `signum(y) * 512`; the disc is
     // symmetric, so the sign only mirrors the rim ordering.
@@ -1421,7 +1429,7 @@ fn write_void_plane(
     };
     let mut written = 0usize;
     for step in 0..VOID_PLANE_QUAD_COUNT as i32 {
-        if *quad_cursor >= TOTAL_QUAD_COUNT {
+        if *quad_cursor >= max_quads {
             break;
         }
         let base = *quad_cursor * 4;
@@ -1447,6 +1455,14 @@ fn write_void_plane(
         written += 1;
     }
     written
+}
+
+fn write_void_plane(
+    vertices: &mut [WeatherVertex; TOTAL_VERTEX_COUNT],
+    quad_cursor: &mut usize,
+    camera_position: [f32; 3],
+) -> usize {
+    write_void_plane_slice(vertices.as_mut_slice(), quad_cursor, camera_position)
 }
 
 fn write_cloud_deck(
@@ -2002,6 +2018,7 @@ pub struct TexturedCelestialWeatherPass {
     alpha_pipeline: wgpu::RenderPipeline,
     additive_pipeline: wgpu::RenderPipeline,
     vertex_buffer: wgpu::Buffer,
+    void_plane_vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     /// Static Vanilla star field (two triangles per star, camera relative).
     /// Written once at construction, never per frame.
@@ -2151,11 +2168,18 @@ impl TexturedCelestialWeatherPass {
             "world-env-additive-pipeline",
             pipeline_cache,
         );
+        let void_plane_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("world-env-void-plane-vertices"),
+            size: (VOID_PLANE_QUAD_COUNT * 4 * std::mem::size_of::<WeatherVertex>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         Self {
             queue: queue.clone(),
             alpha_pipeline,
             additive_pipeline,
             vertex_buffer,
+            void_plane_vertex_buffer,
             index_buffer,
             star_buffer,
             star_vertex_count: star_vertex_count as u32,
@@ -2165,6 +2189,70 @@ impl TexturedCelestialWeatherPass {
             _textures: environment_textures,
             _texture_views: texture_views,
         }
+    }
+
+    fn environment_uniform(frame: &CelestialWeatherFrame) -> EnvironmentUniform {
+        EnvironmentUniform {
+            view_proj: frame.camera.view_projection(frame.aspect),
+            camera_cloud_range: [
+                frame.camera.position[0],
+                frame.camera.position[1],
+                frame.camera.position[2],
+                finite_or_zero(frame.camera.far).clamp(1.0, CLOUD_EXTENT),
+            ],
+            sky_params: [
+                // `renderSky` offsets 929-957: `getStarBrightness(partial) *
+                // (1 - rainLevel)`, one shader colour for the whole buffer.
+                if frame.dimension_kind == DIMENSION_KIND_OVERWORLD {
+                    vanilla_star_alpha(frame.world_time_ticks, frame.rain_level)
+                } else {
+                    0.0
+                },
+                sunrise_sunset_alpha(frame.world_time_ticks, frame.rain_level),
+                END_SKY_TINT,
+                vanilla_star_spin_angle(frame.world_time_ticks),
+            ],
+        }
+    }
+
+    /// Record vanilla's dark void plane (`LevelRenderer.renderSky`'s
+    /// `darkBuffer`) inside the world render pass right after the sky dome and
+    /// BEFORE entities, translucent terrain, and particles.
+    ///
+    /// Running the opaque black void plane in the sky phase — instead of the
+    /// post-world weather pass — matches `LevelRenderer.renderLevel` so
+    /// depth-tested opaque terrain below `horizon_height` is never occluded
+    /// (`out.position.z = out.position.w`) AND depth-write-off translucents
+    /// and particles composite cleanly on top of the dark void sky.
+    pub fn record_sky_void_plane(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        frame: &CelestialWeatherFrame,
+    ) -> u32 {
+        let camera_position = clean_vec3(frame.camera.position, [0.0; 3]);
+        if !vanilla_void_plane_visible(camera_position[1], frame.horizon_height) {
+            return 0;
+        }
+        let mut vertices = [ZERO_VERTEX; VOID_PLANE_QUAD_COUNT * 4];
+        let mut cursor = 0usize;
+        let quads = write_void_plane_slice(&mut vertices, &mut cursor, camera_position);
+        if quads == 0 {
+            return 0;
+        }
+        let uniform = Self::environment_uniform(frame);
+        self.queue
+            .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniform));
+        self.queue.write_buffer(
+            &self.void_plane_vertex_buffer,
+            0,
+            bytemuck::cast_slice(&vertices[..quads * 4]),
+        );
+        pass.set_pipeline(&self.alpha_pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_vertex_buffer(0, self.void_plane_vertex_buffer.slice(..));
+        pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..(quads * 6) as u32, 0, 0..1);
+        quads as u32
     }
 
     /// Encode the pass with the open-sky precipitation fallback.
@@ -2275,27 +2363,7 @@ impl TexturedCelestialWeatherPass {
             return stats;
         }
 
-        let uniform = EnvironmentUniform {
-            view_proj: frame.camera.view_projection(frame.aspect),
-            camera_cloud_range: [
-                frame.camera.position[0],
-                frame.camera.position[1],
-                frame.camera.position[2],
-                finite_or_zero(frame.camera.far).clamp(1.0, CLOUD_EXTENT),
-            ],
-            sky_params: [
-                // `renderSky` offsets 929-957: `getStarBrightness(partial) *
-                // (1 - rainLevel)`, one shader colour for the whole buffer.
-                if frame.dimension_kind == DIMENSION_KIND_OVERWORLD {
-                    vanilla_star_alpha(frame.world_time_ticks, frame.rain_level)
-                } else {
-                    0.0
-                },
-                sunrise_sunset_alpha(frame.world_time_ticks, frame.rain_level),
-                END_SKY_TINT,
-                vanilla_star_spin_angle(frame.world_time_ticks),
-            ],
-        };
+        let uniform = Self::environment_uniform(frame);
         self.queue
             .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniform));
         if written_vertices > 0 {
@@ -3620,9 +3688,10 @@ mod tests {
         assert_eq!(counts.snow, 0);
         assert_eq!(counts.total(), quads as u32);
         // Fast graphics halves the window to `11 × 11`.
+        let mut fast_vertices = [ZERO_VERTEX; TOTAL_VERTEX_COUNT];
         let mut fast_quads = 0;
         let fast = write_precipitation_columns(
-            &mut vertices,
+            &mut fast_vertices,
             &mut fast_quads,
             &frame,
             PRECIPITATION_COLUMN_RADIUS_FAST,

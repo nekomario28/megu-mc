@@ -7274,7 +7274,11 @@ pub fn execute_verified_wide_method(
                     Some(ArenaPayload::Array {
                         kind: allocated,
                         elements,
-                    }) if allocated == kind => elements,
+                    }) if allocated == kind
+                        || (*allocated == ArrayKind::Boolean && *kind == ArrayKind::Byte) =>
+                    {
+                        elements
+                    }
                     Some(ArenaPayload::Array { .. }) => {
                         return Err(VmError::TypeMismatch("array element kind"))
                     }
@@ -7287,17 +7291,21 @@ pub fn execute_verified_wide_method(
                 let value = pop!();
                 let index = pop_int!();
                 let handle = pop_array_handle!();
-                let coerced = kind.coerce(&value)?;
-                let elements = match arena.get_mut(handle) {
+                let (allocated_kind, elements) = match arena.get_mut(handle) {
                     Some(ArenaPayload::Array {
                         kind: allocated,
                         elements,
-                    }) if *allocated == *kind => elements,
+                    }) if *allocated == *kind
+                        || (*allocated == ArrayKind::Boolean && *kind == ArrayKind::Byte) =>
+                    {
+                        (*allocated, elements)
+                    }
                     Some(ArenaPayload::Array { .. }) => {
                         return Err(VmError::TypeMismatch("array element kind"))
                     }
                     _ => return Err(VmError::TypeMismatch("*astore on a non-array")),
                 };
+                let coerced = allocated_kind.coerce(&value)?;
                 let slot = array_index(elements.len(), index)?;
                 elements[slot] = coerced;
             }
@@ -8528,8 +8536,7 @@ pub fn emit_wasm_from_verified(
         match elem_depth[pc] {
             Some(elem) => {
                 if !lower_wasm_insn(&mut emitter, method, pc, elem)? {
-                    emitter.code.push(0x0C); // br $dispatch
-                    emitter.emit_u32((blocks - pc) as u32);
+                    emitter.jump_to(pc + 1, pc);
                 }
             }
             None => emitter.code.push(0x00), // unreachable: trap, never dispatch
@@ -8540,6 +8547,7 @@ pub fn emit_wasm_from_verified(
     emitter.emit_u32(1);
     emitter.code.push(0x0B); // end $dispatch
     emitter.code.push(0x0B); // end $exit
+    emitter.code.push(0x00); // unreachable (function exits via explicit `return` or traps)
     emitter.code.push(0x0B); // end function
 
     // Entry trampoline: the rev-3 `megu_on_event(hook_id: i32, ctx: i32) -> i32`
@@ -9275,17 +9283,22 @@ fn lower_wasm_insn(
         }
         Insn::If { op, target } => {
             emitter.load(elem - 1, WasmKind::I32);
-            let opcode = match op {
-                CmpOp::Eq => 0x45, // i32.eqz
-                CmpOp::Ne => 0x45,
-                CmpOp::Lt => 0x48, // i32.lt_s
-                CmpOp::Ge => 0x4E, // i32.ge_s
-                CmpOp::Gt => 0x4A, // i32.gt_s
-                CmpOp::Le => 0x4C, // i32.le_s
-            };
-            emitter.code.push(opcode);
-            if matches!(op, CmpOp::Ne) {
-                emitter.code.push(0x45); // i32.eqz — double negation
+            match op {
+                CmpOp::Eq => emitter.code.push(0x45), // i32.eqz
+                CmpOp::Ne => {
+                    emitter.code.push(0x45); // i32.eqz
+                    emitter.code.push(0x45); // i32.eqz — double negation
+                }
+                CmpOp::Lt | CmpOp::Ge | CmpOp::Gt | CmpOp::Le => {
+                    emitter.code.push(0x41); // i32.const 0
+                    emitter.emit_i32(0);
+                    emitter.code.push(match op {
+                        CmpOp::Lt => 0x48, // i32.lt_s
+                        CmpOp::Ge => 0x4E, // i32.ge_s
+                        CmpOp::Gt => 0x4A, // i32.gt_s
+                        _ => 0x4C,         // i32.le_s
+                    });
+                }
             }
             emitter.code.push(0x04); // if
             emitter.code.push(0x40);
@@ -10048,8 +10061,8 @@ mod tests {
     const LLOAD_2: u8 = 0x20;
     const ALOAD_0: u8 = 0x2A;
     const ALOAD_1: u8 = 0x2B;
-    const ISTORE_2: u8 = 0x3C;
-    const ISTORE_3: u8 = 0x3D;
+    const ISTORE_2: u8 = 0x3D;
+    const ISTORE_3: u8 = 0x3E;
     const LSTORE_2: u8 = 0x41;
     const IADD: u8 = 0x60;
     const LADD: u8 = 0x61;
@@ -10479,7 +10492,7 @@ mod tests {
         // A `long` store whose second slot is outside max_locals fails the
         // verifier instead of writing past the frame.
         let a = ClassAssembler::new("com/example/LongLocal");
-        let bytes = a.finish(&[MethodSpec::static_method("calc", "(J)J", 4, 1, body)]);
+        let bytes = a.finish(&[MethodSpec::static_method("calc", "(J)J", 4, 3, body)]);
         let class = parse(&bytes);
         assert_eq!(
             verify_wide_method(&class, "calc", "(J)J").expect_err("wide slot bound"),
@@ -11672,9 +11685,10 @@ mod tests {
         let bytes = a.finish(&[MethodSpec::new(
             "onDamage",
             DAMAGE_DESC,
-            2,
+            3,
             2,
             code(&[
+                &bc(ALOAD_1),
                 &bc(ALOAD_1),
                 &invoke(INVOKEVIRTUAL, get_new),
                 &[0x12, half as u8],    // ldc 0.5f
@@ -12029,7 +12043,7 @@ mod tests {
         // through i2s is `0x1FF`; `0x1_8001` through i2s is `-32767`.
         for (opcode, input, expected) in [
             (0x91u8, 0x1FFi32, -1i32),
-            (0x92, 0x1_8001, 1),
+            (0x92, 0x1_8001, 0x8001),
             (0x93, 0x1_8001, -32767),
         ] {
             let a = ClassAssembler::new("com/example/Narrow");
@@ -12058,7 +12072,7 @@ mod tests {
             "(FF)F",
             2,
             2,
-            code(&[&bc(0x23), &bc(0x24), &bc(0x72), &bc(0xAE)]), // fload_0, fload_1, frem, freturn
+            code(&[&bc(0x22), &bc(0x23), &bc(0x72), &bc(0xAE)]), // fload_0, fload_1, frem, freturn
         )]);
         let class = parse(&bytes);
         let method = verify_wide_method(&class, "rem", "(FF)F").expect("frem verifies");

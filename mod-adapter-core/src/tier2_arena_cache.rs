@@ -812,20 +812,28 @@ fn decode_entry(bytes: &[u8]) -> Result<DecodedEntry, CacheError> {
     if reader.take(4) != Some(&MWC1_MAGIC[..]) {
         return Err(CacheError::CorruptEntry);
     }
-    if reader.u2() != Some(MWC1_VERSION) {
+    let read_u16_le = |r: &mut ByteReader<'_>| -> Result<u16, CacheError> {
+        let b = r.take(2).ok_or(CacheError::CorruptEntry)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    };
+    let read_u32_le = |r: &mut ByteReader<'_>| -> Result<u32, CacheError> {
+        let b = r.take(4).ok_or(CacheError::CorruptEntry)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    if read_u16_le(&mut reader)? != MWC1_VERSION {
         return Err(CacheError::CorruptEntry);
     }
-    let abi_rev = reader.u4().ok_or(CacheError::CorruptEntry)?;
+    let abi_rev = read_u32_le(&mut reader)?;
     let jar_sha256 = read_digest(&mut reader)?;
     let key_sha256 = read_digest(&mut reader)?;
     let payload_sha256 = read_digest(&mut reader)?;
-    let imports_count = usize::from(reader.u2().ok_or(CacheError::CorruptEntry)?);
+    let imports_count = usize::from(read_u16_le(&mut reader)?);
     if imports_count > MAX_REQUIRED_IMPORTS {
         return Err(CacheError::CorruptEntry);
     }
     let mut imports = Vec::with_capacity(imports_count);
     for _ in 0..imports_count {
-        let len = usize::from(reader.u2().ok_or(CacheError::CorruptEntry)?);
+        let len = usize::from(read_u16_le(&mut reader)?);
         if len == 0 || len > MAX_IMPORT_NAME_LEN {
             return Err(CacheError::CorruptEntry);
         }
@@ -833,7 +841,7 @@ fn decode_entry(bytes: &[u8]) -> Result<DecodedEntry, CacheError> {
         let name = std::str::from_utf8(raw).map_err(|_| CacheError::CorruptEntry)?;
         imports.push(name.to_string());
     }
-    let wasm_len = reader.u4().ok_or(CacheError::CorruptEntry)? as usize;
+    let wasm_len = read_u32_le(&mut reader)? as usize;
     if wasm_len > MAX_WASM_BYTES {
         return Err(CacheError::CorruptEntry);
     }
@@ -1873,7 +1881,7 @@ fn analyze_constructor(class: &ParsedClass, method: &ParsedMethod) -> Constructo
                     && BUS_REGISTER_METHODS.contains(&name)
                 {
                     let kind = match popped.first() {
-                        Some(SVal::Bus(kind)) => *kind,
+                        Some(SVal::Bus(kind)) | Some(SVal::ParamBus(kind)) => *kind,
                         _ => {
                             reasons.push(format!(
                                 "IEventBus.{name} receiver at +{at} is not a statically known event bus"

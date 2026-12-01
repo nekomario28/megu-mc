@@ -791,14 +791,14 @@ impl CreativeInventoryState {
             let Some(rect) = self.catalog_slot_rect(i, w, h) else {
                 continue;
             };
-            self.draw_slot(rect, textured_panel, Some(item), out);
+            self.draw_slot(rect, !textured_panel, Some(item), out);
         }
 
         for slot in 0..=8u8 {
             let Some(rect) = self.hotbar_slot_rect(slot, w, h) else {
                 continue;
             };
-            self.draw_slot(rect, textured_panel, self.hotbar[slot as usize].as_ref(), out);
+            self.draw_slot(rect, !textured_panel, self.hotbar[slot as usize].as_ref(), out);
         }
 
         // The destroy well is a real slot in vanilla's menu (`173, 112`) whose

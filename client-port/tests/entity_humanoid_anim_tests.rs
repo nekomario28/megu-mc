@@ -358,9 +358,15 @@ fn head_turns_toward_the_direction_the_wire_reports() {
         let (rig_rotation, _) = part_transform(EntityRigPart::Head, pose, archetype);
         let orientation = entity_rig_orientation(0.0);
         let world = apply_basis(orientation, rotate(rig_rotation, front));
-        close(world[0], -1.0, "yaw +90 must look west");
+        // `LivingEntityRenderer.render` clamps net head yaw to ±85° off the body axis.
+        let clamped_rad = 85.0f32.to_radians();
+        close(world[0], -clamped_rad.sin(), "yaw +90 clamps to +85 west");
         close(world[1], 0.0, "yaw +90 stays level");
-        close(world[2], 0.0, "yaw +90 leaves no south component");
+        close(
+            world[2],
+            clamped_rad.cos(),
+            "yaw +90 leaves cos(85°) south component",
+        );
 
         let down = EntityRigPose::from(EntityPose {
             head_pitch_deg: 60.0,

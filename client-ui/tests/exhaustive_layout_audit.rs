@@ -1046,14 +1046,28 @@ fn accessibility_screen_is_the_only_live_option_surface() {
     let mut ui = UiState::new();
     ui.settings_layout = SettingsLayoutMode::VanillaSubScreen;
     ui.screen = Screen::Settings(SettingsTab::AccessibilitySettings);
-    ui.render(1280, 720);
-
-    let rows: Vec<WidgetId> = ui
-        .hit_regions
-        .iter()
-        .map(|r| r.id)
-        .filter(|id| matches!(id, WidgetId::VanillaOpt(_)))
-        .collect();
+    let mut rows: Vec<WidgetId> = Vec::new();
+    let scale = ui.effective_scale(720) as i32;
+    let max_scroll = ui.active_menu_scroll_limit(1280 / scale, 720 / scale);
+    let mut offset = 0usize;
+    loop {
+        ui.menu_scroll.settings_accessibility = offset;
+        ui.render(1280, 720);
+        for id in ui
+            .hit_regions
+            .iter()
+            .map(|r| r.id)
+            .filter(|id| matches!(id, WidgetId::VanillaOpt(_)))
+        {
+            if !rows.contains(&id) {
+                rows.push(id);
+            }
+        }
+        if offset >= max_scroll {
+            break;
+        }
+        offset = (offset + 50).min(max_scroll);
+    }
     // `fra.m()`'s 25 rows plus the two glyph switches vanilla hosts on the
     // Language screen: 27 live cells, none of them inert.
     assert_eq!(rows.len(), 27, "accessibility rows: {rows:?}");

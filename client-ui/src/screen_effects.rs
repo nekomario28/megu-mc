@@ -160,9 +160,12 @@ pub fn confusion_overlay_alpha(
     has_confusion: bool,
     screen_effect_scale: f32,
 ) -> f32 {
+    if !has_confusion || !screen_effect_scale.is_finite() {
+        return 0.0;
+    }
     let intensity = level(spinning_effect_intensity);
     let scale = level(screen_effect_scale);
-    if !has_confusion || intensity <= 0.0 || scale >= 1.0 {
+    if intensity <= 0.0 || scale >= 1.0 {
         return 0.0;
     }
     intensity * (1.0 - scale)

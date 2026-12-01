@@ -1886,7 +1886,8 @@ fn state_block_name<'a>(
         if let Ok(name) = registry.state_name(state) {
             return Some(name);
         }
-    } else if let Some(name) = world.blocks.state_name(state) {
+    }
+    if let Some(name) = world.blocks.state_name(state) {
         return Some(name);
     }
     mod_registry.and_then(|registry| registry.block_state_name(state))
@@ -18601,7 +18602,11 @@ mod tests {
             named_compound("entity", &[string_tag("id", id)])
         }
         fn root(entries: &[Vec<u8>]) -> Vec<u8> {
-            named_compound("", entries)
+            // Protocol 767 network NBT: unnamed root compound (`0x0a` followed
+            // directly by entries and `0x00`, with no 2-byte root name length).
+            let mut out = vec![0x0a];
+            out.extend_from_slice(&compound_payload(entries));
+            out
         }
 
         // `{ SpawnData: { entity: { id: "minecraft:zombie" } } }`.
@@ -20840,8 +20845,12 @@ mod tests {
             .expect("the JAR template batch is resident");
         let record = *batch.instances.first().expect("one instance");
         let expected = 32.0 * std::f32::consts::TAU / 60.0;
+        let angle_delta = ((record.rot_uv_frame[2] - expected + std::f32::consts::PI)
+            .rem_euclid(std::f32::consts::TAU)
+            - std::f32::consts::PI)
+            .abs();
         assert!(
-            (record.rot_uv_frame[2] - expected).abs() < 1e-4,
+            angle_delta < 1e-4,
             "rot about Z: {:?} vs {expected}",
             record.rot_uv_frame
         );
@@ -24155,7 +24164,11 @@ mod tests {
                 biomes: [39; 64],
                 has_non_air: true,
             };
-            live.world.columns.get_mut(&(0, 0)).unwrap().sections[7] = roof;
+            let col = live.world.columns.get_mut(&(0, 0)).unwrap();
+            col.sections[7] = roof;
+            // `surface_y = 64` sits in section 8 (y 64..=79), where precipitation
+            // samples the biome and sky light above the roof.
+            col.sections[8].biomes = [39; 64];
         }
         let mut scratch = Vec::new();
         // Under the roof: the column's `getFirstAvailable` is the roof's top
@@ -24576,11 +24589,20 @@ mod tests {
             assert_eq!(packed & 0x0100_0000, 0x0100_0000);
             assert_eq!(packed & (1 << 30), 1 << 30);
         }
-        // The centre cell under the entity is the darkest; a radius-0.5
-        // kernel never reaches the (2,*,*) column.
-        assert!(quads
-            .iter()
-            .any(|quad| { quad.quad.positions[0][0] == 0.0 && quad.quad.positions[0][2] == 0.0 }));
+        // The centre cell `[0, 1] × [0, 1]` under the entity carries subdivided
+        // disc shadow quads; a radius-0.5 kernel never reaches the `(2,*,*)` column.
+        assert!(quads.iter().any(|quad| {
+            quad.quad
+                .positions
+                .iter()
+                .all(|p| (0.0..=1.0).contains(&p[0]) && (0.0..=1.0).contains(&p[2]))
+        }));
+        assert!(quads.iter().all(|quad| {
+            quad.quad
+                .positions
+                .iter()
+                .all(|p| p[0] < 2.0 && p[2] < 2.0)
+        }));
 
         // Render-gate drop: an unstaged entity leaves no shadow behind.
         assert!(live

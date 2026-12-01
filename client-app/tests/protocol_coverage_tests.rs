@@ -1298,8 +1298,8 @@ fn hostile_slot_bodies_fail_closed_in_containers() {
     let result = no_panic(|| decode_extended_play_event("set_equipment", &eq2));
     assert!(result.is_err() || result.unwrap().is_some());
 
-    // A moderately nested slot (within depth) still decodes.
-    let ok_slot = nested_slot(4);
+    // A single-level container slot (within `MAX_CONTAINER_DEPTH = 1`) still decodes.
+    let ok_slot = nested_slot(1);
     let mut eq3 = vi(1);
     eq3.push(0x01);
     eq3.extend_from_slice(&ok_slot);

@@ -2826,7 +2826,7 @@ mod tests {
             11,
             "minecraft:overworld",
             MediaPos::new(10, 64, 0),
-            &ingest_png(64, 64, MDIA_CHUNK_PAYLOAD + 8),
+            &ingest_png(64, 64, MDIA_CHUNK_PAYLOAD * 2 - 45),
         );
         let small = register_painting_canvas(
             &mut registry,

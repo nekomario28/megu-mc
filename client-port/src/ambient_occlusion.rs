@@ -694,7 +694,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(enabled, 2, "only a non-emissive, AO-enabled model gets AO");
+        assert_eq!(enabled, 1, "only a non-emissive, AO-enabled model gets AO");
         // The emissive half alone disables AO whatever the two flags say.
         for global in [false, true] {
             for model in [false, true] {

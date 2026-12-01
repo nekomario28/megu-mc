@@ -364,6 +364,15 @@ fn input_name_series(code: i32) -> Option<(String, String)> {
 /// hand-edited or lowercase settings value normalizes back to the same name.
 fn input_name_from_series_name(raw: &str) -> Option<String> {
     let lower = raw.to_ascii_lowercase();
+    if lower.len() == 1 {
+        let ch = lower.as_bytes()[0];
+        if ch.is_ascii_alphabetic() {
+            return Some(format!("Key{}", (ch as char).to_ascii_uppercase()));
+        }
+        if ch.is_ascii_digit() {
+            return Some(format!("Digit{}", ch as char));
+        }
+    }
     if let Some(rest) = lower.strip_prefix("key") {
         if rest.len() == 1 && rest.chars().all(|c| c.is_ascii_alphabetic()) {
             return Some(format!("Key{}", rest.to_ascii_uppercase()));

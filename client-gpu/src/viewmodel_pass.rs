@@ -2237,7 +2237,11 @@ pub fn stage_builtin_entity_held_item(
     // canonical right-hand item placement and mirrors X once below for the
     // left arm (`hand_draws_left_arm`), matching vanilla's two reflections.
     let left_arm = hand_draws_left_arm(vm, offhand);
-    let transform = viewmodel_transform_chain_with(vm, ArmModel::Wide, left_arm, model).compose();
+    let mut transform =
+        viewmodel_transform_chain_with(vm, ArmModel::Wide, left_arm, model).compose();
+    if left_arm {
+        transform = transform.mirrored_x();
+    }
     let color = held_color(vm);
     let mut writer = GeometryWriter {
         vertices,

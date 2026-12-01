@@ -2322,7 +2322,8 @@ mod tests {
         assert!(!props.fill_vanilla_defaults());
         let text = props.doc().render();
         for &(key, default) in NEWLY_READ_KEYS {
-            let line = format!("{key}={default}");
+            let escaped = default.replace(':', "\\:");
+            let line = format!("{key}={escaped}");
             assert!(
                 text.lines().any(|l| l == line),
                 "{line} missing from\n{text}"
@@ -2485,7 +2486,7 @@ mod tests {
             "max-world-size=1000",
             "entity-broadcast-range-percentage=250",
             "region-file-compression=none",
-            "level-type=minecraft:flat",
+            "level-type=minecraft\\:flat",
         ] {
             assert!(text.lines().any(|l| l == line), "{line} missing in\n{text}");
         }

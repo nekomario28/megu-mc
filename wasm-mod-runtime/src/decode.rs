@@ -221,7 +221,17 @@ impl<'a> Reader<'a> {
             shift += 7;
             if b & 0x80 == 0 {
                 if shift > bits {
-                    return malformed("signed LEB128 overflow");
+                    let sign_bit_pos = bits - (shift - 7) - 1;
+                    let sign_bit = (b >> sign_bit_pos) & 1;
+                    let upper = (b & 0x7F) >> sign_bit_pos;
+                    let expected = if sign_bit == 1 {
+                        (1u8 << (7 - sign_bit_pos)) - 1
+                    } else {
+                        0
+                    };
+                    if upper != expected {
+                        return malformed("signed LEB128 overflow");
+                    }
                 }
                 if shift < 64 && b & 0x40 != 0 {
                     result |= -1i64 << shift;

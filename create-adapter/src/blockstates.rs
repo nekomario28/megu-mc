@@ -175,8 +175,11 @@ pub fn create_jar_first_registry(
         .map(|def| (def.id.clone(), Provenance::NameFallback))
         .collect();
     let (_, declared) = merge_blockstates(&mut defs, blockstates, &mut provenance);
-    let registry =
-        BlockRegistry::build_with_aliases(base_state_id, defs, &core_create_block_aliases())?;
+    let aliases: Vec<(String, String)> = core_create_block_aliases()
+        .into_iter()
+        .filter(|(_, canonical)| defs.iter().any(|def| def.id == *canonical))
+        .collect();
+    let registry = BlockRegistry::build_with_aliases(base_state_id, defs, &aliases)?;
     let mut jar_blockstate_blocks = 0usize;
     let mut name_fallback_blocks = 0usize;
     for def in registry.blocks() {

@@ -71,7 +71,7 @@ const ALOAD_0: u8 = 0x2A;
 const ALOAD_1: u8 = 0x2B;
 const ICONST_0: u8 = 0x03;
 const ICONST_1: u8 = 0x04;
-const FCONST_1: u8 = 0x0B;
+const FCONST_1: u8 = 0x0C;
 const FCONST_2: u8 = 0x0D;
 const DUP: u8 = 0x59;
 const FSUB: u8 = 0x66;
@@ -484,7 +484,7 @@ fn damage_hook_class() -> Vec<u8> {
         .pool
         .member(10, DAMAGE_EVENT, "setNewDamage", "(F)V");
     let half = fixture.pool.float(0.5);
-    let mut handler = vec![ALOAD_1];
+    let mut handler = vec![ALOAD_1, ALOAD_1];
     handler.extend_from_slice(&invokevirtual(get_new));
     handler.extend_from_slice(&ldc(half));
     handler.push(FMUL);
@@ -495,7 +495,7 @@ fn damage_hook_class() -> Vec<u8> {
         "onDamage",
         DAMAGE_DESC,
         handler,
-        2,
+        3,
         2,
     );
     fixture.add_method(handler);

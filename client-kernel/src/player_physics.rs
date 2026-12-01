@@ -1364,7 +1364,7 @@ mod creative_flight_tests {
             (1.8f32, 1.62f32)
         );
         // The collision box handed to `collide()` follows the same pose.
-        assert!((outcome.state.aabb().max[1] - outcome.state.pos[1] - 1.8).abs() < 1e-9);
+        assert!((outcome.state.aabb().max[1] - outcome.state.pos[1] - f64::from(1.8f32)).abs() < 1e-9);
     }
 
     /// Without flight the same key is the ordinary crouch.

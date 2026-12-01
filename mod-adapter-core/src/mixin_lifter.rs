@@ -3029,7 +3029,7 @@ fn scan_ai_method(
                                 _ => scan.opaque = true,
                             }
                         } else if name == "add"
-                            && descriptor.ends_with('D')
+                            && descriptor.contains("D)")
                             && owner.contains("AttributeSupplier")
                         {
                             match (scan.last_field.take(), scan.last_double.take()) {

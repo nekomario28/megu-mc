@@ -379,8 +379,26 @@ pub const VANILLA_BEACON_GLOW_ALPHA: u8 = 32;
 pub const QUAD_TRANSLUCENT_OPAQUE_LANE: u8 = 0x1e;
 
 /// Raw five-bit lane value of `tint_index` (`31` = opaque).
+///
+/// Negative tint words (such as the untouched `-1` = `0xFFFF_FFFF`) carry `31`
+/// in bits 25..30 by sign extension; non-negative tint words (material slot
+/// indices `0..N`, `ber_packed_rgb`, mouth-item bit 30) carry `0` there when
+/// untouched. Treating `0` as opaque and `31` as transparent (`0`) on
+/// non-negative words keeps every untouched producer opaque while preserving
+/// the exact lane encoding (`4` for vanilla's `32/255` beacon glow).
 pub const fn quad_alpha_lane(tint_index: i32) -> u8 {
-    (((tint_index as u32) >> QUAD_ALPHA_SHIFT) & QUAD_ALPHA_LANE_MAX as u32) as u8
+    let raw = (((tint_index as u32) >> QUAD_ALPHA_SHIFT) & QUAD_ALPHA_LANE_MAX as u32) as u8;
+    if tint_index >= 0 {
+        if raw == 0 {
+            QUAD_ALPHA_LANE_MAX
+        } else if raw == QUAD_ALPHA_LANE_MAX {
+            0
+        } else {
+            raw
+        }
+    } else {
+        raw
+    }
 }
 
 /// Per-quad opacity of `tint_index` as a `0..=255` byte, `255` when the lane is
@@ -406,22 +424,35 @@ pub const fn quad_alpha_byte(tint_index: i32) -> u8 {
     }
 }
 
-/// `tint_index` with its alpha lane set to `alpha` (`255` clears the lane).
+/// `tint_index` with its alpha lane set to `alpha` (`255` restores the unset
+/// opaque lane: `0` for non-negative words, `31` for negative words).
 ///
 /// Rounding is to nearest, so `with_quad_alpha(word, 32)` stores lane `4` and
 /// [`quad_alpha_byte`] reads `32` back.
 pub const fn with_quad_alpha(tint_index: i32, alpha: u8) -> i32 {
     let cleared = (tint_index as u32) & !QUAD_ALPHA_LANE_MASK;
-    if alpha >= 255 {
-        return cleared as i32;
-    }
-    let raw = (alpha as u32 * QUAD_ALPHA_LANE_MAX as u32 + 127) / 255;
-    let lane = if raw < QUAD_ALPHA_LANE_MAX as u32 {
-        raw
-    } else {
+    let lane = if alpha >= 255 {
         QUAD_ALPHA_LANE_MAX as u32
+    } else {
+        let raw = (alpha as u32 * QUAD_ALPHA_LANE_MAX as u32 + 127) / 255;
+        if raw < QUAD_ALPHA_LANE_MAX as u32 {
+            raw
+        } else {
+            QUAD_ALPHA_LANE_MAX as u32
+        }
     };
-    (cleared | (lane << QUAD_ALPHA_SHIFT)) as i32
+    let stored = if tint_index >= 0 {
+        if lane == QUAD_ALPHA_LANE_MAX as u32 {
+            0
+        } else if lane == 0 {
+            QUAD_ALPHA_LANE_MAX as u32
+        } else {
+            lane
+        }
+    } else {
+        lane
+    };
+    (cleared | (stored << QUAD_ALPHA_SHIFT)) as i32
 }
 
 /// `true` when the quad is authored translucent (alpha lane below opaque).

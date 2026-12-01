@@ -667,7 +667,10 @@ pub fn kinetic_from_properties(properties: &[PropertyDef]) -> Option<KineticFact
         KineticRole::Generate
     } else if stress_impact.is_some() {
         KineticRole::Consume
-    } else if axis.is_some() {
+    } else if properties
+        .iter()
+        .any(|p| p.name.eq_ignore_ascii_case("axis") || p.name.eq_ignore_ascii_case("rpm"))
+    {
         KineticRole::Transmit
     } else {
         return None;

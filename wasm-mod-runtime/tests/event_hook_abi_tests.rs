@@ -293,6 +293,7 @@ fn kv_then_forever_mod() -> Vec<u8> {
             &call(0), // host_kv_set
             DROP,
             FOREVER,
+            &[0x00], // unreachable — satisfies i32 result validation
             END,
         ]),
     );

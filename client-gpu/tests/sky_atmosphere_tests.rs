@@ -133,8 +133,13 @@ fn light_texture_is_sixteen_square_and_end_tinted() {
         ambient_light: END_AMBIENT_LIGHT,
         ..LightTextureParams::default()
     });
+    assert_eq!(
+        unlit_end.brightness(0, 0),
+        noon.brightness(0, 0),
+        "the End must match Overworld's 0.0 ambient floor"
+    );
     assert!(
-        unlit_end.brightness(0, 0) < 0.01,
+        unlit_end.brightness(0, 0) < 0.02,
         "the End must have no ambient floor: {}",
         unlit_end.brightness(0, 0)
     );

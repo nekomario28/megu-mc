@@ -207,7 +207,7 @@ fn catalog_covers_every_setting_and_tab() {
     let idx = index();
     assert_eq!(
         idx.entries().len(),
-        67,
+        71,
         "one search entry per SettingKey variant"
     );
     for key in [

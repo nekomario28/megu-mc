@@ -526,7 +526,7 @@ fn hud_pass_paints_the_182_by_5_xp_bar_and_green_level() {
     let level = texts_at(&list, level_y);
     let number = level
         .iter()
-        .find(|(text, ..)| text == "42")
+        .find(|(text, _, color, _)| text == "42" && *color == green)
         .unwrap_or_else(|| panic!("green level text missing at h - 35: {level:?}"));
     assert_eq!(number.2, green, "the level number is the green pass");
     assert_eq!(number.1 + text_width_px("42", number.3) / 2, 320);

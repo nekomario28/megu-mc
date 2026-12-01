@@ -159,7 +159,7 @@ fn the_two_lanes_use_vanilla_additive_blend_states() {
     let glint = EntityOverlayLane::ArmorGlint.pipeline_state();
     assert_eq!(glint.blend, ARMOR_GLINT_BLEND);
     assert!(!glint.depth_write, "COLOR_WRITE never writes depth");
-    assert_eq!(glint.depth_compare, wgpu::CompareFunction::LessEqual);
+    assert_eq!(glint.depth_compare, wgpu::CompareFunction::Equal);
     assert_eq!(glint.cull, None, "the base entity stream is double-sided");
 
     let emissive = EntityOverlayLane::Emissive.pipeline_state();
@@ -706,7 +706,11 @@ impl Probe {
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &depth,
                     depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
+                        // Simulate the base armor pass having already written
+                        // depth 0.0 (matching `ndc_quad`'s `z = 0.0`) so both
+                        // `ArmorGlint` (`Equal`) and `Emissive` (`LessEqual`)
+                        // test against the surface they decorate.
+                        load: wgpu::LoadOp::Clear(0.0),
                         store: wgpu::StoreOp::Discard,
                     }),
                     stencil_ops: None,

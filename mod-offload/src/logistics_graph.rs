@@ -898,11 +898,11 @@ impl LogisticsGraph {
         }
         // The endpoint could not take the whole package: reroute the remainder to
         // another matching endpoint with free capacity, otherwise hold it here.
-        report.blocked_packages += usize::from(accepted == 0);
-        self.reroute_remainder(package_id, location);
+        let rerouted = self.reroute_remainder(package_id, location);
+        report.blocked_packages += usize::from(accepted == 0 || !rerouted);
     }
 
-    fn reroute_remainder(&mut self, package_id: PackageId, current: LogisticsNodeId) {
+    fn reroute_remainder(&mut self, package_id: PackageId, current: LogisticsNodeId) -> bool {
         let (key, tags, component_keys, pattern, returning, origin) =
             match self.packages.get(&package_id) {
                 Some(package) => (
@@ -913,7 +913,7 @@ impl LogisticsGraph {
                     package.returning,
                     package.origin,
                 ),
-                None => return,
+                None => return false,
             };
         let path = if returning {
             self.path_between(current, origin)
@@ -930,12 +930,13 @@ impl LogisticsGraph {
             .map(|(_, path, _)| path)
         };
         let Some(path) = path else {
-            return;
+            return false;
         };
         if let Some(package) = self.packages.get_mut(&package_id) {
             package.remaining_path = path;
             package.dwell_ticks = 0;
         }
+        true
     }
 
     fn begin_return(&mut self, package_id: PackageId) {

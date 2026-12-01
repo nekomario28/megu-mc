@@ -3826,8 +3826,8 @@ mod tests {
         assert_eq!(frames.len(), 2, "one frame per changed dimension");
 
         let expected = [
-            ("minecraft:the_nether", 1, 2, 2),
             ("minecraft:overworld", 7, -9, 1),
+            ("minecraft:the_nether", 1, 2, 2),
         ];
         for (frame, (dimension, cx, cz, revision)) in frames.iter().zip(expected) {
             assert_eq!(frame.dimension, dimension);

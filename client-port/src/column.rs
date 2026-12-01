@@ -176,6 +176,7 @@ fn load_column_shell(
     scratch: &mut MesherScratch,
 ) {
     let (miss_occ, miss_light, miss_fluid) = missing_encoded(sections[index].view.missing);
+    scratch.occ_missing = miss_occ;
 
     let down_section = index.checked_sub(1).map(|i| &sections[i]);
     let up_section = sections.get(index + 1);

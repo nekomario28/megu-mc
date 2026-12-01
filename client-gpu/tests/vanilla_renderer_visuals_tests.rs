@@ -28,7 +28,7 @@ fn selection_outline_follows_the_targeting_shape() {
         }],
     );
     assert_eq!(slab.len(), 12);
-    assert!(slab.iter().all(|line| line.rgba == [0, 0, 0, 115]));
+    assert!(slab.iter().all(|line| line.rgba == [0, 0, 0, 102]));
     assert!(slab.iter().any(|line| line.start[0] == 2.0));
     assert!(slab.iter().any(|line| line.end[1] == 3.5));
 

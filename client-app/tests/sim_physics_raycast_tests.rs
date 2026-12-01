@@ -229,8 +229,13 @@ fn picks_stone_face_and_cursor_with_dda_and_enforces_reach() {
         .expect("stone is within reach");
     assert_eq!(hit.block_pos, [5, 2, 9]);
     assert_eq!(hit.face, BlockHitFace::North);
-    assert_eq!(hit.hit_pos, [5.5, 2.62, 9.0]);
-    assert_eq!(hit.cursor_in_block, [0.5, 0.62, 0.0]);
+    let eye_y = 1.0 + f64::from(1.62f32);
+    assert_eq!(hit.hit_pos[0], 5.5);
+    assert!((hit.hit_pos[1] - eye_y).abs() < 1e-9);
+    assert_eq!(hit.hit_pos[2], 9.0);
+    assert_eq!(hit.cursor_in_block[0], 0.5);
+    assert!((hit.cursor_in_block[1] - (eye_y - 2.0) as f32).abs() < 1e-6);
+    assert_eq!(hit.cursor_in_block[2], 0.0);
     assert!((hit.distance - 3.5).abs() < 1e-9);
     assert!(!hit.inside);
 
