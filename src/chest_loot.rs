@@ -3256,7 +3256,6 @@ fn apply_modifier_document(
 /// Apply one `data/<ns>/item_modifier/*.json` body to `item`. Returns `false`
 /// when the body is not JSON at all, so `/item modify` can refuse the id
 /// instead of silently leaving the stack untouched.
-#[cfg_attr(not(test), allow(dead_code))] // /item modify's follow-up entry point
 pub(crate) fn apply_item_modifier_json(
     body: &str,
     item: &mut LootItem,
@@ -3275,7 +3274,6 @@ pub(crate) fn apply_item_modifier_json(
 /// which is the one case `/item modify` reports as an unknown modifier; a
 /// modifier that exists but does not parse applies nothing and answers
 /// `Some(false)`.
-#[cfg_attr(not(test), allow(dead_code))] // /item modify's follow-up entry point
 pub(crate) fn apply_item_modifier(
     id: &str,
     item: &mut LootItem,

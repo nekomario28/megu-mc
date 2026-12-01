@@ -1,10 +1,9 @@
 {
   "counts": {
-    "client-app/src/kinetic_sync.rs": 2,
-    "src/block_registry.rs": 10
+    "client-app/src/kinetic_sync.rs": 2
   },
   "namespace_traps": {
-    "src/menus_and_items.rs": 2,
+    "src/menus_and_items.rs": 1,
     "src/play_protocol.rs": 1
   },
   "vanilla_registry_tables": {
@@ -12,7 +11,6 @@
     "client-app/src/world.rs": 2,
     "client-gpu/src/entity_appearance.rs": 1,
     "client-gpu/src/live_session.rs": 7,
-    "client-gpu/src/vanilla_atlas_extras.rs": 1,
     "client-gpu/src/vanilla_jar.rs": 2,
     "client-port/src/entity_rig.rs": 1,
     "client-port/src/mesher.rs": 1,
@@ -24,19 +22,18 @@
     "src/block_registry.rs": 6,
     "src/commands_core.rs": 2,
     "src/commands_execute.rs": 1,
-    "src/datapack.rs": 1,
     "src/feature.rs": 2,
     "src/generation_providers.rs": 1,
     "src/jigsaw_structures.rs": 1,
     "src/landing.rs": 1,
     "src/main.rs": 10,
-    "src/menus_and_items.rs": 6,
-    "src/mob_ai.rs": 2,
+    "src/menus_and_items.rs": 4,
+    "src/mob_ai.rs": 1,
     "src/mob_behaviors.rs": 1,
     "src/mod_offload_bridge.rs": 1,
     "src/play_protocol.rs": 1,
     "src/play_protocol_combat.rs": 1,
-    "src/player_mechanisms.rs": 2,
+    "src/player_mechanisms.rs": 1,
     "src/structure_template.rs": 2,
     "src/teams_and_commands.rs": 1,
     "src/template_structures.rs": 3,
@@ -45,20 +42,15 @@
     "src/worldgen.rs": 2
   },
   "vanilla_tables": {
-    "client-app/src/zsh_command_bar.rs": 2,
     "client-gpu/src/entity_appearance.rs": 1,
-    "client-gpu/src/vanilla_atlas_extras.rs": 1,
     "src/combat_and_health.rs": 2,
     "src/commands_core.rs": 1,
-    "src/effects.rs": 1,
     "src/mob_behaviors.rs": 1,
     "src/save_v2.rs": 1,
     "src/teams_and_commands.rs": 1,
-    "src/villager_raid.rs": 1,
-    "src/workstations_and_mounts.rs": 1
+    "src/villager_raid.rs": 1
   },
   "vanilla_texture_path_tables": {
-    "client-gpu/src/vanilla_jar.rs": 17,
-    "client-gpu/src/vanilla_world_assets.rs": 1
+    "client-gpu/src/vanilla_jar.rs": 2
   }
 }

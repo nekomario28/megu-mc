@@ -465,7 +465,10 @@ fn biome_in_tag(biome: Option<&str>, tag: &str) -> bool {
     let Some(biome) = biome else {
         return false;
     };
-    datapack_tag_contains("worldgen/biome", tag, biome)
+    let tag = dp_norm_id(tag);
+    let biome = dp_norm_id(biome);
+    datapack_tag_contains("worldgen/biome", &tag, &biome)
+        || datapack_tag_contains("biome", &tag, &biome)
 }
 
 /// The `entity_types` section of `assets/vanilla_world_facts_1211.json`: one

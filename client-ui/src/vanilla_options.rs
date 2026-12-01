@@ -1379,7 +1379,7 @@ mod tests {
         assert!(o.model_parts.iter().all(|p| *p));
         assert!(o.main_hand_right);
         assert!(o.realms_notifications);
-        assert!(!o.allow_server_listing);
+        assert!(o.allow_server_listing);
         assert_eq!(o.chat_visibility, CHAT_VISIBILITY_SHOWN);
         assert_eq!(o.chat_opacity, 1.0);
         assert_eq!(o.text_background_opacity, 0.5);

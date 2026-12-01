@@ -7758,7 +7758,7 @@ impl ChatSession {
         self.history_pos = None;
     }
 
-    /// Caret left/right/home/end — movement changes the token under the
+    /// Caret left, right, Home, End — movement changes the token under the
     /// caret, so candidates go stale (vanilla `updateCommandInfo` runs on
     /// caret moves too); the Tab cycle itself is also invalidated.
     pub fn move_left(&mut self) {
