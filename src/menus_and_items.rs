@@ -1113,18 +1113,16 @@ fn spawn_drop_pkt(d: &Drop) -> Vec<u8> {
     p
 }
 fn drop_meta_pkt(d: &Drop) -> Vec<u8> {
+    // The slot body is the production `ItemStack.STREAM_CODEC` body, the same
+    // one every other emitter writes. The hand-rolled copy this replaced
+    // counted the `SLOT_REMOVED_COMPONENTS` marker as an added component and
+    // emitted its `-1` id as a real type id, so the client's `SetEntityData`
+    // decode failed for any drop whose patch removed a default component.
     let mut p = Vec::new();
     write_varint(&mut p, d.eid as i64);
     p.push(8); // metadata key 8 = item
     write_varint(&mut p, 7); // type 7 = item_stack
-    write_varint(&mut p, d.cnt as i64); // slot: count
-    write_varint(&mut p, d.item); // item id
-    write_varint(&mut p, d.comps.len() as i64);
-    write_varint(&mut p, 0);
-    for (ty, data) in &d.comps {
-        write_varint(&mut p, *ty);
-        p.extend_from_slice(data);
-    }
+    p.extend_from_slice(&slot_wire_parts(d.item, d.cnt, &d.comps));
     p.push(0xff);
     p
 }
@@ -4185,6 +4183,30 @@ fn dispense_shears(dim: DimId, pos: BlockPos) -> bool {
     worked
 }
 
+/// `BlockEntity.applyComponentsFromItemStack`'s container half: write the
+/// stack's `minecraft:container` contents into the position-keyed block
+/// container store that stands in for the placed block entity. `container_slots`
+/// decodes the component positionally, so the enumerate index *is* the slot the
+/// item held — never a dense renumbering.
+///
+/// The dispenser leg (`dispense_shulker_box`) and player placement both call
+/// this, so a hand-placed box and a dispensed one restore identically.
+fn place_item_container_contents(dim: DimId, pos: BlockPos, stack: &Stack, slots: i16) -> bool {
+    let Some(contents) = container_slots(stack) else {
+        return false;
+    };
+    let key = ContainerKey::Block((dim, pos.0, pos.1, pos.2));
+    let mut ch = chests().lock().unwrap_or_else(|e| e.into_inner());
+    let map = ch.entry(key).or_default();
+    map.clear();
+    for (slot, entry) in contents.into_iter().take(slots.max(0) as usize).enumerate() {
+        if entry.1 > 0 {
+            map.insert(slot as i16, entry);
+        }
+    }
+    true
+}
+
 /// `ShulkerBoxDispenseItemBehavior` (`lb`): `BlockItem.place` in the front
 /// cell. The `minecraft:container` component becomes the placed block
 /// entity's contents verbatim.
@@ -4199,17 +4221,7 @@ fn dispense_shulker_box(dim: DimId, pos: BlockPos, item_name: &str, stack: &Stac
     };
     set_block_dim(dim, pos.0, pos.1, pos.2, state);
     note_block_update_dim(dim, pos.0, pos.1, pos.2, state);
-    let key = ContainerKey::Block((dim, pos.0, pos.1, pos.2));
-    if let Some(contents) = container_slots(stack) {
-        let mut ch = chests().lock().unwrap_or_else(|e| e.into_inner());
-        let map = ch.entry(key).or_default();
-        map.clear();
-        for (slot, entry) in contents.into_iter().take(27).enumerate() {
-            if entry.1 > 0 {
-                map.insert(slot as i16, entry);
-            }
-        }
-    }
+    place_item_container_contents(dim, pos, stack, SHULKER_BOX_SLOTS);
     // A placed shulker box `hasAnalogOutputSignal`: the placement's
     // `Level.setBlock` and the contents write both wake output-signal
     // neighbours. No guard is held here.
@@ -5788,22 +5800,20 @@ fn loot_container_payload(
         return Ok(encode_stack_list(&[]));
     }
     slots.sort_by_key(|(slot, _)| *slot);
-    // `ItemContainerContents` is a positional `list(256)` of optional stacks in
-    // `ItemStack.OPTIONAL_STREAM_CODEC` order: slot N lives at index N, so an
-    // item in slot 3 must encode indices 0..=3 with 0..=2 empty, not be
-    // renumbered to index 0 (the component would read back in slot 0).
-    let last_slot = slots.iter().map(|(slot, _)| *slot).max().unwrap_or(-1);
-    if !(0..=255).contains(&last_slot) {
+    // `ItemContainerContents` is positional: see [`container_contents_payload`].
+    // Both bounds are checked, because a negative slot would otherwise index
+    // past the padded list instead of being refused.
+    if slots
+        .iter()
+        .any(|(slot, _)| !(0..=255).contains(slot))
+    {
         return Err(loot_malformed(
             component,
             "container slot must be an integer 0..=255",
         ));
     }
-    let mut stacks = vec![Stack::default(); last_slot as usize + 1];
-    for (slot, stack) in slots {
-        stacks[slot as usize] = stack;
-    }
-    Ok(encode_stack_list(&stacks))
+    let last_slot = slots.iter().map(|(slot, _)| *slot).max().unwrap_or(-1);
+    Ok(container_contents_payload(&slots, last_slot))
 }
 
 /// Trim registry entry order as the Configuration stream announces it:
@@ -12078,13 +12088,21 @@ fn item_to_state(item: i64) -> Option<u32> {
 }
 
 fn slot_wire(s: &Stack) -> Vec<u8> {
+    slot_wire_parts(s.0, s.1, &s.2)
+}
+
+/// [`slot_wire`] for a stack held as loose fields. The drop pool keeps
+/// `(item, count, comps)` across three `Drop` fields, and metadata/window
+/// emitters that re-derive the encoding by hand drift from the codec, so the
+/// one body builder lives here and every emitter calls into it.
+fn slot_wire_parts(item: i64, count: u8, comps: &Comps) -> Vec<u8> {
     let mut p = Vec::new();
-    write_varint(&mut p, s.1 as i64);
-    if s.1 > 0 {
-        write_varint(&mut p, s.0);
+    write_varint(&mut p, count as i64);
+    if count > 0 {
+        write_varint(&mut p, item);
         // Removed default components have no payload in the protocol. Preserve
         // them as an internal, negative-id entry without changing Stack's API.
-        let removed = comp_get(&s.2, SLOT_REMOVED_COMPONENTS).unwrap_or_default();
+        let removed = comp_get(comps, SLOT_REMOVED_COMPONENTS).unwrap_or_default();
         let mut ids = removed;
         let mut removed_count = 0;
         while !ids.is_empty() {
@@ -12093,9 +12111,9 @@ fn slot_wire(s: &Stack) -> Vec<u8> {
             }
             removed_count += 1;
         }
-        write_varint(&mut p, s.2.iter().filter(|(ty, _)| *ty >= 0).count() as i64);
+        write_varint(&mut p, comps.iter().filter(|(ty, _)| *ty >= 0).count() as i64);
         write_varint(&mut p, removed_count);
-        for (ty, data) in &s.2 {
+        for (ty, data) in comps {
             if *ty >= 0 {
                 write_varint(&mut p, *ty);
                 p.extend_from_slice(data);
@@ -19598,6 +19616,71 @@ mod w2_live_wire_tests {
         remove_world_block_entity(DimId::Overworld, pos);
         assert_eq!(live_comparator_signal_at(DimId::Overworld, x, y, z), None);
     }
+
+    /// The drop metadata packet must carry the *production* slot body. The
+    /// hand-rolled encoder this replaced counted the internal
+    /// `SLOT_REMOVED_COMPONENTS` marker as an added component and wrote its
+    /// `-1` id as a component type id, so `SetEntityData` failed to decode for
+    /// any drop whose patch removed a default component.
+    #[test]
+    fn w2_drop_metadata_removed_components_encode_without_a_negative_type_id() {
+        fn varint_bytes(n: i64) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            write_varint(&mut bytes, n);
+            bytes
+        }
+        let _guard = world_guard();
+        // Two removed ids (3 and 12) behind a marker, plus one real component.
+        let removed = [varint_bytes(3), varint_bytes(12)].concat();
+        let comps: Comps = vec![(16, vec![1u8]), (SLOT_REMOVED_COMPONENTS, removed)];
+        let drop = Drop {
+            eid: 9901,
+            x: 0.5,
+            y: 64.0,
+            z: 0.5,
+            item: 42,
+            cnt: 3,
+            comps: comps.clone(),
+            age: 0,
+            target: None,
+            thrower: None,
+        };
+        let pkt = drop_meta_pkt(&drop);
+        // Framing: entity id, metadata key 8, type 7, slot body, terminator.
+        let mut p = 0;
+        assert_eq!(slot_read_varint(&pkt, &mut p), Some(9901));
+        assert_eq!(pkt.get(p), Some(&8));
+        p += 1;
+        assert_eq!(slot_read_varint(&pkt, &mut p), Some(7));
+        let body_end = pkt.len() - 1;
+        assert_eq!(pkt[body_end], 0xff, "metadata terminator");
+        assert_eq!(
+            &pkt[p..body_end],
+            slot_wire(&(42, 3, comps)).as_slice(),
+            "the drop body is the slot codec, byte for byte"
+        );
+        // The counts are the codec's: one added component, two removed ids.
+        let mut q = p;
+        assert_eq!(slot_read_varint(&pkt, &mut q), Some(3), "count");
+        assert_eq!(slot_read_varint(&pkt, &mut q), Some(42), "item id");
+        assert_eq!(slot_read_varint(&pkt, &mut q), Some(1), "added components");
+        assert_eq!(slot_read_varint(&pkt, &mut q), Some(2), "removed components");
+        // And the body is a stack the production reader accepts, with the
+        // removed list intact and no negative id on the wire.
+        let mut r = 0;
+        let decoded = slot_read_stack(&pkt[p..body_end], &mut r, 0).expect("slot body decodes");
+        assert_eq!(r, body_end - p, "the body is exactly one stack");
+        assert_eq!((decoded.0, decoded.1), (42, 3));
+        // The decoded patch carries the marker again because the wire's removed
+        // list is legitimate codec content; what must not appear on the wire is
+        // a negative id in the *added* section, which the added/removed counts
+        // above and the byte-for-byte `slot_wire` equality already pin.
+        let expected_removed = [varint_bytes(3), varint_bytes(12)].concat();
+        assert_eq!(
+            comp_get(&decoded.2, SLOT_REMOVED_COMPONENTS),
+            Some(expected_removed.as_slice())
+        );
+    }
 }
 
 #[cfg(test)]
@@ -21697,6 +21780,24 @@ fn encode_stack_list(stacks: &[Stack]) -> Vec<u8> {
         data.extend_from_slice(&slot_wire(st));
     }
     data
+}
+
+/// `ItemContainerContents` payload from `(slot, stack)` pairs: a positional
+/// `list(256)` of optional stacks in `ItemStack.OPTIONAL_STREAM_CODEC` order,
+/// so slot N lives at index N and an item in slot 3 encodes indices 0..=3 with
+/// 0..=2 empty. Trailing empties are trimmed, which reads back identically.
+///
+/// Both producers of the component (the loot materializer and the shulker-box
+/// break) share this, because a sparse encoding renders in slot 0..n on the
+/// client and shifts every later item down on break → place.
+fn container_contents_payload(occupied: &[(i64, Stack)], last_slot: i64) -> Vec<u8> {
+    let mut stacks = vec![Stack::default(); usize::try_from(last_slot + 1).unwrap_or(0)];
+    for (slot, st) in occupied {
+        if let Some(sink) = usize::try_from(*slot).ok().and_then(|i| stacks.get_mut(i)) {
+            *sink = st.clone();
+        }
+    }
+    encode_stack_list(&stacks)
 }
 
 /// `minecraft:bundle_contents` weight: vanilla `BundleItem.getWeight` is

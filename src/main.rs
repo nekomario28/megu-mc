@@ -13501,19 +13501,25 @@ fn shulker_box_item_id(st: u32) -> Option<i64> {
     name_to_item(&name)
 }
 
-/// Encode a shulker box's `minecraft:container` component the way this crate's
-/// `container_slots`/`decode_stack_list` pair reads it: `encode_stack_list`
-/// over the occupied stacks in slot order (the same shape the crafting and
-/// roundtrip tests produce).
+/// Slots in a shulker box's `ItemContainerContents` (`ShulkerBoxBlockEntity`
+/// `CONTAINER_SIZE`).
+const SHULKER_BOX_SLOTS: i16 = 27;
+
+/// Encode a shulker box's `minecraft:container` component. The payload is the
+/// positional `ItemContainerContents` list ([`container_contents_payload`]),
+/// so a box holding only slot 9 encodes indices 0..=9 with 0..=8 empty — the
+/// shape `container_slots`/`decode_stack_list` read back and the same one
+/// `loot_container_payload` writes. Slot indices outside the box's 27 cannot
+/// exist in the placed block entity and are dropped.
 fn shulker_container_component(slots: &HashMap<i16, Stack>) -> Vec<u8> {
-    let mut occupied: Vec<(&i16, &Stack)> = slots.iter().collect();
+    let mut occupied: Vec<(i64, Stack)> = slots
+        .iter()
+        .filter(|(slot, _)| (0..SHULKER_BOX_SLOTS).contains(*slot))
+        .map(|(slot, st)| (i64::from(*slot), st.clone()))
+        .collect();
     occupied.sort_by_key(|(slot, _)| *slot);
-    encode_stack_list(
-        &occupied
-            .into_iter()
-            .map(|(_, st)| st.clone())
-            .collect::<Vec<_>>(),
-    )
+    let last_slot = occupied.last().map_or(-1, |(slot, _)| *slot);
+    container_contents_payload(&occupied, last_slot)
 }
 
 /// Retire every per-position block-entity record owned by the block at
@@ -16362,6 +16368,83 @@ fn placement_intersects_entity(
     false
 }
 
+/// `minecraft:bees` → the `BeehiveBlockEntity.Occupant` list a placed hive
+/// starts with. `beehive_bees` is the reader the break side's
+/// `beehive_bees_component` writes against. The payload carries the occupant's
+/// entity NBT plus its two occupation ints; `has_nectar` is not on the wire, and
+/// `try_enter_hive` derives the same fact from the 2400-tick occupation time, so
+/// the restore derives it the same way.
+fn hive_occupants_from_item(stack: &Stack) -> Vec<BeeOccupant> {
+    let mut occupants = Vec::new();
+    for (tag, ticks_in_hive, min_ticks) in beehive_bees(stack) {
+        if occupants.len() >= BEEHIVE_MAX_OCCUPANTS {
+            break;
+        }
+        let Some(entity_id) = block_entity_str_field(&tag, "id") else {
+            continue;
+        };
+        occupants.push(BeeOccupant {
+            entity_id,
+            ticks_in_hive: u32::try_from(ticks_in_hive).unwrap_or(0),
+            min_occupation_ticks: u32::try_from(min_ticks).unwrap_or(0),
+            has_nectar: min_ticks >= i64::from(BEEHIVE_NECTAR_OCCUPATION_TICKS),
+        });
+    }
+    occupants
+}
+
+/// `minecraft:bees` onto the placed beehive/bee nest. Vanilla's
+/// `BeehiveBlockEntity.loadWithComponents` installs the occupants of a
+/// silk-touched hive; the live hive record is the same struct the tick and the
+/// comparator read.
+fn place_hive_occupants(dim: DimId, pos: BlockPos, state: u32, stack: &Stack) -> bool {
+    let occupants = hive_occupants_from_item(stack);
+    if occupants.is_empty() {
+        return false;
+    }
+    // `honey_level` lives on the blockstate, so the entity mirrors the state the
+    // placement just wrote instead of a default of its own.
+    let honey_level = breg()
+        .and_then(|reg| reg.get_prop(state, "honey_level"))
+        .and_then(|level| level.parse::<u8>().ok())
+        .unwrap_or(0)
+        .min(5);
+    lock_world_block_entities().insert(
+        (dim, pos.0, pos.1, pos.2),
+        VanillaBlockEntity::Beehive(BeehiveState {
+            occupants,
+            honey_level,
+        }),
+    );
+    true
+}
+
+/// `BlockEntity.applyComponentsFromItemStack` on the placement leg. Vanilla
+/// `BlockItem.place` hands the freshly written cell the item's block-entity
+/// components; without this step the pick-up leg (`shulker_container_component`,
+/// `beehive_bees_component`) and the wire leg both work while the placed block
+/// silently starts empty.
+fn apply_placed_block_entity_components(dim: DimId, pos: BlockPos, state: u32, stack: &Stack) {
+    let Some(reg) = breg() else { return };
+    // Only a block whose contents this server keeps in the position-keyed store
+    // takes `minecraft:container`; on anything else the write would be dead data
+    // that a later break spilt as a phantom. `container_kind` is the same
+    // predicate the window-open path uses.
+    if container_kind(state).is_some() {
+        place_item_container_contents(dim, pos, stack, SHULKER_BOX_SLOTS);
+    }
+    if beehive_block(reg, state) {
+        place_hive_occupants(dim, pos, state, stack);
+    }
+    if let Some(tag) = item_block_entity_data(stack) {
+        // `restore_live_block_entity` re-reads the block and refuses a payload
+        // whose `id` does not name that block's entity — vanilla's
+        // `BlockEntity.loadWithComponents` type check, and the same write path
+        // `/data merge block` uses.
+        restore_live_block_entity((dim, pos.0, pos.1, pos.2), &tag);
+    }
+}
+
 fn try_live_block_placement(
     c: &Client,
     (dim, x, y, z): DimBlockPos,
@@ -16484,6 +16567,15 @@ fn try_live_block_placement(
         return true;
     }
     let __pt = prof.then(Instant::now);
+    // The components that ride the placed cell are the ones on the stack the
+    // player actually holds; the packet's item id only names the block. Read
+    // before `ac_consume_placed_item` shrinks the stack.
+    let placed_stack = {
+        let inv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
+        inv.get(&(36 + held))
+            .filter(|stack| stack.0 == item && stack.1 > 0)
+            .cloned()
+    };
     with_save_guard(|| {
         if let Some(t) = __pt {
             eprintln!(
@@ -16500,6 +16592,17 @@ fn try_live_block_placement(
             }
         }
         if wrote {
+            // `BlockItem.place` → `BlockEntity.applyComponentsFromItemStack`:
+            // the placed cell's block entity starts from the item's components,
+            // right after the `setBlock` write.
+            if let Some(stack) = &placed_stack {
+                apply_placed_block_entity_components(
+                    dim,
+                    (tx, ty, tz),
+                    block_at_dim(dim, tx, ty, tz),
+                    stack,
+                );
+            }
             // Neighbor updateShape for the rail family: vanilla's RailState
             // cascades the shape recompute across connected cells.
             for (dx, dy, dz) in [
@@ -32486,6 +32589,11 @@ mod p0_vanilla_parity_tests {
 
     #[test]
     fn shulker_container_component_roundtrips_stack_list() {
+        // Touches process-global server state; serialized on the world guard.
+        let _guard = crate::world_guard();
+        if breg().is_none() {
+            return;
+        }
         let apple = name_to_item("apple").expect("apple item");
         let slots = HashMap::from([
             (9i16, occupied_stack(apple, 5)),
@@ -32493,10 +32601,21 @@ mod p0_vanilla_parity_tests {
         ]);
         let bytes = shulker_container_component(&slots);
         let decoded = decode_stack_list(&bytes, 256).expect("container payload");
-        assert_eq!(decoded.len(), 2);
-        // `encode_stack_list` preserves the sorted occupied order: slot 0 then 9.
+        // `ItemContainerContents` is positional: slot N is index N, so the box's
+        // two occupied slots leave eight empty entries between them. Encoding
+        // only the occupied stacks (`count = 2`) renumbered slot 9 to index 1,
+        // which is what the old assertion below this pinned and what a
+        // break → place moved into slot 1.
+        assert_eq!(decoded.len(), 10, "indices 0..=9, trailing empties trimmed");
         assert_eq!(decoded[0], occupied_stack(apple, 2));
-        assert_eq!(decoded[1], occupied_stack(apple, 5));
+        for (index, stack) in decoded.iter().enumerate().skip(1).take(8) {
+            assert_eq!(
+                (stack.0, stack.1),
+                (0, 0),
+                "slot {index} must stay empty, not absorb the next item"
+            );
+        }
+        assert_eq!(decoded[9], occupied_stack(apple, 5), "slot 9 stays slot 9");
     }
 
     #[test]
@@ -32918,5 +33037,290 @@ mod stage12_lane1_wire_tests {
         }
         assert_eq!(gamerule_default_value("randomTickSpeed"), Some(3));
         assert_eq!(gamerule_default_value("keepInventory"), Some(0));
+    }
+}
+
+/// The return leg of the item-component path: a placed item's block-entity
+/// components must become the placed block entity. These tests drive the
+/// production `try_live_block_placement` entry point, not the helpers, so a
+/// placement path that writes blockstates only cannot pass them.
+#[cfg(test)]
+mod placed_item_block_entity_component_tests {
+    use super::*;
+    use crate::effect_tests::client_pair;
+
+    fn stack_of(item: i64, comps: Comps) -> Stack {
+        (item, 1, comps)
+    }
+
+    /// One top-face use against `clicked`, placing inventory slot `held`.
+    fn place_on_top(c: &Client, dim: DimId, clicked: BlockPos, held: i16, item: i64) -> bool {
+        let against = block_at_dim(dim, clicked.0, clicked.1, clicked.2);
+        try_live_block_placement(
+            c,
+            (dim, clicked.0, clicked.1, clicked.2),
+            1,
+            (0.5, 1.0, 0.5),
+            held,
+            item,
+            against,
+        )
+    }
+
+    /// A solid clicked cell so the target resolves to the cell above it.
+    fn starter_cell(dim: DimId, clicked: BlockPos) {
+        let stone = name_to_state("stone").expect("stone block state");
+        set_block_dim(dim, clicked.0, clicked.1, clicked.2, stone);
+    }
+
+    /// Restores the cells, container records and live block entities a
+    /// placement touches.
+    struct Scratch {
+        cells: Vec<(DimBlockPos, u32)>,
+        containers: Vec<DimBlockPos>,
+        entities: Vec<(DimId, BlockPos)>,
+    }
+
+    impl Scratch {
+        fn new() -> Self {
+            Self {
+                cells: Vec::new(),
+                containers: Vec::new(),
+                entities: Vec::new(),
+            }
+        }
+
+        fn cell(&mut self, dim: DimId, pos: BlockPos) {
+            self.cells.push((
+                (dim, pos.0, pos.1, pos.2),
+                block_at_dim(dim, pos.0, pos.1, pos.2),
+            ));
+        }
+
+        fn container(&mut self, dim: DimId, pos: BlockPos) {
+            self.containers.push((dim, pos.0, pos.1, pos.2));
+        }
+
+        fn entity(&mut self, dim: DimId, pos: BlockPos) {
+            self.entities.push((dim, pos));
+        }
+    }
+
+    impl std::ops::Drop for Scratch {
+        fn drop(&mut self) {
+            for &(key, state) in self.cells.iter().rev() {
+                set_block_dim(key.0, key.1, key.2, key.3, state);
+            }
+            for &key in &self.containers {
+                chests()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&ContainerKey::Block(key));
+            }
+            for &(dim, pos) in &self.entities {
+                remove_world_block_entity(dim, pos);
+            }
+        }
+    }
+
+    fn placed_contents(dim: DimId, pos: (i32, i32, i32)) -> HashMap<i16, Stack> {
+        chests()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&ContainerKey::Block((dim, pos.0, pos.1, pos.2)))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn placed_shulker_box_keeps_its_contents_in_their_own_slots() {
+        let _guard = world_guard();
+        let (Some(apple), Some(dirt), Some(item)) = (
+            name_to_item("apple"),
+            name_to_item("dirt"),
+            name_to_item("shulker_box"),
+        ) else {
+            return;
+        };
+        if breg().is_none() {
+            return;
+        }
+        let (client, _peer) = client_pair();
+        let dim = DimId::Nether;
+        let clicked = (97_310, 210, 97_310);
+        // The target cell is the one above the clicked stone, and it is recorded
+        // before the write so the restore puts the original air back.
+        let placed = (clicked.0, clicked.1 + 1, clicked.2);
+        let mut scratch = Scratch::new();
+        scratch.cell(dim, clicked);
+        scratch.cell(dim, placed);
+        scratch.container(dim, placed);
+        starter_cell(dim, clicked);
+        // Slots 0 and 9: a box that comes back dense puts the dirt in slot 1.
+        let payload = container_contents_payload(
+            &[(0, (apple, 2, Vec::new())), (9, (dirt, 5, Vec::new()))],
+            9,
+        );
+        let stack = stack_of(item, vec![(COMP_CONTAINER, payload)]);
+        client
+            .inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(36, stack);
+        assert!(
+            place_on_top(&client, dim, clicked, 0, item),
+            "the placement must be accepted"
+        );
+        assert_eq!(
+            breg().expect("registry").name_of(block_at_dim(dim, placed.0, placed.1, placed.2)),
+            "minecraft:shulker_box",
+            "the item must place its block"
+        );
+        let contents = placed_contents(dim, placed);
+        assert_eq!(contents.get(&0), Some(&(apple, 2, Vec::new())));
+        assert_eq!(
+            contents.get(&9),
+            Some(&(dirt, 5, Vec::new())),
+            "slot 9 must stay slot 9"
+        );
+        assert!(!contents.contains_key(&1), "nothing may be densified");
+    }
+
+    #[test]
+    fn dispensed_shulker_box_restores_the_same_slot_positions() {
+        let _guard = world_guard();
+        let (Some(apple), Some(dirt), Some(item)) = (
+            name_to_item("apple"),
+            name_to_item("dirt"),
+            name_to_item("shulker_box"),
+        ) else {
+            return;
+        };
+        if breg().is_none() {
+            return;
+        }
+        let dim = DimId::Nether;
+        let pos = (97_312, 210, 97_312);
+        let mut scratch = Scratch::new();
+        scratch.cell(dim, pos);
+        scratch.container(dim, pos);
+        let payload = container_contents_payload(
+            &[(0, (apple, 2, Vec::new())), (9, (dirt, 5, Vec::new()))],
+            9,
+        );
+        assert!(dispense_shulker_box(
+            dim,
+            pos,
+            "shulker_box",
+            &stack_of(item, vec![(COMP_CONTAINER, payload)])
+        ));
+        let contents = placed_contents(dim, pos);
+        assert_eq!(contents.get(&0), Some(&(apple, 2, Vec::new())));
+        assert_eq!(contents.get(&9), Some(&(dirt, 5, Vec::new())));
+        assert!(!contents.contains_key(&1));
+    }
+
+    #[test]
+    fn placed_hive_restores_its_bee_occupants() {
+        let _guard = world_guard();
+        let Some(item) = name_to_item("beehive") else {
+            return;
+        };
+        if breg().is_none() {
+            return;
+        }
+        let (client, _peer) = client_pair();
+        let dim = DimId::Nether;
+        let clicked = (97_330, 210, 97_330);
+        let placed = (clicked.0, clicked.1 + 1, clicked.2);
+        let mut scratch = Scratch::new();
+        scratch.cell(dim, clicked);
+        scratch.cell(dim, placed);
+        scratch.entity(dim, placed);
+        starter_cell(dim, clicked);
+        let occupants = vec![
+            BeeOccupant {
+                entity_id: "minecraft:bee".to_owned(),
+                ticks_in_hive: 120,
+                min_occupation_ticks: BEEHIVE_NECTAR_OCCUPATION_TICKS,
+                has_nectar: true,
+            },
+            BeeOccupant {
+                entity_id: "minecraft:bee".to_owned(),
+                ticks_in_hive: 5,
+                min_occupation_ticks: BEEHIVE_OCCUPATION_TICKS,
+                has_nectar: false,
+            },
+        ];
+        let comps = beehive_bees_component(&occupants).expect("bees component");
+        client
+            .inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(36, stack_of(item, comps));
+        assert!(
+            place_on_top(&client, dim, clicked, 0, item),
+            "the placement must be accepted"
+        );
+        let hive = {
+            let store = lock_world_block_entities();
+            match store.get(&(dim, placed.0, placed.1, placed.2)) {
+                Some(VanillaBlockEntity::Beehive(hive)) => hive.occupants.clone(),
+                _ => panic!("the placed hive must own a BeehiveBlockEntity"),
+            }
+        };
+        assert_eq!(hive.len(), 2, "both occupants ride the placed hive");
+        assert_eq!(hive[0].ticks_in_hive, 120);
+        assert!(
+            hive[0].has_nectar,
+            "a 2400-tick occupation time is the has_nectar snapshot"
+        );
+        assert_eq!(hive[1].min_occupation_ticks, BEEHIVE_OCCUPATION_TICKS);
+    }
+
+    #[test]
+    fn placed_item_applies_its_block_entity_data_component() {
+        let _guard = world_guard();
+        let Some(item) = name_to_item("red_banner") else {
+            return;
+        };
+        if breg().is_none() {
+            return;
+        }
+        let (client, _peer) = client_pair();
+        let dim = DimId::Nether;
+        let clicked = (97_350, 210, 97_350);
+        let placed = (clicked.0, clicked.1 + 1, clicked.2);
+        let mut scratch = Scratch::new();
+        scratch.cell(dim, clicked);
+        scratch.cell(dim, placed);
+        starter_cell(dim, clicked);
+        // The same banner payload `/data merge block` restores.
+        let layer = block_entity_compound([
+            ("pattern", block_entity_string("minecraft:stripe_center")),
+            ("color", block_entity_string("blue")),
+        ]);
+        let patterns = block_entity_list(10, vec![layer]);
+        let tag = block_entity_compound([
+            ("id", block_entity_string("minecraft:banner")),
+            ("patterns", patterns.clone()),
+        ]);
+        let payload = crate::nbt::write_network_nbt(&tag).expect("network NBT");
+        client
+            .inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(36, stack_of(item, vec![(COMP_BLOCK_ENTITY_DATA, payload)]));
+        assert!(
+            place_on_top(&client, dim, clicked, 0, item),
+            "the placement must be accepted"
+        );
+        let (_, saved) = live_block_entity_snapshot((dim, placed.0, placed.1, placed.2))
+            .expect("the placed banner owns a live block entity");
+        assert_eq!(
+            saved.get("patterns"),
+            Some(&patterns),
+            "minecraft:block_entity_data must reach the placed block entity"
+        );
     }
 }

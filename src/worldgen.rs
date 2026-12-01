@@ -26083,8 +26083,11 @@ mod dim_facts_tests {
 
     #[test]
     fn dim_fact_accessors_answer_each_dimensions_own_window() {
-        let _gen = lock_gen_for_tests();
+        // Lock order is world guard first, then the generation lock: the reverse
+        // order deadlock-cycles against every mass-guarded test that takes the
+        // world guard and then generates.
         let _world = crate::world_guard();
+        let _gen = lock_gen_for_tests();
         let _guard = DIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_dimension_registry();
 
