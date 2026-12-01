@@ -431,6 +431,25 @@ enum RsBlock {
         power: u8,
         waterlogged: bool,
     },
+    /// `BasePressurePlateBlock` / `WeightedPressurePlateBlock`: the state's own
+    /// `getSignalForState` reading — 15 while a wooden/stone plate is
+    /// `POWERED`, and the entity weight (`0..=15`) a weighted plate stores in
+    /// its `POWER` property. The material is not part of the signal shape; the
+    /// host owns the plate's own tick (`checkPressed` -> `setSignalForState`).
+    PressurePlate {
+        power: u8,
+    },
+    /// `DetectorRailBlock`: `POWERED` reads 15. The rail's `SHAPE` is not part
+    /// of the signal, so this view is read-only (see `state_from_rs_block`).
+    DetectorRail {
+        powered: bool,
+    },
+    /// `LightningRodBlock`: a struck rod is `POWERED` for the 8 game ticks its
+    /// own tick counts down, and `FACING` is the side it is attached to.
+    LightningRod {
+        powered: bool,
+        facing: RsDir,
+    },
 }
 
 impl RsBlock {
@@ -478,6 +497,12 @@ impl RsBlock {
                 | Self::Button { .. } | Self::Observer { .. } | Self::Target { .. }
                 | Self::DaylightDetector { .. }
                 | Self::TripwireHook { .. } | Self::SculkSensor { .. }
+                // `BasePressurePlateBlock.isSignalSource (BasePressurePlateBlock.java:147)`,
+                // `DetectorRailBlock.isSignalSource (:49)` and
+                // `LightningRodBlock.isSignalSource (LightningRodBlock.java:138)`
+                // are all the constant `true`.
+                | Self::PressurePlate { .. } | Self::DetectorRail { .. }
+                | Self::LightningRod { .. }
         )
     }
 
@@ -509,6 +534,14 @@ impl RsBlock {
                 ..
             } if toward == facing.opposite() => 0,
             Self::SculkSensor { power, .. } => power,
+            // `BasePressurePlateBlock.getSignal (BasePressurePlateBlock.java:133)`
+            // is `getSignalForState(state)` in every direction, and so is
+            // `WeightedPressurePlateBlock.getSignalForState (:54)` -> `POWER`.
+            Self::PressurePlate { power } => power.min(15),
+            // `DetectorRailBlock.getSignal (DetectorRailBlock.java:76)` and
+            // `LightningRodBlock.getSignal (LightningRodBlock.java:69)` are
+            // `POWERED ? 15 : 0` in every direction.
+            Self::DetectorRail { powered: true } | Self::LightningRod { powered: true, .. } => 15,
             _ => 0,
         }
     }
@@ -542,6 +575,19 @@ impl RsBlock {
             // Vanilla SculkSensorBlock.getDirectSignal: the sensor strongly
             // powers only the block below it.
             Self::SculkSensor { .. } if toward == RsDir::Down => self.weak_signal(toward),
+            // `BasePressurePlateBlock.getDirectSignal (BasePressurePlateBlock.java:138-142)`
+            // and `DetectorRailBlock.getDirectSignal (:81-84)` answer only for
+            // `Direction.UP`, i.e. the cell below the source is strongly
+            // powered (vanilla's `direction` points from the queried cell
+            // towards the source, so `UP` there is `Down` here).
+            Self::PressurePlate { power } if toward == RsDir::Down => power.min(15),
+            Self::DetectorRail { powered: true } if toward == RsDir::Down => 15,
+            // `LightningRodBlock.getDirectSignal (:74-77)` answers on the rod's
+            // `FACING` side: the block it is attached to.
+            Self::LightningRod {
+                powered: true,
+                facing,
+            } if toward == facing.opposite() => 15,
             _ => 0,
         }
     }
@@ -663,6 +709,37 @@ impl RsSculkVibration {
 // These evaluators intentionally take the environmental observations as inputs. The
 // world adapter owns storage and event/entity queries; keeping the math here makes
 // the 1.21.1 state transitions deterministic and independently testable.
+
+/// `DimensionType.timeOfDay(long)` (`DimensionType.java:168-173`), which is what
+/// `LevelTimeAccess.getTimeOfDay(float)` (`LevelTimeAccess.java:13`) returns: the
+/// celestial angle in `[0, 1)` with vanilla's cosine easing, ignoring the partial
+/// tick.
+fn rs_time_of_day(day_time: i64) -> f32 {
+    let frac = day_time as f64 / 24_000.0 - 0.25;
+    let d0 = frac - frac.floor();
+    let d1 = 0.5 - (d0 * std::f64::consts::PI).cos() / 2.0;
+    ((d0 * 2.0 + d1) / 3.0) as f32
+}
+
+/// `Level.updateSkyBrightness` (`Level.java:646-652`), the value
+/// `Level.getSkyDarken()` answers: weather dims the sky by `5/16` each and the
+/// celestial angle contributes up to 11 levels of darkness. Rain and thunder are
+/// read here, never as a post-multiply on the detector's output.
+fn rs_sky_darken(day_time: i64, raining: bool, thundering: bool) -> i32 {
+    let rain_level = if raining { 1.0_f64 } else { 0.0 };
+    let thunder_level = if thundering { 1.0_f64 } else { 0.0 };
+    let d0 = 1.0 - rain_level * 5.0 / 16.0;
+    let d1 = 1.0 - thunder_level * 5.0 / 16.0;
+    let sun = f64::from((rs_time_of_day(day_time) * std::f32::consts::TAU).cos());
+    let d2 = 0.5 + 2.0 * sun.clamp(-0.25, 0.25);
+    ((1.0 - d2 * d0 * d1) * 11.0) as i32
+}
+
+/// `DaylightDetectorBlock.updateSignalStrength (DaylightDetectorBlock.java:65-83)`:
+/// `i = getBrightness(SKY, pos) - getSkyDarken()`; an inverted detector subtracts
+/// that from 15 and skips the sun term, otherwise a positive reading is scaled by
+/// `cos` of the time of day eased one step (`+0.2`) towards the sun; then
+/// `Mth.clamp(i, 0, 15)`.
 fn rs_daylight_detector_signal(
     sky_light: u8,
     day_time: i64,
@@ -670,27 +747,22 @@ fn rs_daylight_detector_signal(
     thundering: bool,
     inverted: bool,
 ) -> u8 {
-    let time = day_time.rem_euclid(24_000) as f32 / 24_000.0 - 0.25;
-    let time = time.rem_euclid(1.0);
-    let eased_time = time + (0.5 - (std::f32::consts::PI * time).cos() / 2.0 - time) / 3.0;
-    let sun = ((eased_time * std::f32::consts::TAU).cos() * 2.0 + 0.2).clamp(0.0, 1.0);
-    let mut signal = (sun * 15.0 + 0.5).floor() as u8;
-    if raining {
-        signal = (f32::from(signal) * 0.9) as u8;
-    }
-    if thundering {
-        signal = (f32::from(signal) * 0.9) as u8;
-    }
-    let sky_darken = (((1.0 - sun) * 11.0).floor() as u8
-        + if raining { 5 } else { 0 }
-        + if thundering { 5 } else { 0 })
-    .min(15);
-    signal = signal.max(sky_light.saturating_sub(sky_darken));
+    let mut signal = i32::from(sky_light) - rs_sky_darken(day_time, raining, thundering);
     if inverted {
-        15 - signal.min(15)
-    } else {
-        signal.min(15)
+        signal = 15 - signal;
+    } else if signal > 0 {
+        let time_of_day = rs_time_of_day(day_time);
+        // `f1 = f < PI ? 0 : TAU; f += (f1 - f) * 0.2f`.
+        let target = if time_of_day < std::f32::consts::PI {
+            0.0
+        } else {
+            std::f32::consts::TAU
+        };
+        let eased = time_of_day + (target - time_of_day) * 0.2;
+        // `Math.round(i * Mth.cos(f))` is `floor(x + 0.5)`.
+        signal = (signal as f32 * eased.cos() + 0.5).floor() as i32;
     }
+    signal.clamp(0, 15) as u8
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -860,6 +932,28 @@ struct RsSculkEvaluation {
     power: u8,
 }
 
+/// `VibrationSystem.getRedstoneStrengthForDistance (VibrationSystem.java:151-152)`:
+/// `Math.max(1, 15 - Mth.floor(distance * (15.0 / range)))`. The `max(1, ...)`
+/// is load-bearing — an in-range vibration at the range boundary reads 1, not 0,
+/// so the sensor still activates at maximum range.
+fn rs_sculk_redstone_strength(distance: f64, range: u8) -> u8 {
+    if range == 0 {
+        return 0;
+    }
+    let strength = 15.0 - (distance * (15.0 / f64::from(range))).floor();
+    strength.clamp(1.0, 15.0) as u8
+}
+
+/// `SculkSensorBlock.getActiveTicks (SculkSensorBlock.java:223)` and
+/// `CalibratedSculkSensorBlock.getActiveTicks (CalibratedSculkSensorBlock.java:85)`.
+fn rs_sculk_active_ticks(calibrated: bool) -> u64 {
+    if calibrated {
+        RS_SCULK_CALIBRATED_ACTIVE_TICKS
+    } else {
+        RS_SCULK_ACTIVE_TICKS
+    }
+}
+
 /// Compute event power and the elapsed-tick phase. `distance` is Euclidean block
 /// distance; the native listener rejects wool-occluded events before this stage.
 fn rs_sculk_sensor_evaluate(
@@ -880,14 +974,16 @@ fn rs_sculk_sensor_evaluate(
         !emitter_no_physics && !wool_occluded && range > 0 && distance <= f64::from(range);
     let matches_calibration = !calibrated || calibrated_frequency == Some(frequency);
     let power = if in_range && matches_calibration && frequency > 0 {
-        15 - ((distance * 15.0 / f64::from(range)).floor() as u8).min(15)
+        rs_sculk_redstone_strength(distance, range)
     } else {
         0
     };
-    let active_ticks = if calibrated { 10 } else { 30 };
+    let active_ticks = rs_sculk_active_ticks(calibrated);
     let phase = match elapsed_ticks {
-        Some(ticks) if ticks < active_ticks => RsSculkPhase::Active,
-        Some(ticks) if ticks < active_ticks + 10 => RsSculkPhase::Cooldown,
+        Some(ticks) if u64::from(ticks) < active_ticks => RsSculkPhase::Active,
+        Some(ticks) if u64::from(ticks) < active_ticks + RS_SCULK_COOLDOWN_TICKS => {
+            RsSculkPhase::Cooldown
+        }
         _ => RsSculkPhase::Inactive,
     };
     RsSculkEvaluation {
@@ -945,12 +1041,33 @@ fn rs_neighbor_signal(world: &impl RedstoneWorld, pos: RsPos, include_wire: bool
         .unwrap_or(0)
 }
 
+/// `RedStoneWireBlock.shouldConnectTo (RedStoneWireBlock.java:413-426)`.
+///
+/// The two overloads are one predicate: the direction-less form (`:409`)
+/// passes a null direction, which the last arm rejects — so with no direction
+/// **only dust** connects, never an arbitrary signal source. The step-up and
+/// step-down probes below are that null-direction form; the side probe passes
+/// the direction it faces and therefore also accepts every `isSignalSource()`
+/// block (plates, rails, rods, sensors, daylight detectors, tripwire hooks...).
+fn rs_should_connect_to(block: RsBlock, toward: Option<RsDir>) -> bool {
+    match block {
+        RsBlock::Wire(_) => true,
+        RsBlock::Repeater(repeater) => toward
+            .is_some_and(|dir| repeater.facing == dir || repeater.facing == dir.opposite()),
+        RsBlock::Observer { facing, .. } => toward == Some(facing),
+        _ => toward.is_some() && block.is_signal_source(),
+    }
+}
+
 fn rs_wire_connection(world: &impl RedstoneWorld, pos: RsPos, dir: RsDir) -> RsWireConnection {
     let side = pos.relative(dir);
     let block = world.redstone_block(side);
+    // `hasSignal` is `getMissingConnections`' `!isRedstoneConductor(above)`;
+    // the step-up branch then needs a trapdoor or `canSurviveOn` support and a
+    // connectable cell above.
     if !world.is_redstone_conductor(pos.above())
         && world.allows_wire_step_up(side)
-        && matches!(world.redstone_block(side.above()), RsBlock::Wire(_))
+        && rs_should_connect_to(world.redstone_block(side.above()), None)
     {
         return if world.is_face_sturdy(side, dir.opposite()) {
             RsWireConnection::Up
@@ -959,19 +1076,9 @@ fn rs_wire_connection(world: &impl RedstoneWorld, pos: RsPos, dir: RsDir) -> RsW
         };
     }
 
-    // Vanilla `RedStoneWireBlock.shouldConnectTo`: repeaters connect along
-    // their axis and observers connect only on their output (back) face.
-    let connects = match block {
-        RsBlock::Repeater(repeater) => repeater.facing == dir || repeater.facing == dir.opposite(),
-        RsBlock::Observer { facing, .. } => facing == dir,
-        _ => block.is_signal_source(),
-    };
-    if connects
+    if rs_should_connect_to(block, Some(dir))
         || (!world.is_redstone_conductor(side)
-            && matches!(
-                world.redstone_block(side.relative(RsDir::Down)),
-                RsBlock::Wire(_)
-            ))
+            && rs_should_connect_to(world.redstone_block(side.relative(RsDir::Down)), None))
     {
         RsWireConnection::Side
     } else {
@@ -1628,7 +1735,12 @@ fn rs_push_block_of(block: RsBlock) -> RsPushBlock {
         | RsBlock::WallTorch(_)
         | RsBlock::Lever { .. }
         | RsBlock::Repeater(_)
-        | RsBlock::TripwireHook { .. } => RsPushBlock {
+        | RsBlock::TripwireHook { .. }
+        // Every pressure plate is `PushReaction.DESTROY` in
+        // `assets/block_behaviour_facts_1211.json` (`stone`, `wooden`,
+        // `light|heavy_weighted` alike), so the modeled source breaks like the
+        // registry state it stands for instead of falling to the NORMAL default.
+        | RsBlock::PressurePlate { .. } => RsPushBlock {
             reaction: RsPushReaction::Destroy,
             ..Default::default()
         },
@@ -2746,7 +2858,16 @@ mod redstone_tests {
                     | "tripwire_hook"
                     | "sculk_sensor"
                     | "calibrated_sculk_sensor"
-            ) || name.ends_with("_button");
+                    | "lightning_rod"
+            ) || name.ends_with("_button")
+                || name.ends_with("pressure_plate")
+                || name.ends_with("detector_rail");
+            // Signal-source views whose material (plates) or `SHAPE` (rails) is
+            // not part of the modelled signal: `rs_block_from_state` answers
+            // them, `state_from_rs_block` refuses to guess the missing
+            // property, and the host writes their state directly.
+            let read_only =
+                name.ends_with("pressure_plate") || name.ends_with("detector_rail");
             let start = row[1].num() as u32;
             let len = row[2].num() as u32;
             if name == "redstone_wire" {
@@ -2761,7 +2882,7 @@ mod redstone_tests {
                 );
                 assert_eq!(
                     state_from_rs_block(reg, &block),
-                    Some(state),
+                    if read_only { None } else { Some(state) },
                     "{name} state {state}"
                 );
                 count += 1;
@@ -2781,6 +2902,86 @@ mod redstone_tests {
             ),
             None
         );
+    }
+
+    /// P0-1/P0-2/P0-3: the three canonical sources are decoded from registry
+    /// *properties* (`powered` / `power` / `facing`), never from a numeric
+    /// state id, and the lightning rod re-encodes because its state is exactly
+    /// those two properties.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn registry_decodes_plates_rails_and_rods_from_their_properties() {
+        let _guard = crate::world_guard();
+        let reg = breg().unwrap();
+
+        // Wooden/stone plates store `POWERED`; `getSignalForState` maps it to 15.
+        for name in [
+            "stone_pressure_plate",
+            "oak_pressure_plate",
+            "mangrove_pressure_plate",
+            "polished_blackstone_pressure_plate",
+        ] {
+            assert_eq!(
+                rs_block_from_state(reg, registered(reg, name, &[("powered", "false")])),
+                RsBlock::PressurePlate { power: 0 },
+                "{name}"
+            );
+            assert_eq!(
+                rs_block_from_state(reg, registered(reg, name, &[("powered", "true")])),
+                RsBlock::PressurePlate { power: 15 },
+                "{name}"
+            );
+        }
+        // The weighted plates store the analog `POWER` directly.
+        for name in [
+            "heavy_weighted_pressure_plate",
+            "light_weighted_pressure_plate",
+        ] {
+            for power in [0u8, 7, 15] {
+                let value = power.to_string();
+                assert_eq!(
+                    rs_block_from_state(reg, registered(reg, name, &[("power", value.as_str())])),
+                    RsBlock::PressurePlate { power },
+                    "{name} {power}"
+                );
+            }
+        }
+
+        for powered in ["false", "true"] {
+            assert_eq!(
+                rs_block_from_state(reg, registered(reg, "detector_rail", &[("powered", powered)])),
+                RsBlock::DetectorRail {
+                    powered: powered == "true"
+                }
+            );
+        }
+
+        for facing in ["up", "down", "north", "east"] {
+            let state = registered(
+                reg,
+                "lightning_rod",
+                &[("facing", facing), ("powered", "true")],
+            );
+            let block = rs_block_from_state(reg, state);
+            assert_eq!(
+                block,
+                RsBlock::LightningRod {
+                    powered: true,
+                    facing: RsDir::from_property(facing).unwrap(),
+                }
+            );
+            assert_eq!(state_from_rs_block(reg, &block), Some(state), "{facing}");
+        }
+
+        // The same view of an unpowered rod reads 0 while still answering the
+        // wire-shape predicate.
+        let idle = rs_block_from_state(
+            reg,
+            registered(reg, "lightning_rod", &[("facing", "up"), ("powered", "false")]),
+        );
+        assert_eq!(idle.weak_signal(RsDir::East), 0);
+        assert_eq!(idle.direct_signal(RsDir::Down), 0);
+        assert!(rs_should_connect_to(idle, Some(RsDir::East)));
     }
 
     #[test]
@@ -4242,33 +4443,372 @@ mod redstone_tests {
     }
 
     #[test]
-    fn daylight_detector_tracks_solar_cycle_weather_and_inversion() {
-        let noon = rs_daylight_detector_signal(0, 6_000, false, false, false);
-        let midnight = rs_daylight_detector_signal(0, 18_000, false, false, false);
-        assert_eq!(noon, 15);
-        assert_eq!(midnight, 0);
+    fn daylight_detector_matches_vanilla_update_signal_strength() {
+        // `getBrightness(SKY)` at an open-sky cell is 15 whatever the time;
+        // `getSkyDarken()` and the sun term come from the world clock, and rain
+        // and thunder enter through `getSkyDarken` only. Values below follow
+        // `DaylightDetectorBlock.updateSignalStrength (DaylightDetectorBlock.java:65-83)`
+        // applied to `DimensionType.timeOfDay` and `Level.updateSkyBrightness`.
+        let clear = |day| rs_daylight_detector_signal(15, day, false, false, false);
+        assert_eq!(clear(6_000), 15, "noon: sky 15 - darken 0");
+        assert_eq!(clear(12_000), 15, "the sky stays fully lit until dusk");
+        // Sky darken 6 at 13000: 15 - 6 = 9, scaled by cos(time of day) -> 9.
+        assert_eq!(clear(13_000), 9);
+        // Sky darken 11 at midnight: 15 - 11 = 4, scaled by cos -> 4.
+        assert_eq!(clear(18_000), 4);
+        // The clock wraps: 24000 is 0, both are pre-dawn.
+        assert_eq!(clear(24_000), clear(0));
+        assert_eq!(clear(30_000), clear(6_000), "24000 tick wrap");
+        // Inverted skips the sun term entirely: `15 - (brightness - darken)`.
+        assert_eq!(rs_daylight_detector_signal(15, 6_000, false, false, true), 0);
         assert_eq!(
-            rs_daylight_detector_signal(0, 30_000, false, false, false),
-            noon
+            rs_daylight_detector_signal(15, 18_000, false, false, true),
+            11
         );
-        assert_eq!(rs_daylight_detector_signal(0, 6_000, false, false, true), 0);
+        // Weather dims through `getSkyDarken`, so a storm can never out-read
+        // clear skies at the same time of day.
+        let rain = rs_daylight_detector_signal(15, 6_000, true, false, false);
+        let storm = rs_daylight_detector_signal(15, 6_000, true, true, false);
+        assert_eq!(rain, 12);
+        assert_eq!(storm, 10);
+        assert!(storm < rain && rain < clear(6_000));
+        // A roofed detector reads its own sky light and nothing else.
+        assert_eq!(rs_daylight_detector_signal(0, 6_000, false, false, false), 0);
+        assert_eq!(rs_daylight_detector_signal(7, 6_000, false, false, false), 7);
+        // A roofed *inverted* detector saturates: `15 - (0 - 11)` clamps to 15.
         assert_eq!(
             rs_daylight_detector_signal(0, 18_000, false, false, true),
             15
         );
-        let clear = rs_daylight_detector_signal(0, 6_000, false, false, false);
-        let rain = rs_daylight_detector_signal(0, 6_000, true, false, false);
-        let storm = rs_daylight_detector_signal(0, 6_000, true, true, false);
-        assert!(rain < clear);
-        assert!(storm < rain);
-        assert_eq!(
-            rs_daylight_detector_signal(15, 18_000, false, false, false),
-            4
+    }
+
+    /// `BasePressurePlateBlock.getSignal/getDirectSignal`,
+    /// `DetectorRailBlock.getSignal/getDirectSignal` and
+    /// `LightningRodBlock.getSignal/getDirectSignal` at the `RsBlock` level: the
+    /// weak value is direction-independent, the strong value only exists on the
+    /// one face vanilla names.
+    #[test]
+    fn canonical_signal_sources_emit_weak_and_strong_signals_like_vanilla() {
+        for power in [0u8, 7, 15] {
+            let plate = RsBlock::PressurePlate { power };
+            assert!(plate.is_signal_source(), "plate {power} is a signal source");
+            for dir in RsDir::ALL {
+                assert_eq!(plate.weak_signal(dir), power, "plate {power} weak {dir:?}");
+                // `getDirectSignal` answers only for `Direction.UP`, i.e. the
+                // cell *below* the plate is strongly powered.
+                let strong = if dir == RsDir::Down { power } else { 0 };
+                assert_eq!(plate.direct_signal(dir), strong, "plate {power} {dir:?}");
+            }
+        }
+
+        for powered in [false, true] {
+            let rail = RsBlock::DetectorRail { powered };
+            let expected = if powered { 15 } else { 0 };
+            assert!(rail.is_signal_source());
+            for dir in RsDir::ALL {
+                assert_eq!(rail.weak_signal(dir), expected, "rail {dir:?}");
+                let strong = if powered && dir == RsDir::Down {
+                    15
+                } else {
+                    0
+                };
+                assert_eq!(rail.direct_signal(dir), strong, "rail strong {dir:?}");
+            }
+        }
+
+        for facing in RsDir::ALL {
+            let rod = RsBlock::LightningRod {
+                powered: true,
+                facing,
+            };
+            assert!(rod.is_signal_source());
+            for dir in RsDir::ALL {
+                assert_eq!(rod.weak_signal(dir), 15, "rod weak {dir:?}");
+                // `getDirectSignal` names the rod's own `FACING` side: the
+                // block it is attached to.
+                let strong = if dir == facing.opposite() { 15 } else { 0 };
+                assert_eq!(rod.direct_signal(dir), strong, "rod {facing:?} {dir:?}");
+            }
+            assert_eq!(
+                RsBlock::LightningRod {
+                    powered: false,
+                    facing
+                }
+                .weak_signal(RsDir::Up),
+                0
+            );
+        }
+    }
+
+    /// `RedStoneWireBlock.shouldConnectTo`'s two overloads: the direction-less
+    /// probe accepts dust only, the directional one also accepts every
+    /// `isSignalSource()` block.
+    #[test]
+    fn wire_connection_predicate_matches_both_should_connect_to_overloads() {
+        let plate = RsBlock::PressurePlate { power: 15 };
+        assert!(rs_should_connect_to(wire(), Some(RsDir::East)));
+        assert!(rs_should_connect_to(wire(), None));
+        assert!(rs_should_connect_to(plate, Some(RsDir::East)));
+        assert!(rs_should_connect_to(
+            RsBlock::LightningRod {
+                powered: false,
+                facing: RsDir::Up
+            },
+            Some(RsDir::Down)
+        ));
+        assert!(rs_should_connect_to(
+            RsBlock::DetectorRail { powered: false },
+            Some(RsDir::West)
+        ));
+        // No direction means dust only: an unpowered source never connects
+        // through the step-up/step-down probes.
+        assert!(!rs_should_connect_to(plate, None));
+        assert!(!rs_should_connect_to(
+            RsBlock::Solid,
+            Some(RsDir::North)
+        ));
+        // Repeaters connect along their axis, observers only on their sensing
+        // face.
+        let repeater = repeater(RsDir::East, 1);
+        assert!(rs_should_connect_to(repeater, Some(RsDir::East)));
+        assert!(rs_should_connect_to(repeater, Some(RsDir::West)));
+        assert!(!rs_should_connect_to(repeater, Some(RsDir::North)));
+        assert!(!rs_should_connect_to(repeater, None));
+        let observer = RsBlock::Observer {
+            facing: RsDir::North,
+            powered: false,
+        };
+        assert!(rs_should_connect_to(observer, Some(RsDir::North)));
+        assert!(!rs_should_connect_to(observer, Some(RsDir::South)));
+        assert!(!rs_should_connect_to(observer, None));
+    }
+
+    /// End-to-end: a pressed plate reaches dust, a repeater, a lamp, and locks a
+    /// hopper through the block its strong signal powers. Before the plate had
+    /// an `RsBlock` arm every one of these read 0.
+    #[test]
+    fn pressed_plate_powers_dust_repeater_lamp_and_locks_a_hopper() {
+        let _guard = crate::world_guard();
+
+        let mut grid = RedstoneSimGrid::default();
+        let plate = RsPos(0, 1, 0);
+        let dust_pos = RsPos(1, 1, 0);
+        let repeater_pos = RsPos(2, 1, 0);
+        let lamp = RsPos(3, 1, 0);
+        // Support row, plus a hopper one cell under the plate's support: the
+        // plate strongly powers the stone below it, and that conductor emits an
+        // effective signal to the hopper.
+        for x in 0..=3 {
+            grid.set_block(RsPos(x, 0, 0), RsBlock::Solid);
+        }
+        let hopper = RsPos(0, -1, 0);
+        grid.set_block(
+            hopper,
+            RsBlock::Hopper {
+                enabled: true,
+                facing: RsDir::Down,
+            },
         );
-        assert_eq!(
-            rs_daylight_detector_signal(255, 6_000, false, false, false),
-            15
+        grid.set_block(dust_pos, wire());
+        grid.set_block(lamp, RsBlock::Lamp { lit: false });
+        grid.set_block(repeater_pos, repeater(RsDir::East, 1));
+        // Released first: every receiver stays inert.
+        grid.set_block(plate, RsBlock::PressurePlate { power: 0 });
+        grid.advance(3);
+        assert_eq!(dust(&grid, dust_pos).power, 0);
+        assert_eq!(grid.redstone_block(lamp), RsBlock::Lamp { lit: false });
+        assert!(!repeater_state(&grid, repeater_pos).0);
+        assert!(matches!(
+            grid.redstone_block(hopper),
+            RsBlock::Hopper { enabled: true, .. }
+        ));
+
+        // Press: 15 weak in every direction is what dust and the hopper see;
+        // the strong value lights the conductor the hopper reads through.
+        grid.set_block(plate, RsBlock::PressurePlate { power: 15 });
+        grid.advance(3);
+        assert_eq!(dust(&grid, dust_pos).power, 15);
+        assert_eq!(grid.redstone_block(lamp), RsBlock::Lamp { lit: true });
+        assert!(repeater_state(&grid, repeater_pos).0);
+        assert!(
+            matches!(
+                grid.redstone_block(hopper),
+                RsBlock::Hopper { enabled: false, .. }
+            ),
+            "the plate's strong signal locks the hopper under its support"
         );
+    }
+
+    /// End-to-end: a weighted plate's analog `POWER` is the weak signal, and the
+    /// strong half is still Down-only.
+    #[test]
+    fn weighted_plate_power_seven_drives_dust_to_seven() {
+        let _guard = crate::world_guard();
+
+        let mut grid = RedstoneSimGrid::default();
+        let plate = RsPos(0, 1, 0);
+        let dust_pos = RsPos(1, 1, 0);
+        for x in 0..=1 {
+            grid.set_block(RsPos(x, 0, 0), RsBlock::Solid);
+        }
+        grid.set_block(dust_pos, wire());
+        grid.set_block(plate, RsBlock::PressurePlate { power: 7 });
+        assert_eq!(dust(&grid, dust_pos).power, 7);
+    }
+
+    /// End-to-end: a powered detector rail powers adjacent dust and strongly
+    /// powers the block it sits on.
+    #[test]
+    fn powered_detector_rail_powers_dust_and_strongly_powers_its_support() {
+        let _guard = crate::world_guard();
+
+        let mut grid = RedstoneSimGrid::default();
+        let rail = RsPos(0, 1, 0);
+        let dust_pos = RsPos(1, 1, 0);
+        for x in 0..=1 {
+            grid.set_block(RsPos(x, 0, 0), RsBlock::Solid);
+        }
+        let hopper = RsPos(0, -1, 0);
+        grid.set_block(
+            hopper,
+            RsBlock::Hopper {
+                enabled: true,
+                facing: RsDir::Down,
+            },
+        );
+        grid.set_block(dust_pos, wire());
+        grid.set_block(rail, RsBlock::DetectorRail { powered: false });
+        assert_eq!(dust(&grid, dust_pos).power, 0);
+        assert!(matches!(
+            grid.redstone_block(hopper),
+            RsBlock::Hopper { enabled: true, .. }
+        ));
+
+        grid.set_block(rail, RsBlock::DetectorRail { powered: true });
+        assert_eq!(dust(&grid, dust_pos).power, 15);
+        assert!(matches!(
+            grid.redstone_block(hopper),
+            RsBlock::Hopper { enabled: false, .. }
+        ));
+    }
+
+    /// End-to-end: a struck lightning rod powers adjacent dust and strongly
+    /// powers the block on its `FACING` side (`facing.opposite()`).
+    #[test]
+    fn powered_lightning_rod_powers_dust_and_the_block_it_is_attached_to() {
+        let _guard = crate::world_guard();
+
+        let mut grid = RedstoneSimGrid::default();
+        // A rod standing on the floor has `FACING = up`, so it is attached to
+        // the cell below it.
+        let rod = RsPos(0, 1, 0);
+        let dust_pos = RsPos(1, 1, 0);
+        let lamp = RsPos(0, 2, 0);
+        for x in 0..=1 {
+            grid.set_block(RsPos(x, 0, 0), RsBlock::Solid);
+        }
+        let hopper = RsPos(0, -1, 0);
+        grid.set_block(
+            hopper,
+            RsBlock::Hopper {
+                enabled: true,
+                facing: RsDir::Down,
+            },
+        );
+        grid.set_block(dust_pos, wire());
+        grid.set_block(lamp, RsBlock::Lamp { lit: false });
+        grid.set_block(
+            rod,
+            RsBlock::LightningRod {
+                powered: false,
+                facing: RsDir::Up,
+            },
+        );
+        assert_eq!(dust(&grid, dust_pos).power, 0);
+
+        grid.set_block(
+            rod,
+            RsBlock::LightningRod {
+                powered: true,
+                facing: RsDir::Up,
+            },
+        );
+        assert_eq!(dust(&grid, dust_pos).power, 15);
+        assert_eq!(grid.redstone_block(lamp), RsBlock::Lamp { lit: true });
+        assert!(
+            matches!(
+                grid.redstone_block(hopper),
+                RsBlock::Hopper { enabled: false, .. }
+            ),
+            "the rod's strong signal powers the block it is attached to"
+        );
+    }
+
+    /// P1-4: `VibrationSystem.getRedstoneStrengthForDistance`'s `max(1, ...)`
+    /// and the block-owned active/cooldown phase lengths.
+    #[test]
+    fn sculk_strength_edge_and_phase_lengths_follow_the_block_classes() {
+        assert_eq!(rs_sculk_redstone_strength(0.0, 8), 15);
+        assert_eq!(rs_sculk_redstone_strength(4.0, 8), 8);
+        assert_eq!(rs_sculk_redstone_strength(7.9, 8), 1);
+        // The range boundary used to read 0 and leave the sensor inactive.
+        assert_eq!(rs_sculk_redstone_strength(8.0, 8), 1);
+        assert_eq!(rs_sculk_redstone_strength(16.0, 16), 1);
+        assert_eq!(rs_sculk_redstone_strength(8.0, 16), 8);
+        assert_eq!(rs_sculk_redstone_strength(0.0, 0), 0);
+
+        let evaluate = |calibrated: bool, elapsed: u8| {
+            rs_sculk_sensor_evaluate(
+                "step",
+                4.0,
+                8,
+                false,
+                None,
+                calibrated,
+                Some(elapsed),
+                false,
+            )
+            .phase
+        };
+        // `SculkSensorBlock.getActiveTicks` = 30, `Calibrated...` = 10, and both
+        // use `COOLDOWN_TICKS` = 10.
+        assert_eq!(rs_sculk_active_ticks(false), 30);
+        assert_eq!(rs_sculk_active_ticks(true), 10);
+        for (calibrated, active) in [(false, 30u8), (true, 10u8)] {
+            assert_eq!(evaluate(calibrated, active - 1), RsSculkPhase::Active);
+            assert_eq!(evaluate(calibrated, active), RsSculkPhase::Cooldown);
+            assert_eq!(evaluate(calibrated, active + 9), RsSculkPhase::Cooldown);
+            assert_eq!(evaluate(calibrated, active + 10), RsSculkPhase::Inactive);
+        }
+    }
+
+    /// The boundary vibration must still *activate* the sensor: the power the
+    /// phase gate sees is 1, not 0.
+    #[test]
+    fn a_boundary_vibration_still_activates_a_sculk_sensor() {
+        let _guard = crate::world_guard();
+
+        let mut grid = RedstoneSimGrid::default();
+        let sensor = ORIGIN;
+        grid.vibrations.insert(
+            sensor,
+            RsSculkVibration::from_physical_source("step", 8.0, false),
+        );
+        grid.set_block(
+            sensor,
+            RsBlock::SculkSensor {
+                calibrated: false,
+                facing: RsDir::North,
+                phase: RsSculkPhase::Inactive,
+                power: 0,
+                waterlogged: false,
+            },
+        );
+        let RsBlock::SculkSensor { phase, power, .. } = grid.redstone_block(sensor) else {
+            panic!("no sensor at {sensor:?}");
+        };
+        assert_eq!(phase, RsSculkPhase::Active);
+        assert_eq!(power, 1);
     }
 
     /// P1-11: `Entity.noPhysics` keeps a spectator out of every block-contact
@@ -4597,7 +5137,9 @@ mod redstone_tests {
         };
         assert_eq!(sensor(0.0, false, None, false, Some(0)).power, 15);
         assert_eq!(sensor(4.0, false, None, false, Some(0)).power, 8);
-        assert_eq!(sensor(8.0, false, None, false, Some(0)).power, 0);
+        // `getRedstoneStrengthForDistance`'s `max(1, ...)`: an in-range
+        // vibration at the range boundary reads 1, never 0.
+        assert_eq!(sensor(8.0, false, None, false, Some(0)).power, 1);
         assert_eq!(sensor(2.0, true, None, false, Some(0)).power, 0);
         assert_eq!(sensor(2.0, false, Some(2), true, Some(0)).power, 0);
         assert_eq!(sensor(2.0, false, Some(1), true, Some(0)).power, 12);

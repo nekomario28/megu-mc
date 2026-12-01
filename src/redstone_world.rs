@@ -78,6 +78,10 @@ fn rs_block_from_state(reg: &BReg, state: u32) -> RsBlock {
     let read = |key: &str| reg.get_prop(state, key);
     let facing = || read("facing").and_then(|v| RsDir::from_property(&v));
     let powered = || read("powered").as_deref() == Some("true");
+    let path = {
+        let name = reg.name_of(state);
+        name.rsplit_once(':').map_or(name, |(_, path)| path)
+    };
     let block = (|| -> Option<RsBlock> {
         match reg.name_of(state) {
             "minecraft:air" if reg.is_air(state) => Some(RsBlock::Air),
@@ -176,6 +180,37 @@ fn rs_block_from_state(reg: &BReg, state: u32) -> RsBlock {
                 facing: facing()?,
                 powered: powered(),
             }),
+            // `BasePressurePlateBlock.getSignalForState` is the state's own
+            // signal: the `POWER` property on the two weighted plates and
+            // `POWERED -> 15` on the wooden/stone families. The membership is
+            // the jar's `#minecraft:pressure_plates` tag, not a name list; the
+            // suffix arm keeps a modded plate working, since a modded block is
+            // never in a `minecraft:` tag.
+            _ if reg.in_tag(state, "minecraft:pressure_plates")
+                || path.ends_with("pressure_plate") =>
+            {
+                Some(RsBlock::PressurePlate {
+                    power: match read("power") {
+                        Some(power) => power.parse().ok()?,
+                        None if powered() => 15,
+                        None => 0,
+                    },
+                })
+            }
+            // `DetectorRailBlock` has no tag narrower than `#minecraft:rails`,
+            // which also holds the three rails that emit nothing; the vanilla
+            // rail set is fixed, so the name is the discriminator.
+            _ if path == "detector_rail" || path.ends_with("_detector_rail") => {
+                Some(RsBlock::DetectorRail { powered: powered() })
+            }
+            // `LightningRodBlock` is a single vanilla block with no tag; both
+            // the name and `FACING`/`POWERED` are registry properties.
+            _ if path == "lightning_rod" || path.ends_with("_lightning_rod") => {
+                Some(RsBlock::LightningRod {
+                    powered: powered(),
+                    facing: facing()?,
+                })
+            }
             _ => None,
         }
     })();
@@ -354,6 +389,20 @@ fn state_from_rs_block(reg: &BReg, block: &RsBlock) -> Option<u32> {
             } else {
                 "minecraft:sculk_sensor"
             }
+        }
+        // A pressure plate's material (which of the seventeen plates) and a
+        // detector rail's `SHAPE` are not part of the modelled signal shape, so
+        // this encoder refuses them instead of guessing: no engine write path
+        // edits a plate or a rail — `BasePressurePlateBlock.checkPressed` and
+        // `DetectorRailBlock.checkPressed` write their own properties in their
+        // host tick, and `RsBlock` is the read side of that state.
+        RsBlock::PressurePlate { .. } | RsBlock::DetectorRail { .. } => return None,
+        // `LightningRodBlock` is the one fully determined source: its only
+        // properties are `FACING` and `POWERED`.
+        RsBlock::LightningRod { powered, facing } => {
+            prop("facing", facing.property().into());
+            prop("powered", powered.to_string());
+            "minecraft:lightning_rod"
         }
     };
     reg.checked_state(name, &properties)
@@ -649,7 +698,13 @@ impl<'a, W: RedstoneBlockWorld> RedstoneWorldAdapter<'a, W> {
             // Block-entity families with no live record read their vanilla
             // empty-source value: no book, no disc, no last slot, an empty
             // container. `crafter` and `brewing_stand` have no block-state
-            // model here at all, so they keep the constant-0 answer.
+            // model here at all, so they keep the constant-0 answer (0 filled
+            // and 0 disabled crafter slots, 0 bottles). This list is the one
+            // hand-maintained shape left in the analog path: 1.21.1 answers
+            // `hasAnalogOutputSignal` per block class and the extracted facts
+            // carry no such column yet, so a `hasAnalogOutputSignal` predicate
+            // in `tools/block_behaviour_facts.py` is the missing extractor that
+            // would replace it (recorded as debt, not parity).
             "lectern" => RsAnalogSource::Lectern {
                 has_book: false,
                 page: 0,
@@ -665,21 +720,26 @@ impl<'a, W: RedstoneBlockWorld> RedstoneWorldAdapter<'a, W> {
                 RsAnalogSource::CommandBlock { success_count: 0 }
             }
             "crafter" | "brewing_stand" => return Some(0),
-            // Every remaining `Container` block entity: the size is
+            // Every remaining `Container` block entity: the slot count is
             // `Container.getContainerSize()` from
-            // `assets/block_behaviour_facts_1211.json`, and an empty container reads 0.
-            // The families above are matched first because they keep per-family state
-            // (`last_slot`, `song_output`, `success_count`) a container fill cannot see.
-            _ if block_behaviour_facts()
-                .and_then(|facts| facts.block(path))
-                .is_some_and(|fact| fact.container_slots > 0) =>
-            {
+            // `assets/block_behaviour_facts_1211.json`, and an empty container
+            // reads 0 through `Container.getRedstoneSignalFromContainer`. The
+            // contents themselves live in the block-entity store, which the
+            // host's `analog_signal` hook reads before this fallback runs; no
+            // fabricated slot count stands in for a size the fact already
+            // carries. The families above are matched first because they keep
+            // per-family state (`last_slot`, `song_output`, `success_count`) a
+            // container fill cannot see.
+            _ => {
+                let slots = block_behaviour_facts()
+                    .and_then(|facts| facts.block(path))
+                    .filter(|fact| fact.container_slots > 0)?
+                    .container_slots;
                 RsAnalogSource::Container {
                     slots: Vec::new(),
-                    num_slots: 1,
+                    num_slots: usize::from(slots),
                 }
             }
-            _ => return None,
         };
         Some(rs_comparator_signal(&source))
     }
