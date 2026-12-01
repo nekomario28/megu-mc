@@ -32,17 +32,22 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import sys
 import tempfile
 import unittest
+import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT / "tests"))
 from port_triage_test import make_level_dat  # noqa: E402
+from chunk_triage_test import make_chunk_nbt  # noqa: E402
 from sculk_gate_test import (  # noqa: E402
-    all_props, block_state, cell_offset, chunk_cells, chunk_payload, make_dump, write_region_many,
+    LongArray, all_props, block_state, cell_offset, chunk_cells, chunk_payload, make_dump,
+    nbt_encode, write_region_many,
 )
+from vanilla_region_blocks import parse_nbt as real_parse_nbt  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location("fixture_suite", ROOT / "tools/fixture_suite.py")
 fs = importlib.util.module_from_spec(_spec)
@@ -77,20 +82,31 @@ def rel(root, path):
 
 def build_fixture(root, *, n=1, origin=(0, 0), height=32, seed=4242, stage="features",
                   dimension="minecraft:overworld", boundary_overrides=None,
-                  cells_by_chunk=None, statuses=None):
-    """A local capture directory: world/region + level.dat + boundary.json + port.bin."""
+                  cells_by_chunk=None, statuses=None, heightmaps=None):
+    """A local capture directory: world/region + level.dat + boundary.json + port.bin.
+
+    `heightmaps` = {stored heightmap name: words} adds those stored heightmaps to every chunk
+    (the reference side of the section 4-4 comparison). It needs `n == 1`, because the values
+    describe one chunk.
+    """
     root = Path(root)
     fixture = root / "capture"
     world = fixture / "world"
     cells_by_chunk = cells_by_chunk or {}
     statuses = statuses or {}
+    if heightmaps is not None and n != 1:
+        raise AssertionError("stored heightmap fixtures describe a single chunk")
     payloads = {}
     for dz in range(n):
         for dx in range(n):
             cx, cz = origin[0] + dx, origin[1] + dz
-            payloads[(cx, cz)] = chunk_payload(
-                cells_by_chunk.get((cx, cz), {}), cx, cz, height=height,
-                status=statuses.get((cx, cz), "minecraft:full"))
+            cells = cells_by_chunk.get((cx, cz), {})
+            status = statuses.get((cx, cz), "minecraft:full")
+            if heightmaps is None:
+                payloads[(cx, cz)] = chunk_payload(cells, cx, cz, height=height, status=status)
+            else:
+                payloads[(cx, cz)] = chunk_payload_with_heightmaps(
+                    cells, cx, cz, height=height, status=status, heightmaps=heightmaps)
     write_region_many(world, payloads)
     (world / "level.dat").write_bytes(make_level_dat(seed=seed))
     boundary = {
@@ -102,6 +118,33 @@ def build_fixture(root, *, n=1, origin=(0, 0), height=32, seed=4242, stage="feat
     (fixture / "boundary.json").write_text(json.dumps(boundary, indent=2) + "\n")
     (fixture / "port.bin").write_bytes(bytes(n * n * (height // 16) * 4096 * 4))
     return fixture
+
+
+def chunk_payload_with_heightmaps(cells, cx, cz, *, height, status, heightmaps):
+    """A chunk payload carrying exactly `heightmaps` = {name: packed 9-bit words}.
+
+    The same NBT shape and the same encoder as `sculk_gate_test.chunk_payload`, so the stored
+    heightmaps go through the same parser `heightmap_diff` reads.
+    """
+    nbt = make_chunk_nbt(cx, cz, status=status, height=height, blocks=cells)
+    for section in nbt["sections"]:
+        data = section["block_states"].get("data")
+        if data is not None:
+            section["block_states"]["data"] = LongArray(data)
+    nbt["Heightmaps"] = {name: LongArray(words) for name, words in heightmaps.items()}
+    raw = nbt_encode(nbt)
+    parsed, _ = real_parse_nbt(raw)
+    assert parsed["Status"] == status
+    assert set(parsed["Heightmaps"]) == set(heightmaps), "fixture heightmaps did not round-trip"
+    return zlib.compress(raw)
+
+
+def packed_heightmap(value):
+    """One stored heightmap whose 256 columns all hold `value` (the stored, relative value)."""
+    words = [0] * ((256 + 6) // 7)
+    for index in range(256):
+        words[index // 7] |= (value & 0x1FF) << ((index % 7) * 9)
+    return words
 
 
 def window_dump(path, origin, n, height, cells):
@@ -124,7 +167,7 @@ def window_regions(world, origin, n):
 
 def make_row(root, fixture, *, rid="row-1", kind="chunk", n=1, origin=(0, 0), height=32,
              seed=4242, stage=("features", "features"), preset=None, bind=True,
-             writer_trace=None, expected_runtime_writes=None):
+             writer_trace=None, expected_runtime_writes=None, heightmaps=None):
     fixture = Path(fixture)
     world = fixture / "world"
     row = {
@@ -135,8 +178,12 @@ def make_row(root, fixture, *, rid="row-1", kind="chunk", n=1, origin=(0, 0), he
     }
     if preset is not None:
         row["preset"] = preset
+    if heightmaps:
+        row["heightmaps"] = {name: rel(root, Path(path)) for name, path in heightmaps.items()}
     if bind:
         paths = [world / "level.dat", fixture / "port.bin", *window_regions(world, origin, n)]
+        if heightmaps:
+            paths.extend(Path(path) for path in heightmaps.values())
         inputs = {"sha256": {rel(root, path): sha256(path) for path in paths}}
         if writer_trace is not None:
             trace_path = Path(writer_trace["path"])
@@ -153,6 +200,34 @@ def make_row(root, fixture, *, rid="row-1", kind="chunk", n=1, origin=(0, 0), he
 def write_manifest(root, rows, *, version=1):
     path = Path(root) / "manifest.json"
     path.write_text(json.dumps({"version": version, "rows": rows}, indent=2) + "\n")
+    return path
+
+
+def write_template(root, rows, *, name="template.json"):
+    """A synthetic tracked template over the identity of `rows` (the suite only reads identity)."""
+    doc = {
+        "version": 1,
+        "template": {
+            "schema": "fixture-suite/manifest-template",
+            "schema_version": 1,
+            "source": "tests/fixture_suite_test.py (synthetic)",
+            "sha256_placeholder": "$UNRESOLVED",
+            "capture_placeholder": "$CAPTURES",
+        },
+        "rows": [
+            {
+                "id": row["id"], "kind": row["kind"], "structure": ["synthetic"],
+                "dimension": "minecraft:overworld", "seed": row["seed"],
+                "origin": list(row["origin"]), "n": row["n"],
+                "grid": dict(row["grid"]), "stage": dict(row["stage"]),
+                "runtime_writes": 0, "sha256": "$UNRESOLVED",
+                "evidence": "tests/fixture_suite_test.py",
+            }
+            for row in rows
+        ],
+    }
+    path = Path(root) / name
+    path.write_text(json.dumps(doc, indent=2) + "\n")
     return path
 
 
@@ -779,6 +854,335 @@ class RuntimeWriteDeclarationContracts(unittest.TestCase):
         self.assertEqual(code, 2, text)
         self.assertEqual(row_result["status"], "INVALID")
         self.assertIn("has no run.log", row_result["reason"])
+
+
+class VerifyManifestContracts(unittest.TestCase):
+    """`--verify-manifest`: refuse, never pass, when the captures are absent or stale.
+
+    The finding this pins: `matrix-v2/manifest-promotable.json` is local evidence outside Git,
+    so a clean clone could neither re-run nor verify the 21-23 row M2 structure gate, and a
+    suite that finds no capture had no explicit refusal status (only INVALID, which read like a
+    bad row). These cases pin the refusal statuses, the tracked template, and the template
+    row-set check that makes the gate's identities reproducible from a clean clone.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.root = Path(tempfile.mkdtemp(prefix="fixture-suite-verify-"))
+        cls.fixture = build_fixture(cls.root / "fixtures/plain", n=1, height=32,
+                                    cells_by_chunk={(0, 0): {(0, -60, 0): ("minecraft:stone", {})}})
+        window_dump(cls.fixture / "port.bin", (0, 0), 1, 32, {(0, -60, 0): block_state("stone")})
+        cls.template_path = ROOT / "specs" / "worldgen-parity" / "manifest-promotable-template.json"
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.root, ignore_errors=True)
+
+    def out(self, name):
+        path = self.root / "out" / name
+        shutil.rmtree(path, ignore_errors=True)
+        return path
+
+    def verify(self, manifest, name, *, strict=False, template=None):
+        out = self.out(name)
+        argv = [str(manifest), "--verify-manifest", "--out", str(out)]
+        if template is not None:
+            argv += ["--template", str(template)]
+        if strict:
+            argv.append("--strict")
+        code, text = run_suite(argv)
+        report = out / "result.json"
+        result = json.loads(report.read_text()) if report.is_file() else None
+        return code, text, result
+
+    def test_absent_captures_are_missing_capture_and_never_a_pass(self):
+        row = make_row(self.root, self.fixture, rid="absent")
+        row["fixture"] = rel(self.root, self.root / "fixtures/absent/capture")
+        row["world"] = rel(self.root, self.root / "fixtures/absent/capture/world")
+        manifest = write_manifest(self.root, [row])
+
+        code, text, result = self.verify(manifest, "absent")
+        self.assertEqual(code, 0, text)          # report-only without --strict
+        self.assertFalse(result["verified"])
+        self.assertEqual(result["rows"][0]["status"], "MISSING_CAPTURE")
+        self.assertIn("not a directory", result["rows"][0]["reason"])
+        self.assertEqual(result["counts"]["OK"], 0)
+        self.assertNotIn("MATCH", result["counts"])
+        self.assertIn("NOT VERIFIED", text)
+
+        code, text, result = self.verify(manifest, "absent-strict", strict=True)
+        self.assertEqual(code, 2, text)
+        self.assertEqual(result["exit_code"], 2)
+        self.assertTrue(result["strict"])
+        self.assertFalse(result["verified"])
+        self.assertEqual(result["counts"]["MISSING_CAPTURE"], 1)
+        self.assertIn("STRICT: refusing", text)
+
+    def test_a_changed_artifact_is_a_hash_mismatch(self):
+        fixture = build_fixture(self.root / "fixtures/tamper", n=1, height=32,
+                                cells_by_chunk={(0, 0): {(0, -60, 0): ("minecraft:stone", {})}})
+        window_dump(fixture / "port.bin", (0, 0), 1, 32, {(0, -60, 0): block_state("stone")})
+        manifest = write_manifest(self.root, [make_row(self.root, fixture, rid="tamper")])
+        # Same window, one different cell: every binding was computed over the old bytes.
+        window_dump(fixture / "port.bin", (0, 0), 1, 32, {(0, -60, 0): block_state("granite")})
+        code, text, result = self.verify(manifest, "tamper", strict=True)
+        self.assertEqual(code, 2, text)
+        self.assertEqual(result["rows"][0]["status"], "HASH_MISMATCH")
+        self.assertIn("sha256 mismatch", result["rows"][0]["reason"])
+        self.assertFalse(result["verified"])
+
+    def test_a_deleted_artifact_is_a_missing_capture(self):
+        fixture = build_fixture(self.root / "fixtures/deleted", n=1, height=32,
+                                cells_by_chunk={(0, 0): {(0, -60, 0): ("minecraft:stone", {})}})
+        window_dump(fixture / "port.bin", (0, 0), 1, 32, {(0, -60, 0): block_state("stone")})
+        manifest = write_manifest(self.root, [make_row(self.root, fixture, rid="deleted")])
+        (fixture / "port.bin").unlink()
+        code, text, result = self.verify(manifest, "deleted", strict=True)
+        self.assertEqual(code, 2, text)
+        self.assertEqual(result["rows"][0]["status"], "MISSING_CAPTURE")
+        self.assertIn("port dump is not a file", result["rows"][0]["reason"])
+
+    def test_a_placeholder_binding_is_unresolved_not_ok(self):
+        row = make_row(self.root, self.fixture, rid="placeholder")
+        row["inputs"]["sha256"] = {key: "$UNRESOLVED" for key in row["inputs"]["sha256"]}
+        manifest = write_manifest(self.root, [row])
+        code, text, result = self.verify(manifest, "placeholder", strict=True)
+        self.assertEqual(code, 2, text)
+        self.assertEqual(result["rows"][0]["status"], "UNRESOLVED_SHA256")
+        self.assertIn("must be a hex sha256", result["rows"][0]["reason"])
+
+    def test_a_fully_bound_manifest_verifies_and_strict_exits_zero(self):
+        manifest = write_manifest(self.root, [make_row(self.root, self.fixture, rid="bound")])
+        code, text, result = self.verify(manifest, "bound", strict=True)
+        self.assertEqual(code, 0, text)
+        self.assertTrue(result["verified"])
+        self.assertEqual(result["counts"]["OK"], 1)
+        self.assertEqual(result["rows"][0]["status"], "OK")
+        summary = (self.root / "out" / "bound" / "summary.md").read_text()
+        self.assertIn("verified: True", summary)
+        self.assertIn("never that the worlds agree", summary)
+
+    def test_verify_runs_no_comparator_at_all(self):
+        """The tool paths are never executed: a nonexistent comparator still verifies the rows."""
+        manifest = write_manifest(self.root, [make_row(self.root, self.fixture, rid="no-child")])
+        out = self.out("no-child")
+        code, text = run_suite([str(manifest), "--verify-manifest", "--strict", "--out", str(out),
+                                "--chunk-tool", str(self.root / "does-not-exist.py"),
+                                "--sculk-tool", str(self.root / "does-not-exist.py"),
+                                "--heightmap-tool", str(self.root / "does-not-exist.py")])
+        self.assertEqual(code, 0, text)
+        self.assertTrue(json.loads((out / "result.json").read_text())["verified"])
+        self.assertFalse((out / "raw").exists(), "no child may be spawned in verify mode")
+
+    def test_the_tracked_template_refuses_from_a_clean_clone(self):
+        doc = json.loads(self.template_path.read_text())
+        self.assertGreaterEqual(len(doc["rows"]), 16)
+        for row in doc["rows"]:
+            self.assertEqual(row["sha256"], "$UNRESOLVED")
+            self.assertNotIn("fixture", row, "a template row holds no resolvable capture path")
+            self.assertNotIn("inputs", row)
+        code, text, result = self.verify(self.template_path, "tracked-template", strict=True)
+        self.assertEqual(code, 2, text)
+        self.assertTrue(result["manifest"]["template_document"])
+        self.assertEqual(result["manifest"]["rows_declared"], len(doc["rows"]))
+        self.assertEqual(result["counts"]["MISSING_CAPTURE"], len(doc["rows"]))
+        self.assertEqual(result["counts"]["OK"], 0)
+        self.assertFalse(result["verified"])
+        reasons = {row["reason"] for row in result["rows"]}
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("tracked template", reasons.pop())
+        summary = (self.root / "out" / "tracked-template" / "summary.md").read_text()
+        self.assertIn("verified: False", summary)
+
+    def test_the_template_row_set_is_checked_and_extra_rows_are_reported(self):
+        fixture = build_fixture(self.root / "fixtures/gate", n=1, height=32,
+                                cells_by_chunk={(0, 0): {(0, -60, 0): ("minecraft:stone", {})}})
+        window_dump(fixture / "port.bin", (0, 0), 1, 32, {(0, -60, 0): block_state("stone")})
+        rows = [make_row(self.root, fixture, rid="gate-a"),
+                make_row(self.root, fixture, rid="gate-b")]
+        template = write_template(self.root, rows)
+
+        manifest = write_manifest(self.root, rows)
+        code, text, result = self.verify(manifest, "gate", strict=True, template=template)
+        self.assertEqual(code, 0, text)
+        self.assertTrue(result["verified"])
+        self.assertEqual(result["template"]["matched"], 2)
+        self.assertEqual(result["template"]["missing_rows"], [])
+
+        # A manifest row the tracked template does not declare is reported, not dropped.
+        extra = make_row(self.root, fixture, rid="gate-extra")
+        manifest = write_manifest(self.root, [*rows, extra])
+        code, text, result = self.verify(manifest, "gate-extra", strict=True, template=template)
+        self.assertEqual(code, 0, text)
+        self.assertEqual(result["template"]["unmatched_manifest_rows"], ["gate-extra"])
+        self.assertTrue(result["template"]["verified"])
+        self.assertTrue(result["verified"])
+
+        # A declared template row that is absent from the manifest refuses the gate.
+        manifest = write_manifest(self.root, [rows[0]])
+        code, text, result = self.verify(manifest, "gate-missing", strict=True, template=template)
+        self.assertEqual(code, 2, text)
+        self.assertEqual(result["template"]["missing_rows"], ["gate-b"])
+        self.assertFalse(result["template"]["verified"])
+        self.assertFalse(result["verified"])
+        self.assertIn("NOT VERIFIED (template row set)", text)
+
+        # The same id with another window is identity drift, not a match.
+        drifted = json.loads(json.dumps(rows[0]))
+        drifted["origin"] = [1, 0]
+        manifest = write_manifest(self.root, [drifted, rows[1]])
+        code, text, result = self.verify(manifest, "gate-drift", strict=True, template=template)
+        self.assertEqual(code, 2, text)
+        self.assertEqual(result["rows"][0]["status"], "IDENTITY_MISMATCH")
+        self.assertIn("origin", result["rows"][0]["reason"])
+        self.assertEqual(result["template"]["identity_mismatches"][0]["id"], "gate-a")
+
+    def test_comparison_mode_and_strict_flags_refuse_the_wrong_mode(self):
+        out = self.out("compare-template")
+        code, text = run_suite([str(self.template_path), "--out", str(out)])
+        self.assertEqual(code, 2, text)
+        self.assertIn("tracked manifest template", text)
+        self.assertFalse((out / "result.json").exists())
+
+        manifest = write_manifest(self.root, [make_row(self.root, self.fixture, rid="mode")])
+        code, text = run_suite([str(manifest), "--out", str(self.out("strict-alone")), "--strict"])
+        self.assertEqual(code, 2, text)
+        self.assertIn("--verify-manifest", text)
+        code, text = run_suite([str(manifest), "--out", str(self.out("template-alone")),
+                                "--template", str(self.template_path)])
+        self.assertEqual(code, 2, text)
+        code, text = run_suite([str(manifest), "--verify-manifest", "--out", str(self.out("no-manifest-row"))])
+        self.assertEqual(code, 0, text)
+
+
+class HeightmapContracts(unittest.TestCase):
+    """Section 4-4: a stored WORLD_SURFACE / MOTION_BLOCKING mismatch is a DIFF.
+
+    `tools/heightmap_diff.py` existed but was not reachable from the gate, so the 4-4 rule was
+    unexecuted (`finite-acceptance-set.md` section 6: "the port-side heightmap dump is
+    OCEAN_FLOOR only"). These cases drive the wiring and the fail-closed edges: a column that
+    differs is a DIFF even when every block cell matched, while a dump of another window, an
+    unbound dump, a dump for a heightmap the saved chunk does not carry, and a child that fails
+    are INVALID rather than a quiet zero-difference pass. Rows without `heightmaps` keep the
+    previous block-only path.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.root = Path(tempfile.mkdtemp(prefix="fixture-suite-heightmap-"))
+        cls.fake_tool = cls.root / "fake_tool.py"
+        cls.fake_tool.write_text(FAKE_TOOL)
+        # One stone cell at y=-60 -> first free y is -59 -> stored value = -59 - (-64) = 5.
+        cls.stored = 5
+        cls.expected = -59
+        cls.fixture = build_fixture(
+            cls.root / "fixtures/hm", n=1, height=32,
+            cells_by_chunk={(0, 0): {(0, -60, 0): ("minecraft:stone", {})}},
+            heightmaps={"WORLD_SURFACE": packed_heightmap(cls.stored),
+                        "MOTION_BLOCKING": packed_heightmap(cls.stored)})
+        window_dump(cls.fixture / "port.bin", (0, 0), 1, 32, {(0, -60, 0): block_state("stone")})
+        cls.dumps = {}
+        for name in ("WORLD_SURFACE", "MOTION_BLOCKING"):
+            path = cls.root / "fixtures" / f"hm-{name.lower()}.bin"
+            path.write_bytes(struct.pack("<256i", *([cls.expected] * 256)))
+            cls.dumps[name] = path
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.root, ignore_errors=True)
+
+    def out(self, name):
+        path = self.root / "out" / name
+        shutil.rmtree(path, ignore_errors=True)
+        return path
+
+    def run_row(self, row, name=None):
+        manifest = write_manifest(self.root, [row])
+        out = self.out(name or row["id"])
+        code, text = run_suite([str(manifest), "--out", str(out), "--chunk-tool", str(self.fake_tool),
+                                "--sculk-tool", str(self.fake_tool)], fake={"*": {"json": chunk_json()}})
+        result = json.loads((out / "result.json").read_text())
+        return code, text, result["rows"][0], out
+
+    def test_a_matching_stored_heightmap_is_a_match_with_both_names(self):
+        row = make_row(self.root, self.fixture, rid="hm-match", heightmaps=self.dumps)
+        code, text, row_result, out = self.run_row(row)
+        self.assertEqual(code, 0, text)
+        self.assertEqual(row_result["status"], "MATCH", row_result.get("reason"))
+        records = row_result["comparison"]["heightmap_comparison"]
+        self.assertEqual(sorted(records), ["MOTION_BLOCKING", "WORLD_SURFACE"])
+        for record in records.values():
+            self.assertEqual(record["columns"], 256)
+            self.assertEqual(record["differ"], 0)
+            self.assertEqual(record["missing"], 0)
+            self.assertTrue(Path(record["command"]["stdout"]).is_file())
+        self.assertEqual(row_result["comparison"]["heightmap_diffs"], 0)
+        self.assertEqual(len(row_result["heightmap_commands"]), 2)
+        summary = (out / "summary.md").read_text()
+        self.assertIn("heightmap WORLD_SURFACE: 0/256 columns differ", summary)
+
+    def test_a_differing_column_is_a_diff_even_when_every_block_matches(self):
+        dumps = dict(self.dumps)
+        dumps["WORLD_SURFACE"] = self.root / "fixtures/hm-world-surface-shifted.bin"
+        values = [self.expected] * 256
+        values[7] += 1
+        dumps["WORLD_SURFACE"].write_bytes(struct.pack("<256i", *values))
+        row = make_row(self.root, self.fixture, rid="hm-diff", heightmaps=dumps)
+        code, text, row_result, out = self.run_row(row)
+        self.assertEqual(code, 1, text)
+        self.assertEqual(row_result["status"], "DIFF")
+        self.assertEqual(row_result["comparison"]["diffs"], 0)   # the block comparison matched
+        self.assertEqual(row_result["comparison"]["heightmap_diffs"], 1)
+        self.assertIn("heightmap WORLD_SURFACE: 1/256", row_result["reason"])
+        self.assertIn("1/256 columns differ", (out / "summary.md").read_text())
+
+    def test_an_unbound_dump_is_invalid(self):
+        row = make_row(self.root, self.fixture, rid="hm-unbound", heightmaps=self.dumps)
+        row["inputs"]["sha256"].pop(rel(self.root, self.dumps["MOTION_BLOCKING"]))
+        code, text, row_result, _ = self.run_row(row)
+        self.assertEqual(code, 2, text)
+        self.assertEqual(row_result["status"], "INVALID")
+        self.assertIn("no sha256 binding", row_result["reason"])
+        self.assertNotIn("command", row_result, "the comparator must not run on an unbound dump")
+
+    def test_a_missing_dump_is_invalid(self):
+        path = self.root / "fixtures/hm-world-surface-gone.bin"
+        path.write_bytes(struct.pack("<256i", *([self.expected] * 256)))
+        dumps = dict(self.dumps)
+        dumps["WORLD_SURFACE"] = path
+        row = make_row(self.root, self.fixture, rid="hm-missing", heightmaps=dumps)
+        path.unlink()
+        code, text, row_result, _ = self.run_row(row)
+        self.assertEqual(code, 2, text)
+        self.assertEqual(row_result["status"], "INVALID")
+        self.assertIn("does not exist", row_result["reason"])
+
+    def test_a_dump_for_another_window_is_invalid(self):
+        dumps = dict(self.dumps)
+        dumps["WORLD_SURFACE"] = self.root / "fixtures/hm-world-surface-short.bin"
+        dumps["WORLD_SURFACE"].write_bytes(struct.pack("<255i", *([self.expected] * 255)))
+        row = make_row(self.root, self.fixture, rid="hm-short", heightmaps=dumps)
+        code, text, row_result, _ = self.run_row(row)
+        self.assertEqual(code, 2, text)
+        self.assertEqual(row_result["status"], "INVALID")
+        self.assertIn("heightmap_diff exited 1", row_result["reason"])
+
+    def test_a_heightmap_the_saved_chunk_does_not_carry_is_invalid(self):
+        dumps = {"OCEAN_FLOOR": self.root / "fixtures/hm-ocean-floor.bin"}
+        dumps["OCEAN_FLOOR"].write_bytes(struct.pack("<256i", *([self.expected] * 256)))
+        row = make_row(self.root, self.fixture, rid="hm-absent", heightmaps=dumps)
+        code, text, row_result, _ = self.run_row(row)
+        self.assertEqual(code, 2, text)
+        self.assertEqual(row_result["status"], "INVALID")
+        self.assertIn("no stored OCEAN_FLOOR", row_result["reason"])
+
+    def test_a_row_without_heightmaps_keeps_the_block_only_path(self):
+        row = make_row(self.root, self.fixture, rid="hm-none")
+        code, text, row_result, _ = self.run_row(row)
+        self.assertEqual(code, 0, text)
+        self.assertEqual(row_result["status"], "MATCH", row_result.get("reason"))
+        self.assertNotIn("heightmap_comparison", row_result["comparison"])
+        self.assertEqual(row_result["heightmap_commands"], [])
 
 
 if __name__ == "__main__":
