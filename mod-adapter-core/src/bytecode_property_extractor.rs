@@ -12,6 +12,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 
+use crate::block_behavior::{
+    BehaviorProvenance, BlockFace, BlockPushReaction, CapabilityPort, JarBehaviorFacts,
+    JarBlockFacts, JarRecipeTypeFact, PortSpec,
+};
 use crate::bytecode_subset_vm::{
     parse_class_methods, LambdaImplementation, LdcConst, ParsedClassMethods, ParsedMethod, VmError,
 };
@@ -133,6 +137,9 @@ pub struct ExtractedBlockProperties {
     pub instabreak: Option<bool>,
     /// `air` was invoked.
     pub air: Option<bool>,
+    /// `pushReaction(PushReaction.X)` — the vanilla push reaction the builder
+    /// declares, resolved from the `PushReaction` enum constant operand.
+    pub push_reaction: Option<BlockPushReaction>,
 }
 
 /// Extracted `FoodProperties`/`FoodComponent` values.
@@ -173,6 +180,11 @@ pub struct BlockPropertyRecord {
     pub registration_name: Option<String>,
     /// Method whose bytecode produced the builder.
     pub source_method: String,
+    /// JVM internal name of the class the builder was handed to
+    /// (`net/minecraft/world/level/block/Block`), when the constructor was
+    /// statically visible. This is the fact a behaviour profile transports
+    /// instead of inferring a role from the registration id.
+    pub block_class: Option<String>,
     /// Extracted properties.
     pub properties: ExtractedBlockProperties,
 }
@@ -268,6 +280,8 @@ pub struct JarPropertyScan {
 struct BlockBuilderValue {
     id: u32,
     properties: ExtractedBlockProperties,
+    /// Block class the builder was passed to, when statically visible.
+    block_class: Option<String>,
     touched: bool,
 }
 
@@ -362,6 +376,11 @@ struct MethodInterpreter<'a> {
     class: &'a ParsedClassMethods,
     method: &'a ParsedMethod,
     budget: &'a ExtractionBudget,
+    /// Constant-pool `Fieldref` view, used to read enum constants
+    /// (`PushReaction.BLOCK`) that arrive as operands instead of literals.
+    fields: &'a FieldRefTable,
+    /// `(owner, field)` of the most recent `getstatic`.
+    last_static_field: Option<(String, String)>,
     analysis: MethodAnalysis,
     next_builder_id: u32,
     next_object_id: u32,
@@ -373,11 +392,14 @@ impl<'a> MethodInterpreter<'a> {
         class: &'a ParsedClassMethods,
         method: &'a ParsedMethod,
         budget: &'a ExtractionBudget,
+        fields: &'a FieldRefTable,
     ) -> Self {
         Self {
             class,
             method,
             budget,
+            fields,
+            last_static_field: None,
             analysis: MethodAnalysis::default(),
             next_builder_id: 1,
             next_object_id: 1,
@@ -397,6 +419,7 @@ impl<'a> MethodInterpreter<'a> {
         let builder = BlockBuilderValue {
             id,
             properties: ExtractedBlockProperties::default(),
+            block_class: None,
             touched: false,
         };
         self.analysis
@@ -436,6 +459,9 @@ impl<'a> MethodInterpreter<'a> {
         let builder = BlockBuilderValue {
             id,
             properties: source.properties.clone(),
+            // A copied settings object belongs to a different block: carrying
+            // the donor's class over would misattribute the block class.
+            block_class: None,
             touched: source.touched,
         };
         self.analysis
@@ -471,11 +497,7 @@ impl<'a> MethodInterpreter<'a> {
 
     fn propagate_builder(&self, state: &mut AbstractState, replacement: &AbstractValue) {
         let replacement_id = builder_id(replacement);
-        for value in state
-            .stack
-            .iter_mut()
-            .chain(state.locals.values_mut())
-        {
+        for value in state.stack.iter_mut().chain(state.locals.values_mut()) {
             if builder_id(value) == replacement_id && same_builder_kind(value, replacement) {
                 *value = replacement.clone();
             }
@@ -488,11 +510,7 @@ impl<'a> MethodInterpreter<'a> {
         object_id: u32,
         replacement: AbstractValue,
     ) {
-        for value in state
-            .stack
-            .iter_mut()
-            .chain(state.locals.values_mut())
-        {
+        for value in state.stack.iter_mut().chain(state.locals.values_mut()) {
             if matches!(value, AbstractValue::Object(object) if object.id == object_id) {
                 *value = replacement.clone();
             }
@@ -639,6 +657,23 @@ impl<'a> MethodInterpreter<'a> {
                 builder.properties.air = Some(true);
                 builder.touched = true;
             }
+            "pushreaction" => {
+                // `pushReaction(PushReaction.BLOCK)` passes an enum constant,
+                // which reaches the builder as the `getstatic` field the call
+                // site read. Anything else stays unresolved instead of being
+                // guessed from the method name.
+                let reaction = self
+                    .last_static_field
+                    .as_ref()
+                    .filter(|(owner, _)| owner.ends_with("PushReaction"))
+                    .and_then(|(_, field)| BlockPushReaction::from_enum_constant(field));
+                if let Some(reaction) = reaction {
+                    builder.properties.push_reaction = Some(reaction);
+                    builder.touched = true;
+                } else {
+                    self.analysis.unresolved_dynamic_calls += 1;
+                }
+            }
             _ => {}
         }
         builder
@@ -760,7 +795,8 @@ impl<'a> MethodInterpreter<'a> {
                         self.analysis.object_builders.insert(object.id, builder_id);
                     }
                 }
-                if let Some(replacement) = self.builder_for_owner(&owner) {
+                if let Some(mut replacement) = self.builder_for_owner(&owner) {
+                    stamp_block_class(&mut replacement, &object.class_name);
                     self.record_builder(&replacement);
                     self.replace_object(state, object.id, replacement);
                 }
@@ -772,7 +808,10 @@ impl<'a> MethodInterpreter<'a> {
         // `parse`, and their 1.21.1 mapping variants are pure value factory
         // calls. Preserve the resource id instead of collapsing to Unknown so
         // the register call can bind by operand identity.
-        if kind == InvokeKind::Static && is_resource_location_owner(&owner) && is_resource_factory(&name) {
+        if kind == InvokeKind::Static
+            && is_resource_location_owner(&owner)
+            && is_resource_factory(&name)
+        {
             if let Some(id) = resource_id_from_args(&args) {
                 if returns_value {
                     state.push(AbstractValue::ResourceId(id));
@@ -790,7 +829,9 @@ impl<'a> MethodInterpreter<'a> {
         {
             let donor_id = args.iter().find_map(builder_id);
             let copied = args.iter().find_map(|arg| match arg {
-                AbstractValue::BlockPropertiesBuilder(source) => Some(self.copy_block_builder(source)),
+                AbstractValue::BlockPropertiesBuilder(source) => {
+                    Some(self.copy_block_builder(source))
+                }
                 _ => None,
             });
             if let Some(donor_id) = donor_id {
@@ -897,6 +938,13 @@ impl<'a> MethodInterpreter<'a> {
 
             let instruction = decode_instruction(code, pc)?;
             let width = instruction_width(&instruction);
+            // `getstatic` carries the enum constant a builder call consumes
+            // (`PushReaction.BLOCK`); remember it so `mutate_block_builder` can
+            // read the declared value instead of guessing at the call name.
+            if code[pc] == 0xB2 {
+                let index = operand_u2(code, pc)?;
+                self.last_static_field = self.fields.resolve(index);
+            }
             let next_pc = pc
                 .checked_add(width)
                 .ok_or(ExtractorError::Malformed("pc overflow"))?;
@@ -1072,6 +1120,15 @@ fn same_builder_kind(a: &AbstractValue, b: &AbstractValue) -> bool {
     )
 }
 
+/// Record the block class a properties builder was handed to. The class is the
+/// fact a behaviour profile transports when it needs to know what a block *is*
+/// without matching its registration id.
+fn stamp_block_class(value: &mut AbstractValue, class_name: &str) {
+    if let AbstractValue::BlockPropertiesBuilder(builder) = value {
+        builder.block_class = Some(class_name.to_string());
+    }
+}
+
 fn as_i32(value: &AbstractValue) -> Option<i32> {
     match value {
         AbstractValue::Int(value) => Some(*value),
@@ -1150,6 +1207,126 @@ fn is_registration_name(candidate: &str) -> bool {
                 || matches!(byte, b'_' | b'-' | b'.' | b'/' | b':')
         })
         && candidate.bytes().any(|byte| byte.is_ascii_lowercase())
+}
+
+/// Minimal constant-pool view: `Utf8`, `Class`, `NameAndType` and `Fieldref`.
+///
+/// The shared JVMS §4 parser ([`parse_class_methods`]) deliberately exposes only
+/// methods and constant-*value* resolution, so the enum-constant operands a
+/// builder call consumes (`PushReaction.BLOCK`, `Capabilities.ItemHandler.BLOCK`)
+/// have no reader. This view is bounded to the pool entries a field reference
+/// needs and fails closed (returns `None`) on any malformed or unknown tag, so a
+/// class the extractor cannot read yields no facts instead of wrong ones.
+#[derive(Debug, Default)]
+struct FieldRefTable {
+    utf8: Vec<Option<String>>,
+    class: Vec<Option<u16>>,
+    name_and_type: Vec<Option<(u16, u16)>>,
+    field: Vec<Option<(u16, u16)>>,
+}
+
+impl FieldRefTable {
+    fn parse(class_bytes: &[u8]) -> Option<Self> {
+        match class_bytes.get(0..4)? {
+            [0xCA, 0xFE, 0xBA, 0xBE] => {}
+            _ => return None,
+        }
+        let count = usize::from(grow_u2(class_bytes, 8)?);
+        let mut table = Self {
+            utf8: vec![None],
+            class: vec![None],
+            name_and_type: vec![None],
+            field: vec![None],
+        };
+        let mut pos = 10usize;
+        let mut index = 1usize;
+        while index < count {
+            let tag = *class_bytes.get(pos)?;
+            pos += 1;
+            // Every entry occupies exactly one table slot; `Long`/`Double`
+            // occupy two, which the `index` bump in that arm accounts for.
+            table.push_slot();
+            match tag {
+                1 => {
+                    let len = usize::from(grow_u2(class_bytes, pos)?);
+                    pos += 2;
+                    let text = std::str::from_utf8(class_bytes.get(pos..pos + len)?)
+                        .ok()
+                        .map(str::to_string);
+                    pos += len;
+                    table.utf8[index] = text;
+                }
+                3 | 4 | 9 | 10 | 11 | 12 | 17 | 18 => {
+                    let (first, second) =
+                        (grow_u2(class_bytes, pos)?, grow_u2(class_bytes, pos + 2)?);
+                    pos += 4;
+                    match tag {
+                        9 => table.field[index] = Some((first, second)),
+                        12 => table.name_and_type[index] = Some((first, second)),
+                        _ => {}
+                    }
+                }
+                5 | 6 => {
+                    pos += 8;
+                    table.push_slot();
+                    index += 1;
+                }
+                7 => {
+                    table.class[index] = Some(grow_u2(class_bytes, pos)?);
+                    pos += 2;
+                }
+                8 | 16 | 19 | 20 => pos += 2,
+                15 => pos += 3,
+                _ => return None,
+            }
+            index += 1;
+        }
+        Some(table)
+    }
+
+    fn push_slot(&mut self) {
+        self.utf8.push(None);
+        self.class.push(None);
+        self.name_and_type.push(None);
+        self.field.push(None);
+    }
+
+    /// Resolve one `Fieldref` index to `(owner class, field name)`.
+    fn resolve(&self, index: u16) -> Option<(String, String)> {
+        let (class_index, nat_index) = (*self.field.get(usize::from(index))?.as_ref())?;
+        let owner = self.class_name(class_index)?;
+        let (name_index, _) = (*self.name_and_type.get(usize::from(nat_index))?.as_ref())?;
+        let name = self.utf8.get(usize::from(name_index))?.clone()?;
+        Some((owner, name))
+    }
+
+    /// Resolve one `Class` index to its internal name.
+    fn class_name(&self, index: u16) -> Option<String> {
+        let utf8_index = (*self.class.get(usize::from(index))?.as_ref())?;
+        self.utf8.get(usize::from(utf8_index))?.clone()
+    }
+
+    /// Every class name the pool references, in pool order.
+    fn class_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        for (index, entry) in self.class.iter().enumerate() {
+            if entry.is_none() {
+                continue;
+            }
+            let Ok(index) = u16::try_from(index) else {
+                break;
+            };
+            if let Some(name) = self.class_name(index) {
+                names.push(name);
+            }
+        }
+        names
+    }
+}
+
+/// Bounded big-endian `u2` read for the constant-pool walk.
+fn grow_u2(bytes: &[u8], pos: usize) -> Option<u16> {
+    Some(u16::from_be_bytes([*bytes.get(pos)?, *bytes.get(pos + 1)?]))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1674,7 +1851,11 @@ fn finalize_method_records(
     class_name: &str,
     method_name: &str,
     analysis: MethodAnalysis,
-) -> (Vec<BlockPropertyRecord>, Vec<ItemPropertyRecord>, Vec<(String, LambdaImplementation)>) {
+) -> (
+    Vec<BlockPropertyRecord>,
+    Vec<ItemPropertyRecord>,
+    Vec<(String, LambdaImplementation)>,
+) {
     // Positional fallback is only a compatibility path for registrations
     // whose operand identity could not be recovered. Remove every name already
     // bound to a builder operand first — reusing such a name for an unrelated
@@ -1708,6 +1889,7 @@ fn finalize_method_records(
                     key,
                     registration_name,
                     source_method: method_name.to_string(),
+                    block_class: builder.block_class.clone(),
                     properties: builder.properties.clone(),
                 });
             }
@@ -1739,6 +1921,8 @@ pub fn extract_class_properties(
     budget: &ExtractionBudget,
 ) -> Result<ClassPropertyReport, ExtractorError> {
     let class = parse_class_methods(class_bytes)?;
+    let fields = FieldRefTable::parse(class_bytes)
+        .ok_or(ExtractorError::Malformed("unreadable constant pool"))?;
     if class.methods.len() > budget.max_methods_per_class {
         return Err(ExtractorError::BudgetExceeded {
             resource: "methods",
@@ -1754,7 +1938,7 @@ pub fn extract_class_properties(
     };
     let mut lambda_registrations = Vec::new();
     for method in &class.methods {
-        let analysis = MethodInterpreter::new(&class, method, budget).interpret()?;
+        let analysis = MethodInterpreter::new(&class, method, budget, &fields).interpret()?;
         stats.methods_analyzed += 1;
         stats.unresolved_dynamic_calls += analysis.unresolved_dynamic_calls;
         let (method_blocks, method_items, method_lambdas) =
@@ -1769,12 +1953,13 @@ pub fn extract_class_properties(
     // implementation identity captured at the register call site instead of
     // guessing by ordinal position.
     for (registration, implementation) in lambda_registrations {
-        let bind = |record_method: &str, key: &mut String, registration_name: &mut Option<String>| {
-            if record_method == implementation.name {
-                *registration_name = Some(registration.clone());
-                *key = registration.clone();
-            }
-        };
+        let bind =
+            |record_method: &str, key: &mut String, registration_name: &mut Option<String>| {
+                if record_method == implementation.name {
+                    *registration_name = Some(registration.clone());
+                    *key = registration.clone();
+                }
+            };
         for record in &mut blocks {
             bind(
                 &record.source_method,
@@ -1912,5 +2097,365 @@ pub fn extract_jar_properties_tolerant(
         stats,
         rejected,
         rejected_total,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Registration-call / class-fact pass
+// ---------------------------------------------------------------------------
+
+/// Registration calls and enum-constant operands one method performed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MethodFactRecord {
+    /// Method whose bytecode produced the facts.
+    pub method: String,
+    /// Registration ids visible in a `register...` call in this method.
+    pub registrations: Vec<String>,
+    /// `pushReaction(PushReaction.X)` values this method declared.
+    pub push_reactions: Vec<BlockPushReaction>,
+    /// Capability ports this method wired up (`RegisterCapabilitiesEvent`).
+    pub ports: Vec<PortSpec>,
+    /// Capability registrations whose face constant was not a `BlockFace`
+    /// (vanilla spells them `BLOCK`/`SIDED`): counted, never guessed.
+    pub unresolved_face_constants: usize,
+}
+
+/// Class-level facts one `.class` member established.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClassFactReport {
+    /// JVM internal class name.
+    pub class_name: String,
+    /// Per-method registration/enum facts.
+    pub methods: Vec<MethodFactRecord>,
+    /// Short names of recipe classes this class references.
+    pub recipe_classes: Vec<String>,
+    /// Short names of block-entity classes this class references.
+    pub block_entity_classes: Vec<String>,
+}
+
+/// Extract registration-call and class facts from one `.class` byte buffer.
+///
+/// This is the pass that answers "what did the mod *register*", which the
+/// property builder folder cannot: `DeferredRegister`/`Registry.register`
+/// registration strings, `pushReaction(PushReaction.X)`, the capabilities a
+/// `RegisterCapabilitiesEvent` listener wires to a block, and the recipe and
+/// block-entity classes a block class references. Member recovery is linear over
+/// each method's code with no dataflow, so an unsupported instruction only stops
+/// that method's scan at that point instead of failing the class.
+pub fn extract_class_facts(
+    class_bytes: &[u8],
+    budget: &ExtractionBudget,
+) -> Result<ClassFactReport, ExtractorError> {
+    let class = parse_class_methods(class_bytes)?;
+    let fields = FieldRefTable::parse(class_bytes)
+        .ok_or(ExtractorError::Malformed("unreadable constant pool"))?;
+    if class.methods.len() > budget.max_methods_per_class {
+        return Err(ExtractorError::BudgetExceeded {
+            resource: "methods",
+            limit: budget.max_methods_per_class,
+        });
+    }
+
+    let mut report = ClassFactReport {
+        class_name: class.class_name.clone(),
+        ..ClassFactReport::default()
+    };
+    for name in fields.class_names() {
+        if name == report.class_name {
+            continue;
+        }
+        let short = name
+            .rsplit('/')
+            .next()
+            .unwrap_or(&name)
+            .split('$')
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        if short.is_empty() {
+            continue;
+        }
+        if short.ends_with("Recipe") && !report.recipe_classes.contains(&short) {
+            report.recipe_classes.push(short);
+        } else if short.ends_with("BlockEntity") && !report.block_entity_classes.contains(&short) {
+            report.block_entity_classes.push(short);
+        }
+    }
+    report.recipe_classes.sort();
+    report.block_entity_classes.sort();
+
+    for method in &class.methods {
+        let mut record = MethodFactRecord {
+            method: method.name.clone(),
+            ..MethodFactRecord::default()
+        };
+        let code = &method.code;
+        let mut pc = 0usize;
+        let mut steps = 0usize;
+        let mut last_string: Option<String> = None;
+        let mut last_field: Option<(String, String)> = None;
+        while pc < code.len() {
+            if steps >= budget.max_instructions_per_method {
+                return Err(ExtractorError::BudgetExceeded {
+                    resource: "instructions",
+                    limit: budget.max_instructions_per_method,
+                });
+            }
+            steps += 1;
+            let Ok(instruction) = decode_instruction(code, pc) else {
+                break;
+            };
+            // A `tableswitch`/`lookupswitch` has no fixed width here; stop this
+            // method's linear scan rather than decode its payload as code.
+            if matches!(instruction, RawInstruction::Switch { .. }) {
+                break;
+            }
+            let width = instruction_width(&instruction);
+            let width = if width == 0 { 1 } else { width };
+            match instruction {
+                RawInstruction::Ldc { index, .. } => {
+                    if let Ok(LdcConst::Str(value)) = class.resolve_ldc_constant(index) {
+                        last_string = Some(value);
+                    }
+                }
+                RawInstruction::Invoke { index, .. } => {
+                    let Ok((owner, name, _)) = class.resolve_method_reference(index) else {
+                        break;
+                    };
+                    let lower = name.to_ascii_lowercase();
+                    if lower.starts_with("register") {
+                        if let Some(value) = last_string.take() {
+                            if is_registration_name(&value)
+                                && !record.registrations.contains(&value)
+                            {
+                                record.registrations.push(value);
+                            }
+                        }
+                        if owner.ends_with("RegisterCapabilitiesEvent")
+                            || owner.contains("Capabilities")
+                        {
+                            match last_field
+                                .as_ref()
+                                .and_then(|(owner, _)| capability_from_owner(owner))
+                            {
+                                Some(capability) => {
+                                    let face = last_field
+                                        .as_ref()
+                                        .and_then(|(_, name)| BlockFace::parse(name))
+                                        .unwrap_or(BlockFace::All);
+                                    if face == BlockFace::All
+                                        && last_field.as_ref().is_some_and(|(_, name)| {
+                                            BlockFace::parse(name).is_none()
+                                        })
+                                    {
+                                        record.unresolved_face_constants += 1;
+                                    }
+                                    let port = PortSpec {
+                                        face,
+                                        capability,
+                                        provenance: BehaviorProvenance::Bytecode,
+                                    };
+                                    if !record.ports.contains(&port) {
+                                        record.ports.push(port);
+                                    }
+                                }
+                                None => record.unresolved_face_constants += 1,
+                            }
+                        }
+                    }
+                    if lower == "pushreaction" {
+                        if let Some(reaction) = last_field
+                            .as_ref()
+                            .filter(|(owner, _)| owner.ends_with("PushReaction"))
+                            .and_then(|(_, field)| BlockPushReaction::from_enum_constant(field))
+                        {
+                            if !record.push_reactions.contains(&reaction) {
+                                record.push_reactions.push(reaction);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if code[pc] == 0xB2 {
+                if let Ok(index) = operand_u2(code, pc) {
+                    last_field = fields.resolve(index);
+                }
+            }
+            pc += width;
+        }
+        if !record.registrations.is_empty()
+            || !record.push_reactions.is_empty()
+            || !record.ports.is_empty()
+        {
+            report.methods.push(record);
+        }
+    }
+    Ok(report)
+}
+
+/// Capability a `Capabilities.<X>` field owner names, if any.
+fn capability_from_owner(owner: &str) -> Option<CapabilityPort> {
+    let short = owner.rsplit('/').next().unwrap_or(owner);
+    let leaf = short.split('$').nth(1).unwrap_or(short);
+    CapabilityPort::parse(leaf)
+}
+
+/// Tolerant JAR scan counterpart of [`extract_class_facts`]: per-class failures
+/// are counted rather than discarding the archive, the archive-level byte and
+/// class bounds stay hard errors.
+pub fn extract_jar_class_facts(
+    jar_bytes: &[u8],
+    budget: &ExtractionBudget,
+) -> Result<(Vec<ClassFactReport>, usize), ExtractorError> {
+    let input_size = jar_bytes.len() as u64;
+    if input_size > budget.max_archive_bytes {
+        return Err(ExtractorError::ArchiveTooLarge {
+            size: input_size,
+            max: budget.max_archive_bytes,
+        });
+    }
+    let entries = zip_member_list(jar_bytes, "class fact extraction JAR")
+        .map_err(|error| ExtractorError::Zip(error.reason().to_string()))?;
+    let class_entries: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.name.ends_with(".class") && entry.name != "module-info.class")
+        .collect();
+    if class_entries.len() > budget.max_classes {
+        return Err(ExtractorError::BudgetExceeded {
+            resource: "classes",
+            limit: budget.max_classes,
+        });
+    }
+    let mut reports = Vec::new();
+    let mut rejected = 0usize;
+    let mut decompressed_bytes = 0u64;
+    for entry in class_entries {
+        let bytes = read_zip_member(jar_bytes, entry, "class fact extraction JAR")
+            .map_err(|error| ExtractorError::Zip(error.reason().to_string()))?;
+        decompressed_bytes = decompressed_bytes.saturating_add(bytes.len() as u64);
+        if decompressed_bytes > budget.max_archive_bytes {
+            return Err(ExtractorError::ArchiveTooLarge {
+                size: decompressed_bytes,
+                max: budget.max_archive_bytes,
+            });
+        }
+        match extract_class_facts(&bytes, budget) {
+            Ok(report) => reports.push(report),
+            Err(_) => rejected += 1,
+        }
+    }
+    Ok((reports, rejected))
+}
+
+/// Join one JAR's property builder records with its registration/class facts
+/// into the per-block fact rows [`crate::block_behavior`] consumes.
+///
+/// The join key is the *declaring method*: a block whose builder was folded in
+/// method `registerBlocks` carries the push reaction and capability ports that
+/// same method declared, so per-block values are never spread across the class.
+/// Blocks and recipe types are returned in deterministic id order, and a fact
+/// the bytecode did not establish stays `None` rather than defaulting.
+pub fn extract_jar_behavior_facts(
+    jar_bytes: &[u8],
+    namespace: &str,
+    budget: &ExtractionBudget,
+) -> Result<JarBehaviorFacts, ExtractorError> {
+    let properties = extract_jar_properties_tolerant(jar_bytes, budget)?;
+    let (class_facts, rejected_classes) = extract_jar_class_facts(jar_bytes, budget)?;
+    let mut methods_by_class: BTreeMap<&str, &[MethodFactRecord]> = BTreeMap::new();
+    for report in &class_facts {
+        methods_by_class.insert(report.class_name.as_str(), &report.methods);
+    }
+
+    let mut blocks: Vec<JarBlockFacts> = Vec::new();
+    for class in &properties.classes {
+        let method_facts: &[MethodFactRecord] = methods_by_class
+            .get(class.class_name.as_str())
+            .copied()
+            .unwrap_or(&[]);
+        let class_recipes = class_facts
+            .iter()
+            .find(|report| report.class_name == class.class_name)
+            .map(|report| report.recipe_classes.clone())
+            .unwrap_or_default();
+        for record in &class.blocks {
+            let Some(registration) = record.registration_name.as_ref() else {
+                continue;
+            };
+            let method = method_facts
+                .iter()
+                .find(|facts| facts.method == record.source_method);
+            let block_id = if registration.contains(':') {
+                registration.clone()
+            } else {
+                format!("{namespace}:{registration}")
+            };
+            let mut ports = Vec::new();
+            if let Some(method) = method {
+                for port in &method.ports {
+                    if !ports.contains(port) {
+                        ports.push(*port);
+                    }
+                }
+            }
+            blocks.push(JarBlockFacts {
+                block_id,
+                block_class: record.block_class.clone(),
+                push_reaction: record.properties.push_reaction,
+                destroy_time: record
+                    .properties
+                    .destroy_time
+                    .map(|value| value.round() as i32),
+                explosion_resistance: record
+                    .properties
+                    .explosion_resistance
+                    .map(|value| value.round() as i32),
+                no_occlusion: record.properties.no_occlusion,
+                light_level: record.properties.light_level,
+                ports,
+                container_slots: None,
+                block_entity_type: None,
+                recipe_classes: class_recipes.clone(),
+            });
+        }
+    }
+    blocks.sort_by(|a, b| a.block_id.cmp(&b.block_id));
+
+    // A `RecipeType` registration is only attributable when the declaring class
+    // references exactly one recipe class: a class registering twenty
+    // serializers would otherwise bind every one of them to every block that
+    // references any of them.
+    let mut recipe_types = Vec::new();
+    for report in &class_facts {
+        if report.recipe_classes.len() != 1 {
+            continue;
+        }
+        let recipe_class = &report.recipe_classes[0];
+        for method in &report.methods {
+            for registration in &method.registrations {
+                let recipe_type = if registration.contains(':') {
+                    registration.clone()
+                } else {
+                    format!("{namespace}:{registration}")
+                };
+                let fact = JarRecipeTypeFact {
+                    recipe_type,
+                    class_name: recipe_class.clone(),
+                };
+                if !recipe_types.contains(&fact) {
+                    recipe_types.push(fact);
+                }
+            }
+        }
+    }
+    recipe_types
+        .sort_by(|a, b| (&a.recipe_type, &a.class_name).cmp(&(&b.recipe_type, &b.class_name)));
+
+    Ok(JarBehaviorFacts {
+        namespace: namespace.to_string(),
+        blocks,
+        recipe_types,
+        rejected_classes,
     })
 }

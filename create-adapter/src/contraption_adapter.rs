@@ -22,6 +22,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use megu_core::world_view::{rotate_block_properties, SubLevelTransform, WorldView};
+use mod_adapter_core::block_behavior::BlockBehaviorProfileSet;
 use mod_adapter_core::blockstates::{format_canonical, BlockRegistry};
 use mod_offload::contraption::{Aabb, BlockCluster, ClusterError, Contraption, Pose};
 
@@ -34,10 +35,31 @@ use crate::factory::{Axis, DimBlockPos};
 /// Maximum block count allowed in one assembled contraption (safety bound).
 pub const DEFAULT_MAX_CONTRAPTION_BLOCKS: usize = 2048;
 
-/// Vanilla block ids a contraption must never rip into itself, break with an
-/// actor, or silently overwrite on disassembly. The guard is fail closed:
-/// assembly errors, drills skip the cell, checked disassembly reports the
-/// conflict before any edit is committed.
+/// Contraption lockdown policy: the vanilla blocks a contraption must never rip
+/// into itself, break with an actor, or silently overwrite on disassembly. The
+/// guard is fail closed: assembly errors, drills skip the cell, checked
+/// disassembly reports the conflict before any edit is committed.
+///
+/// This row set is the *fallback* column of [`ImmovableBlockPolicy`] and the
+/// only name-keyed content left in the contraption guard. It is debt
+/// (AGENTS.md §1 data-driven rule) and it cannot be derived from the pinned
+/// artifacts yet:
+///
+/// - `assets/block_behaviour_facts_1211.json` carries `pushReaction`, and the
+///   vanilla values are the wrong predicate here — `minecraft:barrier` is
+///   `PushReaction.BLOCK` yet a contraption must treat it as movable (the
+///   world's own breakable flag owns it), while `minecraft:obsidian` is
+///   `NORMAL` and must not move.
+/// - `assets/blocks_1211.json` carries `hardness`, which only separates the
+///   `strength(-1)` members (`bedrock`, `end_portal_frame`, `command_block`)
+///   from the blast-resistant family, and no pinned column carries the
+///   "relocation not supported" intent the rest of the set expresses.
+///
+/// The missing pipeline piece is a `block_behaviour_facts.py` column pair
+/// (`destroySpeed` + a `#c:relocation_not_supported`-style tag read), after
+/// which this table becomes a generated projection. Until then every consumer
+/// should prefer [`ImmovableBlockPolicy::from_facts`], which answers from a
+/// JAR's own `BlockBehaviour` facts and never from a name.
 pub const IMMOVABLE_BLOCK_IDS: &[&str] = &[
     "minecraft:bedrock",
     "minecraft:obsidian",
@@ -48,9 +70,43 @@ pub const IMMOVABLE_BLOCK_IDS: &[&str] = &[
     "minecraft:command_block",
 ];
 
-/// `true` when `name` is on the fail-closed [`IMMOVABLE_BLOCK_IDS`] list.
+/// Immovable verdict for contraption assembly, actor breaking, and disassembly.
+///
+/// With a [`BlockBehaviorProfileSet`] the verdict comes from the block's own
+/// extracted facts — `strength(-1)` (`indestructible`) or
+/// `PushReaction.IGNORE` — so a block's *name* never decides it. The
+/// [`IMMOVABLE_BLOCK_IDS`] policy rows stay as the fallback for callers without
+/// a profile set (and for vanilla's blast-resistant family, which no extracted
+/// column expresses yet).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ImmovableBlockPolicy<'a> {
+    /// Extracted facts to answer from; `None` = the pinned policy rows only.
+    facts: Option<&'a BlockBehaviorProfileSet>,
+}
+
+impl<'a> ImmovableBlockPolicy<'a> {
+    /// Policy that answers from one JAR's extracted block behaviour profiles.
+    pub fn from_facts(facts: &'a BlockBehaviorProfileSet) -> Self {
+        Self { facts: Some(facts) }
+    }
+
+    /// Policy with no extracted facts: the pinned [`IMMOVABLE_BLOCK_IDS`] rows.
+    pub fn from_policy() -> Self {
+        Self { facts: None }
+    }
+
+    /// `true` when a contraption must leave `name` alone.
+    pub fn is_immovable(&self, name: &str) -> bool {
+        self.facts.is_some_and(|facts| facts.is_immovable(name))
+            || IMMOVABLE_BLOCK_IDS.contains(&name)
+    }
+}
+
+/// `true` when `name` must never be pulled into a contraption: the block's own
+/// extracted facts ([`ImmovableBlockPolicy::from_facts`]) or the fail-closed
+/// [`IMMOVABLE_BLOCK_IDS`] policy rows.
 pub fn is_immovable_block_id(name: &str) -> bool {
-    IMMOVABLE_BLOCK_IDS.contains(&name)
+    ImmovableBlockPolicy::default().is_immovable(name)
 }
 
 /// The six face-adjacent neighbour directions used by both flood fills.

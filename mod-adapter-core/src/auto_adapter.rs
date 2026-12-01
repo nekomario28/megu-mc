@@ -44,9 +44,10 @@ use std::path::{Path, PathBuf};
 
 use megu_core::id::ResourceLocation;
 
+use crate::block_behavior::{BlockBehaviorProfileSet, JarBehaviorFacts};
 use crate::blockstates::PropertyDef;
 use crate::bytecode_property_extractor::{
-    extract_jar_properties_tolerant, ExtractionBudget, JarPropertyScan,
+    extract_jar_behavior_facts, extract_jar_properties_tolerant, ExtractionBudget, JarPropertyScan,
 };
 use crate::class_mixin_scanner::{
     scan_jar_mixins_with_options, JarMixinScanReport, JarScanOptions,
@@ -54,8 +55,8 @@ use crate::class_mixin_scanner::{
 use crate::culinary_adapter::{CulinaryDiscoveryStats, CulinaryRegistry};
 use crate::custom_media::{inspect_image_header, MediaFormat};
 use crate::data_loader::{
-    blockstate_properties, parse_json, parse_mod_recipe_json_rich, DataLoadError,
-    ItemFluidIdTable, JsonValue, ParsedModRecipe, RecipeMetadata,
+    blockstate_properties, parse_json, parse_mod_recipe_json_rich, DataLoadError, ItemFluidIdTable,
+    JsonValue, LoadedModData, ParsedModRecipe, RecipeMetadata,
 };
 use crate::dep_resolver::{plan_dep_recovery, DepRecoveryEntry, ReloadRequirement};
 use crate::dimension_mod::{
@@ -1064,6 +1065,64 @@ pub fn extract_mod_data(jar_bytes: &[u8], display: &str) -> Result<ModDataBundle
         )
     })?;
     Ok(state.out)
+}
+
+/// The per-block behaviour facts one JAR's `.class` members established —
+/// registration ids, `pushReaction(...)`, capability ports, `strength(-1)`/
+/// `noOcclusion` flags, and the recipe/block-entity classes each block class
+/// references (see [`crate::block_behavior`]).
+///
+/// This is the registration-call half of the [`extract_mod_data`] pipeline:
+/// that function lifts `data/`+`assets/`, this one lifts the bytecode facts no
+/// datapack carries. `namespace` qualifies bare registration ids; a fact the
+/// bytecode did not establish stays absent.
+///
+/// # Errors
+///
+/// `Err` on archive corruption, an unsafe member path, or a bounded-read
+/// rejection — never a partial silent skip.
+pub fn extract_jar_registration_facts(
+    jar_bytes: &[u8],
+    display: &str,
+    namespace: &str,
+) -> Result<JarBehaviorFacts, String> {
+    let facts = extract_jar_behavior_facts(jar_bytes, namespace, &ExtractionBudget::default())
+        .map_err(|error| format!("{display}: class fact scan: {error}"))?;
+    if facts.rejected_classes > 0 {
+        eprintln!(
+            "{display}: {} .class member(s) could not be read for block behaviour facts",
+            facts.rejected_classes
+        );
+    }
+    Ok(facts)
+}
+
+/// Fold one already-extracted [`ModDataBundle`] plus one JAR's registration
+/// facts into the behaviour profile set adapters consume instead of matching
+/// block names.
+///
+/// Datapack facts (`assets/<ns>/blockstates` properties, block/item tags, and
+/// recipe JSON) are the base layer; [`JarBehaviorFacts`] is folded over them, so
+/// a bytecode fact wins and every surviving fact keeps its
+/// [`crate::block_behavior::BehaviorProvenance`].
+pub fn block_behavior_profiles_from_bundle(
+    bundle: &ModDataBundle,
+    namespace: &str,
+    facts: &JarBehaviorFacts,
+) -> BlockBehaviorProfileSet {
+    let loaded = LoadedModData {
+        recipes: bundle.recipes.clone(),
+        tags: bundle.tags.clone(),
+        blockstates: bundle.blockstates.clone(),
+        skipped_compressed_zip_entries: 0,
+    };
+    let mut profiles = BlockBehaviorProfileSet::from_loaded_data(&loaded);
+    let mut facts = facts.clone();
+    if facts.namespace.is_empty() {
+        facts.namespace = namespace.to_string();
+    }
+    profiles.extend_from_jar_facts(&facts);
+    profiles
 }
 
 fn describe_site(site: &MixinSite) -> String {

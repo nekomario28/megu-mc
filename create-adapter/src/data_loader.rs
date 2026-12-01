@@ -42,12 +42,82 @@ pub enum CreateRecipeKind {
     ItemCopying,
 }
 
-impl CreateRecipeKind {
+/// How one recipe document spells its inputs and outputs, inferred from the
+/// document's own keys rather than from its serializer's name.
+///
+/// A serializer this build has never seen still lands in the right parser when
+/// it uses a document shape that is already understood.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecipeShape {
+    /// `ingredients`/`ingredient` plus `results`/`result`.
+    Process,
+    /// `pattern` plus `key` plus `result`/`results` (mechanical crafting).
+    Grid,
+    /// `sequence` plus `transitionalItem` (sequenced assembly).
+    Sequence,
+    /// A `type` (and maybe a `category`) with no input/output operands at all —
+    /// Create's "curiosity" recipes.
+    Declaration,
+    /// The document was not retained on this path, so no shape was inferred.
+    Unknown,
+}
+
+impl RecipeShape {
+    /// Infer the shape from a parsed recipe document.
+    pub fn infer(obj: &BTreeMap<String, JsonValue>) -> Self {
+        let has = |key: &str| obj.contains_key(key);
+        if has("sequence") && has("transitionalItem") {
+            Self::Sequence
+        } else if has("pattern") && has("key") && (has("result") || has("results")) {
+            Self::Grid
+        } else if (has("ingredients") || has("ingredient")) && (has("results") || has("result")) {
+            Self::Process
+        } else if !has("ingredients")
+            && !has("ingredient")
+            && !has("results")
+            && !has("result")
+            && !has("pattern")
+        {
+            Self::Declaration
+        } else {
+            Self::Unknown
+        }
+    }
+}
+
+/// One recipe serializer as the data declares it.
+///
+/// [`Self::id`] is the recipe type exactly as `data/<ns>/recipe(s)/**.json`
+/// spells it (`"<ns>:<path>"`), [`Self::kind`] is the Create-compatible family
+/// this build models (`None` for a serializer it does not), and
+/// [`Self::shape`] is what the *document* said. The descriptor is the
+/// data-driven replacement for gating recovery on the closed enum:
+/// [`RecipeShape::Grid`] documents are recovered by the grid parser and
+/// [`RecipeShape::Declaration`] documents by the declaration parser, whatever
+/// the serializer is called.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecipeTypeDescriptor {
+    /// Fully-namespaced recipe type (`"create:pressing"`).
+    pub id: String,
+    pub namespace: String,
+    pub path: String,
+    /// The Create-compatible family this serializer path maps onto, when this
+    /// build models it. `None` means the recipe is not projected onto the
+    /// typed view at all.
+    pub kind: Option<CreateRecipeKind>,
+    /// Document shape, from [`RecipeShape::infer`] or [`RecipeShape::Unknown`]
+    /// when the raw document was not retained.
+    pub shape: RecipeShape,
+}
+
+impl RecipeTypeDescriptor {
+    /// Parse `"<ns>:<path>"` into a descriptor. The namespace must be a valid
+    /// resource namespace, and the serializer path must be one this build
+    /// models — Create's standard processing serializers are reused verbatim by
+    /// third-party addons under their own namespaces, so only the path selects
+    /// the family.
     pub fn from_type_str(value: &str) -> Option<Self> {
         let (namespace, path) = value.split_once(':')?;
-        // Create's standard processing serializers are reused by third-party
-        // addons under their own namespaces. Only the serializer path is
-        // fixed; a valid namespace must still be present.
         if namespace.is_empty()
             || !namespace
                 .bytes()
@@ -55,6 +125,49 @@ impl CreateRecipeKind {
         {
             return None;
         }
+        let kind = CreateRecipeKind::from_serializer_path(path)?;
+        Some(Self {
+            id: format!("{namespace}:{path}"),
+            namespace: namespace.to_string(),
+            path: path.to_string(),
+            kind: Some(kind),
+            shape: RecipeShape::Unknown,
+        })
+    }
+
+    /// Descriptor for a parsed recipe document: the serializer byte for byte
+    /// from the document's `type`, plus the shape its keys spell.
+    pub fn from_document(obj: &BTreeMap<String, JsonValue>) -> Option<Self> {
+        let recipe_type = obj.get("type").and_then(JsonValue::as_str)?;
+        let mut descriptor = Self::from_type_str(recipe_type)?;
+        descriptor.shape = RecipeShape::infer(obj);
+        Some(descriptor)
+    }
+
+    /// Attach an explicit shape (used where the document was not retained).
+    pub fn with_shape(mut self, shape: RecipeShape) -> Self {
+        self.shape = shape;
+        self
+    }
+
+    /// The Create-compatible family this descriptor projects onto.
+    pub fn kind(&self) -> Option<CreateRecipeKind> {
+        self.kind
+    }
+}
+
+impl CreateRecipeKind {
+    /// Parse a recipe type (`"create:pressing"`, `"my_addon:pressing"`).
+    ///
+    /// Compatibility layer over [`RecipeTypeDescriptor::from_type_str`]: the
+    /// descriptor is the data-driven view, the enum the typed projection every
+    /// existing caller consumes.
+    pub fn from_type_str(value: &str) -> Option<Self> {
+        RecipeTypeDescriptor::from_type_str(value).and_then(|descriptor| descriptor.kind)
+    }
+
+    /// Create-compatible family one serializer path selects, in any namespace.
+    fn from_serializer_path(path: &str) -> Option<Self> {
         match path {
             "pressing" => Some(Self::Pressing),
             "mixing" => Some(Self::Mixing),
@@ -78,10 +191,16 @@ impl CreateRecipeKind {
     }
 }
 
+/// One parsed recipe plus the serializer descriptor it came from.
+///
+/// [`Self::kind`] stays the typed projection every existing caller consumes;
+/// [`Self::descriptor`] carries the data-driven facts (namespaced id, document
+/// shape) a caller needs to handle a serializer family this build does not model.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedCreateRecipe {
     pub name: String,
     pub kind: CreateRecipeKind,
+    pub descriptor: RecipeTypeDescriptor,
     pub recipe: Recipe,
 }
 
@@ -299,6 +418,11 @@ pub(crate) fn load_mod_data_from_zip(
 /// shape check drops them. Recover them here by folding pattern-symbol
 /// usage into input stacks, mirroring the generic parser's item/tag
 /// semantics and its 100-tick default.
+///
+/// Which documents this recovers is decided by
+/// [`RecipeTypeDescriptor::from_document`]: [`RecipeShape::Grid`] (the document's
+/// own `pattern`/`key` keys) for a serializer family this build models — never
+/// by matching the serializer's name here.
 fn recover_grid_recipes(
     entries: &[(String, Vec<u8>)],
     data: &mut LoadedModData,
@@ -322,13 +446,13 @@ fn recover_grid_recipes(
         let Some(obj) = root.as_object() else {
             continue;
         };
-        let Some(recipe_type) = obj.get("type").and_then(JsonValue::as_str) else {
+        // The *document* says how to parse it: a serializer family this build
+        // models whose recipe spells `pattern`/`key`/`result`. Nothing here
+        // inspects the serializer's name.
+        let Some(descriptor) = RecipeTypeDescriptor::from_document(obj) else {
             continue;
         };
-        if !matches!(
-            CreateRecipeKind::from_type_str(recipe_type),
-            Some(CreateRecipeKind::MechanicalCrafting)
-        ) {
+        if descriptor.kind.is_none() || descriptor.shape != RecipeShape::Grid {
             continue;
         }
         let Some(recipe) = parse_grid_recipe(obj, ids) else {
@@ -342,8 +466,11 @@ fn recover_grid_recipes(
             .map_or(0, |id| id + 1);
         data.recipes.push(ParsedModRecipe {
             name,
-            recipe_type: recipe_type.into(),
-            recipe: Recipe { id: next_id, ..recipe },
+            recipe_type: descriptor.id,
+            recipe: Recipe {
+                id: next_id,
+                ..recipe
+            },
         });
     }
     Ok(())
@@ -355,6 +482,9 @@ fn recover_grid_recipes(
 /// shape check drops them before the recipe `type` is ever inspected.
 /// Recover them as recognized-kind recipes with empty IO so a real Create
 /// JAR loses zero recipe entries.
+///
+/// As with the grid parser, the gate is [`RecipeShape::Declaration`] read from
+/// the document, not the serializer's identity.
 fn recover_curiosity_recipes(
     entries: &[(String, Vec<u8>)],
     data: &mut LoadedModData,
@@ -377,13 +507,12 @@ fn recover_curiosity_recipes(
         let Some(obj) = root.as_object() else {
             continue;
         };
-        let Some(recipe_type) = obj.get("type").and_then(JsonValue::as_str) else {
+        // A declaration document carries no input/output operands at all; keep
+        // it recoverable when its serializer family is one this build models.
+        let Some(descriptor) = RecipeTypeDescriptor::from_document(obj) else {
             continue;
         };
-        if !matches!(
-            CreateRecipeKind::from_type_str(recipe_type),
-            Some(CreateRecipeKind::ToolboxDyeing | CreateRecipeKind::ItemCopying)
-        ) {
+        if descriptor.kind.is_none() || descriptor.shape != RecipeShape::Declaration {
             continue;
         }
         let next_id = data
@@ -394,7 +523,7 @@ fn recover_curiosity_recipes(
             .map_or(0, |id| id + 1);
         data.recipes.push(ParsedModRecipe {
             name,
-            recipe_type: recipe_type.into(),
+            recipe_type: descriptor.id,
             recipe: Recipe {
                 id: next_id,
                 base_ticks: 1,
@@ -567,12 +696,24 @@ pub fn parse_create_recipe_json(
     let Some(parsed) = parse_mod_recipe_json(recipe_name, recipe_id, json_bytes, ids)? else {
         return Ok(None);
     };
-    let Some(kind) = CreateRecipeKind::from_type_str(&parsed.recipe_type) else {
+    // The document is in hand here, so the descriptor carries the shape its own
+    // keys spell instead of leaving it unset.
+    let shape = parse_json(json_bytes)
+        .ok()
+        .and_then(|root| root.as_object().map(RecipeShape::infer))
+        .unwrap_or(RecipeShape::Unknown);
+    let Some(descriptor) =
+        RecipeTypeDescriptor::from_type_str(&parsed.recipe_type).map(|d| d.with_shape(shape))
+    else {
+        return Ok(None);
+    };
+    let Some(kind) = descriptor.kind else {
         return Ok(None);
     };
     Ok(Some(ParsedCreateRecipe {
         name: parsed.name,
         kind,
+        descriptor,
         recipe: parsed.recipe,
     }))
 }
@@ -582,10 +723,15 @@ fn filter_create_data(raw: LoadedModData) -> LoadedCreateData {
         .recipes
         .into_iter()
         .filter_map(|r| {
-            let kind = CreateRecipeKind::from_type_str(&r.recipe_type)?;
+            // This path keeps no raw document, so the descriptor carries the
+            // serializer identity and `RecipeShape::Unknown` rather than a
+            // shape it did not read.
+            let descriptor = RecipeTypeDescriptor::from_type_str(&r.recipe_type)?;
+            let kind = descriptor.kind?;
             Some(ParsedCreateRecipe {
                 name: r.name,
                 kind,
+                descriptor,
                 recipe: r.recipe,
             })
         })

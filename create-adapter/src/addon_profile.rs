@@ -17,6 +17,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use mod_adapter_core::block_behavior::{
+    positive_property_f64, property_axis, single_property_value, BehaviorProvenance,
+    BlockBehaviorProfileSet, KineticRole,
+};
 use mod_adapter_core::blockstates::{
     BlockDef, BlockRegistry, PropertyDef, RegistryError, UniversalBlockRole,
 };
@@ -2078,15 +2082,57 @@ enum DiscoveredClass {
     Decorative,
 }
 
+/// One addon block's discovered role plus the provenance that produced it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BlockVerdict {
+    class: DiscoveredClass,
+    provenance: BehaviorProvenance,
+}
+
 /// Auto-discover a [`CreateAddonProfile`] for `mod_id` from data already
-/// extracted by [`mod_adapter_core::data_loader`]: `data/<ns>/tags/block/*.json`
-/// (and `tags/blocks/*.json`) member lists classify blocks by tag and name
-/// heuristics, `assets/<ns>/blockstates/*.json` supplies real property tables,
-/// and `data/<ns>/recipes/*.json` recipe types attach to discovered processors.
-/// Unknown Create addons (Steam 'n' Rails, Crafts & Additions, Diesel
+/// extracted by [`mod_adapter_core::data_loader`], classifying blocks from their
+/// own extracted facts.
+///
+/// The facts come from [`BlockBehaviorProfileSet::from_loaded_data`]: blockstate
+/// property tables (`rpm`/`stress_capacity`/`stress_impact`/`axis`) decide the
+/// kinetic role, `data/<ns>/recipes/*.json` recipe types bind to the block that
+/// processes them, and block tags classify blocks the addon itself groups. Only
+/// a block that shipped *no* fact reaches [`NAME_FALLBACK_ROWS`], and those
+/// blocks are reported through
+/// [`discover_create_addon_profile_with_facts`]'s profile set
+/// ([`BlockBehaviorProfileSet::name_fallback_blocks`]) instead of deciding
+/// silently. Unknown addons (Steam 'n' Rails, Crafts & Additions, Diesel
 /// Generators, Big Cannons, Clockwork, ...) thereby register their blocks,
 /// ores/chests, and mechanical/transport components without hand-authored Rust.
 pub fn discover_create_addon_profile(mod_id: &str, data: &LoadedModData) -> CreateAddonProfile {
+    let (profile, facts) = discover_create_addon_profile_with_facts(mod_id, data);
+    let fallback = facts.name_fallback_blocks();
+    if !fallback.is_empty() {
+        // Observable, bounded: a block classified by the compatibility keyword
+        // layer is a fact-extraction gap, not a normal path.
+        let sample: Vec<&str> = fallback.iter().take(8).map(String::as_str).collect();
+        eprintln!(
+            "create-adapter: {mod_id}: {} block(s) have no extracted fact and fall back to the \
+             compatibility keywords: {}{}",
+            fallback.len(),
+            sample.join(", "),
+            if fallback.len() > sample.len() {
+                ", ..."
+            } else {
+                ""
+            }
+        );
+    }
+    profile
+}
+
+/// [`discover_create_addon_profile`] plus the behaviour profile set the
+/// classification actually read, so a caller (or a test) can inspect every
+/// block's provenance instead of trusting the verdict.
+pub fn discover_create_addon_profile_with_facts(
+    mod_id: &str,
+    data: &LoadedModData,
+) -> (CreateAddonProfile, BlockBehaviorProfileSet) {
     let mut profile = CreateAddonProfile::new(mod_id);
     profile.block_properties = data
         .blockstates
@@ -2095,10 +2141,15 @@ pub fn discover_create_addon_profile(mod_id: &str, data: &LoadedModData) -> Crea
         .map(|(id, props)| (id.clone(), props.clone()))
         .collect();
 
-    let mut classes: BTreeMap<String, DiscoveredClass> = BTreeMap::new();
+    let mut facts = BlockBehaviorProfileSet::from_loaded_data(data);
+    let mut classes: BTreeMap<String, BlockVerdict> = BTreeMap::new();
     // Seed from every blockstate file under this namespace.
     for (id, properties) in &profile.block_properties {
-        classes.insert(id.clone(), classify_properties(properties, id_path(id)));
+        let verdict = classify_block(&facts, id, properties);
+        if verdict.provenance == BehaviorProvenance::NameFallback {
+            facts.note_name_fallback(id.clone());
+        }
+        classes.insert(id.clone(), verdict);
     }
     // Fold in tag members: `data/<ns>/tags/block/*.json` and `tags/blocks/*`.
     for (tag, members) in &data.tags {
@@ -2107,32 +2158,45 @@ pub fn discover_create_addon_profile(mod_id: &str, data: &LoadedModData) -> Crea
         if !is_block_tag {
             continue;
         }
-        let tag_class = classify_path(&path[6 + usize::from(path.starts_with("blocks/"))..]);
+        let leaf = &path[6 + usize::from(path.starts_with("blocks/"))..];
+        // A classifying tag (`<ns>:propellers`, `<ns>:fluid_tanks`) is the
+        // addon's own declared intent, which is data, not a name guess.
+        let tag_verdict = BlockVerdict {
+            class: name_fallback_class(leaf),
+            provenance: BehaviorProvenance::Tag,
+        };
         for member in members {
             let member = member.strip_prefix('#').unwrap_or(member);
             if !member.starts_with(&format!("{mod_id}:")) {
                 continue;
             }
-            let member_class = profile
-                .block_properties
-                .get(member)
-                .map(|props| classify_properties(props, id_path(member)))
-                .unwrap_or_else(|| classify_path(id_path(member)));
-            // A classifying tag (e.g. `<ns>:propellers`) is curated addon
-            // intent and beats the bare name heuristic; a generic tag name
-            // falls back to the member's own name class.
-            let chosen = if tag_class != DiscoveredClass::Decorative {
-                tag_class
+            let member_verdict = match profile.block_properties.get(member) {
+                Some(props) => classify_block(&facts, member, props),
+                None => {
+                    facts.note_name_fallback(member);
+                    BlockVerdict {
+                        class: name_fallback_class(id_path(member)),
+                        provenance: BehaviorProvenance::NameFallback,
+                    }
+                }
+            };
+            let chosen = if tag_verdict.class != DiscoveredClass::Decorative {
+                tag_verdict
             } else {
-                member_class
+                member_verdict
             };
             classes.insert(member.to_string(), chosen);
         }
     }
 
     let mut spec = PropulsionSpec::aeronautics_default();
-    for (id, class) in classes {
-        let props = profile.block_properties.get(&id).map(Vec::as_slice).unwrap_or(&[]);
+    for (id, verdict) in classes {
+        let class = verdict.class;
+        let props = profile
+            .block_properties
+            .get(&id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         match class {
             DiscoveredClass::Source => {
                 profile.kinetic_sources.push(KineticSourceSpec {
@@ -2143,7 +2207,9 @@ pub fn discover_create_addon_profile(mod_id: &str, data: &LoadedModData) -> Crea
                         .unwrap_or(64),
                     stress_capacity: positive_property_f64(props, "stress_capacity")
                         .unwrap_or(512.0),
-                    axis: property_axis(props).unwrap_or(Axis::Y),
+                    axis: property_axis(props)
+                        .and_then(|name| Axis::from_name(&name))
+                        .unwrap_or(Axis::Y),
                 });
             }
             DiscoveredClass::Consumer => profile.kinetic_consumers.push(KineticConsumerSpec {
@@ -2152,14 +2218,13 @@ pub fn discover_create_addon_profile(mod_id: &str, data: &LoadedModData) -> Crea
                 min_rpm: 1.0,
             }),
             DiscoveredClass::Processor => {
-                let recipe_types: Vec<String> = data
-                    .recipes
-                    .iter()
-                    .filter(|r| {
-                        r.recipe_type.starts_with(&format!("{mod_id}:"))
-                            && recipe_type_matches_block(id_path(&r.recipe_type), id_path(&id))
-                    })
-                    .map(|r| r.recipe_type.clone())
+                // Recipe types come from the block's own bindings: bytecode that
+                // references the recipe type's class, or the recorded serializer
+                // convention. Never from re-deriving the block's name here.
+                let recipe_types: Vec<String> = facts
+                    .recipe_types_for_block(&id)
+                    .into_iter()
+                    .filter(|recipe_type| recipe_type.starts_with(&format!("{mod_id}:")))
                     .collect();
                 profile.kinetic_consumers.push(KineticConsumerSpec {
                     id: id.clone(),
@@ -2253,8 +2318,7 @@ pub fn discover_create_addon_profile(mod_id: &str, data: &LoadedModData) -> Crea
         profile.propulsion = Some(spec);
     }
 
-    // Anti-xray hidden blocks: tag roots and name patterns mirror the bridge's
-    // `mod_hidden_root_tag` / name-match rules.
+    // Anti-xray hidden blocks: tag roots mirror the bridge's `mod_hidden_root_tag`.
     let mut hidden: BTreeSet<String> = BTreeSet::new();
     for (tag, members) in &data.tags {
         if !hidden_root_tag(tag) {
@@ -2267,124 +2331,207 @@ pub fn discover_create_addon_profile(mod_id: &str, data: &LoadedModData) -> Crea
             }
         }
     }
-    for id in profile.block_properties.keys() {
-        let path = id_path(id);
-        if path.ends_with("_ore") || path.contains("chest") || path.contains("barrel") {
-            hidden.insert(id.clone());
-        }
-    }
+    // Anti-xray hidden set is tag-driven only: `#*:ores`/`#*:chests`/
+    // `#*:barrels` member lists (see `hidden_root_tag`). A name-shaped
+    // membership list here would be the classifier defect this module removes.
     profile.hidden_blocks = hidden.into_iter().collect();
 
     profile.finalize();
-    profile
+    (profile, facts)
 }
 
 fn id_path(id: &str) -> &str {
     id.split_once(':').map(|(_, p)| p).unwrap_or(id)
 }
 
-/// Kinetic property values are usable as fixed simulation coefficients only
-/// when the blockstate declares exactly one value. Variable speed/stress
-/// properties remain in the registry for state conversion without guessing a
-/// single coefficient from one arbitrary state.
-fn single_property_value<'a>(props: &'a [PropertyDef], name: &str) -> Option<&'a str> {
-    props
+/// Classification of one addon block from its own extracted facts.
+///
+/// Consultation order, strongest first:
+/// 1. a kinetic coefficient in the blockstate table
+///    ([`BehaviorProvenance::Datastate`]) — `rpm`/`stress_capacity` make a
+///    generator, `stress_impact` a consumer, and a `stress_impact` block that
+///    also carries a recipe binding is a processor (a mixer processes, it does
+///    not merely draw stress);
+/// 2. a recipe binding ([`BehaviorProvenance::Recipe`] or `Bytecode`) — a block
+///    with a bound recipe type and no coefficient fact is still a processor;
+/// 3. a rotational `axis`/`facing` property establishes that the block *is* a
+///    rotation member, but which member it is (shaft, cogwheel, gearbox, belt,
+///    tank, …) is the one column no artifact carries yet, so the compatibility
+///    rows name it and the verdict records
+///    [`BehaviorProvenance::NameFallback`];
+/// 4. a block that shipped no fact at all ([`NAME_FALLBACK_ROWS`] anyway).
+///
+/// A block whose properties establish no kinetic role and that has no recipe
+/// binding stays decorative *even if its name advertises a machine*: the data
+/// answered, and the answer is not "kinetic".
+fn classify_block(
+    facts: &BlockBehaviorProfileSet,
+    id: &str,
+    properties: &[PropertyDef],
+) -> BlockVerdict {
+    let recipes = facts.recipe_types_for_block(id);
+    let name_class = name_fallback_class(id_path(id));
+    let kinetic = facts
+        .profile(id)
+        .and_then(|profile| profile.kinetic.as_ref());
+    match kinetic.map(|kinetic| kinetic.role) {
+        Some(KineticRole::Generate) => BlockVerdict {
+            class: DiscoveredClass::Source,
+            provenance: BehaviorProvenance::Datastate,
+        },
+        Some(KineticRole::Consume) => {
+            if recipes.is_empty() {
+                BlockVerdict {
+                    class: DiscoveredClass::Consumer,
+                    provenance: BehaviorProvenance::Datastate,
+                }
+            } else {
+                BlockVerdict {
+                    class: DiscoveredClass::Processor,
+                    provenance: binding_provenance(facts, id),
+                }
+            }
+        }
+        Some(KineticRole::Transmit) => {
+            if !recipes.is_empty() {
+                BlockVerdict {
+                    class: DiscoveredClass::Processor,
+                    provenance: binding_provenance(facts, id),
+                }
+            } else if name_class == DiscoveredClass::Decorative {
+                // Orientable, but nothing says it is a rotation member: the
+                // extracted fact only establishes the orientable property.
+                BlockVerdict {
+                    class: DiscoveredClass::Decorative,
+                    provenance: BehaviorProvenance::Datastate,
+                }
+            } else {
+                BlockVerdict {
+                    class: name_class,
+                    provenance: BehaviorProvenance::NameFallback,
+                }
+            }
+        }
+        None => {
+            if !recipes.is_empty() {
+                BlockVerdict {
+                    class: DiscoveredClass::Processor,
+                    provenance: binding_provenance(facts, id),
+                }
+            } else if properties.is_empty() {
+                BlockVerdict {
+                    class: name_class,
+                    provenance: BehaviorProvenance::NameFallback,
+                }
+            } else {
+                BlockVerdict {
+                    class: DiscoveredClass::Decorative,
+                    provenance: BehaviorProvenance::Datastate,
+                }
+            }
+        }
+    }
+}
+
+/// Strongest provenance among the recipe bindings of `id`.
+fn binding_provenance(facts: &BlockBehaviorProfileSet, id: &str) -> BehaviorProvenance {
+    facts
+        .bindings_for_block(id)
+        .map(|binding| binding.provenance)
+        .min()
+        .unwrap_or(BehaviorProvenance::Recipe)
+}
+
+/// Compatibility keyword rows for addon blocks that shipped no extracted fact.
+///
+/// This is the last content table in the adapter's classifier and it is debt
+/// (AGENTS.md §1): the Create addon ecosystem's machine-family vocabulary is not
+/// vanilla data and no extractor emits it yet, and the pinned discovery tests
+/// (`create-adapter/tests/addon_jar_discovery.rs`, this module's
+/// `skyaeronaut` fixture) assert these verdicts for blocks whose only shipped
+/// artefact is a blockstate file with no properties. Order matters: compound
+/// names (`large_cogwheel`, `gearbox`) are checked before their generic
+/// substrings. The missing pipeline piece is a `create_addons.py`-style oracle
+/// over each addon's `KineticBlockEntity`/`IRotate` registrations, after which a
+/// block that ships bytecode facts never reaches this table.
+///
+/// Every hit is recorded as [`BehaviorProvenance::NameFallback`] and reported by
+/// [`BlockBehaviorProfileSet::name_fallback_blocks`], so the fallback can never
+/// be the silent normal path.
+const NAME_FALLBACK_ROWS: &[(&str, DiscoveredClass)] = &[
+    ("propeller", DiscoveredClass::Propeller),
+    ("thruster", DiscoveredClass::Propeller),
+    ("balloon", DiscoveredClass::Buoyancy),
+    ("envelope", DiscoveredClass::Buoyancy),
+    ("blimp", DiscoveredClass::Buoyancy),
+    ("levitat", DiscoveredClass::Buoyancy),
+    ("float", DiscoveredClass::Buoyancy),
+    ("rudder", DiscoveredClass::Rudder),
+    ("helm", DiscoveredClass::Rudder),
+    ("assembler", DiscoveredClass::Anchor),
+    ("bearing", DiscoveredClass::Anchor),
+    (
+        "gearbox",
+        DiscoveredClass::Connector(ConnectorKind::Gearbox),
+    ),
+    (
+        "gearshift",
+        DiscoveredClass::Connector(ConnectorKind::Gearshift),
+    ),
+    ("clutch", DiscoveredClass::Connector(ConnectorKind::Clutch)),
+    (
+        "large_cogwheel",
+        DiscoveredClass::Connector(ConnectorKind::LargeCogwheel),
+    ),
+    (
+        "large_cog",
+        DiscoveredClass::Connector(ConnectorKind::LargeCogwheel),
+    ),
+    (
+        "cogwheel",
+        DiscoveredClass::Connector(ConnectorKind::Cogwheel),
+    ),
+    ("cog", DiscoveredClass::Connector(ConnectorKind::Cogwheel)),
+    ("gear", DiscoveredClass::Connector(ConnectorKind::Cogwheel)),
+    ("shaft", DiscoveredClass::Connector(ConnectorKind::Shaft)),
+    ("axle", DiscoveredClass::Connector(ConnectorKind::Shaft)),
+    (
+        "driveshaft",
+        DiscoveredClass::Connector(ConnectorKind::Shaft),
+    ),
+    ("motor", DiscoveredClass::Source),
+    ("engine", DiscoveredClass::Source),
+    ("energiser", DiscoveredClass::Source),
+    ("flywheel", DiscoveredClass::Source),
+    ("pump", DiscoveredClass::FluidPump),
+    ("pipe", DiscoveredClass::FluidPipe),
+    ("tank", DiscoveredClass::FluidTank),
+    ("reservoir", DiscoveredClass::FluidTank),
+    ("belt", DiscoveredClass::Belt),
+    ("chute", DiscoveredClass::Transport),
+    ("funnel", DiscoveredClass::Transport),
+    ("depot", DiscoveredClass::Transport),
+    ("hopper", DiscoveredClass::Transport),
+    ("crusher", DiscoveredClass::Processor),
+    ("mill", DiscoveredClass::Processor),
+    ("mixer", DiscoveredClass::Processor),
+    ("press", DiscoveredClass::Processor),
+    ("grinder", DiscoveredClass::Processor),
+    ("saw", DiscoveredClass::Processor),
+    ("roller", DiscoveredClass::Processor),
+    ("alternator", DiscoveredClass::Consumer),
+    ("coil", DiscoveredClass::Consumer),
+    ("fan", DiscoveredClass::Consumer),
+    ("brushes", DiscoveredClass::Consumer),
+];
+
+/// The compatibility keyword class of one block (or tag) path.
+fn name_fallback_class(path: &str) -> DiscoveredClass {
+    NAME_FALLBACK_ROWS
         .iter()
-        .find(|prop| prop.name == name && prop.values.len() == 1)
-        .map(|prop| prop.values[0].as_str())
-}
-
-fn positive_property_f64(props: &[PropertyDef], name: &str) -> Option<f64> {
-    single_property_value(props, name)
-        .and_then(|value| value.parse::<f64>().ok())
-        .filter(|value| value.is_finite() && *value > 0.0)
-}
-
-fn property_axis(props: &[PropertyDef]) -> Option<Axis> {
-    single_property_value(props, "axis")
-        .and_then(Axis::from_name)
-        .or_else(|| match single_property_value(props, "facing")? {
-            "east" | "west" => Some(Axis::X),
-            "up" | "down" => Some(Axis::Y),
-            "north" | "south" => Some(Axis::Z),
-            _ => None,
-        })
-}
-
-fn classify_properties(props: &[PropertyDef], path: &str) -> DiscoveredClass {
-    let name_class = classify_path(path);
-    if positive_property_f64(props, "stress_capacity").is_some()
-        || single_property_value(props, "rpm")
-            .and_then(|value| value.parse::<i32>().ok())
-            .is_some_and(|rpm| rpm > 0)
-    {
-        DiscoveredClass::Source
-    } else if positive_property_f64(props, "stress_impact").is_some()
-        && name_class == DiscoveredClass::Decorative
-    {
-        DiscoveredClass::Consumer
-    } else {
-        name_class
-    }
-}
-
-/// Match an addon recipe type path to its processing block path by Create's
-/// `block -> "<stem>ing"` convention (`rolling_mill`/`rolling`, `grinder`/
-/// `grinding`, `mixer`/`mixing`, `press`/`pressing`, `crusher`/`crushing`).
-fn recipe_type_matches_block(recipe_path: &str, block_path: &str) -> bool {
-    if block_path.starts_with(recipe_path) || recipe_path.starts_with(block_path) {
-        return true;
-    }
-    let stem = recipe_path.strip_suffix("ing").unwrap_or(recipe_path);
-    !stem.is_empty() && (block_path.starts_with(stem) || stem.starts_with(block_path))
-}
-
-/// Name-heuristic classifier for unknown addon block paths. Order matters:
-/// compound names (`propeller_bearing`, `large_cogwheel`, `gearbox`) are
-/// checked before their generic substrings.
-fn classify_path(path: &str) -> DiscoveredClass {
-    let has = |needle: &str| path.contains(needle);
-    if has("propeller") || has("thruster") {
-        DiscoveredClass::Propeller
-    } else if has("balloon") || has("envelope") || has("blimp") || has("levitat") || has("float") {
-        DiscoveredClass::Buoyancy
-    } else if has("rudder") || has("helm") {
-        DiscoveredClass::Rudder
-    } else if has("assembler") || has("bearing") {
-        DiscoveredClass::Anchor
-    } else if has("gearbox") {
-        DiscoveredClass::Connector(ConnectorKind::Gearbox)
-    } else if has("gearshift") {
-        DiscoveredClass::Connector(ConnectorKind::Gearshift)
-    } else if has("clutch") {
-        DiscoveredClass::Connector(ConnectorKind::Clutch)
-    } else if has("large_cogwheel") || has("large_cog") {
-        DiscoveredClass::Connector(ConnectorKind::LargeCogwheel)
-    } else if has("cogwheel") || has("cog") || has("gear") {
-        DiscoveredClass::Connector(ConnectorKind::Cogwheel)
-    } else if has("shaft") || has("axle") || has("driveshaft") {
-        DiscoveredClass::Connector(ConnectorKind::Shaft)
-    } else if has("motor") || has("engine") || has("energiser") || has("flywheel") {
-        DiscoveredClass::Source
-    } else if has("pump") {
-        DiscoveredClass::FluidPump
-    } else if has("pipe") {
-        DiscoveredClass::FluidPipe
-    } else if has("tank") || has("reservoir") {
-        DiscoveredClass::FluidTank
-    } else if has("belt") {
-        DiscoveredClass::Belt
-    } else if has("chute") || has("funnel") || has("depot") || has("hopper") {
-        DiscoveredClass::Transport
-    } else if has("crusher") || has("mill") || has("mixer") || has("press") || has("grinder")
-        || has("saw") || has("roller")
-    {
-        DiscoveredClass::Processor
-    } else if has("alternator") || has("coil") || has("fan") || has("brushes") {
-        DiscoveredClass::Consumer
-    } else {
-        DiscoveredClass::Decorative
-    }
+        .find(|(token, _)| path.contains(token))
+        .map(|(_, class)| *class)
+        .unwrap_or(DiscoveredClass::Decorative)
 }
 
 /// Ore/chest tag roots the bridge folds into the anti-xray hidden set
@@ -3231,5 +3378,113 @@ mod tests {
             Some("skyaeronaut:rotor_bearing[facing=down]")
         );
         assert!(reg.default_state("skyaeronaut:driveshaft").is_some());
+    }
+    /// Name-proof suite for [`discover_create_addon_profile_with_facts`]: the
+    /// same facts must yield the same verdict for a nonsense id and for an id
+    /// that advertises five machine families it does not have.
+    #[test]
+    fn nonsense_block_names_do_not_govern_discovered_verdicts() {
+        let generator_variant = br#"{"variants": {"rpm=48,stress_capacity=900,axis=y": {}}}"#;
+        let jar = build_stored_zip(&[
+            (
+                "assets/zzzmod/blockstates/q01.json",
+                generator_variant.as_slice(),
+            ),
+            (
+                "assets/zzzmod/blockstates/gearbox_shaft_tank_pipe_motor.json",
+                generator_variant.as_slice(),
+            ),
+            (
+                "assets/zzzmod/blockstates/q02.json",
+                br#"{"variants": {"stress_impact=12,axis=x": {}}}"#,
+            ),
+            (
+                "assets/zzzmod/blockstates/fluid_tank_pipe_ore.json",
+                br#"{"variants": {"": {}}}"#,
+            ),
+            (
+                "data/zzzmod/tags/block/propellers.json",
+                br#"{"values": ["zzzmod:q03"]}"#,
+            ),
+            (
+                "data/zzzmod/tags/block/heat_sources.json",
+                br#"{"values": ["zzzmod:q02"]}"#,
+            ),
+            (
+                "data/c/tags/block/ores.json",
+                br#"{"values": ["zzzmod:q04"]}"#,
+            ),
+        ]);
+        let mut ids = ItemFluidIdTable::new();
+        let data = load_from_stored_zip(&jar, &mut ids).unwrap();
+        let (profile, facts) = discover_create_addon_profile_with_facts("zzzmod", &data);
+
+        // Blockstate properties decide the kinetic role: the nonsense id and the
+        // id that claims to be a gearbox/shaft/tank/pipe/motor agree exactly.
+        let source = |id: &str| {
+            profile
+                .kinetic_sources
+                .iter()
+                .find(|spec| spec.id == id)
+                .expect("generator from its own rpm/stress_capacity properties")
+        };
+        let q01 = source("zzzmod:q01");
+        let lookalike = source("zzzmod:gearbox_shaft_tank_pipe_motor");
+        assert_eq!(
+            (q01.base_rpm, q01.stress_capacity, q01.axis),
+            (48, 900.0, Axis::Y)
+        );
+        assert_eq!(
+            (
+                lookalike.base_rpm,
+                lookalike.stress_capacity,
+                lookalike.axis
+            ),
+            (48, 900.0, Axis::Y)
+        );
+        // The misleading name claimed `shaft`/`cogwheel`/`gear`; the extracted
+        // facts say generator, so it is never a connector.
+        assert!(!profile
+            .connectors
+            .iter()
+            .any(|connector| connector.id == "zzzmod:gearbox_shaft_tank_pipe_motor"));
+        assert!(!profile
+            .offload
+            .blocks
+            .iter()
+            .any(|block| block.id == "zzzmod:gearbox_shaft_tank_pipe_motor"
+                && block.role != UniversalBlockRole::NetworkGenerator));
+
+        // A nonsense id with a `stress_impact` property is a consumer.
+        let consumer = profile
+            .kinetic_consumers
+            .iter()
+            .find(|spec| spec.id == "zzzmod:q02")
+            .expect("consumer from its own stress_impact property");
+        assert_eq!(consumer.stress_impact, 12.0);
+
+        // The heat tag classifies from data, with tag provenance.
+        assert_eq!(
+            facts.heat_fact("zzzmod:q02").map(|fact| fact.provenance),
+            Some(BehaviorProvenance::Tag)
+        );
+
+        // Tag-declared intent classifies regardless of the block's own name.
+        let propulsion = profile.propulsion.as_ref().expect("propeller tag");
+        assert_eq!(propulsion.propeller_blocks, ["zzzmod:q03"]);
+        assert!(profile.hidden_blocks.contains(&"zzzmod:q04".to_string()));
+
+        // A block whose name advertises `tank`/`pipe` and `_ore` but ships no
+        // fact is the *documented* compatibility fallback — and it is reported,
+        // never silent, and it is not hidden by its name.
+        assert!(!profile
+            .hidden_blocks
+            .contains(&"zzzmod:fluid_tank_pipe_ore".to_string()));
+        assert!(facts
+            .name_fallback_blocks()
+            .contains("zzzmod:fluid_tank_pipe_ore"));
+        assert!(facts
+            .provenance_summary()
+            .contains_key(&BehaviorProvenance::Datastate));
     }
 }

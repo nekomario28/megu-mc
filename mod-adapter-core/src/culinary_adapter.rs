@@ -42,6 +42,7 @@ use std::fmt;
 use megu_core::perf_kit::{FingerprintBuilder, FingerprintStats};
 use megu_core::random::Xoroshiro128pp;
 
+use crate::block_behavior::{heat_source_fact, HeatBehavior};
 use crate::data_loader::{parse_json, DataLoadError, JsonValue};
 use crate::mod_tick_runtime::ModTickRuntime;
 use crate::modpack;
@@ -902,38 +903,46 @@ impl StoveState {
 // Heat & soil environment
 // ---------------------------------------------------------------------------
 
+/// The `lit` blockstate property a state suffix spells, when it spells one.
+fn lit_state(state: &str) -> Option<bool> {
+    state
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .split(',')
+        .find_map(|entry| {
+            let (key, value) = entry.split_once('=')?;
+            if key.trim() != "lit" {
+                return None;
+            }
+            match value.trim() {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            }
+        })
+}
+
 /// Is the block directly under a pot/stove a heat source?
 ///
-/// Direct sources: `campfire`/`soul_campfire`/`fire`/`soul_fire`/
-/// `magma_block`/`lava`, everything in any namespace's `*:heat_sources`
-/// tag (including the cross-mod `#c:heat_sources` union), lit
-/// `*:stove`/`*:cooktop`/`*:brazier` blocks in any namespace, and
-/// `farmersdelight:stove[lit=true]`. A block in any namespace's
-/// `*:heat_conductors` tag conducts heat from a direct source one block
-/// further down (`block_two_below`).
+/// The classification is [`crate::block_behavior::heat_source_fact`]'s: the
+/// `*:heat_sources` / `*:campfires` / `*:heat_conductors` tag families any mod
+/// or datapack declares, plus the documented pre-tag compatibility rows. A
+/// `lit` blockstate property gates a [`HeatBehavior::LitGated`] source: it heats
+/// while `lit=true` — or when the state spells no `lit` property at all — and
+/// never while `lit=false`, whatever the block is called. A block in any
+/// namespace's `*:heat_conductors` tag relays heat from a direct source one
+/// block further down (`block_two_below`).
 pub fn is_heated(block_below: &str, block_two_below: Option<&str>, tags: &TagIndex) -> bool {
     fn direct_source(id: &str, state: &str, tags: &TagIndex) -> bool {
-        // An explicitly unlit campfire or stove emits no heat.
-        if state.contains("lit=false") {
+        // An explicitly unlit source emits no heat, whatever else says.
+        if lit_state(state) == Some(false) {
             return false;
         }
-        // Lit-gated cooking blocks in any namespace: `stove`, `cooktop` and
-        // `brazier` paths heat while `lit=true` — or unconditionally when the
-        // block carries no `lit` property at all.
-        let path = id.rsplit(':').next().unwrap_or(id);
-        if matches!(path, "stove" | "cooktop" | "brazier") {
-            return state.contains("lit=true") || !state.contains("lit=");
-        }
-        const BUILTIN_HEAT: &[&str] = &[
-            "minecraft:campfire",
-            "minecraft:soul_campfire",
-            "minecraft:fire",
-            "minecraft:soul_fire",
-            "minecraft:magma_block",
-            "minecraft:lava",
-            "minecraft:lava_cauldron",
-        ];
-        BUILTIN_HEAT.contains(&id) || tag_contains_suffix(tags, "heat_sources", id)
+        // Both heat-emitting behaviours heat a pot; `lit=true` came in above.
+        matches!(
+            heat_source_fact(id, tags).map(|fact| fact.behavior),
+            Some(HeatBehavior::AlwaysHeat | HeatBehavior::LitGated)
+        )
     }
 
     let (id, state) = split_state(block_below);
@@ -941,7 +950,9 @@ pub fn is_heated(block_below: &str, block_two_below: Option<&str>, tags: &TagInd
     if direct_source(&id, state, tags) {
         return true;
     }
-    if tag_contains_suffix(tags, "heat_conductors", &id) {
+    let conducts =
+        heat_source_fact(&id, tags).is_some_and(|fact| fact.behavior == HeatBehavior::Conductor);
+    if conducts {
         if let Some(below2) = block_two_below {
             let (id2, state2) = split_state(below2);
             return direct_source(&normalize_id(id2), state2, tags);

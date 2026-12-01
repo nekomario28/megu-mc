@@ -149,6 +149,14 @@
 //!   [`unified_bundle::UnifiedModRuntime`] with zero lines of mod-specific
 //!   Rust, plus [`unified_bundle::export_builtin_dimension_bundles`]
 //!   proving the built-in dimension profiles are pure data.
+//! - [`block_behavior`]: data-driven per-block behaviour profiles — one
+//!   [`block_behavior::BlockBehaviorProfile`] per block id carrying the
+//!   capability ports, `PushReaction`/indestructible/`noOcclusion` flags,
+//!   kinetic coefficients, heat classification, and
+//!   [`block_behavior::MachineRecipeBinding`] recipe bindings extracted from a
+//!   JAR's own registration calls, blockstate properties, tags, and recipe
+//!   JSON. Every fact carries a [`block_behavior::BehaviorProvenance`], so an
+//!   adapter consumes facts instead of matching block names.
 //! - [`auto_adapter`]: built-in zero-JVM automatic mod adapter engine —
 //!   one [`auto_adapter::auto_adapt_jar`]/[`auto_adapter::auto_adapt_mods_dir`]
 //!   call chains superseded-perf-mod skip, loader-manifest metadata,
@@ -232,6 +240,7 @@
 #![deny(unsafe_code)]
 
 pub mod auto_adapter;
+pub mod block_behavior;
 pub mod blockstates;
 pub mod bytecode_property_extractor;
 pub mod bytecode_subset_vm;
@@ -273,6 +282,11 @@ pub mod vanilla_qol_and_holidays;
 pub mod version_compat;
 pub mod world_extensions;
 
+pub use block_behavior::{
+    BehaviorProvenance, BindingEvidence, BlockBehaviorProfile, BlockBehaviorProfileSet, BlockFace,
+    BlockPushReaction, CapabilityPort, ContainerFacts, HeatBehavior, HeatFact, JarBehaviorFacts,
+    JarBlockFacts, JarRecipeTypeFact, KineticFacts, KineticRole, MachineRecipeBinding, PortSpec,
+};
 pub use colossal_and_forge::{
     ElementKind, ElementalBreathSpec, GrowthStageCurve, GrowthStageSpec, MultiBlockForgeRuntime,
     MultiBlockForgeSpec, MultiPartHitbox, PartKind,
