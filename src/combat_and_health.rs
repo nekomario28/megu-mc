@@ -1290,9 +1290,6 @@ struct CritContext {
     has_blindness: bool,
     is_passenger: bool,
     is_sprinting: bool,
-    /// Elytra flight is not part of the vanilla predicate, but this server
-    /// already bars airborne elytra crits; kept so live behaviour is preserved.
-    fall_flying: bool,
     /// Vanilla requires `entity instanceof LivingEntity` — boats, item frames
     /// and other non-living entities never take a critical hit. (Armor stands
     /// *are* LivingEntity in vanilla and therefore can be.)
@@ -1307,9 +1304,11 @@ fn entity_is_living(etype: i64) -> bool {
     entity_spec_by_id(etype).is_some_and(|spec| spec.max_health > 0.0)
 }
 
-/// Vanilla 1.21.1 `Player.attack` crit predicate: a charged falling blow that
-/// is not grounded, climbing, wet, blinded, riding, or sprinting, against a
-/// living target. Sprint-hits pay knockback instead of the 1.5x.
+/// Vanilla 1.21.1 `Player.attack` crit predicate (`cmx.e` offsets 264..335): a
+/// charged falling blow that is not grounded, climbing, wet, blinded, riding, or
+/// sprinting, against a living target. Sprint-hits pay knockback instead of the
+/// 1.5x. Gliding is deliberately **not** in the predicate — none of the terms
+/// reads `fallFlying`, so an elytra crit is legal in vanilla.
 fn is_vanilla_critical_hit(ctx: &CritContext) -> bool {
     ctx.attack_charge > 0.9
         && ctx.fall_distance > 0.0
@@ -1319,7 +1318,6 @@ fn is_vanilla_critical_hit(ctx: &CritContext) -> bool {
         && !ctx.has_blindness
         && !ctx.is_passenger
         && !ctx.is_sprinting
-        && !ctx.fall_flying
         && ctx.target_is_living
 }
 
@@ -1328,7 +1326,9 @@ fn melee_critical_allowed(
     charge: f32,
     grounded: bool,
     falling: bool,
-    fall_flying: bool,
+    // Kept in the signature for the placement/simulation callers. Vanilla
+    // `Player.attack` has no `fallFlying` term, so a gliding player crits.
+    _fall_flying: bool,
     sprinting: bool,
     in_water: bool,
     climbing: bool,
@@ -1343,7 +1343,6 @@ fn melee_critical_allowed(
         has_blindness: blind,
         is_passenger: false,
         is_sprinting: sprinting,
-        fall_flying,
         target_is_living: true,
     })
 }
@@ -1499,7 +1498,7 @@ fn damage_shield_attempts(me: &Arc<Client>, attempts: i64) {
 // ---------- VANILLA-COMBAT-2: missing 1.21.1 combat & survival parity ----------
 //
 // Wind-charge bursts (launch, fall reset, TRIGGER block interaction), the
-// shield's 180° block arc with its 5-tick raise warmup and 100-tick axe
+// shield's 180° block arc with no raise-time term and its 100-tick axe
 // disable, totem death protection with the void/`/kill` source exclusions, and
 // trident Loyalty/Riptide/Channeling. Constants were read out of the 1.21.1
 // server jar (`coh`/`cog`/`dcp`/`ddn`/`dco`, `cmx`, `buk`, `bsu`).
@@ -1847,18 +1846,13 @@ pub fn mace_smash_damage_bonus(fall_blocks: f32, density_level: i32) -> f32 {
     }
 }
 
-/// `CombatRules.getDamageAfterAbsorb` with Breach. `armor_dmg_factor` returns
-/// the fraction of damage surviving armor, so `1 - factor` is the
-/// armor-effectiveness fraction `armor/25` that Breach subtracts from:
-/// `EnchantmentHelper.modifyArmorEffectiveness` applies the `breach`
-/// enchantment's `minecraft:armor_effectiveness` `add` effect (`-0.15` per
-/// level, `data/minecraft/enchantment/breach.json`) to that fraction, and the
-/// result is clamped to [0, 1] before the hit is scaled by `1 - effectiveness`.
-/// The levels therefore stack additively on the fraction, not multiplicatively
-/// on the reduction. Resistance and the protection-family EPF follow.
+/// `CombatRules.getDamageAfterAbsorb` with Breach, then Resistance and the
+/// protection-family EPF. The armor half is `breach_armor_effectiveness` over
+/// the live armored points, so this path and `mob_melee_mitigate` share one
+/// expression instead of respelling `1 - armor_dmg_factor - 0.15 * level`.
 fn dmg_after_breach(c: &Client, raw: f32, kind: u8, breach_level: i64) -> f32 {
     let armor_effectiveness =
-        (1.0 - armor_dmg_factor(c, raw) - 0.15 * breach_level.clamp(0, 4) as f64).clamp(0.0, 1.0);
+        breach_armor_effectiveness(player_armored_points(c, raw), breach_level);
     let arm = f64::from(raw) * (1.0 - armor_effectiveness);
     let resisted = arm * resistance_damage_factor(c);
     (resisted * (1.0 - 0.04 * enchant_epf(c, kind) as f64)) as f32
@@ -2123,23 +2117,14 @@ fn wind_burst_apply(c: &Arc<Client>, smash: MaceSmash) {
     }
 }
 
-// ---------- shield arc / warmup / axe disable ----------
+// ---------- shield arc / axe disable ----------
 
-/// `getTicksUsingItem() >= 5`: the shield covers the player only after this
-/// many game ticks of use.
-const SHIELD_WARMUP_GT: u64 = 5;
 /// `disableShield`/`ServerGamePacketListenerImpl` shield cooldown — 100 game
 /// ticks (5s at 20 TPS).
 const SHIELD_DISABLE_GT: u32 = 100;
 /// Wall-clock form of the disable window the `shield_cd` timestamp tracks.
 const SHIELD_DISABLE_DUR: Duration = Duration::from_secs(5);
 
-/// eid -> server tick a raised shield was first observed (the warmup clock;
-/// `blocking` itself flips in `menus_and_items`).
-static SHIELD_RAISED_AT: OnceLock<Mutex<HashMap<i32, u64>>> = OnceLock::new();
-fn shield_raised() -> &'static Mutex<HashMap<i32, u64>> {
-    SHIELD_RAISED_AT.get_or_init(|| Mutex::new(HashMap::new()))
-}
 /// eid -> the server tick the Riptide spin attack ends (`startAutoSpinAttack`).
 static RIPTIDE_SPIN: OnceLock<Mutex<HashMap<i32, u64>>> = OnceLock::new();
 fn riptide_spin() -> &'static Mutex<HashMap<i32, u64>> {
@@ -2157,23 +2142,14 @@ fn trident_returning() -> &'static Mutex<HashSet<i32>> {
     TRIDENT_RETURNING.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-/// Per-tick state maintenance for this lane: tracks shield raise times by
-/// observing the `blocking` flag and prunes the eid-keyed lane maps.
+/// Per-tick state maintenance for this lane: prunes the eid-keyed lane maps
+/// against the live client set.
 fn combat2_state_tick() {
-    let now = TICK_IDX.load(Ordering::Relaxed);
     let cls = client_snapshot();
     let mut live = HashSet::with_capacity(cls.len());
-    let mut raised = lk(shield_raised());
     for c in &cls {
         live.insert(c.eid);
-        if *lk(&c.blocking) {
-            raised.entry(c.eid).or_insert(now);
-        } else {
-            raised.remove(&c.eid);
-        }
     }
-    raised.retain(|eid, _| live.contains(eid));
-    drop(raised);
     lk(riptide_spin())
         .retain(|eid, _| live.contains(eid));
     {
@@ -2603,17 +2579,6 @@ fn wind_charge_projectile_step() {
     }
 }
 
-/// Game ticks the player's shield has been up (vanilla `getTicksUsingItem`);
-/// an unrecorded raise counts as 0 — vanilla refuses the block in that window.
-fn shield_raised_ticks(c: &Client) -> u64 {
-    let now = TICK_IDX.load(Ordering::Relaxed);
-    lk(shield_raised())
-        .get(&c.eid)
-        .map_or(0, |since| {
-            now.saturating_sub(*since) * u64::from(GAME_TICKS_PER_TICK)
-        })
-}
-
 /// The spin-attack window a Riptide launch armed for `eid`, in game ticks.
 #[cfg(all(test, megu_vanilla_data))]
 fn spin_attack_ticks_left(eid: i32) -> u64 {
@@ -2625,13 +2590,13 @@ fn spin_attack_ticks_left(eid: i32) -> u64 {
         })
 }
 
-/// The attack a shield may block: blocker's raise time and cooldown, the
-/// damage-source gate, the two horizontal direction vectors, the attacker
-/// disable data and the raw damage (for the durability calc).
+/// The attack a shield may block: blocker's cooldown, the damage-source gate,
+/// the two horizontal direction vectors, the attacker disable data and the raw
+/// damage (for the durability calc). Vanilla `isDamageSourceBlocked` has no
+/// raise-time term — a shield that is `isBlocking()` blocks the tick it goes
+/// up — so the raise clock is deliberately absent.
 #[derive(Clone, Copy, Debug)]
 struct ShieldAttackCtx {
-    /// Game ticks the shield has been raised (`getTicksUsingItem`).
-    raised_ticks: u64,
     /// A previous 100-tick disable is still running.
     cooldown_active: bool,
     /// `DamageTypeTags.BYPASSES_SHIELD` — nothing blocks it.
@@ -2657,16 +2622,17 @@ struct ShieldBlock {
 }
 
 /// `LivingEntity.isDamageSourceBlocked` + `blockUsingShield`: the frontal
-/// 180° hemisphere (`dot(look_xz, to_attacker_xz) > 0`), the 5-tick warmup,
-/// the unblockable-source and running-cooldown gates, the main-hand-axe
-/// disable and the shield durability math.
+/// 180° hemisphere (`dot(look_xz, to_attacker_xz) > 0`), the unblockable-source
+/// and running-cooldown gates, the main-hand-axe disable and the shield
+/// durability math. The pinned `btn.f` bytecode (offsets 0..126) has no
+/// `getTicksUsingItem` term, so an active shield blocks immediately.
 fn evaluate_shield_block(ctx: &ShieldAttackCtx) -> ShieldBlock {
     let miss = ShieldBlock {
         blocked: false,
         durability_attempts: 0,
         disable_ticks: None,
     };
-    if ctx.unblockable || ctx.cooldown_active || ctx.raised_ticks < SHIELD_WARMUP_GT {
+    if ctx.unblockable || ctx.cooldown_active {
         return miss;
     }
     let dot = ctx.look[0] * ctx.to_attacker[0] + ctx.look[1] * ctx.to_attacker[1];
@@ -2686,9 +2652,9 @@ fn evaluate_shield_block(ctx: &ShieldAttackCtx) -> ShieldBlock {
     }
 }
 
-/// Builds the pure attack context for a hit on `c` from `attacker`: the raise
-/// clock from `SHIELD_RAISED_AT`, the wall-clock cooldown flag and the two
-/// horizontally-normalized direction vectors vanilla compares.
+/// Builds the pure attack context for a hit on `c` from `attacker`: the
+/// wall-clock cooldown flag and the two horizontally-normalized direction
+/// vectors vanilla compares.
 fn shield_hit_ctx(c: &Client, attacker: [f64; 3], damage: f32) -> ShieldAttackCtx {
     let (px, _, pz, yaw, _, _) = {
         let p = lk(&c.pos);
@@ -2711,7 +2677,6 @@ fn shield_hit_ctx(c: &Client, attacker: [f64; 3], damage: f32) -> ShieldAttackCt
         [0.0, 0.0]
     };
     ShieldAttackCtx {
-        raised_ticks: shield_raised_ticks(c),
         cooldown_active: lk(&c.shield_cd).elapsed() <= SHIELD_DISABLE_DUR,
         unblockable: false,
         look,
@@ -4141,15 +4106,38 @@ fn knockback_resist_of(c: &Client) -> f64 {
     // Vanilla LivingEntity.knockback clamps the resistance factor to 1.
     apply_item_attribute_modifiers(base, &pairs, ATTR_KNOCKBACK_RESISTANCE).clamp(0.0, 1.0)
 }
-// vanilla `CombatRules.getDamageAfterAbsorb`: armor points are weakened by
-// the incoming damage scaled on armor toughness, the reduction clamped to
-// [armor*0.2, 20] and capped at 20/25 = 80%.
-fn armor_dmg_factor(c: &Client, raw: f32) -> f64 {
+/// `CombatRules.getDamageAfterAbsorb`'s armored points `g`, the one owner for
+/// both the player (`armor_dmg_factor`) and mob (`mob_melee_mitigate`) armor
+/// paths: armor weakened by the incoming damage scaled on armor toughness,
+/// clamped to `[armor * 0.2, 20]`.
+fn combat_armored_points(armor: f64, toughness: f64, raw: f32) -> f64 {
+    let f = 2.0 + toughness / 4.0;
+    let v = armor - f64::from(raw) / f;
+    let lo = armor * 0.2;
+    if v < lo {
+        lo
+    } else {
+        v.min(20.0)
+    }
+}
+
+/// `EnchantmentHelper.modifyArmorEffectiveness`: Breach's
+/// `minecraft:armor_effectiveness` `add` effect (`-0.15` per level,
+/// `data/minecraft/enchantment/breach.json`) applies to the armor-effectiveness
+/// fraction `g / 25`, clamped to `[0, 1]`, and the hit is then scaled by
+/// `1 - effectiveness`. Levels therefore stack additively on the fraction, not
+/// multiplicatively on the reduction. The single owner of that arithmetic.
+fn breach_armor_effectiveness(armored_points: f64, breach_level: i64) -> f64 {
+    (armored_points / 25.0 - 0.15 * breach_level.clamp(0, 4) as f64).clamp(0.0, 1.0)
+}
+
+/// `getArmorValue()` for the armor points that survive into
+/// `getDamageAfterAbsorb`: `armor_pts` already carries the worn pieces'
+/// component modifiers; only hand-held items still add on top.
+fn player_armored_points(c: &Client, raw: f32) -> f64 {
     let equipped = equipped_pairs(c);
     let pairs: Vec<(ItemAttrSlotGroup, &Stack)> =
         equipped.iter().map(|(g, s)| (*g, s)).collect();
-    // armor_pts already carries the worn pieces' component modifiers; only
-    // hand-held items still add on top.
     let hand_pairs: Vec<(ItemAttrSlotGroup, &Stack)> = pairs
         .iter()
         .filter(|(g, _)| {
@@ -4162,11 +4150,13 @@ fn armor_dmg_factor(c: &Client, raw: f32) -> f64 {
         .collect();
     let armor = f64::from(*lk(&c.armor_pts))
         + apply_item_attribute_modifiers(0.0, &hand_pairs, ATTR_ARMOR);
-    let f = 2.0 + armor_toughness_of(&pairs) / 4.0;
-    let v = armor - f64::from(raw) / f;
-    let lo = armor * 0.2;
-    let g = if v < lo { lo } else { v.min(20.0) };
-    1.0 - g / 25.0
+    combat_armored_points(armor, armor_toughness_of(&pairs), raw)
+}
+
+// vanilla `CombatRules.getDamageAfterAbsorb`: the fraction of the hit the armor
+// does not stop is `1 - g/25`, so armor points are capped at 20/25 = 80%.
+fn armor_dmg_factor(c: &Client, raw: f32) -> f64 {
+    1.0 - player_armored_points(c, raw) / 25.0
 }
 // vanilla EPF: protection-family enchantments on worn armor add a
 // post-armor reduction of min(epf,20)*4%. kind: 0 generic (prot only),
@@ -4281,8 +4271,11 @@ fn armor_pts_of(inv: &HashMap<i16, Stack>) -> i32 {
         }
     }
     // The table points play the role of the item's vanilla default modifier,
-    // so they join the base side of calculateValue's three-stage fold.
-    apply_item_attribute_modifiers(f64::from(pts), &pairs, ATTR_ARMOR).round() as i32
+    // so they join the base side of calculateValue's three-stage fold. Vanilla
+    // `LivingEntity.getArmorValue()` (`btn.eK` offsets 0..10) is
+    // `Mth.floor(getAttributeValue(ARMOR))` — a fractional 10.5 reduces as 10,
+    // never as 11.
+    apply_item_attribute_modifiers(f64::from(pts), &pairs, ATTR_ARMOR).floor() as i32
 }
 
 /// The pre-model merge kernel, kept only as the differential's oracle: a
@@ -4534,11 +4527,8 @@ fn mob_melee_epf(mob: &Mob) -> i64 {
 /// EPF, and any Resistance rows the mob-effect table carries for the victim.
 fn mob_melee_mitigate(mob: &Mob, raw: f32, breach_level: i64) -> f32 {
     let (armor, toughness) = mob_armor_values(mob);
-    let f = 2.0 + toughness / 4.0;
-    let v = armor - f64::from(raw) / f;
-    let lo = armor * 0.2;
-    let g = if v < lo { lo } else { v.min(20.0) };
-    let armor_effectiveness = (g / 25.0 - 0.15 * breach_level.clamp(0, 4) as f64).clamp(0.0, 1.0);
+    let armor_effectiveness =
+        breach_armor_effectiveness(combat_armored_points(armor, toughness, raw), breach_level);
     let after_armor = f64::from(raw) * (1.0 - armor_effectiveness);
     let after_resistance = after_armor * mob_resistance_damage_factor(mob);
     (after_resistance * (1.0 - 0.04 * mob_melee_epf(mob) as f64)) as f32
@@ -5266,8 +5256,8 @@ fn arrow_apply_hit(hit: ArrowHit) -> Result<(), [f64; 3]> {
     let Some(admg) = live_mod_entity_damage_pre(admg) else {
         return failed();
     };
-    // the evaluator's raise clock already tracks `blocking` — a lowered
-    // shield reports 0 raised ticks, below the warmup gate
+    // `isDamageSourceBlocked` itself has no raise-time term, so the `blocking`
+    // flag ANDs the evaluator's answer: a lowered shield blocks nothing.
     let eval = evaluate_shield_block(&shield_hit_ctx(c, [ax, 0.0, az], admg));
     let blocked_ar = eval.blocked && *lk(&c.blocking);
     // Vanilla `LivingEntity.hurt` spends the shield before the invulnerability
@@ -7566,8 +7556,9 @@ fn live_mob_damage_player_typed(
         return false;
     };
     if !flags.bypasses_shield {
-        // Vanilla `isDamageSourceBlocked`: raise warmup, 180° attacker arc and
-        // the running disable cooldown all gate the block before durability.
+        // Vanilla `isDamageSourceBlocked`: `isBlocking()`, the 180° attacker
+        // arc and the running disable cooldown gate the block before durability
+        // (there is no raise-time term).
         let eval = evaluate_shield_block(&shield_hit_ctx(player, origin, damage));
         if eval.blocked && *lk(&player.blocking) {
             damage_shield_attempts(player, eval.durability_attempts);
@@ -8244,76 +8235,35 @@ fn hurt_absorb(c: &Client, dmg: f32) -> f32 {
     r
 }
 
-/// `DamageType.exhaustion` for the 1.21.1 registry, pinned from the vanilla
-/// jar's `data/minecraft/damage_type/*.json` (47 entries; `/tmp/dt1211` dump of
-/// `megu-1.21.1.jar`). `datapack_damage_type` only answers ids a loaded pack
-/// ships — the generated `datapacks/vanilla` carries no `damage_type` entries
-/// yet — so a `None` falls back here, the same pinned-file convention the
-/// `DT_*` tag tables in `teams_and_commands.rs` already use. `ender_pearl`
-/// reads as `fall` through `dt_legacy_id` before lookup.
-const VANILLA_DAMAGE_TYPE_EXHAUSTION: &[(&str, f64)] = &[
-    ("arrow", 0.1),
-    ("bad_respawn_point", 0.1),
-    ("cactus", 0.1),
-    ("campfire", 0.1),
-    ("cramming", 0.0),
-    ("dragon_breath", 0.0),
-    ("drown", 0.0),
-    ("dry_out", 0.1),
-    ("explosion", 0.1),
-    ("fall", 0.0),
-    ("falling_anvil", 0.1),
-    ("falling_block", 0.1),
-    ("falling_stalactite", 0.1),
-    ("fireball", 0.1),
-    ("fireworks", 0.1),
-    ("fly_into_wall", 0.0),
-    ("freeze", 0.0),
-    ("generic", 0.0),
-    ("generic_kill", 0.0),
-    ("hot_floor", 0.1),
-    ("in_fire", 0.1),
-    ("in_wall", 0.0),
-    ("indirect_magic", 0.0),
-    ("lava", 0.1),
-    ("lightning_bolt", 0.1),
-    ("magic", 0.0),
-    ("mob_attack", 0.1),
-    ("mob_attack_no_aggro", 0.1),
-    ("mob_projectile", 0.1),
-    ("on_fire", 0.0),
-    ("out_of_world", 0.0),
-    ("outside_border", 0.0),
-    ("player_attack", 0.1),
-    ("player_explosion", 0.1),
-    ("sonic_boom", 0.0),
-    ("spit", 0.1),
-    ("stalagmite", 0.0),
-    ("starve", 0.0),
-    ("sting", 0.1),
-    ("sweet_berry_bush", 0.1),
-    ("thorns", 0.1),
-    ("thrown", 0.1),
-    ("trident", 0.1),
-    ("unattributed_fireball", 0.1),
-    ("wind_charge", 0.1),
-    ("wither", 0.0),
-    ("wither_skull", 0.1),
-];
+/// The `damage_type` codec's exhaustion default: what a source charges when no
+/// loaded entry names it. Vanilla's own 47 rows all ship in
+/// `datapacks/vanilla/data/minecraft/damage_type/`, so this arm is only reached
+/// by a build that mounted no pack (or a `/damage` type no pack defines).
+const DAMAGE_TYPE_EXHAUSTION_DEFAULT: f64 = 0.1;
 
-/// `DamageSource.getFoodExhaustion()`: the type's datapack `exhaustion` field
-/// when a pack ships one, else the pinned 1.21.1 registry value. `None` only
-/// for ids no vanilla entry or pack defines (a `/damage` typo the registry
-/// check already refuses upstream).
-fn damage_type_exhaustion(damage_type: &str) -> Option<f64> {
+/// `DamageSource.getFoodExhaustion()`: the `exhaustion` field of the source's
+/// loaded `damage_type` entry — the same owner `datapack_damage_type` serves, so
+/// a pack edit or a pack-added type answers here instead of a pinned copy.
+/// `ender_pearl` reads as `fall` through `dt_legacy_id` before lookup.
+///
+/// The default arm prints once instead of returning the value silently: a
+/// server that mounted no `damage_type` data must say so, because the deleted
+/// 47-row table is exactly the shape that hid a missing pack behind a copy of
+/// the data it was standing in for.
+fn damage_type_exhaustion(damage_type: &str) -> f64 {
     let ty = dt_legacy_id(damage_type.trim_start_matches("minecraft:"));
     if let Some(profile) = datapack_damage_type(ty) {
-        return Some(profile.exhaustion);
+        return profile.exhaustion;
     }
-    VANILLA_DAMAGE_TYPE_EXHAUSTION
-        .iter()
-        .find(|(name, _)| *name == ty)
-        .map(|(_, exhaustion)| *exhaustion)
+    static ONCE: OnceLock<()> = OnceLock::new();
+    if ONCE.set(()).is_ok() {
+        eprintln!(
+            "megu-server: damage type `{}`: no loaded `damage_type` entry; charging the {} \
+             default — mount `datapacks/vanilla` for authoritative exhaustion",
+            ty, DAMAGE_TYPE_EXHAUSTION_DEFAULT
+        );
+    }
+    DAMAGE_TYPE_EXHAUSTION_DEFAULT
 }
 
 /// `LivingEntity.actuallyHurt`'s hp write and the `causeFoodExhaustion`
@@ -8333,7 +8283,7 @@ fn player_hurt_hp_write(
     let hp_damage = hurt_absorb(c, taken);
     *h = (*h - hp_damage).max(0.0);
     let exhaustion = if hp_damage > 0.0 {
-        damage_type_exhaustion(source.damage_type).unwrap_or(0.0) as f32
+        damage_type_exhaustion(source.damage_type) as f32
     } else {
         0.0
     };
@@ -8873,6 +8823,18 @@ fn max_hp_of(pname: &str) -> f32 {
             .copied()
             .unwrap_or(0.0)
 }
+
+/// `Player.attack`'s `(float)getAttributeValue(Attributes.SWEEPING_DAMAGE_RATIO)`
+/// — the sweep multiplier vanilla reads at attack time.
+///
+/// The whole resolved instance answers it: the `/attribute` base plus the
+/// equipment layer, which carries `sweeping_edge`'s datapack
+/// `effects.minecraft:attributes` `add_value` fraction (`level / (level + 1)`)
+/// through `refresh_equip_attrs`. Recomputing it from an enchantment level is
+/// what kept a modifier from any other source out of sweep damage.
+fn player_sweeping_damage_ratio(c: &Client) -> f32 {
+    attr_of(&format!("p:{}", c.name), "player.sweeping_damage_ratio") as f32
+}
 /// `ClientboundUpdateAttributesPacket` body for rows already resolved to dense
 /// attribute ids. Vanilla `AttributeSnapshot.STREAM_CODEC` (1.21.1 bytecode,
 /// `aga$a.<clinit>`) writes `VarInt attribute id, Double base, VarInt
@@ -9234,8 +9196,13 @@ mod p1_combat_tests {
         assert_eq!(explosion_knockback_resist_of(&client), 1.0);
     }
 
+    /// Vanilla `LivingEntity.isDamageSourceBlocked` (`btn.f` offsets 0..126) is
+    /// `BYPASSES_SHIELD`, `isBlocking()`, and the frontal view-vector dot — no
+    /// `getTicksUsingItem` term anywhere. A shield therefore blocks on the very
+    /// tick it is raised; the removed `SHIELD_WARMUP_GT = 5` gate rejected every
+    /// hit inside the first five game ticks, which is what this pins against.
     #[test]
-    fn p1_combat_pvp_shield_helper_requires_frontal_arc_and_warmup() {
+    fn p1_combat_pvp_shield_blocks_on_the_raising_tick() {
         let _guard = crate::world_guard();
         let _g = CombatGuard::new();
         let (mut attacker, _rxa) = client_pair();
@@ -9253,14 +9220,15 @@ mod p1_combat_tests {
             enchant_bonus: 0.0,
             mace_fall: 0.0,
             smash_bonus: 0.0,
+            sweep_ratio: 0.0,
         };
         TICK_IDX.store(100, Ordering::Relaxed);
-        lk(shield_raised()).insert(victim.eid, 90);
         // Yaw 0 faces +Z. A +Z attacker is inside the open frontal hemisphere;
-        // the same hit from -Z is not a block at all.
+        // the same hit from -Z is not a block at all. The shield went up this
+        // very tick, so no raise history exists.
         *lk(&attacker.pos) = (0.0, 64.0, 1.0, 0.0, 0.0, true);
         let frontal = player_melee_shield_block(&attacker, &victim, &calc, 9.0);
-        assert!(frontal.blocked);
+        assert!(frontal.blocked, "an active shield blocks on the raising tick");
         // The shield is worn off the raw hit — `hurtCurrentlyUsedShield`'s
         // `1 + floor(amount)` — before any invulnerability differential.
         assert_eq!(frontal.durability_attempts, 10);
@@ -9273,15 +9241,31 @@ mod p1_combat_tests {
         );
         *lk(&attacker.pos) = (0.0, 64.0, -1.0, 0.0, 0.0, true);
         assert!(!player_melee_shield_block(&attacker, &victim, &calc, 9.0).blocked);
-        // Inside the five-tick use warmup even a frontal hit is not blocked.
-        lk(shield_raised()).insert(victim.eid, 99);
-        *lk(&attacker.pos) = (0.0, 64.0, 1.0, 0.0, 0.0, true);
-        assert!(!player_melee_shield_block(&attacker, &victim, &calc, 9.0).blocked);
-        lk(shield_raised()).remove(&victim.eid);
     }
 
+    /// Vanilla `Player.attack` (`cmx.e` offsets 617..633) lands the sweep hit for
+    /// `1.0F + (float)getAttributeValue(Attributes.SWEEPING_DAMAGE_RATIO) * f2`,
+    /// where `f2` is the charge-scaled base (+ the mace smash bonus) taken
+    /// *before* the enchantment bonus: no Sharpness/Smite/Bane term and no
+    /// second charge multiply. The old `(base + sharp + typed) * charge` paid
+    /// 6.40 here against vanilla's 5.74, so both assertions below fail on it.
     #[test]
-    fn p1_combat_sweep_damage_uses_post_charge_base_and_enchants() {
+    fn p1_combat_sweep_damage_is_one_plus_ratio_times_the_charge_scaled_base() {
+        let _guard = crate::world_guard();
+        let _g = CombatGuard::new();
+        load_datapacks();
+        let (client, _rx) = client_pair();
+        let client = Arc::new(client);
+        // Sweeping Edge III contributes `sweeping_edge.json`'s `add_value`
+        // fraction 3/4 to `player.sweeping_damage_ratio`: the enchantment level
+        // is not the input, the resolved attribute is.
+        lk(&client.inv)
+            .insert(36, enchanted_stack("diamond_sword", &[(36, 3)]));
+        refresh_equip_attrs(&client);
+        let ratio = player_sweeping_damage_ratio(&client);
+        assert!((ratio - 0.75).abs() < 1e-6, "datapack ratio: {ratio}");
+        lk(&client.inv).remove(&36);
+
         let calc = MeleeAttackCalc {
             kind: 0,
             charge: 0.95,
@@ -9290,6 +9274,7 @@ mod p1_combat_tests {
             enchant_bonus: 1.0,
             mace_fall: 0.0,
             smash_bonus: 0.0,
+            sweep_ratio: ratio,
         };
         let held = enchanted_stack("diamond_sword", &[(32, 1), (36, 3)]);
         let target = player_combat_box(0.0, 64.0, 0.0);
@@ -9302,10 +9287,25 @@ mod p1_combat_tests {
             sprinting: false,
             target_box: target,
         };
-        let got = melee_sweep_damage(&env, candidate, None).unwrap();
+        let got = melee_sweep_damage(&env, candidate).unwrap();
         let scaled_base = 7.0 * (0.2 + 0.8 * 0.95 * 0.95);
-        let want = (1.0 + 0.75 * scaled_base + 1.0) * 0.95;
+        let want = 1.0 + 0.75 * scaled_base;
         assert!((got - want as f32).abs() < 1e-4, "{got} vs {want}");
+        // The enchantment damage bonus scales the primary hit only: the same
+        // sweep with Sharpness V instead of Sharpness I is bit-identical.
+        let sharper = MeleeAttackCalc {
+            enchant_bonus: calc.enchant_bonus + 2.0,
+            ..calc
+        };
+        let env = MeleeSweepEnv {
+            calc: &sharper,
+            held: &held,
+            attacker_pos: [0.0, 64.0, 0.0],
+            on_ground: true,
+            sprinting: false,
+            target_box: target,
+        };
+        assert_eq!(melee_sweep_damage(&env, candidate), Some(got));
     }
 
     #[test]
@@ -9617,6 +9617,41 @@ mod p1_combat_tests {
             )]),
         );
         assert_eq!(knockback_resist_of(&client), 0.6);
+    }
+
+    /// `LivingEntity.getArmorValue()` (`btn.eK` offsets 0..10) is
+    /// `Mth.floor(getAttributeValue(ARMOR))`, so fractional armor reduces as the
+    /// floor: 10.5 points cut like 10. The removed `.round()` made it 11 and
+    /// skewed `CombatRules.getDamageAfterAbsorb` by 1/25 of the hit.
+    #[test]
+    fn p1_combat_armor_points_floor_instead_of_rounding() {
+        let _guard = crate::world_guard();
+        let _g = CombatGuard::new();
+        let (client, _rx) = client_pair();
+        let client = Arc::new(client);
+        let mut inv: HashMap<i16, Stack> = HashMap::new();
+        // The chestplate's vanilla 8 points come from the table (no component);
+        // the helmet's explicit attribute_modifiers component replaces its
+        // table row with a fractional 2.5, so the instance resolves to 10.5.
+        inv.insert(
+            6,
+            (name_to_item("diamond_chestplate").unwrap(), 1, Vec::new()),
+        );
+        inv.insert(
+            5,
+            attr_stack(&[attr_mod(
+                ATTR_ARMOR,
+                2.5,
+                ItemAttrOp::AddValue,
+                ItemAttrSlotGroup::Head,
+            )]),
+        );
+        assert_eq!(armor_pts_of(&inv), 10);
+        *lk(&client.inv) = inv;
+        *lk(&client.armor_pts) = armor_pts_of(&lk(&client.inv));
+        // The mitigation chain follows the floored points: 1 - 10/25, not
+        // 1 - 11/25.
+        assert!((armor_dmg_factor(&client, 0.0) - 0.6).abs() < 1e-9);
     }
 
     #[test]
@@ -10086,10 +10121,11 @@ mod p5a_parity_tests {
             target_is_living: false,
             ..clean
         }));
-        assert!(!is_vanilla_critical_hit(&CritContext {
-            fall_flying: true,
-            ..clean
-        }));
+        // Gliding bars nothing: vanilla's predicate never reads `fallFlying`, so
+        // an elytra crit is legal. The removed term rejected it.
+        assert!(melee_critical_allowed(
+            1.0, false, true, true, false, false, false, false
+        ));
         // Vanilla's `instanceof LivingEntity` gate: boats, item frames,
         // minecarts and other non-living targets can never be crit; armor
         // stands are LivingEntity in vanilla and *can*.
@@ -10367,12 +10403,7 @@ mod vanilla_combat2_tests {
                 .retain(|a| a.eid != 99901);
             lk(drops())
                 .retain(|d| d.item != 9999);
-            for m in [
-                shield_raised(),
-                riptide_spin(),
-            ] {
-                lk(m).remove(&4242);
-            }
+            lk(riptide_spin()).remove(&4242);
             lk(trident_returning())
                 .remove(&99901);
             lk(trident_seen())
@@ -10382,7 +10413,6 @@ mod vanilla_combat2_tests {
 
     fn shield_ctx() -> ShieldAttackCtx {
         ShieldAttackCtx {
-            raised_ticks: SHIELD_WARMUP_GT,
             cooldown_active: false,
             unblockable: false,
             look: [0.0, 1.0],
@@ -10698,20 +10728,12 @@ mod vanilla_combat2_tests {
         assert!(!evaluate_shield_block(&ctx).blocked);
     }
 
+    /// `LivingEntity.isDamageSourceBlocked` (`btn.f` offsets 0..126) has no
+    /// raise-time input at all: a shield that is `isBlocking()` blocks on its
+    /// first tick. The removed five-tick warmup rejected that hit.
     #[test]
-    fn vanilla_combat2_shield_warmup_five_ticks() {
-        for raised in 0..SHIELD_WARMUP_GT {
-            let mut ctx = shield_ctx();
-            ctx.raised_ticks = raised;
-            assert!(
-                !evaluate_shield_block(&ctx).blocked,
-                "raised={raised} must not block"
-            );
-        }
-        let mut ctx = shield_ctx();
-        ctx.raised_ticks = SHIELD_WARMUP_GT;
-        assert!(evaluate_shield_block(&ctx).blocked);
-        ctx.raised_ticks = SHIELD_WARMUP_GT + 40;
+    fn vanilla_combat2_shield_blocks_without_a_raise_warmup() {
+        let ctx = shield_ctx();
         assert!(evaluate_shield_block(&ctx).blocked);
     }
 
@@ -10854,14 +10876,12 @@ mod vanilla_combat2_tests {
             .push(c.clone());
         TICK_IDX.store(100, Ordering::Relaxed);
         combat2_state_tick();
-        // Shield down: raised clock stays empty, ctx reports 0 -> below warmup.
-        assert_eq!(shield_raised_ticks(&c), 0);
+        // A raised shield is blocked from its first tick: the state tick keeps no
+        // raise clock, because `isDamageSourceBlocked` has no raise-time term.
         *lk(&c.blocking) = true;
-        combat2_state_tick();
-        assert_eq!(shield_raised_ticks(&c), 0); // just raised
-        TICK_IDX.store(105, Ordering::Relaxed);
-        combat2_state_tick();
-        assert_eq!(shield_raised_ticks(&c), 5);
+        let ctx = shield_hit_ctx(&c, [0.0, 0.0, 5.0], 5.0);
+        assert!(!ctx.cooldown_active);
+        assert!(evaluate_shield_block(&ctx).blocked);
         // apply_shield_disable drops the shield and arms the wall-clock cd.
         apply_shield_disable(&c);
         assert!(!*lk(&c.blocking));
@@ -14407,11 +14427,12 @@ mod player_mechanics_parity_tests {
 
     /// `magic`/`indirect_magic` are `#minecraft:bypasses_armor` but not
     /// `bypasses_invulnerability`: the hit drains Absorption before health,
-    /// pays the type's exhaustion (0.0 for magic), and the second in-window
+    /// pays the type's exhaustion (`magic.json` 0.0), and the second in-window
     /// hit is rejected by `invulnerableTime`.
     #[test]
     fn typed_magic_damage_drains_absorption_and_respects_invulnerability() {
         let _guard = crate::world_guard();
+        load_datapacks();
         let (client, _receiver) = client_pair();
         let client = Arc::new(client);
         *lk(&client.hp) = 20.0;
@@ -14458,11 +14479,14 @@ mod player_mechanics_parity_tests {
     }
 
     /// `DamageSource.getFoodExhaustion` reads the damage type's `exhaustion`
-    /// field: `mob_attack` charges 0.1 onto `walk_acc`, `magic`/`starve` 0.0 —
-    /// and only the post-Absorption remainder pays it.
+    /// field out of the loaded `damage_type` registry: `mob_attack` charges 0.1
+    /// onto `walk_acc`, `magic`/`starve` 0.0 — and only the post-Absorption
+    /// remainder pays it. The pack has to be mounted: the deleted 47-row table
+    /// is what used to answer these numbers without one.
     #[test]
     fn damage_type_exhaustion_charges_only_the_hp_remainder() {
         let _guard = crate::world_guard();
+        load_datapacks();
         let (client, _receiver) = client_pair();
         let client = Arc::new(client);
         *lk(&client.hp) = 20.0;
@@ -14494,6 +14518,33 @@ mod player_mechanics_parity_tests {
                 "{ty} must not add exhaustion"
             );
         }
+    }
+
+    /// `DamageType.exhaustion` is the loaded pack entry's field, not a code
+    /// table: the 0.1 rows and the 0.0 rows both have to come from
+    /// `datapacks/vanilla/data/minecraft/damage_type/*.json`, which is what the
+    /// deleted 47-row `VANILLA_DAMAGE_TYPE_EXHAUSTION` table was standing in
+    /// for. A source no loaded entry names reports the documented default
+    /// instead, so the fallback cannot pass for data.
+    #[test]
+    fn damage_type_exhaustion_reads_the_loaded_damage_type_entries() {
+        let _guard = crate::world_guard();
+        load_datapacks();
+        // `cactus.json` / `fireball.json` carry 0.1 ...
+        assert!((damage_type_exhaustion("cactus") - 0.1).abs() < 1e-12);
+        assert!((damage_type_exhaustion("minecraft:fireball") - 0.1).abs() < 1e-12);
+        // ... `cramming.json` / `freeze.json` / `magic.json` carry 0.0, so a
+        // default-answering implementation reads 0.1 for all three.
+        for ty in ["cramming", "freeze", "magic", "drown", "out_of_world"] {
+            assert_eq!(damage_type_exhaustion(ty), 0.0, "{ty}.json is 0.0");
+        }
+        // The pre-1.21 alias reads the `fall` entry, which is 0.0.
+        assert_eq!(damage_type_exhaustion("ender_pearl"), 0.0);
+        // No loaded entry: the documented default, not a silent zero.
+        assert_eq!(
+            damage_type_exhaustion("test:not_a_loaded_damage_type"),
+            DAMAGE_TYPE_EXHAUSTION_DEFAULT
+        );
     }
 
     /// `Player.checkMovementStatistics` (`aqv.b(DDD)`): sneak and walk charge

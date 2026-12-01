@@ -793,6 +793,11 @@ struct MeleeAttackCalc {
     enchant_bonus: f32,
     mace_fall: f32,
     smash_bonus: f32,
+    /// `(float)getAttributeValue(Attributes.SWEEPING_DAMAGE_RATIO)` — the sweep
+    /// multiplier vanilla reads at attack time, resolved from the attribute
+    /// stack (`player_sweeping_damage_ratio`) rather than recomputed from an
+    /// enchantment level.
+    sweep_ratio: f32,
 }
 
 fn melee_effect_attack_bonus(me: &Client) -> f32 {
@@ -882,6 +887,7 @@ fn melee_attack_calc(me: &Arc<Client>, held: &Stack, target_etype: Option<i64>) 
         enchant_bonus: sharp + typed,
         mace_fall,
         smash_bonus,
+        sweep_ratio: player_sweeping_damage_ratio(me),
     }
 }
 
@@ -901,14 +907,15 @@ struct MeleeSweepEnv<'a> {
     target_box: PlayerAabb,
 }
 
-/// Vanilla's post-charge sweep damage: Sweeping Edge scales the already
-/// charge-scaled base through `generic.sweeping_damage_ratio`; target enchant
-/// damage is added and the total is scaled by the bare attack charge.
-fn melee_sweep_damage(
-    env: &MeleeSweepEnv<'_>,
-    candidate_box: PlayerAabb,
-    target_etype: Option<i64>,
-) -> Option<f32> {
+/// Vanilla `Player.attack`'s sweep damage: `1.0F + (float)getAttributeValue(
+/// Attributes.SWEEPING_DAMAGE_RATIO) * scaledBase`, where `scaledBase` is the
+/// charge-scaled base plus the mace smash bonus (`cmx.e` offsets 617..633).
+/// The enchantment damage bonus is **not** part of it and the charge is not
+/// applied a second time; the ratio comes from the resolved attribute stack, so
+/// `sweeping_edge.json`'s `add_value` fraction, an `/attribute` base and any
+/// other modifier all reach it. `sweeping_attack` answers only eligibility and
+/// the inflated search box.
+fn melee_sweep_damage(env: &MeleeSweepEnv<'_>, candidate_box: PlayerAabb) -> Option<f32> {
     let calc = env.calc;
     if !sweeping_attack_gate(calc.charge, env.on_ground, env.sprinting, calc.critical) {
         return None;
@@ -928,9 +935,7 @@ fn melee_sweep_damage(
     if !probe.eligible {
         return None;
     }
-    let sharp = vanilla_sharpness_damage(enchant_level(&env.held.2, 32));
-    let typed = target_etype.map_or(0.0, |etype| typed_damage_bonus(&env.held.2, etype));
-    Some((probe.damage + sharp + typed) * calc.charge)
+    Some(1.0 + calc.sweep_ratio * scaled_base)
 }
 
 fn sweep_mobs_for_melee(
@@ -952,7 +957,7 @@ fn sweep_mobs_for_melee(
             min: [ox - f64::from(ow) / 2.0, oy, oz - f64::from(ow) / 2.0],
             max: [ox + f64::from(ow) / 2.0, oy + f64::from(oh), oz + f64::from(ow) / 2.0],
         };
-        let Some(raw) = melee_sweep_damage(env, candidate, Some(other.etype)) else {
+        let Some(raw) = melee_sweep_damage(env, candidate) else {
             continue;
         };
         if !live_mob_hit_allowed(other, me.eid, BossHit::Other, MobLootDirect::Attacker) {
@@ -982,7 +987,9 @@ fn sweep_players_for_melee(
     dim: DimId,
     primary_eid: i32,
 ) {
-    if !live_pvp_enabled() {
+    // The swept hits land in `dim`, so this is the dimension whose per-world
+    // `pvp` row decides them (`[[worlds]] pvp = false` cancels only there).
+    if !effective_pvp_enabled(dim.dimension_id()) {
         return;
     }
     for other in client_snapshot() {
@@ -994,7 +1001,7 @@ fn sweep_players_for_melee(
             continue;
         }
         let (ox, oy, oz, ..) = *lk(&other.pos);
-        let Some(raw) = melee_sweep_damage(env, player_combat_box(ox, oy, oz), None) else {
+        let Some(raw) = melee_sweep_damage(env, player_combat_box(ox, oy, oz)) else {
             continue;
         };
         let shield = player_melee_shield_block(me, &other, env.calc, raw);
@@ -1122,11 +1129,11 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                     return PlayPacketControl::Skip;
                 }
                 if matches!(*v.gm.lock().unwrap_or_else(|e| e.into_inner()), 1 | 3) {
-                } else if !live_pvp_enabled() {
-                    // `pvp=false`: a player's melee against
-                    // another player does nothing, the same
-                    // way Vanilla's `Player.attack` returns
-                    // early on `!isPvpAllowed`.
+                } else if !effective_pvp_enabled(attacker_dim.dimension_id()) {
+                    // `pvp=false` (globally, or for this managed world's own
+                    // `[[worlds]] pvp` row): a player's melee against another
+                    // player does nothing, the same way Vanilla's
+                    // `Player.attack` returns early on `!isPvpAllowed`.
                     return PlayPacketControl::Skip;
                 } else {
                     // Vanilla `Player.attack`: resolve the weapon and attack_damage
