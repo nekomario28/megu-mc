@@ -302,6 +302,17 @@ impl CapabilitySet {
 /// cannot serve a call returns a negative status code rather than
 /// trapping the guest.
 pub trait MeguHost {
+    /// Announce the plugin whose guest code is about to run.
+    ///
+    /// [`PluginSupervisor`](crate::PluginSupervisor) calls this once before
+    /// every staged initialization, every `megu_on_tick` and every
+    /// `megu_on_event` fan-out step, so a host can attribute the guest's
+    /// diagnostics (and its writes) to the mod that produced them without
+    /// the ABI growing a mod-id argument on each hostcall. The default is a
+    /// no-op, so a single-plugin embedder that calls
+    /// [`WasmMod`](crate::WasmMod) directly is unaffected.
+    fn enter_plugin(&mut self, _mod_id: &str) {}
+
     /// `host_log(ptr, len)` — a mod-visible log line. Ungated: logging
     /// cannot mutate world state.
     fn log(&mut self, msg: &str);
@@ -435,6 +446,9 @@ impl<H: MeguHost> SpineRevHost<H> {
 }
 
 impl<H: MeguHost> MeguHost for SpineRevHost<H> {
+    fn enter_plugin(&mut self, mod_id: &str) {
+        self.inner.enter_plugin(mod_id);
+    }
     fn log(&mut self, msg: &str) {
         self.inner.log(msg);
     }
@@ -592,19 +606,19 @@ impl HostBinding {
         }
     }
 
-    /// Resolve `(module, name)` and verify the declared signature.
-    /// `I`/`V` abbreviate the param/result lists.
-    pub(crate) fn resolve(
-        module: &str,
+    /// The bound import `name` names, with the parameter/result types the
+    /// ABI fixes for it.
+    ///
+    /// The single owner of the import table: [`Self::resolve`] checks a
+    /// module's declared signature against it, and
+    /// [`capability_for_import`] reads the gating capability from it, so a
+    /// host that derives a plugin's grants from the imports the module
+    /// actually declares can never drift from the table that will gate it.
+    pub(crate) fn shape(
         name: &str,
-        params: &[ValType],
-        results: &[ValType],
-    ) -> Result<Self, String> {
+    ) -> Option<(HostBinding, &'static [ValType], &'static [ValType])> {
         use ValType::*;
-        if !IMPORT_MODULES.contains(&module) {
-            return Err(format!("unknown import module `{module}`"));
-        }
-        let (binding, want_p, want_r): (HostBinding, &[ValType], &[ValType]) = match name {
+        Some(match name {
             IMPORT_LOG => (HostBinding::Log, &[I32, I32], &[]),
             IMPORT_GET_BLOCK => (HostBinding::GetBlock, &[I32, I32, I32], &[I32]),
             IMPORT_SET_BLOCK => (HostBinding::SetBlock, &[I32, I32, I32, I32], &[I32]),
@@ -624,7 +638,23 @@ impl HostBinding {
             IMPORT_ENTITY_GET_HEALTH => (HostBinding::EntityGetHealth, &[I32], &[F32]),
             IMPORT_ENTITY_SET_HEALTH => (HostBinding::EntitySetHealth, &[I32, F32], &[I32]),
             IMPORT_ENTITY_HURT => (HostBinding::EntityHurt, &[I32, F32], &[I32]),
-            _ => return Err(format!("unknown import `{module}.{name}`")),
+            _ => return None,
+        })
+    }
+
+    /// Resolve `(module, name)` and verify the declared signature.
+    /// `I`/`V` abbreviate the param/result lists.
+    pub(crate) fn resolve(
+        module: &str,
+        name: &str,
+        params: &[ValType],
+        results: &[ValType],
+    ) -> Result<Self, String> {
+        if !IMPORT_MODULES.contains(&module) {
+            return Err(format!("unknown import module `{module}`"));
+        }
+        let Some((binding, want_p, want_r)) = Self::shape(name) else {
+            return Err(format!("unknown import `{module}.{name}`"));
         };
         if params != want_p || results != want_r {
             return Err(format!(
@@ -633,4 +663,17 @@ impl HostBinding {
         }
         Ok(binding)
     }
+}
+
+/// The [`Capability`] that gates host import `import_name`, or `None` when
+/// the import is ungated ([`IMPORT_LOG`]) or unknown.
+///
+/// Read straight off the ABI's own import table ([`HostBinding::shape`]), so
+/// a host can grant exactly the authority a module's declared imports need:
+/// feed every import name a compiled Tier-2 module requires
+/// (`Tier2CompiledHook::required_imports` in `mod-adapter-core`) through here
+/// and the resulting [`CapabilitySet`] is both least-privilege and guaranteed
+/// to match the table that will gate the calls at run time.
+pub fn capability_for_import(import_name: &str) -> Option<Capability> {
+    HostBinding::shape(import_name).and_then(|(binding, _, _)| binding.capability())
 }

@@ -37,6 +37,11 @@ mod tick_stats;
 mod tick_workers;
 mod trace_env;
 mod tree;
+// Zero-JVM Tier-2 mods: the production host ABI, the boot-time `.class` →
+// `.wasm` pass and the plugin supervisor on the tick/event seams. Compiled only
+// with `mod-suite`, so a default build links nothing from it.
+#[cfg(feature = "mod-suite")]
+mod wasm_host_bridge;
 mod world_rng;
 mod worldgen;
 // The award, the tick and the touch are live in `xp_orb_tick`/`xp_award_dim` and
@@ -24156,6 +24161,11 @@ fn flush_live_saves() {
 /// written first (the worker may be mid-write), backups rotate, then the final
 /// overlay files land before the process is allowed to exit.
 fn shutdown_world_save() {
+    // Zero-JVM Tier-2 plugins hold no world state of their own, but their final
+    // census and quarantines belong in the shutdown log, and the fleet must not
+    // survive a restart. Idempotent, and a no-op when nothing was loaded.
+    #[cfg(feature = "mod-suite")]
+    wasm_host_bridge::shutdown();
     // systemd `Type=notify`: STOPPING=1 before the final world flush so the
     // service manager grants the full save window. No-op off systemd.
     megu_server_files::sd_notify::notify_stopping();
@@ -26061,6 +26071,10 @@ fn game_tick(mut step: impl FnMut(&'static str, fn())) {
     #[cfg(feature = "create-offload")]
     run("mod_offload", mod_offload_tick);
     run("live_mods", live_mod_tick);
+    // `megu_on_tick` for every loaded zero-JVM Tier-2 mod. One relaxed atomic
+    // load when none is loaded, so a vanilla server pays a single branch.
+    #[cfg(feature = "mod-suite")]
+    run("tier2_wasm", wasm_host_bridge::tick);
     run("live_create", live_create_tick);
     run("anvil_save_tick", live_anvil_save_tick_if_enabled);
     run("gamerules", gamerule_watch_tick);
@@ -27075,6 +27089,11 @@ fn main() {
     // operator mod-sync/progression files. Inert unless the feature is built
     // in *and* one of its env vars names a file or directory.
     live_mod_suite_boot();
+    // Zero-JVM Tier-2 mods: compile every discovered `mods/*.jar` to `MWC1`
+    // cached `.wasm` and arm the live plugin supervisor. Inert without a mods
+    // directory, and absent entirely from a default build.
+    #[cfg(feature = "mod-suite")]
+    wasm_host_bridge::boot();
     // Claims enforcement self-check: every shared helper must answer `true`
     // for an operator — a regression would silently deny all interacts.
     if !live_claims_enforcement_surface() {

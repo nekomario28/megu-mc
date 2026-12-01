@@ -51,13 +51,16 @@ neoforge-events = ["java-compat"]
 create-offload = ["dep:mod-adapter-core", "dep:create-adapter"]
 # Opt-in live root integration bridge (`src/live_mod_bridge.rs`, `include!`d
 # unconditionally; every symbol inside is `#[cfg]`-gated so default builds keep
-# an unchanged dependency graph). All four crates are path-local, already in
-# `Cargo.lock`, and already copied by `tools/mutation_check.sh`'s INPUTS — this
-# feature adds dependency *edges* only, never new crates.
+# an unchanged dependency graph) plus the zero-JVM Tier-2 runtime
+# (`src/wasm_host_bridge.rs`). All five crates are path-local, carry zero
+# crates-io dependencies, and are already copied by `tools/mutation_check.sh`'s
+# INPUTS: this feature adds dependency *edges* and one path package in
+# `Cargo.lock`, never a registry crate.
 mod-suite = [
     "dep:mod-adapter-core",
     "dep:create-adapter",
     "dep:mod-offload",
+    "dep:megu-wasm-mod-runtime",
 ]
 
 [dependencies]
@@ -71,6 +74,11 @@ megu-core = { path = "core" }
 megu-server-files = { path = "server-files" }
 megu-state-store = { path = "state-store" }
 mod-offload = { path = "mod-offload", optional = true }
+# Zero-JVM Tier-2 execution: `src/wasm_host_bridge.rs` implements the host ABI
+# and owns the plugin supervisor at the live tick/event seams. Path-local with
+# zero crates-io dependencies (its only edge is `megu-core`), so `mod-suite`
+# gains a dependency *edge*, never a new crate.
+megu-wasm-mod-runtime = { path = "wasm-mod-runtime", optional = true }
 ureq = { version = "3.4.2", features = ["rustls"] }
 rsa = "=0.9.10"
 rand = "=0.8.8"

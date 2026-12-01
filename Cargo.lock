@@ -297,6 +297,7 @@ dependencies = [
  "megu-core",
  "megu-server-files",
  "megu-state-store",
+ "megu-wasm-mod-runtime",
  "mod-adapter-core",
  "mod-offload",
  "rand",
@@ -318,6 +319,13 @@ dependencies = [
 
 [[package]]
 name = "megu-state-store"
+version = "0.1.0"
+dependencies = [
+ "megu-core",
+]
+
+[[package]]
+name = "megu-wasm-mod-runtime"
 version = "0.1.0"
 dependencies = [
  "megu-core",

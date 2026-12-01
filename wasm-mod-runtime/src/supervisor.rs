@@ -183,7 +183,7 @@ impl PluginSupervisor {
         }
         let mut kv = PluginKvStore::new(self.kv_limits);
         let epoch = EpochGuard::default();
-        let guest = stage(wasm_bytes, config, host, &mut kv, &epoch)?;
+        let guest = stage(mod_id, wasm_bytes, config, host, &mut kv, &epoch)?;
         let active = Generation { number: 1, guest };
         let receipt = active.receipt(None);
         self.plugins.insert(
@@ -223,7 +223,14 @@ impl PluginSupervisor {
             .highest_generation
             .checked_add(1)
             .ok_or(ReloadError::GenerationExhausted)?;
-        let guest = stage(new_wasm_bytes, new_config, host, &mut slot.kv, &slot.epoch)?;
+        let guest = stage(
+            mod_id,
+            new_wasm_bytes,
+            new_config,
+            host,
+            &mut slot.kv,
+            &slot.epoch,
+        )?;
 
         let next = Generation { number, guest };
         let receipt = next.receipt(Some(slot.active.number));
@@ -268,6 +275,7 @@ impl PluginSupervisor {
             if slot.active.guest.quarantined().is_some() {
                 continue;
             }
+            host.enter_plugin(mod_id);
             let mut transaction = slot.kv.transaction();
             let mut context = CallContext {
                 host,
@@ -312,6 +320,7 @@ impl PluginSupervisor {
             if slot.active.guest.quarantined().is_some() {
                 continue;
             }
+            host.enter_plugin(mod_id);
             let mut transaction = slot.kv.transaction();
             let mut context = CallContext {
                 host,
@@ -342,6 +351,15 @@ impl PluginSupervisor {
         Some(self.plugins.get(mod_id)?.active.number)
     }
 
+    /// Every loaded plugin's mod id, in dispatch order.
+    ///
+    /// A host that owns the fleet (boot census, shutdown report, operator
+    /// surface) needs to enumerate it without keeping a parallel list that can
+    /// drift from the supervisor's own table.
+    pub fn loaded_mod_ids(&self) -> Vec<String> {
+        self.plugins.keys().cloned().collect()
+    }
+
     pub fn quarantined(&self, mod_id: &str) -> Option<&ModFault> {
         self.plugins.get(mod_id)?.active.guest.quarantined()
     }
@@ -362,12 +380,16 @@ impl PluginSupervisor {
 }
 
 fn stage(
+    mod_id: &str,
     wasm_bytes: &[u8],
     config: PluginConfig,
     host: &mut dyn MeguHost,
     kv: &mut PluginKvStore,
     epoch: &EpochGuard,
 ) -> Result<Guest, ReloadError> {
+    // Attribute everything this candidate does — including a trap raised
+    // while it initializes — to the plugin the caller named.
+    host.enter_plugin(mod_id);
     let checkpoint = epoch.checkpoint();
     let mut transaction = kv.transaction();
     let mut context = CallContext {
