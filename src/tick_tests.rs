@@ -200,7 +200,9 @@ fn combat_enchantment_targets_and_critical_gates_follow_vanilla_sets() {
     assert!(!can_crit(0.90, false, true, false, false, false, false, false));
     assert!(!can_crit(1.0, true, true, false, false, false, false, false));
     assert!(!can_crit(1.0, false, true, false, true, false, false, false));
-    assert!(!can_crit(1.0, false, true, true, false, false, false, false));
+    // Gliding does not bar a crit in 1.21.1 (`Player.attack` has no `fallFlying`
+    // term), so this row is the legal elytra crit.
+    assert!(can_crit(1.0, false, true, true, false, false, false, false));
     assert!(!can_crit(1.0, false, true, false, false, true, false, false));
     assert!(!can_crit(1.0, false, true, false, false, false, true, false));
     assert!(!can_crit(1.0, false, true, false, false, false, false, true));

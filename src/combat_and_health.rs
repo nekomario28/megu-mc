@@ -681,10 +681,11 @@ pub(crate) fn extension_registry_key(name: &str) -> Option<String> {
 }
 
 // ---------- mod weapon / tool rows ----------
-// Vanilla prices its 30 tools from the numeric band `818..=847` (`vanilla_tool_kind`,
-// `vanilla_weapon_attack_damage`); an item outside that band has no row, so a modded
-// sword used to fall back to the `0.25` bare-hand speed and `1.0` damage. This table is
-// the row a modded item registers instead.
+// Vanilla prices a weapon from the item's own `attribute_modifiers`
+// (`vanilla_weapon_attack_damage`, `attack_cooldown`, both reading
+// `assets/item_facts_1211.json`); an item no registry and no pack prices used to fall
+// back to the `0.25` bare-hand speed and `1.0` damage. This table is the row a modded
+// item registers instead.
 
 /// How many weapon rows one process may register.
 const MAX_MOD_WEAPON_SPECS: usize = 1024;
@@ -693,11 +694,11 @@ const MAX_MOD_WEAPON_SPECS: usize = 1024;
 const MAX_INTERNED_WEAPON_NAMES: usize = 4096;
 
 /// One registered weapon/tool row: what the item contributes, in the same units the
-/// vanilla tool table stores.
+/// item-facts table carries.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ModWeaponSpec {
     /// Total melee attack damage the item contributes, bare-handed base included —
-    /// the number `vanilla_weapon_attack_damage` answers for a vanilla tool.
+    /// the number `vanilla_weapon_attack_damage` answers for a vanilla weapon.
     attack_damage: f32,
     /// `generic.attack_speed` in attacks per second, i.e. `1.0 / attack_cooldown`.
     attack_speed: f64,
@@ -727,24 +728,28 @@ fn mod_weapon_key(item_name: &str) -> &str {
     name.strip_prefix("minecraft:").unwrap_or(name)
 }
 
-/// Does the vanilla tool table already price `item_name`? A name it answers keeps that
-/// price, so a registration cannot shadow a vanilla sword, axe, mace or trident.
+/// Does the vanilla item-facts table already price `item_name`? A name it answers keeps
+/// that price, so a registration cannot shadow a vanilla sword, axe, mace or trident.
+/// Both facts come from the artifact: a weapon carries an `attack_damage` modifier and a
+/// tool carries a `minecraft:tool` component.
 fn vanilla_weapon_table_answers(item_name: &str) -> bool {
     let bare = mod_weapon_key(item_name);
-    matches!(bare, "mace" | "trident")
-        || name_to_item(bare).is_some_and(|item| vanilla_tool_kind(item) >= 0)
+    item_attribute_modifiers(bare).is_some_and(|rows| {
+        rows.iter()
+            .any(|row| row.attribute == ATTR_ATTACK_DAMAGE_NAME)
+    }) || item_tool_spec(bare).is_some()
 }
 
 /// Register (or replace) a modded weapon/tool row and answer its canonical name.
 ///
 /// `base_damage` is the item's total melee contribution (bare-handed base included,
-/// exactly what the vanilla table stores) and `attack_speed` is attacks per second, so
+/// exactly what the item-facts table stores) and `attack_speed` is attacks per second, so
 /// `attack_cooldown` answers `1.0 / attack_speed` instead of the `0.25` bare-hand
 /// fallback. `mining_tier` is the vanilla `Tier` level the tool mines at.
 ///
 /// `None` when the row is unusable — an empty name, a non-finite or negative damage, a
-/// non-finite or non-positive attack speed, a negative tier, a name the vanilla tool
-/// table already answers, or a table already at `MAX_MOD_WEAPON_SPECS`.
+/// non-finite or non-positive attack speed, a negative tier, a name the item facts
+/// already price, or a table already at `MAX_MOD_WEAPON_SPECS`.
 ///
 /// The consumer is the mod loader that reads a pack's item declarations; nothing in
 /// this crate calls it on the vanilla path.
@@ -842,43 +847,227 @@ pub(crate) fn mod_weapon_attack_profile(item_name: &str) -> Option<(f32, f64, i6
     Some((spec.attack_damage, spec.attack_speed, spec.mining_tier))
 }
 
-// Vanilla 1.21.1 attack cooldown: seconds per full charge. The item
-// `attribute_modifiers` encode attack-speed deltas from bare-handed 4.0.
+// ---------- vanilla item attribute facts ----------
+// Vanilla keeps an item's default attribute modifiers on the item class
+// (`Item.getAttributeModifiers`), and `ItemStack.applyAttributeModifiers` reads the
+// stack's own `minecraft:attribute_modifiers` component first and falls back to that
+// default when the component is absent or empty. `assets/item_facts_1211.json` carries
+// the default per item, extracted from the pinned 1.21.1 jar, so nothing in this file
+// restates a weapon's damage or an armour piece's defence. Numeric item ids shift
+// between registries, so every read is by name.
+
+/// `Attributes.ATTACK_DAMAGE` as the artifact spells it.
+const ATTR_ATTACK_DAMAGE_NAME: &str = "minecraft:generic.attack_damage";
+/// `Attributes.ATTACK_SPEED` as the artifact spells it.
+const ATTR_ATTACK_SPEED_NAME: &str = "minecraft:generic.attack_speed";
+/// `Attributes.ARMOR` as the artifact spells it.
+const ATTR_ARMOR_NAME: &str = "minecraft:generic.armor";
+/// `Attributes.ARMOR_TOUGHNESS` as the artifact spells it.
+const ATTR_ARMOR_TOUGHNESS_NAME: &str = "minecraft:generic.armor_toughness";
+/// `Attributes.KNOCKBACK_RESISTANCE` as the artifact spells it.
+const ATTR_KNOCKBACK_RESISTANCE_NAME: &str = "minecraft:generic.knockback_resistance";
+
+/// `Player.createAttributes`' bare-handed `generic.attack_damage` base.
+const BARE_HAND_ATTACK_DAMAGE: f32 = 1.0;
+/// The same registry default for `generic.attack_speed`, in attacks per second.
+const BASE_ATTACK_SPEED: f64 = 4.0;
+
+/// `true` when the pinned item-facts artifact loaded. The three component lookups answer
+/// `None` both for "this item carries no such component" (the vanilla answer) and for
+/// "the artifact is unmounted" (a missing data path), so every consumer tells the two
+/// apart through this before falling back.
+fn item_facts_are_loaded() -> bool {
+    item_facts().is_some()
+}
+
+/// One line per answer per process naming the consumer that had to fall back because
+/// `assets/item_facts_1211.json` is unmounted; the loader has already logged the file and
+/// the generator, so this names what it took down. A fallback here is never silent: the
+/// deleted tables are exactly the shape that hid a missing data path behind a copy of the
+/// numbers it stood in for.
+fn note_item_facts_fallback(what: &str) {
+    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let mut seen = SEEN
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if seen.insert(what.to_owned()) {
+        eprintln!(
+            "megu-server: item facts: the {what} lookup has no data path, so vanilla items \
+             answer the bare-handed defaults until the artifact loads"
+        );
+    }
+}
+
+/// One line per unmappable attribute name: a modifier for an attribute this build has no
+/// protocol id for cannot be folded, and dropping it silently would understate the value.
+fn note_unmapped_item_attribute(attribute: &str) {
+    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let mut seen = SEEN
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if seen.insert(attribute.to_owned()) {
+        eprintln!(
+            "megu-server: item facts: attribute `{attribute}` has no protocol id in this \
+             build, so an item modifier for it cannot be folded"
+        );
+    }
+}
+
+/// Fold one item's pinned default `attribute_modifiers` for `attribute_id` into `folded`,
+/// counting only rows whose declared slot group applies to `equipped_in`. Answers whether
+/// the item carried a matching row at all.
+///
+/// This is the artefact's half of `ItemStack.applyAttributeModifiers`: the rows come
+/// straight from the borrowed facts slice, so a damage-path fold allocates nothing.
+fn fold_default_item_modifiers(
+    name: &str,
+    attribute_id: i32,
+    equipped_in: ItemAttrSlotGroup,
+    folded: &mut (f64, f64, f64),
+) -> bool {
+    let Some(facts) = item_attribute_modifiers(name) else {
+        return false;
+    };
+    let mut found = false;
+    for fact in facts {
+        let Some(id) = attr_key_id(&fact.attribute) else {
+            note_unmapped_item_attribute(&fact.attribute);
+            continue;
+        };
+        if id as i32 != attribute_id || !fact.slot.applies_to(equipped_in) {
+            continue;
+        }
+        found = true;
+        fold_equip_modifier(folded, fact.amount, fact.operation);
+    }
+    found
+}
+
+/// `ItemStack.applyAttributeModifiers`'s source for one equipped stack, folded for one
+/// attribute: the stack's own component when it carries modifiers, else the item's pinned
+/// default. A stack whose component exists but is empty falls back to the default, exactly
+/// as vanilla's `modifiers().isEmpty()` branch does.
+fn fold_stack_modifiers(
+    stack: &Stack,
+    attribute_id: i32,
+    equipped_in: ItemAttrSlotGroup,
+    folded: &mut (f64, f64, f64),
+) -> bool {
+    if let Some(component) = stack_attr_modifiers(&stack.2) {
+        if !component.modifiers.is_empty() {
+            let mut found = false;
+            for m in &component.modifiers {
+                if m.attribute_id != attribute_id || !m.slot.applies_to(equipped_in) {
+                    continue;
+                }
+                found = true;
+                fold_equip_modifier(folded, m.amount, m.operation);
+            }
+            return found;
+        }
+    }
+    item_to_name(stack.0).is_some_and(|name| {
+        fold_default_item_modifiers(name, attribute_id, equipped_in, folded)
+    })
+}
+
+/// One attribute of a single item held in `equipped_in`, resolved from the item's default
+/// modifiers onto the registry `base` the way `AttributeInstance.calculateValue` does.
+/// `None` when the item carries no modifier for that attribute at all.
+fn item_attribute_value(
+    name: &str,
+    attribute: &str,
+    base: f64,
+    equipped_in: ItemAttrSlotGroup,
+) -> Option<f64> {
+    let attribute_id = attr_key_id(attribute)? as i32;
+    let mut folded = (0.0, 0.0, 1.0);
+    fold_default_item_modifiers(name, attribute_id, equipped_in, &mut folded)
+        .then(|| (base + folded.0) * (1.0 + folded.1) * folded.2)
+}
+
+/// The item's own `generic.attack_speed` contribution: the bare-handed `4.0` folded with
+/// the item's modifier, which is what vanilla's item rows encode as a delta.
+fn item_attack_speed(name: &str) -> Option<f64> {
+    item_attribute_value(
+        name,
+        ATTR_ATTACK_SPEED_NAME,
+        BASE_ATTACK_SPEED,
+        ItemAttrSlotGroup::MainHand,
+    )
+}
+
+/// `ItemTags.SWORDS`/`ItemTags.AXES` membership through the mounted packs. Vanilla's
+/// melee path asks two classes: `Player.attack` sweeps for a sword and
+/// `LivingEntity.canDisableShield` is true for an axe, so a pack that adds a sword or
+/// moves one between classes reaches this answer instead of a hardcoded id band.
+///
+/// A tag no enabled pack defines is a missing data path, not an empty tag: it is reported
+/// once, and the answer stays `false` (vanilla's answer for an item outside the tag).
+fn pack_item_tag_contains(tag: &str, item_name: &str) -> bool {
+    if !datapack_tag_known("item", tag) {
+        note_unmounted_item_tag(tag);
+        return false;
+    }
+    let bare = item_fact_key(item_name);
+    datapack_tag_contains("item", tag, &format!("minecraft:{bare}"))
+}
+
+/// One line per tag per process for the fallback in [`pack_item_tag_contains`]. The
+/// deleted id band answered sword/axe class without a pack; a boot with no vanilla pack
+/// must say so instead of silently dropping the sweep and the axe shield-disable.
+fn note_unmounted_item_tag(tag: &str) {
+    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let mut seen = SEEN
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if seen.insert(tag.to_owned()) {
+        eprintln!(
+            "megu-server: item tags: `#{tag}` is not defined by any enabled pack, so no \
+             item answers it; mount the vanilla datapack for sword/axe class membership"
+        );
+    }
+}
+
+/// The weapon class the melee path distinguishes: `0` for a sword, `3` for an axe, `-1`
+/// for anything else (so neither sweep nor shield disable applies).
+fn vanilla_tool_kind(item: i64) -> i64 {
+    /// `Player.attack`'s sweeping branch: `getMainHandItem()` is in `ItemTags.SWORDS`.
+    const SWORD: i64 = 0;
+    /// `LivingEntity.canDisableShield`'s axe branch: `ItemTags.AXES`.
+    const AXE: i64 = 3;
+    let Some(name) = item_to_name(item) else {
+        return -1;
+    };
+    if pack_item_tag_contains("minecraft:swords", name) {
+        SWORD
+    } else if pack_item_tag_contains("minecraft:axes", name) {
+        AXE
+    } else {
+        -1
+    }
+}
+
+// Vanilla 1.21.1 attack cooldown: seconds per full charge,
+// `1.0 / getAttributeValue(ATTACK_SPEED)`. The item's `attribute_modifiers` encode the
+// attack-speed delta from bare-handed 4.0, so the answer is `1.0 / (4.0 + delta)`.
 fn attack_cooldown(item: i64) -> f64 {
-    if item_to_name(item) == Some("mace") {
-        return 1.0 / 0.6;
-    }
-    if item_to_name(item) == Some("trident") {
-        return 1.0 / 1.1;
-    }
-    // A registered row answers before the numeric band, so a modded sword keeps its
-    // declared speed instead of the `0.25` bare-hand fallback. One relaxed gate load
-    // on an unmodded server.
+    // A registered row answers before the item facts, so a modded sword keeps its
+    // declared speed instead of the `0.25` bare-hand fallback. One relaxed gate load on
+    // an unmodded server.
     if let Some(spec) = mod_weapon_spec_of_item(item) {
         return 1.0 / spec.attack_speed;
     }
-    if !(818..=847).contains(&item) {
-        return 0.25;
+    if !item_facts_are_loaded() {
+        note_item_facts_fallback("attack speed");
+        return 1.0 / BASE_ATTACK_SPEED;
     }
-    let band = (item - 818) / 5;
-    let speed = match (item - 818) % 5 {
-        0 => 1.6, // swords
-        1 => 1.0, // shovels
-        2 => 1.2, // pickaxes
-        3 => match band {
-            0 | 1 => 0.8,
-            2 => 1.0,
-            3 => 0.9,
-            _ => 1.0,
-        },
-        _ => match band {
-            0 | 2 => 1.0,
-            1 => 2.0,
-            3 => 3.0,
-            _ => 4.0,
-        },
-    };
-    1.0 / speed
+    item_to_name(item)
+        .and_then(item_attack_speed)
+        .map_or(1.0 / BASE_ATTACK_SPEED, |speed| 1.0 / speed)
 }
 
 /// `data/minecraft/enchantment/sharpness.json`: linear `1.0 + 0.5*(level-1)`.
@@ -887,34 +1076,27 @@ fn vanilla_sharpness_damage(level: i64) -> f32 {
 }
 
 /// Total melee attack damage of the held item, including the player's bare-handed base
-/// point. Vanilla tool rows are wood, stone, gold, iron, diamond, netherite in the
-/// numeric registry's order; a modded item answers its registered row instead, so the
-/// fallback `1.0` never stands in for a real weapon's damage.
+/// point: `getAttributeValue(ATTACK_DAMAGE)` for the item alone, i.e. the registry `1.0`
+/// folded with the item's own `generic.attack_damage` modifier. A modded item answers its
+/// registered row instead.
 fn vanilla_weapon_attack_damage(item: i64) -> f32 {
-    if item_to_name(item) == Some("mace") {
-        return 6.0;
-    }
-    if item_to_name(item) == Some("trident") {
-        return 9.0;
-    }
     if let Some(spec) = mod_weapon_spec_of_item(item) {
         return spec.attack_damage;
     }
-    let band = if (818..=847).contains(&item) { (item - 818) / 5 } else { -1 };
-    let kind = if (818..=847).contains(&item) { (item - 818) % 5 } else { -1 };
-    let table = match kind {
-        0 => [4.0, 5.0, 4.0, 6.0, 7.0, 8.0],
-        1 => [2.5, 3.5, 2.5, 4.5, 5.5, 6.5],
-        2 => [2.0, 3.0, 2.0, 4.0, 5.0, 6.0],
-        3 => [7.0, 9.0, 7.0, 9.0, 9.0, 10.0],
-        4 => [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
-        _ => [1.0; 6],
-    };
-    table[band.clamp(0, 5) as usize]
-}
-
-fn vanilla_tool_kind(item: i64) -> i64 {
-    if (818..=847).contains(&item) { (item - 818) % 5 } else { -1 }
+    if !item_facts_are_loaded() {
+        note_item_facts_fallback("melee attack damage");
+        return BARE_HAND_ATTACK_DAMAGE;
+    }
+    item_to_name(item)
+        .and_then(|name| {
+            item_attribute_value(
+                name,
+                ATTR_ATTACK_DAMAGE_NAME,
+                f64::from(BARE_HAND_ATTACK_DAMAGE),
+                ItemAttrSlotGroup::MainHand,
+            )
+        })
+        .map_or(BARE_HAND_ATTACK_DAMAGE, |damage| damage as f32)
 }
 
 // ---------- attribute modifiers on equipped items ----------
@@ -930,30 +1112,21 @@ const ATTR_MAX_HEALTH: i32 = 18;
 /// Vanilla `AttributeInstance.calculateValue` order: `(base + Σadd_value) *
 /// (1 + Σadd_multiplied_base) * Π(1 + add_multiplied_total)`, where only
 /// modifiers whose slot group matches the slot the item is equipped in count.
+///
+/// The modifier source is `fold_stack_modifiers`, so a stack's own
+/// `attribute_modifiers` component and an item's pinned vanilla default both reach
+/// this fold — that is `ItemStack.applyAttributeModifiers`'s precedence, not a table
+/// beside it.
 fn apply_item_attribute_modifiers(
     base: f64,
     equipped: &[(ItemAttrSlotGroup, &Stack)],
     attribute_id: i32,
 ) -> f64 {
-    let mut add = 0.0;
-    let mut mult_base = 0.0;
-    let mut mult_total = 1.0;
+    let mut folded = (0.0, 0.0, 1.0);
     for (equipped_in, stack) in equipped {
-        let Some(amc) = stack_attr_modifiers(&stack.2) else {
-            continue;
-        };
-        for m in &amc.modifiers {
-            if m.attribute_id != attribute_id || !m.slot.applies_to(*equipped_in) {
-                continue;
-            }
-            match m.operation {
-                ItemAttrOp::AddValue => add += m.amount,
-                ItemAttrOp::AddMultipliedBase => mult_base += m.amount,
-                ItemAttrOp::AddMultipliedTotal => mult_total *= 1.0 + m.amount,
-            }
-        }
+        fold_stack_modifiers(stack, attribute_id, *equipped_in, &mut folded);
     }
-    (base + add) * (1.0 + mult_base) * mult_total
+    (base + folded.0) * (1.0 + folded.1) * folded.2
 }
 
 /// The items vanilla's `getAttributeModifiers` sees for a living player:
@@ -1043,6 +1216,15 @@ fn refresh_equip_attrs(c: &Client) {
     // Item `minecraft:attribute_modifiers` components: `getAttributeModifiers`
     // offers them for any attribute, so the fold is not limited to the ids
     // `attr_of` used to name.
+    //
+    // The layer deliberately holds *only* the component rows. An item's pinned default
+    // modifier (`assets/item_facts_1211.json`, an armour piece's defence, a weapon's
+    // damage/speed) is added by the call sites that know which held item they price:
+    // `play_protocol_combat::melee_attack_calc` adds `vanilla_weapon_attack_damage - 1`
+    // on top of this base and `melee_attack_speed` adds `attack_cooldown`'s delta, and
+    // `armor_pts_of` / `armor_toughness_of` / `knockback_resist_of` fold it directly.
+    // Folding the defaults here as well would count every vanilla item twice, so moving
+    // them into this layer means deleting those contributions in the same change.
     for (equipped_in, stack) in &pairs {
         let Some(amc) = stack_attr_modifiers(&stack.2) else {
             continue;
@@ -1095,35 +1277,37 @@ fn refresh_equip_attrs(c: &Client) {
 }
 
 /// Vanilla `Player.currentItemAttackStrengthDelay` source: the effective
-/// `generic.attack_speed`. A stack that carries an `attribute_modifiers`
-/// component replaces the item's vanilla default (vanilla defaults are
-/// components), so the whole attribute is resolved through the codec; a stack
-/// without one keeps the table speed — the table encodes `4.0 + item delta`,
-/// so the delta is preserved on top of any `/attribute`-set base.
+/// `generic.attack_speed`. A stack that carries an `attribute_modifiers` component
+/// replaces the item's vanilla default, so the whole attribute is resolved through the
+/// codec; otherwise the item's own default modifier (`assets/item_facts_1211.json`, or a
+/// registered weapon row) supplies the delta — `attack_cooldown` answers
+/// `1.0 / (4.0 + delta)` — which is preserved on top of any `/attribute`-set base.
 fn melee_attack_speed(me: &Client, item: i64) -> f64 {
     let base = lk(attrs())
         .get(&format!("p:{}", me.name))
         .and_then(|m| m.get("generic.attack_speed"))
         .copied()
-        .unwrap_or(4.0);
+        .unwrap_or(BASE_ATTACK_SPEED);
     let equipped = equipped_pairs(me);
     let mainhand_has_component = equipped
         .iter()
         .find(|(g, _)| *g == ItemAttrSlotGroup::MainHand)
         .is_some_and(|(_, st)| comp_get(&st.2, COMP_ATTRIBUTE_MODIFIERS).is_some());
+    let pairs: Vec<(ItemAttrSlotGroup, &Stack)> = equipped.iter().map(|(g, s)| (*g, s)).collect();
     if mainhand_has_component {
-        let pairs: Vec<(ItemAttrSlotGroup, &Stack)> =
-            equipped.iter().map(|(g, s)| (*g, s)).collect();
-        apply_item_attribute_modifiers(base, &pairs, ATTR_ATTACK_SPEED)
-    } else {
-        let table_speed = 1.0 / attack_cooldown(item);
-        let pairs: Vec<(ItemAttrSlotGroup, &Stack)> = equipped
-            .iter()
-            .filter(|(g, _)| *g != ItemAttrSlotGroup::MainHand)
-            .map(|(g, s)| (*g, s))
-            .collect();
-        apply_item_attribute_modifiers(base + table_speed - 4.0, &pairs, ATTR_ATTACK_SPEED)
+        return apply_item_attribute_modifiers(base, &pairs, ATTR_ATTACK_SPEED);
     }
+    let item_speed = 1.0 / attack_cooldown(item);
+    let others: Vec<(ItemAttrSlotGroup, &Stack)> = equipped
+        .iter()
+        .filter(|(g, _)| *g != ItemAttrSlotGroup::MainHand)
+        .map(|(g, s)| (*g, s))
+        .collect();
+    apply_item_attribute_modifiers(
+        base + item_speed - BASE_ATTACK_SPEED,
+        &others,
+        ATTR_ATTACK_SPEED,
+    )
 }
 
 /// Per-entity attack-strength state (`Player.attackStrengthTicker`): the tick
@@ -3682,7 +3866,8 @@ fn loot_attacker_luck(attacker: i32) -> f32 {
         .cloned();
     let Some(client) = client else { return 0.0 };
     // `Eff.id` is the zero-based internal form; the effect-attribute helpers
-    // read the one-based registry ids their `EFFECT_REGISTRY` walk produces.
+    // read the one-based registry ids `effects::effect_registry_id_of_internal`
+    // maps it back to (the loaded `potion_facts` rows, or the pinned fallback).
     let effects: Vec<(i32, i32)> = lk(&client.effs)
         .iter()
         .filter_map(|effect| {
@@ -4023,88 +4208,23 @@ fn diff_expl_dmg(d: f32) -> f32 {
         _ => d,
     }
 }
-/// Vanilla armor piece rows: (item name, equipment slot group, armor points,
-/// default `generic.armor_toughness`, default `generic.knockback_resistance`).
-/// Points are the piece's baked-in attribute modifier; toughness/resistance
-/// only count while the piece carries no explicit `attribute_modifiers`
-/// component.
-const ARMOR_PIECES: &[(&str, ItemAttrSlotGroup, i32, f64, f64)] = &[
-    ("leather_helmet", ItemAttrSlotGroup::Head, 1, 0.0, 0.0),
-    ("golden_helmet", ItemAttrSlotGroup::Head, 2, 0.0, 0.0),
-    ("chainmail_helmet", ItemAttrSlotGroup::Head, 2, 0.0, 0.0),
-    ("iron_helmet", ItemAttrSlotGroup::Head, 2, 0.0, 0.0),
-    ("diamond_helmet", ItemAttrSlotGroup::Head, 3, 2.0, 0.0),
-    ("netherite_helmet", ItemAttrSlotGroup::Head, 3, 3.0, 0.1),
-    ("turtle_helmet", ItemAttrSlotGroup::Head, 2, 0.0, 0.0),
-    ("leather_chestplate", ItemAttrSlotGroup::Chest, 3, 0.0, 0.0),
-    ("golden_chestplate", ItemAttrSlotGroup::Chest, 5, 0.0, 0.0),
-    ("chainmail_chestplate", ItemAttrSlotGroup::Chest, 5, 0.0, 0.0),
-    ("iron_chestplate", ItemAttrSlotGroup::Chest, 6, 0.0, 0.0),
-    ("diamond_chestplate", ItemAttrSlotGroup::Chest, 8, 2.0, 0.0),
-    ("netherite_chestplate", ItemAttrSlotGroup::Chest, 8, 3.0, 0.1),
-    ("elytra", ItemAttrSlotGroup::Chest, 0, 0.0, 0.0),
-    ("leather_leggings", ItemAttrSlotGroup::Legs, 2, 0.0, 0.0),
-    ("golden_leggings", ItemAttrSlotGroup::Legs, 3, 0.0, 0.0),
-    ("chainmail_leggings", ItemAttrSlotGroup::Legs, 4, 0.0, 0.0),
-    ("iron_leggings", ItemAttrSlotGroup::Legs, 5, 0.0, 0.0),
-    ("diamond_leggings", ItemAttrSlotGroup::Legs, 6, 2.0, 0.0),
-    ("netherite_leggings", ItemAttrSlotGroup::Legs, 6, 3.0, 0.1),
-    ("leather_boots", ItemAttrSlotGroup::Feet, 1, 0.0, 0.0),
-    ("golden_boots", ItemAttrSlotGroup::Feet, 1, 0.0, 0.0),
-    ("chainmail_boots", ItemAttrSlotGroup::Feet, 1, 0.0, 0.0),
-    ("iron_boots", ItemAttrSlotGroup::Feet, 2, 0.0, 0.0),
-    ("diamond_boots", ItemAttrSlotGroup::Feet, 3, 2.0, 0.0),
-    ("netherite_boots", ItemAttrSlotGroup::Feet, 3, 3.0, 0.1),
-];
-fn armor_piece_row(item: i64, grp: Option<ItemAttrSlotGroup>) -> Option<&'static (&'static str, ItemAttrSlotGroup, i32, f64, f64)> {
-    ARMOR_PIECES.iter().find(|(n, g, ..)| {
-        grp.is_none_or(|want| *g == want) && name_to_item(n) == Some(item)
-    })
-}
-// Vanilla default `generic.armor_toughness` baked into armor items as their
-// default attribute_modifiers component (diamond +2, netherite +3 per piece).
-// The default only counts while the piece carries no explicit component.
-fn armor_default_toughness(item: i64) -> f64 {
-    armor_piece_row(item, None).map_or(0.0, |r| r.3)
-}
-fn armor_default_knockback_resistance(item: i64) -> f64 {
-    armor_piece_row(item, None).map_or(0.0, |r| r.4)
-}
+/// `LivingEntity.getArmorToughness()`'s worn half: the `generic.armor_toughness`
+/// modifiers of the equipped pieces, resolved through `fold_stack_modifiers` —
+/// each piece's own `attribute_modifiers` component when the stack carries one, else
+/// its pinned vanilla default. `0.0 + ...` is not an empty fold: vanilla's base for the
+/// attribute is the registry default, which every armour material adds onto.
 fn armor_toughness_of(pairs: &[(ItemAttrSlotGroup, &Stack)]) -> f64 {
-    let mut base = 0.0;
-    for (grp, st) in pairs {
-        if matches!(
-            grp,
-            ItemAttrSlotGroup::Head
-                | ItemAttrSlotGroup::Chest
-                | ItemAttrSlotGroup::Legs
-                | ItemAttrSlotGroup::Feet
-        ) && comp_get(&st.2, COMP_ATTRIBUTE_MODIFIERS).is_none()
-        {
-            base += armor_default_toughness(st.0);
-        }
-    }
-    apply_item_attribute_modifiers(base, pairs, ATTR_ARMOR_TOUGHNESS)
+    apply_item_attribute_modifiers(0.0, pairs, ATTR_ARMOR_TOUGHNESS)
 }
+
+/// `LivingEntity.getAttributeValue(KNOCKBACK_RESISTANCE)`: the worn pieces' modifiers
+/// layered on the registry default of `0.0`, clamped to the attribute's `[0, 1]` domain
+/// the way `LivingEntity.knockback` reads it.
 fn knockback_resist_of(c: &Client) -> f64 {
     let equipped = equipped_pairs(c);
     let pairs: Vec<(ItemAttrSlotGroup, &Stack)> =
         equipped.iter().map(|(g, s)| (*g, s)).collect();
-    let mut base = 0.0;
-    for (grp, st) in &pairs {
-        if matches!(
-            grp,
-            ItemAttrSlotGroup::Head
-                | ItemAttrSlotGroup::Chest
-                | ItemAttrSlotGroup::Legs
-                | ItemAttrSlotGroup::Feet
-        ) && comp_get(&st.2, COMP_ATTRIBUTE_MODIFIERS).is_none()
-        {
-            base += armor_default_knockback_resistance(st.0);
-        }
-    }
-    // Vanilla LivingEntity.knockback clamps the resistance factor to 1.
-    apply_item_attribute_modifiers(base, &pairs, ATTR_KNOCKBACK_RESISTANCE).clamp(0.0, 1.0)
+    apply_item_attribute_modifiers(0.0, &pairs, ATTR_KNOCKBACK_RESISTANCE).clamp(0.0, 1.0)
 }
 /// `CombatRules.getDamageAfterAbsorb`'s armored points `g`, the one owner for
 /// both the player (`armor_dmg_factor`) and mob (`mob_melee_mitigate`) armor
@@ -4133,7 +4253,8 @@ fn breach_armor_effectiveness(armored_points: f64, breach_level: i64) -> f64 {
 
 /// `getArmorValue()` for the armor points that survive into
 /// `getDamageAfterAbsorb`: `armor_pts` already carries the worn pieces'
-/// component modifiers; only hand-held items still add on top.
+/// modifiers (their own component, else the piece's pinned vanilla default); only
+/// hand-held items still add on top.
 fn player_armored_points(c: &Client, raw: f32) -> f64 {
     let equipped = equipped_pairs(c);
     let pairs: Vec<(ItemAttrSlotGroup, &Stack)> =
@@ -4251,8 +4372,13 @@ fn grant_totem_effects(c: &Client, ef: &mut Vec<Eff>) {
         broadcast_seen(c.eid, |_| (0x76, packet.clone()));
     }
 }
+/// `LivingEntity.getArmorValue()` over the four armour slots. Each piece contributes
+/// through `fold_stack_modifiers` — its own `attribute_modifiers` component when the
+/// stack carries one, else its pinned vanilla default — and the worn set joins
+/// `calculateValue`'s three-stage fold on the registry base of `0.0`. Vanilla
+/// (`btn.eK` offsets 0..10) answers `Mth.floor(getAttributeValue(ARMOR))`, so a
+/// fractional 10.5 reduces as 10, never as 11.
 fn armor_pts_of(inv: &HashMap<i16, Stack>) -> i32 {
-    let mut pts = 0i32;
     let slots = [
         (5i16, ItemAttrSlotGroup::Head),
         (6, ItemAttrSlotGroup::Chest),
@@ -4261,21 +4387,11 @@ fn armor_pts_of(inv: &HashMap<i16, Stack>) -> i32 {
     ];
     let mut pairs: Vec<(ItemAttrSlotGroup, &Stack)> = Vec::new();
     for (slot, grp) in slots {
-        if let Some(st @ (item, _, comps)) = inv.get(&slot) {
-            // An explicit attribute_modifiers component replaces the piece's
-            // vanilla default, so the table points only count without one.
-            if comp_get(comps, COMP_ATTRIBUTE_MODIFIERS).is_none() {
-                pts += armor_piece_row(*item, Some(grp)).map_or(0, |r| r.2);
-            }
+        if let Some(st) = inv.get(&slot) {
             pairs.push((grp, st));
         }
     }
-    // The table points play the role of the item's vanilla default modifier,
-    // so they join the base side of calculateValue's three-stage fold. Vanilla
-    // `LivingEntity.getArmorValue()` (`btn.eK` offsets 0..10) is
-    // `Mth.floor(getAttributeValue(ARMOR))` — a fractional 10.5 reduces as 10,
-    // never as 11.
-    apply_item_attribute_modifiers(f64::from(pts), &pairs, ATTR_ARMOR).floor() as i32
+    apply_item_attribute_modifiers(0.0, &pairs, ATTR_ARMOR).floor() as i32
 }
 
 /// The pre-model merge kernel, kept only as the differential's oracle: a
@@ -4482,26 +4598,18 @@ fn mob_armor_values(mob: &Mob) -> (f64, f64) {
         (EquipmentSlot::Head, ItemAttrSlotGroup::Head),
     ];
     let mut owned: Vec<(ItemAttrSlotGroup, Stack)> = Vec::new();
-    let mut armor_base = 0.0;
-    let mut toughness_base = 0.0;
     for (slot, group) in slot_rows {
         let stack = eq.get(slot).clone();
         if stack.1 == 0 {
             continue;
-        }
-        if comp_get(&stack.2, COMP_ATTRIBUTE_MODIFIERS).is_none() {
-            if let Some(row) = armor_piece_row(stack.0, Some(group)) {
-                armor_base += f64::from(row.2);
-                toughness_base += row.3;
-            }
         }
         owned.push((group, stack));
     }
     let pairs: Vec<(ItemAttrSlotGroup, &Stack)> =
         owned.iter().map(|(group, stack)| (*group, stack)).collect();
     (
-        apply_item_attribute_modifiers(armor_base, &pairs, ATTR_ARMOR),
-        apply_item_attribute_modifiers(toughness_base, &pairs, ATTR_ARMOR_TOUGHNESS),
+        apply_item_attribute_modifiers(0.0, &pairs, ATTR_ARMOR),
+        apply_item_attribute_modifiers(0.0, &pairs, ATTR_ARMOR_TOUGHNESS),
     )
 }
 
@@ -4973,9 +5081,26 @@ fn projectile_targets(players: &[Arc<Client>]) -> Vec<(DimId, i32, ProjectileBou
         let flying = *lk(&c.fall_fly);
         let swimming =
             *lk(&c.sprinting) && aabb_in_water_dim(dim, player_bounding_box(x, y, z, false, false));
-        let pose = megu_core::pose_ray::movement_pose(sneaking, swimming, flying, |pose| {
-            player_pose_fits(dim, x, y, z, f64::from(pose.dimensions().height))
-        });
+        // `Player.updatePlayerPose`'s full input set: the shift key shrinks the box only
+        // while `abilities.flying` is clear, so a creative/spectator player descending
+        // with shift keeps the standing hitbox. The server's authority for that bit is
+        // the flying flag `ServerboundPlayerAbilitiesPacket` last set on the connection,
+        // the same field `ServerPlayer` reads.
+        let abilities_flying = client_abilities_flying()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&c.eid)
+            .copied()
+            .unwrap_or(false);
+        let pose = megu_core::pose_ray::movement_pose_for_state(
+            megu_core::pose_ray::PoseInput {
+                crouching: sneaking,
+                swimming,
+                fall_flying: flying,
+                abilities_flying,
+            },
+            |pose| player_pose_fits(dim, x, y, z, f64::from(pose.dimensions().height)),
+        );
         targets.push((dim, c.eid, pose.dimensions().bounds([x, y, z])));
     }
     targets
@@ -8165,35 +8290,98 @@ fn send_player_xp(
 fn health_pkt_c(hp: f32, c: &Client) -> Vec<u8> {
     health_pkt(hp, *lk(&c.food), *lk(&c.sat))
 }
-// vanilla food side-effects: (chance%%, effect id, amplifier, ticks@4/s)
-fn food_effects(item: i64) -> &'static [(u64, i32, i32, i32)] {
-    let g = |n| name_to_item(n).unwrap_or(-1);
-    // Durations are vanilla game ticks. One server tick is one game tick at
-    // 20TPS, so these literals are also the stored server-tick values.
-    if item == g("golden_apple") {
-        return &[(100, 21, 0, 2400), (100, 9, 1, 100)];
+// Vanilla food side-effects: `FoodProperties.effects()` of the item's `minecraft:food`
+// component. `assets/item_facts_1211.json` carries each entry as an effect registry name,
+// a duration, an amplifier and the chance the eat path rolls, so no item is named here.
+//
+// The eat path stores `Eff.id` in the internal (registry - 1, Hunger as `HUNGER_EFFECT`)
+// form the effect machinery speaks, so the artifact's registry name resolves through the
+// loaded mob-effect registry rather than a numeric literal.
+//
+// One row: `(chance %, internal effect id, amplifier, server ticks)`.
+type FoodEffectRow = (u64, i32, i32, i32);
+
+/// The artifact's `minecraft:food` effects for one item id, converted once and kept: the
+/// artifact is immutable for the process, while the chance is rolled per eat.
+fn food_effects(item: i64) -> &'static [FoodEffectRow] {
+    static ROWS: OnceLock<Mutex<HashMap<i64, &'static [FoodEffectRow]>>> = OnceLock::new();
+    let mut rows = ROWS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(cached) = rows.get(&item) {
+        return cached;
     }
-    if item == g("enchanted_golden_apple") {
-        return &[
-            (100, 21, 3, 2400),
-            (100, 9, 1, 400),
-            (100, 10, 0, 6000),
-            (100, 11, 0, 6000),
-        ];
+    let built: &'static [FoodEffectRow] = Box::leak(item_food_effect_rows(item).into_boxed_slice());
+    rows.insert(item, built);
+    built
+}
+
+/// The one conversion behind [`food_effects`]: `FoodProperties.effects()` in list order,
+/// which is the order the eat path applies them in.
+fn item_food_effect_rows(item: i64) -> Vec<FoodEffectRow> {
+    let Some(name) = item_to_name(item) else {
+        return Vec::new();
+    };
+    let Some(facts) = item_food_effects(name) else {
+        // A food whose component carries no effects (the vanilla answer) and a missing
+        // artifact both answer `None`; only the second is a defect worth a line.
+        if !item_facts_are_loaded() {
+            note_item_facts_fallback("food effect");
+        }
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(facts.len());
+    for fact in facts {
+        // `StatusEffectInstance`'s display flags are in the artifact but not in the row
+        // the eat path stores (`Eff { id, amp, left }`), so a non-default value is
+        // reported instead of being applied as if it were vanilla's `false/true/true`.
+        if fact.ambient || !fact.show_particles || !fact.show_icon {
+            note_untraveled_food_effect_flags(&fact.effect_id);
+        }
+        let Some(internal) = crate::effects::effect_registry_id(&fact.effect_id)
+            .and_then(crate::effects::effect_internal_id)
+        else {
+            static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+            let mut seen = SEEN
+                .get_or_init(Default::default)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if seen.insert(fact.effect_id.clone()) {
+                eprintln!(
+                    "megu-server: item facts: food effect `{}` is not in the loaded \
+                     mob-effect registry, so it cannot be applied",
+                    fact.effect_id
+                );
+            }
+            continue;
+        };
+        out.push((
+            (fact.probability * 100.0).round().clamp(0.0, 100.0) as u64,
+            internal,
+            fact.amplifier,
+            server_ticks(fact.duration_ticks.max(0) as u64) as i32,
+        ));
     }
-    if item == g("rotten_flesh") {
-        return &[(80, HUNGER_EFFECT, 0, 600)];
+    out
+}
+
+/// One line per effect id for the display flags the eat path cannot carry (see the call
+/// site in `item_food_effect_rows`). Vanilla's food rows all keep the `false/true/true`
+/// defaults, so this fires only for pack-edited data — the same shape as the other
+/// missing-data notices in this file, not a posture toward the shipped artifact.
+fn note_untraveled_food_effect_flags(effect_id: &str) {
+    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let mut seen = SEEN
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if seen.insert(effect_id.to_owned()) {
+        eprintln!(
+            "megu-server: item facts: food effect `{effect_id}` sets ambient/particle/icon \
+             flags the eat path cannot send; it is applied with vanilla's display defaults"
+        );
     }
-    if item == g("chicken") {
-        return &[(30, HUNGER_EFFECT, 0, 600)];
-    }
-    if item == g("pufferfish") {
-        return &[(100, 16, 2, 300), (100, 8, 0, 300), (100, 18, 2, 1200)];
-    }
-    if item == g("spider_eye") {
-        return &[(100, 18, 0, 100)];
-    }
-    &[]
 }
 // damage absorbed by the absorption-effect pool before touching hp
 /// `LivingEntity.hurt`'s invulnerability rule, from the 1.21.1 bytecode: while
@@ -9310,10 +9498,14 @@ mod p1_combat_tests {
 
     #[test]
     fn p1_combat_attack_speed_table_matches_vanilla_defaults() {
+        // `generic.attack_speed` is a float attribute, so the artifact carries the widened
+        // `-2.4F` (`-2.4000000953674316`) and `4.0 + delta` is not exactly `1.6`. Vanilla's
+        // own `currentItemAttackStrengthDelay` divides that double, so the tolerance is
+        // float32 widening, not an approximation of a table.
         let close = |name: &str, want: f64| {
             let item = name_to_item(name).unwrap();
             let got = attack_cooldown(item);
-            assert!((got - want).abs() < 1e-9, "{name}: {got} vs {want}");
+            assert!((got - want).abs() < 1e-6, "{name}: {got} vs {want}");
         };
         close("wooden_axe", 1.25);
         close("stone_axe", 1.25);
@@ -9524,9 +9716,18 @@ mod p1_combat_tests {
             apply_item_attribute_modifiers(1.0, &feet_pairs, ATTR_ATTACK_DAMAGE),
             151.5
         );
-        // No component: base passes through untouched.
+        // No component: the item's own pinned default answers, which is exactly
+        // `ItemStack.applyAttributeModifiers`'s `modifiers().isEmpty()` fallback to
+        // `Item.getAttributeModifiers()`. A plain diamond sword therefore pays its
+        // `generic.attack_speed` delta of -2.4; the deleted table was this same number.
         let plain: Stack = (name_to_item("diamond_sword").unwrap(), 1, Vec::new());
         let pairs = vec![(ItemAttrSlotGroup::MainHand, &plain)];
+        let plain_speed = apply_item_attribute_modifiers(4.0, &pairs, ATTR_ATTACK_SPEED);
+        assert!((plain_speed - 1.6).abs() < 1e-6, "{plain_speed}");
+        // An item whose facts carry no row for the attribute passes the base through —
+        // the fallback is never a zero, which would erase a `/attribute` base.
+        let stick: Stack = (name_to_item("stick").unwrap(), 1, Vec::new());
+        let pairs = vec![(ItemAttrSlotGroup::MainHand, &stick)];
         assert_eq!(
             apply_item_attribute_modifiers(4.0, &pairs, ATTR_ATTACK_SPEED),
             4.0
@@ -10205,14 +10406,16 @@ mod p5a_parity_tests {
         assert!(!sweeping_movement_ok(0.2, 0.1));
         assert_eq!(SWEEP_KNOCKBACK, 0.4);
         // Geometry through the live `sweeping_attack`: a neighbour inside the
-        // 1.0/0.25 inflated target box within 9.0 squared takes the hit.
+        // 1.0/0.25 inflated target box *and* within `sqrt(9)` of the attacker takes the
+        // hit. `Player.attack` measures each candidate from the attacker, so the
+        // candidate's own center is what has to be close — not the primary target's.
         let target = PlayerAabb {
             min: [3.0, 64.0, 3.0],
             max: [4.0, 65.0, 4.0],
         };
         let near = PlayerAabb {
-            min: [4.5, 64.0, 3.5],
-            max: [5.0, 65.0, 4.0],
+            min: [2.2, 64.0, 2.2],
+            max: [2.8, 65.0, 2.8],
         };
         let far = PlayerAabb {
             min: [8.0, 64.0, 3.0],
@@ -10230,7 +10433,7 @@ mod p5a_parity_tests {
             [2.0, 64.0, 1.0], target, far, 7.0, 0,
         )
         .eligible);
-        // An attacker farther than sqrt(9.0) from the target never sweeps.
+        // An attacker farther than sqrt(9.0) from the candidate never sweeps.
         assert!(!sweeping_attack(
             0.95, true, false, false,
             [3.5, 64.0, -1.5], target, near, 7.0, 0,
@@ -10750,6 +10953,9 @@ mod vanilla_combat2_tests {
     #[test]
     fn vanilla_combat2_shield_axe_disable_100_ticks() {
         let _guard = crate::world_guard();
+        // `ItemTags.AXES` / `ItemTags.SWORDS` come from the enabled packs, so the class
+        // membership the melee caller reads has to be mounted here.
+        load_datapacks();
         // `LivingEntity.canDisableShield` is `getWeaponItem().getItem()
         // instanceof AxeItem`; the melee caller derives it from the held tool
         // kind (3 = axe).
@@ -14079,7 +14285,7 @@ mod mod_extension_registry_tests {
             assert_eq!(vanilla_weapon_attack_damage(item), damage, "{name} damage");
             let cooldown = attack_cooldown(item);
             assert!(
-                (cooldown - 1.0 / speed).abs() < 1e-9,
+                (cooldown - 1.0 / speed).abs() < 1e-6,
                 "{name}: {cooldown} vs {}",
                 1.0 / speed
             );
@@ -14683,5 +14889,235 @@ mod player_mechanics_parity_tests {
             .insert("generic.max_health".to_owned(), 9999.0);
         assert_eq!(attr_of("p:attr-clamp-test", "generic.max_health"), 1024.0);
         lk(attrs()).remove("p:attr-clamp-test");
+    }
+}
+
+/// GP-FIX-4: the four tables this file used to carry (the `818..=847` weapon band,
+/// `ARMOR_PIECES`, the food-effect list and the mace/trident special cases) are
+/// `assets/item_facts_1211.json` rows now. Each test below drives the production entry
+/// point, so a re-introduced table, an unmounted artifact or a re-derived heuristic
+/// changes an assertion instead of silently standing in for the data path.
+#[cfg(test)]
+mod gp_fix4_item_facts_tests {
+    use super::*;
+
+    /// `Item.getAttributeModifiers()` folded onto the registry bases — `1.0` for
+    /// `generic.attack_damage`, `4.0` for `generic.attack_speed` — is the whole weapon row.
+    /// The expected values are read back through the loader accessor, so the test pins the
+    /// *contract* (damage is base + amount, cooldown is `1 / attack speed`), while the
+    /// concrete numbers are pinned by `mod_weapon_rows_leave_every_vanilla_tool_row_untouched`.
+    #[test]
+    fn vanilla_weapon_rows_are_the_item_facts_rows() {
+        let _guard = crate::world_guard();
+        assert_eq!(clear_mod_weapon_specs(), 0);
+        for name in [
+            "wooden_sword",
+            "stone_sword",
+            "golden_sword",
+            "iron_sword",
+            "diamond_sword",
+            "netherite_sword",
+            "wooden_shovel",
+            "diamond_shovel",
+            "netherite_shovel",
+            "wooden_pickaxe",
+            "diamond_pickaxe",
+            "netherite_pickaxe",
+            "wooden_axe",
+            "golden_axe",
+            "iron_axe",
+            "diamond_axe",
+            "netherite_axe",
+            "wooden_hoe",
+            "stone_hoe",
+            "iron_hoe",
+            "diamond_hoe",
+            "netherite_hoe",
+            "mace",
+            "trident",
+        ] {
+            let facts = item_attribute_modifiers(name).unwrap_or_else(|| panic!("{name} facts"));
+            let amount = |attribute: &str| {
+                facts
+                    .iter()
+                    .find(|row| row.attribute == attribute && row.operation == ItemAttrOp::AddValue)
+                    .map(|row| row.amount)
+                    .unwrap_or_else(|| panic!("{name} carries no {attribute} row"))
+            };
+            let item = name_to_item(name).unwrap_or_else(|| panic!("{name} item id"));
+            let damage = f64::from(BARE_HAND_ATTACK_DAMAGE) + amount(ATTR_ATTACK_DAMAGE_NAME);
+            assert_eq!(
+                vanilla_weapon_attack_damage(item),
+                damage as f32,
+                "{name} attack damage"
+            );
+            let want = 1.0 / (BASE_ATTACK_SPEED + amount(ATTR_ATTACK_SPEED_NAME));
+            let cooldown = attack_cooldown(item);
+            assert!((cooldown - want).abs() < 1e-12, "{name}: {cooldown} vs {want}");
+        }
+        // An item the facts do not price keeps the bare-hand numbers. The deleted band
+        // would have answered the same here, which is why the row below matters: `shears`
+        // (item 983) is a vanilla tool *outside* `818..=847` that carries a
+        // `minecraft:tool` component and no attack-damage row, so the facts price it and a
+        // mod registration cannot shadow it — the old gate accepted that registration.
+        let stick = name_to_item("stick").expect("stick item id");
+        assert_eq!(vanilla_weapon_attack_damage(stick), 1.0);
+        assert_eq!(attack_cooldown(stick), 0.25);
+        assert_eq!(
+            item_attribute_modifiers("shears").map(|rows| rows.len()),
+            Some(0)
+        );
+        assert!(item_tool_spec("shears").is_some());
+        assert_eq!(register_mod_weapon_spec("shears", 4.0, 1.6, 0), None);
+        assert!(!MOD_WEAPON_SPEC_GATE.is_armed());
+    }
+
+    /// Armour answers the same three attributes from the artifact. Body-slot armour (horse
+    /// and wolf) is present there and was absent from the deleted piece table, and the
+    /// netherite knockback row is the widened `0.1F` — an exact `0.1` total would be a
+    /// table answer, not the artifact's.
+    #[test]
+    fn vanilla_armor_rows_are_the_item_facts_rows() {
+        let _guard = crate::world_guard();
+        let piece = |name: &str| {
+            (
+                name_to_item(name).unwrap_or_else(|| panic!("{name} item id")),
+                1,
+                Vec::new(),
+            )
+        };
+        let helm = piece("netherite_helmet");
+        let chest = piece("netherite_chestplate");
+        let legs = piece("netherite_leggings");
+        let boots = piece("netherite_boots");
+        let mut inv: HashMap<i16, Stack> = HashMap::new();
+        inv.insert(5, helm.clone());
+        inv.insert(6, chest.clone());
+        inv.insert(7, legs.clone());
+        inv.insert(8, boots.clone());
+        assert_eq!(armor_pts_of(&inv), 20);
+        let pairs: Vec<(ItemAttrSlotGroup, &Stack)> = vec![
+            (ItemAttrSlotGroup::Head, &helm),
+            (ItemAttrSlotGroup::Chest, &chest),
+            (ItemAttrSlotGroup::Legs, &legs),
+            (ItemAttrSlotGroup::Feet, &boots),
+        ];
+        assert!((armor_toughness_of(&pairs) - 12.0).abs() < 1e-6);
+        let (client, _rx) = crate::effect_tests::client_pair();
+        {
+            let mut client_inv = lk(&client.inv);
+            client_inv.insert(5, helm);
+            client_inv.insert(6, chest);
+            client_inv.insert(7, legs);
+            client_inv.insert(8, boots);
+        }
+        let resist = knockback_resist_of(&client);
+        assert!((resist - 0.4).abs() < 1e-6, "{resist}");
+        assert_ne!(resist, 0.4, "the artifact carries the widened 0.1F");
+        // Body-slot armour reaches the same fold; the deleted table had no horse/wolf row.
+        let body = piece("diamond_horse_armor");
+        let body_pairs = vec![(ItemAttrSlotGroup::Body, &body)];
+        assert_eq!(
+            apply_item_attribute_modifiers(0.0, &body_pairs, ATTR_ARMOR),
+            11.0
+        );
+        // An elytra carries no armour row at all: the chest slot stays at zero.
+        let mut elytra_inv: HashMap<i16, Stack> = HashMap::new();
+        elytra_inv.insert(6, piece("elytra"));
+        assert_eq!(armor_pts_of(&elytra_inv), 0);
+    }
+
+    /// `FoodProperties.effects()` in list order, with each effect name resolved back to the
+    /// registry row the eat path stores. The deleted table had the pufferfish amplifiers and
+    /// durations transposed and omitted the poisonous potato entirely, so these rows are the
+    /// ones the data path fixed.
+    #[test]
+    fn vanilla_food_effects_are_the_item_food_component_rows() {
+        let _guard = crate::world_guard();
+        let rows = |item: &str| -> Vec<(String, i32, i32, u64)> {
+            let id = name_to_item(item).unwrap_or_else(|| panic!("{item} item id"));
+            food_effects(id)
+                .iter()
+                .map(|&(chance, internal, amplifier, ticks)| {
+                    let name = crate::effects::effect_registry_id_of_internal(internal)
+                        .and_then(crate::effects::effect_registry_name)
+                        .unwrap_or("<unmapped>")
+                        .to_owned();
+                    (name, amplifier, ticks, chance)
+                })
+                .collect()
+        };
+        assert_eq!(
+            rows("golden_apple"),
+            vec![
+                ("regeneration".to_owned(), 1, server_ticks(100) as i32, 100),
+                ("absorption".to_owned(), 0, server_ticks(2400) as i32, 100),
+            ]
+        );
+        // The hunger rider is a roll (80%) and stores the `HUNGER_EFFECT` sentinel.
+        assert_eq!(
+            rows("rotten_flesh"),
+            vec![("hunger".to_owned(), 0, server_ticks(600) as i32, 80)]
+        );
+        // Chicken is the 30% case, and the pufferfish rows keep vanilla's own order.
+        assert_eq!(
+            rows("chicken"),
+            vec![("hunger".to_owned(), 0, server_ticks(600) as i32, 30)]
+        );
+        assert_eq!(
+            rows("pufferfish"),
+            vec![
+                ("poison".to_owned(), 1, server_ticks(1200) as i32, 100),
+                ("hunger".to_owned(), 2, server_ticks(300) as i32, 100),
+                ("nausea".to_owned(), 0, server_ticks(300) as i32, 100),
+            ]
+        );
+        // The poisonous potato was missing from the deleted table.
+        assert_eq!(
+            rows("poisonous_potato"),
+            vec![("poison".to_owned(), 0, server_ticks(100) as i32, 60)]
+        );
+        // A food whose component carries no effects answers an empty row set, not a guess.
+        assert!(rows("apple").is_empty());
+    }
+
+    /// `Player.updatePlayerPose`'s crouch predicate is `isShiftKeyDown() &&
+    /// !abilities.flying`, and the server's authority for that bit is the flying flag
+    /// `ServerboundPlayerAbilitiesPacket` last set on the connection. The projectile target
+    /// list therefore keeps the 1.8 standing box for a sneaking *flying* player, while the
+    /// same player on foot shrinks to 1.5.
+    #[test]
+    fn projectile_hitbox_keeps_the_standing_box_while_abilities_flying() {
+        let _guard = crate::world_guard();
+        let eid = 990_101;
+        let set_flying = |flying: bool| {
+            let mut flags = client_abilities_flying()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if flying {
+                flags.insert(eid, true);
+            } else {
+                flags.remove(&eid);
+            }
+        };
+        set_flying(false);
+        let (client, _rx) = crate::effect_tests::client_pair_with_eid(eid);
+        // Well above the world, so no collision shape can force the pose cascade.
+        *lk(&client.pos) = (0.0, 200.0, 0.0, 0.0, 0.0, true);
+        *lk(&client.sneaking) = true;
+        let client = Arc::new(client);
+        let height = |targets: &[(DimId, i32, ProjectileBounds)]| {
+            targets
+                .iter()
+                .find(|(_, id, _)| *id == eid)
+                .map(|(_, _, (low, high))| high[1] - low[1])
+                .expect("the client is a projectile target")
+        };
+        let on_foot = height(&projectile_targets(std::slice::from_ref(&client)));
+        assert!((on_foot - 1.5).abs() < 1e-9, "crouching on foot: {on_foot}");
+        set_flying(true);
+        let flying = height(&projectile_targets(std::slice::from_ref(&client)));
+        assert!((flying - 1.8).abs() < 1e-9, "flying with shift held: {flying}");
+        set_flying(false);
     }
 }

@@ -518,19 +518,15 @@ pub(crate) fn item_max_stack_size(name: &str) -> Option<i32> {
     Some(item_fact(name)?.max_count)
 }
 
-// The three gameplay-component lookups. The artifact section each one answers was added by the
-// item-facts lane, whose consumers live in `combat_and_health.rs` (weapon damage/attack speed,
-// armour rows, food effects - GP-FIX-1/4) and `player_mechanisms.rs` (`tool` mining speed -
-// GP-FIX-3/4). Those files are outside this lane, so the lookups have no live caller yet and are
-// compiled for the tests; the lane that replaces the inline tables drops the `#[cfg(test)]` line on
-// the one it wires. The parse and its validation above are live either way: a malformed section
-// fails the load instead of surfacing as a silent `None` later.
+// The three gameplay-component lookups. Their consumers are `combat_and_health.rs` (weapon
+// damage/attack speed, armour rows, food effects) and `player_mechanisms.rs` (`tool` mining
+// speed), all in this flat crate scope. The parse and its validation are live either way: a
+// malformed section fails the load instead of surfacing as a silent `None` later.
 
 /// `minecraft:attribute_modifiers` of the item, in component order: every
 /// weapon's `generic.attack_damage`/`generic.attack_speed` and every armour
 /// piece's `generic.armor`/`generic.armor_toughness`/
 /// `generic.knockback_resistance`.
-#[cfg(test)]
 pub(crate) fn item_attribute_modifiers(name: &str) -> Option<&'static [ItemAttributeModifierFact]> {
     Some(
         item_facts()?
@@ -541,9 +537,8 @@ pub(crate) fn item_attribute_modifiers(name: &str) -> Option<&'static [ItemAttri
 }
 
 /// The `minecraft:food` effects of the item, in `FoodProperties.effects()`
-/// order: golden apple, enchanted golden apple, rotten flesh, chicken,
-/// pufferfish, spider eye and the rest.
-#[cfg(test)]
+/// order — the order the eat path applies them in. `None` for an item whose
+/// `minecraft:food` component carries none.
 pub(crate) fn item_food_effects(name: &str) -> Option<&'static [ItemFoodEffect]> {
     Some(
         item_facts()?
@@ -555,7 +550,6 @@ pub(crate) fn item_food_effects(name: &str) -> Option<&'static [ItemFoodEffect]>
 
 /// The `minecraft:tool` spec of the item: default mining speed, damage per
 /// block and the ordered block rules `Tool.getSpeed` walks.
-#[cfg(test)]
 pub(crate) fn item_tool_spec(name: &str) -> Option<&'static ItemToolSpec> {
     item_facts()?.tools.get(item_fact_key(name))
 }

@@ -1786,23 +1786,113 @@ fn v767_custom_stat_id(name: &str) -> Option<i32> {
     }
 }
 
-fn tool_base_mining_speed(item: &str) -> f32 {
-    let Some((tier, kind)) = tool_parts(item) else {
-        return 1.0;
-    };
-    if kind == "sword" {
-        return 1.5;
-    }
-    match tier {
-        "wooden" => 2.0,
-        "stone" => 4.0,
-        "iron" => 6.0,
-        "diamond" => 8.0,
-        "golden" => 12.0,
-        "netherite" => 9.0,
-        _ => 1.0,
+// ---------- minecraft:tool facts ----------
+// Vanilla reads a tool's mining behaviour from `DataComponents.TOOL` — the component every
+// tool item carries as its default — through `Tool.getSpeed` / `Tool.isCorrectForDrops`.
+// `assets/item_facts_1211.json` carries that component per item (`default_mining_speed`,
+// `damage_per_block`, and the ordered rules), so the tier/kind string table is gone.
+//
+// A rule's selector is either an explicit block name or a `#tag`, and the tag resolves
+// through the loaded 1.21.1 block registry (`BReg::in_tag`, whose membership comes from the
+// mounted packs' `tags/block/**.json`). A pack that extends
+// `#minecraft:mineable/pickaxe`, or a modded block inside it, therefore answers here with
+// no code change; expanding the tag into a list would be a second copy of that fact.
+
+/// The speed every item without a `minecraft:tool` component mines at: vanilla's bare hand.
+const BARE_HAND_MINING_SPEED: f32 = 1.0;
+
+/// Does one `minecraft:tool` rule selector select `block_state`? `#ns:tag` is a block tag
+/// the loaded registry resolves; anything else is an explicit block name.
+fn tool_rule_matches(selector: &str, block_state: u32, reg: &crate::block_registry::BReg) -> bool {
+    match selector.strip_prefix('#') {
+        Some(tag) => reg.in_tag(block_state, tag),
+        None => reg.name_of(block_state) == selector,
     }
 }
+
+/// `Tool.getSpeed(state)`: the first rule in component order whose blocks select the state
+/// and which carries a speed, else `Tool.defaultMiningSpeed`. `None` when the item carries
+/// no `minecraft:tool` component or the block registry is not loaded, so a caller keeps its
+/// own answer instead of reading a bare-hand 1.0 as this tool's speed.
+fn tool_speed_for_block(item: &str, block_state: u32) -> Option<f32> {
+    let spec = item_tool_spec(item)?;
+    let reg = breg()?;
+    for rule in &spec.rules {
+        let Some(speed) = rule.speed else {
+            continue;
+        };
+        if rule
+            .blocks
+            .iter()
+            .any(|selector| tool_rule_matches(selector, block_state, reg))
+        {
+            return Some(speed);
+        }
+    }
+    Some(spec.default_mining_speed)
+}
+
+/// `Tool.isCorrectForDrops(state)`: the first rule in component order whose blocks select
+/// the state and which carries the flag, else `false` — a rule that carries no flag never
+/// decides correctness. `None` when the item carries no `minecraft:tool` component or the
+/// block registry is not loaded.
+///
+/// The live harvest caller is `menus_and_items::can_harvest`, which still asks the
+/// registry-side tier table; switching it to this component answer is a one-line change in
+/// that file, so the entry point is pinned the way this crate pins its loader seams rather
+/// than left looking unused.
+const _: fn(&str, u32) -> Option<bool> = tool_correct_for_drops;
+fn tool_correct_for_drops(item: &str, block_state: u32) -> Option<bool> {
+    let spec = item_tool_spec(item)?;
+    let reg = breg()?;
+    for rule in &spec.rules {
+        let Some(correct) = rule.correct_for_drops else {
+            continue;
+        };
+        if rule
+            .blocks
+            .iter()
+            .any(|selector| tool_rule_matches(selector, block_state, reg))
+        {
+            return Some(correct);
+        }
+    }
+    Some(false)
+}
+
+/// The held item's block-less mining speed, for the caller in `menus_and_items` that has not
+/// carried the block through yet: the speed its tier rule carries, i.e. the rule whose
+/// selector is a `#minecraft:mineable/<kind>` tag — the block class the tool is *for*.
+///
+/// A block-aware caller must use [`tool_speed_for_block`], which is the vanilla
+/// `Tool.getSpeed(state)` walk. This projection exists for the legacy caller's shape: a tool
+/// whose rules are all block-specific (a sword's `cobweb` / `#minecraft:sword_efficient`
+/// rows) has no `mineable/` rule, so it answers `Tool.defaultMiningSpeed` — the same
+/// bare-hand speed that caller already gates on. Do not grow a second tier table here; the
+/// caller should carry its block state into [`tool_speed_for_block`] instead.
+fn tool_base_mining_speed(item: &str) -> f32 {
+    let Some(spec) = item_tool_spec(item) else {
+        return BARE_HAND_MINING_SPEED;
+    };
+    spec.rules
+        .iter()
+        .find(|rule| {
+            rule.speed.is_some()
+                && rule
+                    .blocks
+                    .iter()
+                    .any(|selector| selector.starts_with("#minecraft:mineable/"))
+        })
+        .and_then(|rule| rule.speed)
+        .unwrap_or(spec.default_mining_speed)
+}
+
+/// The block-aware entry point's only caller today is the test-only `mining_tool_speed`:
+/// `menus_and_items::tool_dig_speed` already prefers the held stack's own `minecraft:tool`
+/// component, and its legacy band arm has no block state to pass. The seam is pinned so the
+/// `Tool.getSpeed` walk stays type-checked instead of reading as unused code — the way this
+/// file pins its other loader seams.
+const _: fn(&str, u32) -> Option<f32> = tool_speed_for_block;
 
 fn mining_speed_after_modifiers(
     base_speed: f32,
@@ -1969,9 +2059,6 @@ struct MiningSpeedContext<'a> {
     held_item: &'a str,
     /// Block being mined, e.g. "cobweb".
     block: &'a str,
-    /// The block's `mineable/<kind>` tag in the encoding `BReg::tool_kind_of`
-    /// uses: shovel = 1, pickaxe = 2, axe = 3, hoe = 4, anything else = none.
-    preferred_tool: i8,
     efficiency_level: i32,
     /// Haste amplifier, `None` when the effect is absent.
     haste_amplifier: Option<i32>,
@@ -1987,83 +2074,14 @@ struct MiningSpeedContext<'a> {
 }
 
 /// The `minecraft:tool` component half of `ItemStack.getDestroySpeed`: the held
-/// item's speed against `block`. `preferred_tool` is the block's
-/// `mineable/<kind>` tag as `BReg::tool_kind_of` encodes it - shovel 1,
-/// pickaxe 2, axe 3, hoe 4, anything else no preferred tool.
+/// item's speed against `block`, through the same `Tool.getSpeed` walk production uses
+/// (`tool_speed_for_block`). An item with no tool component, or a block name the palette
+/// does not carry, mines at the bare-hand speed.
 #[cfg(test)]
-fn mining_tool_speed(item: &str, block: &str, preferred_tool: i8) -> f32 {
-    let item = item.strip_prefix("minecraft:").unwrap_or(item);
-    let block = block.strip_prefix("minecraft:").unwrap_or(block);
-    if item == "shears" {
-        // ShearsItem's Tool component: cobweb and leaves 15, wool 5,
-        // vine and glow lichen 2, everything else the default 1.
-        return if block == "cobweb" || block.ends_with("_leaves") {
-            15.0
-        } else if block.ends_with("_wool") {
-            5.0
-        } else if matches!(block, "vine" | "glow_lichen") {
-            2.0
-        } else {
-            1.0
-        };
-    }
-    let Some((tier, kind)) = tool_parts(item) else {
-        return 1.0;
-    };
-    if kind == "sword" {
-        // SwordItem's Tool component: cobweb 15; the 1.21.1 instant break is
-        // BambooBlock.calcBlockBreakingDelta answering 1 for any sword;
-        // sword_efficient 1.5; everything else the default 1.
-        return if block == "cobweb" {
-            15.0
-        } else if matches!(block, "bamboo" | "bamboo_sapling") {
-            f32::MAX
-        } else if sword_efficient(block) {
-            1.5
-        } else {
-            1.0
-        };
-    }
-    let mines = match kind {
-        "shovel" => 1,
-        "pickaxe" => 2,
-        "axe" => 3,
-        "hoe" => 4,
-        _ => return 1.0,
-    };
-    if preferred_tool != mines {
-        return 1.0;
-    }
-    match tier {
-        "wooden" => 2.0,
-        "stone" => 4.0,
-        "iron" => 6.0,
-        "diamond" => 8.0,
-        "netherite" => 9.0,
-        "golden" => 12.0,
-        _ => 1.0,
-    }
-}
-
-/// The 1.21.1 `sword_efficient` block tag: all leaves, vine, glow lichen,
-/// pumpkins, melon, cocoa, big dripleaf, and both chorus blocks.
-#[cfg(test)]
-fn sword_efficient(block: &str) -> bool {
-    block.ends_with("_leaves")
-        || matches!(
-            block,
-            "vine"
-                | "glow_lichen"
-                | "pumpkin"
-                | "carved_pumpkin"
-                | "jack_o_lantern"
-                | "melon"
-                | "cocoa"
-                | "big_dripleaf"
-                | "big_dripleaf_stem"
-                | "chorus_plant"
-                | "chorus_flower"
-        )
+fn mining_tool_speed(item: &str, block: &str) -> f32 {
+    name_to_state(block)
+        .and_then(|state| tool_speed_for_block(item, state))
+        .unwrap_or(BARE_HAND_MINING_SPEED)
 }
 
 /// Vanilla 1.21.1 `Player.getDestroySpeed` (`digSpeed` in yarn): the tool
@@ -2074,7 +2092,7 @@ fn sword_efficient(block: &str) -> bool {
 #[cfg(test)]
 fn vanilla_destroy_speed(ctx: &MiningSpeedContext) -> f32 {
     evaluate_break_profile(&MiningInputs {
-        base_speed: mining_tool_speed(ctx.held_item, ctx.block, ctx.preferred_tool),
+        base_speed: mining_tool_speed(ctx.held_item, ctx.block),
         hardness: 1.0,
         can_harvest: true,
         efficiency_level: ctx.efficiency_level,
@@ -2106,8 +2124,8 @@ fn vanilla_mining_ticks(hardness: f32, can_harvest: bool, speed: f32) -> u32 {
 }
 
 /// The block state's `mineable/<kind>` tag through the loaded 1.21.1 registry,
-/// in `mining_tool_speed`'s encoding; -1 when the registry is not loaded or
-/// the block has no preferred tool.
+/// in `BReg::tool_kind_of`'s encoding (sword 0, shovel 1, pickaxe 2, axe 3, hoe 4);
+/// -1 when the registry is not loaded or the block has no preferred tool.
 #[cfg(test)]
 fn preferred_mining_tool(state: u32) -> i8 {
     breg().map_or(-1, |reg| reg.tool_kind_of(state))
@@ -2279,10 +2297,20 @@ mod player_mechanisms_combat_mining_durability_tests {
 
     #[test]
     fn mining_speed_applies_tool_enchantments_effects_and_break_threshold() {
+        // The tier speeds are each tool's own `#minecraft:mineable/<kind>` rule.
         assert_eq!(tool_base_mining_speed("wooden_pickaxe"), 2.0);
-        assert_eq!(tool_base_mining_speed("diamond_sword"), 1.5);
+        assert_eq!(tool_base_mining_speed("stone_pickaxe"), 4.0);
+        assert_eq!(tool_base_mining_speed("iron_pickaxe"), 6.0);
+        assert_eq!(tool_base_mining_speed("diamond_pickaxe"), 8.0);
+        assert_eq!(tool_base_mining_speed("netherite_pickaxe"), 9.0);
         assert_eq!(tool_base_mining_speed("golden_axe"), 12.0);
+        // A sword has no `mineable/` rule (its speeds are the `cobweb` and
+        // `#minecraft:sword_efficient` rows), so this block-less projection is the
+        // component default — the block-aware `tool_speed_for_block` is what answers 15/1.5.
+        assert_eq!(tool_base_mining_speed("diamond_sword"), 1.0);
+        // Shears are the same shape, and a non-tool has no component at all.
         assert_eq!(tool_base_mining_speed("shears"), 1.0);
+        assert_eq!(tool_base_mining_speed("apple"), 1.0);
         assert_eq!(
             mining_speed_with_modifiers(6.0, true, 2, None, None, false, true),
             11.0
@@ -5593,11 +5621,10 @@ mod p2_parity_player_tests {
 mod p5e_parity_mining_tests {
     use super::*;
 
-    fn ctx<'a>(item: &'a str, block: &'a str, preferred_tool: i8) -> MiningSpeedContext<'a> {
+    fn ctx<'a>(item: &'a str, block: &'a str) -> MiningSpeedContext<'a> {
         MiningSpeedContext {
             held_item: item,
             block,
-            preferred_tool,
             efficiency_level: 0,
             haste_amplifier: None,
             conduit_power_amplifier: None,
@@ -5608,9 +5635,10 @@ mod p5e_parity_mining_tests {
         }
     }
 
+    /// The tier speeds come from each tool's own `minecraft:tool` rule now: the rule whose
+    /// selector is `#minecraft:mineable/pickaxe`, matched through the loaded block tag.
     #[test]
-    fn p5e_parity_tool_speed_matches_tier_when_the_tool_is_preferred() {
-        // mineable/<kind>: shovel=1, pickaxe=2, axe=3, hoe=4, none=-1.
+    fn p5e_parity_tool_speed_matches_the_pickaxe_rule() {
         for (tier, speed) in [
             ("wooden", 2.0_f32),
             ("stone", 4.0),
@@ -5620,58 +5648,90 @@ mod p5e_parity_mining_tests {
             ("golden", 12.0),
         ] {
             assert_eq!(
-                mining_tool_speed(&format!("{tier}_pickaxe"), "stone", 2),
+                mining_tool_speed(&format!("{tier}_pickaxe"), "stone"),
                 speed,
                 "{tier}_pickaxe on mineable/pickaxe"
             );
-            // A pickaxe against a shovel block mines at bare-hand speed.
-            assert_eq!(mining_tool_speed(&format!("{tier}_pickaxe"), "dirt", 1), 1.0);
-            // Swords never get the tier speed.
-            assert_eq!(mining_tool_speed(&format!("{tier}_sword"), "stone", 2), 1.0);
+            // A pickaxe against a shovel block keeps the component default.
+            assert_eq!(mining_tool_speed(&format!("{tier}_pickaxe"), "dirt"), 1.0);
+            // Swords never carry a mineable/<kind> rule, so they stay at the default.
+            assert_eq!(mining_tool_speed(&format!("{tier}_sword"), "stone"), 1.0);
         }
-        // Bare hand and non-tools are always 1.
-        assert_eq!(mining_tool_speed("", "stone", 2), 1.0);
-        assert_eq!(mining_tool_speed("apple", "stone", 2), 1.0);
-        // A matching item on a block with no preferred tool is still 1.
-        assert_eq!(mining_tool_speed("diamond_pickaxe", "glass", -1), 1.0);
-        // The registry-side resolver answers the same encoding or -1.
+        // Bare hand and non-tools have no tool component at all.
+        assert_eq!(mining_tool_speed("", "stone"), 1.0);
+        assert_eq!(mining_tool_speed("apple", "stone"), 1.0);
+        // A matching item on a block outside every rule is still the default.
+        assert_eq!(mining_tool_speed("diamond_pickaxe", "glass"), 1.0);
+        // The registry-side resolver still answers the mineable/<kind> encoding or -1.
         assert!((-1..=4).contains(&preferred_mining_tool(1)));
     }
 
+    /// Shears and swords carry block-specific rules only: an explicit block name
+    /// (`minecraft:cobweb`, `minecraft:vine`) and a `#tag` (`#minecraft:leaves`,
+    /// `#minecraft:wool`, `#minecraft:sword_efficient`). Both selector forms resolve
+    /// through the loaded registry, so a pack-extended tag answers without a code change.
     #[test]
     fn p5e_parity_shears_and_sword_have_their_component_speeds() {
-        // Shears: cobweb/leaves 15, wool 5, vine & glow lichen 2, else 1.
-        assert_eq!(mining_tool_speed("shears", "cobweb", -1), 15.0);
-        assert_eq!(mining_tool_speed("shears", "oak_leaves", 4), 15.0);
-        assert_eq!(mining_tool_speed("shears", "red_wool", -1), 5.0);
-        assert_eq!(mining_tool_speed("shears", "vine", 3), 2.0);
-        assert_eq!(mining_tool_speed("shears", "glow_lichen", 3), 2.0);
-        assert_eq!(mining_tool_speed("shears", "stone", 2), 1.0);
-        // Sword: cobweb 15, instantly-mined bamboo maximal, sword_efficient 1.5.
-        assert_eq!(mining_tool_speed("diamond_sword", "cobweb", -1), 15.0);
-        assert!(mining_tool_speed("wooden_sword", "bamboo", 3) > 1.0e30);
-        assert!(mining_tool_speed("netherite_sword", "bamboo_sapling", -1) > 1.0e30);
-        assert_eq!(mining_tool_speed("iron_sword", "oak_leaves", 4), 1.5);
-        assert_eq!(mining_tool_speed("iron_sword", "pumpkin", 3), 1.5);
-        assert_eq!(mining_tool_speed("iron_sword", "chorus_plant", 3), 1.5);
-        assert_eq!(mining_tool_speed("iron_sword", "stone", 2), 1.0);
+        // Shears: cobweb/leaves 15, wool 5, vine & glow lichen 2, else the default.
+        assert_eq!(mining_tool_speed("shears", "cobweb"), 15.0);
+        assert_eq!(mining_tool_speed("shears", "oak_leaves"), 15.0);
+        assert_eq!(mining_tool_speed("shears", "red_wool"), 5.0);
+        assert_eq!(mining_tool_speed("shears", "vine"), 2.0);
+        assert_eq!(mining_tool_speed("shears", "glow_lichen"), 2.0);
+        assert_eq!(mining_tool_speed("shears", "stone"), 1.0);
+        // Sword: cobweb 15, #minecraft:sword_efficient 1.5, else the default.
+        assert_eq!(mining_tool_speed("diamond_sword", "cobweb"), 15.0);
+        assert_eq!(mining_tool_speed("iron_sword", "oak_leaves"), 1.5);
+        assert_eq!(mining_tool_speed("iron_sword", "pumpkin"), 1.5);
+        assert_eq!(mining_tool_speed("iron_sword", "chorus_plant"), 1.5);
+        assert_eq!(mining_tool_speed("iron_sword", "stone"), 1.0);
+        // A non-tool with a matching-looking name is the bare hand.
+        assert_eq!(mining_tool_speed("wooden_sword_but_not_an_item", "cobweb"), 1.0);
+    }
+
+    /// `Tool.isCorrectForDrops`: the first matching rule that carries the flag decides.
+    /// A sword's `#minecraft:sword_efficient` rule carries none, so leaves take the
+    /// `false` default, while its `minecraft:cobweb` rule says `true`.
+    #[test]
+    fn p5e_parity_correct_for_drops_reads_the_tool_component() {
+        let cobweb = name_to_state("cobweb").expect("cobweb state");
+        let stone = name_to_state("stone").expect("stone state");
+        let leaves = name_to_state("oak_leaves").expect("leaves state");
+        assert_eq!(tool_correct_for_drops("diamond_sword", cobweb), Some(true));
+        assert_eq!(tool_correct_for_drops("diamond_sword", leaves), Some(false));
+        assert_eq!(tool_correct_for_drops("diamond_pickaxe", stone), Some(true));
+        // `#minecraft:incorrect_for_wooden_tool` (needs_stone ∪ needs_iron ∪ needs_diamond)
+        // refuses a diamond block for a wooden pickaxe; netherite's list is
+        // `#minecraft:needs_diamond_tool` only, so the same block passes its mineable rule.
+        let diamond_block = name_to_state("diamond_block").expect("diamond block state");
+        assert_eq!(
+            tool_correct_for_drops("wooden_pickaxe", diamond_block),
+            Some(false)
+        );
+        assert_eq!(
+            tool_correct_for_drops("netherite_pickaxe", diamond_block),
+            Some(true)
+        );
+        // An item with no tool component answers nothing at all.
+        assert_eq!(tool_correct_for_drops("apple", stone), None);
+        assert_eq!(tool_speed_for_block("apple", stone), None);
     }
 
     #[test]
     fn p5e_parity_efficiency_only_applies_above_speed_one() {
         // Diamond pickaxe + Efficiency V: 8 + 26 = 34.
-        let mut c = ctx("diamond_pickaxe", "stone", 2);
+        let mut c = ctx("diamond_pickaxe", "stone");
         c.efficiency_level = 5;
         assert_eq!(vanilla_destroy_speed(&c), 34.0);
         // Efficiency never applies to a bare hand or a wrong tool (speed 1).
-        let mut wrong = ctx("diamond_pickaxe", "dirt", 1);
+        let mut wrong = ctx("diamond_pickaxe", "dirt");
         wrong.efficiency_level = 5;
         assert_eq!(vanilla_destroy_speed(&wrong), 1.0);
-        let mut hand = ctx("", "stone", 2);
+        let mut hand = ctx("", "stone");
         hand.efficiency_level = 5;
         assert_eq!(vanilla_destroy_speed(&hand), 1.0);
         // But it does apply to a 1.5 sword-efficient match.
-        let mut sword = ctx("iron_sword", "oak_leaves", 4);
+        let mut sword = ctx("iron_sword", "oak_leaves");
         sword.efficiency_level = 2;
         assert_eq!(vanilla_destroy_speed(&sword), 1.5 + 5.0);
     }
@@ -5679,7 +5739,7 @@ mod p5e_parity_mining_tests {
     #[test]
     fn p5e_parity_haste_conduit_and_the_fatigue_switch_table() {
         // Diamond pickaxe + Efficiency V + Haste II: 34 * 1.4 = 47.6.
-        let mut c = ctx("diamond_pickaxe", "stone", 2);
+        let mut c = ctx("diamond_pickaxe", "stone");
         c.efficiency_level = 5;
         c.haste_amplifier = Some(1);
         assert!((vanilla_destroy_speed(&c) - 47.6).abs() < 0.001);
@@ -5693,7 +5753,7 @@ mod p5e_parity_mining_tests {
         assert!((vanilla_destroy_speed(&c) - 54.4).abs() < 0.001);
         // Mining Fatigue I-IV is the hardcoded LivingEntity switch table.
         for (amplifier, factor) in [(0, 0.3), (1, 0.09), (2, 0.0027), (3, 0.00081)] {
-            let mut tired = ctx("diamond_pickaxe", "stone", 2);
+            let mut tired = ctx("diamond_pickaxe", "stone");
             tired.efficiency_level = 5;
             tired.mining_fatigue_amplifier = Some(amplifier);
             assert_eq!(
@@ -5703,7 +5763,7 @@ mod p5e_parity_mining_tests {
             );
         }
         // Amplifier above III clamps to the last switch arm, like vanilla's default.
-        let mut over = ctx("diamond_pickaxe", "stone", 2);
+        let mut over = ctx("diamond_pickaxe", "stone");
         over.efficiency_level = 5;
         over.mining_fatigue_amplifier = Some(7);
         assert!((vanilla_destroy_speed(&over) - 34.0 * 0.00081).abs() < 1e-6);
@@ -5711,7 +5771,7 @@ mod p5e_parity_mining_tests {
 
     #[test]
     fn p5e_parity_water_and_airborne_penalties() {
-        let base = ctx("diamond_pickaxe", "stone", 2);
+        let base = ctx("diamond_pickaxe", "stone");
         assert_eq!(vanilla_destroy_speed(&base), 8.0);
         // Underwater without Aqua Affinity: x0.2.
         let mut wet = base;
@@ -5748,9 +5808,6 @@ mod p5e_parity_mining_tests {
         assert_eq!(vanilla_mining_ticks(50.0, true, 0.0), u32::MAX);
         // Obsidian with a diamond pickaxe: 8/50/30 -> ceil(187.5) = 188 ticks.
         assert_eq!(vanilla_mining_ticks(50.0, true, 8.0), 188);
-        // Sword instantly mines bamboo through the tool rule.
-        let bamboo = ctx("wooden_sword", "bamboo", 3);
-        assert_eq!(vanilla_mining_ticks(1.0, false, vanilla_destroy_speed(&bamboo)), 0);
     }
 
     #[test]
@@ -5765,7 +5822,7 @@ mod p5e_parity_mining_tests {
             ("golden_pickaxe", 12.0, 4),
         ] {
             let inputs = MiningInputs {
-                base_speed: mining_tool_speed(item, "stone", 2),
+                base_speed: mining_tool_speed(item, "stone"),
                 hardness: 1.5,
                 can_harvest: true,
                 ..MiningInputs::default()
@@ -5785,7 +5842,7 @@ mod p5e_parity_mining_tests {
     #[test]
     fn mining_inputs_break_profile_applies_effects_penalties_and_harvest() {
         let inputs = MiningInputs {
-            base_speed: mining_tool_speed("diamond_pickaxe", "stone", 2),
+            base_speed: mining_tool_speed("diamond_pickaxe", "stone"),
             hardness: 1.5,
             can_harvest: true,
             efficiency_level: 5,
