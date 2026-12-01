@@ -111,7 +111,19 @@ impl HeightProvider {
                     min.resolve(min_y, max_y_excl),
                     max.resolve(min_y, max_y_excl),
                 );
-                if min >= max {
+                // `UniformHeight.sample` (1.21.1 `eia.a` 23-70): a strictly empty
+                // range logs `Empty height range` once and returns the minimum
+                // without a draw; an *equal* range still goes through
+                // `Mth.randomBetweenInclusive` -> `nextInt(1)`, which consumes one
+                // `next(31)`. Folding the equal case into the empty one (as
+                // `min >= max` did) dropped that draw, shifting every later draw of
+                // the piece layout by one.
+                if min > max {
+                    if jigsaw_trace() {
+                        eprintln!(
+                            "SPIPE start_height empty range min={min} max={max} (vanilla warns once and returns the minimum without a draw)"
+                        );
+                    }
                     min
                 } else {
                     min + rng.next_bound(max - min + 1)
@@ -1215,6 +1227,15 @@ fn load_template_arc(id: &str, reg: &BReg) -> Result<std::sync::Arc<Template>, S
             .map_err(|e| format!("nbt {key}: {e}"))?;
         Template::load(&root, reg).map_err(|e| format!("template {key}: {e}"))?
     } else {
+        // Vanilla's `StructureTemplateManager.getOrCreate` substitutes an empty template
+        // here too, with no log (`enu.a` 89-115), so this stays a silent fallback on
+        // purpose - but it is now greppable, because an empty template turns into a
+        // piece that places nothing.
+        if jigsaw_trace() {
+            eprintln!(
+                "SPIPE jigsaw template missing: {key} (vanilla substitutes an empty template here)"
+            );
+        }
         Template {
             size: (0, 0, 0),
             palettes: Vec::new(),
@@ -1897,9 +1918,144 @@ impl<T> PriorityQueue<T> {
     }
 }
 
+// ---------- Observable refusals ----------
+
+/// `true` when the jigsaw refusal stream was asked for. `MEGU_JIGSAW_TRACE` is the
+/// narrow switch; `SPIPE_TRACE` is the structure-pipeline stream these lines belong
+/// to, so one flag still shows the whole placement story.
+fn jigsaw_trace() -> bool {
+    crate::trace_env::env_flag!("MEGU_JIGSAW_TRACE") || crate::trace_env::env_flag!("SPIPE_TRACE")
+}
+
+/// Why the jigsaw kernel refused one structural candidate: `JigsawStructure`'s
+/// generation point plus the biome filter `Structure.findValidGenerationPoint`
+/// applies to its stub.
+///
+/// Vanilla names exactly one of these (`JigsawPlacement.getRandomNamedJigsaw` logs
+/// `No starting jigsaw {} found in start pool {}`); the empty start element and the
+/// biome gate are silent `Optional.empty()` returns. Here every exit records a
+/// reason, so a row can never again read "no candidate" with nothing anywhere in
+/// the log (`AGENTS.md`: a silent drop is a defect, not resilience).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JigsawRefusalReason {
+    /// The `minecraft:jigsaw` definition set did not load at all.
+    DefinitionsUnavailable,
+    /// No `minecraft:jigsaw` structure definition carries this id.
+    UnknownStructure,
+    /// `start_pool` (after `PoolAliasLookup`) is absent from the datapack.
+    MissingStartPool,
+    /// `startPool.getRandomTemplate` drew `EmptyPoolElement.INSTANCE`
+    /// (`JigsawPlacement.addPieces` 93-104).
+    EmptyStartElement,
+    /// `getRandomNamedJigsaw` found no `start_jigsaw_name` anchor
+    /// (`addPieces` 138-180).
+    StartJigsawMissing,
+    /// `Structure.isValidBiome` rejected the stub position (`Structure.b` 239).
+    BiomeGate,
+    /// The kernel raised on a template, pool, processor or NBT payload.
+    GenerationError,
+}
+
+impl JigsawRefusalReason {
+    /// Every reason. The counter array length and `index` both derive from this
+    /// list, so a new variant cannot silently share another reason's counter.
+    const ALL: [Self; 7] = [
+        Self::DefinitionsUnavailable,
+        Self::UnknownStructure,
+        Self::MissingStartPool,
+        Self::EmptyStartElement,
+        Self::StartJigsawMissing,
+        Self::BiomeGate,
+        Self::GenerationError,
+    ];
+
+    fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|&reason| reason == self)
+            .unwrap_or(Self::ALL.len() - 1)
+    }
+
+    /// Stable, greppable name for the trace stream and the counter summary.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::DefinitionsUnavailable => "definitions_unavailable",
+            Self::UnknownStructure => "unknown_structure",
+            Self::MissingStartPool => "missing_start_pool",
+            Self::EmptyStartElement => "empty_start_element",
+            Self::StartJigsawMissing => "start_jigsaw_missing",
+            Self::BiomeGate => "biome_gate",
+            Self::GenerationError => "generation_error",
+        }
+    }
+}
+
+const JIGSAW_REFUSAL_KINDS: usize = JigsawRefusalReason::ALL.len();
+
+static JIGSAW_REFUSALS: [std::sync::atomic::AtomicU64; JIGSAW_REFUSAL_KINDS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; JIGSAW_REFUSAL_KINDS];
+
+/// Record one refusal and, when tracing, print structure, chunk, running count and
+/// the sampled detail (biome, anchor name, failing pool). Returns the reason's total.
+fn record_jigsaw_refusal(
+    reason: JigsawRefusalReason,
+    structure: &str,
+    cx: i32,
+    cz: i32,
+    detail: &str,
+) -> u64 {
+    let count =
+        JIGSAW_REFUSALS[reason.index()].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if jigsaw_trace() {
+        eprintln!(
+            "SPIPE jigsaw refuse reason={} structure={structure} chunk=({cx},{cz}) count={count} {detail}",
+            reason.label()
+        );
+    }
+    count
+}
+
+/// Cumulative refusal counts, one entry per reason. Read by the trace summary and by
+/// the unit tests: a refusal nothing can read is another silent drop.
+pub(crate) fn jigsaw_refusal_counts() -> [(JigsawRefusalReason, u64); JIGSAW_REFUSAL_KINDS] {
+    JigsawRefusalReason::ALL.map(|reason| {
+        (
+            reason,
+            JIGSAW_REFUSALS[reason.index()].load(std::sync::atomic::Ordering::Relaxed),
+        )
+    })
+}
+
+/// One-line `reason=count` summary of every non-zero counter.
+fn jigsaw_refusal_summary() -> String {
+    let mut out = String::new();
+    for (reason, count) in jigsaw_refusal_counts() {
+        if count == 0 {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(reason.label());
+        out.push('=');
+        out.push_str(&count.to_string());
+    }
+    out
+}
+
+/// `Structure.isValidBiome`'s answer plus the biome it sampled, so a refused
+/// candidate can name the biome instead of dropping silently.
+struct BiomeGateVerdict {
+    allowed: bool,
+    biome: Option<String>,
+}
+
 trait JigsawWorld {
     fn heightmap(&mut self, x: i32, z: i32, kind: HeightmapKind) -> i32;
-    fn valid_biome(&mut self, x: i32, y: i32, z: i32) -> bool;
+    /// Noise biome at the stub (`QuartPos.fromBlock` of each block coordinate) tested
+    /// against the structure's biome set — `Structure.isValidBiome` (`ejr.a` 152-177,
+    /// reached from `Structure.findValidGenerationPoint` at line 239).
+    fn biome_gate(&mut self, x: i32, y: i32, z: i32) -> BiomeGateVerdict;
 }
 
 #[cfg(all(test, megu_vanilla_data))]
@@ -1913,8 +2069,11 @@ impl JigsawWorld for TestJigsawWorld {
         self.flat_top
     }
 
-    fn valid_biome(&mut self, _x: i32, _y: i32, _z: i32) -> bool {
-        true
+    fn biome_gate(&mut self, _x: i32, _y: i32, _z: i32) -> BiomeGateVerdict {
+        BiomeGateVerdict {
+            allowed: true,
+            biome: None,
+        }
     }
 }
 
@@ -1931,13 +2090,20 @@ impl JigsawWorld for LiveJigsawWorld<'_> {
         }
     }
 
-    fn valid_biome(&mut self, x: i32, y: i32, z: i32) -> bool {
+    fn biome_gate(&mut self, x: i32, y: i32, z: i32) -> BiomeGateVerdict {
+        // One sample per candidate: `validBiome.test(biomeSource.getNoiseBiome(...))`.
+        // An empty biome set is "matches all" and costs no sample, as before.
         if self.allowed_biomes.is_empty() {
-            return true;
+            return BiomeGateVerdict {
+                allowed: true,
+                biome: None,
+            };
         }
-        self.g
-            .biome_name_at(x, y, z)
-            .is_some_and(|b| self.allowed_biomes.contains(&b))
+        let biome = self.g.biome_name_at(x, y, z);
+        let allowed = biome
+            .as_ref()
+            .is_some_and(|name| self.allowed_biomes.contains(name));
+        BiomeGateVerdict { allowed, biome }
     }
 }
 
@@ -1946,6 +2112,7 @@ fn generate_pieces_with_hm<D: JigsawData, W: JigsawWorld>(
     repo: &mut D,
     world: &mut W,
     structure: &JigsawStructure,
+    structure_id: &str,
     seed: i64,
     cx: i32,
     cz: i32,
@@ -1974,14 +2141,29 @@ fn generate_pieces_with_hm<D: JigsawData, W: JigsawWorld>(
     };
 
     let start_pool_id = lookup_pool(&structure.start_pool);
-    let start_pool = repo
-        .pool(&start_pool_id)
-        .ok_or_else(|| format!("missing start_pool: {start_pool_id}"))?
-        .clone();
+    let Some(start_pool) = repo.pool(&start_pool_id).cloned() else {
+        record_jigsaw_refusal(
+            JigsawRefusalReason::MissingStartPool,
+            structure_id,
+            cx,
+            cz,
+            &format!("start_pool={start_pool_id}"),
+        );
+        return Ok(None);
+    };
 
     let start_rot = Rotation::from_index(gen_rng.next_bound(4) as u8).unwrap();
     let start_el = start_pool.get_random_template(&mut gen_rng);
     if matches!(start_el, PoolElement::Empty) {
+        // Vanilla: `startPoolElement == EmptyPoolElement.INSTANCE` -> `Optional.empty()`,
+        // with no log line of its own (`addPieces` 93-104). Named here instead.
+        record_jigsaw_refusal(
+            JigsawRefusalReason::EmptyStartElement,
+            structure_id,
+            cx,
+            cz,
+            &format!("start_pool={start_pool_id}"),
+        );
         return Ok(None);
     }
 
@@ -1996,7 +2178,19 @@ fn generate_pieces_with_hm<D: JigsawData, W: JigsawWorld>(
                 }
             }
         }
-        let found_pos = found.ok_or_else(|| format!("missing start_jigsaw_name: {jigsaw_name}"))?;
+        let Some(found_pos) = found else {
+            // Vanilla logs `No starting jigsaw {} found in start pool {}` and returns
+            // `Optional.empty()` (`addPieces` 138-180); this is the only anchor-based
+            // start in the vanilla datapack (`minecraft:city_anchor`).
+            record_jigsaw_refusal(
+                JigsawRefusalReason::StartJigsawMissing,
+                structure_id,
+                cx,
+                cz,
+                &format!("start_jigsaw_name={jigsaw_name} start_pool={start_pool_id}"),
+            );
+            return Ok(None);
+        };
         (
             found_pos.0 - start_pos.0,
             found_pos.1 - start_pos.1,
@@ -2034,14 +2228,30 @@ fn generate_pieces_with_hm<D: JigsawData, W: JigsawWorld>(
     let center_y = target_y + delta.1;
     let stub = (center_x, center_y, center_z);
 
-    if !world.valid_biome(center_x, center_y, center_z) {
+    // `Structure.findValidGenerationPoint` filters the stub through `isValidBiome`:
+    // the noise biome at `QuartPos.fromBlock(stub)` against the structure's biomes.
+    // For `ancient_city` that stub is `y = -27` (the `city_anchor`), i.e. deep_dark's
+    // quart `-7` - not the surface biome and not the chunk centre at sea level.
+    let gate = world.biome_gate(center_x, center_y, center_z);
+    if !gate.allowed {
+        record_jigsaw_refusal(
+            JigsawRefusalReason::BiomeGate,
+            structure_id,
+            cx,
+            cz,
+            &format!(
+                "stub=({center_x},{center_y},{center_z}) biome={}",
+                gate.biome.as_deref().unwrap_or("<unknown>")
+            ),
+        );
         return Ok(None);
     }
 
+    // `Placer.tryPlacingChildren` always walks the root's jigsaws: pool templates are
+    // gated on `depth != maxDepth` (`ekv$b` 379-411) but fallback templates are added
+    // unconditionally (`ekv$b` 412-436), so `size: 0` still attaches the root's
+    // fallback children. Returning early here skipped them entirely.
     let mut pieces = vec![start_piece];
-    if structure.max_depth <= 0 {
-        return Ok(Some((stub, pieces)));
-    }
 
     let max_d = structure.max_distance_from_center;
     let (pad_bottom, pad_top) = structure.dimension_padding;
@@ -2100,17 +2310,33 @@ fn generate_pieces_with_hm<D: JigsawData, W: JigsawWorld>(
                     .and_then(|t| nbt_str(t, "pool"))
                     .unwrap_or_else(|| "minecraft:empty".to_owned());
                 let pool_id = lookup_pool(&raw_pool);
+                // Vanilla warns `Empty or non-existent pool: {}` and `Empty or
+                // non-existent fallback pool: {}` here (`ekv$b` 169-326); this dropped
+                // the jigsaw silently, which is indistinguishable from "nothing to
+                // attach" in a capture log.
                 let Some(pool) = repo.pool(&pool_id).cloned() else {
+                    if jigsaw_trace() {
+                        eprintln!("SPIPE jigsaw skip jigsaw-children: empty or non-existent pool {pool_id}");
+                    }
                     continue;
                 };
                 if pool.templates.is_empty() && pool_id != "minecraft:empty" {
+                    if jigsaw_trace() {
+                        eprintln!("SPIPE jigsaw skip jigsaw-children: empty or non-existent pool {pool_id}");
+                    }
                     continue;
                 }
                 let fallback_id = pool.fallback.clone();
                 let Some(fallback) = repo.pool(&fallback_id).cloned() else {
+                    if jigsaw_trace() {
+                        eprintln!("SPIPE jigsaw skip jigsaw-children: empty or non-existent fallback pool {fallback_id}");
+                    }
                     continue;
                 };
                 if fallback.templates.is_empty() && fallback_id != "minecraft:empty" {
+                    if jigsaw_trace() {
+                        eprintln!("SPIPE jigsaw skip jigsaw-children: empty or non-existent fallback pool {fallback_id}");
+                    }
                     continue;
                 }
 
@@ -2357,6 +2583,7 @@ fn generate_pieces(
         repo,
         &mut world,
         structure,
+        "<scene-oracle>",
         seed,
         cx,
         cz,
@@ -2365,7 +2592,12 @@ fn generate_pieces(
         reg,
     )?
     .map(|(_, pieces)| pieces)
-    .ok_or_else(|| "start pool element was empty".into())
+    .ok_or_else(|| {
+        format!(
+            "jigsaw kernel refused the candidate: {}",
+            jigsaw_refusal_summary()
+        )
+    })
 }
 
 pub(crate) fn generate_jigsaw_pieces_live(
@@ -2377,8 +2609,26 @@ pub(crate) fn generate_jigsaw_pieces_live(
     cz: i32,
     reg: &BReg,
 ) -> Option<(Pos, Vec<JigsawPiece>)> {
-    let defs = live_jigsaw_defs(reg)?;
-    let structure = defs.structures.get(struct_id)?;
+    let Some(defs) = live_jigsaw_defs(reg) else {
+        record_jigsaw_refusal(
+            JigsawRefusalReason::DefinitionsUnavailable,
+            struct_id,
+            cx,
+            cz,
+            "structure/template_pool/processor_list datapack load failed",
+        );
+        return None;
+    };
+    let Some(structure) = defs.structures.get(struct_id) else {
+        record_jigsaw_refusal(
+            JigsawRefusalReason::UnknownStructure,
+            struct_id,
+            cx,
+            cz,
+            "no minecraft:jigsaw structure definition with this id",
+        );
+        return None;
+    };
     let mut repo = LiveJigsawRepo(defs);
     // `JigsawPlacement`'s root box is clamped by the level's build height
     // (`LevelHeightAccessor`), not by the noise settings: `dimension_padding` is padding
@@ -2392,6 +2642,7 @@ pub(crate) fn generate_jigsaw_pieces_live(
         &mut repo,
         &mut world,
         structure,
+        struct_id,
         seed as i64,
         cx,
         cz,
@@ -2401,8 +2652,10 @@ pub(crate) fn generate_jigsaw_pieces_live(
     ) {
         Ok(res) => res,
         Err(e) => {
+            record_jigsaw_refusal(JigsawRefusalReason::GenerationError, struct_id, cx, cz, &e);
             if crate::trace_env::env_flag!("SPIPE_TRACE") {
                 eprintln!("SPIPE jigsaw {struct_id} ({cx},{cz}) error: {e}");
+                eprintln!("SPIPE jigsaw refusals: {}", jigsaw_refusal_summary());
             }
             None
         }
@@ -3908,5 +4161,409 @@ mod jigsaw_bounds_tests {
         assert_eq!(top.sample(-64, 320, &mut rng), 316);
         let absolute = provider(r#"{"absolute": 70}"#);
         assert_eq!(absolute.sample(-128, 384, &mut rng), 70);
+    }
+
+    /// `UniformHeight.sample` (`eia.a` 23-70): an *equal* range is not an empty one —
+    /// it takes `Mth.randomBetweenInclusive`'s `nextInt(1)` draw. Only a strictly
+    /// inverted range short-circuits (and logs). Dropping the equal-range draw shifted
+    /// every later draw of the piece layout by one.
+    #[test]
+    fn start_height_uniform_draws_match_vanilla_for_degenerate_ranges() {
+        let equal = provider(
+            r#"{"type":"minecraft:uniform",
+                "min_inclusive":{"absolute":5},
+                "max_inclusive":{"absolute":5}}"#,
+        );
+        let mut rng = Lcg::new(11);
+        assert_eq!(equal.sample(-64, 320, &mut rng), 5);
+        let mut one_draw = Lcg::new(11);
+        assert_eq!(one_draw.next_bound(1), 0);
+        assert_eq!(
+            rng.state48(),
+            one_draw.state48(),
+            "an equal uniform range must consume exactly the one nextInt(1) draw"
+        );
+
+        let inverted = provider(
+            r#"{"type":"minecraft:uniform",
+                "min_inclusive":{"absolute":9},
+                "max_inclusive":{"absolute":2}}"#,
+        );
+        let mut rng = Lcg::new(11);
+        assert_eq!(inverted.sample(-64, 320, &mut rng), 9);
+        assert_eq!(
+            rng.state48(),
+            Lcg::new(11).state48(),
+            "an empty uniform range returns the minimum without drawing"
+        );
+
+        // A constant start height draws nothing either (`ConstantHeight.sample`).
+        let constant = provider(r#"{"absolute": -27}"#);
+        let mut rng = Lcg::new(11);
+        assert_eq!(constant.sample(-64, 320, &mut rng), -27);
+        assert_eq!(rng.state48(), Lcg::new(11).state48());
+    }
+}
+
+/// Every `Ok(None)` exit of the jigsaw kernel is a *named* refusal, not a silent
+/// drop (`AGENTS.md`). These tests are the production path: they call
+/// `generate_pieces_with_hm` itself and read the counters it bumps, so a future
+/// `return Ok(None)` without a reason fails here.
+///
+/// The counters are process-global, so each test owns one reason variant.
+#[cfg(all(test, megu_vanilla_data))]
+mod jigsaw_refusal_tests {
+    use super::*;
+
+    fn pool(json: &str, reg: &BReg) -> TemplatePool {
+        TemplatePool::parse(&jparse(json.as_bytes()).expect("pool json"), reg).expect("pool")
+    }
+
+    fn structure(json: &str) -> JigsawStructure {
+        JigsawStructure::parse(
+            "spinetest:refusal",
+            &jparse(json.as_bytes()).expect("structure json"),
+        )
+        .expect("structure")
+    }
+
+    fn count(reason: JigsawRefusalReason) -> u64 {
+        jigsaw_refusal_counts()
+            .into_iter()
+            .find(|(kind, _)| *kind == reason)
+            .map(|(_, seen)| seen)
+            .expect("every reason owns a counter")
+    }
+
+    /// A repository with only the always-present `minecraft:empty` pool, in the
+    /// same shape the datapack loader builds.
+    fn repo() -> DatapackRepo {
+        DatapackRepo {
+            structures: HashMap::new(),
+            pools: HashMap::from([(
+                "minecraft:empty".to_owned(),
+                TemplatePool {
+                    fallback: "minecraft:empty".to_owned(),
+                    raw_elements: Vec::new(),
+                    templates: Vec::new(),
+                },
+            )]),
+            processor_lists: HashMap::from([("minecraft:empty".to_owned(), Vec::new())]),
+            templates: HashMap::new(),
+        }
+    }
+
+    fn one_block_template(state: u32, nbt: Option<Tag>) -> std::sync::Arc<Template> {
+        std::sync::Arc::new(Template {
+            size: (1, 1, 1),
+            palettes: vec![vec![BlockInfo {
+                pos: (0, 0, 0),
+                state,
+                nbt,
+            }]],
+            entities: Vec::new(),
+        })
+    }
+
+    /// A one-block template whose only block is the `minecraft:jigsaw` the pool
+    /// placement kernel attaches through. `orientation` is vanilla's
+    /// `FrontAndTop` name (`north_up`, `south_up`, ...); `target` must equal the
+    /// child's `name` for `JigsawBlock.canAttach` to accept the pair.
+    fn jigsaw_template(
+        reg: &BReg,
+        orientation: &str,
+        name: &str,
+        target: &str,
+        pool_id: &str,
+    ) -> std::sync::Arc<Template> {
+        let state = reg
+            .checked_state(
+                "minecraft:jigsaw",
+                &[("orientation".to_owned(), orientation.to_owned())],
+            )
+            .expect("jigsaw orientation state");
+        let nbt = Tag::Compound(BTreeMap::from([
+            (
+                crate::nbt::NbtString::text("name"),
+                Tag::String(crate::nbt::NbtString::text(name)),
+            ),
+            (
+                crate::nbt::NbtString::text("pool"),
+                Tag::String(crate::nbt::NbtString::text(pool_id)),
+            ),
+            (
+                crate::nbt::NbtString::text("target"),
+                Tag::String(crate::nbt::NbtString::text(target)),
+            ),
+            (
+                crate::nbt::NbtString::text("final_state"),
+                Tag::String(crate::nbt::NbtString::text("minecraft:air")),
+            ),
+            (
+                crate::nbt::NbtString::text("joint"),
+                Tag::String(crate::nbt::NbtString::text("rollable")),
+            ),
+        ]));
+        one_block_template(state, Some(nbt))
+    }
+
+    /// `placer` chain: `spinetest:start` -> `spinetest:child` (whose *fallback*
+    /// carries the only attachable element) so a test can tell "pool templates were
+    /// drawn" apart from "fallback templates were drawn".
+    fn attachable_repo(reg: &BReg) -> DatapackRepo {
+        let mut repo = repo();
+        repo.templates.insert(
+            "spinetest:root".to_owned(),
+            jigsaw_template(
+                reg,
+                "north_up",
+                "minecraft:empty",
+                "spinetest:attach",
+                "spinetest:child",
+            ),
+        );
+        repo.templates.insert(
+            "spinetest:child_piece".to_owned(),
+            jigsaw_template(
+                reg,
+                "south_up",
+                "spinetest:attach",
+                "minecraft:empty",
+                "minecraft:empty",
+            ),
+        );
+        repo.templates.insert(
+            "spinetest:decoy".to_owned(),
+            one_block_template(reg.state_of("minecraft:stone", None), None),
+        );
+        repo.pools.insert(
+            "spinetest:start".to_owned(),
+            pool(
+                r#"{"fallback":"minecraft:empty","elements":[{"weight":1,"element":{
+                    "element_type":"minecraft:single_pool_element",
+                    "location":"spinetest:root","processors":[],"projection":"rigid"}}]}"#,
+                reg,
+            ),
+        );
+        repo.pools.insert(
+            "spinetest:child".to_owned(),
+            pool(
+                r#"{"fallback":"spinetest:fallback","elements":[{"weight":1,"element":{
+                    "element_type":"minecraft:single_pool_element",
+                    "location":"spinetest:decoy","processors":[],"projection":"rigid"}}]}"#,
+                reg,
+            ),
+        );
+        repo.pools.insert(
+            "spinetest:fallback".to_owned(),
+            pool(
+                r#"{"fallback":"minecraft:empty","elements":[{"weight":1,"element":{
+                    "element_type":"minecraft:single_pool_element",
+                    "location":"spinetest:child_piece","processors":[],"projection":"rigid"}}]}"#,
+                reg,
+            ),
+        );
+        repo
+    }
+
+    const ATTACH_STRUCTURE: &str = r#"{"start_pool":"spinetest:start","size":3,
+        "start_height":{"absolute":0},"max_distance_from_center":80,
+        "use_expansion_hack":false}"#;
+
+    /// `startPool.getRandomTemplate == EmptyPoolElement.INSTANCE` -> vanilla
+    /// `Optional.empty()` with no log line (`addPieces` 93-104).
+    #[test]
+    fn empty_start_element_refusal_is_counted() {
+        let reg = breg().expect("block registry");
+        let mut repo = repo();
+        repo.pools.insert(
+            "spinetest:empty_start".to_owned(),
+            pool(
+                r#"{"fallback":"minecraft:empty","elements":[{"weight":1,
+                    "element":{"element_type":"minecraft:empty_pool_element"}}]}"#,
+                reg,
+            ),
+        );
+        let st = structure(
+            r#"{"start_pool":"spinetest:empty_start","size":0,"start_height":{"absolute":0},
+                "max_distance_from_center":80,"use_expansion_hack":false}"#,
+        );
+        let before = count(JigsawRefusalReason::EmptyStartElement);
+        let mut world = TestJigsawWorld { flat_top: 64 };
+        let refused = generate_pieces_with_hm(
+            &mut repo,
+            &mut world,
+            &st,
+            "spinetest:empty_start",
+            4242,
+            3,
+            -7,
+            -64,
+            320,
+            reg,
+        )
+        .expect("an empty start element is a refusal, not an error");
+        assert!(refused.is_none(), "an empty start element cannot place");
+        assert_eq!(
+            count(JigsawRefusalReason::EmptyStartElement),
+            before + 1,
+            "the silent exit must be counted: {}",
+            jigsaw_refusal_summary()
+        );
+    }
+
+    /// A `start_pool` that is not in the datapack is a refusal with a reason, not an
+    /// anonymous `Err` that the live caller can only drop.
+    #[test]
+    fn missing_start_pool_refusal_is_counted() {
+        let reg = breg().expect("block registry");
+        let mut repo = repo();
+        let st = structure(
+            r#"{"start_pool":"spinetest:absent","size":3,"start_height":{"absolute":0},
+                "max_distance_from_center":80,"use_expansion_hack":false}"#,
+        );
+        let before = count(JigsawRefusalReason::MissingStartPool);
+        let mut world = TestJigsawWorld { flat_top: 64 };
+        let refused = generate_pieces_with_hm(
+            &mut repo,
+            &mut world,
+            &st,
+            "spinetest:absent",
+            1,
+            0,
+            0,
+            -64,
+            320,
+            reg,
+        )
+        .expect("a missing start pool is a refusal");
+        assert!(refused.is_none());
+        assert_eq!(count(JigsawRefusalReason::MissingStartPool), before + 1);
+    }
+
+    /// `getRandomNamedJigsaw` found no anchor: vanilla logs
+    /// `No starting jigsaw ... found in start pool ...` and returns empty. This is
+    /// `minecraft:ancient_city`'s only start mode (`minecraft:city_anchor`), so the
+    /// refusal has to be visible.
+    #[test]
+    fn missing_start_jigsaw_refusal_is_counted() {
+        let reg = breg().expect("block registry");
+        let mut repo = attachable_repo(reg);
+        let st = structure(
+            r#"{"start_pool":"spinetest:start","size":3,"start_height":{"absolute":0},
+                "start_jigsaw_name":"minecraft:city_anchor","max_distance_from_center":80,
+                "use_expansion_hack":false}"#,
+        );
+        let before = count(JigsawRefusalReason::StartJigsawMissing);
+        let mut world = TestJigsawWorld { flat_top: 64 };
+        let refused = generate_pieces_with_hm(
+            &mut repo,
+            &mut world,
+            &st,
+            "spinetest:anchor",
+            1,
+            0,
+            0,
+            -64,
+            320,
+            reg,
+        )
+        .expect("a missing named anchor is a refusal");
+        assert!(refused.is_none());
+        assert_eq!(count(JigsawRefusalReason::StartJigsawMissing), before + 1);
+    }
+
+    struct RejectingBiomeWorld {
+        flat_top: i32,
+    }
+
+    impl JigsawWorld for RejectingBiomeWorld {
+        fn heightmap(&mut self, _x: i32, _z: i32, _kind: HeightmapKind) -> i32 {
+            self.flat_top
+        }
+
+        fn biome_gate(&mut self, _x: i32, _y: i32, _z: i32) -> BiomeGateVerdict {
+            BiomeGateVerdict {
+                allowed: false,
+                biome: Some("minecraft:ocean".to_owned()),
+            }
+        }
+    }
+
+    /// `Structure.findValidGenerationPoint` -> `isValidBiome` rejecting the stub is
+    /// the other silent `Optional.empty()`; it must name itself and the biome.
+    #[test]
+    fn biome_gate_refusal_is_counted() {
+        let reg = breg().expect("block registry");
+        let mut repo = attachable_repo(reg);
+        let st = structure(ATTACH_STRUCTURE);
+        let before = count(JigsawRefusalReason::BiomeGate);
+        let mut world = RejectingBiomeWorld { flat_top: 64 };
+        let refused = generate_pieces_with_hm(
+            &mut repo,
+            &mut world,
+            &st,
+            "spinetest:biome",
+            1,
+            0,
+            0,
+            -64,
+            320,
+            reg,
+        )
+        .expect("a biome rejection is a refusal");
+        assert!(refused.is_none());
+        assert_eq!(count(JigsawRefusalReason::BiomeGate), before + 1);
+    }
+
+    /// `Placer.tryPlacingChildren` runs on the root even at `depth == maxDepth`:
+    /// pool templates are gated on `depth != maxDepth` (`ekv$b` 379-411) but the
+    /// fallback templates are added unconditionally (`ekv$b` 412-436). `size: 0`
+    /// therefore still attaches the root's fallback children; the port used to
+    /// return the bare root here.
+    #[test]
+    fn size_zero_still_attaches_the_roots_fallback_children() {
+        let reg = breg().expect("block registry");
+        let mut repo = attachable_repo(reg);
+        let st = structure(
+            r#"{"start_pool":"spinetest:start","size":0,"start_height":{"absolute":0},
+                "max_distance_from_center":80,"use_expansion_hack":false}"#,
+        );
+        let mut world = TestJigsawWorld { flat_top: 64 };
+        let (stub, pieces) = generate_pieces_with_hm(
+            &mut repo,
+            &mut world,
+            &st,
+            "spinetest:size_zero",
+            7,
+            0,
+            0,
+            -64,
+            320,
+            reg,
+        )
+        .expect("generation")
+        .expect("the start element is not empty");
+        assert_eq!(stub, (0, 0, 0));
+        assert_eq!(
+            pieces.len(),
+            2,
+            "the root must still draw its fallback children at depth == maxDepth: {}",
+            jigsaw_refusal_summary()
+        );
+    }
+
+    /// A new variant must not silently share another reason's counter.
+    #[test]
+    fn refusal_reasons_own_distinct_counters_and_labels() {
+        let mut labels = std::collections::BTreeSet::new();
+        for (index, reason) in JigsawRefusalReason::ALL.iter().enumerate() {
+            assert_eq!(reason.index(), index, "{} moved", reason.label());
+            assert!(labels.insert(reason.label()), "duplicate label {}", reason.label());
+        }
+        assert_eq!(
+            jigsaw_refusal_counts().len(),
+            JigsawRefusalReason::ALL.len()
+        );
     }
 }
