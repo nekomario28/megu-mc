@@ -5,6 +5,7 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
+use megu_core::pose_ray::PlayerPoseDimensions;
 use megu_kernel::player_physics::{
     step_player_physics, PlayerInputState, PlayerPhysicsState, SurfaceKind,
 };
@@ -18,9 +19,11 @@ use crate::protocol::{
 };
 use crate::world::{BlockTable, WorldState};
 
-pub const PLAYER_HALF_WIDTH: f64 = 0.3;
-pub const PLAYER_HEIGHT: f64 = 1.8;
-pub const PLAYER_EYE_HEIGHT: f64 = 1.62;
+/// `GameType.SPECTATOR`'s id in the `login`/`update_game_mode` payloads
+/// (`0` survival, `1` creative, `2` adventure, `3` spectator).
+pub const SPECTATOR_GAME_MODE: u8 = 3;
+/// `ClientboundPlayerAbilitiesPacket` flags bit `0x02` is `Abilities.flying`.
+pub const ABILITIES_FLYING_FLAG: u8 = 0x02;
 pub const PLAYER_MAX_UP_STEP: f32 = 0.6;
 pub const GRAVITY: f64 = 0.08;
 pub const AIR_DRAG_Y: f64 = 0.98;
@@ -62,6 +65,10 @@ pub struct PlayerPhysics {
     pub on_ground: bool,
     pub in_water: bool,
     pub in_lava: bool,
+    /// `Player.abilities.flying` from `ClientboundPlayerAbilitiesPacket`: the
+    /// authority for creative/spectator flight, and the input that keeps the
+    /// shift key from resolving to `Crouching` while airborne in flight.
+    abilities_flying: bool,
     kernel_state: PlayerPhysicsState,
 }
 
@@ -201,6 +208,7 @@ impl PlayerPhysics {
             on_ground: false,
             in_water: false,
             in_lava: false,
+            abilities_flying: false,
             kernel_state: PlayerPhysicsState {
                 pos,
                 ..PlayerPhysicsState::default()
@@ -208,25 +216,27 @@ impl PlayerPhysics {
         }
     }
 
+    /// Feed the server's authoritative `Abilities.flying` (`cmu.b`) in.
+    pub fn set_abilities_flying(&mut self, flying: bool) {
+        self.abilities_flying = flying;
+    }
+
+    /// `Player.getDimensions(pose)` for the pose the physics step resolved:
+    /// the one owner of box size and eye offset, so the sim cannot disagree
+    /// with the kernel.
+    pub fn pose_dimensions(&self) -> PlayerPoseDimensions {
+        self.kernel_state.pose.dimensions()
+    }
+
     pub fn aabb(&self) -> Aabb {
-        Aabb {
-            min: [
-                self.pos[0] - PLAYER_HALF_WIDTH,
-                self.pos[1],
-                self.pos[2] - PLAYER_HALF_WIDTH,
-            ],
-            max: [
-                self.pos[0] + PLAYER_HALF_WIDTH,
-                self.pos[1] + PLAYER_HEIGHT,
-                self.pos[2] + PLAYER_HALF_WIDTH,
-            ],
-        }
+        let (min, max) = self.pose_dimensions().bounds(self.pos);
+        Aabb { min, max }
     }
 
     pub fn camera(&self) -> [f32; 3] {
         [
             self.pos[0] as f32,
-            (self.pos[1] + PLAYER_EYE_HEIGHT) as f32,
+            (self.pos[1] + f64::from(self.pose_dimensions().eye_height)) as f32,
             self.pos[2] as f32,
         ]
     }
@@ -264,6 +274,9 @@ impl PlayerPhysics {
         self.kernel_state = PlayerPhysicsState {
             pos: self.pos,
             on_ground: self.on_ground,
+            // A teleport must not clear the ability the server granted: a
+            // flying player keeps descending in the standing box.
+            is_creative_flying: self.abilities_flying,
             ..PlayerPhysicsState::default()
         };
         let dx = self.pos[0] - prev[0];
@@ -301,7 +314,15 @@ impl PlayerPhysics {
             min: std::array::from_fn(|axis| bounds.min[axis] - margin[axis]),
             max: std::array::from_fn(|axis| bounds.max[axis] + margin[axis]),
         };
-        let shapes = world.collect_collision_aabbs(sweep);
+        // `Player.tick` sets `noPhysics = isSpectator()` and `Entity.move`
+        // skips collision entirely while it is set, so a spectator passes
+        // through solid blocks instead of being resolved against them.
+        let spectator = world.game_mode == Some(SPECTATOR_GAME_MODE);
+        let shapes = if spectator {
+            Vec::new()
+        } else {
+            world.collect_collision_aabbs(sweep)
+        };
 
         let feet = self.pos.map(|v| v.floor() as i32);
         let inside = surface_kind(world, feet);
@@ -326,6 +347,7 @@ impl PlayerPhysics {
             vel: self.vel,
             on_ground: self.on_ground,
             ultra_warm: world.dimension.name == "minecraft:the_nether",
+            is_creative_flying: self.abilities_flying,
             ..self.kernel_state
         };
         let result = step_player_physics(
@@ -372,7 +394,11 @@ impl PlayerPhysics {
         max_distance: f64,
         fluid_mode: FluidClipMode,
     ) -> Option<RayHit> {
-        let origin = [self.pos[0], self.pos[1] + PLAYER_EYE_HEIGHT, self.pos[2]];
+        let origin = [
+            self.pos[0],
+            self.pos[1] + f64::from(self.pose_dimensions().eye_height),
+            self.pos[2],
+        ];
         let yaw = f64::from(self.yaw).to_radians();
         let pitch = f64::from(self.pitch).to_radians();
         let direction = [
@@ -870,6 +896,12 @@ impl SessionRunner {
             }
             PlayEvent::Disconnect(reason) => {
                 return Err(format!("server disconnected during play: {reason}"));
+            }
+            PlayEvent::PlayerAbilities { flags, .. } => {
+                // `Abilities.flying` is server authority: creative flight is
+                // toggled by the server echo, and spectators are always flying.
+                self.player
+                    .set_abilities_flying(flags & ABILITIES_FLYING_FLAG != 0);
             }
             PlayEvent::Other(_) => {}
             // WorldState owns all other decoded world-relevant event families
@@ -1540,6 +1572,118 @@ mod tests {
             )
             .unwrap();
         assert!(!grounded.kernel_state.elytra_flying);
+    }
+
+    #[test]
+    fn camera_and_pick_origin_follow_the_resolved_pose() {
+        use megu_core::pose_ray::PlayerPoseKind;
+
+        let world = stone_floor_world();
+
+        // Shift without flight is the crouch: 1.5-high box, 1.27 eye.
+        let mut crouching = PlayerPhysics::new([7.5, 1.0, 7.5], 0.0, 0.0);
+        crouching.on_ground = true;
+        crouching
+            .step(
+                &world,
+                TickInput {
+                    sneak: true,
+                    ..TickInput::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(crouching.kernel_state.pose, PlayerPoseKind::Crouching);
+        let crouch_eye = f64::from(PlayerPoseKind::Crouching.dimensions().eye_height);
+        assert!(
+            (f64::from(crouching.camera()[1]) - (crouching.pos[1] + crouch_eye)).abs() < 1e-6,
+            "crouched camera must sit at the crouch eye height"
+        );
+        assert!((crouching.aabb().max[1] - crouching.pos[1] - 1.5).abs() < 1e-9);
+        // The pick ray starts at the same eye height, so a 45 degree look at
+        // the floor lands one block closer than the standing eye would.
+        crouching.pitch = 45.0;
+        let crouched_hit = crouching
+            .pick_target_block(&world, 4.5, FluidClipMode::None)
+            .expect("crouched pick hits the floor");
+        // Yaw 0 looks south (+z): 1.27 blocks of drop lands inside block z=8.
+        assert_eq!(crouched_hit.block_pos, [7, 0, 8]);
+
+        // The same key with `abilities.flying` descends in the standing box.
+        let mut flying = PlayerPhysics::new([7.5, 1.0, 7.5], 0.0, 0.0);
+        flying.on_ground = true;
+        flying.set_abilities_flying(true);
+        flying
+            .step(
+                &world,
+                TickInput {
+                    sneak: true,
+                    ..TickInput::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(flying.kernel_state.pose, PlayerPoseKind::Standing);
+        let standing_eye = f64::from(PlayerPoseKind::Standing.dimensions().eye_height);
+        assert!(
+            (f64::from(flying.camera()[1]) - (flying.pos[1] + standing_eye)).abs() < 1e-6,
+            "a flying player descending keeps the standing eye height"
+        );
+        assert!((flying.aabb().max[1] - flying.pos[1] - 1.8).abs() < 1e-9);
+        // The taller eye drops 1.62 blocks, one block further south.
+        flying.pitch = 45.0;
+        let standing_hit = flying
+            .pick_target_block(&world, 4.5, FluidClipMode::None)
+            .expect("standing pick hits the floor");
+        assert_eq!(standing_hit.block_pos, [7, 0, 9]);
+        assert_ne!(
+            standing_hit.block_pos, crouched_hit.block_pos,
+            "camera and pick origin must both follow the resolved pose"
+        );
+        assert!(
+            f64::from(flying.camera()[1]) > f64::from(crouching.camera()[1]) + 0.3,
+            "the two poses must not share one camera height"
+        );
+    }
+
+    #[test]
+    fn spectator_passes_through_solid_blocks() {
+        // A stone floor with a wall at x = 9 spanning the walkable height.
+        let mut world = physics_test_world(
+            (0..16)
+                .flat_map(|x| (0..16).map(move |z| ([x, 0, z], 1)))
+                .chain((0..4).flat_map(|y| (0..16).map(move |z| ([9, 1 + y, z], 1)))),
+        );
+        let walk_into_the_wall = |world: &WorldState| {
+            let mut player = PlayerPhysics::new([8.0, 1.0, 7.5], -90.0, 0.0);
+            player.on_ground = true;
+            player.set_abilities_flying(true);
+            for _ in 0..20 {
+                player
+                    .step(
+                        world,
+                        TickInput {
+                            forward: 1.0,
+                            ..TickInput::default()
+                        },
+                    )
+                    .unwrap();
+            }
+            player.pos[0]
+        };
+
+        world.game_mode = Some(0);
+        let blocked = walk_into_the_wall(&world);
+        assert!(
+            blocked < 9.0,
+            "a survival player must stop at the wall, got x={blocked}"
+        );
+
+        // `Player.tick`: `noPhysics = isSpectator()`, so the same walk crosses.
+        world.game_mode = Some(SPECTATOR_GAME_MODE);
+        let crossed = walk_into_the_wall(&world);
+        assert!(
+            crossed > 9.5,
+            "a spectator must pass through the wall, got x={crossed}"
+        );
     }
 
     #[test]

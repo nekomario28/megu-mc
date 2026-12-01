@@ -47,26 +47,80 @@ impl PlayerPoseKind {
     }
 }
 
-/// Resolve the movement pose against available headroom. Swimming also
-/// supplies the low collision box for crawling on dry land.
-pub fn movement_pose(
-    crouching: bool,
-    swimming: bool,
-    flying: bool,
+/// Inputs of `Player.updatePlayerPose` for one instant.
+///
+/// Vanilla reads these straight off the player, and the crouch predicate is
+/// `isShiftKeyDown() && !abilities.flying`. Passing the shift key without the
+/// flight state is what let a descending creative-flight player shrink into
+/// the 1.5-block crouch box, so the two travel together here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PoseInput {
+    /// `LivingEntity.isShiftKeyDown()`.
+    pub crouching: bool,
+    /// `LivingEntity.isSwimming()`: in water, sprinting, not on the ground.
+    pub swimming: bool,
+    /// `LivingEntity.isFallFlying()`: the elytra glide state.
+    pub fall_flying: bool,
+    /// `Player.abilities.flying`: creative flight, and the ability spectators
+    /// fly with. Suppresses `Crouching` while set, so a descending flying
+    /// player keeps the standing box and eye height.
+    pub abilities_flying: bool,
+}
+
+/// Resolve the movement pose for the full `Player.updatePlayerPose` input set.
+///
+/// The cascade is vanilla's: choose the desired pose from the input flags,
+/// then retry `Crouching` and finally `Swimming` against the available
+/// headroom. `Swimming` also supplies the low collision box for crawling on
+/// dry land.
+///
+/// Vanilla skips the headroom retry for spectators and passengers. A caller in
+/// that state streams no collision shapes, which makes every fit test succeed,
+/// so the desired pose is chosen identically without a separate flag.
+pub fn movement_pose_for_state(
+    input: PoseInput,
     mut fits: impl FnMut(PlayerPoseKind) -> bool,
 ) -> PlayerPoseKind {
     use PlayerPoseKind::*;
-    if flying {
+    let desired = if input.fall_flying {
         FallFlying
-    } else if swimming {
+    } else if input.swimming {
         Swimming
-    } else if !crouching && fits(Standing) {
+    } else if input.crouching && !input.abilities_flying {
+        Crouching
+    } else {
         Standing
+    };
+    if fits(desired) {
+        desired
     } else if fits(Crouching) {
         Crouching
     } else {
         Swimming
     }
+}
+
+/// Resolve the movement pose against available headroom without the
+/// `abilities.flying` input.
+///
+/// Prefer [`movement_pose_for_state`]; this entry point remains for callers
+/// that only model the elytra glide state. It is exactly
+/// `abilities_flying == false`, i.e. the shift key still crouches.
+pub fn movement_pose(
+    crouching: bool,
+    swimming: bool,
+    fall_flying: bool,
+    fits: impl FnMut(PlayerPoseKind) -> bool,
+) -> PlayerPoseKind {
+    movement_pose_for_state(
+        PoseInput {
+            crouching,
+            swimming,
+            fall_flying,
+            abilities_flying: false,
+        },
+        fits,
+    )
 }
 
 /// Axis-aligned player dimensions and eye offset for one pose.
@@ -273,6 +327,105 @@ mod tests {
         assert_eq!(
             PlayerPoseKind::Dying.dimensions(),
             PlayerPoseDimensions::new(0.2, 0.2, 1.62)
+        );
+    }
+
+    fn always_fits(_: PlayerPoseKind) -> bool {
+        true
+    }
+
+    /// `Player.updatePlayerPose` offsets 67..88: the shift key only selects
+    /// `CROUCHING` while `!abilities.flying`, so shift-descending in creative
+    /// or spectator flight stays `STANDING` (0.6 x 1.8, eye 1.62).
+    #[test]
+    fn shift_while_flying_keeps_the_standing_box_and_eye_height() {
+        let pose = movement_pose_for_state(
+            PoseInput {
+                crouching: true,
+                abilities_flying: true,
+                ..PoseInput::default()
+            },
+            always_fits,
+        );
+        assert_eq!(pose, PlayerPoseKind::Standing);
+        let dimensions = pose.dimensions();
+        assert_eq!(dimensions, PlayerPoseDimensions::new(0.6, 1.8, 1.62));
+        assert_ne!(dimensions, PlayerPoseKind::Crouching.dimensions());
+    }
+
+    /// The same shift key without flight is the ordinary crouch.
+    #[test]
+    fn shift_without_flying_crouches() {
+        let pose = movement_pose_for_state(
+            PoseInput {
+                crouching: true,
+                abilities_flying: false,
+                ..PoseInput::default()
+            },
+            always_fits,
+        );
+        assert_eq!(pose, PlayerPoseKind::Crouching);
+        assert_eq!(pose.dimensions(), PlayerPoseDimensions::new(0.6, 1.5, 1.27));
+        assert_eq!(pose.dimensions().eye_height, 1.27);
+    }
+
+    /// The elytra glide still outranks both the crouch gate and flight.
+    #[test]
+    fn fall_flying_outranks_the_crouch_gate() {
+        let pose = movement_pose_for_state(
+            PoseInput {
+                crouching: true,
+                fall_flying: true,
+                abilities_flying: true,
+                swimming: true,
+            },
+            always_fits,
+        );
+        assert_eq!(pose, PlayerPoseKind::FallFlying);
+    }
+
+    /// The headroom cascade applies to the flying pose too: vanilla retries
+    /// `CROUCHING` when the desired standing box does not fit, even while
+    /// `abilities.flying` suppresses the crouch *input*.
+    #[test]
+    fn flying_pose_without_standing_headroom_falls_back_crouching() {
+        let pose = movement_pose_for_state(
+            PoseInput {
+                crouching: true,
+                abilities_flying: true,
+                ..PoseInput::default()
+            },
+            |candidate| candidate != PlayerPoseKind::Standing,
+        );
+        assert_eq!(pose, PlayerPoseKind::Crouching);
+    }
+
+    /// The headroom cascade ends at `SWIMMING` when neither upright box fits.
+    #[test]
+    fn pose_without_any_upright_headroom_falls_back_swimming() {
+        let pose = movement_pose_for_state(PoseInput::default(), |_| false);
+        assert_eq!(pose, PlayerPoseKind::Swimming);
+    }
+
+    /// The legacy entry point is the `abilities_flying == false` case, so the
+    /// callers that only track the elytra state keep their crouch behaviour.
+    #[test]
+    fn legacy_entry_point_has_no_flight_input() {
+        assert_eq!(
+            movement_pose(true, false, false, always_fits),
+            PlayerPoseKind::Crouching
+        );
+        assert_eq!(
+            movement_pose(false, false, false, always_fits),
+            PlayerPoseKind::Standing
+        );
+        assert_eq!(
+            movement_pose(true, true, false, always_fits),
+            PlayerPoseKind::Swimming
+        );
+        assert_eq!(
+            movement_pose(true, false, true, always_fits),
+            PlayerPoseKind::FallFlying
         );
     }
 

@@ -8,7 +8,7 @@
 
 use crate::physics::{collide, fluid_impulse, Aabb, FluidCell, FluidKind, FluidQuery};
 use crate::Error;
-use megu_core::pose_ray::{movement_pose, PlayerPoseKind};
+use megu_core::pose_ray::{movement_pose_for_state, PlayerPoseKind, PoseInput};
 use std::sync::LazyLock;
 
 const STEP_HEIGHT: f32 = 0.6;
@@ -480,7 +480,16 @@ pub fn step_player_physics(
     };
     let was_swimming = state.swimming;
     let was_flying = state.elytra_flying;
-    state.pose = movement_pose(input.sneak, was_swimming, was_flying, fits);
+    // `Player.updatePlayerPose` takes the flight state with the shift key: the
+    // crouch pose is `isShiftKeyDown() && !abilities.flying`, so the same
+    // `input.sneak` that descends a flying player must not shrink the hitbox.
+    let pose_input = PoseInput {
+        crouching: input.sneak,
+        swimming: was_swimming,
+        fall_flying: was_flying,
+        abilities_flying: state.is_creative_flying,
+    };
+    state.pose = movement_pose_for_state(pose_input, fits);
     let mut sample_fluids = |bounds| {
         let mut sample = |kind| {
             fluid_impulse(
@@ -509,7 +518,14 @@ pub fn step_player_physics(
     state.swimming = state.in_water && (input.sprint || state.swimming) && !state.on_ground;
 
     if state.swimming != was_swimming || state.elytra_flying != was_flying {
-        state.pose = movement_pose(input.sneak, state.swimming, state.elytra_flying, fits);
+        state.pose = movement_pose_for_state(
+            PoseInput {
+                swimming: state.swimming,
+                fall_flying: state.elytra_flying,
+                ..pose_input
+            },
+            fits,
+        );
         (water, lava) = sample_fluids(state.aabb())?;
         state.in_water = water.in_fluid;
         state.in_lava = lava.in_fluid;
@@ -1332,5 +1348,49 @@ mod creative_flight_tests {
             (outcome.state.vel[2] - 0.1 * 0.91).abs() > 1e-3,
             "the flat 0.91 air drag must not be used on the ground"
         );
+    }
+
+    /// `Player.updatePlayerPose` (`cmx.fR` offsets 67..88) selects `CROUCHING`
+    /// only while `!abilities.flying`. The descent key therefore keeps the
+    /// standing 0.6 x 1.8 box and the 1.62 eye height in flight; resolving the
+    /// shift key alone dropped the box to 1.5 and the eye to 1.27.
+    #[test]
+    fn shift_descent_in_flight_keeps_the_standing_box_and_eye_height() {
+        let outcome = tick(flying(), false, true, &[]);
+        assert_eq!(outcome.state.pose, PlayerPoseKind::Standing);
+        let dimensions = outcome.state.pose.dimensions();
+        assert_eq!(
+            (dimensions.height, dimensions.eye_height),
+            (1.8f32, 1.62f32)
+        );
+        // The collision box handed to `collide()` follows the same pose.
+        assert!((outcome.state.aabb().max[1] - outcome.state.pos[1] - 1.8).abs() < 1e-9);
+    }
+
+    /// Without flight the same key is the ordinary crouch.
+    #[test]
+    fn shift_on_foot_still_crouches() {
+        let outcome = tick(PlayerPhysicsState::default(), false, true, &[]);
+        assert_eq!(outcome.state.pose, PlayerPoseKind::Crouching);
+        let dimensions = outcome.state.pose.dimensions();
+        assert_eq!(
+            (dimensions.height, dimensions.eye_height),
+            (1.5f32, 1.27f32)
+        );
+        assert!((outcome.state.aabb().max[1] - outcome.state.pos[1] - 1.5).abs() < 1e-9);
+    }
+
+    /// Vanilla's headroom cascade still runs while flying: when the desired
+    /// standing box does not fit, `updatePlayerPose` retries `CROUCHING`.
+    #[test]
+    fn flying_player_without_standing_headroom_falls_back_to_crouching() {
+        // A ceiling that leaves exactly 1.7 blocks of clearance: standing
+        // (1.8) is rejected, crouching (1.5) fits.
+        let ceiling = Aabb {
+            min: [-1.0, 1.7, -1.0],
+            max: [1.0, 2.7, 1.0],
+        };
+        let outcome = tick(flying(), false, true, &[ceiling]);
+        assert_eq!(outcome.state.pose, PlayerPoseKind::Crouching);
     }
 }
