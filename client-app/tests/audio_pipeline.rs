@@ -98,9 +98,15 @@ fn sound_effect_decodes_registry_holder() {
     assert_eq!(ev.registry_id, Some(6));
     // Registry ids the megu server emits map to event names; a
     // pinned spot-check plus coverage of unknown ids.
-    // Verified 1.21.1 SoundEvents zero-based ordinal for `block.stone.break` is 1353.
-    assert_eq!(sound_name_for_id(1353), Some("block.stone.break"));
-    assert_eq!(sound_name_for_id(6), None);
+    // Verified 1.21.1 SoundEvents zero-based ordinal for `block.stone.break` is 1361.
+    assert_eq!(sound_name_for_id(1361), Some("block.stone.break"));
+    // Full 1611-entry registry answers id 6 (`entity.allay.item_thrown`); an
+    // asset-less checkout falls back to the 30-row subset (`None`). Past end is always None.
+    assert!(matches!(
+        sound_name_for_id(6),
+        Some("entity.allay.item_thrown") | None
+    ));
+    assert_eq!(sound_name_for_id(1611), None);
 }
 
 #[test]

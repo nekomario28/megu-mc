@@ -1,31 +1,35 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Pinned 1.21.1 item components: `attribute_modifiers`, `food_effects` and `tools`.
+"""Pinned 1.21.1 item components and equipment slots.
 
-`assets/item_facts_1211.json` carries, per item, the three `Item.components()`
-facts four hand tables in the gameplay crates used to restate: the weapon
+`assets/item_facts_1211.json` carries, per item, the `Item.components()` facts
+four hand tables in the gameplay crates used to restate: the weapon
 damage/attack speed and armour defence/toughness/knockback modifiers
 (`DataComponents.ATTRIBUTE_MODIFIERS`, plus the `ArmorItem` override that answers
 armour from its material), each food item's effect list (`DataComponents.FOOD`)
-and each tool's mining speed and block rules (`DataComponents.TOOL`).
+and each tool's mining speed and block rules (`DataComponents.TOOL`); plus the
+`equipment_slots` section, the slot `Equipment.fromStack(defaultStack)
+.getSlotType()` answers for every wearable item.
 
 The values below are the jar's own answers, not a restatement: what this file
 pins is that the pinned extractor still reads the right component, that the
 artifact keeps the row shape `src/item_registry.rs` parses, and that the
-vocabulary it writes (operations, slot groups) is one the loader accepts.
+vocabulary it writes (operations, slot groups, equipment slot names) is one the
+loader accepts.
 
 Groups are separated by what they need:
 
   ArtifactShape    the generated artifact alone: header pins, additive sections
                    keyed by names the `items` rows carry, and each row's fields.
   VanillaValues    the jar's numbers - sword/mace damage and swing rate, every
-                   armour material, the effect lists, the tool speeds.
+                   armour material, the effect lists, the tool speeds, the
+                   equipment slots whose answer is not the plain armour spelling.
   Coverage         which items must carry which component, and which must not.
   LoaderContract   the artifact's vocabulary against the Rust `from_snbt` /
                    field names it is read through, so a name the loader cannot
                    parse fails here instead of at load time.
   BackwardCompat   `items` and `instruments` keep the exact shape that predates
-                   the three sections.
+                   the component sections, which `equipment_slots` appends to.
 
 Every group skips with a printed reason in a checkout that carries no generated
 artifact (`python3 tools/vanilla_data/gen_vanilla_data.sh --jar ...`).
@@ -50,7 +54,10 @@ MINECRAFT = "1.21.1"
 GENERATOR = "tools/vanilla_data/gen_vanilla_data.sh"
 EXTRACTOR = "tools/vanilla_data/Extract.java"
 FORMAT = 1
-SECTIONS = ("attribute_modifiers", "food_effects", "tools", "block_attack")
+SECTIONS = ("attribute_modifiers", "food_effects", "tools", "block_attack", "equipment_slots")
+# The section this lane appended. It must stay last so a reader that predates it
+# parses every earlier section unchanged (the artifact is append-only).
+NEW_SECTION = "equipment_slots"
 # The header keys that predate the component sections.
 LEGACY_KEYS = ("format", "minecraft", "jar_sha1", "extractor", "generated_by", "about")
 
@@ -70,6 +77,11 @@ RULE_KEYS = {"blocks", "speed", "correct_for_drops"}
 # `Item.canAttackBlock` override families: `not_creative` is `!player.isCreative()`
 # (SwordItem/MaceItem/TridentItem), `never` is DebugStickItem's constant false.
 BLOCK_ATTACK_MODES = {"not_creative", "never"}
+# `EquipmentSlot.getName()` spellings a wearable item can answer. `mainhand` is the
+# answer for every item that is not equippable, so it is never a row: it means "no
+# equipment slot", not "a slot of its own".
+EQUIPMENT_SLOTS = {"head", "chest", "legs", "feet", "offhand", "body"}
+MAINHAND = "mainhand"
 
 
 def artifact():
@@ -195,6 +207,20 @@ class ArtifactShape(unittest.TestCase):
         for name, mode in self.document["block_attack"].items():
             self.assertIsInstance(mode, str, name)
             self.assertIn(mode, BLOCK_ATTACK_MODES, name)
+
+    def test_equipment_slots_is_appended_last_and_maps_to_a_slot_name(self):
+        # Append-only: the new section trails the ones that predate it, so a
+        # reader that does not know it still sees the earlier order unchanged.
+        self.assertEqual(list(self.document)[-1], NEW_SECTION)
+        slots = self.document[NEW_SECTION]
+        self.assertIsInstance(slots, dict)
+        self.assertTrue(slots, "no equipment slots at all")
+        for name, slot in slots.items():
+            self.assertTrue(name.startswith("minecraft:"), name)
+            self.assertIsInstance(slot, str, name)
+            self.assertIn(slot, EQUIPMENT_SLOTS, name)
+            self.assertNotEqual(slot, MAINHAND, f"{name} carries the no-slot answer")
+        self.assertIn(NEW_SECTION, self.document["derivation"])
 
 
 class VanillaValues(unittest.TestCase):
@@ -326,6 +352,25 @@ class VanillaValues(unittest.TestCase):
         for name in ("diamond_pickaxe", "netherite_shovel", "iron_hoe", "shears"):
             self.assertNotIn(f"minecraft:{name}", block_attack, name)
 
+    def test_equipment_slot_anchors(self):
+        # `Equipment.fromStack(defaultStack).getSlotType()` for the items whose
+        # answer is not the plain armour spelling: the elytra is chest gear with
+        # no defence row, the shield's own slot is `offhand`, the pumpkin and the
+        # skulls are head gear, and the body slot is the wolf/horse armour and
+        # the carpet (which is what makes a llama worth decorating).
+        slots = self.document["equipment_slots"]
+        self.assertEqual(slots["minecraft:elytra"], "chest")
+        self.assertEqual(slots["minecraft:shield"], "offhand")
+        self.assertEqual(slots["minecraft:carved_pumpkin"], "head")
+        self.assertEqual(slots["minecraft:turtle_helmet"], "head")
+        for skull in ("zombie_head", "player_head", "skeleton_skull",
+                      "wither_skeleton_skull", "creeper_head", "dragon_head", "piglin_head"):
+            self.assertEqual(slots[f"minecraft:{skull}"], "head", skull)
+        self.assertEqual(slots["minecraft:wolf_armor"], "body")
+        self.assertEqual(slots["minecraft:white_carpet"], "body")
+        for armor in ("leather", "iron", "golden", "diamond"):
+            self.assertEqual(slots[f"minecraft:{armor}_horse_armor"], "body", armor)
+
 
 class Coverage(unittest.TestCase):
     """Which items must carry which component, and which must not."""
@@ -395,6 +440,36 @@ class Coverage(unittest.TestCase):
         # read as an armour row with zero points.
         self.assertNotIn("minecraft:elytra", self.document["attribute_modifiers"])
 
+    def test_every_armour_piece_answers_the_slot_its_modifier_rows_name(self):
+        # The two sections are independent answers about the same item: the
+        # `Equipment` predicate and the attribute modifier's slot group. A piece
+        # that disagrees with itself means one of the two standards is wrong.
+        slots = self.document["equipment_slots"]
+        pieces = {"helmet": "head", "chestplate": "chest",
+                  "leggings": "legs", "boots": "feet"}
+        for material in self.ARMOR_MATERIALS:
+            for kind, slot in pieces.items():
+                name = f"minecraft:{material}_{kind}"
+                self.assertEqual(slots[name], slot, name)
+                self.assertEqual(modifiers(self.document, f"{material}_{kind}")[ARMOR]["slot"],
+                                 slot, name)
+
+    def test_the_empty_hand_is_not_an_equipment_slot_and_plain_items_have_none(self):
+        # `mainhand` is what `LivingEntity.getPreferredEquipmentSlot` falls back
+        # to, i.e. the absence of an equipment slot; a row for it would make
+        # every item "wearable" when the caller looks for head/chest/legs/feet.
+        slots = self.document["equipment_slots"]
+        self.assertNotIn(MAINHAND, set(slots.values()))
+        for name in ("saddle", "diamond_sword", "diamond_pickaxe", "apple", "stone",
+                     "bundle", "totem_of_undying"):
+            self.assertNotIn(f"minecraft:{name}", slots, name)
+        # Every row is a real wearable: no row carries the empty-hand answer.
+        self.assertEqual(len(slots), 56)
+        self.assertEqual(
+            {slot for slot in slots.values()},
+            EQUIPMENT_SLOTS,
+        )
+
     def test_only_the_effect_bearing_foods_carry_a_list(self):
         self.assertEqual(
             set(self.document["food_effects"]),
@@ -449,6 +524,22 @@ class LoaderContract(unittest.TestCase):
         self.assertTrue(modes, "no block_attack rows to check")
         for mode in modes:
             self.assertIn(f'"{mode}" =>', self.source, f"{mode} is not parsed")
+
+    def test_every_equipment_slot_is_one_the_loader_parses(self):
+        # `src/item_registry.rs` refuses a slot that is not in its
+        # `EQUIPMENT_SLOT_NAMES` vocabulary instead of mapping it onto a
+        # neighbour, so the artifact may only write names from that list.
+        self.assertIn("fn parse_equipment_slots", self.source)
+        self.assertIn("item_fact_section(doc, \"equipment_slots\")", self.source)
+        loader = re.search(
+            r"const EQUIPMENT_SLOT_NAMES: \[&str; \d+\] = \[([^\]]*)\];", self.source)
+        self.assertIsNotNone(loader, "the loader's slot vocabulary is gone")
+        accepted = set(re.findall(r'"([a-z_]+)"', loader.group(1)))
+        self.assertEqual(accepted, EQUIPMENT_SLOTS)
+        self.assertEqual(set(self.document["equipment_slots"].values()) - accepted, set())
+        # And the accessor the consumers call is the one the doc names.
+        self.assertIn("pub(crate) fn item_equipment_slot(item_name: &str) -> Option<&'static str>",
+                      self.source)
 
     def test_the_loader_reads_exactly_the_keys_the_artifact_writes(self):
         # Every field name the parser looks up for a section must be a key the

@@ -141,6 +141,11 @@ struct ItemFacts {
     /// `Item.canAttackBlock` overrides, keyed by the bare item path. Absent is
     /// the base `true` arm.
     block_attack: std::collections::HashMap<String, ItemBlockAttackMode>,
+    /// Equipment slot per wearable item, keyed by the bare item path: the
+    /// `EquipmentSlot.getName()` spelling (`head`, `chest`, `legs`, `feet`,
+    /// `offhand`, `body`). Absent means the item has no equipment slot, i.e.
+    /// the game answers `mainhand` for it.
+    equipment_slots: std::collections::HashMap<String, String>,
 }
 
 impl ItemFacts {
@@ -170,6 +175,9 @@ impl ItemFacts {
         }
         for name in self.block_attack.keys() {
             check("block_attack", name)?;
+        }
+        for name in self.equipment_slots.keys() {
+            check("equipment_slots", name)?;
         }
         Ok(())
     }
@@ -323,6 +331,7 @@ fn parse_item_facts(bytes: &[u8]) -> Result<ItemFacts, String> {
         food_effects: parse_food_effects(&doc)?,
         tools: parse_tool_specs(&doc)?,
         block_attack: parse_block_attack(&doc)?,
+        equipment_slots: parse_equipment_slots(&doc)?,
     };
     facts.check_section_names()?;
     Ok(facts)
@@ -557,6 +566,39 @@ fn parse_block_attack(
     Ok(out)
 }
 
+/// `EquipmentSlot.getName()` spellings a wearable item can answer. `head`,
+/// `chest`, `legs` and `feet` are the four armour slots, `offhand` is the shield
+/// and `body` is the wolf/horse armour and the carpet slot. `mainhand` is the
+/// answer for every item that is not equippable, so it is never a row.
+const EQUIPMENT_SLOT_NAMES: [&str; 6] = ["head", "chest", "legs", "feet", "offhand", "body"];
+
+/// Equipment slot per wearable item. The value is the game's own
+/// `EquipmentSlot.getName()`, so a slot this client has no vocabulary for fails
+/// the load instead of being mapped onto a neighbour.
+fn parse_equipment_slots(
+    doc: &crate::json::J,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    let mut out = std::collections::HashMap::new();
+    let Some(pairs) = item_fact_section(doc, "equipment_slots")? else {
+        return Ok(out);
+    };
+    for (name, slot) in pairs {
+        let slot = slot.str();
+        if !EQUIPMENT_SLOT_NAMES.contains(&slot) {
+            return Err(format!(
+                "item {name} names an unknown equipment slot {slot:?}"
+            ));
+        }
+        if out
+            .insert(item_fact_key(name).to_owned(), slot.to_owned())
+            .is_some()
+        {
+            return Err(format!("duplicate item name {name} in equipment_slots"));
+        }
+    }
+    Ok(out)
+}
+
 /// `minecraft:max_damage` for the item, from the pinned per-item table.
 /// `None` when the item is undamageable: every vanilla item without a damage
 /// component answers 0, and a 0 durability is "no durability bar", not a
@@ -641,6 +683,223 @@ pub(crate) fn instrument_registry_id(name: &str) -> Option<i64> {
         .position(|held| held == bare)
         .map(|index| index as i64)
 }
+
+/// Equipment slot of the item (`head`, `chest`, `legs`, `feet`, `offhand`,
+/// `body`), from the pinned `equipment_slots` section. `None` for an item that
+/// is not wearable: the game answers `mainhand` for it, which is the absence of
+/// an equipment slot, not a slot of its own. The answer comes from
+/// `Equipment.fromStack(defaultStack).getSlotType()`, so armour, elytra, the
+/// carved pumpkin and the skulls, the shield, wolf/horse armour and the carpet's
+/// `body` slot are all answered by the same game predicate.
+///
+/// API pin: the armour-slot classification in `src/menus_and_items.rs`
+/// (`armor_slot_for`, a hand-written helmet/chestplate/leggings/boots name list)
+/// moves onto this lookup, so the signature is frozen here while that call and
+/// this table are reviewed separately.
+pub(crate) fn item_equipment_slot(item_name: &str) -> Option<&'static str> {
+    item_facts()?
+        .equipment_slots
+        .get(item_fact_key(item_name))
+        .map(String::as_str)
+}
+
+const _: fn(&str) -> Option<&'static str> = item_equipment_slot;
+
+// ---- sound-event and sculk-vibration facts (`assets/sound_facts_1211.json`) ------------------
+//
+// Two registries megu used to restate as hand tables: `minecraft:sound_event` (its raw id is the
+// zero-based ordinal `Registry.writeById` writes as `id + 1`, i.e. what a client decodes for a
+// holder-form sound packet - the 30-entry table in `client-app/src/sound_assets.rs` is a subset
+// and the `sound_id` table in `src/play_protocol.rs` drifted by eight entries) and
+// `VibrationSystem.VIBRATION_FREQUENCY_FOR_EVENT` (the 30-event frequency table in
+// `src/redstone.rs`). Both are generated from the pinned 1.21.1 jar by `Extract.java` and written
+// by `build_vanilla_data.py`; nothing here lists a sound or a game event by hand.
+
+const SOUND_FACTS_ASSET: &str = "assets/sound_facts_1211.json";
+const SOUND_FACTS_FORMAT: f64 = 1.0;
+const SOUND_FACTS_JAR_SHA1: &str = ITEM_FACTS_JAR_SHA1;
+const SOUND_FACTS_MINECRAFT: &str = ITEM_FACTS_MINECRAFT;
+const SOUND_FACTS_EXTRACTOR: &str = ITEM_FACTS_EXTRACTOR;
+
+struct SoundFacts {
+    /// `sound_events[ordinal]` is the event name without its `minecraft:` prefix
+    /// (`entity.player.levelup`), in registry raw-id order.
+    sound_events: Vec<String>,
+    /// Event name -> zero-based ordinal, the reverse of `sound_events`.
+    sound_event_ids: std::collections::HashMap<String, u32>,
+    /// `GameEvent` registry name without the prefix (`step`) -> the sculk
+    /// vibration frequency `getGameEventFrequency` answers for it. An absent
+    /// event is frequency 0, the map's default ("no vibration").
+    game_event_frequencies: std::collections::HashMap<String, u8>,
+}
+
+static SOUND_FACTS: std::sync::OnceLock<Option<SoundFacts>> = std::sync::OnceLock::new();
+
+fn sound_facts() -> Option<&'static SoundFacts> {
+    SOUND_FACTS.get_or_init(load_sound_facts).as_ref()
+}
+
+fn load_sound_facts() -> Option<SoundFacts> {
+    let Some(bytes) = crate::structure_transform::pinned_data_bytes(SOUND_FACTS_ASSET) else {
+        eprintln!(
+            "megu-server: sound facts: {SOUND_FACTS_ASSET} is missing; run `{}` (`{}`) to \
+             generate the pinned sound-event registry and sculk vibration frequencies. Until \
+             then numeric sound ids and vibration frequencies are unavailable",
+            ITEM_FACTS_GENERATOR, ITEM_FACTS_EXTRACTOR,
+        );
+        return None;
+    };
+    match parse_sound_facts(&bytes) {
+        Ok(facts) => Some(facts),
+        Err(error) => {
+            eprintln!(
+                "megu-server: sound facts: {error}; regenerate {SOUND_FACTS_ASSET} with `{}`",
+                ITEM_FACTS_GENERATOR,
+            );
+            None
+        }
+    }
+}
+
+/// Header checks keep a table from another jar or generator from being read as
+/// the pinned build's rows; the sound-event ordinals are checked to be the
+/// contiguous 0..n-1 registry so a shifted registry fails instead of
+/// mislabelling every event past the shift.
+fn parse_sound_facts(bytes: &[u8]) -> Result<SoundFacts, String> {
+    use crate::json::{jarr, jnum, jstr};
+    let doc = jparse(bytes).ok_or("not a JSON document")?;
+    if jnum(&doc, "format") != Some(SOUND_FACTS_FORMAT) {
+        return Err(format!(
+            "format {:?} != {SOUND_FACTS_FORMAT}",
+            jnum(&doc, "format")
+        ));
+    }
+    if jstr(&doc, "minecraft").as_deref() != Some(SOUND_FACTS_MINECRAFT) {
+        return Err(format!(
+            "minecraft {:?} != {SOUND_FACTS_MINECRAFT}",
+            jstr(&doc, "minecraft")
+        ));
+    }
+    if jstr(&doc, "jar_sha1").as_deref() != Some(SOUND_FACTS_JAR_SHA1) {
+        return Err("jar_sha1 is not the pinned 1.21.1 server jar".to_string());
+    }
+    if jstr(&doc, "extractor").as_deref() != Some(SOUND_FACTS_EXTRACTOR) {
+        return Err(format!(
+            "extractor {:?} != {SOUND_FACTS_EXTRACTOR}",
+            jstr(&doc, "extractor")
+        ));
+    }
+    let mut sound_events = Vec::new();
+    let mut sound_event_ids = std::collections::HashMap::new();
+    for (ordinal, row) in jarr(&doc, "sound_events")
+        .ok_or("no sound_events array")?
+        .iter()
+        .enumerate()
+    {
+        let name = row.str();
+        if name.is_empty() {
+            return Err(format!("sound event {ordinal} has an empty name"));
+        }
+        // The artifact keys the table by the bare path; a `minecraft:` prefix or
+        // a stray namespace here would never be reachable through a lookup.
+        if name.contains(':') {
+            return Err(format!("sound event {ordinal} is not a bare path: {name}"));
+        }
+        if sound_event_ids
+            .insert(name.to_owned(), ordinal as u32)
+            .is_some()
+        {
+            return Err(format!("duplicate sound event name {name}"));
+        }
+        sound_events.push(name.to_owned());
+    }
+    if sound_events.is_empty() {
+        return Err("sound_events is empty".to_string());
+    }
+    let mut game_event_frequencies = std::collections::HashMap::new();
+    let Some(pairs) = item_fact_section(&doc, "game_event_frequencies")? else {
+        return Err("no game_event_frequencies section".to_string());
+    };
+    for (name, frequency) in pairs {
+        if name.contains(':') || name.is_empty() {
+            return Err(format!(
+                "game event {name:?} is not a bare registry path"
+            ));
+        }
+        let frequency = frequency.num();
+        // 0 is the map's default ("no vibration") and 15 the loudest resonance,
+        // so a row outside 1..=15 is not a frequency the game holds.
+        if !(1.0..=15.0).contains(&frequency) || frequency.fract() != 0.0 {
+            return Err(format!(
+                "game event {name} vibration frequency {frequency} is out of range"
+            ));
+        }
+        if game_event_frequencies
+            .insert(name.to_owned(), frequency as u8)
+            .is_some()
+        {
+            return Err(format!("duplicate game event name {name}"));
+        }
+    }
+    if game_event_frequencies.is_empty() {
+        return Err("game_event_frequencies is empty".to_string());
+    }
+    Ok(SoundFacts {
+        sound_events,
+        sound_event_ids,
+        game_event_frequencies,
+    })
+}
+
+/// Zero-based `minecraft:sound_event` ordinal of the named event, which is the
+/// id `Registry.writeById` writes as `ordinal + 1`. `None` when the sound-facts
+/// artifact is unloaded or names no such event, and for an event whose id the
+/// table does not carry.
+///
+/// API pin: the `/playsound` numeric sender in `src/play_protocol.rs` and the
+/// client's holder-form decoder both resolve through this lookup, so the
+/// signature is frozen here while those call sites and this table are reviewed
+/// separately.
+pub(crate) fn sound_event_id_by_name(name: &str) -> Option<u32> {
+    sound_facts()?
+        .sound_event_ids
+        .get(item_fact_key(name))
+        .copied()
+}
+
+const _: fn(&str) -> Option<u32> = sound_event_id_by_name;
+
+/// The sculk vibration frequency `VibrationSystem.getGameEventFrequency` answers
+/// for the `GameEvent` (`step` -> 1). `None` when the sound-facts artifact is
+/// unloaded or the event has no vibration: the map's default is frequency 0,
+/// which is "no vibration" rather than a frequency.
+///
+/// API pin: the sculk sensor/frequency path in `src/redstone.rs`
+/// (`rs_sculk_frequency`, a 30-event hand table) moves onto this lookup, so the
+/// signature is frozen here while that call and this table are reviewed
+/// separately.
+pub(crate) fn game_event_vibration_frequency(name: &str) -> Option<u8> {
+    sound_facts()?
+        .game_event_frequencies
+        .get(item_fact_key(name))
+        .copied()
+}
+
+const _: fn(&str) -> Option<u8> = game_event_vibration_frequency;
+
+/// The `minecraft:sound_event` registry names in ordinal order: `names[ordinal]`
+/// is the event a holder-form sound packet's id decodes to, the direction
+/// [`sound_event_id_by_name`] reverses.
+///
+/// API pin: the numeric `sound_id` table in `src/play_protocol.rs` (which carries
+/// `writeById` holder numbers, `ordinal + 1`) and the holder-form diagnostics
+/// move onto this table, so the accessor is frozen here while those call sites
+/// and this table are reviewed separately.
+pub(crate) fn sound_event_names() -> Option<&'static [String]> {
+    Some(sound_facts()?.sound_events.as_slice())
+}
+
+const _: fn() -> Option<&'static [String]> = sound_event_names;
 
 /// Durability by numeric registry id. Resolving through the name is the whole
 /// point: the same item keeps its durability when a registry rev shifts ids.
@@ -1214,5 +1473,221 @@ mod pinned_item_component_facts_tests {
             r#"{header},"block_attack":{{"minecraft:missing_item":"never"}}}}"#
         );
         assert!(parse_item_facts(unknown_item.as_bytes()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod sound_facts_and_equipment_slot_tests {
+    use super::*;
+
+    /// The smallest artifact `parse_sound_facts` accepts, so each case below
+    /// varies one thing and a failure names that check.
+    fn sound_fixture(events: &str, frequencies: &str) -> String {
+        format!(
+            concat!(
+                r#"{{"format":1.0,"minecraft":"1.21.1","jar_sha1":"{}","#,
+                r#""extractor":"{}","sound_events":{events},"#,
+                r#""game_event_frequencies":{frequencies}}}"#
+            ),
+            ITEM_FACTS_JAR_SHA1, ITEM_FACTS_EXTRACTOR
+        )
+    }
+
+    #[test]
+    fn sound_facts_parse_keeps_the_registry_order_and_fails_closed() {
+        let facts = parse_sound_facts(
+            sound_fixture(
+                r#"["ambient.cave","entity.player.levelup"]"#,
+                r#"{"step":1,"explode":15}"#,
+            )
+            .as_bytes(),
+        )
+        .expect("a pinned artifact parses");
+        // The array index is the ordinal: `sound_event_ids` is its reverse.
+        assert_eq!(facts.sound_events, ["ambient.cave", "entity.player.levelup"]);
+        assert_eq!(facts.sound_event_ids["entity.player.levelup"], 1);
+        // The reverse map is keyed by the bare path the artifact writes.
+        assert_eq!(facts.sound_event_ids["ambient.cave"], 0);
+        assert_eq!(facts.sound_event_ids.len(), 2);
+        assert_eq!(facts.game_event_frequencies["explode"], 15);
+
+        // A name a lookup can never be called with, a repeated name, and an
+        // empty name all fail instead of shifting the ordinals past them.
+        for events in [
+            r#"["minecraft:ambient.cave"]"#,
+            r#"["ambient.cave","ambient.cave"]"#,
+            r#"["ambient.cave",""]"#,
+            r#"[]"#,
+        ] {
+            assert!(
+                parse_sound_facts(sound_fixture(events, r#"{"step":1}"#).as_bytes()).is_err(),
+                "{events} must not parse"
+            );
+        }
+        // 0 is the map's default and 15 the loudest resonance, so neither a
+        // stored 0, an out-of-range frequency nor a fractional one is a row.
+        for frequencies in [r#"{"step":0}"#, r#"{"explode":16}"#, r#"{"step":1.5}"#, r#"{}"#] {
+            assert!(
+                parse_sound_facts(sound_fixture(r#"["ambient.cave"]"#, frequencies).as_bytes())
+                    .is_err(),
+                "{frequencies} must not parse"
+            );
+        }
+        // Another jar's registry, a missing section and broken JSON.
+        let foreign = sound_fixture(r#"["ambient.cave"]"#, r#"{"step":1}"#)
+            .replace(ITEM_FACTS_JAR_SHA1, "0000000000000000000000000000000000000000");
+        assert!(parse_sound_facts(foreign.as_bytes()).is_err());
+        let missing = format!(
+            concat!(
+                r#"{{"format":1.0,"minecraft":"1.21.1","jar_sha1":"{}","#,
+                r#""extractor":"{}","sound_events":["ambient.cave"]}}"#
+            ),
+            ITEM_FACTS_JAR_SHA1, ITEM_FACTS_EXTRACTOR
+        );
+        assert!(parse_sound_facts(missing.as_bytes()).is_err());
+        assert!(parse_sound_facts(&b"not json"[..]).is_err());
+    }
+
+    /// Test hook: `true` when the pinned artifacts loaded, `false` (one line
+    /// naming the generator) in a checkout that has not run the extractor.
+    fn artifacts_ready() -> bool {
+        if item_facts().is_some() && sound_facts().is_some() {
+            return true;
+        }
+        eprintln!(
+            "skipping a sound/equipment assertion: run `{ITEM_FACTS_GENERATOR}` to generate \
+             assets/item_facts_1211.json and assets/sound_facts_1211.json"
+        );
+        false
+    }
+
+    #[test]
+    fn sound_event_ids_are_the_ordinals_a_client_decodes() {
+        if !artifacts_ready() {
+            return;
+        }
+        // `Registry.writeById` writes `ordinal + 1`, so the ordinal is what the
+        // client hands to `sound_name_for_id`.
+        for (name, ordinal) in [
+            ("ambient.cave", 7),
+            ("block.note_block.harp", 992),
+            ("entity.player.levelup", 1114),
+            ("block.stone.break", 1361),
+            ("ui.button.click", 1427),
+            ("event.mob_effect.raid_omen", 1610),
+        ] {
+            assert_eq!(sound_event_id_by_name(name), Some(ordinal), "{name}");
+            // The `minecraft:` prefix is stripped the way commands spell it.
+            assert_eq!(
+                sound_event_id_by_name(&format!("minecraft:{name}")),
+                Some(ordinal),
+                "{name}"
+            );
+        }
+        assert_eq!(sound_event_id_by_name("megu.no_such_sound"), None);
+        let names = sound_event_names().expect("the sound-facts artifact loaded");
+        assert_eq!(names.len(), 1611, "1.21.1 registers 1611 sound events");
+        for (ordinal, name) in names.iter().enumerate().take(1611) {
+            assert_eq!(sound_event_id_by_name(name), Some(ordinal as u32), "{name}");
+        }
+    }
+
+    #[test]
+    fn vibration_frequencies_are_the_sculk_sensors_answers() {
+        if !artifacts_ready() {
+            return;
+        }
+        for (event, frequency) in [
+            ("step", 1u8),
+            ("hit_ground", 2),
+            ("instrument_play", 3),
+            ("elytra_glide", 4),
+            ("equip", 5),
+            ("entity_damage", 7),
+            ("eat", 8),
+            ("container_close", 9),
+            ("container_open", 10),
+            ("block_change", 11),
+            ("block_destroy", 12),
+            ("block_place", 13),
+            ("lightning_strike", 14),
+            ("explode", 15),
+            ("resonate_15", 15),
+        ] {
+            assert_eq!(game_event_vibration_frequency(event), Some(frequency), "{event}");
+        }
+        // The map's default is 0, which is "no vibration" rather than a row: a
+        // `GameEvent` it does not carry answers `None` here.
+        for event in [
+            "shriek",
+            "item_interact_start",
+            "jukebox_play",
+            "sculk_sensor_tendrils_clicking",
+            "megu.no_such_event",
+        ] {
+            assert_eq!(game_event_vibration_frequency(event), None, "{event}");
+        }
+    }
+
+    #[test]
+    fn equipment_slots_are_the_equipment_predicate_answers() {
+        if !artifacts_ready() {
+            return;
+        }
+        for (item, slot) in [
+            ("diamond_helmet", "head"),
+            ("netherite_chestplate", "chest"),
+            ("iron_leggings", "legs"),
+            ("golden_boots", "feet"),
+            ("carved_pumpkin", "head"),
+            ("zombie_head", "head"),
+            ("elytra", "chest"),
+            ("shield", "offhand"),
+            ("wolf_armor", "body"),
+            ("white_carpet", "body"),
+            ("diamond_horse_armor", "body"),
+            ("turtle_helmet", "head"),
+        ] {
+            assert_eq!(item_equipment_slot(item), Some(slot), "{item}");
+            assert_eq!(
+                item_equipment_slot(&format!("minecraft:{item}")),
+                Some(slot),
+                "{item}"
+            );
+        }
+        // `mainhand` is what a non-equippable item falls back to, i.e. no slot.
+        for item in ["diamond_sword", "diamond_pickaxe", "saddle", "apple", "stone"] {
+            assert_eq!(item_equipment_slot(item), None, "{item}");
+        }
+    }
+
+    #[test]
+    fn equipment_slots_parse_fails_closed() {
+        let header = format!(
+            concat!(
+                r#""format":1.0,"minecraft":"1.21.1","jar_sha1":"{}","#,
+                r#""extractor":"{}","items":[[0,"minecraft:test_item",64,0,0]],"#,
+                r#""instruments":[[0,"minecraft:test_instrument"]]"#
+            ),
+            ITEM_FACTS_JAR_SHA1, ITEM_FACTS_EXTRACTOR
+        );
+        let known = format!(
+            r#"{{{header},"equipment_slots":{{"minecraft:test_item":"head"}}}}"#
+        );
+        let facts = parse_item_facts(known.as_bytes()).expect("a known slot parses");
+        assert_eq!(facts.equipment_slots["test_item"], "head");
+        // A slot the client has no vocabulary for, `mainhand` and a keyed item
+        // the table lacks all fail instead of being mapped onto a neighbour.
+        for section in [
+            r#"{"minecraft:test_item":"elbow"}"#,
+            r#"{"minecraft:test_item":"mainhand"}"#,
+            r#"{"minecraft:missing_item":"head"}"#,
+        ] {
+            let body = format!(r#"{{{header},"equipment_slots":{section}}}}"#);
+            assert!(
+                parse_item_facts(body.as_bytes()).is_err(),
+                "{section} must not parse"
+            );
+        }
     }
 }

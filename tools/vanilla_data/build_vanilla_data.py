@@ -2,19 +2,26 @@
 """Turn what Extract.java read out of the vanilla 1.21.1 server into megu's data files,
 after checking it against the data generator's own reports.
 
-  build_vanilla_data.py [--potions-only] <extract-dir> <datagen-reports-dir> <repo-root> <jar-sha1>
+  build_vanilla_data.py [--potions-only | --sounds-only] <extract-dir> <datagen-reports-dir>
+                        <repo-root> <jar-sha1>
 
 Reads   <extract-dir>/{state_facts.tsv,state_shapes.tsv,biome_tree.json,biome_probe.tsv,biome_probe_ties.tsv,
         random_next_int.tsv,vanilla_vectors.tsv,item_facts.tsv,instrument_registry.tsv,
         item_attribute_modifiers.tsv,item_food_effects.tsv,item_tool.tsv,item_tool_rules.tsv,
-        item_block_attack.tsv,
+        item_block_attack.tsv,item_equipment_slots.tsv,sound_events.tsv,
+        game_event_frequencies.tsv,
         mob_effect_facts.tsv,potion_registry.tsv,potion_effects.tsv,game_version.tsv}   (Extract.java)
         <datagen-reports-dir>/{blocks.json,registries.json,biome_parameters/minecraft/*.json}  (vanilla --reports)
 Writes  assets/block_states_1211.json        per-state light / flag / face / collision facts, our schema
         assets/item_facts_1211.json          per-item max count / max damage / enchantability, the
-                                             instrument registry order and the gameplay components
+                                             instrument registry order, the gameplay components
                                              (`attribute_modifiers`, `food_effects`, `tools`,
-                                             `block_attack`), cross-checked against the report
+                                             `block_attack`) and each wearable item's equipment
+                                             slot (`equipment_slots`), cross-checked against the
+                                             report
+        assets/sound_facts_1211.json         the `minecraft:sound_event` registry in raw-id order
+                                             and every `minecraft:game_event`'s sculk vibration
+                                             frequency, cross-checked against the same report
         assets/potion_facts_1211.json        potion / mob-effect registry ids, potion effects and each
                                              effect's colour, category and instant flag, cross-checked
                                              against the same report
@@ -26,8 +33,10 @@ Writes  assets/block_states_1211.json        per-state light / flag / face / col
 
 `--potions-only` writes assets/potion_facts_1211.json alone, from the four potion TSVs and the
 report's registries.json, so the potion registries can be regenerated and re-checked without
-re-running the block-state sweep and the world vectors. It is a re-check mode, not the normal
-path: `gen_vanilla_data.sh` runs without it and produces every file above.
+re-running the block-state sweep and the world vectors. `--sounds-only` does the same for
+assets/sound_facts_1211.json from `sound_events.tsv` and `game_event_frequencies.tsv`. Both are
+re-check modes, not the normal path: `gen_vanilla_data.sh` runs without either and produces every
+file above.
 
 The biome search tree itself is written by `tools/biome_tree_from_jar.py` (the schema
 `src/worldgen.rs` reads, with its own provenance block), so it is not duplicated here; this
@@ -39,10 +48,12 @@ import json, struct, sys
 from collections import Counter
 from pathlib import Path
 
-# `--potions-only` is a re-check mode: it writes assets/potion_facts_1211.json from the potion TSVs
-# alone, so a lane can regenerate that one artifact without the block-state sweep.
-_args = [argument for argument in sys.argv[1:] if argument != "--potions-only"]
-POTIONS_ONLY = len(_args) != len(sys.argv) - 1
+# `--potions-only` and `--sounds-only` are re-check modes: they write one artifact from that
+# artifact's TSVs alone, so a lane can regenerate it without the block-state sweep.
+_args = [a for a in sys.argv[1:] if a not in ("--potions-only", "--sounds-only")]
+POTIONS_ONLY = "--potions-only" in sys.argv[1:]
+SOUNDS_ONLY = "--sounds-only" in sys.argv[1:]
+assert not (POTIONS_ONLY and SOUNDS_ONLY), "--potions-only and --sounds-only are alternatives"
 ex, reports, root, jar_sha1 = Path(_args[0]), Path(_args[1]), Path(_args[2]), _args[3]
 
 # ---- shared report helpers ------------------------------------------------------------------
@@ -206,6 +217,106 @@ def build_potion_facts():
 if POTIONS_ONLY:
     build_potion_facts()
     print(f"wrote {POTION_FACTS_ASSET}")
+    raise SystemExit(0)
+
+# ---- sound events and sculk vibration frequencies -------------------------------------------
+# Two tables that used to live in Rust as hand-written lists: the `minecraft:sound_event`
+# registry, whose raw id is the zero-based ordinal Protocol 767 writes as a `Holder` (`id + 1`),
+# and the per-`GameEvent` frequency `VibrationSystem.getGameEventFrequency` answers. Extract.java
+# reads both from the bootstrapped game - the sound registry in registration order, the
+# frequencies out of the map settled in `Vibrations`' static initializer - and this block checks
+# every id and every event name against the data generator's registries.json before writing.
+SOUND_FACTS_ASSET = "assets/sound_facts_1211.json"
+SOUND_FACTS_FORMAT = 1
+# `VibrationSystem` frequencies run 1..15; 0 is the map's default ("no vibration"), so a written
+# row is never 0 and the loudest resonance the game has is the upper bound.
+GAME_EVENT_MAX_FREQUENCY = 15
+
+
+def bare_name(name, what):
+    """`minecraft:path` -> `path`, refusing another namespace or an empty path.
+
+    Both artifacts key their facts by the bare path: `sound_name_for_id` answers
+    `entity.player.levelup` and `rs_sculk_frequency` is called with `step`, so the registry's own
+    `minecraft:` prefix is the one spelling that never reaches a lookup.
+    """
+    prefix = "minecraft:"
+    assert name.startswith(prefix), f"{what} {name} is not in the minecraft namespace"
+    body = name[len(prefix):]
+    assert body and ":" not in body, f"{what} {name}"
+    return body
+
+
+def build_sound_facts():
+    sound_report = report_entries("minecraft:sound_event")
+    game_event_report = report_entries("minecraft:game_event")
+
+    sound_events = []
+    for fields in read_registry_tsv("sound_events.tsv", 2):
+        raw_id, name = int(fields[0]), fields[1]
+        assert raw_id == len(sound_events), f"sound event {name}: raw id {raw_id} is out of order"
+        assert name in sound_report, f"sound event {name} is not in the data generator's registry"
+        assert sound_report[name]["protocol_id"] == raw_id, \
+            f"sound event {name}: game says {raw_id}, report says {sound_report[name]['protocol_id']}"
+        sound_events.append(bare_name(name, "sound event"))
+    assert len(sound_events) == len(sound_report), \
+        f"game has {len(sound_events)} sound events, the data generator reports {len(sound_report)}"
+    assert len(set(sound_events)) == len(sound_events), "duplicate sound event name"
+
+    frequencies = {}
+    for line in (ex / "game_event_frequencies.tsv").read_text().splitlines():
+        name, frequency = line.split("\t")
+        frequency = int(frequency)
+        assert name in game_event_report, \
+            f"vibration frequency for {name}, which is not a game event the data generator reports"
+        assert 1 <= frequency <= GAME_EVENT_MAX_FREQUENCY, \
+            f"game event {name}: vibration frequency {frequency}"
+        key = bare_name(name, "game event")
+        assert key not in frequencies, f"game event {name}: two vibration frequencies"
+        frequencies[key] = frequency
+    assert frequencies, "no vibration frequencies"
+
+    facts = {
+        "format": SOUND_FACTS_FORMAT,
+        "minecraft": "1.21.1",
+        "jar_sha1": jar_sha1,
+        "extractor": "tools/vanilla_data/Extract.java",
+        "generated_by": "tools/vanilla_data/gen_vanilla_data.sh",
+        "about": "The 1.21.1 `minecraft:sound_event` registry in raw-id order and every "
+                 "`minecraft:game_event`'s sculk vibration frequency, as the vanilla server answers "
+                 "them once its registries are bootstrapped. `sound_events[i]` is the event "
+                 "`Registry.writeById` writes as holder `i + 1`, i.e. the ordinal a client decodes; "
+                 "`game_event_frequencies` carries only the events `VibrationSystem` gives a "
+                 "non-zero frequency, because an absent event is frequency 0, the map's default. "
+                 "Names are the bare paths the lookups are called with - `ambient.cave` for a "
+                 "sound event, `step` for a game event - so neither table carries the "
+                 "`minecraft:` prefix. Not derived from any other implementation.",
+        "derivation": {
+            "sound_events": "BuiltInRegistries.SOUND_EVENT iterated in registry raw-id order after "
+                            "`SoundEvents`' static initializer has run, every id and name checked "
+                            "against the data generator's registries.json `minecraft:sound_event` "
+                            "entries (protocol_id). The registry is static, so vanilla never sends "
+                            "it in `registry_data` and this table is the only name source for a "
+                            "holder-form sound packet",
+            "game_event_frequencies": "VibrationSystem.VIBRATION_FREQUENCY_FOR_EVENT "
+                                      "(`Vibrations.FREQUENCIES`): the map's own entries, each key "
+                                      "being the GameEvent's registry key, so a frequency answers "
+                                      "`VibrationSystem.getGameEventFrequency(ResourceKey)` "
+                                      "exactly. An event absent from the table is frequency 0",
+        },
+        "sound_events": sound_events,
+        "game_event_frequencies": frequencies,
+    }
+    (root / "assets").mkdir(parents=True, exist_ok=True)
+    (root / SOUND_FACTS_ASSET).write_text(
+        json.dumps(facts, separators=(",", ":")) + "\n")
+    print(f"sound facts: {len(sound_events)} sound events, "
+          f"{len(frequencies)} game-event vibration frequencies")
+
+
+if SOUNDS_ONLY:
+    build_sound_facts()
+    print(f"wrote {SOUND_FACTS_ASSET}")
     raise SystemExit(0)
 
 # ---- block states ---------------------------------------------------------------------------
@@ -493,6 +604,33 @@ def build_block_attack_facts(item_names):
 block_attack = build_block_attack_facts(item_names)
 print(f"item block attack: {len(block_attack)} items whose canAttackBlock is not always true")
 
+# ---- item equipment slots ---------------------------------------------------------------------
+# `Item.getEquipmentSlot(ItemStack)` - in 1.21.1 the answer `Equipable.get(stack)` /
+# `LivingEntity.getPreferredEquipmentSlot(stack)` fall back from - is `Equipment.fromStack(stack)
+# .getSlotType()`, a property of the item (and of its `minecraft:equippable` component) alone. The
+# hand table this replaces classified armour by its item name, so it could not answer the carpet's
+# `body` slot, the shield's `offhand` or a `carved_pumpkin`'s `head`. Extract.java calls the game's
+# own `fromStack` with each item's default stack, so no family, material or name list is restated
+# here; the row's vocabulary is `EquipmentSlot.getName()`.
+EQUIPMENT_SLOT_NAMES = ("head", "chest", "legs", "feet", "offhand", "body")
+
+
+def build_equipment_slots(item_names):
+    """`item_names` maps raw item id -> registry name, from the checked item table above."""
+    equipment_slots = {}
+    for fields in read_registry_tsv("item_equipment_slots.tsv", 2):
+        raw_id, slot = int(fields[0]), fields[1]
+        assert raw_id in item_names, f"equipment slot for unknown item id {raw_id}"
+        assert slot in EQUIPMENT_SLOT_NAMES, f"item {item_names[raw_id]}: equipment slot {slot}"
+        name = item_names[raw_id]
+        assert name not in equipment_slots, f"item {name}: two equipment slot rows"
+        equipment_slots[name] = slot
+    return equipment_slots
+
+
+equipment_slots = build_equipment_slots(item_names)
+print(f"item equipment slots: {len(equipment_slots)} wearable items")
+
 item_facts = {
     "format": 1,
     "minecraft": "1.21.1",
@@ -504,8 +642,9 @@ item_facts = {
              "default stack's getMaxDamage() and Item.getEnchantability(). `instruments` is the "
              "instrument registry in raw-id order, the ids `Holder<Instrument>` is written with. "
              "`attribute_modifiers`, `food_effects`, `tools` and `block_attack` are the gameplay "
-             "components, keyed by the same registry names the `items` rows carry. Not derived "
-             "from any other implementation.",
+             "components, keyed by the same registry names the `items` rows carry. "
+             "`equipment_slots` is the equipment slot of every wearable item, keyed the same way. "
+             "Not derived from any other implementation.",
     "derivation": {
         "items": "Item.getMaxCount(), the default stack's ItemStack.getMaxDamage() and "
                  "Item.getEnchantability(), in registry raw-id order, every id and name checked "
@@ -535,6 +674,14 @@ item_facts = {
                         "`!player.isCreative()` and `never` is DebugStickItem's constant "
                         "false. An item absent from the section is the base `true` arm, so only "
                         "the restricting items are written",
+        "equipment_slots": "Equipment.fromStack(defaultItemStack).getSlotType() and "
+                           "EquipmentSlot.getName() - the answer `Equipable.get(stack)` / "
+                           "`LivingEntity.getPreferredEquipmentSlot(stack)` return before falling "
+                           "back to `mainhand`. Only items with a slot other than `mainhand` are "
+                           "written, so an item absent from the section has no equipment slot. "
+                           "Covers the armour pieces, elytra, carved pumpkin, skulls, shield, "
+                           "wolf/horse armour and the carpet's `body` slot, all from the game's own "
+                           "predicate rather than an item-name list",
     },
     "items": items,
     "instruments": instruments,
@@ -542,6 +689,9 @@ item_facts = {
     "food_effects": food_effects,
     "tools": tools,
     "block_attack": block_attack,
+    # Additive: appended after the sections that predate it, so a reader that does not know
+    # `equipment_slots` still parses every earlier section unchanged.
+    "equipment_slots": equipment_slots,
 }
 
 # ---- biome trees ----------------------------------------------------------------------------
@@ -596,6 +746,8 @@ item_body = (json.dumps(item_facts, separators=(",", ":")) + "\n")
 (root / "tests" / "data" / "biome_probe_ties_1211.tsv").write_text((ex / "biome_probe_ties.tsv").read_text())
 (root / "tests" / "data" / "random_next_int_1211.tsv").write_text((ex / "random_next_int.tsv").read_text())
 build_potion_facts()
-print("wrote assets/block_states_1211.json, assets/item_facts_1211.json, assets/potion_facts_1211.json, "
+build_sound_facts()
+print("wrote assets/block_states_1211.json, assets/item_facts_1211.json, "
+      f"{SOUND_FACTS_ASSET}, assets/potion_facts_1211.json, "
       "tests/data/biome_probe_1211.tsv, tests/data/vanilla_vectors_1211.tsv, "
       "tests/data/biome_probe_ties_1211.tsv, tests/data/random_next_int_1211.tsv")

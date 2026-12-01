@@ -8,17 +8,21 @@
 // jar is never modified and nothing from Mojang is downloaded by this tool.
 //
 //   java Extract.java [--candidates] [--queries FILE] [--items-only] [--potions-only]
+//        [--sounds-only]
 //        <out-dir> <intermediary.tiny> <yarn.tiny> <classpath-entry>...
 //   `--candidates` prints extra candidate predicates for diagnosis.
 //   `--queries FILE` answers the queries in FILE (same line format as vanilla_vectors.tsv, without
 //   the answer) instead of the generated ones, to check some other table of points against the game.
 //   `--items-only` writes item_facts.tsv + instrument_registry.tsv plus the component facts
 //   (item_attribute_modifiers.tsv, item_food_effects.tsv, item_tool.tsv, item_tool_rules.tsv,
-//   item_block_attack.tsv) and skips the world data, so the per-item facts can be re-checked
-//   without rerunning the data generator.
+//   item_block_attack.tsv) and the equipment-slot facts (item_equipment_slots.tsv), and skips the
+//   world data, so the per-item facts can be re-checked without rerunning the data generator.
 //   `--potions-only` writes potion_registry.tsv, potion_effects.tsv, mob_effect_facts.tsv and
 //   game_version.tsv and skips the world data, so the potion/effect registries can be re-checked
 //   without the block-state sweep.
+//   `--sounds-only` writes sound_events.tsv and game_event_frequencies.tsv and skips everything
+//   else, so the sound-event registry and the sculk vibration frequencies can be re-checked on
+//   their own.
 import java.io.*;
 import java.lang.reflect.*;
 import java.net.*;
@@ -72,6 +76,15 @@ public class Extract {
         String obf = yarnToObf.get(yarn);
         if (obf == null) throw new IllegalStateException("no mapping for class " + yarn);
         return Class.forName(obf.replace('/', '.'), false, loader);
+    }
+
+    /// Load a class *and run its static initializer*, for the registries and tables vanilla fills
+    /// from a class initializer rather than from `Bootstrap.initialize` (`SoundEvents`,
+    /// `Vibrations`): reading the registry without this would read it empty.
+    static void initializeClass(String yarn) throws Exception {
+        String obf = yarnToObf.get(yarn);
+        if (obf == null) throw new IllegalStateException("no mapping for class " + yarn);
+        Class.forName(obf.replace('/', '.'), true, loader);
     }
 
     static Class<?> descClass(String d) throws Exception {
@@ -153,11 +166,13 @@ public class Extract {
         boolean candidates = false;
         boolean itemsOnly = false;
         boolean potionsOnly = false;
+        boolean soundsOnly = false;
         Path queriesFile = null;
         while (a[ai].startsWith("--")) {
             if (a[ai].equals("--candidates")) { candidates = true; ai++; }
             else if (a[ai].equals("--items-only")) { itemsOnly = true; ai++; }
             else if (a[ai].equals("--potions-only")) { potionsOnly = true; ai++; }
+            else if (a[ai].equals("--sounds-only")) { soundsOnly = true; ai++; }
             else if (a[ai].equals("--queries")) { queriesFile = Paths.get(a[ai + 1]); ai += 2; }
             else throw new IllegalArgumentException(a[ai]);
         }
@@ -177,9 +192,13 @@ public class Extract {
         method(cls("net/minecraft/SharedConstants"), "createGameVersion").invoke(null);
         method(cls("net/minecraft/Bootstrap"), "initialize").invoke(null);
 
+        extractSoundFacts(out);
+        if (soundsOnly) return;
+
         extractItemFacts(out);
         extractItemComponentFacts(out);
         extractItemBlockAttackFacts(out);
+        extractItemEquipmentSlots(out);
         if (itemsOnly) return;
 
         extractPotionFacts(out);
@@ -782,6 +801,110 @@ public class Extract {
                 .append('\t').append(survival ? 1 : 0).append('\n');
         }
         Files.writeString(out.resolve("item_block_attack.tsv"), rows.toString());
+    }
+
+    /// The equipment slot every item answers, and the sound-event registry with the sculk
+    /// vibration frequencies. Three tables megu used to restate by hand.
+    ///
+    /// `item_equipment_slots.tsv`   raw item id, `EquipmentSlot.getName()` (`head`, `chest`,
+    ///                             `legs`, `feet`, `offhand`, `body`) for the items that answer one.
+    ///                             The answer is `Equipment.fromStack(new ItemStack(item))
+    ///                             .getSlotType()`, the exact call `Equipable.get(stack)` /
+    ///                             `LivingEntity.getPreferredEquipmentSlot(stack)` make before
+    ///                             they fall back to `mainhand`; an item with no row has no
+    ///                             equipment slot (`ArmorItem`, `ElytraItem`, `ShieldItem`,
+    ///                             `CarvedPumpkinBlock`, `SkullBlock` and the `equippable`
+    ///                             component's items are the rows that do).
+    /// `sound_events.tsv`          raw id, registry name for every `SoundEvent` in
+    ///                             `BuiltInRegistries.SOUND_EVENT`. `Registry.writeById` puts
+    ///                             `raw id + 1` on the wire, so the raw id is the zero-based ordinal
+    ///                             a client decodes; rows are checked for a contiguous 0..n-1 range.
+    /// `game_event_frequencies.tsv` game-event registry name, the frequency
+    ///                             `VibrationSystem.VIBRATION_FREQUENCY_FOR_EVENT` (
+    ///                             `Vibrations.FREQUENCIES`) answers for it. Only the events the map
+    ///                             carries are written: an absent event is frequency 0, the
+    ///                             map's default, which is "no vibration".
+    static void extractItemEquipmentSlots(Path out) throws Exception {
+        Class<?> indexedC = cls("net/minecraft/util/collection/IndexedIterable");
+        Class<?> regC = cls("net/minecraft/registry/Registry");
+        Class<?> registriesC = cls("net/minecraft/registry/Registries");
+        Class<?> itemC = cls("net/minecraft/item/Item");
+        Class<?> stackC = cls("net/minecraft/item/ItemStack");
+        Class<?> equipmentC = cls("net/minecraft/item/Equipment");
+        Class<?> slotC = cls("net/minecraft/entity/EquipmentSlot");
+        Method mRawId = method(indexedC, "getRawId", Object.class);
+        Method mName = method(regC, "getId", Object.class);
+        Method mDefaultStack = method(itemC, "getDefaultStack");
+        Method mFromStack = method(equipmentC, "fromStack", stackC);
+        Method mSlotType = method(equipmentC, "getSlotType");
+        Method mSlotName = method(slotC, "getName");
+        // The hand slot is the answer for every item that is not equippable, so it is the answer
+        // that means "no equipment slot" and the one the rows below leave out.
+        String mainhand = String.valueOf(mSlotName.invoke(enumConst(slotC, "MAINHAND")));
+
+        Object itemReg = field(registriesC, "ITEM").get(null);
+        StringBuilder rows = new StringBuilder();
+        for (Object item : (Iterable<?>) itemReg) {
+            int id = (Integer) mRawId.invoke(itemReg, item);
+            String name = String.valueOf(mName.invoke(itemReg, item));
+            Object equipment = mFromStack.invoke(null, mDefaultStack.invoke(item));
+            if (equipment == null) continue;
+            String slot = String.valueOf(mSlotName.invoke(mSlotType.invoke(equipment)));
+            if (slot.isEmpty()) throw new IllegalStateException("item " + name + " has an unnamed slot");
+            if (slot.equals(mainhand)) continue;
+            rows.append(id).append('\t').append(slot).append('\n');
+        }
+        Files.writeString(out.resolve("item_equipment_slots.tsv"), rows.toString());
+    }
+
+    /// `BuiltInRegistries.SOUND_EVENT` and `VibrationSystem.VIBRATION_FREQUENCY_FOR_EVENT`.
+    ///
+    /// `SoundEvents` fills the registry from its own class initializer, which nothing
+    /// `Bootstrap.initialize` reaches is guaranteed to trigger, so the class is initialized here
+    /// first. `Vibrations.FREQUENCIES` is a lookup function whose backing object is the map vanilla
+    /// builds in `Vibrations`' static initializer; its entries keep the `ResourceKey` of each
+    /// `GameEvent`, which is the registry name the artifact is keyed by.
+    static void extractSoundFacts(Path out) throws Exception {
+        Class<?> indexedC = cls("net/minecraft/util/collection/IndexedIterable");
+        Class<?> regC = cls("net/minecraft/registry/Registry");
+        Class<?> registriesC = cls("net/minecraft/registry/Registries");
+        Method mRawId = method(indexedC, "getRawId", Object.class);
+        Method mName = method(regC, "getId", Object.class);
+
+        initializeClass("net/minecraft/sound/SoundEvents");
+        Object soundReg = field(registriesC, "SOUND_EVENT").get(null);
+        TreeMap<Integer, String> sounds = new TreeMap<>();
+        for (Object sound : (Iterable<?>) soundReg) {
+            int id = (Integer) mRawId.invoke(soundReg, sound);
+            String name = String.valueOf(mName.invoke(soundReg, sound));
+            if (sounds.put(id, id + "\t" + name) != null)
+                throw new IllegalStateException("duplicate sound event id " + id);
+        }
+        writeContiguous("sound event", out.resolve("sound_events.tsv"), sounds);
+
+        initializeClass("net/minecraft/world/event/Vibrations");
+        Class<?> vibrationsC = cls("net/minecraft/world/event/Vibrations");
+        Class<?> keyC = cls("net/minecraft/registry/RegistryKey");
+        Method mKeyValue = method(keyC, "getValue");
+        Object frequencies = field(vibrationsC, "FREQUENCIES").get(null);
+        if (!(frequencies instanceof Map<?, ?> table))
+            throw new IllegalStateException("Vibrations.FREQUENCIES is not a map: " + frequencies);
+        TreeMap<String, Integer> byName = new TreeMap<>();
+        for (Map.Entry<?, ?> entry : table.entrySet()) {
+            String name = String.valueOf(mKeyValue.invoke(entry.getKey()));
+            int frequency = ((Number) entry.getValue()).intValue();
+            // 0 is the map's default ("no vibration"), so a stored 0 would be a row the game does
+            // not distinguish; 15 is the loudest resonance the game has.
+            if (frequency <= 0 || frequency > 15)
+                throw new IllegalStateException("game event " + name + " frequency " + frequency);
+            if (byName.put(name, frequency) != null)
+                throw new IllegalStateException("duplicate game event " + name);
+        }
+        if (byName.isEmpty()) throw new IllegalStateException("empty vibration frequency table");
+        try (PrintWriter w = new PrintWriter(Files.newBufferedWriter(out.resolve("game_event_frequencies.tsv")))) {
+            for (Map.Entry<String, Integer> row : byName.entrySet())
+                w.println(row.getKey() + "\t" + row.getValue());
+        }
     }
 
     /// A synthetic `ServerPlayerEntity` whose `isCreative()` reads the requested game mode.

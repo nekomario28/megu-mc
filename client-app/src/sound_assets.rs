@@ -48,41 +48,30 @@ const MAX_DECODED_SAMPLES: usize = MIX_SAMPLE_RATE as usize * 300;
 pub const DEFAULT_SOUND_PCM_CACHE_CAP_BYTES: usize = 32 * 1024 * 1024;
 
 /// Built-in, deliberately partial `minecraft:sound_event` ordinal → name
-/// fallback for events whose packet carries a registry holder instead of an
-/// inline identifier.
+/// fallback, used only when [`SOUND_FACTS_ARTIFACT`] is not mounted.
 ///
-/// Vanilla owner: `BuiltInRegistries.SOUND_EVENT`, a *static* registry filled
-/// by `net.minecraft.sounds.SoundEvents` (`avp`)'s class initializer — exactly
-/// 1603 `Registry.register` calls, whose insertion order is the protocol id.
-/// `Registry.writeById` puts `id + 1` on the wire (holder `0` means
-/// "inline identifier"), and the client decodes `holder - 1`
-/// ([`crate::protocol::WireSoundEvent::registry_id`]) — i.e. the value handed
-/// to [`sound_name_for_id`] is a **zero-based ordinal**, which is what the keys
-/// below are.
+/// Vanilla owner: `BuiltInRegistries.SOUND_EVENT`, a *static* registry filled by
+/// `net.minecraft.sounds.SoundEvents`' class initializer — 1611 `Registry.register`
+/// calls in 1.21.1, whose insertion order is the protocol id. `Registry.writeById`
+/// puts `id + 1` on the wire (holder `0` means "inline identifier"), and the client
+/// decodes `holder - 1` ([`crate::protocol::WireSoundEvent::registry_id`]) — i.e.
+/// the value handed to [`sound_name_for_id`] is a **zero-based ordinal**, which is
+/// what the keys below are.
 ///
-/// Vanilla never sends this registry: it is not one of the dynamic registries
-/// `registry_data` synchronizes, so [`SoundEventRegistry`] stays empty against
-/// a vanilla server and this table is the only name source for holder-form
-/// packets. Keys were verified against the pinned 1.21.1 client jar by reading
-/// `SoundEvents.<clinit>`'s `ldc_w` string sequence in order.
+/// Megu owner: [`sound_facts_names`], which reads all 1611 ordinals out of
+/// [`SOUND_FACTS_ARTIFACT`] (`Extract.java` -> `build_vanilla_data.py`). This
+/// literal is the arm that runs when that artifact is missing, and it logs (see
+/// [`load_sound_facts`]) so a fallback is never mistaken for the normal path.
 ///
-/// AGENTS.md debt — this literal is not a data path and must not grow:
-/// - the authoritative owner is the extracted
-///   `minecraft:sound_event` registry table, which the existing extractor
-///   pipeline already produces: `tools/vanilla_data/version_pack.py build`
-///   copies *every* registry from the server jar's `reports/registries.json`
-///   into `registry_ids.json` (no allowlist, so `minecraft:sound_event`
-///   rides along), and [`SoundEventRegistry::load_registries_json`] already
-///   loads the vanilla shape;
-/// - what is missing is the pinned artifact (`assets/versions/<ver>/`), not an
-///   extractor. Until it lands, this subset stays a hand-maintained table and
-///   any id outside it is still played — labelled `sound.<id>` and counted as
-///   `unknown_sound_id` by the caller.
+/// The rows below were re-derived from the artifact: 17 of the 30 used to name the
+/// neighbouring event (`(1106, "entity.player.levelup")` scored
+/// `entity.player.breath`, `(1353, "block.stone.break")` scored
+/// `block.sponge.step`), which is the drift this lane removes. Keys come from the
+/// artifact, never from the `src/play_protocol.rs` `sound_id` table: that one
+/// carries `writeById` holder numbers (`ordinal + 1`).
 ///
-/// Do not renumber this from the `src/play_protocol.rs` `sound_id` table: that
-/// one carries `writeById` holder numbers (`ordinal + 1`) and is itself stale by
-/// eight entries past `entity.item_frame.place`, so copying it here would shift
-/// every lookup onto the neighbouring event again.
+/// AGENTS.md debt — a hand table, kept small on purpose and never grown: the data
+/// path is the artifact, and the tests pin every row here against it.
 const SOUND_ID_TO_NAME: &[(u32, &str)] = &[
     (7, "ambient.cave"),
     (50, "block.anvil.land"),
@@ -97,30 +86,166 @@ const SOUND_ID_TO_NAME: &[(u32, &str)] = &[
     (509, "entity.firework_rocket.launch"),
     (576, "entity.generic.explode"),
     (628, "block.grass.break"),
-    (750, "entity.item_frame.place"),
-    (754, "entity.item.pickup"),
-    (774, "entity.lightning_bolt.thunder"),
-    (980, "block.note_block.bell"),
-    (984, "block.note_block.harp"),
-    (986, "block.note_block.pling"),
-    (1101, "entity.player.hurt"),
-    (1106, "entity.player.levelup"),
-    (1124, "block.portal.travel"),
-    (1247, "entity.skeleton.ambient"),
-    (1335, "entity.spider.ambient"),
-    (1353, "block.stone.break"),
-    (1425, "ui.toast.challenge_complete"),
-    (1452, "entity.villager.yes"),
-    (1539, "entity.wither.spawn"),
-    (1577, "entity.zombie.ambient"),
-    (1582, "entity.zombie.death"),
+    (758, "entity.item_frame.place"),
+    (762, "entity.item.pickup"),
+    (782, "entity.lightning_bolt.thunder"),
+    (988, "block.note_block.bell"),
+    (992, "block.note_block.harp"),
+    (994, "block.note_block.pling"),
+    (1109, "entity.player.hurt"),
+    (1114, "entity.player.levelup"),
+    (1132, "block.portal.travel"),
+    (1255, "entity.skeleton.ambient"),
+    (1343, "entity.spider.ambient"),
+    (1361, "block.stone.break"),
+    (1427, "ui.button.click"),
+    (1460, "entity.villager.yes"),
+    (1547, "entity.wither.spawn"),
+    (1585, "entity.zombie.ambient"),
+    (1590, "entity.zombie.death"),
 ];
 
-/// Zero-based `minecraft:sound_event` ordinal → event name for the ids the
-/// built-in fallback table knows (`SOUND_ID_TO_NAME`). `id` is the decoded
+/// Pinned 1.21.1 `minecraft:sound_event` registry, relative to the repository (or
+/// game) root: all 1611 ordinals, written by `tools/vanilla_data/Extract.java`
+/// from the bootstrapped game and `tools/vanilla_data/build_vanilla_data.py` from
+/// its TSV, every id and name cross-checked against the data generator's
+/// `registries.json`.
+pub const SOUND_FACTS_ARTIFACT: &str = "assets/sound_facts_1211.json";
+/// Schema the reader understands.
+const SOUND_FACTS_FORMAT: i64 = 1;
+/// Version, extractor and jar the ordinals belong to: a table from another build
+/// would answer another build's event names, so it is refused instead.
+const SOUND_FACTS_MINECRAFT: &str = "1.21.1";
+const SOUND_FACTS_EXTRACTOR: &str = "tools/vanilla_data/Extract.java";
+const SOUND_FACTS_JAR_SHA1: &str = "59353fb40c36d304f2035d51e7d6e6baa98dc05c";
+const SOUND_FACTS_GENERATOR: &str = "tools/vanilla_data/gen_vanilla_data.sh";
+
+/// Process-wide cache slot: the registry names in ordinal order, or `None` once
+/// the artifact was looked for and not found (the reason was logged).
+static SOUND_FACTS: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+
+/// `sound_events[i]` is the event the registry places at ordinal `i`, or `None`
+/// when no artifact is mounted and [`SOUND_ID_TO_NAME`] is the only source.
+fn sound_facts_names() -> Option<&'static [String]> {
+    SOUND_FACTS.get_or_init(load_sound_facts).as_deref()
+}
+
+fn load_sound_facts() -> Option<Vec<String>> {
+    let mut searched: Vec<String> = Vec::new();
+    for candidate in sound_facts_candidates() {
+        searched.push(candidate.display().to_string());
+        if !candidate.is_file() {
+            continue;
+        }
+        return match read_capped(&candidate, MAX_ASSET_JSON_BYTES)
+            .and_then(|raw| parse_sound_facts(&raw, &candidate))
+        {
+            Ok(names) => Some(names),
+            Err(error) => {
+                report(&format!(
+                    "{error}; regenerate {SOUND_FACTS_ARTIFACT} with `{SOUND_FACTS_GENERATOR}`"
+                ));
+                None
+            }
+        };
+    }
+    report(&format!(
+        "{SOUND_FACTS_ARTIFACT} not found (searched {}); holder-form sound packets resolve \
+         through the built-in 30-event table, so every other id plays unnamed",
+        searched.join(", ")
+    ));
+    None
+}
+
+/// The artifact, from the repository (or game) root and from the executable's
+/// ancestors, the same roots [`crate::visual_facts`] reads its artifact from.
+fn sound_facts_candidates() -> Vec<PathBuf> {
+    let mut paths = vec![
+        PathBuf::from(SOUND_FACTS_ARTIFACT),
+        PathBuf::from(format!("../{SOUND_FACTS_ARTIFACT}")),
+    ];
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(4) {
+            paths.push(ancestor.join(SOUND_FACTS_ARTIFACT));
+        }
+    }
+    paths
+}
+
+/// Header pins keep another build's registry from being read as this one's; the
+/// rows must be a dense, duplicate-free list of bare paths, because the ordinal
+/// *is* the index and a prefix- or namespace-carrying name never reaches a lookup.
+fn parse_sound_facts(raw: &[u8], path: &Path) -> Result<Vec<String>, String> {
+    let text = std::str::from_utf8(raw)
+        .map_err(|_| format!("{} is not UTF-8 JSON", path.display()))?;
+    let doc = parse_json(text, MAX_ASSET_JSON_NODES)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let format = doc.get("format").and_then(JsonValue::as_i64);
+    if format != Some(SOUND_FACTS_FORMAT) {
+        return Err(format!(
+            "{}: format {format:?} != {SOUND_FACTS_FORMAT}",
+            path.display()
+        ));
+    }
+    for (key, want) in [
+        ("minecraft", SOUND_FACTS_MINECRAFT),
+        ("extractor", SOUND_FACTS_EXTRACTOR),
+        ("jar_sha1", SOUND_FACTS_JAR_SHA1),
+    ] {
+        let got = doc.get(key).and_then(JsonValue::as_str);
+        if got != Some(want) {
+            return Err(format!("{}: {key} {got:?} != {want:?}", path.display()));
+        }
+    }
+    let Some(JsonValue::Arr(rows)) = doc.get("sound_events") else {
+        return Err(format!("{}: no sound_events array", path.display()));
+    };
+    let mut names: Vec<String> = Vec::with_capacity(rows.len());
+    let mut seen: std::collections::HashSet<&str> =
+        std::collections::HashSet::with_capacity(rows.len());
+    for (ordinal, row) in rows.iter().enumerate() {
+        let name = row.as_str().ok_or_else(|| {
+            format!("{}: sound event {ordinal} is not a string", path.display())
+        })?;
+        if name.is_empty() || name.contains(':') {
+            return Err(format!(
+                "{}: sound event {ordinal} {name:?} is not a bare path",
+                path.display()
+            ));
+        }
+        if !seen.insert(name) {
+            return Err(format!("{}: duplicate sound event {name}", path.display()));
+        }
+        names.push(name.to_owned());
+    }
+    if names.is_empty() {
+        return Err(format!("{}: sound_events is empty", path.display()));
+    }
+    Ok(names)
+}
+
+/// One line, once per process: a missing or rejected artifact is a defect to
+/// report, not a silent variant.
+fn report(reason: &str) {
+    eprintln!("megu-client: sound facts: {reason}");
+}
+
+/// Zero-based `minecraft:sound_event` ordinal → event name. `id` is the decoded
 /// wire ordinal (`Registry.writeById`'s holder id minus one), never the holder
 /// number itself.
+///
+/// The answer is the pinned registry ([`SOUND_FACTS_ARTIFACT`]) for every one of
+/// its 1611 ordinals; [`SOUND_ID_TO_NAME`] is the logged fallback for a checkout
+/// or game directory without the artifact.
 pub fn sound_name_for_id(id: u32) -> Option<&'static str> {
+    match sound_facts_names() {
+        Some(names) => names.get(id as usize).map(String::as_str),
+        None => sound_fallback_name(id),
+    }
+}
+
+/// The built-in table's answer, used only when no artifact is mounted.
+fn sound_fallback_name(id: u32) -> Option<&'static str> {
     SOUND_ID_TO_NAME
         .iter()
         .find(|(k, _)| *k == id)
@@ -130,8 +255,8 @@ pub fn sound_name_for_id(id: u32) -> Option<&'static str> {
 /// Full `minecraft:sound_event` numeric-id → name table — populated either
 /// from the server's `registry_data` packet (authoritative, covers every
 /// Mod namespace too) or from a `registries.json`-shaped document on disk.
-/// [`sound_name_for_id`] remains the built-in fallback for the ids the
-/// bundled table knows.
+/// [`sound_name_for_id`] answers the pinned vanilla registry
+/// ([`SOUND_FACTS_ARTIFACT`]) when no server registry was loaded.
 #[derive(Clone, Debug, Default)]
 pub struct SoundEventRegistry {
     /// `names[id]` is the entry name (`"entity.player.levelup"`).
@@ -2099,31 +2224,76 @@ mod tests {
     #[test]
     fn registry_table_keys_are_zero_based_wire_ordinals() {
         // `Registry.writeById` writes `ordinal + 1` and the decoder stores
-        // `holder - 1` in `WireSoundEvent::registry_id`, so the fallback must be
+        // `holder - 1` in `WireSoundEvent::registry_id`, so the table must be
         // keyed by ordinals. The previous table held the neighbouring number
         // (the +1 holder form for its first half, an eight-entry-shifted list
         // for the rest), so every holder-form lookup named a different event.
-        for (ordinal, name) in [
-            (7, "ambient.cave"),
-            (83, "entity.arrow.hit_player"),
-            (628, "block.grass.break"),
-            (750, "entity.item_frame.place"),
-            (1106, "entity.player.levelup"),
-            (1353, "block.stone.break"),
-            (1577, "entity.zombie.ambient"),
-            (1582, "entity.zombie.death"),
-        ] {
-            assert_eq!(sound_name_for_id(ordinal), Some(name), "ordinal {ordinal}");
+        assert_eq!(sound_fallback_name(7), Some("ambient.cave"));
+        assert_eq!(sound_fallback_name(1114), Some("entity.player.levelup"));
+        assert_eq!(sound_fallback_name(1361), Some("block.stone.break"));
+        assert_eq!(sound_fallback_name(1610), None, "the table is a subset");
+        assert_eq!(sound_fallback_name(u32::MAX), None);
+        // The holder form is not a key: this is the old off-by-one convention.
+        assert_ne!(sound_fallback_name(8), Some("ambient.cave"), "holder ids are not keys");
+    }
+
+    #[test]
+    fn the_artifact_is_the_answer_and_the_table_is_its_subset() {
+        // The production path reads `assets/sound_facts_1211.json`; the 30-row
+        // table only answers when that artifact is not mounted. A checkout
+        // without the artifact skips this half instead of failing.
+        let Some(names) = sound_facts_names() else {
+            eprintln!(
+                "skipping the sound-facts assertion: run `{SOUND_FACTS_GENERATOR}` to \
+                 generate {SOUND_FACTS_ARTIFACT}"
+            );
+            return;
+        };
+        assert_eq!(names.len(), 1611, "1.21.1 registers 1611 sound events");
+        for ordinal in [0usize, 7, 992, 1114, 1361, 1427, 1610] {
+            assert_eq!(sound_name_for_id(ordinal as u32), Some(names[ordinal].as_str()));
         }
-        // The holder form must not resolve — this is the old off-by-one
-        // convention, and it is what this test now fails against.
-        assert!(sound_name_for_id(8).is_none(), "holder ids are not keys");
-        assert!(
-            sound_name_for_id(1107).is_none(),
-            "ordinal 1107 is entity.player.small_fall, not levelup"
-        );
-        assert!(sound_name_for_id(999_999).is_none());
+        assert_eq!(sound_name_for_id(1611), None);
+        assert_eq!(sound_name_for_id(u32::MAX), None);
+        // Every fallback row must be the artifact's row at that ordinal: 17 of
+        // the 30 were the neighbouring event before this lane re-derived them.
+        for (ordinal, name) in SOUND_ID_TO_NAME {
+            assert_eq!(names[*ordinal as usize], *name, "fallback row {ordinal}");
+            assert_eq!(sound_name_for_id(*ordinal), Some(*name), "row {ordinal}");
+        }
+        assert!(SOUND_ID_TO_NAME.len() < names.len(), "the fallback became the table");
         let _ = std::io::stdout().flush();
+    }
+
+    #[test]
+    fn a_foreign_or_corrupt_sound_facts_artifact_is_refused() {
+        let path = Path::new(SOUND_FACTS_ARTIFACT);
+        let pins = format!(
+            r#"{{"format":{SOUND_FACTS_FORMAT},"minecraft":"{SOUND_FACTS_MINECRAFT}","extractor":"{SOUND_FACTS_EXTRACTOR}","jar_sha1":"{SOUND_FACTS_JAR_SHA1}","sound_events":["ambient.cave","step"]}}"#
+        );
+        let names = parse_sound_facts(pins.as_bytes(), path).expect("the pinned header loads");
+        assert_eq!(names, vec!["ambient.cave".to_string(), "step".to_string()]);
+        // Ordinals are positional, so a namespaced or repeated name would make
+        // `sound_name_for_id` answer a name no lookup can be called with.
+        for (what, body) in [
+            ("namespace", pins.replace(r#""step""#, r#""minecraft:step""#)),
+            ("duplicate", pins.replace(r#""step""#, r#""ambient.cave""#)),
+            ("empty", pins.replace(r#""step""#, r#""""#)),
+            ("another jar", pins.replace(SOUND_FACTS_JAR_SHA1, "0000000000000000000000000000000000000000")),
+            ("another version", pins.replace(SOUND_FACTS_MINECRAFT, "1.20.6")),
+            ("another format", pins.replace(r#""format":1"#, r#""format":2"#)),
+            ("no rows", pins.replace(r#"["ambient.cave","step"]"#, "[]")),
+        ] {
+            assert!(
+                parse_sound_facts(body.as_bytes(), path).is_err(),
+                "accepted a {what} table"
+            );
+        }
+        assert!(parse_sound_facts(&b"{"[..], path).is_err(), "accepted broken JSON");
+        assert!(
+            parse_sound_facts(&[0xffu8, 0xfe][..], path).is_err(),
+            "accepted non-UTF-8"
+        );
     }
 
     /// Parse a single `sounds.json` event body through the production path.
