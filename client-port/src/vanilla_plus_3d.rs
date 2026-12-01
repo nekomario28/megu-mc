@@ -338,6 +338,219 @@ pub struct ExtrudedQuad {
     pub tint_index: i32,
 }
 
+// ---------------------------------------------------------------------------
+// Per-quad opacity (Vanilla `FastColor.ARGB32` alpha)
+// ---------------------------------------------------------------------------
+
+/// Bit position of the per-quad alpha lane inside [`ExtrudedQuad::tint_index`].
+///
+/// `ExtrudedQuad` has no alpha field on purpose: the struct literal is written
+/// at eighty-odd sites across the workspace, so a new field would be a
+/// contract-shape break for every one of them. The tint word already carries
+/// two flag lanes (`BER_PACKED_RGB_FLAG` at bit 24 — the packed `0xRRGGBB`
+/// albedo — and the mouth-item flag at bit 30), and bits 25..30 were unused, so
+/// Vanilla's ARGB alpha rides there instead.
+pub const QUAD_ALPHA_SHIFT: u32 = 25;
+
+/// Largest value the five-bit alpha lane holds (a fully opaque quad).
+pub const QUAD_ALPHA_LANE_MAX: u8 = 0x1f;
+
+/// Mask of the alpha lane inside the tint word.
+pub const QUAD_ALPHA_LANE_MASK: u32 = (QUAD_ALPHA_LANE_MAX as u32) << QUAD_ALPHA_SHIFT;
+
+/// Vanilla `BeaconRenderer.renderBeaconBeam` writes
+/// `FastColor.ARGB32.color(32, color)` into the **glow** planes' vertex colour
+/// while the inner `beamRadius` planes keep the opaque colour, so a powered
+/// beacon's outer sheet reaches the frame at `32/255`.
+pub const VANILLA_BEACON_GLOW_ALPHA: u8 = 32;
+
+/// Lane value reserved for vanilla's translucent render types whose vertex
+/// colour is nonetheless fully opaque — `RenderType.endPortal()` and
+/// `RenderType.endGateway()`. `TheEndPortalRenderer.renderCube` emits positions
+/// only, so the quad's colour defaults to `(1, 1, 1, 1)` and the star sheet's
+/// own alpha is what blends; the *render type*, not the vertex, is translucent.
+///
+/// The reservation is what makes that expressible in a word that has no free
+/// bit left (bit 24 packed RGB, bits 25..30 this lane, bit 30 mouth item). It
+/// costs one value: `246/255` is not reachable. Vanilla writes only `32` here
+/// and `255` everywhere else on the BER lane, so nothing ported loses fidelity;
+/// [`quad_alpha_byte`] returns `255` for this lane rather than the `246` the
+/// naive rescale would produce.
+pub const QUAD_TRANSLUCENT_OPAQUE_LANE: u8 = 0x1e;
+
+/// Raw five-bit lane value of `tint_index` (`31` = opaque).
+pub const fn quad_alpha_lane(tint_index: i32) -> u8 {
+    (((tint_index as u32) >> QUAD_ALPHA_SHIFT) & QUAD_ALPHA_LANE_MAX as u32) as u8
+}
+
+/// Per-quad opacity of `tint_index` as a `0..=255` byte, `255` when the lane is
+/// unset (every quad authored before the lane existed).
+///
+/// The lane is five bits, so the byte is the lane rescaled
+/// (`lane * 255 / 31`). Vanilla's beacon alpha `32` round-trips exactly:
+/// `32 -> lane 4 -> 32`, so a ported `FastColor` byte is not approximated on
+/// the one value the BEAM render type actually writes. Worst-case quantisation
+/// is `255 / 62 ≈ 4` byte steps, which is below the `unorm8` alpha resolution
+/// the blend itself has.
+///
+/// [`QUAD_TRANSLUCENT_OPAQUE_LANE`] is the one lane that does not rescale: it
+/// means "translucent render type, opaque vertex", so it reads `255`.
+pub const fn quad_alpha_byte(tint_index: i32) -> u8 {
+    let lane = quad_alpha_lane(tint_index);
+    if lane == QUAD_ALPHA_LANE_MAX || lane == QUAD_TRANSLUCENT_OPAQUE_LANE {
+        // Opaque is the overwhelmingly common case and `255` is the one value
+        // the rescale cannot produce on its own.
+        255
+    } else {
+        ((lane as u32 * 255) / QUAD_ALPHA_LANE_MAX as u32) as u8
+    }
+}
+
+/// `tint_index` with its alpha lane set to `alpha` (`255` clears the lane).
+///
+/// Rounding is to nearest, so `with_quad_alpha(word, 32)` stores lane `4` and
+/// [`quad_alpha_byte`] reads `32` back.
+pub const fn with_quad_alpha(tint_index: i32, alpha: u8) -> i32 {
+    let cleared = (tint_index as u32) & !QUAD_ALPHA_LANE_MASK;
+    if alpha >= 255 {
+        return cleared as i32;
+    }
+    let lane = ((alpha as u32 * QUAD_ALPHA_LANE_MAX as u32 + 127) / 255)
+        .min(QUAD_ALPHA_LANE_MAX as u32);
+    (cleared | (lane << QUAD_ALPHA_SHIFT)) as i32
+}
+
+/// `true` when the quad is authored translucent (alpha lane below opaque).
+pub const fn quad_is_translucent(tint_index: i32) -> bool {
+    quad_alpha_lane(tint_index) != QUAD_ALPHA_LANE_MAX
+}
+
+/// The glow planes' tint word for one beacon beam section:
+/// `ber_packed_rgb(rgb)` plus Vanilla's `ARGB32.color(32, color)` alpha.
+///
+/// The producer owner is `ber_instancing::ber_beacon_beam_section`, whose
+/// second (glow) plane set is the one Vanilla colours with alpha `32`; swapping
+/// that set's `ber_packed_rgb(rgb)` for this word is the whole producer-side
+/// change.
+pub fn beacon_beam_glow_tint(rgb: [f32; 3]) -> i32 {
+    with_quad_alpha(
+        crate::ber_instancing::ber_packed_rgb(rgb),
+        VANILLA_BEACON_GLOW_ALPHA,
+    )
+}
+
+/// `true` when the quad's render type is translucent while its vertex colour
+/// stays fully opaque — `RenderType.endPortal()` / `RenderType.endGateway()`.
+pub const fn quad_translucent_opaque(tint_index: i32) -> bool {
+    quad_alpha_lane(tint_index) == QUAD_TRANSLUCENT_OPAQUE_LANE
+}
+
+/// `tint_index` marked as a translucent render type with an opaque vertex
+/// colour.
+///
+/// The producer owner is `ber_instancing`'s `EndPortal` / `EndGateway` arms:
+/// `TheEndPortalRenderer.renderCube` and `TheEndGatewayRenderer` both emit
+/// position-only quads into a `RenderType` that is translucent and
+/// depth-write-free, so their vertex colour is `(1, 1, 1, 1)` and the star
+/// sheet's own alpha does the blending. Wrapping the arm's material id with
+/// this call is the whole producer-side change.
+pub const fn with_quad_translucent_opaque(tint_index: i32) -> i32 {
+    let cleared = (tint_index as u32) & !QUAD_ALPHA_LANE_MASK;
+    (cleared | ((QUAD_TRANSLUCENT_OPAQUE_LANE as u32) << QUAD_ALPHA_SHIFT)) as i32
+}
+
+#[cfg(test)]
+mod quad_alpha_lane_tests {
+    use super::{
+        beacon_beam_glow_tint, quad_alpha_byte, quad_alpha_lane, quad_is_translucent,
+        quad_translucent_opaque, with_quad_alpha, with_quad_translucent_opaque, ExtrudedQuad,
+        QUAD_ALPHA_SHIFT, QUAD_TRANSLUCENT_OPAQUE_LANE, VANILLA_BEACON_GLOW_ALPHA,
+    };
+
+    /// The lane must not collide with the two flag bits it sits between.
+    #[test]
+    fn alpha_lane_clears_the_packed_rgb_flag() {
+        let word = crate::ber_instancing::ber_packed_rgb([1.0, 0.5, 0.25]);
+        assert_eq!(with_quad_alpha(word, 255), word);
+        // Opaque clears the lane, so `entity_quad_tint`'s packed-RGB decode and
+        // `ber_material_slot`'s `u16` material resolve are untouched.
+        assert_eq!(quad_alpha_byte(word), 255);
+        assert!(!quad_is_translucent(word));
+        let glow = with_quad_alpha(word, VANILLA_BEACON_GLOW_ALPHA);
+        assert_eq!(glow & word, word);
+        assert_eq!((glow as u32 >> QUAD_ALPHA_SHIFT) & 0x1f, 4);
+        assert!(quad_is_translucent(glow));
+    }
+
+    /// Vanilla's beacon alpha is the one value that has to round-trip exactly.
+    #[test]
+    fn beacon_glow_alpha_round_trips_to_32() {
+        assert_eq!(quad_alpha_byte(beacon_beam_glow_tint([1.0, 1.0, 1.0])), 32);
+        assert_eq!(
+            quad_alpha_lane(beacon_beam_glow_tint([1.0, 1.0, 1.0])),
+            4,
+            "32 -> lane 4 -> 32 is exact under the 5-bit rescale"
+        );
+    }
+
+    /// Monotone across the whole byte range, opaque at both ends, and a
+    /// negative (material-id-free) word still reads as opaque.
+    #[test]
+    fn alpha_byte_is_monotone_and_saturates() {
+        let mut previous = 0u8;
+        for alpha in 0..=255u8 {
+            let byte = quad_alpha_byte(with_quad_alpha(-1, alpha));
+            assert!(
+                byte >= previous,
+                "alpha {alpha} decoded to {byte} below {previous}"
+            );
+            previous = byte;
+            assert!(byte <= 255);
+        }
+        assert_eq!(quad_alpha_byte(with_quad_alpha(-1, 0)), 0);
+        assert_eq!(quad_alpha_byte(with_quad_alpha(-1, 255)), 255);
+        assert!(quad_is_translucent(with_quad_alpha(-1, 200)));
+        // Unset lane (the shape every existing producer emits) is opaque.
+        let plain = ExtrudedQuad {
+            positions: [[0.0; 3]; 4],
+            normal: [0.0, 1.0, 0.0],
+            uv: [[0.0; 2]; 4],
+            tint_index: -1,
+        };
+        assert_eq!(quad_alpha_byte(plain.tint_index), 255);
+    }
+
+    /// The reserved translucent-render-type lane: translucent for routing,
+    /// opaque for blending, and it does not disturb a material identity.
+    #[test]
+    fn translucent_render_type_lane_routes_but_stays_opaque() {
+        // End-portal / end-gateway quads carry a material id and no vertex
+        // colour, so the render type is the only translucency signal.
+        let material = 42;
+        let translucent = with_quad_translucent_opaque(material);
+        assert_eq!(translucent & 0x00ff_ffff, material, "material id preserved");
+        assert_eq!(
+            quad_alpha_lane(translucent),
+            QUAD_TRANSLUCENT_OPAQUE_LANE
+        );
+        assert!(quad_translucent_opaque(translucent));
+        assert!(quad_is_translucent(translucent));
+        assert_eq!(
+            quad_alpha_byte(translucent),
+            255,
+            "the star sheet's own alpha does the blending, not the vertex"
+        );
+        // The reservation is idempotent and clears any previous alpha.
+        assert_eq!(
+            with_quad_translucent_opaque(with_quad_alpha(material, 32)),
+            translucent
+        );
+        // An opaque material id is not mistaken for the reserved lane.
+        assert!(!quad_translucent_opaque(material));
+        assert!(!quad_translucent_opaque(-1));
+    }
+}
+
 /// Per-direction UVs for a cuboid net fitted into the unit texture rectangle.
 /// The four side faces wrap in west, north, east, south order, with the
 /// top and bottom faces in the row above them.

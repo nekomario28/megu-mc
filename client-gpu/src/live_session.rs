@@ -56,6 +56,7 @@ use megu_client_mesh::dynamic_light_resolver::{
     resolve_item_light_emitter, BlockLightInput, LightModulation, ResolvedLightEmitter,
 };
 use megu_client_mesh::entity_rig::{classify_entity_rig, EntityRigArchetype, EntityRigSpec};
+use megu_client_mesh::media_canvas_cache::CanvasQuadInput;
 use megu_client_mesh::firework_particles::{
     FireworkCue, FireworkExplosion, FireworkRng, FAR_BLAST_DISTANCE_SQUARED,
 };
@@ -3685,6 +3686,9 @@ pub struct LiveSession {
     /// `DMO1` frames dropped because [`Self::mod_menu_frames`] was full — the
     /// observable half of that bound.
     pub mod_menu_frames_dropped: u64,
+    /// `megu:media_v1` (`MMV1`) wall-canvas lane: the chunk reassembler, the
+    /// decoded texture cache and the resident placements.
+    pub media: MediaLane,
     /// `ClientLevelData.is_flat` mirrored from the protocol client on
     /// `JoinGame`/`Respawn` via [`WorkerMessage::WorldFlat`] — `true`
     /// when the server spawned the client into a flat-worldgen
@@ -4822,6 +4826,7 @@ impl LiveSession {
             seamless_portal_frames: VecDeque::new(),
             mod_menu_frames: VecDeque::new(),
             mod_menu_frames_dropped: 0,
+            media: MediaLane::default(),
             world_is_flat: false,
             subworld_sync_received_at: None,
             player_subworld_id: None,
@@ -7818,15 +7823,14 @@ impl LiveSession {
     /// synchronous mixer and, via `SetVolumes`, the dedicated mix thread.
     pub fn set_audio_volumes(&mut self, audio: &megu_ui::state::AudioSettings) {
         let pct = |value: u8| f32::from(value.min(100)) / 100.0;
-        let mut categories = [1.0f32; 10];
-        categories[1] = pct(audio.music);
-        categories[2] = pct(audio.music);
-        categories[4] = pct(audio.blocks);
-        categories[5] = pct(audio.hostile);
-        categories[6] = pct(audio.friendly);
-        categories[7] = pct(audio.friendly);
+        // Vanilla `SoundSource` is a ten-entry table (`avq`) and every entry is
+        // an independent slider; `AudioSettings::category_gains` is the single
+        // owner of that mapping, so this seam never re-derives it (the retired
+        // five-slider fan-out pinned music/friendly onto several buses and left
+        // `record`/`weather`/`players`/`ambient`/`voice` at `1.0`).
+        let (master, categories) = audio.category_gains();
         self.audio
-            .set_volume_profile(pct(audio.master), categories, pct(audio.max_volume_cap));
+            .set_volume_profile(master, categories, pct(audio.max_volume_cap));
         self.audio
             .mixer
             .limiter
@@ -12298,6 +12302,240 @@ impl LiveSession {
         Some((next_yaw, next_pitch))
     }
 
+    /// Vanilla `WorldBorder` bounds for this frame's 3-D wall lane.
+    ///
+    /// The geometry is `WorldBorder.getMinX()/getMaxX()/getMinZ()/getMaxZ()`
+    /// (centre ± half the *current* diameter, which the lerp already advanced)
+    /// over the dimension's build height, in doubles, so a 60M-block border does
+    /// not lose its wall plane to `f32` rounding before the renderer narrows the
+    /// camera-relative corners.
+    pub fn world_border_bounds(&self) -> crate::renderer::WorldBorderBounds {
+        let border = self.world.world_border;
+        let dimension = self.world.dimension;
+        crate::renderer::WorldBorderBounds {
+            center_x: border.center_x,
+            center_z: border.center_z,
+            half_extent: (border.current_diameter * 0.5).max(0.0),
+            min_y: f64::from(dimension.min_y),
+            max_y: f64::from(dimension.min_y.saturating_add(dimension.height)),
+        }
+    }
+
+    /// `WorldBorder.getStatus()` — the lane's tint selector.
+    ///
+    /// Vanilla decides the status when the size is set (`newSize` compared with
+    /// the old size) and keeps it for the whole lerp; deriving it from
+    /// `current_diameter` against `target_diameter` gives the same answer at
+    /// every point of that lerp and needs no extra wire field.
+    pub fn world_border_status(&self) -> WorldBorderStatus {
+        let border = self.world.world_border;
+        if border.current_diameter < border.target_diameter {
+            WorldBorderStatus::Growing
+        } else if border.current_diameter > border.target_diameter {
+            WorldBorderStatus::Shrinking
+        } else {
+            WorldBorderStatus::Stationary
+        }
+    }
+
+    /// One frame of `megu:media_v1` wall canvases, ready for one grouped draw.
+    ///
+    /// Vanilla owner: `PictureInPictureRenderer` / `painting` block-entity
+    /// rendering. Megu owner: the `mod-adapter-core` `custom_media` codec plus
+    /// `megu_client_mesh::media_canvas_cache`'s batched wall-quad emitter —
+    /// this method only supplies the resident placements and the camera, so no
+    /// second geometry or tiering heuristic exists on the client-gpu side.
+    ///
+    /// A canvas whose bytes have not arrived contributes its digest to
+    /// [`CanvasDrawBatch::missing_digests`] instead of stalling; the caller
+    /// feeds those back through [`Self::media_asset_request_frames`].
+    pub fn media_canvas_batch(
+        &mut self,
+        camera: [f32; 3],
+        frame_id: u64,
+    ) -> megu_client_mesh::media_canvas_cache::CanvasDrawBatch {
+        let inputs = self.media_canvas_inputs();
+        megu_client_mesh::media_canvas_cache::build_canvas_draw_batch(
+            &inputs,
+            &mut self.media.cache,
+            camera,
+            frame_id,
+        )
+    }
+
+    /// Resident canvas placements in the current dimension as batch inputs.
+    ///
+    /// Light is the canvas anchor's own `(block, sky)` pair, so a painting in a
+    /// dark room stays dark — `CanvasQuadInput` carries it rather than letting
+    /// the shader invent one.
+    pub fn media_canvas_inputs(&self) -> Vec<CanvasQuadInput> {
+        let dimension = self.world.dimension.name.as_str();
+        let mut inputs = Vec::with_capacity(self.media.canvases.len());
+        for placement in self.media.canvases.values() {
+            if placement.dim != dimension {
+                continue;
+            }
+            let Some(facing) = media_canvas_direction(placement.facing) else {
+                // `Up`/`Down` is not a wall canvas; the batch counts it as a
+                // skip rather than emitting a wrongly-oriented quad.
+                inputs.push(CanvasQuadInput {
+                    canvas_id: placement.id,
+                    pos: [placement.pos.x, placement.pos.y, placement.pos.z],
+                    facing: Direction::Up,
+                    width_blocks: placement.width_blocks,
+                    height_blocks: placement.height_blocks,
+                    digest: placement.media_sha256,
+                    packed_light: 0,
+                });
+                continue;
+            };
+            let (block, sky) = self.sample_block_and_sky_light(
+                placement.pos.x as f32 + 0.5,
+                placement.pos.y as f32 + 0.5,
+                placement.pos.z as f32 + 0.5,
+            );
+            inputs.push(CanvasQuadInput {
+                canvas_id: placement.id,
+                pos: [placement.pos.x, placement.pos.y, placement.pos.z],
+                facing,
+                width_blocks: placement.width_blocks,
+                height_blocks: placement.height_blocks,
+                digest: placement.media_sha256,
+                packed_light: (block.min(15) << 4) | sky.min(15),
+            });
+        }
+        inputs
+    }
+
+    /// `MMV1` `RequestAsset` frames for every digest this frame could not draw.
+    ///
+    /// Vanilla has no analogue (the JAR ships its paintings on disk); the
+    /// request exists because a player-uploaded canvas is streamed. The tier is
+    /// the one [`build_canvas_draw_batch`] would want at the canvas's distance,
+    /// so the reply lands in the exact cache key the next batch looks up.
+    pub fn media_asset_request_frames(
+        &mut self,
+        batch: &megu_client_mesh::media_canvas_cache::CanvasDrawBatch,
+        camera: [f32; 3],
+    ) -> Vec<Vec<u8>> {
+        let mut frames = Vec::with_capacity(batch.missing_digests.len());
+        for digest in &batch.missing_digests {
+            let center = self
+                .media
+                .canvases
+                .values()
+                .find(|placement| placement.media_sha256 == *digest)
+                .map(|placement| {
+                    [
+                        placement.pos.x as f32 + 0.5,
+                        placement.pos.y as f32 + 0.5,
+                        placement.pos.z as f32 + 0.5,
+                    ]
+                })
+                .unwrap_or(camera);
+            let delta = [
+                center[0] - camera[0],
+                center[1] - camera[1],
+                center[2] - camera[2],
+            ];
+            let distance = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2])
+                .sqrt();
+            let lod = megu_client_mesh::media_canvas_cache::MediaLodTier::from_distance_blocks(
+                distance,
+            );
+            self.media.requested.insert(*digest, lod);
+            let message = mod_adapter_core::custom_media::MediaWireMessage::RequestAsset {
+                digest: *digest,
+                lod: mod_adapter_core::custom_media::MediaLodTier::from_wire_code(
+                    lod.wire_code(),
+                )
+                .unwrap_or_default(),
+            };
+            if let Ok(frame) = message.encode() {
+                frames.push(frame);
+            }
+        }
+        frames
+    }
+
+    /// Apply one raw `megu:media_v1` payload.
+    ///
+    /// Every arm is fail-closed: an undecodable frame, a chunk that disagrees
+    /// with its stream, a canvas whose asset never arrived and a remove for an
+    /// unknown id all leave the lane unchanged and bump a counter, so a
+    /// malformed producer is observable instead of silently blank.
+    fn apply_media_frame(&mut self, payload: &[u8]) {
+        use mod_adapter_core::custom_media::MediaWireMessage;
+        let Ok(message) = MediaWireMessage::decode(payload) else {
+            self.media.dropped_frames = self.media.dropped_frames.saturating_add(1);
+            return;
+        };
+        match message {
+            MediaWireMessage::Chunk { frame } => {
+                match self.media.reassembler.push(&frame) {
+                    Ok(true) => {
+                        let assembled = self
+                            .media
+                            .reassembler
+                            .assembled_bytes()
+                            .map(<[u8]>::to_vec);
+                        // A completed stream is spent: the next asset needs a
+                        // fresh reassembler, and reusing this one would reject
+                        // every following chunk.
+                        self.media.reassembler =
+                            mod_adapter_core::custom_media::MediaChunkReassembler::new();
+                        let Some(bytes) = assembled else {
+                            self.media.dropped_frames =
+                                self.media.dropped_frames.saturating_add(1);
+                            return;
+                        };
+                        // The content address is the digest the reassembler
+                        // verified, recomputed here because the codec exposes
+                        // the bytes but not the hash.
+                        let digest = mod_adapter_core::mod_sync::sha256(&bytes);
+                        let lod = self
+                            .media
+                            .requested
+                            .get(&digest)
+                            .copied()
+                            .unwrap_or_default();
+                        let key =
+                            megu_client_mesh::media_canvas_cache::MediaCacheKey::new(digest, lod);
+                        if self
+                            .media
+                            .cache
+                            .insert_png_bytes(key, &bytes, false, 0)
+                            .is_err()
+                        {
+                            self.media.rejected_assets =
+                                self.media.rejected_assets.saturating_add(1);
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(_) => {
+                        self.media.dropped_frames = self.media.dropped_frames.saturating_add(1);
+                        self.media.reassembler =
+                            mod_adapter_core::custom_media::MediaChunkReassembler::new();
+                    }
+                }
+            }
+            MediaWireMessage::CanvasPlace(placement) => {
+                self.media.placed_canvases = self.media.placed_canvases.saturating_add(1);
+                self.media.canvases.insert(placement.id, placement);
+            }
+            MediaWireMessage::CanvasRemove { canvas_id } => {
+                if self.media.canvases.remove(&canvas_id).is_some() {
+                    self.media.removed_canvases = self.media.removed_canvases.saturating_add(1);
+                }
+            }
+            // Client→server messages the client must never receive. Counting
+            // them keeps a misrouted producer visible.
+            MediaWireMessage::HaveDigests { .. } | MediaWireMessage::RequestAsset { .. } => {
+                self.media.dropped_frames = self.media.dropped_frames.saturating_add(1);
+            }
+        }
+    }
+
     /// Mirror survival/session facts into the canonical HUD state every
     /// client frame; the world packet handlers own the underlying data.
     fn sync_survival_hud(&mut self) {
@@ -14739,6 +14977,11 @@ impl LiveSession {
                     self.mod_menu_frames_dropped = self.mod_menu_frames_dropped.saturating_add(1);
                 }
                 self.mod_menu_frames.push_back(payload);
+            }
+            ClientCustomChannelEvent::Unknown { channel, payload }
+                if channel.as_str() == MEDIA_CHANNEL =>
+            {
+                self.apply_media_frame(&payload);
             }
             ClientCustomChannelEvent::Unknown { channel, payload }
                 if channel.as_str() == megu_proto::mod_wire::MOD_MANIFEST_CHANNEL =>
@@ -17796,6 +18039,274 @@ fn use_kind_from_name(name: &str) -> FirstPersonUseKind {
     }
 }
 
+/// Vanilla `WorldBorder.BorderStatus`, as the 3-D wall lane tints it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorldBorderStatus {
+    /// Diameter holds: blue.
+    Stationary,
+    /// Diameter is shrinking toward its target: red.
+    Shrinking,
+    /// Diameter is growing toward its target: green.
+    Growing,
+}
+
+impl WorldBorderStatus {
+    /// `LevelRenderer.renderWorldBorder`'s wall tint for this status.
+    pub fn tint(self) -> [f32; 3] {
+        match self {
+            Self::Growing => crate::renderer::WORLD_BORDER_GROWING_RGB,
+            Self::Shrinking => crate::renderer::WORLD_BORDER_SHRINKING_RGB,
+            Self::Stationary => crate::renderer::WORLD_BORDER_STATIONARY_RGB,
+        }
+    }
+}
+
+/// `megu:media_v1` (`MMV1`) channel name — the generic custom
+/// painting/photo lane any namespace can publish on.
+pub const MEDIA_CHANNEL: &str = "megu:media_v1";
+
+// ---------------------------------------------------------------------------
+// Vanilla `OverlayTexture` (P0-7 — the entity body hurt/creeper flash)
+// ---------------------------------------------------------------------------
+
+/// Edge of vanilla's `OverlayTexture` sheet (`gqc`, `private static final int
+/// e = 16`).
+pub const VANILLA_OVERLAY_TEXTURE_SIZE: u32 = 16;
+
+/// `gqc.a` — the `u` column that carries no white tint (`NO_WHITE_U`).
+pub const VANILLA_OVERLAY_NO_WHITE_U: u8 = 0;
+
+/// `gqc.b` — the `v` row a hurt entity samples (`RED_OVERLAY_V`).
+pub const VANILLA_OVERLAY_RED_V: u8 = 3;
+
+/// `gqc.c` — the `v` row an unhurt entity samples (`WHITE_OVERLAY_V`).
+pub const VANILLA_OVERLAY_WHITE_V: u8 = 10;
+
+/// `gqc.v(boolean)`: a hurt entity reads row 3, everything else row 10.
+pub const fn vanilla_overlay_v(hurt: bool) -> u8 {
+    if hurt {
+        VANILLA_OVERLAY_RED_V
+    } else {
+        VANILLA_OVERLAY_WHITE_V
+    }
+}
+
+/// `gqc.u(float)`: `(int)(whiteOverlayProgress * 15.0f)` — truncating, so a
+/// progress of `1.0` lands on the last column and anything past it clamps.
+pub fn vanilla_overlay_u(white_overlay_progress: f32) -> u8 {
+    let scaled = if white_overlay_progress.is_finite() {
+        white_overlay_progress.clamp(0.0, 1.0) * 15.0
+    } else {
+        0.0
+    };
+    scaled as u8
+}
+
+/// `gqc.a(int, int)` — `u | (v << 16)`, the packed overlay UV the entity
+/// fragments sample with `texelFetch`.
+pub const fn vanilla_overlay_pack(u: u8, v: u8) -> u32 {
+    (u as u32) | ((v as u32) << 16)
+}
+
+/// `gqc.d` — `NO_OVERLAY` (`pack(0, 10)`), the value that leaves an entity
+/// exactly as vanilla's `entity` shader drew it.
+pub const VANILLA_OVERLAY_NONE: u32 = vanilla_overlay_pack(VANILLA_OVERLAY_NO_WHITE_U, VANILLA_OVERLAY_WHITE_V);
+
+/// Vanilla's `getOverlayCoords` tuple: `pack(u(white_overlay_progress),
+/// v(hurt))`.
+pub fn vanilla_overlay_coords(hurt: bool, white_overlay_progress: f32) -> u32 {
+    vanilla_overlay_pack(
+        vanilla_overlay_u(white_overlay_progress),
+        vanilla_overlay_v(hurt),
+    )
+}
+
+/// One texel of the generated `OverlayTexture` sheet, as the RGBA the `entity`
+/// fragment stage multiplies its own sample by.
+///
+/// Vanilla builds the sheet in `gqc`'s constructor rather than loading an
+/// image, so the formula *is* the asset: rows `0..8` are `0xB20000FF`
+/// (`A=0xB2, R=0xFF` — red at `178/255`) for every column, and rows `8..16`
+/// are `0xFFFFFF` with `A = (int)((1 - (u/15)·0.75) · 255)` — white ramping
+/// from opaque at column 0 to `63/255` at column 15, which is the creeper
+/// flash's fade. Both branches reproduce the constructor exactly.
+pub fn vanilla_overlay_texel(u: u8, v: u8) -> [f32; 4] {
+    let u = u.min(15);
+    if v < 8 {
+        // `0xB20000FF` — ABGR, so alpha 0xB2 and red 0xFF.
+        [1.0, 0.0, 0.0, 178.0 / 255.0]
+    } else {
+        let alpha = (((1.0 - (u as f32 / 15.0) * 0.75) * 255.0).clamp(0.0, 255.0)) as u8;
+        [1.0, 1.0, 1.0, f32::from(alpha) / 255.0]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Vanilla `SpawnerRenderer` (P0-2 — mob spawner miniature)
+// ---------------------------------------------------------------------------
+
+/// `SpawnerRenderer.renderEntityInSpawner`'s `float f = 0.53125F`.
+pub const VANILLA_SPAWNER_MINIATURE_SCALE: f32 = 0.53125;
+
+/// `poseStack.translate(0.5, 0.0, 0.5)` before the spin.
+pub const VANILLA_SPAWNER_MINIATURE_ANCHOR: [f32; 3] = [0.5, 0.0, 0.5];
+
+/// `poseStack.translate(0.0, 0.4, 0.0)` after the model is fitted.
+pub const VANILLA_SPAWNER_MINIATURE_LIFT: f32 = 0.4;
+
+/// `poseStack.translate(0.0, -0.2, 0.0)` after the spin.
+pub const VANILLA_SPAWNER_MINIATURE_DROP: f32 = -0.2;
+
+/// `Axis.XP.rotationDegrees(-30.0F)` — the isometric tilt every spinning
+/// spawner miniature is shown at.
+pub const VANILLA_SPAWNER_MINIATURE_TILT_DEG: f32 = -30.0;
+
+/// The `* 10.0F` the renderer applies to the lerped spin before
+/// `Axis.YP.rotationDegrees`.
+pub const VANILLA_SPAWNER_SPIN_DEGREES_PER_UNIT: f32 = 10.0;
+
+/// `SpawnerRenderer`'s fitted scale: `0.53125` unless the model is wider or
+/// taller than one block, in which case the base scale divides by the larger
+/// dimension so a tall mob still fits inside the cage.
+pub fn vanilla_spawner_miniature_scale(bb_width: f32, bb_height: f32) -> f32 {
+    let largest = bb_width.max(bb_height);
+    if largest.is_finite() && largest > 1.0 {
+        VANILLA_SPAWNER_MINIATURE_SCALE / largest
+    } else {
+        VANILLA_SPAWNER_MINIATURE_SCALE
+    }
+}
+
+/// `Axis.YP.rotationDegrees((float)Mth.lerp(partialTicks, spinO, spin) * 10F)`
+/// in degrees.
+///
+/// `Mth.lerp(double, double, double)` is `start + (end - start) * delta`, and
+/// `BaseSpawner.clientTick` advances the pair, so the miniature keeps turning
+/// between ticks instead of stepping once per tick.
+pub fn vanilla_spawner_spin_degrees(spin: f64, spin_previous: f64, partial_ticks: f32) -> f32 {
+    let delta = f64::from(partial_ticks);
+    let lerped = if spin.is_finite() && spin_previous.is_finite() && delta.is_finite() {
+        spin_previous + (spin - spin_previous) * delta
+    } else {
+        spin_previous
+    };
+    (lerped as f32) * VANILLA_SPAWNER_SPIN_DEGREES_PER_UNIT
+}
+
+/// The mob a `mob_spawner` block entity displays, from its raw NBT.
+///
+/// Vanilla owner: `BaseSpawner.getOrCreateDisplayEntity`, which builds the
+/// miniature from `SpawnData.entity` and falls back to the first
+/// `SpawnPotentials` entry. Both spellings are honoured, and a payload that
+/// names no entity yields `None` so the lane draws nothing rather than
+/// guessing a mob.
+pub fn parse_spawner_mob_id(nbt: &[u8]) -> Option<String> {
+    use megu_client::protocol::{NbtValue, WireReader};
+    if nbt.is_empty() {
+        return None;
+    }
+    let value = WireReader::new(nbt).read_nbt().ok()?;
+    let NbtValue::Compound(root) = value else {
+        return None;
+    };
+    // `SpawnData: { entity: { id: "minecraft:zombie" } }`, then the same shape
+    // nested one level deeper under `SpawnPotentials: [{ data: { entity } }]`.
+    let entity_id = |compound: &std::collections::HashMap<String, NbtValue>| -> Option<String> {
+        let NbtValue::Compound(entity) = compound.get("entity")? else {
+            return None;
+        };
+        let NbtValue::String(id) = entity.get("id")? else {
+            return None;
+        };
+        Some(id.clone())
+    };
+    if let Some(NbtValue::Compound(spawn_data)) = root.get("SpawnData") {
+        if let Some(id) = entity_id(spawn_data) {
+            return Some(id);
+        }
+    }
+    if let Some(NbtValue::List(potentials)) = root.get("SpawnPotentials") {
+        for entry in potentials {
+            let NbtValue::Compound(entry) = entry else {
+                continue;
+            };
+            let Some(NbtValue::Compound(data)) = entry.get("data") else {
+                continue;
+            };
+            if let Some(id) = entity_id(data) {
+                return Some(id);
+            }
+        }
+    }
+    // A 1.21 server may inline the entity instead of wrapping it in
+    // `SpawnData`; the display entity is then the top-level `entity`.
+    entity_id(&root)
+}
+
+/// State of the `megu:media_v1` wall-canvas lane.
+///
+/// The wire codec, the content addressing and the tiering all live in
+/// `mod_adapter_core::custom_media`; the decode, the LRU VRAM budget and the
+/// batched quad emitter live in `megu_client_mesh::media_canvas_cache`. This
+/// struct is only the session-side join of the two, so there is no second
+/// `MMV1` parser and no second texture budget.
+#[derive(Debug, Default)]
+pub struct MediaLane {
+    /// Reassembles one content-addressed asset from its `MDIA` chunks.
+    reassembler: mod_adapter_core::custom_media::MediaChunkReassembler,
+    /// Tier the client asked for per digest, so a completed asset lands in the
+    /// cache key `build_canvas_draw_batch` will look up for it.
+    requested: BTreeMap<[u8; 32], megu_client_mesh::media_canvas_cache::MediaLodTier>,
+    /// Resident wall canvases keyed by registry canvas id.
+    canvases: BTreeMap<u64, mod_adapter_core::custom_media::CanvasPlacement>,
+    /// Decoded texels, hard-budgeted by the cache itself.
+    cache: megu_client_mesh::media_canvas_cache::MediaCanvasCache,
+    /// `MDIA` frames that failed to decode, disagreed with their stream, or
+    /// arrived in the client→server direction.
+    pub dropped_frames: u64,
+    /// Assets that reassembled but failed PNG decode / budget admission.
+    pub rejected_assets: u64,
+    /// `CanvasPlace` messages accepted.
+    pub placed_canvases: u64,
+    /// `CanvasRemove` messages that matched a resident canvas.
+    pub removed_canvases: u64,
+}
+
+impl MediaLane {
+    /// Resident canvases in one dimension, for diagnostics and tests.
+    pub fn canvases_in_dimension<'a>(
+        &'a self,
+        dimension: &'a str,
+    ) -> impl Iterator<Item = &'a mod_adapter_core::custom_media::CanvasPlacement> {
+        self.canvases
+            .values()
+            .filter(move |placement| placement.dim == dimension)
+    }
+
+    /// Decoded texels, as the renderer's canvas upload reads them.
+    pub fn cache(&self) -> &megu_client_mesh::media_canvas_cache::MediaCanvasCache {
+        &self.cache
+    }
+}
+
+/// `CanvasFacing` → the shared [`Direction`] the wall-quad emitter takes.
+///
+/// `Up`/`Down` return `None`: a canvas is a *wall* painting, and the emitter
+/// counts a vertical facing as a skip rather than inventing a quad orientation
+/// vanilla has no renderer for.
+pub const fn media_canvas_direction(
+    facing: mod_adapter_core::custom_media::CanvasFacing,
+) -> Option<Direction> {
+    use mod_adapter_core::custom_media::CanvasFacing;
+    match facing {
+        CanvasFacing::North => Some(Direction::North),
+        CanvasFacing::South => Some(Direction::South),
+        CanvasFacing::East => Some(Direction::East),
+        CanvasFacing::West => Some(Direction::West),
+        CanvasFacing::Up | CanvasFacing::Down => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::survival_wiring_tests::live_flat_session;
@@ -17835,6 +18346,287 @@ mod tests {
         assert_eq!(live.experience_orb_value(-3), None);
         live.remove_entity_position(7);
         assert_eq!(live.experience_orb_value(7), None);
+    }
+
+    /// The 3-D wall lane's bounds and tint come straight from
+    /// `WorldBorderState` + the dimension type, with no second copy of the
+    /// vanilla geometry.
+    #[test]
+    fn world_border_bounds_follow_the_live_border() {
+        let mut live = live_flat_session();
+        // A fresh session carries vanilla's default 60M x 60M border.
+        let bounds = live.world_border_bounds();
+        assert_eq!(bounds.center_x, 0.0);
+        assert_eq!(bounds.center_z, 0.0);
+        assert!((bounds.half_extent - 30_000_000.0).abs() < 1.0);
+        assert_eq!(live.world_border_status(), WorldBorderStatus::Stationary);
+        assert_eq!(
+            live.world_border_status().tint(),
+            crate::renderer::WORLD_BORDER_STATIONARY_RGB
+        );
+
+        live.world.world_border.center_x = 100.5;
+        live.world.world_border.center_z = -7.25;
+        live.world.world_border.current_diameter = 64.0;
+        live.world.world_border.target_diameter = 32.0;
+        let bounds = live.world_border_bounds();
+        assert_eq!(bounds.center_x, 100.5);
+        assert_eq!(bounds.center_z, -7.25);
+        assert_eq!(bounds.half_extent, 32.0);
+        assert_eq!(live.world_border_status(), WorldBorderStatus::Shrinking);
+        assert_eq!(
+            live.world_border_status().tint(),
+            crate::renderer::WORLD_BORDER_SHRINKING_RGB
+        );
+
+        live.world.world_border.target_diameter = 128.0;
+        assert_eq!(live.world_border_status(), WorldBorderStatus::Growing);
+        assert_eq!(
+            live.world_border_status().tint(),
+            crate::renderer::WORLD_BORDER_GROWING_RGB
+        );
+
+        // The height span is the dimension type's, not a hardcoded constant.
+        assert_eq!(bounds.min_y, f64::from(live.world.dimension.min_y));
+        assert_eq!(
+            bounds.max_y,
+            f64::from(live.world.dimension.min_y + live.world.dimension.height)
+        );
+        assert!(bounds.is_drawable());
+    }
+
+    /// A placed canvas becomes a wall quad input in the session's own
+    /// dimension, with the anchor's light; a canvas whose asset never arrived
+    /// is reported as missing instead of drawn blank.
+    #[test]
+    fn media_canvases_place_and_remove_through_the_wire() {
+        use mod_adapter_core::custom_media::{
+            CanvasFacing, CanvasPlacement, MediaPos, MediaWireMessage,
+        };
+
+        let mut live = live_flat_session();
+        let digest = [7u8; 32];
+        let placement = CanvasPlacement {
+            id: 41,
+            dim: live.world.dimension.name.clone(),
+            pos: MediaPos::new(4, 70, -9),
+            facing: CanvasFacing::North,
+            width_blocks: 3,
+            height_blocks: 2,
+            media_sha256: digest,
+        };
+        let frame = MediaWireMessage::CanvasPlace(placement.clone())
+            .encode()
+            .expect("canvas placement encodes");
+        live.apply_custom(ClientCustomChannelEvent::Unknown {
+            channel: MEDIA_CHANNEL.to_string(),
+            payload: frame,
+        })
+        .expect("the media channel accepts a placement");
+        assert_eq!(live.media.placed_canvases, 1);
+        assert_eq!(
+            live.media
+                .canvases_in_dimension(&live.world.dimension.name)
+                .count(),
+            1
+        );
+
+        let inputs = live.media_canvas_inputs();
+        assert_eq!(inputs.len(), 1);
+        let input = inputs[0];
+        assert_eq!(input.canvas_id, 41);
+        assert_eq!(input.pos, [4, 70, -9]);
+        assert_eq!(input.facing, Direction::North);
+        assert_eq!((input.width_blocks, input.height_blocks), (3, 2));
+        assert_eq!(input.digest, digest);
+
+        // Nothing decoded yet: the batch draws no quad and asks for the asset
+        // at the tier the canvas's distance selects.
+        let mut batch = live.media_canvas_batch([4.0, 70.0, -9.0], 1);
+        assert!(batch.quads.is_empty());
+        assert_eq!(batch.missing_digests, vec![digest]);
+        batch.groups.clear();
+        let requests = live.media_asset_request_frames(&batch, [4.0, 70.0, -9.0]);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            MediaWireMessage::decode(&requests[0]).expect("request decodes"),
+            MediaWireMessage::RequestAsset {
+                digest,
+                lod: mod_adapter_core::custom_media::MediaLodTier::Full,
+            },
+            "a canvas at the camera wants native resolution"
+        );
+
+        // A malformed frame is counted, never silently swallowed.
+        live.apply_custom(ClientCustomChannelEvent::Unknown {
+            channel: MEDIA_CHANNEL.to_string(),
+            payload: vec![0u8; 3],
+        })
+        .expect("a malformed frame is not an error for the session");
+        assert_eq!(live.media.dropped_frames, 1);
+
+        let removal = MediaWireMessage::CanvasRemove { canvas_id: 41 }
+            .encode()
+            .expect("removal encodes");
+        live.apply_custom(ClientCustomChannelEvent::Unknown {
+            channel: MEDIA_CHANNEL.to_string(),
+            payload: removal,
+        })
+        .expect("the media channel accepts a removal");
+        assert_eq!(live.media.removed_canvases, 1);
+        assert!(live.media_canvas_inputs().is_empty());
+
+        // `Up`/`Down` is not a wall canvas: the emitter counts it as a skip.
+        live.apply_custom(ClientCustomChannelEvent::Unknown {
+            channel: MEDIA_CHANNEL.to_string(),
+            payload: MediaWireMessage::CanvasPlace(CanvasPlacement {
+                facing: CanvasFacing::Up,
+                ..placement
+            })
+            .encode()
+            .expect("ceiling placement encodes"),
+        })
+        .expect("the media channel accepts a ceiling canvas");
+        let batch = live.media_canvas_batch([4.0, 70.0, -9.0], 2);
+        assert!(batch.quads.is_empty());
+        assert_eq!(batch.skipped_canvases, 1);
+    }
+
+    /// Vanilla `OverlayTexture` is generated, not loaded: the sheet's two row
+    /// bands and the `u` ramp are the whole asset, so they are pinned here
+    /// against `gqc`'s constructor bytecode.
+    #[test]
+    fn overlay_texture_matches_the_generated_sheet() {
+        // `NO_OVERLAY = pack(0, 10)`.
+        assert_eq!(VANILLA_OVERLAY_NONE, 10 << 16);
+        assert_eq!(vanilla_overlay_coords(false, 0.0), VANILLA_OVERLAY_NONE);
+        assert_eq!(vanilla_overlay_pack(0, 10), VANILLA_OVERLAY_NONE);
+        // A hurt entity reads row 3, everything else row 10.
+        assert_eq!(vanilla_overlay_v(true), 3);
+        assert_eq!(vanilla_overlay_v(false), 10);
+        assert_eq!(vanilla_overlay_coords(true, 0.0), 3 << 16);
+        // `u(float)` truncates, so 0.5 * 15 = 7.5 lands on 7.
+        assert_eq!(vanilla_overlay_u(0.0), 0);
+        assert_eq!(vanilla_overlay_u(0.5), 7);
+        assert_eq!(vanilla_overlay_u(1.0), 15);
+        assert_eq!(vanilla_overlay_u(f32::NAN), 0);
+        assert_eq!(vanilla_overlay_u(3.0), 15, "clamped, not wrapped");
+        // Rows 0..8 are 0xB20000FF: red at 178/255.
+        let red = vanilla_overlay_texel(0, VANILLA_OVERLAY_RED_V);
+        assert_eq!(red, [1.0, 0.0, 0.0, 178.0 / 255.0]);
+        assert_eq!(vanilla_overlay_texel(15, 3), red, "constant across u");
+        // Rows 8..16 are white ramping 255/255 -> 63/255 across the columns.
+        let opaque = vanilla_overlay_texel(0, VANILLA_OVERLAY_WHITE_V);
+        assert_eq!(opaque[..3], [1.0, 1.0, 1.0]);
+        assert_eq!(opaque[3], 1.0);
+        let faded = vanilla_overlay_texel(15, VANILLA_OVERLAY_WHITE_V);
+        assert_eq!(faded[3], 63.0 / 255.0, "63 is the creeper flash's floor");
+        // Monotone fade: a creeper flash never brightens as it progresses.
+        let mut previous = 2.0f32;
+        for u in 0..16u8 {
+            let alpha = vanilla_overlay_texel(u, VANILLA_OVERLAY_WHITE_V)[3];
+            assert!(alpha <= previous, "the flash rose at column {u}");
+            previous = alpha;
+        }
+        // The sheet is 16x16 and the packed word addresses it directly.
+        assert_eq!(VANILLA_OVERLAY_TEXTURE_SIZE, 16);
+        assert_eq!(VANILLA_OVERLAY_NO_WHITE_U, 0);
+        assert_eq!(VANILLA_OVERLAY_WHITE_V, 10);
+    }
+
+    /// `SpawnerRenderer.renderEntityInSpawner`, pinned against `ghp`'s
+    /// bytecode: the fitted scale, the interpolated spin, and the two
+    /// translations that put the miniature over the cage floor.
+    #[test]
+    fn spawner_miniature_matches_render_entity_in_spawner() {
+        assert_eq!(VANILLA_SPAWNER_MINIATURE_SCALE, 0.53125);
+        assert_eq!(VANILLA_SPAWNER_MINIATURE_ANCHOR, [0.5, 0.0, 0.5]);
+        assert_eq!(VANILLA_SPAWNER_MINIATURE_LIFT, 0.4);
+        assert_eq!(VANILLA_SPAWNER_MINIATURE_DROP, -0.2);
+        assert_eq!(VANILLA_SPAWNER_MINIATURE_TILT_DEG, -30.0);
+        // A model inside one block keeps the base scale...
+        assert_eq!(vanilla_spawner_miniature_scale(0.6, 0.6), 0.53125);
+        assert_eq!(vanilla_spawner_miniature_scale(0.9, 1.0), 0.53125);
+        // ...and a taller one divides by its larger dimension.
+        let tall = vanilla_spawner_miniature_scale(0.6, 2.0);
+        assert!((tall - 0.53125 / 2.0).abs() < 1e-6, "{tall}");
+        assert_eq!(vanilla_spawner_miniature_scale(f32::NAN, 0.5), 0.53125);
+        // `Mth.lerp(partial, spinO, spin) * 10`.
+        assert_eq!(vanilla_spawner_spin_degrees(10.0, 0.0, 0.5), 50.0);
+        assert_eq!(vanilla_spawner_spin_degrees(10.0, 0.0, 0.0), 0.0);
+        assert_eq!(vanilla_spawner_spin_degrees(10.0, 0.0, 1.0), 100.0);
+        assert_eq!(vanilla_spawner_spin_degrees(f64::NAN, 4.0, 1.0), 40.0);
+    }
+
+    /// The display mob comes out of the block entity's own NBT, in both the
+    /// `SpawnData` and `SpawnPotentials` spellings, and a payload that names
+    /// no entity yields `None` rather than a guessed mob.
+    #[test]
+    fn spawner_mob_id_decodes_from_nbt() {
+        // NBT writers for the three shapes the parser resolves.
+        fn name_bytes(name: &str) -> Vec<u8> {
+            let mut out = (name.len() as u16).to_be_bytes().to_vec();
+            out.extend_from_slice(name.as_bytes());
+            out
+        }
+        fn compound_payload(entries: &[Vec<u8>]) -> Vec<u8> {
+            let mut out = Vec::new();
+            for entry in entries {
+                out.extend_from_slice(entry);
+            }
+            out.push(0x00);
+            out
+        }
+        fn named_compound(name: &str, entries: &[Vec<u8>]) -> Vec<u8> {
+            let mut out = vec![0x0a];
+            out.extend_from_slice(&name_bytes(name));
+            out.extend_from_slice(&compound_payload(entries));
+            out
+        }
+        fn string_tag(name: &str, value: &str) -> Vec<u8> {
+            let mut out = vec![0x08];
+            out.extend_from_slice(&name_bytes(name));
+            out.extend_from_slice(&(value.len() as u16).to_be_bytes());
+            out.extend_from_slice(value.as_bytes());
+            out
+        }
+        fn entity_compound(id: &str) -> Vec<u8> {
+            named_compound("entity", &[string_tag("id", id)])
+        }
+        fn root(entries: &[Vec<u8>]) -> Vec<u8> {
+            named_compound("", entries)
+        }
+
+        // `{ SpawnData: { entity: { id: "minecraft:zombie" } } }`.
+        let spawn_data = root(&[named_compound("SpawnData", &[entity_compound("minecraft:zombie")])]);
+        assert_eq!(
+            parse_spawner_mob_id(&spawn_data).as_deref(),
+            Some("minecraft:zombie")
+        );
+
+        // `SpawnPotentials: [{ data: { entity: { id: "minecraft:blaze" } } }]`.
+        let entry = compound_payload(&[named_compound("data", &[entity_compound("minecraft:blaze")])]);
+        let mut list = vec![0x09];
+        list.extend_from_slice(&name_bytes("SpawnPotentials"));
+        list.push(0x0a);
+        list.extend_from_slice(&1i32.to_be_bytes());
+        list.extend_from_slice(&entry);
+        assert_eq!(
+            parse_spawner_mob_id(&root(&[list])).as_deref(),
+            Some("minecraft:blaze")
+        );
+
+        // Nothing to show: an empty payload, a bare compound, and a payload
+        // whose `entity` carries no `id`.
+        assert_eq!(parse_spawner_mob_id(&[]), None);
+        assert_eq!(parse_spawner_mob_id(&root(&[])), None);
+        assert_eq!(
+            parse_spawner_mob_id(&root(&[named_compound(
+                "SpawnData",
+                &[named_compound("entity", &[])]
+            )])),
+            None
+        );
     }
 
     /// A world with no entities resolves no plates, and the collector never

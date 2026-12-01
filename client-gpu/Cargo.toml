@@ -38,6 +38,11 @@ megu_core = { package = "megu-core", path = "../core" }
 megu_kernel = { package = "megu-kernel", path = "../client-kernel" }
 megu_proto = { package = "megu-proto", path = "../proto" }
 megu_ui = { package = "megu-client-ui", path = "../client-ui" }
+# `megu:media_v1` (`MMV1`) codec + canvas registry: the client decodes the
+# generic custom painting/photo wire here instead of re-implementing it. The
+# crate is `megu-core` + `mod-offload` only (the wasm runtime is a
+# dev-dependency), so this adds no engine and no cycle.
+mod_adapter_core = { package = "mod-adapter-core", path = "../mod-adapter-core" }
 bytemuck = { version = "1.25", features = ["derive"] }
 pollster = "0.4"
 # Vanilla client-JAR bootstrap: Mojang manifest fetch + SHA-1-verified

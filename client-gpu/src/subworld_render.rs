@@ -3378,8 +3378,10 @@ struct LitFragment {
 // vertices carry raw `(block, sky)` nibbles in the `packed_albedo` flags
 // byte and shade through the light map (shaped terrain), `0` = the byte
 // stays material flags and the environment/sun model shades as before.
+// `2` is the auxiliary entity lane and `3` the translucent BER lane below.
+// Each predicate states its own upper bound, so `3` never also reads as `1`.
 fn vertex_light_mode() -> bool {
-    return draw.params.z >= 0.5;
+    return draw.params.z >= 0.5 && draw.params.z < 2.5;
 }
 
 // `params.z = 2` is vanilla's entity auxiliary lane (`renderFlame` and the
@@ -3390,7 +3392,18 @@ fn vertex_light_mode() -> bool {
 // the shaped-terrain lane (which spends the whole byte on light, so no
 // room for the texture bit) can express both at once.
 fn auxiliary_light_mode() -> bool {
-    return draw.params.z >= 1.5;
+    return draw.params.z >= 1.5 && draw.params.z < 2.5;
+}
+
+// `params.z = 3` is the translucent BER lane — vanilla's `beaconBeam`,
+// `endPortal` and `endGateway` render types. The `packed_albedo` flags byte
+// is then vanilla's `FastColor.ARGB32` **alpha** byte instead of material
+// flags (`lit_vs`), the surface is unlit because `rendertype_beacon_beam`
+// samples neither the light map nor the dynamic lights, and the draw runs on
+// the `lit_alpha` pipeline (no depth write, `translucent_transparency`
+// blend) — `RenderType.beaconBeam`'s `COLOR_WRITE` shard set.
+fn translucent_ber_mode() -> bool {
+    return draw.params.z >= 2.5;
 }
 
 // Bit 0 of the packed_albedo flags byte — MAT_FLAG_CLOUD on the CPU
@@ -3625,6 +3638,10 @@ fn lit_vs(in: LitVertex) -> LitFragment {
     let packed = (in.packed_albedo >> 24u) & 0xffu;
     let vertex_light = vertex_light_mode();
     let material = select(packed, 0u, vertex_light);
+    // Translucent BER: the same byte is vanilla's ARGB32 alpha byte, so it
+    // reaches the fragment stage as the output alpha and the cutout/foliage
+    // material bits are off (a beam or portal surface takes neither branch).
+    let translucent_ber = translucent_ber_mode();
     return lit_emit(
         draw.mvp * vec4<f32>(in.position, 1.0),
         world,
@@ -3633,12 +3650,20 @@ fn lit_vs(in: LitVertex) -> LitFragment {
         0.0,
         in.uv,
         in.atlas_index,
-        1.0,
-        select(material, MAT_FLAG_ENTITY_TEXTURE_BIT, auxiliary_light_mode()),
-        select(vec2<f32>(0.0), packed_world_light_uv(packed), vertex_light),
+        select(1.0, f32(packed) / 255.0, translucent_ber),
+        select(
+            select(material, MAT_FLAG_ENTITY_TEXTURE_BIT, auxiliary_light_mode()),
+            0u,
+            translucent_ber,
+        ),
+        select(
+            select(vec2<f32>(0.0), packed_world_light_uv(packed), vertex_light),
+            vec2<f32>(0.0),
+            translucent_ber,
+        ),
         // `packed` spends bits 0..3 on sky light in the vertex-light lane;
         // env-model draws have no per-vertex light and read as fully open.
-        select(15.0, f32(packed & 0xfu), vertex_light),
+        select(select(15.0, f32(packed & 0xfu), vertex_light), 15.0, translucent_ber),
     );
 }
 
@@ -3810,7 +3835,16 @@ fn hemisphere_sky_bounce(normal: vec3<f32>, sky_light: f32, sun_elevation: f32) 
 fn lit_fs(in: LitFragment) -> @location(0) vec4<f32> {
     let n = normalize(in.normal);
     var texel = vec4<f32>(atlas_sample(in.atlas_index, in.uv), 1.0);
-    if (in.mat_flags & MAT_FLAG_ENTITY_TEXTURE_BIT) != 0u {
+    if translucent_ber_mode() {
+        // The flags byte is the alpha byte in this lane, so the sheet read is
+        // unconditional: the producer already mapped this quad's UVs into its
+        // atlas window (`vanilla_ber_appearance_uv`), and the beam/portal
+        // sheets keep vanilla's 0.1 cutout.
+        texel = textureSample(atlas_tex, atlas_sampler, in.uv);
+        if texel.a < 0.1 {
+            discard;
+        }
+    } else if (in.mat_flags & MAT_FLAG_ENTITY_TEXTURE_BIT) != 0u {
         texel = textureSample(atlas_tex, atlas_sampler, in.uv);
         // Entity/BER geometry and the shaped cutout splice are vanilla
         // `cutout`/`entity_cutout`, where every block keeps the 0.1 alpha
@@ -3828,8 +3862,16 @@ fn lit_fs(in: LitFragment) -> @location(0) vec4<f32> {
         }
     }
     let surface = in.albedo * texel.rgb;
+    // Vanilla `rendertype_beacon_beam` / `rendertype_end_portal` are unlit:
+    // the translucent BER surface is `vertexColor * texture *
+    // ColorModulator`, with no light map, no ambient+sun model and no
+    // dynamic lights. `RenderType.beaconBeam` reaches the frame with its own
+    // vertex alpha (32 for the glow planes), which `lit_vs` carried here.
+    let unlit = translucent_ber_mode();
     var light: vec3<f32>;
-    if vertex_light_mode() {
+    if unlit {
+        light = vec3<f32>(1.0);
+    } else if vertex_light_mode() {
         // Vanilla terrain: the 16x16 light map is the whole light-level
         // response, so sky darkness, gamma and the dimension ambient floor
         // all reach the surface without a CPU re-mesh. The lookup happens
@@ -3858,7 +3900,11 @@ fn lit_fs(in: LitFragment) -> @location(0) vec4<f32> {
     var color = surface * light;
     // Lit vertices stay absolute (`draw.model` carries world-space
     // translations), so rebase to the shared camera-relative light walk.
-    color += accumulate_dyn_lights(in.world - frame.camera_pos, n, surface);
+    // The unlit translucent BER lane takes no dynamic light, exactly like
+    // the two vanilla shaders it mirrors.
+    if !unlit {
+        color += accumulate_dyn_lights(in.world - frame.camera_pos, n, surface);
+    }
     // Enhanced natural optics — the same sky-tier gate `grade` reads, so
     // tier 0 leaves `color` exactly as the vanilla receive computed it.
     if (env.tone.x >= 1.0) {

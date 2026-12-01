@@ -38,7 +38,9 @@ use megu_client_mesh::compact_vertex::{
     COMPACT_VERTEX_MAX_TINT, COMPACT_VERTEX_MAX_Y_FIXED, COMPACT_VERTEX_WGSL_UNPACK,
 };
 use megu_client_mesh::ffi::PackedVertex;
-use megu_client_mesh::vanilla_plus_3d::{ExtrudedMesh, ExtrudedQuad};
+use megu_client_mesh::vanilla_plus_3d::{
+    quad_alpha_byte, ExtrudedMesh, ExtrudedQuad, QUAD_ALPHA_LANE_MASK,
+};
 use megu_client_mesh::vanilla_plus_nature::{
     evaluate_weather_cloud_conditions, WeatherForecastState,
 };
@@ -460,6 +462,16 @@ pub fn request_gpu_device(
     }))
     .map_err(|e| RendererError::Device(e.to_string()))?;
 
+    // Uncaptured-error sink, installed before the first resource exists: a
+    // validation error raised while building the frame's pipelines then names
+    // itself in the log instead of panicking on wgpu's callback thread or
+    // silently poisoning every later frame. Device loss travels on its own
+    // callback in wgpu, so it gets its own lane beside it.
+    device.on_uncaptured_error(Arc::new(|error: wgpu::Error| record_gpu_error(&error)));
+    device.set_device_lost_callback(|reason, message| {
+        record_gpu_device_lost(reason, &message);
+    });
+
     // Disk-backed pipeline cache: only when the adapter granted
     // `Features::PIPELINE_CACHE`. The store keys entries on the full
     // `(vendor, device, backend, driver, shader-source hash, version)`
@@ -657,6 +669,241 @@ mod gpu_require_tests {
     #[should_panic(expected = "MEGU_REQUIRE_GPU must be 0 or 1")]
     fn an_undocumented_spelling_is_a_configuration_error() {
         parse_require_gpu(Some("yes"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GPU error telemetry (`on_uncaptured_error` + device-lost sink)
+// ---------------------------------------------------------------------------
+
+/// Coarse class of one [`wgpu::Error`] — the three arms `wgpu` itself
+/// distinguishes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GpuErrorClass {
+    /// A bug in code or data handed to `wgpu`: the submission that raised it
+    /// is invalid, and every frame after it re-submits the poisoned resource.
+    Validation,
+    /// Allocation failure.
+    OutOfMemory,
+    /// Backend/driver failure the API does not classify further.
+    Internal,
+}
+
+impl GpuErrorClass {
+    /// Every class, in counter order.
+    pub const ALL: [Self; 3] = [Self::Validation, Self::OutOfMemory, Self::Internal];
+
+    /// Lowercase tag used in the log line.
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::Validation => "validation",
+            Self::OutOfMemory => "out-of-memory",
+            Self::Internal => "internal",
+        }
+    }
+}
+
+/// Classify one uncaptured [`wgpu::Error`].
+pub fn gpu_error_class(error: &wgpu::Error) -> GpuErrorClass {
+    match error {
+        wgpu::Error::Validation { .. } => GpuErrorClass::Validation,
+        wgpu::Error::OutOfMemory { .. } => GpuErrorClass::OutOfMemory,
+        wgpu::Error::Internal { .. } => GpuErrorClass::Internal,
+    }
+}
+
+/// One human-readable line per uncaptured GPU error.
+///
+/// `wgpu::Error`'s own `Display` prints only the description (and
+/// `"Out of Memory"` with no detail), so the class tag is prepended here:
+/// a log line then says *which* failure killed the frame without the reader
+/// having to know the enum's shape.
+pub fn describe_gpu_error(error: &wgpu::Error) -> String {
+    format!("{}: {error}", gpu_error_class(error).tag())
+}
+
+/// Cumulative GPU error counters for the process.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GpuErrorCounts {
+    pub validation: u64,
+    pub out_of_memory: u64,
+    pub internal: u64,
+    /// Device-lost callbacks (a lost device is *not* an `wgpu::Error`, so it
+    /// has its own lane).
+    pub device_lost: u64,
+}
+
+impl GpuErrorCounts {
+    /// Total uncaptured errors, device loss excluded.
+    pub const fn errors(self) -> u64 {
+        self.validation + self.out_of_memory + self.internal
+    }
+
+    /// Whether nothing has gone wrong yet.
+    pub const fn is_clean(self) -> bool {
+        self.errors() == 0 && self.device_lost == 0
+    }
+
+    /// Count for one class.
+    pub const fn of(self, class: GpuErrorClass) -> u64 {
+        match class {
+            GpuErrorClass::Validation => self.validation,
+            GpuErrorClass::OutOfMemory => self.out_of_memory,
+            GpuErrorClass::Internal => self.internal,
+        }
+    }
+}
+
+/// Process-wide uncaptured-error counters. `wgpu`'s sink is a plain callback
+/// with no return channel, so the counters live beside it as the observable
+/// half: a test or an F3 overlay can read them without a logging harness.
+struct GpuErrorCounters {
+    validation: std::sync::atomic::AtomicU64,
+    out_of_memory: std::sync::atomic::AtomicU64,
+    internal: std::sync::atomic::AtomicU64,
+    device_lost: std::sync::atomic::AtomicU64,
+}
+
+static GPU_ERROR_COUNTERS: GpuErrorCounters = GpuErrorCounters {
+    validation: std::sync::atomic::AtomicU64::new(0),
+    out_of_memory: std::sync::atomic::AtomicU64::new(0),
+    internal: std::sync::atomic::AtomicU64::new(0),
+    device_lost: std::sync::atomic::AtomicU64::new(0),
+};
+
+/// Snapshot of [`GPU_ERROR_COUNTERS`].
+pub fn gpu_error_counts() -> GpuErrorCounts {
+    use std::sync::atomic::Ordering::Relaxed;
+    GpuErrorCounts {
+        validation: GPU_ERROR_COUNTERS.validation.load(Relaxed),
+        out_of_memory: GPU_ERROR_COUNTERS.out_of_memory.load(Relaxed),
+        internal: GPU_ERROR_COUNTERS.internal.load(Relaxed),
+        device_lost: GPU_ERROR_COUNTERS.device_lost.load(Relaxed),
+    }
+}
+
+/// Count and log one uncaptured GPU error. This is the body of the
+/// [`wgpu::Device::on_uncaptured_error`] sink registered in
+/// [`request_gpu_device`]; it is a plain function so the classification and
+/// the counters are provable without a GPU.
+pub fn record_gpu_error(error: &wgpu::Error) {
+    use std::sync::atomic::Ordering::Relaxed;
+    match gpu_error_class(error) {
+        GpuErrorClass::Validation => {
+            GPU_ERROR_COUNTERS.validation.fetch_add(1, Relaxed);
+        }
+        GpuErrorClass::OutOfMemory => {
+            GPU_ERROR_COUNTERS.out_of_memory.fetch_add(1, Relaxed);
+        }
+        GpuErrorClass::Internal => {
+            GPU_ERROR_COUNTERS.internal.fetch_add(1, Relaxed);
+        }
+    }
+    eprintln!(
+        "{}: uncaptured GPU {} error — this frame's submission was invalid; \
+         subsequent frames keep the poisoned resource until it is rebuilt",
+        crate::CLIENT_GPU_NAME,
+        describe_gpu_error(error)
+    );
+}
+
+/// Count and log one device-lost notification.
+///
+/// `DeviceLostReason::Destroyed` is the ordinary teardown path (window close
+/// or `Device::destroy`), so it is counted but not reported as a fault; every
+/// other reason means the driver dropped the device mid-session and the
+/// following frames cannot render.
+pub fn record_gpu_device_lost(reason: wgpu::DeviceLostReason, message: &str) {
+    use std::sync::atomic::Ordering::Relaxed;
+    GPU_ERROR_COUNTERS.device_lost.fetch_add(1, Relaxed);
+    if reason != wgpu::DeviceLostReason::Destroyed {
+        eprintln!(
+            "{}: GPU device lost ({reason:?}) — {} ; the session must rebuild \
+             its pipelines and buffers",
+            crate::CLIENT_GPU_NAME,
+            if message.is_empty() {
+                "no driver message"
+            } else {
+                message
+            }
+        );
+    }
+}
+
+#[cfg(test)]
+mod gpu_error_telemetry_tests {
+    use super::{
+        describe_gpu_error, gpu_error_class, gpu_error_counts, record_gpu_device_lost,
+        record_gpu_error, GpuErrorClass, GpuErrorCounts,
+    };
+
+    fn validation(description: &str) -> wgpu::Error {
+        wgpu::Error::Validation {
+            source: Box::new(std::fmt::Error),
+            description: description.to_owned(),
+        }
+    }
+
+    /// The class tag is what an operator reads in the log, so each `wgpu` arm
+    /// has to map to a distinct one and survive a round trip through the
+    /// counters.
+    #[test]
+    fn uncaptured_errors_are_classified_and_counted() {
+        let oom = wgpu::Error::OutOfMemory {
+            source: Box::new(std::fmt::Error),
+        };
+        let internal = wgpu::Error::Internal {
+            source: Box::new(std::fmt::Error),
+            description: "driver reset".to_owned(),
+        };
+        assert_eq!(gpu_error_class(&validation("x")), GpuErrorClass::Validation);
+        assert_eq!(gpu_error_class(&oom), GpuErrorClass::OutOfMemory);
+        assert_eq!(gpu_error_class(&internal), GpuErrorClass::Internal);
+        assert_eq!(GpuErrorClass::ALL.map(GpuErrorClass::tag).len(), 3);
+
+        let before = gpu_error_counts();
+        record_gpu_error(&validation("buffer is destroyed"));
+        record_gpu_error(&oom);
+        record_gpu_error(&internal);
+        let after = gpu_error_counts();
+        assert_eq!(after.validation, before.validation + 1);
+        assert_eq!(after.out_of_memory, before.out_of_memory + 1);
+        assert_eq!(after.internal, before.internal + 1);
+        assert!(after.errors() >= before.errors() + 3);
+        // The line names the class *and* keeps wgpu's own description: a
+        // validation failure has to say which resource it rejected.
+        let line = describe_gpu_error(&validation("buffer is destroyed"));
+        assert_eq!(line, "validation: buffer is destroyed");
+        assert_eq!(describe_gpu_error(&oom), "out-of-memory: Out of Memory");
+    }
+
+    /// A destroyed device is ordinary teardown; any other reason is a fault.
+    /// Both forms are counted so the counter cannot hide a lost session.
+    #[test]
+    fn device_loss_has_its_own_counter() {
+        let before = gpu_error_counts().device_lost;
+        record_gpu_device_lost(wgpu::DeviceLostReason::Destroyed, "");
+        record_gpu_device_lost(wgpu::DeviceLostReason::Unknown, "driver reset");
+        assert_eq!(gpu_error_counts().device_lost, before + 2);
+    }
+
+    /// `is_clean`/`of` are the F3-overlay read of the same counters.
+    #[test]
+    fn counts_report_per_class_and_cleanliness() {
+        let clean = GpuErrorCounts::default();
+        assert!(clean.is_clean());
+        assert_eq!(clean.errors(), 0);
+        let dirty = GpuErrorCounts {
+            validation: 2,
+            out_of_memory: 1,
+            internal: 0,
+            device_lost: 1,
+        };
+        assert!(!dirty.is_clean());
+        assert_eq!(dirty.errors(), 3);
+        assert_eq!(dirty.of(GpuErrorClass::Validation), 2);
+        assert_eq!(dirty.of(GpuErrorClass::OutOfMemory), 1);
+        assert_eq!(dirty.of(GpuErrorClass::Internal), 0);
     }
 }
 
@@ -4338,6 +4585,23 @@ fn push_aux_lit_draw(draws: &mut Vec<CompositeDrawUniforms>, view_proj: &Mat4) -
     offset
 }
 
+/// Append the per-draw uniform for the translucent BER lane
+/// (`params.z = 3` in the lit WGSL).
+///
+/// In that mode each vertex's `packed_albedo` flags byte is vanilla's
+/// `FastColor.ARGB32` **alpha** byte rather than material flags, and the
+/// fragment stage is unlit — `RenderType.beaconBeam` samples neither the light
+/// map nor the dynamic lights. The draw itself runs on the `lit_alpha`
+/// pipeline (no depth write, `translucent_transparency` blend), which is
+/// `beaconBeam`'s `COLOR_WRITE` shard set.
+fn push_translucent_ber_draw(draws: &mut Vec<CompositeDrawUniforms>, view_proj: &Mat4) -> u32 {
+    let offset = push_lit_draw(draws, view_proj, COMPOSITE_IDENTITY, 1.0, 1.0, 0, 0.0, false);
+    if let Some(draw) = draws.last_mut() {
+        draw.params[2] = 3.0;
+    }
+    offset
+}
+
 fn ui_quad_wgsl(target_format: wgpu::TextureFormat) -> String {
     // Vertex colors and color textures are authored in sRGB. Blend in
     // linear space on sRGB attachments, which encode the result on write.
@@ -4542,6 +4806,22 @@ pub struct GpuRenderer {
     /// 3D live-map staging: CPU quad soup + per-batch model/texture
     /// waiting for the next composed or viewmodel pass to drain them.
     pending_map_stages: Vec<LiveMapStage>,
+    /// World-border walls staged by [`Self::set_world_border`]: one extra
+    /// batch on the textured world-quad lane, drained by the same call that
+    /// drains the live maps.
+    world_border_stage: Option<LiveMapStage>,
+    /// Wall quads the last `set_world_border` staged, for diagnostics/tests.
+    world_border_staged_quads: usize,
+    /// `misc/forcefield.png` view — the world-border wall sheet. `None` until
+    /// the vanilla asset pack uploads, which keeps the lane empty instead of
+    /// drawing an untextured sheet.
+    forcefield_view: Option<wgpu::TextureView>,
+    /// `megu:media_v1` wall canvases staged by [`Self::set_media_canvases`]:
+    /// one textured world-quad batch per resident texture key, drained by the
+    /// same call that drains the live maps.
+    pending_canvas_stages: Vec<LiveMapStage>,
+    /// Uploaded canvas textures, keyed by content address and tier.
+    canvas_stage_textures: Vec<CanvasStageTexture>,
     /// Composed map textures uploaded by [`Self::stage_live_maps`],
     /// cached by `Arc<HudMap>` identity like `held_map_texture`.
     map_stage_textures: Vec<MapStageTexture>,
@@ -4999,6 +5279,10 @@ pub struct GpuRenderer {
     debug_line_vertices: Vec<DebugLineVertex>,
     entity_ber: Option<DynamicGeometryRing>,
     entity_ber_scratch: EntityBerGeometry,
+    /// Translucent BER bucket (`beaconBeam` glow planes, end-portal and
+    /// end-gateway surfaces): own ring because it draws on the `lit_alpha`
+    /// pipeline with no depth write, after the opaque entity/BER stream.
+    entity_ber_translucent: Option<DynamicGeometryRing>,
     /// Vanilla's entity auxiliary quads — the burning-body flame billboards
     /// `EntityRenderDispatcher.renderFlame` emits — sample the **blocks**
     /// atlas (`Sheets.cutoutBlockSheet`), so they cannot ride `entity_ber`'s
@@ -7169,6 +7453,8 @@ struct MapStageGpu {
     uniform_bg: wgpu::BindGroup,
     tex_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    /// `Repeat`-addressed twin of `sampler`, for stages whose sheet tiles.
+    tile_sampler: wgpu::Sampler,
     vertices: wgpu::Buffer,
     vertex_capacity: usize,
     /// Negotiated driver pipeline cache — cloned handle so lazily built
@@ -7236,6 +7522,11 @@ impl MapStageGpu {
             }],
         });
         let sampler = device.create_sampler(&linear_color_sampler(wgpu::AddressMode::ClampToEdge));
+        // Tiling counterpart, used by stages whose sheet repeats past 0..1 —
+        // the world-border forcefield's diagonal stripes scroll across a wall
+        // many screens wide, so `ClampToEdge` would smear the last texel row
+        // instead of continuing the pattern.
+        let tile_sampler = device.create_sampler(&linear_color_sampler(wgpu::AddressMode::Repeat));
         let vertices = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("map-stage-vertices"),
             size: 4096,
@@ -7250,6 +7541,7 @@ impl MapStageGpu {
             uniform_bg,
             tex_layout,
             sampler,
+            tile_sampler,
             vertices,
             vertex_capacity: 4096 / std::mem::size_of::<MapStageVertex>(),
             pipeline_cache: pipeline_cache.cloned(),
@@ -7391,7 +7683,11 @@ impl MapStageGpu {
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                        resource: wgpu::BindingResource::Sampler(if stage.tile {
+                            &self.tile_sampler
+                        } else {
+                            &self.sampler
+                        }),
                     },
                 ],
             });
@@ -7415,6 +7711,426 @@ struct LiveMapStage {
     /// `true` drains inside `encode_viewmodels` against the dedicated
     /// viewmodel depth; `false` drains in the composed world pass.
     viewmodel_space: bool,
+    /// `true` samples through the `Repeat`-addressed sampler, so the sheet
+    /// tiles past `0..1` instead of clamping (world-border forcefield walls).
+    tile: bool,
+}
+
+// ---------------------------------------------------------------------------
+// World-border walls (`LevelRenderer.renderWorldBorder`)
+// ---------------------------------------------------------------------------
+
+/// Vanilla `WorldBorder` bounds resolved for the wall lane: a square centred on
+/// `(center_x, center_z)` with a *half* extent, spanning the dimension's build
+/// height.
+///
+/// The fields stay `f64` because vanilla's `WorldBorder` does: a 60M-block
+/// border is `3.0e7`, where an `f32` step is already two blocks, so the
+/// subtraction `center - half` that produces the wall plane has to happen in
+/// double precision and only the camera-relative corner offsets are narrowed to
+/// `f32` for the vertex stream.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WorldBorderBounds {
+    pub center_x: f64,
+    pub center_z: f64,
+    /// Vanilla `WorldBorder.getSize() / 2`.
+    pub half_extent: f64,
+    pub min_y: f64,
+    pub max_y: f64,
+}
+
+impl WorldBorderBounds {
+    /// `WorldBorder.getMinX()`.
+    pub fn min_x(&self) -> f64 {
+        self.center_x - self.half_extent
+    }
+
+    /// `WorldBorder.getMaxX()`.
+    pub fn max_x(&self) -> f64 {
+        self.center_x + self.half_extent
+    }
+
+    /// `WorldBorder.getMinZ()`.
+    pub fn min_z(&self) -> f64 {
+        self.center_z - self.half_extent
+    }
+
+    /// `WorldBorder.getMaxZ()`.
+    pub fn max_z(&self) -> f64 {
+        self.center_z + self.half_extent
+    }
+
+    /// `true` when the bounds are drawable at all: finite, a non-zero extent
+    /// and a positive height. A degenerate border draws nothing rather than a
+    /// zero-area sheet.
+    pub fn is_drawable(&self) -> bool {
+        [
+            self.center_x,
+            self.center_z,
+            self.half_extent,
+            self.min_y,
+            self.max_y,
+        ]
+        .iter()
+        .all(|value| value.is_finite())
+            && self.half_extent > 0.0
+            && self.max_y > self.min_y
+    }
+}
+
+/// One texture-tiled world-border wall quad.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WorldBorderQuad {
+    /// Corners **relative to the camera** (vanilla renders the border
+    /// camera-relative too; `set_world_border` puts the eye transform back into
+    /// the draw's model matrix), ordered counter-clockwise seen from inside the
+    /// border. The lane does not cull, so the walls read from either side.
+    pub corners: [[f32; 3]; 4],
+    pub uvs: [[f32; 2]; 4],
+    /// Vanilla's per-status tint with the distance fade folded into alpha.
+    pub color: [f32; 4],
+    /// Perpendicular camera distance to this wall's plane, in blocks.
+    pub distance: f32,
+}
+
+/// `LevelRenderer.renderWorldBorder` tints the wall by
+/// `WorldBorder.getStatus()`: green while growing, red while shrinking and blue
+/// while stationary.
+pub const WORLD_BORDER_GROWING_RGB: [f32; 3] = [0.0, 1.0, 0.0];
+pub const WORLD_BORDER_SHRINKING_RGB: [f32; 3] = [1.0, 0.0, 0.0];
+pub const WORLD_BORDER_STATIONARY_RGB: [f32; 3] = [0.0, 0.0, 1.0];
+
+/// Period of the forcefield scroll, in milliseconds — vanilla advances the
+/// texture offset from `Util.getMillis() % 3000`.
+///
+/// VERIFY-AGAINST-JAR: this lane did not re-read `gex.renderWorldBorder`; the
+/// period, the fade exponent and the per-status colours below are the audit's
+/// claims (`/data/tmp/lanes/lane-gfx-b-report.md` §4) plus the findings list,
+/// and each is a single named constant so a jar re-read moves one line.
+pub const VANILLA_BORDER_SCROLL_PERIOD_MS: u64 = 3000;
+
+/// Texture scroll offset for one frame, in block (= tile) units.
+pub fn forcefield_scroll(now_ms: u64) -> f32 {
+    ((now_ms % VANILLA_BORDER_SCROLL_PERIOD_MS) as f32) / (VANILLA_BORDER_SCROLL_PERIOD_MS as f32)
+}
+
+/// Block span the wall's horizontal UV wraps over. The forcefield sheet tiles
+/// once per block, so any whole number of blocks is visually identical to the
+/// unwrapped coordinate while keeping the UV inside `f32` precision.
+pub const WORLD_BORDER_UV_WRAP_BLOCKS: f32 = 64.0;
+
+/// Distance fade: `clamp(1 - (d / margin)^4, 0, 1)`.
+///
+/// Vanilla fades the wall with the fourth power of the distance to the
+/// render-distance margin, so it is fully opaque at the plane and reaches `0`
+/// exactly at the margin — the same point the cull test drops it, which is why
+/// a wall can never pop out while still visible.
+pub fn world_border_wall_alpha(distance: f32, margin_blocks: f32) -> f32 {
+    if !distance.is_finite() || !margin_blocks.is_finite() || margin_blocks <= 0.0 {
+        return 0.0;
+    }
+    let ratio = (distance / margin_blocks).clamp(0.0, 1.0);
+    (1.0 - ratio.powi(4)).clamp(0.0, 1.0)
+}
+
+/// Margin the wall lane culls and fades over: vanilla's
+/// `renderDistance * 16` blocks, floored at one chunk so a zero render distance
+/// still draws the wall the player is standing against.
+pub fn world_border_margin_blocks(render_distance_chunks: u32) -> f32 {
+    (render_distance_chunks.max(1) as f32) * 16.0
+}
+
+/// Build the four `renderWorldBorder` walls that pass the margin cull.
+///
+/// Each wall is one textured quad spanning its full border edge and the
+/// dimension's build height, with UVs in block units (the lane samples through
+/// a `Repeat` sampler, so the forcefield tiles across the whole wall) offset by
+/// `scroll` for vanilla's diagonal-stripe scroll. A wall whose perpendicular
+/// distance from `camera` exceeds `margin_blocks` is dropped, so a camera in the
+/// middle of a 60M-block border stages nothing.
+pub fn world_border_walls(
+    bounds: &WorldBorderBounds,
+    tint: [f32; 3],
+    camera: [f64; 3],
+    margin_blocks: f32,
+    scroll: f32,
+) -> Vec<WorldBorderQuad> {
+    if !bounds.is_drawable()
+        || !camera.iter().all(|value| value.is_finite())
+        || !tint.iter().all(|value| value.is_finite())
+        || !scroll.is_finite()
+    {
+        return Vec::new();
+    }
+    let (min_x, max_x) = (bounds.min_x(), bounds.max_x());
+    let (min_z, max_z) = (bounds.min_z(), bounds.max_z());
+    let (min_y, max_y) = (bounds.min_y, bounds.max_y);
+    // (wall plane coordinate, the wall runs along z?, camera distance).
+    let mut walls = Vec::with_capacity(4);
+    // A wall "runs along z" when it is one of the `x = const` pair.
+    let candidates = [
+        (min_x, true, ((camera[0] - min_x) as f32).abs()),
+        (max_x, true, ((camera[0] - max_x) as f32).abs()),
+        (min_z, false, ((camera[2] - min_z) as f32).abs()),
+        (max_z, false, ((camera[2] - max_z) as f32).abs()),
+    ];
+    for (plane, runs_along_z, distance) in candidates {
+        let alpha = world_border_wall_alpha(distance, margin_blocks);
+        if alpha <= 0.0 {
+            continue;
+        }
+        let (u_start, u_end) = if runs_along_z { (min_z, max_z) } else { (min_x, max_x) };
+        let corner = |u: f64, v: f64| -> [f32; 3] {
+            let (x, z) = if runs_along_z { (plane, u) } else { (u, plane) };
+            [
+                (x - camera[0]) as f32,
+                (v - camera[1]) as f32,
+                (z - camera[2]) as f32,
+            ]
+        };
+        // UVs are in block units with the wall's own start as the origin, the
+        // horizontal one wrapped: a 60M-block edge cannot keep a usable `f32`
+        // UV (its 4-block step is wider than a stripe), and the wrap is a whole
+        // number of tile periods, so the pattern stays continuous across it.
+        let uv = |u: f64, v: f64| -> [f32; 2] {
+            let along = ((u - u_start) as f32).rem_euclid(WORLD_BORDER_UV_WRAP_BLOCKS);
+            [along + scroll, (v - min_y) as f32 + scroll]
+        };
+        walls.push(WorldBorderQuad {
+            corners: [
+                corner(u_start, min_y),
+                corner(u_end, min_y),
+                corner(u_end, max_y),
+                corner(u_start, max_y),
+            ],
+            uvs: [
+                uv(u_start, min_y),
+                uv(u_end, min_y),
+                uv(u_end, max_y),
+                uv(u_start, max_y),
+            ],
+            color: [tint[0], tint[1], tint[2], alpha],
+            distance,
+        });
+    }
+    walls
+}
+
+impl GpuRenderer {
+    /// Stage this frame's world-border walls.
+    ///
+    /// `bounds` is
+    /// [`crate::live_session::LiveSession::world_border_walls`]'s geometry and
+    /// `tint` its `WorldBorder.getStatus()` colour. The walls ride the textured
+    /// world-quad lane (`misc/forcefield.png`, translucent, no depth write,
+    /// `LessEqual` depth test) as one extra batch, so the border costs one draw
+    /// and no new pipeline. An absent or undrawable border clears the lane,
+    /// which is what stops a stale wall from pinning itself to the frame.
+    pub fn set_world_border(
+        &mut self,
+        bounds: Option<&WorldBorderBounds>,
+        tint: [f32; 3],
+        camera: [f64; 3],
+        render_distance_chunks: u32,
+        now_ms: u64,
+    ) {
+        self.world_border_stage = None;
+        self.world_border_staged_quads = 0;
+        let Some(bounds) = bounds else { return };
+        let Some(view) = self.forcefield_view.as_ref() else {
+            // `misc/forcefield.png` never loaded (no vanilla asset pack): the
+            // lane stays empty, observable as `world_border_quad_count() == 0`,
+            // instead of drawing a stripe-less sheet.
+            return;
+        };
+        let walls = world_border_walls(
+            bounds,
+            tint,
+            camera,
+            world_border_margin_blocks(render_distance_chunks),
+            forcefield_scroll(now_ms),
+        );
+        if walls.is_empty() {
+            return;
+        }
+        let mut vertices = Vec::with_capacity(walls.len() * 6);
+        for wall in &walls {
+            for corner in [0usize, 1, 2, 0, 2, 3] {
+                vertices.push(MapStageVertex {
+                    position: wall.corners[corner],
+                    uv: wall.uvs[corner],
+                    color: wall.color,
+                });
+            }
+        }
+        // Corners are camera-relative, so the model matrix puts the eye
+        // translation back — the same transform vanilla's border renderer
+        // applies when it rebases on the camera position.
+        let model: Mat4 = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [camera[0] as f32, camera[1] as f32, camera[2] as f32, 1.0],
+        ];
+        self.world_border_staged_quads = walls.len();
+        self.world_border_stage = Some(LiveMapStage {
+            vertices,
+            model,
+            view: view.clone(),
+            viewmodel_space: false,
+            tile: true,
+        });
+    }
+
+    /// Wall quads the last [`Self::set_world_border`] staged (`0` when the
+    /// camera is outside every wall's margin, or no border is active).
+    pub fn world_border_quad_count(&self) -> usize {
+        self.world_border_staged_quads
+    }
+
+    /// Stage this frame's `megu:media_v1` wall canvases.
+    ///
+    /// `batch` is [`crate::live_session::LiveSession::media_canvas_batch`]'s
+    /// product and `cache` the lane's resident texels. Each texture group
+    /// becomes one [`LiveMapStage`] on the textured world-quad lane, so a
+    /// hundred canvases sharing a texture cost one bind group and one draw —
+    /// and a canvas whose bytes have not arrived simply has no group, which is
+    /// what keeps the lane from stalling the frame.
+    ///
+    /// The list is the frame's complete canvas set: a removed canvas stops being
+    /// staged the very next frame, and its texture is dropped from the upload
+    /// cache at the same time.
+    pub fn set_media_canvases(
+        &mut self,
+        batch: &megu_client_mesh::media_canvas_cache::CanvasDrawBatch,
+        cache: &megu_client_mesh::media_canvas_cache::MediaCanvasCache,
+        camera: [f32; 3],
+    ) {
+        self.pending_canvas_stages.clear();
+        let mut live_keys = Vec::with_capacity(batch.groups.len());
+        for group in &batch.groups {
+            let key = megu_client_mesh::media_canvas_cache::MediaCacheKey::new(
+                group.digest,
+                group.lod,
+            );
+            live_keys.push(key);
+            let Some(view) = self.canvas_stage_texture_view(key, cache) else {
+                continue;
+            };
+            let start = group.quad_start as usize;
+            let end = start.saturating_add(group.quad_count as usize);
+            let Some(quads) = batch.quads.get(start..end) else {
+                continue;
+            };
+            if quads.is_empty() {
+                continue;
+            }
+            let mut vertices = Vec::with_capacity(quads.len() * 6);
+            for quad in quads {
+                // `CanvasQuadInput::packed_light` is vanilla's `(block << 4) |
+                // sky` byte, so the nibbles come back out of it here.
+                let block_light = f32::from(quad.light >> 4);
+                let sky_light = f32::from(quad.light & 0x0f);
+                // Vanilla `getLightmapCoordinates`'s `(max(b, s) + 1) / 16`
+                // ramp folded into one grey: a wall painting takes no per-face
+                // shade, so only the light map varies.
+                let brightness =
+                    ((block_light.max(sky_light) + 1.0) / 16.0).clamp(0.0, 1.0);
+                for corner in [0usize, 1, 2, 0, 2, 3] {
+                    vertices.push(MapStageVertex {
+                        position: [
+                            quad.corners[corner][0] - camera[0],
+                            quad.corners[corner][1] - camera[1],
+                            quad.corners[corner][2] - camera[2],
+                        ],
+                        uv: quad.uvs[corner],
+                        color: [brightness, brightness, brightness, 1.0],
+                    });
+                }
+            }
+            // Corners are camera-relative, so the model matrix puts the eye
+            // translation back exactly like the world-border lane does.
+            let model: Mat4 = [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [camera[0], camera[1], camera[2], 1.0],
+            ];
+            self.pending_canvas_stages.push(LiveMapStage {
+                vertices,
+                model,
+                view,
+                viewmodel_space: false,
+                tile: false,
+            });
+        }
+        // Drop uploads no group references: the cache key set is the frame's
+        // complete set, so the upload cache stays bounded by visible canvases
+        // rather than by every canvas the server ever announced.
+        self.canvas_stage_textures
+            .retain(|cached| live_keys.contains(&cached.key));
+    }
+
+    /// Upload-or-fetch the texture view for one resident canvas key.
+    ///
+    /// `None` when the cache no longer holds the key — eviction between the
+    /// batch build and the upload is normal, and the whole point of the texture
+    /// budget is that the renderer must cope rather than resurrect the bytes.
+    fn canvas_stage_texture_view(
+        &mut self,
+        key: megu_client_mesh::media_canvas_cache::MediaCacheKey,
+        cache: &megu_client_mesh::media_canvas_cache::MediaCanvasCache,
+    ) -> Option<wgpu::TextureView> {
+        if let Some(cached) = self
+            .canvas_stage_textures
+            .iter()
+            .find(|cached| cached.key == key)
+        {
+            return Some(cached.view.clone());
+        }
+        let (width, height) = cache.dimensions(key)?;
+        let rgba = cache.rgba(key)?;
+        if width == 0 || height == 0 || rgba.len() != (width as usize) * (height as usize) * 4 {
+            return None;
+        }
+        let size = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        let texture = self.ctx.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("media-canvas-stage"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: OFFSCREEN_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.ctx.queue.write_texture(
+            texture.as_image_copy(),
+            rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            size,
+        );
+        self.canvas_stage_textures.push(CanvasStageTexture {
+            key,
+            view: view.clone(),
+        });
+        Some(view)
+    }
+
+    /// Wall-canvas batches the last [`Self::set_media_canvases`] staged
+    /// (`0` when no canvas is resident or in range).
+    pub fn media_canvas_stage_count(&self) -> usize {
+        self.pending_canvas_stages.len()
+    }
 }
 
 /// Composed map texture cached by [`GpuRenderer::stage_live_maps`]: the
@@ -7427,6 +8143,15 @@ struct MapStageTexture {
     view: wgpu::TextureView,
     source: Arc<HudMap>,
     with_assets: bool,
+}
+
+/// One uploaded `megu:media_v1` canvas texture, cached by content address and
+/// tier. [`MapStageTexture`] caches by `Arc` identity because a held map is a
+/// live, mutating buffer; a wall painting is immutable content, so the content
+/// address is its identity and an unchanged canvas is uploaded exactly once.
+struct CanvasStageTexture {
+    key: megu_client_mesh::media_canvas_cache::MediaCacheKey,
+    view: wgpu::TextureView,
 }
 
 /// One live map surface the session asks the renderer to stage for the
@@ -7972,6 +8697,15 @@ pub struct EntityBerGeometry {
     pub lit_indices: Vec<u32>,
     pub vertices: Vec<TerrainVertex>,
     pub indices: Vec<u32>,
+    /// Translucent BER geometry (Vanilla `beaconBeam`, `endPortal`,
+    /// `endGateway`): one bucket that draws on the `lit_alpha` pipeline with
+    /// no depth write, with vanilla's ARGB alpha byte in each vertex's
+    /// material-flags lane. Kept apart from `vertices` because the two
+    /// buckets need different pipeline state — a translucent beam must never
+    /// depth-occlude the world behind it, and an opaque one must never be
+    /// blended.
+    pub translucent_vertices: Vec<TerrainVertex>,
+    pub translucent_indices: Vec<u32>,
 }
 
 /// One staged entity/BER mesh plus its optional normalized atlas UV window,
@@ -8028,11 +8762,20 @@ impl BerMaterialSlot {
 }
 
 /// Resolve the material a quad names against the mesh's slot table.
+///
+/// The word is a *material identity* in its low `u16`, with the two
+/// independent tint flag lanes above it: `BER_PACKED_RGB_FLAG` at bit 24 and
+/// the mouth-item flag at bit 30. The per-quad `FastColor` alpha lane
+/// ([`megu_client_mesh::vanilla_plus_3d::QUAD_ALPHA_SHIFT`], bits 25..30) is
+/// orthogonal to material identity by construction, so it is masked out here:
+/// without the mask a translucent quad fails `u16::try_from` outright and
+/// silently loses the slot's retexture/retint.
 fn ber_material_slot<'a>(
     materials: Option<&'a [BerMaterialSlot]>,
     quad: &ExtrudedQuad,
 ) -> Option<&'a BerMaterialSlot> {
-    let material = u16::try_from(quad.tint_index).ok()?;
+    let material =
+        u16::try_from((quad.tint_index as u32) & !QUAD_ALPHA_LANE_MASK).ok()?;
     materials?.iter().find(|slot| slot.material == material)
 }
 
@@ -8097,6 +8840,8 @@ fn build_entity_ber_geometry_mapped_into<'a>(
     out.lit_indices.clear();
     out.vertices.clear();
     out.indices.clear();
+    out.translucent_vertices.clear();
+    out.translucent_indices.clear();
     'meshes: for (mesh, origin, tint, uv_rect, mesh_light, materials) in meshes {
         if !origin.iter().chain(tint.iter()).all(|v| v.is_finite())
             || uv_rect.is_some_and(|rect| !valid_entity_atlas_uv_rect(rect))
@@ -8143,6 +8888,36 @@ fn build_entity_ber_geometry_mapped_into<'a>(
                 Some(packed) => packed,
                 None => sample_light(centroid[0], centroid[1], centroid[2]),
             };
+            let uv = quad_rect.map_or(quad.uv, |[u0, v0, u1, v1]| {
+                quad.uv
+                    .map(|[u, v]| [u0 + (u1 - u0) * u, v0 + (v1 - v0) * v])
+            });
+            // Vanilla `FastColor` alpha for this quad. The translucent BER lane
+            // (`beaconBeam`'s glow planes at 32/255, the end-portal and
+            // end-gateway surfaces) gets its own bucket: it must not enter the
+            // lit/shadow-receiver streams (they draw opaque and depth-writing)
+            // and it must not take the light ramp, because both vanilla
+            // render types are unlit.
+            let quad_alpha = quad_alpha_byte(quad.tint_index);
+            if quad_alpha < 255 {
+                if out.translucent_vertices.len() / 4 < MAX_DYNAMIC_QUADS
+                    && append_dynamic_quad(
+                        &mut out.translucent_vertices,
+                        &mut out.translucent_indices,
+                        positions,
+                        quad.normal,
+                        uv,
+                        quad_tint,
+                    )
+                {
+                    // The flags byte *is* the alpha byte in this lane — see
+                    // `translucent_ber_mode()` in `COMPOSITE_LIT_WGSL`.
+                    for vertex in out.translucent_vertices.iter_mut().rev().take(4) {
+                        vertex.set_material_flags(quad_alpha);
+                    }
+                }
+                continue;
+            }
             if !lit_full {
                 let base = out.lit_vertices.len() as u32;
                 for position in positions {
@@ -8164,10 +8939,6 @@ fn build_entity_ber_geometry_mapped_into<'a>(
                 ]);
             }
             let brightness = vanilla_light_brightness(block_light, sky_light, daylight_factor);
-            let uv = quad_rect.map_or(quad.uv, |[u0, v0, u1, v1]| {
-                quad.uv
-                    .map(|[u, v]| [u0 + (u1 - u0) * u, v0 + (v1 - v0) * v])
-            });
             let appended = append_dynamic_quad(
                 &mut out.vertices,
                 &mut out.indices,
@@ -8720,6 +9491,311 @@ mod entity_lighting_tests {
             entity_quad_tint(BerDyeColor::Blue.tint_index(), [1.0; 3]),
             [1.0; 3]
         );
+    }
+}
+
+#[cfg(test)]
+mod translucent_ber_lane_tests {
+    use super::{
+        ber_material_slot, build_entity_ber_geometry_mapped_into, push_lit_draw,
+        push_translucent_ber_draw, CompositeDrawUniforms, EntityBerGeometry, COMPOSITE_IDENTITY,
+    };
+    use crate::subworld_render::{COMPOSITE_LIT_WGSL, DRAW_UNIFORM_STRIDE};
+    use megu_client_mesh::vanilla_plus_3d::{
+        beacon_beam_glow_tint, with_quad_alpha, ExtrudedMesh, ExtrudedQuad,
+        VANILLA_BEACON_GLOW_ALPHA,
+    };
+
+    fn quad(tint_index: i32) -> ExtrudedQuad {
+        ExtrudedQuad {
+            positions: [
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+            ],
+            normal: [0.0, 0.0, 1.0],
+            uv: [[0.0, 0.0]; 4],
+            tint_index,
+        }
+    }
+
+    /// The beacon glow planes go to the translucent bucket with vanilla's
+    /// `32/255`, and never reach the opaque or shadow-receiver streams — that
+    /// is what stops a beam depth-occluding the world behind it.
+    #[test]
+    fn beacon_glow_planes_land_in_the_translucent_bucket() {
+        let mut mesh = ExtrudedMesh::new();
+        mesh.quads.push(quad(-1));
+        mesh.quads.push(quad(beacon_beam_glow_tint([1.0, 0.0, 0.0])));
+        let mut geometry = EntityBerGeometry::default();
+        // A dark sample so a light-ramped albedo would be obviously wrong.
+        build_entity_ber_geometry_mapped_into(
+            &mut geometry,
+            [(&mesh, [0.0; 3], [1.0; 3], None, Some((0, 0)), None)],
+            &mut |_, _, _| (0, 0),
+            0.0,
+        );
+        assert_eq!(geometry.vertices.len(), 4, "opaque quad only");
+        assert_eq!(geometry.lit_vertices.len(), 4, "opaque quad only");
+        assert_eq!(geometry.translucent_vertices.len(), 4, "glow quad only");
+        assert_eq!(geometry.translucent_indices.len(), 6);
+        let alpha = geometry.translucent_vertices[0].material_flags();
+        assert_eq!(alpha, VANILLA_BEACON_GLOW_ALPHA);
+        assert_eq!(alpha, 32, "vanilla FastColor.ARGB32.color(32, color)");
+        // The lane is unlit: the packed colour reaches the vertex unramped,
+        // where the opaque quad took the `(0, 0)` light ramp.
+        let glow = geometry.translucent_vertices[0].albedo();
+        let body = geometry.vertices[0].albedo();
+        assert!((glow[0] - 1.0).abs() < 0.02, "unlit tint: {glow:?}");
+        assert!(
+            body[0] < 0.5,
+            "the opaque quad still takes the light ramp: {body:?}"
+        );
+    }
+
+    /// A translucent mesh with no opaque sibling leaves the opaque streams
+    /// empty, so the opaque draw count stays zero.
+    #[test]
+    fn an_all_translucent_mesh_empties_the_opaque_streams() {
+        let mut mesh = ExtrudedMesh::new();
+        mesh.quads.push(quad(with_quad_alpha(-1, 64)));
+        let mut geometry = EntityBerGeometry::default();
+        build_entity_ber_geometry_mapped_into(
+            &mut geometry,
+            [(&mesh, [0.0; 3], [1.0; 3], None, Some((15, 15)), None)],
+            &mut |_, _, _| (15, 15),
+            1.0,
+        );
+        assert!(geometry.vertices.is_empty());
+        assert!(geometry.lit_vertices.is_empty());
+        assert_eq!(geometry.translucent_vertices.len(), 4);
+        assert_eq!(geometry.translucent_vertices[0].material_flags(), 64);
+    }
+
+    /// A translucent quad still resolves its material slot. The alpha lane sits
+    /// above the material identity, so an unmasked `u16::try_from` would drop
+    /// the slot — and with it the per-material retint/retexture — for exactly
+    /// the quads this lane routes.
+    #[test]
+    fn translucent_quads_keep_their_material_slot() {
+        let slot = super::BerMaterialSlot {
+            material: 12,
+            uv_rect: Some([0.0, 0.0, 0.5, 0.5]),
+            tint: Some([0.25, 0.5, 0.75]),
+        };
+        let materials = [slot];
+        let opaque = quad(12);
+        assert!(ber_material_slot(Some(&materials), &opaque).is_some());
+        let translucent = quad(with_quad_alpha(12, VANILLA_BEACON_GLOW_ALPHA));
+        assert_ne!(translucent, 12, "the alpha lane has to be set");
+        let resolved = ber_material_slot(Some(&materials), &translucent)
+            .expect("the alpha lane is orthogonal to material identity");
+        assert_eq!(resolved.material, 12);
+        assert_eq!(resolved.tint, Some([0.25, 0.5, 0.75]));
+        // A packed-RGB tint is still not a material identity, alpha lane or not.
+        assert!(ber_material_slot(
+            Some(&materials),
+            &quad(beacon_beam_glow_tint([1.0, 0.0, 0.0]))
+        )
+        .is_none());
+    }
+
+    /// The lane's draw uniform is `params.z = 3`, which is the only thing that
+    /// selects both the alpha byte reading in `lit_vs` and the unlit fragment
+    /// stage; the opaque lane stays at `0`.
+    #[test]
+    fn translucent_lane_draw_uniform_selects_mode_three() {
+        let mut draws: Vec<CompositeDrawUniforms> = Vec::new();
+        let opaque = push_lit_draw(
+            &mut draws,
+            &COMPOSITE_IDENTITY,
+            COMPOSITE_IDENTITY,
+            1.0,
+            1.0,
+            0,
+            0.0,
+            false,
+        );
+        let translucent = push_translucent_ber_draw(&mut draws, &COMPOSITE_IDENTITY);
+        let index = |offset: u32| (offset / DRAW_UNIFORM_STRIDE) as usize;
+        assert_eq!(draws[index(opaque)].params[2], 0.0);
+        assert_eq!(draws[index(translucent)].params[2], 3.0);
+        // Both lanes keep the draw-level alpha/fade at 1.0: the per-quad alpha
+        // is the vertex byte, not a draw property.
+        assert_eq!(&draws[index(translucent)].params[..2], &[1.0, 1.0]);
+    }
+
+    /// The WGSL side of the contract: mode 3 reads the flags byte as alpha,
+    /// stays out of the vertex-light and auxiliary lanes, and never takes the
+    /// dynamic-light walk.
+    #[test]
+    fn lit_wgsl_carries_the_translucent_ber_mode() {
+        assert!(COMPOSITE_LIT_WGSL.contains("fn translucent_ber_mode() -> bool"));
+        assert!(
+            COMPOSITE_LIT_WGSL.contains("f32(packed) / 255.0"),
+            "the alpha byte has to reach the fragment stage as /255"
+        );
+        // The shared predicates exclude 3 instead of swallowing it: mode 3
+        // must not also read as shaped terrain (mode 1) or the flame lane (2).
+        assert!(COMPOSITE_LIT_WGSL.contains("draw.params.z >= 0.5 && draw.params.z < 2.5"));
+        assert!(COMPOSITE_LIT_WGSL.contains("draw.params.z >= 1.5 && draw.params.z < 2.5"));
+        assert!(COMPOSITE_LIT_WGSL.contains("let unlit = translucent_ber_mode();"));
+        assert!(COMPOSITE_LIT_WGSL.contains("if !unlit {"));
+    }
+}
+
+#[cfg(test)]
+mod world_border_lane_tests {
+    use super::{
+        forcefield_scroll, world_border_margin_blocks, world_border_wall_alpha,
+        world_border_walls, WorldBorderBounds, VANILLA_BORDER_SCROLL_PERIOD_MS,
+        WORLD_BORDER_SHRINKING_RGB, WORLD_BORDER_STATIONARY_RGB,
+        WORLD_BORDER_UV_WRAP_BLOCKS,
+    };
+
+    /// A 64x64 border centred on the origin, overworld build height.
+    fn bounds() -> WorldBorderBounds {
+        WorldBorderBounds {
+            center_x: 0.0,
+            center_z: 0.0,
+            half_extent: 32.0,
+            min_y: -64.0,
+            max_y: 320.0,
+        }
+    }
+
+    /// Four walls stand around the camera when it is inside the margin, and the
+    /// lane stages nothing when the camera is far outside it — the border must
+    /// never be a permanent 60M-block square drawn every frame.
+    #[test]
+    fn walls_are_staged_near_the_edge_and_culled_far_away() {
+        let margin = world_border_margin_blocks(8);
+        assert_eq!(margin, 128.0);
+        let near = world_border_walls(
+            &bounds(),
+            WORLD_BORDER_STATIONARY_RGB,
+            [0.0, 70.0, 0.0],
+            margin,
+            0.0,
+        );
+        assert_eq!(near.len(), 4);
+        for wall in &near {
+            assert!((wall.distance - 32.0).abs() < 1e-3, "{:?}", wall.distance);
+            assert_eq!(wall.color[3], world_border_wall_alpha(32.0, margin));
+            assert_eq!(&wall.color[..3], &WORLD_BORDER_STATIONARY_RGB);
+        }
+        // The `x = min_x` wall is the first candidate: its plane is 32 blocks
+        // west of a camera on the axis, spanning the build height.
+        let west = near[0];
+        for corner in west.corners {
+            assert!((corner[0] + 32.0).abs() < 1e-3, "{:?}", west.corners);
+        }
+        assert!((west.corners[0][1] + 134.0).abs() < 1e-3);
+        assert!((west.corners[2][1] - 250.0).abs() < 1e-3);
+        assert!((west.corners[0][2] + 32.0).abs() < 1e-3);
+        assert!((west.corners[1][2] - 32.0).abs() < 1e-3);
+
+        let far = world_border_walls(
+            &bounds(),
+            WORLD_BORDER_STATIONARY_RGB,
+            [10_000.0, 70.0, 0.0],
+            margin,
+            0.0,
+        );
+        assert!(far.is_empty(), "a camera 10k blocks out stages no wall");
+
+        // Vanilla's default 60M border seen from spawn is 30M blocks away per
+        // plane, so nothing is staged.
+        let default_border = WorldBorderBounds {
+            half_extent: 30_000_000.0,
+            ..bounds()
+        };
+        assert!(world_border_walls(
+            &default_border,
+            WORLD_BORDER_STATIONARY_RGB,
+            [0.0, 70.0, 0.0],
+            margin,
+            0.0
+        )
+        .is_empty());
+        // A degenerate border (zero extent) draws nothing at all.
+        let collapsed = WorldBorderBounds {
+            half_extent: 0.0,
+            ..bounds()
+        };
+        assert!(world_border_walls(
+            &collapsed,
+            WORLD_BORDER_SHRINKING_RGB,
+            [0.0, 70.0, 0.0],
+            margin,
+            0.0
+        )
+        .is_empty());
+    }
+
+    /// The fade is the vanilla fourth power, so the wall is opaque at the plane
+    /// and reaches zero exactly at the cull margin.
+    #[test]
+    fn distance_fade_is_the_vanilla_quartic() {
+        let margin = 128.0;
+        assert_eq!(world_border_wall_alpha(0.0, margin), 1.0);
+        assert!((world_border_wall_alpha(64.0, margin) - 0.9375).abs() < 1e-6);
+        assert_eq!(world_border_wall_alpha(margin, margin), 0.0);
+        assert_eq!(world_border_wall_alpha(margin * 2.0, margin), 0.0);
+        // A broken camera or margin fails closed instead of drawing.
+        assert_eq!(world_border_wall_alpha(f32::NAN, margin), 0.0);
+        assert_eq!(world_border_wall_alpha(1.0, 0.0), 0.0);
+        // Monotone decreasing across the whole range.
+        let mut previous = 1.0;
+        for step in 0..=16 {
+            let alpha = world_border_wall_alpha(step as f32 * 8.0, margin);
+            assert!(alpha <= previous + 1e-6, "fade rose at step {step}");
+            previous = alpha;
+        }
+    }
+
+    /// The stripes scroll over vanilla's 3 s period and the UVs stay inside
+    /// `f32`-usable range even on a 60M-block wall.
+    #[test]
+    fn stripes_scroll_and_uvs_stay_bounded() {
+        assert_eq!(forcefield_scroll(0), 0.0);
+        assert!((forcefield_scroll(VANILLA_BORDER_SCROLL_PERIOD_MS / 2) - 0.5).abs() < 1e-6);
+        assert_eq!(
+            forcefield_scroll(VANILLA_BORDER_SCROLL_PERIOD_MS),
+            0.0,
+            "the scroll wraps at the period"
+        );
+        let huge = WorldBorderBounds {
+            center_x: 30_000_000.0,
+            half_extent: 30_000_000.0,
+            ..bounds()
+        };
+        let walls = world_border_walls(
+            &huge,
+            WORLD_BORDER_STATIONARY_RGB,
+            [0.0, 70.0, 0.0],
+            world_border_margin_blocks(8),
+            0.0,
+        );
+        assert_eq!(walls.len(), 1, "only the `x = min_x` wall (0) is in range");
+        for wall in &walls {
+            for uv in wall.uvs {
+                assert!(uv[0] >= 0.0 && uv[0] <= WORLD_BORDER_UV_WRAP_BLOCKS);
+                assert!(uv[1].is_finite());
+            }
+            // The wall plane itself is exact at 30M blocks: it is the difference
+            // `center - half` taken in doubles, and only the camera-relative
+            // offset is narrowed. (The wall's far corners are ±30M away by
+            // construction — vanilla's border quad spans the whole edge too.)
+            for corner in wall.corners {
+                assert!(
+                    corner[0].abs() < 1e-3,
+                    "the wall plane must not drift: {corner:?}"
+                );
+                assert!(corner[1].abs() <= 400.0, "{corner:?}");
+            }
+        }
     }
 }
 
@@ -13159,6 +14235,11 @@ impl GpuRenderer {
             post_fx: None,
             post_frame: PostFramePlan::default(),
             pending_map_stages: Vec::new(),
+            world_border_stage: None,
+            world_border_staged_quads: 0,
+            forcefield_view: None,
+            pending_canvas_stages: Vec::new(),
+            canvas_stage_textures: Vec::new(),
             map_stage_textures: Vec::new(),
             map_stage_gpu: None,
             ui_texture: None,
@@ -13319,13 +14400,18 @@ impl GpuRenderer {
                 lit_indices: Vec::with_capacity(MAX_DYNAMIC_QUADS * 6),
                 vertices: Vec::with_capacity(MAX_DYNAMIC_QUADS * 4),
                 indices: Vec::with_capacity(MAX_DYNAMIC_QUADS * 6),
+                translucent_vertices: Vec::new(),
+                translucent_indices: Vec::new(),
             },
+            entity_ber_translucent: None,
             entity_flame: None,
             entity_flame_scratch: EntityBerGeometry {
                 lit_vertices: Vec::new(),
                 lit_indices: Vec::new(),
                 vertices: Vec::with_capacity(MAX_DYNAMIC_QUADS * 4),
                 indices: Vec::with_capacity(MAX_DYNAMIC_QUADS * 6),
+                translucent_vertices: Vec::new(),
+                translucent_indices: Vec::new(),
             },
             particles: None,
             particle_alphas: Vec::with_capacity(MAX_DYNAMIC_QUADS),
@@ -13950,6 +15036,13 @@ impl GpuRenderer {
                 }
             }
         }
+        // `misc/forcefield.png` is the world-border wall sheet: the 3-D border
+        // lane samples it directly, so its view is created once here instead of
+        // every frame a border is in range.
+        self.forcefield_view = self
+            .world_overlay_textures
+            .get(&VanillaMiscOverlay::Forcefield)
+            .map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()));
         self.celestial_weather_pass = TexturedCelestialWeatherPass::new(
             &self.ctx.device,
             &self.ctx.queue,
@@ -14049,8 +15142,14 @@ impl GpuRenderer {
             &geometry.vertices,
             &geometry.indices,
         );
-        self.dynamic_buffer_allocs += allocs;
-        self.dynamic_ring_reuses += reuses;
+        let (alpha_allocs, alpha_reuses) = stage_dynamic_geometry(
+            &self.ctx,
+            &mut self.entity_ber_translucent,
+            &geometry.translucent_vertices,
+            &geometry.translucent_indices,
+        );
+        self.dynamic_buffer_allocs += allocs + alpha_allocs;
+        self.dynamic_ring_reuses += reuses + alpha_reuses;
         self.entity_ber_scratch = geometry;
     }
 
@@ -14078,8 +15177,14 @@ impl GpuRenderer {
             &geometry.vertices,
             &geometry.indices,
         );
-        self.dynamic_buffer_allocs += allocs;
-        self.dynamic_ring_reuses += reuses;
+        let (alpha_allocs, alpha_reuses) = stage_dynamic_geometry(
+            &self.ctx,
+            &mut self.entity_ber_translucent,
+            &geometry.translucent_vertices,
+            &geometry.translucent_indices,
+        );
+        self.dynamic_buffer_allocs += allocs + alpha_allocs;
+        self.dynamic_ring_reuses += reuses + alpha_reuses;
         self.entity_ber_scratch = geometry;
     }
 
@@ -19062,6 +20167,7 @@ impl GpuRenderer {
                 model,
                 view,
                 viewmodel_space: request.viewmodel_space,
+                tile: false,
             });
         }
         // The request list is the frame's complete live-map set — drop
@@ -23085,11 +24191,21 @@ impl GpuRenderer {
         // (before `pass` holds `&self.depth_view`). Same window: drain the
         // world-space staged live maps staged by `stage_live_maps`.
         self.sort_visible_translucent_sections(target.camera_position);
-        let map_stages = if target.record_live_maps {
+        let mut map_stages = if target.record_live_maps {
             self.take_map_stages(false)
         } else {
             Vec::new()
         };
+        // The world border rides the same textured-quad lane (one extra
+        // batch, its own `Repeat` sampler): translucent, no depth write, so it
+        // composites over the terrain it encloses exactly like vanilla's
+        // `renderWorldBorder`.
+        if let Some(border) = self.world_border_stage.take() {
+            map_stages.push(border);
+        }
+        // `megu:media_v1` wall canvases ride the same textured-quad lane, one
+        // batch per resident texture key.
+        map_stages.extend(self.pending_canvas_stages.drain(..));
         // Lazily build the map-stage GPU and pre-size its pipeline/vertex
         // buffer here: once `pass` opens it holds shared `self` borrows
         // (`depth_view`, the opaque-terrain `&'a self`), so no `&mut self`
@@ -23362,6 +24478,26 @@ impl GpuRenderer {
                     0.0,
                     false,
                 );
+                pass.set_bind_group(1, &gpu.draw_bg, &[off]);
+                pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                pass.set_bind_group(2, &gpu.env_bg, &[]);
+            }
+        }
+        // Translucent BER (`RenderType.beaconBeam`'s glow planes, the
+        // end-portal and end-gateway surfaces) draws straight after the opaque
+        // entity/BER stream: same entity-atlas bind group, but the `lit_alpha`
+        // pipeline — blended with `translucent_transparency` and no depth
+        // write, so a beam fades over the world behind it instead of occluding
+        // it. Vanilla's own order is `LevelRenderer`'s block-entity phase,
+        // whose translucent render types land in the same slot.
+        if let Some(mesh) = self.entity_ber_translucent.as_ref() {
+            if mesh.index_count > 0 {
+                pass.set_pipeline(self.subworld_lit_pipeline(true));
+                pass.set_bind_group(0, &gpu.lit_frame_bg, &[]);
+                pass.set_bind_group(2, &self.entity_env_bg, &[]);
+                let off = push_translucent_ber_draw(draws, &target.view_proj);
                 pass.set_bind_group(1, &gpu.draw_bg, &[off]);
                 pass.set_vertex_buffer(0, mesh.vertices.slice(..));
                 pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
