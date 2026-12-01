@@ -3531,7 +3531,7 @@ fn actor_tick() {
                     let st = block_at(tx, ty, tz);
                     if st != 0 {
                         for it in if GR_DO_TILE_DROPS.load(Ordering::Relaxed) != 0 {
-                            block_destroy_drops(st)
+                            block_destroy_drops_at(st, Some((DimId::Overworld, tx, ty, tz)))
                         } else {
                             Vec::new()
                         } {
@@ -5486,7 +5486,7 @@ fn live_wither_cage_clear(dim: DimId, pos: [f64; 3]) {
         }
         note_block_update_dim(dim, x, y, z, air);
         if GR_DO_TILE_DROPS.load(Ordering::Relaxed) != 0 {
-            for item in block_destroy_drops(state) {
+            for item in block_destroy_drops_at(state, Some((dim, x, y, z))) {
                 drop_spawn_in_dim(dim, DropSpawn {
                     x: f64::from(x) + 0.5,
                     y: f64::from(y) + 0.5,
@@ -13519,9 +13519,19 @@ const SHULKER_BOX_SLOTS: i16 = 27;
 /// `loot_container_payload` writes. Slot indices outside the box's 27 cannot
 /// exist in the placed block entity and are dropped.
 fn shulker_container_component(slots: &HashMap<i16, Stack>) -> Vec<u8> {
+    container_contents_component(slots, SHULKER_BOX_SLOTS)
+}
+
+/// The `minecraft:container` payload for the slots of any container: the
+/// positional `ItemContainerContents` list ([`container_contents_payload`]),
+/// so a box holding only slot 9 encodes indices 0..=9 with 0..=8 empty — the
+/// shape `container_slots`/`decode_stack_list` read back and the same one
+/// `loot_container_payload` writes. Slots at or beyond `limit` cannot exist in
+/// the placed block entity and are dropped.
+fn container_contents_component(slots: &HashMap<i16, Stack>, limit: i16) -> Vec<u8> {
     let mut occupied: Vec<(i64, Stack)> = slots
         .iter()
-        .filter(|(slot, _)| (0..SHULKER_BOX_SLOTS).contains(*slot))
+        .filter(|(slot, _)| (0..limit).contains(*slot))
         .map(|(slot, st)| (i64::from(*slot), st.clone()))
         .collect();
     occupied.sort_by_key(|(slot, _)| *slot);
@@ -13538,6 +13548,11 @@ fn shulker_container_component(slots: &HashMap<i16, Stack>) -> Vec<u8> {
 fn retire_block_entity_dim(dim: DimId, x: i32, y: i32, z: i32, old: u32, new: u32) {
     let pos = (x, y, z);
     let dbp: DimBlockPos = (dim, x, y, z);
+    // This write replaces the cell's block identity, so any payload parked for a
+    // previous retire here is void: `unpack_block_loot_if_needed` below re-parks
+    // the payload this write removes, and a stale one must never reach a later
+    // loot roll.
+    forget_destroyed_block_entity(dbp);
     // The command-block record belongs to the block entity: a new
     // command-block identity starts a fresh record, and any other
     // identity at a command block's cell drops the old one (vanilla's
@@ -13689,6 +13704,16 @@ fn retire_block_entity_dim(dim: DimId, x: i32, y: i32, z: i32, old: u32, new: u3
 /// `DropSelfWithComponents` item carrying `minecraft:container`, so the bare
 /// `block_drop` would double the box.
 fn block_destroy_drops(st: u32) -> Vec<i64> {
+    block_destroy_drops_at(st, None)
+}
+
+/// [`block_destroy_drops`] for a caller that knows the cell: `at` supplies the
+/// loot context's `location_check` neighbors and the `BLOCK_ENTITY` parameter
+/// (`copy_components` / `minecraft:dynamic`), exactly like the dig path. The
+/// `Vec<i64>` shape this API returns is the legacy item-id list, so components
+/// are expanded away here; callers that can publish a stack should use
+/// [`block_loot_drop_stacks`] directly.
+fn block_destroy_drops_at(st: u32, at: Option<(DimId, i32, i32, i32)>) -> Vec<i64> {
     if shulker_box_named(st) {
         return Vec::new();
     }
@@ -13700,7 +13725,7 @@ fn block_destroy_drops(st: u32) -> Vec<i64> {
     // context already carries `EXPLOSION_RADIUS`, so `survives_explosion` and
     // `explosion_decay` did the per-item decay — the coarse per-block roll is
     // only owed by the legacy fallback below.
-    if let Some(stacks) = block_loot_drop_stacks(st, None, None) {
+    if let Some(stacks) = block_loot_drop_stacks(st, None, at) {
         return stacks
             .iter()
             .flat_map(|(item, cnt, _)| std::iter::repeat(*item).take(usize::from(*cnt)))
@@ -13715,9 +13740,11 @@ fn block_destroy_drops(st: u32) -> Vec<i64> {
 /// The `LootContext` a block break resolves `data/*/loot_table/blocks/*`
 /// against: the state's own id and properties (`block_state_property`,
 /// `copy_state`), the held tool's item id and enchantment levels (`match_tool`
-/// silk touch / fortune / shears), and — when `at` names the cell — the six
-/// axial neighbors a `location_check` `predicate.block` may probe (the
-/// tall-grass and large-fern tables check the matching `half` one cell away).
+/// silk touch / fortune / shears), the block entity's own components
+/// (`copy_components` `source: block_entity`) and — when `at` names the cell —
+/// the six axial neighbors a `location_check` `predicate.block` may probe (the
+/// tall-grass and large-fern tables check the matching `half` one cell away)
+/// plus the `minecraft:dynamic` payloads the block entity owns.
 /// `held` is the breaking stack when one exists; explosions, commands and
 /// world ticks pass `None`, matching vanilla's absent `TOOL` parameter.
 fn block_loot_context(
@@ -13759,7 +13786,22 @@ fn block_loot_context(
             }
         }
     }
+    // The state `Block.playerWillDestroy` hands to `getDrops` is not always the
+    // state the block was in when it broke: a block whose break hook mutates the
+    // state before dropping reports the mutated one, and the loot table's
+    // `block_state_property` reads that.
+    if let Some(broken) = block_break_drop_state(reg, st, held) {
+        if let Some(props) = reg.properties_of(broken) {
+            ctx.block_properties = props.into_iter().collect();
+        }
+    }
     if let Some((dim, x, y, z)) = at {
+        // `LootContextParams.BLOCK_ENTITY`: `copy_components`'s `block_entity`
+        // source and the `minecraft:dynamic` payloads. The live record is the
+        // owner, so the roll reads its components rather than a projection.
+        let source = loot_block_entity_source((dim, x, y, z), st);
+        ctx.source_wire_components = source.components;
+        ctx.dynamic_sherds = source.sherds;
         for (dx, dy, dz) in [
             (0, -1, 0),
             (0, 1, 0),
@@ -13783,12 +13825,45 @@ fn block_loot_context(
     ctx
 }
 
+/// `DecoratedPotBlock.playerWillDestroy`: a tool from
+/// `#minecraft:breaks_decorated_pots` that carries no enchantment from
+/// `#minecraft:prevents_decorated_pot_shattering` writes `cracked=true` into the
+/// world and returns that state, so `getDrops` sees a cracked pot and the loot
+/// table's `block_state_property` takes the sherds branch. The dig path removes
+/// the block without that pre-write, which leaves the loot seam to answer for
+/// the state the drop was actually rolled from — hence this derived state, and
+/// not a second world write. Both memberships are datapack tags, so a pack that
+/// retags a tool or an enchantment moves the gate with it.
+fn block_break_drop_state(
+    reg: &crate::block_registry::BReg,
+    st: u32,
+    held: Option<&Stack>,
+) -> Option<u32> {
+    // Only a block state with the vanilla `cracked` property has a break hook
+    // that mutates it (the decorated pot); the registry supplies that fact.
+    if reg.get_prop(st, "cracked").as_deref() != Some("false") {
+        return None;
+    }
+    let (item, _, comps) = held?;
+    if !item_in_tag(*item, "minecraft:breaks_decorated_pots") {
+        return None;
+    }
+    let shatter_prevented = crate::chest_loot::loot_enchantment_tag_members(
+        "minecraft:prevents_decorated_pot_shattering",
+    )
+    .iter()
+    .filter_map(|name| enchant_id(name))
+    .any(|id| enchant_level(comps, id) > 0);
+    (!shatter_prevented).then(|| reg.with_prop(st, "cracked", "true"))
+}
+
 /// The authoritative drop stacks for the block state `st`: the vanilla
 /// `loot_table/blocks/<name>` evaluation when an enabled datapack or the
 /// vanilla JAR/extracted pack provides it — `None` otherwise, so callers keep
 /// the asset `block_drops` fallback that bare boots and unit tests rely on.
 /// `held` supplies the `TOOL` context (Silk Touch, Fortune, shears);
-/// `at = Some((dim, x, y, z))` feeds `location_check` block predicates.
+/// `at = Some((dim, x, y, z))` feeds `location_check` block predicates and the
+/// `BLOCK_ENTITY` parameter a `copy_components`/`minecraft:dynamic` table reads.
 /// Every component the evaluator carries goes through the shared
 /// `loot_item_to_stack` materializer, so `copy_state`/`set_components` and
 /// multi-enchantment patches reach `Drop.comps` instead of being dropped.
@@ -30310,7 +30385,10 @@ mod ultra_disk_5_tests {
     fn ultra_disk_5_autosave_skips_unchanged_epoch_and_saves_when_dirty() {
         let _guard = world_guard();
         d5_dwal_disarm();
-        let overlay = std::path::PathBuf::from(WORLD_FILE);
+        // The path the save path writes: the overlay base `world_save_dir()` resolves
+        // (`save_world`, `autosave_world` and `shutdown_world_save` all derive it), never a bare cwd
+        // name — a test process with no `MEGU_OVERLAY_DIR` resolves that base off the checkout.
+        let overlay = dim_overlay_path(&world_save_dir(), DimId::Overworld);
         let pre_existing = overlay.exists();
 
         // Clean epoch pair → every periodic pass skips without a write.
@@ -30547,7 +30625,9 @@ mod ultra_disk_5_tests {
     fn ultra_disk_5_last_client_disconnect_flushes_world_save() {
         let _guard = world_guard();
         d5_dwal_disarm();
-        let overlay = std::path::PathBuf::from(WORLD_FILE);
+        // Same anchor as `ultra_disk_5_autosave_skips_unchanged_epoch_and_saves_when_dirty`: the
+        // disconnect teardown saves through `world_save_dir()`, so the assertion reads that base.
+        let overlay = dim_overlay_path(&world_save_dir(), DimId::Overworld);
         let pre_existing = overlay.exists();
         let before = std::fs::read(&overlay).ok();
 
@@ -30591,7 +30671,11 @@ mod ultra_disk_5_tests {
             LAST_SAVED_EPOCH.load(Ordering::Acquire) > baseline,
             "the disconnect flush covered the snapshot's dirty mark"
         );
-        assert!(overlay.exists(), "the disconnect flush wrote {WORLD_FILE}");
+        assert!(
+            overlay.exists(),
+            "the disconnect flush wrote {}",
+            overlay.display()
+        );
         if let Some(before) = &before {
             assert_ne!(
                 *before,
@@ -33498,5 +33582,402 @@ mod placed_item_block_entity_component_tests {
             "the woken comparator's output is the placed box's fill"
         );
         clear_dim_redstone(dim);
+    }
+}
+
+/// The block-break loot seam: `minecraft:copy_components` (`source:
+/// block_entity`) and `minecraft:dynamic` read the block entity a break is
+/// retiring, so a named container keeps its name, a decorated pot drops its
+/// sherds and a shulker box/head keeps the components its block entity owns.
+///
+/// Every test drives the production path — the block write that retires the
+/// block entity, then the loot-table roll at that cell — because the dig path in
+/// `play_protocol` does exactly that, and because the old seam (an empty
+/// `source_components`, `at = None` from `block_destroy_drops`, no
+/// `dynamic_sherds`) passes only if these assertions are never made.
+#[cfg(test)]
+mod loot_source_break_tests {
+    use super::*;
+    use crate::nbt::Tag;
+
+    /// A scratch cell: the block it replaced, the world RNG and any container
+    /// slots it gained are restored on drop, so a failing assertion cannot leak
+    /// a block, a container or an RNG stream into another test.
+    struct LootCell {
+        key: DimBlockPos,
+        previous: u32,
+        rng: u64,
+    }
+
+    impl LootCell {
+        fn new(dim: DimId, x: i32, y: i32, z: i32) -> Self {
+            Self {
+                key: (dim, x, y, z),
+                previous: block_at_dim(dim, x, y, z),
+                rng: world_rng::saved_state(),
+            }
+        }
+
+        fn place(&self, block: &str) -> u32 {
+            let (dim, x, y, z) = self.key;
+            let state = name_to_state(block).unwrap_or_else(|| panic!("unknown block {block}"));
+            set_block_dim(dim, x, y, z, state);
+            note_block_update_dim(dim, x, y, z, state);
+            state
+        }
+
+        /// The dig path's order: the block write first (that is what retires the
+        /// block entity), then the loot-table roll at the same cell.
+        fn break_and_loot(&self, state: u32, held: Option<&Stack>) -> Vec<Stack> {
+            let (dim, x, y, z) = self.key;
+            set_block_dim(dim, x, y, z, 0);
+            note_block_update_dim(dim, x, y, z, 0);
+            block_loot_drop_stacks(state, held, Some(self.key)).unwrap_or_default()
+        }
+    }
+
+    impl Drop for LootCell {
+        fn drop(&mut self) {
+            let (dim, x, y, z) = self.key;
+            set_block_dim(dim, x, y, z, self.previous);
+            note_block_update_dim(dim, x, y, z, self.previous);
+            chests()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&ContainerKey::Block(self.key));
+            world_rng::restore(self.rng);
+        }
+    }
+
+    fn item(name: &str) -> i64 {
+        name_to_item(name).unwrap_or_else(|| panic!("unknown item {name}"))
+    }
+
+    /// The production seam needs the mounted vanilla block loot tables; a
+    /// checkout without them reports the skip instead of passing silently.
+    fn vanilla_block_loot_tables() -> bool {
+        let mounted =
+            breg().is_some() && crate::chest_loot::block_loot_table_available("minecraft:beacon");
+        if !mounted {
+            eprintln!(
+                "loot_source_break_tests: skipped — no vanilla block registry or mounted \
+                 loot_table/blocks data"
+            );
+        }
+        mounted
+    }
+
+    /// The decorated-pot break gate reads two datapack tags
+    /// (`#minecraft:breaks_decorated_pots` and
+    /// `#minecraft:prevents_decorated_pot_shattering`), so the vanilla pack has to
+    /// be published — the same mount the chest-loot tests perform. An isolated
+    /// child, or a checkout with no extracted pack, skips with a note.
+    fn mount_vanilla_datapack() -> bool {
+        if crate::test_support::isolated_world_test() {
+            return false;
+        }
+        if !crate::extracted_vanilla_pack_is_valid() {
+            eprintln!("loot_source_break_tests: skipped — no extracted vanilla datapack");
+            return false;
+        }
+        if crate::reload_datapacks(std::path::Path::new("datapacks"), None, false).is_err() {
+            eprintln!("loot_source_break_tests: skipped — the vanilla datapack did not load");
+            return false;
+        }
+        true
+    }
+
+    /// A tool stack carrying one enchantment, the shape `enchantments_get`
+    /// reads for `match_tool` and for the pot-shatter gate.
+    fn enchanted_tool(name: &str, enchantment: &str, level: i64) -> Stack {
+        let id =
+            enchant_id(enchantment).unwrap_or_else(|| panic!("unknown enchantment {enchantment}"));
+        (
+            item(name),
+            1,
+            vec![(COMP_ENCHANTMENTS, enchantments_data(&[(id, level)], true))],
+        )
+    }
+
+    #[test]
+    fn a_named_block_entity_copies_its_custom_name_onto_the_drop() {
+        let _guard = crate::test_support::global_world_test_guard();
+        if !vanilla_block_loot_tables() {
+            return;
+        }
+        let cell = LootCell::new(DimId::Nether, 961, 70, 961);
+        let beacon = cell.place("beacon");
+        // The block entity's own NBT is the owner of the name; a beacon's table
+        // copies `minecraft:custom_name` off `BlockEntity.collectComponents()`.
+        let payload = block_entity_compound([
+            ("id", block_entity_string("minecraft:beacon")),
+            (
+                "CustomName",
+                block_entity_string(r#"{"text":"Beacon of Dawn"}"#),
+            ),
+        ]);
+        assert!(restore_live_block_entity(cell.key, &payload));
+
+        // Roll against the still-placed block: the live record is the source.
+        let live = block_loot_drop_stacks(beacon, None, Some(cell.key))
+            .expect("the beacon's vanilla table is mounted");
+        assert_custom_name(&live, "Beacon of Dawn");
+
+        // …and against the block a break already removed: the retiring write
+        // parked the payload `playerDestroy` still reads.
+        let broken = cell.break_and_loot(beacon, None);
+        assert_custom_name(&broken, "Beacon of Dawn");
+    }
+
+    fn assert_custom_name(stacks: &[Stack], expected: &str) {
+        assert_eq!(stacks.len(), 1, "the table rolls exactly one item");
+        assert_eq!(stacks[0].0, item("beacon"));
+        let name = comp_get(&stacks[0].2, COMP_CUSTOM_NAME)
+            .expect("copy_components must carry the block entity's custom_name");
+        assert_eq!(comp_text_string(name).as_deref(), Some(expected));
+        // Byte-exact: the payload is the anonymous-NBT text component, not a
+        // JSON round-trip of the block entity's stored spelling.
+        assert_eq!(name, nbt_string(expected).as_slice());
+    }
+
+    /// The pot's four decoration sides in `PotDecorations` order.
+    fn pot_nbt(sherds: [&str; 4]) -> Tag {
+        block_entity_compound([
+            ("id", block_entity_string("minecraft:decorated_pot")),
+            (
+                "sherds",
+                block_entity_list(
+                    8,
+                    sherds
+                        .iter()
+                        .map(|sherd| block_entity_string(sherd))
+                        .collect(),
+                ),
+            ),
+        ])
+    }
+
+    const POT_SHERDS: [&str; 4] = [
+        "minecraft:brick",
+        "minecraft:angler_pottery_sherd",
+        "minecraft:archer_pottery_sherd",
+        "minecraft:brewer_pottery_sherd",
+    ];
+
+    #[test]
+    fn a_pot_broken_with_a_pickaxe_drops_its_sherds_not_four_bricks() {
+        // The tag mount runs in an isolated child, so the shared process never has
+        // its datapack registry republished under a parallel test.
+        if !mount_vanilla_datapack() {
+            return;
+        }
+        if !vanilla_block_loot_tables() {
+            return;
+        }
+        let _guard = crate::test_support::global_world_test_guard();
+        let cell = LootCell::new(DimId::Nether, 963, 70, 963);
+        let pot = cell.place("decorated_pot");
+        assert!(restore_live_block_entity(cell.key, &pot_nbt(POT_SHERDS)));
+        // A pickaxe is in `#minecraft:breaks_decorated_pots` and carries no
+        // `#minecraft:prevents_decorated_pot_shattering` enchantment, so vanilla's
+        // `playerWillDestroy` cracks the pot before `getDrops` and the table
+        // takes its `minecraft:dynamic` sherds branch.
+        let pickaxe = (item("diamond_pickaxe"), 1, Vec::new());
+        let stacks = cell.break_and_loot(pot, Some(&pickaxe));
+        assert_eq!(
+            stacks
+                .iter()
+                .map(|stack| item_to_name(stack.0).unwrap_or_default())
+                .collect::<Vec<_>>(),
+            POT_SHERDS.map(|sherd| sherd.trim_start_matches("minecraft:").to_string()),
+            "a cracked pot drops exactly its four decoration slots"
+        );
+        assert!(stacks.iter().all(|stack| stack.1 == 1));
+        assert!(
+            !stacks.iter().any(|stack| stack.0 == item("decorated_pot")),
+            "a cracked pot does not drop itself"
+        );
+    }
+
+    #[test]
+    fn silk_touch_keeps_the_pot_and_its_pot_decorations() {
+        if !mount_vanilla_datapack() {
+            return;
+        }
+        if !vanilla_block_loot_tables() {
+            return;
+        }
+        let _guard = crate::test_support::global_world_test_guard();
+        let cell = LootCell::new(DimId::Nether, 965, 70, 965);
+        let pot = cell.place("decorated_pot");
+        assert!(restore_live_block_entity(cell.key, &pot_nbt(POT_SHERDS)));
+        // Silk Touch is in `#minecraft:prevents_decorated_pot_shattering`, so the
+        // pot never cracks and `copy_components [pot_decorations]` carries the
+        // decorations onto the pot item.
+        let silk = enchanted_tool("diamond_pickaxe", "silk_touch", 1);
+        let stacks = cell.break_and_loot(pot, Some(&silk));
+        assert_eq!(stacks.len(), 1);
+        assert_eq!(stacks[0].0, item("decorated_pot"));
+        assert_eq!(
+            pot_item_sherds(&stacks[0]),
+            POT_SHERDS.map(item),
+            "the four sides survive as minecraft:pot_decorations"
+        );
+    }
+
+    #[test]
+    fn a_replaced_pot_never_inherits_the_previous_pots_sherds() {
+        if !mount_vanilla_datapack() {
+            return;
+        }
+        if !vanilla_block_loot_tables() {
+            return;
+        }
+        let _guard = crate::test_support::global_world_test_guard();
+        let cell = LootCell::new(DimId::Nether, 973, 70, 973);
+        cell.place("decorated_pot");
+        assert!(restore_live_block_entity(cell.key, &pot_nbt(POT_SHERDS)));
+        let (dim, x, y, z) = cell.key;
+        // Pot A with sherds is broken but its roll never runs (a break with
+        // `doTileDrops` off), so its payload stays parked at the cell.
+        set_block_dim(dim, x, y, z, 0);
+        note_block_update_dim(dim, x, y, z, 0);
+        // Pot B is empty, and no block entity record was ever written for it: the
+        // placement's identity change must have voided A's parked payload.
+        let empty = cell.place("decorated_pot");
+        let pickaxe = (item("diamond_pickaxe"), 1, Vec::new());
+        let stacks = cell.break_and_loot(empty, Some(&pickaxe));
+        assert_eq!(stacks.len(), 4);
+        assert!(
+            stacks.iter().all(|stack| stack.0 == item("brick")),
+            "an un-decorated pot drops four bricks, never the previous pot's sherds"
+        );
+    }
+
+    #[test]
+    fn a_broken_head_keeps_its_profile_and_note_block_sound() {
+        let _guard = crate::test_support::global_world_test_guard();
+        if !vanilla_block_loot_tables() {
+            return;
+        }
+        let cell = LootCell::new(DimId::Nether, 967, 70, 967);
+        let head = cell.place("player_head");
+        let payload = block_entity_compound([
+            ("id", block_entity_string("minecraft:skull")),
+            (
+                "note_block_sound",
+                block_entity_string("minecraft:block.note_block.pling"),
+            ),
+            (
+                "profile",
+                block_entity_compound([
+                    ("name", block_entity_string("Notch")),
+                    (
+                        "properties",
+                        block_entity_list(
+                            10,
+                            vec![block_entity_compound([
+                                ("name", block_entity_string("textures")),
+                                ("value", block_entity_string("dGV4dHVyZXM=")),
+                            ])],
+                        ),
+                    ),
+                ]),
+            ),
+        ]);
+        assert!(restore_live_block_entity(cell.key, &payload));
+        let stacks = cell.break_and_loot(head, None);
+        assert_eq!(stacks.len(), 1);
+        assert_eq!(stacks[0].0, item("player_head"));
+        // `player_head.json` copies profile, note_block_sound and custom_name.
+        let profile = comp_get(&stacks[0].2, COMP_PROFILE)
+            .expect("the skull's profile must survive the break");
+        let decoded = skull_item_profile(&(stacks[0].0, 1, vec![(COMP_PROFILE, profile.to_vec())]))
+            .expect("the profile payload decodes back into skull NBT");
+        assert_eq!(
+            block_entity_str_field(&decoded, "name").as_deref(),
+            Some("Notch")
+        );
+        let sound = comp_get(&stacks[0].2, COMP_NOTE_BLOCK_SOUND)
+            .expect("the skull's note_block_sound must survive the break");
+        assert_eq!(
+            apply_item_component_behavior(COMP_NOTE_BLOCK_SOUND, sound),
+            Some(ComponentEffect::Sound(
+                "minecraft:block.note_block.pling".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn a_container_roll_carries_its_slots_as_minecraft_container() {
+        let _guard = crate::test_support::global_world_test_guard();
+        if !vanilla_block_loot_tables() {
+            return;
+        }
+        let cell = LootCell::new(DimId::Nether, 969, 70, 969);
+        let shulker = cell.place("shulker_box");
+        // `BaseContainerBlockEntity.collectImplicitComponents` serializes the
+        // container's slots as `minecraft:container`; `chests()` owns them here.
+        chests().lock().unwrap_or_else(|e| e.into_inner()).insert(
+            ContainerKey::Block(cell.key),
+            HashMap::from([
+                (0i16, (item("apple"), 2u8, Vec::new())),
+                (9i16, (item("dirt"), 5u8, Vec::new())),
+            ]),
+        );
+        let stacks = block_loot_drop_stacks(shulker, None, Some(cell.key))
+            .expect("the shulker box table is mounted");
+        assert_eq!(stacks.len(), 1);
+        assert_eq!(stacks[0].0, item("shulker_box"));
+        let payload = comp_get(&stacks[0].2, COMP_CONTAINER)
+            .expect("copy_components [container] must carry the box's slots");
+        let decoded = decode_stack_list(payload, 256).expect("container payload decodes");
+        // `ItemContainerContents` is positional, so slot 9 stays index 9.
+        assert_eq!(decoded.len(), 10);
+        assert_eq!(decoded[0], (item("apple"), 2, Vec::new()));
+        assert_eq!(decoded[9], (item("dirt"), 5, Vec::new()));
+    }
+
+    #[test]
+    fn a_silk_touched_hive_carries_its_bees_exactly_once() {
+        let _guard = crate::test_support::global_world_test_guard();
+        if !vanilla_block_loot_tables() {
+            return;
+        }
+        let cell = LootCell::new(DimId::Nether, 971, 70, 971);
+        let hive = cell.place("beehive");
+        let (dim, x, y, z) = cell.key;
+        let mut state = BeehiveState::default();
+        assert!(state.try_enter_hive("minecraft:bee", true));
+        register_world_block_entity(dim, (x, y, z), VanillaBlockEntity::Beehive(state));
+        let silk = enchanted_tool("diamond_pickaxe", "silk_touch", 1);
+        // The dig path's order: the write, then `BeehiveBlock.playerDestroy`'s
+        // colony decision, then the roll — the occupants are already off the hive
+        // record when the table runs.
+        set_block_dim(dim, x, y, z, 0);
+        note_block_update_dim(dim, x, y, z, 0);
+        let kept = match break_world_beehive(dim, (x, y, z), hive, true) {
+            Some(BeehiveBreak { kept, released, .. }) => {
+                assert!(released.is_empty(), "silk touch releases no bee");
+                kept
+            }
+            None => panic!("the hive record was not live"),
+        };
+        let hive_comps = beehive_bees_component(&kept).unwrap_or_default();
+        assert!(!hive_comps.is_empty(), "silk touch keeps the colony");
+        let stacks = block_loot_drop_stacks(hive, Some(&silk), Some(cell.key))
+            .expect("the beehive table is mounted");
+        assert_eq!(stacks.len(), 1);
+        // What `play_protocol` does with the preserved half.
+        let mut comps = stacks[0].2.clone();
+        comps.extend(hive_comps.iter().cloned());
+        assert_eq!(
+            comps.iter().filter(|entry| entry.0 == COMP_BEES).count(),
+            1,
+            "exactly one minecraft:bees component: the loot context must not copy \
+             the occupant list the break decision already took"
+        );
+        let drop_stack = (stacks[0].0, stacks[0].1, comps);
+        assert_eq!(beehive_bees(&drop_stack).len(), 1);
     }
 }

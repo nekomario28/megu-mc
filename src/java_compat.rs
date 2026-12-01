@@ -863,6 +863,17 @@ extern "system" fn get_block(mut env: JNIEnv, _class: JClass, x: jint, y: jint, 
     }
 }
 
+/// The Overworld overlay this diagnostic reads and writes: the production base
+/// (`world_save_dir`) joined by the production namer (`dim_overlay_path`), so the probe and the
+/// server can never disagree about which file is "the world". With neither `MEGU_OVERLAY_DIR` nor a
+/// test build in play that base is `WORLD_FILE`'s own parent, so this stays the cwd-relative
+/// `world_overlay.bin` the diagnostic has always written; a pinned dir moves the probe with the
+/// server instead of leaving the probe looking at the cwd.
+#[cfg(feature = "fabric-probe")]
+fn world_overlay_path() -> std::path::PathBuf {
+    super::dim_overlay_path(&super::world_save_dir(), super::DimId::Overworld)
+}
+
 #[cfg(feature = "fabric-probe")]
 pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let trample = args[0].starts_with("--fabric-trample");
@@ -878,7 +889,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             return Err("usage: --fabric-probe-reload <expected-state>".into());
         }
         let expected: u32 = args[1].parse()?;
-        if !valid_expected(expected) || !Path::new(super::WORLD_FILE).is_file() {
+        if !valid_expected(expected) || !world_overlay_path().is_file() {
             return Err("Missing diagnostic world or invalid expected state".into());
         }
         super::load_world()?;
@@ -899,10 +910,10 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if !valid_expected(expected) {
         return Err("Expected state outside the selected contract".into());
     }
-    if Path::new(super::WORLD_FILE).symlink_metadata().is_ok() {
+    if world_overlay_path().symlink_metadata().is_ok() {
         return Err("Refusing to overwrite an existing world".into());
     }
-    if Path::new(&format!("{}.tmp", super::WORLD_FILE))
+    if super::sibling_path(&world_overlay_path(), ".tmp")
         .symlink_metadata()
         .is_ok()
     {
@@ -945,7 +956,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         .into());
     }
     super::save_world();
-    if !Path::new(super::WORLD_FILE).is_file() {
+    if !world_overlay_path().is_file() {
         return Err("World persistence failed".into());
     }
     println!("{{\"stored_state\":{actual},\"changed\":{changed}}}");

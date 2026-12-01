@@ -5482,15 +5482,30 @@ fn unpack_block_loot_if_needed(pos: DimBlockPos) -> bool {
         // (hopper moves, window opens, dispenser fire) only ever name plain
         // container positions, and the block-id guard leaves matching entries
         // alone.
-        {
+        //
+        // The payload is parked as it goes: vanilla's loot parameters captured
+        // the block entity before this removal, and the roll that follows the
+        // break still reads `copy_components`/`minecraft:dynamic` off it.
+        let retired = {
             let mut store = live_block_entities().lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(&(id, _)) = store.entries.get(&pos) {
-                let current = breg()
-                    .and_then(|reg| reg.block_id_of(block_at_dim(pos.0, pos.1, pos.2, pos.3)));
-                if current != Some(id) {
-                    store.remove_entry(pos);
+            match store.entries.get(&pos) {
+                Some(&(id, _)) => {
+                    let current = breg().and_then(|reg| {
+                        reg.block_id_of(block_at_dim(pos.0, pos.1, pos.2, pos.3))
+                    });
+                    if current == Some(id) {
+                        None
+                    } else {
+                        store
+                            .remove_entry(pos)
+                            .map(|(block, entity)| (block, entity.to_nbt()))
+                    }
                 }
+                None => None,
             }
+        };
+        if let Some((block, payload)) = retired {
+            park_destroyed_block_entity(pos, block, payload);
         }
         let pending = pending_block_loot().lock().unwrap_or_else(|e| e.into_inner()).remove(&pos);
         let Some(entry) = pending else {
@@ -5511,6 +5526,253 @@ fn unpack_block_loot_if_needed(pos: DimBlockPos) -> bool {
         wake_comparator_output_signal(pos.0, (pos.1, pos.2, pos.3));
     }
     filled
+}
+
+/// The `BLOCK_ENTITY` half of a block loot roll.
+///
+/// Vanilla's `minecraft:copy_components` reads `BlockEntity.collectComponents()`
+/// — the component map each block entity answers for itself — and
+/// `DecoratedPotBlock.getDrops` adds `minecraft:sherds` as a dynamic drop taken
+/// from the pot's `PotDecorations`. Both are data the live block entity already
+/// owns, so this gathers the same payloads from the owning record instead of
+/// writing a second NBT→component projection of them.
+#[derive(Default)]
+struct LootBlockEntitySource {
+    /// `copy_components` `source: block_entity`, keyed by component name so the
+    /// loot table's own `include`/`exclude` spellings select them.
+    components: BTreeMap<String, (i64, Vec<u8>)>,
+    /// `minecraft:dynamic` `sherds`: the four decorated-pot sides in
+    /// `PotDecorations` order (back, left, right, front), `minecraft:brick` for
+    /// an empty side — the four stacks `PotDecorations.ordered()` yields.
+    sherds: Vec<String>,
+}
+
+impl LootBlockEntitySource {
+    /// Store one component payload under its canonical name. A name this
+    /// install's registry does not carry is skipped here, so it surfaces as the
+    /// roll's own "component absent" answer rather than a fabricated one.
+    fn insert(&mut self, component: &str, payload: Vec<u8>) {
+        let Some(ty) = comp_id_for_name(component) else {
+            return;
+        };
+        self.components.insert(component.to_string(), (ty, payload));
+    }
+}
+
+/// Resolve the `BLOCK_ENTITY` loot source for the block `state` at `key`.
+///
+/// The payload is the live record's while the block is still placed, and the
+/// parked pre-removal copy ([`take_destroyed_block_entity`]) once the write that
+/// removed the block entity ran first — which is the dig path, and the order
+/// vanilla's `ServerPlayerGameMode.destroyBlock` uses as well (capture the block
+/// entity, then `playerDestroy`).
+///
+/// `minecraft:bees` is deliberately not sourced here: `break_world_beehive` owns
+/// the "Silk Touch keeps the colony" decision and the dig path injects
+/// `beehive_bees_component(&kept)` into the drop after the roll, so the hive
+/// record is already emptied when the table runs. Copying the occupant list here
+/// too would put the component on the item twice.
+fn loot_block_entity_source(key: DimBlockPos, state: u32) -> LootBlockEntitySource {
+    let mut source = LootBlockEntitySource::default();
+    let Some(reg) = breg() else { return source };
+    // `BaseContainerBlockEntity.collectImplicitComponents`: a container
+    // serializes its slots as `minecraft:container`. Megu keeps those slots in
+    // `chests()` rather than in a `LiveBlockEntity`, so that store owns them
+    // here, and `container_contents_component` is the one encoder for the
+    // payload — the same one `retire_block_entity_dim` writes the shulker drop
+    // with. A position the store does not hold contributes no component.
+    if let Some(payload) = loot_container_component(key) {
+        source.insert("minecraft:container", payload);
+    }
+    let Some(id) = live_block_entity_id(reg.name_of(state)) else {
+        return source;
+    };
+    let Some(block) = reg.block_id_of(state) else {
+        return source;
+    };
+    let Some(payload) =
+        live_block_entity_payload(key).or_else(|| take_destroyed_block_entity(key, block))
+    else {
+        return source;
+    };
+    // `BlockEntity.collectImplicitComponents`: the families that carry a name
+    // serialize it under one of these two vanilla spellings, and collect it as
+    // `minecraft:custom_name`.
+    if let Some(name) = block_entity_str_field(&payload, "CustomName")
+        .or_else(|| block_entity_str_field(&payload, "custom_name"))
+    {
+        source.insert("minecraft:custom_name", loot_text_component_payload(&name));
+    }
+    // `LockableBlockEntity.collectImplicitComponents`.
+    if let Some(lock) = block_entity_str_field(&payload, "Lock") {
+        source.insert("minecraft:lock", loot_text_component_payload(&lock));
+    }
+    // `RandomizableContainerBlockEntity.collectImplicitComponents`.
+    if let Some(loot) = BlockLootTable::from_nbt(&payload) {
+        if let Some(payload) = container_loot_component_payload(&loot) {
+            source.insert("minecraft:container_loot", payload);
+        }
+    }
+    match &LiveBlockEntity::load(reg, state, id, &payload) {
+        LiveBlockEntity::Banner(banner) => {
+            let layers: Vec<BannerLayer> = banner
+                .patterns
+                .iter()
+                .filter_map(|pattern| {
+                    let color = BannerColor::IDS
+                        .iter()
+                        .position(|(color, _)| *color == pattern.color)?;
+                    Some(BannerLayer {
+                        pattern: pattern.pattern.to_string(),
+                        color: u8::try_from(color).ok()?,
+                    })
+                })
+                .collect();
+            source.insert(
+                "minecraft:banner_patterns",
+                live_banner_patterns_data(&layers),
+            );
+        }
+        LiveBlockEntity::Skull(skull) => {
+            if let Some(profile) = &skull.profile {
+                source.insert("minecraft:profile", profile_component_payload(profile));
+            }
+            if let Some(sound) = &skull.note_block_sound {
+                let mut payload = Vec::new();
+                comp_write_string(&mut payload, &sound.to_string());
+                source.insert("minecraft:note_block_sound", payload);
+            }
+        }
+        LiveBlockEntity::DecoratedPot(pot) => {
+            source.insert(
+                "minecraft:pot_decorations",
+                pot_decorations_component_payload(&pot.sherds),
+            );
+            // `DecoratedPotBlockEntity` is a one-slot `Container`, so
+            // `collectImplicitComponents` also sets `minecraft:container` from
+            // that slot. The typed slot wins over any `chests()` copy of the same
+            // pot, because the interaction path stores the item there.
+            let occupied: Vec<(i64, Stack)> = pot
+                .item
+                .as_ref()
+                .and_then(BlockEntityItem::to_stack)
+                .map(|stack| vec![(0i64, stack)])
+                .unwrap_or_default();
+            if !occupied.is_empty() {
+                source.insert(
+                    "minecraft:container",
+                    container_contents_payload(&occupied, 0),
+                );
+            }
+            source.sherds = pot
+                .sherds
+                .iter()
+                .map(|side| {
+                    side.as_ref()
+                        .map_or_else(|| "minecraft:brick".to_string(), |id| id.to_string())
+                })
+                .collect();
+        }
+        _ => {}
+    }
+    source
+}
+
+/// `minecraft:container` for the slots `chests()` holds at `key`, or `None`
+/// when the position holds no occupied slot — so an empty container contributes
+/// no component instead of an empty one. The slot map is cloned under the lock
+/// and encoded after it is released, so no other registry guard nests inside it.
+fn loot_container_component(key: DimBlockPos) -> Option<Vec<u8>> {
+    let slots = {
+        let store = chests().lock().unwrap_or_else(|e| e.into_inner());
+        let slots = store.get(&ContainerKey::Block(key))?;
+        if !slots.values().any(|stack| stack.1 > 0) {
+            return None;
+        }
+        slots.clone()
+    };
+    Some(container_contents_component(&slots, i16::MAX))
+}
+
+/// A serialized text component (`CustomName`, `Lock`) as its component wire
+/// payload. The NBT field holds the JSON form, and [`loot_text_nbt`] is the one
+/// JSON→wire encoder this module has, so the seam reuses it instead of inventing
+/// a second text-component writer; a value that is not JSON is the plain name a
+/// legacy save wrote, and encodes as the same TAG_String.
+fn loot_text_component_payload(text: &str) -> Vec<u8> {
+    if let Some(value) = crate::chest_loot::jparse(text.as_bytes()) {
+        if let Ok(payload) = loot_text_nbt(&value) {
+            return payload;
+        }
+    }
+    nbt_string(text)
+}
+
+/// `minecraft:pot_decorations`: the four decorated-pot sides as item ids in
+/// `PotDecorations` order, with `minecraft:brick` for an empty side (the live
+/// record keeps `None` for it; vanilla's decoration list is always four long).
+fn pot_decorations_component_payload(sherds: &[Option<ResourceLocation>; 4]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    write_varint(&mut payload, sherds.len() as i64);
+    for side in sherds {
+        let item = side
+            .as_ref()
+            .and_then(|id| name_to_item(&id.to_string()))
+            .or_else(|| name_to_item("brick"))
+            .unwrap_or(0);
+        write_varint(&mut payload, item);
+    }
+    payload
+}
+
+/// `minecraft:profile`: the `ResolvableProfile` wire — an optional name, an
+/// optional 16-byte uuid, then the property list [`skull_item_profile`] reads
+/// back. The skull record owns that data, so the payload comes straight off it.
+fn profile_component_payload(profile: &SkullProfile) -> Vec<u8> {
+    let mut payload = Vec::new();
+    match &profile.name {
+        Some(name) => {
+            payload.push(1);
+            comp_write_string(&mut payload, name);
+        }
+        None => payload.push(0),
+    }
+    match &profile.id {
+        Some(uuid) => {
+            payload.push(1);
+            payload.extend_from_slice(uuid);
+        }
+        None => payload.push(0),
+    }
+    write_varint(&mut payload, profile.properties.len() as i64);
+    for property in &profile.properties {
+        comp_write_string(&mut payload, &property.name);
+        comp_write_string(&mut payload, &property.value);
+        match &property.signature {
+            Some(signature) => {
+                payload.push(1);
+                comp_write_string(&mut payload, signature);
+            }
+            None => payload.push(0),
+        }
+    }
+    payload
+}
+
+/// `minecraft:container_loot`: the `SeededContainerLoot` compound
+/// [`container_loot_entry`] reads back, built from the block entity's own
+/// `LootTable`/`LootTableSeed` record.
+fn container_loot_component_payload(loot: &BlockLootTable) -> Option<Vec<u8>> {
+    let mut fields = BlockEntityNbtFields::new();
+    block_entity_put(
+        &mut fields,
+        "loot_table",
+        block_entity_string(&loot.id.to_string()),
+    );
+    if loot.seed != 0 {
+        block_entity_put(&mut fields, "seed", Tag::Long(loot.seed));
+    }
+    crate::nbt::write_network_nbt(&Tag::Compound(fields)).ok()
 }
 fn window_has_pending_loot(window: (ContainerKey, Option<ContainerKey>)) -> bool {
     let map = pending_block_loot().lock().unwrap_or_else(|e| e.into_inner());
@@ -6654,6 +6916,13 @@ pub(crate) fn loot_item_to_stack(
     let mut comps = extra_components.cloned().unwrap_or_default();
 
     for (component, raw) in &item.components {
+        // An already-encoded wire payload (`copy_components` of a live block
+        // entity) is spliced as-is: re-parsing it as JSON and encoding it again
+        // would be the second projection the loot seam exists to avoid.
+        if let Some((ty, payload)) = crate::chest_loot::parse_wire_component_value(raw) {
+            comp_set(&mut comps, ty, payload);
+            continue;
+        }
         let value = if comp_id_for_name(component) == Some(COMP_INSTRUMENT) {
             // `set_instrument` transports a bare instrument id; a datapack
             // `set_components` patch transports a JSON string. Accept both.
@@ -11888,6 +12157,15 @@ fn restore_live_block_entity(key @ (dim, x, y, z): DimBlockPos, tag: &Tag) -> bo
         let Some(block) = reg.block_id_of(state) else {
             return false;
         };
+        // Sign text is not a `LiveBlockEntity`: `SignBlockEntity` keeps its two
+        // `SignText` sides in `signs()` and its dye/glow/wax in `SIGN_META`, which
+        // is what the editor, the `0x07` block-entity packet and the save own.
+        // Route the payload to that owner instead of dropping it on the family
+        // check below — a sign copy carrying `front_text`/`back_text` otherwise
+        // lands as an empty sign, and its `BlockEntity.setChanged` half is lost.
+        if is_sign_block_state(state) {
+            return restore_sign_block_entity(dim, x, y, z, state, tag);
+        }
         let Some(id) = live_block_entity_id(reg.name_of(state)) else {
             return false;
         };
@@ -11901,6 +12179,103 @@ fn restore_live_block_entity(key @ (dim, x, y, z): DimBlockPos, tag: &Tag) -> bo
             .insert_entry(key, (block, entity));
         true
     })
+}
+
+/// The `BLOCK_ENTITY` loot parameter of a block whose block entity is already
+/// gone.
+///
+/// Vanilla captures that parameter *before* it removes the block
+/// (`ServerPlayerGameMode.destroyBlock` reads `getBlockEntity(pos)` first) and
+/// only then runs `Block.playerDestroy` → `getDrops` on the captured payload, so
+/// `copy_components` with `source: block_entity` still sees it. Megu retires the
+/// live record inside the same block write that performs the break, which means
+/// the loot roll that follows the write needs that pre-removal payload. Parking
+/// it here is the same capture at the same moment, one entry per position; a
+/// park with no following roll is dead weight and is evicted oldest-first at
+/// [`DESTROYED_BLOCK_ENTITY_PAYLOADS_CAP`], because the next identity change at
+/// that cell re-parks anyway.
+#[derive(Default)]
+struct DestroyedBlockEntityPayloads {
+    /// Park order → position, the block id the payload belonged to, and the
+    /// payload. A `BTreeMap` keeps eviction oldest-first in `O(log n)` instead of
+    /// scanning the map; the block id is what makes a take refuse a payload a
+    /// later block at the same cell left behind.
+    parked: BTreeMap<u64, (DimBlockPos, i32, Tag)>,
+    /// The park epoch a position currently holds, so taking it back is one
+    /// hash lookup instead of a scan of the queue.
+    epoch: HashMap<DimBlockPos, u64>,
+    next_epoch: u64,
+}
+
+/// How many retired payloads may wait for a loot roll. A block write that
+/// replaces a block entity without rolling loot parks one dead entry, so the
+/// bound exists to keep that debt from growing without limit.
+const DESTROYED_BLOCK_ENTITY_PAYLOADS_CAP: usize = 4096;
+
+fn destroyed_block_entity_payloads() -> &'static Mutex<DestroyedBlockEntityPayloads> {
+    static STORE: OnceLock<Mutex<DestroyedBlockEntityPayloads>> = OnceLock::new();
+    STORE.get_or_init(Mutex::default)
+}
+
+/// Park the payload the block entity of `block` at `pos` carried when its block
+/// identity changed, for the loot roll that follows the write.
+fn park_destroyed_block_entity(pos: DimBlockPos, block: i32, payload: Tag) {
+    let mut store = destroyed_block_entity_payloads()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let store = &mut *store;
+    let epoch = store.next_epoch;
+    store.next_epoch = store.next_epoch.wrapping_add(1);
+    if let Some(previous) = store.epoch.insert(pos, epoch) {
+        store.parked.remove(&previous);
+    }
+    store.parked.insert(epoch, (pos, block, payload));
+    while store.parked.len() > DESTROYED_BLOCK_ENTITY_PAYLOADS_CAP {
+        let Some((_, (evicted, _, _))) = store.parked.pop_first() else {
+            break;
+        };
+        store.epoch.remove(&evicted);
+    }
+}
+
+/// Take (and forget) the parked payload at `pos`, but only when it belonged to
+/// `block`. One call per position: the capture is a one-shot hand-off, exactly
+/// like vanilla's loot parameter, and a payload another block left at that cell
+/// is stale for this roll and is dropped rather than reused.
+fn take_destroyed_block_entity(pos: DimBlockPos, block: i32) -> Option<Tag> {
+    let mut store = destroyed_block_entity_payloads()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let epoch = store.epoch.remove(&pos)?;
+    let Some((_, parked_block, payload)) = store.parked.remove(&epoch) else {
+        return None;
+    };
+    (parked_block == block).then_some(payload)
+}
+
+/// Forget any payload parked for `pos`. A block-identity write at that cell is
+/// what invalidates one: the write's own retire re-parks the payload it removed,
+/// and a leftover from an earlier retire must never reach a later roll (a pot
+/// broken, then an empty pot placed and broken, would otherwise inherit the
+/// first pot's sherds).
+fn forget_destroyed_block_entity(pos: DimBlockPos) {
+    let mut store = destroyed_block_entity_payloads()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(epoch) = store.epoch.remove(&pos) {
+        store.parked.remove(&epoch);
+    }
+}
+
+/// The payload the live block entity record at `key` carries, as the NBT the
+/// record serializes. `None` when this position has no live record — the block
+/// was never touched since load, or it is a container family whose payload
+/// `chests()` owns instead.
+fn live_block_entity_payload(key: DimBlockPos) -> Option<Tag> {
+    let store = live_block_entities()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    store.entries.get(&key).map(|(_, entity)| entity.to_nbt())
 }
 
 impl BlockEntityItem {

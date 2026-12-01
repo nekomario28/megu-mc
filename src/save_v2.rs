@@ -1715,10 +1715,11 @@ fn dim_overlay_path(dir: &std::path::Path, dim: DimId) -> std::path::PathBuf {
 /// `MEGU_OVERLAY_DIR`: the directory every overlay file of this run is anchored on.
 ///
 /// The default (unset) keeps the legacy anchoring — `WORLD_FILE` is a bare file name, so the
-/// process's working directory holds the save, exactly where older builds read it. Setting it
-/// moves the whole file family (overlays, companions, `.bak` rotations, the snapshot manifest and
-/// its generations) to one explicit directory without moving the cwd, which vanilla `assets/` and
-/// `datapacks/` reads still resolve against.
+/// process's working directory holds the save, exactly where older builds read it (see
+/// [`default_world_save_dir`]; a `cfg(test)` process redirects this one arm off the checkout).
+/// Setting it moves the whole file family (overlays, companions, `.bak` rotations, the snapshot
+/// manifest and its generations) to one explicit directory without moving the cwd, which vanilla
+/// `assets/` and `datapacks/` reads still resolve against. It always wins, in test builds too.
 ///
 /// Inter-process isolation needs this: two processes sharing a cwd rotate the *same*
 /// `world_overlay.bin.bak*` siblings, which no in-process guard can serialize.
@@ -1742,10 +1743,11 @@ fn overlay_dir_from_env() -> Option<std::path::PathBuf> {
     }
 }
 
-/// The one place the overlay base directory is decided.
+/// The one place the overlay base directory is decided, given an already-read override.
 ///
 /// Pure on purpose: the anchoring has to be auditable and testable without mutating the process
-/// environment, which is global. `None` means "no override configured", not "no directory".
+/// environment, which is global. `None` means "no override configured", not "no directory"; what
+/// an unconfigured base is belongs to [`default_world_save_dir`].
 fn resolve_world_save_dir(override_dir: Option<std::path::PathBuf>) -> std::path::PathBuf {
     match override_dir {
         Some(dir) => dir,
@@ -1755,14 +1757,60 @@ fn resolve_world_save_dir(override_dir: Option<std::path::PathBuf>) -> std::path
     }
 }
 
-/// The directory the world save lives in: `MEGU_OVERLAY_DIR` when set, otherwise `WORLD_FILE`'s
-/// own — for the default bare file name that is the process's working directory, the same place
-/// the legacy save has always been read from.
+/// The directory the world save lives in: `MEGU_OVERLAY_DIR` when set, otherwise
+/// [`default_world_save_dir`].
 ///
 /// Every overlay path in this build resolves through here, so "which directory does this process
-/// write its world into" has exactly one answer.
+/// write its world into" has exactly one answer. An explicit override wins in every build, which
+/// is how a fixture (`with_overlay_dir_env`) and an isolated child (`run_isolated_child`) pin one
+/// directory without changing the resolved default of anything else.
 fn world_save_dir() -> std::path::PathBuf {
-    resolve_world_save_dir(overlay_dir_from_env())
+    overlay_dir_from_env().unwrap_or_else(default_world_save_dir)
+}
+
+/// The unconfigured base: `WORLD_FILE`'s own parent — for the default bare file name that is the
+/// process's working directory, the same place the legacy save has always been read from.
+///
+/// A running server keeps that anchoring on purpose: vanilla `assets/` and `datapacks/` are read
+/// cwd-relative, so its world belongs in the same directory. A `cfg(test)` build must not, because
+/// a test process runs with the *checkout* as its working directory (its arm is
+/// `test_overlay_dir_fallback`).
+#[cfg(not(test))]
+fn default_world_save_dir() -> std::path::PathBuf {
+    resolve_world_save_dir(None)
+}
+
+/// The default base of a `cfg(test)` process: one scratch directory per process under
+/// `std::env::temp_dir()`, created on first use and shared by every test of the process.
+///
+/// The production default is the checkout the suite was started from, which is wrong here twice
+/// over: `cargo test` would leave `world_overlay.bin`, its `.bak` rotations and the snapshot
+/// manifest in the repository (invisible to `git status` only because they are gitignored), and two
+/// test binaries racing in one checkout rotate each other's save chain — the inter-process
+/// collision `MEGU_OVERLAY_DIR` exists to prevent. One directory per process keeps exactly the
+/// sharing every in-process fixture already assumed (one world, one save chain, serialized by the
+/// world guard) while moving it off the checkout.
+///
+/// `OnceLock` and not a fresh directory per call: a `save_world` and the later `load_world` that
+/// reads it back must agree on the base, and a per-call directory would silently split them.
+#[cfg(test)]
+fn test_overlay_dir_fallback() -> &'static std::path::Path {
+    static FALLBACK: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    FALLBACK.get_or_init(|| {
+        // A reused pid can inherit a finished run's overlay family; start from an empty base so
+        // `pre_existing` in a fixture means "this run wrote it", not "an earlier run did".
+        let dir = std::env::temp_dir().join(format!("megu-test-overlay-{}", std::process::id()));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).expect("clear the stale per-process test overlay dir");
+        }
+        std::fs::create_dir_all(&dir).expect("create the per-process test overlay dir");
+        dir
+    })
+}
+
+#[cfg(test)]
+fn default_world_save_dir() -> std::path::PathBuf {
+    test_overlay_dir_fallback().to_path_buf()
 }
 
 /// Serialized chunk tables for a set of dimensions, captured from one whole-map
@@ -9916,10 +9964,11 @@ mod save_backup_tests {
 }
 
 /// Where a run's overlay files live is one decision — [`resolve_world_save_dir`], reached from the
-/// environment by [`overlay_dir_from_env`]. These tests pin both halves: unset keeps the legacy
-/// cwd anchoring byte for byte, the override moves the whole file family (companions, `.bak`
-/// generations, snapshot manifest), and two writers configured with different bases never touch
-/// each other's files.
+/// environment by [`overlay_dir_from_env`]. These tests pin every half of it: the resolver keeps the
+/// legacy cwd base for an unconfigured production run, a `cfg(test)` process redirects that base
+/// off the checkout (see [`test_overlay_dir_fallback`]), the override moves the whole file family
+/// (companions, `.bak` generations, snapshot manifest), and two writers configured with different
+/// bases never touch each other's files.
 ///
 /// The last one is the inter-process collision class reduced to its two-writer core: two overlay
 /// owners rotating `world_overlay.bin.bak*` in one directory corrupt each other's save chain, no
@@ -9941,24 +9990,90 @@ mod overlay_dir_tests {
         dir
     }
 
+    /// The resolver is the production decision and stays pure: no override configured means
+    /// `WORLD_FILE`'s own parent — the empty base for the default bare file name, i.e. the
+    /// cwd-relative path every earlier build wrote. A test process is the one caller that must not
+    /// take that base literally ([`super::test_overlay_dir_fallback`] owns that arm, and
+    /// `test_builds_never_anchor_the_save_in_the_checkout` pins it).
     #[test]
-    fn overlay_dir_defaults_to_the_working_directory_when_unset() {
+    fn resolve_world_save_dir_keeps_the_legacy_cwd_base_when_unconfigured() {
         // Mutates the process-global override; serialized on the world guard.
         let _guard = world_guard();
         with_overlay_dir_env(None, || {
-            // The legacy anchoring is the empty base: `WORLD_FILE` is a bare name, so the
-            // resolved path is the cwd-relative one every earlier build wrote.
-            assert_eq!(world_save_dir(), resolve_world_save_dir(None));
+            assert_eq!(overlay_dir_from_env(), None);
+            assert_eq!(resolve_world_save_dir(None), std::path::PathBuf::new());
             assert_eq!(
-                world_save_dir().join(WORLD_FILE),
+                resolve_world_save_dir(None).join(WORLD_FILE),
                 std::path::PathBuf::from(WORLD_FILE)
             );
         });
         // Whitespace is a shell placeholder, not a directory: it must not relocate the world.
         with_overlay_dir_env(Some("   "), || {
             assert_eq!(overlay_dir_from_env(), None);
-            assert_eq!(world_save_dir(), resolve_world_save_dir(None));
+            assert_eq!(resolve_world_save_dir(None), std::path::PathBuf::new());
         });
+    }
+
+    /// A test process's working directory is the checkout, so the production default would put the
+    /// world save, its `.bak` rotations and the snapshot manifest in the repository — and let two
+    /// test binaries rotate each other's save chain. The test default is instead one directory for
+    /// this process, outside both the working directory and the checkout, that the production writer
+    /// reaches; an explicit `MEGU_OVERLAY_DIR` still overrides it, which is how a fixture
+    /// (`with_overlay_dir_env`) and an isolated child (`run_isolated_child`) pin their own.
+    ///
+    /// The write probe is a sibling of the overlay under the same base, with a suffix no save,
+    /// rotation or load path reads: this fixture must not hand a later one an overlay it did not
+    /// write, nor delete one it did.
+    #[test]
+    fn test_builds_never_anchor_the_save_in_the_checkout() {
+        // Mutates the process-global override; serialized on the world guard.
+        let _guard = world_guard();
+        let cwd = std::env::current_dir().expect("read the working directory");
+        let test_overlay = dim_overlay_path(test_overlay_dir_fallback(), DimId::Overworld);
+        let probe = sibling_path(&test_overlay, ".probe");
+        // The name the legacy cwd anchoring would have produced for the same probe. Sampled rather
+        // than assumed absent: a stale file from an older run is not this run's.
+        let checkout_probe = sibling_path(std::path::Path::new(WORLD_FILE), ".probe");
+        let checkout_existed = checkout_probe.exists();
+        with_overlay_dir_env(None, || {
+            let base = world_save_dir();
+            assert_eq!(base.as_path(), test_overlay_dir_fallback());
+            assert!(
+                base.is_absolute(),
+                "the test base {} is an absolute path",
+                base.display()
+            );
+            assert!(
+                !base.starts_with(&cwd),
+                "the test base {} is outside the working directory {}",
+                base.display(),
+                cwd.display()
+            );
+            assert!(
+                !base.starts_with(env!("CARGO_MANIFEST_DIR")),
+                "the test base {} is outside the checkout",
+                base.display()
+            );
+            assert_eq!(dim_overlay_path(&base, DimId::Overworld), test_overlay);
+            // ...and the production writer reaches that base, not the cwd.
+            write_world_file(&probe, b"test-overlay-redirect-probe", Duration::ZERO).unwrap();
+            assert!(
+                probe.is_file(),
+                "the test save base accepts a write at {}",
+                probe.display()
+            );
+            remove_world_save(&probe).unwrap();
+        });
+        // Whitespace alone is still "no override configured": the redirect, not the checkout.
+        with_overlay_dir_env(Some("   "), || {
+            assert_eq!(world_save_dir().join(WORLD_FILE), test_overlay);
+        });
+        assert_eq!(
+            checkout_probe.exists(),
+            checkout_existed,
+            "a test build must not write {} into the checkout",
+            checkout_probe.display()
+        );
     }
 
     #[test]

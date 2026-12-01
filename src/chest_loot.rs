@@ -397,6 +397,16 @@ pub(crate) struct LootContext {
     /// block entity carries. Populated by the container/fill layer; an empty
     /// map copies nothing.
     pub source_components: BTreeMap<String, String>,
+    /// The same `minecraft:copy_components` source in its authoritative form:
+    /// the block entity's component wire payloads, `(component id, payload)`,
+    /// keyed by the component name so `include`/`exclude` match the spelling
+    /// the loot table uses. Vanilla's source is
+    /// `BlockEntity.collectComponents()`, i.e. those very payloads, so a live
+    /// block entity hands them over verbatim and the loot roll carries them
+    /// without a second NBT→JSON projection of the same data. When both maps
+    /// name one component the wire payload wins; `source_components` stays the
+    /// JSON-text spelling a datapack or a test can set.
+    pub source_wire_components: BTreeMap<String, (i64, Vec<u8>)>,
     /// `minecraft:dynamic` entry payload — what vanilla's `DynamicLoot` reads
     /// off the `BLOCK_ENTITY`/`CONTAINER` loot parameters:
     ///
@@ -424,6 +434,64 @@ impl LootContext {
     }
 }
 
+/// Prefix that marks a `LootItem.components` value as an already-encoded wire
+/// payload rather than the JSON text a datapack spells.
+///
+/// `copy_components` with `source: block_entity` copies whatever the block
+/// entity's own component map holds — vanilla `BlockEntity.collectComponents()`
+/// — and every live block entity here already owns those payloads in wire form.
+/// Rendering them into JSON only so the materializer can encode them back would
+/// be the second projection `AGENTS.md` forbids, so the payload rides the
+/// existing text map behind this marker. A JSON text component always starts
+/// with `"`, `{`, `[`, a digit or a `true`/`false`/`null` initial, never with a
+/// NUL, so the two forms cannot collide.
+const WIRE_COMPONENT_MARKER: &str = "\u{0}megu-wire:";
+
+/// Encode a pre-encoded component payload for [`LootItem::components`].
+/// `ty` is the `minecraft:data_component_type` id, so the materializer can
+/// splice the bytes without consulting the component registry again.
+pub(crate) fn wire_component_value(ty: i64, payload: &[u8]) -> String {
+    let mut out = String::with_capacity(WIRE_COMPONENT_MARKER.len() + 24 + payload.len() * 2);
+    out.push_str(WIRE_COMPONENT_MARKER);
+    out.push_str(&ty.to_string());
+    out.push(':');
+    for &byte in payload {
+        out.push(HEX_DIGITS[usize::from(byte >> 4)] as char);
+        out.push(HEX_DIGITS[usize::from(byte & 0xf)] as char);
+    }
+    out
+}
+
+/// Decode a [`LootItem::components`] value produced by
+/// [`wire_component_value`]: the component id and the raw wire payload.
+/// `None` for every ordinary JSON-spelled value.
+pub(crate) fn parse_wire_component_value(value: &str) -> Option<(i64, Vec<u8>)> {
+    let rest = value.strip_prefix(WIRE_COMPONENT_MARKER)?;
+    let (ty, hex) = rest.split_once(':')?;
+    let ty = ty.parse::<i64>().ok()?;
+    let digits = hex.as_bytes();
+    if digits.len() % 2 != 0 {
+        return None;
+    }
+    let mut payload = Vec::with_capacity(digits.len() / 2);
+    for pair in digits.chunks(2) {
+        let hi = hex_digit(pair[0])?;
+        let lo = hex_digit(pair[1])?;
+        payload.push((hi << 4) | lo);
+    }
+    Some((ty, payload))
+}
+
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}
+
 /// One stack produced by the generic evaluator.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LootItem {
@@ -448,7 +516,9 @@ pub(crate) struct LootItem {
     /// `set_components`, `copy_components`, `copy_state` and `set_instrument`.
     /// A `minecraft:max_stack_size` patch also caps the count this module can
     /// emit, since the legacy container entry type only models durability and
-    /// stored enchantments.
+    /// stored enchantments. A value [`parse_wire_component_value`] recognizes
+    /// is an already-encoded wire payload (`copy_components` of a live block
+    /// entity) and is spliced verbatim instead of being JSON-parsed.
     pub components: BTreeMap<String, String>,
 }
 
@@ -1589,31 +1659,36 @@ fn apply_one_function(
                 .insert("minecraft:instrument".to_string(), picked.clone());
         }
         // `copy_components` copies the block-entity components `include` names
-        // (or all of them when `include` is absent), minus `exclude`.
+        // (or all of them when `include` is absent), minus `exclude`. The
+        // authoritative wire payload of a live block entity wins over a JSON
+        // spelling of the same component: production supplies the wire form,
+        // the JSON form is what a datapack or a test can set.
         "copy_components" => {
             if jstr(function, "source").unwrap_or_else(|| "block_entity".to_string())
                 != "block_entity"
             {
                 return;
             }
-            let include = jarr(function, "include")
-                .map(|list| list.iter().map(J::str).collect::<Vec<_>>());
-            let exclude = jarr(function, "exclude")
-                .map(|list| list.iter().map(J::str).collect::<Vec<_>>());
+            let include =
+                jarr(function, "include").map(|list| list.iter().map(J::str).collect::<Vec<_>>());
+            let exclude =
+                jarr(function, "exclude").map(|list| list.iter().map(J::str).collect::<Vec<_>>());
+            let selected = |id: &str| {
+                !include.as_ref().is_some_and(|list| !list.contains(&id))
+                    && !exclude.as_ref().is_some_and(|list| list.contains(&id))
+            };
             for (id, value) in &ctx.source_components {
-                if include
-                    .as_ref()
-                    .is_some_and(|list| !list.contains(&id.as_str()))
-                {
-                    continue;
-                }
-                if exclude
-                    .as_ref()
-                    .is_some_and(|list| list.contains(&id.as_str()))
-                {
+                if !selected(id) {
                     continue;
                 }
                 item.components.insert(id.clone(), value.clone());
+            }
+            for (id, (ty, payload)) in &ctx.source_wire_components {
+                if !selected(id) {
+                    continue;
+                }
+                item.components
+                    .insert(id.clone(), wire_component_value(*ty, payload));
             }
         }
         // `explosion_decay` keeps each item of the stack independently at
@@ -3427,5 +3502,135 @@ mod w9_vanilla_loot_tests {
                 "minecraft:spawners/ominous/trial_chamber/consumables",
             ]
         );
+    }
+}
+
+/// The `copy_components` transport for a live block entity: the wire payloads a
+/// block entity's own component map holds ride `LootItem.components` behind the
+/// wire marker, so the materializer splices them byte-for-byte instead of
+/// re-deriving a JSON spelling (and then re-encoding it) for every break.
+#[cfg(test)]
+mod loot_wire_component_tests {
+    use super::*;
+
+    /// `banner_patterns` sample in the wire shape the client-pinned component
+    /// table uses: `count`, then one inline (`0`) layer definition — its asset
+    /// id and translation key — plus the colour id.
+    fn banner_patterns_payload() -> Vec<u8> {
+        let mut payload = vec![1u8, 0u8];
+        for text in ["minecraft:stripe", "stripe"] {
+            payload.push(text.len() as u8);
+            payload.extend_from_slice(text.as_bytes());
+        }
+        payload.push(5); // `stripe` in white
+        payload
+    }
+
+    #[test]
+    fn wire_component_values_roundtrip_and_never_look_like_json() {
+        let payload = banner_patterns_payload();
+        let value = super::wire_component_value(49, &payload);
+        assert_eq!(
+            super::parse_wire_component_value(&value),
+            Some((49, payload.clone()))
+        );
+        // An empty payload is representable: the marker plus the id.
+        assert_eq!(
+            super::parse_wire_component_value(&super::wire_component_value(14, &[])),
+            Some((14, Vec::new()))
+        );
+        // Every JSON text component spelling is a non-wire value.
+        for json in [
+            r#""Treasury""#,
+            r#"{"text":"Treasury"}"#,
+            r#"["a","b"]"#,
+            "true",
+            "0",
+        ] {
+            assert_eq!(super::parse_wire_component_value(json), None, "{json}");
+        }
+        // A malformed marker is rejected instead of decoding garbage.
+        assert_eq!(
+            super::parse_wire_component_value("\u{0}megu-wire:49:zz"),
+            None
+        );
+        assert_eq!(
+            super::parse_wire_component_value("\u{0}megu-wire:49:abc"),
+            None
+        );
+    }
+
+    #[test]
+    fn copy_components_carries_the_authoritative_wire_payload() {
+        let payload = banner_patterns_payload();
+        let mut ctx = LootContext::default();
+        ctx.source_components.insert(
+            "minecraft:custom_name".to_string(),
+            r#""Treasury""#.to_string(),
+        );
+        ctx.source_wire_components.insert(
+            "minecraft:banner_patterns".to_string(),
+            (49, payload.clone()),
+        );
+        // Both spellings of one component: the live wire payload wins, because
+        // the JSON spelling is only ever the datapack/test convenience form.
+        ctx.source_wire_components.insert(
+            "minecraft:custom_name".to_string(),
+            (5, vec![8, 0, 3, b'B', b'e', b's']),
+        );
+        let table = r#"{
+            "pools": [{
+                "rolls": 1.0,
+                "entries": [{
+                    "type": "minecraft:item",
+                    "name": "minecraft:white_banner",
+                    "functions": [{
+                        "function": "minecraft:copy_components",
+                        "source": "block_entity",
+                        "include": ["minecraft:custom_name", "minecraft:banner_patterns"]
+                    }]
+                }]
+            }]
+        }"#;
+        let table = jparse(table.as_bytes()).expect("banner table");
+        let mut rng = Lcg::new(3);
+        let items = evaluate_loot_table(&table, &ctx, &mut rng, &builtin_loot_resolvers());
+        assert_eq!(items.len(), 1);
+        let item = &items[0];
+        assert_eq!(item.item, "minecraft:white_banner");
+        assert_eq!(
+            item.components
+                .get("minecraft:banner_patterns")
+                .and_then(|value| super::parse_wire_component_value(value)),
+            Some((49, payload.clone())),
+            "the wire payload must survive verbatim"
+        );
+        assert_eq!(
+            item.components
+                .get("minecraft:custom_name")
+                .and_then(|value| super::parse_wire_component_value(value)),
+            Some((5, vec![8, 0, 3, b'B', b'e', b's'])),
+            "the wire spelling replaces the JSON spelling of the same component"
+        );
+        // `exclude` filters the wire map exactly like the JSON one.
+        let excluded = r#"{
+            "pools": [{
+                "rolls": 1.0,
+                "entries": [{
+                    "type": "minecraft:item",
+                    "name": "minecraft:white_banner",
+                    "functions": [{
+                        "function": "minecraft:copy_components",
+                        "source": "block_entity",
+                        "include": ["minecraft:banner_patterns"],
+                        "exclude": ["minecraft:banner_patterns"]
+                    }]
+                }]
+            }]
+        }"#;
+        let excluded = jparse(excluded.as_bytes()).expect("exclude table");
+        let mut rng = Lcg::new(3);
+        let items = evaluate_loot_table(&excluded, &ctx, &mut rng, &builtin_loot_resolvers());
+        assert!(items[0].components.is_empty());
     }
 }

@@ -5823,7 +5823,9 @@ mod mod_lifecycle_wire_tests {
 
     /// The packet context's owned borrow targets, so every helper below builds
     /// the same `0x24`/`0x38`/`0x39` context without repeating six bindings.
-    struct ContextState {
+    /// Shared with the sign-placement tests in `p5c_live_tests`, which drive the
+    /// same world-interaction handler.
+    pub(crate) struct ContextState {
         retry_chunks: bool,
         keepalive: connection_limits::KeepaliveState,
         keepalive_sent_at: Option<Instant>,
@@ -5834,7 +5836,7 @@ mod mod_lifecycle_wire_tests {
     }
 
     impl ContextState {
-        fn new(held_slot: i16) -> Self {
+        pub(crate) fn new(held_slot: i16) -> Self {
             let now = Instant::now();
             Self {
                 retry_chunks: false,
@@ -5847,7 +5849,7 @@ mod mod_lifecycle_wire_tests {
             }
         }
 
-        fn context<'a>(&'a mut self, me: &'a Arc<Client>) -> PlayPacketContext<'a> {
+        pub(crate) fn context<'a>(&'a mut self, me: &'a Arc<Client>) -> PlayPacketContext<'a> {
             PlayPacketContext {
                 me,
                 retry_chunks: &mut self.retry_chunks,
@@ -5876,7 +5878,7 @@ mod mod_lifecycle_wire_tests {
 
     /// One `use_item_on` (`0x38`) body: hand, clicked block, face, cursor, inside
     /// flag and sequence.
-    fn use_on(me: &Arc<Client>, held_slot: i16, pos: (i32, i32, i32), face: i64) {
+    pub(crate) fn use_on(me: &Arc<Client>, held_slot: i16, pos: (i32, i32, i32), face: i64) {
         let mut packet = Vec::new();
         write_varint(&mut packet, 0);
         write_pos(&mut packet, pos.0, pos.1, pos.2);
@@ -13647,6 +13649,107 @@ fn is_sign_block_state(state: u32) -> bool {
         })
     })
 }
+/// One `SignText` message out of a block-entity payload. Vanilla serializes a
+/// component as JSON, so a stored line is the plain-string form (`"Hi"`) or the
+/// `{"text": ...}` object form; a payload a hand-written tool left as bare text
+/// is kept verbatim, the same fallback `anvil_sign_lines` takes for a line the
+/// codec cannot read.
+fn sign_message_text(raw: &str) -> String {
+    match crate::json::jparse(raw.as_bytes()) {
+        Some(crate::json::J::Str(text)) => text,
+        Some(object @ crate::json::J::Obj(_)) => {
+            crate::json::jstr(&object, "text").unwrap_or_else(|| raw.to_owned())
+        }
+        _ => raw.to_owned(),
+    }
+}
+/// One `SignText` side out of a block-entity payload, or `None` when the payload
+/// names no such side. A side the payload does name replaces that side's four
+/// lines wholesale, the way `SignText.DIRECT_CODEC` re-reads the whole side; the
+/// other side is left alone.
+fn sign_side_from_nbt(tag: &Tag, name: &str) -> Option<(SignLines, SignSideMeta)> {
+    // A `SignText` side is a compound; any other tag type is not a side this
+    // codec can read, so the payload leaves that side alone.
+    let side = tag
+        .get(name)
+        .filter(|side| matches!(side, Tag::Compound(_)))?;
+    let mut lines: SignLines = Default::default();
+    for (line, message) in lines.iter_mut().zip(block_entity_entries(side, "messages")) {
+        if let Some(raw) = message.string().and_then(|text| text.to_utf8().ok()) {
+            *line = sign_message_text(&raw);
+        }
+    }
+    let mut meta = SignSideMeta::default();
+    if let Some(color) = block_entity_str_field(side, "color") {
+        meta.color = color;
+    }
+    if block_entity_number(side, "has_glowing_text").is_some_and(|glow| glow != 0) {
+        meta.has_glowing_text = true;
+    }
+    Some((lines, meta))
+}
+/// The `SignText` half of `minecraft:block_entity_data`: vanilla
+/// `SignBlockEntity.loadAdditional` reads `front_text`, `back_text` and
+/// `is_waxed` into the same stored text the editor writes, so a placed, copied
+/// or `/give`d sign shows its text. Megu keeps that text in `signs()` (side 1 is
+/// front, side 0 is back) and its dye/glow/wax in `SIGN_META`, never in
+/// `live_block_entities()`, so the generic payload restore routes it here.
+///
+/// The type check is vanilla `BlockEntityType.isValid`: the payload's `id` must
+/// name the block entity type the cell's state carries, which the pinned
+/// `block_entity_facts` table answers, so a `minecraft:hanging_sign` payload on a
+/// standing sign is refused rather than rendered. Without that artifact the
+/// loader has already named the missing file, and the sign family the state
+/// belongs to (the same predicate `anvil_io` applies to world records) is the
+/// only identity left.
+///
+/// `filtered_messages` is deliberately not carried: `signs()` holds one text set
+/// per side and this server never filters chat, so the stored text is exactly
+/// what vanilla shows an unfiltered client (`SignText.getMessages(false)`).
+/// Rendering the filtered variant needs a per-viewer filter flag this store does
+/// not have; carrying the filtered text here would show it to every player.
+fn restore_sign_block_entity(dim: DimId, x: i32, y: i32, z: i32, state: u32, tag: &Tag) -> bool {
+    if !is_sign_block_state(state) {
+        return false;
+    }
+    let Some(payload_id) = block_entity_str_field(tag, "id") else {
+        return false;
+    };
+    let type_matches = match crate::block_registry::block_entity_facts() {
+        Some(facts) => matches!(
+            (facts.type_id_of(&payload_id), facts.state_entry(state)),
+            (Some(payload), Some((cell, _))) if payload == cell
+        ),
+        None => payload_id.ends_with(":sign") || payload_id.ends_with(":hanging_sign"),
+    };
+    if !type_matches {
+        return false;
+    }
+    for (name, side) in [("front_text", 1u8), ("back_text", 0u8)] {
+        let Some((lines, meta)) = sign_side_from_nbt(tag, name) else {
+            continue;
+        };
+        // An all-empty side reads the same as a missing one, so it drops the
+        // record instead of persisting four empty strings; a payload that
+        // clears a side clears it the same way.
+        let key = (dim, x, y, z, side);
+        let mut store = signs().lock().unwrap_or_else(|e| e.into_inner());
+        if lines.iter().all(|line| line.is_empty()) {
+            store.remove(&key);
+        } else {
+            store.insert(key, lines);
+        }
+        drop(store);
+        sign_meta_update(dim, x, y, z, |block| match side {
+            1 => block.front = meta,
+            _ => block.back = meta,
+        });
+    }
+    if let Some(waxed) = block_entity_number(tag, "is_waxed") {
+        sign_meta_update(dim, x, y, z, |block| block.is_waxed = waxed != 0);
+    }
+    true
+}
 /// Remove legacy formatting sequences and C0/C1 controls before any sign text
 /// reaches persistent state or a block-entity broadcast. Retain normal Unicode.
 #[cfg(all(test, megu_vanilla_data))]
@@ -18900,7 +19003,8 @@ fn play_c2s_world_interaction(
                     return PlayPacketControl::Skip;
                 }
             }
-            if let Some((item, _cnt, _)) = held {
+            if let Some(held_stack) = held.as_ref() {
+                let item = held_stack.0;
                 if let Some(sb) = sign_base_for_item(item) {
                     let gm = *me.gm.lock().unwrap_or_else(|e| e.into_inner());
                     if gm == 3 {
@@ -18917,8 +19021,42 @@ fn play_c2s_world_interaction(
                         let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
                         return PlayPacketControl::Skip;
                     }
+                    // `SignItem` is a `BlockItem`: vanilla places through
+                    // `BlockItem.place`, whose `updateCustomBlockEntityTag` half
+                    // applies the stack's `minecraft:block_entity_data` to the new
+                    // block entity — that is how a ctrl-picked or `/give`d signed
+                    // sign keeps its text. This arm wrote the blockstate and
+                    // returned before any component applicator, so the text died
+                    // with the item. Same applicator, and the same
+                    // `BlockEntity.setChanged` wake, that
+                    // `try_live_block_placement` uses.
+                    let components_applied = apply_placed_block_entity_components(
+                        dim,
+                        (tx, ty, tz),
+                        block_at_dim(dim, tx, ty, tz),
+                        held_stack,
+                    );
                     ac_consume_placed_item(&me, held_slot);
-                    if matches!(gm, 0 | 1) {
+                    if components_applied {
+                        // `LevelChunk.blockEntityChanged`: the `0x07` update the
+                        // sign editor and the dye/glow applicators broadcast, so
+                        // a client that already holds the chunk renders the
+                        // restored text instead of an empty sign.
+                        let sign_pkt = sign_entity_pkt(dim, tx, ty, tz);
+                        broadcast_chunk_dim_packet(
+                            dim,
+                            tx.div_euclid(16),
+                            tz.div_euclid(16),
+                            0x07,
+                            &sign_pkt,
+                        );
+                        wake_comparator_output_signal(dim, (tx, ty, tz));
+                    }
+                    // `SignItem.updateCustomBlockEntityTag` opens the editor only
+                    // when the stack carried no block-entity data (`!flag`): its
+                    // client copy of a restored sign is empty, so an editor here
+                    // would overwrite the text on Done.
+                    if !components_applied && matches!(gm, 0 | 1) {
                         send_sign_editor(&me, (tx, ty, tz), true);
                     }
                     let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
@@ -25776,6 +25914,237 @@ mod p5c_live_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&(DimId::Overworld, sx, sy, sz));
+    }
+
+    /// One `SignText` side in the shape `sign_entity_pkt` writes it: four JSON
+    /// component strings plus the dye and glow fields, so a test payload and the
+    /// wire body are the same encoding.
+    fn sign_payload_side(lines: [&str; 4], color: &str, glow: bool) -> Tag {
+        block_entity_compound([
+            ("color", block_entity_string(color)),
+            ("has_glowing_text", Tag::Byte(i8::from(glow))),
+            (
+                "messages",
+                block_entity_list(
+                    8,
+                    lines
+                        .iter()
+                        .map(|line| block_entity_string(&json_text(line)))
+                        .collect(),
+                ),
+            ),
+        ])
+    }
+
+    /// Restores the cells, the sign text and the sign meta one placement touches,
+    /// so a failing assertion cannot leak sign state into another test.
+    struct SignPlaceScratch {
+        dim: DimId,
+        cells: Vec<((i32, i32, i32), u32)>,
+        signs: Vec<SignKey>,
+        meta: Vec<(i32, i32, i32)>,
+    }
+
+    impl SignPlaceScratch {
+        fn new(dim: DimId) -> Self {
+            Self {
+                dim,
+                cells: Vec::new(),
+                signs: Vec::new(),
+                meta: Vec::new(),
+            }
+        }
+
+        fn cell(&mut self, pos: (i32, i32, i32)) {
+            self.cells
+                .push((pos, block_at_dim(self.dim, pos.0, pos.1, pos.2)));
+        }
+
+        fn sign(&mut self, pos: (i32, i32, i32)) {
+            for side in [0u8, 1] {
+                self.signs.push((self.dim, pos.0, pos.1, pos.2, side));
+            }
+            self.meta.push(pos);
+        }
+    }
+
+    impl Drop for SignPlaceScratch {
+        fn drop(&mut self) {
+            for &(pos, state) in self.cells.iter().rev() {
+                set_block_dim(self.dim, pos.0, pos.1, pos.2, state);
+            }
+            {
+                let mut store = signs().lock().unwrap_or_else(|e| e.into_inner());
+                for key in &self.signs {
+                    store.remove(key);
+                }
+            }
+            {
+                let mut store = sign_meta().lock().unwrap_or_else(|e| e.into_inner());
+                for pos in &self.meta {
+                    store.remove(&(self.dim, pos.0, pos.1, pos.2));
+                }
+            }
+        }
+    }
+
+    /// `SignItem` is a `BlockItem`: vanilla places through `BlockItem.place`, whose
+    /// `updateCustomBlockEntityTag` half applies the stack's
+    /// `minecraft:block_entity_data` to the new block entity — that is how a
+    /// ctrl-picked or `/give`d signed sign keeps its text. The sign arm wrote the
+    /// blockstate and returned before any component applicator, so the text died
+    /// with the item.
+    #[test]
+    fn p5c_placed_sign_keeps_its_block_entity_data_text() {
+        crate::test_support::require_vanilla_data();
+        let _guard = world_guard();
+        if crate::block_registry::block_entity_facts().is_none() {
+            return;
+        }
+        let dim = DimId::Overworld;
+        let floor = (0, 70, 1);
+        let target = (0, 71, 1);
+        let mut scratch = SignPlaceScratch::new(dim);
+        scratch.cell(floor);
+        scratch.cell(target);
+        scratch.sign(target);
+        set_block_dim(
+            dim,
+            floor.0,
+            floor.1,
+            floor.2,
+            name_to_state("stone").expect("stone state"),
+        );
+        set_block_dim(dim, target.0, target.1, target.2, 0);
+        let tag = block_entity_compound([
+            ("id", block_entity_string("minecraft:sign")),
+            (
+                "front_text",
+                sign_payload_side(["Front", "", "", ""], "red", true),
+            ),
+            (
+                "back_text",
+                sign_payload_side(["", "Back", "", ""], "blue", false),
+            ),
+            ("is_waxed", Tag::Byte(1)),
+        ]);
+        let payload = crate::nbt::write_network_nbt(&tag).expect("network NBT");
+        let item = name_to_item("oak_sign").expect("oak_sign item");
+        let (me, _peer) = crate::effect_tests::client_pair();
+        let me = Arc::new(me);
+        me.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            held_player_menu_slot(0),
+            (item, 1, vec![(COMP_BLOCK_ENTITY_DATA, payload)]),
+        );
+        super::mod_lifecycle_wire_tests::use_on(&me, 0, floor, 1);
+        let reg = crate::block_registry::breg().expect("registry");
+        assert_eq!(
+            reg.name_of(block_at_dim(dim, target.0, target.1, target.2)),
+            "minecraft:oak_sign",
+            "the sign arm must still place the block"
+        );
+        let (front, back) = sign_lines_at(dim, target.0, target.1, target.2);
+        assert_eq!(front[0], "Front");
+        assert_eq!(back[1], "Back", "the back side keeps its own line");
+        assert!(front[1..].iter().all(|line| line.is_empty()));
+        assert!(back[..1]
+            .iter()
+            .chain(&back[2..])
+            .all(|line| line.is_empty()));
+        let meta = sign_meta_at(dim, target.0, target.1, target.2);
+        assert_eq!(meta.front.color, "red");
+        assert!(meta.front.has_glowing_text);
+        assert_eq!(meta.back.color, "blue");
+        assert!(!meta.back.has_glowing_text);
+        assert!(meta.is_waxed, "is_waxed must ride along with the text");
+        // The `0x07` body a client renders from carries the same text.
+        let pkt = sign_entity_pkt(dim, target.0, target.1, target.2);
+        let update = sign_update_tag(&pkt);
+        let messages = block_entity_entries(sign_side(&update, "front_text"), "messages");
+        assert_eq!(nbt_str(&messages[0]), json_text("Front"));
+        assert_eq!(
+            nbt_byte(
+                sign_side(&update, "back_text")
+                    .get("has_glowing_text")
+                    .expect("glow flag")
+            ),
+            0
+        );
+    }
+
+    /// The generic payload seam the placement applicator, the chunk-load re-home
+    /// and the structure/mod block-entity restore all share —
+    /// `restore_live_block_entity` — must route a sign payload to `signs()`. A sign
+    /// owns no `LiveBlockEntity` variant, so the family check answered `false` and
+    /// dropped the text. (`/setblock`'s NBT attach and `/data merge block` gate on
+    /// `live_block_entity_id`/`live_block_entity_snapshot` before they ever reach
+    /// this seam, so a sign still has no payload source on those two commands.)
+    #[test]
+    fn p5c_sign_block_entity_payload_restores_through_the_generic_seam() {
+        crate::test_support::require_vanilla_data();
+        let _guard = world_guard();
+        if crate::block_registry::block_entity_facts().is_none() {
+            return;
+        }
+        let reg = crate::block_registry::breg().expect("registry");
+        let dim = DimId::Overworld;
+        let pos = (24, 70, 24);
+        let key = (dim, pos.0, pos.1, pos.2);
+        let mut scratch = SignPlaceScratch::new(dim);
+        scratch.cell(pos);
+        scratch.sign(pos);
+        set_block_dim(
+            dim,
+            pos.0,
+            pos.1,
+            pos.2,
+            reg.state_of("minecraft:oak_sign", None),
+        );
+        let tag = block_entity_compound([
+            ("id", block_entity_string("minecraft:sign")),
+            (
+                "front_text",
+                sign_payload_side(["Seam", "", "", ""], "black", false),
+            ),
+        ]);
+        assert!(
+            restore_live_block_entity(key, &tag),
+            "a sign payload must apply, not fall through the family check"
+        );
+        assert_eq!(sign_lines_at(dim, pos.0, pos.1, pos.2).0[0], "Seam");
+        // Vanilla `BlockEntityType.isValid` is per block entity type: a
+        // hanging-sign payload may not render on a standing sign.
+        let wrong = block_entity_compound([
+            ("id", block_entity_string("minecraft:hanging_sign")),
+            (
+                "front_text",
+                sign_payload_side(["Wrong", "", "", ""], "red", true),
+            ),
+        ]);
+        assert!(!restore_live_block_entity(key, &wrong));
+        assert_eq!(
+            sign_lines_at(dim, pos.0, pos.1, pos.2).0[0],
+            "Seam",
+            "a refused payload must not touch the stored text"
+        );
+        // A payload that clears a side clears it, and leaves no empty record for
+        // the save to persist.
+        let cleared = block_entity_compound([
+            ("id", block_entity_string("minecraft:sign")),
+            (
+                "front_text",
+                sign_payload_side(["", "", "", ""], "black", false),
+            ),
+        ]);
+        assert!(restore_live_block_entity(key, &cleared));
+        assert!(sign_lines_at(dim, pos.0, pos.1, pos.2)
+            .0
+            .iter()
+            .all(|line| line.is_empty()));
+        assert!(!signs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&(dim, pos.0, pos.1, pos.2, 1)));
     }
 
     #[test]
