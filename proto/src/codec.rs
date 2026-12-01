@@ -720,10 +720,11 @@ fn read_item_stack(r: &mut WireReader<'_>, table: &ProtocolTable) -> Result<Item
             }
         };
         if is_v767 {
-            if component.data.len() > crate::item_components::MAX_COMPONENT_BYTES {
+            let comp_limit = crate::item_components::component_byte_limit(type_id as u32);
+            if component.data.len() > comp_limit {
                 return Err(ProtoError::LengthOutOfBounds {
                     length: component.data.len(),
-                    max: crate::item_components::MAX_COMPONENT_BYTES,
+                    max: comp_limit,
                 });
             }
             total_component_bytes += crate::wire::varint_len(type_id) + component.data.len();

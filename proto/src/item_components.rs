@@ -12,6 +12,14 @@ use crate::codec::{ItemStack, RawComponent};
 use crate::data_v767::{V767_COMPONENTS, V767_ITEMS};
 use crate::wire::{BlockPos, ProtoError, WireReader, WireWriter};
 
+/// Default per-component wire budget.
+///
+/// Vanilla has no per-component cap at all — `DataComponentPatch` writes
+/// `VarInt type id` followed by the value and only the frame is bounded — so
+/// this is a Megu allocation guard. It is therefore only the budget for
+/// components whose own vanilla shape stays under it; [`component_byte_limit`]
+/// is the per-component authority, and the book components get the budget their
+/// 100-page vanilla shape needs.
 pub const MAX_COMPONENT_BYTES: usize = 4_096;
 pub const MAX_STACK_COMPONENTS_BYTES: usize = 8_192;
 pub const MAX_LIST_ENTRIES: usize = 64;
@@ -23,7 +31,97 @@ pub const MAX_CONTAINER_SLOTS: usize = 256;
 pub const MAX_LORE_LINES: usize = 256;
 pub const MAX_CONTAINER_DEPTH: usize = 1;
 const MAX_NBT_DEPTH: usize = 32;
-const MAX_BOOK_PAGES: usize = 100;
+
+/// Vanilla `WritableBookContent.MAX_PAGES` — `cya.c = 100` in the pinned 1.21.1
+/// server jar (`javap -p -constants`), reached through three owners that all
+/// agree: the record's canonical constructor
+/// (`Got N pages, but maximum is 100`), the JSON codec
+/// (`h.sizeLimitedListOf(100)`) and the stream codec `cya.f`
+/// (`ByteBufCodecs.list(100)`, `sipush 1024 / bipush 100` in `cya.<clinit>`).
+///
+/// `WrittenBookContent` (`cyb`) carries no page constant and its stream codec
+/// takes the uncapped `ByteBufCodecs.list()` factory, so 100 is also the bound a
+/// written book can actually reach: its only vanilla producer is a writable
+/// book, which cannot hold more.
+pub const MAX_BOOK_PAGES: usize = 100;
+
+/// Vanilla `WritableBookContent` page edit length — `cya.b = 1024`, applied by
+/// both `Codec.string(0, 1024)` and `ByteBufCodecs.stringUtf8(1024)`.
+pub const MAX_WRITABLE_BOOK_PAGE_CHARS: usize = 1024;
+
+/// Vanilla `WrittenBookContent.MAX_TITLE_LENGTH` — `cyb.d = 32`, applied by
+/// `arl.a(yv.b(32))` in the stream codec `cyb.j` and by
+/// `Codec.string(0, 32)` in `cyb.i`.
+pub const MAX_WRITTEN_BOOK_TITLE_CHARS: usize = 32;
+
+/// Vanilla `WrittenBookContent` author is a bare `ByteBufCodecs.STRING_UTF8`
+/// (`cyb.j`'s `yv.l`) with no length cap, so this is the Megu allocation bound
+/// for that unbounded vanilla field; a vanilla author is a player name.
+pub const MAX_WRITTEN_BOOK_AUTHOR_CHARS: usize = 128;
+
+/// Bytes one `Filterable<String>` of at most `chars` UTF-16 units can occupy on
+/// the wire: the VarInt length prefix (5 bytes worst case) plus the
+/// four-bytes-per-unit ceiling [`WireReader::read_string`] admits before it
+/// checks the UTF-16 unit count.
+const fn filterable_string_wire_bytes(chars: usize) -> usize {
+    5 + chars * 4
+}
+
+/// Wire budget for one `minecraft:writable_book_content`: vanilla writes
+/// `ByteBufCodecs.list(100)` of `Filterable<String>(1024)` and has no other
+/// bound, so a full vanilla book is roughly 820 KiB — twenty times
+/// [`MAX_COMPONENT_BYTES`]. This is why the component needs its own budget: a
+/// shared 4 KiB cap rejects every vanilla book above four pages.
+pub const fn writable_book_byte_limit() -> usize {
+    5 + MAX_BOOK_PAGES * (filterable_string_wire_bytes(MAX_WRITABLE_BOOK_PAGE_CHARS) + 1)
+}
+
+/// Wire budget for one `minecraft:written_book_content`: a
+/// `Filterable<String>(32)` title, the author string, a generation VarInt, the
+/// `Filterable<Component>` pages and the `resolved` flag. Each page text is a
+/// component NBT payload, which this tree walks one at a time under
+/// [`MAX_COMPONENT_BYTES`] (`read_text`), so one page costs at most two of those
+/// plus its filtered flag.
+pub const fn written_book_byte_limit() -> usize {
+    5 + filterable_string_wire_bytes(MAX_WRITTEN_BOOK_TITLE_CHARS)
+        + 1
+        + filterable_string_wire_bytes(MAX_WRITTEN_BOOK_AUTHOR_CHARS)
+        + 5
+        + 5
+        + MAX_BOOK_PAGES * (2 * MAX_COMPONENT_BYTES + 1)
+        + 1
+}
+
+/// Per-component budget dispatch.
+///
+/// The default arm is a *known narrowing* for the list-shaped components whose
+/// vanilla codecs are uncapped: `lore` is `ByteBufCodecs.list(256)`, `container`
+/// `list(256)`, `charged_projectiles`/`bundle_contents` a bare `list()`, and the
+/// enchantment, tag, profile-property and block-state families have no vanilla
+/// entry cap at all. A value of those shapes larger than [`MAX_COMPONENT_BYTES`]
+/// is rejected here where vanilla would accept it. Deriving a budget for each of
+/// them from its own codec is tracked debt (PSA-C1 §8): do it per shape, not by
+/// re-broadening the shared guard.
+fn name_byte_limit(name: &str) -> usize {
+    match name {
+        "minecraft:writable_book_content" => writable_book_byte_limit(),
+        "minecraft:written_book_content" => written_book_byte_limit(),
+        _ => MAX_COMPONENT_BYTES,
+    }
+}
+
+/// Largest payload this tree accepts for one component of `type_id`.
+///
+/// Vanilla bounds a component only by the frame, so every limit is a Megu
+/// allocation guard derived from that component's own vanilla shape: the
+/// generic [`MAX_COMPONENT_BYTES`] for fixed-size and small-list components, and
+/// the book page budget for the two book components, whose vanilla shapes are
+/// 100 pages of up to 1024 characters each.
+pub fn component_byte_limit(type_id: u32) -> usize {
+    V767_COMPONENTS
+        .get(type_id as usize)
+        .map_or(MAX_COMPONENT_BYTES, |name| name_byte_limit(name))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Enchantment {
@@ -1574,7 +1672,7 @@ fn nested_stack_size(stack: &ItemStack) -> Result<usize, ProtoError> {
         if !seen.insert(raw.type_id) {
             return Err(invalid("duplicate nested component"));
         }
-        bound(raw.data.len(), MAX_COMPONENT_BYTES)?;
+        bound(raw.data.len(), component_byte_limit(raw.type_id))?;
         let verified = VerifiedComponent::decode(raw)?;
         if matches!(
             verified,
@@ -1742,7 +1840,7 @@ fn list_of_stacks_size(stacks: &[ItemStack], limit: usize) -> Result<usize, Prot
 
 fn book_page_count(pages: usize) -> Result<usize, ProtoError> {
     bound(pages, MAX_BOOK_PAGES)?;
-    list_prefix(pages, MAX_LIST_ENTRIES)
+    list_prefix(pages, MAX_BOOK_PAGES)
 }
 
 fn book_string_size(value: &str, limit: usize) -> Result<usize, ProtoError> {
@@ -1985,14 +2083,14 @@ fn verified_size(value: &VerifiedComponent) -> Result<usize, ProtoError> {
             for page in pages {
                 add_size(
                     &mut size,
-                    book_string_size(&page.text, 1024)? + 1,
-                    MAX_COMPONENT_BYTES,
+                    book_string_size(&page.text, MAX_WRITABLE_BOOK_PAGE_CHARS)? + 1,
+                    writable_book_byte_limit(),
                 )?;
                 if let Some(filtered) = &page.filtered {
                     add_size(
                         &mut size,
-                        book_string_size(filtered, 1024)?,
-                        MAX_COMPONENT_BYTES,
+                        book_string_size(filtered, MAX_WRITABLE_BOOK_PAGE_CHARS)?,
+                        writable_book_byte_limit(),
                     )?;
                 }
             }
@@ -2001,23 +2099,27 @@ fn verified_size(value: &VerifiedComponent) -> Result<usize, ProtoError> {
             if book.generation > 3 {
                 return Err(invalid("invalid written book generation"));
             }
-            size = book_string_size(&book.title, 128)?
+            size = book_string_size(&book.title, MAX_WRITTEN_BOOK_TITLE_CHARS)?
                 + 1
-                + book_string_size(&book.author, 128)?
+                + book_string_size(&book.author, MAX_WRITTEN_BOOK_AUTHOR_CHARS)?
                 + integer_size(book.generation.into())?
                 + book_page_count(book.pages.len())?
                 + 1;
             if let Some(filtered) = &book.filtered_title {
                 add_size(
                     &mut size,
-                    book_string_size(filtered, 128)?,
-                    MAX_COMPONENT_BYTES,
+                    book_string_size(filtered, MAX_WRITTEN_BOOK_TITLE_CHARS)?,
+                    written_book_byte_limit(),
                 )?;
             }
             for page in &book.pages {
-                add_size(&mut size, text_size(&page.text)? + 1, MAX_COMPONENT_BYTES)?;
+                add_size(
+                    &mut size,
+                    text_size(&page.text)? + 1,
+                    written_book_byte_limit(),
+                )?;
                 if let Some(filtered) = &page.filtered {
-                    add_size(&mut size, text_size(filtered)?, MAX_COMPONENT_BYTES)?;
+                    add_size(&mut size, text_size(filtered)?, written_book_byte_limit())?;
                 }
             }
         }
@@ -2122,13 +2224,13 @@ fn verified_size(value: &VerifiedComponent) -> Result<usize, ProtoError> {
             }
         }
     }
-    bound(size, MAX_COMPONENT_BYTES)?;
+    bound(size, name_byte_limit(value.registry_name()))?;
     Ok(size)
 }
 
 impl VerifiedComponent {
     pub fn decode(raw: &RawComponent) -> Result<Self, ProtoError> {
-        bound(raw.data.len(), MAX_COMPONENT_BYTES)?;
+        bound(raw.data.len(), component_byte_limit(raw.type_id))?;
         let mut r = WireReader::new(&raw.data);
         let component = decode_from_reader(raw.type_id, &mut r, 0)?;
         r.finish()?;
@@ -2434,7 +2536,7 @@ impl VerifiedComponent {
             type_id,
             data: w.into_vec(),
         };
-        bound(raw.data.len(), MAX_COMPONENT_BYTES)?;
+        bound(raw.data.len(), name_byte_limit(self.registry_name()))?;
         let decoded = Self::decode(&raw)?;
         if &decoded != self {
             return Err(invalid("component is not canonical"));
@@ -2451,7 +2553,7 @@ pub(crate) fn read_component_from_wire(
 ) -> Result<RawComponent, ProtoError> {
     let start = reader.position();
     let value = decode_from_reader(type_id, reader, 0)?;
-    bound(reader.position() - start, MAX_COMPONENT_BYTES)?;
+    bound(reader.position() - start, component_byte_limit(type_id))?;
     value.to_raw()
 }
 
@@ -2592,13 +2694,15 @@ fn decode_from_reader(
             VerifiedComponent::BundleContents(read_stacks(r, depth)?)
         }
         "minecraft:writable_book_content" => {
-            let count = r.read_count(MAX_LIST_ENTRIES)?;
-            bound(count, MAX_BOOK_PAGES)?;
+            // `cya.f`: `ByteBufCodecs.list(100)` of `Filterable<String>(1024)`.
+            // The page cap is the book's own (`MAX_BOOK_PAGES`), never the
+            // shared `MAX_LIST_ENTRIES`: a 65..100 page vanilla book is legal.
+            let count = r.read_count(MAX_BOOK_PAGES)?;
             let mut pages = Vec::with_capacity(count);
             for _ in 0..count {
-                let text = read_book_string(r, 1024)?;
+                let text = read_book_string(r, MAX_WRITABLE_BOOK_PAGE_CHARS)?;
                 let filtered = if r.read_bool()? {
-                    Some(read_book_string(r, 1024)?)
+                    Some(read_book_string(r, MAX_WRITABLE_BOOK_PAGE_CHARS)?)
                 } else {
                     None
                 };
@@ -2607,16 +2711,17 @@ fn decode_from_reader(
             VerifiedComponent::WritableBookContent(pages)
         }
         "minecraft:written_book_content" => {
-            let title = read_book_string(r, 128)?;
+            // `cyb.j`: `Filterable<String>(32)` title, author string, generation
+            // VarInt, `Filterable<Component>` pages, `resolved` flag.
+            let title = read_book_string(r, MAX_WRITTEN_BOOK_TITLE_CHARS)?;
             let filtered_title = if r.read_bool()? {
-                Some(read_book_string(r, 128)?)
+                Some(read_book_string(r, MAX_WRITTEN_BOOK_TITLE_CHARS)?)
             } else {
                 None
             };
-            let author = read_book_string(r, 128)?;
+            let author = read_book_string(r, MAX_WRITTEN_BOOK_AUTHOR_CHARS)?;
             let generation = read_enum(r, 3)?;
-            let count = r.read_count(MAX_LIST_ENTRIES)?;
-            bound(count, MAX_BOOK_PAGES)?;
+            let count = r.read_count(MAX_BOOK_PAGES)?;
             let mut pages = Vec::with_capacity(count);
             for _ in 0..count {
                 let text = read_text(r)?;
@@ -2930,11 +3035,13 @@ fn varint_length(mut id: u32) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{
-        plain_text_component, put_nbt_string, sanitize_and_roundtrip_components, BannerPattern,
-        BannerPatternKind, BlockPredicate, BlockProperty, BlockPropertyValue, Food, FoodEffect,
-        Holder, IdSet, Instrument, PotionContents, PotionEffect, SoundEvent, Trim, TrimMaterial,
-        TrimPattern, VerifiedComponent, MAX_COMPONENT_BYTES, MAX_CONTAINER_SLOTS, MAX_LIST_ENTRIES,
-        MAX_LORE_LINES,
+        component_byte_limit, plain_text_component, put_nbt_string,
+        sanitize_and_roundtrip_components, writable_book_byte_limit, written_book_byte_limit,
+        BannerPattern, BannerPatternKind, BlockPredicate, BlockProperty, BlockPropertyValue,
+        BookPage, Food, FoodEffect, Holder, IdSet, Instrument, PotionContents, PotionEffect,
+        SoundEvent, Trim, TrimMaterial, TrimPattern, VerifiedComponent, MAX_BOOK_PAGES,
+        MAX_COMPONENT_BYTES, MAX_CONTAINER_SLOTS, MAX_LIST_ENTRIES, MAX_LORE_LINES,
+        MAX_WRITABLE_BOOK_PAGE_CHARS, MAX_WRITTEN_BOOK_TITLE_CHARS,
     };
     use crate::codec::{ItemStack, RawComponent};
     use crate::data_v767::V767_COMPONENTS;
@@ -3554,5 +3661,164 @@ mod tests {
         ])
         .to_raw()
         .is_err());
+    }
+
+    /// One `minecraft:writable_book_content` payload as `cya.f` writes it:
+    /// page count, then one `Filterable<String>` per page.
+    fn writable_book_payload(pages: &[String]) -> Vec<u8> {
+        let mut w = WireWriter::new();
+        w.write_varint(pages.len() as i32);
+        for page in pages {
+            w.write_string(page);
+            w.write_bool(false);
+        }
+        w.into_vec()
+    }
+
+    /// A page of exactly `MAX_WRITABLE_BOOK_PAGE_CHARS` UTF-16 units, the
+    /// longest page `cya.f`'s `ByteBufCodecs.stringUtf8(1024)` can carry.
+    fn full_page(index: usize) -> String {
+        let prefix = format!("{index:04}");
+        format!(
+            "{prefix}{}",
+            "x".repeat(MAX_WRITABLE_BOOK_PAGE_CHARS - prefix.len())
+        )
+    }
+
+    #[test]
+    fn writable_book_content_accepts_every_vanilla_page() {
+        // Vanilla's three owners agree on 100 pages (`cya.c`, the canonical
+        // constructor, `ByteBufCodecs.list(100)`), so a 100-page book is legal
+        // wire data. The previous shared `MAX_LIST_ENTRIES` cap (64) failed the
+        // whole component at page 65 and the book rendered empty.
+        let pages: Vec<String> = (0..MAX_BOOK_PAGES).map(full_page).collect();
+        let payload = writable_book_payload(&pages);
+        assert!(
+            payload.len() > MAX_COMPONENT_BYTES,
+            "a full vanilla book ({} bytes) must exceed the shared component budget",
+            payload.len()
+        );
+        let id = registered_id("minecraft:writable_book_content");
+        let raw = modded(id, &payload);
+
+        let component = VerifiedComponent::decode(&raw).expect("100 vanilla pages decode");
+        let VerifiedComponent::WritableBookContent(decoded) = &component else {
+            panic!("writable_book_content decoded to the wrong variant");
+        };
+        assert_eq!(decoded.len(), MAX_BOOK_PAGES);
+        assert_eq!(decoded[0].text, pages[0]);
+        assert_eq!(decoded[MAX_BOOK_PAGES - 1].text, pages[MAX_BOOK_PAGES - 1]);
+        assert_eq!(component.to_raw().expect("re-encodes"), raw);
+        assert_eq!(component_byte_limit(id), writable_book_byte_limit());
+    }
+
+    #[test]
+    fn writable_book_content_rejects_page_101() {
+        let pages = vec!["ok".to_string(); MAX_BOOK_PAGES + 1];
+        let payload = writable_book_payload(&pages);
+        let raw = modded(registered_id("minecraft:writable_book_content"), &payload);
+        assert!(VerifiedComponent::decode(&raw).is_err());
+
+        // The encode seam rejects it before allocating the same payload.
+        let too_many = vec![
+            BookPage {
+                text: "ok".into(),
+                filtered: None,
+            };
+            MAX_BOOK_PAGES + 1
+        ];
+        assert!(VerifiedComponent::WritableBookContent(too_many)
+            .to_raw()
+            .is_err());
+    }
+
+    #[test]
+    fn written_book_content_accepts_every_vanilla_page() {
+        // `cyb.j`: `Filterable<String>(32)` title, author, generation VarInt,
+        // `Filterable<Component>` pages, `resolved`.
+        let mut w = WireWriter::new();
+        w.write_string(&"t".repeat(MAX_WRITTEN_BOOK_TITLE_CHARS));
+        w.write_bool(false);
+        w.write_string("Megu");
+        w.write_varint(0);
+        w.write_varint(MAX_BOOK_PAGES as i32);
+        for _ in 0..MAX_BOOK_PAGES {
+            w.write_u8(8);
+            put_nbt_string(&mut w, &"p".repeat(512));
+            w.write_bool(false);
+        }
+        w.write_bool(true);
+        let payload = w.into_vec();
+        assert!(
+            payload.len() > MAX_COMPONENT_BYTES,
+            "a full written book ({} bytes) must exceed the shared component budget",
+            payload.len()
+        );
+
+        let id = registered_id("minecraft:written_book_content");
+        let raw = modded(id, &payload);
+        let component = VerifiedComponent::decode(&raw).expect("100 written pages decode");
+        let VerifiedComponent::WrittenBookContent(book) = &component else {
+            panic!("written_book_content decoded to the wrong variant");
+        };
+        assert_eq!(book.pages.len(), MAX_BOOK_PAGES);
+        assert!(book.resolved);
+        assert_eq!(component.to_raw().expect("re-encodes"), raw);
+    }
+
+    #[test]
+    fn written_book_title_uses_the_vanilla_32_unit_cap() {
+        let mut w = WireWriter::new();
+        w.write_string(&"t".repeat(MAX_WRITTEN_BOOK_TITLE_CHARS + 1));
+        w.write_bool(false);
+        w.write_string("Megu");
+        w.write_varint(0);
+        w.write_varint(0);
+        w.write_bool(false);
+        let raw = modded(
+            registered_id("minecraft:written_book_content"),
+            &w.into_vec(),
+        );
+        assert!(VerifiedComponent::decode(&raw).is_err());
+
+        // The same title is rejected on the encode seam.
+        assert!(VerifiedComponent::WrittenBookContent(super::WrittenBook {
+            title: "t".repeat(MAX_WRITTEN_BOOK_TITLE_CHARS + 1),
+            filtered_title: None,
+            author: "Megu".into(),
+            generation: 0,
+            pages: Vec::new(),
+            resolved: false,
+        })
+        .to_raw()
+        .is_err());
+    }
+
+    #[test]
+    fn component_byte_limit_is_derived_per_component() {
+        // Books get the budget their vanilla 100-page shape needs; every other
+        // component keeps the shared allocation guard.
+        assert_eq!(
+            component_byte_limit(registered_id("minecraft:max_stack_size")),
+            MAX_COMPONENT_BYTES
+        );
+        assert_eq!(
+            component_byte_limit(registered_id("minecraft:writable_book_content")),
+            writable_book_byte_limit()
+        );
+        assert_eq!(
+            component_byte_limit(registered_id("minecraft:written_book_content")),
+            written_book_byte_limit()
+        );
+        assert!(writable_book_byte_limit() > MAX_COMPONENT_BYTES);
+        assert!(written_book_byte_limit() > MAX_COMPONENT_BYTES);
+        // The book budget is exactly `MAX_BOOK_PAGES` page budgets, so a future
+        // page-cap regression moves both numbers together.
+        assert_eq!(
+            writable_book_byte_limit(),
+            5 + MAX_BOOK_PAGES * (5 + MAX_WRITABLE_BOOK_PAGE_CHARS * 4 + 1)
+        );
+        // Unknown (modded) ids resolve to the shared guard.
+        assert_eq!(component_byte_limit(10_000), MAX_COMPONENT_BYTES);
     }
 }

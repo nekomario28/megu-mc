@@ -1801,6 +1801,137 @@ pub fn decode_stop_sound_body(body: &[u8]) -> Result<WireStopSound, String> {
     Ok(WireStopSound { category, name })
 }
 
+// ---------------------------------------------------------------------------
+// Accounting for clientbound play packets that have no `PlayEvent` model
+// ---------------------------------------------------------------------------
+//
+// audit lane-unbiased-audit-1 P1-1/P1-2: nine protocol-767 clientbound play
+// packets had no decoder and every one of them fell through to
+// `PlayEvent::Other(pid)`, which `client-app/src/world.rs` and
+// `client-gpu/src/live_session.rs` consume as a no-op — so a whole family could
+// vanish with no counter and no log. `PlayEvent` is not extendable here: those
+// two consumers are outside this lane, and
+// `tools/client_vertical_wiring_audit.py`'s `s2c_play_event_consumption` check
+// fails on any variant no non-test consumer names. The replacement is this
+// ledger: every frame that does not become a modeled event is decoded (where the
+// vanilla codec is walkable without a content table this tree does not carry)
+// and counted, and the first frame of each family produces one diagnostic.
+
+/// Why a clientbound play frame did not become a modeled [`PlayEvent`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum S2cUnmodeled {
+    /// The body was decoded and validated end to end, but no consumer owns the
+    /// value yet, so it is deliberately not modeled as an event.
+    DecodedNoConsumer,
+    /// No bytecode-verified body walker exists: the packet's shape depends on a
+    /// vanilla content table this tree does not carry yet.
+    NoShapeOwner,
+    /// The body (or a component inside it) failed validation and the frame was
+    /// tolerated instead of aborting the session.
+    InvalidBody,
+    /// 26.x wire: the 767 family decoders do not apply to this shape.
+    OtherVersionWire,
+    /// The id is not in the active protocol table at all.
+    UnknownPacketId,
+}
+
+impl S2cUnmodeled {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::DecodedNoConsumer => "decoded, but no client model consumes it yet",
+            Self::NoShapeOwner => {
+                "no bytecode-verified decoder: its shape needs a vanilla content table \
+                 this tree does not carry"
+            }
+            Self::InvalidBody => "payload failed validation; tolerated instead of aborting",
+            Self::OtherVersionWire => {
+                "26.x wire: the protocol-767 family decoders do not apply to its shape"
+            }
+            Self::UnknownPacketId => "packet id is absent from the active protocol table",
+        }
+    }
+}
+
+/// Per-id accounting for one clientbound play packet family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct S2cPacketTally {
+    /// Frames seen for this id.
+    pub frames: u64,
+    /// The reason recorded for the first frame.
+    pub cause: S2cUnmodeled,
+}
+
+/// Counts of clientbound play frames that did not become a modeled
+/// [`PlayEvent`], keyed by packet id, plus the once-per-session diagnostics
+/// already emitted.
+///
+/// Both maps are keyed by packet id (bounded by the active protocol table) and
+/// by `(id, cause)`, so a peer repeating a bad packet can neither grow the
+/// ledger nor repeat the log line.
+///
+/// `frames()` is the drop counter audit P1-1 asked for: a session can report
+/// how many play frames were accounted for without a model, and how many
+/// distinct families they belonged to.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct S2cLedger {
+    tallies: BTreeMap<i32, S2cPacketTally>,
+    reported: BTreeSet<(i32, S2cUnmodeled)>,
+}
+
+impl S2cLedger {
+    /// Record one frame of `pid` that did not become a modeled event.
+    ///
+    /// Returns the diagnostic to print when this is the first frame for
+    /// `(pid, cause)`; later frames only advance the counter, so a hostile peer
+    /// repeating a bad packet cannot flood the log.
+    pub fn note(&mut self, pid: i32, cause: S2cUnmodeled, name: Option<&str>) -> Option<String> {
+        let tally = self
+            .tallies
+            .entry(pid)
+            .or_insert(S2cPacketTally { frames: 0, cause });
+        tally.frames = tally.frames.saturating_add(1);
+        if !self.reported.insert((pid, cause)) {
+            return None;
+        }
+        let label = match name {
+            Some(name) => name.to_string(),
+            None => format!("0x{pid:02x}"),
+        };
+        Some(format!(
+            "clientbound play {label}: {} ({})",
+            cause.reason(),
+            tally.frames
+        ))
+    }
+
+    /// The tally recorded for one packet id, if any frame was accounted.
+    pub fn tally(&self, pid: i32) -> Option<S2cPacketTally> {
+        self.tallies.get(&pid).copied()
+    }
+
+    /// Total accounted frames across every family.
+    pub fn frames(&self) -> u64 {
+        self.tallies.values().map(|tally| tally.frames).sum()
+    }
+
+    /// Number of distinct packet ids accounted.
+    pub fn families(&self) -> usize {
+        self.tallies.len()
+    }
+
+    /// One-line session summary; `None` when every frame was modeled.
+    pub fn summary(&self) -> Option<String> {
+        if self.tallies.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "{} clientbound play frames across {} packet families were accounted without a client model",
+            self.frames(),
+            self.families()
+        ))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum PlayEvent {
     JoinGame {
@@ -3611,6 +3742,253 @@ fn read_wire_advancement(r: &mut WireReader<'_>) -> Result<WireAdvancement, Stri
         requirements,
         sends_telemetry,
     })
+}
+
+// --- Clientbound play packets outside the extended-event families ----------
+//
+// audit lane-unbiased-audit-1 P1-2: nine protocol-767 clientbound play packets
+// had no decoder and fell through to `PlayEvent::Other(pid)`. Seven of them
+// carry a shape that is fully walkable from the vanilla `StreamCodec` alone, so
+// they are decoded and validated here and accounted for by [`S2cLedger`]. The
+// other two are documented at their dispatch arm with the vanilla content table
+// that is still missing.
+
+/// Vanilla `zn.d` = `1048576`: `ClientboundCustomPayloadPacket`'s cap on a
+/// play-phase payload whose channel has no registered codec (the
+/// `DiscardPayload` reader consumes the remainder under this bound).
+pub const MAX_PLAY_CUSTOM_PAYLOAD_BYTES: usize = 1_048_576;
+
+/// Vanilla `crj` (`RecipeBookType`) cardinality, walked by
+/// `RecipeBookSettings.read` (`avt.a(vw)`): four books, two booleans each
+/// (`isGuiOpen` + `isFilteringCraftable`).
+pub const RECIPE_BOOK_TYPE_COUNT: usize = 4;
+
+/// One `add_experience_orb` (767 play `0x02`, `abw` =
+/// `ClientboundAddExperienceOrbPacket`): VarInt entity id, three doubles and a
+/// **Short** experience amount — `abw.<init>` calls `readShort`, so a VarInt
+/// reader would desync the next packet.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WireExperienceOrb {
+    pub entity_id: i32,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub amount: i16,
+}
+
+/// Decode one `add_experience_orb` body (`abw`).
+pub fn decode_add_experience_orb(body: &[u8]) -> Result<WireExperienceOrb, String> {
+    let mut r = WireReader::new(body);
+    let orb = WireExperienceOrb {
+        entity_id: r.read_varint()?,
+        x: r.read_f64()?,
+        y: r.read_f64()?,
+        z: r.read_f64()?,
+        amount: r.read_i16()?,
+    };
+    if r.remaining() != 0 {
+        return Err(format!(
+            "add_experience_orb has {} trailing bytes",
+            r.remaining()
+        ));
+    }
+    Ok(orb)
+}
+
+/// One `debug_sample` (767 play `0x1b`, `acv` =
+/// `ClientboundDebugSamplePacket`): a `LongArray` (`VarInt` count plus that many
+/// longs) followed by the sample-type enum, which has a single constant
+/// (`bls` → `TICK_TIME`, wire ordinal `0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WireDebugSample {
+    pub sample_type: i32,
+    pub samples: usize,
+}
+
+/// Decode one `debug_sample` body (`acv`).
+pub fn decode_debug_sample(body: &[u8]) -> Result<WireDebugSample, String> {
+    let mut r = WireReader::new(body);
+    let samples = r.read_count(8, "debug sample")?;
+    for _ in 0..samples {
+        r.read_i64()?;
+    }
+    let sample_type = r.read_varint()?;
+    if sample_type != 0 {
+        return Err(format!("unknown debug sample type {sample_type}"));
+    }
+    if r.remaining() != 0 {
+        return Err(format!("debug_sample has {} trailing bytes", r.remaining()));
+    }
+    Ok(WireDebugSample {
+        sample_type,
+        samples,
+    })
+}
+
+/// One play-phase `custom_payload` (767 play `0x19`, `zn` =
+/// `ClientboundCustomPayloadPacket`): `ResourceLocation` channel then the
+/// payload. `zn.b` (the play-phase `CustomPacketPayload` codec) registers only
+/// `minecraft:brand` (`aah` = `BrandPayload`, one UTF-8 string); every other
+/// channel is a discarded payload whose body is the rest of the frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WirePlayCustomPayload<'a> {
+    pub channel: String,
+    pub payload: &'a [u8],
+    /// The decoded `minecraft:brand` string, `Some` only for that channel.
+    pub brand: Option<String>,
+}
+
+/// Decode one play-phase `custom_payload` body (`zn.b`).
+pub fn decode_play_custom_payload(body: &[u8]) -> Result<WirePlayCustomPayload<'_>, String> {
+    let mut r = WireReader::new(body);
+    let channel = r.read_string(MAX_CHANNEL_NAME_BYTES)?;
+    validate_channel_name(&channel).map_err(|err| format!("invalid channel {channel}: {err:?}"))?;
+    let payload = r.rest();
+    if payload.len() > MAX_PLAY_CUSTOM_PAYLOAD_BYTES {
+        return Err(format!(
+            "custom payload of {} bytes exceeds {MAX_PLAY_CUSTOM_PAYLOAD_BYTES}",
+            payload.len()
+        ));
+    }
+    let brand = if channel == "minecraft:brand" {
+        // `BrandPayload`: exactly one UTF-8 string, nothing after it.
+        let mut brand_reader = WireReader::new(payload);
+        let brand = brand_reader.read_string(MAX_PLAY_CUSTOM_PAYLOAD_BYTES)?;
+        if brand_reader.remaining() != 0 {
+            return Err(format!(
+                "minecraft:brand has {} trailing bytes",
+                brand_reader.remaining()
+            ));
+        }
+        Some(brand)
+    } else {
+        None
+    };
+    Ok(WirePlayCustomPayload {
+        channel,
+        payload,
+        brand,
+    })
+}
+
+/// One recipe book in `RecipeBookSettings` (`avt.a`): `open` then `filtering`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WireRecipeBookSettings {
+    pub open: bool,
+    pub filtering: bool,
+}
+
+/// One `recipe` (767 play `0x41`, `aee` = `ClientboundRecipePacket`): the book
+/// `State` enum (`aee.a`: `0` init, `1` add, `2` remove), `RecipeBookSettings`,
+/// the recipe identifier list and — on `init` only — the highlight list.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WireRecipeBookUpdate {
+    pub state: i32,
+    pub settings: Vec<WireRecipeBookSettings>,
+    pub recipes: Vec<String>,
+    pub highlights: Vec<String>,
+}
+
+/// Decode one `recipe` body (`aee.<init>`).
+pub fn decode_recipe_book_update(body: &[u8]) -> Result<WireRecipeBookUpdate, String> {
+    let mut r = WireReader::new(body);
+    let state = r.read_varint()?;
+    if !(0..=2).contains(&state) {
+        return Err(format!("invalid recipe book state {state}"));
+    }
+    let mut settings = Vec::with_capacity(RECIPE_BOOK_TYPE_COUNT);
+    for _ in 0..RECIPE_BOOK_TYPE_COUNT {
+        settings.push(WireRecipeBookSettings {
+            open: r.read_bool()?,
+            filtering: r.read_bool()?,
+        });
+    }
+    let recipes = read_identifier_list(&mut r, "recipe")?;
+    // `aee.<init>` reads the highlight list only for the `init` state.
+    let highlights = if state == 0 {
+        read_identifier_list(&mut r, "highlight")?
+    } else {
+        Vec::new()
+    };
+    if r.remaining() != 0 {
+        return Err(format!("recipe has {} trailing bytes", r.remaining()));
+    }
+    Ok(WireRecipeBookUpdate {
+        state,
+        settings,
+        recipes,
+        highlights,
+    })
+}
+
+/// One registry's slice of `update_tags` (767 play `0x78`, `zx` =
+/// `ClientboundUpdateTagsPacket`): the registry key (`vw::r`, a resource
+/// location) and its tags, each named by a resource location with a list of
+/// `VarInt` registry ids (`awx.a.b`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WireTagRegistry {
+    pub registry: String,
+    pub tags: Vec<(String, Vec<i32>)>,
+}
+
+/// Decode one `update_tags` body (`zx.<init>`: `vw.a(vw::r, awx.a::b)`).
+pub fn decode_update_tags(body: &[u8]) -> Result<Vec<WireTagRegistry>, String> {
+    let mut r = WireReader::new(body);
+    let registries = r.read_count(4, "tag registry")?;
+    let mut out = Vec::with_capacity(registries.min(64));
+    for _ in 0..registries {
+        let registry = r.read_string(MAX_RESOURCE_LOCATION_LEN)?;
+        let tags = r.read_count(4, "tag")?;
+        let mut entries = Vec::with_capacity(tags.min(64));
+        for _ in 0..tags {
+            let name = r.read_string(MAX_RESOURCE_LOCATION_LEN)?;
+            let id_count = r.read_count(1, "tag entry")?;
+            let ids = r.read_list(id_count, 1024, WireReader::read_varint)?;
+            entries.push((name, ids));
+        }
+        out.push(WireTagRegistry {
+            registry,
+            tags: entries,
+        });
+    }
+    if r.remaining() != 0 {
+        return Err(format!("update_tags has {} trailing bytes", r.remaining()));
+    }
+    Ok(out)
+}
+
+/// `bundle_delimiter` (767 play `0x00`, `acf` =
+/// `ClientboundBundleDelimiterPacket`) brackets one atomic bundle and carries no
+/// body at all (`acf` overrides nothing but its packet type).
+pub fn decode_bundle_delimiter(body: &[u8]) -> Result<(), String> {
+    expect_empty_play_body(body, "bundle_delimiter")
+}
+
+/// `start_configuration` (767 play `0x69`, `afq` =
+/// `ClientboundStartConfigurationPacket`) asks the client to re-enter the
+/// configuration phase and carries no body (`afq.b = yx.a(a)`, a unit codec).
+pub fn decode_start_configuration(body: &[u8]) -> Result<(), String> {
+    expect_empty_play_body(body, "start_configuration")
+}
+
+fn expect_empty_play_body(body: &[u8], what: &str) -> Result<(), String> {
+    if body.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{what} must have an empty body, got {} bytes",
+            body.len()
+        ))
+    }
+}
+
+/// `ByteBufCodecs.list()` of `ResourceLocation` (`vw::q`): VarInt count then one
+/// identifier per entry. A vanilla identifier costs at least a one-byte length
+/// plus `ns:path` (`a:b`), so four bytes is the structural lower bound
+/// [`WireReader::read_count`] uses to keep the count honest.
+fn read_identifier_list(r: &mut WireReader<'_>, label: &str) -> Result<Vec<String>, String> {
+    let count = r.read_count(4, label)?;
+    r.read_list(count, 1024, |r| r.read_string(MAX_RESOURCE_LOCATION_LEN))
 }
 
 // --- Extended play event decoding -----------------------------------------
@@ -5547,6 +5925,11 @@ pub struct ProtocolClient {
     /// AES-128-CFB8 decryptor armed on every inbound byte once the
     /// Encryption Response has been sent.
     cipher_rx: Option<Aes128Cfb8>,
+    /// Accounting for clientbound play frames that did not become a modeled
+    /// [`PlayEvent`] — the drop counter audit P1-1/P1-2 asked for.
+    s2c_ledger: S2cLedger,
+    /// Whether the one-time 26.x play-fallback warning has been emitted.
+    warned_wire_26x_play: bool,
 }
 
 /// Shared `login`/`respawn` tail decoder, split from
@@ -5637,6 +6020,8 @@ impl ProtocolClient {
             online_auth: auth,
             cipher_tx: None,
             cipher_rx: None,
+            s2c_ledger: S2cLedger::default(),
+            warned_wire_26x_play: false,
         }
     }
 
@@ -6717,6 +7102,18 @@ impl ProtocolClient {
         self.send_named(PacketPhase::Play, name, &payload)
     }
 
+    /// One-line account of clientbound play frames that did not become a
+    /// modeled [`PlayEvent`]; `None` when every frame was modeled. The counter
+    /// itself stays private so a session can report it without mutating it.
+    pub fn unmodeled_s2c_summary(&self) -> Option<String> {
+        self.s2c_ledger.summary()
+    }
+
+    /// Number of clientbound play frames accounted without a client model.
+    pub fn unmodeled_s2c_frames(&self) -> u64 {
+        self.s2c_ledger.frames()
+    }
+
     pub fn recv_play(&mut self, timeout: Duration) -> Result<Option<PlayEvent>, String> {
         let Some((pid, body)) = self.recv_raw(timeout)? else {
             self.pump_audio();
@@ -7094,15 +7491,38 @@ impl ProtocolClient {
                 // Retain the raw anonymous-NBT component for consumers that
                 // need styled/translatable content; the PlayEvent keeps the
                 // extracted plain text (frozen downstream shape).
-                let nbt_bytes = read_nbt_raw(&mut r).map(|b| b.to_vec()).unwrap_or_default();
+                let nbt_bytes = match read_nbt_raw(&mut r) {
+                    Ok(bytes) => bytes.to_vec(),
+                    Err(err) => {
+                        // audit lane-unbiased-audit-1 P1-3: this used to become
+                        // an empty chat line with no diagnostic anywhere. The
+                        // event shape stays (empty text), the failure does not
+                        // vanish.
+                        self.note_s2c(
+                            pid,
+                            S2cUnmodeled::InvalidBody,
+                            Some("system_chat"),
+                            Some(&err),
+                        );
+                        Vec::new()
+                    }
+                };
                 let overlay = r.read_bool()?;
                 let text = if nbt_bytes.is_empty() {
                     String::new()
                 } else {
-                    WireReader::new(&nbt_bytes)
-                        .read_nbt()
-                        .map(|v| v.extract_text())
-                        .unwrap_or_default()
+                    match WireReader::new(&nbt_bytes).read_nbt() {
+                        Ok(value) => value.extract_text(),
+                        Err(err) => {
+                            self.note_s2c(
+                                pid,
+                                S2cUnmodeled::InvalidBody,
+                                Some("system_chat"),
+                                Some(&format!("component text: {err}")),
+                            );
+                            String::new()
+                        }
+                    }
                 };
                 if !nbt_bytes.is_empty() {
                     self.ingest_chat_event(WireChatEvent { nbt_bytes, overlay });
@@ -7110,32 +7530,166 @@ impl ProtocolClient {
                 Ok(PlayEvent::SystemChat { text, overlay })
             }
             Some("disconnect") => {
-                let msg = WireReader::new(body)
-                    .read_nbt()
-                    .map(|v| v.extract_text())
-                    .unwrap_or_else(|_| "disconnected by server".to_string());
+                let msg = match WireReader::new(body).read_nbt().map(|v| v.extract_text()) {
+                    Ok(text) => text,
+                    Err(err) => {
+                        // A generic "disconnected by server" hid the reason and
+                        // the decode failure behind the same string.
+                        self.note_s2c(
+                            pid,
+                            S2cUnmodeled::InvalidBody,
+                            Some("disconnect"),
+                            Some(&err),
+                        );
+                        "disconnected by server".to_string()
+                    }
+                };
                 Ok(PlayEvent::Disconnect(msg))
             }
             Some("sound_effect") | Some("sound_entity") => {
                 // 767 layout only: on the 26.x wire these packets carry a
                 // different shape, so they stay undecoded `Other`s rather
                 // than mis-parsed audio.
+                let name = self.s2c_name(PacketPhase::Play, pid);
                 if !self.wire_26x() {
-                    if let Ok(ev) = decode_play_sound_body(
-                        body,
-                        self.s2c_name(PacketPhase::Play, pid).as_deref() == Some("sound_entity"),
-                    ) {
-                        self.ingest_sound_event(ev);
+                    let entity_bound = name.as_deref() == Some("sound_entity");
+                    match decode_play_sound_body(body, entity_bound) {
+                        Ok(ev) => self.ingest_sound_event(ev),
+                        // audit P1-3: a failed sound decode used to be dropped
+                        // twice (no ingest, then `Other`), unobservably.
+                        Err(err) => self.note_s2c(
+                            pid,
+                            S2cUnmodeled::InvalidBody,
+                            name.as_deref(),
+                            Some(&err),
+                        ),
                     }
+                } else {
+                    self.note_wire_26x_play_fallback(pid, name.as_deref());
                 }
                 Ok(PlayEvent::Other(pid))
             }
             Some("stop_sound") => {
+                let name = self.s2c_name(PacketPhase::Play, pid);
                 if !self.wire_26x() {
-                    if let Ok(s) = decode_stop_sound_body(body) {
-                        self.ingest_stop_sound(s);
+                    match decode_stop_sound_body(body) {
+                        Ok(s) => self.ingest_stop_sound(s),
+                        Err(err) => self.note_s2c(
+                            pid,
+                            S2cUnmodeled::InvalidBody,
+                            name.as_deref(),
+                            Some(&err),
+                        ),
                     }
+                } else {
+                    self.note_wire_26x_play_fallback(pid, name.as_deref());
                 }
+                Ok(PlayEvent::Other(pid))
+            }
+            // --- audit lane-unbiased-audit-1 P1-2: the nine undecoded families.
+            //
+            // Seven carry a shape that the vanilla `StreamCodec` alone fully
+            // determines, so they are validated and then accounted for (no
+            // consumer owns them yet, and `PlayEvent` cannot be extended from
+            // this lane — see [`S2cLedger`]).
+            Some("add_experience_orb") if !self.wire_26x() => {
+                let impact = decode_add_experience_orb(body);
+                self.note_decoded_summary(
+                    pid,
+                    "add_experience_orb",
+                    impact.map(|orb| {
+                        format!(
+                            "entity {} amount {} at {}, {}, {}",
+                            orb.entity_id, orb.amount, orb.x, orb.y, orb.z
+                        )
+                    }),
+                );
+                Ok(PlayEvent::Other(pid))
+            }
+            Some("bundle_delimiter") if !self.wire_26x() => {
+                self.note_decoded_summary(
+                    pid,
+                    "bundle_delimiter",
+                    decode_bundle_delimiter(body).map(|()| "bundle boundary".to_string()),
+                );
+                Ok(PlayEvent::Other(pid))
+            }
+            Some("custom_payload") if !self.wire_26x() => {
+                // `recv_play_with_custom_channels` still surfaces the typed
+                // channel event; this arm makes the default `recv_play` path
+                // validate the frame instead of ignoring it.
+                let frame = decode_play_custom_payload(body);
+                self.note_decoded_summary(
+                    pid,
+                    "custom_payload",
+                    frame.map(|frame| {
+                        let bytes = frame.payload.len();
+                        match frame.brand {
+                            Some(brand) => format!(
+                                "channel {} (brand {brand:?}), {bytes} bytes",
+                                frame.channel
+                            ),
+                            None => format!("channel {}, {bytes} bytes", frame.channel),
+                        }
+                    }),
+                );
+                Ok(PlayEvent::Other(pid))
+            }
+            Some("debug_sample") if !self.wire_26x() => {
+                let sample = decode_debug_sample(body);
+                self.note_decoded_summary(
+                    pid,
+                    "debug_sample",
+                    sample.map(|sample| {
+                        format!(
+                            "type {} with {} samples",
+                            sample.sample_type, sample.samples
+                        )
+                    }),
+                );
+                Ok(PlayEvent::Other(pid))
+            }
+            Some("recipe") if !self.wire_26x() => {
+                let update = decode_recipe_book_update(body);
+                self.note_decoded_summary(
+                    pid,
+                    "recipe",
+                    update.map(|update| {
+                        format!(
+                            "state {} ({} recipes, {} highlights)",
+                            update.state,
+                            update.recipes.len(),
+                            update.highlights.len()
+                        )
+                    }),
+                );
+                Ok(PlayEvent::Other(pid))
+            }
+            Some("start_configuration") if !self.wire_26x() => {
+                // Vanilla's server waits for `acknowledge_configuration`; this
+                // client has no configuration re-entry yet, so the frame is
+                // validated and reported rather than answered with a half
+                // transition.
+                self.note_decoded_summary(
+                    pid,
+                    "start_configuration",
+                    decode_start_configuration(body).map(|()| {
+                        "server requested the configuration phase (no re-entry implemented)"
+                            .to_string()
+                    }),
+                );
+                Ok(PlayEvent::Other(pid))
+            }
+            Some("update_tags") if !self.wire_26x() => {
+                let tags = decode_update_tags(body);
+                self.note_decoded_summary(
+                    pid,
+                    "update_tags",
+                    tags.map(|registries| {
+                        let tags: usize = registries.iter().map(|r| r.tags.len()).sum();
+                        format!("{} registries, {} tags", registries.len(), tags)
+                    }),
+                );
                 Ok(PlayEvent::Other(pid))
             }
             // Extended 767 play families (entities, world, containers, HUD).
@@ -7143,10 +7697,93 @@ impl ProtocolClient {
             // stay undecoded `Other`s rather than mis-parsed.
             Some(name) if !self.wire_26x() => match decode_extended_play_event(name, body)? {
                 Some(event) => Ok(event),
-                None => Ok(PlayEvent::Other(pid)),
+                // `commands` (`acn` = `ClientboundCommandsPacket`) and
+                // `update_recipes` (`agc` = `ClientboundUpdateRecipesPacket`) are
+                // the two protocols-767 play families left here on purpose: both
+                // need a *content* table this tree does not carry, not just a
+                // field order. `acn` reads one argument-parser payload per
+                // argument node through `io.a`, i.e. the `ArgumentTypeInfos`
+                // registry, and returns a stub without consuming it when the id
+                // is unknown — so a partial walk desyncs the rest of the packet.
+                // `agc` reads one serializer-dispatched `cyz.i` recipe per entry,
+                // i.e. the `RecipeSerializer` registry. The missing extractors are
+                // an argument-type payload table and a recipe-serializer payload
+                // table (`tools/vanilla_data/`); until they exist, the honest
+                // state is "no shape owner", counted and reported, not a guess.
+                None => {
+                    self.note_s2c(pid, S2cUnmodeled::NoShapeOwner, Some(name), None);
+                    Ok(PlayEvent::Other(pid))
+                }
             },
-            _ => Ok(PlayEvent::Other(pid)),
+            _ => {
+                // 26.x wire (every family decoder is 767-shaped) or an id the
+                // table does not name. Either way the drop is counted and the
+                // first frame of each family is reported once per session.
+                let name = self.s2c_name(PacketPhase::Play, pid);
+                if self.wire_26x() {
+                    self.note_wire_26x_play_fallback(pid, name.as_deref());
+                } else {
+                    let cause = if name.is_some() {
+                        S2cUnmodeled::NoShapeOwner
+                    } else {
+                        S2cUnmodeled::UnknownPacketId
+                    };
+                    self.note_s2c(pid, cause, name.as_deref(), None);
+                }
+                Ok(PlayEvent::Other(pid))
+            }
         }
+    }
+
+    /// Record one accounted-but-unmodeled clientbound play frame and print the
+    /// once-per-session diagnostic for its `(packet, cause)` pair.
+    fn note_s2c(
+        &mut self,
+        pid: i32,
+        cause: S2cUnmodeled,
+        name: Option<&str>,
+        detail: Option<&str>,
+    ) {
+        let Some(message) = self.s2c_ledger.note(pid, cause, name) else {
+            return;
+        };
+        match detail {
+            Some(detail) => eprintln!("megu-client: {message}: {detail}"),
+            None => eprintln!("megu-client: {message}"),
+        }
+    }
+
+    /// [`Self::note_s2c`] for a family that *was* decoded: a validation failure
+    /// is reported as such, a success is accounted as "decoded, no consumer".
+    fn note_decoded_summary(&mut self, pid: i32, name: &str, result: Result<String, String>) {
+        match result {
+            Ok(summary) => self.note_s2c(
+                pid,
+                S2cUnmodeled::DecodedNoConsumer,
+                Some(name),
+                Some(&summary),
+            ),
+            Err(err) => {
+                self.note_s2c(pid, S2cUnmodeled::InvalidBody, Some(name), Some(&err));
+            }
+        }
+    }
+
+    /// audit lane-unbiased-audit-1 P1-1: `--mc-version 26.x` disables every
+    /// 767-shaped family decoder, so most play packets fall through to
+    /// [`PlayEvent::Other`]. That consequence used to be invisible; it now
+    /// produces one session-level warning (never one per packet) plus the
+    /// per-family tally, and [`Self::unmodeled_s2c_summary`] exposes the total.
+    fn note_wire_26x_play_fallback(&mut self, pid: i32, name: Option<&str>) {
+        if !self.warned_wire_26x_play {
+            self.warned_wire_26x_play = true;
+            eprintln!(
+                "megu-client: 26.x play wire: the protocol-767 family decoders do not apply, so \
+                 entity/container/HUD/effect packets are not modeled; each family is counted and \
+                 reported once (see ProtocolClient::unmodeled_s2c_summary)"
+            );
+        }
+        self.note_s2c(pid, S2cUnmodeled::OtherVersionWire, name, None);
     }
 
     fn recv_raw(&mut self, timeout: Duration) -> Result<Option<(i32, Vec<u8>)>, String> {
@@ -8936,14 +9573,12 @@ mod tests {
             "inline trim material must carry the itemModelIndex FLOAT"
         );
         match megu_proto::codec::decode_component(35, &trim).expect("trim") {
-            megu_proto::item_components::VerifiedComponent::Trim(trim) => {
-                match trim.material {
-                    megu_proto::item_components::Holder::Inline(material) => {
-                        assert_eq!(material.item_model_index, 0.5);
-                    }
-                    other => panic!("trim material decoded as {other:?}"),
+            megu_proto::item_components::VerifiedComponent::Trim(trim) => match trim.material {
+                megu_proto::item_components::Holder::Inline(material) => {
+                    assert_eq!(material.item_model_index, 0.5);
                 }
-            }
+                other => panic!("trim material decoded as {other:?}"),
+            },
             other => panic!("trim decoded as {other:?}"),
         }
 
@@ -8995,4 +9630,391 @@ mod tests {
         assert_eq!(stack.added[0].data, container);
     }
 
+    // --- audit lane-unbiased-audit-1 P1-1/P1-2: the nine undecoded families ---
+
+    fn orb_body(entity_id: i32, amount: i16) -> Vec<u8> {
+        let mut body = Vec::new();
+        write_varint(&mut body, entity_id);
+        body.extend_from_slice(&12.5f64.to_be_bytes());
+        body.extend_from_slice(&64.0f64.to_be_bytes());
+        body.extend_from_slice(&(-2.25f64).to_be_bytes());
+        body.extend_from_slice(&amount.to_be_bytes());
+        body
+    }
+
+    fn debug_sample_body(sample_type: i32, samples: &[i64]) -> Vec<u8> {
+        let mut body = Vec::new();
+        write_varint(&mut body, samples.len() as i32);
+        for sample in samples {
+            body.extend_from_slice(&sample.to_be_bytes());
+        }
+        write_varint(&mut body, sample_type);
+        body
+    }
+
+    fn play_custom_payload_body(channel: &str, payload: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        write_string(&mut body, channel);
+        body.extend_from_slice(payload);
+        body
+    }
+
+    fn recipe_book_body(state: i32, recipes: &[&str], highlights: &[&str]) -> Vec<u8> {
+        let mut body = Vec::new();
+        write_varint(&mut body, state);
+        // `avt.a(vw)`: four `RecipeBookType` books, `open` then `filtering`.
+        for book in 0..RECIPE_BOOK_TYPE_COUNT {
+            body.push(u8::from(book % 2 == 0));
+            body.push(u8::from(book == 1));
+        }
+        write_varint(&mut body, recipes.len() as i32);
+        for recipe in recipes {
+            write_string(&mut body, recipe);
+        }
+        if state == 0 {
+            write_varint(&mut body, highlights.len() as i32);
+            for highlight in highlights {
+                write_string(&mut body, highlight);
+            }
+        }
+        body
+    }
+
+    fn update_tags_body(registry: &str, tags: &[(&str, &[i32])]) -> Vec<u8> {
+        let mut body = Vec::new();
+        write_varint(&mut body, 1);
+        write_string(&mut body, registry);
+        write_varint(&mut body, tags.len() as i32);
+        for (name, ids) in tags {
+            write_string(&mut body, name);
+            write_varint(&mut body, ids.len() as i32);
+            for id in *ids {
+                write_varint(&mut body, *id);
+            }
+        }
+        body
+    }
+
+    /// Bind a loopback pair only to satisfy the transport field: nothing below
+    /// performs I/O, every call is table/decoder work.
+    fn table_client(version: megu_proto::ProtocolVersion) -> ProtocolClient {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("loopback listener");
+        let addr = listener.local_addr().expect("loopback address");
+        let stream = TcpStream::connect(addr).expect("loopback connect");
+        let _accepted = listener.accept().expect("loopback accept");
+        let codec = megu_proto::VersionRouter::with_v767_and_v777()
+            .select(version.number())
+            .expect("codec for version");
+        ProtocolClient::on_stream(stream, codec, version, OnlineAuthOptions::default())
+    }
+
+    fn play_id(client: &ProtocolClient, name: &str) -> i32 {
+        client
+            .codec
+            .table()
+            .packet_id(PacketPhase::Play, PacketDir::Clientbound, name)
+            .unwrap_or_else(|| panic!("{name} is in the play clientbound table")) as i32
+    }
+
+    #[test]
+    fn add_experience_orb_reads_the_short_amount() {
+        // `abw.<init>` reads the amount with `readShort`; a VarInt reader would
+        // consume one byte and desync every following packet.
+        let orb = decode_add_experience_orb(&orb_body(300, 250)).expect("vanilla orb");
+        assert_eq!(orb.entity_id, 300);
+        assert_eq!(orb.x, 12.5);
+        assert_eq!(orb.y, 64.0);
+        assert_eq!(orb.z, -2.25);
+        assert_eq!(orb.amount, 250);
+        // Truncated and over-long bodies fail closed.
+        assert!(decode_add_experience_orb(&orb_body(1, 1)[..8]).is_err());
+        let mut trailing = orb_body(1, 1);
+        trailing.push(0);
+        assert!(decode_add_experience_orb(&trailing).is_err());
+    }
+
+    #[test]
+    fn bundle_delimiter_and_start_configuration_have_empty_bodies() {
+        assert!(decode_bundle_delimiter(&[]).is_ok());
+        assert!(decode_start_configuration(&[]).is_ok());
+        assert!(decode_bundle_delimiter(&[0]).is_err());
+        assert!(decode_start_configuration(&[1, 2]).is_err());
+    }
+
+    #[test]
+    fn debug_sample_reads_the_long_array_and_the_sample_type() {
+        let sample = decode_debug_sample(&debug_sample_body(0, &[7, 9])).expect("tick_time");
+        assert_eq!(sample.sample_type, 0);
+        assert_eq!(sample.samples, 2);
+        // `bls` has one constant, so any other ordinal is not vanilla data.
+        assert!(decode_debug_sample(&debug_sample_body(1, &[7])).is_err());
+        // A count larger than the body can hold is rejected structurally.
+        assert!(decode_debug_sample(&[0x7f, 0x00]).is_err());
+    }
+
+    #[test]
+    fn play_custom_payload_decodes_the_brand_and_bounds_other_channels() {
+        let brand = decode_play_custom_payload(&play_custom_payload_body(
+            "minecraft:brand",
+            b"\x07vanilla",
+        ))
+        .expect("brand payload");
+        assert_eq!(brand.channel, "minecraft:brand");
+        assert_eq!(brand.brand.as_deref(), Some("vanilla"));
+
+        let modded =
+            decode_play_custom_payload(&play_custom_payload_body("mymod:sync", &[1, 2, 3]))
+                .expect("generic channel");
+        assert_eq!(modded.payload, &[1, 2, 3]);
+        assert_eq!(modded.brand, None);
+
+        // A channel that is not a resource location is rejected, and so is a
+        // brand body with trailing bytes.
+        assert!(decode_play_custom_payload(&play_custom_payload_body("nodomain", &[])).is_err());
+        assert!(decode_play_custom_payload(&play_custom_payload_body(
+            "minecraft:brand",
+            &[0x00, 0x01]
+        ))
+        .is_err());
+    }
+
+    #[test]
+    fn recipe_book_update_reads_settings_and_state_dependent_lists() {
+        let init = decode_recipe_book_update(&recipe_book_body(
+            0,
+            &["minecraft:stick", "minecraft:torch"],
+            &["minecraft:torch"],
+        ))
+        .expect("init state");
+        assert_eq!(init.state, 0);
+        assert_eq!(init.settings.len(), RECIPE_BOOK_TYPE_COUNT);
+        assert!(init.settings[0].open);
+        assert!(!init.settings[0].filtering);
+        assert!(init.settings[1].filtering);
+        assert_eq!(init.recipes.len(), 2);
+        assert_eq!(init.highlights, vec!["minecraft:torch".to_string()]);
+
+        // Only the `init` state carries the highlight list.
+        let add = decode_recipe_book_update(&recipe_book_body(1, &["minecraft:torch"], &[]))
+            .expect("add state");
+        assert_eq!(add.state, 1);
+        assert!(add.highlights.is_empty());
+        assert_eq!(
+            add.recipes,
+            vec!["minecraft:torch".to_string()],
+            "nothing after the recipe list is consumed for the add state"
+        );
+
+        // `aee.a` has three constants.
+        assert!(decode_recipe_book_update(&recipe_book_body(3, &[], &[])).is_err());
+    }
+
+    #[test]
+    fn update_tags_walks_registries_tags_and_ids() {
+        let registries = decode_update_tags(&update_tags_body(
+            "minecraft:item",
+            &[("minecraft:planks", &[5, 6, 7]), ("minecraft:logs", &[])],
+        ))
+        .expect("vanilla tag payload");
+        assert_eq!(registries.len(), 1);
+        assert_eq!(registries[0].registry, "minecraft:item");
+        assert_eq!(registries[0].tags.len(), 2);
+        assert_eq!(registries[0].tags[0].0, "minecraft:planks");
+        assert_eq!(registries[0].tags[0].1, vec![5, 6, 7]);
+        assert!(registries[0].tags[1].1.is_empty());
+
+        // A tag-entry count larger than the remaining bytes is rejected.
+        let mut lying = Vec::new();
+        write_varint(&mut lying, 1);
+        write_string(&mut lying, "minecraft:item");
+        write_varint(&mut lying, 1);
+        write_string(&mut lying, "minecraft:planks");
+        write_varint(&mut lying, 9);
+        assert!(decode_update_tags(&lying).is_err());
+    }
+
+    #[test]
+    fn s2c_ledger_reports_each_family_once_and_counts_every_frame() {
+        let mut ledger = S2cLedger::default();
+        assert_eq!(ledger.summary(), None);
+
+        let first = ledger.note(0x78, S2cUnmodeled::DecodedNoConsumer, Some("update_tags"));
+        let message = first.expect("the first frame of a family is reported");
+        assert!(message.contains("update_tags"), "{message}");
+        assert!(
+            message.contains("decoded, but no client model"),
+            "{message}"
+        );
+
+        for _ in 0..4 {
+            assert_eq!(
+                ledger.note(0x78, S2cUnmodeled::DecodedNoConsumer, Some("update_tags")),
+                None,
+                "repeat frames only advance the counter"
+            );
+        }
+        assert_eq!(ledger.tally(0x78).expect("tally").frames, 5);
+        assert_eq!(ledger.frames(), 5);
+        assert_eq!(ledger.families(), 1);
+        assert_eq!(ledger.tally(0x41), None);
+
+        // A different cause for the same id is its own diagnostic.
+        assert!(ledger
+            .note(0x78, S2cUnmodeled::InvalidBody, Some("update_tags"))
+            .is_some());
+        assert_eq!(ledger.frames(), 6);
+        assert!(ledger.summary().expect("summary").contains("6"));
+    }
+
+    #[test]
+    fn the_nine_unmodeled_play_families_are_decoded_and_accounted() {
+        let mut client = table_client(megu_proto::ProtocolVersion::V1_21_1);
+        let expect = [
+            (
+                "bundle_delimiter",
+                Vec::new(),
+                S2cUnmodeled::DecodedNoConsumer,
+            ),
+            (
+                "add_experience_orb",
+                orb_body(7, 3),
+                S2cUnmodeled::DecodedNoConsumer,
+            ),
+            (
+                "custom_payload",
+                play_custom_payload_body("minecraft:brand", b"\x04megu"),
+                S2cUnmodeled::DecodedNoConsumer,
+            ),
+            (
+                "debug_sample",
+                debug_sample_body(0, &[1, 2, 3]),
+                S2cUnmodeled::DecodedNoConsumer,
+            ),
+            (
+                "recipe",
+                recipe_book_body(1, &["minecraft:torch"], &[]),
+                S2cUnmodeled::DecodedNoConsumer,
+            ),
+            (
+                "start_configuration",
+                Vec::new(),
+                S2cUnmodeled::DecodedNoConsumer,
+            ),
+            (
+                "update_tags",
+                update_tags_body("minecraft:block", &[("minecraft:logs", &[1])]),
+                S2cUnmodeled::DecodedNoConsumer,
+            ),
+            // The two families whose shape needs a vanilla content table this
+            // tree does not carry: counted as "no shape owner", never silently
+            // dropped.
+            ("commands", vec![0x00, 0x00], S2cUnmodeled::NoShapeOwner),
+            ("update_recipes", vec![0x00], S2cUnmodeled::NoShapeOwner),
+        ];
+        for (name, body, cause) in expect {
+            let pid = play_id(&client, name);
+            let event = client
+                .decode_play_event(pid, &body)
+                .unwrap_or_else(|err| panic!("{name} is tolerated, got {err}"));
+            assert!(
+                matches!(event, PlayEvent::Other(_)),
+                "{name} stays an Other envelope"
+            );
+            let tally = client
+                .s2c_ledger
+                .tally(pid)
+                .unwrap_or_else(|| panic!("{name} is accounted"));
+            assert_eq!(tally.frames, 1, "{name}");
+            assert_eq!(tally.cause, cause, "{name}");
+        }
+        assert_eq!(client.s2c_ledger.families(), 9);
+        assert_eq!(client.unmodeled_s2c_frames(), 9);
+        let summary = client.unmodeled_s2c_summary().expect("summary");
+        assert!(summary.contains('9'), "{summary}");
+    }
+
+    #[test]
+    fn tolerated_decode_failures_are_counted_instead_of_silent() {
+        let mut client = table_client(megu_proto::ProtocolVersion::V1_21_1);
+
+        // `sound_effect` with no body: the audio path cannot decode it, and the
+        // failure is now visible instead of being dropped twice.
+        let sound = play_id(&client, "sound_effect");
+        assert!(matches!(
+            client.decode_play_event(sound, &[]).expect("tolerated"),
+            PlayEvent::Other(_)
+        ));
+        assert_eq!(
+            client.s2c_ledger.tally(sound).expect("sound tally").cause,
+            S2cUnmodeled::InvalidBody
+        );
+
+        // `system_chat` whose component NBT is not parseable still yields the
+        // frozen event shape (empty text) but reports the failure.
+        let chat = play_id(&client, "system_chat");
+        let event = client
+            .decode_play_event(chat, &[0xff, 0x00])
+            .expect("the event shape survives");
+        let PlayEvent::SystemChat { text, overlay } = event else {
+            panic!("system_chat decoded to the wrong variant");
+        };
+        assert!(text.is_empty());
+        assert!(!overlay);
+        assert_eq!(
+            client.s2c_ledger.tally(chat).expect("chat tally").cause,
+            S2cUnmodeled::InvalidBody
+        );
+
+        // `disconnect` keeps its fallback text, and the decode failure is
+        // recorded rather than hidden behind it.
+        let disconnect = play_id(&client, "disconnect");
+        let event = client
+            .decode_play_event(disconnect, &[0xff])
+            .expect("disconnect is tolerated");
+        let PlayEvent::Disconnect(reason) = event else {
+            panic!("disconnect decoded to the wrong variant");
+        };
+        assert_eq!(reason, "disconnected by server");
+        assert_eq!(
+            client
+                .s2c_ledger
+                .tally(disconnect)
+                .expect("disconnect tally")
+                .cause,
+            S2cUnmodeled::InvalidBody
+        );
+    }
+
+    #[test]
+    fn wire_26x_play_fallback_warns_once_and_counts_every_family() {
+        let mut client = table_client(megu_proto::ProtocolVersion::V26_3);
+        assert!(!client.warned_wire_26x_play);
+
+        let add_entity = play_id(&client, "add_entity");
+        assert!(matches!(
+            client
+                .decode_play_event(add_entity, &[])
+                .expect("tolerated"),
+            PlayEvent::Other(_)
+        ));
+        assert!(
+            client.warned_wire_26x_play,
+            "the 26.x fallback warns once per session"
+        );
+        assert_eq!(
+            client
+                .s2c_ledger
+                .tally(add_entity)
+                .expect("26.x tally")
+                .cause,
+            S2cUnmodeled::OtherVersionWire
+        );
+
+        let remove = play_id(&client, "remove_entities");
+        client
+            .decode_play_event(remove, &[])
+            .expect("26.x is tolerated");
+        assert_eq!(client.s2c_ledger.families(), 2);
+        assert!(client.unmodeled_s2c_frames() >= 2);
+    }
 }

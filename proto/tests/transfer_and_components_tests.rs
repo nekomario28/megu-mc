@@ -6,8 +6,9 @@ use megu_proto::item_components::{
     BlockPropertyValue, BookPage, Enchantment, FireworkExplosion, Food, FoodEffect, Holder, IdSet,
     Instrument, JukeboxPlayable, JukeboxSong, JukeboxSongRef, LodestoneTracker, PotionContents,
     PotionEffect, PotionEffectDetails, Profile, ProfileProperty, SoundEvent, Tool, ToolRule, Trim,
-    TrimMaterial, TrimPattern, VerifiedComponent, WrittenBook, WrittenPage, MAX_COMPONENT_BYTES,
-    MAX_CONTAINER_SLOTS, MAX_LIST_ENTRIES, MAX_LORE_LINES, MAX_STACK_COMPONENTS_BYTES,
+    TrimMaterial, TrimPattern, VerifiedComponent, WrittenBook, WrittenPage, MAX_BOOK_PAGES,
+    MAX_COMPONENT_BYTES, MAX_CONTAINER_SLOTS, MAX_LIST_ENTRIES, MAX_LORE_LINES,
+    MAX_STACK_COMPONENTS_BYTES,
 };
 use megu_proto::table::{PacketDir, PacketPhase, ProtocolTable};
 use megu_proto::wire::{read_frame, write_frame, BlockPos, WireReader, WireWriter};
@@ -598,7 +599,7 @@ fn expanded_components_reject_malformed_bounds_and_nested_stacks() {
             text: "ok".into(),
             filtered: None,
         };
-        MAX_LIST_ENTRIES + 1
+        MAX_BOOK_PAGES + 1
     ])
     .to_raw()
     .is_err());
