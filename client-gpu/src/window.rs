@@ -36,8 +36,8 @@ use megu_client::render::{FrameBudgetGovernor, RenderConfig, ThrottleStage};
 use megu_client::server_list::{ServerEntry, ServerListStore};
 use megu_client::settings::CloudMode;
 use megu_client::settings::{
-    ClientSettings, CrashReportMode as ClientCrashReportMode, DistantHorizon, HostMinimapMode,
-    HostPlayerRadarScope, QualityPreset,
+    BoundAction, ClientSettings, CrashReportMode as ClientCrashReportMode, DistantHorizon,
+    HostMinimapMode, HostPlayerRadarScope, KeyContext, QualityPreset, VanillaAction,
 };
 use megu_client::spatial_audio::{AcousticEnvironment, SpatialAudioPreset, TerrainEchoProbe};
 use megu_client::visual_facts;
@@ -61,7 +61,7 @@ use megu_client_mesh::entity_rig::{
     dropped_item_layer_count, dropped_item_layer_offsets, dropped_item_pose, dropped_item_seed,
     entity_rig_orientation, rotation_y, translucent_shell_slot, vanilla_cape_angles, EntityPose,
     EntityRigArchetype, EntityRigPose, EntityRigSpec, ARMOR_SLOT_CHEST, ARMOR_SLOT_FEET,
-    ARMOR_SLOT_HEAD, ARMOR_SLOT_LEGS,
+    ARMOR_SLOT_HEAD, ARMOR_SLOT_LEGS, EXPERIENCE_ORB_ENTITY_TYPE_ID,
 };
 use megu_client_mesh::firework_particles::{
     pack_vanilla_particle_light, step_particle_20hz_with_collision, VanillaParticleLight,
@@ -662,6 +662,213 @@ pub enum WindowInputEvent {
     RecipeBrowserFocus(RecipeFocus),
 }
 
+/// Every action one physical input fires, resolved from the live
+/// [`ClientSettings`] binding model.
+///
+/// This is the single dispatch seam for keyboard *and* mouse input. The
+/// device only names an `InputBinding` (`KeyW`, `Mouse4`, `Unbound`); which
+/// action that input drives is owned by
+/// [`ClientSettings::action_binding`], and this type is the resolved answer
+/// for one event.
+///
+/// There is deliberately no raw-key fallback. That fallback was the ghost-key
+/// defect: `remap_bound_key` ended in `.unwrap_or(code)`, so a player who
+/// rebound `key.forward` from `W` to `I` still walked forward on `W`, and an
+/// action bound to `Unbound` still fired on its old default key.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BoundInputs {
+    actions: Vec<BoundAction>,
+}
+
+impl BoundInputs {
+    /// Resolve one physical input in `context`.
+    pub fn resolve(settings: &ClientSettings, input: &str, context: KeyContext) -> Self {
+        Self {
+            actions: settings.actions_for_physical_input(input, context),
+        }
+    }
+
+    /// Resolve one physical input for the window's interactive input domain:
+    /// the in-game world and the GUI screens this host routes through the same
+    /// `handle_key` body.
+    ///
+    /// Both declared domains are queried because vanilla's `KeyMapping` click
+    /// counts are device- and screen-agnostic — `KeyboardHandler` sets them
+    /// before `Minecraft.handleKeybinds` consumes them, and container screens
+    /// additionally match `Options.keyHotbarSlots` themselves — so an
+    /// in-game-context binding and a GUI-context binding really do compete for
+    /// the same physical input here.
+    pub fn resolve_interactive(settings: &ClientSettings, input: &str) -> Self {
+        let mut actions = settings.actions_for_physical_input(input, KeyContext::InGame);
+        for action in settings.actions_for_physical_input(input, KeyContext::Gui) {
+            if !actions.contains(&action) {
+                actions.push(action);
+            }
+        }
+        Self { actions }
+    }
+
+    /// Whether this input fires `action`.
+    pub fn has(&self, action: VanillaAction) -> bool {
+        self.actions
+            .iter()
+            .any(|bound| matches!(bound, BoundAction::Vanilla(known) if *known == action))
+    }
+
+    /// Nothing bound to this input.
+    pub fn is_empty(&self) -> bool {
+        self.actions.is_empty()
+    }
+
+    /// Hotbar slot this input selects, `0..=8`, from `key.hotbar.1..9`.
+    pub fn hotbar_slot(&self) -> Option<u8> {
+        const HOTBAR: [VanillaAction; 9] = [
+            VanillaAction::Hotbar1,
+            VanillaAction::Hotbar2,
+            VanillaAction::Hotbar3,
+            VanillaAction::Hotbar4,
+            VanillaAction::Hotbar5,
+            VanillaAction::Hotbar6,
+            VanillaAction::Hotbar7,
+            VanillaAction::Hotbar8,
+            VanillaAction::Hotbar9,
+        ];
+        HOTBAR
+            .iter()
+            .position(|action| self.has(*action))
+            .map(|slot| slot as u8)
+    }
+
+    /// Mod `KeyMapping`s this input fires, as `(translation_key, mod_id)`.
+    pub fn mod_actions(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
+        self.actions.iter().filter_map(|bound| match bound {
+            BoundAction::Mod {
+                translation_key,
+                mod_id,
+            } => Some((translation_key.as_str(), mod_id.as_str())),
+            BoundAction::Vanilla(_) => None,
+        })
+    }
+}
+
+/// One bound mod `KeyMapping` press, forwarded from the input seam.
+///
+/// The window is the only place that sees a physical press, so it is the only
+/// place that can turn `key.zzzmod.fly` into an event a mod bridge can act on.
+/// The press joins the host's mod-keybind press queue and the F3 debug log; the
+/// mod bridge owns what happens next.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModKeybindPress {
+    /// Namespace of the mod that registered the mapping (`zzzmod`).
+    pub mod_id: String,
+    /// Canonical translation key the mod registered (`key.zzzmod.fly`).
+    pub translation_key: String,
+    /// Physical input that fired it, in canonical `InputBinding` spelling
+    /// (`KeyG`, `Mouse4`).
+    pub input: String,
+}
+
+/// Bound mod keybind presses retained for the mod bridge — a press backlog
+/// must not grow without bound while nothing drains it.
+const MOD_KEYBIND_PRESS_LIMIT: usize = 256;
+
+/// Host hook that extracts the `KeyMapping`s the given mod JARs register.
+///
+/// `mod-adapter-core::extract_jar_key_mappings` is the owner of that scan; this
+/// alias is the boundary the window consumes it through, because this crate has
+/// no edge to that crate (see [`GpuApp::mod_keybind_provider`]).
+pub type ModKeybindProvider =
+    fn(&[std::path::PathBuf]) -> Vec<megu_ui::qol_helpers::ModKeybindDescriptor>;
+
+/// The shipped binding model, for display-free callers (`route_key*`) and
+/// tests that have no live [`ClientSettings`]. One owner: it is exactly
+/// [`ClientSettings::default`].
+fn default_client_settings() -> &'static ClientSettings {
+    static DEFAULTS: std::sync::OnceLock<ClientSettings> = std::sync::OnceLock::new();
+    DEFAULTS.get_or_init(ClientSettings::default)
+}
+
+/// Vanilla `Screen.hasControlDown()`: the real Control key.
+///
+/// The old dispatch passed `self.keys.sprint` for this argument, which made
+/// `key.sprint`'s binding (a rebindable action) decide whether `key.drop`
+/// dropped the whole stack. Control is a modifier, not a binding.
+fn control_held(gui_modifiers: u8, modifiers: ModifiersState) -> bool {
+    gui_modifiers & 12 != 0
+        || modifiers.control_key()
+        || (cfg!(target_os = "macos") && modifiers.super_key())
+}
+
+/// Seed the declared default of every registered mod `KeyMapping` into the
+/// binding model.
+///
+/// A vanilla `KeyMapping` always has a current key — its declared default until
+/// the player changes it — and dispatch reads the model's binding map, so a
+/// registered row alone would show a key in the Controls list that never fires.
+/// An existing value (the player's own, or one loaded from the settings file)
+/// always wins.
+fn register_mod_keybind_defaults(
+    ui: &mut UiSettings,
+    descriptors: &[megu_ui::qol_helpers::ModKeybindDescriptor],
+) {
+    for descriptor in descriptors {
+        ui.extra_keybinds
+            .entry(descriptor.translation_key.clone())
+            .or_insert_with(|| descriptor.default_key.clone());
+    }
+}
+
+/// Canonical [`InputBinding`] name of a mouse button — the same spelling the
+/// Key Binds capture path stores.
+fn mouse_button_input_name(button: MouseButton) -> &'static str {
+    match button {
+        MouseButton::Left => "MouseLeft",
+        MouseButton::Right => "MouseRight",
+        MouseButton::Middle => "MouseMiddle",
+        MouseButton::Back => "Mouse4",
+        MouseButton::Forward => "Mouse5",
+        _ => "MouseUnknown",
+    }
+}
+
+/// Vanilla `Minecraft.handleKeybinds`'s device-agnostic half: the
+/// [`WindowInputEvent`] one resolved gameplay input emits.
+///
+/// Priority order matters only for a conflicting binding (one input bound to
+/// two actions); vanilla consumes both, so this order is the tie-break and is
+/// documented here rather than repeated at each call site.
+fn bound_input_event(bound: &BoundInputs, ctrl: bool) -> Option<WindowInputEvent> {
+    if let Some(slot) = bound.hotbar_slot() {
+        return Some(WindowInputEvent::SelectHotbar(slot));
+    }
+    if bound.has(VanillaAction::Drop) {
+        return Some(WindowInputEvent::DropItem { entire_stack: ctrl });
+    }
+    if bound.has(VanillaAction::SwapOffhand) {
+        return Some(WindowInputEvent::SwapOffhand);
+    }
+    if bound.has(VanillaAction::Inventory) {
+        return Some(WindowInputEvent::OpenInventory);
+    }
+    if bound.has(VanillaAction::Chat) {
+        return Some(WindowInputEvent::OpenChat {
+            slash_prefill: false,
+        });
+    }
+    if bound.has(VanillaAction::Command) {
+        return Some(WindowInputEvent::OpenChat {
+            slash_prefill: true,
+        });
+    }
+    if bound.has(VanillaAction::SortInventory) {
+        return Some(WindowInputEvent::SortInventory);
+    }
+    if bound.has(VanillaAction::Advancements) {
+        return Some(WindowInputEvent::OpenAdvancements);
+    }
+    None
+}
+
 /// Pure input router shared by the window loop and display-free tests.
 #[derive(Clone, Debug, Default)]
 pub struct WindowInputRouter {
@@ -684,6 +891,10 @@ impl WindowInputRouter {
     }
 
     /// Supply authoritative player/target data when available for F3+C/I/N/F4.
+    ///
+    /// Display-free callers have no live settings, so the input resolves
+    /// against the shipped defaults — the same one owner
+    /// ([`ClientSettings::default`]) the window dispatches from.
     pub fn route_key_with_context(
         &mut self,
         key: KeyCode,
@@ -693,7 +904,36 @@ impl WindowInputRouter {
         target: Option<DebugTarget<'_>>,
         has_permission_level_2: bool,
     ) -> Vec<WindowInputEvent> {
+        let bound =
+            BoundInputs::resolve_interactive(default_client_settings(), &format!("{key:?}"));
+        self.route_bound_inputs(
+            Some(key),
+            &bound,
+            state,
+            ctrl,
+            player,
+            target,
+            has_permission_level_2,
+        )
+    }
+
+    /// Route one already-resolved input. `physical` is only consulted for the
+    /// F3 debug chords, which vanilla binds to raw keys rather than to
+    /// `KeyMapping`s — a mouse button passes `None`.
+    pub fn route_bound_inputs(
+        &mut self,
+        physical: Option<KeyCode>,
+        bound: &BoundInputs,
+        state: ElementState,
+        ctrl: bool,
+        player: Option<PlayerDebugInfo<'_>>,
+        target: Option<DebugTarget<'_>>,
+        has_permission_level_2: bool,
+    ) -> Vec<WindowInputEvent> {
         let pressed = state == ElementState::Pressed;
+        let Some(key) = physical else {
+            return self.route_bound_event(bound, state, ctrl);
+        };
         if key == KeyCode::F3 {
             if pressed {
                 if !self.f3_held {
@@ -736,7 +976,23 @@ impl WindowInputRouter {
             }
         }
 
-        if key == KeyCode::Tab {
+        self.route_bound_event(bound, state, ctrl)
+    }
+
+    /// The device-agnostic half of vanilla `Minecraft.handleKeybinds`: every
+    /// action the resolved input fires, as [`WindowInputEvent`]s.
+    ///
+    /// Shared by the keyboard path (`route_bound_inputs`) and the grabbed-mouse
+    /// path, so a mouse button rebound to `key.drop`, `key.hotbar.3` or
+    /// `key.inventory` behaves exactly like the keyboard binding it replaced.
+    pub fn route_bound_event(
+        &mut self,
+        bound: &BoundInputs,
+        state: ElementState,
+        ctrl: bool,
+    ) -> Vec<WindowInputEvent> {
+        let pressed = state == ElementState::Pressed;
+        if bound.has(VanillaAction::PlayerList) {
             if self.tab_list_held != pressed {
                 self.tab_list_held = pressed;
                 return vec![WindowInputEvent::SetTabListVisible(pressed)];
@@ -746,29 +1002,8 @@ impl WindowInputRouter {
         if !pressed {
             return Vec::new();
         }
-
-        let event = match key {
-            KeyCode::Digit1 => WindowInputEvent::SelectHotbar(0),
-            KeyCode::Digit2 => WindowInputEvent::SelectHotbar(1),
-            KeyCode::Digit3 => WindowInputEvent::SelectHotbar(2),
-            KeyCode::Digit4 => WindowInputEvent::SelectHotbar(3),
-            KeyCode::Digit5 => WindowInputEvent::SelectHotbar(4),
-            KeyCode::Digit6 => WindowInputEvent::SelectHotbar(5),
-            KeyCode::Digit7 => WindowInputEvent::SelectHotbar(6),
-            KeyCode::Digit8 => WindowInputEvent::SelectHotbar(7),
-            KeyCode::Digit9 => WindowInputEvent::SelectHotbar(8),
-            KeyCode::KeyF => WindowInputEvent::SwapOffhand,
-            KeyCode::KeyQ => WindowInputEvent::DropItem { entire_stack: ctrl },
-            KeyCode::KeyE => WindowInputEvent::OpenInventory,
-            KeyCode::KeyT => WindowInputEvent::OpenChat {
-                slash_prefill: false,
-            },
-            KeyCode::Slash => WindowInputEvent::OpenChat {
-                slash_prefill: true,
-            },
-            KeyCode::KeyR => WindowInputEvent::SortInventory,
-            KeyCode::KeyL => WindowInputEvent::OpenAdvancements,
-            _ => return Vec::new(),
+        let Some(event) = bound_input_event(bound, ctrl) else {
+            return Vec::new();
         };
         if let WindowInputEvent::SelectHotbar(slot) = event {
             self.active_hotbar_slot = slot;
@@ -2287,6 +2522,21 @@ pub struct GpuApp {
     /// `ui_to_client_settings` overlays the UI's mapped keys onto so
     /// file-only fields (shader pack, report endpoint) survive a save.
     persisted_settings: megu_client::settings::ClientSettings,
+    /// Bound mod `KeyMapping` presses awaiting the mod bridge, in press order
+    /// (bounded by [`MOD_KEYBIND_PRESS_LIMIT`]).
+    mod_keybind_presses: Vec<ModKeybindPress>,
+    /// Host hook that extracts the `KeyMapping`s the loaded mod JARs register.
+    ///
+    /// DEBT(mod-keybind-extractor): `mod-adapter-core::extract_jar_key_mappings`
+    /// owns the scan, but `mod-adapter-core` is not an edge of this crate — it
+    /// is a `mod-suite`-gated dependency of the root crate, and neither
+    /// `client-app` nor `client-ui` re-exports it — so the window cannot call
+    /// the scanner itself. The seam is this function pointer: whoever adds the
+    /// crate edge installs a provider that runs the extractor over
+    /// [`title_mod_jars`] and maps `ExtractedModKeyMapping` onto
+    /// [`ModKeybindDescriptor`]. Until then no mod binding is registered and the
+    /// Controls list simply shows none.
+    mod_keybind_provider: Option<ModKeybindProvider>,
     active_shaderpack_path: Option<String>,
     /// Where [`persisted_settings`](Self::persisted_settings) writes.
     settings_path: std::path::PathBuf,
@@ -2915,6 +3165,12 @@ struct LiveEntityRenderCache {
     /// ground a shadow (nor consume one of the
     /// [`MAX_CONTACT_SHADOW_QUADS`] budget slots) with no rig above it.
     staged_entity_ids: std::collections::HashSet<i32>,
+    /// Entity ids this refresh staged as a foiled item stack
+    /// (`item_stack_has_foil`). `ItemEntityRenderer` draws a foiled stack
+    /// through `RenderType.entityGlint`, which is an additive, lightmap-free
+    /// overlay lane and never an albedo tint — so the fact is carried here and
+    /// staged as a glint overlay beside the item's own lit mesh.
+    foil_entity_ids: std::collections::HashSet<i32>,
     /// Earliest next rebuild instant (20 Hz — the server tick cadence).
     next_refresh: Option<Instant>,
     /// `true` while the renderer's entity/BER ring holds a non-empty
@@ -2987,6 +3243,7 @@ impl Default for LiveEntityRenderCache {
             contact_shadow_quads: Vec::new(),
             vanilla_shadow_quads: Vec::new(),
             staged_entity_ids: std::collections::HashSet::new(),
+            foil_entity_ids: std::collections::HashSet::new(),
             next_refresh: None,
             staged: false,
             flame_meshes: Vec::new(),
@@ -3534,6 +3791,8 @@ impl GpuApp {
             chat_shift_held: false,
             settings_save_guard: megu_client::settings::SettingsSaveGuard::new(),
             persisted_settings,
+            mod_keybind_presses: Vec::new(),
+            mod_keybind_provider: None,
             active_shaderpack_path: None,
             settings_path,
             clipboard: SystemClipboard::new(),
@@ -3694,6 +3953,11 @@ impl GpuApp {
         let boot_settings = app.ui.settings.clone();
         app.apply_settings(&boot_settings);
         app.active_ui_locale = app.ui.settings.locale.code().to_owned();
+        // Re-derive the Key Binds rows from the settings this boot loaded, so
+        // the Controls list (and its conflict check) paints the bindings the
+        // input seam will actually dispatch.
+        app.ui.sync_keybind_rows();
+        app.register_loaded_mod_keybinds();
         app.refresh_plamo_panel_status();
         app.refresh_singleplayer_worlds();
         // Quick-play boots straight into a hosted world — only that path
@@ -5012,6 +5276,7 @@ impl GpuApp {
         entity_shadows: bool,
         eye: [f64; 3],
         planes: &[[f32; 4]],
+        camera_basis: [[f32; 3]; 2],
         dt: f32,
     ) {
         cache.entity_meshes.retain(|eid, _| {
@@ -5052,6 +5317,7 @@ impl GpuApp {
                 spec,
                 pos,
                 tracked,
+                camera_basis,
                 dt,
             );
         }
@@ -5076,6 +5342,7 @@ impl GpuApp {
                 spec,
                 pos,
                 Some(tracked),
+                camera_basis,
                 dt,
             );
         }
@@ -5090,6 +5357,7 @@ impl GpuApp {
         // vanilla `Entity Shadows` toggle that arms the sun/moon shadow map.
         // Only entities this refresh actually staged may ground a shadow.
         cache.staged_entity_ids.clear();
+        cache.foil_entity_ids.clear();
         cache.held_item_meshes.clear();
         cache.translucent_shell_refs.clear();
         cache
@@ -5274,6 +5542,15 @@ impl GpuApp {
                         }
                     }
                 }
+                // `ItemEntityRenderer` on a foiled stack: the same item mesh is
+                // drawn a second time through `RenderType.entityGlint`, once
+                // per count layer — so each staged ref gets its own glint at its
+                // own origin.
+                if glint_enabled && cache.foil_entity_ids.contains(&eid) {
+                    additive_overlays.push(crate::entity_overlay_pass::entity_glint_overlay(
+                        mesh, origin,
+                    ));
+                }
             }
         }
         cache.translucent_shell_refs = translucent_shell_refs;
@@ -5432,11 +5709,21 @@ impl GpuApp {
             }
             UiAction::SettingsChanged => {
                 let settings = self.ui.settings.clone();
+                // A rebind can strand a key that is physically still down: the
+                // new binding model no longer maps it, so its release never
+                // arrives and the movement/sneak/sprint axis stays latched.
+                // Vanilla's `KeyMapping` release-on-rebind covers the same
+                // hazard; the model's own canonical rendering is the comparison,
+                // so a video slider never disturbs held input.
+                let prior_binds = self.persisted_settings.options_txt_key_binds();
                 // Atomic persistence: overlay the mapped keys onto the
                 // last loaded file state (file-only keys survive), then
                 // the save guard writes only on real byte changes.
                 self.persisted_settings =
                     ui_to_client_settings(&settings, &self.persisted_settings);
+                if self.persisted_settings.options_txt_key_binds() != prior_binds {
+                    self.clear_gameplay_controls();
+                }
                 if let Some(selection) = self.ui.shader_packs.pending() {
                     self.persisted_settings.shader_pack = Some(selection.pack_id);
                     self.persisted_settings.shader_profile = selection.profile;
@@ -5860,6 +6147,10 @@ impl GpuApp {
         self.status_line(status);
         self.soft_reload_in_process("mod manager");
         self.ui.mod_manager.acknowledge_soft_reload();
+        // A reloaded mod set declares a different `KeyMapping` list: re-register
+        // so a new mod's bindings appear and a removed mod's rows disappear
+        // (re-registering is idempotent and keeps the player's own binding).
+        self.register_loaded_mod_keybinds();
     }
 
     fn normalized_mod_lookup_key(value: &str) -> String {
@@ -7641,6 +7932,46 @@ impl GpuApp {
     }
 
     /// Report client status outside the server chat stream.
+    /// Install the hook that discovers the mod `KeyMapping`s, and register
+    /// whatever it finds right away.
+    pub fn set_mod_keybind_provider(&mut self, provider: ModKeybindProvider) {
+        self.mod_keybind_provider = Some(provider);
+        self.register_loaded_mod_keybinds();
+    }
+
+    /// Register the mod `KeyMapping`s the installed mod JARs declare.
+    ///
+    /// Registration is what makes a mod binding real: the row joins the
+    /// Controls → Key Binds list under the mod's own category, the player's
+    /// value (or the mod's declared default) joins the binding model, and the
+    /// input seam then dispatches it like any vanilla action. Re-registering
+    /// after a mod reload is idempotent and keeps the player's binding.
+    pub fn register_loaded_mod_keybinds(&mut self) -> usize {
+        let Some(provider) = self.mod_keybind_provider else {
+            return 0;
+        };
+        let jars = title_mod_jars(&self.session_paths);
+        if jars.is_empty() {
+            return 0;
+        }
+        let descriptors = provider(&jars);
+        let registered = descriptors.len();
+        register_mod_keybind_defaults(&mut self.ui.settings, &descriptors);
+        self.ui.register_mod_keybinds(&descriptors);
+        self.ui.sync_keybind_rows();
+        registered
+    }
+
+    /// Bound mod keybind presses awaiting the mod bridge, in press order.
+    pub fn mod_keybind_presses(&self) -> &[ModKeybindPress] {
+        &self.mod_keybind_presses
+    }
+
+    /// Take the queued mod keybind presses for the mod bridge.
+    pub fn take_mod_keybind_presses(&mut self) -> Vec<ModKeybindPress> {
+        std::mem::take(&mut self.mod_keybind_presses)
+    }
+
     fn status_line(&mut self, message: impl Into<String>) {
         let message = message.into();
         eprintln!("[{}] {message}", crate::CLIENT_GPU_NAME);
@@ -9880,8 +10211,14 @@ impl GpuApp {
         if self.has_gameplay_modal() {
             return;
         }
-        if button == MouseButton::Right
-            && state == ElementState::Pressed
+        // Resolve the button through the same canonical `InputBinding` path the
+        // keyboard uses. `key.attack`/`key.use`/`key.pickItem` (and every other
+        // gameplay action a player may put on `Mouse4`/`Mouse5`) become the
+        // device-independent answer; the physical button only names the input.
+        let bound = self.bound_mouse_inputs(button);
+        let pressed = state == ElementState::Pressed;
+        if bound.has(VanillaAction::UseItem)
+            && pressed
             && self
                 .live
                 .as_ref()
@@ -9890,14 +10227,37 @@ impl GpuApp {
         {
             return;
         }
-        let warn_percent = self.ui.settings.qol.tool_warn_percent;
-        let prevent_tool_break = self.ui.settings.qol.prevent_tool_break;
-        let Some(live) = &mut self.live else { return };
-        if live.is_dead() {
+        let input_name = mouse_button_input_name(button);
+        // Device-agnostic actions (`key.hotbar.*`, `key.drop`,
+        // `key.swapOffhand`, `key.inventory`, `key.chat`, ...): vanilla reads
+        // these from `KeyMapping` click counts, which carry no device, so a
+        // mouse button bound to one behaves exactly like the key.
+        let ctrl_held = control_held(self.gui_modifiers, self.modifiers);
+        for event in self
+            .input_router
+            .route_bound_event(&bound, state, ctrl_held)
+        {
+            self.apply_window_input(event);
+        }
+        self.apply_bound_gameplay(input_name, &bound, pressed);
+        let attack = bound.has(VanillaAction::Attack);
+        let use_item = bound.has(VanillaAction::UseItem);
+        let pick_block = bound.has(VanillaAction::PickBlock);
+        if !attack && !use_item && !pick_block {
             return;
         }
-        match (button, state) {
-            (MouseButton::Left, ElementState::Pressed) => {
+        let warn_percent = self.ui.settings.qol.tool_warn_percent;
+        let prevent_tool_break = self.ui.settings.qol.prevent_tool_break;
+        if self.live.as_ref().is_some_and(LiveSession::is_dead) {
+            return;
+        }
+        // Each branch re-borrows the session on its own: the use-item press
+        // hands control to `start_use_item`, which takes `&mut self`, so a
+        // session borrow held across it would not compile — and holding one
+        // would mean an action reaching into another action's state.
+        if attack {
+            if pressed {
+                let Some(live) = &mut self.live else { return };
                 if live.game_mode == 3 {
                     return;
                 }
@@ -9936,36 +10296,38 @@ impl GpuApp {
                 }
                 live.swing(0);
                 self.viewmodel_swing_hand = LiveSession::MAIN_HAND;
-            }
-            (MouseButton::Left, ElementState::Released) => {
+            } else if let Some(live) = &mut self.live {
                 live.cancel_mining();
             }
-            (MouseButton::Right, ElementState::Pressed) => {
+        }
+        if use_item {
+            if pressed {
                 // Vanilla `Minecraft.startUseItem` arms the held-repeat gate
                 // (`rightClickDelay = 4`) after the interaction runs.
                 self.right_click_delay.on_start_use();
                 self.use_repeat_accum = 0.0;
                 self.start_use_item();
-            }
-            (MouseButton::Right, ElementState::Released) => {
+            } else {
                 self.right_click_delay.on_release();
                 self.use_repeat_accum = 0.0;
-                live.release_item_use();
-            }
-            (MouseButton::Middle, ElementState::Pressed) => {
-                if let Some(CrosshairPick::Block(hit)) = live.crosshair_pick() {
-                    let name = live
-                        .looking_at_block
-                        .as_ref()
-                        .filter(|(pos, _)| *pos == hit.block_pos)
-                        .map(|(_, name)| name.clone())
-                        .unwrap_or_default();
-                    if !name.is_empty() {
-                        live.send_pick_item_for_block(&name);
-                    }
+                if let Some(live) = &mut self.live {
+                    live.release_item_use();
                 }
             }
-            _ => {}
+        }
+        if pick_block && pressed {
+            let Some(live) = &mut self.live else { return };
+            if let Some(CrosshairPick::Block(hit)) = live.crosshair_pick() {
+                let name = live
+                    .looking_at_block
+                    .as_ref()
+                    .filter(|(pos, _)| *pos == hit.block_pos)
+                    .map(|(_, name)| name.clone())
+                    .unwrap_or_default();
+                if !name.is_empty() {
+                    live.send_pick_item_for_block(&name);
+                }
+            }
         }
     }
 
@@ -12186,6 +12548,9 @@ impl GpuApp {
                 self.ui.settings.video.entity_shadows,
                 camera.position.map(f64::from),
                 &planes,
+                // `EntityRenderDispatcher.cameraOrientation()`: the basis every
+                // camera-facing billboard (the XP orb quad) is oriented in.
+                [camera.right_vector(), camera.up_vector()],
                 dt,
             );
         }
@@ -13361,6 +13726,125 @@ impl GpuApp {
         }
     }
 
+    /// The same resolution for a mouse button, on the canonical
+    /// `InputBinding` names the capture path stores, so `Mouse4` bound to
+    /// `key.attack` attacks exactly like `MouseLeft` bound to it.
+    fn bound_mouse_inputs(&self, button: MouseButton) -> BoundInputs {
+        BoundInputs::resolve_interactive(&self.persisted_settings, mouse_button_input_name(button))
+    }
+
+    /// Held-state and edge-triggered gameplay actions of one resolved input.
+    ///
+    /// Vanilla `Minecraft.handleKeybinds` order. A resolved input may fire
+    /// several actions when the player created a conflict; every one of them
+    /// runs here, because vanilla reports the conflict in the Controls screen
+    /// instead of silently dropping a binding.
+    fn apply_bound_gameplay(&mut self, input: &str, bound: &BoundInputs, pressed: bool) {
+        if bound.is_empty() {
+            return;
+        }
+        if bound.has(VanillaAction::Forward) {
+            self.keys.forward = pressed;
+        }
+        if bound.has(VanillaAction::Back) {
+            self.keys.back = pressed;
+        }
+        if bound.has(VanillaAction::Left) {
+            self.keys.left = pressed;
+        }
+        if bound.has(VanillaAction::Right) {
+            self.keys.right = pressed;
+        }
+        if bound.has(VanillaAction::Jump) {
+            self.keys.up = pressed;
+            if pressed && !self.paused {
+                if let Some(live) = &mut self.live {
+                    // Vanilla creative double-jump: a second jump press inside
+                    // ~7 ticks toggles flight instead of re-jumping/elytra.
+                    // `toggle_flight` no-ops without the server's `may_fly`
+                    // grant, so normal jump behavior is preserved outside
+                    // creative.
+                    let double_tap = self
+                        .last_space_press
+                        .is_some_and(|t| t.elapsed() <= Duration::from_millis(350));
+                    self.last_space_press = Some(Instant::now());
+                    if !(double_tap && live.toggle_flight()) {
+                        live.try_start_elytra();
+                    }
+                }
+            }
+        }
+        if bound.has(VanillaAction::Sneak) {
+            // Sneak transitions ride `player_command` (0 start / 1 stop) —
+            // emitted once per edge, not per frame.
+            if pressed != self.keys.down {
+                self.keys.down = pressed;
+                if !self.paused {
+                    if let Some(live) = &mut self.live {
+                        live.player_command(if pressed { 0 } else { 1 });
+                    }
+                }
+            }
+        }
+        if bound.has(VanillaAction::Sprint) {
+            // Sprint transitions ride `player_command` (3 start / 4 stop) —
+            // emitted once per edge.
+            if pressed != self.keys.sprint {
+                self.keys.sprint = pressed;
+                if !self.paused {
+                    if let Some(live) = &mut self.live {
+                        live.player_command(if pressed { 3 } else { 4 });
+                    }
+                }
+            }
+        }
+        if bound.has(VanillaAction::Zoom) {
+            self.camera_controller.set_zoomed(pressed && !self.paused);
+        }
+        if pressed && !self.paused && bound.has(VanillaAction::Screenshot) {
+            self.screenshot_pending = true;
+        }
+        if pressed && bound.has(VanillaAction::Fullscreen) {
+            toggle_fullscreen_setting(&mut self.ui.settings);
+            self.dispatch_ui_action(&UiAction::SettingsChanged);
+        }
+        if pressed && !self.paused && bound.has(VanillaAction::CameraToggle) {
+            self.camera_controller.cycle_mode();
+        }
+        if pressed {
+            for (translation_key, mod_id) in bound.mod_actions() {
+                self.record_mod_keybind_press(ModKeybindPress {
+                    mod_id: mod_id.to_owned(),
+                    translation_key: translation_key.to_owned(),
+                    input: input.to_owned(),
+                });
+            }
+        }
+    }
+
+    /// Forward one bound mod `KeyMapping` press.
+    ///
+    /// The press joins [`Self::mod_keybind_presses`] — the queue a mod bridge
+    /// drains — and the F3 debug log, so a mod binding that fires is observable
+    /// instead of silent. Presentation belongs to the mod: vanilla's mod
+    /// `KeyMapping` consumers react to `consumeClick()` themselves, so this
+    /// host never invents a status message for one.
+    fn record_mod_keybind_press(&mut self, press: ModKeybindPress) {
+        self.debug_messages.push(format!(
+            "mod keybind: {} ({}) on {}",
+            press.translation_key, press.mod_id, press.input
+        ));
+        if self.debug_messages.len() > 100 {
+            let excess = self.debug_messages.len() - 100;
+            self.debug_messages.drain(..excess);
+        }
+        self.mod_keybind_presses.push(press);
+        if self.mod_keybind_presses.len() > MOD_KEYBIND_PRESS_LIMIT {
+            let excess = self.mod_keybind_presses.len() - MOD_KEYBIND_PRESS_LIMIT;
+            self.mod_keybind_presses.drain(..excess);
+        }
+    }
+
     fn handle_key(&mut self, code: KeyCode, state: ElementState, event_loop: &ActiveEventLoop) {
         let pressed = state == ElementState::Pressed;
         if pressed && code == KeyCode::Escape && self.ui.screen == Screen::ModSyncPrompt {
@@ -13416,12 +13900,34 @@ impl GpuApp {
             }
             return;
         }
+        // Controls → Key Binds capture (`KeyBindsList`'s arm/disarm pair):
+        // the next physical key is the new binding, and Escape stores `Not
+        // Bound` exactly like vanilla — it never restores the previous key.
+        // The completion writes the owning settings slot (`[keys]` for the
+        // original seventeen, the extra-keybind map for everything else) and
+        // `SettingsChanged` re-derives the dispatch model, so the rebind is
+        // live on the very next event.
+        if let Some(id) = self.ui.capturing_keybind_id.clone() {
+            if pressed {
+                if code == KeyCode::Escape {
+                    self.ui.unbind_key(&id);
+                } else {
+                    self.ui.rebind_key(&id, &format!("{code:?}"));
+                }
+                self.dispatch_ui_action(&UiAction::SettingsChanged);
+            }
+            return;
+        }
         if pressed && code == KeyCode::F8 {
             self.save_instant_replay();
             return;
         }
-        let physical_code = code;
-        let code = remap_bound_key(code, &self.ui.settings.keys);
+        // Resolve this physical input once, against the live binding model.
+        // Every gameplay/inventory branch below tests the resolved action and
+        // never the raw key: a key rebound away fires nothing, and an action
+        // bound to `Unbound` answers on nothing.
+        let input_name = format!("{code:?}");
+        let bound = BoundInputs::resolve_interactive(&self.persisted_settings, &input_name);
         if let Some(book) = self.book_editor.as_mut() {
             if pressed {
                 use megu_ui::gameplay_screens::BookEditorClick;
@@ -13472,23 +13978,6 @@ impl GpuApp {
             return;
         }
         if pressed
-            && code == KeyCode::KeyE
-            && inventory_key_matches(physical_code, &self.ui.settings.keys)
-            && self.live.as_ref().is_some_and(|live| live.game_mode == 1)
-            && self.container_screen.is_none()
-            && self.chat_bar.is_none()
-            && self.book_editor.is_none()
-            && !self.text_input_active()
-        {
-            if self.creative_inventory.is_some() {
-                self.creative_inventory = None;
-                self.maybe_regrab();
-            } else {
-                self.open_creative_inventory();
-            }
-            return;
-        }
-        if pressed
             && !self.text_input_active()
             && !self
                 .container_screen
@@ -13496,22 +13985,23 @@ impl GpuApp {
                 .is_some_and(|screen| screen.rename_focused)
             && !self.container_suspended_for_recipe
         {
-            let container_hotkey = match code {
-                KeyCode::Digit1 => Some(ContainerSlotHotkey::HotbarSwap(0)),
-                KeyCode::Digit2 => Some(ContainerSlotHotkey::HotbarSwap(1)),
-                KeyCode::Digit3 => Some(ContainerSlotHotkey::HotbarSwap(2)),
-                KeyCode::Digit4 => Some(ContainerSlotHotkey::HotbarSwap(3)),
-                KeyCode::Digit5 => Some(ContainerSlotHotkey::HotbarSwap(4)),
-                KeyCode::Digit6 => Some(ContainerSlotHotkey::HotbarSwap(5)),
-                KeyCode::Digit7 => Some(ContainerSlotHotkey::HotbarSwap(6)),
-                KeyCode::Digit8 => Some(ContainerSlotHotkey::HotbarSwap(7)),
-                KeyCode::Digit9 => Some(ContainerSlotHotkey::HotbarSwap(8)),
-                KeyCode::KeyF => Some(ContainerSlotHotkey::OffhandSwap),
-                KeyCode::KeyQ if self.gui_modifiers & 12 != 0 => {
-                    Some(ContainerSlotHotkey::DropStack)
-                }
-                KeyCode::KeyQ => Some(ContainerSlotHotkey::DropOne),
-                _ => None,
+            // Vanilla `AbstractContainerScreen.checkHotbarKeyPressed` matches
+            // `Options.keyHotbarSlots` — the same `key.hotbar.*` mappings the
+            // world uses — and the slot actions match `key.drop` /
+            // `key.swapOffhand`; the raw key never decides. Control is the
+            // modifier `hasControlDown()` reads, not the sprint binding.
+            let container_hotkey = if let Some(slot) = bound.hotbar_slot() {
+                Some(ContainerSlotHotkey::HotbarSwap(slot))
+            } else if bound.has(VanillaAction::SwapOffhand) {
+                Some(ContainerSlotHotkey::OffhandSwap)
+            } else if bound.has(VanillaAction::Drop) {
+                Some(if self.gui_modifiers & 12 != 0 {
+                    ContainerSlotHotkey::DropStack
+                } else {
+                    ContainerSlotHotkey::DropOne
+                })
+            } else {
+                None
             };
             if let (Some(key), Some(screen)) = (container_hotkey, self.container_screen.as_mut()) {
                 if let Some(action) = screen.handle_slot_hotkey(key) {
@@ -13654,10 +14144,14 @@ impl GpuApp {
             .live
             .as_ref()
             .is_some_and(|live| live.permission_level >= 2);
-        for event in self.input_router.route_key_with_context(
-            code,
+        // `hasControlDown()`, not `keys.sprint`: sprint is a rebindable action
+        // and `key.drop` must not change meaning when the player moves it.
+        let ctrl_held = control_held(self.gui_modifiers, self.modifiers);
+        for event in self.input_router.route_bound_inputs(
+            Some(code),
+            &bound,
             state,
-            self.keys.sprint,
+            ctrl_held,
             player,
             target,
             permitted,
@@ -13676,65 +14170,12 @@ impl GpuApp {
         if code == KeyCode::F3 || f3_chord_pressed {
             return;
         }
+        self.apply_bound_gameplay(&input_name, &bound, pressed);
         match code {
-            KeyCode::KeyW => self.keys.forward = pressed,
-            KeyCode::KeyS => self.keys.back = pressed,
-            KeyCode::KeyA => self.keys.left = pressed,
-            KeyCode::KeyD => self.keys.right = pressed,
-            KeyCode::Space => {
-                self.keys.up = pressed;
-                if pressed && !self.paused {
-                    if let Some(live) = &mut self.live {
-                        // Vanilla creative double-jump: a second Space
-                        // press inside ~7 ticks toggles flight instead of
-                        // re-jumping/elytra. `toggle_flight` no-ops
-                        // without the server's `may_fly` grant, so normal
-                        // jump behavior is preserved outside creative.
-                        let double_tap = self
-                            .last_space_press
-                            .is_some_and(|t| t.elapsed() <= Duration::from_millis(350));
-                        self.last_space_press = Some(Instant::now());
-                        if !(double_tap && live.toggle_flight()) {
-                            live.try_start_elytra();
-                        }
-                    }
-                }
-            }
-            KeyCode::ShiftLeft | KeyCode::ShiftRight => {
-                // Sneak transitions ride `player_command` (0 start /
-                // 1 stop) — emitted once per edge, not per frame.
-                if pressed != self.keys.down {
-                    self.keys.down = pressed;
-                    if !self.paused {
-                        if let Some(live) = &mut self.live {
-                            live.player_command(if pressed { 0 } else { 1 });
-                        }
-                    }
-                }
-            }
-            KeyCode::ControlLeft | KeyCode::ControlRight => {
-                // Sprint transitions ride `player_command` (3 start /
-                // 4 stop) — emitted once per edge.
-                if pressed != self.keys.sprint {
-                    self.keys.sprint = pressed;
-                    if !self.paused {
-                        if let Some(live) = &mut self.live {
-                            live.player_command(if pressed { 3 } else { 4 });
-                        }
-                    }
-                }
-            }
-            KeyCode::KeyC => self.camera_controller.set_zoomed(pressed && !self.paused),
+            // Vanilla F1 (`Options.hideGui`) has no `KeyMapping` — it is a
+            // raw key in `Minecraft`, so it stays a raw key here.
             KeyCode::F1 if pressed && !self.paused => {
                 self.ui.hud.hud_hidden = !self.ui.hud.hud_hidden;
-            }
-            KeyCode::F2 if pressed => self.screenshot_pending = true,
-            KeyCode::F11 if pressed => {
-                toggle_fullscreen_setting(&mut self.ui.settings);
-                self.dispatch_ui_action(&UiAction::SettingsChanged);
-            }
-            KeyCode::F5 if pressed && !self.paused => {
-                self.camera_controller.cycle_mode();
             }
             KeyCode::Escape if pressed => {
                 // Vanilla close order: chat (handled before this point) ->
@@ -13918,6 +14359,22 @@ impl GpuApp {
                 }
             }
             WindowInputEvent::OpenInventory => {
+                // Vanilla `Minecraft.handleKeybinds`: `key.inventory` opens the
+                // creative catalog instead of the survival inventory while the
+                // player is in creative mode. Both devices emit this event, so
+                // the rule lives once, here — the keyboard and a mouse button
+                // rebound to `key.inventory` open the same surface.
+                if self.live.as_ref().is_some_and(|live| live.game_mode == 1)
+                    && self.container_screen.is_none()
+                {
+                    if self.creative_inventory.is_some() {
+                        self.creative_inventory = None;
+                        self.maybe_regrab();
+                    } else {
+                        self.open_creative_inventory();
+                    }
+                    return;
+                }
                 if self.own_inventory_open {
                     self.close_own_inventory();
                 } else if !self.close_container_surface() {
@@ -14632,34 +15089,6 @@ fn open_url(url: &str) -> Result<(), String> {
     }
 }
 
-fn remap_bound_key(code: KeyCode, bindings: &megu_ui::state::KeyBindings) -> KeyCode {
-    let physical = format!("{code:?}");
-    [
-        (&bindings.forward, KeyCode::KeyW),
-        (&bindings.back, KeyCode::KeyS),
-        (&bindings.left, KeyCode::KeyA),
-        (&bindings.right, KeyCode::KeyD),
-        (&bindings.jump, KeyCode::Space),
-        (&bindings.sneak, KeyCode::ShiftLeft),
-        (&bindings.sprint, KeyCode::ControlLeft),
-        (&bindings.inventory, KeyCode::KeyE),
-        (&bindings.drop, KeyCode::KeyQ),
-        (&bindings.swap_offhand, KeyCode::KeyF),
-        (&bindings.chat, KeyCode::KeyT),
-        (&bindings.command, KeyCode::Slash),
-        (&bindings.zoom, KeyCode::KeyC),
-        (&bindings.camera_toggle, KeyCode::F5),
-        (&bindings.fullscreen, KeyCode::F11),
-        (&bindings.advancements, KeyCode::KeyL),
-        (&bindings.sort_inventory, KeyCode::KeyR),
-    ]
-    .into_iter()
-    .find_map(|(binding, action)| (binding == &physical).then_some(action))
-    .unwrap_or(code)
-}
-
-/// Check the physical key selected for the Inventory action without a legacy
-/// hard-coded `E` fallback.
 pub fn vanilla_creative_catalog() -> Vec<megu_ui::creative_screen::CreativeItem> {
     static TABLE: std::sync::OnceLock<megu_proto::ProtocolTable> = std::sync::OnceLock::new();
     let table = TABLE.get_or_init(megu_proto::ProtocolTable::v767_builtin);
@@ -14675,10 +15104,6 @@ pub fn vanilla_creative_catalog() -> Vec<megu_ui::creative_screen::CreativeItem>
         });
     }
     items
-}
-
-pub fn inventory_key_matches(code: KeyCode, bindings: &megu_ui::state::KeyBindings) -> bool {
-    bindings.inventory == format!("{code:?}")
 }
 
 fn toggle_fullscreen_setting(settings: &mut UiSettings) {
@@ -14922,15 +15347,38 @@ impl ApplicationHandler for GpuApp {
                 self.container_cursor_moved();
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                // Key Binds capture owns the next mouse button: it becomes the
+                // action's binding (vanilla `KeyBindsList` accepts a mouse
+                // click as a binding) and the click must not also land on a
+                // widget underneath.
+                if let Some(id) = self.ui.capturing_keybind_id.clone() {
+                    if state == ElementState::Pressed {
+                        let input = mouse_button_input_name(button);
+                        if self.ui.rebind_key(&id, input) {
+                            self.dispatch_ui_action(&UiAction::SettingsChanged);
+                        }
+                    }
+                    // The rest of this arm is pointer routing the capture owns;
+                    // only the IME settle at the end of the handler still has
+                    // to run, so it is repeated here instead of returning
+                    // straight out.
+                    self.update_ime();
+                    return;
+                }
                 if button == MouseButton::Left {
                     self.gui_left_held = state == ElementState::Pressed;
                 } else if button == MouseButton::Right {
                     self.gui_right_held = state == ElementState::Pressed;
                 }
-                if button == MouseButton::Left {
+                // The held attack/use flags follow the *actions* the live
+                // binding model puts on this button, not the button itself, so
+                // `key.attack` on `Mouse4` keeps mining while held and an
+                // unbound left click stops attacking.
+                let bound = self.bound_mouse_inputs(button);
+                if bound.has(VanillaAction::Attack) {
                     self.left_mouse_held = state == ElementState::Pressed;
                 }
-                if button == MouseButton::Right {
+                if bound.has(VanillaAction::UseItem) {
                     self.right_mouse_held = state == ElementState::Pressed;
                 }
                 if self.shader_options_open
@@ -15498,6 +15946,12 @@ fn apply_client_settings_to_ui(src: &ClientSettings, ui: &mut UiSettings) {
         advancements: src.keys.advancements.clone(),
         sort_inventory: src.keys.sort_inventory.clone(),
     };
+    // The extra-keybind map is the second half of the binding model: every
+    // vanilla action newer than the legacy seventeen (`key.attack`,
+    // `key.hotbar.*`, `key.playerList`, ...) and every mod `KeyMapping` lives
+    // here. Without this mirror those bindings stayed UI-local and never
+    // reached the dispatch model.
+    ui.extra_keybinds = src.extra_keybinds.clone();
     ui.shader_quick.shaders_enabled = src.shaders_enabled;
     ui.qol_looking_at_hud = src.builtin_looking_at_hud;
     ui.inventory_drag_controls = src.inventory_drag_controls;
@@ -15701,6 +16155,11 @@ fn ui_to_client_settings(ui: &UiSettings, base: &ClientSettings) -> ClientSettin
         advancements: ui.keys.advancements.clone(),
         sort_inventory: ui.keys.sort_inventory.clone(),
     };
+    // Same map, other direction: a rebind the Controls screen wrote for a
+    // non-legacy vanilla action or a mod `KeyMapping` must persist and reach
+    // the dispatch model. `apply_client_settings_to_ui` mirrors it back, so the
+    // two sides cannot drift.
+    out.extra_keybinds = ui.extra_keybinds.clone();
     out.preset = match ui.video.preset {
         VideoPreset::Fast => QualityPreset::Fast,
         VideoPreset::Balanced => QualityPreset::Balanced,
@@ -17275,8 +17734,11 @@ type LiveEntityRef = (i32, [f32; 3], [f32; 3], (u8, u8), [f32; 4]);
 /// (`ARMOR_ENTITY_GLINT`), and a whole-mesh tint would recolour the mob's skin
 /// instead. Worn armor reports it through
 /// [`EntityVisualLayers::armor_glint`](crate::entity_appearance::EntityVisualLayers::armor_glint)
-/// for the deferred additive armor-glint pass; the dropped-item and held-item
-/// foil passes are tracked separately.
+/// for the deferred additive armor-glint pass. A foiled dropped stack reports
+/// it through [`LiveEntityRenderCache::foil_entity_ids`] instead, and the
+/// additive staging pass re-draws the item mesh through
+/// [`entity_glint_overlay`](crate::entity_overlay_pass::entity_glint_overlay);
+/// the held-item (first-person) foil is a different owner.
 #[allow(clippy::too_many_arguments)]
 fn stage_live_entity(
     live: &LiveSession,
@@ -17288,6 +17750,7 @@ fn stage_live_entity(
     spec: EntityRigSpec,
     pos: [f64; 3],
     tracked: Option<&TrackedEntity>,
+    camera_basis: [[f32; 3]; 2],
     dt: f32,
 ) {
     let sample = interpolate_entity(cache, eid, pos, tracked, dt);
@@ -17324,6 +17787,18 @@ fn stage_live_entity(
     pose.base.hurt_flash = sample.hurt_ticks > 0.5;
     pose.base.limb_swing = sample.limb_swing;
     pose.base.limb_swing_amount = sample.limb_swing_amount;
+    // Vanilla `Entity.tickCount + partialTick`: the client-side age clock every
+    // `setupAnim` receives as `ageInTicks`. The wire never sends it, so the
+    // interpolation sample's `first_seen` (the entity's own spawn) is the
+    // clock owner — the same one the dropped-item spin and the energy-swirl
+    // scroll already read. Without it `age_ticks` stayed `0` and every
+    // age-driven rig term froze: XP orbs stuck on the `[255,255,12]` pulse
+    // phase, and the idle flap/wave/pulse rows of the wings, tentacles and
+    // shell rigs never advanced.
+    let age_ticks = sample
+        .first_seen
+        .map_or(0.0, |first_seen| first_seen.elapsed().as_secs_f32() * 20.0);
+    pose.base.age_ticks = age_ticks;
     // The fox (id 42) carries pickups in its mouth slot: the held
     // item id joins the cache key so pick-up/drop rebuilds the
     // mesh immediately, without waiting on a pose change.
@@ -17340,19 +17815,30 @@ fn stage_live_entity(
         .entity_metadata
         .get(&eid)
         .and_then(|meta| meta.item_stack.as_ref());
-    let item_pose = (spec.entity_type_id == ITEM_ENTITY_TYPE_ID).then(|| {
-        dropped_item_pose(
-            sample
-                .first_seen
-                .map_or(0.0, |first_seen| first_seen.elapsed().as_secs_f32() * 20.0),
-            0.0,
-            dropped_item_bob_off(eid),
+    let item_pose = (spec.entity_type_id == ITEM_ENTITY_TYPE_ID)
+        .then(|| dropped_item_pose(age_ticks, 0.0, dropped_item_bob_off(eid)));
+    // `Item.getFoil()`: the enchantment-glint bit the stack already decodes.
+    // The item model itself must not be recoloured for it — vanilla draws the
+    // *same* model again through `RenderType.entityGlint` — so the fact rides
+    // the cache to the additive staging pass.
+    if item_pose.is_some() && item_stack.is_some_and(crate::live_session::item_stack_has_foil) {
+        cache.foil_entity_ids.insert(eid);
+    }
+    // `ExperienceOrbRenderer` draws one camera-facing quad
+    // (`mulPose(dispatcher.cameraOrientation())`) on an otherwise unrotated
+    // pose stack, so an orb rig needs the frame's camera basis in world space
+    // and must not take the entity yaw the other rigs take.
+    let billboard = (spec.entity_type_id == EXPERIENCE_ORB_ENTITY_TYPE_ID)
+        .then_some([camera_basis[0], camera_basis[1]]);
+    pose.camera_billboard = billboard;
+    let orientation = if billboard.is_some() {
+        rotation_y(0.0)
+    } else {
+        item_pose.map_or_else(
+            || entity_rig_orientation(sample.body_yaw),
+            |item| rotation_y(item.spin_rad),
         )
-    });
-    let orientation = item_pose.map_or_else(
-        || entity_rig_orientation(sample.body_yaw),
-        |item| rotation_y(item.spin_rad),
-    );
+    };
     if let Some(appearance) = appearance {
         let visual_key =
             entity_appearance_cache_key(live, eid, spec, tracked, appearance.revision());
@@ -17382,6 +17868,19 @@ fn stage_live_entity(
     key ^= (f64::from(sample.body_yaw) * 64.0).round() as i64 as u64;
     if let Some(item) = item_pose {
         key ^= (f64::from(item.spin_rad) * 4096.0).round() as i64 as u64;
+    }
+    // A camera-facing quad has no pose of its own: the billboard basis *is* its
+    // geometry once baked, so it joins the fingerprint or the cached orb mesh
+    // would keep facing the direction the camera had when it was built. 1/256
+    // resolution is ~0.2°, well under a texel at the orb's `0.3` scale, and the
+    // 20 Hz staging cadence bounds the rebuild rate to one per refresh.
+    if let Some([right, up]) = billboard {
+        for vector in [right, up] {
+            for axis in vector {
+                key ^= (f64::from(axis) * 256.0).round() as i64 as u64;
+                key = key.wrapping_mul(FNV1A64_PRIME);
+            }
+        }
     }
     key = key.wrapping_mul(FNV1A64_PRIME);
     if cache
@@ -19229,6 +19728,364 @@ pub fn run(config: GpuCliConfig) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// The camera basis the entity-staging tests stage with: a camera looking
+    /// down `-Z`, so a billboarded quad's `(right, up)` are the world axes and
+    /// the assertions can compare against them directly.
+    fn test_camera_basis() -> [[f32; 3]; 2] {
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+    }
+
+    /// The ghost-key regression.
+    ///
+    /// `remap_bound_key` used to end in `.unwrap_or(code)`, so a player who
+    /// moved `key.forward` from `W` to `I` still walked forward on `W`, and an
+    /// action bound to `Not Bound` still fired on its old default key. Dispatch
+    /// now resolves the physical input against the binding model, which answers
+    /// *nothing* for a rebound-away key.
+    #[test]
+    fn rebinding_forward_leaves_no_ghost_key_behind() {
+        let mut app = GpuApp::new(GpuCliConfig::default());
+        app.persisted_settings = ClientSettings::default();
+        app.persisted_settings
+            .set_action_binding(VanillaAction::Forward, "KeyI");
+        let on_i = BoundInputs::resolve_interactive(&app.persisted_settings, "KeyI");
+        let on_w = BoundInputs::resolve_interactive(&app.persisted_settings, "KeyW");
+        assert!(on_i.has(VanillaAction::Forward));
+        assert!(!on_w.has(VanillaAction::Forward));
+        assert!(
+            on_w.is_empty(),
+            "`W` drives nothing once `key.forward` moved to `I`"
+        );
+
+        app.apply_bound_gameplay("KeyI", &on_i, true);
+        assert!(app.keys.forward, "the new binding still walks forward");
+        // The dead key cannot press *or* release the movement axis.
+        app.apply_bound_gameplay("KeyW", &on_w, false);
+        assert!(app.keys.forward, "the ghost key must not release forward");
+        app.apply_bound_gameplay("KeyW", &on_w, true);
+        assert!(app.keys.forward, "the ghost key must not press forward");
+        app.apply_bound_gameplay("KeyI", &on_i, false);
+        assert!(!app.keys.forward);
+    }
+
+    /// `Unbound` is a real binding (`Not Bound` in the Controls list): it fires
+    /// nowhere, and its old default key stops answering.
+    #[test]
+    fn unbound_action_fires_on_no_key_at_all() {
+        use megu_client::settings::UNBOUND_INPUT;
+        let mut ui = UiState::new();
+        assert!(ui.unbind_key("key.jump"));
+        let unbound = ui_to_client_settings(&ui.settings, &ClientSettings::default());
+        assert_eq!(
+            unbound.action_binding(VanillaAction::Jump),
+            UNBOUND_INPUT,
+            "unbinding writes the model, not just the row"
+        );
+        let on_space = BoundInputs::resolve_interactive(&unbound, "Space");
+        assert!(!on_space.has(VanillaAction::Jump));
+        assert!(on_space.is_empty());
+
+        let mut app = GpuApp::new(GpuCliConfig::default());
+        app.persisted_settings = unbound;
+        app.apply_bound_gameplay("Space", &on_space, true);
+        assert!(!app.keys.up, "the old jump key must be dead");
+    }
+
+    /// `key.inventory` opens *and* closes the inventory on whichever key holds
+    /// the action — `E` is just its default.
+    #[test]
+    fn rebinding_inventory_moves_open_and_close_to_the_new_key() {
+        use megu_client::settings::UNBOUND_INPUT;
+        let mut settings = ClientSettings::default();
+        // `Tab` is `key.playerList` by default; a player moving the inventory
+        // onto it must free it (the Controls screen reports the conflict).
+        settings.set_action_binding(VanillaAction::PlayerList, UNBOUND_INPUT);
+        settings.set_action_binding(VanillaAction::Inventory, "KeyTab");
+        let on_tab = BoundInputs::resolve_interactive(&settings, "KeyTab");
+        let on_e = BoundInputs::resolve_interactive(&settings, "KeyE");
+        assert!(on_tab.has(VanillaAction::Inventory));
+        assert!(on_e.is_empty(), "`E` no longer opens the inventory");
+
+        let mut router = WindowInputRouter::default();
+        let route = |router: &mut WindowInputRouter, code: KeyCode, bound: &BoundInputs| {
+            router.route_bound_inputs(
+                Some(code),
+                bound,
+                ElementState::Pressed,
+                false,
+                None,
+                None,
+                false,
+            )
+        };
+        assert_eq!(
+            route(&mut router, KeyCode::KeyTab, &on_tab),
+            vec![WindowInputEvent::OpenInventory]
+        );
+        assert!(route(&mut router, KeyCode::KeyE, &on_e).is_empty());
+
+        // The surface itself toggles on the event, whatever device sent it.
+        let mut app = GpuApp::new(GpuCliConfig::default());
+        app.persisted_settings = settings;
+        app.live = None;
+        app.apply_window_input(WindowInputEvent::OpenInventory);
+        assert!(app.own_inventory_open);
+        app.apply_window_input(WindowInputEvent::OpenInventory);
+        assert!(!app.own_inventory_open);
+    }
+
+    /// Mouse buttons name an `InputBinding` exactly like keys do, so
+    /// rebinding `key.attack` to `Mouse4` moves the attack and a mouse button
+    /// bound to `key.drop` drops.
+    #[test]
+    fn mouse_buttons_resolve_through_the_canonical_input_binding() {
+        use megu_client::settings::InputBinding;
+        assert_eq!(InputBinding::parse("Mouse4").as_str(), "Mouse4");
+        assert_eq!(
+            InputBinding::parse("key.mouse.4").as_str(),
+            "Mouse4",
+            "the vanilla `options.txt` spelling normalizes to the same binding"
+        );
+        assert_eq!(mouse_button_input_name(MouseButton::Back), "Mouse4");
+        assert_eq!(mouse_button_input_name(MouseButton::Forward), "Mouse5");
+
+        let mut settings = ClientSettings::default();
+        settings.set_action_binding(VanillaAction::Attack, "Mouse4");
+        settings.set_action_binding(VanillaAction::Drop, "Mouse5");
+        let on_back =
+            BoundInputs::resolve_interactive(&settings, mouse_button_input_name(MouseButton::Back));
+        assert!(on_back.has(VanillaAction::Attack));
+        assert!(!on_back.has(VanillaAction::UseItem));
+        let on_left =
+            BoundInputs::resolve_interactive(&settings, mouse_button_input_name(MouseButton::Left));
+        assert!(
+            on_left.is_empty(),
+            "the left button attacks nothing once `key.attack` moved"
+        );
+
+        let on_forward = BoundInputs::resolve_interactive(
+            &settings,
+            mouse_button_input_name(MouseButton::Forward),
+        );
+        let mut router = WindowInputRouter::default();
+        assert_eq!(
+            router.route_bound_event(&on_forward, ElementState::Pressed, false),
+            vec![WindowInputEvent::DropItem {
+                entire_stack: false
+            }]
+        );
+        assert_eq!(
+            router.route_bound_event(&on_forward, ElementState::Pressed, true),
+            vec![WindowInputEvent::DropItem { entire_stack: true }],
+            "Control is a modifier, never the sprint binding"
+        );
+        assert_eq!(
+            router.route_bound_event(&on_forward, ElementState::Released, false),
+            Vec::new(),
+            "a released button drops nothing"
+        );
+    }
+
+    /// `BoundInputs::resolve` honours the declared conflict context: a
+    /// GUI-context action does not answer in the in-game domain, while the
+    /// window's merged interactive resolution (both domains) includes it.
+    #[test]
+    fn declared_context_gates_resolution_and_the_interactive_view_merges_both() {
+        let settings = ClientSettings::default();
+        assert!(
+            BoundInputs::resolve(&settings, "KeyR", KeyContext::InGame).is_empty(),
+            "`key.sort_inventory` is a GUI-context mapping"
+        );
+        assert!(BoundInputs::resolve(&settings, "KeyR", KeyContext::Gui)
+            .has(VanillaAction::SortInventory));
+        assert!(
+            BoundInputs::resolve_interactive(&settings, "KeyR").has(VanillaAction::SortInventory),
+            "the window routes world and screen input through one resolution"
+        );
+        // A universal-context mapping answers in both domains.
+        assert!(BoundInputs::resolve(&settings, "F11", KeyContext::InGame)
+            .has(VanillaAction::Fullscreen));
+        assert!(
+            BoundInputs::resolve(&settings, "F11", KeyContext::Gui).has(VanillaAction::Fullscreen)
+        );
+    }
+
+    /// A rebind must not leave a physically-held key latched.
+    ///
+    /// Once `key.forward` moves off `W`, a `W` release resolves to nothing, so
+    /// `keys.forward` would stay set forever. `SettingsChanged` compares the
+    /// model's own canonical binding rendering and drops the held input — this
+    /// pins both halves: the fingerprint moves, and the clear really clears.
+    #[test]
+    fn a_rebind_changes_the_binding_fingerprint_and_releases_held_input() {
+        let base = ClientSettings::default();
+        let mut moved = base.clone();
+        moved.set_action_binding(VanillaAction::Forward, "KeyI");
+        assert_ne!(
+            base.options_txt_key_binds(),
+            moved.options_txt_key_binds(),
+            "the detector must see the rebind"
+        );
+
+        let mut app = GpuApp::new(GpuCliConfig::default());
+        app.persisted_settings = moved;
+        app.keys.forward = true;
+        app.keys.sprint = true;
+        app.keys.down = true;
+        app.clear_gameplay_controls();
+        assert!(!app.keys.forward);
+        assert!(!app.keys.sprint);
+        assert!(!app.keys.down);
+    }
+
+    /// `extra_keybinds` — every non-legacy vanilla action and every mod
+    /// `KeyMapping` — round-trips between the persisted model and the UI
+    /// mirror, and the mod binding dispatches on its own key.
+    #[test]
+    fn extra_keybinds_round_trip_between_client_and_ui_settings() {
+        let mut client = ClientSettings::default();
+        client.set_action_binding(VanillaAction::Attack, "Mouse4");
+        client.set_mod_binding("key.zzzmod.toggle_jetpack", "KeyG");
+
+        let mut ui = UiSettings::default();
+        apply_client_settings_to_ui(&client, &mut ui);
+        assert_eq!(
+            ui.extra_keybinds.get("key.attack").map(String::as_str),
+            Some("Mouse4")
+        );
+        assert_eq!(
+            ui.extra_keybinds
+                .get("key.zzzmod.toggle_jetpack")
+                .map(String::as_str),
+            Some("KeyG")
+        );
+
+        let back = ui_to_client_settings(&ui, &ClientSettings::default());
+        assert_eq!(back.action_binding(VanillaAction::Attack), "Mouse4");
+        assert_eq!(
+            back.extra_binding("key.zzzmod.toggle_jetpack"),
+            Some("KeyG")
+        );
+        let on_g = BoundInputs::resolve_interactive(&back, "KeyG");
+        assert_eq!(
+            on_g.mod_actions().collect::<Vec<_>>(),
+            vec![("key.zzzmod.toggle_jetpack", "zzzmod")]
+        );
+        // The legacy seventeen keep their own `[keys]` slot — one owner each.
+        assert!(!back.extra_keybinds.contains_key("key.forward"));
+    }
+
+    /// A registered mod `KeyMapping` shows up as a row *and* fires on its
+    /// declared default, because the default joins the binding model.
+    #[test]
+    fn registered_mod_keybinds_appear_and_dispatch_on_their_default() {
+        use megu_ui::qol_helpers::{KeybindContext, ModKeybindDescriptor};
+        let descriptors = vec![ModKeybindDescriptor {
+            mod_id: "zzzmod".to_owned(),
+            translation_key: "key.zzzmod.toggle_jetpack".to_owned(),
+            category_key: "key.categories.zzzmod".to_owned(),
+            default_key: "KeyG".to_owned(),
+            context: KeybindContext::InGame,
+        }];
+        let mut ui = UiState::new();
+        register_mod_keybind_defaults(&mut ui.settings, &descriptors);
+        ui.register_mod_keybinds(&descriptors);
+        ui.sync_keybind_rows();
+        assert!(ui
+            .keybind_row_order()
+            .iter()
+            .any(|id| id == "key.zzzmod.toggle_jetpack"));
+
+        let bound = ui_to_client_settings(&ui.settings, &ClientSettings::default());
+        assert_eq!(
+            bound.extra_binding("key.zzzmod.toggle_jetpack"),
+            Some("KeyG")
+        );
+        let on_g = BoundInputs::resolve_interactive(&bound, "KeyG");
+        assert_eq!(
+            on_g.mod_actions().collect::<Vec<_>>(),
+            vec![("key.zzzmod.toggle_jetpack", "zzzmod")]
+        );
+        // A mod `KeyMapping` has no vanilla action behind it.
+        assert!(!on_g.has(VanillaAction::Forward));
+    }
+
+    /// `ExperienceOrbRenderer` billboards one quad: the camera basis is
+    /// transported in the pose *and* folded into the mesh fingerprint, so a
+    /// cached orb turns with the camera instead of freezing at spawn facing.
+    #[test]
+    fn orb_rig_billboards_to_the_camera_and_rebuilds_when_it_turns() {
+        let mut live = LiveSession::offline_with_null_audio();
+        window_test_add_entity(
+            &mut live,
+            90,
+            i32::from(EXPERIENCE_ORB_ENTITY_TYPE_ID),
+            [0.0, 64.0, 0.0],
+        );
+        let spec = *live.entity_rig(90).expect("the orb owns a rig");
+        assert_eq!(spec.entity_type_id, EXPERIENCE_ORB_ENTITY_TYPE_ID);
+        let tracked = live.world.entities.get(&90);
+        let mut cache = LiveEntityRenderCache::default();
+        let mut refs = Vec::new();
+        let front = test_camera_basis();
+        stage_live_entity(
+            &live,
+            &mut cache,
+            &mut refs,
+            None,
+            None,
+            90,
+            spec,
+            [0.0, 64.0, 0.0],
+            tracked,
+            front,
+            0.05,
+        );
+        let key_front = cache.entity_meshes[&90].key;
+        let quad_front = cache.entity_meshes[&90].mesh.quads[0].positions;
+
+        // The same camera reuses the cached mesh.
+        stage_live_entity(
+            &live,
+            &mut cache,
+            &mut refs,
+            None,
+            None,
+            90,
+            spec,
+            [0.0, 64.0, 0.0],
+            tracked,
+            front,
+            0.05,
+        );
+        assert_eq!(
+            cache.entity_meshes[&90].key, key_front,
+            "an unchanged camera must not rebuild the orb"
+        );
+
+        // A quarter turn of the camera changes the fingerprint and the quad.
+        let side = [[0.0, 0.0, -1.0], [0.0, 1.0, 0.0]];
+        stage_live_entity(
+            &live,
+            &mut cache,
+            &mut refs,
+            None,
+            None,
+            90,
+            spec,
+            [0.0, 64.0, 0.0],
+            tracked,
+            side,
+            0.05,
+        );
+        assert_ne!(cache.entity_meshes[&90].key, key_front);
+        let quad_side = cache.entity_meshes[&90].mesh.quads[0].positions;
+        assert_ne!(
+            quad_front, quad_side,
+            "the billboard quad must follow the camera basis"
+        );
+    }
+
     #[test]
     fn mod_overlay_reuses_commands_until_layout_or_batch_changes() {
         use megu_ui::gui_bridge::GuiBridgeDrawOp;
@@ -19402,6 +20259,7 @@ mod tests {
             spec,
             [0.0, 64.0, 0.0],
             live.world.entities.get(&70),
+            test_camera_basis(),
             0.05,
         );
         let (_, origin, tint, light, overlay) = *refs.first().expect("the slime stages");
@@ -19718,18 +20576,6 @@ mod tests {
         assert_eq!(app.ui.screen, Screen::ModSyncPrompt);
         assert_eq!(app.ui.mod_sync_prompt.server_address, "example.test:25565");
         assert_eq!(app.ui.mod_sync_prompt.rows.len(), 1);
-    }
-
-    #[test]
-    fn remapped_key_binding_routes_to_vanilla_action_and_persists_capture_name() {
-        let mut bindings = megu_ui::state::KeyBindings {
-            forward: "KeyI".to_owned(),
-            ..megu_ui::state::KeyBindings::default()
-        };
-        assert_eq!(remap_bound_key(KeyCode::KeyI, &bindings), KeyCode::KeyW);
-        assert_eq!(remap_bound_key(KeyCode::KeyW, &bindings), KeyCode::KeyW);
-        assert!(bindings.set(0, format!("{:?}", KeyCode::KeyJ)));
-        assert_eq!(bindings.forward, "KeyJ");
     }
 
     #[test]
@@ -23522,6 +24368,7 @@ mod tests {
                 spec,
                 [0.0, 64.0, 0.0],
                 tracked,
+                test_camera_basis(),
                 0.05,
             );
             let staged = &cache.entity_meshes[&61].mesh;
@@ -23606,6 +24453,7 @@ mod tests {
                 spec,
                 [0.0, 64.0, 0.0],
                 tracked,
+                test_camera_basis(),
                 0.05,
             );
             refs
@@ -23769,6 +24617,7 @@ mod tests {
             spec,
             [0.0, 64.0, 0.0],
             tracked,
+            test_camera_basis(),
             0.05,
         );
         assert!(!refs.is_empty(), "the drop must still stage");
@@ -23778,6 +24627,33 @@ mod tests {
                 .all(|(_, _, tint, _, overlay)| *tint == NEUTRAL_ENTITY_TINT && *overlay == base),
             "an enchanted drop must not recolour the entity mesh"
         );
+        // The foil fact is forwarded instead: the additive staging pass draws
+        // the same item mesh again through `RenderType.entityGlint`.
+        assert!(
+            cache.foil_entity_ids.contains(&40),
+            "a foiled drop must be staged on the entity-glint lane"
+        );
+        // A plain drop is not: the lane never invents a glint for an
+        // unenchanted stack.
+        window_test_add_entity(&mut live, 41, 58, [1.0, 64.0, 0.0]);
+        let plain_spec = *live.entity_rig(41).unwrap();
+        let plain_tracked = live.world.entities.get(&41);
+        let mut plain_refs = Vec::new();
+        stage_live_entity(
+            &live,
+            &mut cache,
+            &mut plain_refs,
+            None,
+            None,
+            41,
+            plain_spec,
+            [1.0, 64.0, 0.0],
+            plain_tracked,
+            test_camera_basis(),
+            0.05,
+        );
+        assert!(!plain_refs.is_empty(), "the plain drop stages too");
+        assert!(!cache.foil_entity_ids.contains(&41));
     }
 
     /// Modded or out-of-range entity-type ids never render invisible:
@@ -23824,6 +24700,7 @@ mod tests {
                 spec,
                 pos,
                 Some(tracked),
+                test_camera_basis(),
                 0.05,
             );
         }
