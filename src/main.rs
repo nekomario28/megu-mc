@@ -216,6 +216,13 @@ type SignKey = (DimId, i32, i32, i32, u8);
 type SignLines = [String; 4];
 /// A block entity on its way out inside a chunk packet: position, type, NBT.
 type ChunkBlockEntity = (BlockPos, i64, Vec<u8>);
+/// The same `BlockEntityInfo` row with the update-tag bytes *shared*: a uniform
+/// section owes the packet one row per cell carrying the identical pinned
+/// `getUpdateTag` compound, so the encoder allocates that tag once and hands
+/// every row an `Arc` instead of copying it 4096 times. Rows come from the
+/// section encode (`be_rows_for_states`) and, folded into the same list at the
+/// packet write, from the sign/spawner/live producers above.
+type ChunkBeRow = (BlockPos, i64, std::sync::Arc<[u8]>);
 /// A throwable's hit, carried out of the borrow before it is applied:
 /// (eid, mob hit, dx, dz, egg, x, y, z).
 type ThrowHit = (DimId, i32, Option<i32>, f64, f64, bool, f64, f64, f64);
@@ -16424,25 +16431,38 @@ fn place_hive_occupants(dim: DimId, pos: BlockPos, state: u32, stack: &Stack) ->
 /// components; without this step the pick-up leg (`shulker_container_component`,
 /// `beehive_bees_component`) and the wire leg both work while the placed block
 /// silently starts empty.
-fn apply_placed_block_entity_components(dim: DimId, pos: BlockPos, state: u32, stack: &Stack) {
-    let Some(reg) = breg() else { return };
+///
+/// Returns whether a component landed. Vanilla pairs the component apply with
+/// `BlockEntity.setChanged` (`dqh.e()` -> `Level.updateNeighbourForOutputSignal`),
+/// so the caller owes the placed cell a comparator wakeup: the cell's own
+/// neighbour pass already ran at the blockstate write, while the block entity
+/// was still empty, and nothing else re-reads it until the next contents write.
+fn apply_placed_block_entity_components(
+    dim: DimId,
+    pos: BlockPos,
+    state: u32,
+    stack: &Stack,
+) -> bool {
+    let Some(reg) = breg() else { return false };
+    let mut applied = false;
     // Only a block whose contents this server keeps in the position-keyed store
     // takes `minecraft:container`; on anything else the write would be dead data
     // that a later break spilt as a phantom. `container_kind` is the same
     // predicate the window-open path uses.
     if container_kind(state).is_some() {
-        place_item_container_contents(dim, pos, stack, SHULKER_BOX_SLOTS);
+        applied |= place_item_container_contents(dim, pos, stack, SHULKER_BOX_SLOTS);
     }
     if beehive_block(reg, state) {
-        place_hive_occupants(dim, pos, state, stack);
+        applied |= place_hive_occupants(dim, pos, state, stack);
     }
     if let Some(tag) = item_block_entity_data(stack) {
         // `restore_live_block_entity` re-reads the block and refuses a payload
         // whose `id` does not name that block's entity — vanilla's
         // `BlockEntity.loadWithComponents` type check, and the same write path
         // `/data merge block` uses.
-        restore_live_block_entity((dim, pos.0, pos.1, pos.2), &tag);
+        applied |= restore_live_block_entity((dim, pos.0, pos.1, pos.2), &tag);
     }
+    applied
 }
 
 fn try_live_block_placement(
@@ -16576,6 +16596,7 @@ fn try_live_block_placement(
             .filter(|stack| stack.0 == item && stack.1 > 0)
             .cloned()
     };
+    let mut components_applied = false;
     with_save_guard(|| {
         if let Some(t) = __pt {
             eprintln!(
@@ -16596,7 +16617,7 @@ fn try_live_block_placement(
             // the placed cell's block entity starts from the item's components,
             // right after the `setBlock` write.
             if let Some(stack) = &placed_stack {
-                apply_placed_block_entity_components(
+                components_applied = apply_placed_block_entity_components(
                     dim,
                     (tx, ty, tz),
                     block_at_dim(dim, tx, ty, tz),
@@ -16619,6 +16640,14 @@ fn try_live_block_placement(
             ac_consume_placed_item(c, held);
         }
     });
+    // `BlockEntity.setChanged` half of the component apply, fired once the save
+    // guard is dropped: the wakeup runs the redstone pass and re-enters world
+    // code, and the placement's own neighbour pass already committed. Same
+    // contract and ordering as `dispense_shulker_box`, so a hand-placed box and
+    // a dispensed one wake the comparator reading them identically.
+    if components_applied {
+        wake_comparator_output_signal(dim, (tx, ty, tz));
+    }
     true
 }
 
@@ -19913,21 +19942,40 @@ fn underground_occlude_ceil(dim: DimId, cx: i32, cz: i32) -> Option<i32> {
 /// entity. `sy` is the section's base y; the emitted tag is the pinned
 /// `getUpdateTag` answer, with the empty compound written as the single
 /// `TAG_End` byte `ClientboundLevelChunkPacketData` produces for it.
+///
+/// The tag is built once per distinct state run and shared: a section of one
+/// BE-bearing state (a filled `end_portal` frame field, a wall of
+/// `soul_campfire`) is 4096 rows of the *same* compound, and vanilla's encode
+/// writes one `getUpdateTag` payload per `BlockEntityType`, not one per cell.
 fn be_rows_for_states(
     facts: &crate::block_registry::BlockEntityFacts,
     cx: i32,
     cz: i32,
     sy: i32,
     states: &[u32; 4096],
-    out: &mut Vec<ChunkBlockEntity>,
+    out: &mut Vec<ChunkBeRow>,
 ) {
+    let mut last: Option<(u32, std::sync::Arc<[u8]>)> = None;
     for (idx, &st) in states.iter().enumerate() {
         let Some((type_id, tag)) = facts.state_entry(st) else {
             continue;
         };
-        let nbt = match tag {
-            None => vec![0u8],
-            Some(bytes) => bytes.to_vec(),
+        // Same state as the previous cell: reuse its tag instead of rebuilding
+        // the compound. The clone yields an owned handle, so `last` is free to
+        // be reassigned on the miss path.
+        let reused = last.as_ref().and_then(|(last_state, shared)| {
+            (*last_state == st).then(|| std::sync::Arc::clone(shared))
+        });
+        let nbt = match reused {
+            Some(shared) => shared,
+            None => {
+                let shared: std::sync::Arc<[u8]> = match tag {
+                    None => std::sync::Arc::from([0u8]),
+                    Some(bytes) => std::sync::Arc::from(bytes),
+                };
+                last = Some((st, std::sync::Arc::clone(&shared)));
+                shared
+            }
         };
         out.push((
             (
@@ -19965,7 +20013,7 @@ fn chunk_data_lane_inner(
     gen: &mut GenSources,
     prefetch: bool,
     occluded: bool,
-    mut be_out: Option<&mut Vec<ChunkBlockEntity>>,
+    mut be_out: Option<&mut Vec<ChunkBeRow>>,
 ) -> Vec<u8> {
     let mut data = Vec::new();
     let reg = crate::block_registry::breg();
@@ -20104,17 +20152,21 @@ fn chunk_data_lane_inner(
             // the packet one `BlockEntityInfo` per cell.
             if let (Some(out), Some(facts)) = (be_out.as_deref_mut(), be_facts) {
                 if let Some((type_id, tag)) = facts.state_entry(st) {
-                    let nbt = match tag {
-                        None => vec![0u8],
-                        Some(bytes) => bytes.to_vec(),
+                    // One allocation for the whole section: every cell's
+                    // `getUpdateTag` is this same compound, so each row shares
+                    // the `Arc` instead of owning a copy of it.
+                    let nbt: std::sync::Arc<[u8]> = match tag {
+                        None => std::sync::Arc::from([0u8]),
+                        Some(bytes) => std::sync::Arc::from(bytes),
                     };
+                    let type_id = i64::from(type_id);
                     for ly in 0..16i32 {
                         for lz in 0..16i32 {
                             for lx in 0..16i32 {
                                 out.push((
                                     (cx * 16 + lx, sy + ly, cz * 16 + lz),
-                                    i64::from(type_id),
-                                    nbt.clone(),
+                                    type_id,
+                                    std::sync::Arc::clone(&nbt),
                                 ));
                             }
                         }
@@ -21055,7 +21107,7 @@ fn build_map_chunk_lane(
     // The section encode reports every BE-bearing state it sent; vanilla's
     // `ClientboundLevelChunkPacketData` owes the packet one `BlockEntityInfo`
     // for each, worldgen placements included.
-    let mut be_cells: Vec<ChunkBlockEntity> = Vec::new();
+    let mut be_cells: Vec<ChunkBeRow> = Vec::new();
     let data = chunk_data_lane_inner(
         cx,
         cz,
@@ -21116,6 +21168,15 @@ fn build_map_chunk_lane(
             .into_iter()
             .filter(|&((x, y, z), _, _)| !hide_buried || block_exposed_dim(dim, x, y, z)),
     );
+    // One row list for the packet write. The encode's rows already share their
+    // `getUpdateTag` bytes; the sign/spawner rows above still own them, so fold
+    // them into the same shared shape here and keep a single filter + write
+    // path over the whole `BlockEntityInfo` list.
+    let mut rows: Vec<ChunkBeRow> = be
+        .into_iter()
+        .map(|(pos, ty, nbt)| (pos, ty, std::sync::Arc::from(nbt)))
+        .collect();
+    rows.reserve(be_cells.len());
     // Every other BE-bearing state the encode saw gets the pinned fresh-entity
     // `getUpdateTag` — unless the position already carries a richer record:
     // the signs and generated spawners above, or a live block entity the
@@ -21124,24 +21185,23 @@ fn build_map_chunk_lane(
     // like vanilla's per-chunk block-entity map.
     if !be_cells.is_empty() {
         let mut claimed: HashSet<(i32, i32, i32)> =
-            be.iter().map(|&((x, y, z), _, _)| (x, y, z)).collect();
+            rows.iter().map(|&((x, y, z), _, _)| (x, y, z)).collect();
         claimed.extend(
             live_chunk_block_entities(dim, cx, cz)
                 .iter()
                 .map(|&((x, y, z), _, _)| (x, y, z)),
         );
-        be.extend(be_cells.into_iter().filter(|&((x, y, z), _, _)| {
-            !claimed.contains(&(x, y, z))
-                && (!hide_buried || block_exposed_dim(dim, x, y, z))
+        rows.extend(be_cells.into_iter().filter(|&((x, y, z), _, _)| {
+            !claimed.contains(&(x, y, z)) && (!hide_buried || block_exposed_dim(dim, x, y, z))
         }));
     }
     // Occluded lane: stronghold chests, spawners and buried bases must not leak
     // through block-entity NBT either — everything under the ceiling is dropped.
     if let Some(ceil) = occlude_ceil_y {
-        be.retain(|&((_, y, _), _, _)| y >= ceil);
+        rows.retain(|&((_, y, _), _, _)| y >= ceil);
     }
-    write_varint(&mut p, be.len() as i64);
-    for ((x, y, z), ty, n) in be {
+    write_varint(&mut p, rows.len() as i64);
+    for ((x, y, z), ty, n) in rows {
         p.push(((x & 15) as u8) << 4 | (z & 15) as u8);
         p.extend_from_slice(&(y as i16).to_be_bytes());
         write_varint(&mut p, ty);
@@ -33322,5 +33382,121 @@ mod placed_item_block_entity_component_tests {
             Some(&patterns),
             "minecraft:block_entity_data must reach the placed block entity"
         );
+    }
+
+    /// Live redstone state is per dimension: drop the whole bucket so a pending
+    /// tick left by an earlier test cannot read as a wake this placement did
+    /// not cause.
+    fn clear_dim_redstone(dim: DimId) {
+        live_redstone()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&dim);
+    }
+
+    /// `BlockItem.updateBlockEntityComponents` ends in `BlockEntity.setChanged`
+    /// -> `Level.updateNeighbourForOutputSignal`, so a hand-placed filled
+    /// container must wake the comparator reading it. The placement's own
+    /// neighbour pass runs at the blockstate write, while the placed box is
+    /// still empty, so without that wake the comparator keeps the
+    /// empty-container signal; the dispenser leg (`dispense_shulker_box`) and
+    /// the loot-unpack leg (`unpack_block_loot_if_needed`) already fire it.
+    #[test]
+    fn placed_filled_shulker_box_wakes_the_comparator_reading_it() {
+        let _guard = world_guard();
+        if breg().is_none() || crate::block_behaviour_facts().is_none() {
+            return;
+        }
+        let (Some(apples), Some(item)) = (name_to_item("apple"), name_to_item("shulker_box"))
+        else {
+            return;
+        };
+        let reg = breg().expect("registry");
+        let (client, _peer) = client_pair();
+        let dim = DimId::Nether;
+        let clicked = (97_400, 210, 97_400);
+        let placed = (clicked.0, clicked.1 + 1, clicked.2);
+        // A comparator's `facing` points at its rear input, so the one on the
+        // box's east side with `facing=west` is the one watching the box.
+        let comparator = (placed.0 + 1, placed.1, placed.2);
+        let mut scratch = Scratch::new();
+        scratch.cell(dim, clicked);
+        scratch.cell(dim, placed);
+        scratch.cell(dim, comparator);
+        scratch.container(dim, placed);
+        starter_cell(dim, clicked);
+        let comparator_state = reg.with_prop(
+            name_to_state("comparator").expect("comparator"),
+            "facing",
+            "west",
+        );
+        set_block_dim(
+            dim,
+            comparator.0,
+            comparator.1,
+            comparator.2,
+            comparator_state,
+        );
+        clear_dim_redstone(dim);
+        // 13 full stacks of the box's 27 slots: a fill no empty box reaches.
+        let mut slots: HashMap<i16, Stack> = HashMap::new();
+        for slot in 0..13i16 {
+            slots.insert(slot, (apples, 64, Vec::new()));
+        }
+        client.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            36,
+            stack_of(
+                item,
+                vec![(COMP_CONTAINER, shulker_container_component(&slots))],
+            ),
+        );
+        assert!(
+            place_on_top(&client, dim, clicked, 0, item),
+            "the placement must be accepted"
+        );
+        assert_eq!(
+            reg.name_of(block_at_dim(dim, placed.0, placed.1, placed.2)),
+            "minecraft:shulker_box",
+            "the item must place its block"
+        );
+        let signal = live_comparator_signal_at(dim, placed.0, placed.1, placed.2)
+            .expect("a filled shulker box is an analog source");
+        assert!(
+            signal > 0,
+            "the placed box must report its fill, got {signal}"
+        );
+        // The wake: the comparator holds a scheduled re-evaluation tick.
+        let block_id = reg
+            .block_id_of(block_at_dim(dim, comparator.0, comparator.1, comparator.2))
+            .expect("the comparator is still in place") as u32;
+        let comparator_pos = RsPos(comparator.0, comparator.1, comparator.2);
+        let woken = {
+            let mut dimensions = live_redstone().lock().unwrap_or_else(|e| e.into_inner());
+            dimensions
+                .get_mut(&dim)
+                .expect("the comparator's dimension holds live redstone state")
+                .pending
+                .remove(&(comparator_pos, block_id))
+                .is_some()
+        };
+        assert!(
+            woken,
+            "hand placement must wake the comparator beside the filled box"
+        );
+        // Drain that tick the way `live_redstone_tick` does: the comparator's
+        // committed output must be the box's fill, not the empty-box 0 the
+        // placement's own neighbour pass cached.
+        with_redstone_origins(|| run_redstone_pass(dim, comparator_pos, Some(block_id)));
+        let output = live_redstone()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&dim)
+            .and_then(|state| state.comparator_outputs.get(&comparator_pos).copied());
+        assert_eq!(
+            output,
+            Some(signal),
+            "the woken comparator's output is the placed box's fill"
+        );
+        clear_dim_redstone(dim);
     }
 }
