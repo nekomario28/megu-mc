@@ -723,6 +723,107 @@ fn validate_opaque_nbt(bytes: &[u8], root: u8) -> Result<usize, ProtoError> {
     Ok(bytes.len())
 }
 
+/// Vanilla 1.21.1 `minecraft:map_decorations` value shape.
+///
+/// The vanilla owner is `MapDecorations.CODEC`, obfuscated
+/// `Codec.unboundedMap(Codec.STRING, MapDecorations.Entry.CODEC)`, so the wire
+/// value is one anonymous `TAG_Compound` whose keys are decoration ids and
+/// whose values are entry compounds. `MapDecorations.Entry.CODEC` is the
+/// `RecordCodecBuilder` group
+/// `Codec.fieldOf("type")`, `Codec.DOUBLE.fieldOf("x")`,
+/// `Codec.DOUBLE.fieldOf("z")`, `Codec.FLOAT.fieldOf("rotation")`: all four
+/// fields are required and a record codec ignores extra keys.
+///
+/// `type` resolves through `MapDecorationType.CODEC` =
+/// `BuiltInRegistries.MAP_DECORATION_TYPE.holderByNameCodec()`, which reads a
+/// resource-location string and nothing else — `NbtOps.getStringValue` has no
+/// coercion, so a non-`TAG_String` `type` is undecodable in vanilla. The three
+/// numbers resolve through `Codec.DOUBLE`/`Codec.FLOAT`, whose `read` is
+/// `ops.getNumberValue(..).map(Number::doubleValue|floatValue)`; vanilla
+/// `NbtOps.getNumberValue` succeeds for every `NumericTag`, so
+/// `TAG_Byte`/`Short`/`Int`/`Long`/`Float`/`Double` all decode (with Java's
+/// numeric conversion). Rejecting the narrower numeric tags here would narrow
+/// a predicate vanilla accepts, and the value kept is the verbatim payload, so
+/// this accepts them.
+///
+/// Deliberately not validated: whether a `type` id exists in the map-decoration
+/// registry. That registry's data path is the generated world-facts artifact,
+/// not a `proto` input, so id resolution stays with the registry-owning layer;
+/// this owns the NBT shape and the byte bounds only. Not rejecting it here is
+/// debt, recorded in the lane report rather than hidden as an approximation.
+fn validate_map_decorations(bytes: &[u8]) -> Result<usize, ProtoError> {
+    let size = validate_opaque_nbt(bytes, 10)?;
+    let mut r = WireReader::new(bytes);
+    if r.read_u8()? != 10 {
+        return Err(invalid("unexpected NBT component root"));
+    }
+    loop {
+        let tag = r.read_u8()?;
+        if tag == 0 {
+            break;
+        }
+        // Decoration id: the vanilla map key codec is `Codec.STRING`.
+        nbt_string(&mut r)?;
+        if tag != 10 {
+            return Err(invalid("map decoration is not a compound"));
+        }
+        validate_map_decoration_entry(&mut r)?;
+    }
+    r.finish()?;
+    Ok(size)
+}
+
+/// Validate one `MapDecorations.Entry` compound body (the caller consumed the
+/// entry's tag byte and key). Compound-level shape, bounds and duplicate keys
+/// were already rejected by [`validate_opaque_nbt`], so the field flags below
+/// cannot be set twice for one entry.
+fn validate_map_decoration_entry(r: &mut WireReader<'_>) -> Result<(), ProtoError> {
+    let mut type_seen = false;
+    let mut x_seen = false;
+    let mut z_seen = false;
+    let mut rotation_seen = false;
+    loop {
+        let tag = r.read_u8()?;
+        if tag == 0 {
+            break;
+        }
+        let name = nbt_string(r)?;
+        match name.as_str() {
+            "type" => {
+                // `holderByNameCodec()` reads a string only.
+                if tag != 8 {
+                    return Err(invalid("map decoration type is not a string"));
+                }
+                type_seen = true;
+            }
+            "x" | "z" | "rotation" => {
+                // 1..=6 is exactly the `NumericTag` set `NbtOps` coerces.
+                if !(1..=6).contains(&tag) {
+                    return Err(invalid("map decoration coordinate is not numeric"));
+                }
+                match name.as_str() {
+                    "x" => x_seen = true,
+                    "z" => z_seen = true,
+                    _ => rotation_seen = true,
+                }
+            }
+            _ => {}
+        }
+        // Skip the field value (already shape-checked by the first pass).
+        validate_nbt_payload(r, tag, 1)?;
+    }
+    if !(type_seen && x_seen && z_seen && rotation_seen) {
+        return Err(invalid("map decoration is missing a required field"));
+    }
+    Ok(())
+}
+
+fn read_map_decorations(r: &mut WireReader<'_>) -> Result<Vec<u8>, ProtoError> {
+    let nbt = read_opaque_nbt(r, 10)?;
+    validate_map_decorations(&nbt)?;
+    Ok(nbt)
+}
+
 fn read_id_set(r: &mut WireReader<'_>) -> Result<IdSet, ProtoError> {
     let count = positive_id(r)?;
     if count == 0 {
@@ -1548,7 +1649,6 @@ fn verified_size(value: &VerifiedComponent) -> Result<usize, ProtoError> {
     match value {
         VerifiedComponent::CustomData(data)
         | VerifiedComponent::IntangibleProjectile(data)
-        | VerifiedComponent::MapDecorations(data)
         | VerifiedComponent::DebugStickState(data)
         | VerifiedComponent::EntityData(data)
         | VerifiedComponent::BucketEntityData(data)
@@ -1556,6 +1656,9 @@ fn verified_size(value: &VerifiedComponent) -> Result<usize, ProtoError> {
         | VerifiedComponent::Recipes(data)
         | VerifiedComponent::Lock(data)
         | VerifiedComponent::ContainerLoot(data) => size = validate_opaque_nbt(data, 10)?,
+        // Encoding goes through the same decoration schema as decoding so a
+        // caller cannot fabricate a `MapDecorations` value vanilla rejects.
+        VerifiedComponent::MapDecorations(data) => size = validate_map_decorations(data)?,
         VerifiedComponent::MaxStackSize(n) => {
             if !(1..=99).contains(n) {
                 return Err(invalid("stack size outside 1..=99"));
@@ -2326,6 +2429,17 @@ fn decode_from_reader(
         },
         "minecraft:custom_model_data" => VerifiedComponent::CustomModelData(positive_id(r)?),
         "minecraft:creative_slot_lock" => VerifiedComponent::CreativeSlotLock,
+        // Vanilla `DataComponents.INTANGIBLE_PROJECTILE` is
+        // `DataComponentType.builder().persistent(Unit.CODEC)` with no
+        // `networkSynchronized`, and `DataComponentType.Builder.build()` derives
+        // the missing stream codec as
+        // `ByteBufCodecs.fromCodecWithRegistries(codec)`. That writes the
+        // codec's tag through `FriendlyByteBuf.writeNbt` -> `NbtIo.writeAnyTag`,
+        // i.e. an *anonymous* NBT tag (no root name), and `Unit.CODEC` is
+        // `Codec.unit(Unit.INSTANCE)`, whose encode is `ops.emptyMap()`: the
+        // wire value is the empty compound `0a 00`, not zero bytes. `Unit`'s
+        // map decoder ignores the map contents, so only the compound root is
+        // required; the payload stays verbatim opaque NBT.
         "minecraft:intangible_projectile" => {
             VerifiedComponent::IntangibleProjectile(read_opaque_nbt(r, 10)?)
         }
@@ -2378,7 +2492,7 @@ fn decode_from_reader(
         }),
         "minecraft:map_color" => VerifiedComponent::MapColor(r.read_u32()?),
         "minecraft:map_id" => VerifiedComponent::MapId(positive_id(r)?),
-        "minecraft:map_decorations" => VerifiedComponent::MapDecorations(read_opaque_nbt(r, 10)?),
+        "minecraft:map_decorations" => VerifiedComponent::MapDecorations(read_map_decorations(r)?),
         "minecraft:map_post_processing" => VerifiedComponent::MapPostProcessing(read_enum(r, 1)?),
         "minecraft:charged_projectiles" => {
             if depth >= MAX_CONTAINER_DEPTH {
@@ -2748,15 +2862,75 @@ fn varint_length(mut id: u32) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_COMPONENT_BYTES, MAX_LIST_ENTRIES, sanitize_and_roundtrip_components,
+        put_nbt_string, sanitize_and_roundtrip_components, VerifiedComponent, MAX_COMPONENT_BYTES,
+        MAX_LIST_ENTRIES,
     };
     use crate::codec::RawComponent;
+    use crate::data_v767::V767_COMPONENTS;
+    use crate::wire::WireWriter;
 
     fn modded(id: u32, payload: &[u8]) -> RawComponent {
         RawComponent {
             type_id: id,
             data: payload.to_vec(),
         }
+    }
+
+    fn registered_id(name: &str) -> u32 {
+        V767_COMPONENTS
+            .iter()
+            .position(|candidate| *candidate == name)
+            .expect("component is registered in protocol 767") as u32
+    }
+
+    /// Anonymous network NBT (`0a` root, no root name) holding the decoration
+    /// map entries `build` writes. This is the anonymous shape
+    /// `megu_core::nbt_wire::write_unnamed` produces for 1.21.1 network NBT.
+    fn decorations(build: impl FnOnce(&mut WireWriter)) -> Vec<u8> {
+        let mut w = WireWriter::new();
+        w.write_u8(10);
+        build(&mut w);
+        w.write_u8(0);
+        w.into_vec()
+    }
+
+    fn decoration(w: &mut WireWriter, key: &str, fields: impl FnOnce(&mut WireWriter)) {
+        w.write_u8(10);
+        put_nbt_string(w, key);
+        fields(w);
+        w.write_u8(0);
+    }
+
+    fn field_string(w: &mut WireWriter, name: &str, value: &str) {
+        w.write_u8(8);
+        put_nbt_string(w, name);
+        put_nbt_string(w, value);
+    }
+
+    fn field_byte(w: &mut WireWriter, name: &str, value: i8) {
+        w.write_u8(1);
+        put_nbt_string(w, name);
+        w.write_i8(value);
+    }
+
+    fn field_double(w: &mut WireWriter, name: &str, value: f64) {
+        w.write_u8(6);
+        put_nbt_string(w, name);
+        w.write_f64(value);
+    }
+
+    fn field_float(w: &mut WireWriter, name: &str, value: f32) {
+        w.write_u8(5);
+        put_nbt_string(w, name);
+        w.write_f32(value);
+    }
+
+    /// The canonical shape vanilla writes for `MapDecorations.Entry.CODEC`.
+    fn vanilla_entry(w: &mut WireWriter) {
+        field_string(w, "type", "minecraft:frame");
+        field_double(w, "x", 12.5);
+        field_double(w, "z", -7.25);
+        field_float(w, "rotation", 90.0);
     }
 
     #[test]
@@ -2812,5 +2986,142 @@ mod tests {
         assert_eq!(sanitized.preserved_unknown.len(), MAX_LIST_ENTRIES);
         assert_eq!(sanitized.dropped_unknown, MAX_LIST_ENTRIES + 1);
         assert_eq!(sanitized.dropped_oversized, 1);
+    }
+
+    #[test]
+    fn map_decorations_round_trip_the_vanilla_entry_shape() {
+        // Vanilla writes `MapDecorations.Entry.CODEC` as a compound with a
+        // String `type` (`holderByNameCodec`) and Double `x`/`z` plus Float
+        // `rotation`. Both the decode and encode seams must accept it and keep
+        // the payload byte-identical (the sanitizer re-encodes every component).
+        let payload = decorations(|w| decoration(w, "frame-1", vanilla_entry));
+        let id = registered_id("minecraft:map_decorations");
+        let raw = modded(id, &payload);
+
+        let component = VerifiedComponent::decode(&raw).expect("vanilla shape decodes");
+        assert_eq!(
+            component,
+            VerifiedComponent::MapDecorations(payload.clone())
+        );
+        assert_eq!(component.to_raw().expect("re-encodes"), raw);
+
+        let sanitized = sanitize_and_roundtrip_components(std::slice::from_ref(&raw));
+        assert_eq!(sanitized.kept, 1);
+        assert_eq!(sanitized.dropped_invalid, 0);
+        assert_eq!(sanitized.components, vec![raw]);
+    }
+
+    #[test]
+    fn map_decorations_accept_the_numeric_tags_vanilla_coerces() {
+        // `Codec.DOUBLE.read`/`Codec.FLOAT.read` are
+        // `ops.getNumberValue(..).map(Number::*Value)` and vanilla
+        // `NbtOps.getNumberValue` accepts every `NumericTag`, so a decoration
+        // that arrives with Byte coordinates is decodable vanilla data. Keeping
+        // it is the faithful predicate; dropping it would delete a component
+        // that vanilla keeps.
+        let payload = decorations(|w| {
+            decoration(w, "frame-1", |w| {
+                field_string(w, "type", "minecraft:frame");
+                field_byte(w, "x", 12);
+                field_byte(w, "z", -7);
+                field_byte(w, "rotation", 90);
+            })
+        });
+        let raw = modded(registered_id("minecraft:map_decorations"), &payload);
+        let sanitized = sanitize_and_roundtrip_components(std::slice::from_ref(&raw));
+        assert_eq!(sanitized.kept, 1);
+        assert_eq!(sanitized.dropped_invalid, 0);
+        assert_eq!(sanitized.components, vec![raw]);
+    }
+
+    #[test]
+    fn map_decorations_ignore_extra_entry_fields_like_the_record_codec() {
+        // `RecordCodecBuilder` reads the four named fields and ignores the rest,
+        // so an unknown extra key must not make the component unreadable.
+        let payload = decorations(|w| {
+            decoration(w, "frame-1", |w| {
+                vanilla_entry(w);
+                field_string(w, "unused", "ignored");
+            })
+        });
+        let raw = modded(registered_id("minecraft:map_decorations"), &payload);
+        let sanitized = sanitize_and_roundtrip_components(std::slice::from_ref(&raw));
+        assert_eq!(sanitized.kept, 1);
+        assert_eq!(sanitized.components, vec![raw]);
+    }
+
+    #[test]
+    fn map_decorations_reject_entries_vanilla_cannot_decode() {
+        let id = registered_id("minecraft:map_decorations");
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "x is a string",
+                decorations(|w| {
+                    decoration(w, "frame-1", |w| {
+                        field_string(w, "type", "minecraft:frame");
+                        field_string(w, "x", "12.5");
+                        field_double(w, "z", -7.25);
+                        field_float(w, "rotation", 90.0);
+                    })
+                }),
+            ),
+            (
+                "type is a byte",
+                decorations(|w| {
+                    decoration(w, "frame-1", |w| {
+                        field_byte(w, "type", 1);
+                        field_double(w, "x", 12.5);
+                        field_double(w, "z", -7.25);
+                        field_float(w, "rotation", 90.0);
+                    })
+                }),
+            ),
+            (
+                "rotation is missing",
+                decorations(|w| {
+                    decoration(w, "frame-1", |w| {
+                        field_string(w, "type", "minecraft:frame");
+                        field_double(w, "x", 12.5);
+                        field_double(w, "z", -7.25);
+                    })
+                }),
+            ),
+            (
+                "type is missing",
+                decorations(|w| {
+                    decoration(w, "frame-1", |w| {
+                        field_double(w, "x", 12.5);
+                        field_double(w, "z", -7.25);
+                        field_float(w, "rotation", 90.0);
+                    })
+                }),
+            ),
+            (
+                "entry is not a compound",
+                decorations(|w| {
+                    w.write_u8(1);
+                    put_nbt_string(w, "frame-1");
+                    w.write_i8(1);
+                }),
+            ),
+        ];
+        for (what, payload) in cases {
+            let raw = modded(id, &payload);
+            assert!(
+                VerifiedComponent::decode(&raw).is_err(),
+                "{what}: decode must reject"
+            );
+            // The encode seam validates the same schema, so a fabricated value
+            // cannot reach the wire either.
+            assert!(
+                VerifiedComponent::MapDecorations(payload.clone())
+                    .to_raw()
+                    .is_err(),
+                "{what}: encode must reject"
+            );
+            let sanitized = sanitize_and_roundtrip_components(std::slice::from_ref(&raw));
+            assert_eq!(sanitized.kept, 0, "{what}: must not be kept");
+            assert_eq!(sanitized.dropped_invalid, 1, "{what}: counts as invalid");
+        }
     }
 }
