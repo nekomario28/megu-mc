@@ -1821,27 +1821,30 @@ pub fn viewmodel_transform_chain(
     vm: &FirstPersonViewmodel,
     arm_model: ArmModel,
 ) -> HandTransformChain {
-    viewmodel_transform_chain_with(vm, arm_model, None)
+    viewmodel_transform_chain_with(vm, arm_model, false, None)
 }
 
 /// [`viewmodel_transform_chain`] for one hand, with the held model's
 /// `display` placement applied after vanilla's arm chain.
 ///
-/// The chain is always composed in right-hand space: the arm chain is the
-/// right-arm one because the offhand pass mirrors its geometry afterwards,
-/// and the `display` entry is always `firstperson_righthand` for the same
-/// reason. Vanilla authors the `firstperson_lefthand` entry pre-mirrored for
-/// `ItemTransform.apply(true, ..)` — which negates `translation.x` and
-/// `rotation.y/z` — so feeding it into a chain that is mirrored only at the
-/// end double-counts the hand flip (the shield's +10/-10 x translations
-/// placed the offhand mesh more than a block outside the frustum). The
-/// right-hand entry is the unmirrored input both hands share in this
-/// architecture; the remaining approximation is that vanilla items whose two
-/// entries differ beyond the mirror (shield `y` 0 vs 2) render the offhand
-/// with the right-hand values, a sub-pixel difference in practice.
+/// The chain is always composed in right-hand space; the left hand is the
+/// mirror-conjugated chain applied to the *unmirrored* geometry. Vanilla's
+/// own composition is exactly that conjugation: the arm chain negates its X
+/// terms for the left arm (`A_left = M · A_right · M`), and
+/// `ItemTransform.apply(true, ..)` negates `translation.x`/`rotation.y/z`
+/// (`apply_left = M · D_left · M` for the raw `firstperson_lefthand` entry
+/// `D_left`), so the world-space left-hand chain `A_left · apply_left`
+/// factorises as `M · (A_right · D_left) · M`. Everything after `apply` —
+/// the `translate(-0.5, -0.5, -0.5)` centring and the model geometry itself —
+/// sits outside the mirror pair and must be left alone: feeding the geometry
+/// through the unmirrored chain and negating X afterwards drops the inner
+/// mirror, which is a model-space mirror of the item vanilla performs (and
+/// the reason the shield, whose two entries are not mirror images, renders
+/// offscreen when the entry is also wrong).
 pub fn viewmodel_transform_chain_with(
     vm: &FirstPersonViewmodel,
     arm_model: ArmModel,
+    left_hand: bool,
     model: Option<&HeldItemModel>,
 ) -> HandTransformChain {
     let mut chain = HandTransformChain::new();
@@ -1878,19 +1881,10 @@ pub fn viewmodel_transform_chain_with(
                 use_ticks,
                 vm.use_duration_ticks,
             ));
-            // The pass mirrors left-handed geometry at the end (vertex x
-            // negation + winding flip), so the whole chain is composed in
-            // right-hand space — the same space vanilla's unmirrored
-            // `ItemTransform.apply(false, ..)` produces. Feeding the
-            // `firstperson_lefthand` entry here double-counts the hand flip:
-            // vanilla authors that entry pre-mirrored for `apply(true, ..)`
-            // (shield x translation +10 vs -10), which pushed left-hand items
-            // more than a block offscreen. The right-hand entry is the
-            // correct input for both hands in this architecture.
             push_held_model_placement(
                 &mut chain,
                 model.map_or_else(|| held_model_fallback_box(kind), |model| model.model_box),
-                model.and_then(|model| model.display_for_arm(false)),
+                model.and_then(|model| model.display_for_arm(left_hand)),
             );
         }
     }
@@ -2097,7 +2091,7 @@ pub fn stage_builtin_entity_held_item(
     // canonical right-hand item placement and mirrors X once below for the
     // left arm (`hand_draws_left_arm`), matching vanilla's two reflections.
     let left_arm = hand_draws_left_arm(vm, offhand);
-    let transform = viewmodel_transform_chain_with(vm, ArmModel::Wide, model).compose();
+    let transform = viewmodel_transform_chain_with(vm, ArmModel::Wide, left_arm, model).compose();
     let color = held_color(vm);
     let mut writer = GeometryWriter {
         vertices,
@@ -2120,26 +2114,17 @@ pub fn stage_builtin_entity_held_item(
     if writer.vertex_count == 0 {
         return None;
     }
+    let transform = if left_arm {
+        transform.mirrored_x()
+    } else {
+        transform
+    };
     for vertex in &mut writer.vertices[..writer.vertex_count] {
         vertex.position = transform.transform_point(vertex.position);
         if !vertex.position.iter().all(|value| value.is_finite()) {
             return None;
         }
     }
-    let transform = if left_arm {
-        // The same mirror the hand geometry uses: vanilla writes the chain once
-        // and negates every X term for the left arm, so the exact left-hand
-        // transform is the mirrored right-hand one with the winding flipped.
-        for vertex in &mut writer.vertices[..writer.vertex_count] {
-            vertex.position[0] = -vertex.position[0];
-        }
-        for triangle in writer.indices[..writer.index_count].as_chunks_mut::<3>().0 {
-            triangle.swap(1, 2);
-        }
-        transform.mirrored_x()
-    } else {
-        transform
-    };
     let mut pose = transform.summary_pose();
     for value in pose
         .translation
@@ -2185,7 +2170,7 @@ fn build_hand_geometry(
     }
     let kind = classify_held_model(vm, model);
     let left_arm = hand_draws_left_arm(vm, offhand);
-    let transform = viewmodel_transform_chain_with(vm, arm_model, model).compose();
+    let transform = viewmodel_transform_chain_with(vm, arm_model, left_arm, model).compose();
     let vertex_capacity = vertices.len();
     let index_capacity = indices.len();
     let mut writer = GeometryWriter {
@@ -2213,27 +2198,17 @@ fn build_hand_geometry(
             arm_overlay_face_uvs(arm_model),
         );
     }
+    let transform = if left_arm {
+        transform.mirrored_x()
+    } else {
+        transform
+    };
     for vertex in &mut writer.vertices[..writer.vertex_count] {
         vertex.position = transform.transform_point(vertex.position);
         if !vertex.position.iter().all(|value| value.is_finite()) {
             return None;
         }
     }
-    let transform = if left_arm {
-        // Vanilla writes the hand chain once and negates every X term for the
-        // left arm, so the exact left-hand transform is the mirrored right-hand
-        // one; mirroring the symmetric cuboid with it and flipping the winding
-        // is the same geometry, not an approximation.
-        for vertex in &mut writer.vertices[..writer.vertex_count] {
-            vertex.position[0] = -vertex.position[0];
-        }
-        for triangle in writer.indices[..writer.index_count].as_chunks_mut::<3>().0 {
-            triangle.swap(1, 2);
-        }
-        transform.mirrored_x()
-    } else {
-        transform
-    };
     let mut pose = transform.summary_pose();
     for value in pose
         .translation
@@ -3062,14 +3037,32 @@ mod tests {
         )
         .unwrap();
         assert_eq!(left_info.vertex_count, right_info.vertex_count);
-        for (r, l) in right_vertices[..right_info.vertex_count]
+        // The exact composition mirrors the chain rather than the emitted
+        // vertices, so the mirror correspondence holds as a set: the left
+        // hand renders the same triangles at x-negated positions, with the
+        // mirror permutation inside the cuboid invisible per index.
+        let quantize = |v: &ViewmodelVertex| {
+            [
+                (v.position[0] * 4096.0).round() as i64,
+                (v.position[1] * 4096.0).round() as i64,
+                (v.position[2] * 4096.0).round() as i64,
+            ]
+        };
+        let mut right_mirrored: Vec<_> = right_vertices[..right_info.vertex_count]
             .iter()
-            .zip(left_vertices[..left_info.vertex_count].iter())
-        {
-            assert!((l.position[0] + r.position[0]).abs() < 1e-5);
-            assert!((l.position[1] - r.position[1]).abs() < 1e-5);
-            assert!((l.position[2] - r.position[2]).abs() < 1e-5);
-        }
+            .map(|v| {
+                let mut q = quantize(v);
+                q[0] = -q[0];
+                q
+            })
+            .collect();
+        let mut left_positions: Vec<_> = left_vertices[..left_info.vertex_count]
+            .iter()
+            .map(quantize)
+            .collect();
+        right_mirrored.sort();
+        left_positions.sort();
+        assert_eq!(left_positions, right_mirrored);
     }
 
     #[test]
@@ -3948,19 +3941,24 @@ mod tests {
                 .expect("trident in the left hand");
         assert_eq!(right_info.vertex_count, left_info.vertex_count);
         assert_eq!(right_info.index_count, left_info.index_count);
+        // The trident is not x-symmetric (`right_spike` is the mirrored
+        // cube), so no mirror-image correspondence exists between the hands:
+        // the exact composition applies an orientation-preserving conjugated
+        // chain to the *same* geometry, keeping the model's chirality in both
+        // hands exactly as vanilla does. What holds per index is the shared
+        // input geometry: finite positions, the same uv, and the offhand pose
+        // mirrored to negative x.
         for (main, off) in right.0[..right_info.vertex_count]
             .iter()
             .zip(left.0[..left_info.vertex_count].iter())
         {
-            assert!(
-                (main.position[0] + off.position[0]).abs() < 1.0e-5,
-                "x mirrors"
-            );
-            assert_eq!(main.position[1], off.position[1]);
-            assert_eq!(main.position[2], off.position[2]);
+            assert!(off.position.iter().all(|value| value.is_finite()));
             assert_eq!(main.uv, off.uv);
         }
-        assert_ne!(
+        assert!(left_info.pose.translation[0] < 0.0);
+        // The mirror conjugation is orientation-preserving: the winding is
+        // preserved by the composition itself, no index swap.
+        assert_eq!(
             right.1[..right_info.index_count],
             left.1[..left_info.index_count]
         );

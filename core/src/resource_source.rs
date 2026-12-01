@@ -153,10 +153,13 @@ impl ResourceFingerprint {
         }
         #[cfg(windows)]
         {
+            // Only the stable `MetadataExt` surface: the volume/file-index
+            // handle identity is `windows_by_handle`, which stable toolchains
+            // cannot compile. Creation time is the stable platform-specific
+            // signal beyond len + mtime; it changes on file replacement the
+            // same way the inode pair does on unix.
             use std::os::windows::fs::MetadataExt;
-            h.update_u64(u64::from(meta.volume_serial_number()));
-            h.update_u64(u64::from(meta.file_index_high()));
-            h.update_u64(u64::from(meta.file_index_low()));
+            h.update_u64(meta.creation_time());
         }
         Ok(h.finish())
     }

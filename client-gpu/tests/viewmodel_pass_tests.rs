@@ -667,24 +667,45 @@ fn offhand_geometry_reflects_the_held_item_and_preserves_winding() {
     assert_eq!(left.vertex_count, right.vertex_count);
     assert_eq!(left.index_count, right.index_count);
     assert!(left.pose.translation[0] < 0.0);
+    // The exact vanilla composition mirrors the chain, not the emitted
+    // geometry, so the left hand renders the mirror *image* of the right:
+    // the same triangles at x-negated positions, as a set. Per-vertex
+    // correspondence does not hold — the mirror permutation inside the
+    // cuboid is vanilla's model-space reflection, not a re-emission.
+    let quantize = |v: &ViewmodelVertex| {
+        [
+            (v.position[0] * 4096.0).round() as i64,
+            (v.position[1] * 4096.0).round() as i64,
+            (v.position[2] * 4096.0).round() as i64,
+        ]
+    };
+    let mut right_mirrored: Vec<_> = right_vertices[..right.vertex_count]
+        .iter()
+        .map(|v| {
+            let mut q = quantize(v);
+            q[0] = -q[0];
+            q
+        })
+        .collect();
+    let mut left_positions: Vec<_> = left_vertices[..left.vertex_count].iter().map(quantize).collect();
+    right_mirrored.sort();
+    left_positions.sort();
+    for v in &left_vertices[..left.vertex_count] {
+        assert!(v.position.iter().all(|x| x.is_finite()));
+    }
+    assert_eq!(left_positions, right_mirrored);
     for (left, right) in left_vertices[..left.vertex_count]
         .iter()
         .zip(&right_vertices[..right.vertex_count])
     {
-        assert!(left.position.iter().all(|v| v.is_finite()));
-        assert!(left.position[0] < 0.0);
-        let [x, y, z] = right.position;
-        assert_eq!(left.position, [-x, y, z]);
         assert_eq!(left.uv, right.uv);
     }
-    for (left, right) in left_indices[..left.index_count]
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .zip(right_indices[..right.index_count].as_chunks::<3>().0)
-    {
-        assert_eq!(left, &[right[0], right[2], right[1]]);
-    }
+    // The mirror conjugation is orientation-preserving, so the winding is
+    // preserved by the composition itself rather than by an index swap.
+    assert_eq!(
+        left_indices[..left.index_count],
+        right_indices[..right.index_count]
+    );
 
     vm.using_kind = FirstPersonUseKind::ShieldBlock;
     vm.use_ticks = 25.0;

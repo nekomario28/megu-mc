@@ -559,7 +559,7 @@ class RuntimeDiffCorpus(Corpus):
         block_state = mappings.obf_class(BLOCK_STATE)
         level = mappings.obf_class(LEVEL)
         server_level = mappings.obf_class(SERVER_LEVEL)
-        random_source = mappings.obf_class(RANDOM_SOURCE)
+        mappings.obf_class(RANDOM_SOURCE)
         game_rules = mappings.obf_class(GAME_RULES)
         water_tags = mappings.obf_class(FLUID_TAGS)
         block_tags = mappings.obf_class(BLOCK_TAGS)
@@ -1245,7 +1245,7 @@ class RuntimeDiffCorpus(Corpus):
         # `ifnull` jumps to a bare `iconst_1 / ireturn`: no radius -> survive.
         by_offset = {ins.offset: k for k, ins in enumerate(condition)}
         null_survive = False
-        for k, ins in enumerate(condition):
+        for _k, ins in enumerate(condition):
             if ins.opcode != "ifnull" or not ins.operand.isdigit():
                 continue
             target = by_offset.get(int(ins.operand))

@@ -174,11 +174,11 @@ def self_test_rows():
     rows = [f"MATERIAL\t{i}\t{colour}" for i, colour in enumerate(material)]
     rows += [f"BRIGHTNESS\t{name}\t{slot}\t{modifier}" for name, slot, modifier in BRIGHTNESS_ROWS]
     for ident in range(62):
-        for name, slot, modifier in BRIGHTNESS_ROWS:
+        for _name, slot, modifier in BRIGHTNESS_ROWS:
             packed = ident << 2 | slot
             rows.append(f"PACKED\t{packed}\t{shade(material[ident], modifier)}")
     for ident in (62, 63):
-        for name, slot, modifier in BRIGHTNESS_ROWS:
+        for _name, slot, _modifier in BRIGHTNESS_ROWS:
             rows.append(f"PACKED\t{ident << 2 | slot}\t0")
     rows += ["WATER\t12", "STATE\t1\tBlock{minecraft:air}"]
     return "\n".join(rows)

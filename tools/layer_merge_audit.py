@@ -273,7 +273,7 @@ def audit(root):
 
     findings = []
     warnings = []
-    for key, (shape, line) in sorted(found.items()):
+    for key, (_shape, line) in sorted(found.items()):
         if key in SITES or key in EXTRAS:
             continue
         findings.append(dict(rule='layer_merge_undeclared', file=key[0],

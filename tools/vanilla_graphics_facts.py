@@ -1894,7 +1894,7 @@ def firework_shapes(bytecode, mappings):
         parsed[name] = entry
     tables = firework_coord_tables(bytecode, mappings, wanted_tables)
     shapes = []
-    for field, name, shape_id in enum_rows:
+    for _field, name, _shape_id in enum_rows:
         entry = dict(parsed[name])
         table = entry.pop("coords_table", None)
         if table is not None:

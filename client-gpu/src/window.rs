@@ -18481,7 +18481,7 @@ fn stage_live_held_map(
 
     if let (Some(map), Some(live)) = (ui.hud.held_map.clone(), live) {
         let vm = renderer.first_person_viewmodel().clone();
-        let transform = viewmodel_transform_chain_with(&vm, ArmModel::Wide, None).compose();
+        let transform = viewmodel_transform_chain_with(&vm, ArmModel::Wide, false, None).compose();
         let parent = hand_transform_mat4(&transform);
         let offhand_map = live
             .live_offhand_snapshot()
