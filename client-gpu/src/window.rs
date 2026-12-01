@@ -136,7 +136,10 @@ use crate::entity_appearance::{
     EntityAppearanceQuery, EntityEquipmentSlots, EntityOverlayKind, EquipmentItem,
     RuntimeEntityAppearanceAtlas,
 };
-use crate::entity_fx_pass::{EntityFxLitGeometry, EntityFxLitLane};
+use crate::entity_fx_pass::{
+    entity_overlay, overlay_hurt_red, overlay_mix, EntityFxLitGeometry, EntityFxLitLane,
+    OVERLAY_NO_OVERLAY,
+};
 use crate::held_item_model::HeldItemModelIndex;
 use crate::item_visuals_3d::{
     build_winit_window_icon, builtin_entity_mesh, discover_official_builtin_packs,
@@ -2213,6 +2216,20 @@ pub struct GpuApp {
     screenshot_pending: bool,
     screenshot_sequence: u64,
     container_screen: Option<ContainerScreenState>,
+    /// The accepted `megu:mod_menu_open_v1` (`DMO1`) descriptor whose runtime
+    /// container screen is up. A mod `MenuType` has no `minecraft:menu` registry
+    /// id, so the server opens it by sending its own slot/bar table once — this
+    /// is the owned schema the screen and its `DataSlot` bars are driven from.
+    dynamic_menu_open: Option<megu_ui::gui_bridge::DynamicMenuOpen>,
+    /// `(bar index, fill)` the last `DataSlot` route produced for
+    /// [`Self::dynamic_menu_open`] — the observable output of
+    /// [`megu_ui::gui_bridge::apply_dynamic_data_slot`], which is the same
+    /// `bar_fraction` the painter reads.
+    dynamic_menu_bar_fills: Vec<(usize, f32)>,
+    /// A runtime menu screen was just created and still needs the session's slot
+    /// content replayed into it (the server's `open_screen` state id may already
+    /// match, so the pointer-identity/state-id gates would skip the fill).
+    dynamic_menu_needs_content: bool,
     container_suspended_for_recipe: bool,
     creative_inventory: Option<megu_ui::creative_screen::CreativeInventoryState>,
     creative_carried: Option<megu_ui::creative_screen::CreativeItem>,
@@ -2919,10 +2936,12 @@ struct LiveEntityRenderCache {
     /// every frame would re-upload the 128×128 composed texture.
     map_snapshots: std::collections::HashMap<i32, Arc<megu_ui::state::HudMap>>,
     /// Per-refresh facts for the `entity_translucent` slime shell lane:
-    /// `(eid, origin, tint, packed light, atlas window)` for every staged
-    /// entity whose rig emitted `TRANSLUCENT_SHELL_TINT_INDEX` quads. The
-    /// per-frame lit pass re-reads the shell mesh from `entity_meshes`.
-    translucent_shell_refs: Vec<(i32, [f32; 3], [f32; 3], u32, [f32; 4])>,
+    /// `(eid, origin, tint, packed light, atlas window, overlay)` for every
+    /// staged entity whose rig emitted `TRANSLUCENT_SHELL_TINT_INDEX` quads.
+    /// The per-frame lit pass re-reads the shell mesh from `entity_meshes` and
+    /// stamps the entity's own `OverlayTexture` colour, because Vanilla forwards
+    /// one `getOverlayCoords` word to every layer of one entity (`gpa` included).
+    translucent_shell_refs: Vec<(i32, [f32; 3], [f32; 3], u32, [f32; 4], [f32; 4])>,
 }
 
 impl Default for LiveEntityRenderCache {
@@ -3458,6 +3477,9 @@ impl GpuApp {
             screenshot_pending: false,
             screenshot_sequence: 0,
             container_screen: None,
+            dynamic_menu_open: None,
+            dynamic_menu_bar_fills: Vec::new(),
+            dynamic_menu_needs_content: false,
             container_suspended_for_recipe: false,
             creative_inventory: None,
             creative_carried: None,
@@ -5024,7 +5046,7 @@ impl GpuApp {
         }
         // Do not render the model around its own first-person camera.
         if let Some(camera_id) = live.world.camera_entity_id {
-            entity_refs.retain(|(eid, _, _, _)| *eid != camera_id);
+            entity_refs.retain(|(eid, ..)| *eid != camera_id);
         }
         // Grounded contact shadows ride the same lit entity/BER list — each
         // quad samples world light at its centroid through the same
@@ -5037,7 +5059,7 @@ impl GpuApp {
         cache.translucent_shell_refs.clear();
         cache
             .staged_entity_ids
-            .extend(entity_refs.iter().map(|(eid, _, _, _)| *eid));
+            .extend(entity_refs.iter().map(|(eid, ..)| *eid));
         stage_contact_shadow_quads(
             live,
             visual,
@@ -5129,8 +5151,15 @@ impl GpuApp {
         // `SlimeOuterLayer` (`gpa`) facts for the `entity_translucent` lit
         // lane — collected beside the loop because `cached`/`layers` hold
         // immutable borrows of `cache` for its whole body.
-        let mut translucent_shell_refs: Vec<(i32, [f32; 3], [f32; 3], u32, [f32; 4])> = Vec::new();
-        for (eid, origin, tint, light) in entity_refs {
+        let mut translucent_shell_refs: Vec<(
+            i32,
+            [f32; 3],
+            [f32; 3],
+            u32,
+            [f32; 4],
+            [f32; 4],
+        )> = Vec::new();
+        for (eid, origin, tint, light, overlay) in entity_refs {
             if let Some(cached) = cache.entity_meshes.get(&eid) {
                 let mesh = &cached.mesh;
                 let layers = cache.entity_visuals.get(&eid).map(|(_, layers)| layers);
@@ -5184,12 +5213,21 @@ impl GpuApp {
                     // facts the lit stream forwards to the inner model.
                     if !cached.translucent_shell.quads.is_empty() {
                         if let Some(uv) = base_uv {
+                            // The gel layer keeps the entity's own
+                            // `ColorModulator` (its dye tint, white otherwise):
+                            // the hurt overlay rides the vertex attribute on
+                            // this lane, so the shell must not also carry the
+                            // opaque lane's albedo projection.
+                            let shell_tint = layers
+                                .base_tint
+                                .unwrap_or(NEUTRAL_ENTITY_TINT);
                             translucent_shell_refs.push((
                                 eid,
                                 origin,
-                                tint,
+                                shell_tint,
                                 pack_vanilla_particle_light(light.0, light.1),
                                 uv,
+                                overlay,
                             ));
                         }
                     }
@@ -6681,6 +6719,7 @@ impl GpuApp {
         self.singleplayer_server = None;
         self.active_singleplayer_world = None;
         self.container_screen = None;
+        self.close_runtime_menu();
         self.own_inventory_open = false;
         self.spectator_view = None;
         self.credits_screen = None;
@@ -8633,6 +8672,7 @@ impl GpuApp {
             }));
         }
         self.container_screen = Some(screen);
+        self.close_runtime_menu();
         self.own_inventory_open = true;
         self.set_cursor_grab(false);
     }
@@ -8712,6 +8752,7 @@ impl GpuApp {
         self.creative_inventory = Some(state);
         self.own_inventory_open = false;
         self.container_screen = None;
+        self.close_runtime_menu();
         self.clear_gameplay_controls();
         self.set_cursor_grab(false);
     }
@@ -8986,6 +9027,7 @@ impl GpuApp {
     fn close_own_inventory(&mut self) {
         self.own_inventory_open = false;
         self.container_screen = None;
+        self.close_runtime_menu();
         if let Some(live) = &mut self.live {
             live.container_close(0);
         }
@@ -9334,12 +9376,141 @@ impl GpuApp {
         }
     }
 
+    /// Open the runtime (modded) container screen described by an incoming
+    /// `megu:mod_menu_open_v1` (`DMO1`) frame.
+    ///
+    /// Vanilla owner: `ClientboundOpenScreenPacket` selects a
+    /// `BuiltInRegistries.MENU` row; a mod `MenuType` has no such id on this
+    /// client, so the server sends the menu's own descriptor once. Megu owner:
+    /// this handler, which decodes it with
+    /// [`megu_ui::gui_bridge::decode_dynamic_menu_open`], builds the screen
+    /// with [`ContainerScreenState::from_dynamic_schema`] (through
+    /// [`megu_ui::gui_bridge::DynamicMenuOpen::to_screen`], the wrapper that
+    /// owns the schema projection), and reports a declared panel texture the
+    /// GUI sprite atlas does not carry instead of silently substituting
+    /// vector chrome.
+    ///
+    /// A malformed frame is refused whole (the decoder is fail-closed) and
+    /// reported on the status line: it never half-opens a screen.
+    fn apply_mod_menu_frames(&mut self) {
+        let frames = match self.live.as_mut() {
+            Some(live) => live.drain_mod_menu_frames(),
+            None => return,
+        };
+        for payload in frames {
+            let open = match megu_ui::gui_bridge::decode_dynamic_menu_open(&payload) {
+                Ok(open) => open,
+                Err(err) => {
+                    self.status_line(format!("Mod menu open rejected: {err:?}"));
+                    continue;
+                }
+            };
+            let menu_id = open.menu_id.clone();
+            let window_id = open.window_id;
+            // A server-opened window always replaces the local inventory
+            // surface, exactly like `open_screen`.
+            self.own_inventory_open = false;
+            self.set_cursor_grab(false);
+            let screen = open.to_screen();
+            if let Some(unresolved) = screen.unresolved_panel_texture(&self.gui_sprite_atlas) {
+                self.status_line(format!(
+                    "Mod menu {menu_id}: panel texture {unresolved:?} is not in the GUI sprite atlas"
+                ));
+            }
+            self.container_screen = Some(screen);
+            self.dynamic_menu_bar_fills.clear();
+            self.dynamic_menu_needs_content = true;
+            self.dynamic_menu_open = Some(open);
+            eprintln!(
+                "megu-client-gpu: runtime menu {menu_id} opened (window {window_id})"
+            );
+        }
+    }
+
+    /// Retire the runtime (modded) menu descriptor together with its screen.
+    ///
+    /// The descriptor owns the bars of exactly one open window, so every path
+    /// that closes or replaces that screen must drop it too — otherwise a stale
+    /// `DataSlot` table could drive a later vanilla screen on the same id.
+    fn close_runtime_menu(&mut self) {
+        self.dynamic_menu_open = None;
+        self.dynamic_menu_bar_fills.clear();
+        self.dynamic_menu_needs_content = false;
+    }
+
+    /// Mirror the open runtime menu's `DataSlot` values into its bars.
+    ///
+    /// `properties` is the session's `container_set_data` mirror for this
+    /// window (`LiveSession::container_properties`, which survives an open
+    /// packet that arrived *after* the values). Each pair is routed through
+    /// [`megu_ui::gui_bridge::apply_dynamic_data_slot`] — the one authoritative
+    /// `DataSlot → bar fill` mapping, computed by the same
+    /// `ContainerScreenState::bar_fraction` the painter reads — and the fills it
+    /// returns are kept for diagnostics/tests.
+    fn sync_dynamic_menu_properties(&mut self, properties: &[(i16, i16)]) {
+        // Take/put-back instead of cloning: the descriptor holds the menu's whole
+        // slot and bar table, and this runs every frame.
+        let Some(open) = self.dynamic_menu_open.take() else {
+            return;
+        };
+        let Some(screen) = self.container_screen.as_mut() else {
+            self.dynamic_menu_open = Some(open);
+            return;
+        };
+        // Only the *runtime* screen on this window owns these bars: a vanilla
+        // screen that reused the window id keeps its own `PropertyBarDef` table.
+        if !screen.matches_dynamic_open(&open.menu_id, open.window_id) {
+            self.dynamic_menu_open = Some(open);
+            return;
+        }
+        let mut fills = Vec::new();
+        for (property, value) in properties {
+            fills.extend(megu_ui::gui_bridge::apply_dynamic_data_slot(
+                screen, &open, *property, *value,
+            ));
+        }
+        self.dynamic_menu_bar_fills = fills;
+        self.dynamic_menu_open = Some(open);
+    }
+
+    /// Keep an open runtime menu screen alive when the session has no
+    /// `open_screen` for it (a modded server may open the menu with only the
+    /// `DMO1` descriptor). Returns `true` when the frame's screen is a runtime
+    /// menu and was handled here.
+    fn sync_dynamic_menu_screen(&mut self) -> bool {
+        let Some(open) = self.dynamic_menu_open.take() else {
+            return false;
+        };
+        if !self.container_screen.as_ref().is_some_and(|screen| {
+            screen.matches_dynamic_open(&open.menu_id, open.window_id)
+        }) {
+            // The screen was closed by another path; drop the descriptor with
+            // it so a stale bar table cannot drive a later vanilla screen.
+            self.dynamic_menu_bar_fills.clear();
+            return false;
+        }
+        self.dynamic_menu_open = Some(open);
+        let window = i32::from(open.window_id);
+        let properties: Vec<(i16, i16)> = self.live.as_ref().map_or_else(Vec::new, |live| {
+            live.container_properties
+                .iter()
+                .filter(|((id, _), _)| *id == window)
+                .map(|((_, property), value)| (*property, *value))
+                .collect()
+        });
+        self.sync_dynamic_menu_properties(&properties);
+        true
+    }
+
     /// Mirror the live session's server-driven `open_screen` into a
     /// `ContainerScreenState`: the schema comes from `menu_schema` (all 25
     /// vanilla `0x33` menus), slots/carried refresh when `state_id` bumps,
     /// and the pointer is released while a screen is up (vanilla mouse
     /// behavior).
     fn sync_container_screen(&mut self) {
+        // Runtime menus arrive on their own channel, before the `open_screen`
+        // mirror below runs.
+        self.apply_mod_menu_frames();
         self.resync_container_after_dropped_clicks();
         // `F3 + H` advanced tooltips decorate the slot stacks below; the
         // client-ui tooltip renders lore, so the debug suffix rides there.
@@ -9400,8 +9571,23 @@ impl GpuApp {
                 // widen after the open packet. Rebuild the surface when that
                 // happens: the `opened_now` path below re-creates every slot
                 // from the live mirror.
+                //
+                // The identity test is `matches_open` (same `minecraft:menu`
+                // row) or, for a runtime menu, `matches_dynamic_open` (same
+                // `MenuType` id) — a dynamic screen borrows the shared
+                // `DYNAMIC_MENU_SHELL` static, so a pointer comparison would
+                // drop it every frame (`lane-mg-w4` §11).
+                let dynamic_menu_id = self
+                    .dynamic_menu_open
+                    .as_ref()
+                    .filter(|open| open.window_id == window_id)
+                    .map(|open| open.menu_id.clone());
                 if self.container_screen.as_ref().is_some_and(|screen| {
-                    screen.window_id == window_id && !std::ptr::eq(screen.schema(), schema)
+                    screen.window_id == window_id
+                        && !screen.matches_open(schema, window_id)
+                        && !dynamic_menu_id
+                            .as_deref()
+                            .is_some_and(|menu_id| screen.matches_dynamic_open(menu_id, window_id))
                 }) {
                     self.container_screen = None;
                 }
@@ -9443,6 +9629,15 @@ impl GpuApp {
                     ));
                     self.set_cursor_grab(false);
                 }
+                // A runtime menu's bars are filled from the session's
+                // `DataSlot` mirror through the shared mapping owner
+                // (`apply_dynamic_data_slot`). Routed before the screen borrow
+                // below, because the mapping needs `&mut self`.
+                let dynamic_properties: Vec<(i16, i16)> = properties
+                    .iter()
+                    .map(|(property, value)| (*property, *value))
+                    .collect();
+                self.sync_dynamic_menu_properties(&dynamic_properties);
                 let runtime_assets = self.vanilla_runtime_assets.as_ref();
                 let Some(screen) = self.container_screen.as_mut() else {
                     return;
@@ -9450,7 +9645,11 @@ impl GpuApp {
                 if let Some(name) = rename_initial {
                     screen.rename_text = name.chars().take(50).collect();
                 }
-                screen.title.clone_from(&localized_title);
+                // A runtime menu's title came with its own descriptor; an
+                // `open_screen` for the same window must not rename it.
+                if screen.menu_resource_id().is_none() {
+                    screen.title.clone_from(&localized_title);
+                }
                 // `container_set_data` updates (furnace burn/cook bars,
                 // brewing progress, enchant hints) carry no `state_id` —
                 // mirror the whole property map every frame so a mid-open
@@ -9462,6 +9661,7 @@ impl GpuApp {
                 self.merchant_offer_signature =
                     merchant_signature.map(|signature| (window_id, signature));
                 if opened_now
+                    || std::mem::take(&mut self.dynamic_menu_needs_content)
                     || screen.state_id != state_id
                     || self.container_tooltip_advanced != advanced_tooltips
                 {
@@ -9508,7 +9708,11 @@ impl GpuApp {
             }
             None => {
                 self.merchant_offer_signature = None;
-                if self.own_inventory_open {
+                if self.sync_dynamic_menu_screen() {
+                    // A runtime menu opened by its `DMO1` descriptor alone: the
+                    // session has no `open_screen` for this window, so the
+                    // descriptor owns the screen until something else closes it.
+                } else if self.own_inventory_open {
                     // Window-0 sync without an `open_screen`: refresh the
                     // local inventory's slots when `state_id` bumps.
                     let runtime_assets = self.vanilla_runtime_assets.as_ref();
@@ -10844,6 +11048,7 @@ impl GpuApp {
                     self.ui.show_death(state);
                     self.paused = false;
                     self.container_screen = None;
+                    self.close_runtime_menu();
                     self.chat_bar = None;
                     self.ui.sign_editor = None;
                     self.advancements_open = false;
@@ -10892,6 +11097,7 @@ impl GpuApp {
         self.live = None;
         self.singleplayer_server = None;
         self.container_screen = None;
+        self.close_runtime_menu();
         self.own_inventory_open = false;
         self.chat_bar = None;
         self.ui.sign_editor = None;
@@ -11979,28 +12185,10 @@ impl GpuApp {
                 &mut self.entity_fx_lit_scratch,
                 self.entity_appearance.as_ref(),
             );
-            // `SlimeOuterLayer` (`gpa`): the translucent shell mesh was
-            // split from the rig at the 20 Hz refresh; it re-stages every
-            // frame with the beams so one `EntityFxLitGeometry` feeds the
-            // pass.
-            for (eid, origin, tint, packed_light, uv) in
-                &self.entity_render_cache.translucent_shell_refs
-            {
-                if let Some(cached) = self.entity_render_cache.entity_meshes.get(eid) {
-                    if cached.translucent_shell.quads.is_empty() {
-                        continue;
-                    }
-                    self.entity_fx_lit_scratch.build_mesh(
-                        EntityFxLitLane::Translucent,
-                        &cached.translucent_shell,
-                        *origin,
-                        *tint,
-                        &|index, base| crate::renderer::entity_quad_tint(index, base),
-                        *uv,
-                        *packed_light,
-                    );
-                }
-            }
+            stage_cached_translucent_shells(
+                &self.entity_render_cache,
+                &mut self.entity_fx_lit_scratch,
+            );
             active.renderer.stage_entity_fx_lightning(
                 &self.entity_render_cache.entity_fx_quads,
                 camera.position,
@@ -12244,7 +12432,11 @@ impl GpuApp {
         }
         if let Some(creative) = &self.creative_inventory {
             if let Some(space) = space {
-                creative.render_device(space, &mut self.ui_overlay_list);
+                creative.render_device_with_atlas(
+                    space,
+                    Some(&self.gui_sprite_atlas),
+                    &mut self.ui_overlay_list,
+                );
             }
         }
         if let Some(credits) = &self.credits_screen {
@@ -13899,13 +14091,6 @@ fn overlay_hotbar_stack_metadata(
     }
 }
 
-/// Vanilla `Gui.renderItemHotbar` (`fhy.m`, offsets 307–344) insets the offhand
-/// item by 3 px inside the left-hand 29×24 frame and by 10 px inside the
-/// mirrored right-hand frame, whose border column moves to the frame's left
-/// edge.
-const OFFHAND_ITEM_INSET_LEFT: i32 = 3;
-const OFFHAND_ITEM_INSET_RIGHT: i32 = 10;
-
 /// Composite the component-preserving stack metadata the legacy hotbar
 /// strings cannot represent. The decoration origin is
 /// [`megu_ui::layout::HotbarLayout`]'s item rect — the same geometry the
@@ -13943,14 +14128,12 @@ fn apply_live_hotbar_metadata(
         // `fhy.m` offsets 16–23: `humanoidarm = player.getMainArm()
         // .getOpposite()`, so a right-handed player's offhand frame docks on
         // the hotbar's left edge and a left-handed player's on its right edge.
-        let (frame, inset) = if main_hand_right {
-            (layout.offhand_rect(), OFFHAND_ITEM_INSET_LEFT)
-        } else {
-            (layout.offhand_rect_right(), OFFHAND_ITEM_INSET_RIGHT)
-        };
-        // Both offhand branches draw the item on the shared `h - 19` item row.
-        let unit = layout.item_rect(0);
-        let item = UiRect::new(frame.x + inset, unit.y, unit.w, unit.h);
+        // The frame side, the per-side inset (`3` px vs the mirrored `10` px)
+        // and the shared `h - 19` item row are one owner —
+        // [`megu_ui::layout::HotbarLayout::offhand_item_rect`], the same rect
+        // `client-ui` paints the offhand frame, fallback label and cooldown
+        // wipe from — so the decoration and the chrome cannot disagree.
+        let item = layout.offhand_item_rect(main_hand_right);
         overlay_hotbar_stack_metadata(to_physical(item), stack, scale, out);
     }
     for (index, stack) in hotbar.iter().enumerate() {
@@ -16824,32 +17007,56 @@ fn extended_entity_pose_key(mut key: u64, pose: &EntityRigPose) -> u64 {
 /// rig's type id.
 const NEUTRAL_ENTITY_TINT: [f32; 3] = [1.0, 1.0, 1.0];
 
-/// Vanilla `LivingEntityRenderer.getOverlayCoords`'s constant hurt row folded
-/// into the albedo multiplier. The overlay-texture lane
-/// (`OverlayTexture` + `rendertype_entity_solid.fsh`
-/// `mix(overlay.rgb, color.rgb, overlay.a)`) replaces this multiply; until it
-/// lands the hurt feedback must stay visible, so it rides the tint slot.
-const HURT_ENTITY_TINT: [f32; 3] = [1.0, 0.45, 0.45];
+/// `Creeper.getWhiteOverlayProgress` / `PrimedTnt.getWhiteOverlayProgress` for
+/// an entity that is not swelling. The session carries no fuse clock yet, so
+/// every live entity stages the `u = 0` texel of the `OverlayTexture` sheet;
+/// the hurt row has no `u` ramp at all (`gqc.<init>` fills rows `v < 8` with a
+/// constant red), so this value cannot mask a hurt flash.
+const ENTITY_WHITE_OVERLAY_NONE: f32 = 0.0;
 
-fn live_entity_tint(tracked: Option<&TrackedEntity>) -> [f32; 3] {
-    if tracked.is_some_and(|t| t.hurt_ticks > 0) {
-        HURT_ENTITY_TINT
-    } else {
-        NEUTRAL_ENTITY_TINT
-    }
+/// Vanilla `OverlayTexture` colour for one live entity —
+/// `EntityRenderer.getOverlayCoords(entity, whiteOverlayProgress)` resolved
+/// through the sheet by [`crate::entity_fx_pass::entity_overlay`].
+///
+/// Vanilla owner: `LivingEntityRenderer.getOverlayCoords` (`hurtTime > 0 ||
+/// deathTime > 0` selects `OverlayTexture.v(true)`, the constant red row) and
+/// `OverlayTexture` itself. Megu owner: this function is the single seam that
+/// turns the interpolated `hurtTime` sample into the overlay colour, so the
+/// staged geometry carries the vanilla `mix` input instead of a hand-written
+/// hurt colour. `white_overlay_progress` is the creeper/TNT swell progress.
+///
+/// The overlay is a *lerp*: `rendertype_entity_solid.fsh` does
+/// `color.rgb = mix(overlayColor.rgb, color.rgb, overlayColor.a)`, which is what
+/// makes a dark mob flash red. Unhurt entities get
+/// [`OVERLAY_NO_OVERLAY`], the `mix` identity.
+fn live_entity_overlay(hurt_ticks: f32, white_overlay_progress: f32) -> [f32; 4] {
+    // The interpolated sample decays toward zero after the last hurt packet, so
+    // the same `> 0.5` release threshold `pose.base.hurt_flash` uses decides
+    // when the overlay goes away; vanilla has no intensity ramp inside the
+    // window.
+    entity_overlay(u8::from(hurt_ticks > 0.5), white_overlay_progress)
 }
 
-fn live_entity_tint_interpolated(hurt_ticks: f32) -> [f32; 3] {
-    // Vanilla `LivingEntityRenderer.getOverlayCoords`: `hurtTime > 0 ||
-    // deathTime > 0` selects the constant red hurt overlay for the whole
-    // window — there is no intensity ramp. The interpolated sample decays
-    // toward zero after the last hurt packet, so the same `> 0.5` threshold
-    // `pose.base.hurt_flash` uses decides when the overlay releases.
-    if hurt_ticks > 0.5 {
-        HURT_ENTITY_TINT
-    } else {
-        NEUTRAL_ENTITY_TINT
-    }
+/// The albedo tint the opaque entity/BER lane can express for `overlay`.
+///
+/// Vanilla composites the overlay *in the fragment* (`mix(overlay, color, a)`),
+/// but that lane's vertex record has no overlay attribute: `renderer.rs`
+/// (`LitTerrainVertex` + `build_entity_ber_geometry_mapped_into`) packs a single
+/// albedo colour, and its shader only multiplies it. This projection is
+/// therefore the closest that lane can come. For a white texture it is exactly
+/// vanilla (`mix([1, 0, 0], [1, 1, 1], 0.698) == [1.0, 0.698, 0.698]`); it only
+/// loses the overlay's *additive* red, so a dark mob stays dark where vanilla
+/// makes it flash.
+///
+/// **Debt, and the named owner:** teaching
+/// `renderer.rs`'s entity vertex + `composite` shader the `OverlayTexture`
+/// attribute (or moving the model onto `EntityFxLitGeometry`, whose
+/// `build_mesh_with_overlay` already implements the vanilla `mix`) retires this
+/// function. Until then the overlay itself still reaches every lane this file
+/// owns (`EntityFxLitVertex::overlay` via [`live_entity_overlay`]), and an
+/// unhurt entity keeps [`OVERLAY_NO_OVERLAY`], which projects to exactly white.
+fn overlay_tint_projection(overlay: [f32; 4]) -> [f32; 3] {
+    overlay_mix(overlay, NEUTRAL_ENTITY_TINT)
 }
 
 /// Deterministic vibrant colour for the fox's held mouth item. This is a
@@ -16862,14 +17069,18 @@ fn mouth_item_rgb(item_id: i32) -> [u8; 3] {
     hsv_to_rgb_f32(hue, 0.85, 0.95).map(|c| (c * 255.0).round() as u8)
 }
 
-/// One staged entity draw ref: entity id, world origin, tint, and the single
+/// One staged entity draw ref: entity id, world origin, albedo tint, the single
 /// packed `(block_light, sky_light)` Vanilla samples per entity — the value
-/// [`entity_packed_light`] resolves once and every layer of the entity shares.
-type LiveEntityRef = (i32, [f32; 3], [f32; 3], (u8, u8));
+/// [`entity_packed_light`] resolves once and every layer of the entity shares —
+/// and the entity's vanilla `OverlayTexture` colour.
+///
+/// The overlay is `[1.0, 1.0, 1.0, 1.0]` ([`OVERLAY_NO_OVERLAY`], the `mix`
+/// identity) unless `hurtTime > 0`; see [`live_entity_overlay`].
+type LiveEntityRef = (i32, [f32; 3], [f32; 3], (u8, u8), [f32; 4]);
 
 /// One live entity staged into the entity/BER draw set: the rig mesh
 /// rebuilds only when the pose fingerprint changes, then
-/// `(eid, world origin, tint)` joins the draw refs.
+/// `(eid, world origin, tint, packed light, overlay)` joins the draw refs.
 ///
 /// The glint is **not** folded into the entity tint: vanilla draws it over the
 /// item quads (`ItemRenderer` foil buffer) or the armor mesh
@@ -17028,7 +17239,13 @@ fn stage_live_entity(
             },
         );
     }
-    let tint = live_entity_tint_interpolated(sample.hurt_ticks);
+    // `EntityRenderer.getOverlayCoords` — the vanilla `OverlayTexture` colour
+    // this entity's vertices carry. Unhurt entities get `NO_OVERLAY`, so the
+    // vanilla `mix` is the identity and no albedo is touched.
+    let overlay = live_entity_overlay(sample.hurt_ticks, ENTITY_WHITE_OVERLAY_NONE);
+    // The opaque entity/BER lane can only express the overlay as an albedo
+    // multiply (see [`overlay_tint_projection`]: debt owned by `renderer.rs`).
+    let tint = overlay_tint_projection(overlay);
     let origin = [
         sample.position[0] as f32,
         sample.position[1] as f32,
@@ -17069,10 +17286,44 @@ fn stage_live_entity(
                     ],
                     tint,
                     light,
+                    overlay,
                 ));
             }
         }
-        None => entity_refs.push((eid, origin, tint, light)),
+        None => entity_refs.push((eid, origin, tint, light, overlay)),
+    }
+}
+
+/// Re-stage the `entity_translucent` shells (`SlimeOuterLayer`, `gpa`) into
+/// the lit fx geometry the pass consumes this frame.
+///
+/// The shell mesh was split from the rig at the 20 Hz refresh; it re-stages
+/// every frame with the beams so one [`EntityFxLitGeometry`] feeds the pass.
+/// Vanilla forwards one `getOverlayCoords` word to *every* layer of one entity,
+/// the outer gel layer included, so the shell rides
+/// [`EntityFxLitGeometry::build_mesh_with_overlay`] with the entity's own
+/// `OverlayTexture` colour — a hurt slime's gel flashes with its body instead
+/// of staying at `NO_OVERLAY`.
+fn stage_cached_translucent_shells(
+    cache: &LiveEntityRenderCache,
+    lit: &mut EntityFxLitGeometry,
+) {
+    for (eid, origin, tint, packed_light, uv, overlay) in &cache.translucent_shell_refs {
+        if let Some(cached) = cache.entity_meshes.get(eid) {
+            if cached.translucent_shell.quads.is_empty() {
+                continue;
+            }
+            lit.build_mesh_with_overlay(
+                EntityFxLitLane::Translucent,
+                &cached.translucent_shell,
+                *origin,
+                *tint,
+                &|index, base| crate::renderer::entity_quad_tint(index, base),
+                *uv,
+                *packed_light,
+                *overlay,
+            );
+        }
     }
 }
 
@@ -18879,17 +19130,21 @@ mod tests {
         assert!((next.hurt_ticks - 5.0).abs() < 1.0e-5);
         assert!((next.limb_swing - 8.0f32.rem_euclid(std::f32::consts::TAU)).abs() < 1.0e-5);
         assert!((next.limb_swing_amount - 0.5).abs() < 1.0e-5);
-        // Vanilla `getOverlayCoords` is a constant red overlay for the whole
-        // `hurtTime > 0` window — no 10-tick ramp — so every positive sample
-        // reports the same tint and only the release returns to neutral.
+        // Vanilla `getOverlayCoords` is the constant red `OverlayTexture` row
+        // for the whole `hurtTime > 0` window — no 10-tick ramp — so every
+        // positive sample resolves the same overlay and only the release
+        // returns to `NO_OVERLAY`.
+        let hurt = live_entity_overlay(next.hurt_ticks, ENTITY_WHITE_OVERLAY_NONE);
         assert_eq!(
-            live_entity_tint_interpolated(next.hurt_ticks),
-            HURT_ENTITY_TINT
+            hurt,
+            entity_overlay(10, ENTITY_WHITE_OVERLAY_NONE),
+            "the interpolated sample resolves the same sheet texel as a fresh hit"
         );
-        assert_eq!(live_entity_tint_interpolated(10.0), HURT_ENTITY_TINT);
-        assert_eq!(live_entity_tint_interpolated(0.6), HURT_ENTITY_TINT);
-        assert_eq!(live_entity_tint_interpolated(0.0), live_entity_tint(None));
-        assert_eq!(live_entity_tint_interpolated(0.4), live_entity_tint(None));
+        assert_eq!(live_entity_overlay(10.0, 0.0), hurt);
+        assert_eq!(live_entity_overlay(0.6, 0.0), hurt);
+        assert_eq!(live_entity_overlay(0.0, 0.0), OVERLAY_NO_OVERLAY);
+        assert_eq!(live_entity_overlay(0.4, 0.0), OVERLAY_NO_OVERLAY);
+        assert_eq!(overlay_hurt_red(), hurt);
     }
 
     /// Vanilla multiplies an undyed entity's texture by white: the
@@ -18903,9 +19158,16 @@ mod tests {
         // A plain zombie (type id 124) is neither dyed nor hurt.
         window_test_add_entity(&mut live, 60, 124, [0.0, 64.0, 0.0]);
         let tracked = live.world.entities.get(&60);
-        assert_eq!(live_entity_tint(tracked), [1.0, 1.0, 1.0]);
-        assert_eq!(live_entity_tint(None), [1.0, 1.0, 1.0]);
-        assert_eq!(live_entity_tint_interpolated(0.0), [1.0, 1.0, 1.0]);
+        let overlay = live_entity_overlay(
+            tracked.map_or(0.0, |entity| f32::from(entity.hurt_ticks)),
+            ENTITY_WHITE_OVERLAY_NONE,
+        );
+        assert_eq!(overlay, OVERLAY_NO_OVERLAY);
+        assert_eq!(overlay_tint_projection(overlay), [1.0, 1.0, 1.0]);
+        assert_eq!(
+            NEUTRAL_ENTITY_TINT,
+            overlay_tint_projection(OVERLAY_NO_OVERLAY)
+        );
         // Negative control: the retired palette walked the golden ratio over
         // the type id at s=0.5/v=0.85, which is never white. The zombie's own
         // type id (124) is in the set, so restoring the hue walk on the
@@ -18915,11 +19177,106 @@ mod tests {
             let invented = hsv_to_rgb_f32(hue, 0.5, 0.85);
             assert_ne!(invented, NEUTRAL_ENTITY_TINT);
             assert_ne!(
-                live_entity_tint(tracked),
+                overlay_tint_projection(overlay),
                 invented,
                 "entity type {entity_type_id} must not carry the golden-ratio hue"
             );
         }
+    }
+
+    /// Task-1 regression: a hurt entity stages the vanilla `OverlayTexture`
+    /// hurt texel `(1.0, 0.0, 0.0, 0.698)` (`0xB20000FF`), and the base albedo
+    /// is *not* rewritten to a red multiply — the `entity_translucent` shell
+    /// vertex carries the sheet colour in its overlay attribute while its
+    /// vertex colour stays the entity's white `ColorModulator`. An unhurt
+    /// entity keeps `NO_OVERLAY`, the `mix` identity.
+    #[test]
+    fn hurt_entity_stages_the_vanilla_overlay_not_a_red_albedo() {
+        let mut live = LiveSession::offline_with_null_audio();
+        // `minecraft:slime` (type id 93) — the live rig that emits
+        // `SlimeOuterLayer` quads.
+        window_test_add_entity(&mut live, 70, 93, [0.0, 64.0, 0.0]);
+        {
+            let tracked = live.world.entities.get_mut(&70).expect("slime tracked");
+            tracked.hurt_ticks = 10;
+        }
+        let spec = *live.entity_rig(70).expect("slime rig");
+        assert!(spec.translucent_shell, "the slime owns the gel layer");
+        let mut cache = LiveEntityRenderCache::default();
+        let mut refs = Vec::new();
+        stage_live_entity(
+            &live,
+            &mut cache,
+            &mut refs,
+            None,
+            None,
+            70,
+            spec,
+            [0.0, 64.0, 0.0],
+            live.world.entities.get(&70),
+            0.05,
+        );
+        let (_, origin, tint, light, overlay) = *refs.first().expect("the slime stages");
+        // The sheet's red hurt row: `[1.0, 0.0, 0.0, 178/255]`, not the retired
+        // `[1.0, 0.45, 0.45]` albedo multiply.
+        assert_eq!([overlay[0], overlay[1], overlay[2]], [1.0, 0.0, 0.0]);
+        assert!(
+            (overlay[3] - 178.0 / 255.0).abs() < 1.0e-6,
+            "alpha is the sheet's 0xB2 byte: {}",
+            overlay[3]
+        );
+        assert_eq!(overlay, overlay_hurt_red());
+        // The opaque lane's tint is the overlay *projection*, never a
+        // hand-written red: unhurt would be exactly white.
+        assert_eq!(tint, overlay_tint_projection(overlay));
+        assert_eq!(overlay_tint_projection(OVERLAY_NO_OVERLAY), [1.0; 3]);
+
+        // Production shell staging: every `entity_translucent` vertex of the
+        // hurt slime carries the same overlay and keeps white in `color`.
+        let shell_quads = cache
+            .entity_meshes
+            .get(&70)
+            .expect("slime rig cached")
+            .translucent_shell
+            .quads
+            .len();
+        assert!(shell_quads > 0, "the gel layer has quads");
+        cache.translucent_shell_refs = vec![(
+            70,
+            origin,
+            NEUTRAL_ENTITY_TINT,
+            pack_vanilla_particle_light(light.0, light.1),
+            [0.0, 0.0, 1.0, 1.0],
+            overlay,
+        )];
+        let mut lit = EntityFxLitGeometry::default();
+        stage_cached_translucent_shells(&cache, &mut lit);
+        assert_eq!(lit.quad_counts(), (0, shell_quads));
+        assert!(
+            lit.translucent_vertices
+                .iter()
+                .all(|vertex| vertex.overlay == overlay),
+            "every shell vertex carries the vanilla overlay texel"
+        );
+        assert!(
+            lit.translucent_vertices
+                .iter()
+                .all(|vertex| vertex.color == [1.0, 1.0, 1.0, 1.0]),
+            "the hurt feedback must not ride the base albedo"
+        );
+
+        // Unhurt control: the same staging path stamps `NO_OVERLAY`, so the
+        // shader's `mix` is the identity and the gel renders unchanged.
+        cache.translucent_shell_refs[0].5 = OVERLAY_NO_OVERLAY;
+        let mut plain = EntityFxLitGeometry::default();
+        stage_cached_translucent_shells(&cache, &mut plain);
+        assert_eq!(plain.quad_counts(), (0, shell_quads));
+        assert!(
+            plain
+                .translucent_vertices
+                .iter()
+                .all(|vertex| vertex.overlay == OVERLAY_NO_OVERLAY)
+        );
     }
 
     /// The generated world-facts artifact the wave pipeline drops into
@@ -20104,14 +20461,33 @@ mod tests {
         let scale = 2u32;
         let s = scale as i32;
         let layout = HotbarLayout::new((1440 + s - 1) / s, (720 + s - 1) / s);
-        let unit = layout.item_rect(0);
-        let cases = [
-            (true, layout.offhand_rect(), OFFHAND_ITEM_INSET_LEFT),
-            (false, layout.offhand_rect_right(), OFFHAND_ITEM_INSET_RIGHT),
-        ];
-        for (main_hand_right, frame, inset) in cases {
-            let item =
-                logical_rect_to_physical(UiRect::new(frame.x + inset, unit.y, unit.w, unit.h), s);
+        // `client-ui`'s `offhand_item_rect` is the single owner of the side,
+        // the per-side inset and the `h - 19` item row; the decoration must
+        // land exactly there for both hands.
+        let cases = [true, false]
+            .map(|main_hand_right| (main_hand_right, layout.offhand_item_rect(main_hand_right)));
+        for (main_hand_right, logical_item) in cases {
+            let item = logical_rect_to_physical(logical_item, s);
+            assert_eq!(
+                logical_item.y,
+                layout.item_rect(0).y,
+                "both offhand branches draw on the shared item row"
+            );
+            let frame = if main_hand_right {
+                layout.offhand_rect()
+            } else {
+                layout.offhand_rect_right()
+            };
+            assert_eq!(
+                logical_item.x,
+                frame.x
+                    + if main_hand_right {
+                        megu_ui::vanilla_metrics::HOTBAR_ITEM_INSET
+                    } else {
+                        HotbarLayout::OFFHAND_ITEM_INSET_RIGHT
+                    },
+                "the item cell is inset by the sprite's own border column"
+            );
             let mut list = UiDrawList::new();
             apply_live_hotbar_metadata(
                 1440,
@@ -20895,6 +21271,147 @@ mod tests {
             .unwrap();
         app.sync_container_screen();
         assert_eq!(app.container_screen.as_ref().unwrap().property(2), 42);
+    }
+
+    /// The `megu:mod_menu_open_v1` (`DMO1`) seam, end to end: a mod's own
+    /// descriptor opens a runtime container screen with that menu's slots and
+    /// bars, its `DataSlot`s fill the bars through the shared
+    /// `apply_dynamic_data_slot` mapping, and a declared panel texture the
+    /// sprite atlas lacks is reported. No mod menu name is spelled anywhere in
+    /// the production path, so the frame below invents one.
+    #[test]
+    fn mod_menu_open_frame_opens_the_runtime_container_screen() {
+        use megu_client::protocol::{ClientPlayEvent, PlayEvent};
+        use megu_ui::container_screen::{PropertyBarKind, SlotKind};
+        use megu_ui::gui_bridge::{
+            encode_dynamic_menu_open, DynamicMenuBar, DynamicMenuOpen, DynamicMenuSlot,
+            DYNAMIC_MENU_OPEN_CHANNEL,
+        };
+
+        let mut app = GpuApp::new(GpuCliConfig::default());
+        let (_tx, incoming) = std::sync::mpsc::sync_channel(8);
+        let (outgoing, _rx) = std::sync::mpsc::sync_channel(8);
+        let mut live = LiveSession::with_channels(incoming, outgoing);
+        live.status = SessionStatus::Playing;
+        app.attach_live(live);
+        app.ui.screen = Screen::InGameHud;
+
+        let open = DynamicMenuOpen {
+            menu_id: "zzzmod:rotary_kiln".to_owned(),
+            window_id: 7,
+            title: "Rotary Kiln".to_owned(),
+            panel_w: 176,
+            panel_h: 166,
+            texture: Some("zzzmod/gui/rotary_kiln".to_owned()),
+            slots: vec![
+                DynamicMenuSlot {
+                    index: 0,
+                    x: 44,
+                    y: 17,
+                    kind: SlotKind::Input,
+                },
+                DynamicMenuSlot {
+                    index: 1,
+                    x: 116,
+                    y: 35,
+                    kind: SlotKind::Output,
+                },
+            ],
+            bars: vec![
+                DynamicMenuBar {
+                    property: 0,
+                    max_property: 1,
+                    kind: PropertyBarKind::Arrow,
+                    x: 76,
+                    y: 35,
+                    w: 24,
+                    h: 17,
+                },
+                DynamicMenuBar {
+                    property: 2,
+                    max_property: 3,
+                    kind: PropertyBarKind::Energy,
+                    x: 8,
+                    y: 60,
+                    w: 24,
+                    h: 12,
+                },
+            ],
+        };
+        let wire = encode_dynamic_menu_open(&open).expect("encodable");
+        app.live
+            .as_mut()
+            .expect("live session")
+            .ingest_custom_channel_payload_for_test(DYNAMIC_MENU_OPEN_CHANNEL, &wire);
+        app.sync_container_screen();
+
+        let screen = app.container_screen.as_ref().expect("runtime menu open");
+        assert_eq!(screen.menu_resource_id(), Some("zzzmod:rotary_kiln"));
+        assert_eq!(screen.window_id, 7);
+        assert_eq!(screen.slot_count(), 2, "the frame's own slot table");
+        assert_eq!(screen.dynamic_schema().map(|schema| schema.slot_count()), Some(2));
+        // The declared background is not in the GUI sprite atlas: the open is
+        // reported, never silently swapped for vector chrome.
+        assert!(
+            app.debug_messages
+                .iter()
+                .any(|line| line.contains("zzzmod/gui/rotary_kiln")),
+            "an unresolved panel texture must be observable: {:?}",
+            app.debug_messages
+        );
+
+        // `DataSlot` updates route through the one `DataSlot → bar fill`
+        // owner; the arrow is the (0, 1) pair, the tank the (2, 3) pair.
+        for (property, value) in [(1, 200), (0, 30), (3, 16_000), (2, 4_000)] {
+            app.live
+                .as_mut()
+                .expect("live session")
+                .apply_event(ClientPlayEvent::Play(PlayEvent::ContainerSetData {
+                    window_id: 7,
+                    property,
+                    value,
+                }))
+                .unwrap();
+        }
+        app.sync_container_screen();
+        let progress = app
+            .dynamic_menu_bar_fills
+            .iter()
+            .rev()
+            .find(|(index, _)| *index == 0)
+            .map(|(_, fill)| *fill)
+            .expect("the progress bar is bound to DataSlot pair (0, 1)");
+        assert!((progress - 0.15).abs() < 1e-6, "30 of 200: {progress}");
+        let energy = app
+            .dynamic_menu_bar_fills
+            .iter()
+            .rev()
+            .find(|(index, _)| *index == 1)
+            .map(|(_, fill)| *fill)
+            .expect("the tank is bound to DataSlot pair (2, 3)");
+        assert!((energy - 0.25).abs() < 1e-6, "4000 of 16000: {energy}");
+
+        // A server `open_screen` for the same window must not tear the runtime
+        // screen down every frame: it borrows the shared static shell, so only
+        // `matches_dynamic_open` can identify it.
+        app.live
+            .as_mut()
+            .expect("live session")
+            .apply_event(ClientPlayEvent::Play(PlayEvent::OpenScreen {
+                window_id: 7,
+                menu_type: 42,
+                title_nbt: Vec::new(),
+            }))
+            .unwrap();
+        app.sync_container_screen();
+        app.sync_container_screen();
+        assert_eq!(
+            app.container_screen
+                .as_ref()
+                .and_then(|screen| screen.menu_resource_id()),
+            Some("zzzmod:rotary_kiln"),
+            "the descriptor keeps ownership of the modded window"
+        );
     }
 
     /// Opening `Screen::Friends` mints `megu-identity.key` +
@@ -22750,7 +23267,7 @@ mod tests {
 
         let stack = stage(64);
         assert_eq!(stack.len(), 5, "a 64-count drop draws five models");
-        let mut z: Vec<f32> = stack.iter().map(|(_, origin, _, _)| origin[2]).collect();
+        let mut z: Vec<f32> = stack.iter().map(|(_, origin, ..)| origin[2]).collect();
         z.sort_by(|a, b| a.partial_cmp(b).unwrap());
         for window in z.windows(2) {
             assert!(
@@ -22762,7 +23279,7 @@ mod tests {
         assert!(z.iter().sum::<f32>().abs() < 1e-5, "spread must be centred");
         // Every layer sits one bob plus one `0.25 * ground.scale` above the
         // feet; the ±0.075 jitter widens the band around `0.1 + 0.125`.
-        for (_, origin, _, _) in &stack {
+        for (_, origin, ..) in &stack {
             let lift = origin[1] - 64.0;
             assert!(
                 (0.05..=0.4).contains(&lift),
@@ -22773,7 +23290,9 @@ mod tests {
         // ENTL-1 single-sample contract, in an unlit offline world (sky 15).
         assert!(stack
             .iter()
-            .all(|(eid, _, _, light)| *eid == 70 && *light == (0, 15)));
+            .all(|(eid, _, _, light, overlay)| *eid == 70
+                && *light == (0, 15)
+                && *overlay == OVERLAY_NO_OVERLAY));
     }
 
     /// ENTP-4 / ENTP-5 through the real staging path: the `animate` packet's
@@ -22902,9 +23421,10 @@ mod tests {
             0.05,
         );
         assert!(!refs.is_empty(), "the drop must still stage");
-        let base = live_entity_tint(tracked);
+        let base = live_entity_overlay(0.0, ENTITY_WHITE_OVERLAY_NONE);
         assert!(
-            refs.iter().all(|(_, _, tint, _)| *tint == base),
+            refs.iter()
+                .all(|(_, _, tint, _, overlay)| *tint == NEUTRAL_ENTITY_TINT && *overlay == base),
             "an enchanted drop must not recolour the entity mesh"
         );
     }

@@ -1405,6 +1405,32 @@ impl KineticMeshFamily {
             Self::GenericRotor => 6,
         }
     }
+
+    /// Stable label for the observable fallback log line.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Shaft => "shaft",
+            Self::Cogwheel => "cogwheel",
+            Self::LargeCogwheel => "large_cogwheel",
+            Self::WaterWheel => "water_wheel",
+            Self::LargeWaterWheel => "large_water_wheel",
+            Self::MechanicalPress => "mechanical_press",
+            Self::GenericRotor => "generic_rotor",
+        }
+    }
+}
+
+/// First `mesh_kind` handed to a JAR-baked kinetic template.
+///
+/// The procedural families own `family.index() * 4 + axis slot`, i.e.
+/// `0..=26`, so the allocator starts above that whole range: a JAR template and
+/// a fallback family template can never share a resident batch.
+const KINETIC_FIRST_JAR_MESH_KIND: u32 = 32;
+
+/// `true` when `mesh_kind` names a procedural [`KineticMeshFamily`] template
+/// rather than a JAR-baked block model.
+fn kinetic_family_mesh_kind(mesh_kind: u32) -> bool {
+    mesh_kind < KINETIC_FIRST_JAR_MESH_KIND
 }
 
 /// Dominant cardinal the part spins around — the axis the template is
@@ -1622,6 +1648,94 @@ fn kinetic_template(
     }
     kinetic_orient_to_axis(&mut vertices, axis);
     (vertices, indices)
+}
+
+/// One packed-atlas sprite index for `name`, numbered exactly like
+/// `GpuRenderer::upload_block_atlas`: the sprite's position in the packed
+/// placements map. The lookup table is built from that same map
+/// ([`LiveSession::attach_block_model_catalog`]), and the name fallbacks mirror
+/// [`sprite_placement`] so a `namespace:path` id and a bare path resolve to the
+/// same rect.
+fn kinetic_sprite_index(lookup: &BTreeMap<String, u32>, name: &str) -> Option<u32> {
+    if let Some(index) = lookup.get(name) {
+        return Some(*index);
+    }
+    if let Some((_, path)) = name.split_once(':') {
+        if let Some(index) = lookup.get(path) {
+            return Some(*index);
+        }
+    }
+    lookup.get(&format!("minecraft:{name}")).copied()
+}
+
+/// The mod JAR's own baked block model, as a pivot-centred rotating template.
+///
+/// Vanilla owner: the animated block entity draws the *block's* baked
+/// `BlockStateModel` (`BlockEntityRenderer` reads
+/// `Minecraft.getInstance().getBlockRenderer().getBlockModel(state)`) and applies
+/// its animation transform on top — the model is never replaced by a renderer
+/// family. Megu owner: this function, which reuses the block-model pipeline the
+/// section mesher already loaded (`VanillaBlockModelCatalog`'s blockstate/model
+/// stack, i.e. the vanilla JAR, every `mods/*.jar` and the resource packs) and
+/// `bake_state_quads_at`'s per-state quad selection.
+///
+/// Differences from the section-mesh path, both required by the instanced
+/// template contract:
+///
+/// * positions are shifted by the block centre (`-0.5` on every axis) because a
+///   [`InstancedPartRecord`] rotates its template about its own origin and the
+///   instance origin is `pos + 0.5`;
+/// * UVs are normalised out of the model baker's 0..16 texel space into the
+///   sprite's own `0..1` window, which the vertex shader maps through the
+///   `atlas_index` rect.
+///
+/// `None` means "this block has no loaded JAR geometry" (no blockstate, no model
+/// document, or a texture that never reached the packed atlas) — the only case
+/// the procedural [`kinetic_template`] family may serve, and it is counted and
+/// logged there. `tintindex` biome tint is not applied: the instance record has
+/// no biome lane, which is documented debt rather than a guessed colour.
+fn jar_kinetic_template(
+    catalog: &VanillaBlockModelCatalog,
+    sprite_lookup: &BTreeMap<String, u32>,
+    state_name: &str,
+) -> Option<(Vec<TerrainVertex>, Vec<u32>)> {
+    let quads = catalog.bake_state_quads_at(state_name, [0, 0, 0])?;
+    if quads.is_empty() {
+        return None;
+    }
+    let mut vertices = Vec::with_capacity(quads.len() * 4);
+    let mut indices = Vec::with_capacity(quads.len() * 6);
+    for quad in &quads {
+        let atlas_index = kinetic_sprite_index(sprite_lookup, &quad.texture)?;
+        if !quad
+            .positions
+            .iter()
+            .flatten()
+            .chain(quad.normal.iter())
+            .chain(quad.uv.iter().flatten())
+            .all(|value| value.is_finite())
+        {
+            continue;
+        }
+        let base = vertices.len() as u32;
+        for (position, uv) in quad.positions.iter().zip(quad.uv) {
+            vertices.push(TerrainVertex::new(
+                [
+                    position[0] - 0.5,
+                    position[1] - 0.5,
+                    position[2] - 0.5,
+                ],
+                quad.normal,
+                // A textured model's own vertex colour is white; the sheet
+                // carries the material, and `tintindex` is not tokenised.
+                [1.0; 3],
+                [uv[0] / 16.0, uv[1] / 16.0],
+                atlas_index,
+            ));
+        }
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    (!vertices.is_empty()).then_some((vertices, indices))
 }
 
 /// Axis-angle `(axis, radians)` → XYZ-Euler triplet matching the instanced
@@ -3469,6 +3583,15 @@ pub struct LiveSession {
     /// seamless dimension-transfer state machine. Bounded so a burst
     /// cannot grow without limit.
     seamless_portal_frames: VecDeque<Vec<u8>>,
+    /// Raw `megu:mod_menu_open_v1` (`DMO1`) frames captured by
+    /// [`Self::apply_custom`] in arrival order. The window owns the decode
+    /// (`megu_ui::gui_bridge::decode_dynamic_menu_open`) and the runtime
+    /// container screen it opens, so a malformed frame is reported where the
+    /// screen would have been built. Bounded like the seam frames.
+    mod_menu_frames: VecDeque<Vec<u8>>,
+    /// `DMO1` frames dropped because [`Self::mod_menu_frames`] was full — the
+    /// observable half of that bound.
+    pub mod_menu_frames_dropped: u64,
     /// `ClientLevelData.is_flat` mirrored from the protocol client on
     /// `JoinGame`/`Respawn` via [`WorkerMessage::WorldFlat`] — `true`
     /// when the server spawned the client into a flat-worldgen
@@ -3518,6 +3641,22 @@ pub struct LiveSession {
     kinetic_time_secs: f32,
     /// Allocating counter for `register_kinetic_part` return ids.
     next_kinetic_part_id: u32,
+    /// `mesh_kind` per block-state name whose rotating template is the block's
+    /// own JAR-baked model (`mesh_kind >= KINETIC_FIRST_JAR_MESH_KIND`).
+    kinetic_jar_template_kinds: BTreeMap<String, u32>,
+    /// Block-state names the block-model catalog had no geometry for at the last
+    /// attempt. Cleared whenever a catalog is (re)attached, so a late JAR load
+    /// upgrades a fallback part instead of leaving it on the procedural shape.
+    kinetic_jar_template_misses: BTreeSet<String>,
+    /// Next `mesh_kind` for a JAR-baked kinetic template.
+    next_kinetic_jar_kind: u32,
+    /// Kinetic parts rendering the block's own JAR model.
+    kinetic_jar_template_parts: u64,
+    /// Kinetic parts that fell back to the procedural family template because the
+    /// block had no loaded JAR model — the observable half of that fallback.
+    kinetic_fallback_template_parts: u64,
+    /// Block names that took the procedural fallback (logged once per name).
+    kinetic_fallback_block_names: BTreeSet<String>,
     pub vanilla_plus_cfg: VanillaPlusPipelineConfig,
     pub nature_mod_registry: NatureModRegistry,
     /// Latest `megu:mod_registry_sync_v1` (`MRS1`) frame — maps dynamic
@@ -4586,6 +4725,8 @@ impl LiveSession {
             chunk_fades: ChunkFadeTracker::new(),
             subworlds: SubWorldRenderBank::new(),
             seamless_portal_frames: VecDeque::new(),
+            mod_menu_frames: VecDeque::new(),
+            mod_menu_frames_dropped: 0,
             world_is_flat: false,
             subworld_sync_received_at: None,
             player_subworld_id: None,
@@ -4603,6 +4744,12 @@ impl LiveSession {
             kinetic_network_rpm: 0.0,
             kinetic_time_secs: 0.0,
             next_kinetic_part_id: 0,
+            kinetic_jar_template_kinds: BTreeMap::new(),
+            kinetic_jar_template_misses: BTreeSet::new(),
+            next_kinetic_jar_kind: KINETIC_FIRST_JAR_MESH_KIND,
+            kinetic_jar_template_parts: 0,
+            kinetic_fallback_template_parts: 0,
+            kinetic_fallback_block_names: BTreeSet::new(),
             vanilla_plus_cfg: VanillaPlusPipelineConfig::default(),
             nature_mod_registry: NatureModRegistry::default(),
             mod_registry: None,
@@ -8445,7 +8592,11 @@ impl LiveSession {
             .is_some_and(|effects| effects.contains_key(&LEVITATION_EFFECT_ID));
         let on_climbable = match self.pose {
             Some(pose) => matches!(
-                surface_kind(&self.world, pose.feet.map(|axis| axis.floor() as i32)),
+                surface_kind(
+                    &self.world,
+                    self.mod_registry.as_ref(),
+                    pose.feet.map(|axis| axis.floor() as i32),
+                ),
                 SurfaceKind::Ladder | SurfaceKind::Vine | SurfaceKind::Scaffolding
             ),
             None => false,
@@ -9298,7 +9449,7 @@ impl LiveSession {
         };
         let shapes = self.world.collect_collision_aabbs(sweep);
         let feet = base.feet.map(|v| v.floor() as i32);
-        let inside = surface_kind(&self.world, feet);
+        let inside = surface_kind(&self.world, self.mod_registry.as_ref(), feet);
         let surface = if matches!(
             inside,
             SurfaceKind::Ladder
@@ -9311,6 +9462,7 @@ impl LiveSession {
         } else {
             surface_kind(
                 &self.world,
+                self.mod_registry.as_ref(),
                 [
                     feet[0],
                     (base.feet[1] - 0.500_000_1).floor() as i32,
@@ -9756,6 +9908,11 @@ impl LiveSession {
         }
         self.block_model_catalog = Some(catalog);
         self.block_model_sprite_lookup = Some(sprite_lookup);
+        // A kinetic part may already be drawing the procedural fallback because
+        // no catalog was attached yet; forget the miss set so the next
+        // reconciliation re-resolves every block against the JAR geometry it
+        // now has.
+        self.kinetic_jar_template_misses.clear();
     }
 
     fn ensure_asset_bundle(&mut self) {
@@ -10448,19 +10605,33 @@ impl LiveSession {
         let Some(state) = self.world.get_block_state(pos.0, pos.1, pos.2) else {
             return;
         };
-        let Some(name) = state_block_name(&self.world, self.mod_registry.as_ref(), state) else {
+        let Some(name) = state_block_name(&self.world, self.mod_registry.as_ref(), state)
+            .map(str::to_owned)
+        else {
             return;
         };
-        let family = KineticMeshFamily::from_block_name(name);
-        if family == KineticMeshFamily::GenericRotor {
-            return;
-        }
-        let stale_generic = self
+        let name = name.as_str();
+        // A part registered before the chunk/asset facts landed can be
+        // carrying the wrong template: no name at all (generic rotor), a
+        // name whose family the block-state now resolves more precisely, or a
+        // procedural fallback that the block's own JAR model supersedes. Resolve
+        // the kind the block has *now* and rebuild whenever it differs — the
+        // JAR template is the default, the family template only the fallback.
+        let axis = self.kinetic_axis_for(Some(state), Some(name));
+        let state_name = self.kinetic_state_name(Some(state), name);
+        let expected = match self.kinetic_jar_template_kind(&state_name) {
+            Some(kind) => kind,
+            None => {
+                let family = KineticMeshFamily::from_block_name(name);
+                family.index() * 4 + KineticAxis::dominant(axis).slot()
+            }
+        };
+        let stale = self
             .kinetic_pos_to_id
             .get(&(dim, pos))
             .and_then(|id| self.kinetic_parts.get(id))
-            .is_some_and(|spec| spec.mesh_kind / 4 == KineticMeshFamily::GenericRotor.index());
-        if stale_generic {
+            .is_some_and(|spec| spec.mesh_kind != expected);
+        if stale {
             if let Some(id) = self.kinetic_pos_to_id.remove(&(dim, pos)) {
                 self.kinetic_live_angles.remove(&id);
                 self.remove_kinetic_part(id);
@@ -10552,11 +10723,35 @@ impl LiveSession {
             return;
         }
         let state = self.world.get_block_state(pos.0, pos.1, pos.2);
+        // Owned before any `&mut self` call: `state_block_name` lends the name
+        // out of the session's own tables.
         let block_name = state
-            .and_then(|state| state_block_name(&self.world, self.mod_registry.as_ref(), state));
-        // Axis: the MRS1 property map is authoritative for dynamic ids;
-        // `axis=` in a property-suffixed state name is the vanilla cue.
-        let axis = state
+            .and_then(|state| state_block_name(&self.world, self.mod_registry.as_ref(), state))
+            .map(str::to_owned);
+        let block_name = block_name.as_deref();
+        let axis = self.kinetic_axis_for(state, block_name);
+        let state_name = block_name.map_or_else(String::new, |name| {
+            self.kinetic_state_name(state, name)
+        });
+        let mesh_kind =
+            self.kinetic_template_kind_for(&state_name, block_name.unwrap_or_default(), axis);
+        // Pivot-centered templates spin about the block center, so the
+        // instance origin is `pos + 0.5`, not the block corner.
+        let id = self.register_kinetic_part(KineticPartSpec::shaft(
+            mesh_kind,
+            [pos.0 as f32 + 0.5, pos.1 as f32 + 0.5, pos.2 as f32 + 0.5],
+            axis,
+        ));
+        self.kinetic_pos_to_id.insert((dimension, pos), id);
+        self.kinetic_live_angles.insert(id, 0.0);
+        self.kinetic_telemetry.insert(pos, record);
+    }
+
+    /// Spin axis for one live kinetic part: the MRS1 `axis` property is
+    /// authoritative for dynamic ids, `axis=` in a property-suffixed state name
+    /// is the vanilla cue, and a part whose state has neither spins about Y.
+    fn kinetic_axis_for(&self, state: Option<u32>, block_name: Option<&str>) -> [f32; 3] {
+        state
             .and_then(|state| {
                 self.mod_registry
                     .as_ref()
@@ -10583,22 +10778,127 @@ impl LiveSession {
                     }
                 })
             })
-            .unwrap_or([0.0, 1.0, 0.0]);
-        let family = KineticMeshFamily::from_block_name(block_name.unwrap_or_default());
+            .unwrap_or([0.0, 1.0, 0.0])
+    }
+
+    /// `mesh_kind` of the `mesh_kind`-keyed batch a kinetic block should
+    /// instance against, registering its template geometry on first use.
+    ///
+    /// The block's own JAR-baked model wins for **any** namespace. The
+    /// procedural [`KineticMeshFamily`] template serves only a block the loaded
+    /// block-model catalog has no geometry for, and that fallback is counted
+    /// (`kinetic_fallback_template_parts`) and logged once per block name so it
+    /// can never be the silent normal path.
+    fn kinetic_template_kind_for(
+        &mut self,
+        state_name: &str,
+        block_name: &str,
+        axis: [f32; 3],
+    ) -> u32 {
+        if let Some(kind) = self.kinetic_jar_template_kind(state_name) {
+            self.kinetic_jar_template_parts = self.kinetic_jar_template_parts.saturating_add(1);
+            return kind;
+        }
+        let family = KineticMeshFamily::from_block_name(block_name);
         let dominant = KineticAxis::dominant(axis);
         let mesh_kind = family.index() * 4 + dominant.slot();
         let (vertices, indices) = kinetic_template(family, dominant);
         self.register_kinetic_template(mesh_kind, vertices, indices);
-        // Pivot-centered templates spin about the block center, so the
-        // instance origin is `pos + 0.5`, not the block corner.
-        let id = self.register_kinetic_part(KineticPartSpec::shaft(
-            mesh_kind,
-            [pos.0 as f32 + 0.5, pos.1 as f32 + 0.5, pos.2 as f32 + 0.5],
-            axis,
-        ));
-        self.kinetic_pos_to_id.insert((dimension, pos), id);
-        self.kinetic_live_angles.insert(id, 0.0);
-        self.kinetic_telemetry.insert(pos, record);
+        self.kinetic_fallback_template_parts = self.kinetic_fallback_template_parts.saturating_add(1);
+        if self.kinetic_fallback_block_names.insert(block_name.to_owned()) {
+            eprintln!(
+                "megu-client kinetic: no JAR block model for {block_name:?}; using the procedural {} template",
+                family.label()
+            );
+        }
+        mesh_kind
+    }
+
+    /// The `namespace:block[prop=value,…]` state name the block-model catalog
+    /// resolves for this block.
+    ///
+    /// A `MRS1` entry carries its property map beside the name, while the
+    /// blockstate resolver reads properties out of the state name. Without them a
+    /// multi-variant model (`create:shaft`'s `axis`, every cogwheel's
+    /// `axis`) resolves to no variant at all and would lose to the procedural
+    /// fallback — so the registered properties are appended here, once, instead
+    /// of letting each bake site guess.
+    fn kinetic_state_name(&self, state: Option<u32>, block_name: &str) -> String {
+        if block_name.contains('[') {
+            // Already property-suffixed (`BlockTable` / registry state names).
+            return block_name.to_owned();
+        }
+        let properties = state
+            .and_then(|state| {
+                self.mod_registry
+                    .as_ref()
+                    .and_then(|registry| registry.block_state(state))
+            })
+            .map(|block| &block.properties);
+        let Some(properties) = properties.filter(|properties| !properties.is_empty()) else {
+            return block_name.to_owned();
+        };
+        let mut out = String::from(block_name);
+        out.push('[');
+        for (index, (key, value)) in properties.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            out.push_str(key);
+            out.push('=');
+            out.push_str(value);
+        }
+        out.push(']');
+        out
+    }
+
+    /// The block's own JAR-baked model as its rotating template, or `None` when
+    /// the loaded block-model catalog carries no geometry for it.
+    ///
+    /// The resolved kind is cached per block-state name, so re-registering a
+    /// shaft on the same model never re-bakes, and the miss set keeps a block
+    /// without a JAR model from re-walking the catalog on every telemetry frame.
+    /// [`Self::attach_block_model_catalog`] clears the miss set, so a catalog
+    /// that arrives after the first telemetry still upgrades the part.
+    fn kinetic_jar_template_kind(&mut self, state_name: &str) -> Option<u32> {
+        if let Some(kind) = self.kinetic_jar_template_kinds.get(state_name) {
+            return Some(*kind);
+        }
+        if self.kinetic_jar_template_misses.contains(state_name) {
+            return None;
+        }
+        let (Some(catalog), Some(sprite_lookup)) = (
+            self.block_model_catalog.clone(),
+            self.block_model_sprite_lookup.clone(),
+        ) else {
+            return None;
+        };
+        let Some((vertices, indices)) = jar_kinetic_template(&catalog, &sprite_lookup, state_name)
+        else {
+            self.kinetic_jar_template_misses.insert(state_name.to_owned());
+            return None;
+        };
+        let kind = self.next_kinetic_jar_kind;
+        self.next_kinetic_jar_kind = self.next_kinetic_jar_kind.saturating_add(1);
+        self.register_kinetic_template(kind, vertices, indices);
+        self.kinetic_jar_template_kinds
+            .insert(state_name.to_owned(), kind);
+        Some(kind)
+    }
+
+    /// Kinetic template sources since the session started, as
+    /// `(JAR-baked parts, procedural fallback parts)`.
+    pub fn kinetic_template_source_counts(&self) -> (u64, u64) {
+        (
+            self.kinetic_jar_template_parts,
+            self.kinetic_fallback_template_parts,
+        )
+    }
+
+    /// Block names currently served by the procedural fallback template — the
+    /// diagnostic companion to [`Self::kinetic_template_source_counts`].
+    pub fn kinetic_fallback_block_names(&self) -> impl Iterator<Item = &str> {
+        self.kinetic_fallback_block_names.iter().map(String::as_str)
     }
 
     fn evict_kinetic_part(&mut self, pos: (i32, i32, i32)) {
@@ -13783,6 +14083,9 @@ impl LiveSession {
         }
         self.kinetic_pos_to_id.clear();
         self.kinetic_telemetry.clear();
+        // The resolved template kinds stay resident (the batches live in
+        // `subworlds` and are shared across dimensions), so a return trip reuses
+        // the same `mesh_kind` instead of re-baking the block model.
         // A dimension change invalidates the previous dimension's
         // season frame: restore the untinted atmosphere base instead
         // of snapping to a possibly season-tinted target, and drop
@@ -13909,6 +14212,16 @@ impl LiveSession {
                 self.seamless_portal_frames.push_back(payload);
             }
             ClientCustomChannelEvent::Unknown { channel, payload }
+                if channel.as_str() == megu_ui::gui_bridge::DYNAMIC_MENU_OPEN_CHANNEL =>
+            {
+                const MOD_MENU_FRAME_CAP: usize = 16;
+                if self.mod_menu_frames.len() >= MOD_MENU_FRAME_CAP {
+                    self.mod_menu_frames.pop_front();
+                    self.mod_menu_frames_dropped = self.mod_menu_frames_dropped.saturating_add(1);
+                }
+                self.mod_menu_frames.push_back(payload);
+            }
+            ClientCustomChannelEvent::Unknown { channel, payload }
                 if channel.as_str() == megu_proto::mod_wire::MOD_MANIFEST_CHANNEL =>
             {
                 if megu_proto::mod_wire::decode_mod_manifest(&payload).is_ok() {
@@ -13932,6 +14245,14 @@ impl LiveSession {
     /// seamless dimension-transfer state machine.
     pub fn drain_seamless_portal_frames(&mut self) -> Vec<Vec<u8>> {
         self.seamless_portal_frames.drain(..).collect()
+    }
+
+    /// Drain queued `megu:mod_menu_open_v1` (`DMO1`) channel payloads in
+    /// arrival order; the window decodes each into a runtime container screen
+    /// (`decode_dynamic_menu_open` → `ContainerScreenState::from_dynamic_schema`)
+    /// and keeps its `DataSlot` bars live through `apply_dynamic_data_slot`.
+    pub fn drain_mod_menu_frames(&mut self) -> Vec<Vec<u8>> {
+        self.mod_menu_frames.drain(..).collect()
     }
 
     /// Route one decoded `SSN1` frame into the live season state: update
@@ -16765,45 +17086,136 @@ fn light_nibble(bytes: &[u8; megu_client_mesh::LIGHT_BYTES], index: usize) -> u8
     }
 }
 
-/// Resolve the vanilla `SurfaceKind` for the block at `pos`, consulting the
-/// version-pack registry name first and falling back to the built-in 1.21.1
-/// state-id table — the same two-tier rule `sim.rs` applies.
-fn surface_kind(world: &WorldState, pos: [i32; 3]) -> SurfaceKind {
+/// Namespace-agnostic `SurfaceKind` for one resolved block-state name.
+///
+/// Vanilla owner: `#minecraft:climbable` — the tag `LivingEntity.onClimbable`
+/// reads — plus the per-block friction/behaviour classes `megu-kernel`'s
+/// [`SurfaceKind`] models (`Slipperiness`, `SlimeBlock`/`HoneyBlock` bounces,
+/// cobweb, powder snow). Megu owner: this function, and it owns no name list of
+/// its own:
+///
+/// * climb tag membership comes from [`megu_core::block_flags_lut`], whose
+///   `FLAG_CLIMBABLE` bit is the datapack-verbatim `#minecraft:climbable`
+///   table (`datapacks/vanilla/data/minecraft/tags/block/climbable.json`);
+/// * the tag cannot say *which* of the three climb physics a member uses, so
+///   the `Ladder`/`Scaffolding`/`Vine` class — and every non-climb friction
+///   family, which is a `Block` override rather than a tag — resolves through
+///   the same path-segment rule `client-app`'s `family_surface_kind` applies
+///   (CLN-1). Modded analogues therefore classify identically
+///   (`create:andesite_ladder`, `foo:brass_scaffolding`,
+///   `bar:cave_vines_plant`) without a mod id ever being spelled here.
+///
+/// Tag-transport debt (shared with CLN-1): the client still has no
+/// `update_tags` ingestion, so a modded block that is climbable only through
+/// its own `minecraft:climbable` tag data relies on the segment rule; when
+/// block tags reach `WorldState` this is the single seam to consult them.
+fn surface_kind_by_name(name: &str) -> SurfaceKind {
+    let path = name.rsplit(':').next().unwrap_or(name);
+    let base = path.split('[').next().unwrap_or(path);
+    if megu_core::block_flags_lut::classify_name(name)
+        & megu_core::block_flags_lut::FLAG_CLIMBABLE
+        != 0
+    {
+        // The tag's three physical classes: a ladder hangs on any wall, a
+        // scaffold lifts, a vine only climbs while pressed against a wall.
+        return if any_segment_starts_with(base, "ladder") {
+            SurfaceKind::Ladder
+        } else if any_segment_starts_with(base, "scaffold") {
+            SurfaceKind::Scaffolding
+        } else {
+            SurfaceKind::Vine
+        };
+    }
+    // Modded analogues of a climbable the tag table does not name.
+    if any_segment_starts_with(base, "ladder") {
+        SurfaceKind::Ladder
+    } else if any_segment_starts_with(base, "scaffold") {
+        SurfaceKind::Scaffolding
+    } else if has_vine_segment(base) {
+        SurfaceKind::Vine
+    } else if base.ends_with("blue_ice") {
+        SurfaceKind::BlueIce
+    } else if base.ends_with("packed_ice") {
+        SurfaceKind::PackedIce
+    } else if base.ends_with("_ice") {
+        SurfaceKind::Ice
+    } else if base.ends_with("slime_block") {
+        SurfaceKind::Slime
+    } else if base.ends_with("honey_block") {
+        SurfaceKind::Honey
+    } else if base.ends_with("soul_sand") {
+        SurfaceKind::SoulSand
+    } else if any_segment_starts_with(base, "cobweb") || base.ends_with("_web") {
+        SurfaceKind::Cobweb
+    } else if base == "powder_snow" {
+        // Vanilla's per-block override with no modded naming convention, so it
+        // stays exact (the CLN-1 judgement, kept here for parity with `sim.rs`).
+        SurfaceKind::PowderSnow
+    } else {
+        SurfaceKind::Normal
+    }
+}
+
+/// Mod-spelling path split: `rope_ladder_top` and `rope-ladder-top` are the
+/// same segments (the CLN-1 family rule).
+fn any_segment_starts_with(path: &str, prefix: &str) -> bool {
+    path.split(['_', '-'])
+        .any(|segment| segment.starts_with(prefix))
+}
+
+/// A whole `vine`/`vines` segment, so `divine` and `vined_wood` stay `Normal`.
+fn has_vine_segment(path: &str) -> bool {
+    path.split(['_', '-'])
+        .any(|segment| segment == "vine" || segment == "vines")
+}
+
+/// Resolve the vanilla `SurfaceKind` for the block at `pos`.
+///
+/// The name comes from the same three-tier resolver the kinetic/BER paths use
+/// ([`state_block_name`]: version-pack registry, then the `BlockTable`'s own
+/// per-state names, then the synced `MRS1` mod registry), so a modded or
+/// dynamic block state classifies by its real `namespace:name` instead of
+/// falling through to `Normal`. Only a nameless state — `BlockTable::builtin()`
+/// without a version-pack registry — falls back to the pinned vanilla state-id
+/// ranges, which is that table's only identity (debt: give the builtin table
+/// its names, then delete the id ranges).
+fn surface_kind(
+    world: &WorldState,
+    mod_registry: Option<&ClientModRegistry>,
+    pos: [i32; 3],
+) -> SurfaceKind {
     let Some(state_id) = world.get_block_state(pos[0], pos[1], pos[2]) else {
         return SurfaceKind::Normal;
     };
-    let name = world
-        .registry
-        .as_ref()
-        .and_then(|registry| registry.state_name(state_id).ok());
-    match name {
-        Some("minecraft:ice") => SurfaceKind::Ice,
-        Some("minecraft:packed_ice") => SurfaceKind::PackedIce,
-        Some("minecraft:blue_ice") => SurfaceKind::BlueIce,
-        Some("minecraft:slime_block") => SurfaceKind::Slime,
-        Some("minecraft:honey_block") => SurfaceKind::Honey,
-        Some("minecraft:soul_sand") => SurfaceKind::SoulSand,
-        Some("minecraft:cobweb") => SurfaceKind::Cobweb,
-        Some("minecraft:ladder") => SurfaceKind::Ladder,
-        Some("minecraft:vine") => SurfaceKind::Vine,
-        Some("minecraft:scaffolding") => SurfaceKind::Scaffolding,
-        Some("minecraft:powder_snow") => SurfaceKind::PowderSnow,
-        _ => match state_id {
-            // Vanilla 1.21.1 state ids used by BlockTable::builtin() when the
-            // version-pack registry is unavailable.
-            5780 => SurfaceKind::Ice,
-            10746 => SurfaceKind::PackedIce,
-            12941 => SurfaceKind::BlueIce,
-            10364 => SurfaceKind::Slime,
-            19445 => SurfaceKind::Honey,
-            5850 => SurfaceKind::SoulSand,
-            2004 => SurfaceKind::Cobweb,
-            4654..=4661 => SurfaceKind::Ladder,
-            6837..=6868 => SurfaceKind::Vine,
-            18372..=18403 => SurfaceKind::Scaffolding,
-            22318 => SurfaceKind::PowderSnow,
-            _ => SurfaceKind::Normal,
-        },
+    match state_block_name(world, mod_registry, state_id) {
+        Some(name) => surface_kind_by_name(name),
+        None => surface_kind_by_state_id(state_id),
+    }
+}
+
+/// Nameless-state fallback: the vanilla 1.21.1 state-id ranges of the surface
+/// families (`BlockTable::builtin()` with no registry open). Modded dynamic
+/// ids start at `STATE_COUNT = 26_684`, far above every range here, so they can
+/// never collide; a named state never reaches this function.
+fn surface_kind_by_state_id(state_id: u32) -> SurfaceKind {
+    match state_id {
+        5780 => SurfaceKind::Ice,
+        10746 => SurfaceKind::PackedIce,
+        12941 => SurfaceKind::BlueIce,
+        10364 => SurfaceKind::Slime,
+        19445 => SurfaceKind::Honey,
+        5850 => SurfaceKind::SoulSand,
+        2004 => SurfaceKind::Cobweb,
+        4654..=4661 => SurfaceKind::Ladder,
+        6837..=6868 => SurfaceKind::Vine,
+        // weeping_vines(18611..=18636) + plant(18637),
+        // twisting_vines(18638..=18663) + plant(18664).
+        18611..=18664 => SurfaceKind::Vine,
+        // cave_vines(24769..=24820) + plant(24821..=24822).
+        24769..=24822 => SurfaceKind::Vine,
+        18372..=18403 => SurfaceKind::Scaffolding,
+        22318 => SurfaceKind::PowderSnow,
+        _ => SurfaceKind::Normal,
     }
 }
 
@@ -17073,6 +17485,96 @@ mod tests {
         let (tx, incoming) = mpsc::sync_channel(8);
         let (outgoing, _rx) = mpsc::sync_channel(8);
         (LiveSession::with_channels(incoming, outgoing), tx)
+    }
+
+    /// The classifier this replaced was a hand-written `match` of vanilla
+    /// climbable names (`minecraft:ladder`, `minecraft:vine`,
+    /// `minecraft:scaffolding`, …) beside `client-app`'s copy. Membership now
+    /// comes from the datapack-verbatim tag table, so the assertion is read
+    /// off the pinned `#minecraft:climbable` artifact itself: every member
+    /// classifies as a climb surface (with its own physics class), no
+    /// non-member does, and modded analogues resolve by the same rule.
+    #[test]
+    fn climbable_surfaces_match_the_vanilla_tag_artifact() {
+        use megu_core::json::JsonValue;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../datapacks/vanilla/data/minecraft/tags/block/climbable.json");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+        let JsonValue::Object(fields) = megu_core::json::parse_json(&text).expect("tag json")
+        else {
+            panic!("a tag file is a JSON object");
+        };
+        let values = fields
+            .iter()
+            .find_map(|(key, value)| match (key.as_str(), value) {
+                ("values", JsonValue::Array(values)) => Some(values),
+                _ => None,
+            })
+            .expect("a tag file carries a `values` array");
+        assert!(
+            values.len() >= 9,
+            "the vanilla climbable tag lists 9 blocks: {}",
+            values.len()
+        );
+        for value in values {
+            let JsonValue::String(name) = value else {
+                panic!("a tag entry is a resource location");
+            };
+            let kind = surface_kind_by_name(name);
+            assert!(
+                matches!(
+                    kind,
+                    SurfaceKind::Ladder | SurfaceKind::Vine | SurfaceKind::Scaffolding
+                ),
+                "{name} is in #minecraft:climbable but classified {kind:?}"
+            );
+            // A property-suffixed state name classifies identically.
+            assert_eq!(surface_kind_by_name(&format!("{name}[waterlogged=false]")), kind);
+        }
+        // The tag itself cannot say which climb physics a member uses, so the
+        // per-block class survives the projection.
+        assert_eq!(surface_kind_by_name("minecraft:ladder"), SurfaceKind::Ladder);
+        assert_eq!(
+            surface_kind_by_name("minecraft:scaffolding"),
+            SurfaceKind::Scaffolding
+        );
+        assert_eq!(
+            surface_kind_by_name("minecraft:cave_vines_plant"),
+            SurfaceKind::Vine
+        );
+        // Non-members stay off the climb gate (the old substring matcher let
+        // `divine` through as a vine and had no namespace rule at all).
+        for name in [
+            "minecraft:stone",
+            "minecraft:oak_planks",
+            "minecraft:divine",
+            "mymod:lattice",
+            "mymod:vined_wood",
+        ] {
+            assert!(
+                !matches!(
+                    surface_kind_by_name(name),
+                    SurfaceKind::Ladder | SurfaceKind::Vine | SurfaceKind::Scaffolding
+                ),
+                "{name} must not climb"
+            );
+        }
+        // Modded analogues carry no tag data on the wire yet, so the
+        // namespace-agnostic family rule (CLN-1's) answers for them.
+        for (name, expected) in [
+            ("create:andesite_ladder", SurfaceKind::Ladder),
+            ("acme:steel_ladders", SurfaceKind::Ladder),
+            ("other_lib:rope-ladder-top", SurfaceKind::Ladder),
+            ("foo:bamboo_scaffolding", SurfaceKind::Scaffolding),
+            ("zzzmod:cave_vines_plant", SurfaceKind::Vine),
+            ("quark:frosted_packed_ice", SurfaceKind::PackedIce),
+            ("mymod:black_ice", SurfaceKind::Ice),
+            ("mymod:soul_sand", SurfaceKind::SoulSand),
+            ("mymod:cobweb", SurfaceKind::Cobweb),
+        ] {
+            assert_eq!(surface_kind_by_name(name), expected, "{name}");
+        }
     }
 
     /// OVL-5 regression: the vignette channel is a `Gui.vignetteBrightness`
@@ -18542,6 +19044,16 @@ mod tests {
     const MRS1_SHAFT_STATE_ID: u32 = MRS1_WATER_WHEEL_STATE_ID + 1;
 
     fn mrs1_frame() -> Vec<u8> {
+        mrs1_frame_rows(&[
+            (MRS1_WATER_WHEEL_STATE_ID, "create:water_wheel", "x"),
+            (MRS1_SHAFT_STATE_ID, "create:shaft", "y"),
+        ])
+    }
+
+    /// `MRS1` registry frame with a caller-chosen dynamic block-state table, so
+    /// a test can register an arbitrary modded namespace's block without a
+    /// compiled-in mod list.
+    fn mrs1_frame_rows(rows: &[(u32, &str, &str)]) -> Vec<u8> {
         fn crc32(bytes: &[u8]) -> u32 {
             let mut crc = !0u32;
             for &byte in bytes {
@@ -18553,15 +19065,13 @@ mod tests {
             }
             !crc
         }
+        let base_state = rows.first().map_or(MRS1_WATER_WHEEL_STATE_ID, |row| row.0);
         let mut frame = b"MRS1".to_vec();
         frame.extend_from_slice(&1u16.to_be_bytes());
-        frame.extend_from_slice(&MRS1_WATER_WHEEL_STATE_ID.to_be_bytes()); // base_block_state_id
+        frame.extend_from_slice(&base_state.to_be_bytes()); // base_block_state_id
         frame.extend_from_slice(&9_000u32.to_be_bytes()); // base_item_id
-        frame.extend_from_slice(&2u32.to_be_bytes()); // block state count
-        for (id, name, axis) in [
-            (MRS1_WATER_WHEEL_STATE_ID, "create:water_wheel", "x"),
-            (MRS1_SHAFT_STATE_ID, "create:shaft", "y"),
-        ] {
+        frame.extend_from_slice(&(rows.len() as u32).to_be_bytes()); // block state count
+        for (id, name, axis) in rows {
             frame.extend_from_slice(&id.to_be_bytes());
             frame.extend_from_slice(&(name.len() as u16).to_be_bytes());
             frame.extend_from_slice(name.as_bytes());
@@ -18582,14 +19092,25 @@ mod tests {
     }
 
     fn load_mrs1_fixture(live: &mut LiveSession) {
+        load_mrs1_fixture_rows(
+            live,
+            &[
+                (MRS1_WATER_WHEEL_STATE_ID, "create:water_wheel", "x"),
+                (MRS1_SHAFT_STATE_ID, "create:shaft", "y"),
+            ],
+        );
+    }
+
+    fn load_mrs1_fixture_rows(live: &mut LiveSession, rows: &[(u32, &str, &str)]) {
         // Reserve the dynamic ids in the test world's palettes before chunk ingest.
+        let highest = rows.iter().map(|row| row.0).max().unwrap_or(MRS1_SHAFT_STATE_ID);
         assert!(live.world.state_count <= MRS1_WATER_WHEEL_STATE_ID as usize);
-        live.world.state_count = (MRS1_SHAFT_STATE_ID + 1) as usize;
+        live.world.state_count = (highest + 1) as usize;
         let body = decoded_frame(0x27, &stone_chunk());
         let chunk = decode_chunk_packet(&body, 24, 64).unwrap();
         live.apply_event(ClientPlayEvent::Play(PlayEvent::ChunkData(Box::new(chunk))))
             .unwrap();
-        live.apply_event(framed(CHANNEL_MOD_REGISTRY_SYNC, &mrs1_frame()))
+        live.apply_event(framed(CHANNEL_MOD_REGISTRY_SYNC, &mrs1_frame_rows(rows)))
             .unwrap();
     }
 
@@ -18764,6 +19285,24 @@ mod tests {
     }
 
     #[test]
+    fn mod_menu_open_channel_queues_the_dmo1_frame_for_the_window() {
+        let (mut live, _tx) = session();
+        // The typed arm must win over the generic mod-channel inbox, or the
+        // window would never see the runtime menu descriptor.
+        live.ingest_custom_channel_payload_for_test(
+            megu_ui::gui_bridge::DYNAMIC_MENU_OPEN_CHANNEL,
+            b"DMO1\x01\x00\x07",
+        );
+        assert_eq!(live.custom_payload_inbox.queued_len(), 0);
+        assert_eq!(
+            live.drain_mod_menu_frames(),
+            vec![b"DMO1\x01\x00\x07".to_vec()]
+        );
+        assert!(live.drain_mod_menu_frames().is_empty());
+        assert_eq!(live.mod_menu_frames_dropped, 0);
+    }
+
+    #[test]
     fn dynamic_blocks_drive_family_templates_and_goggles_names() {
         let (mut live, _tx) = session();
         load_mrs1_fixture(&mut live);
@@ -18812,6 +19351,177 @@ mod tests {
         let telemetry = live.block_inspector_telemetry_at((7, 64, 3)).unwrap();
         assert_eq!(telemetry.block_id, "create:water_wheel");
         assert_eq!(telemetry.rpm, 32.0);
+
+        // No block-model catalog is attached here, which is exactly the
+        // fallback case: the procedural family templates are drawn, the parts
+        // are counted as fallbacks, and the block names that took them are
+        // observable instead of silent.
+        assert_eq!(live.kinetic_template_source_counts(), (0, 2));
+        let fallback_names: Vec<&str> = live.kinetic_fallback_block_names().collect();
+        assert_eq!(fallback_names, vec!["create:shaft", "create:water_wheel"]);
+    }
+
+    /// A block-model catalog with one arbitrary modded namespace's block: a
+    /// kiln-sized 8×4×8 px element (so the baked geometry is distinguishable
+    /// from every procedural family template) plus the sprite its faces bind.
+    fn rotary_kiln_catalog() -> (
+        Arc<VanillaBlockModelCatalog>,
+        Arc<BTreeMap<String, u32>>,
+    ) {
+        let entries = vec![
+            (
+                "assets/zzzmod/blockstates/rotary_kiln.json".to_owned(),
+                r#"{"variants":{"axis=z":{"model":"zzzmod:block/rotary_kiln"}}}"#.to_owned(),
+            ),
+            (
+                "assets/zzzmod/models/block/rotary_kiln.json".to_owned(),
+                r##"{"textures":{"part":"zzzmod:block/kiln_steel"},"elements":[{"from":[4,0,4],"to":[12,4,12],"faces":{"down":{"texture":"#part"},"up":{"texture":"#part"},"north":{"texture":"#part"},"south":{"texture":"#part"},"west":{"texture":"#part"},"east":{"texture":"#part"}}}]}"##.to_owned(),
+            ),
+        ];
+        let catalog = Arc::new(VanillaBlockModelCatalog::new(vec![entries]));
+        let sprites = Arc::new(BTreeMap::from([(
+            "zzzmod:block/kiln_steel".to_owned(),
+            3u32,
+        )]));
+        (catalog, sprites)
+    }
+
+    /// Regression for the hardcoded family table: an animated/rotating block
+    /// entity draws the **block's own** JAR-baked block model for **any**
+    /// modded namespace, and only falls back to the procedural
+    /// `kinetic_template` geometry when that model is absent.
+    #[test]
+    fn kinetic_parts_render_the_jar_block_model_for_an_arbitrary_modded_block() {
+        let (mut live, _tx) = session();
+        let (catalog, sprites) = rotary_kiln_catalog();
+        live.attach_block_model_catalog(catalog, sprites);
+        let rows = [(MRS1_WATER_WHEEL_STATE_ID, "zzzmod:rotary_kiln", "z")];
+        load_mrs1_fixture_rows(&mut live, &rows);
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::BlockUpdate {
+            pos: [7, 64, 3],
+            state_id: MRS1_WATER_WHEEL_STATE_ID,
+        }))
+        .unwrap();
+        let mut payload = vec![1];
+        for value in [0_i32, 7, 64, 3] {
+            payload.extend_from_slice(&value.to_be_bytes());
+        }
+        for value in [32.0_f32, 100.0, 20.0] {
+            payload.extend_from_slice(&value.to_be_bytes());
+        }
+        payload.push(0);
+        live.apply_event(framed(CHANNEL_CREATE_KINETIC_SYNC, &payload))
+            .unwrap();
+
+        // The part owns the JAR template, so nothing took the fallback.
+        assert_eq!(live.kinetic_template_source_counts(), (1, 0));
+        assert!(live.kinetic_fallback_block_names().next().is_none());
+        let spec = live
+            .kinetic_parts
+            .values()
+            .next()
+            .expect("one part")
+            .clone();
+        assert!(
+            spec.mesh_kind >= KINETIC_FIRST_JAR_MESH_KIND,
+            "a JAR-baked template never shares the procedural family range: {}",
+            spec.mesh_kind
+        );
+        assert_eq!(spec.axis, [0.0, 0.0, 1.0], "the MRS1 axis drives X/Y/Z");
+        let batch = live
+            .subworlds
+            .batches()
+            .find(|batch| batch.mesh_kind == spec.mesh_kind)
+            .expect("the JAR template batch is resident");
+        // Six faces of one element — and definitely not the procedural shaft's
+        // single 4×16×4 box nor the generic rotor's three boxes.
+        assert_eq!(batch.template_vertices.len(), 6 * 4);
+        assert_eq!(batch.template_indices.len(), 6 * 6);
+        let (min, max) = template_bounds(&batch.template_vertices);
+        // `from:[4,0,4] to:[12,4,12]` in blocks, pivot-shifted by the block
+        // centre: x/z ±0.25, y −0.5..−0.25.
+        for axis in [0, 2] {
+            assert!((min[axis] + 0.25).abs() < 1e-6, "{min:?}");
+            assert!((max[axis] - 0.25).abs() < 1e-6, "{max:?}");
+        }
+        assert!((min[1] + 0.5).abs() < 1e-6, "{min:?}");
+        assert!((max[1] + 0.25).abs() < 1e-6, "{max:?}");
+        // Textured through the packed atlas index the template was baked with.
+        assert!(
+            batch
+                .template_vertices
+                .iter()
+                .all(|vertex| vertex.atlas_index == 3),
+            "every quad binds the model's own sprite rect"
+        );
+        assert!(
+            batch.template_vertices.iter().all(|vertex| {
+                (0.0..=1.0).contains(&vertex.uv[0]) && (0.0..=1.0).contains(&vertex.uv[1])
+            }),
+            "UVs are normalised into the sprite window"
+        );
+
+        // The live RPM rotates that geometry: one second at 32 rpm about Z is
+        // `32 · TAU/60` radians, applied by the instance record.
+        live.sync_kinetic_live_parts(1.0);
+        let batch = live
+            .subworlds
+            .batches()
+            .find(|batch| batch.mesh_kind == spec.mesh_kind)
+            .expect("the JAR template batch is resident");
+        let record = *batch.instances.first().expect("one instance");
+        let expected = 32.0 * std::f32::consts::TAU / 60.0;
+        assert!(
+            (record.rot_uv_frame[2] - expected).abs() < 1e-4,
+            "rot about Z: {:?} vs {expected}",
+            record.rot_uv_frame
+        );
+    }
+
+    /// The same arbitrary modded block without a JAR model still draws — through
+    /// the procedural fallback — and the fallback is observable.
+    #[test]
+    fn kinetic_fallback_template_is_used_only_without_a_jar_block_model() {
+        let (mut live, _tx) = session();
+        let rows = [(MRS1_WATER_WHEEL_STATE_ID, "zzzmod:rotary_kiln", "y")];
+        load_mrs1_fixture_rows(&mut live, &rows);
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::BlockUpdate {
+            pos: [7, 64, 3],
+            state_id: MRS1_WATER_WHEEL_STATE_ID,
+        }))
+        .unwrap();
+        let mut payload = vec![1];
+        for value in [0_i32, 7, 64, 3] {
+            payload.extend_from_slice(&value.to_be_bytes());
+        }
+        for value in [16.0_f32, 100.0, 20.0] {
+            payload.extend_from_slice(&value.to_be_bytes());
+        }
+        payload.push(0);
+        live.apply_event(framed(CHANNEL_CREATE_KINETIC_SYNC, &payload))
+            .unwrap();
+
+        assert_eq!(live.kinetic_template_source_counts(), (0, 1));
+        assert_eq!(
+            live.kinetic_fallback_block_names().collect::<Vec<_>>(),
+            vec!["zzzmod:rotary_kiln"]
+        );
+        let spec = live
+            .kinetic_parts
+            .values()
+            .next()
+            .expect("one part")
+            .clone();
+        assert!(kinetic_family_mesh_kind(spec.mesh_kind));
+        let batch = live
+            .subworlds
+            .batches()
+            .find(|batch| batch.mesh_kind == spec.mesh_kind)
+            .expect("the family template batch is resident");
+        let (_, max) = template_bounds(&batch.template_vertices);
+        // Unknown names get the generic rotor: a hub plus a marker blade, which
+        // is wider than the kiln element above.
+        assert!(max[0] > 0.25, "{max:?}");
     }
 
     fn write_test_jar(path: &std::path::Path, entries: &[(&str, &[u8])]) {
