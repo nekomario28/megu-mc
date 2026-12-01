@@ -141,6 +141,19 @@ pub(crate) fn run_isolated_child(name: &str) -> (std::process::ExitStatus, Strin
     for var in CHILD_ENV_SCRUB {
         cmd.env_remove(var);
     }
+    // The child's libtest output must not inherit the suite's stdout/stderr: an
+    // intentionally panicking fixture prints its own `test result: FAILED` and
+    // `failures:` blocks, and interleaving those lines into the parent log makes
+    // log-based counting report phantom failures the parent suite never
+    // recorded. Redirect both streams into the receipt sibling file — a file
+    // cannot deadlock the child the way an unread pipe can.
+    let log_path = receipt.with_extension("log");
+    let _ = std::fs::remove_file(&log_path);
+    if let Ok(log) = std::fs::File::create(&log_path) {
+        let log_err = log.try_clone().expect("clone child log handle");
+        cmd.stdout(std::process::Stdio::from(log))
+            .stderr(std::process::Stdio::from(log_err));
+    }
     let mut child = cmd.spawn().expect("start isolated world fixture");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
     let status = loop {
@@ -156,6 +169,7 @@ pub(crate) fn run_isolated_child(name: &str) -> (std::process::ExitStatus, Strin
     };
     let body = std::fs::read_to_string(&receipt).unwrap_or_default();
     let _ = std::fs::remove_file(&receipt);
+    let _ = std::fs::remove_file(&log_path);
     (status, body)
 }
 
