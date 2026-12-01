@@ -39,6 +39,11 @@ const TEXTURE_STAR: f32 = 6.0;
 /// Synthetic texture index for the sunrise/sunset horizon fan (plain white,
 /// alpha per vertex).
 const TEXTURE_SUNRISE: f32 = 7.0;
+/// Synthetic texture index for the dark void plane
+/// (`LevelRenderer.renderSky`'s `setShaderColor(0, 0, 0, 1)` black disc, drawn
+/// through `buildSkyDisc`'s untextured `POSITION` buffer). The shader returns
+/// opaque black and ignores the bound sheet.
+const TEXTURE_VOID_PLANE: f32 = 8.0;
 
 const END_FACE_COUNT: usize = 6;
 const CLOUD_QUAD_COUNT: usize = 1;
@@ -98,11 +103,18 @@ const CELESTIAL_QUAD_COUNT: usize = 2;
 /// Vanilla's horizon fan is 16 triangles: one quad slot per segment, the
 /// second triangle of each slot degenerate.
 const SUNRISE_QUAD_COUNT: usize = SUNRISE_FAN_SEGMENTS;
+/// `LevelRenderer.buildSkyDisc` (`gex` `private static fbh a(fbk,float)`,
+/// offsets 32-83) is a `TRIANGLE_FAN`: the disc centre followed by nine rim
+/// points at `i = -180, -135, … , 180` degrees, i.e. **eight** triangles. Each
+/// one occupies its own quad slot with the second triangle degenerate, exactly
+/// like [`SUNRISE_QUAD_COUNT`], so it can share the pass's static index buffer.
+const VOID_PLANE_QUAD_COUNT: usize = 8;
 const TOTAL_QUAD_COUNT: usize = END_FACE_COUNT
     + CLOUD_QUAD_COUNT
     + PRECIPITATION_COLUMN_QUAD_CAPACITY
     + CELESTIAL_QUAD_COUNT
-    + SUNRISE_QUAD_COUNT;
+    + SUNRISE_QUAD_COUNT
+    + VOID_PLANE_QUAD_COUNT;
 const TOTAL_VERTEX_COUNT: usize = TOTAL_QUAD_COUNT * 4;
 const TOTAL_INDEX_COUNT: usize = TOTAL_QUAD_COUNT * 6;
 
@@ -135,15 +147,11 @@ pub const VANILLA_CLOUD_SHADE_Z: f32 = 0.8;
 /// `buildClouds`' face shade for the slab's `-Y` face (`f22..f24 =
 /// colour * 0.7f`, offsets 93-115).
 pub const VANILLA_CLOUD_SHADE_BOTTOM: f32 = 0.7;
-/// `ClientLevel.getThunderLevel` is not on [`CelestialWeatherFrame`], and its
-/// only producer (`renderer.rs`, which already holds `world_env_thunder_level`)
-/// is outside this module's ownership. The deck therefore applies vanilla's
-/// rain blend and *not* its thunder blend until that one field lands; the
-/// difference is `getCloudColor`'s 0.2-luma extra darkening, so a vanilla
-/// thunderstorm's deck stays brighter than vanilla's here. Recorded rather
-/// than folded into [`CelestialWeatherFrame::rain_level`], which would corrupt
-/// the rain blend too.
-const CLOUD_THUNDER_LEVEL_UNAVAILABLE: f32 = 0.0;
+/// `ClientLevel.getThunderLevel` (`fzf`, the value `renderer.rs` already keeps
+/// as `world_env_thunder_level`) now reaches [`CelestialWeatherFrame::thunder_level`],
+/// so the deck applies vanilla's *both* weather blends again: the rain blend and
+/// the thunder blend (`getCloudColor`'s `luma · 0.2` extra darkening). The
+/// carrier this constant used to be is gone — the field is the single owner.
 
 /// Vanilla `end_sky.png` tiles 16 times across each cube face.
 pub const END_SKY_TILES: f32 = 16.0;
@@ -151,6 +159,63 @@ pub const END_SKY_TILES: f32 = 16.0;
 pub const END_SKY_TINT: f32 = 40.0 / 255.0;
 /// Vanilla's End sky cube is a fixed `±100` box around the camera.
 pub const VANILLA_END_SKY_EXTENT: f32 = 100.0;
+
+// ---------------------------------------------------------------------------
+// Vanilla dark void plane (`LevelRenderer.renderSky`'s dark-sky disc)
+// ---------------------------------------------------------------------------
+
+/// The `y` `buildSkyDisc` bakes into the dark-sky mesh:
+/// `renderSky` (`gex.a(org.joml.Matrix4f, org.joml.Matrix4f, float, ffy,
+/// boolean, java.lang.Runnable)`, offset 1088-1093) draws the prebuilt
+/// `LevelRenderer.DARK_SKY` buffer, and that buffer is built once as
+/// `buildSkyDisc(tessellator, -16.0f)`.
+pub const VANILLA_DARK_SKY_DISC_Y: f32 = -16.0;
+/// `renderSky`'s `poseStack.translate(0.0, 12.0, 0.0)` before the dark-sky
+/// draw (offsets 1067-1074), so the disc lands at
+/// `camera.y + 12 - 16 = camera.y - 4`.
+pub const VANILLA_DARK_SKY_TRANSLATE_Y: f32 = 12.0;
+/// `buildSkyDisc`'s rim radius (`ldc 512.0f`, offsets 8-10 and 59-72).
+pub const VANILLA_DARK_SKY_RADIUS: f32 = 512.0;
+/// `buildSkyDisc`'s rim step: `for (i = -180; i <= 180; i += 45)` — nine rim
+/// points, hence eight fan triangles (`VOID_PLANE_QUAD_COUNT`).
+pub const VANILLA_DARK_SKY_RIM_STEP_DEG: i32 = 45;
+
+/// `DimensionSpecialEffects.getHorizonHeight(LevelHeightAccessor)` for the
+/// Overworld effects (`geo`'s `getHorizonHeight`, `ldc2_w 63.0`): sea level.
+///
+/// The base class returns `0.0`, which is why the Nether and The End (both of
+/// which also draw their own sky, or none) take
+/// [`VANILLA_DEFAULT_HORIZON_HEIGHT`] instead. Extractor debt: lane GFX-F's
+/// `tools/vanilla_graphics_facts.py` should emit this per-dimension pair so it
+/// loads with provenance instead of being restated.
+pub const VANILLA_OVERWORLD_HORIZON_HEIGHT: f32 = 63.0;
+/// `DimensionSpecialEffects.getHorizonHeight`'s base-class return.
+pub const VANILLA_DEFAULT_HORIZON_HEIGHT: f32 = 0.0;
+
+/// `ClientLevel.getHorizonHeight` from the dimension id this module already
+/// distinguishes: the Overworld reports sea level, every other dimension the
+/// base-class zero.
+pub fn vanilla_horizon_height(dimension_kind: u32) -> f32 {
+    if dimension_kind == DIMENSION_KIND_OVERWORLD {
+        VANILLA_OVERWORLD_HORIZON_HEIGHT
+    } else {
+        VANILLA_DEFAULT_HORIZON_HEIGHT
+    }
+}
+
+/// `renderSky`'s dark-sky gate: `camera.y - level.getHorizonHeight(level) < 0`.
+///
+/// Vanilla only paints the black disc once the eye is *below* the dimension's
+/// horizon (a player in the void), so an ordinary frame emits nothing. `None`
+/// means the caller did not supply a horizon height; the gate then stays shut
+/// and [`CelestialWeatherDrawStats::void_plane_quads`] reports `0`.
+pub fn vanilla_void_plane_visible(camera_y: f32, horizon_height: Option<f32>) -> bool {
+    let Some(horizon) = horizon_height.filter(|height| height.is_finite()) else {
+        return false;
+    };
+    camera_y.is_finite() && camera_y - horizon < 0.0
+}
+
 
 /// Vanilla `SkyRenderer` star count: 1500 candidates from
 /// `RandomSource.create(10842L)`, minus the ones that fail the
@@ -280,6 +345,11 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     if (input.texture_index == 7u) {
         // The sunrise/sunset horizon fan: white, alpha per vertex.
         color = vec4<f32>(1.0, 1.0, 1.0, 1.0);
+    }
+    if (input.texture_index == 8u) {
+        // Vanilla's dark void plane: `setShaderColor(0, 0, 0, 1)` over
+        // `buildSkyDisc`'s untextured disc, i.e. opaque black.
+        color = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
     // `color.rgb` is the sprite colour; `input.tint` is the per-vertex light
     // tint (vanilla samples the lightmap with `.light(pos)` on every vertex).
@@ -544,10 +614,18 @@ pub struct CelestialWeatherFrame {
     pub moon_phase: u8,
     pub dimension_kind: u32,
     pub rain_level: f32,
+    /// `ClientLevel.getThunderLevel(float)` — vanilla's already rain-scaled
+    /// thunder level. `getCloudColor` blends the deck's luma toward
+    /// `luma · 0.2` by this amount, on top of the rain blend.
+    pub thunder_level: f32,
     pub snowy: bool,
     pub cloud_alpha: f32,
     pub cloud_height: f32,
     pub time_secs: f32,
+    /// `ClientLevel.getHorizonHeight(level)` — see
+    /// [`vanilla_horizon_height`]. `None` means the caller supplied no horizon
+    /// fact, so the dark void plane's gate stays shut.
+    pub horizon_height: Option<f32>,
 }
 
 impl Default for CelestialWeatherFrame {
@@ -559,10 +637,12 @@ impl Default for CelestialWeatherFrame {
             moon_phase: 0,
             dimension_kind: DIMENSION_KIND_OVERWORLD,
             rain_level: 0.0,
+            thunder_level: 0.0,
             snowy: false,
             cloud_alpha: 1.0,
             cloud_height: VANILLA_CLOUD_HEIGHT,
             time_secs: 0.0,
+            horizon_height: None,
         }
     }
 }
@@ -579,6 +659,10 @@ pub struct CelestialWeatherDrawStats {
     pub rain_quads: u32,
     /// Columns that emitted a snow quad.
     pub snow_quads: u32,
+    /// Fan quads the dark void plane contributed: `0` unless the eye is below
+    /// the dimension's horizon ([`vanilla_void_plane_visible`]), otherwise
+    /// [`VOID_PLANE_QUAD_COUNT`].
+    pub void_plane_quads: u32,
 }
 
 /// Normalized UV rectangle for one cell of Vanilla's 4×2 moon phase sheet.
@@ -1307,12 +1391,69 @@ fn write_sunrise_sunset_fan(
     }
 }
 
+/// `LevelRenderer.renderSky`'s dark-sky disc: `buildSkyDisc(tessellator,
+/// -16.0f)` drawn after `poseStack.translate(0.0, 12.0, 0.0)` while
+/// `camera.y - level.getHorizonHeight(level) < 0`, with
+/// `RenderSystem.setShaderColor(0, 0, 0, 1)`.
+///
+/// The disc is a `TRIANGLE_FAN` (centre + nine rim points at 45° steps), so it
+/// is written as [`VOID_PLANE_QUAD_COUNT`] quad slots whose second triangle is
+/// degenerate — the same encoding [`write_sunrise_sunset_fan`] uses for its
+/// fan. Returns the number of quads written.
+fn write_void_plane(
+    vertices: &mut [WeatherVertex; TOTAL_VERTEX_COUNT],
+    quad_cursor: &mut usize,
+    camera_position: [f32; 3],
+) -> usize {
+    let y = camera_position[1] + VANILLA_DARK_SKY_TRANSLATE_Y + VANILLA_DARK_SKY_DISC_Y;
+    // `buildSkyDisc` scales the rim x by `signum(y) * 512`; the disc is
+    // symmetric, so the sign only mirrors the rim ordering.
+    let radius = VANILLA_DARK_SKY_RADIUS * VANILLA_DARK_SKY_DISC_Y.signum();
+    let center = [camera_position[0], y, camera_position[2]];
+    let rim = |step: i32| -> [f32; 3] {
+        let degrees = -180.0 + step as f32 * VANILLA_DARK_SKY_RIM_STEP_DEG as f32;
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        [
+            camera_position[0] + radius * cos,
+            y,
+            camera_position[2] + VANILLA_DARK_SKY_RADIUS * sin,
+        ]
+    };
+    let mut written = 0usize;
+    for step in 0..VOID_PLANE_QUAD_COUNT as i32 {
+        if *quad_cursor >= TOTAL_QUAD_COUNT {
+            break;
+        }
+        let base = *quad_cursor * 4;
+        let next = rim(step + 1);
+        // `[centre, rim(n), rim(n+1), rim(n+1)]`: the canonical
+        // `[0,1,2,0,2,3]` index pattern then draws exactly the fan's one
+        // triangle plus a degenerate one.
+        let corners = [center, rim(step), next, next];
+        for corner in 0..4 {
+            vertices[base + corner] = WeatherVertex {
+                position: [
+                    corners[corner][0],
+                    corners[corner][1],
+                    corners[corner][2],
+                    1.0,
+                ],
+                // The untextured disc ignores the sheet and its UVs.
+                data: [0.0, 0.0, TEXTURE_VOID_PLANE, 1.0],
+                tint: [1.0; 4],
+            };
+        }
+        *quad_cursor += 1;
+        written += 1;
+    }
+    written
+}
+
 fn write_cloud_deck(
     vertices: &mut [WeatherVertex; TOTAL_VERTEX_COUNT],
     quad_cursor: &mut usize,
     frame: &CelestialWeatherFrame,
-) {
-    let alpha = clean_alpha(frame.cloud_alpha);
+) {    let alpha = clean_alpha(frame.cloud_alpha);
     if alpha <= 0.0
         || frame.dimension_kind == DIMENSION_KIND_END
         || frame.dimension_kind == DIMENSION_KIND_NETHER
@@ -1344,7 +1485,7 @@ fn write_cloud_deck(
         vanilla_cloud_color(
             frame.world_time_ticks,
             frame.rain_level,
-            CLOUD_THUNDER_LEVEL_UNAVAILABLE,
+            frame.thunder_level,
         ),
         VANILLA_CLOUD_SHADE_BOTTOM,
     );
@@ -2084,6 +2225,16 @@ impl TexturedCelestialWeatherPass {
         let mut vertices = [ZERO_VERTEX; TOTAL_VERTEX_COUNT];
         let mut alpha_quads = 0usize;
         let camera_position = clean_vec3(frame.camera.position, [0.0; 3]);
+        // `renderSky` paints the sky disc first, so the dark void plane
+        // precedes the End cube / clouds / precipitation that composite over it.
+        let void_plane_quads = if vanilla_void_plane_visible(
+            camera_position[1],
+            frame.horizon_height,
+        ) {
+            write_void_plane(&mut vertices, &mut alpha_quads, camera_position)
+        } else {
+            0
+        };
         if end_sky_enabled(frame.dimension_kind) {
             // Vanilla's End sky is a fixed 100-block box around the camera,
             // clamped inside the depth range so it can never be clipped out.
@@ -2118,6 +2269,7 @@ impl TexturedCelestialWeatherPass {
             precipitation_quads: precipitation.total(),
             rain_quads: precipitation.rain,
             snow_quads: precipitation.snow,
+            void_plane_quads: void_plane_quads as u32,
         };
         if total_quads == 0 && self.star_vertex_count == 0 {
             return stats;
@@ -3335,6 +3487,85 @@ pub fn evaluate_stellar_sky(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `ClientLevel.getThunderLevel` reaches `getCloudColor`: a thunderstorm
+    /// must darken the deck on top of the rain blend. This fails against the
+    /// retired `CLOUD_THUNDER_LEVEL_UNAVAILABLE` carrier, which pinned the
+    /// thunder lane at zero.
+    #[test]
+    fn cloud_deck_applies_the_thunder_blend() {
+        let mut rainy = CelestialWeatherFrame {
+            rain_level: 1.0,
+            ..CelestialWeatherFrame::default()
+        };
+        let mut vertices = [ZERO_VERTEX; TOTAL_VERTEX_COUNT];
+        let mut cursor = 0usize;
+        write_cloud_deck(&mut vertices, &mut cursor, &rainy);
+        assert_eq!(cursor, 1, "one cloud deck quad");
+        let rain_tint = vertices[0].tint;
+        let rain_luma = rain_tint[0] + rain_tint[1] + rain_tint[2];
+
+        rainy.thunder_level = 1.0;
+        let mut vertices = [ZERO_VERTEX; TOTAL_VERTEX_COUNT];
+        let mut cursor = 0usize;
+        write_cloud_deck(&mut vertices, &mut cursor, &rainy);
+        assert_eq!(cursor, 1);
+        let storm_tint = vertices[0].tint;
+        let storm_luma = storm_tint[0] + storm_tint[1] + storm_tint[2];
+        assert!(
+            storm_luma < rain_luma - 0.01,
+            "a thunderstorm deck must be darker than rain alone: {storm_tint:?} vs {rain_tint:?}"
+        );
+        // Every channel keeps the deck's bottom-face shade (`0.7`) applied.
+        assert!(storm_tint.iter().all(|channel| *channel > 0.0));
+    }
+
+    /// `renderSky`'s dark void plane: the gate is `camera.y - horizon < 0`, and
+    /// the disc is `buildSkyDisc(tessellator, -16.0f)` translated by `12`.
+    #[test]
+    fn void_plane_gate_matches_render_sky() {
+        assert_eq!(vanilla_horizon_height(DIMENSION_KIND_OVERWORLD), 63.0);
+        assert_eq!(vanilla_horizon_height(DIMENSION_KIND_NETHER), 0.0);
+        assert_eq!(vanilla_horizon_height(DIMENSION_KIND_END), 0.0);
+        // A normal Overworld frame sits above sea level: nothing draws.
+        assert!(!vanilla_void_plane_visible(70.0, Some(63.0)));
+        // A player in the void is below the horizon and sees the disc.
+        assert!(vanilla_void_plane_visible(20.0, Some(63.0)));
+        // No horizon fact supplied -> the gate stays shut (observable `0` quads).
+        assert!(!vanilla_void_plane_visible(20.0, None));
+        assert_eq!(
+            vanilla_horizon_height(DIMENSION_KIND_OVERWORLD),
+            VANILLA_OVERWORLD_HORIZON_HEIGHT
+        );
+    }
+
+    /// The disc's geometry: eight fan triangles at `camera.y + 12 - 16`, rim
+    /// radius `512`, opaque black, on the dedicated void-plane texture lane.
+    #[test]
+    fn void_plane_geometry_matches_build_sky_disc() {
+        let camera = [10.0f32, 20.0, -5.0];
+        let mut vertices = [ZERO_VERTEX; TOTAL_VERTEX_COUNT];
+        let mut cursor = 0usize;
+        let written = write_void_plane(&mut vertices, &mut cursor, camera);
+        assert_eq!(written, VOID_PLANE_QUAD_COUNT);
+        assert_eq!(VOID_PLANE_QUAD_COUNT, 8, "nine rim points = eight triangles");
+        let y = 20.0 + VANILLA_DARK_SKY_TRANSLATE_Y + VANILLA_DARK_SKY_DISC_Y;
+        assert!((y - 16.0).abs() < 1.0e-6, "camera.y - 4");
+        let mut max_radius: f32 = 0.0;
+        for vertex in vertices.iter().take(written * 4) {
+            assert!((vertex.position[1] - y).abs() < 1.0e-6, "flat disc");
+            assert_eq!(vertex.data[2], TEXTURE_VOID_PLANE);
+            assert_eq!(vertex.data[3], 1.0, "opaque alpha");
+            let dx = vertex.position[0] - camera[0];
+            let dz = vertex.position[2] - camera[2];
+            max_radius = max_radius.max(dx.hypot(dz));
+        }
+        assert!(
+            (max_radius - VANILLA_DARK_SKY_RADIUS).abs() < 1.0e-3,
+            "rim radius must be 512 blocks, got {max_radius}"
+        );
+    }
+
 
     fn camera_frame(position: [f32; 3], rain_level: f32) -> CelestialWeatherFrame {
         CelestialWeatherFrame {

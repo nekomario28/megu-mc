@@ -142,9 +142,9 @@ use crate::crack_overlay_pass::{
 };
 use crate::mesh_pool::{BakedSectionMeshResult, MeshJob, MeshJobPool, MeshResult, SectionMeshLane};
 use crate::renderer::{
-    external_packed_digest, translucent_order_digest, ExternalSectionMesh, FirstPersonUseKind,
-    FirstPersonViewmodel, GameplayScreenOverlay, GpuRenderer, StainedCasterVertex,
-    FACE_CUTOUT_MIPPED, FACE_TINT_GRASS_TOP,
+    external_packed_digest, translucent_order_digest, EntityNameplate, ExternalSectionMesh,
+    FirstPersonUseKind, FirstPersonViewmodel, GameplayScreenOverlay, GpuRenderer,
+    StainedCasterVertex, FACE_CUTOUT_MIPPED, FACE_TINT_GRASS_TOP,
 };
 use crate::Camera;
 
@@ -2990,6 +2990,10 @@ pub struct EntityShadowQuad {
 /// flood the dynamic-geometry ring (`MAX_DYNAMIC_QUADS` is 16384).
 const MAX_ENTITY_SHADOW_QUADS: usize = 8192;
 
+/// `GameType.SPECTATOR`'s wire id — the value `change_game_mode` and the login
+/// packet carry, and the one [`LiveSession::game_mode`] stores.
+pub const GAME_MODE_SPECTATOR: i32 = 3;
+
 /// Per-entity scan-cell ceiling inside [`LiveSession::entity_shadow_quads`]:
 /// a radius-32 entity scans ~140k cells; real radii stay far below.
 const MAX_ENTITY_SHADOW_CELLS: usize = 4096;
@@ -3112,6 +3116,12 @@ pub struct LiveSession {
     audio: AudioRuntime,
     acoustic_world: WorldAcousticSnapshot,
     entity_positions: BTreeMap<i32, [f64; 3]>,
+    /// `ExperienceOrb`'s decoded XP value per live entity id — the
+    /// `add_experience_orb` `count` field, stored by
+    /// [`Self::set_experience_orb_value`] and read by `window.rs` through
+    /// [`Self::experience_orb_value`] when it builds the orb's
+    /// `EntityRigPose::experience_value`.
+    experience_orb_values: BTreeMap<i32, i32>,
     /// Vanilla rig classification per tracked entity id, populated on
     /// `add_entity` through `classify_entity_rig` (all 130 EntityType ids).
     entity_rigs: BTreeMap<i32, EntityRigSpec>,
@@ -4620,6 +4630,7 @@ impl LiveSession {
             audio,
             acoustic_world,
             entity_positions: BTreeMap::new(),
+            experience_orb_values: BTreeMap::new(),
             entity_rigs: BTreeMap::new(),
             entity_equipment: BTreeMap::new(),
             entity_metadata: BTreeMap::new(),
@@ -6027,7 +6038,7 @@ impl LiveSession {
         camera: [f64; 3],
         staged: &std::collections::HashSet<i32>,
     ) -> Vec<EntityShadowQuad> {
-        use megu_client_mesh::entity_aux_visuals::{entity_shadow_cell_quad, entity_shadow_scan};
+        use megu_client_mesh::entity_aux_visuals::{entity_shadow_cell_quads, entity_shadow_scan};
         let mut out = Vec::new();
         let mut boxes: Vec<Aabb> = Vec::new();
         let ambient = crate::lightmap::dimension_ambient_light(self.dimension_kind());
@@ -6097,8 +6108,17 @@ impl LiveSession {
                             continue;
                         }
                         let brightness = crate::lightmap::get_brightness(ambient, raw_light);
-                        if let Some(quad) = entity_shadow_cell_quad(&scan, [sx, sy, sz], brightness)
-                        {
+                        // `EntityRenderDispatcher.renderShadowPart`: the quad
+                        // samples `shadow.png`, which is a **disc**, so a cell
+                        // the circle only clips is subdivided on the boundary
+                        // instead of taking the cell's mean alpha. Fully
+                        // covered cells still emit exactly one quad, and the
+                        // `MAX_ENTITY_SHADOW_QUADS` budget below still bounds
+                        // the total.
+                        for quad in entity_shadow_cell_quads(&scan, [sx, sy, sz], brightness) {
+                            if out.len() >= MAX_ENTITY_SHADOW_QUADS {
+                                break;
+                            }
                             out.push(EntityShadowQuad {
                                 entity_id: eid,
                                 quad,
@@ -6334,6 +6354,39 @@ impl LiveSession {
 
     pub fn remove_entity_position(&mut self, entity_id: i32) {
         self.entity_positions.remove(&entity_id);
+        // An orb that despawned (collected or merged) must not leave its XP
+        // value behind for a later entity that reuses the id.
+        self.experience_orb_values.remove(&entity_id);
+    }
+
+    /// Decoded `ExperienceOrb` value for one live entity.
+    ///
+    /// Vanilla owner: `ClientboundAddExperienceOrbPacket.count` — the field
+    /// `ExperienceOrb.getIcon()` (`btc.s()`) walks its ladder with, and the
+    /// `value` [`EntityRigPose::experience_value`] needs to pick its sprite
+    /// frame. Megu owner: the protocol 767 `add_experience_orb` body still has
+    /// no client decoder (`evidence/client-packets-status.md` records it as
+    /// deferred, and `src/play_protocol.rs` only *encodes* it), so this is the
+    /// store the eventual decoder writes through; the entity arrives here as an
+    /// ordinary `add_entity` type 38 with no value.
+    ///
+    /// [`EntityRigPose::experience_value`]: megu_client_mesh::entity_rig::EntityRigPose::experience_value
+    pub fn set_experience_orb_value(&mut self, entity_id: i32, value: i32) {
+        if entity_id < 0 {
+            return;
+        }
+        // `ExperienceOrb.setValue` clamps to `0..=32767` on the wire (`short`);
+        // anything else is a decode bug, not an orb.
+        if !(0..=i32::from(i16::MAX)).contains(&value) {
+            return;
+        }
+        self.experience_orb_values.insert(entity_id, value);
+    }
+
+    /// `ExperienceOrb`'s XP value for one entity id, or `None` for anything
+    /// that is not a decoded orb.
+    pub fn experience_orb_value(&self, entity_id: i32) -> Option<i32> {
+        self.experience_orb_values.get(&entity_id).copied()
     }
 
     /// Accept a decoded 0x68 or 0x67 sound event on the interactive client.
@@ -8962,6 +9015,137 @@ impl LiveSession {
             .then(|| self.team_label(member, label))
     }
 
+    /// Vanilla 3-D name tags for the frame (`EntityRenderer.renderNameTag`).
+    ///
+    /// Vanilla owner: `EntityRenderer.shouldShowName` (`gki.b(T)`) plus
+    /// `renderNameTag`'s own early-out — `distanceToSqr(entity) > 4096.0`
+    /// (64 blocks squared) draws nothing — and the see-through/opaque pass split
+    /// that `Entity.isDiscrete()` (the **sneaking** shared flag) selects. Megu
+    /// owner: this function is the only place that decides *which* entities get
+    /// a world-space plate; [`crate::renderer::nameplate_quads`] owns the
+    /// geometry.
+    ///
+    /// `viewer` is the local player's scoreboard name (team prefix/suffix and
+    /// `seeFriendlyInvisibles` resolution), and `camera` is the eye position the
+    /// vanilla distance gate measures from.
+    ///
+    /// Differences from the retired 2-D HUD projection are deliberate: vanilla
+    /// has one flat `4096.0` squared gate for every entity (no crouch-narrowed
+    /// 32-block range), a crosshair-targeted entity shows its `CustomName` even
+    /// when `CustomNameVisible` is off, and an invisible entity stays visible to
+    /// a spectator viewer (`Entity.isInvisibleTo`).
+    pub fn entity_nameplates(&self, viewer: &str, camera: [f64; 3]) -> Vec<EntityNameplate> {
+        let mut out: Vec<EntityNameplate> = Vec::new();
+        let spectator_viewer = self.no_physics();
+        for (eid, entity) in &self.world.entities {
+            if out.len() >= crate::renderer::MAX_ENTITY_NAMEPLATES {
+                break;
+            }
+            if Some(*eid) == self.player_entity_id || self.world.camera_entity_id == Some(*eid) {
+                continue;
+            }
+            let feet = self
+                .entity_positions
+                .get(eid)
+                .copied()
+                .unwrap_or(entity.pos);
+            let distance_sq = feet
+                .iter()
+                .zip(camera)
+                .map(|(a, b)| (a - b).powi(2))
+                .sum::<f64>();
+            if !(distance_sq <= crate::renderer::VANILLA_NAME_TAG_DISTANCE_SQR) {
+                continue;
+            }
+            let meta = self.entity_metadata.get(eid);
+            let invisible = meta
+                .and_then(|meta| meta.flags)
+                .is_some_and(|flags| flags & 0x20 != 0);
+            // `Entity.isInvisibleTo(Player)`: a spectator sees straight through
+            // invisibility, so the plate only disappears for a non-spectator.
+            if invisible && !spectator_viewer {
+                continue;
+            }
+            let has_custom_name = meta
+                .and_then(|meta| meta.custom_name.as_deref())
+                .is_some_and(|name| !name.trim().is_empty());
+            let custom_visible = meta.is_some_and(|meta| meta.name_visible == Some(true));
+            let is_player = self
+                .player_info
+                .get(&entity.uuid)
+                .is_some_and(|entry| entry.name.is_some());
+            let crosshair = self.looking_at_entity == Some(*eid);
+            // `shouldShowName`: a player always shows, a mob only when
+            // `CustomNameVisible`, and any custom-named entity the crosshair
+            // rests on.
+            let should_show = is_player || custom_visible || (has_custom_name && crosshair);
+            if !should_show {
+                continue;
+            }
+            let Some((text, color)) = self.nameplate_label(*eid, viewer, crosshair) else {
+                continue;
+            };
+            let height = self
+                .entity_rigs
+                .get(eid)
+                .map_or(1.8f32, |spec| f32::from(spec.height));
+            out.push(EntityNameplate {
+                entity_id: *eid,
+                text: text.into_owned(),
+                anchor: [
+                    feet[0],
+                    feet[1] + f64::from(height) + crate::renderer::VANILLA_NAME_TAG_VERTICAL_OFFSET,
+                    feet[2],
+                ],
+                // `Entity.isDiscrete()` == `isShiftKeyDown()` == shared flag 1.
+                sneaking: meta
+                    .and_then(|meta| meta.flags)
+                    .is_some_and(|flags| flags & 0x02 != 0),
+                text_color: color,
+            });
+        }
+        out.sort_by(|a, b| a.entity_id.cmp(&b.entity_id));
+        out
+    }
+
+    /// The label one plate paints, reusing [`Self::entity_nametag`] and adding
+    /// vanilla's crosshair branch: a `CustomName` that is not
+    /// `CustomNameVisible` still shows while the crosshair rests on the entity.
+    fn nameplate_label(
+        &self,
+        eid: i32,
+        viewer: &str,
+        crosshair: bool,
+    ) -> Option<(Cow<'_, str>, Option<[u8; 3]>)> {
+        if let Some(label) = self.entity_nametag(eid, viewer) {
+            return Some(label);
+        }
+        if !crosshair {
+            return None;
+        }
+        let entity = self.world.entities.get(&eid)?;
+        let meta = self.entity_metadata.get(&eid)?;
+        let name = meta.custom_name.as_deref()?.trim();
+        if name.is_empty() {
+            return None;
+        }
+        let uuid;
+        let member = match self
+            .player_info
+            .get(&entity.uuid)
+            .and_then(|entry| entry.name.as_deref())
+        {
+            Some(player) => player,
+            None => {
+                uuid = scoreboard_uuid(entity.uuid);
+                &uuid
+            }
+        };
+        self.world
+            .team_shows_nametag(member, viewer)
+            .then(|| self.team_label(member, name))
+    }
+
     /// `Entity.getColor()`'s team half on the client: the scoreboard team's
     /// `ChatFormatting` colour, `None` when the entity has no team or the team
     /// is `ChatFormatting.RESET` (wire colour `-1`).
@@ -9689,6 +9873,17 @@ impl LiveSession {
         })
     }
 
+    /// Vanilla `Entity.noPhysics` for the local player.
+    ///
+    /// `Entity.noPhysics` (`bsr.ag`) is read as the first thing `Entity.move`
+    /// does; `Player`/`LocalPlayer` drive it from `isSpectator()`, i.e.
+    /// `GameType.SPECTATOR` (the wire id `3` [`Self::game_mode`] carries). A
+    /// spectator therefore flies through blocks instead of rubber-banding
+    /// against a server that never collides it.
+    pub fn no_physics(&self) -> bool {
+        self.game_mode == GAME_MODE_SPECTATOR
+    }
+
     /// Local-movement prediction against live world collision: mirrors
     /// `sim.rs`'s shared-physics step so the GPU session gets vanilla
     /// collision, step-up, fluid drag, and sneak edge protection
@@ -9720,7 +9915,26 @@ impl LiveSession {
             min: std::array::from_fn(|axis| bounds.min[axis] - margin[axis]),
             max: std::array::from_fn(|axis| bounds.max[axis] + margin[axis]),
         };
-        let shapes = self.world.collect_collision_aabbs(sweep);
+        let shapes = if self.no_physics() {
+            // `Entity.move`'s first branch (`bsr.a(bts,exc)` offset 1 reads
+            // `Entity.noPhysics`): a no-physics entity adds the movement vector
+            // straight to its position and never calls `collide`, so no block
+            // AABB can clip it. The kernel's `step_player_physics` takes the
+            // collision set as an argument, so the faithful encoding of "no
+            // collide call" is an empty set — the travel/fluid/pose arithmetic
+            // stays exactly the kernel's.
+            //
+            // `noPhysics` is true for a spectator: `LocalPlayer` sets it from
+            // `Player.isSpectator()`, i.e. `gameMode == GameType.SPECTATOR`.
+            //
+            // Debt: `PlayerPhysicsState` (`client-kernel/src/player_physics.rs`)
+            // has no `no_physics` field yet (lane PSA-P1 owns that transport).
+            // Once it lands this branch becomes `state.no_physics = ...` and the
+            // empty set is derived by the kernel, not by this caller.
+            Vec::new()
+        } else {
+            self.world.collect_collision_aabbs(sweep)
+        };
         let feet = base.feet.map(|v| v.floor() as i32);
         let inside = surface_kind(&self.world, self.mod_registry.as_ref(), feet);
         let surface = if matches!(
@@ -17586,6 +17800,57 @@ fn use_kind_from_name(name: &str) -> FirstPersonUseKind {
 mod tests {
     use super::survival_wiring_tests::live_flat_session;
     use super::*;
+
+    /// Vanilla `Entity.noPhysics` on the client: `LocalPlayer` copies
+    /// `isSpectator()`, and `Entity.move`'s first branch then skips the collide
+    /// call, so a spectator flies through blocks instead of rubber-banding.
+    #[test]
+    fn spectator_sets_entity_no_physics() {
+        assert_eq!(GAME_MODE_SPECTATOR, 3);
+        let mut live = live_flat_session();
+        live.game_mode = 0;
+        assert!(!live.no_physics(), "survival collides");
+        live.game_mode = 1;
+        assert!(!live.no_physics(), "creative still collides");
+        live.game_mode = 2;
+        assert!(!live.no_physics(), "adventure still collides");
+        live.game_mode = GAME_MODE_SPECTATOR;
+        assert!(live.no_physics(), "spectator has no physics");
+    }
+
+    /// The live entity record keeps a decoded `add_experience_orb` count for
+    /// `window.rs`'s rig pose, and drops it when the entity is removed so a
+    /// reused id cannot inherit a stale frame.
+    #[test]
+    fn experience_orb_values_are_stored_and_pruned() {
+        let mut live = live_flat_session();
+        assert_eq!(live.experience_orb_value(7), None);
+        live.set_experience_orb_value(7, 5);
+        assert_eq!(live.experience_orb_value(7), Some(5));
+        // Out-of-ladder values are rejected, not clamped into a frame.
+        live.set_experience_orb_value(7, -1);
+        live.set_experience_orb_value(7, i32::MAX);
+        live.set_experience_orb_value(-3, 5);
+        assert_eq!(live.experience_orb_value(7), Some(5));
+        assert_eq!(live.experience_orb_value(-3), None);
+        live.remove_entity_position(7);
+        assert_eq!(live.experience_orb_value(7), None);
+    }
+
+    /// A world with no entities resolves no plates, and the collector never
+    /// emits the local player's own name.
+    #[test]
+    fn entity_nameplates_skip_the_local_player() {
+        let live = live_flat_session();
+        let plates = live.entity_nameplates("Steve", [8.0, 65.0, 24.0]);
+        assert!(plates.is_empty(), "{plates:?}");
+        assert_eq!(
+            crate::renderer::VANILLA_NAME_TAG_DISTANCE_SQR,
+            4096.0,
+            "vanilla's renderNameTag gate is 64 blocks squared"
+        );
+    }
+
     use crate::renderer::{
         probe_adapters, request_gpu_device, section_geometry, FluidSurface, GpuRenderer,
         RendererError, OFFSCREEN_FORMAT,

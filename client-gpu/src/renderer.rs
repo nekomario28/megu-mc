@@ -2148,6 +2148,239 @@ pub struct StainedCasterVertex {
 unsafe impl bytemuck::Pod for StainedCasterVertex {}
 unsafe impl bytemuck::Zeroable for StainedCasterVertex {}
 
+// ---------------------------------------------------------------------------
+// Vanilla 3-D entity nameplates (`EntityRenderer.renderNameTag`)
+// ---------------------------------------------------------------------------
+
+/// `EntityRenderer.renderNameTag`'s `poseStack.scale(0.025F, -0.025F, 0.025F)`
+/// (`gki`, `protected void a(T, wz, fbi, gez, int, float)`, offsets 120-128):
+/// one font pixel is `0.025` blocks, and the negative `y` is what flips the
+/// font's downward text space into world-up.
+pub const VANILLA_NAME_TAG_SCALE: f32 = 0.025;
+/// The same method's early-out: `this.entityRenderDispatcher.distanceToSqr(
+/// entity)` above `4096.0` (`dcmpg` on offsets 10-19) draws no name tag, i.e.
+/// 64 blocks. Note the value is the **squared** distance.
+pub const VANILLA_NAME_TAG_DISTANCE_SQR: f64 = 4096.0;
+/// `Font.LINE_HEIGHT` — the plate and the glyph run are nine pixels tall.
+pub const VANILLA_NAME_TAG_LINE_HEIGHT_PX: f32 = 9.0;
+/// `(int)(Minecraft.getInstance().options.getBackgroundOpacity(0.25F) * 255.0F)
+/// << 24` (offsets 140-164). `getBackgroundOpacity(0.25F)` returns `0.25F`
+/// while `minecraftTextBackgroundOpacity` is on (its default), and `f2i`
+/// truncates `63.75` to `63`, so the plate is `0x3F000000` — **not** the
+/// `0x40000000` the audit report rounded to.
+pub const VANILLA_NAME_TAG_BACKGROUND_ARGB: u32 = 0x3F00_0000;
+/// The first (see-through) pass' colour word, `ldc_w 553648127` (offset 192):
+/// white at alpha `0x20` = 12.5 %.
+pub const VANILLA_NAME_TAG_SEE_THROUGH_ARGB: u32 = 0x20FF_FFFF;
+/// The second (opaque) pass' colour word, `iconst_m1` (offset 235): opaque
+/// white. It runs only while the entity is **not** sneaking.
+pub const VANILLA_NAME_TAG_OPAQUE_ARGB: u32 = 0xFFFF_FFFF;
+/// `EntityAttachments.createDefault`/`getNameTagOffset`: the name-tag anchor is
+/// the entity's attachment point, and `renderNameTag` adds `0.5` to its `y`
+/// (offsets 86-108), so a standard mob's plate sits `bb_height + 0.5` above its
+/// feet.
+pub const VANILLA_NAME_TAG_VERTICAL_OFFSET: f64 = 0.5;
+/// Per-frame ceiling on staged name plates — one plate is a few hundred glyph
+/// triangles, and a crowded server must not flood the entity pass.
+pub const MAX_ENTITY_NAMEPLATES: usize = 256;
+/// Per-frame ceiling on staged nameplate triangles.
+pub const MAX_ENTITY_NAMEPLATE_QUADS: usize = 8192;
+
+/// One entity's vanilla name tag, as the session resolved it.
+///
+/// Vanilla owner: `EntityRenderer.renderNameTag` for the layout and colours,
+/// and `EntityRenderer.shouldShowName` (`gki.b(T)`) for *which* entities have
+/// one. Megu owner: [`crate::live_session::LiveSession::entity_nameplates`]
+/// collects these from live metadata (player list names, `CustomName`,
+/// `CustomNameVisible`, the crosshair target, sneaking, invisibility and the
+/// squared-distance gate), and [`nameplate_quads`] turns each one into
+/// billboard geometry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EntityNameplate {
+    /// Server entity id the plate belongs to.
+    pub entity_id: i32,
+    /// Display text: the player-list name or the entity's custom name, with the
+    /// scoreboard team's prefix/suffix already applied.
+    pub text: String,
+    /// World-space anchor: the entity's feet plus `bb_height` plus
+    /// [`VANILLA_NAME_TAG_VERTICAL_OFFSET`].
+    pub anchor: [f64; 3],
+    /// `Entity.isDiscrete()` (`bsr.bZ()` → `bsr.bW()` →
+    /// `getSharedFlag(1)`), i.e. the entity is sneaking. Vanilla then skips the
+    /// opaque second pass, so the name reads as a ghost.
+    pub sneaking: bool,
+    /// Team colour the text is drawn in; `None` is vanilla white.
+    pub text_color: Option<[u8; 3]>,
+}
+
+/// One world-space triangle vertex of a nameplate billboard: position, font
+/// atlas uv (`x < 0` marks an untextured fill, the plate background) and a
+/// straight-alpha colour.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct NameplateQuad {
+    pub position: [f32; 3],
+    pub uv: [f32; 2],
+    pub color: [f32; 4],
+}
+
+/// `FastColor.ARGB32` word → straight-alpha `[r, g, b, a]` in `0..=1`.
+pub fn argb_to_rgba(argb: u32) -> [f32; 4] {
+    let channel = |shift: u32| ((argb >> shift) & 0xff) as f32 / 255.0;
+    [channel(16), channel(8), channel(0), channel(24)]
+}
+
+/// The uv a plate's untextured fill vertex carries: no real font-atlas uv is
+/// negative, so the shader treats it as a solid colour (`Font`'s background
+/// `fill` is one flat rect, not a glyph).
+pub const NAMEPLATE_FILL_UV: [f32; 2] = [-1.0; 2];
+
+/// Emit one billboarded quad in the plate's own pixel space.
+///
+/// `(px, py)` is a font pixel: `px` grows along the camera's right vector and
+/// `py` **downward** (vanilla's text space), so the world offset is
+/// `right * px * 0.025 - up * py * 0.025`.
+fn push_nameplate_quad(
+    out: &mut Vec<NameplateQuad>,
+    anchor: [f32; 3],
+    right: [f32; 3],
+    up: [f32; 3],
+    corners: [[f32; 2]; 4],
+    uvs: [[f32; 2]; 4],
+    color: [f32; 4],
+) {
+    if out.len() + 6 > MAX_ENTITY_NAMEPLATE_QUADS * 6 {
+        return;
+    }
+    let world = |pixel: [f32; 2]| -> [f32; 3] {
+        let u = pixel[0] * VANILLA_NAME_TAG_SCALE;
+        let v = pixel[1] * VANILLA_NAME_TAG_SCALE;
+        [
+            anchor[0] + right[0] * u - up[0] * v,
+            anchor[1] + right[1] * u - up[1] * v,
+            anchor[2] + right[2] * u - up[2] * v,
+        ]
+    };
+    for corner in [0usize, 1, 2, 0, 2, 3] {
+        out.push(NameplateQuad {
+            position: world(corners[corner]),
+            uv: uvs[corner],
+            color,
+        });
+    }
+}
+
+/// Vanilla `EntityRenderer.renderNameTag` geometry for one frame of plates.
+///
+/// Per plate, in vanilla's draw order:
+/// 1. the `Font` background rect (`x - 1 .. x + width + 1`,
+///    `y - 1 .. y + 9 + 1`), filled with
+///    [`VANILLA_NAME_TAG_BACKGROUND_ARGB`];
+/// 2. the `textSeeThrough` glyph run at [`VANILLA_NAME_TAG_SEE_THROUGH_ARGB`];
+/// 3. the opaque glyph run at [`VANILLA_NAME_TAG_OPAQUE_ARGB`], skipped when the
+///    entity is sneaking (`isDiscrete()`).
+///
+/// Text is centred on the anchor (`x = -font.width(text) / 2`, offsets
+/// 166-183) and starts at the anchor's `y` (the `deadmau5` -10 px joke offset
+/// is not reproduced: it is an easter egg on one Mojang account name, not a
+/// renderer fact).
+pub fn nameplate_quads(plates: &[EntityNameplate], camera: &Camera) -> Vec<NameplateQuad> {
+    let right = camera.right_vector();
+    let up = camera.up_vector();
+    let mut out: Vec<NameplateQuad> = Vec::new();
+    let mut list = megu_ui::draw::UiDrawList::default();
+    let mut mesh = megu_ui::draw::UiMesh::default();
+    for plate in plates.iter().take(MAX_ENTITY_NAMEPLATES) {
+        if !plate
+            .anchor
+            .iter()
+            .all(|value| value.is_finite())
+            || !right.iter().chain(up.iter()).all(|value| value.is_finite())
+        {
+            continue;
+        }
+        let anchor = plate.anchor.map(|value| value as f32);
+        let width_px = megu_ui::draw::text_width(&plate.text, 1) as f32;
+        if width_px <= 0.0 {
+            continue;
+        }
+        let left = -width_px * 0.5;
+        // The plate: `Font.drawInBatch` fills `x - 1 .. x + width + 1` by
+        // `y - 1 .. y + 9 + 1`.
+        push_nameplate_quad(
+            &mut out,
+            anchor,
+            right,
+            up,
+            [
+                [left - 1.0, -1.0],
+                [left + width_px + 1.0, -1.0],
+                [left + width_px + 1.0, VANILLA_NAME_TAG_LINE_HEIGHT_PX + 1.0],
+                [left - 1.0, VANILLA_NAME_TAG_LINE_HEIGHT_PX + 1.0],
+            ],
+            [NAMEPLATE_FILL_UV; 4],
+            argb_to_rgba(VANILLA_NAME_TAG_BACKGROUND_ARGB),
+        );
+        // The glyph run: tessellate the label once in its own pixel space and
+        // re-use the mesh for both passes.
+        list.commands.clear();
+        list.text_str(
+            0,
+            0,
+            1,
+            megu_ui::draw::UiColor::rgba(255, 255, 255, 255),
+            &plate.text,
+        );
+        mesh = megu_ui::draw::tessellate_draw_list(
+            width_px as u32 + 4,
+            VANILLA_NAME_TAG_LINE_HEIGHT_PX as u32 + 4,
+            &list,
+        );
+        let tint = plate.text_color.unwrap_or([255, 255, 255]);
+        let passes: &[u32] = if plate.sneaking {
+            &[VANILLA_NAME_TAG_SEE_THROUGH_ARGB]
+        } else {
+            &[VANILLA_NAME_TAG_SEE_THROUGH_ARGB, VANILLA_NAME_TAG_OPAQUE_ARGB]
+        };
+        for argb in passes {
+            let mut color = argb_to_rgba(*argb);
+            for channel in 0..3 {
+                color[channel] *= f32::from(tint[channel]) / 255.0;
+            }
+            let mut index = 0usize;
+            while index + 2 < mesh.indices.len() {
+                let corners = [
+                    mesh.vertices[mesh.indices[index] as usize],
+                    mesh.vertices[mesh.indices[index + 1] as usize],
+                    mesh.vertices[mesh.indices[index + 2] as usize],
+                ];
+                for vertex in corners {
+                    if out.len() >= MAX_ENTITY_NAMEPLATE_QUADS * 6 {
+                        break;
+                    }
+                    out.push(NameplateQuad {
+                        position: [
+                            anchor[0]
+                                + right[0] * (left + vertex.position[0]) * VANILLA_NAME_TAG_SCALE
+                                - up[0] * vertex.position[1] * VANILLA_NAME_TAG_SCALE,
+                            anchor[1]
+                                + right[1] * (left + vertex.position[0]) * VANILLA_NAME_TAG_SCALE
+                                - up[1] * vertex.position[1] * VANILLA_NAME_TAG_SCALE,
+                            anchor[2]
+                                + right[2] * (left + vertex.position[0]) * VANILLA_NAME_TAG_SCALE
+                                - up[2] * vertex.position[1] * VANILLA_NAME_TAG_SCALE,
+                        ],
+                        uv: vertex.uv,
+                        color,
+                    });
+                }
+                index += 3;
+            }
+        }
+    }
+    out
+}
+
 /// Local mesh vertices and draw indices, keeping translucent quads ordered.
 #[derive(Clone, Debug, Default)]
 pub struct LiveSectionGeometry {
@@ -4816,6 +5049,13 @@ pub struct GpuRenderer {
     /// [`Self::upload_lit_terrain`] call (the decoded-vertex stream is for
     /// explicit lit uploads, not the packed section path).
     lit_terrain: Option<LitTerrainGpu>,
+    /// Vanilla 3-D entity nameplates staged for the frame
+    /// (`EntityRenderer.renderNameTag`), already in world-space billboard
+    /// triangles by [`nameplate_quads`].
+    entity_nameplates: Vec<NameplateQuad>,
+    /// Lazily created GPU state of the nameplate lane; `None` until the first
+    /// frame that has at least one plate.
+    nameplate_gpu: Option<NameplateGpu>,
     /// Epoch of the last `ShadowGpu` creation — `lit_terrain`'s group-0
     /// bind group holds depth-texture refs that go stale on rebuild.
     shadow_gpu_epoch: u64,
@@ -5631,8 +5871,12 @@ const FULL_VOXEL_SHAPE: Aabb = Aabb {
     max: [1.0; 3],
 };
 
-/// The block outline's `setColor(0, 0, 0, 0.4f)` byte alpha.
-const SELECTION_OUTLINE_RGBA: [u8; 4] = [0, 0, 0, 115];
+/// The block outline's `setColor(0, 0, 0, 0.4f)` byte alpha:
+/// `LevelRenderer.renderHitOutline` (`gex.a(gfh, ..., bsr, ...)`) calls
+/// `RenderSystem.setShaderColor(0.0f, 0.0f, 0.0f, 0.4f)`, and `(int)(0.4 * 255)`
+/// truncates to `102`. Pinned by `selection_outline_uses_the_vanilla_alpha`.
+pub const SELECTION_OUTLINE_ALPHA: u8 = 102;
+const SELECTION_OUTLINE_RGBA: [u8; 4] = [0, 0, 0, SELECTION_OUTLINE_ALPHA];
 
 /// World-space outline of the targeted block's real selection shape:
 /// `LevelRenderer.renderHitOutline` draws
@@ -8927,6 +9171,239 @@ const LIT_TERRAIN_VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::Verte
     ],
 };
 
+/// WGSL for the vanilla 3-D nameplate lane (`EntityRenderer.renderNameTag`).
+///
+/// One draw: world-space billboard triangles sampled from the shared font
+/// atlas, depth-tested against the scene (so a plate hides behind the block
+/// that occludes it, exactly like `RenderType.text`) and alpha-blended over
+/// whatever is behind. `uv.x < 0` marks the plate's untextured fill
+/// ([`NAMEPLATE_FILL_UV`]), which is a flat `Font` background rect rather than
+/// a glyph.
+pub const NAMEPLATE_WGSL: &str = r#"
+struct NameplateUniforms {
+    view_proj: mat4x4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> uniforms: NameplateUniforms;
+@group(0) @binding(1) var atlas_texture: texture_2d<f32>;
+@group(0) @binding(2) var atlas_sampler: sampler;
+
+struct NameplateInput {
+    @location(0) world_position: vec3<f32>,
+    @location(1) atlas_uv: vec2<f32>,
+    @location(2) color: vec4<f32>,
+};
+
+struct NameplateOutput {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) atlas_uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+};
+
+@vertex
+fn vs_nameplate(input: NameplateInput) -> NameplateOutput {
+    var out: NameplateOutput;
+    out.clip_position = uniforms.view_proj * vec4<f32>(input.world_position, 1.0);
+    out.atlas_uv = input.atlas_uv;
+    out.color = input.color;
+    return out;
+}
+
+@fragment
+fn fs_nameplate(input: NameplateOutput) -> @location(0) vec4<f32> {
+    if (input.atlas_uv.x < 0.0) {
+        return input.color;
+    }
+    let texel = textureSample(atlas_texture, atlas_sampler, input.atlas_uv);
+    return vec4<f32>(texel.rgb * input.color.rgb, texel.a * input.color.a);
+}
+"#;
+
+/// Vertex layout of [`NameplateQuad`]: position, font-atlas uv, colour.
+const NAMEPLATE_VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+    array_stride: std::mem::size_of::<NameplateQuad>() as u64,
+    step_mode: wgpu::VertexStepMode::Vertex,
+    attributes: &[
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x3,
+            offset: 0,
+            shader_location: 0,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x2,
+            offset: 12,
+            shader_location: 1,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x4,
+            offset: 20,
+            shader_location: 2,
+        },
+    ],
+};
+
+/// `group(0)` uniform of [`NAMEPLATE_WGSL`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct NameplateUniforms {
+    pub view_proj: [[f32; 4]; 4],
+}
+
+/// GPU state of the 3-D nameplate lane: one pipeline, the shared font atlas and
+/// a per-frame vertex stream. Created lazily on the first frame that actually
+/// has a plate, so a server with nametags off pays nothing.
+struct NameplateGpu {
+    pipeline: wgpu::RenderPipeline,
+    bind_group: wgpu::BindGroup,
+    uniform: wgpu::Buffer,
+    vertices: wgpu::Buffer,
+    vertex_count: u32,
+}
+
+/// `translucent_transparency` (straight alpha) for the nameplate lane:
+/// `blendFuncSeparate(SRC_ALPHA, ONE_MINUS_SRC_ALPHA, ONE, ONE_MINUS_SRC_ALPHA)`.
+const NAMEPLATE_BLEND: wgpu::BlendState = wgpu::BlendState {
+    color: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::SrcAlpha,
+        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+        operation: wgpu::BlendOperation::Add,
+    },
+    alpha: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::One,
+        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+        operation: wgpu::BlendOperation::Add,
+    },
+};
+
+/// Build the nameplate pipeline and its font-atlas bind group.
+///
+/// The atlas is the same `megu_ui::draw::font_atlas()` sheet the UI pass binds,
+/// so a glyph's uv resolves identically in world space and in the HUD; nothing
+/// here re-tessellates or re-uploads it.
+fn create_nameplate_gpu(
+    device: &wgpu::Device,
+    target_format: wgpu::TextureFormat,
+    font_view: &wgpu::TextureView,
+    font_sampler: wgpu::Sampler,
+    pipeline_cache: Option<&wgpu::PipelineCache>,
+) -> NameplateGpu {
+    let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("entity-nameplate-uniforms"),
+        size: std::mem::size_of::<NameplateUniforms>() as wgpu::BufferAddress,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("entity-nameplate-layout"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(
+                        std::mem::size_of::<NameplateUniforms>() as u64,
+                    ),
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("entity-nameplate-bind-group"),
+        layout: &bind_group_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(font_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(&font_sampler),
+            },
+        ],
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("entity-nameplate-pipeline-layout"),
+        bind_group_layouts: &[Some(&bind_group_layout)],
+        immediate_size: 0,
+    });
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("entity-nameplate"),
+        source: wgpu::ShaderSource::Wgsl(NAMEPLATE_WGSL.into()),
+    });
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("entity-nameplate"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &module,
+            entry_point: Some("vs_nameplate"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[Some(NAMEPLATE_VERTEX_LAYOUT)],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            ..wgpu::PrimitiveState::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            // `RenderType.text` tests depth but never writes it, so a plate
+            // behind a wall is hidden and a nearer one covers no geometry.
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &module,
+            entry_point: Some("fs_nameplate"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: target_format,
+                blend: Some(NAMEPLATE_BLEND),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: pipeline_cache,
+    });
+    let vertices = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("entity-nameplate-vertices"),
+        size: (std::mem::size_of::<NameplateQuad>() * 6).max(64) as wgpu::BufferAddress,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    NameplateGpu {
+        pipeline,
+        bind_group,
+        uniform,
+        vertices,
+        vertex_count: 0,
+    }
+}
 /// `MEGU_SHADOW_CUTOUT_DEPTH_WGSL` caster resources — lazily created the
 /// first time a section carries `Layer::Cutout` quads, so worlds without
 /// leaves/panes/glass pay zero.
@@ -12870,6 +13347,8 @@ impl GpuRenderer {
             water: None,
             water_depth_tint: [1.0, 1.0, 1.0, 0.0],
             lit_terrain: None,
+            entity_nameplates: Vec::new(),
+            nameplate_gpu: None,
             shadow_gpu_epoch: 0,
             pending_stained_casters: Vec::new(),
             uploaded_section_coords: Vec::new(),
@@ -13602,6 +14081,31 @@ impl GpuRenderer {
         self.dynamic_buffer_allocs += allocs;
         self.dynamic_ring_reuses += reuses;
         self.entity_ber_scratch = geometry;
+    }
+
+    /// Stage this frame's vanilla 3-D entity nameplates.
+    ///
+    /// `plates` is what
+    /// [`crate::live_session::LiveSession::entity_nameplates`] resolved for the
+    /// frame (player-list names, `CustomName`/`CustomNameVisible`, the
+    /// crosshair target, sneaking, invisibility and vanilla's 64-block squared
+    /// distance gate); [`nameplate_quads`] turns each into the world-space
+    /// billboard triangles this lane draws in the entity phase. An empty slice
+    /// clears the lane, so a frame that hides names (`Minecraft.renderNames()`
+    /// off) stages nothing.
+    pub fn set_entity_nameplates(&mut self, plates: &[EntityNameplate], camera: &Camera) {
+        self.entity_nameplates.clear();
+        if plates.is_empty() {
+            return;
+        }
+        let quads = nameplate_quads(plates, camera);
+        self.entity_nameplates.extend(quads);
+    }
+
+    /// Number of staged nameplate vertices — the lane's observable staging
+    /// state for tests and telemetry.
+    pub fn entity_nameplate_vertex_count(&self) -> usize {
+        self.entity_nameplates.len()
     }
 
     /// Stage vanilla's entity auxiliary quads: the burning-body flame
@@ -18335,6 +18839,10 @@ impl GpuRenderer {
             moon_phase: self.world_env_moon_phase,
             dimension_kind: u32::from(self.world_env_dimension_kind),
             rain_level: self.world_env_rain_level,
+            // `ClientLevel.getThunderLevel(float)` — the same producer
+            // `getSkyDarken` and the light map already read, so the cloud deck
+            // applies vanilla's thunder blend on top of the rain blend.
+            thunder_level: self.world_env_thunder_level,
             snowy: self.world_env_snowy,
             cloud_alpha: if self.draw_textured_cloud_deck {
                 1.0
@@ -18343,6 +18851,12 @@ impl GpuRenderer {
             },
             cloud_height: crate::world_env_pass::VANILLA_CLOUD_HEIGHT,
             time_secs: self.world_env_time_secs,
+            // `ClientLevel.getHorizonHeight(level)`: the dark void plane's gate
+            // (`camera.y - horizon < 0`) needs the dimension's horizon, which
+            // only this producer knows.
+            horizon_height: Some(crate::world_env_pass::vanilla_horizon_height(u32::from(
+                self.world_env_dimension_kind,
+            ))),
         }
     }
 
@@ -22862,6 +23376,9 @@ impl GpuRenderer {
         // does not own them.
         self.entity_overlay_pass.encode(pass);
         self.entity_fx_pass.encode(pass);
+        // Vanilla `EntityRenderer.renderNameTag` runs inside the entity phase,
+        // after the model and its layers.
+        self.record_entity_nameplates(pass, &target.view_proj);
 
         if !self.title_panorama_active && !self.block_break_targets.is_empty() {
             self.crack_overlay_pass
@@ -22945,6 +23462,52 @@ impl GpuRenderer {
         self.pack_subworld
             .as_ref()
             .filter(|p| !p.needs_shadow || self.active_shadow_gpu().is_some())
+    }
+
+    /// Draw the staged nameplate triangles (vanilla's entity-phase name tags).
+    ///
+    /// The lane is lazily created on its first frame and then reused; the
+    /// vertex buffer is rebuilt per frame because a plate's geometry depends on
+    /// the camera basis and the interpolated anchor.
+    fn record_entity_nameplates(&mut self, pass: &mut wgpu::RenderPass<'_>, view_proj: &Mat4) {
+        if self.entity_nameplates.is_empty() {
+            return;
+        }
+        let mut gpu = match self.nameplate_gpu.take() {
+            Some(gpu) => gpu,
+            None => {
+                let font_view = self.ui_quad.font_view.clone();
+                let font_sampler = self.ui_quad.font_sampler.clone();
+                create_nameplate_gpu(
+                    &self.ctx.device,
+                    self.target_format,
+                    &font_view,
+                    font_sampler,
+                    self.ctx.pipeline_cache(),
+                )
+            }
+        };
+        self.ctx.queue.write_buffer(
+            &gpu.uniform,
+            0,
+            bytemuck::bytes_of(&NameplateUniforms {
+                view_proj: *view_proj,
+            }),
+        );
+        let vertices = typed_vertex_buffer(
+            &self.ctx.device,
+            &self.ctx.queue,
+            "entity-nameplates",
+            &self.entity_nameplates,
+        );
+        let count = self.entity_nameplates.len() as u32;
+        pass.set_pipeline(&gpu.pipeline);
+        pass.set_bind_group(0, &gpu.bind_group, &[]);
+        pass.set_vertex_buffer(0, vertices.slice(..));
+        pass.draw(0..count, 0..1);
+        gpu.vertices = vertices;
+        gpu.vertex_count = count;
+        self.nameplate_gpu = Some(gpu);
     }
 
     fn subworld_lit_pipeline(&self, alpha: bool) -> &wgpu::RenderPipeline {
@@ -24626,7 +25189,9 @@ mod tests {
             }],
         );
         assert_eq!(slab.len(), 12, "a slab keeps its own 12 edges");
-        assert!(slab.iter().all(|line| line.rgba == [0, 0, 0, 115]));
+        assert!(slab
+            .iter()
+            .all(|line| line.rgba == [0, 0, 0, SELECTION_OUTLINE_ALPHA]));
         assert!(
             slab.iter()
                 .all(|line| line.start[1] <= 64.5 && line.end[1] <= 64.5),
@@ -24668,11 +25233,145 @@ mod tests {
         );
     }
 
+    /// Vanilla `EntityRenderer.renderNameTag` layout: 0.025 blocks per font
+    /// pixel, a `0x3F000000` plate, the `0x20FFFFFF` see-through pass and the
+    /// `0xFFFFFFFF` opaque pass — the latter two both present only while the
+    /// entity is *not* sneaking.
+    #[test]
+    fn nameplate_layout_matches_render_name_tag() {
+        assert_eq!(VANILLA_NAME_TAG_SCALE, 0.025);
+        assert_eq!(VANILLA_NAME_TAG_DISTANCE_SQR, 4096.0);
+        assert_eq!(VANILLA_NAME_TAG_VERTICAL_OFFSET, 0.5);
+        // `(int)(0.25f * 255.0f) << 24` truncates to 63, not 64.
+        assert_eq!(VANILLA_NAME_TAG_BACKGROUND_ARGB, 0x3F00_0000);
+        let plate = argb_to_rgba(VANILLA_NAME_TAG_BACKGROUND_ARGB);
+        assert!((plate[3] - 63.0 / 255.0).abs() < 1.0e-6);
+        assert!(plate[..3].iter().all(|channel| *channel == 0.0));
+        let see_through = argb_to_rgba(VANILLA_NAME_TAG_SEE_THROUGH_ARGB);
+        assert!((see_through[3] - 32.0 / 255.0).abs() < 1.0e-6);
+        assert_eq!(argb_to_rgba(VANILLA_NAME_TAG_OPAQUE_ARGB)[3], 1.0);
+
+        let camera = Camera::default();
+        let anchor = [8.0f64, 65.0 + 0.5, 24.0];
+        let quads = nameplate_quads(
+            &[EntityNameplate {
+                entity_id: 7,
+                text: "Steve".to_string(),
+                anchor,
+                sneaking: false,
+                text_color: None,
+            }],
+            &camera,
+        );
+        assert!(!quads.is_empty());
+
+        // The plate fill is first and spans the vanilla rect: 1 px of padding
+        // on each side of a `text_width` run, `9 + 2` px tall.
+        let fill = &quads[..6];
+        assert!(fill.iter().all(|quad| quad.uv == NAMEPLATE_FILL_UV));
+        let width_px = megu_ui::draw::text_width("Steve", 1) as f32;
+        let xs: Vec<f32> = fill.iter().map(|quad| quad.position[0]).collect();
+        let (min_x, max_x) = (
+            xs.iter().copied().fold(f32::INFINITY, f32::min),
+            xs.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+        );
+        assert!(
+            ((max_x - min_x) - (width_px + 2.0) * VANILLA_NAME_TAG_SCALE).abs() < 1.0e-4,
+            "plate width {} vs {}", max_x - min_x, width_px
+        );
+        let ys: Vec<f32> = fill.iter().map(|quad| quad.position[1]).collect();
+        let (min_y, max_y) = (
+            ys.iter().copied().fold(f32::INFINITY, f32::min),
+            ys.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+        );
+        assert!(
+            ((max_y - min_y) - (VANILLA_NAME_TAG_LINE_HEIGHT_PX + 2.0) * VANILLA_NAME_TAG_SCALE)
+                .abs()
+                < 1.0e-4,
+            "plate height {}",
+            max_y - min_y
+        );
+        // Centred on the anchor, sitting at `bb_height + 0.5`: the fill's mean
+        // `x`/`z` is the anchor and its top is the anchor's `y`.
+        let mean = |f: fn(&NameplateQuad) -> f32| {
+            fill.iter().map(f).sum::<f32>() / fill.len() as f32
+        };
+        assert!((mean(|quad| quad.position[0]) - anchor[0] as f32).abs() < 1.0e-4);
+        assert!((mean(|quad| quad.position[2]) - anchor[2] as f32).abs() < 1.0e-4);
+        assert!((max_y - anchor[1] as f32).abs() < 1.0e-4);
+
+        // Both glyph passes are present, in that order, and no glyph vertex
+        // carries the fill sentinel.
+        let glyphs: Vec<&NameplateQuad> =
+            quads[6..].iter().filter(|quad| quad.uv != NAMEPLATE_FILL_UV).collect();
+        assert!(!glyphs.is_empty());
+        assert!(glyphs.iter().any(|quad| quad.color[3] < 0.2));
+        assert!(glyphs.iter().any(|quad| quad.color[3] > 0.99));
+
+        // Sneaking (`isDiscrete()`) drops the opaque pass entirely.
+        let ghost = nameplate_quads(
+            &[EntityNameplate {
+                entity_id: 7,
+                text: "Steve".to_string(),
+                anchor,
+                sneaking: true,
+                text_color: None,
+            }],
+            &camera,
+        );
+        assert!(!ghost.is_empty());
+        assert!(
+            ghost
+                .iter()
+                .filter(|quad| quad.uv != NAMEPLATE_FILL_UV)
+                .all(|quad| quad.color[3] < 0.2),
+            "a sneaking entity keeps only the 12.5 % pass"
+        );
+
+        // A team colour tints the glyphs without touching the plate.
+        let tinted = nameplate_quads(
+            &[EntityNameplate {
+                entity_id: 8,
+                text: "Alex".to_string(),
+                anchor,
+                sneaking: false,
+                text_color: Some([255, 0, 0]),
+            }],
+            &camera,
+        );
+        assert!(tinted[..6]
+            .iter()
+            .all(|quad| quad.color[..3].iter().all(|channel| *channel == 0.0)));
+        assert!(tinted[6..]
+            .iter()
+            .filter(|quad| quad.uv != NAMEPLATE_FILL_UV)
+            .all(|quad| quad.color[0] > 0.99 && quad.color[1] < 0.01));
+    }
+
+    /// `LevelRenderer.renderHitOutline` paints the outline with
+    /// `setShaderColor(0.0f, 0.0f, 0.0f, 0.4f)`. The debug-line vertex record
+    /// carries a byte alpha, so vanilla's `0.4` must survive the transfer as
+    /// `(int)(0.4 * 255) == 102` — this test fails against the retired `115`
+    /// (0.451) constant.
+    #[test]
+    fn selection_outline_uses_the_vanilla_alpha() {
+        assert_eq!(SELECTION_OUTLINE_ALPHA, 102);
+        let lines = block_selection_outline_lines([0, 0, 0], &[]);
+        assert!(!lines.is_empty());
+        for line in &lines {
+            assert_eq!(line.rgba, [0, 0, 0, 102], "vanilla 0.4 alpha");
+            let alpha = f32::from(line.rgba[3]) / 255.0;
+            assert!(
+                (alpha - 0.4).abs() < 1.0 / 255.0,
+                "byte alpha {alpha} must round-trip vanilla's 0.4f"
+            );
+        }
+    }
+
     /// `LineStateShard` asks for `max(2.5, 2.5 * width / 1920)` physical
     /// pixels: 2.5 below the reference width and 5 at 3840.
     #[test]
-    fn debug_line_width_matches_the_vanilla_line_state() {
-        assert_eq!(debug_line_width_px(1280), 2.5);
+    fn debug_line_width_matches_the_vanilla_line_state() {        assert_eq!(debug_line_width_px(1280), 2.5);
         assert_eq!(debug_line_width_px(1920), 2.5);
         assert_eq!(debug_line_width_px(0), 2.5);
         assert!((debug_line_width_px(3840) - 5.0).abs() < 1.0e-6);
