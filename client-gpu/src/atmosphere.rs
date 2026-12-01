@@ -1415,6 +1415,60 @@ impl ChunkFadeTracker {
 /// Global alpha a cloud entry should carry into the translucent lit pass.
 pub const CLOUD_RENDER_ALPHA: f32 = 0.8;
 
+/// Vanilla `ClientLevel.getCloudColor(float)`: the colour every cloud vertex is
+/// multiplied by, before `LevelRenderer.buildClouds` applies its own per-face
+/// shade.
+///
+/// Bytecode (`fzf.h(F)`, pinned 1.21.1 client jar, offsets 0-285), where
+/// `f3 = clamp(cos(timeOfDay · τ) · 2 + 0.5, 0, 1)` is
+/// [`megu_kernel::vanilla_day_brightness`]:
+///
+/// 1. `r = g = b = 1`.
+/// 2. rain (`getRainLevel`): `l = luma(rgb) · 0.6`, `k = 1 - rain · 0.95`,
+///    `rgb = rgb · k + l · (1 - k)`.
+/// 3. `r *= f3 · 0.9 + 0.1`, `g *= f3 · 0.9 + 0.1`, `b *= f3 · 0.85 + 0.15`.
+/// 4. thunder (`getThunderLevel`): `l = luma(rgb) · 0.2`, `k = 1 - thunder · 0.95`,
+///    `rgb = rgb · k + l · (1 - k)`.
+///
+/// `world_time_ticks` is the level clock; the angle is
+/// `DimensionType.timeOfDay` ([`megu_kernel::vanilla_time_of_day`]), not the
+/// linear tick phase — the two differ by up to 12.4° of solar elevation, which
+/// is what left the deck full-bright through dawn while vanilla had already
+/// dimmed it. Extractor debt: these are the formula's own constants, so they
+/// belong in `assets/vanilla_graphics_facts_1211.json`'s `getCloudColor` block
+/// once `tools/vanilla_graphics_facts.py` emits the `fzf` sky section.
+pub fn vanilla_cloud_color(world_time_ticks: u64, rain_level: f32, thunder_level: f32) -> [f32; 3] {
+    let time_of_day = megu_kernel::vanilla_time_of_day(world_time_ticks as i64);
+    let brightness = megu_kernel::vanilla_day_brightness(time_of_day);
+    let mut rgb = [1.0f32; 3];
+    let rain = clean(rain_level, 0.0).clamp(0.0, 1.0);
+    if rain > 0.0 {
+        let grey = cloud_luma(rgb) * 0.6;
+        let keep = 1.0 - rain * 0.95;
+        for channel in &mut rgb {
+            *channel = *channel * keep + grey * (1.0 - keep);
+        }
+    }
+    rgb[0] *= brightness * 0.9 + 0.1;
+    rgb[1] *= brightness * 0.9 + 0.1;
+    rgb[2] *= brightness * 0.85 + 0.15;
+    let thunder = clean(thunder_level, 0.0).clamp(0.0, 1.0);
+    if thunder > 0.0 {
+        let grey = cloud_luma(rgb) * 0.2;
+        let keep = 1.0 - thunder * 0.95;
+        for channel in &mut rgb {
+            *channel = *channel * keep + grey * (1.0 - keep);
+        }
+    }
+    rgb
+}
+
+/// `0.3f·r + 0.59f·g + 0.11f·b`, the luminance weight both blends in
+/// [`vanilla_cloud_color`] use.
+fn cloud_luma(rgb: [f32; 3]) -> f32 {
+    rgb[0] * 0.3 + rgb[1] * 0.59 + rgb[2] * 0.11
+}
+
 const CLOUD_FACE_BITS: [u8; 6] = [
     FACE_POS_X, FACE_NEG_X, FACE_POS_Y, FACE_NEG_Y, FACE_POS_Z, FACE_NEG_Z,
 ];
@@ -3632,6 +3686,59 @@ mod tests {
             vanilla_verts.iter().all(|v| v.material_flags() == 0),
             "vanilla clouds must keep material flags 0",
         );
+    }
+
+    /// `ClientLevel.getCloudColor` (`fzf.h(F)` offsets 0-285) worked by hand at
+    /// four clock angles plus the rain and thunder blends. Every expectation is
+    /// the bytecode's own arithmetic, so a regression to a constant white deck
+    /// (the pre-fix shape) or to the linear tick phase fails here.
+    #[test]
+    fn cloud_color_is_get_cloud_color_over_time_rain_and_thunder() {
+        // Noon: `f3 = 1`, so every channel keeps `f3 * 0.9 + 0.1` == 1.
+        let noon = vanilla_cloud_color(6_000, 0.0, 0.0);
+        for channel in noon {
+            assert!((channel - 1.0).abs() < 1.0e-6, "noon cloud {noon:?}");
+        }
+        // Midnight: `f3 = clamp(cos(0.5τ) * 2 + 0.5) = 0`, so the deck keeps
+        // only the `0.1 / 0.1 / 0.15` floors — vanilla clouds go near-black.
+        let midnight = vanilla_cloud_color(18_000, 0.0, 0.0);
+        for (channel, expected) in midnight.iter().zip([0.10f32, 0.10, 0.15]) {
+            assert!(
+                (channel - expected).abs() < 1.0e-5,
+                "midnight cloud {midnight:?} must be the vanilla floor"
+            );
+        }
+        // Dawn and dusk share one elevation in vanilla's `timeOfDay`:
+        // `f3 = cos(0.784518·τ)·2 + 0.5 = 0.930371`.
+        for ticks in [0, 12_000] {
+            let horizon = vanilla_cloud_color(ticks, 0.0, 0.0);
+            let expected = [0.937_334f32, 0.937_334, 0.940_816];
+            for (channel, expected) in horizon.iter().zip(expected) {
+                assert!(
+                    (channel - expected).abs() < 1.0e-5,
+                    "tick {ticks} cloud {horizon:?} must match the horizon ramp"
+                );
+            }
+        }
+        // Full rain at noon: `k = 0.05`, `l = 0.6`, so every channel lands on
+        // `1·0.05 + 0.6·0.95 = 0.62`.
+        let overcast = vanilla_cloud_color(6_000, 1.0, 0.0);
+        for channel in overcast {
+            assert!((channel - 0.62).abs() < 1.0e-6, "rain blend {overcast:?}");
+        }
+        // Thunder then blends the *already rain-darkened* colour toward 20 %
+        // of its own luminance: `0.62·0.05 + 0.124·0.95 = 0.1488`.
+        let storm = vanilla_cloud_color(6_000, 1.0, 1.0);
+        for channel in storm {
+            assert!((channel - 0.1488).abs() < 1.0e-4, "thunder blend {storm:?}");
+        }
+        // Thunder alone is a distinct lane, not a rain alias.
+        let thunder_only = vanilla_cloud_color(6_000, 0.0, 1.0);
+        for channel in thunder_only {
+            assert!((channel - 0.24).abs() < 1.0e-6, "thunder-only {thunder_only:?}");
+        }
+        // The retired deck ignored the clock outright.
+        assert_ne!(vanilla_cloud_color(18_000, 0.0, 0.0), [1.0, 1.0, 1.0]);
     }
 
     /// The intermediate is the pass's own `rgba16float` storage target at the

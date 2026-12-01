@@ -131,14 +131,14 @@ fn precipitation_sheets_are_fixed_capacity_deterministic_geometry() {
 }
 
 #[test]
-fn both_sky_shader_variants_apply_the_uniform_moon_phase() {
+fn both_sky_shader_variants_omit_procedural_celestial_bodies() {
     for source in [
         megu_client_gpu::renderer::sky_wgsl_with_moon_phase(false).into_owned(),
         megu_client_gpu::renderer::sky_wgsl_with_moon_phase(true).into_owned(),
     ] {
-        assert!(source.contains("shadow.sun_color.w"));
-        assert!(source.contains("let moon_lit = smoothstep"));
-        assert!(source.contains("let twinkle ="));
+        assert!(!source.contains("shadow.sun_color.w"));
+        assert!(!source.contains("let moon_lit = smoothstep"));
+        assert!(!source.contains("let twinkle ="));
     }
 }
 

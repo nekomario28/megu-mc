@@ -8,7 +8,7 @@ use wgpu::naga::{
 };
 
 #[test]
-fn shared_sky_validates_with_a_vanilla_base_colour_and_only_star_hashing() {
+fn shared_sky_validates_with_a_vanilla_base_colour_and_no_procedural_celestial_bodies() {
     let sky = MEGU_SKY_ATMOSPHERE_WGSL;
     let module = wgsl::parse_str(sky).unwrap_or_else(|err| panic!("{}", err.emit_to_string(sky)));
     Validator::new(ValidationFlags::all(), Capabilities::empty())
@@ -23,18 +23,17 @@ fn shared_sky_validates_with_a_vanilla_base_colour_and_only_star_hashing() {
         "if (sky_frame.color.a >= 0.5) {",
         "twilight = 1.0 - smoothstep",
         "mix(dusk_glow, dawn_glow, dawn_factor)",
-        "shadow.celestial_params.x > 0.001 && view.y > 0.02",
-        "floor(view * 42.0)",
         "return vec4<f32>(max(vec3<f32>(color), vec3<f32>(0.0)), 1.0);",
     ] {
         assert!(sky.contains(term), "missing sky term {term}");
     }
-    // The frozen plains palette is gone: the dome can no longer ignore the
-    // biome, the clock and the weather.
+    // The frozen plains palette and duplicate dome celestial bodies are gone:
+    // the dome is gradient-only and world_env_pass owns sun/moon/stars.
+    assert!(!sky.contains("shadow.celestial_params"));
     assert!(!sky.contains("day_zenith"));
     assert!(!sky.contains("day_horizon"));
     assert!(!sky.contains("let night = vec3<f32>(0.006, 0.014, 0.034)"));
-    assert_eq!(sky.matches("fract(sin(dot(cell,").count(), 1);
+    assert_eq!(sky.matches("fract(sin(dot(cell,").count(), 0);
     assert!(!sky.contains("cloud_presence"));
     assert!(!sky.contains("31313.7"));
 }

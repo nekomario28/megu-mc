@@ -9,6 +9,7 @@ use bytemuck::{Pod, Zeroable};
 use megu_client_mesh::builtin_shadow_wgsl::compute_sun_direction;
 
 use crate::Camera;
+use crate::atmosphere::{CLOUD_RENDER_ALPHA, vanilla_cloud_color};
 use crate::renderer::GameplayScreenOverlay;
 use crate::vanilla_world_assets::{
     DecodedRgbaTexture, VanillaEnvTexture, VanillaMiscOverlay, VanillaWorldAssets,
@@ -105,6 +106,45 @@ const TOTAL_QUAD_COUNT: usize = END_FACE_COUNT
 const TOTAL_VERTEX_COUNT: usize = TOTAL_QUAD_COUNT * 4;
 const TOTAL_INDEX_COUNT: usize = TOTAL_QUAD_COUNT * 6;
 
+/// Radius of vanilla's celestial plane: `LevelRenderer.renderSky` builds both
+/// quads at frame `y = ±100.0f` (`gex.a(Matrix4f,Matrix4f,float,Camera,boolean,
+/// Runnable)`, javap offsets 640/663/686/709).
+///
+/// The four `renderSky`/`buildClouds` literals below are the *geometry* of the
+/// vanilla sky, so they are algorithm-shaped, but they are still jar facts.
+/// Extractor debt: `tools/vanilla_graphics_facts.py` must emit a `sky` section
+/// (celestial radius, both quad half extents, the four cloud face shades) into
+/// `assets/vanilla_graphics_facts_1211.json` so these load with provenance
+/// instead of being restated; lane GFX-F owns that extractor.
+pub const VANILLA_CELESTIAL_RADIUS: f32 = 100.0;
+/// Sun quad half extent: `ldc_w 30.0f` (`renderSky` offset 600), corners
+/// `(±30, +100, ±30)`.
+pub const VANILLA_SUN_QUAD_HALF_SIZE: f32 = 30.0;
+/// Moon quad half extent: `ldc_w 20.0f` (offset 733), corners
+/// `(±20, -100, ±20)`.
+pub const VANILLA_MOON_QUAD_HALF_SIZE: f32 = 20.0;
+/// `buildClouds`' face shade for the slab's `+Y` face (offsets 585-596 use the
+/// `getCloudColor` result verbatim).
+pub const VANILLA_CLOUD_SHADE_TOP: f32 = 1.0;
+/// `buildClouds`' face shade for both `±X` faces (`f19..f21 = colour * 0.9f`,
+/// offsets 69-91).
+pub const VANILLA_CLOUD_SHADE_X: f32 = 0.9;
+/// `buildClouds`' face shade for both `±Z` faces (`f25..f27 = colour * 0.8f`,
+/// offsets 117-139).
+pub const VANILLA_CLOUD_SHADE_Z: f32 = 0.8;
+/// `buildClouds`' face shade for the slab's `-Y` face (`f22..f24 =
+/// colour * 0.7f`, offsets 93-115).
+pub const VANILLA_CLOUD_SHADE_BOTTOM: f32 = 0.7;
+/// `ClientLevel.getThunderLevel` is not on [`CelestialWeatherFrame`], and its
+/// only producer (`renderer.rs`, which already holds `world_env_thunder_level`)
+/// is outside this module's ownership. The deck therefore applies vanilla's
+/// rain blend and *not* its thunder blend until that one field lands; the
+/// difference is `getCloudColor`'s 0.2-luma extra darkening, so a vanilla
+/// thunderstorm's deck stays brighter than vanilla's here. Recorded rather
+/// than folded into [`CelestialWeatherFrame::rain_level`], which would corrupt
+/// the rain blend too.
+const CLOUD_THUNDER_LEVEL_UNAVAILABLE: f32 = 0.0;
+
 /// Vanilla `end_sky.png` tiles 16 times across each cube face.
 pub const END_SKY_TILES: f32 = 16.0;
 /// Vanilla The End sky darkening tint, `0x282828` = `40 / 255` per channel.
@@ -143,7 +183,7 @@ struct EnvironmentUniform {
     // `xyz` = camera position, `w` = cloud fade range.
     camera_cloud_range: vec4<f32>,
     // `x` = star brightness, `y` = sunrise/sunset glow, `z` = End sky tint,
-    // `w` = star-field rotation (the day phase, radians).
+    // `w` = star-field spin: vanilla's `getTimeOfDay · τ` (radians).
     sky_params: vec4<f32>,
 };
 
@@ -176,16 +216,23 @@ fn vs_main(
     var out: VertexOutput;
     let texture_index = u32(round(data.z));
     var world = position.xyz;
-    // Stars are a static camera-relative sphere: translate to the camera and
-    // spin with the day phase so they stay locked to the sun and moon.
+    // Vanilla `LevelRenderer.renderSky` draws one static star buffer inside its
+    // celestial pose: `R_yp(-90°)` first, then `R_xp(getTimeOfDay · 360°)`
+    // (javap offsets 549-562 and 565-587), so a star at `p` lands at
+    // `(-(p.y·s + p.z·c), p.y·c - p.z·s, p.x)` where `(s, c)` is the sine and
+    // cosine of that angle. Reproducing both halves matters: the yaw is what
+    // puts the field the right way round and the `timeOfDay` clock is what
+    // makes the spin match the sun rather than the raw tick counter.
     if (texture_index == 6u) {
         let angle = environment.sky_params.w;
-        let spin = vec2<f32>(cos(angle), sin(angle));
-        let rotated = vec2<f32>(
-            spin.x * world.x - spin.y * world.y,
-            spin.y * world.x + spin.x * world.y,
+        let sin_angle = sin(angle);
+        let cos_angle = cos(angle);
+        let rotated = vec3<f32>(
+            -(world.y * sin_angle + world.z * cos_angle),
+            world.y * cos_angle - world.z * sin_angle,
+            world.x,
         );
-        world = environment.camera_cloud_range.xyz + vec3<f32>(rotated, world.z);
+        world = environment.camera_cloud_range.xyz + rotated;
     }
     out.position = environment.view_proj * vec4<f32>(world, 1.0);
     out.world_position = world;
@@ -938,31 +985,26 @@ fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     ]
 }
 
-fn camera_billboard_axes(camera: &Camera) -> ([f32; 3], [f32; 3]) {
-    let forward = normalize_or(camera.forward_vector(), [0.0, 0.0, -1.0]);
-    let mut right = normalize_or(cross3(forward, [0.0, 1.0, 0.0]), [1.0, 0.0, 0.0]);
-    let mut up = cross3(right, forward);
-    if camera.roll_rad.is_finite() && camera.roll_rad != 0.0 {
-        let (sin, cos) = camera.roll_rad.sin_cos();
-        let rolled_right = [
-            right[0] * cos + up[0] * sin,
-            right[1] * cos + up[1] * sin,
-            right[2] * cos + up[2] * sin,
-        ];
-        up = [
-            up[0] * cos - right[0] * sin,
-            up[1] * cos - right[1] * sin,
-            up[2] * cos - right[2] * sin,
-        ];
-        right = rolled_right;
-    }
+/// The in-plane axes of vanilla's celestial frame.
+///
+/// `renderSky`'s pose is `R_yp(-90°) · R_xp(getTimeOfDay · 360°)`. The first
+/// rotation maps the frame's `+X` onto world `+Z` and the second leaves that
+/// axis untouched, so the frame's `+X` is world `+Z` at every clock value; the
+/// frame's `+Z` is the remaining in-plane axis, `+X × direction`. Both quads —
+/// the sun at `+100` and the moon at `-100` — are built in this one frame, so
+/// they share these axes and therefore tilt with the sky instead of facing the
+/// camera (the retired camera billboard swung the sprite with the screen).
+fn celestial_frame_axes(direction: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let right = [0.0, 0.0, 1.0];
     (
-        normalize_or(right, [1.0, 0.0, 0.0]),
-        normalize_or(up, [0.0, 1.0, 0.0]),
+        right,
+        normalize_or(cross3(right, direction), [0.0, 1.0, 0.0]),
     )
 }
 
-fn billboard_corners(
+/// Four corners of one celestial quad, in vanilla's own vertex order:
+/// `(x, z) = (-h, -h), (+h, -h), (+h, +h), (-h, +h)` around `center`.
+fn celestial_quad_corners(
     center: [f32; 3],
     right: [f32; 3],
     up: [f32; 3],
@@ -1040,14 +1082,47 @@ pub fn vanilla_star_field() -> Vec<VanillaStar> {
     stars
 }
 
-/// Vanilla `ClientLevel.getStarBrightness`: `0` by day, up to `0.5` at
+/// `DimensionType.timeOfDay(long)`: vanilla's non-linear day fraction, `0` at
+/// noon, `0.5` at midnight, `~0.7845` at sunrise and `~0.2155` at sunset.
+///
+/// Bytecode (`dwy.a(J)`, offsets 0-52): `d = frac(dayTime / 24000 - 0.25)`,
+/// `eased = 0.5 - cos(d·π) / 2`, `return (2d + eased) / 3`. The renderer's
+/// clock is the raw tick counter, so every celestial angle in this pass —
+/// the star spin, the star brightness and the cloud brightness — must go
+/// through this conversion; the linear `ticks / 24000` phase is up to 12.4° of
+/// solar elevation away from it.
+pub fn vanilla_time_of_day(world_time_ticks: u64) -> f32 {
+    megu_kernel::vanilla_time_of_day(world_time_ticks as i64)
+}
+
+/// Vanilla `renderSky`'s star-buffer spin: `getTimeOfDay(partialTick) · 360°`
+/// in radians (`gex.a(…)` javap offsets 565-587), the second half of the
+/// `R_yp(-90°) · R_xp(spin)` pose the dome-independent star shader applies.
+pub fn vanilla_star_spin_angle(world_time_ticks: u64) -> f32 {
+    vanilla_time_of_day(world_time_ticks) * std::f32::consts::TAU
+}
+
+/// Vanilla `ClientLevel.getStarBrightness(float)`: `0` by day, up to `0.5` at
 /// midnight. The rendered star alpha is this times `1 - rain`.
+///
+/// Bytecode (`fzf.i(F)`, offsets 1979-2008): `f3 = 1 - (cos(timeOfDay · τ) · 2
+/// + 0.25)`, clamped to `0..=1`, then `f3² · 0.5`. The `timeOfDay` inside the
+/// cosine is [`vanilla_time_of_day`], not the linear phase: with the linear
+/// phase this returned `0.281` at both dawn and dusk where vanilla has already
+/// almost extinguished the field (`0.051`).
 pub fn vanilla_star_brightness(world_time_ticks: u64) -> f32 {
-    let time_of_day =
-        (world_time_ticks.rem_euclid(24_000) as f32 / 24_000.0 - 0.25).rem_euclid(1.0);
+    let time_of_day = vanilla_time_of_day(world_time_ticks);
     let mut brightness = 1.0 - ((time_of_day * std::f32::consts::TAU).cos() * 2.0 + 0.25);
     brightness = brightness.clamp(0.0, 1.0);
     brightness * brightness * 0.5
+}
+
+/// The scalar `renderSky` multiplies the whole star buffer by:
+/// `getStarBrightness(partialTick) * (1 - getRainLevel(partialTick))`
+/// (`gex.a(…)` javap offsets 929-957), i.e. vanilla's own rain suppression of
+/// the night sky.
+pub fn vanilla_star_alpha(world_time_ticks: u64, rain_level: f32) -> f32 {
+    vanilla_star_brightness(world_time_ticks) * (1.0 - clean_alpha(rain_level))
 }
 
 /// Sunrise/sunset horizon glow `0..=1`: peaks while the sun crosses the
@@ -1260,7 +1335,20 @@ fn write_cloud_deck(
     // Each of the 256 source texels covers a 12-block Vanilla cloud cell.
     let uv_scale = 1.0 / 3072.0;
     let drift = finite_or_zero(frame.time_secs) * (0.6 / 3072.0);
-    write_quad(
+    // `renderClouds` multiplies the deck by `ClientLevel.getCloudColor`
+    // (offsets 173-182) and `buildClouds` bakes a per-face shade into every
+    // vertex. This quad is vanilla's slab *bottom* plane — `getCloudHeight()`
+    // plus the `+0.33f` render offset — so it carries the bottom row of that
+    // table; the top/±X/±Z rows belong to the 4-block slab (audit P2-1).
+    let tint = scale3(
+        vanilla_cloud_color(
+            frame.world_time_ticks,
+            frame.rain_level,
+            CLOUD_THUNDER_LEVEL_UNAVAILABLE,
+        ),
+        VANILLA_CLOUD_SHADE_BOTTOM,
+    );
+    write_quad_tinted(
         vertices,
         quad_cursor,
         [
@@ -1276,7 +1364,8 @@ fn write_cloud_deck(
             [x0 * uv_scale + drift, z1 * uv_scale],
         ],
         TEXTURE_CLOUDS,
-        alpha * 0.8,
+        alpha * CLOUD_RENDER_ALPHA,
+        tint,
     );
 }
 
@@ -1699,6 +1788,16 @@ impl OpenSkyPrecipitationColumns {
     }
 }
 
+/// Vanilla's two textured celestial quads.
+///
+/// `LevelRenderer.renderSky` builds both in one rotated frame at
+/// `(±30, +100, ±30)` and `(±20, -100, ±20)` (`gex.a(…)` javap offsets 600-926),
+/// textured with `sun.png` and one cell of the `moon_phases.png` sheet. Only the
+/// plane's *ratio* survives a change of sky distance: at
+/// [`VANILLA_CELESTIAL_RADIUS`] the sun spans `2·atan(30/100) = 33.4°` and the
+/// moon `2·atan(20/100) = 22.6°`, so this pass keeps
+/// [`sky_distance`] as the plane radius and scales the half extents by
+/// `half_extent / 100`.
 fn write_celestial_billboards(
     vertices: &mut [WeatherVertex; TOTAL_VERTEX_COUNT],
     quad_cursor: &mut usize,
@@ -1708,36 +1807,43 @@ fn write_celestial_billboards(
         return;
     }
     let camera = frame.camera;
-    let distance = sky_distance(camera.far);
+    let radius = sky_distance(camera.far);
     let sun_direction = normalize_or(
         compute_sun_direction(frame.world_time_ticks),
         [0.0, 1.0, 0.0],
     );
-    let moon_direction = scale3(sun_direction, -1.0);
-    let (right, up) = camera_billboard_axes(&camera);
+    let (right, up) = celestial_frame_axes(sun_direction);
     let position = camera.position;
-    let sun_center = add3(position, scale3(sun_direction, distance));
-    let moon_center = add3(position, scale3(moon_direction, distance));
+    let sun_center = add3(position, scale3(sun_direction, radius));
+    let moon_center = add3(position, scale3(sun_direction, -radius));
+    let sun_half = radius * (VANILLA_SUN_QUAD_HALF_SIZE / VANILLA_CELESTIAL_RADIUS);
+    let moon_half = radius * (VANILLA_MOON_QUAD_HALF_SIZE / VANILLA_CELESTIAL_RADIUS);
 
+    // `(-30,100,-30)→(0,0)`, `(+30,100,-30)→(1,0)`, `(+30,100,+30)→(1,1)`,
+    // `(-30,100,+30)→(0,1)` (offsets 633-724).
     write_quad(
         vertices,
         quad_cursor,
-        billboard_corners(sun_center, right, up, distance * 0.075),
-        [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]],
+        celestial_quad_corners(sun_center, right, up, sun_half),
+        [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
         TEXTURE_SUN,
         1.0,
     );
 
+    // The moon's sheet is mirrored in u and flipped in v relative to the sun:
+    // `(-20,-100,+20)→(u1,v1)`, `(+20,-100,+20)→(u0,v1)`,
+    // `(+20,-100,-20)→(u0,v0)`, `(-20,-100,-20)→(u1,v0)` (offsets 821-926), so
+    // the phase waxes the way vanilla's does.
     let moon_uv = moon_phase_uv(frame.moon_phase);
     write_quad(
         vertices,
         quad_cursor,
-        billboard_corners(moon_center, right, up, distance * 0.058),
+        celestial_quad_corners(moon_center, right, up, moon_half),
         [
-            [moon_uv[0], moon_uv[3]],
-            [moon_uv[2], moon_uv[3]],
             [moon_uv[2], moon_uv[1]],
             [moon_uv[0], moon_uv[1]],
+            [moon_uv[0], moon_uv[3]],
+            [moon_uv[2], moon_uv[3]],
         ],
         TEXTURE_MOON,
         1.0,
@@ -2017,12 +2123,6 @@ impl TexturedCelestialWeatherPass {
             return stats;
         }
 
-        let sun = compute_sun_direction(frame.world_time_ticks);
-        let day_phase = if sun[0].is_finite() && sun[1].is_finite() {
-            sun[1].atan2(sun[0])
-        } else {
-            0.0
-        };
         let uniform = EnvironmentUniform {
             view_proj: frame.camera.view_projection(frame.aspect),
             camera_cloud_range: [
@@ -2032,15 +2132,16 @@ impl TexturedCelestialWeatherPass {
                 finite_or_zero(frame.camera.far).clamp(1.0, CLOUD_EXTENT),
             ],
             sky_params: [
+                // `renderSky` offsets 929-957: `getStarBrightness(partial) *
+                // (1 - rainLevel)`, one shader colour for the whole buffer.
                 if frame.dimension_kind == DIMENSION_KIND_OVERWORLD {
-                    vanilla_star_brightness(frame.world_time_ticks)
-                        * (1.0 - clean_alpha(frame.rain_level))
+                    vanilla_star_alpha(frame.world_time_ticks, frame.rain_level)
                 } else {
                     0.0
                 },
                 sunrise_sunset_alpha(frame.world_time_ticks, frame.rain_level),
                 END_SKY_TINT,
-                day_phase,
+                vanilla_star_spin_angle(frame.world_time_ticks),
             ],
         };
         self.queue
@@ -3560,5 +3661,229 @@ mod tests {
         let cached = random.next_gaussian();
         assert!((first - 0.8025330637390305).abs() < 1.0e-9);
         assert!((cached + 0.9015460884175122).abs() < 1.0e-9);
+    }
+
+    /// `ClientLevel.getStarBrightness` (`fzf.i(F)` offsets 1979-2008) at the
+    /// four angles the day turns on: dawn, noon, dusk and midnight. The retired
+    /// linear `frac(ticks / 24000 - 0.25)` phase returned `0.281` at dawn/dusk
+    /// (5.5x vanilla), so those rows fail against the old architecture rather
+    /// than merely pinning a new constant.
+    #[test]
+    fn star_brightness_is_get_star_brightness_at_four_angles() {
+        let dawn = vanilla_star_brightness(0);
+        let noon = vanilla_star_brightness(6_000);
+        let dusk = vanilla_star_brightness(12_000);
+        let midnight = vanilla_star_brightness(18_000);
+        assert!((dawn - 0.051_081).abs() < 1.0e-5, "dawn {dawn}");
+        assert_eq!(noon, 0.0, "the sun is overhead at tick 6000");
+        assert!((dusk - 0.051_081).abs() < 1.0e-5, "dusk {dusk}");
+        assert!((midnight - 0.5).abs() < 1.0e-6, "midnight {midnight}");
+        // Dawn and dusk are the same elevation in `DimensionType.timeOfDay`.
+        assert!((dawn - dusk).abs() < 1.0e-6);
+        // Rows where the linear phase was visibly wrong: 11_500 kept a tenth
+        // of the field and 13_000 sat at the night clamp.
+        let pre_dawn = vanilla_star_brightness(11_500);
+        let after_dusk = vanilla_star_brightness(13_000);
+        assert!((pre_dawn - 0.001_943).abs() < 1.0e-5, "11500 {pre_dawn}");
+        assert!((after_dusk - 0.379_497).abs() < 1.0e-5, "13000 {after_dusk}");
+        assert!(dawn < 0.1, "the retired linear phase returned 0.281 here");
+        assert!(pre_dawn < 0.05, "the retired linear phase returned 0.120 here");
+        // Rain suppression is `getStarBrightness * (1 - rainLevel)`
+        // (`renderSky` offsets 929-957).
+        assert!((vanilla_star_alpha(18_000, 0.0) - 0.5).abs() < 1.0e-6);
+        assert!((vanilla_star_alpha(18_000, 0.5) - 0.25).abs() < 1.0e-6);
+        assert_eq!(vanilla_star_alpha(18_000, 1.0), 0.0);
+        // Non-finite rain falls back to dry rather than poisoning the lane.
+        assert!((vanilla_star_alpha(18_000, f32::NAN) - 0.5).abs() < 1.0e-6);
+    }
+
+    /// `renderSky` spins the star buffer by `getTimeOfDay * 360°`
+    /// (`gex.a(…)` javap offsets 565-587) and the vertex shader applies the
+    /// `R_yp(-90°)` half of the pose before it, so both the angle and the
+    /// transform have to be vanilla's.
+    #[test]
+    fn star_field_spins_with_the_dimension_type_clock() {
+        let tau = std::f32::consts::TAU;
+        assert!((vanilla_star_spin_angle(6_000)).abs() < 1.0e-6);
+        assert!((vanilla_star_spin_angle(18_000) - tau * 0.5).abs() < 1.0e-5);
+        // Dawn sits at `0.784518 * 360° = 282.4°`, replacing the linear phase's
+        // `0°`.
+        assert!(
+            (vanilla_star_spin_angle(0).to_degrees() - 282.426).abs() < 0.01,
+            "dawn spin {}",
+            vanilla_star_spin_angle(0).to_degrees()
+        );
+        assert!(
+            (vanilla_star_spin_angle(12_000).to_degrees() - 77.574).abs() < 0.01,
+            "dusk spin {}",
+            vanilla_star_spin_angle(12_000).to_degrees()
+        );
+        let shader = CELESTIAL_WEATHER_WGSL;
+        for term in [
+            "let angle = environment.sky_params.w;",
+            "let sin_angle = sin(angle);",
+            "-(world.y * sin_angle + world.z * cos_angle)",
+            "world.y * cos_angle - world.z * sin_angle",
+            "world = environment.camera_cloud_range.xyz + rotated;",
+        ] {
+            assert!(shader.contains(term), "missing star transform {term}");
+        }
+        // The retired spin rotated in the XY plane only and dropped the yaw.
+        assert!(!shader.contains("spin.x * world.x - spin.y * world.y"));
+    }
+
+    /// The sun and moon quads are vanilla's celestial-plane quads, not camera
+    /// billboards: same half extents over the same radius
+    /// (`renderSky` offsets 600/640/733/828), same in-plane basis, and vanilla's
+    /// own UV mapping (the moon sheet mirrored in u and flipped in v).
+    #[test]
+    fn celestial_quads_match_render_sky_geometry() {
+        assert!((VANILLA_CELESTIAL_RADIUS - 100.0).abs() < 1.0e-6);
+        assert!((VANILLA_SUN_QUAD_HALF_SIZE - 30.0).abs() < 1.0e-6);
+        assert!((VANILLA_MOON_QUAD_HALF_SIZE - 20.0).abs() < 1.0e-6);
+
+        let frame = CelestialWeatherFrame {
+            camera: Camera {
+                position: [8.0, 70.0, -3.0],
+                far: 2_048.0,
+                ..Camera::default()
+            },
+            world_time_ticks: 6_000,
+            moon_phase: 1,
+            ..CelestialWeatherFrame::default()
+        };
+        let mut vertices = [ZERO_VERTEX; TOTAL_VERTEX_COUNT];
+        let mut quads = 0;
+        write_celestial_billboards(&mut vertices, &mut quads, &frame);
+        assert_eq!(quads, CELESTIAL_QUAD_COUNT);
+
+        let radius = sky_distance(frame.camera.far);
+        let sun_direction = compute_sun_direction(frame.world_time_ticks);
+        let sun_center = add3(frame.camera.position, scale3(sun_direction, radius));
+        let sun_half = radius * 0.3;
+        for corner in 0..4 {
+            let p = &vertices[corner].position;
+            let offset = [
+                p[0] - sun_center[0],
+                p[1] - sun_center[1],
+                p[2] - sun_center[2],
+            ];
+            // Every corner sits in the plane perpendicular to the sun.
+            let planar = offset[0] * sun_direction[0]
+                + offset[1] * sun_direction[1]
+                + offset[2] * sun_direction[2];
+            assert!(planar.abs() < 1.0e-3, "corner {corner} left the plane: {planar}");
+            // `|offset| = radius * sqrt(2 * 0.3²)` — vanilla's `(±30, ±30)`
+            // square at radius 100 scales exactly this way.
+            let length = (offset[0] * offset[0] + offset[1] * offset[1] + offset[2] * offset[2])
+                .sqrt();
+            let expected = (2.0f32).sqrt() * sun_half;
+            assert!(
+                (length - expected).abs() < 1.0e-3,
+                "corner {corner} distance {length} != {expected}"
+            );
+        }
+        assert_eq!(vertices[0].data[2], TEXTURE_SUN);
+        // Vanilla sun UVs: `(0,0), (1,0), (1,1), (0,1)` in corner order.
+        assert_eq!((vertices[0].data[0], vertices[0].data[1]), (0.0, 0.0));
+        assert_eq!((vertices[1].data[0], vertices[1].data[1]), (1.0, 0.0));
+        assert_eq!((vertices[2].data[0], vertices[2].data[1]), (1.0, 1.0));
+        assert_eq!((vertices[3].data[0], vertices[3].data[1]), (0.0, 1.0));
+
+        // Moon: half extents 20/100 of the radius at `-radius`, u mirrored and
+        // v flipped relative to the sun (`renderSky` offsets 821-926).
+        let moon_uv = moon_phase_uv(frame.moon_phase);
+        assert_eq!(vertices[4].data[2], TEXTURE_MOON);
+        let moon_center = add3(frame.camera.position, scale3(sun_direction, -radius));
+        let moon_half = radius * 0.2;
+        for corner in 0..4 {
+            let p = &vertices[4 + corner].position;
+            let offset = [
+                p[0] - moon_center[0],
+                p[1] - moon_center[1],
+                p[2] - moon_center[2],
+            ];
+            let planar = offset[0] * sun_direction[0]
+                + offset[1] * sun_direction[1]
+                + offset[2] * sun_direction[2];
+            assert!(planar.abs() < 1.0e-3, "moon corner {corner} left the plane");
+            let length = (offset[0] * offset[0] + offset[1] * offset[1] + offset[2] * offset[2])
+                .sqrt();
+            let expected = (2.0f32).sqrt() * moon_half;
+            assert!(
+                (length - expected).abs() < 1.0e-3,
+                "moon corner {corner} distance {length} != {expected}"
+            );
+        }
+        // Corner order `(-h,-h), (+h,-h), (+h,+h), (-h,+h)` → `(u1,v0), (u0,v0),
+        // (u0,v1), (u1,v1)`.
+        assert_eq!(
+            (vertices[4].data[0], vertices[4].data[1]),
+            (moon_uv[2], moon_uv[1])
+        );
+        assert_eq!(
+            (vertices[5].data[0], vertices[5].data[1]),
+            (moon_uv[0], moon_uv[1])
+        );
+        assert_eq!(
+            (vertices[6].data[0], vertices[6].data[1]),
+            (moon_uv[0], moon_uv[3])
+        );
+        assert_eq!(
+            (vertices[7].data[0], vertices[7].data[1]),
+            (moon_uv[2], moon_uv[3])
+        );
+        // The retired billboard was `0.075 / 0.058` of the distance — a 3.9x
+        // smaller sun and a 3.4x smaller moon.
+        assert!(sun_half > radius * 0.075 * 3.0);
+        assert!(moon_half > radius * 0.058 * 3.0);
+    }
+
+    /// The cloud deck carries `getCloudColor · buildClouds`' bottom-face shade,
+    /// so it darkens through the night and the overcast instead of staying
+    /// white.
+    #[test]
+    fn cloud_deck_carries_get_cloud_color_and_the_face_shade() {
+        assert!((VANILLA_CLOUD_SHADE_TOP - 1.0).abs() < 1.0e-6);
+        assert!((VANILLA_CLOUD_SHADE_X - 0.9).abs() < 1.0e-6);
+        assert!((VANILLA_CLOUD_SHADE_Z - 0.8).abs() < 1.0e-6);
+        assert!((VANILLA_CLOUD_SHADE_BOTTOM - 0.7).abs() < 1.0e-6);
+
+        let mut frame = CelestialWeatherFrame {
+            camera: Camera {
+                position: [0.0, 64.0, 0.0],
+                ..Camera::default()
+            },
+            world_time_ticks: 18_000,
+            ..CelestialWeatherFrame::default()
+        };
+        let mut vertices = [ZERO_VERTEX; TOTAL_VERTEX_COUNT];
+        let mut quads = 0;
+        write_cloud_deck(&mut vertices, &mut quads, &frame);
+        assert_eq!(quads, 1);
+        // Midnight: `getCloudColor` is `[0.1, 0.1, 0.15]`, times the 0.7
+        // bottom shade.
+        for (channel, expected) in vertices[0].tint.iter().zip([0.07f32, 0.07, 0.105]) {
+            assert!(
+                (channel - expected).abs() < 1.0e-5,
+                "midnight deck tint {:?}",
+                vertices[0].tint
+            );
+        }
+
+        frame.world_time_ticks = 6_000;
+        frame.rain_level = 1.0;
+        quads = 0;
+        write_cloud_deck(&mut vertices, &mut quads, &frame);
+        // Noon rain: `0.62 * 0.7` on every channel.
+        for (channel, expected) in vertices[0].tint.iter().zip([0.434f32, 0.434, 0.434]) {
+            assert!(
+                (channel - expected).abs() < 1.0e-5,
+                "rain deck tint {:?}",
+                vertices[0].tint
+            );
+        }
+        // The deck's own alpha is still vanilla's `0.8`.
+        assert!((vertices[0].data[3] - 0.8).abs() < 1.0e-6);
     }
 }

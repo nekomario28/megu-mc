@@ -110,9 +110,10 @@ fn fx3_shadow_wgsl_has_blend_guard_vogel_const_no_loop_trig_and_region_light_mas
     }
 
     let sky = MEGU_SKY_ATMOSPHERE_WGSL;
-    for needle in ["fn pow3(", "fn pow4(", "fn pow260("] {
+    for needle in ["fn pow3(", "fn pow4("] {
         assert!(sky.contains(needle), "missing {needle}");
     }
+    assert!(!sky.contains("fn pow260("));
     assert!(!sky.contains(", 260.0)"));
     assert!(!sky.contains(", 1.5)"));
     assert_eq!(sky.matches("pow(").count(), 1);

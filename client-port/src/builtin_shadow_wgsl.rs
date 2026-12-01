@@ -2760,11 +2760,6 @@ fn sky_fog_value(distance: f32, start: f32, end: f32) -> f32 {
 
 fn pow3(x: f32) -> f32 { return x * x * x; }
 fn pow4(x: f32) -> f32 { let x2 = x * x; return x2 * x2; }
-fn pow260(x: f32) -> f32 {
-    // x^260 = x^256 * x^4 through a pure doubling chain.
-    let x4 = pow4(x);
-    return pow4(pow4(pow4(x4))) * x4;
-}
 
 // Optical air-mass transmittance, mirrored by the Rust
 // `atmospheric_sun_transmittance`: Rayleigh extinction slides the sun
@@ -2888,49 +2883,32 @@ fn fs_main(input: SkyOutput) -> @location(0) vec4<f32> {
         color += SkyColor(vec3<f32>(0.42, 0.17, 0.10) * mix(dusk_glow, dawn_glow, dawn_factor))
                  * SkyWeight(twilight * horizon * toward_sun);
     }
-    // A solar eclipse dims the whole dome with the occluded disc.
-    color *= SkyWeight(1.0 - shadow.celestial_params.w * 0.55);
-    // Crisp pixel stars: chunky direction cells, no smooth sparkle noise.
-    if (shadow.celestial_params.x > 0.001 && view.y > 0.02) {
-        let cell = floor(view * 42.0);
-        let roll = fract(sin(dot(cell, vec3<f32>(12.99, 78.23, 37.72)))
-                         * 43758.55);
-        if (roll > 0.996) {
-            let bright = (roll - 0.996) / 0.004;
-            let star_srgb = vec3<f32>(0.90, 0.93, 1.0);
-            let star_linear = srgb_to_linear_rgb(star_srgb);
-            let twinkle = 0.82 + 0.18 * sin(shadow.render_params.y * 6.2831853 + roll * 91.7);
-            color += SkyColor(star_linear)
-                     * SkyWeight(bright * twinkle * shadow.celestial_params.x * 0.85);
-        }
-    }
-    let sun_disc = smoothstep(0.9998, 0.99998, mu);
-    let moon_disc = smoothstep(0.99984, 0.99996, dot(view, -sun));
-    let moon_dir = -sun;
-    var moon_axis = vec3<f32>(0.0, 1.0, 0.0);
-    if (abs(moon_dir.y) > 0.99) { moon_axis = vec3<f32>(1.0, 0.0, 0.0); }
-    let moon_right = normalize(cross(moon_axis, moon_dir));
-    let moon_up = normalize(cross(moon_dir, moon_right));
-    let moon_x = dot(view, moon_right) / 0.018;
-    let moon_y = dot(view, moon_up) / 0.018;
-    let phase_angle = round(shadow.sun_color.w) * 0.7853982;
-    let terminator = -cos(phase_angle) * sqrt(max(1.0 - moon_y * moon_y, 0.0));
-    let moon_lit = smoothstep(terminator - 0.035, terminator + 0.035, moon_x);
-    // The disc itself reddens through the same air-mass extinction, so a
-    // setting sun glows deep amber instead of staying noon-white.
-    color += SkyColor(vec3<f32>(3.2, 2.55, 1.65) * air_tint)
-             * SkyWeight(day * sun_disc * (1.0 - shadow.celestial_params.w));
-    // The eclipse corona appears as a pale ring once the disc is covered.
-    if (shadow.celestial_params.y > 0.001) {
-        let ring = pow260(max(mu, 0.0));
-        color += SkyColor(1.0, 0.92, 0.78) * SkyWeight(ring * shadow.celestial_params.y * 1.6);
-    }
-    color += SkyColor(0.55, 0.67, 0.88)
-             * SkyWeight((1.0 - day) * moon_disc * moon_lit * (1.0 - shadow.celestial_params.w * 0.4));
+    // Vanilla's Overworld sky is a gradient, full stop. `renderSky` tints one
+    // sky disc with `ClientLevel.getSkyColor` and lets the `position` shader's
+    // `FOG_SKY` term blend it toward `FogColor`; the 1500-star buffer and the
+    // two textured celestial quads are separate draws, and this pass owns
+    // neither them nor their content. Painting procedural copies here produced
+    // a second star field and a second, differently sized sun and moon in the
+    // same frame (audit P0-1) — the dome's invented bodies are gone rather than
+    // merely re-gated, because the opt-in celestial looks already live in
+    // `STELLAR_SKY_WGSL` and the eclipse lanes behind `VisualStylePreset`
+    // profiles. `world_env_pass` draws the vanilla sun, moon and star buffer.
     return vec4<f32>(max(vec3<f32>(color), vec3<f32>(0.0)), 1.0);
 }
 "#
 );
+
+/// The four `celestial_params` lanes a Vanilla sky dome consumes: none.
+///
+/// [`MEGU_SKY_ATMOSPHERE_WGSL`] reads no celestial lane at all. Vanilla
+/// `LevelRenderer.renderSky` draws the Overworld dome as a gradient and hands
+/// the star buffer and both celestial quads to their own draws, which
+/// `client-gpu`'s environment pass reproduces from `sun.png`, `moon_phases.png`
+/// and the deterministic 1500-star field. A non-zero lane here is therefore
+/// always an invented body on the vanilla path; the exotic ones (solar corona,
+/// eclipse dimming) belong to the opt-in `VisualStylePreset` profiles that own
+/// `STELLAR_SKY_WGSL`.
+pub const VANILLA_DOME_CELESTIAL_PARAMS: [f32; 4] = [0.0; 4];
 
 /// Animated wave normals, Schlick Fresnel sky reflection, sun glitter,
 /// depth-based absorption and high-quality shallow-water caustic detail.
@@ -3924,6 +3902,61 @@ mod tests {
         // The dome, which shares the frame and the same tier lane, has no
         // encode either: it writes the linear value and the target encodes.
         assert!(!MEGU_SKY_ATMOSPHERE_WGSL.contains("1.0 / 2.2"));
+    }
+
+    /// The vanilla dome is a gradient and only a gradient.
+    ///
+    /// `LevelRenderer.renderSky` draws the Overworld sky from
+    /// `ClientLevel.getSkyColor` and hands the star buffer and both celestial
+    /// quads to their own draws; `client-gpu`'s environment pass owns those
+    /// (`sun.png`, `moon_phases.png`, the deterministic 1500-star field). The
+    /// dome's procedural copies were a second star field and a second sun/moon
+    /// in the same frame (audit P0-1), so they must not come back — not even
+    /// behind a `celestial_params` gate, which is a live clock lane rather than
+    /// a preset.
+    #[test]
+    fn vanilla_dome_draws_no_celestial_bodies() {
+        let dome = MEGU_SKY_ATMOSPHERE_WGSL;
+        for body in [
+            // hashed star field + twinkle
+            "floor(view * 42.0)",
+            "43758.55",
+            "let twinkle =",
+            // analytic sun disc
+            "let sun_disc =",
+            // analytic moon disc + lunar terminator
+            "let moon_disc =",
+            "let terminator =",
+            "let moon_lit =",
+            "// The eclipse corona appears",
+        ] {
+            assert!(
+                !dome.contains(body),
+                "the vanilla dome still paints an invented body: {body}"
+            );
+        }
+        // Nothing in the dome may branch on a celestial lane: that is what
+        // turned a live clock into a duplicate-body switch.
+        assert!(
+            !dome.contains("shadow.celestial_params"),
+            "the vanilla dome must consume no celestial_params lane"
+        );
+        assert_eq!(
+            VANILLA_DOME_CELESTIAL_PARAMS,
+            [0.0; 4],
+            "the vanilla dome's celestial lanes are all zero"
+        );
+        // The gradient itself — and the tier-gated veils the dome is allowed to
+        // keep — are still there.
+        for gradient in [
+            "@group(0) @binding(1) var<uniform> sky_frame: SkyFrame;",
+            "var color = SkyColor(mix(srgb_to_linear_rgb(sky_frame.color.rgb),",
+            "if (sky_frame.color.a >= 0.5) {",
+            "return vec4<f32>(max(vec3<f32>(color), vec3<f32>(0.0)), 1.0);",
+            "if (shadow.render_params.x >= 1.0) {",
+        ] {
+            assert!(dome.contains(gradient), "missing dome term {gradient}");
+        }
     }
 
     #[test]
