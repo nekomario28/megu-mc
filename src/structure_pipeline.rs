@@ -366,9 +366,10 @@ fn mineshaft_exclusion_admits(g: &mut Gen, x: i32, z: i32) -> bool {
     let Some(set) = mineshaft_set(d) else {
         return false;
     };
-    let Some((_, count)) = d.sets[set].placement.base().exclusion.as_ref().copied() else {
+    let Some((_, count)) = d.sets[set].placement.base().exclusion.as_ref() else {
         return true;
     };
+    let count = *count;
     let Some(other) = d.set_meta[set].exclusion_idx else {
         // The loader drops a set whose zone names no loaded set, so this arm is the
         // fail-closed reading of a load that should not have happened.

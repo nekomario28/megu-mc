@@ -7287,7 +7287,7 @@ fn decode_entity_count(
 }
 
 fn decode_world_payload(payload: &[u8]) -> Result<(), &'static str> {
-    let mut transaction = WorldEntityPoolTransaction::begin();
+    let transaction = WorldEntityPoolTransaction::begin();
     decode_world_payload_into(payload)?;
     transaction.commit();
     Ok(())

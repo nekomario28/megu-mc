@@ -216,7 +216,7 @@ impl ClientInformationLease {
     }
 }
 
-impl Drop for ClientInformationLease {
+impl std::ops::Drop for ClientInformationLease {
     fn drop(&mut self) {
         forget_client_information(self.eid);
     }
@@ -731,7 +731,7 @@ mod set_clientinfo_1_tests {
     /// Leaves the shared client list as it was found, panic or not.
     struct ViewerCleanup(i32);
 
-    impl Drop for ViewerCleanup {
+    impl std::ops::Drop for ViewerCleanup {
         fn drop(&mut self) {
             clients()
                 .lock()

@@ -156,6 +156,8 @@ fn entity_ber_and_particle_geometry_pack_for_headless_gpu_upload() {
     let mut packed = EntityBerGeometry {
         lit_vertices: Vec::with_capacity(4),
         lit_indices: Vec::with_capacity(6),
+        translucent_vertices: Vec::new(),
+        translucent_indices: Vec::new(),
         vertices: Vec::with_capacity(4),
         indices: Vec::with_capacity(6),
     };

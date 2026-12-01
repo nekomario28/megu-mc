@@ -7309,7 +7309,7 @@ pub fn execute_verified_wide_method(
                 });
             }
             Insn::IReturn => {
-                let v = pop!();
+                let v = stack.pop().ok_or(VmError::StackUnderflow)?;
                 if v.ty() != WideType::Int {
                     return Err(VmError::TypeMismatch("ireturn of non-Int value"));
                 }
@@ -7320,7 +7320,7 @@ pub fn execute_verified_wide_method(
                 });
             }
             Insn::FReturn => {
-                let v = pop!();
+                let v = stack.pop().ok_or(VmError::StackUnderflow)?;
                 if v.ty() != WideType::Float {
                     return Err(VmError::TypeMismatch("freturn of non-Float value"));
                 }
@@ -7331,7 +7331,7 @@ pub fn execute_verified_wide_method(
                 });
             }
             Insn::LReturn => {
-                let v = pop!();
+                let v = stack.pop().ok_or(VmError::StackUnderflow)?;
                 if v.ty() != WideType::Long {
                     return Err(VmError::TypeMismatch("lreturn of non-Long value"));
                 }
@@ -7342,7 +7342,7 @@ pub fn execute_verified_wide_method(
                 });
             }
             Insn::DReturn => {
-                let v = pop!();
+                let v = stack.pop().ok_or(VmError::StackUnderflow)?;
                 if v.ty() != WideType::Double {
                     return Err(VmError::TypeMismatch("dreturn of non-Double value"));
                 }
@@ -7353,7 +7353,7 @@ pub fn execute_verified_wide_method(
                 });
             }
             Insn::AReturn => {
-                let v = pop!();
+                let v = stack.pop().ok_or(VmError::StackUnderflow)?;
                 if !v.is_ref_kind() {
                     return Err(VmError::TypeMismatch("areturn of non-reference value"));
                 }
@@ -9578,7 +9578,7 @@ fn lower_wasm_call(
     let binding = call.binding(emitter.abi)?;
     // The JVM receiver/arguments (receiver first). These — not the contract
     // signature — decide which operand-stack cells the call consumes.
-    let jvm_params = call.popped_types();
+    let jvm_params = call.params();
     if jvm_params
         .iter()
         .chain(binding.result.iter())
@@ -9695,6 +9695,7 @@ pub mod testkit {
 
     /// Constant-pool assembler with index lookup for the builder.
     #[derive(Default)]
+    #[derive(Clone)]
     pub struct Cp {
         items: Vec<CpItem>,
         utf8: HashMap<Vec<u8>, u16>,
@@ -9990,6 +9991,7 @@ pub mod testkit {
     /// let mr = a.cp.method_ref("megu/api/Event", "getDamage", "()F");
     /// let bytes = a.finish(&[MethodSpec::new("onDamage", "(Lmegu/api/Event;)V", 4, 2, code)]);
     /// ```
+    #[derive(Clone)]
     pub struct ClassAssembler {
         /// The constant pool under construction — intern strings,
         /// classes, and method refs here, then call [`Self::finish`].
@@ -10039,6 +10041,7 @@ mod tests {
     const BIPUSH: u8 = 0x10;
     const LDC2_W: u8 = 0x14;
     const ILOAD_0: u8 = 0x1A;
+    const ILOAD_1: u8 = 0x1B;
     const ILOAD_2: u8 = 0x1C;
     const ILOAD_3: u8 = 0x1D;
     const LLOAD_0: u8 = 0x1E;
@@ -10292,7 +10295,7 @@ mod tests {
         assert_eq!(result.return_value, Some(WideValue::Long(i64::MIN)));
 
         // Zero divisor is a clean error, never a panic.
-        let mut a = ClassAssembler::new("com/example/LongDivZero");
+        let a = ClassAssembler::new("com/example/LongDivZero");
         let body = code(&[&bc(LCONST_1), &bc(0x09), &bc(0x6D), &bc(LRETURN)]);
         let bytes = a.finish(&[MethodSpec::static_method("calc", "()J", 4, 0, body)]);
         let class = parse(&bytes);
@@ -10469,7 +10472,7 @@ mod tests {
             &bc(LRETURN),
         ]);
         let a = ClassAssembler::new("com/example/LongLocal");
-        let bytes = a.finish(&[MethodSpec::static_method("calc", "(J)J", 4, 4, body)]);
+        let bytes = a.finish(&[MethodSpec::static_method("calc", "(J)J", 4, 4, body.clone())]);
         let result = wide_run(&bytes, "calc", "(J)J", &[WideValue::Long(41)], &mut host);
         assert_eq!(result.return_value, Some(WideValue::Long(42)));
 
@@ -10840,8 +10843,8 @@ mod tests {
             let target = a.cp.method_ref(class, name, descriptor);
             let body = code(&[&invoke(INVOKESTATIC, target), &bc(RETURN)]);
             let bytes = a.finish(&[MethodSpec::static_method("run", "()V", 8, 0, body)]);
-            let class = parse(&bytes);
-            let error = verify_wide_method(&class, "run", "()V")
+            let parsed = parse(&bytes);
+            let error = verify_wide_method(&parsed, "run", "()V")
                 .expect_err("forbidden/unknown host call");
             assert!(
                 matches!(
@@ -10882,8 +10885,8 @@ mod tests {
         ] {
             let a = ClassAssembler::new("com/evil/WideOpcode");
             let bytes = a.finish(&[MethodSpec::static_method("run", "()V", 8, 1, vec![opcode])]);
-            let class = parse(&bytes);
-            let error = verify_wide_method(&class, "run", "()V").expect_err(label);
+            let parsed = parse(&bytes);
+            let error = verify_wide_method(&parsed, "run", "()V").expect_err(label);
             assert!(
                 matches!(error, VmError::DisallowedOpcode { opcode: op, .. } if op == opcode),
                 "{label}: {error:?}"
@@ -11167,7 +11170,7 @@ mod tests {
         //   4: iload_2; 5: i2l; 6: lload_0; 7: lcmp; 8: ifge -> 21;
         //  11: iload_3; 12: iload_2; 13: iadd; 14: istore_3;
         //  15: iinc 2 1; 18: goto -> 4; 21: iload_3; 22: ireturn
-        let mut a = ClassAssembler::new("com/example/Sum");
+        let a = ClassAssembler::new("com/example/Sum");
         let body = code(&[
             &bc(ICONST_0),
             &bc(ISTORE_3),
@@ -11253,7 +11256,7 @@ mod tests {
     fn emitted_loops_are_fuel_bounded_in_the_runtime() {
         // goto 0 is a legal infinite loop the verifier accepts; the runtime
         // fuel budget must stop it, not the host tick loop.
-        let mut a = ClassAssembler::new("com/example/Spin");
+        let a = ClassAssembler::new("com/example/Spin");
         let body = vec![GOTO, 0, 0];
         let bytes = a.finish(&[MethodSpec::static_method("spin", "(J)I", 1, 2, body)]);
         let module = emit(&bytes, "spin", "(J)I");
@@ -11298,7 +11301,7 @@ mod tests {
         );
 
         // `drem` has no MVP opcode.
-        let mut a = ClassAssembler::new("com/example/Rem");
+        let a = ClassAssembler::new("com/example/Rem");
         let body = code(&[&bc(DCONST_1), &bc(DCONST_1), &bc(0x73), &bc(DRETURN)]);
         let bytes = a.finish(&[MethodSpec::static_method("rem", "(J)D", 4, 2, body)]);
         let class = parse(&bytes);
@@ -11340,13 +11343,13 @@ mod tests {
             &bc(DCMPL),
             &bc(IRETURN),
         ]);
-        let bytes = a.finish(&[MethodSpec::static_method("cmp", "(J)I", 4, 2, body)]);
+        let bytes = a.clone().finish(&[MethodSpec::static_method("cmp", "(J)I", 4, 2, body)]);
         let module = emit(&bytes, "cmp", "(J)I");
         let mut guest = load_into_runtime(&module);
         assert_eq!(guest.on_tick(0).unwrap(), -1);
 
         let body = code(&[&ldc2(nan), &ldc2(nan), &bc(DCMPG), &bc(IRETURN)]);
-        let bytes = a.finish(&[MethodSpec::static_method("cmp", "(J)I", 4, 2, body)]);
+        let bytes = a.clone().finish(&[MethodSpec::static_method("cmp", "(J)I", 4, 2, body)]);
         let module = emit(&bytes, "cmp", "(J)I");
         let mut guest = load_into_runtime(&module);
         assert_eq!(guest.on_tick(0).unwrap(), 1);
@@ -11358,7 +11361,7 @@ mod tests {
         let big = a.cp.float(1e20);
         let nan = a.cp.float(f32::NAN);
         let body = code(&[&[0x12, big as u8], &bc(F2I), &bc(IRETURN)]);
-        let bytes = a.finish(&[MethodSpec::static_method("max", "(J)I", 2, 2, body)]);
+        let bytes = a.clone().finish(&[MethodSpec::static_method("max", "(J)I", 2, 2, body)]);
         let module = emit(&bytes, "max", "(J)I");
         let mut guest = load_into_runtime(&module);
         assert_eq!(guest.on_tick(0).unwrap(), i32::MAX);
@@ -11373,7 +11376,7 @@ mod tests {
     #[test]
     fn emitted_long_shifts_match_the_interpreter() {
         // (J)I: (int)(tick >>> 32) exercises i64 shift + wrap.
-        let mut a = ClassAssembler::new("com/example/Shift");
+        let a = ClassAssembler::new("com/example/Shift");
         let body = code(&[
             &bc(LLOAD_0),
             &[BIPUSH, 32],
@@ -11783,7 +11786,7 @@ mod tests {
         // An instance handler that reads `this` has no representation: the
         // emitted function carries no receiver parameter, so the lowering
         // fails closed instead of letting the body read a null handle.
-        let mut a = ClassAssembler::new("com/example/ThisHook");
+        let a = ClassAssembler::new("com/example/ThisHook");
         let bytes = a.finish(&[MethodSpec::new(
             "onTrample",
             TRAMPLE_DESC,
@@ -11963,13 +11966,13 @@ mod tests {
     #[test]
     fn int_bitwise_shift_and_narrowing_opcodes_verify_execute_and_lower() {
         // `(II)I` → `a ^ b` through ixor.
-        let mut a = ClassAssembler::new("com/example/Bitwise");
+        let a = ClassAssembler::new("com/example/Bitwise");
         let bytes = a.finish(&[MethodSpec::static_method(
             "xor",
             "(II)I",
             2,
             2,
-            code(&[bc(ILOAD_0), bc(ILOAD_1), bc(0x82), bc(IRETURN)]),
+            code(&[&bc(ILOAD_0), &bc(ILOAD_1), &bc(0x82), &bc(IRETURN)]),
         )]);
         let class = parse(&bytes);
         let method = verify_wide_method(&class, "xor", "(II)I").expect("ixor verifies");
@@ -11986,37 +11989,37 @@ mod tests {
         assert_eq!(result.return_value, Some(WideValue::Int(0b0110)));
 
         // `(I)I` → `1 << value` through ishl.
-        let mut a = ClassAssembler::new("com/example/Shift");
+        let a = ClassAssembler::new("com/example/Shift");
         let bytes = a.finish(&[MethodSpec::static_method(
             "shift",
             "(I)I",
             2,
             1,
-            code(&[bc(ICONST_1), bc(ILOAD_0), bc(0x78), bc(IRETURN)]),
+            code(&[&bc(ICONST_1), &bc(ILOAD_0), &bc(0x78), &bc(IRETURN)]),
         )]);
         let mut host = WideHost::default();
         let result = wide_run(&bytes, "shift", "(I)I", &[WideValue::Int(4)], &mut host);
         assert_eq!(result.return_value, Some(WideValue::Int(16)));
         // `iushr` is the logical shift: 0x8000_0000 >> 31 == 1.
-        let mut a = ClassAssembler::new("com/example/ULogShift");
+        let a = ClassAssembler::new("com/example/ULogShift");
         let bytes = a.finish(&[MethodSpec::static_method(
             "shift",
             "(I)I",
             2,
             1,
-            code(&[bc(ILOAD_0), bc(BIPUSH), &[31], bc(0x7C), bc(IRETURN)]),
+            code(&[&bc(ILOAD_0), &bc(BIPUSH), &[31], &bc(0x7C), &bc(IRETURN)]),
         )]);
         let mut host = WideHost::default();
         let result = wide_run(&bytes, "shift", "(I)I", &[WideValue::Int(i32::MIN)], &mut host);
         assert_eq!(result.return_value, Some(WideValue::Int(1)));
         // `ishr` is arithmetic: 0x8000_0000 >> 31 == -1.
-        let mut a = ClassAssembler::new("com/example/LogShift");
+        let a = ClassAssembler::new("com/example/LogShift");
         let bytes = a.finish(&[MethodSpec::static_method(
             "shift",
             "(I)I",
             2,
             1,
-            code(&[bc(ILOAD_0), bc(BIPUSH), &[31], bc(0x7A), bc(IRETURN)]),
+            code(&[&bc(ILOAD_0), &bc(BIPUSH), &[31], &bc(0x7A), &bc(IRETURN)]),
         )]);
         let mut host = WideHost::default();
         let result = wide_run(&bytes, "shift", "(I)I", &[WideValue::Int(i32::MIN)], &mut host);
@@ -12029,13 +12032,13 @@ mod tests {
             (0x92, 0x1_8001, 1),
             (0x93, 0x1_8001, -32767),
         ] {
-            let mut a = ClassAssembler::new("com/example/Narrow");
+            let a = ClassAssembler::new("com/example/Narrow");
             let bytes = a.finish(&[MethodSpec::static_method(
                 "narrow",
                 "(I)I",
                 2,
                 1,
-                code(&[bc(ILOAD_0), bc(opcode), bc(IRETURN)]),
+                code(&[&bc(ILOAD_0), &bc(opcode), &bc(IRETURN)]),
             )]);
             let mut host = WideHost::default();
             let result = wide_run(&bytes, "narrow", "(I)I", &[WideValue::Int(input)], &mut host);
@@ -12049,13 +12052,13 @@ mod tests {
 
     #[test]
     fn frem_is_the_ieee_remainder_and_lowers_fail_closed() {
-        let mut a = ClassAssembler::new("com/example/Rem");
+        let a = ClassAssembler::new("com/example/Rem");
         let bytes = a.finish(&[MethodSpec::static_method(
             "rem",
             "(FF)F",
             2,
             2,
-            code(&[bc(0x23), bc(0x24), bc(0x72), bc(0xAE)]), // fload_0, fload_1, frem, freturn
+            code(&[&bc(0x23), &bc(0x24), &bc(0x72), &bc(0xAE)]), // fload_0, fload_1, frem, freturn
         )]);
         let class = parse(&bytes);
         let method = verify_wide_method(&class, "rem", "(FF)F").expect("frem verifies");
@@ -12077,13 +12080,13 @@ mod tests {
     #[test]
     fn dup_x1_and_the_form_dependent_shuffles_execute_exactly() {
         // `(II)I` → `iload_0; iload_1; dup_x1; iadd; iadd` == a + 2b.
-        let mut a = ClassAssembler::new("com/example/DupX1");
+        let a = ClassAssembler::new("com/example/DupX1");
         let bytes = a.finish(&[MethodSpec::static_method(
             "shuffle",
             "(II)I",
             3,
             2,
-            code(&[bc(ILOAD_0), bc(ILOAD_1), bc(0x5A), bc(IADD), bc(IADD), bc(IRETURN)]),
+            code(&[&bc(ILOAD_0), &bc(ILOAD_1), &bc(0x5A), &bc(IADD), &bc(IADD), &bc(IRETURN)]),
         )]);
         let class = parse(&bytes);
         let method = verify_wide_method(&class, "shuffle", "(II)I").expect("dup_x1 verifies");
@@ -12147,30 +12150,30 @@ mod tests {
     #[test]
     fn primitive_arrays_allocate_store_and_load_in_the_hook_arena() {
         // `()I`: `int[] a = new int[3]; a[1] = 42; return a[1];`
-        let mut a = ClassAssembler::new("com/example/IntArray");
+        let a = ClassAssembler::new("com/example/IntArray");
         let bytes = a.finish(&[MethodSpec::static_method(
             "fill",
             "()I",
             3,
             1,
             code(&[
-                bc(ICONST_1),
-                bc(ICONST_1),
-                bc(IADD),
-                bc(ICONST_1),
-                bc(IADD), // 3 elements
-                bc(0xBC),
+                &bc(ICONST_1),
+                &bc(ICONST_1),
+                &bc(IADD),
+                &bc(ICONST_1),
+                &bc(IADD), // 3 elements
+                &bc(0xBC),
                 &[10],    // newarray int
-                bc(0x4B), // astore_0
-                bc(ALOAD_0),
-                bc(ICONST_1),
-                bc(BIPUSH),
+                &bc(0x4B), // astore_0
+                &bc(ALOAD_0),
+                &bc(ICONST_1),
+                &bc(BIPUSH),
                 &[42],
-                bc(0x4F), // iastore
-                bc(ALOAD_0),
-                bc(ICONST_1),
-                bc(0x2E), // iaload
-                bc(IRETURN),
+                &bc(0x4F), // iastore
+                &bc(ALOAD_0),
+                &bc(ICONST_1),
+                &bc(0x2E), // iaload
+                &bc(IRETURN),
             ]),
         )]);
         let class = parse(&bytes);
@@ -12196,34 +12199,34 @@ mod tests {
 
         // `()I`: `boolean[] a = new boolean[5]; a[1] = (boolean) 3;
         // return a[1];` — `bastore` keeps the low bit, so the answer is 1.
-        let mut a = ClassAssembler::new("com/example/BoolArray");
+        let a = ClassAssembler::new("com/example/BoolArray");
         let bytes = a.finish(&[MethodSpec::static_method(
             "canon",
             "()I",
             3,
             1,
             code(&[
-                bc(ICONST_1),
-                bc(ICONST_1),
-                bc(IADD),
-                bc(ICONST_1),
-                bc(IADD),
-                bc(ICONST_1),
-                bc(IADD),
-                bc(ICONST_1),
-                bc(IADD), // 5 elements
-                bc(0xBC),
+                &bc(ICONST_1),
+                &bc(ICONST_1),
+                &bc(IADD),
+                &bc(ICONST_1),
+                &bc(IADD),
+                &bc(ICONST_1),
+                &bc(IADD),
+                &bc(ICONST_1),
+                &bc(IADD), // 5 elements
+                &bc(0xBC),
                 &[4],     // newarray boolean
-                bc(0x4B), // astore_0
-                bc(ALOAD_0),
-                bc(ICONST_1),
-                bc(BIPUSH),
+                &bc(0x4B), // astore_0
+                &bc(ALOAD_0),
+                &bc(ICONST_1),
+                &bc(BIPUSH),
                 &[3],
-                bc(0x54), // bastore
-                bc(ALOAD_0),
-                bc(ICONST_1),
-                bc(0x33), // baload
-                bc(IRETURN),
+                &bc(0x54), // bastore
+                &bc(ALOAD_0),
+                &bc(ICONST_1),
+                &bc(0x33), // baload
+                &bc(IRETURN),
             ]),
         )]);
         let mut host = WideHost::default();
@@ -12231,26 +12234,26 @@ mod tests {
         assert_eq!(result.return_value, Some(WideValue::Int(1)));
 
         // `arraylength` on a fresh `new int[5]`.
-        let mut a = ClassAssembler::new("com/example/ArrayLength");
+        let a = ClassAssembler::new("com/example/ArrayLength");
         let bytes = a.finish(&[MethodSpec::static_method(
             "len",
             "()I",
             2,
             1,
             code(&[
-                bc(ICONST_1),
-                bc(ICONST_1),
-                bc(IADD),
-                bc(ICONST_1),
-                bc(IADD),
-                bc(ICONST_1),
-                bc(IADD),
-                bc(ICONST_1),
-                bc(IADD), // 5
-                bc(0xBC),
+                &bc(ICONST_1),
+                &bc(ICONST_1),
+                &bc(IADD),
+                &bc(ICONST_1),
+                &bc(IADD),
+                &bc(ICONST_1),
+                &bc(IADD),
+                &bc(ICONST_1),
+                &bc(IADD), // 5
+                &bc(0xBC),
                 &[10], // newarray int
-                bc(0xBE), // arraylength
-                bc(IRETURN),
+                &bc(0xBE), // arraylength
+                &bc(IRETURN),
             ]),
         )]);
         let mut host = WideHost::default();
@@ -12259,21 +12262,21 @@ mod tests {
 
         // An index outside the array is a hard error, not a read of
         // neighbouring arena state.
-        let mut a = ClassAssembler::new("com/example/BadIndex");
+        let a = ClassAssembler::new("com/example/BadIndex");
         let bytes = a.finish(&[MethodSpec::static_method(
             "read",
             "()I",
             2,
             1,
             code(&[
-                bc(ICONST_1),
-                bc(0xBC),
+                &bc(ICONST_1),
+                &bc(0xBC),
                 &[10],
-                bc(0x4B),
-                bc(ALOAD_0),
-                bc(ICONST_1), // index 1 in a length-1 array
-                bc(0x2E),
-                bc(IRETURN),
+                &bc(0x4B),
+                &bc(ALOAD_0),
+                &bc(ICONST_1), // index 1 in a length-1 array
+                &bc(0x2E),
+                &bc(IRETURN),
             ]),
         )]);
         let class = parse(&bytes);
@@ -12298,13 +12301,13 @@ mod tests {
             4,
             code(&[
                 &invoke(0xBB, block_pos_class),
-                bc(0x59), // dup
-                bc(ILOAD_0),
-                bc(ILOAD_1),
-                bc(ILOAD_2),
+                &bc(0x59), // dup
+                &bc(ILOAD_0),
+                &bc(ILOAD_1),
+                &bc(ILOAD_2),
                 &invoke(0xB7, init),
-                bc(0x4E), // astore_3
-                bc(RETURN),
+                &bc(0x4E), // astore_3
+                &bc(RETURN),
             ]),
         )]);
         let class = parse(&bytes);
@@ -12350,9 +12353,9 @@ mod tests {
             1,
             code(&[
                 &invoke(0xBB, block_pos_class),
-                bc(0x57), // pop
+                &bc(0x57), // pop
                 &invoke(0xB7, init),
-                bc(RETURN),
+                &bc(RETURN),
             ]),
         )]);
         let class = parse(&bytes);
@@ -12371,7 +12374,7 @@ mod tests {
                 "()V",
                 2,
                 1,
-                code(&[&invoke(0xBB, class_index), bc(0x57), bc(RETURN)]),
+                code(&[&invoke(0xBB, class_index), &bc(0x57), &bc(RETURN)]),
             )]);
             let class_file = parse(&bytes);
             let error = verify_wide_method(&class_file, "make", "()V")
@@ -12403,14 +12406,14 @@ mod tests {
             1,
             code(&[
                 &invoke(0xBB, block_pos_class),
-                bc(0x59),
-                bc(ICONST_0),
-                bc(ICONST_0),
-                bc(ICONST_0),
+                &bc(0x59),
+                &bc(ICONST_0),
+                &bc(ICONST_0),
+                &bc(ICONST_0),
                 &invoke(0xB7, init),
                 &invoke(INVOKEVIRTUAL, get_pos),
-                bc(0x57),
-                bc(RETURN),
+                &bc(0x57),
+                &bc(RETURN),
             ]),
         )]);
         let class = parse(&bytes);
@@ -12620,7 +12623,7 @@ mod tests {
                 &descriptor,
                 3,
                 2,
-                code(&[bc(ALOAD_0), bc(ICONST_1), &invoke(INVOKEVIRTUAL, cancel), bc(RETURN)]),
+                code(&[&bc(ALOAD_0), &bc(ICONST_1), &invoke(INVOKEVIRTUAL, cancel), &bc(RETURN)]),
             )]);
             let class_file = parse(&bytes);
             let error = verify_wide_method(&class_file, "hook", &descriptor)
@@ -12640,7 +12643,7 @@ mod tests {
             &descriptor,
             3,
             2,
-            code(&[bc(ALOAD_0), bc(ICONST_1), &invoke(INVOKEVIRTUAL, cancel), bc(RETURN)]),
+            code(&[&bc(ALOAD_0), &bc(ICONST_1), &invoke(INVOKEVIRTUAL, cancel), &bc(RETURN)]),
         )]);
         let class_file = parse(&bytes);
         verify_wide_method(&class_file, "hook", &descriptor).expect("trample is cancellable");
@@ -12648,13 +12651,13 @@ mod tests {
 
     #[test]
     fn scan_method_opcodes_reports_the_same_set_the_table_publishes() {
-        let mut a = ClassAssembler::new("com/example/Scan");
+        let a = ClassAssembler::new("com/example/Scan");
         let bytes = a.finish(&[MethodSpec::static_method(
             "shift",
             "(I)I",
             2,
             1,
-            code(&[bc(ILOAD_0), bc(BIPUSH), &[3], bc(0x7C), bc(IRETURN)]),
+            code(&[&bc(ILOAD_0), &bc(BIPUSH), &[3], &bc(0x7C), &bc(IRETURN)]),
         )]);
         let class = parse(&bytes);
         let opcodes = scan_method_opcodes(&class, "shift", "(I)I").expect("scan");
@@ -12665,13 +12668,13 @@ mod tests {
             assert!(tier2_supported_opcode(*opcode));
         }
         // An opcode outside the table is reported with its offset.
-        let mut a = ClassAssembler::new("com/example/ScanBad");
+        let a = ClassAssembler::new("com/example/ScanBad");
         let bytes = a.finish(&[MethodSpec::static_method(
             "bad",
             "()V",
             1,
             0,
-            code(&[bc(0xBF), bc(RETURN)]), // athrow
+            code(&[&bc(0xBF), &bc(RETURN)]), // athrow
         )]);
         let class = parse(&bytes);
         let error = scan_method_opcodes(&class, "bad", "()V").expect_err("athrow is outside");

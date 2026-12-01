@@ -9388,7 +9388,7 @@ mod p1_combat_tests {
         test_mob_etype(eid, 124)
     }
 
-    fn test_mob_etype(eid: i32, etype: i64) -> Arc<Mob> {
+    pub(crate) fn test_mob_etype(eid: i32, etype: i64) -> Arc<Mob> {
         Arc::new(Mob {
             dim: DimId::Overworld,
             eid,
@@ -11092,10 +11092,10 @@ mod vanilla_combat2_tests {
         let _guard = crate::world_guard();
         // The axe class comes from `#minecraft:axes`, so the packs must be mounted.
         load_datapacks();
-        let piglin = test_mob_etype(9101, name_to_etype("piglin").unwrap());
-        let vindicator = test_mob_etype(9102, name_to_etype("vindicator").unwrap());
-        let warden = test_mob_etype(9103, name_to_etype("warden").unwrap());
-        let unseated = test_mob_etype(9104, name_to_etype("vindicator").unwrap());
+        let piglin = p1_combat_tests::test_mob_etype(9101, name_to_etype("piglin").unwrap());
+        let vindicator = p1_combat_tests::test_mob_etype(9102, name_to_etype("vindicator").unwrap());
+        let warden = p1_combat_tests::test_mob_etype(9103, name_to_etype("warden").unwrap());
+        let unseated = p1_combat_tests::test_mob_etype(9104, name_to_etype("vindicator").unwrap());
         for mob in [&piglin, &vindicator, &warden, &unseated] {
             lk(mobs()).push(Arc::clone(mob));
         }
@@ -13374,10 +13374,10 @@ mod explosion_parity_tests {
         let _guard = world_guard();
         let _w = DimWorld::take();
         set_test_region(HashSet::from([(0, 0)]), HashSet::new());
-        let mut survival = crate::effect_tests::client_pair_with_eid(990_311).0;
+        let survival = crate::effect_tests::client_pair_with_eid(990_311).0;
         *lk(&survival.gm) = 0;
         *lk(&survival.pos) = (1.0, 100.0, 0.5, 0.0, 0.0, true);
-        let mut spectator = crate::effect_tests::client_pair_with_eid(990_312).0;
+        let spectator = crate::effect_tests::client_pair_with_eid(990_312).0;
         *lk(&spectator.gm) = 3;
         *lk(&spectator.pos) = (1.0, 100.0, 0.5, 0.0, 0.0, true);
         let survival = Arc::new(survival);

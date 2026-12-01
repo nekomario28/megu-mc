@@ -1718,7 +1718,7 @@ fn precipitation_column_phase(x: i32, z: i32) -> i32 {
 /// `column` is called once per column of the window, in vanilla's own loop order
 /// (Z outer, X inner), so a caller can answer from a chunk heightmap without
 /// allocating.
-pub fn write_precipitation_columns<F>(
+fn write_precipitation_columns<F>(
     vertices: &mut [WeatherVertex; TOTAL_VERTEX_COUNT],
     quad_cursor: &mut usize,
     frame: &CelestialWeatherFrame,

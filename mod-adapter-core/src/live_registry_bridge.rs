@@ -1079,6 +1079,7 @@ mod tests {
             key: block_id.to_string(),
             registration_name: Some(block_id.to_string()),
             source_method: "registerBlocks".to_string(),
+            block_class: None,
             properties: ExtractedBlockProperties::default(),
         }
     }
@@ -1278,7 +1279,7 @@ mod tests {
                 role: UniversalBlockRole::Decorative,
             },
         ];
-        crate::blockstates::BlockRegistry::build(50_000, defs).expect("frozen registry")
+        crate::blockstates::BlockRegistry::build(50_000, defs.to_vec()).expect("frozen registry")
     }
 
     #[test]

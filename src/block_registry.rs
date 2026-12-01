@@ -168,7 +168,7 @@ fn live_create_item_registry() -> &'static create_adapter::blockstates::JarFirst
     static TABLE: std::sync::OnceLock<create_adapter::blockstates::JarFirstItemRegistry> =
         std::sync::OnceLock::new();
     TABLE.get_or_init(|| {
-        let block_registry = crate::live_mod_bridge::live_mod_block_registry();
+        let block_registry = crate::live_mod_block_registry();
         let table = live_create_item_registry_from(
             block_registry.as_deref(),
             &live_mod_jar_declared_items(),
@@ -1696,7 +1696,7 @@ impl BReg {
     /// assign two ids to one `namespace:path`.
     #[cfg(feature = "mod-suite")]
     fn extend_mod_blocks(&mut self) {
-        if let Some(registry) = crate::live_mod_bridge::live_mod_block_registry() {
+        if let Some(registry) = crate::live_mod_block_registry() {
             self.extend_create_registry(registry);
             return;
         }
@@ -1707,7 +1707,7 @@ impl BReg {
         // the only source, and the bridge logs that as an explicit
         // `Provenance::NameFallback` table instead of passing it off as JAR
         // data.
-        crate::live_mod_bridge::live_mod_log_catalog_name_fallback();
+        crate::live_mod_log_catalog_name_fallback();
         let registry = create_adapter::blockstates::core_create_registry(
             create_adapter::blockstates::DEFAULT_BASE_STATE_ID,
         );

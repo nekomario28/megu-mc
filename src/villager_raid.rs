@@ -166,6 +166,7 @@ impl PoiKind {
 }
 
 /// Which block states provide one vanilla POI type.
+#[derive(Debug, PartialEq)]
 enum PoiSource {
     /// A vanilla block tag: membership is the loaded datapack's, so a datapack
     /// that adds a bed or a cauldron adds a POI with it.
@@ -204,6 +205,7 @@ enum PoiSource {
 /// `BuiltInRegistries.VILLAGER_PROFESSION` in this same jar. Until that
 /// extractor exists this table is the hand-carried copy, and it is the *only*
 /// one: `PoiKind` resolution, ticket budgets and `type` ids all read it.
+#[derive(Debug, PartialEq)]
 struct PoiTypeFacts {
     /// The registry id, verbatim: this is the `type` string a POI record
     /// carries in `poi/r.<rx>.<rz>.mca`.
@@ -10089,7 +10091,7 @@ mod poi_store_tests {
         }
     }
 
-    impl Drop for PoiRegistryFixture {
+    impl std::ops::Drop for PoiRegistryFixture {
         fn drop(&mut self) {
             *village_lock(live_pois()) = std::mem::take(&mut self.0);
         }

@@ -1455,9 +1455,10 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::{
-        item_model_id, resolve_model, resolve_model_with_spans, side_elements_for_sprite,
-        ElementBounds, HeldItemModel, HeldItemModelIndex, HeldModelKind, HeldSideElement,
-        HeldSideFace, ItemDisplayTransform, ItemModelJson, MAX_SIDE_ELEMENTS,
+        item_model_id, resolve_model, resolve_model_with_spans, select_override,
+        side_elements_for_sprite, ElementBounds, HeldAxis, HeldFaceDirection, HeldItemModel,
+        HeldItemModelIndex, HeldModelKind, HeldSideElement, HeldSideFace, ItemDisplayTransform,
+        ItemModelJson, MAX_SIDE_ELEMENTS,
     };
 
     fn model(text: &str) -> ItemModelJson {

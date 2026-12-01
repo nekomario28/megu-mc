@@ -3157,7 +3157,7 @@ mod mod_offload_bridge_tests {
     struct RestoreJarTable;
 
     #[cfg(feature = "mod-suite")]
-    impl Drop for RestoreJarTable {
+    impl std::ops::Drop for RestoreJarTable {
         fn drop(&mut self) {
             live_mod_publish_block_registry(None);
         }

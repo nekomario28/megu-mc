@@ -2025,7 +2025,7 @@ mod workstations_and_mounts_tests {
     #[test]
     fn stonecutter_recipes_read_the_loaded_recipe_registry() {
         let _world = world_guard();
-        let (Some(input), Some(output), Some(slab)) = (
+        let (Some(_input), Some(output), Some(slab)) = (
             name_to_item("cobblestone"),
             name_to_item("glass"),
             name_to_item("stone_slab"),

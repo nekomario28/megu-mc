@@ -136,10 +136,7 @@ use crate::entity_appearance::{
     EntityAppearanceQuery, EntityEquipmentSlots, EntityOverlayKind, EquipmentItem,
     RuntimeEntityAppearanceAtlas,
 };
-use crate::entity_fx_pass::{
-    entity_overlay, overlay_hurt_red, overlay_mix, EntityFxLitGeometry, EntityFxLitLane,
-    OVERLAY_NO_OVERLAY,
-};
+use crate::entity_fx_pass::{entity_overlay, overlay_mix, EntityFxLitGeometry, EntityFxLitLane};
 use crate::held_item_model::HeldItemModelIndex;
 use crate::item_visuals_3d::{
     build_winit_window_icon, builtin_entity_mesh, discover_official_builtin_packs,
@@ -10337,8 +10334,8 @@ impl GpuApp {
             self.dynamic_menu_bar_fills.clear();
             return false;
         }
-        self.dynamic_menu_open = Some(open);
         let window = i32::from(open.window_id);
+        self.dynamic_menu_open = Some(open);
         let properties: Vec<(i16, i16)> = self.live.as_ref().map_or_else(Vec::new, |live| {
             live.container_properties
                 .iter()
@@ -11648,6 +11645,7 @@ impl GpuApp {
                 return;
             }
         }
+        let control = control_held(self.gui_modifiers, self.modifiers);
         let mut close = false;
         match event.physical_key {
             PhysicalKey::Code(KeyCode::Escape) => {
@@ -12575,6 +12573,7 @@ impl GpuApp {
     }
 
     fn sync_live_scene(&mut self, rain_level: f32, elapsed_secs: f32) {
+        let (glint_speed, glint_strength) = self.glint_uniforms();
         let Some(live) = &mut self.live else {
             // No session: never leave a stale first-person hand on screen.
             if let Some(active) = self.active.as_mut() {
@@ -12655,7 +12654,6 @@ impl GpuApp {
         // `ItemInHandRenderer`/`LevelRenderer` glint uniforms: vanilla reads
         // `Options.glintSpeed` / `Options.glintStrength` straight out of the
         // option instance, so both sliders are live here.
-        let (glint_speed, glint_strength) = vanilla_glint_uniforms(&self.ui.settings.vanilla);
         active
             .renderer
             .set_glint_options(glint_speed, glint_strength);
@@ -20297,6 +20295,7 @@ pub fn run(config: GpuCliConfig) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::entity_fx_pass::{overlay_hurt_red, OVERLAY_NO_OVERLAY};
 
     /// The camera basis the entity-staging tests stage with: a camera looking
     /// down `-Z`, so a billboarded quad's `(right, up)` are the world axes and
@@ -20389,7 +20388,7 @@ mod tests {
             )
         };
         assert_eq!(
-            route(&mut router, KeyCode::KeyTab, &on_tab),
+            route(&mut router, KeyCode::Tab, &on_tab),
             vec![WindowInputEvent::OpenInventory]
         );
         assert!(route(&mut router, KeyCode::KeyE, &on_e).is_empty());
@@ -24694,7 +24693,7 @@ mod tests {
         assert!(casters.iter().all(|caster| caster.color_idx == red));
 
         // A scene with no stained glass collects nothing.
-        let mut plain = LiveSession::offline_with_null_audio();
+        let plain = LiveSession::offline_with_null_audio();
         let mut empty = Vec::new();
         plain.stained_glass_casters_into(&mut empty, MAX_STAINED_CASTER_VERTICES);
         assert!(empty.is_empty());

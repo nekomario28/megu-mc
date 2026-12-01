@@ -9262,7 +9262,9 @@ impl LiveSession {
                 for ly in 0..EDGE {
                     for lz in 0..EDGE {
                         for lx in 0..EDGE {
-                            let state = section.palette.get(section_index(lx, ly, lz));
+                            let Ok(state) = section.palette.get(section_index(lx, ly, lz)) else {
+                                continue;
+                            };
                             let Some(dye) =
                                 stained_glass_state_dye(state, world, registry, &mut dye_of)
                             else {
@@ -9289,12 +9291,18 @@ impl LiveSession {
                                             local[1] as usize,
                                             local[2] as usize,
                                         );
-                                        stained_glass_state_dye(
-                                            section.palette.get(cell),
-                                            world,
-                                            registry,
-                                            &mut dye_of,
-                                        )
+                                        section
+                                            .palette
+                                            .get(cell)
+                                            .ok()
+                                            .and_then(|state| {
+                                                stained_glass_state_dye(
+                                                    state,
+                                                    world,
+                                                    registry,
+                                                    &mut dye_of,
+                                                )
+                                            })
                                     } else {
                                         let mut neighbor = block;
                                         neighbor[axis] = neighbor[axis].saturating_add(sign);
@@ -12311,7 +12319,7 @@ impl LiveSession {
     /// camera-relative corners.
     pub fn world_border_bounds(&self) -> crate::renderer::WorldBorderBounds {
         let border = self.world.world_border;
-        let dimension = self.world.dimension;
+        let dimension = &self.world.dimension;
         crate::renderer::WorldBorderBounds {
             center_x: border.center_x,
             center_z: border.center_z,
@@ -12552,8 +12560,8 @@ impl LiveSession {
             self.hud.chunk_batch_last_ms,
             self.hud.server_motd.clone(),
             self.hud.server_enforces_secure_chat,
-            self.hud.fully_frozen,
         );
+        let before_frozen = self.hud.fully_frozen;
         let magic_changed = self.hud.magic != self.magic;
         let pose = self.pose;
         if let Some(pose) = pose {
@@ -12606,9 +12614,8 @@ impl LiveSession {
             self.hud.chunk_batch_last_ms,
             self.hud.server_motd.clone(),
             self.hud.server_enforces_secure_chat,
-            self.hud.fully_frozen,
         );
-        if before != after || magic_changed {
+        if before != after || before_frozen != self.hud.fully_frozen || magic_changed {
             self.bump_hud_revision();
         }
     }

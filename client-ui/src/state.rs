@@ -6732,11 +6732,11 @@ impl UiState {
             }
             WidgetId::KeyBindReset(index) => {
                 let Some(id) = self.keybind_id_at(index) else {
-                    return Vec::new();
+                    return Some(Vec::new());
                 };
                 let prior = self.settings.clone();
                 if !self.reset_keybind(&id) || self.settings == prior {
-                    return Vec::new();
+                    return Some(Vec::new());
                 }
                 self.push_settings_undo(prior);
                 vec![UiAction::SettingsChanged]
@@ -6745,7 +6745,7 @@ impl UiState {
                 let prior = self.settings.clone();
                 self.reset_all_keybinds();
                 if self.settings == prior {
-                    return Vec::new();
+                    return Some(Vec::new());
                 }
                 self.push_settings_undo(prior);
                 vec![UiAction::SettingsChanged]

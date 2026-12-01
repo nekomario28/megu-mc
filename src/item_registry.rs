@@ -1395,7 +1395,9 @@ mod pinned_item_component_facts_tests {
                     r#"{{"attribute":"minecraft:generic.armor","#,
                     r#""id":"minecraft:armor.helmet","amount":2.0,"#,
                     r#""operation":"{operation}","slot":"{slot}"}}"#
-                )
+                ),
+                operation = operation,
+                slot = slot,
             )
         };
 
@@ -1445,7 +1447,8 @@ mod pinned_item_component_facts_tests {
                 r#"{header},"tools":{{"minecraft:test_item":{{"default_mining_speed":1.0,"#,
                 r#""damage_per_block":1,"rules":[{{"blocks":[],"speed":null,"#,
                 r#""correct_for_drops":null}}]}}}}}}"#
-            )
+            ),
+            header = header,
         );
         assert!(parse_item_facts(empty_rule.as_bytes()).is_err());
         let bad_chance = format!(
@@ -1454,7 +1457,8 @@ mod pinned_item_component_facts_tests {
                 r#"{{"effect_id":"minecraft:poison","duration_ticks":100,"#,
                 r#""amplifier":0,"probability":1.5,"ambient":false,"#,
                 r#""show_particles":true,"show_icon":true}}]}}}}"#
-            )
+            ),
+            header = header,
         );
         assert!(parse_item_facts(bad_chance.as_bytes()).is_err());
 
@@ -1489,7 +1493,10 @@ mod sound_facts_and_equipment_slot_tests {
                 r#""extractor":"{}","sound_events":{events},"#,
                 r#""game_event_frequencies":{frequencies}}}"#
             ),
-            ITEM_FACTS_JAR_SHA1, ITEM_FACTS_EXTRACTOR
+            ITEM_FACTS_JAR_SHA1,
+            ITEM_FACTS_EXTRACTOR,
+            events = events,
+            frequencies = frequencies,
         )
     }
 
@@ -1683,7 +1690,7 @@ mod sound_facts_and_equipment_slot_tests {
             r#"{"minecraft:test_item":"mainhand"}"#,
             r#"{"minecraft:missing_item":"head"}"#,
         ] {
-            let body = format!(r#"{{{header},"equipment_slots":{section}}}}"#);
+            let body = format!(r#"{{{header},"equipment_slots":{section}}}"#);
             assert!(
                 parse_item_facts(body.as_bytes()).is_err(),
                 "{section} must not parse"

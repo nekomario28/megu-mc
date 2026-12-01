@@ -633,7 +633,7 @@ enum Cf {
         trunk: Bsp,
     },
     Tree(Box<crate::tree::TreeExtra>),
-    Unknown(#[expect(dead_code)] String),
+    Unknown(String),
 }
 
 pub(crate) struct MultifaceCfg {

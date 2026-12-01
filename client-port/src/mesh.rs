@@ -3288,7 +3288,7 @@ mod tests {
 
     /// One ring cell of the padded fixture: the occupancy byte it stores and
     /// the light it carries.
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     struct RingCell {
         /// Occluder for this face (`opp_bit` when true).
         occ: bool,

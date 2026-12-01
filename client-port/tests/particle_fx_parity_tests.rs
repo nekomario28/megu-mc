@@ -44,7 +44,7 @@ fn particle_20hz_lands_on_floor_and_applies_ground_friction() {
 
 #[test]
 fn particle_world_light_packs_sampled_layers_and_fullbright_overrides() {
-    let mut step =
+    let step =
         VanillaParticleStep::new([10.5, 64.25, 20.5], [0.0, 0.0, 0.0], 0.0, 1.0, 20, false);
     let mut sampled = Vec::new();
     let light = step.world_light_at(&mut |x, y, z| {
@@ -58,7 +58,7 @@ fn particle_world_light_packs_sampled_layers_and_fullbright_overrides() {
     assert_eq!(light, pack_vanilla_particle_light(3, 9));
     assert_eq!(light, 0x900030);
 
-    let mut emissive =
+    let emissive =
         VanillaParticleStep::new([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 0.0, 1.0, 20, true);
     let mut calls = 0usize;
     let light = emissive.world_light_at(&mut |_, _, _| {

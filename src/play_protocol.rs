@@ -6791,7 +6791,7 @@ fn play_world_sound(
 /// [`write_sound_event_holder`] is the one place that offset is applied; every
 /// sound sender goes through it, so no call site can add the offset twice.
 fn sound_id(name: &str) -> Option<i32> {
-    crate::item_registry::sound_event_id_by_name(name).map(|id| id as i32)
+    sound_event_id_by_name(name).map(|id| id as i32)
 }
 
 /// Write the `Holder<SoundEvent>` prefix every sound packet starts with.
@@ -9831,6 +9831,7 @@ fn structure_size_byte(b: u8) -> i32 {
 
 /// Jigsaw-block edit metadata an OP+creative client committed, keyed by the
 /// edited block position like the command-block lane's records.
+#[derive(Clone)]
 struct JigsawBlockUpdate {
     name: String,
     target: String,
@@ -9848,6 +9849,7 @@ fn jigsaw_block_updates() -> &'static Mutex<HashMap<DimBlockPos, JigsawBlockUpda
 }
 
 /// Structure-block edit metadata an OP+creative client committed.
+#[derive(Clone)]
 struct StructureBlockUpdate {
     action: i64,
     mode: i64,
@@ -16848,7 +16850,7 @@ fn place_live_recipe(me: &Arc<Client>, place: &PlaceRecipe) {
                 if st.1 == 0 {
                     try_inv.remove(&islot);
                 }
-                let cur = try_grid.entry(slot).or_insert((item, 0, comps));
+                let cur = try_grid.entry(*slot).or_insert((item, 0, comps));
                 cur.1 += 1;
             }
             if !fits {
@@ -18557,11 +18559,13 @@ pub(crate) fn decode_serverbound_interact(b: &[u8]) -> Option<ServerboundInterac
         1 => (None, None),
         2 => {
             let (hit, tail) = sl.split_first_chunk::<12>()?;
-            let [x, y, z] = hit.as_chunks::<4>().0;
+            let x = [hit[0], hit[1], hit[2], hit[3]];
+            let y = [hit[4], hit[5], hit[6], hit[7]];
+            let z = [hit[8], hit[9], hit[10], hit[11]];
             let at = [
-                f32::from_be_bytes(*x),
-                f32::from_be_bytes(*y),
-                f32::from_be_bytes(*z),
+                f32::from_be_bytes(x),
+                f32::from_be_bytes(y),
+                f32::from_be_bytes(z),
             ];
             sl = tail;
             (Some(interaction_hand(&mut sl)?), Some(at))
@@ -21027,7 +21031,10 @@ mod decoration_placement_tests {
 
         // `ColorParticleOption` = one ARGB int; `#RRGGBB` is opaque.
         let effect = particle_options_wire("entity_effect", &["#123456"]).expect("effect payload");
-        assert_eq!(i32::from_be_bytes(effect[..4].try_into().unwrap()), 0xff12_3456);
+        assert_eq!(
+            i32::from_be_bytes(effect[..4].try_into().unwrap()),
+            0xff12_3456u32 as i32
+        );
 
         // `SculkChargeParticleOptions` = the roll float; `ShriekParticleOption` =
         // the delay VarInt.
@@ -27824,7 +27831,7 @@ mod p5c_live_tests {
         }
     }
 
-    impl Drop for SignPlaceScratch {
+    impl std::ops::Drop for SignPlaceScratch {
         fn drop(&mut self) {
             for &(pos, state) in self.cells.iter().rev() {
                 set_block_dim(self.dim, pos.0, pos.1, pos.2, state);
@@ -36001,7 +36008,7 @@ mod vp2_item_use_entity_component_tests {
     /// The client plus its socket peer, which must stay alive for the packets
     /// the use path writes.
     fn fixture(eid: i32) -> (Arc<Client>, TcpStream) {
-        let (mut client, peer) = crate::effect_tests::client_pair_with_eid(eid);
+        let (client, peer) = crate::effect_tests::client_pair_with_eid(eid);
         *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (
             CELL.0 as f64 + 0.5,
             CELL.1 as f64,
@@ -36393,7 +36400,7 @@ mod gamemaster_editor_packet_tests {
         }
     }
 
-    impl Drop for EditorWorld {
+    impl std::ops::Drop for EditorWorld {
         fn drop(&mut self) {
             *clients().lock().unwrap_or_else(|e| e.into_inner()) =
                 std::mem::take(&mut self.clients);

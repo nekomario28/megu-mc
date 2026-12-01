@@ -6108,7 +6108,7 @@ fn encode_potion_contents_payload(
     }
     write_varint(&mut out, custom_effects.len() as i64);
     for effect in custom_effects {
-        write_potion_effect(out, effect);
+        write_potion_effect(&mut out, effect);
     }
     out
 }
@@ -14784,7 +14784,7 @@ fn armor_removal_blocked(slot: i16, stack: Option<&Stack>, creative: bool) -> bo
 // skulls/heads and `elytra` resolve by the same predicate the game uses instead
 // of by a name list that drift can miss.
 fn armor_slot_for(it: i64) -> i16 {
-    let slot = item_to_name(it).and_then(crate::item_registry::item_equipment_slot);
+    let slot = item_to_name(it).and_then(item_equipment_slot);
     match slot {
         Some("head") => 5,
         Some("chest") => 6,
@@ -25281,7 +25281,7 @@ fn try_spawn_egg_use(
     let Some(etype) = spawn_egg_entity_type(stack.0) else {
         return false;
     };
-    let [dx, dy, dz] = FACE_OFF[face.min(5)];
+    let (dx, dy, dz) = FACE_OFF[face.min(5)];
     let clicked_state = block_at_dim(dim, clicked.0, clicked.1, clicked.2);
     let cell = if reg.is_collision_empty(clicked_state) {
         clicked
@@ -31925,7 +31925,7 @@ mod repair_item_tests {
         }
     }
 
-    impl Drop for CurseTag {
+    impl std::ops::Drop for CurseTag {
         fn drop(&mut self) {
             let mut registry = datapack_registry().lock().unwrap_or_else(|e| e.into_inner());
             let map = registry.tags.entry("enchantment".to_owned()).or_default();
@@ -33648,7 +33648,7 @@ mod vp5b_component_wire_tests {
             vec![(COMP_POTION_CONTENTS, water_bottle_contents())],
         );
         assert_eq!(
-            comp_get(&water.2, COMP_POTION_CONTENTS).map(|payload| payload.as_slice()),
+            comp_get(&water.2, COMP_POTION_CONTENTS),
             Some(&[1u8, 0, 0, 0][..])
         );
         let inv = HashMap::from([(9i16, stone.clone()), (10i16, water.clone())]);
@@ -33803,7 +33803,7 @@ mod psa_c2_jigsaw_structure_block_tests {
             ))
         }
     }
-    impl Drop for LiveEntities {
+    impl std::ops::Drop for LiveEntities {
         fn drop(&mut self) {
             *live_block_entities().lock().unwrap_or_else(|e| e.into_inner()) =
                 std::mem::take(&mut self.0);
@@ -33834,7 +33834,7 @@ mod psa_c2_jigsaw_structure_block_tests {
             }
         }
     }
-    impl Drop for Cell {
+    impl std::ops::Drop for Cell {
         fn drop(&mut self) {
             let (x, y, z) = self.pos;
             let key = (self.dim, x >> 4, z >> 4);

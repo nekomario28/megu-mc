@@ -672,22 +672,6 @@ impl RuntimeEntityAppearanceAtlas {
         }
     }
 
-    /// `LayerDefinitions.<clinit>` (`fyh` offsets 13-34): the outer armor model
-    /// carries `CubeDeformation(1.0f)` and the leggings model
-    /// `CubeDeformation(0.5f)`, in model pixels of `1/16` block. The leggings
-    /// dilation is the *smaller* of the two (`gol.b(bsy)` makes `LEGS` the inner
-    /// model), which is what the pre-fix 0.06/0.08 pair had inverted.
-    #[test]
-    fn armor_layer_inflation_matches_the_vanilla_cube_deformation() {
-        assert_eq!(armor_inflation(1), 1.0 / 16.0);
-        assert_eq!(armor_inflation(2), 0.5 / 16.0);
-        assert_eq!(armor_inflation(1), ARMOR_INFLATE_OUTER);
-        assert_eq!(armor_inflation(2), ARMOR_INFLATE_INNER);
-        assert!(armor_inflation(2) < armor_inflation(1));
-        assert_eq!(armor_inflation(1), 0.0625);
-        assert_eq!(armor_inflation(2), 0.03125);
-    }
-
     /// `TropicalFishRenderer` (`gna`) + `TropicalFishPatternLayer` (`gpf`).
     ///
     /// `cge.a(pattern, body_dye, pattern_dye)` packs the variant as
@@ -2319,5 +2303,21 @@ mod tests {
             resolve_armor_trim_sprite_id("raiser", "netherite_darker", true),
             "minecraft:trims/models/armor/raiser_leggings_netherite_darker"
         );
+    }
+
+    /// `LayerDefinitions.<clinit>` (`fyh` offsets 13-34): the outer armor model
+    /// carries `CubeDeformation(1.0f)` and the leggings model
+    /// `CubeDeformation(0.5f)`, in model pixels of `1/16` block. The leggings
+    /// dilation is the *smaller* of the two (`gol.b(bsy)` makes `LEGS` the inner
+    /// model), which is what the pre-fix 0.06/0.08 pair had inverted.
+    #[test]
+    fn armor_layer_inflation_matches_the_vanilla_cube_deformation() {
+        assert_eq!(armor_inflation(1), 1.0 / 16.0);
+        assert_eq!(armor_inflation(2), 0.5 / 16.0);
+        assert_eq!(armor_inflation(1), ARMOR_INFLATE_OUTER);
+        assert_eq!(armor_inflation(2), ARMOR_INFLATE_INNER);
+        assert!(armor_inflation(2) < armor_inflation(1));
+        assert_eq!(armor_inflation(1), 0.0625);
+        assert_eq!(armor_inflation(2), 0.03125);
     }
 }

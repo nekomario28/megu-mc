@@ -1608,10 +1608,10 @@ pub fn admit_dynamic_menu_click(
     {
         return None;
     }
+    let (button, mode) = action.click_wire();
     if !gate.try_submit(action) {
         return None;
     }
-    let (button, mode) = action.click_wire();
     Some(DynamicMenuClick {
         window_id: open.window_id,
         slot,
@@ -2380,7 +2380,7 @@ mod tests {
 
         // A slot click: resolve the runtime slot, admit it through the shared
         // fair-play gate, then apply the vanilla `(button, mode)` pair.
-        screen.set_slot(2, UiItemStack::new(7, 4));
+        screen.set_slot(2, crate::container_screen::UiItemStack::new(7, 4));
         let panel = screen.panel_rect(320.0, 240.0);
         let output = screen.slot_rect(2, panel).expect("slot 2");
         let slot = screen

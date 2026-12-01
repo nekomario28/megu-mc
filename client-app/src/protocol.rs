@@ -9754,17 +9754,18 @@ mod tests {
 
     #[test]
     fn play_custom_payload_decodes_the_brand_and_bounds_other_channels() {
-        let brand = decode_play_custom_payload(&play_custom_payload_body(
+        let brand_body = play_custom_payload_body(
             "minecraft:brand",
             b"\x07vanilla",
-        ))
-        .expect("brand payload");
+        );
+        let brand = decode_play_custom_payload(&brand_body)
+            .expect("brand payload");
         assert_eq!(brand.channel, "minecraft:brand");
         assert_eq!(brand.brand.as_deref(), Some("vanilla"));
 
-        let modded =
-            decode_play_custom_payload(&play_custom_payload_body("mymod:sync", &[1, 2, 3]))
-                .expect("generic channel");
+        let modded_body = play_custom_payload_body("mymod:sync", &[1, 2, 3]);
+        let modded = decode_play_custom_payload(&modded_body)
+            .expect("generic channel");
         assert_eq!(modded.payload, &[1, 2, 3]);
         assert_eq!(modded.brand, None);
 

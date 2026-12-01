@@ -1240,7 +1240,7 @@ mod tests {
     /// armed config would make another test's `commit()` try to boot.
     struct LazyStateReset;
 
-    impl Drop for LazyStateReset {
+    impl std::ops::Drop for LazyStateReset {
         fn drop(&mut self) {
             *lk(&LAZY) = LazyJvmState::Unconfigured;
         }

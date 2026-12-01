@@ -25832,7 +25832,7 @@ mod mod_menu_open_wire_tests {
         );
 
         let mut at = 7;
-        let mut u16_at = |at: &mut usize| {
+        let u16_at = |at: &mut usize| {
             let value = u16::from_le_bytes([frame[*at], frame[*at + 1]]);
             *at += 2;
             value
@@ -35703,7 +35703,7 @@ mod loot_source_break_tests {
         }
     }
 
-    impl Drop for LootCell {
+    impl std::ops::Drop for LootCell {
         fn drop(&mut self) {
             let (dim, x, y, z) = self.key;
             set_block_dim(dim, x, y, z, self.previous);
@@ -36238,7 +36238,7 @@ mod main_rs_ops_tests {
             .clear();
 
         let place = |eid: i32, game_mode: u8| -> Arc<Client> {
-            let (mut client, _sock) = crate::effect_tests::client_pair_with_eid(eid);
+            let (client, _sock) = crate::effect_tests::client_pair_with_eid(eid);
             *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = game_mode;
             *client.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Overworld;
             *client.pos.lock().unwrap_or_else(|e| e.into_inner()) =

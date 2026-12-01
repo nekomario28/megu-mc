@@ -631,24 +631,25 @@ pub fn build_item_icon_atlas_with_colors(
         }
         // `Some` once the id has a model-backed icon; the sprite fallback only
         // runs when the chain produced nothing.
-        let iso_cell: Option<Vec<u8>>;
+        let iso_cell: Option<Vec<u8>> = match chain.elements.as_deref() {
+            Some(elements) if icon_is_full_cube(elements) => {
+                isometric_icon(id, &chain, elements, &sprites, colors, &components)
+            }
+            _ => None,
+        };
         let mut layers: Vec<megu_ui::draw::ItemIconLayer<'_>> = Vec::new();
         let mut source = IconSource::None;
-        match chain.elements.as_deref() {
-            Some(elements) if icon_is_full_cube(elements) => {
-                iso_cell = isometric_icon(id, &chain, elements, &sprites, colors, &components);
-                if let Some(cell) = iso_cell.as_deref() {
-                    layers.push(megu_ui::draw::ItemIconLayer::new(
-                        megu_ui::draw::ITEM_ICON_CELL,
-                        megu_ui::draw::ITEM_ICON_CELL,
-                        cell,
-                    ));
-                    source = IconSource::Isometric;
-                } else {
-                    report.missing_sprites += 1;
-                }
+        if chain.elements.as_deref().is_some_and(icon_is_full_cube) {
+            if let Some(cell) = iso_cell.as_deref() {
+                layers.push(megu_ui::draw::ItemIconLayer::new(
+                    megu_ui::draw::ITEM_ICON_CELL,
+                    megu_ui::draw::ITEM_ICON_CELL,
+                    cell,
+                ));
+                source = IconSource::Isometric;
+            } else {
+                report.missing_sprites += 1;
             }
-            _ => iso_cell = None,
         }
         if source == IconSource::None && chain.elements.is_none() {
             for index in 0..MAX_ICON_LAYERS {

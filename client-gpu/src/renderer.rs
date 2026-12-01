@@ -2536,7 +2536,7 @@ pub fn nameplate_quads(plates: &[EntityNameplate], camera: &Camera) -> Vec<Namep
     let up = camera.up_vector();
     let mut out: Vec<NameplateQuad> = Vec::new();
     let mut list = megu_ui::draw::UiDrawList::default();
-    let mut mesh = megu_ui::draw::UiMesh::default();
+    let mut mesh: megu_ui::draw::UiMesh;
     for plate in plates.iter().take(MAX_ENTITY_NAMEPLATES) {
         if !plate
             .anchor
@@ -9588,7 +9588,7 @@ mod translucent_ber_lane_tests {
         let opaque = quad(12);
         assert!(ber_material_slot(Some(&materials), &opaque).is_some());
         let translucent = quad(with_quad_alpha(12, VANILLA_BEACON_GLOW_ALPHA));
-        assert_ne!(translucent, 12, "the alpha lane has to be set");
+        assert_ne!(translucent.tint_index, 12, "the alpha lane has to be set");
         let resolved = ber_material_slot(Some(&materials), &translucent)
             .expect("the alpha lane is orthogonal to material identity");
         assert_eq!(resolved.material, 12);
@@ -24230,6 +24230,7 @@ impl GpuRenderer {
         // inside it). The draw itself lands right after the sky dome so
         // it composites onto the same depth-1.0 sky pixels.
         let stellar_draw = self.prepare_stellar_sky_frame(target);
+        self.prepare_entity_nameplates(&target.view_proj);
         let depth_view = self.depth_view.as_ref().expect("depth ensured");
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("composed-world"),
@@ -24514,7 +24515,7 @@ impl GpuRenderer {
         self.entity_fx_pass.encode(pass);
         // Vanilla `EntityRenderer.renderNameTag` runs inside the entity phase,
         // after the model and its layers.
-        self.record_entity_nameplates(pass, &target.view_proj);
+        self.record_entity_nameplates(pass);
 
         if !self.title_panorama_active && !self.block_break_targets.is_empty() {
             self.crack_overlay_pass
@@ -24600,13 +24601,14 @@ impl GpuRenderer {
             .filter(|p| !p.needs_shadow || self.active_shadow_gpu().is_some())
     }
 
-    /// Draw the staged nameplate triangles (vanilla's entity-phase name tags).
-    ///
-    /// The lane is lazily created on its first frame and then reused; the
-    /// vertex buffer is rebuilt per frame because a plate's geometry depends on
-    /// the camera basis and the interpolated anchor.
-    fn record_entity_nameplates(&mut self, pass: &mut wgpu::RenderPass<'_>, view_proj: &Mat4) {
+    /// Prepare the nameplate GPU pipeline, uniform, and vertex buffer before
+    /// the composed-world render pass opens (`&mut self` is unavailable inside
+    /// the pass).
+    fn prepare_entity_nameplates(&mut self, view_proj: &Mat4) {
         if self.entity_nameplates.is_empty() {
+            if let Some(gpu) = self.nameplate_gpu.as_mut() {
+                gpu.vertex_count = 0;
+            }
             return;
         }
         let mut gpu = match self.nameplate_gpu.take() {
@@ -24630,20 +24632,28 @@ impl GpuRenderer {
                 view_proj: *view_proj,
             }),
         );
-        let vertices = typed_vertex_buffer(
+        gpu.vertices = typed_vertex_buffer(
             &self.ctx.device,
             &self.ctx.queue,
             "entity-nameplates",
             &self.entity_nameplates,
         );
-        let count = self.entity_nameplates.len() as u32;
+        gpu.vertex_count = self.entity_nameplates.len() as u32;
+        self.nameplate_gpu = Some(gpu);
+    }
+
+    /// Draw the staged nameplate triangles (vanilla's entity-phase name tags).
+    fn record_entity_nameplates(&self, pass: &mut wgpu::RenderPass<'_>) {
+        let Some(gpu) = self.nameplate_gpu.as_ref() else {
+            return;
+        };
+        if gpu.vertex_count == 0 {
+            return;
+        }
         pass.set_pipeline(&gpu.pipeline);
         pass.set_bind_group(0, &gpu.bind_group, &[]);
-        pass.set_vertex_buffer(0, vertices.slice(..));
-        pass.draw(0..count, 0..1);
-        gpu.vertices = vertices;
-        gpu.vertex_count = count;
-        self.nameplate_gpu = Some(gpu);
+        pass.set_vertex_buffer(0, gpu.vertices.slice(..));
+        pass.draw(0..gpu.vertex_count, 0..1);
     }
 
     fn subworld_lit_pipeline(&self, alpha: bool) -> &wgpu::RenderPipeline {
@@ -27186,9 +27196,14 @@ mod color_space_boundary_tests {
     // ------------------------------------------------------------------
 
     use super::{
-        env_tone_wetness, first_person_map_quads, item_frame_map_quads, map_pose_matrix,
-        post_frame_plan_for, MapPoseOp, Mat4, PostFramePlan, MAP_SURFACE_VERTS, MAP_SURFACE_Z,
+        composite_atmo_lane, env_tone_wetness, first_person_map_quads, gameplay_overlay_for_style,
+        item_frame_map_quads, map_pose_matrix, post_frame_plan_for, rasterize_outline_triangle,
+        request_gpu_device, skip_without_gpu, EntityOutlineTriangle, GameplayScreenOverlay,
+        GpuRenderer, MapPoseOp, Mat4, PostFramePlan, MAP_SURFACE_VERTS, MAP_SURFACE_Z,
+        OFFSCREEN_FORMAT,
     };
+    use megu_client_mesh::RenderBackendPreference;
+    use megu_kernel::VanillaFogShape;
     use crate::atmosphere::VolumetricLightConfig;
     use crate::hdr_tonemap::HdrTonemapConfig;
     use crate::mat4_mul_vec4;

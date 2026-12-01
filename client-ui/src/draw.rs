@@ -4775,7 +4775,7 @@ mod tests {
             plain_advance + 1,
             "vanilla ezl.a(boolean): advance + boldOffset, never narrower"
         );
-        assert_eq!(text_width("§lMMMM", 1), 4 * (plain_advance + 1));
+        assert_eq!(text_width("§lMMMM", 1), (4 * (plain_advance + 1)) as u32);
         assert_eq!(
             text_width("§lMMMM", 1) - text_width("MMMM", 1),
             4,

@@ -1774,7 +1774,7 @@ impl CustomMediaRegistry {
             a.variant_id
                 .cmp(&b.variant_id)
                 .then_with(|| a.declared_blocks.is_none().cmp(&b.declared_blocks.is_none()))
-                .then_with(|| a.source_path.cmp(b.source_path))
+                .then_with(|| a.source_path.cmp(&b.source_path))
         });
         for candidate in candidates {
             match self.register_shipped_painting(&candidate) {

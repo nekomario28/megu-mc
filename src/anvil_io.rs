@@ -13062,7 +13062,7 @@ mod anvil_poi_region_tests {
         }
     }
 
-    impl Drop for PoiStoreFixture {
+    impl std::ops::Drop for PoiStoreFixture {
         fn drop(&mut self) {
             *village_lock(live_pois()) = std::mem::take(&mut self.registries);
             *anvil_lock(anvil_poi_chunks()) = std::mem::take(&mut self.chunks);

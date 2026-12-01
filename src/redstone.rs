@@ -4883,6 +4883,9 @@ mod redstone_tests {
         crate::test_support::require_vanilla_data();
         let reg = crate::block_registry::breg().unwrap();
         let mut world = MemoryWorld::new(reg);
+        let prop = |world: &MemoryWorld, pos: RsPos, key: &str| {
+            reg.get_prop(world.state_at(pos), key)
+        };
         let sensor = RsPos(30, 0, 0);
         let dust = RsPos(30, 0, 1);
         world.states.insert(sensor, registered(reg, "sculk_sensor", &[]));

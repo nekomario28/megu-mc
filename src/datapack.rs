@@ -2480,9 +2480,10 @@ impl PackResourceRules {
                 return Self::default();
             }
         };
+        let overlays = meta.overlay_dirs(pack_format);
         Self {
             filter: meta.filter,
-            overlays: meta.overlay_dirs(pack_format),
+            overlays,
         }
     }
 

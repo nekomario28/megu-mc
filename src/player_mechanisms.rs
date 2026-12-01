@@ -1803,7 +1803,7 @@ const BARE_HAND_MINING_SPEED: f32 = 1.0;
 
 /// Does one `minecraft:tool` rule selector select `block_state`? `#ns:tag` is a block tag
 /// the loaded registry resolves; anything else is an explicit block name.
-fn tool_rule_matches(selector: &str, block_state: u32, reg: &crate::block_registry::BReg) -> bool {
+fn item_tool_rule_matches(selector: &str, block_state: u32, reg: &crate::block_registry::BReg) -> bool {
     match selector.strip_prefix('#') {
         Some(tag) => reg.in_tag(block_state, tag),
         None => reg.name_of(block_state) == selector,
@@ -1824,7 +1824,7 @@ fn tool_speed_for_block(item: &str, block_state: u32) -> Option<f32> {
         if rule
             .blocks
             .iter()
-            .any(|selector| tool_rule_matches(selector, block_state, reg))
+            .any(|selector| item_tool_rule_matches(selector, block_state, reg))
         {
             return Some(speed);
         }
@@ -1852,7 +1852,7 @@ fn tool_correct_for_drops(item: &str, block_state: u32) -> Option<bool> {
         if rule
             .blocks
             .iter()
-            .any(|selector| tool_rule_matches(selector, block_state, reg))
+            .any(|selector| item_tool_rule_matches(selector, block_state, reg))
         {
             return Some(correct);
         }

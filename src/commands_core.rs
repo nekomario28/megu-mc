@@ -5945,7 +5945,10 @@ fn advertised_builder(spec: &AdvertisedNode) -> PlayCommandBuilder {
 /// node of `next` below its deepest step — `next` is passed as a slice of
 /// already-built nodes so a level's subtrees are shared (the node handles are
 /// `Arc`s; `brigadier_wire::index_nodes` indexes each one once).
-fn chain_node(steps: &[(&'static str, bool)], next: &[CommandNode<()>]) -> CommandNode<()> {
+fn chain_node(
+    steps: &[(&'static str, bool)],
+    next: &[brigadier::CommandNode<()>],
+) -> brigadier::CommandNode<()> {
     let (name, is_argument) = steps[0];
     let mut builder = if is_argument {
         PlayCommandBuilder::argument(name, Box::new(brigadier::StringArgumentType::word()))
@@ -6160,7 +6163,7 @@ const EXECUTE_STORE_PATHS: &[&[(&str, bool)]] = &[
 ];
 
 /// One `/execute` pipeline level's clause nodes, sharing the level below.
-fn execute_level_nodes(remaining: usize) -> Vec<CommandNode<()>> {
+fn execute_level_nodes(remaining: usize) -> Vec<brigadier::CommandNode<()>> {
     let next = if remaining == 0 {
         Vec::new()
     } else {

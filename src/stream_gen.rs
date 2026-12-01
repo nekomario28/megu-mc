@@ -306,7 +306,7 @@ impl<J: StreamJob> Queue<J> {
         st.ticket_order.push_back((seq, key));
         st.pending.push_back(inner.clone());
         drop(st);
-        self.work_cv.notify_one();
+        self.shared.work_cv.notify_one();
         STREAMGEN_REQUESTED.fetch_add(1, Ordering::Relaxed);
         Some(Ticket(inner))
     }

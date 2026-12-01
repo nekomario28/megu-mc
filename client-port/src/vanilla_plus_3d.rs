@@ -415,8 +415,12 @@ pub const fn with_quad_alpha(tint_index: i32, alpha: u8) -> i32 {
     if alpha >= 255 {
         return cleared as i32;
     }
-    let lane = ((alpha as u32 * QUAD_ALPHA_LANE_MAX as u32 + 127) / 255)
-        .min(QUAD_ALPHA_LANE_MAX as u32);
+    let raw = (alpha as u32 * QUAD_ALPHA_LANE_MAX as u32 + 127) / 255;
+    let lane = if raw < QUAD_ALPHA_LANE_MAX as u32 {
+        raw
+    } else {
+        QUAD_ALPHA_LANE_MAX as u32
+    };
     (cleared | (lane << QUAD_ALPHA_SHIFT)) as i32
 }
 
@@ -505,7 +509,6 @@ mod quad_alpha_lane_tests {
                 "alpha {alpha} decoded to {byte} below {previous}"
             );
             previous = byte;
-            assert!(byte <= 255);
         }
         assert_eq!(quad_alpha_byte(with_quad_alpha(-1, 0)), 0);
         assert_eq!(quad_alpha_byte(with_quad_alpha(-1, 255)), 255);

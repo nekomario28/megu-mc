@@ -70,6 +70,10 @@ impl PalettedSection {
         self.inner.uniform_state()
     }
 
+    pub fn any_palette_entry(&self, pred: impl FnMut(u32) -> bool) -> bool {
+        self.inner.any_palette_entry(pred)
+    }
+
     pub fn palette_bits(&self) -> u8 {
         self.inner.palette_bits()
     }

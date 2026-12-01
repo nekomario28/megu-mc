@@ -803,6 +803,7 @@ dependencies = [
  "megu-core",
  "megu-kernel",
  "megu-proto",
+ "mod-adapter-core",
  "pollster",
  "ureq",
  "wgpu",
@@ -865,6 +866,18 @@ dependencies = [
  "adler2",
  "simd-adler32",
 ]
+
+[[package]]
+name = "mod-adapter-core"
+version = "0.1.0"
+dependencies = [
+ "megu-core",
+ "mod-offload",
+]
+
+[[package]]
+name = "mod-offload"
+version = "0.1.0"
 
 [[package]]
 name = "multiversion_no_op"

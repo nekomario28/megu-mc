@@ -5230,7 +5230,7 @@ fn tick_trial_chambers(
     };
     // Vaults: activation resync, then drop the ones whose block is gone.
     {
-        let mut vaults = live_trial_vaults()
+        let vaults = live_trial_vaults()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut stale: Vec<DimBlockPos> = Vec::new();

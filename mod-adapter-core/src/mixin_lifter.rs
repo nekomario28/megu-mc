@@ -4151,7 +4151,7 @@ mod tests {
         assert!(!spec.fully_declarative);
 
         // An `invokedynamic` (lambda) in the goal body is opaque too.
-        let mut a = ClassAssembler::new("com/example/LambdaMob");
+        let a = ClassAssembler::new("com/example/LambdaMob");
         let register = code(&[&[0xBA, 0, 0, 0, 0], &[0xB1]]);
         let bytes = a.finish(&[MethodSpec::new("registerGoals", "()V", 4, 1, register)]);
         let spec = extract_entity_ai_spec(&bytes).expect("class parses");

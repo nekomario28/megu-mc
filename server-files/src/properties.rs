@@ -2549,7 +2549,8 @@ mod tests {
         let bad =
             ServerProperties::parse("resource-pack-sha1=deadbeef\nresource-pack-id=not-a-uuid\n")
                 .unwrap();
-        let keys: Vec<&str> = bad.diagnostics().iter().map(|d| d.key.as_str()).collect();
+        let diags = bad.diagnostics();
+        let keys: Vec<&str> = diags.iter().map(|d| d.key.as_str()).collect();
         assert_eq!(keys, ["resource-pack-sha1", "resource-pack-id"]);
         assert!(is_uuid("0123abcd-0000-0000-0000-000000000000"));
         assert!(!is_uuid("0123abcd-0000-0000-0000-00000000000"));

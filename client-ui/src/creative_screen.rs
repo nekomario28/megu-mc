@@ -1900,7 +1900,7 @@ mod tests {
     /// fallback can never be mistaken for the vanilla screen.
     #[test]
     fn missing_jar_creative_sprites_fall_back_to_vector_chrome_observably() {
-        let mut state = CreativeInventoryState::default();
+        let state = CreativeInventoryState::default();
         let slot = state.catalog_slot_rect(0, 640, 360).expect("slot 0");
 
         let mut list = UiDrawList::new();

@@ -3,12 +3,12 @@
 use std::collections::HashMap;
 
 use megu_client::protocol::{NbtValue, encode_slot_stack};
+use megu_client::settings::{ClientSettings, VanillaAction};
 use megu_client_gpu::window::{
-    book_hotbar_slot, decode_merchant_result_slot, inventory_key_matches, should_send_sign_update,
+    BoundInputs, book_hotbar_slot, decode_merchant_result_slot, should_send_sign_update,
     sign_face_lines, title_panorama_is_visible,
 };
-use megu_ui::state::{KeyBindings, Screen};
-use winit::keyboard::KeyCode;
+use megu_ui::state::Screen;
 
 #[test]
 fn book_menu_slots_map_to_protocol_hotbar_indices() {
@@ -71,12 +71,14 @@ fn protocol_767_merchant_result_decodes_item_and_exact_count() {
 
 #[test]
 fn rebound_inventory_key_disables_the_old_e_key() {
-    let bindings = KeyBindings {
-        inventory: "KeyI".to_owned(),
-        ..KeyBindings::default()
-    };
-    assert!(!inventory_key_matches(KeyCode::KeyE, &bindings));
-    assert!(inventory_key_matches(KeyCode::KeyI, &bindings));
+    let mut settings = ClientSettings::default();
+    settings.keys.inventory = "KeyI".to_owned();
+    assert!(
+        !BoundInputs::resolve_interactive(&settings, "KeyE").has(VanillaAction::Inventory)
+    );
+    assert!(
+        BoundInputs::resolve_interactive(&settings, "KeyI").has(VanillaAction::Inventory)
+    );
 }
 
 #[test]

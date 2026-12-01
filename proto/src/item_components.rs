@@ -3587,7 +3587,8 @@ mod tests {
         // The pre-fix sentinel form wrote the compound tag where the presence
         // bool belongs, which is not a boolean byte.
         let mut legacy = payload.clone();
-        legacy[legacy.len() - 2] = 10;
+        let idx = legacy.len() - 2;
+        legacy[idx] = 10;
         assert!(VerifiedComponent::decode(&modded(raw.type_id, &legacy)).is_err());
     }
 

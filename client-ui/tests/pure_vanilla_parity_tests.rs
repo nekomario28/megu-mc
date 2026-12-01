@@ -680,7 +680,7 @@ fn pause_grid_uses_the_vanilla_quarter_vertical_alignment() {
         .rect;
     assert_eq!(options.y, 61 + 2 * 24);
     assert!(
-        !ui.hit_regions.iter().any(|r| r.y == 61 + 3 * 24),
+        !ui.hit_regions.iter().any(|r| r.rect.y == 61 + 3 * 24),
         "the feedback row must stay unclaimed until its targets exist"
     );
 }

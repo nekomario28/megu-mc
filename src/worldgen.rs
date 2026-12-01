@@ -5405,8 +5405,8 @@ impl Gen {
                                             {
                                                 if let Ok(rel) = p.strip_prefix(&dfr) {
                                                     if let Ok(b) = std::fs::read(&p) {
-                                                        let namespace =
-                                                            ns.file_name().to_string_lossy();
+                                                        let ns_name = ns.file_name();
+                                                        let namespace = ns_name.to_string_lossy();
                                                         let rel_inner = rel
                                                             .with_extension("")
                                                             .to_string_lossy()
@@ -5690,7 +5690,7 @@ impl Gen {
     }
 
     fn load_noise_settings(&mut self) -> Option<J> {
-        let preset = self.preset;
+        let _preset = self.preset;
         // `noise_settings_name` is the canonical `"namespace:path"` registry key;
         // the vanilla presets all live under `minecraft`.
         let settings_key = self.noise_settings_name.clone();

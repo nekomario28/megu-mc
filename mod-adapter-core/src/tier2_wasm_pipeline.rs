@@ -1761,7 +1761,7 @@ mod tests {
         let code = |parts: &[&[u8]]| -> Vec<u8> { parts.concat() };
 
         // A hook whose body is `athrow` (0xBF, outside the table).
-        let mut assembler = ClassAssembler::new("net/example/Gate");
+        let assembler = ClassAssembler::new("net/example/Gate");
         let bytes = assembler.finish(&[MethodSpec::static_method(
             "onTick",
             "(I)V",
@@ -1788,7 +1788,7 @@ mod tests {
 
         // A hook that allocates a primitive array: decoded, but the WASM
         // lowering cannot express it yet, so it is still not zero-JVM ready.
-        let mut assembler = ClassAssembler::new("net/example/Gate");
+        let assembler = ClassAssembler::new("net/example/Gate");
         let bytes = assembler.finish(&[MethodSpec::static_method(
             "onTick",
             "(I)V",
@@ -1812,7 +1812,7 @@ mod tests {
         }
 
         // A hook made only of opcodes the table publishes passes the gate.
-        let mut assembler = ClassAssembler::new("net/example/Gate");
+        let assembler = ClassAssembler::new("net/example/Gate");
         let bytes = assembler.finish(&[MethodSpec::static_method(
             "onTick",
             "(II)I",

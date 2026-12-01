@@ -16,7 +16,6 @@ use megu_client_mesh::vanilla_plus_3d::*;
 const GREEN: [u8; 3] = [60, 140, 55];
 const GOLD: [u8; 3] = [222, 186, 60];
 const ORANGE: [u8; 3] = [228, 132, 42];
-const RED: [u8; 3] = [198, 44, 44];
 const PINK: [u8; 3] = [230, 120, 170];
 
 fn sprite() -> [u8; BOTANICAL_SPRITE_BYTES] {
