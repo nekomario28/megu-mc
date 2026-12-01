@@ -126,6 +126,28 @@ enum Kick {
     Wave3a(Wave3aKind),
 }
 
+/// `StructureSpawnOverride.BoundingBoxType` (`ejy$a`): which of the structure's
+/// boxes the override's position predicate tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OverrideBoundingBox {
+    /// `("full")`: `StructureStart.getBoundingBox()`, the union of every piece.
+    Full,
+    /// `("piece")`: one of the start's own piece boxes.
+    Piece,
+}
+
+/// `StructureSpawnOverride` (`ejy`): the box type and the `WeightedList` that
+/// **replaces** the biome's spawn table for its category.
+///
+/// An empty `spawns` list is legal and means "this structure suppresses the
+/// category" — the mechanism `trial_chambers` (piece boxes) and `ancient_city`
+/// (full box) use to keep natural spawns out of their interiors.
+#[derive(Clone, Debug, PartialEq)]
+struct SpawnOverride {
+    bounding_box: OverrideBoundingBox,
+    spawns: Vec<SpawnerData>,
+}
+
 struct StructureDef {
     idx: usize,
     kick: Kick,
@@ -134,6 +156,9 @@ struct StructureDef {
     slot: usize,
     adjustment: BeardAdjustment,
     biomes: HashSet<String>,
+    /// `Structure.spawnOverrides()`: `MobCategory` serialized name →
+    /// `StructureSpawnOverride`. Empty for the 27 structures that declare none.
+    spawn_overrides: HashMap<String, SpawnOverride>,
 }
 
 struct SetMeta {
@@ -294,6 +319,14 @@ struct Defs {
     all_sets: Vec<usize>,
     /// Sets containing `minecraft:fortress`.
     fortress_sets: Vec<usize>,
+    /// Sets with at least one member carrying a `spawn_overrides` entry. Only these
+    /// can place a start that changes `getMobsAt`, so a chunk whose window admits
+    /// none of them needs no spawn-override index at all.
+    override_sets: Vec<usize>,
+    /// Every category key some loaded structure overrides. A category absent here
+    /// has no override anywhere, which is the cheap answer `getMobsAt` needs before
+    /// it touches a chunk index.
+    spawn_override_categories: HashSet<String>,
     /// Sets with at least one structure whose `terrain_adaptation` is not `none`.
     /// Only these can contribute a beardifier box, so a chunk whose neighbourhood
     /// admits none of them needs no beardifier at all.
@@ -310,6 +343,41 @@ struct Defs {
 
 fn step_index(name: &str) -> Option<usize> {
     STRUCTURE_STEPS.iter().position(|v| *v == name)
+}
+
+/// The set whose members are all `Kick::Mineshaft` — `minecraft:mineshafts`.
+///
+/// `mineshaft.rs` reads the same file for its own admission, so this is what makes the
+/// exclusion half of that set answerable at all (see `mineshaft_exclusion_admits`).
+fn mineshaft_set(d: &Defs) -> Option<usize> {
+    d.set_meta.iter().position(|meta| meta.all_mineshaft)
+}
+
+/// `StructurePlacement.isStructureChunk`'s exclusion term for the mineshafts set,
+/// pushed down into `mineshaft.rs` because `mineshaft` sits below `feature` in
+/// `evidence/foundation/module-layers/policy.json`.
+///
+/// The spread and frequency terms stay in `mineshaft.rs`, which owns them for its own
+/// two callers, so this answers the zone alone.
+fn mineshaft_exclusion_admits(g: &mut Gen, x: i32, z: i32) -> bool {
+    let Some(d) = defs() else {
+        return false;
+    };
+    let Some(set) = mineshaft_set(d) else {
+        return false;
+    };
+    let Some((_, count)) = d.sets[set].placement.base().exclusion.as_ref().copied() else {
+        return true;
+    };
+    let Some(other) = d.set_meta[set].exclusion_idx else {
+        // The loader drops a set whose zone names no loaded set, so this arm is the
+        // fail-closed reading of a load that should not have happened.
+        return false;
+    };
+    let seed = g.wseed();
+    !mineshaft::exclusion_forbids(count, x, z, |ox, oz| {
+        set_admits(d, g, other, seed, ox, oz, 1)
+    })
 }
 
 fn defs() -> Option<&'static Defs> {
@@ -453,6 +521,51 @@ fn parse_set(bytes: &[u8]) -> Result<SetDef, String> {
     Ok(SetDef { placement, entries })
 }
 
+/// `Structure.spawn_overrides` (`ejr$c`): `MobCategory` name → `StructureSpawnOverride`.
+///
+/// The list is `WeightedList<SpawnerData>` and each entry goes through the same
+/// `SpawnerData` parser the biome tables use (`p_spawner_data`), so a structure
+/// override and a biome table cannot drift apart. A key the codec cannot read fails
+/// the *structure*, exactly as `RegistryDataLoader` reports the resource it cannot
+/// deserialize; a structure that declares none is an empty map.
+fn parse_spawn_overrides(
+    structure: &crate::json::J,
+) -> Result<HashMap<String, SpawnOverride>, String> {
+    let Some(value) = structure.get("spawn_overrides") else {
+        return Ok(HashMap::new());
+    };
+    let crate::json::J::Obj(entries) = value else {
+        return Err("`spawn_overrides` is not an object".into());
+    };
+    let mut out = HashMap::new();
+    for (category, entry) in entries {
+        let bounding_box = match jstr(entry, "bounding_box").unwrap_or_default().as_str() {
+            "full" => OverrideBoundingBox::Full,
+            "piece" => OverrideBoundingBox::Piece,
+            other => {
+                return Err(format!(
+                    "`spawn_overrides.{category}.bounding_box` {other:?} is neither full nor piece"
+                ))
+            }
+        };
+        let spawns: Vec<SpawnerData> = entry
+            .get("spawns")
+            .and_then(|v| v.as_arr())
+            .ok_or_else(|| format!("`spawn_overrides.{category}.spawns` is not a list"))?
+            .iter()
+            .filter_map(p_spawner_data)
+            .collect();
+        out.insert(
+            category.clone(),
+            SpawnOverride {
+                bounding_box,
+                spawns,
+            },
+        );
+    }
+    Ok(out)
+}
+
 /// The loader proper, over already-enumerated `(id, bytes)` pairs so a test can hand
 /// it a pack with one broken entry in it.
 ///
@@ -495,6 +608,13 @@ fn load_defs_from_files(
             .get("biomes")
             .map(|v| biome_set(v, &mut HashSet::new()))
             .unwrap_or_default();
+        let spawn_overrides = match parse_spawn_overrides(&j) {
+            Ok(map) => map,
+            Err(why) => {
+                eprintln!("SPIPE skipping malformed structure {id}: {why}");
+                continue;
+            }
+        };
         let (kick, template) = match ty.as_str() {
             "minecraft:mineshaft" => (Kick::Mineshaft, None),
             "minecraft:igloo"
@@ -544,6 +664,7 @@ fn load_defs_from_files(
                 slot,
                 adjustment,
                 biomes,
+                spawn_overrides,
             },
         );
     }
@@ -659,6 +780,33 @@ fn load_defs_from_files(
                 .then_some(index)
         })
         .collect();
+    // A start can only change `getMobsAt` when its structure declares an override, so
+    // the position query scans the sets that can place one of those and short-circuits
+    // on the category being overridden at all. Both are read off the loaded data, never
+    // a structure list.
+    let override_sets: Vec<usize> = sets
+        .iter()
+        .enumerate()
+        .filter_map(|(index, set)| {
+            set.entries
+                .iter()
+                .any(|(id, _)| {
+                    structures
+                        .get(id)
+                        .is_some_and(|def| !def.spawn_overrides.is_empty())
+                })
+                .then_some(index)
+        })
+        .collect();
+    let spawn_override_categories: HashSet<String> = structures
+        .values()
+        .flat_map(|def| def.spawn_overrides.keys().cloned())
+        .collect();
+    // `mineshaft.rs` owns the spread/frequency half of its own admission (`/locate`
+    // and `Kick::Mineshaft` both call `mineshaft::admit`), but it cannot evaluate an
+    // `exclusion_zone`: that names another structure set. Hand it the query instead of
+    // letting it keep a panicking `assert!(exclusion_zone.is_none())`.
+    mineshaft::register_exclusion_admission(mineshaft_exclusion_admits);
     Some(Defs {
         sets,
         set_meta,
@@ -669,6 +817,8 @@ fn load_defs_from_files(
         by_step,
         all_sets,
         fortress_sets,
+        override_sets,
+        spawn_override_categories,
         adapting_sets,
         non_adapting_sets,
         monument_surrounding,
@@ -1694,8 +1844,10 @@ fn starts_for_sets(
         if pm.is_some_and(|p| !p.set_has_any_valid[i]) {
             continue;
         }
-        // The mineshaft set owns its own admission (`mineshaft::admit`), which is
-        // byte-for-byte the same placement/frequency/weighted/biome chain.
+        // The mineshaft set owns its own admission (`mineshaft::admit`): the same
+        // placement/frequency chain, plus the exclusion zone it asks this module for
+        // through `register_exclusion_admission`. Re-deriving the placement half here
+        // would evaluate the same draw twice.
         if !meta.all_mineshaft && !set_admits(d, g, i, seed, cx, cz, 0) {
             continue;
         }
@@ -2037,6 +2189,13 @@ pub(crate) fn reset_cache() {
         c.map.clear();
         c.ord.clear();
     });
+    SPAWN_OVERRIDES.with(|slot| {
+        let mut cache = slot.borrow_mut();
+        cache.seed = 0;
+        cache.preset = 0;
+        cache.map.clear();
+        cache.ord.clear();
+    });
     starts_rounds()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -2122,6 +2281,236 @@ pub(crate) fn structure_tag_contains_pos(
         }
     }
     false
+}
+
+// ------------------------------------------------------- structure spawn overrides
+
+// `ChunkGenerator.getMobsAt(Holder<Biome>, StructureManager, MobCategory, BlockPos)`
+// (`duz.a`, 415-439): the structures whose box holds the position decide, and a
+// matching `StructureSpawnOverride` **replaces** the biome table — an empty one
+// suppresses the category. Everything below is one owner for that decision: the
+// datapack parse (`parse_spawn_overrides`), the box test, and the two readers
+// (`natural_spawner::mobs_at` and, in `nether_spawn_rules.rs`, `spawners_at`).
+
+/// One start that can hold a position in a chunk, restricted to the structures that
+/// declare an override — the port's stand-in for the native chunk-keyed
+/// `StructureManager.getAllStructuresAt(pos)` index.
+#[derive(Clone, Debug)]
+struct SpawnOverrideEntry {
+    /// `StructureDef.idx`, i.e. registry enumeration order. Two structures that both
+    /// cover a position resolve to the lower index, which is the order
+    /// `getAllStructuresAt` builds its map in.
+    idx: usize,
+    /// `StructureStart.getBoundingBox()`: every piece's union.
+    bbox: BB,
+    /// The start's own piece boxes, in creation order. Only the `piece` bounding-box
+    /// type reads them.
+    pieces: Vec<BB>,
+}
+
+fn bb_contains(b: &BB, pos: (i32, i32, i32)) -> bool {
+    (b[0]..=b[3]).contains(&pos.0)
+        && (b[1]..=b[4]).contains(&pos.1)
+        && (b[2]..=b[5]).contains(&pos.2)
+}
+
+/// `StructurePiece`'s boxes for one start, in creation order.
+fn start_piece_boxes(start: &Start) -> Vec<BB> {
+    match &start.pieces {
+        StartPieces::Mineshaft(m) => m.pieces.iter().map(|piece| piece.bounds).collect(),
+        StartPieces::Template { pieces } => pieces.iter().map(|piece| piece.bb).collect(),
+        StartPieces::BuriedTreasure(piece) => vec![piece.bounds],
+        StartPieces::SwampHut(piece) => vec![piece.bounds],
+        StartPieces::DesertPyramid(piece) => vec![piece.bounds],
+        StartPieces::JungleTemple(piece) => vec![piece.bounds],
+        StartPieces::Fortress { pieces, .. } => pieces.iter().map(|piece| piece.bounds).collect(),
+        StartPieces::Monument { layout, .. } => {
+            layout.pieces.iter().map(|piece| piece.bounds).collect()
+        }
+        StartPieces::Stronghold(start) => {
+            start.pieces.iter().map(|piece| piece.bounds).collect()
+        }
+        StartPieces::EndCity { pieces } | StartPieces::Mansion { pieces } => {
+            pieces.iter().map(|piece| piece.bb).collect()
+        }
+        StartPieces::Jigsaw { pieces } => pieces.iter().map(|piece| piece.bb).collect(),
+    }
+}
+
+/// The index row for one start, or `None` when its structure declares no override.
+fn spawn_override_entry(d: &Defs, start: &Start) -> Option<SpawnOverrideEntry> {
+    let def = d.structures.get(&start.structure)?;
+    if def.spawn_overrides.is_empty() {
+        return None;
+    }
+    Some(SpawnOverrideEntry {
+        idx: def.idx,
+        bbox: start.bbox,
+        pieces: start_piece_boxes(start),
+    })
+}
+
+/// The `getMobsAt` answer over an already-collected index: the override of the
+/// lowest-registry-order structure whose box holds `pos`.
+///
+/// `Some(&[])` is a real answer — the structure suppresses the category — and is
+/// deliberately distinct from `None`, which means "no override, use the biome".
+fn spawn_override_from_index<'a>(
+    d: &'a Defs,
+    index: &[SpawnOverrideEntry],
+    pos: (i32, i32, i32),
+    category: &str,
+) -> Option<&'a [SpawnerData]> {
+    for entry in index {
+        let Some(id) = d.struct_ids.get(entry.idx) else {
+            continue;
+        };
+        let Some(def) = d.structures.get(id) else {
+            continue;
+        };
+        let Some(over) = def.spawn_overrides.get(category) else {
+            continue;
+        };
+        let inside = match over.bounding_box {
+            OverrideBoundingBox::Full => bb_contains(&entry.bbox, pos),
+            OverrideBoundingBox::Piece => entry.pieces.iter().any(|b| bb_contains(b, pos)),
+        };
+        if inside {
+            return Some(over.spawns.as_slice());
+        }
+    }
+    None
+}
+
+thread_local! {
+    /// Per-chunk spawn-override index. `getMobsAt` runs once per spawn candidate, and
+    /// the window scan that builds the index costs far more than the box tests it
+    /// answers, so it is built once per `(seed, preset, chunk)`. Pure in that key.
+    static SPAWN_OVERRIDES: std::cell::RefCell<SpawnOverrideCache> =
+        std::cell::RefCell::new(SpawnOverrideCache {
+            seed: 0,
+            preset: 0,
+            map: HashMap::new(),
+            ord: std::collections::VecDeque::new(),
+        });
+}
+
+struct SpawnOverrideCache {
+    seed: u64,
+    preset: u8,
+    map: HashMap<(i32, i32), std::sync::Arc<Vec<SpawnOverrideEntry>>>,
+    ord: std::collections::VecDeque<(i32, i32)>,
+}
+
+fn spawn_override_index_uncached(
+    d: &Defs,
+    g: &mut Gen,
+    cx: i32,
+    cz: i32,
+) -> Vec<SpawnOverrideEntry> {
+    let mut entries = Vec::new();
+    if d.override_sets.is_empty() {
+        return entries;
+    }
+    // Only the sets this preset can place: `starts_cached` is keyed by
+    // `(seed, preset, chunk)`, so asking it about a set another dimension owns would
+    // generate that dimension's starts and then store them under this one.
+    let sets: Vec<usize> = match preset_masks(d, g) {
+        Some(pm) => d
+            .override_sets
+            .iter()
+            .copied()
+            .filter(|set| pm.set_has_any_valid[*set])
+            .collect(),
+        None => d.override_sets.clone(),
+    };
+    if sets.is_empty() {
+        return entries;
+    }
+    for (ax, az) in window_admitted_chunks(d, g, &sets, cx, cz) {
+        for start in starts_cached(g, ax, az).iter() {
+            if let Some(entry) = spawn_override_entry(d, start) {
+                entries.push(entry);
+            }
+        }
+    }
+    // Registry order, so the box tests resolve a tie the way `getAllStructuresAt`
+    // builds its map; two chunks listing the same start stay harmless.
+    entries.sort_by_key(|entry| entry.idx);
+    entries
+}
+
+fn spawn_override_index(g: &mut Gen, cx: i32, cz: i32) -> std::sync::Arc<Vec<SpawnOverrideEntry>> {
+    let seed = g.wseed();
+    let preset = preset_tag(g.preset);
+    if let Some(hit) = SPAWN_OVERRIDES.with(|slot| {
+        let mut cache = slot.borrow_mut();
+        if cache.seed != seed || cache.preset != preset {
+            cache.seed = seed;
+            cache.preset = preset;
+            cache.map.clear();
+            cache.ord.clear();
+        }
+        cache.map.get(&(cx, cz)).cloned()
+    }) {
+        return hit;
+    }
+    let Some(d) = defs() else {
+        return std::sync::Arc::new(Vec::new());
+    };
+    let built = std::sync::Arc::new(spawn_override_index_uncached(d, g, cx, cz));
+    SPAWN_OVERRIDES.with(|slot| {
+        let mut cache = slot.borrow_mut();
+        if cache.seed != seed || cache.preset != preset {
+            cache.seed = seed;
+            cache.preset = preset;
+            cache.map.clear();
+            cache.ord.clear();
+        }
+        if let Some(existing) = cache.map.get(&(cx, cz)) {
+            return existing.clone();
+        }
+        cache.ord.push_back((cx, cz));
+        if cache.ord.len() > 256 {
+            if let Some(old) = cache.ord.pop_front() {
+                cache.map.remove(&old);
+            }
+        }
+        cache.map.insert((cx, cz), built.clone());
+        built
+    })
+}
+
+/// `Structure.spawnOverrides().get(category)` for one structure id, read straight
+/// from the datapack. The Fortress's monster table lives only here
+/// (`worldgen/structure/fortress.json`), so `nether_spawn_rules` no longer carries a
+/// copy of it.
+pub(crate) fn structure_spawn_override(id: &str, category: &str) -> Option<&'static [SpawnerData]> {
+    let d: &'static Defs = defs()?;
+    let over = d.structures.get(id)?.spawn_overrides.get(category)?;
+    Some(over.spawns.as_slice())
+}
+
+/// `ChunkGenerator.getMobsAt`: the spawn list that replaces the biome's table at
+/// `pos` for `category`, or `None` when no structure overrides it.
+///
+/// `Some(&[])` means the position is inside a structure that suppresses the category
+/// (`trial_chambers`, `ancient_city`); the caller must treat that as "no spawns",
+/// never as "fall back to the biome".
+pub(crate) fn structure_spawn_override_at(
+    g: &mut Gen,
+    pos: (i32, i32, i32),
+    category: &str,
+) -> Option<&'static [SpawnerData]> {
+    let d: &'static Defs = defs()?;
+    // A category no loaded structure overrides is answered without touching a chunk:
+    // this is the hot-path guard for every `creature`/`ambient`/water candidate.
+    if !d.spawn_override_categories.contains(category) {
+        return None;
+    }
+    let (cx, cz) = (pos.0.div_euclid(16), pos.2.div_euclid(16));
+    let index = spawn_override_index(g, cx, cz);
+    spawn_override_from_index(d, &index, pos, category)
 }
 
 impl References {
@@ -5076,5 +5465,343 @@ mod defs_loader_tests {
         assert_eq!(d.sets.len(), 1);
         assert_eq!(d.set_meta.len(), 1);
         assert!(d.sets[0].placement.base().exclusion.is_none());
+    }
+}
+
+/// `Structure.spawn_overrides` — the `getMobsAt` data path, from the pinned datapack.
+///
+/// Every assertion here is a fact read out of `worldgen/structure/*.json`: the port
+/// carries no structure→category→spawns table anywhere, so these tests are the only
+/// place the vanilla numbers appear, and they fail against any build that does not
+/// parse the field at all (the pre-fix `StructureDef` had nowhere to put it).
+#[cfg(all(test, megu_vanilla_data))]
+mod spawn_override_tests {
+    use super::*;
+
+    fn spawner(kind: &str, weight: i32, min_count: i32, max_count: i32) -> SpawnerData {
+        SpawnerData {
+            kind: kind.to_owned(),
+            min_count,
+            max_count,
+            weight,
+        }
+    }
+
+    fn override_of<'a>(d: &'a Defs, id: &str, category: &str) -> &'a SpawnOverride {
+        d.structures
+            .get(id)
+            .unwrap_or_else(|| panic!("{id} loads"))
+            .spawn_overrides
+            .get(category)
+            .unwrap_or_else(|| panic!("{id} declares a `{category}` spawn_override"))
+    }
+
+    /// The 8 `MobCategory` keys `trial_chambers` and `ancient_city` suppress. Reading
+    /// them out of the structure JSON is what makes the suppression data-driven.
+    #[test]
+    fn trial_chambers_and_ancient_city_suppress_every_category() {
+        let d = load_defs_inner().expect("structure definitions load");
+        for (id, bounding_box) in [
+            ("minecraft:trial_chambers", OverrideBoundingBox::Piece),
+            ("minecraft:ancient_city", OverrideBoundingBox::Full),
+        ] {
+            let overrides = &d.structures[id].spawn_overrides;
+            assert_eq!(overrides.len(), 8, "{id} declares all eight categories");
+            for (category, over) in overrides {
+                assert_eq!(over.bounding_box, bounding_box, "{id}/{category}");
+                assert!(
+                    over.spawns.is_empty(),
+                    "{id}/{category} must suppress the category, got {:?}",
+                    over.spawns
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn monument_swamp_hut_and_outpost_overrides_match_the_datapack() {
+        let d = load_defs_inner().expect("structure definitions load");
+        // Ocean monument: guardians inside the whole start box.
+        let monument = override_of(&d, "minecraft:ocean_monument", "monster");
+        assert_eq!(monument.bounding_box, OverrideBoundingBox::Full);
+        assert_eq!(monument.spawns, vec![spawner("minecraft:guardian", 1, 2, 4)]);
+        // ... and no axolotls/underground water creatures at all.
+        for category in ["axolotls", "underground_water_creature"] {
+            assert!(override_of(&d, "minecraft:ocean_monument", category)
+                .spawns
+                .is_empty());
+        }
+        // Swamp hut: witch + black cat, both piece-bounded.
+        let witch = override_of(&d, "minecraft:swamp_hut", "monster");
+        assert_eq!(witch.bounding_box, OverrideBoundingBox::Piece);
+        assert_eq!(witch.spawns, vec![spawner("minecraft:witch", 1, 1, 1)]);
+        let cat = override_of(&d, "minecraft:swamp_hut", "creature");
+        assert_eq!(cat.bounding_box, OverrideBoundingBox::Piece);
+        assert_eq!(cat.spawns, vec![spawner("minecraft:cat", 1, 1, 1)]);
+        // Pillager outpost: pillagers and nothing else.
+        let outpost = override_of(&d, "minecraft:pillager_outpost", "monster");
+        assert_eq!(outpost.bounding_box, OverrideBoundingBox::Full);
+        assert_eq!(outpost.spawns, vec![spawner("minecraft:pillager", 1, 1, 1)]);
+    }
+
+    /// `NetherFortressStructure.FORTRESS_ENEMIES` exists once, in `fortress.json`. The
+    /// port used to carry a second copy in `nether_spawn_rules.rs`; this test fails if
+    /// one is added back (the list would no longer be this exact slice).
+    #[test]
+    fn fortress_monster_override_is_the_datapack_list() {
+        let d = load_defs_inner().expect("structure definitions load");
+        let fortress = override_of(&d, "minecraft:fortress", "monster");
+        assert_eq!(fortress.bounding_box, OverrideBoundingBox::Piece);
+        assert_eq!(
+            fortress.spawns,
+            vec![
+                spawner("minecraft:blaze", 10, 2, 3),
+                spawner("minecraft:zombified_piglin", 5, 4, 4),
+                spawner("minecraft:wither_skeleton", 8, 5, 5),
+                spawner("minecraft:skeleton", 2, 5, 5),
+                spawner("minecraft:magma_cube", 3, 4, 4),
+            ]
+        );
+        // The loaded id → slice accessor answers the same object, which is what
+        // `nether_spawn_rules` reads instead of keeping a copy.
+        assert_eq!(
+            structure_spawn_override("minecraft:fortress", "monster"),
+            Some(fortress.spawns.as_slice())
+        );
+    }
+
+    /// Only the structures that declare an override join the per-chunk index, and every
+    /// category they declare is registered once.
+    #[test]
+    fn the_override_index_covers_exactly_the_declaring_structures() {
+        let d = load_defs_inner().expect("structure definitions load");
+        assert_eq!(
+            d.spawn_override_categories,
+            HashSet::from([
+                "ambient".to_owned(),
+                "axolotls".to_owned(),
+                "creature".to_owned(),
+                "misc".to_owned(),
+                "monster".to_owned(),
+                "underground_water_creature".to_owned(),
+                "water_ambient".to_owned(),
+                "water_creature".to_owned(),
+            ])
+        );
+        let declaring: Vec<&str> = d
+            .structures
+            .iter()
+            .filter(|(_, def)| !def.spawn_overrides.is_empty())
+            .map(|(id, _)| id.as_str())
+            .collect();
+        assert_eq!(declaring.len(), 6, "{declaring:?}");
+        // The sets that can place one of them are the ones the position query scans.
+        for set in [
+            "minecraft:trial_chambers",
+            "minecraft:ancient_cities",
+            "minecraft:ocean_monuments",
+            "minecraft:pillager_outposts",
+            "minecraft:nether_complexes",
+            "minecraft:swamp_huts",
+        ] {
+            let index = d.by_id.get(set).copied().unwrap_or_else(|| panic!("{set} loads"));
+            assert!(
+                d.override_sets.contains(&index),
+                "{set} can place a structure with a spawn override"
+            );
+        }
+        // A set with no override-carrying member is not scanned.
+        for set in ["minecraft:mineshafts", "minecraft:villages"] {
+            let index = d.by_id[set];
+            assert!(!d.override_sets.contains(&index), "{set} must not be scanned");
+        }
+    }
+
+    /// A start built by hand, so the box test is exercised against the real parsed
+    /// overrides without needing a generator: `bounding_box` decides which box counts.
+    fn fabricated(id: &str, bbox: BB, piece: BB) -> Start {
+        Start {
+            structure: id.to_owned(),
+            key: (0, 0),
+            bbox,
+            stub: (0, 0, 0),
+            pieces: StartPieces::BuriedTreasure(mineshaft::BuriedTreasurePiece { bounds: piece }),
+        }
+    }
+
+    #[test]
+    fn piece_overrides_test_piece_boxes_and_full_overrides_test_the_start_box() {
+        let d = load_defs_inner().expect("structure definitions load");
+        let (bbox, piece) = ([0, 64, 0, 48, 80, 48], [0, 64, 0, 8, 70, 8]);
+        // `trial_chambers` is piece-bounded: inside a piece suppresses, a gap between
+        // pieces inside the same start does not.
+        let trial = fabricated("minecraft:trial_chambers", bbox, piece);
+        let index = vec![spawn_override_entry(&d, &trial).expect("trial_chambers has overrides")];
+        assert_eq!(
+            spawn_override_from_index(&d, &index, (2, 66, 2), "monster"),
+            Some(&[][..]),
+            "a trial chamber piece suppresses monster spawns"
+        );
+        assert_eq!(
+            spawn_override_from_index(&d, &index, (40, 66, 40), "monster"),
+            None,
+            "a position outside every piece keeps the biome table"
+        );
+        // The same geometry on `ancient_city` (full box) suppresses everywhere inside.
+        let city = fabricated("minecraft:ancient_city", bbox, piece);
+        let index = vec![spawn_override_entry(&d, &city).expect("ancient_city has overrides")];
+        assert_eq!(
+            spawn_override_from_index(&d, &index, (40, 66, 40), "monster"),
+            Some(&[][..]),
+            "an ancient city suppresses monster spawns across its whole box"
+        );
+        assert_eq!(
+            spawn_override_from_index(&d, &index, (40, 200, 40), "monster"),
+            None,
+            "above the city is not covered"
+        );
+        // Monument: the guardian list replaces the biome table inside the box.
+        let monument = fabricated("minecraft:ocean_monument", bbox, piece);
+        let index = vec![spawn_override_entry(&d, &monument).expect("monument has overrides")];
+        assert_eq!(
+            spawn_override_from_index(&d, &index, (24, 66, 24), "monster"),
+            Some(&[spawner("minecraft:guardian", 1, 2, 4)][..])
+        );
+        // A category the structure does not override falls through to the biome.
+        assert_eq!(
+            spawn_override_from_index(&d, &index, (24, 66, 24), "creature"),
+            None
+        );
+        // A structure that declares nothing never even enters the index.
+        let mineshaft = fabricated("minecraft:mineshaft", bbox, piece);
+        assert!(spawn_override_entry(&d, &mineshaft).is_none());
+    }
+
+    /// Registry order breaks a tie, the order `getAllStructuresAt` builds its map in.
+    #[test]
+    fn two_overrides_at_one_position_resolve_in_registry_order() {
+        let d = load_defs_inner().expect("structure definitions load");
+        let bbox = [0, 64, 0, 16, 80, 16];
+        let first = spawn_override_entry(
+            &d,
+            &fabricated("minecraft:ancient_city", bbox, bbox),
+        )
+        .expect("ancient_city has overrides");
+        let second =
+            spawn_override_entry(&d, &fabricated("minecraft:ocean_monument", bbox, bbox))
+                .expect("monument has overrides");
+        assert_ne!(first.idx, second.idx);
+        let mut index = vec![first.clone(), second.clone()];
+        index.sort_by_key(|entry| entry.idx);
+        let answer = spawn_override_from_index(&d, &index, (4, 70, 4), "monster").expect("answer");
+        let lower = if first.idx < second.idx { &first } else { &second };
+        let id = &d.struct_ids[lower.idx];
+        assert_eq!(
+            answer,
+            d.structures[id].spawn_overrides["monster"].spawns.as_slice(),
+            "the lower registry index wins, and it is {id}"
+        );
+    }
+
+    /// The whole point of parsing the field: a structure the port has never heard of
+    /// carries its override through the same one path.
+    #[test]
+    fn a_modded_structure_override_needs_no_named_structure() {
+        const CRYPT: &str = r#"{"type":"minecraft:buried_treasure","step":"surface_structures",
+            "biomes":["minecraft:plains"],
+            "spawn_overrides":{"monster":{"bounding_box":"piece","spawns":[
+                {"type":"zzzmod:wraith","weight":3,"minCount":1,"maxCount":2}]}}}"#;
+        let d = synthetic_defs(&[("zzzmod:crypt", CRYPT)], &[]);
+        let def = d.structures.get("zzzmod:crypt").expect("the entry loads");
+        let over = &def.spawn_overrides["monster"];
+        assert_eq!(over.bounding_box, OverrideBoundingBox::Piece);
+        assert_eq!(over.spawns, vec![spawner("zzzmod:wraith", 3, 1, 2)]);
+        // The query itself never names a structure: the id comes from the start.
+        let start = fabricated("zzzmod:crypt", [0, 64, 0, 16, 80, 16], [0, 64, 0, 4, 70, 4]);
+        let index = vec![spawn_override_entry(&d, &start).expect("the crypt has an override")];
+        assert_eq!(
+            spawn_override_from_index(&d, &index, (1, 66, 1), "monster"),
+            Some(&[spawner("zzzmod:wraith", 3, 1, 2)][..])
+        );
+        // ... and an empty list suppresses exactly like the vanilla cities do.
+        const CRYPT_SILENT: &str = r#"{"type":"minecraft:buried_treasure","step":"surface_structures",
+            "spawn_overrides":{"monster":{"bounding_box":"full","spawns":[]}}}"#;
+        let d = synthetic_defs(&[("zzzmod:crypt", CRYPT_SILENT)], &[]);
+        let start = fabricated("zzzmod:crypt", [0, 64, 0, 16, 80, 16], [0, 64, 0, 4, 70, 4]);
+        let index = vec![spawn_override_entry(&d, &start).expect("the crypt has an override")];
+        assert_eq!(
+            spawn_override_from_index(&d, &index, (12, 78, 12), "monster"),
+            Some(&[][..])
+        );
+    }
+
+    /// The production read path end to end — chunk index, admitted-chunk window and
+    /// piece box test — on a real fortress start in the pinned seed.
+    #[test]
+    fn a_real_fortress_start_answers_get_mobs_at_by_piece() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
+        reset_cache();
+        let mut nether = Gen::load_preset(4242, crate::name_to_state, worldgen::NoisePreset::Nether)
+            .expect("nether gen");
+        // Seed 4242 chunk (-25,6) holds a `minecraft:fortress` start (the same fixture
+        // `pipeline_tests` uses for fortress decoration).
+        let starts = starts_cached(&mut nether, -25, 6);
+        let start = starts
+            .iter()
+            .find(|s| s.structure == "minecraft:fortress")
+            .expect("fortress start");
+        let piece = start_piece_boxes(start)
+            .into_iter()
+            .next()
+            .expect("a fortress piece");
+        let inside = (piece[0], piece[1], piece[2]);
+        let expected = structure_spawn_override("minecraft:fortress", "monster")
+            .expect("fortress.json declares the monster override");
+        assert_eq!(
+            structure_spawn_override_at(&mut nether, inside, "monster"),
+            Some(expected),
+            "inside a fortress piece the override replaces the biome table"
+        );
+        // The override is `bounding_box: piece`, so 40 blocks below the piece — still
+        // inside the start's own box — is not covered.
+        let below = (piece[0], piece[1] - 40, piece[2]);
+        assert_eq!(
+            structure_spawn_override_at(&mut nether, below, "monster"),
+            None,
+            "only the piece boxes are covered, not the whole start box"
+        );
+        // A category no loaded structure declares costs no chunk scan at all.
+        assert_eq!(
+            structure_spawn_override_at(&mut nether, inside, "zzznotacategory"),
+            None
+        );
+    }
+
+    fn vanilla(kind: &str) -> Vec<(String, Vec<u8>)> {
+        let mut files: Vec<_> = Gen::dp_files(kind).into_iter().collect();
+        files.sort_by_key(|a| registry_sort_key(&a.0));
+        files
+    }
+
+    /// A `spawn_overrides` the codec cannot read costs that structure, never the
+    /// registry: `RegistryDataLoader` reports the resource and keeps the rest.
+    #[test]
+    fn a_malformed_spawn_override_drops_only_that_structure() {
+        let mut structures = vanilla("structure");
+        structures.push((
+            "minecraft:aaa_bad_override".into(),
+            br#"{"type":"minecraft:buried_treasure","step":"surface_structures",
+                 "spawn_overrides":{"monster":{"bounding_box":"sideways","spawns":[]}}}"#
+                .to_vec(),
+        ));
+        let d = load_defs_from_files(&structures, &vanilla("structure_set"))
+            .expect("the pipeline must survive a bad override");
+        assert_eq!(d.structures.len(), 34, "exactly the injected entry drops");
+        assert!(!d.structures.contains_key("minecraft:aaa_bad_override"));
+        // Every survivor keeps its exact registry slot and its override.
+        let igloo = &d.structures["minecraft:igloo"];
+        assert_eq!((igloo.step, igloo.slot), (4, 3));
+        assert_eq!(d.structures["minecraft:fortress"].spawn_overrides.len(), 1);
     }
 }

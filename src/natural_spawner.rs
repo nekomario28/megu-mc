@@ -1201,15 +1201,53 @@ impl OverworldSpawnDraws for WorldRngDraws {
     }
 }
 
-fn nightly_monster_spawners(dim: DimId, pos: NaturalSpawnPos) -> &'static [feature::SpawnerData] {
-    let biome = worldgen::with_gen_dim(dim, |gen| {
-        let (_, leaf) = gen.biome_blended(pos.x, pos.y, pos.z)?;
-        gen.biome_name_of_leaf(leaf)
-    })
-    .flatten();
-    // The flat runtime sends plains in chunks without a generator.
-    feature::spawners_for(biome.as_deref().unwrap_or("minecraft:plains"), "monster")
+/// `ChunkGenerator.getMobsAt`: the list `NaturalSpawner` rolls this category from at
+/// one position.
+///
+/// A structure carrying a `spawn_overrides` entry for the category **replaces** the
+/// biome's table. `Some(&[])` is a real answer — the structure suppresses the
+/// category, which is how `trial_chambers` and `ancient_city` keep natural spawns
+/// out — so it must never fall through to the biome list. `None` means no structure
+/// covers the position and the biome's own table applies.
+fn mobs_at<'a>(
+    override_list: Option<&'a [feature::SpawnerData]>,
+    biome: Option<&str>,
+    category: &str,
+) -> &'a [feature::SpawnerData] {
+    if let Some(list) = override_list {
+        return list;
+    }
+    biome.and_then(|biome| feature::spawners_for(biome, category))
         .unwrap_or_default()
+}
+
+/// The biome and structure override at one position, resolved together because both
+/// read the same generator.
+fn spawn_source_at(
+    dim: DimId,
+    pos: NaturalSpawnPos,
+    category: &str,
+) -> Option<(Option<&'static [feature::SpawnerData]>, Option<String>)> {
+    worldgen::with_gen_dim(dim, |gen| {
+        let override_list =
+            feature::structure_spawn_override_at(gen, (pos.x, pos.y, pos.z), category);
+        let biome = match gen.biome_blended(pos.x, pos.y, pos.z) {
+            Some((_, leaf)) => gen.biome_name_of_leaf(leaf),
+            None => None,
+        };
+        (override_list, biome)
+    })
+}
+
+fn nightly_monster_spawners(dim: DimId, pos: NaturalSpawnPos) -> &'static [feature::SpawnerData] {
+    let (override_list, biome) =
+        spawn_source_at(dim, pos, "monster").unwrap_or((None, None));
+    // The flat runtime sends plains in chunks without a generator.
+    mobs_at(
+        override_list,
+        biome.as_deref().or(Some("minecraft:plains")),
+        "monster",
+    )
 }
 
 fn choose_nightly_spawner(entries: &[feature::SpawnerData]) -> Option<&feature::SpawnerData> {
@@ -1872,17 +1910,17 @@ pub(crate) fn spawn_natural_category_scratch(
                 {
                     continue;
                 }
-                // The weighted pick reads the biome's spawner table for this
-                // category at the candidate cell, like `getMobForSpawn`.
-                let entries = worldgen::with_gen_dim(dim, |gen| {
-                    let (_, leaf) = gen.biome_blended(pos.x, pos.y, pos.z)?;
-                    gen.biome_name_of_leaf(leaf)
-                })
-                .flatten()
-                .and_then(|biome| {
-                    feature::spawners_for(&biome, mob_category_key(category))
-                })
-                .unwrap_or_default();
+                // The weighted pick reads `getMobsAt` at the candidate cell, like
+                // `NaturalSpawner.getRandomSpawnMobAt`: a structure override for this
+                // category replaces the biome's table, and an empty one stops the pack
+                // here instead of falling through to the biome list.
+                let category_key = mob_category_key(category);
+                let entries = match spawn_source_at(dim, pos, category_key) {
+                    Some((override_list, biome)) => {
+                        mobs_at(override_list, biome.as_deref(), category_key)
+                    }
+                    None => &[],
+                };
                 let entry = match selected {
                     Some(entry) => entry,
                     None => {
@@ -3775,6 +3813,41 @@ fn try_spawn_mob_group(
         ] {
             assert_eq!(mob_category_key(category), key);
         }
+    }
+
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn mobs_at_prefers_a_structure_override_over_the_biome_table() {
+        // `trial_chambers` and `ancient_city` answer with an empty list; that must stop
+        // the pack, not silently fall through to the biome's monsters. Compare against
+        // a non-empty override and against no override at all.
+        let guardians = vec![feature::SpawnerData {
+            kind: "minecraft:guardian".into(),
+            min_count: 2,
+            max_count: 4,
+            weight: 1,
+        }];
+        let suppressed: Vec<feature::SpawnerData> = Vec::new();
+        let entries = mobs_at(Some(&suppressed), Some("minecraft:plains"), "monster");
+        assert!(
+            entries.is_empty(),
+            "an empty override suppresses the category: {entries:?}"
+        );
+        assert_eq!(choose_nightly_spawner(entries), None);
+        let entries = mobs_at(Some(&guardians), Some("minecraft:plains"), "monster");
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.kind.as_str())
+                .collect::<Vec<_>>(),
+            ["minecraft:guardian"]
+        );
+        // No override: the biome's own table, and it is not the guardian list.
+        let biome = mobs_at(None, Some("minecraft:plains"), "monster");
+        assert!(!biome.is_empty(), "plains has a monster table");
+        assert!(biome.iter().all(|entry| entry.kind != "minecraft:guardian"));
+        // Neither an override nor a biome: nothing to roll.
+        assert!(mobs_at(None, None, "monster").is_empty());
     }
 
     #[test]

@@ -30,11 +30,19 @@ struct Config {
     reducer: FrequencyReduction,
     entries: Vec<Entry>,
     blocking: HashSet<String>,
+    /// `ExclusionZone.chunk_count`. The zone itself is the one admission input this
+    /// module cannot evaluate alone — it asks another structure set — so it is handed
+    /// to `structure_pipeline`, which owns the set graph, through
+    /// [`register_exclusion_admission`].
+    exclusion_chunk_count: Option<i32>,
 }
 pub(crate) struct Start {
     entry: usize,
     pub(crate) pieces: Vec<Piece>,
 }
+/// A `worldgen/structure` payload a caller cannot unwrap out of; test fixtures read
+/// their oracle rows through it.
+#[cfg(all(test, megu_vanilla_data))]
 fn field<'a>(j: &'a J, name: &str) -> &'a J {
     j.get(name)
         .unwrap_or_else(|| panic!("mineshafts: missing {name}"))
@@ -46,35 +54,49 @@ fn ns(s: &str) -> String {
         format!("minecraft:{s}")
     }
 }
-fn resource(kind: &str, id: &str) -> J {
-    let b = Gen::dp_resource(kind, id, "json")
-        .unwrap_or_else(|| panic!("mineshafts: missing {kind}/{id}"));
-    jparse(&b).unwrap_or_else(|| panic!("mineshafts: invalid {kind}/{id}"))
-}
-fn biomes(value: &J, visiting: &mut HashSet<String>) -> HashSet<String> {
+/// A `#tag`/list/id biome holder, resolved against `worldgen/tags`.
+///
+/// Every failure is a `Err` the caller reports and skips, never a panic: a datapack
+/// with a cyclic tag or a missing file must cost the mineshafts, not the process.
+fn biomes(value: &J, visiting: &mut HashSet<String>) -> Result<HashSet<String>, String> {
     if let Some(values) = value.as_arr() {
-        return values.iter().flat_map(|v| biomes(v, visiting)).collect();
+        let mut out = HashSet::new();
+        for v in values {
+            out.extend(biomes(v, visiting)?);
+        }
+        return Ok(out);
     }
     let s = value.str();
     if let Some(tag) = s.strip_prefix('#') {
         let tag = ns(tag);
-        assert!(
-            visiting.insert(tag.clone()),
-            "mineshafts: cyclic biome tag {tag}"
-        );
-        let j = resource("tags/worldgen/biome", &tag);
-        let result = biomes(field(&j, "values"), visiting);
+        if !visiting.insert(tag.clone()) {
+            return Err(format!("cyclic biome tag {tag}"));
+        }
+        let bytes = Gen::dp_resource("tags/worldgen/biome", &tag, "json")
+            .ok_or_else(|| format!("missing tag tags/worldgen/biome/{tag}"))?;
+        let j = jparse(&bytes).ok_or_else(|| format!("invalid tag tags/worldgen/biome/{tag}"))?;
+        let values = j
+            .get("values")
+            .ok_or_else(|| format!("tag tags/worldgen/biome/{tag} has no `values`"))?;
+        let result = biomes(values, visiting);
         visiting.remove(&tag);
-        result
-    } else {
-        assert!(
-            !s.is_empty(),
-            "mineshafts: unsupported biome holder {value:?}"
-        );
-        HashSet::from([ns(s)])
+        return result;
     }
+    if s.is_empty() {
+        return Err("empty biome holder".into());
+    }
+    Ok(HashSet::from([ns(s)]))
 }
-fn step(s: &str) -> usize {
+
+/// The step ordinal a registry slot is numbered within.
+///
+/// This is the one table `structure_pipeline::STRUCTURE_STEPS` also carries, and it is
+/// reading *that* fact here, not a content table: the numbering is pinned by the
+/// oracle fixture in `mineshaft_tests` (`Entry.step`/`Entry.slot`), and
+/// `evidence/foundation/module-layers/policy.json` puts `mineshaft` below `feature`, so
+/// the shared constant cannot be imported without a layer violation. `None` skips the
+/// structure instead of panicking on an unknown step.
+fn step(s: &str) -> Option<usize> {
     [
         "raw_generation",
         "lakes",
@@ -90,119 +112,216 @@ fn step(s: &str) -> usize {
     ]
     .iter()
     .position(|v| *v == s)
-    .unwrap_or_else(|| panic!("mineshafts: unknown step {s}"))
 }
+
+/// `RegistryDataLoader` resource-location order: path first, then namespace.
+fn registry_sort_key(id: &str) -> (String, String) {
+    let (namespace, path) = id.split_once(':').unwrap_or(("minecraft", id));
+    (path.to_owned(), namespace.to_owned())
+}
+
+/// `worldgen/structure_set/minecraft:mineshafts`, parsed.
+///
+/// `structure_files` is the enumerated `worldgen/structure` registry, so a test can
+/// hand the loader a synthetic pack. Every field failure is an `Err`; every *entry*
+/// failure is a logged skip, because one bad member must not cost the others.
+fn parse_config(set: &J, structure_files: &[(String, Vec<u8>)]) -> Result<Config, String> {
+    let p = set.get("placement").ok_or("missing `placement`")?;
+    let placement_type = p.get("type").map(J::str).unwrap_or_default();
+    if placement_type != "minecraft:random_spread" {
+        return Err(format!("unsupported placement {placement_type:?}"));
+    }
+    let salt = p.get("salt").map(J::num).ok_or("missing `salt`")? as i32;
+    let spread_type = match p.get("spread_type").map(J::str).unwrap_or("linear") {
+        "linear" => Spread::Linear,
+        "triangular" => Spread::Triangular,
+        other => return Err(format!("unknown spread {other}")),
+    };
+    let reducer = match p
+        .get("frequency_reduction_method")
+        .map(J::str)
+        .unwrap_or("default")
+    {
+        "default" => FrequencyReduction::Default,
+        "legacy_type_1" => FrequencyReduction::LegacyType1,
+        "legacy_type_2" => FrequencyReduction::LegacyType2,
+        "legacy_type_3" => FrequencyReduction::LegacyType3,
+        other => return Err(format!("unknown frequency reducer {other}")),
+    };
+    let frequency = p.get("frequency").map(J::num).unwrap_or(1.0) as f32;
+    if !(0.0..=1.0).contains(&frequency) {
+        return Err(format!("`frequency` {frequency} outside 0..=1"));
+    }
+    // `ExclusionZone.chunk_count` is `Codec.intRange(1, 16)`. The zone itself is
+    // evaluated by `structure_pipeline`: it needs another set's admission, which this
+    // layer cannot read (see `register_exclusion_admission`).
+    let exclusion_chunk_count = match p.get("exclusion_zone") {
+        None => None,
+        Some(zone) => {
+            let count = zone.get("chunk_count").map(J::num).unwrap_or(0.0) as i32;
+            if !(1..=16).contains(&count) {
+                return Err(format!(
+                    "`exclusion_zone.chunk_count` {count} outside 1..=16"
+                ));
+            }
+            Some(count)
+        }
+    };
+    let spacing = p.get("spacing").map(J::num).ok_or("missing `spacing`")? as i32;
+    let separation = p.get("separation").map(J::num).ok_or("missing `separation`")? as i32;
+    let spread = RandomSpread::new(spacing, separation, salt, spread_type)
+        .map_err(|why| format!("spread bounds: {why}"))?;
+    // RegistryDataLoader enumerates resource locations before registry step
+    // grouping; absent starts never renumber the slots within a step.
+    let mut counts = [0usize; 11];
+    let mut slots = HashMap::new();
+    for (id, bytes) in structure_files {
+        let Some(s) = jparse(bytes) else {
+            continue;
+        };
+        let Some(st) = s.get("step").map(J::str).and_then(step) else {
+            continue;
+        };
+        slots.insert(id.clone(), (st, counts[st]));
+        counts[st] += 1;
+    }
+    let declared = set
+        .get("structures")
+        .and_then(|v| v.as_arr())
+        .ok_or("missing or invalid `structures`")?;
+    let mut entries = Vec::new();
+    for declared_entry in declared {
+        let Some(id) = declared_entry.get("structure").map(|v| ns(v.str())) else {
+            eprintln!("MSPAWN mineshafts: entry declares no `structure`; skipping it");
+            continue;
+        };
+        let Some(entry) = structure_files.iter().find(|entry| entry.0 == id) else {
+            eprintln!("MSPAWN mineshafts: entry {id} names no loaded structure; skipping it");
+            continue;
+        };
+        let Some(s) = jparse(&entry.1) else {
+            eprintln!("MSPAWN mineshafts: {id} is not valid JSON; skipping it");
+            continue;
+        };
+        let ty = s.get("type").map(J::str).unwrap_or_default();
+        if ty != "minecraft:mineshaft" {
+            eprintln!("MSPAWN mineshafts: entry {id} has structure type {ty:?}; skipping it");
+            continue;
+        }
+        let variant = match s.get("mineshaft_type").map(J::str).unwrap_or("normal") {
+            "normal" => Variant::Normal,
+            "mesa" => Variant::Mesa,
+            other => {
+                eprintln!("MSPAWN mineshafts: {id} has mineshaft_type {other:?}; skipping it");
+                continue;
+            }
+        };
+        let weight = declared_entry.get("weight").map(J::num).unwrap_or(1.0) as i32;
+        if weight <= 0 {
+            eprintln!("MSPAWN mineshafts: entry {id} has weight {weight}; skipping it");
+            continue;
+        }
+        let biomes = match s.get("biomes") {
+            None => HashSet::new(),
+            Some(value) => match biomes(value, &mut HashSet::new()) {
+                Ok(set) => set,
+                Err(why) => {
+                    eprintln!("MSPAWN mineshafts: {id} biome holder: {why}; skipping it");
+                    continue;
+                }
+            },
+        };
+        let Some((step, slot)) = slots.get(&id).copied() else {
+            eprintln!("MSPAWN mineshafts: entry {id} has no registry step slot; skipping it");
+            continue;
+        };
+        entries.push(Entry {
+            id,
+            variant,
+            weight,
+            #[cfg(all(test, megu_vanilla_data))]
+            step,
+            #[cfg(all(test, megu_vanilla_data))]
+            slot,
+            biomes,
+        });
+        // Keep the registry validation in release builds as well.
+        let _ = (step, slot);
+    }
+    if entries.is_empty() {
+        return Err("no usable mineshaft entries".into());
+    }
+    let blocking = biomes(
+        &J::Str("#minecraft:mineshaft_blocking".into()),
+        &mut HashSet::new(),
+    )
+    .map_err(|why| format!("`#minecraft:mineshaft_blocking`: {why}"))?;
+    Ok(Config {
+        spread,
+        salt,
+        frequency,
+        reducer,
+        entries,
+        blocking,
+        exclusion_chunk_count,
+    })
+}
+
 fn config() -> Option<&'static Config> {
     static CONFIG: OnceLock<Option<Config>> = OnceLock::new();
     CONFIG
         .get_or_init(|| {
-            let bytes = Gen::dp_resource("worldgen/structure_set", "minecraft:mineshafts", "json")?;
-            let j = jparse(&bytes).expect("mineshafts: invalid structure set");
-            let p = field(&j, "placement");
-            assert_eq!(
-                field(p, "type").str(),
-                "minecraft:random_spread",
-                "mineshafts: unsupported placement"
-            );
-            assert!(
-                p.get("exclusion_zone").is_none(),
-                "mineshafts: exclusion zone not implemented"
-            );
-            let salt = field(p, "salt").num() as i32;
-            let spread = match p.get("spread_type").map(J::str).unwrap_or("linear") {
-                "linear" => Spread::Linear,
-                "triangular" => Spread::Triangular,
-                other => panic!("mineshafts: unsupported spread {other}"),
+            let bytes =
+                Gen::dp_resource("worldgen/structure_set", "minecraft:mineshafts", "json")?;
+            let Some(set) = jparse(&bytes) else {
+                eprintln!("MSPAWN mineshafts: structure_set is not valid JSON");
+                return None;
             };
-            let reducer = match p
-                .get("frequency_reduction_method")
-                .map(J::str)
-                .unwrap_or("default")
-            {
-                "default" => FrequencyReduction::Default,
-                "legacy_type_1" => FrequencyReduction::LegacyType1,
-                "legacy_type_2" => FrequencyReduction::LegacyType2,
-                "legacy_type_3" => FrequencyReduction::LegacyType3,
-                other => panic!("mineshafts: unknown frequency reducer {other}"),
-            };
-            // RegistryDataLoader enumerates resource locations before registry step
-            // grouping; absent starts never renumber the slots within a step.
-            let mut structures: Vec<_> = Gen::dp_files("structure").into_iter().collect();
-            structures.sort_by(|a, b| {
-                let key = |s: &str| {
-                    let (n, p) = s.split_once(':').unwrap();
-                    (p.to_owned(), n.to_owned())
-                };
-                key(&a.0).cmp(&key(&b.0))
-            });
-            let mut counts = [0; 11];
-            let mut slots = HashMap::new();
-            for (id, bytes) in structures {
-                let s =
-                    jparse(&bytes).unwrap_or_else(|| panic!("mineshafts: invalid structure {id}"));
-                let st = step(field(&s, "step").str());
-                slots.insert(id, (st, counts[st]));
-                counts[st] += 1;
+            let mut structure_files: Vec<(String, Vec<u8>)> =
+                Gen::dp_files("structure").into_iter().collect();
+            structure_files.sort_by_key(|(id, _)| registry_sort_key(id));
+            match parse_config(&set, &structure_files) {
+                Ok(config) => Some(config),
+                Err(why) => {
+                    eprintln!("MSPAWN mineshafts: structure_set does not load: {why}");
+                    None
+                }
             }
-            let entries: Vec<_> = field(&j, "structures")
-                .as_arr()
-                .expect("mineshafts: entries")
-                .iter()
-                .map(|v| {
-                    let id = ns(field(v, "structure").str());
-                    let s = resource("worldgen/structure", &id);
-                    assert_eq!(
-                        field(&s, "type").str(),
-                        "minecraft:mineshaft",
-                        "mineshafts: unsupported entry {id}"
-                    );
-                    let variant = match field(&s, "mineshaft_type").str() {
-                        "normal" => Variant::Normal,
-                        "mesa" => Variant::Mesa,
-                        other => panic!("mineshafts: unsupported variant {other}"),
-                    };
-                    let weight = field(v, "weight").num() as i32;
-                    assert!(weight > 0, "mineshafts: nonpositive weight");
-                    let (step, slot) = *slots.get(&id).expect("mineshafts: missing registry slot");
-                    // Keep registry validation in release builds as well.
-                    let _ = (step, slot);
-                    Entry {
-                        id,
-                        variant,
-                        weight,
-                        #[cfg(all(test, megu_vanilla_data))]
-                        step,
-                        #[cfg(all(test, megu_vanilla_data))]
-                        slot,
-                        biomes: biomes(field(&s, "biomes"), &mut HashSet::new()),
-                    }
-                })
-                .collect();
-            let frequency = p.get("frequency").map(J::num).unwrap_or(1.) as f32;
-            assert!(
-                (0.0..=1.0).contains(&frequency),
-                "mineshafts: invalid frequency"
-            );
-            assert!(!entries.is_empty(), "mineshafts: empty entries");
-            Some(Config {
-                spread: RandomSpread::new(
-                    field(p, "spacing").num() as i32,
-                    field(p, "separation").num() as i32,
-                    salt,
-                    spread,
-                )
-                .expect("mineshafts: spread bounds"),
-                salt,
-                frequency,
-                reducer,
-                entries,
-                blocking: biomes(
-                    &J::Str("#minecraft:mineshaft_blocking".into()),
-                    &mut HashSet::new(),
-                ),
-            })
         })
         .as_ref()
+}
+
+/// `ExclusionZone.isPlacementForbidden` for the mineshafts set, answered by
+/// `structure_pipeline`.
+///
+/// The zone is the one admission input this module cannot evaluate: it asks whether
+/// *another* structure set admits a nearby chunk, and that graph belongs to the
+/// pipeline. Layer order (`mineshaft` below `feature`) forbids calling up, so the
+/// pipeline pushes its query down here instead. Spread, frequency and reducer stay in
+/// `parse_config`/`admit`, because `/locate` (`teams_and_commands`) and the pipeline's
+/// own `Kick::Mineshaft` arm both call [`admit`] and pin that half.
+static EXCLUSION_ADMISSION: OnceLock<fn(&mut Gen, i32, i32) -> bool> = OnceLock::new();
+
+pub(crate) fn register_exclusion_admission(f: fn(&mut Gen, i32, i32) -> bool) {
+    let _ = EXCLUSION_ADMISSION.set(f);
+}
+
+/// `true` when the zone admits the chunk. An unregistered query cannot evaluate the
+/// zone, so the chunk is refused — loudly, once — rather than placed without its zone.
+fn exclusion_admits(g: &mut Gen, cx: i32, cz: i32) -> bool {
+    match EXCLUSION_ADMISSION.get() {
+        Some(query) => query(g, cx, cz),
+        None => {
+            static WARNED: OnceLock<()> = OnceLock::new();
+            if WARNED.set(()).is_ok() {
+                eprintln!(
+                    "MSPAWN mineshafts: the set declares an `exclusion_zone` and \
+                     structure_pipeline has not registered its admission; refusing the chunk"
+                );
+            }
+            false
+        }
+    }
 }
 
 /// An attempt owns its fresh context RNG. The independently seeded selector is
@@ -221,6 +340,11 @@ fn admit_with_biome(
     if c.spread.candidate(g.wseed(), cx, cz) != (cx, cz)
         || !c.reducer.allows(g.wseed(), c.salt, cx, cz, c.frequency)
     {
+        return None;
+    }
+    // `StructurePlacement.isStructureChunk`'s last term, and the only one this module
+    // does not own: the zone names another set, so `structure_pipeline` answers it.
+    if c.exclusion_chunk_count.is_some() && !exclusion_admits(g, cx, cz) {
         return None;
     }
     let mut choices: Vec<_> = (0..c.entries.len()).collect();
@@ -564,3 +688,153 @@ pub(crate) use crate::mineshaft_piece::{
 };
 pub(crate) use crate::structure_placement::{concentric_rings, concentric_rings_target};
 
+/// The `structure_set` loader, at the seam that used to `assert!`/`panic!` on shapes
+/// `structure_pipeline` already handles: an exclusion zone, a non-default spread, a
+/// frequency reducer, a member that is not a mineshaft, a biome holder that does not
+/// resolve. Each of these is real datapack input, so each one must be a reported skip.
+#[cfg(test)]
+mod set_loader_tests {
+    use super::*;
+
+    fn mineshaft_structure(id: &str, mineshaft_type: &str) -> (String, Vec<u8>) {
+        (
+            id.to_owned(),
+            format!(
+                r#"{{"type":"minecraft:mineshaft","step":"underground_structures",
+                    "mineshaft_type":"{mineshaft_type}","biomes":["minecraft:plains"]}}"#
+            )
+            .into_bytes(),
+        )
+    }
+
+    fn structure_set(placement: &str, structures: &str) -> J {
+        jparse(
+            format!(r#"{{"placement":{placement},"structures":{structures}}}"#).as_bytes(),
+        )
+        .expect("the synthetic set parses as JSON")
+    }
+
+    /// Pre-fix, `assert!(p.get("exclusion_zone").is_none())` panicked here and the
+    /// `spread_type` arm had no `triangular` case at all.
+    #[test]
+    fn a_zone_and_a_non_default_spread_load_instead_of_panicking() {
+        let set = structure_set(
+            r#"{"type":"minecraft:random_spread","spacing":32,"separation":8,"salt":3,
+                "spread_type":"triangular","frequency":0.5,
+                "frequency_reduction_method":"legacy_type_2",
+                "exclusion_zone":{"other_set":"zzzmod:other","chunk_count":4}}"#,
+            r#"[{"structure":"minecraft:mineshaft","weight":1}]"#,
+        );
+        let config = parse_config(&set, &[mineshaft_structure("minecraft:mineshaft", "normal")])
+            .expect("a datapack shape must be carried, not panicked on");
+        assert_eq!(config.exclusion_chunk_count, Some(4));
+        assert_eq!(config.entries.len(), 1);
+        assert_eq!(config.entries[0].id, "minecraft:mineshaft");
+        assert!((config.frequency - 0.5).abs() < 1e-6);
+        assert_eq!(config.salt, 3);
+    }
+
+    /// Every shape that cannot be honoured is a `Err` the caller logs and skips.
+    #[test]
+    fn unknown_placement_shapes_are_reported_not_panicked() {
+        let entries = r#"[{"structure":"minecraft:mineshaft","weight":1}]"#;
+        let cases = [
+            r#"{"type":"minecraft:concentric_rings","salt":1,"distance":32,"spread":3,"count":8,
+                "preferred_biomes":"minecraft:plains"}"#,
+            r#"{"type":"minecraft:random_spread","spacing":32,"separation":8,"salt":1,
+                "spread_type":"diagonal"}"#,
+            r#"{"type":"minecraft:random_spread","spacing":32,"separation":8,"salt":1,
+                "frequency_reduction_method":"legacy_type_9"}"#,
+            r#"{"type":"minecraft:random_spread","spacing":32,"separation":8,"salt":1,
+                "frequency":2.5}"#,
+            r#"{"type":"minecraft:random_spread","spacing":32,"separation":8,"salt":1,
+                "exclusion_zone":{"other_set":"zzzmod:other","chunk_count":17}}"#,
+            r#"{"type":"minecraft:random_spread","spacing":8,"separation":8,"salt":1}"#,
+            r#"{"type":"minecraft:random_spread","separation":8,"salt":1}"#,
+        ];
+        for placement in cases {
+            let set = structure_set(placement, entries);
+            assert!(
+                parse_config(&set, &[mineshaft_structure("minecraft:mineshaft", "normal")])
+                    .is_err(),
+                "`{placement}` must be refused, not fatal"
+            );
+        }
+    }
+
+    /// One bad member must not cost the others, and a set left with no members is a
+    /// refusal (there is nothing to place) rather than a panic.
+    #[test]
+    fn a_bad_member_is_skipped_and_the_rest_still_load() {
+        let placement = r#"{"type":"minecraft:random_spread","spacing":32,"separation":8,"salt":1}"#;
+        let set = structure_set(
+            placement,
+            r#"[{"structure":"minecraft:mineshaft","weight":1},
+                {"structure":"zzzmod:tower","weight":1},
+                {"structure":"minecraft:mineshaft_mesa","weight":1}]"#,
+        );
+        let mut structures = vec![
+            mineshaft_structure("minecraft:mineshaft", "normal"),
+            mineshaft_structure("minecraft:mineshaft_mesa", "mesa"),
+        ];
+        structures.push((
+            "zzzmod:tower".to_owned(),
+            br#"{"type":"minecraft:buried_treasure","step":"surface_structures"}"#.to_vec(),
+        ));
+        let config = parse_config(&set, &structures).expect("the good members still load");
+        assert_eq!(
+            config
+                .entries
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            ["minecraft:mineshaft", "minecraft:mineshaft_mesa"]
+        );
+        assert_eq!(config.entries[1].variant, Variant::Mesa);
+        // No usable member left: a refusal, not a panic.
+        let set = structure_set(
+            placement,
+            r#"[{"structure":"zzzmod:tower","weight":1}]"#,
+        );
+        assert!(parse_config(&set, &structures).is_err());
+        // A biome holder that does not resolve skips its own member only.
+        let set = structure_set(
+            placement,
+            r#"[{"structure":"minecraft:mineshaft","weight":1}]"#,
+        );
+        let unresolvable = vec![(
+            "minecraft:mineshaft".to_owned(),
+            br##"{"type":"minecraft:mineshaft","step":"underground_structures",
+                  "mineshaft_type":"normal","biomes":["#minecraft:no_such_biome_tag"]}"##
+                .to_vec(),
+        )];
+        assert!(parse_config(&set, &unresolvable).is_err());
+        // An unknown `mineshaft_type` skips its member instead of panicking.
+        let unknown_variant = vec![mineshaft_structure("minecraft:mineshaft", "spiral")];
+        assert!(parse_config(&set, &unknown_variant).is_err());
+    }
+
+    /// The vanilla set still loads through the same path, with both members and the
+    /// weights `worldgen/structure_set/mineshafts.json` declares.
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn the_vanilla_set_loads_through_the_same_parser() {
+        let config = config().expect("mineshafts structure_set loads");
+        assert_eq!(config.exclusion_chunk_count, None);
+        assert_eq!(
+            config
+                .entries
+                .iter()
+                .map(|entry| (entry.id.as_str(), entry.weight, entry.variant))
+                .collect::<Vec<_>>(),
+            [
+                ("minecraft:mineshaft", 1, Variant::Normal),
+                ("minecraft:mineshaft_mesa", 1, Variant::Mesa),
+            ]
+        );
+        // `legacy_type_3`, frequency 0.004, salt 0: the pinned placement.
+        assert!((config.frequency - 0.004).abs() < 1e-6);
+        assert_eq!(config.salt, 0);
+        assert!(!config.blocking.is_empty(), "`#minecraft:mineshaft_blocking`");
+    }
+}

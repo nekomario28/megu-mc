@@ -98,7 +98,10 @@ pub(crate) enum NetherFortressBounds {
 
 pub(crate) struct NetherSpawnRules {
     light: NetherMonsterLight,
-    fortress_spawners: [SpawnerData; 5],
+    /// `nether_fortress_structure`'s `spawn_overrides.monster`, read from
+    /// `worldgen/structure/fortress.json` by `structure_pipeline`. An empty slice
+    /// would mean the same thing it means there: suppress the category.
+    fortress_spawners: Option<&'static [SpawnerData]>,
 }
 
 impl NetherSpawnRules {
@@ -116,21 +119,7 @@ impl NetherSpawnRules {
                     spawn_limit: 7,
                 },
             },
-            // NetherFortressStructure.FORTRESS_ENEMIES. The pinned fortress.json
-            // registers the same list for its piece-level Monster override.
-            fortress_spawners: [
-                ("minecraft:blaze", 2, 3, 10),
-                ("minecraft:zombified_piglin", 4, 4, 5),
-                ("minecraft:wither_skeleton", 5, 5, 8),
-                ("minecraft:skeleton", 5, 5, 2),
-                ("minecraft:magma_cube", 4, 4, 3),
-            ]
-            .map(|(kind, min_count, max_count, weight)| SpawnerData {
-                kind: kind.into(),
-                min_count,
-                max_count,
-                weight,
-            }),
+            fortress_spawners: fortress_spawners(),
         }
     }
 
@@ -196,7 +185,11 @@ impl NetherSpawnRules {
                 && in_fortress(pos, NetherFortressBounds::Structure))
                 || in_fortress(pos, NetherFortressBounds::Piece))
         {
-            return &self.fortress_spawners;
+            // The override replaces the biome list; `fortress_spawners()` reports the
+            // one case where there is nothing to replace it with.
+            if let Some(list) = self.fortress_spawners {
+                return list;
+            }
         }
         let category = match category {
             MobCategory::Monster => "monster",
@@ -216,6 +209,30 @@ fn nether_spawn_below(pos: NaturalSpawnPos) -> NaturalSpawnPos {
         y: pos.y - 1,
         ..pos
     }
+}
+
+/// `NetherFortressStructure`'s piece-level `monster` override, from the datapack.
+///
+/// `FORTRESS_ENEMIES` has no separate bytecode table to port: 1.21.1 registers it as
+/// `spawn_overrides.monster` in `worldgen/structure/fortress.json`, which is exactly
+/// what `structure_pipeline` parses. Reading it from there keeps one copy of
+/// `blaze 10 / zombified_piglin 5 / wither_skeleton 8 / skeleton 2 / magma_cube 3`
+/// instead of two that can drift.
+fn fortress_spawners() -> Option<&'static [SpawnerData]> {
+    let list = feature::structure_spawn_override("minecraft:fortress", "monster");
+    if list.is_none() {
+        // Only reachable with no `worldgen/structure` data mounted at all. The reader
+        // then falls back to the biome table, which is observable here and in
+        // `spawners_at`'s own comment, never a quiet approximation of the fortress list.
+        static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        if WARNED.set(()).is_ok() {
+            eprintln!(
+                "NSPAWN worldgen/structure/fortress.json declares no `monster` spawn override; \
+                 Nether Fortress spawns fall back to the biome table"
+            );
+        }
+    }
+    list
 }
 
 /// WeightedRandomList.getRandom, using the same subtraction as choose_nightly_spawner.
@@ -615,6 +632,34 @@ mod nether_spawn_tests {
         assert_spawners(
             spawners(MobCategory::Creature, true, true, true),
             &[("minecraft:strider", 1, 2, 60)],
+        );
+    }
+
+    /// The fortress list is the *parsed* `fortress.json` slice, not a copy kept beside
+    /// it: pre-fix `NetherSpawnRules` owned a hand-written `[SpawnerData; 5]`, so this
+    /// identity could not hold and neither could any edit to the datapack reach play.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn the_fortress_override_is_read_from_the_structure_datapack() {
+        let data = feature::structure_spawn_override("minecraft:fortress", "monster")
+            .expect("worldgen/structure/fortress.json declares a monster spawn override");
+        let rules = NetherSpawnRules::vanilla();
+        assert_eq!(
+            rules.fortress_spawners.map(|list| list.as_ptr()),
+            Some(data.as_ptr()),
+            "the rules must return the parsed slice itself"
+        );
+        let entries = rules.spawners_at(
+            "minecraft:warped_forest",
+            MobCategory::Monster,
+            POS,
+            |_| false,
+            |_, bounds| bounds == NetherFortressBounds::Piece,
+        );
+        assert_eq!(
+            entries.as_ptr(),
+            data.as_ptr(),
+            "`spawners_at` must answer with the datapack's own list"
         );
     }
 }
