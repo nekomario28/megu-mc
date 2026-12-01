@@ -2027,8 +2027,11 @@ fn end_city_marker<W: TemplateWorld>(
         return;
     };
     out.entities.push(EntitySpawn {
-        pos,
+        pos: block_centre(pos),
+        block_pos: pos,
+        yaw: 0.0,
         id: id.to_string(),
+        nbt: None,
         hanging,
     });
 }
@@ -2048,8 +2051,11 @@ fn mansion_mob_marker<W: TemplateWorld>(
     };
     for _ in 0..count {
         out.entities.push(EntitySpawn {
-            pos,
+            pos: block_centre(pos),
+            block_pos: pos,
+            yaw: 0.0,
             id: id.to_string(),
+            nbt: None,
             hanging: None,
         });
     }
@@ -2540,7 +2546,7 @@ mod end_city_mansion_tests {
             .map(|spawn| {
                 format!(
                     "{}@{},{},{}",
-                    spawn.id, spawn.pos.0, spawn.pos.1, spawn.pos.2
+                    spawn.id, spawn.block_pos.0, spawn.block_pos.1, spawn.block_pos.2
                 )
             })
             .collect();
@@ -3108,7 +3114,14 @@ mod end_city_mansion_tests {
             assert_eq!(out.entities.len(), 1, "{rotation:?} stages one frame");
             let spawn = &out.entities[0];
             assert_eq!(spawn.id, "minecraft:item_frame");
-            assert_eq!(spawn.pos, (4, 70, 4));
+            assert_eq!(spawn.block_pos, (4, 70, 4));
+            assert_eq!(
+                spawn.pos,
+                [4.5, 70.0, 4.5],
+                "a frame hangs in the block centre native's `moveTo` call sites use"
+            );
+            assert_eq!(spawn.yaw, 0.0);
+            assert!(spawn.nbt.is_none(), "the ship's frame is authored, not a template record");
             let hanging = spawn.hanging.as_ref().expect("hanging payload");
             assert_eq!(hanging.facing, facing, "{rotation:?} facing");
             assert_eq!(

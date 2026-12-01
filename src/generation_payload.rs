@@ -90,19 +90,18 @@ pub(crate) enum GenerationPayload {
     ///
     /// Vanilla owner: `StructureTemplate.placeEntities`, which constructs each entity
     /// from the compound the template stored (`EntityType.loadEntityRecursive`) — so a
-    /// villager carries `VillagerData`, a piglin its equipment, an armor stand
-    /// `ArmorItems`/`Pose`, a bastion mob `CannotHunt`. This variant has no field for
-    /// that compound, and it cannot grow one from here: it is destructured *without*
-    /// `..` in `src/main.rs` (the payload materializer) and
-    /// `src/single_piece_structures.rs`, so a new field is a cross-owner wire change that
-    /// has to land together with the consumer that parses the bytes. Until that lands
-    /// the structure owners stage `id`/`pos`/`yaw` and no compound, which is a known and
-    /// named gap, not a silent substitution: the placing owners trace every template
-    /// entity they stage under `SPIPE_PAYLOAD`.
+    /// villager carries `VillagerData`/`Offers`, a piglin its equipment, an armor stand
+    /// `ArmorItems`/`Pose`/`DisabledSlots`, a bastion mob `CannotHunt`. `nbt` is that
+    /// compound, verbatim: the serialized unnamed root (`nbt::write_named` bytes, the
+    /// same encoding `BlockEntityNbt` uses), so the runtime re-loads the entity the way
+    /// native does instead of spawning a default one. `None` means the structure
+    /// *authored* the spawn rather than transporting a template record — a swamp hut's
+    /// witch, an ocean ruin's drowned, an end city's shulker, a monument elder.
     Entity {
         id: String,
         pos: [f64; 3],
         yaw: f32,
+        nbt: Option<Vec<u8>>,
     },
     /// A hanging entity a template or an end-city data marker places
     /// (`minecraft:item_frame` / `minecraft:glow_item_frame`). It is not a mob: the

@@ -58,6 +58,26 @@ pub(crate) struct Template {
     pub entities: Vec<EntityInfo>,
 }
 
+/// `StructureTemplate.placeEntities`' entity compound as the payload wire carries it.
+///
+/// Vanilla keeps the loaded compound (`EntityType.loadEntityRecursive`) and lets the
+/// constructor read it; the payload cannot hold a `Tag`, so the identical tree is
+/// serialized as the unnamed root compound `nbt::write_named` writes — the same
+/// encoding `GenerationPayload::BlockEntityNbt` uses, so `main.rs` decodes both with
+/// `nbt::read_named`. An encoder failure is a real defect (the tree came from a
+/// decoder), so it is named on stderr rather than turned into a silent bare spawn.
+pub(crate) fn entity_nbt_bytes(id: &str, nbt: &Tag) -> Option<Vec<u8>> {
+    match crate::nbt::write_named(&NbtString::text(""), nbt) {
+        Ok(bytes) => Some(bytes),
+        Err(reason) => {
+            eprintln!(
+                "megu-server: structure entity {id}: compound not serializable for the payload wire: {reason}"
+            );
+            None
+        }
+    }
+}
+
 fn integer_pos(value: &Tag) -> Result<Pos, &'static str> {
     let values = value
         .list()
@@ -1769,11 +1789,11 @@ impl Template {
     /// Vanilla runs the same `placeEntities` for every template placement: the
     /// mirror/rotation transform of the stored doubles (the `pos` `moveTo` reads), of
     /// the anchor block (the clip filter's input) and of the `Rotation` yaw, then the
-    /// entity itself. The jigsaw and template owners already share that transform
-    /// through `transformed_entities`; this entry point converges on it and on the same
-    /// `push_entity`/`push_item_frame` payload seam, so a template's entities cannot
-    /// depend on which owner placed it. Nothing was filtered by entity name here and
-    /// nothing is now.
+    /// entity itself, constructed from its own stored compound. The jigsaw and template
+    /// owners already share that transform through `transformed_entities` and now share
+    /// the compound too (`push_entity_with_nbt`), so a template's entities cannot depend
+    /// on which owner placed it. Nothing was filtered by entity name here and nothing is
+    /// now.
     ///
     /// Returns how many entities reached the payload seam.
     fn place_entity_payloads(
@@ -1808,7 +1828,12 @@ impl Template {
                 }
                 continue;
             }
-            ctx.push_entity(&entity.id, entity.pos, entity.yaw);
+            ctx.push_entity_with_nbt(
+                &entity.id,
+                entity.pos,
+                entity.yaw,
+                entity_nbt_bytes(&entity.id, &info.nbt),
+            );
             staged += 1;
         }
         Ok(staged)
@@ -1862,46 +1887,60 @@ impl Template {
         &self,
         placement: Placement,
     ) -> Result<Vec<PlacedEntity>, &'static str> {
-        self.entities
-            .iter()
-            .map(|info| {
-                if !info.pos.iter().all(|v| v.is_finite()) {
-                    return Err("template entity position is not finite");
-                }
-                let Some(Tag::String(id)) = info.nbt.get("id") else {
-                    return Err("template entity needs a string id");
-                };
-                let id = id.to_utf8().map_err(|_| "template entity id is not UTF-8")?;
-                let (raw_yaw, pitch) = entity_rotation(&info.nbt)?;
-                #[cfg(not(all(test, megu_vanilla_data)))]
-                let _ = pitch;
-                let block = transformed_block_pos(
-                    info.block_pos,
-                    placement.mirror,
-                    placement.rotation,
-                    placement.pivot,
-                    placement.origin,
-                );
-                let pos = crate::structure_transform::entity(
-                    info.pos,
-                    placement.mirror,
-                    placement.rotation,
-                    placement.pivot,
-                );
-                Ok(PlacedEntity {
-                    pos: [
-                        pos[0] + f64::from(placement.origin.0),
-                        pos[1] + f64::from(placement.origin.1),
-                        pos[2] + f64::from(placement.origin.2),
-                    ],
-                    block_pos: block,
-                    yaw: transformed_yaw(raw_yaw, placement.mirror, placement.rotation),
-                    #[cfg(all(test, megu_vanilla_data))]
-                    pitch,
-                    id,
-                })
-            })
+        (0..self.entities.len())
+            .map(|index| self.transformed_entity(index, placement))
             .collect()
+    }
+
+    /// One `placeEntities` record after the transform, or the reason it cannot be
+    /// loaded. `transformed_entities` is this over the whole list; a caller that cannot
+    /// fail the placement needs the per-entry split, because native
+    /// `loadEntityRecursive` answers empty for one malformed entry and still places the
+    /// rest.
+    pub(crate) fn transformed_entity(
+        &self,
+        index: usize,
+        placement: Placement,
+    ) -> Result<PlacedEntity, &'static str> {
+        let info = self
+            .entities
+            .get(index)
+            .ok_or("template entity index outside template")?;
+        if !info.pos.iter().all(|v| v.is_finite()) {
+            return Err("template entity position is not finite");
+        }
+        let Some(Tag::String(id)) = info.nbt.get("id") else {
+            return Err("template entity needs a string id");
+        };
+        let id = id.to_utf8().map_err(|_| "template entity id is not UTF-8")?;
+        let (raw_yaw, pitch) = entity_rotation(&info.nbt)?;
+        #[cfg(not(all(test, megu_vanilla_data)))]
+        let _ = pitch;
+        let block = transformed_block_pos(
+            info.block_pos,
+            placement.mirror,
+            placement.rotation,
+            placement.pivot,
+            placement.origin,
+        );
+        let pos = crate::structure_transform::entity(
+            info.pos,
+            placement.mirror,
+            placement.rotation,
+            placement.pivot,
+        );
+        Ok(PlacedEntity {
+            pos: [
+                pos[0] + f64::from(placement.origin.0),
+                pos[1] + f64::from(placement.origin.1),
+                pos[2] + f64::from(placement.origin.2),
+            ],
+            block_pos: block,
+            yaw: transformed_yaw(raw_yaw, placement.mirror, placement.rotation),
+            #[cfg(all(test, megu_vanilla_data))]
+            pitch,
+            id,
+        })
     }
 
     pub(crate) fn load(root: &Tag, reg: &BReg) -> Result<Self, &'static str> {
@@ -4655,16 +4694,37 @@ mod tests {
             "the placement wrote its blocks"
         );
         assert_eq!(
-            ctx.payloads,
-            vec![(
-                (8, 72, 8),
-                GenerationPayload::Entity {
-                    id: "minecraft:pig".to_string(),
-                    pos: [8.5, 72.0, 8.25],
-                    yaw: 90.0,
-                }
-            )],
-            "the entity reaches the payload seam with its stored doubles and its `Rotation` yaw"
+            ctx.payloads.len(),
+            1,
+            "the entity reaches the payload seam"
+        );
+        let (payload_pos, payload) = &ctx.payloads[0];
+        assert_eq!(*payload_pos, (8, 72, 8), "the payload key is the placed block");
+        let GenerationPayload::Entity {
+            id,
+            pos,
+            yaw,
+            nbt,
+        } = payload
+        else {
+            panic!("a template entity stages the living-entity payload");
+        };
+        assert_eq!(id, "minecraft:pig");
+        assert_eq!(
+            *pos,
+            [8.5, 72.0, 8.25],
+            "the stored doubles transformed by the origin, not a block centre"
+        );
+        assert_eq!(*yaw, 90.0, "the `Rotation` yaw");
+        let (_, staged) = crate::nbt::read_named(
+            nbt.as_deref()
+                .expect("the template's compound travels with the spawn"),
+        )
+        .expect("the staged compound decodes");
+        assert_eq!(
+            staged.get("PersistenceRequired"),
+            Some(&Tag::Byte(1)),
+            "the template's own fields survive the wire"
         );
     }
 

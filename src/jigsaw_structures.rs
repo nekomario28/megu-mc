@@ -3277,16 +3277,15 @@ fn place_single_or_legacy<D: JigsawData>(
                 }
                 continue;
             }
-            // `GenerationPayload::Entity` carries `id`/`pos`/`yaw` and no compound (see its
-            // doc for why the wire cannot grow here): the template's `ArmorItems`,
-            // `VillagerData`, `CannotHunt`, ... stop at this seam, so name it under the
-            // trace flag rather than letting the spawn look complete.
-            if crate::trace_env::env_flag!("SPIPE_PAYLOAD") {
-                eprintln!(
-                    "SPIPE_PAYLOAD jigsaw entity {id} at {block_pos:?} stages id/pos/yaw only"
-                );
-            }
-            ctx.push_entity(&id, placed_entity.pos, placed_entity.yaw);
+            // `StructureTemplate.placeEntities` constructs the entity from the record's
+            // own compound, so the piece's `ArmorItems`, `VillagerData`, `CannotHunt`, ...
+            // ride the payload to the runtime instead of stopping at this seam.
+            ctx.push_entity_with_nbt(
+                &id,
+                placed_entity.pos,
+                placed_entity.yaw,
+                crate::structure_template::entity_nbt_bytes(&id, &info.nbt),
+            );
         }
     }
 
@@ -3740,16 +3739,34 @@ pub(crate) mod jigsaw_structures {
         )
         .expect("entity piece places");
 
+        assert_eq!(ctx.payloads.len(), 1, "the piece's one entity is staged");
+        let (payload_pos, payload) = &ctx.payloads[0];
+        assert_eq!(*payload_pos, (10, 70, 10));
+        let GenerationPayload::Entity {
+            id,
+            pos,
+            yaw,
+            nbt,
+        } = payload
+        else {
+            panic!("the template entity stages the living-entity payload");
+        };
+        assert_eq!(id, "minecraft:villager");
+        assert_eq!(*pos, [10.25, 70.5, 10.25]);
+        assert_eq!(*yaw, 110.0, "`Rotation` 20 rotated clockwise by 90");
+        let (_, staged) = crate::nbt::read_named(
+            nbt.as_deref()
+                .expect("the piece's compound travels with the spawn"),
+        )
+        .expect("the staged compound decodes");
+        let rotation = staged
+            .get("Rotation")
+            .and_then(Tag::list)
+            .expect("the compound's `Rotation`");
         assert_eq!(
-            ctx.payloads,
-            vec![(
-                (10, 70, 10),
-                GenerationPayload::Entity {
-                    id: "minecraft:villager".to_owned(),
-                    pos: [10.25, 70.5, 10.25],
-                    yaw: 110.0,
-                }
-            )]
+            rotation.first(),
+            Some(&Tag::Float(20.0f32.to_bits())),
+            "the record's own rotation is in the transported compound"
         );
     }
 
@@ -3817,11 +3834,16 @@ pub(crate) mod jigsaw_structures {
         )
         .expect("armorer piece places");
 
-        let mut staged: Vec<f32> = ctx
+        let mut staged: Vec<(Pos, [f64; 3], f32, Tag)> = ctx
             .payloads
             .iter()
             .filter_map(|(pos, payload)| match payload {
-                GenerationPayload::Entity { id, pos: entity_pos, yaw } => {
+                GenerationPayload::Entity {
+                    id,
+                    pos: entity_pos,
+                    yaw,
+                    nbt,
+                } => {
                     assert_eq!(id, "minecraft:armor_stand");
                     assert_eq!(entity_pos[1], 71.0, "the stand keeps its stored y");
                     assert_eq!(
@@ -3829,16 +3851,56 @@ pub(crate) mod jigsaw_structures {
                         [pos.0 as f64, pos.2 as f64],
                         "the payload key is the placed block"
                     );
-                    Some(*yaw)
+                    let (_, tag) = crate::nbt::read_named(
+                        nbt.as_deref()
+                            .expect("each stand carries its `ArmorItems`/`Pose` compound"),
+                    )
+                    .expect("the staged compound decodes");
+                    Some((*pos, *entity_pos, *yaw, tag))
                 }
                 _ => None,
             })
             .collect();
-        staged.sort_by(|a, b| a.partial_cmp(b).expect("yaw order"));
+        staged.sort_by(|a, b| a.2.partial_cmp(&b.2).expect("yaw order"));
         assert_eq!(
-            staged,
-            vec![45.0, 90.0],
-            "both stands reach the seam, each with its template `Rotation` yaw"
+            staged
+                .iter()
+                .map(|(_, pos, yaw, _)| (*pos, *yaw))
+                .collect::<Vec<_>>(),
+            vec![([2.5, 71.0, 1.5], 45.0), ([4.5, 71.0, 5.5], 90.0)],
+            "both stands reach the seam with their stored doubles and `Rotation` yaw"
+        );
+
+        // `taiga_armorer_2.nbt` gives the first stand an iron helmet in the head slot and
+        // a `Pose`/`DisabledSlots` compound; the second carries the same shape. These are
+        // the fields that made the by-name refusal lose a stand's whole identity.
+        let (first_pos, _, _, first) = &staged[0];
+        assert_eq!(*first_pos, (2, 71, 1));
+        assert_eq!(
+            first
+                .get("ArmorItems")
+                .and_then(Tag::list)
+                .and_then(|slots| slots.last())
+                .and_then(|head| head.get("id"))
+                .and_then(Tag::string)
+                .and_then(|id| id.to_utf8().ok())
+                .as_deref(),
+            Some("minecraft:iron_helmet"),
+            "the stand's helmet is in the compound that reaches the runtime"
+        );
+        let pose = first.get("Pose").expect("the stand's `Pose`");
+        assert!(
+            pose.get("Head").and_then(Tag::list).is_some(),
+            "the stand's head pose rides the wire"
+        );
+        assert_eq!(
+            first.get("DisabledSlots").and_then(Tag::int),
+            Some(0),
+            "`DisabledSlots` is part of the same compound"
+        );
+        assert!(
+            staged.iter().all(|(_, _, _, tag)| tag.get("Pose").is_some()),
+            "both stands carry their pose"
         );
     }
 

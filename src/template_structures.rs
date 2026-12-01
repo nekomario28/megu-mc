@@ -328,14 +328,35 @@ pub(crate) enum BeEvent {
     Clear(Pos),
 }
 
+/// One `StructureTemplate.placeEntities` (or data-marker) spawn on its way to the
+/// payload seam.
+///
+/// `pos` is the exact triple `Entity.moveTo` reads: a template record's transformed
+/// stored doubles plus the placement origin, or — for a spawn a piece authors itself —
+/// the block centre `(block.x + 0.5, block.y, block.z + 0.5)` native's own
+/// `moveTo`-with-centre call sites use. `block_pos` is the anchor the clip-box filter
+/// tests and the block the payload is keyed on, `yaw` the transformed `Rotation` yaw.
+/// `nbt` is the record's own compound, still parsed: `stage_payloads` serializes it for
+/// the wire, and only an authored spawn has none.
 #[derive(Clone, Debug)]
 pub(crate) struct EntitySpawn {
-    pub(crate) pos: Pos,
+    pub(crate) pos: [f64; 3],
+    pub(crate) block_pos: Pos,
+    pub(crate) yaw: f32,
     pub(crate) id: String,
+    /// `StructureTemplate.placeEntities`' `EntityType.loadEntityRecursive` input: the
+    /// compound the template stored for *this* entity. `None` when the piece authored
+    /// the spawn (`minecraft:drowned`, `minecraft:shulker`, a mansion's evoker).
+    pub(crate) nbt: Option<Tag>,
     /// `Some` for the hanging entities a template or data marker places: they carry
     /// a facing and a framed stack, which no mob payload can express. `None` for a
     /// living entity or a hull entity (`minecraft:shulker`, `minecraft:boat`, …).
     pub(crate) hanging: Option<HangingSpawn>,
+}
+
+/// The block-centre anchor native's authored spawn sites pass to `Entity.moveTo`.
+fn block_centre(pos: Pos) -> [f64; 3] {
+    [pos.0 as f64 + 0.5, pos.1 as f64, pos.2 as f64 + 0.5]
 }
 
 /// The two fields a hanging entity adds to a spawn.
@@ -371,18 +392,18 @@ pub(crate) fn stage_payloads(
             // `minecraft:glow_item_frame` is the same entity with a glowing item; the
             // payload carries the flag so the runtime needs no second name table.
             let glow = entity.id == "minecraft:glow_item_frame";
-            ctx.push_item_frame(entity.pos, glow, hanging.facing, hanging.item);
+            ctx.push_item_frame(entity.block_pos, glow, hanging.facing, hanging.item);
             continue;
         }
-        ctx.push_entity(
-            &entity.id,
-            [
-                entity.pos.0 as f64 + 0.5,
-                entity.pos.1 as f64,
-                entity.pos.2 as f64 + 0.5,
-            ],
-            0.0,
-        );
+        // `StructureTemplate.placeEntities` hands the record's own compound to the
+        // constructor; the wire carries it as the `BlockEntityNbt` encoding so the
+        // runtime re-loads `VillagerData`/`Offers`/`ArmorItems`/`Pose`/… instead of
+        // spawning a default entity. An authored spawn has no compound.
+        let nbt = entity
+            .nbt
+            .as_ref()
+            .and_then(|tag| crate::structure_template::entity_nbt_bytes(&entity.id, tag));
+        ctx.push_entity_with_nbt(&entity.id, entity.pos, entity.yaw, nbt);
     }
     for event in out.be_events {
         let BeEvent::Set(record) = event else {
@@ -1188,6 +1209,12 @@ fn saved_items(tag: &Tag) -> Option<Tag> {
 /// vanilla, so the limit now lives in the oracle comparison (`entity_lines`) and the
 /// production path stages the villager: `igloo/bottom.nbt` carries a villager and a
 /// zombie villager, and both spawn.
+///
+/// The transform is `Template::transformed_entity`, the same per-record owner the
+/// jigsaw and `place_blocks` entry points use, so the doubles and the yaw cannot drift
+/// between callers. One unloadable record is skipped and traced rather than failing the
+/// whole placement: that is native's `Optional.empty`, and a template's other entities
+/// still place.
 fn place_entities<W: TemplateWorld>(
     _world: &mut W,
     template: &Template,
@@ -1195,37 +1222,37 @@ fn place_entities<W: TemplateWorld>(
     settings: &Settings,
     out: &mut PlacementOut,
 ) {
-    for info in &template.entities {
-        let block = transform_pos(
-            info.block_pos,
-            settings.mirror,
-            settings.rotation,
-            settings.pivot,
-        );
-        let block = (
-            block.0.wrapping_add(origin.0),
-            block.1.wrapping_add(origin.1),
-            block.2.wrapping_add(origin.2),
-        );
+    if template.entities.is_empty() {
+        return;
+    }
+    let placement = crate::structure_template::Placement {
+        origin,
+        pivot: settings.pivot,
+        mirror: settings.mirror,
+        rotation: settings.rotation,
+    };
+    for (index, info) in template.entities.iter().enumerate() {
+        let entity = match template.transformed_entity(index, placement) {
+            Ok(entity) => entity,
+            Err(reason) => {
+                if crate::trace_env::env_flag!("SPIPE_PAYLOAD") {
+                    eprintln!("SPIPE_PAYLOAD template entity {index} refused: {reason}");
+                }
+                continue;
+            }
+        };
         if let Some(clip) = &settings.clip {
-            if !bb_inside(clip, block) {
+            if !bb_inside(clip, entity.block_pos) {
                 continue;
             }
         }
-        let Some(id) = nbt_str(&info.nbt, "id") else {
-            continue;
-        };
         let hanging = hanging_spawn(&info.nbt, settings.mirror, settings.rotation);
-        // `GenerationPayload::Entity` carries `id`/`pos`/`yaw` and no compound (see its
-        // doc for why the wire cannot grow here). The template's own `VillagerData`,
-        // `ArmorItems`, `Offers`, `PersistenceRequired`, ... stop at this seam, so say so
-        // under the trace flag instead of letting the spawn look complete.
-        if crate::trace_env::env_flag!("SPIPE_PAYLOAD") {
-            eprintln!("SPIPE_PAYLOAD template entity {id} at {block:?} stages id/pos/yaw only");
-        }
         out.entities.push(EntitySpawn {
-            pos: block,
-            id,
+            pos: entity.pos,
+            block_pos: entity.block_pos,
+            yaw: entity.yaw,
+            id: entity.id,
+            nbt: Some(info.nbt.clone()),
             hanging,
         });
     }
@@ -4391,8 +4418,11 @@ impl Piece {
                     }));
                 } else if metadata == "drowned" {
                     out.entities.push(EntitySpawn {
-                        pos,
+                        pos: block_centre(pos),
+                        block_pos: pos,
+                        yaw: 0.0,
                         id: "minecraft:drowned".to_string(),
+                        nbt: None,
                         hanging: None,
                     });
                     let state = if pos.1 > world.sea_level() {
@@ -7962,24 +7992,33 @@ mod template_structures_tests {
         let out = PlacementOut {
             entities: vec![
                 EntitySpawn {
-                    pos: (4, 70, 4),
+                    pos: block_centre((4, 70, 4)),
+                    block_pos: (4, 70, 4),
+                    yaw: 0.0,
                     id: "minecraft:item_frame".to_string(),
+                    nbt: None,
                     hanging: Some(HangingSpawn {
                         facing: 3,
                         item: Some(("minecraft:elytra".to_string(), 1)),
                     }),
                 },
                 EntitySpawn {
-                    pos: (5, 70, 4),
+                    pos: block_centre((5, 70, 4)),
+                    block_pos: (5, 70, 4),
+                    yaw: 0.0,
                     id: "minecraft:glow_item_frame".to_string(),
+                    nbt: None,
                     hanging: Some(HangingSpawn {
                         facing: 4,
                         item: None,
                     }),
                 },
                 EntitySpawn {
-                    pos: (6, 70, 4),
+                    pos: block_centre((6, 70, 4)),
+                    block_pos: (6, 70, 4),
+                    yaw: 0.0,
                     id: "minecraft:shulker".to_string(),
+                    nbt: None,
                     hanging: None,
                 },
             ],
@@ -8012,6 +8051,7 @@ mod template_structures_tests {
                         id: "minecraft:shulker".to_string(),
                         pos: [6.5, 70.0, 4.5],
                         yaw: 0.0,
+                        nbt: None,
                     }
                 ),
             ]
@@ -8054,9 +8094,9 @@ mod template_structures_tests {
                 format!(
                     "{}@{},{},{}",
                     oracle_entity_class(&spawn.id),
-                    spawn.pos.0,
-                    spawn.pos.1,
-                    spawn.pos.2
+                    spawn.block_pos.0,
+                    spawn.block_pos.1,
+                    spawn.block_pos.2
                 )
             })
             .collect();
@@ -9497,7 +9537,8 @@ mod template_structures_tests {
         assert_eq!(postprocess_bush_shape(reg, upper, &mut world, pos), Some(air));
     }
 
-    /// `StructureTemplate.placeEntities` places *every* entity a template stores.
+    /// `StructureTemplate.placeEntities` places *every* entity a template stores, and
+    /// constructs each one from its own compound.
     ///
     /// `igloo/bottom.nbt` is the measured case: its basement holds a `minecraft:villager`
     /// (cleric, with `VillagerData`/`Offers`/`Inventory`) and a `minecraft:zombie_villager`
@@ -9505,6 +9546,12 @@ mod template_structures_tests {
     /// to skip the villager by name because the pinned native oracle harness cannot
     /// construct one, so the cellar spawned a zombie villager and no victim. This fails
     /// against that code: it stages one entity, not two.
+    ///
+    /// It also pins the two facts a block-centre / zero-yaw staging loses: the stored
+    /// doubles `moveTo` reads (the zombie's `z` is `1.300000011920929`, not the block
+    /// centre `1.5`) and the transformed `Rotation` yaw, plus the compound itself —
+    /// `VillagerData`/`Offers`/`ArmorItems`/`PersistenceRequired` reach the wire, which
+    /// is what `main.rs` re-loads instead of spawning a default villager.
     #[test]
     fn igloo_bottom_stages_the_villager_and_the_zombie_villager() {
         // Touches process-global generator/registry state; serialized on the world guard.
@@ -9522,7 +9569,12 @@ mod template_structures_tests {
             .iter()
             .find(|info| nbt_str(&info.nbt, "id").as_deref() == Some("minecraft:villager"))
             .expect("the cellar's villager is in the template");
-        for field in ["VillagerData", "Offers", "PersistenceRequired"] {
+        for field in [
+            "VillagerData",
+            "Offers",
+            "PersistenceRequired",
+            "ArmorItems",
+        ] {
             assert!(
                 villager.nbt.get(field).is_some(),
                 "the skipped villager carries `{field}`: that is what the name filter discarded"
@@ -9554,22 +9606,95 @@ mod template_structures_tests {
         .expect("igloo bottom places");
         stage_payloads(&mut ctx, out);
 
-        let mut staged: Vec<(Pos, String)> = ctx
+        let mut staged: Vec<(Pos, String, [f64; 3], f32, Tag)> = ctx
             .payloads
             .iter()
             .filter_map(|(pos, payload)| match payload {
-                GenerationPayload::Entity { id, .. } => Some((*pos, id.clone())),
+                GenerationPayload::Entity {
+                    id,
+                    pos: entity_pos,
+                    yaw,
+                    nbt,
+                } => {
+                    let bytes = nbt
+                        .as_deref()
+                        .expect("every template entity carries its compound");
+                    let (_, tag) =
+                        crate::nbt::read_named(bytes).expect("the staged compound decodes");
+                    Some((*pos, id.clone(), *entity_pos, *yaw, tag))
+                }
                 _ => None,
             })
             .collect();
-        staged.sort();
+        staged.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(
-            staged,
-            vec![
-                ((2, 71, 1), "minecraft:villager".to_string()),
-                ((4, 71, 1), "minecraft:zombie_villager".to_string()),
-            ],
-            "both template entities reach the payload seam at their placed block"
+            staged.len(),
+            2,
+            "both template entities reach the payload seam, neither dropped"
+        );
+
+        // `igloo/bottom.nbt`: villager `pos [2.5, 1.0, 1.5]`, `Rotation [-4.32769775390625,
+        // -3.4165499210357666]`, origin `(0, 70, 0)`, mirror/rotation `None`.
+        let (key, id, pos, yaw, tag) = &staged[0];
+        assert_eq!(*key, (2, 71, 1));
+        assert_eq!(id, "minecraft:villager");
+        assert_eq!(*pos, [2.5, 71.0, 1.5], "the stored doubles, not a block centre");
+        // `Mirror::None`/`Rotation::None` leaves the record's `Rotation` yaw alone, so the
+        // seam must carry exactly that float — not the `0.0` the old staging invented.
+        let (raw_yaw, _) = entity_rotation(&villager.nbt).expect("the villager's `Rotation`");
+        assert_eq!(*yaw, raw_yaw, "the record's own yaw, transformed");
+        assert_ne!(*yaw, 0.0);
+        let villager_data = tag.get("VillagerData").expect("`VillagerData` on the wire");
+        assert_eq!(
+            villager_data
+                .get("profession")
+                .and_then(Tag::string)
+                .and_then(|name| name.to_utf8().ok())
+                .as_deref(),
+            Some("minecraft:cleric"),
+            "the igloo's victim is a cleric, not a default villager"
+        );
+        assert_eq!(
+            villager_data
+                .get("type")
+                .and_then(Tag::string)
+                .and_then(|name| name.to_utf8().ok())
+                .as_deref(),
+            Some("minecraft:plains")
+        );
+        assert_eq!(villager_data.get("level").and_then(Tag::int), Some(1));
+        assert!(
+            tag.get("Offers")
+                .and_then(|offers| offers.get("Recipes"))
+                .and_then(Tag::list)
+                .is_some_and(|recipes| !recipes.is_empty()),
+            "the villager's trade offers are the template's, not a rolled default"
+        );
+        assert_eq!(
+            tag.get("PersistenceRequired"),
+            Some(&Tag::Byte(1)),
+            "`PersistenceRequired` rides the wire: the cellar villager never despawns"
+        );
+        assert!(
+            tag.get("ArmorItems").and_then(Tag::list).is_some(),
+            "equipment is part of the same compound"
+        );
+
+        // Same template's zombie villager: `pos [4.5, 1.0, 1.300000011920929]`,
+        // `Rotation [-95.78887939453125, 0.0]`.
+        let (key, id, pos, yaw, tag) = &staged[1];
+        assert_eq!(*key, (4, 71, 1));
+        assert_eq!(id, "minecraft:zombie_villager");
+        assert_eq!(
+            *pos,
+            [4.5, 71.0, 71.30000001192093],
+            "the stored z (1.300000011920929 + origin), not the block centre 1.5"
+        );
+        let (raw_yaw, _) = entity_rotation(&zombie.nbt).expect("the zombie's `Rotation`");
+        assert_eq!(*yaw, raw_yaw, "the record's own yaw, transformed");
+        assert!(
+            tag.get("VillagerData").is_some(),
+            "the conversion state travels with the zombie villager"
         );
     }
 }

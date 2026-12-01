@@ -8937,6 +8937,66 @@ fn materialize_generation_payloads_inner(
 ) {
     materialize_generation_payloads_for_dim(DimId::Overworld, staged);
 }
+/// `StructureTemplate.placeEntities`' entity half: load the record's own compound into a
+/// freshly spawned mob, then apply the placement's transformed triple.
+///
+/// Native `placeEntities` rewrites `Pos` to the transformed doubles, drops `UUID`, runs
+/// `EntityType.loadEntityRecursive` — the same `Entity#load` `/summon` performs — and
+/// finishes with `Entity.moveTo(x, y, z, yaw, getXRot())`. Megu follows that order
+/// through the crate's one entity-NBT writer ([`summon_apply_mob_nbt`]), so a template
+/// villager arrives with its `VillagerData`/`Offers`, an armor stand with
+/// `ArmorItems`/`Pose`/`DisabledSlots` and a bastion mob with `CannotHunt`: fields no flat
+/// payload field can enumerate. Fields with a live home land on `Mob` (`Health`, `Air`,
+/// `Fire`, `Motion`, `CustomName`, effects, scoreboard tags); the rest stay on the
+/// entity's `/data` record (`data_entity_extras`), which is what `/data get entity` and
+/// the `PersistenceRequired` despawn check read.
+///
+/// Returns whether the compound loaded. A failure is reported with the entity id and its
+/// anchor block — the bytes came from a tree this crate decoded, so unusable bytes are a
+/// defect rather than a template quirk — and the spawn keeps its default state instead of
+/// vanishing.
+fn apply_template_entity_nbt(
+    mob: &Arc<Mob>,
+    id: &str,
+    anchor: (i32, i32, i32),
+    pos: [f64; 3],
+    yaw: f32,
+    bytes: &[u8],
+) -> bool {
+    let decoded = crate::nbt::read_named(bytes).and_then(|(_, tag)| match tag {
+        crate::nbt::Tag::Compound(fields) => Ok(fields),
+        _ => Err("root tag is not a compound"),
+    });
+    let mut fields = match decoded {
+        Ok(fields) => fields,
+        Err(reason) => {
+            eprintln!(
+                "megu-server: structure entity {id} at {anchor:?}: template compound unusable \
+                 ({reason}); the spawn keeps its default state"
+            );
+            return false;
+        }
+    };
+    fields.insert(
+        crate::nbt::NbtString::text("Pos"),
+        crate::nbt::Tag::List(
+            6,
+            vec![
+                crate::nbt::Tag::Double(pos[0].to_bits()),
+                crate::nbt::Tag::Double(pos[1].to_bits()),
+                crate::nbt::Tag::Double(pos[2].to_bits()),
+            ],
+        ),
+    );
+    fields.remove(&crate::nbt::NbtString::text("UUID"));
+    summon_apply_mob_nbt(mob, &crate::nbt::Tag::Compound(fields));
+    // `Entity.moveTo` after the load: the placement's position and transformed yaw, and
+    // the pitch the compound loaded.
+    let mut state = mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let pitch = state.4;
+    *state = (pos[0], pos[1], pos[2], yaw, pitch);
+    true
+}
 fn materialize_generation_payloads_for_dim(
     dim: DimId,
     staged: Vec<(
@@ -9065,36 +9125,51 @@ fn materialize_generation_payloads_for_dim(
                 id,
                 pos: entity_pos,
                 yaw,
+                nbt,
             } => {
                 if let Some(etype) = name_to_etype(&id) {
-                    let mut ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
-                    if ms.len() < MOB_CAP {
-                        let mut uuid = [0u8; 16];
-                        assert!(os_fill_random(&mut uuid), "entity UUID entropy");
-                        uuid[6] = (uuid[6] & 15) | 64;
-                        uuid[8] = (uuid[8] & 63) | 128;
-                        ms.push(Arc::new(Mob {
-                            dim,
-                            eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
-                            uuid,
-                            etype,
-                            pos: Mutex::new((
-                                entity_pos[0],
-                                entity_pos[1],
-                                entity_pos[2],
-                                yaw,
-                                0.0,
-                            )),
-                            hp: Mutex::new(default_mob_hp(&id)),
-                            last_hit: Mutex::new(Instant::now() - Duration::from_secs(10)),
-                            hurt_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
-                            last_hurt_tick: Mutex::new(None),
-                            vel: Mutex::new([0.0; 3]),
-                            fuse: Mutex::new(0),
-                            fire_ticks: Mutex::new(0),
-                            love: Mutex::new(0),
-                            air: Mutex::new(server_ticks(AIR_SUPPLY_GT) as i32),
-                        }));
+                    // Scoped like `/summon`'s spawn: the compound load below broadcasts
+                    // entity metadata, and holding `mobs()` across a second lock is the
+                    // shape that has deadlocked this crate before.
+                    let spawned = {
+                        let mut ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
+                        if ms.len() < MOB_CAP {
+                            let mut uuid = [0u8; 16];
+                            assert!(os_fill_random(&mut uuid), "entity UUID entropy");
+                            uuid[6] = (uuid[6] & 15) | 64;
+                            uuid[8] = (uuid[8] & 63) | 128;
+                            let mob = Arc::new(Mob {
+                                dim,
+                                eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
+                                uuid,
+                                etype,
+                                pos: Mutex::new((
+                                    entity_pos[0],
+                                    entity_pos[1],
+                                    entity_pos[2],
+                                    yaw,
+                                    0.0,
+                                )),
+                                hp: Mutex::new(default_mob_hp(&id)),
+                                last_hit: Mutex::new(Instant::now() - Duration::from_secs(10)),
+                                hurt_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
+                                last_hurt_tick: Mutex::new(None),
+                                vel: Mutex::new([0.0; 3]),
+                                fuse: Mutex::new(0),
+                                fire_ticks: Mutex::new(0),
+                                love: Mutex::new(0),
+                                air: Mutex::new(server_ticks(AIR_SUPPLY_GT) as i32),
+                            });
+                            ms.push(mob.clone());
+                            Some(mob)
+                        } else {
+                            None
+                        }
+                    };
+                    // `StructureTemplate.placeEntities`: the entity exists in the level,
+                    // then its own compound is loaded into it.
+                    if let (Some(mob), Some(bytes)) = (spawned, &nbt) {
+                        apply_template_entity_nbt(&mob, &id, pos, entity_pos, yaw, bytes);
                     }
                 }
             }
@@ -31191,6 +31266,7 @@ mod mineshaft_runtime_tests {
                     id: "minecraft:shulker".to_owned(),
                     pos: [1.5, 64.5, 0.5],
                     yaw: 0.0,
+                    nbt: None,
                 },
             ),
             (
@@ -31414,6 +31490,7 @@ mod mineshaft_runtime_tests {
                     id: (*id).to_owned(),
                     pos: [fx, 65.0, 5.5],
                     yaw: 90.0,
+                    nbt: None,
                 },
             ));
         }
@@ -31497,11 +31574,235 @@ mod mineshaft_runtime_tests {
                 id: "minecraft:witch".to_owned(),
                 pos: [0.5, 65.0, 0.5],
                 yaw: 0.0,
+                nbt: None,
             },
         )]);
         assert_eq!(
             mobs().lock().unwrap_or_else(|e| e.into_inner()).len(),
             MOB_CAP
+        );
+    }
+
+    /// A structure entity's template compound reaches the live entity, not only its id.
+    ///
+    /// `StructureTemplate.placeEntities` loads the record's own compound before
+    /// `Entity.moveTo`, so a placed igloo cleric carries `VillagerData`/`Offers`/
+    /// `PersistenceRequired` and a placed taiga stand `ArmorItems`/`Pose`/`DisabledSlots`.
+    /// Against a materializer that only stages `id`/`pos`/`yaw` every one of those is
+    /// absent, the villager reads as a default one, and `mob_is_persistent` answers
+    /// `false` for it — which is the defect this test pins.
+    #[test]
+    fn structure_entity_payload_applies_the_template_compound() {
+        let _guard = world_guard();
+        let _snap = RuntimeSnapshot::take();
+        use crate::generation_payload::GenerationPayload;
+
+        fn compound_tag(
+            fields: impl IntoIterator<Item = (&'static str, crate::nbt::Tag)>,
+        ) -> crate::nbt::Tag {
+            crate::nbt::Tag::Compound(
+                fields
+                    .into_iter()
+                    .map(|(key, value)| (crate::nbt::NbtString::text(key), value))
+                    .collect(),
+            )
+        }
+        fn string_tag(value: &str) -> crate::nbt::Tag {
+            crate::nbt::Tag::String(crate::nbt::NbtString::text(value))
+        }
+        /// The payload encoding: the unnamed root compound `write_named` produces.
+        fn staged_compound(
+            fields: impl IntoIterator<Item = (&'static str, crate::nbt::Tag)>,
+        ) -> Option<Vec<u8>> {
+            Some(
+                crate::nbt::write_named(&crate::nbt::NbtString::text(""), &compound_tag(fields))
+                    .expect("payload compound"),
+            )
+        }
+
+        // `igloo/bottom.nbt`'s cleric, condensed to the fields this test follows: the
+        // template-local `Pos`/`Rotation` are the values native overwrites before the
+        // load, so a pass-through that applied them would place the villager in the
+        // template's own frame.
+        let villager_nbt = staged_compound([
+            ("id", string_tag("minecraft:villager")),
+            (
+                "VillagerData",
+                compound_tag([
+                    ("profession", string_tag("minecraft:cleric")),
+                    ("type", string_tag("minecraft:plains")),
+                    ("level", crate::nbt::Tag::Int(1)),
+                ]),
+            ),
+            ("Offers", compound_tag(std::iter::empty())),
+            ("PersistenceRequired", crate::nbt::Tag::Byte(1)),
+            (
+                "Pos",
+                crate::nbt::Tag::List(
+                    6,
+                    vec![
+                        crate::nbt::Tag::Double(2.5f64.to_bits()),
+                        crate::nbt::Tag::Double(1.0f64.to_bits()),
+                        crate::nbt::Tag::Double(1.5f64.to_bits()),
+                    ],
+                ),
+            ),
+            (
+                "Rotation",
+                crate::nbt::Tag::List(
+                    5,
+                    vec![
+                        crate::nbt::Tag::Float(10.0f32.to_bits()),
+                        crate::nbt::Tag::Float(12.0f32.to_bits()),
+                    ],
+                ),
+            ),
+        ]);
+        // `village/taiga/houses/taiga_armorer_2.nbt`'s first stand: an iron helmet in the
+        // head slot (`ArmorItems` order is feet, legs, chest, head) plus its pose.
+        let stand_nbt = staged_compound([
+            ("id", string_tag("minecraft:armor_stand")),
+            (
+                "ArmorItems",
+                crate::nbt::Tag::List(
+                    10,
+                    vec![
+                        compound_tag(std::iter::empty()),
+                        compound_tag(std::iter::empty()),
+                        compound_tag(std::iter::empty()),
+                        compound_tag([("id", string_tag("minecraft:iron_helmet"))]),
+                    ],
+                ),
+            ),
+            (
+                "Pose",
+                compound_tag([(
+                    "Head",
+                    crate::nbt::Tag::List(
+                        5,
+                        vec![
+                            crate::nbt::Tag::Float(0.0f32.to_bits()),
+                            crate::nbt::Tag::Float(0.0f32.to_bits()),
+                            crate::nbt::Tag::Float(0.0f32.to_bits()),
+                        ],
+                    ),
+                )]),
+            ),
+            ("DisabledSlots", crate::nbt::Tag::Int(0)),
+            ("ShowArms", crate::nbt::Tag::Byte(0)),
+        ]);
+
+        materialize_generation_payloads_for_dim(
+            DimId::Overworld,
+            vec![
+                (
+                    (2, 71, 1),
+                    GenerationPayload::Entity {
+                        id: "minecraft:villager".to_owned(),
+                        pos: [2.5, 71.0, 1.5],
+                        yaw: 45.0,
+                        nbt: villager_nbt,
+                    },
+                ),
+                (
+                    (4, 71, 5),
+                    GenerationPayload::Entity {
+                        id: "minecraft:armor_stand".to_owned(),
+                        pos: [4.5, 71.0, 5.5],
+                        yaw: 90.0,
+                        nbt: stand_nbt,
+                    },
+                ),
+            ],
+        );
+
+        let (villager_eid, stand_eid) = {
+            let ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
+            let villager = ms
+                .iter()
+                .find(|mob| mob.etype == name_to_etype("minecraft:villager").unwrap())
+                .expect("the template villager is spawned");
+            let stand = ms
+                .iter()
+                .find(|mob| mob.etype == name_to_etype("minecraft:armor_stand").unwrap())
+                .expect("the template armor stand is spawned");
+            // `moveTo` after the load: the payload's position and yaw, the loaded pitch —
+            // the compound's own `Pos`/`Rotation[0]` never survive.
+            assert_eq!(
+                *villager.pos.lock().unwrap_or_else(|e| e.into_inner()),
+                (2.5, 71.0, 1.5, 45.0, 12.0),
+                "the placement's triple and transformed yaw win, the compound's pitch stays"
+            );
+            assert_eq!(
+                *stand.pos.lock().unwrap_or_else(|e| e.into_inner()),
+                (4.5, 71.0, 5.5, 90.0, 0.0)
+            );
+            (villager.eid, stand.eid)
+        };
+
+        let extras = data_entity_extras().lock().unwrap_or_else(|e| e.into_inner());
+        let villager = extras
+            .get(&format!("e:{villager_eid}"))
+            .expect("the villager's compound reached its `/data` record");
+        let villager_data = villager
+            .get("VillagerData")
+            .expect("`VillagerData` is on the live entity");
+        assert_eq!(
+            villager_data
+                .get("profession")
+                .and_then(crate::nbt::Tag::string)
+                .and_then(|name| name.to_utf8().ok())
+                .as_deref(),
+            Some("minecraft:cleric"),
+            "the cellar villager is the template's cleric, not a default one"
+        );
+        assert_eq!(
+            villager_data.get("level").and_then(crate::nbt::Tag::int),
+            Some(1)
+        );
+        assert!(
+            villager.get("Offers").is_some(),
+            "the template's trade offers are kept for the trade menu"
+        );
+        assert!(
+            matches!(villager.get("PersistenceRequired"), Some(crate::nbt::Tag::Byte(1))),
+            "`PersistenceRequired` is on the live entity"
+        );
+
+        let stand = extras
+            .get(&format!("e:{stand_eid}"))
+            .expect("the stand's compound reached its `/data` record");
+        assert_eq!(
+            stand
+                .get("ArmorItems")
+                .and_then(crate::nbt::Tag::list)
+                .and_then(|slots| slots.last())
+                .and_then(|head| head.get("id"))
+                .and_then(crate::nbt::Tag::string)
+                .and_then(|id| id.to_utf8().ok())
+                .as_deref(),
+            Some("minecraft:iron_helmet"),
+            "the stand wears the template's helmet"
+        );
+        assert!(
+            stand
+                .get("Pose")
+                .and_then(|pose| pose.get("Head"))
+                .and_then(crate::nbt::Tag::list)
+                .is_some(),
+            "the stand's pose is kept"
+        );
+        assert_eq!(
+            stand
+                .get("DisabledSlots")
+                .and_then(crate::nbt::Tag::int),
+            Some(0)
+        );
+        drop(extras);
+
+        assert!(
+            mob_is_persistent(villager_eid),
+            "the template's `PersistenceRequired` keeps the cellar villager alive on peaceful"
         );
     }
 }

@@ -742,11 +742,28 @@ impl<'a> FC<'a> {
         ));
     }
     /// One `StructureTemplate.placeEntities` spawn: the entity id, the `Entity.moveTo`
-    /// triple and its yaw. The template's own compound is not part of this call — see
-    /// `GenerationPayload::Entity`'s doc for the wire reason and for where the loss is
-    /// traced; the structure owners that read a template's `nbt` are the ones that hold
-    /// it, so they are the ones that must hand it over when the payload grows the field.
+    /// triple and its yaw, for a spawn the structure *authors* (`minecraft:witch`,
+    /// `minecraft:cat`, `minecraft:elder_guardian`, ...). A spawn that transports a
+    /// template record carries that record's own compound too: use
+    /// [`Self::push_entity_with_nbt`].
     pub(crate) fn push_entity(&mut self, id: &str, pos: [f64; 3], yaw: f32) {
+        self.push_entity_with_nbt(id, pos, yaw, None);
+    }
+    /// One `placeEntities` spawn carrying the compound the template stored.
+    ///
+    /// `nbt` is the unnamed root compound as `nbt::write_named` serializes it (the
+    /// `BlockEntityNbt` encoding), so `main.rs`'s materializer re-loads the entity
+    /// fields — `VillagerData`, `Offers`, `ArmorItems`, `Pose`, `PersistenceRequired`,
+    /// a mod's own keys — through the same decoder it uses for block entities. The
+    /// structure owners that read a template's `nbt` are the ones that hand it over;
+    /// an authored spawn has no compound and passes `None`.
+    pub(crate) fn push_entity_with_nbt(
+        &mut self,
+        id: &str,
+        pos: [f64; 3],
+        yaw: f32,
+        nbt: Option<Vec<u8>>,
+    ) {
         let block_pos = (
             pos[0].floor() as i32,
             pos[1].floor() as i32,
@@ -758,6 +775,7 @@ impl<'a> FC<'a> {
                 id: id.to_owned(),
                 pos,
                 yaw,
+                nbt,
             },
         ));
     }

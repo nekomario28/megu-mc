@@ -2467,17 +2467,22 @@ mod single_piece_tests {
         assert!(hut.spawned_witch);
         assert!(hut.spawned_cat);
 
-        let entities: Vec<(&str, [f64; 3], f32)> = ctx
+        let entities: Vec<(&str, [f64; 3], f32, bool)> = ctx
             .payloads
             .iter()
             .filter_map(|(_, p)| match p {
-                GenerationPayload::Entity { id, pos, yaw } => Some((id.as_str(), *pos, *yaw)),
+                GenerationPayload::Entity { id, pos, yaw, nbt } => {
+                    Some((id.as_str(), *pos, *yaw, nbt.is_some()))
+                }
                 _ => None,
             })
             .collect();
         assert_eq!(entities.len(), 2);
-        assert!(entities.contains(&("minecraft:witch", [2.5, 66.0, 3.5], 0.0)));
-        assert!(entities.contains(&("minecraft:cat", [2.5, 66.0, 3.5], 0.0)));
+        // A swamp hut authors its witch and cat (`SpawnerAnimals`-style spawn, no template
+        // record), so the spawn carries no compound: `false` here is the authored case,
+        // not a dropped template entity.
+        assert!(entities.contains(&("minecraft:witch", [2.5, 66.0, 3.5], 0.0, false)));
+        assert!(entities.contains(&("minecraft:cat", [2.5, 66.0, 3.5], 0.0, false)));
 
         // Re-running over an overlapping clip must not duplicate witch or cat.
         hut.post_process(&mut ctx, [0, -64, 0, 15, 319, 15]);
