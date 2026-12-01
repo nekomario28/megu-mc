@@ -63,10 +63,11 @@ pub mod world_facts;
 use std::path::PathBuf;
 
 use megu_client::cli::parse_host_port;
+use megu_client::world::{block_state_base_name, BlockTable};
 use megu_client_mesh::ffi::PackedVertex;
 use megu_client_mesh::{
     mesh_section, resolve_render_backend, Block, GpuCapabilities, GpuShaderCaps, GpuVendor, Layer,
-    Quad, RenderBackendPreference, Section, WATER,
+    Quad, RenderBackendPreference, Section, TINTED, TRANSLUCENT, WATER,
 };
 use megu_core::hash::Fnv1a64;
 use megu_ui::draw::{UiColor, UiCommand, UiDrawList, UiRect};
@@ -1312,17 +1313,260 @@ pub fn fingerprint_draw_list(width: u32, height: u32, list: &UiDrawList) -> u64 
 // Demo chunk scene (real client-port mesher, real packed-vertex buffers)
 // ---------------------------------------------------------------------------
 
-/// `state_id` values the demo scene uses; the deterministic palette in the
-/// terrain WGSL maps any registry id to a stable color, so these just need
-/// to be distinct.
-pub mod demo_states {
-    pub const GRASS: u32 = 10;
-    pub const DIRT: u32 = 11;
-    pub const STONE: u32 = 12;
-    pub const LOG: u32 = 13;
-    pub const LEAVES: u32 = 14;
-    pub const GLASS: u32 = 15;
-    pub const WATER_BLOCK: u32 = 16;
+/// One block role the built-in demo section is authored from.
+///
+/// The `--offline-demo` world is fixture content: a heightmap, a tree, a run of
+/// glass panes and a water pool, meshed through the real
+/// `megu_client_mesh::mesh_section`. Its block *states* still need an owner. A
+/// number written next to a role here would be a synthetic id wearing a
+/// registry id's clothes: the palette shader would colour it, but the next
+/// fact lookup keyed by `state_id` (sprites, materials, light) would silently
+/// read whatever real state owns that number.
+///
+/// So the roles are the only authored part. [`DemoBlockTable`] owns every
+/// `state_id` and every mesh fact:
+///
+/// * [`DemoBlockTable::from_registry`] resolves each role's state by registry
+///   name inside a loaded [`BlockTable`] and takes the mesh facts from
+///   [`BlockTable::mesh_block`] — the vanilla answer, no id literals.
+/// * [`DemoBlockTable::synthetic`] allocates a contiguous band for the
+///   asset-less demo, where no registry exists to read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DemoBlockRole {
+    Grass,
+    Dirt,
+    Stone,
+    Log,
+    Leaves,
+    Glass,
+    Water,
+}
+
+impl DemoBlockRole {
+    /// Declaration order, which is also the allocation order of the
+    /// asset-less synthetic band.
+    pub const ALL: [Self; 7] = [
+        Self::Grass,
+        Self::Dirt,
+        Self::Stone,
+        Self::Log,
+        Self::Leaves,
+        Self::Glass,
+        Self::Water,
+    ];
+
+    /// Row of this role in a [`DemoBlockTable`].
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// Full registry name of the block this role stands for. Only
+    /// [`DemoBlockTable::from_registry`] reads it; the synthetic band makes no
+    /// claim that these names answer for its ids.
+    pub const fn registry_name(self) -> &'static str {
+        match self {
+            Self::Grass => "minecraft:grass_block",
+            Self::Dirt => "minecraft:dirt",
+            Self::Stone => "minecraft:stone",
+            Self::Log => "minecraft:oak_log",
+            Self::Leaves => "minecraft:oak_leaves",
+            Self::Glass => "minecraft:glass",
+            Self::Water => "minecraft:water",
+        }
+    }
+}
+
+/// Block roles in the built-in demo section.
+pub const DEMO_BLOCK_ROLES: usize = DemoBlockRole::ALL.len();
+
+/// First id of the asset-less demo's contiguous synthetic band.
+///
+/// The demo palette colour is `hsv(fract(state_id * φ))` in the terrain WGSL
+/// (`palette_color`), so the band start is part of every recorded
+/// `--offline-demo` frame: it stays at the value those frames were captured
+/// with, while each id inside the band is still *allocated* here
+/// (`SYNTHETIC_STATE_ID_BASE + role.index()`), never spelled per block.
+const SYNTHETIC_STATE_ID_BASE: u32 = 10;
+
+/// Tint the asset-less demo authors for its glass panes (`0x3366cc`).
+const DEMO_GLASS_TINT: u32 = 0x3366cc;
+
+/// Why a demo scene could not take its state ids from a loaded registry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DemoBlockError {
+    /// The table carries no registry names at all — `BlockTable::builtin()`,
+    /// the zero-setup fallback. There is no name to resolve, so a caller that
+    /// wants vanilla ids has to supply the `block_states_1211.json` table
+    /// instead of silently receiving allocated surrogate ids.
+    NoRegistryNames,
+    /// The loaded table has no state for one of the demo's blocks.
+    MissingBlock {
+        role: DemoBlockRole,
+        name: &'static str,
+    },
+}
+
+impl std::fmt::Display for DemoBlockError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoRegistryNames => write!(
+                f,
+                "block table has no registry state names (builtin fallback); load \
+                 assets/block_states_1211.json to resolve demo states"
+            ),
+            Self::MissingBlock { role, name } => write!(
+                f,
+                "block table has no state for demo role {role:?} ({name})"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DemoBlockError {}
+
+/// Where a [`DemoBlockTable`] got its state ids.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DemoBlockIdSource {
+    /// Resolved by registry name in a loaded [`BlockTable`]: real vanilla
+    /// 1.21.1 state ids and vanilla mesh facts.
+    Registry,
+    /// Allocated contiguously because the demo runs without a block registry.
+    Synthetic,
+}
+
+/// Owner of the demo section's block states: the single place a demo
+/// `state_id` and its mesh facts are decided.
+#[derive(Clone, Debug)]
+pub struct DemoBlockTable {
+    state_ids: [u32; DEMO_BLOCK_ROLES],
+    blocks: [Block; DEMO_BLOCK_ROLES],
+    source: DemoBlockIdSource,
+}
+
+impl DemoBlockTable {
+    /// Resolve the demo's blocks inside a loaded registry table, so the demo
+    /// section renders with the same vanilla states and material facts as an
+    /// in-game chunk.
+    pub fn from_registry(table: &BlockTable) -> Result<Self, DemoBlockError> {
+        use std::collections::HashMap;
+
+        let names = table.state_names();
+        if names.is_empty() {
+            return Err(DemoBlockError::NoRegistryNames);
+        }
+        let mut by_block: HashMap<&str, u32> = HashMap::with_capacity(names.len());
+        for (id, name) in names.iter().enumerate() {
+            let base = block_state_base_name(name);
+            let Ok(state_id) = u32::try_from(id) else {
+                continue;
+            };
+            if base.is_empty() {
+                continue;
+            }
+            // Registry order is state order, so the first hit per block is its
+            // state zero — vanilla's default variant (`water[level=0]`,
+            // `oak_log[axis=y]`, `grass_block[snowy=false]`).
+            by_block.entry(base).or_insert(state_id);
+        }
+        let mut state_ids = [0u32; DEMO_BLOCK_ROLES];
+        let mut blocks = [Block::AIR; DEMO_BLOCK_ROLES];
+        for role in DemoBlockRole::ALL {
+            let name = role.registry_name();
+            let Some(&state_id) = by_block.get(name) else {
+                return Err(DemoBlockError::MissingBlock { role, name });
+            };
+            state_ids[role.index()] = state_id;
+            // Every mesh fact (layer flags, tint, fluid kind, occlusion) is the
+            // loaded registry's answer, so the demo cannot drift from the table
+            // the rest of the client renders with.
+            blocks[role.index()] = table.mesh_block(state_id);
+        }
+        Ok(Self {
+            state_ids,
+            blocks,
+            source: DemoBlockIdSource::Registry,
+        })
+    }
+
+    /// Allocate the asset-less demo's contiguous synthetic band.
+    ///
+    /// The band is the fixture's own palette: ids are assigned in
+    /// [`DemoBlockRole::ALL`] order from `SYNTHETIC_STATE_ID_BASE`, and the mesh
+    /// facts are this demo's authored materials (see `synthetic_demo_block`),
+    /// not a claim about the vanilla blocks the roles are named after. Any
+    /// caller holding a loaded registry must use [`Self::from_registry`].
+    pub fn synthetic() -> Self {
+        let mut state_ids = [0u32; DEMO_BLOCK_ROLES];
+        let mut blocks = [Block::AIR; DEMO_BLOCK_ROLES];
+        let mut next = SYNTHETIC_STATE_ID_BASE;
+        for role in DemoBlockRole::ALL {
+            let state_id = next;
+            next = next.saturating_add(1);
+            state_ids[role.index()] = state_id;
+            blocks[role.index()] = synthetic_demo_block(role, state_id);
+        }
+        Self {
+            state_ids,
+            blocks,
+            source: DemoBlockIdSource::Synthetic,
+        }
+    }
+
+    /// Which owner allocated these ids.
+    pub fn source(&self) -> DemoBlockIdSource {
+        self.source
+    }
+
+    /// The `state_id` this table assigned to one role.
+    pub fn state_id(&self, role: DemoBlockRole) -> u32 {
+        self.state_ids[role.index()]
+    }
+
+    /// The mesh facts this table holds for one role.
+    pub fn block(&self, role: DemoBlockRole) -> Block {
+        self.blocks[role.index()]
+    }
+
+    /// Every state id this table owns, in allocation order.
+    pub fn state_ids(&self) -> &[u32] {
+        &self.state_ids
+    }
+
+    /// True when `state_id` is one of this demo's own states — the check that
+    /// makes an orphaned quad id a test failure instead of a silently
+    /// mis-colored face.
+    pub fn owns(&self, state_id: u32) -> bool {
+        self.state_ids.contains(&state_id)
+    }
+}
+
+/// The asset-less demo band's material for one role.
+///
+/// DEBT, named: this is the only place the demo authors block mesh facts. It is
+/// the fixture's own content — the offline band has no registry to read — so
+/// nothing here is presented as the vanilla answer for
+/// [`DemoBlockRole::registry_name`]; the registry path reads
+/// `BlockTable::mesh_block` instead. Keeping it in one function leaves the debt
+/// one edit from deletion rather than spread through the scene builder.
+fn synthetic_demo_block(role: DemoBlockRole, state_id: u32) -> Block {
+    match role {
+        DemoBlockRole::Grass
+        | DemoBlockRole::Dirt
+        | DemoBlockRole::Stone
+        | DemoBlockRole::Log
+        | DemoBlockRole::Leaves => Block::opaque_cube(state_id),
+        DemoBlockRole::Glass => Block {
+            state_id,
+            tint: DEMO_GLASS_TINT,
+            flags: TRANSLUCENT | TINTED,
+            ..Block::AIR
+        },
+        DemoBlockRole::Water => Block {
+            state_id,
+            fluid_kind: WATER,
+            ..Block::AIR
+        },
+    }
 }
 
 /// A meshed demo section: opaque quads, translucent quads, and the section
@@ -1348,34 +1592,58 @@ impl DemoScene {
 /// `megu_client_mesh::mesh_section` — a heightmap of grass/dirt/stone, a
 /// tree, a stained-glass block, and a water pool — split into the opaque and
 /// translucent draw lists (translucent sorted back-to-front from `camera`).
+///
+/// The section is fixture content, so it renders with the demo's own
+/// [`DemoBlockTable::synthetic`] band. A caller that has loaded
+/// `assets/block_states_1211.json` should use [`build_vanilla_demo_scene`]
+/// instead, which takes every state id and mesh fact from that registry.
 pub fn build_demo_scene(camera: [f32; 3]) -> DemoScene {
-    use demo_states::*;
+    build_demo_scene_with(camera, &DemoBlockTable::synthetic())
+}
+
+/// Same demo section, built from a loaded vanilla registry table: every state
+/// id comes from the registry's state-name table and every mesh fact from
+/// [`BlockTable::mesh_block`], so the demo renders the real 1.21.1 states
+/// instead of the asset-less band.
+pub fn build_vanilla_demo_scene(
+    camera: [f32; 3],
+    table: &BlockTable,
+) -> Result<DemoScene, DemoBlockError> {
+    Ok(build_demo_scene_with(
+        camera,
+        &DemoBlockTable::from_registry(table)?,
+    ))
+}
+
+/// The one demo-section builder: geometry, opaque/translucent split and the
+/// translucent sort are shared; only the [`DemoBlockTable`] that owns the
+/// states varies.
+pub fn build_demo_scene_with(camera: [f32; 3], blocks: &DemoBlockTable) -> DemoScene {
     let mut section = Section::filled(Block::AIR, megu_client_mesh::Light::new(0, 15));
     let full_light = megu_client_mesh::Light::new(0, 15);
+    let grass = blocks.block(DemoBlockRole::Grass);
+    let dirt = blocks.block(DemoBlockRole::Dirt);
+    let stone = blocks.block(DemoBlockRole::Stone);
     // Heightmap: gentle 4..9 rolling terrain, stone deep, dirt middle,
     // grass on top.
     for x in 0..16 {
         for z in 0..16 {
             let h = 6 + ((x * 7 + z * 11 + x * z) % 5);
             for y in 0..h {
-                let state = if y + 1 == h {
-                    GRASS
+                let block = if y + 1 == h {
+                    grass
                 } else if y + 3 >= h {
-                    DIRT
+                    dirt
                 } else {
-                    STONE
+                    stone
                 };
-                section.set(x, y, z, Block::opaque_cube(state), full_light);
+                section.set(x, y, z, block, full_light);
             }
         }
     }
     // Water pool in the low corner: real fluid quads on the translucent pass
     // (fluid_level 0 = source block, the vanilla 8/9-height surface).
-    let water = Block {
-        state_id: WATER_BLOCK,
-        fluid_kind: WATER,
-        ..Block::AIR
-    };
+    let water = blocks.block(DemoBlockRole::Water);
     for x in 1..4 {
         for z in 1..4 {
             let h = 6 + ((x * 7 + z * 11 + x * z) % 5);
@@ -1385,25 +1653,24 @@ pub fn build_demo_scene(camera: [f32; 3]) -> DemoScene {
         }
     }
     // A small tree: log column + leaf cube.
+    let log = blocks.block(DemoBlockRole::Log);
     for y in 9..12 {
-        section.set(12, y, 12, Block::opaque_cube(LOG), full_light);
+        section.set(12, y, 12, log, full_light);
     }
+    let leaves = blocks.block(DemoBlockRole::Leaves);
     for x in 10..=14 {
         for y in 11..=13 {
             for z in 10..=14 {
                 if (x, y, z) != (12, 11, 12) && (x, y, z) != (12, 12, 12) {
-                    section.set(x, y, z, Block::opaque_cube(LEAVES), full_light);
+                    section.set(x, y, z, leaves, full_light);
                 }
             }
         }
     }
-    // Stained-glass panes: real `Layer::Translucent` quads with a tint.
-    let glass = Block {
-        state_id: GLASS,
-        tint: 0x3366cc,
-        flags: megu_client_mesh::TRANSLUCENT | megu_client_mesh::TINTED,
-        ..Block::AIR
-    };
+    // Stained-glass panes: in the synthetic band a real `Layer::Translucent`
+    // material with a tint; a registry table supplies its own layer flags and
+    // tint for the same state.
+    let glass = blocks.block(DemoBlockRole::Glass);
     for z in 6..=10 {
         section.set(5, 9, z, glass, full_light);
     }
@@ -1763,6 +2030,211 @@ mod tests {
         assert_eq!(
             fingerprint_draw_list(64, 64, &neg),
             fingerprint_draw_list(64, 64, &pos)
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Demo section block-state ownership
+    // -----------------------------------------------------------------------
+
+    /// Distinct `state_id`s the scene actually emits.
+    fn scene_state_ids(scene: &DemoScene) -> Vec<u32> {
+        let mut ids: Vec<u32> = scene
+            .opaque_quads
+            .iter()
+            .chain(scene.translucent_quads.iter())
+            .map(|quad| quad.state_id)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    #[test]
+    fn synthetic_demo_band_is_allocated_by_its_owner() {
+        let table = DemoBlockTable::synthetic();
+        assert_eq!(table.source(), DemoBlockIdSource::Synthetic);
+        assert_eq!(table.state_ids().len(), DEMO_BLOCK_ROLES);
+
+        // Allocation order *is* `DemoBlockRole::ALL`, and the band is contiguous:
+        // no role carries a number of its own.
+        let base = table.state_ids()[0];
+        for (slot, role) in DemoBlockRole::ALL.into_iter().enumerate() {
+            assert_eq!(table.state_id(role), table.state_ids()[slot]);
+            assert_eq!(table.state_id(role), base + slot as u32, "{role:?}");
+        }
+
+        // The band start is baked into every captured `--offline-demo` frame
+        // (the palette shader derives its hue from the id), so it may not drift
+        // silently; the ids inside the band still come from the allocator.
+        assert_eq!(
+            table.state_id(DemoBlockRole::Grass),
+            10,
+            "the asset-less band's first id is part of the recorded demo palette"
+        );
+
+        // Two roles never share one state.
+        let mut ids = table.state_ids().to_vec();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), DEMO_BLOCK_ROLES);
+    }
+
+    /// Every row of the owning table is a live state: a lone cell of that
+    /// role's material meshes, and every quad it emits carries that row's id.
+    #[test]
+    fn every_demo_role_meshes_with_its_own_allocated_state() {
+        let table = DemoBlockTable::synthetic();
+        for role in DemoBlockRole::ALL {
+            let light = megu_client_mesh::Light::new(0, 15);
+            let mut section = Section::filled(Block::AIR, light);
+            section.set(8, 8, 8, table.block(role), light);
+            let quads = mesh_section(&section.view());
+            assert!(!quads.is_empty(), "{role:?} must emit quads");
+            for quad in &quads {
+                assert_eq!(
+                    quad.state_id,
+                    table.state_id(role),
+                    "{role:?} emitted a state id its owner never allocated"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn demo_scene_quads_only_use_states_their_table_owns() {
+        let table = DemoBlockTable::synthetic();
+        let scene = build_demo_scene_with([8.0, 18.0, 26.0], &table);
+        assert!(!scene.opaque_quads.is_empty());
+        assert!(!scene.translucent_quads.is_empty());
+
+        for quad in scene
+            .opaque_quads
+            .iter()
+            .chain(scene.translucent_quads.iter())
+        {
+            assert!(
+                table.owns(quad.state_id),
+                "orphaned demo state {}: the demo table never allocated it",
+                quad.state_id
+            );
+        }
+
+        // The roles a viewer can see reach the mesh as their own state. `Dirt`
+        // and `Stone` are covered by the per-role mesh test above instead: the
+        // terrain's interior layers can be fully enclosed, so a quad count is
+        // not the right witness for them.
+        let emitted = scene_state_ids(&scene);
+        for role in [
+            DemoBlockRole::Grass,
+            DemoBlockRole::Water,
+            DemoBlockRole::Log,
+            DemoBlockRole::Leaves,
+            DemoBlockRole::Glass,
+        ] {
+            assert!(
+                emitted.contains(&table.state_id(role)),
+                "{role:?} never reached the section"
+            );
+        }
+
+        // The production `--offline-demo` entry point is this owner, not a
+        // parallel table: what `build_demo_scene` emits is exactly the states
+        // `DemoBlockTable::synthetic` allocated.
+        let production = build_demo_scene([8.0, 18.0, 26.0]);
+        assert_eq!(scene_state_ids(&production), emitted);
+        for quad in production
+            .opaque_quads
+            .iter()
+            .chain(production.translucent_quads.iter())
+        {
+            assert!(
+                table.owns(quad.state_id),
+                "build_demo_scene emitted unowned state {}",
+                quad.state_id
+            );
+        }
+    }
+
+    /// `assets/block_states_1211.json` when this checkout carries the generated
+    /// artifact; a clean-room tree has none and skips the registry-path test.
+    fn loaded_vanilla_block_table() -> Option<BlockTable> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../assets/block_states_1211.json");
+        if !path.is_file() {
+            return None;
+        }
+        Some(BlockTable::from_json_file(&path).expect("parse block_states_1211.json"))
+    }
+
+    /// The registry path, against the real artifact: every demo state id is the
+    /// loaded table's own id for that block, and every mesh fact is the table's
+    /// answer. The removed hand-written table cannot pass this: in
+    /// `block_states_1211.json` its `GRASS = 10` is `minecraft:dirt` and its
+    /// `DIRT = 11` is `minecraft:coarse_dirt`, so not one of its numbers named
+    /// the block it was written for.
+    #[test]
+    fn registry_demo_takes_state_ids_and_facts_from_the_loaded_table() {
+        let Some(table) = loaded_vanilla_block_table() else {
+            eprintln!(
+                "skipped: ../assets/block_states_1211.json is a local generator output \
+                 (run tools/vanilla_data/gen_vanilla_data.sh)"
+            );
+            return;
+        };
+        let demo =
+            DemoBlockTable::from_registry(&table).expect("every demo role is a vanilla block");
+        assert_eq!(demo.source(), DemoBlockIdSource::Registry);
+
+        for role in DemoBlockRole::ALL {
+            let state_id = demo.state_id(role);
+            let name = table
+                .state_name(state_id)
+                .expect("an owned state id names its block");
+            assert_eq!(
+                block_state_base_name(name),
+                role.registry_name(),
+                "{role:?} resolved to {name} instead of {}",
+                role.registry_name()
+            );
+            assert_eq!(
+                demo.block(role),
+                table.mesh_block(state_id),
+                "{role:?} mesh facts must come from the loaded table"
+            );
+        }
+
+        let scene = build_vanilla_demo_scene([8.0, 18.0, 26.0], &table).expect("demo scene");
+        assert!(!scene.opaque_quads.is_empty());
+        for quad in scene
+            .opaque_quads
+            .iter()
+            .chain(scene.translucent_quads.iter())
+        {
+            assert!(
+                demo.owns(quad.state_id),
+                "orphaned registry demo state {}",
+                quad.state_id
+            );
+        }
+        // The pool can only be fluid-layer quads if the water facts came from
+        // the registry rather than from this file.
+        let water = demo.state_id(DemoBlockRole::Water);
+        assert!(
+            scene
+                .translucent_quads
+                .iter()
+                .any(|quad| quad.state_id == water && quad.layer == Layer::Fluid),
+            "water must mesh as the registry's fluid state"
+        );
+    }
+
+    #[test]
+    fn registry_demo_rejects_a_table_without_registry_names() {
+        assert_eq!(
+            DemoBlockTable::from_registry(&BlockTable::builtin()).unwrap_err(),
+            DemoBlockError::NoRegistryNames,
+            "the builtin table must fail loudly instead of handing out surrogate ids"
         );
     }
 }
