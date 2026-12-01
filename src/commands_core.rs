@@ -5156,7 +5156,7 @@ fn command_usage(name: &str) -> String {
         "locate" => "/locate structure|biome|poi <id>",
         "loot" => "/loot spawn|give|insert|replace <target> <source>",
         "me" => "/me <action>",
-        "megu" => "/megu policy list|get <key>|set <key> <value>|reset|audit [player] [radius]|rollback <player> <radius> [max_blocks]|claim here|unclaim|trust <player>|untrust <player>|info|admin-unclaim|spawn-radius <n>|backup plan|status|metrics|mod add|remove|list|snapshot|restart|diff|shadowlight [on|off|status]|lazycatchup [on|off|status]",
+        "megu" => "/megu policy list|get <key>|set <key> <value>|reset|audit [player] [radius]|rollback <player> <radius> [max_blocks]|rollback status|claim here|unclaim|trust <player>|untrust <player>|info|admin-unclaim|spawn-radius <n>|backup plan|status|metrics|mod add|remove|list|snapshot|restart|diff|shadowlight [on|off|status]|lazycatchup [on|off|status]",
         "msg" | "tell" | "w" => "/msg <player> <message>",
         "op" => "/op <player>",
         "pardon" => "/pardon <player>",
@@ -5204,7 +5204,7 @@ fn command_usage(name: &str) -> String {
         "weather" => "/weather clear|rain|thunder [<duration>]",
         "whitelist" => "/whitelist on|off|list|add|remove|reload [<player>]",
         "worldborder" => "/worldborder center|add|set|damage|get|warning|buffer ...",
-        "world" => "/world list | create <name> [overworld|flat|void] | tp <name> | setspawn [<name>]",
+        "world" => "/world list | create <name> [overworld|flat|void|nether|end] | tp <name> | setspawn [<name>]",
         "?" => "/? [<command>]",
         _ => return "Unknown command or insufficient permissions".into(),
     };
@@ -8115,8 +8115,9 @@ fn megu_status_report() -> String {
         survival_mods: survival,
     };
     format!(
-        "{}\n{}",
+        "{}\n{}\n{}",
         format_operator_status_summary(&summary),
+        rollback_audit_totals_line(),
         chunk_hotspot_quarantine().format_hotspot_report()
     )
 }
@@ -8276,21 +8277,9 @@ fn run_megu_command_admin_wired(
             if level < 4 {
                 return P8C_DENIED.into();
             }
-            shutdown_world_save();
-            std::thread::spawn(|| {
-                std::thread::sleep(Duration::from_millis(150)); // flush reply
-                transfer_all_to_fallback();
-                stop_lan_announcer();
-                disconnect_all_clients("Server restarting");
-                std::thread::sleep(Duration::from_millis(100));
-                #[cfg(feature = "neoforge-events")]
-                if let Some(runtime) = java_compat::NEOFORGE.get() {
-                    runtime.cleanup_staged_mods();
-                }
-                // Exit 42: the supervisor reads it as "restart", distinct from
-                // /stop's 0.
-                std::process::exit(MEGU_RESTART_EXIT_CODE);
-            });
+            // Exit 42: the supervisor reads it as "restart", distinct from
+            // /stop's 0.
+            request_server_shutdown("Server restarting", MEGU_RESTART_EXIT_CODE);
             "Restarting the server".into()
         }
         _ => run_megu_command(ctx, level, args),
@@ -8355,39 +8344,161 @@ fn run_hub_command(me: Option<&Arc<Client>>) -> String {
     }
 }
 
+/// Apply one gamemode to a live player: the stored `Client.gm`, the 0x22
+/// GameMode packet, the 0x38 abilities sync, and the anti-xray lane that reads
+/// the new mode. `/gamemode` and managed-world entry share this one path.
+fn apply_player_gamemode(client: &Arc<Client>, mode: u8) {
+    *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = mode;
+    let mut packet = vec![3u8];
+    packet.extend_from_slice(&f32::from(mode).to_be_bytes());
+    let abilities = sync_player_flying(client.eid, mode, None);
+    if let Ok(mut socket) = client.sock.lock() {
+        let _ = send_packet(&mut socket, 0x22, packet);
+        let _ = send_packet(&mut socket, 0x38, abilities);
+    }
+    // Gamemode feeds the anti-xray lane: switching to spectator reveals,
+    // switching back re-arms the hysteresis.
+    update_underground_lane(client);
+}
+
+/// The graceful stop every operator entry point funnels through: final save,
+/// hub transfer, listener teardown, then `exit_code`. `/stop`, `/megu restart`,
+/// the idle-shutdown lifecycle action and the remote-control buttons all land
+/// here, so their teardown can never drift apart. A supervisor reads
+/// `MEGU_RESTART_EXIT_CODE` as "relaunch" and 0 as "intended stop".
+fn request_server_shutdown(reason: &str, exit_code: i32) {
+    shutdown_world_save();
+    let reason = reason.to_owned();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150)); // flush the reply
+        transfer_all_to_fallback();
+        stop_lan_announcer();
+        disconnect_all_clients(&reason);
+        std::thread::sleep(Duration::from_millis(100));
+        #[cfg(feature = "neoforge-events")]
+        if let Some(runtime) = java_compat::NEOFORGE.get() {
+            runtime.cleanup_staged_mods();
+        }
+        std::process::exit(exit_code);
+    });
+}
+
 /// Register `megu:<id>` as a live custom dimension, the datapack registrar
 /// path an imported `dimensions/megu/<id>` tree takes — fed the synthetic
-/// `dimension_type`/`dimension` JSON bodies the chosen generator needs.
+/// `dimension` JSON body the chosen generator needs.
+///
+/// The `dimension_type` is not synthesized: a managed world names the vanilla
+/// type its generator preset belongs to (`minecraft:overworld`,
+/// `minecraft:the_nether`, `minecraft:the_end`), so a Nether/End world gets
+/// that dimension's real window (0..256, ceiling, no skylight) instead of an
+/// Overworld-shaped copy. The fact comes from the dimension registry
+/// (`DimId::dimension_file`), never from a local table.
 fn register_managed_world_dimension(id: &str, generator: WorldGenerator) -> Result<(), String> {
     let key = format!("megu:{id}");
     if DimId::parse_dimension_id(&key).is_some() {
         return Ok(());
     }
-    let generator_json = match generator {
-        WorldGenerator::Overworld => {
-            "{\"type\":\"minecraft:noise\",\"settings\":\"minecraft:overworld\"}".to_string()
-        }
-        WorldGenerator::Flat => "{\"type\":\"minecraft:flat\",\"settings\":{\"layers\":[{\"block\":\"minecraft:bedrock\",\"height\":1},{\"block\":\"minecraft:dirt\",\"height\":2},{\"block\":\"minecraft:grass_block\",\"height\":1}],\"biome\":\"minecraft:plains\"}}".to_string(),
-        // `minecraft:debug` parses to the all-air Void generator; the
-        // Nether/End presets have no managed generator yet and ride the same
-        // honest fallback.
-        WorldGenerator::Void | WorldGenerator::Nether | WorldGenerator::End => {
-            "{\"type\":\"minecraft:debug\"}".to_string()
-        }
+    let preset = generator.vanilla_preset();
+    let Some(type_file) = preset.dim().dimension_file() else {
+        return Err(format!(
+            "generator {} has no vanilla dimension_type",
+            generator.name()
+        ));
     };
-    let files = vec![
-        (
-            format!("data/megu/dimension_type/{id}.json"),
-            "{\"min_y\":-64,\"height\":384}".to_string(),
+    let generator_json = match generator {
+        WorldGenerator::Flat => "{\"type\":\"minecraft:flat\",\"settings\":{\"layers\":[{\"block\":\"minecraft:bedrock\",\"height\":1},{\"block\":\"minecraft:dirt\",\"height\":2},{\"block\":\"minecraft:grass_block\",\"height\":1}],\"biome\":\"minecraft:plains\"}}".to_string(),
+        // `minecraft:debug` parses to the all-air Void generator.
+        WorldGenerator::Void => "{\"type\":\"minecraft:debug\"}".to_string(),
+        WorldGenerator::Overworld | WorldGenerator::Nether | WorldGenerator::End => format!(
+            "{{\"type\":\"minecraft:noise\",\"settings\":\"minecraft:{}\"}}",
+            preset.name()
         ),
-        (
-            format!("data/megu/dimension/{id}.json"),
-            format!("{{\"type\":\"megu:{id}\",\"generator\":{generator_json}}}"),
-        ),
-    ];
+    };
+    let files = vec![(
+        format!("data/megu/dimension/{id}.json"),
+        format!("{{\"type\":\"minecraft:{type_file}\",\"generator\":{generator_json}}}"),
+    )];
     let sources = [worldgen::DatapackDimensionSource::Entries(files)];
     worldgen::register_datapack_dimensions(&sources, name_to_state)
         .map_err(|e| format!("could not register dimension {key}: {e}"))?;
+    // A syntactically valid scan can still skip one dimension (an unparsable
+    // generator/type, printed by the loader); never report success for a
+    // dimension that did not land.
+    if DimId::parse_dimension_id(&key).is_none() {
+        return Err(format!(
+            "dimension {key} was not registered; see the dimension diagnostic above"
+        ));
+    }
+    Ok(())
+}
+
+/// Which seed each managed world's generator was last installed with; see
+/// [`ensure_managed_world_generator`].
+fn managed_world_generator_seeds() -> &'static Mutex<HashMap<String, u64>> {
+    static SEEDS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    SEEDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// `true` while every managed generator installed in this process used the
+/// live world seed. `worldgen` builds a custom `Noise` dimension lazily from
+/// its process-wide boot seed (`GEN_SEED`), so as long as no per-world seed has
+/// moved that value, a world with no explicit `seed` is served correctly
+/// without an eager install.
+fn managed_generator_lazy_seed_is_live() -> bool {
+    let live = managed_world_seed(None);
+    managed_world_generator_seeds()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .all(|seed| *seed == live)
+}
+
+/// Install a managed world's noise generator with that world's own seed.
+///
+/// `worldgen` keeps one lazily-used boot seed for custom `Noise` dimensions
+/// (`GEN_SEED`), so a per-world seed has to be installed explicitly at the
+/// owning seam (`worldgen::init_dim`) before the dimension is streamed. Called
+/// when a player enters the world; `Flat`/`Void` worlds carry no noise field
+/// and skip it, and a world with no explicit seed skips it while the lazy seed
+/// is still the live world seed. The install is memoized per world id, so
+/// re-entering a world does not rebuild its generator.
+fn ensure_managed_world_generator(
+    id: &str,
+    generator: WorldGenerator,
+    configured_seed: Option<u64>,
+) -> Result<(), String> {
+    if !generator.has_noise_generator() {
+        return Ok(());
+    }
+    let seed = managed_world_seed(configured_seed);
+    {
+        let installed = managed_world_generator_seeds()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if installed.get(id) == Some(&seed) {
+            return Ok(());
+        }
+    }
+    if configured_seed.is_none() && managed_generator_lazy_seed_is_live() {
+        return Ok(());
+    }
+    let Some(dim) = DimId::parse_dimension_id(&format!("megu:{id}")) else {
+        return Err(format!("Dimension megu:{id} is not registered"));
+    };
+    if !worldgen::init_dim(dim, seed, name_to_state) {
+        return Err(format!(
+            "could not install the {} generator for megu:{id} with seed {seed}",
+            generator.name()
+        ));
+    }
+    managed_world_generator_seeds()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id.to_owned(), seed);
+    eprintln!(
+        "[world] installed {} generator for megu:{id} with seed {seed}",
+        generator.name()
+    );
     Ok(())
 }
 
@@ -8395,40 +8506,54 @@ fn managed_world_spawn(ctx: &CmdCtx) -> [f64; 3] {
     [ctx.x, ctx.y, ctx.z]
 }
 
-/// `/world list|create <name> [overworld|flat|void]|tp <name>|setspawn [<name>]`
+/// `/world list|create <name> [overworld|flat|void|nether|end]|tp <name>|setspawn [<name>]`
 /// — the `[[worlds]]` managed-world surface, level 2 (gamemaster) like every
 /// other world-mutating cheat.
 fn run_world_command(ctx: &CmdCtx, args: &[&str]) -> String {
     match args {
         ["list"] => {
-            let worlds = managed_worlds().lock().unwrap_or_else(|e| e.into_inner());
-            if worlds.len() == 0 {
+            // Snapshot the rows first: `effective_pvp_enabled` takes the same
+            // registry lock, so formatting under it would deadlock.
+            let rows: Vec<(String, WorldGenerator, Option<u64>, WorldGameMode, [f64; 3])> = {
+                let worlds = managed_worlds().lock().unwrap_or_else(|e| e.into_inner());
+                worlds
+                    .iter()
+                    .map(|w| {
+                        (w.id.clone(), w.generator, w.seed, w.default_gamemode, w.spawn)
+                    })
+                    .collect()
+            };
+            if rows.is_empty() {
                 return "No managed worlds".into();
             }
-            let list = worlds
+            let list = rows
                 .iter()
-                .map(|w| {
+                .map(|(id, generator, seed, gamemode, spawn)| {
                     format!(
-                        "{} ({}, spawn {:.1} {:.1} {:.1})",
-                        w.id,
-                        world_generator_name(w.generator),
-                        w.spawn[0],
-                        w.spawn[1],
-                        w.spawn[2]
+                        "{id} ({}, seed {}, {}, pvp {}, spawn {:.1} {:.1} {:.1})",
+                        generator.name(),
+                        seed.map_or_else(|| "world".to_owned(), |seed| seed.to_string()),
+                        gamemode.name(),
+                        if effective_pvp_enabled(&format!("megu:{id}")) {
+                            "on"
+                        } else {
+                            "off"
+                        },
+                        spawn[0],
+                        spawn[1],
+                        spawn[2]
                     )
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            format!("Managed worlds ({}): {list}", worlds.len())
+            format!("Managed worlds ({}): {list}", rows.len())
         }
         ["create", name] | ["create", name, _] => {
-            let generator = match args.get(2).copied().unwrap_or("overworld") {
-                "overworld" => WorldGenerator::Overworld,
-                "flat" => WorldGenerator::Flat,
-                "void" => WorldGenerator::Void,
-                other => {
-                    return format!("unknown generator {other:?}; expected overworld|flat|void")
-                }
+            let requested = args.get(2).copied().unwrap_or("overworld");
+            let Some(generator) = WorldGenerator::parse(requested) else {
+                return format!(
+                    "unknown generator {requested:?}; expected {WORLD_GENERATOR_USAGE}"
+                );
             };
             if let Err(e) = register_managed_world_dimension(name, generator) {
                 return e;
@@ -8436,8 +8561,10 @@ fn run_world_command(ctx: &CmdCtx, args: &[&str]) -> String {
             let world = ManagedWorld {
                 id: name.to_string(),
                 generator,
-                seed: WORLD_SEED.load(Ordering::Relaxed),
-                pvp: live_pvp_enabled(),
+                // No explicit seed/pvp on `/world create`: both follow the live
+                // global setting until the operator edits the config row.
+                seed: None,
+                pvp: None,
                 default_gamemode: WorldGameMode::Survival,
                 spawn: [0.5, 64.0, 0.5],
             };
@@ -8446,43 +8573,51 @@ fn run_world_command(ctx: &CmdCtx, args: &[&str]) -> String {
                 .unwrap_or_else(|e| e.into_inner())
                 .add(world)
             {
-                Ok(()) => format!(
-                    "Created world {name} ({})",
-                    world_generator_name(generator)
-                ),
+                Ok(()) => format!("Created world {name} ({})", generator.name()),
                 Err(e) => e,
             }
         }
         ["tp", name] => {
             let world = {
                 let worlds = managed_worlds().lock().unwrap_or_else(|e| e.into_inner());
-                worlds
-                    .get(name)
-                    .map(|w| (w.id.clone(), w.generator, w.spawn))
+                worlds.get(name).map(|w| {
+                    (
+                        w.id.clone(),
+                        w.generator,
+                        w.spawn,
+                        w.seed,
+                        w.default_gamemode,
+                    )
+                })
             };
-            let Some((id, generator, spawn)) = world else {
+            let Some((id, generator, spawn, configured_seed, gamemode)) = world else {
                 return format!("Unknown world: {name}");
             };
             if let Err(e) = register_managed_world_dimension(&id, generator) {
                 return e;
             }
+            let Some(client) = ctx.me.as_ref() else {
+                return "A player is required for /world tp".into();
+            };
             let Some(dim) = DimId::parse_dimension_id(&format!("megu:{id}")) else {
                 return format!("Dimension megu:{id} is not registered");
             };
-            match &ctx.me {
-                Some(client) => {
-                    let view = (*client.view.lock().unwrap_or_else(|e| e.into_inner()))
-                        .clamp(2, live_view_distance());
-                    switch_client_dimension(
-                        client,
-                        dim,
-                        (spawn[0], spawn[1], spawn[2], 0.0, 0.0),
-                        view,
-                    );
-                    format!("Teleported to world {id}")
-                }
-                None => "A player is required for /world tp".into(),
+            // The world's own seed (or the live world seed) is installed
+            // before any chunk of the dimension is streamed.
+            if let Err(e) = ensure_managed_world_generator(&id, generator, configured_seed) {
+                return e;
             }
+            // `GameType` is part of entering a managed world: the spawn packet
+            // below carries it, so it must be set before the dimension switch.
+            apply_player_gamemode(client, gamemode.vanilla_id());
+            let view = (*client.view.lock().unwrap_or_else(|e| e.into_inner()))
+                .clamp(2, live_view_distance());
+            switch_client_dimension(client, dim, (spawn[0], spawn[1], spawn[2], 0.0, 0.0), view);
+            format!(
+                "Teleported to world {id} ({}, {})",
+                generator.name(),
+                gamemode.name()
+            )
         }
         ["setspawn"] | ["setspawn", _] => {
             // Without a name the managed world the caller stands in wins;
@@ -8512,17 +8647,9 @@ fn run_world_command(ctx: &CmdCtx, args: &[&str]) -> String {
                 world.spawn[0], world.spawn[1], world.spawn[2]
             )
         }
-        _ => "usage: /world list | create <name> [overworld|flat|void] | tp <name> | setspawn [<name>]".into(),
-    }
-}
-
-fn world_generator_name(generator: WorldGenerator) -> &'static str {
-    match generator {
-        WorldGenerator::Overworld => "overworld",
-        WorldGenerator::Flat => "flat",
-        WorldGenerator::Void => "void",
-        WorldGenerator::Nether => "nether",
-        WorldGenerator::End => "end",
+        _ => format!(
+            "usage: /world list | create <name> [{WORLD_GENERATOR_USAGE}] | tp <name> | setspawn [<name>]"
+        ),
     }
 }
 
@@ -8950,17 +9077,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             } else { me.cloned() };
             match target {
                 Some(c) => {
-                    *c.gm.lock().unwrap_or_else(|e| e.into_inner()) = mode;
-                    let mut g = vec![3u8];
-                    g.extend_from_slice(&f32::from(mode).to_be_bytes());
-                    let ab = sync_player_flying(c.eid, mode, None);
-                    if let Ok(mut w) = c.sock.lock() {
-                        let _ = send_packet(&mut w, 0x22, g);
-                        let _ = send_packet(&mut w, 0x38, ab);
-                    }
-                    // Gamemode feeds the anti-xray lane: switching to spectator
-                    // reveals, switching back re-arms the hysteresis.
-                    update_underground_lane(&c);
+                    apply_player_gamemode(&c, mode);
                     format!("Set {}'s gamemode to {}", c.name, gm)
                 }
                 None => "player only".into(),
@@ -9000,19 +9117,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             format!("Set idle timeout to {minutes} minutes")
         }
         "stop" => {
-            shutdown_world_save();
-            std::thread::spawn(|| {
-                std::thread::sleep(Duration::from_millis(150)); // flush reply
-                transfer_all_to_fallback();
-                stop_lan_announcer();
-                disconnect_all_clients("Server closed");
-                std::thread::sleep(Duration::from_millis(100));
-                #[cfg(feature = "neoforge-events")]
-                if let Some(runtime) = java_compat::NEOFORGE.get() {
-                    runtime.cleanup_staged_mods();
-                }
-                std::process::exit(0);
-            });
+            request_server_shutdown("Server closed", 0);
             "Stopping the server".into()
         }
         "restart" => run_restart_command(&args),
@@ -12833,6 +12938,158 @@ mod admin_wire_tests {
             .remove("aw_world");
         let mut directory = hub_directory().lock().unwrap_or_else(|e| e.into_inner());
         directory.remove_server("aw_hub");
+    }
+
+    /// `generator=nether|end` is a first-class managed preset: it registers the
+    /// dimension under the vanilla Nether/End `dimension_type`, so the world
+    /// window/ceiling/skylight facts are the real ones instead of an
+    /// Overworld-shaped copy.
+    #[test]
+    fn managed_world_nether_and_end_generators_register_vanilla_dimension_types() {
+        let _guard = world_guard();
+        let ctx = aw_ctx(None);
+        for (name, generator) in [("aw_nether_world", "nether"), ("aw_end_world", "end")] {
+            let reply = run_command_ctx(
+                &ctx,
+                &format!("/world create {name} {generator}"),
+                &mut None,
+            );
+            assert_eq!(reply, format!("Created world {name} ({generator})"));
+            let dim = DimId::parse_dimension_id(&format!("megu:{name}"))
+                .unwrap_or_else(|| panic!("{name} dimension registered"));
+            assert_eq!(dim.min_y(), 0, "{name} uses the {generator} window");
+            assert_eq!(dim.height(), 256, "{name} uses the {generator} window");
+            assert!(!dim.has_skylight(), "{name} has no sky light");
+            let facts = worldgen::dimension_facts(dim);
+            assert_eq!(
+                facts.has_ceiling,
+                generator == "nether",
+                "{name} ceiling follows the {generator} type"
+            );
+        }
+        // An unknown preset is refused with the full accepted vocabulary.
+        let reply = run_command_ctx(&ctx, "/world create aw_bad_world lava", &mut None);
+        assert!(reply.contains("unknown generator"), "{reply}");
+        assert!(
+            reply.contains("overworld|flat|void|nether|end"),
+            "{reply}"
+        );
+        let list = run_command_ctx(&ctx, "/world list", &mut None);
+        assert!(list.contains("aw_nether_world (nether"), "{list}");
+
+        let mut worlds = managed_worlds()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        worlds.remove("aw_nether_world");
+        worlds.remove("aw_end_world");
+    }
+
+    /// A configured `seed` is kept on the world row and resolved at use time
+    /// (explicit value, else the live world seed); entering a managed world
+    /// applies that world's `default_gamemode` before the dimension switch.
+    #[test]
+    fn managed_world_seed_and_default_gamemode_propagate() {
+        let _guard = world_guard();
+        let (doc, warnings) = server_config_parse(
+            "[[worlds]]\nid = \"aw_seeded\"\ngenerator = \"nether\"\nseed = 4242\n\
+             gamemode = \"creative\"\npvp = true\n",
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let notes = apply_operator_tables(&doc);
+        assert!(notes.is_empty(), "{notes:?}");
+        let (configured_seed, gamemode) = {
+            let worlds = managed_worlds()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let world = worlds.get("aw_seeded").expect("configured world applied");
+            (world.seed, world.default_gamemode)
+        };
+        assert_eq!(configured_seed, Some(4242));
+        assert_eq!(managed_world_seed(configured_seed), 4242);
+        assert_eq!(gamemode, WorldGameMode::Creative);
+        // A row with no `seed` follows the live world seed, read at use time.
+        assert_eq!(
+            managed_world_seed(None),
+            WORLD_SEED.load(Ordering::Relaxed)
+        );
+
+        // Entering a managed world applies its landing gamemode. A flat world
+        // keeps the 2 tests above independent of the vanilla noise data.
+        let ctx = aw_ctx(None);
+        let reply = run_command_ctx(&ctx, "/world create aw_gm_world flat", &mut None);
+        assert_eq!(reply, "Created world aw_gm_world (flat)");
+        {
+            let mut worlds = managed_worlds()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            worlds
+                .worlds
+                .get_mut("aw_gm_world")
+                .expect("created world")
+                .default_gamemode = WorldGameMode::Creative;
+        }
+        let (mut client, _receiver) = effect_tests::client_pair();
+        client.name = "aw_world_visitor".to_owned();
+        let me = Arc::new(client);
+        // `/world` is a level-2 (gamemaster) surface.
+        ops_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set("aw_world_visitor", 2, false);
+        let client_ctx = aw_ctx(Some(me.clone()));
+        let reply = run_command_ctx(&client_ctx, "/world tp aw_gm_world", &mut None);
+        assert!(reply.contains("Teleported to world aw_gm_world"), "{reply}");
+        assert!(reply.contains("creative"), "{reply}");
+        // Vanilla `GameType.CREATIVE.getId()`.
+        assert_eq!(*me.gm.lock().unwrap_or_else(|e| e.into_inner()), 1);
+        assert_eq!(
+            *me.dim.lock().unwrap_or_else(|e| e.into_inner()),
+            DimId::parse_dimension_id("megu:aw_gm_world").expect("registered")
+        );
+
+        ops_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove("aw_world_visitor");
+        let mut worlds = managed_worlds()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        worlds.remove("aw_seeded");
+        worlds.remove("aw_gm_world");
+    }
+
+    /// A world with no explicit seed is served by worldgen's lazy install
+    /// while that install's seed is still the live world seed; a per-world
+    /// install that moved it makes later entries install explicitly.
+    #[test]
+    fn managed_generator_lazy_seed_tracks_installed_seeds() {
+        let _guard = world_guard();
+        // Start from an empty memo so the assertion does not depend on test
+        // order, then restore whatever other tests had recorded.
+        let saved = {
+            let mut seeds = managed_world_generator_seeds()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *seeds)
+        };
+        assert!(managed_generator_lazy_seed_is_live());
+        managed_world_generator_seeds()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert("aw_seed_probe".to_owned(), 7);
+        assert_eq!(managed_world_seed(Some(7)), 7);
+        assert!(
+            !managed_generator_lazy_seed_is_live(),
+            "a different per-world seed moved the lazy install seed"
+        );
+        managed_world_generator_seeds()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove("aw_seed_probe");
+        assert!(managed_generator_lazy_seed_is_live());
+        *managed_world_generator_seeds()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = saved;
     }
 
     /// `/megu status` carries the live operator summary and the hotspot

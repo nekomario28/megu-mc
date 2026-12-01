@@ -4892,7 +4892,7 @@ fn run_policy_command(level: u8, args: &[&str]) -> String {
 // ---------------------------------------------------------------------------
 
 const MEGU_USAGE: &str = "usage: /megu policy list|get <key>|set <key> <value>|reset \
-| audit [player] [radius] | rollback <player> <radius> [max_blocks] \
+| audit [player] [radius] | rollback <player> <radius> [max_blocks] | rollback status \
 | claim here|unclaim|trust <player>|untrust <player>|info|admin-unclaim|spawn-radius <n>|spawn-protect <n> \
 | backup plan|status | metrics";
 
@@ -4996,16 +4996,48 @@ fn run_megu_audit(ctx: &CmdCtx, level: u8, args: &[&str]) -> String {
     out
 }
 
+/// `/megu rollback status|log` — OP-4. The audit trail of the rollback tool
+/// itself: every recorded pass with its target, radius, matched/restored/
+/// skipped counts, truncation flag and age. Newest first, bounded display.
+fn run_megu_rollback_status(level: u8) -> String {
+    if level < 4 {
+        return P8C_DENIED.into();
+    }
+    let mut summaries = live_rollback_summaries();
+    if summaries.is_empty() {
+        return "No rollbacks recorded".to_owned();
+    }
+    // Newest first, like `/megu audit`; the ring itself stays chronological.
+    summaries.reverse();
+    let now_tick = TICK.load(Ordering::Relaxed);
+    let mut out = format!("Rollback log: {} pass(es) recorded\n", summaries.len());
+    for summary in summaries.iter().take(25) {
+        out.push_str(&rollback_summary_line(summary, now_tick));
+        out.push('\n');
+    }
+    if summaries.len() > 25 {
+        out.push_str(&format!(
+            "… and {} more (ring holds {})\n",
+            summaries.len() - 25,
+            LIVE_ROLLBACK_CAP
+        ));
+    }
+    out
+}
+
 /// `/megu rollback <player> <radius> [max_blocks]` — OP-4. Restores the
 /// audited pre-edit state of every matching block in reverse chronological
 /// order; cells that diverged since the recorded edit are skipped, and the
-/// pass is summarised into the rollback log.
+/// pass is summarised into the rollback log (`/megu rollback status`).
 fn run_megu_rollback(ctx: &CmdCtx, level: u8, args: &[&str]) -> String {
     if level < 4 {
         return P8C_DENIED.into();
     }
+    if matches!(args, ["status"] | ["log"]) {
+        return run_megu_rollback_status(level);
+    }
     let (Some(target), Some(radius_arg)) = (args.first(), args.get(1)) else {
-        return "usage: /megu rollback <player> <radius> [max_blocks]".into();
+        return "usage: /megu rollback <player> <radius> [max_blocks] | rollback status".into();
     };
     let Ok(radius) = radius_arg.parse::<i32>() else {
         return "usage: /megu rollback <player> <radius> [max_blocks]".into();
@@ -12453,6 +12485,71 @@ mod ops_admin_builtin_tests {
         assert!(reply.contains("skipped 1"), "{reply}");
         assert_eq!(block_at_dim(dim, bx, by, bz), 2, "diverged cell must not be clobbered");
         ops_deop("ops_audit_op2");
+        ops_reset_claims();
+    }
+
+    /// `/megu rollback status` surfaces the record every pass writes:
+    /// target, radius, matched/restored/skipped and the truncation flag. The
+    /// pass itself is capped at one block so the trail carries `truncated`.
+    #[test]
+    fn ops_admin_builtin_rollback_status_surfaces_the_audit_trail() {
+        let _world = world_guard();
+        let _serial = ops_admin_lock().lock().unwrap_or_else(|e| e.into_inner());
+        ops_reset_claims();
+        // Unique coords + actor so parallel lanes' audit entries cannot match.
+        let (bx, by, bz) = (779_i32, 200_i32, 779_i32);
+        let dim = DimId::Overworld;
+        let before = block_at_dim(dim, bx, by, bz);
+        let actor = "ops_rollback_status_griefer";
+        let stone = state_from_arg("minecraft:stone").expect("stone state");
+        let gold = state_from_arg("minecraft:gold_block").expect("gold state");
+        let dirt = state_from_arg("minecraft:dirt").expect("dirt state");
+        let tick = TICK.load(Ordering::Relaxed);
+        record_live_block_audit(dim, (bx, by, bz), actor, before, stone, tick);
+        record_live_block_audit(dim, (bx, by, bz), actor, stone, gold, tick);
+        record_live_block_audit(dim, (bx, by, bz), actor, gold, dirt, tick);
+        set_block_dim(dim, bx, by, bz, dirt);
+        let op = ops_op_ctx(
+            "ops_rollback_status_op",
+            4,
+            bx as f64 + 0.5,
+            by as f64,
+            bz as f64 + 0.5,
+        );
+        // A `max_blocks` cap of one truncates the pass: 3 matched, 1 applied.
+        let reply = ops_run(&op, &format!("/megu rollback {actor} 8 1"));
+        assert!(reply.contains("restored 1"), "{reply}");
+        assert!(reply.contains("truncated"), "{reply}");
+
+        // The status surface reports what that pass recorded.
+        let status = ops_run(&op, "/megu rollback status");
+        assert!(status.contains("Rollback log: 1 pass(es) recorded"), "{status}");
+        assert!(status.contains(actor), "{status}");
+        assert!(status.contains("radius 8"), "{status}");
+        assert!(status.contains("matched 3"), "{status}");
+        assert!(status.contains("restored 1"), "{status}");
+        assert!(status.contains("skipped 0"), "{status}");
+        assert!(status.contains("truncated"), "{status}");
+        let log_alias = ops_run(&op, "/megu rollback log");
+        assert!(log_alias.contains(actor), "{log_alias}");
+
+        // `/megu status` carries the same audit counts.
+        let summary = ops_run(&op, "/megu status");
+        assert!(summary.contains("Rollbacks: 1 recorded"), "{summary}");
+
+        // The rollback trail is OP-4 like the pass that writes it.
+        let low = ops_op_ctx(
+            "ops_rollback_status_low",
+            2,
+            bx as f64 + 0.5,
+            by as f64,
+            bz as f64 + 0.5,
+        );
+        assert_eq!(ops_run(&low, "/megu rollback status"), P8C_DENIED);
+        assert_eq!(ops_run(&low, "/megu rollback log"), P8C_DENIED);
+
+        ops_deop("ops_rollback_status_op");
+        ops_deop("ops_rollback_status_low");
         ops_reset_claims();
     }
 

@@ -812,6 +812,13 @@ pub(crate) struct RemoteControlBootConfig {
     pub start_only_token: Option<String>,
 }
 
+/// The loopback address `[remote_control]` binds when `bind_addr` is absent.
+const REMOTE_CONTROL_DEFAULT_BIND: &str = "127.0.0.1:25575";
+
+/// How long an empty server runs before it hibernates when neither the
+/// environment nor `[lifecycle]` names a delay.
+const LIFECYCLE_DEFAULT_IDLE_SLEEP_SECS: u64 = 300;
+
 /// What the operator tables resolved to at boot.
 pub(crate) struct OperatorTablesConfig {
     pub lifecycle: Option<LifecycleBootConfig>,
@@ -827,6 +834,59 @@ pub(crate) fn operator_tables() -> &'static OperatorTablesConfig {
         lifecycle: None,
         remote_control: None,
     })
+}
+
+/// The `[lifecycle]` policy the boot controller runs with, plus one note for
+/// every layer a bad value made it skip.
+pub(crate) struct ResolvedLifecycleBoot {
+    pub idle_sleep_secs: u64,
+    pub idle_shutdown_secs: Option<u64>,
+    pub notes: Vec<String>,
+}
+
+/// Empty-server policy precedence: `MEGU_IDLE_SLEEP_SECS` /
+/// `MEGU_IDLE_SHUTDOWN_SECS` win over `[lifecycle]`, which wins over the
+/// built-in default. An unparsable env value is reported and falls through to
+/// the file layer instead of being silently dropped.
+pub(crate) fn resolve_lifecycle_boot(
+    tables: &OperatorTablesConfig,
+    env: impl Fn(&str) -> Option<String>,
+) -> ResolvedLifecycleBoot {
+    let mut notes = Vec::new();
+    let mut idle_sleep_secs = tables
+        .lifecycle
+        .as_ref()
+        .map_or(LIFECYCLE_DEFAULT_IDLE_SLEEP_SECS, |cfg| cfg.idle_sleep_secs);
+    let mut idle_shutdown_secs = tables.lifecycle.as_ref().and_then(|cfg| cfg.idle_shutdown_secs);
+    if let Some(raw) = env("MEGU_IDLE_SLEEP_SECS") {
+        let value = raw.trim();
+        match value.parse::<u64>() {
+            Ok(secs) => idle_sleep_secs = secs,
+            Err(error) => notes.push(format!(
+                "MEGU_IDLE_SLEEP_SECS={value:?} is not a non-negative integer ({error}); \
+                 keeping {idle_sleep_secs}s"
+            )),
+        }
+    }
+    if let Some(raw) = env("MEGU_IDLE_SHUTDOWN_SECS") {
+        let value = raw.trim();
+        match value.parse::<u64>() {
+            Ok(secs) => idle_shutdown_secs = Some(secs),
+            Err(error) => notes.push(format!(
+                "MEGU_IDLE_SHUTDOWN_SECS={value:?} is not a non-negative integer ({error}); \
+                 keeping {}",
+                match idle_shutdown_secs {
+                    Some(secs) => format!("{secs}s"),
+                    None => "no idle shutdown".to_owned(),
+                }
+            )),
+        }
+    }
+    ResolvedLifecycleBoot {
+        idle_sleep_secs,
+        idle_shutdown_secs,
+        notes,
+    }
 }
 
 fn cfg_table_str<'a>(table: &'a BTreeMap<String, ServerConfigValue>, key: &str) -> Option<&'a str> {
@@ -890,16 +950,12 @@ fn apply_operator_tables(doc: &ServerConfigDoc) -> Vec<String> {
             warnings.push(format!("[{table}] needs an `id` string"));
             continue;
         };
-        let generator = match cfg_table_str(keys, "generator").unwrap_or("overworld") {
-            "overworld" => WorldGenerator::Overworld,
-            "flat" => WorldGenerator::Flat,
-            "void" => WorldGenerator::Void,
-            other => {
-                warnings.push(format!(
-                    "[{table}] unknown generator {other:?}; expected overworld|flat|void"
-                ));
-                continue;
-            }
+        let requested = cfg_table_str(keys, "generator").unwrap_or("overworld");
+        let Some(generator) = WorldGenerator::parse(requested) else {
+            warnings.push(format!(
+                "[{table}] unknown generator {requested:?}; expected {WORLD_GENERATOR_USAGE}"
+            ));
+            continue;
         };
         let spawn: [f64; 3] = match keys.get("spawn") {
             Some(ServerConfigValue::Array(items)) if items.len() == 3 => {
@@ -931,16 +987,14 @@ fn apply_operator_tables(doc: &ServerConfigDoc) -> Vec<String> {
         let world = ManagedWorld {
             id: id.clone(),
             generator,
-            seed: cfg_table_i64(keys, "seed")
-                .map(|v| v as u64)
-                .unwrap_or_else(|| WORLD_SEED.load(Ordering::Relaxed)),
-            pvp: cfg_table_bool(keys, "pvp").unwrap_or_else(live_pvp_enabled),
-            default_gamemode: match cfg_table_str(keys, "gamemode").unwrap_or("survival") {
-                "creative" => WorldGameMode::Creative,
-                "adventure" => WorldGameMode::Adventure,
-                "spectator" => WorldGameMode::Spectator,
-                _ => WorldGameMode::Survival,
-            },
+            // `None` keeps the decision at the owning seam (`managed_world_seed`
+            // and `effective_pvp_enabled`), so a world with no explicit seed or
+            // `pvp` follows the live global setting instead of a boot snapshot.
+            seed: cfg_table_i64(keys, "seed").map(|v| v as u64),
+            pvp: cfg_table_bool(keys, "pvp"),
+            default_gamemode: cfg_table_str(keys, "gamemode")
+                .and_then(WorldGameMode::parse)
+                .unwrap_or(WorldGameMode::Survival),
             spawn,
         };
         if let Err(e) = managed_worlds()
@@ -951,12 +1005,32 @@ fn apply_operator_tables(doc: &ServerConfigDoc) -> Vec<String> {
             warnings.push(format!("[{table}] {e}"));
         }
     }
-    // [lifecycle] / [remote_control] — parked for the lanes that own the
-    // supervisor loop and the admin listener.
+    // [lifecycle] / [remote_control] — read by `server_lifecycle()` (the
+    // supervisor loop's idle policy) and the remote-control boot bind.
+    let tables = operator_tables_from_doc(doc);
+    let remote_enabled = doc
+        .get("remote_control")
+        .is_some_and(|keys| cfg_table_bool(keys, "enabled").unwrap_or(false));
+    if remote_enabled && tables.remote_control.is_none() {
+        warnings.push(
+            "[remote_control] `enabled = true` needs an `admin_token` string; \
+             admin listener not started"
+                .to_owned(),
+        );
+    }
+    let _ = OPERATOR_TABLES.set(tables);
+    warnings
+}
+
+/// The `[lifecycle]`/`[remote_control]` half of the operator tables, resolved
+/// from one parsed document. Split out from `apply_operator_tables` so the boot
+/// policy can be tested against a document without filling the hub/world
+/// registries that function also owns.
+fn operator_tables_from_doc(doc: &ServerConfigDoc) -> OperatorTablesConfig {
     let lifecycle = doc.get("lifecycle").map(|keys| LifecycleBootConfig {
         idle_sleep_secs: cfg_table_i64(keys, "idle_sleep_secs")
             .map(|v| v.max(0) as u64)
-            .unwrap_or(300),
+            .unwrap_or(LIFECYCLE_DEFAULT_IDLE_SLEEP_SECS),
         idle_shutdown_secs: cfg_table_i64(keys, "idle_shutdown_secs").map(|v| v.max(0) as u64),
     });
     let remote_control = doc
@@ -966,17 +1040,16 @@ fn apply_operator_tables(doc: &ServerConfigDoc) -> Vec<String> {
             let admin_token = cfg_table_str(keys, "admin_token")?.to_owned();
             Some(RemoteControlBootConfig {
                 bind_addr: cfg_table_str(keys, "bind_addr")
-                    .unwrap_or("127.0.0.1:25575")
+                    .unwrap_or(REMOTE_CONTROL_DEFAULT_BIND)
                     .to_owned(),
                 admin_token,
                 start_only_token: cfg_table_str(keys, "start_only_token").map(str::to_owned),
             })
         });
-    let _ = OPERATOR_TABLES.set(OperatorTablesConfig {
+    OperatorTablesConfig {
         lifecycle,
         remote_control,
-    });
-    warnings
+    }
 }
 
 // ---------- production ops knobs ----------
@@ -1928,7 +2001,9 @@ port = 25567
 [[worlds]]
 id = "farm"
 generator = "flat"
+seed = 424242
 pvp = false
+gamemode = "creative"
 spawn = [0.5, 64.0, 8.5]
 
 [[worlds]]
@@ -1973,7 +2048,14 @@ admin_token = "secret"
         let worlds = managed_worlds().lock().unwrap_or_else(|e| e.into_inner());
         let farm = worlds.get("farm").expect("farm world applied");
         assert_eq!(farm.spawn, [0.5, 64.0, 8.5]);
-        assert!(!farm.pvp);
+        assert_eq!(farm.seed, Some(424_242));
+        assert_eq!(farm.pvp, Some(false));
+        assert_eq!(farm.default_gamemode, WorldGameMode::Creative);
+        // A world with no `pvp`/`seed` keeps the decision at the owning seam
+        // instead of freezing a boot snapshot.
+        let voidlab = worlds.get("voidlab").expect("voidlab world applied");
+        assert_eq!(voidlab.seed, None);
+        assert_eq!(voidlab.pvp, None);
         drop(worlds);
         assert!(DimId::parse_dimension_id("megu:farm").is_some());
         assert!(DimId::parse_dimension_id("megu:voidlab").is_some());
@@ -1996,5 +2078,57 @@ admin_token = "secret"
         let mut worlds = managed_worlds().lock().unwrap_or_else(|e| e.into_inner());
         worlds.remove("farm");
         worlds.remove("voidlab");
+    }
+
+    /// The boot idle policy resolves from the environment first, then
+    /// `[lifecycle]`, then the built-in 300 s / no-shutdown default. A bad env
+    /// value falls through to the file layer and is reported, never dropped.
+    #[test]
+    fn lifecycle_boot_resolution_prefers_env_then_file_then_default() {
+        let (doc, warnings) = server_config_parse(
+            "[lifecycle]\nidle_sleep_secs = 120\nidle_shutdown_secs = 3600\n",
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let tables = operator_tables_from_doc(&doc);
+        let lifecycle = tables.lifecycle.as_ref().expect("[lifecycle] resolved");
+        assert_eq!(lifecycle.idle_sleep_secs, 120);
+        assert_eq!(lifecycle.idle_shutdown_secs, Some(3600));
+
+        let from_file = resolve_lifecycle_boot(&tables, |_| None);
+        assert_eq!(from_file.idle_sleep_secs, 120);
+        assert_eq!(from_file.idle_shutdown_secs, Some(3600));
+        assert!(from_file.notes.is_empty(), "{:?}", from_file.notes);
+
+        let env = |name: &str| match name {
+            "MEGU_IDLE_SLEEP_SECS" => Some("42".to_owned()),
+            "MEGU_IDLE_SHUTDOWN_SECS" => Some("90".to_owned()),
+            _ => None,
+        };
+        let from_env = resolve_lifecycle_boot(&tables, env);
+        assert_eq!(from_env.idle_sleep_secs, 42, "env must win over [lifecycle]");
+        assert_eq!(from_env.idle_shutdown_secs, Some(90));
+
+        let defaults = OperatorTablesConfig {
+            lifecycle: None,
+            remote_control: None,
+        };
+        let built_in = resolve_lifecycle_boot(&defaults, |_| None);
+        assert_eq!(built_in.idle_sleep_secs, 300);
+        assert_eq!(built_in.idle_shutdown_secs, None);
+
+        // A partial env layer overrides only the key it names.
+        let sleep_only = resolve_lifecycle_boot(&tables, |name| {
+            (name == "MEGU_IDLE_SLEEP_SECS").then(|| "77".to_owned())
+        });
+        assert_eq!(sleep_only.idle_sleep_secs, 77);
+        assert_eq!(sleep_only.idle_shutdown_secs, Some(3600));
+
+        // Unparsable env values keep the file layer and leave a note.
+        let bad = resolve_lifecycle_boot(&tables, |name| {
+            (name == "MEGU_IDLE_SLEEP_SECS").then(|| "not-a-number".to_owned())
+        });
+        assert_eq!(bad.idle_sleep_secs, 120);
+        assert_eq!(bad.notes.len(), 1, "{:?}", bad.notes);
+        assert!(bad.notes[0].contains("MEGU_IDLE_SLEEP_SECS"), "{:?}", bad.notes);
     }
 }

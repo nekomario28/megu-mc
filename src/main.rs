@@ -24803,9 +24803,22 @@ fn game_tick(mut step: impl FnMut(&'static str, fn())) {
     // edits in RAM past the next save boundary. No-op while empty/disarmed.
     dwal_flush_pending();
     let online_players = client_snapshot().len();
-    if lifecycle_on_tick(Instant::now(), online_players) == LifecycleAction::SaveAndHibernate {
-        save_world();
-        eprintln!("[sleep] SLEEPING until a player joins (wake-on-join)");
+    match lifecycle_on_tick(Instant::now(), online_players) {
+        LifecycleAction::SaveAndHibernate => {
+            save_world();
+            eprintln!("[sleep] SLEEPING until a player joins (wake-on-join)");
+        }
+        LifecycleAction::SaveAndShutdown => {
+            // `[lifecycle] idle_shutdown_secs` / `MEGU_IDLE_SHUTDOWN_SECS`: the
+            // same graceful stop `/stop` runs, so the final save and the hub
+            // transfer never diverge between the two entry points.
+            eprintln!("[lifecycle] no players for the configured idle shutdown window; stopping");
+            request_server_shutdown("Server closed (idle)", 0);
+            return;
+        }
+        LifecycleAction::None
+        | LifecycleAction::WakeWorld
+        | LifecycleAction::RejectLogin => {}
     }
     if server_lifecycle()
         .lock()
@@ -25224,11 +25237,26 @@ static SERVER_LIFECYCLE: OnceLock<Mutex<ServerLifecycleController>> = OnceLock::
 
 fn server_lifecycle() -> &'static Mutex<ServerLifecycleController> {
     SERVER_LIFECYCLE.get_or_init(|| {
-        let idle_secs = std::env::var("MEGU_IDLE_SLEEP_SECS")
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(300);
-        Mutex::new(ServerLifecycleController::new(idle_secs, None))
+        // Precedence is owned by `server_config::resolve_lifecycle_boot`:
+        // MEGU_IDLE_SLEEP_SECS / MEGU_IDLE_SHUTDOWN_SECS > `[lifecycle]` >
+        // 300 s / no shutdown. Before this wiring the file table was parsed and
+        // never read, and `idle_shutdown` was always `None`.
+        let resolved = resolve_lifecycle_boot(operator_tables(), |name| std::env::var(name).ok());
+        for note in &resolved.notes {
+            eprintln!("[lifecycle] {note}");
+        }
+        eprintln!(
+            "[lifecycle] idle sleep {}s, idle shutdown {}",
+            resolved.idle_sleep_secs,
+            match resolved.idle_shutdown_secs {
+                Some(secs) => format!("{secs}s"),
+                None => "off".to_owned(),
+            }
+        );
+        Mutex::new(ServerLifecycleController::new(
+            resolved.idle_sleep_secs,
+            resolved.idle_shutdown_secs,
+        ))
     })
 }
 
@@ -25331,6 +25359,64 @@ mod main_admin_tui_wire_tests {
             LifecycleAction::WakeWorld
         );
         assert_eq!(controller.state(), LifecycleState::Running);
+    }
+
+    /// `[lifecycle]` is read by `server_lifecycle()` (through
+    /// `resolve_lifecycle_boot`), env wins over the file, and the resolved
+    /// values reach the controller that actually switches states.
+    #[test]
+    fn lifecycle_boot_config_reaches_controller_with_env_precedence() {
+        let (doc, warnings) = server_config_parse(
+            "[lifecycle]\nidle_sleep_secs = 120\nidle_shutdown_secs = 3600\n",
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let tables = operator_tables_from_doc(&doc);
+
+        let resolved = resolve_lifecycle_boot(&tables, |_| None);
+        let now = Instant::now();
+        let mut controller = ServerLifecycleController::new(
+            resolved.idle_sleep_secs,
+            resolved.idle_shutdown_secs,
+        );
+        assert_eq!(controller.update(now, 0), LifecycleAction::None);
+        assert_eq!(
+            controller.update(now + Duration::from_secs(120), 0),
+            LifecycleAction::SaveAndHibernate
+        );
+        assert_eq!(
+            controller.update(now + Duration::from_secs(3_599), 0),
+            LifecycleAction::None
+        );
+        assert_eq!(
+            controller.update(now + Duration::from_secs(3_600), 0),
+            LifecycleAction::SaveAndShutdown
+        );
+
+        // The environment layer overrides both file values.
+        let resolved = resolve_lifecycle_boot(&tables, |name| match name {
+            "MEGU_IDLE_SLEEP_SECS" => Some("60".to_owned()),
+            "MEGU_IDLE_SHUTDOWN_SECS" => Some("600".to_owned()),
+            _ => None,
+        });
+        assert_eq!(resolved.idle_sleep_secs, 60);
+        assert_eq!(resolved.idle_shutdown_secs, Some(600));
+        let mut env_controller = ServerLifecycleController::new(
+            resolved.idle_sleep_secs,
+            resolved.idle_shutdown_secs,
+        );
+        assert_eq!(env_controller.update(now, 0), LifecycleAction::None);
+        assert_eq!(
+            env_controller.update(now + Duration::from_secs(59), 0),
+            LifecycleAction::None
+        );
+        assert_eq!(
+            env_controller.update(now + Duration::from_secs(60), 0),
+            LifecycleAction::SaveAndHibernate
+        );
+        assert_eq!(
+            env_controller.update(now + Duration::from_secs(600), 0),
+            LifecycleAction::SaveAndShutdown
+        );
     }
 
     #[test]
@@ -27094,6 +27180,9 @@ fn main() {
     boot_prof.mark("datapacks");
     std::thread::spawn(rcon_listener);
     http_server();
+    // Opt-in `[remote_control]`: binds only when the table resolves, and a
+    // failed/invalid bind leaves the listener off instead of aborting boot.
+    start_remote_control();
     boot_prof.mark("side-listeners");
     // Opt-in debug seeding of a few mobs near spawn (only if none restored
     // from save). Vanilla spawns nothing at startup; a live natural spawner

@@ -3092,12 +3092,60 @@ fn record_live_rollback_summary(summary: LiveRollbackSummary) {
     log.push_back(summary);
 }
 
-#[cfg(test)]
 fn live_rollback_summaries() -> Vec<LiveRollbackSummary> {
     lock_recover(live_rollback_log())
         .iter()
         .cloned()
         .collect()
+}
+
+/// One `/megu rollback status` line: what the pass targeted, how much it
+/// touched (`matched`/`restored`/`skipped`, plus `truncated` when the
+/// `max_blocks` cap cut it short), and how old it is. The age is server ticks,
+/// so a frozen server does not age entries by wall clock.
+fn rollback_summary_line(summary: &LiveRollbackSummary, now_tick: u64) -> String {
+    let age_secs = now_tick.saturating_sub(summary.tick) / u64::from(TICKS_PER_SECOND);
+    format!(
+        "tick {} ({}s ago) {} -> {}: at ({}, {}, {}) in {}, radius {}, matched {}, \
+         restored {}, skipped {}{}",
+        summary.tick,
+        age_secs,
+        summary.op,
+        summary.target,
+        summary.x,
+        summary.y,
+        summary.z,
+        profiler_dim_name(summary.dim),
+        summary.radius,
+        summary.matched,
+        summary.restored,
+        summary.skipped,
+        if summary.truncated { ", truncated" } else { "" },
+    )
+}
+
+/// Rollback audit totals for `/megu status`: passes recorded, blocks restored
+/// and skipped, truncation count, and the newest pass's target/radius.
+fn rollback_audit_totals_line() -> String {
+    let summaries = live_rollback_summaries();
+    let Some(newest) = summaries.last() else {
+        return "Rollbacks: 0 recorded".to_owned();
+    };
+    let restored: usize = summaries.iter().map(|summary| summary.restored).sum();
+    let skipped: usize = summaries.iter().map(|summary| summary.skipped).sum();
+    let truncated = summaries.iter().filter(|summary| summary.truncated).count();
+    format!(
+        "Rollbacks: {} recorded, {} restored, {} skipped, {} truncated; newest {} in {} \
+         radius {} at tick {}",
+        summaries.len(),
+        restored,
+        skipped,
+        truncated,
+        newest.target,
+        profiler_dim_name(newest.dim),
+        newest.radius,
+        newest.tick,
+    )
 }
 
 /// Restore audited blocks newest-first. An entry is only rolled back while
@@ -4427,11 +4475,9 @@ impl Default for RestartCountdownController {
 // ------------------------------------------------ remote control ----
 
 /// Hard cap on one remote-control HTTP request, headers included.
-#[cfg(test)]
 const REMOTE_REQ_CAP: usize = 8 * 1024;
 
 /// A side-effecting command the remote accepted; the caller runs it.
-#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RemoteAction {
     Start,
@@ -4440,7 +4486,6 @@ enum RemoteAction {
 }
 
 /// Which token presented the request.
-#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RemoteScope {
     Admin,
@@ -4448,7 +4493,6 @@ enum RemoteScope {
 }
 
 /// One answered request: status line, body, and the action to relay.
-#[cfg(test)]
 struct RemoteReply {
     status: u16,
     content_type: &'static str,
@@ -4456,7 +4500,6 @@ struct RemoteReply {
     action: Option<RemoteAction>,
 }
 
-#[cfg(test)]
 impl RemoteReply {
     fn text(status: u16, body: &str) -> Self {
         Self {
@@ -4493,14 +4536,12 @@ impl RemoteReply {
 /// `poll_once` is a single strictly-bounded step: it drains the pending
 /// accept queue, answers each request, and returns the commands the
 /// caller should act on. No threads are spawned anywhere.
-#[cfg(test)]
 struct RemoteControlServer {
     listener: TcpListener,
     admin_hash: [u8; 32],
     start_only_hash: Option<[u8; 32]>,
 }
 
-#[cfg(test)]
 impl RemoteControlServer {
     fn bind(
         addr: &str,
@@ -4627,12 +4668,10 @@ impl RemoteControlServer {
 }
 
 /// SHA-256 of a token — compare digests, never raw strings.
-#[cfg(test)]
 fn token_digest(token: &str) -> [u8; 32] {
     crate::generation_math::sha256(token.as_bytes())
 }
 
-#[cfg(test)]
 fn http_reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
@@ -4646,7 +4685,6 @@ fn http_reason(status: u16) -> &'static str {
 
 /// Read one request, bounded: stop once the header block is complete, at
 /// the 8 KiB cap, or when the peer stalls past a short read timeout.
-#[cfg(test)]
 fn read_http_request(stream: &mut TcpStream) -> Vec<u8> {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
     let mut buf = Vec::with_capacity(1024);
@@ -4667,14 +4705,12 @@ fn read_http_request(stream: &mut TcpStream) -> Vec<u8> {
     buf
 }
 
-#[cfg(test)]
 fn headers_complete(buf: &[u8]) -> bool {
     buf.windows(4).any(|w| w == b"\r\n\r\n")
         || buf.windows(2).any(|w| w == b"\n\n")
 }
 
 /// `METHOD SP request-target SP HTTP/x` from the first line.
-#[cfg(test)]
 fn parse_request_line(raw: &[u8]) -> Option<(String, String)> {
     let end = raw
         .iter()
@@ -4692,7 +4728,6 @@ fn parse_request_line(raw: &[u8]) -> Option<(String, String)> {
 }
 
 /// `(path, query)` split of a request-target; query stays raw.
-#[cfg(test)]
 fn split_query(target: &str) -> (String, &str) {
     match target.split_once('?') {
         Some((path, query)) => (path.to_string(), query),
@@ -4702,7 +4737,6 @@ fn split_query(target: &str) -> (String, &str) {
 
 /// `?name=value` lookup; percent-decoding is unnecessary for the token
 /// alphabet the CLI generates (hex/base64url).
-#[cfg(test)]
 fn query_param<'a>(query: &'a str, name: &str) -> Option<&'a str> {
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
@@ -4715,7 +4749,6 @@ fn query_param<'a>(query: &'a str, name: &str) -> Option<&'a str> {
 }
 
 /// Case-insensitive header lookup over the raw request.
-#[cfg(test)]
 fn header_value<'a>(raw: &'a [u8], name: &str) -> Option<&'a str> {
     let text = std::str::from_utf8(raw).ok()?;
     for line in text.lines().skip(1) {
@@ -4733,7 +4766,6 @@ fn header_value<'a>(raw: &'a [u8], name: &str) -> Option<&'a str> {
 }
 
 /// Minimal HTML-attribute escaping for the echoed token.
-#[cfg(test)]
 fn html_attr_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -4744,7 +4776,6 @@ fn html_attr_escape(s: &str) -> String {
 /// The whole UI: four large form buttons, no scripts, no frameworks. The
 /// token travels in the form action so plain mobile browsers keep working
 /// without an Authorization header.
-#[cfg(test)]
 fn render_remote_page(token: &str) -> String {
     let t = html_attr_escape(token);
     format!(
@@ -4771,6 +4802,103 @@ fn render_remote_page(token: &str) -> String {
          <button type=\"submit\">Stop</button></form>\
          </body></html>"
     )
+}
+
+/// The `/api/status` body: the live numbers `/megu status` reports, in the
+/// small JSON shape the remote page's Status button reads.
+fn remote_control_status_json() -> String {
+    let perf = live_hotspot_profiler()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .summary(0);
+    let health = operator_health_snapshot();
+    format!(
+        "{{\"tps\":{:.2},\"mspt_p50\":{:.2},\"mspt_p95\":{:.2},\
+         \"players\":{},\"max_players\":{},\"loaded_chunks\":{},\"tick\":{}}}",
+        perf.tps,
+        perf.mspt_p50,
+        perf.mspt_p95,
+        health.players_online,
+        health.players_max,
+        health.loaded_chunks,
+        TICK.load(Ordering::Relaxed),
+    )
+}
+
+/// Bind the `[remote_control]` admin listener. `None` when the table is
+/// absent/disabled or the bind fails — both are logged and non-fatal, so a
+/// taken port never keeps the server from starting.
+fn remote_control_bind(cfg: Option<&RemoteControlBootConfig>) -> Option<RemoteControlServer> {
+    let cfg = cfg?;
+    let addr = cfg.bind_addr.trim();
+    if addr.is_empty() {
+        eprintln!("[remote] [remote_control] bind_addr is empty; admin listener not started");
+        return None;
+    }
+    if cfg.admin_token.is_empty() {
+        eprintln!("[remote] [remote_control] admin_token is empty; admin listener not started");
+        return None;
+    }
+    match RemoteControlServer::bind(addr, &cfg.admin_token, cfg.start_only_token.as_deref()) {
+        Ok(server) => Some(server),
+        Err(error) => {
+            eprintln!(
+                "[remote] [remote_control] bind {addr} failed: {error}; admin listener not started"
+            );
+            None
+        }
+    }
+}
+
+/// Relay one accepted remote action to the production operator seams: `start`
+/// wakes a hibernating server, `restart`/`stop` run the same shutdown sequence
+/// `/stop` runs.
+fn apply_remote_action(action: RemoteAction) {
+    match action {
+        RemoteAction::Start => {
+            let woke = lifecycle_wake_on_join() == LifecycleAction::WakeWorld;
+            eprintln!(
+                "[remote] start: {}",
+                if woke {
+                    "woke the hibernating server"
+                } else {
+                    "server already running"
+                }
+            );
+        }
+        RemoteAction::Restart => {
+            eprintln!("[remote] restart requested from the admin page");
+            request_server_shutdown("Server restarting", MEGU_RESTART_EXIT_CODE);
+        }
+        RemoteAction::Stop => {
+            eprintln!("[remote] stop requested from the admin page");
+            request_server_shutdown("Server closed", 0);
+        }
+    }
+}
+
+/// The listener loop: one strictly-bounded poll, then the relayed actions.
+/// Runs on its own thread so the tick loop never accepts a remote socket.
+fn remote_control_loop(mut server: RemoteControlServer) {
+    loop {
+        for action in server.poll_once(&remote_control_status_json) {
+            apply_remote_action(action);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Boot the opt-in admin listener when `[remote_control]` resolves. A no-op
+/// otherwise, so a server without the table never opens a port.
+fn start_remote_control() {
+    let Some(server) = remote_control_bind(operator_tables().remote_control.as_ref()) else {
+        return;
+    };
+    let addr = server
+        .local_addr()
+        .map_or_else(|error| format!("<unknown: {error}>"), |addr| addr.to_string());
+    eprintln!("[remote] admin listener bound to {addr}");
+    std::thread::spawn(move || remote_control_loop(server));
 }
 
 // ------------------------------------------------ survival mods ----
@@ -5018,6 +5146,11 @@ fn valid_remote_host(host: &str) -> bool {
 }
 
 /// Generator preset for a managed extra world.
+///
+/// `Overworld`/`Flat`/`Void` keep the Overworld window; `Nether`/`End` re-use
+/// the vanilla Nether/End noise settings *and* their `dimension_type`
+/// (`min_y`, `height`, ceiling, skylight), which is why the preset names both
+/// facts rather than only a terrain generator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WorldGenerator {
     Overworld,
@@ -5026,6 +5159,51 @@ enum WorldGenerator {
     Nether,
     End,
 }
+
+impl WorldGenerator {
+    /// The `[[worlds]] generator` / `/world create <name> <generator>` spelling.
+    /// One parser for both config producers; anything else is rejected by the
+    /// caller with `WORLD_GENERATOR_USAGE`.
+    fn parse(name: &str) -> Option<Self> {
+        match name {
+            "overworld" => Some(Self::Overworld),
+            "flat" => Some(Self::Flat),
+            "void" => Some(Self::Void),
+            "nether" => Some(Self::Nether),
+            "end" => Some(Self::End),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Overworld => "overworld",
+            Self::Flat => "flat",
+            Self::Void => "void",
+            Self::Nether => "nether",
+            Self::End => "end",
+        }
+    }
+
+    /// The vanilla noise preset whose terrain this managed generator re-uses.
+    /// `Flat`/`Void` answer the Overworld preset because their cells come from
+    /// `custom_dim_state`, not from a noise field.
+    fn vanilla_preset(self) -> crate::worldgen::NoisePreset {
+        match self {
+            Self::Overworld | Self::Flat | Self::Void => crate::worldgen::NoisePreset::Overworld,
+            Self::Nether => crate::worldgen::NoisePreset::Nether,
+            Self::End => crate::worldgen::NoisePreset::End,
+        }
+    }
+
+    /// `true` when the dimension's terrain comes from a real noise generator,
+    /// so it carries a seed worth installing (`Flat`/`Void` do not).
+    fn has_noise_generator(self) -> bool {
+        !matches!(self, Self::Flat | Self::Void)
+    }
+}
+
+const WORLD_GENERATOR_USAGE: &str = "overworld|flat|void|nether|end";
 
 /// The gamemode players land in when entering a managed world.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5036,16 +5214,81 @@ enum WorldGameMode {
     Spectator,
 }
 
+impl WorldGameMode {
+    /// Vanilla `GameType.getId()`: the id the 0x22/0x38 packets carry and the
+    /// value `Client.gm` stores.
+    fn vanilla_id(self) -> u8 {
+        match self {
+            Self::Survival => 0,
+            Self::Creative => 1,
+            Self::Adventure => 2,
+            Self::Spectator => 3,
+        }
+    }
+
+    /// The `[[worlds]] gamemode` spelling, which is also the operator-facing
+    /// name in `/world list` and `/world tp`.
+    fn parse(name: &str) -> Option<Self> {
+        match name {
+            "survival" => Some(Self::Survival),
+            "creative" => Some(Self::Creative),
+            "adventure" => Some(Self::Adventure),
+            "spectator" => Some(Self::Spectator),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Survival => "survival",
+            Self::Creative => "creative",
+            Self::Adventure => "adventure",
+            Self::Spectator => "spectator",
+        }
+    }
+}
+
 /// One `[[worlds]]` row. Worlds are plain dimensions on disk — the save
 /// layout is the standard Vanilla/NeoForge
 /// `dimensions/megu/<id>/region` tree, no custom format.
 struct ManagedWorld {
     id: String,
     generator: WorldGenerator,
-    seed: u64,
-    pvp: bool,
+    /// The generator seed this world was configured with. `None` means "the
+    /// live world seed", resolved at generation time (`managed_world_seed`),
+    /// not snapshotted at parse time.
+    seed: Option<u64>,
+    /// Per-world PvP. `None` follows the live global `pvp` setting
+    /// (`effective_pvp_enabled`), so `/megu policy`-style live changes keep
+    /// applying to worlds that never opted out.
+    pvp: Option<bool>,
     default_gamemode: WorldGameMode,
     spawn: [f64; 3],
+}
+
+/// The seed a managed world's generator is installed with: its own explicit
+/// seed when configured, the live world seed otherwise.
+fn managed_world_seed(configured: Option<u64>) -> u64 {
+    configured.unwrap_or_else(|| WORLD_SEED.load(Ordering::Relaxed))
+}
+
+/// Effective PvP for one dimension: a managed world's own `pvp` row when it
+/// has one, the live global `pvp` setting for everything else.
+///
+/// `dim_key` is the canonical dimension id (`"megu:farm"`), exactly what
+/// `DimId::dimension_id()` emits. Managed worlds are always registered under
+/// the `megu:` namespace, so that prefix is the only lookup shape.
+fn effective_pvp_enabled(dim_key: &str) -> bool {
+    if let Some(id) = dim_key.strip_prefix("megu:") {
+        let live = live_pvp_enabled();
+        let worlds = managed_worlds()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(world) = worlds.get(id) {
+            return world.pvp.unwrap_or(live);
+        }
+    }
+    live_pvp_enabled()
 }
 
 impl ManagedWorld {
@@ -5710,8 +5953,8 @@ mod operator_ux_admin_core_tests {
         ManagedWorld {
             id: id.to_string(),
             generator: WorldGenerator::Flat,
-            seed: 42,
-            pvp: false,
+            seed: Some(42),
+            pvp: Some(false),
             default_gamemode: WorldGameMode::Creative,
             spawn: [0.5, 64.0, 0.5],
         }
@@ -5764,6 +6007,86 @@ mod operator_ux_admin_core_tests {
         assert_eq!(world.spawn, [0.5, 64.0, 0.5]);
         assert!(reg.remove("farm"));
         assert_eq!(reg.len(), 0);
+    }
+
+    /// `[[worlds]] pvp` is per-world and `None` inherits the live global
+    /// setting, so a world that never opted out follows `/pvp`-style changes.
+    #[test]
+    fn per_world_pvp_overrides_the_global_setting() {
+        let _guard = world_guard();
+        {
+            let mut worlds = managed_worlds()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut arena = hub_world("uw_pvp_arena");
+            arena.pvp = Some(true);
+            worlds.add(arena).expect("arena world");
+            let mut inherited = hub_world("uw_pvp_inherit");
+            inherited.pvp = None;
+            worlds.add(inherited).expect("inheriting world");
+        }
+        apply_runtime_server_config(None, None, None, Some(false), None, None);
+        assert!(!live_pvp_enabled(), "global pvp off");
+        assert!(
+            effective_pvp_enabled("megu:uw_pvp_arena"),
+            "the world's own pvp=true wins over the global false"
+        );
+        assert!(
+            !effective_pvp_enabled("megu:uw_pvp_inherit"),
+            "no per-world pvp inherits the global false"
+        );
+        assert!(
+            !effective_pvp_enabled("minecraft:overworld"),
+            "dimensions no managed world claims follow the global setting"
+        );
+        apply_runtime_server_config(None, None, None, Some(true), None, None);
+        assert!(
+            effective_pvp_enabled("megu:uw_pvp_inherit"),
+            "the inheriting world follows the live global true"
+        );
+        assert!(effective_pvp_enabled("megu:unknown_world"));
+        let mut worlds = managed_worlds()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        worlds.remove("uw_pvp_arena");
+        worlds.remove("uw_pvp_inherit");
+    }
+
+    /// The admin listener fails closed: no table, an empty bind/token, or a
+    /// bind error all leave the remote surface off instead of panicking.
+    #[test]
+    fn remote_control_boot_fails_closed_without_a_usable_bind() {
+        let _guard = world_guard();
+        assert!(remote_control_bind(None).is_none());
+        let empty_bind = RemoteControlBootConfig {
+            bind_addr: String::new(),
+            admin_token: "secret".to_owned(),
+            start_only_token: None,
+        };
+        assert!(remote_control_bind(Some(&empty_bind)).is_none());
+        let empty_token = RemoteControlBootConfig {
+            bind_addr: "127.0.0.1:0".to_owned(),
+            admin_token: String::new(),
+            start_only_token: None,
+        };
+        assert!(remote_control_bind(Some(&empty_token)).is_none());
+        let bad_addr = RemoteControlBootConfig {
+            bind_addr: "not an address".to_owned(),
+            admin_token: "secret".to_owned(),
+            start_only_token: None,
+        };
+        assert!(remote_control_bind(Some(&bad_addr)).is_none());
+        let loopback = RemoteControlBootConfig {
+            bind_addr: "127.0.0.1:0".to_owned(),
+            admin_token: "secret".to_owned(),
+            start_only_token: Some("starter".to_owned()),
+        };
+        let server = remote_control_bind(Some(&loopback)).expect("loopback bind succeeds");
+        assert_eq!(server.scope_for_token("secret"), Some(RemoteScope::Admin));
+        assert_eq!(
+            server.scope_for_token("starter"),
+            Some(RemoteScope::StartOnly)
+        );
     }
 
     #[test]
