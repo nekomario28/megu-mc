@@ -33,7 +33,7 @@
 
 use crate::worldgen::{self, DimId, Gen, PrefetchedTerrain};
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 /// A chunk column in a dimension: the ticket key.
@@ -145,6 +145,13 @@ struct QueueState<P> {
     /// outstanding ticket stale — prepared results built from the old generator
     /// snapshot must never land in the new one.
     generation: u64,
+    /// Set by [`Queue::shutdown`] while holding this mutex — the same lock both
+    /// stage loops park on. Keeping the flag here instead of in a sibling
+    /// `AtomicBool` removes the class entirely: a loop checks `stopped` under
+    /// the lock before parking and re-checks it after waking, so either it sees
+    /// the stop or its park happens-before the `notify_all` that follows the
+    /// store. There is no window in which a wakeup can be lost.
+    stopped: bool,
 }
 
 impl<P> QueueState<P> {
@@ -170,53 +177,87 @@ impl<P> QueueState<P> {
     }
 }
 
-/// The bounded queue itself. Construct once globally; tests build their own
-/// with a stub job so the mechanics are checked without a real generator.
-struct Queue<J: StreamJob> {
+/// Everything a lane shares with the queue owner. Lanes hold an `Arc<Self>`,
+/// never an `Arc<Queue>`: a queue whose owner is dropped must still be able to
+/// stop and join its own lanes, which is impossible when the lanes' handles are
+/// what keeps the owner alive.
+struct QueueShared<J: StreamJob> {
     job: J,
     inner: Mutex<QueueState<J::Prepared>>,
     work_cv: Condvar,
     commit_cv: Condvar,
+    /// Lanes currently inside their loop, incremented on entry and decremented
+    /// when the loop returns (panic included). It is the exit proof a
+    /// `Drop`-join completed: joining a loop that never observed `stopped`
+    /// would park forever, and one that exited early would show up here.
+    live: AtomicUsize,
+}
+
+/// Keeps a lane's `live` count exact on every exit path, including a panic
+/// unwinding out of a job hook.
+struct LiveGuard<'a>(&'a AtomicUsize);
+
+impl Drop for LiveGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// The bounded queue itself. Construct once globally; tests build their own
+/// with a stub job so the mechanics are checked without a real generator.
+struct Queue<J: StreamJob> {
+    shared: Arc<QueueShared<J>>,
     spawned: OnceLock<bool>,
     workers: usize,
     cap: usize,
+    handles: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
 impl<J: StreamJob> Queue<J> {
     fn new(job: J, workers: usize, cap: usize) -> Self {
         Queue {
-            job,
-            inner: Mutex::new(QueueState {
-                tickets: HashMap::new(),
-                ticket_order: VecDeque::new(),
-                pending: VecDeque::new(),
-                prepared: BTreeMap::new(),
-                next_seq: 0,
-                commit_next: 0,
-                generation: 0,
+            shared: Arc::new(QueueShared {
+                job,
+                inner: Mutex::new(QueueState {
+                    tickets: HashMap::new(),
+                    ticket_order: VecDeque::new(),
+                    pending: VecDeque::new(),
+                    prepared: BTreeMap::new(),
+                    next_seq: 0,
+                    commit_next: 0,
+                    generation: 0,
+                    stopped: false,
+                }),
+                work_cv: Condvar::new(),
+                commit_cv: Condvar::new(),
+                live: AtomicUsize::new(0),
             }),
-            work_cv: Condvar::new(),
-            commit_cv: Condvar::new(),
             spawned: OnceLock::new(),
             workers,
             cap,
+            handles: Mutex::new(Vec::new()),
         }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, QueueState<J::Prepared>> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+        self.shared.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Enqueue `(dim, cx, cz)` for generation, or return the live ticket a
     /// racing requester already holds. `None` when the queue is full of
     /// unresolved work — the caller falls back to generating inline.
-    fn request(self: &Arc<Self>, key: GenKey, generation: u64) -> Option<Ticket> {
+    fn request(&self, key: GenKey, generation: u64) -> Option<Ticket> {
         // Spawn before enqueuing: a lane that could not start would strand every
         // parked waiter, so a spawn failure declines the request instead.
         if !self.ensure_spawned() {
             return None;
         }
         let mut st = self.lock();
+        if st.stopped {
+            // A stopping queue can never resolve a new ticket, so decline and
+            // let the caller generate inline.
+            return None;
+        }
         if st.generation != generation {
             st.clear(generation);
         }
@@ -273,17 +314,111 @@ impl<J: StreamJob> Queue<J> {
     /// Start the lanes once. Returns whether the committer is running: without
     /// it no ticket can ever resolve, so a refusal declines the request rather
     /// than parking the caller forever.
-    fn ensure_spawned(self: &Arc<Self>) -> bool {
+    fn ensure_spawned(&self) -> bool {
         *self.spawned.get_or_init(|| {
+            let mut handles = self.handles.lock().unwrap_or_else(|e| e.into_inner());
             let mut ok = true;
             for i in 0..self.workers {
-                let q = Arc::clone(self);
-                ok &= spawn_named(&format!("streamgen-w{i}"), move || q.worker_loop());
+                let shared = Arc::clone(&self.shared);
+                match std::thread::Builder::new()
+                    .name(format!("streamgen-w{i}"))
+                    .spawn(move || shared.worker_loop())
+                {
+                    Ok(h) => handles.push(h),
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
             }
-            let q = Arc::clone(self);
-            ok &= spawn_named("streamgen-commit", move || q.commit_loop());
+            if ok {
+                let shared = Arc::clone(&self.shared);
+                match std::thread::Builder::new()
+                    .name("streamgen-commit".to_string())
+                    .spawn(move || shared.commit_loop())
+                {
+                    Ok(h) => handles.push(h),
+                    Err(_) => ok = false,
+                }
+            }
             ok
         })
+    }
+
+    /// Stop both lanes and join them: a locally owned queue (tests, or any
+    /// future per-owner queue) must not leave threads parked on its condvars,
+    /// and the global queue's process lifetime is then an explicit choice
+    /// rather than a missing path.
+    ///
+    /// Contract, in order: every ticket still `pending` is resolved failed (its
+    /// waiter takes the inline path instead of parking on work no lane will
+    /// claim); the stop flag is set under the lock both lanes park on and both
+    /// condvars are broadcast, so a parked lane cannot miss it; the lanes are
+    /// joined (an in-flight `prepare`/`commit` finishes first); and only then
+    /// is anything they left in `prepared` resolved failed too — nothing can
+    /// insert after the join, so that drain is complete rather than racy. The
+    /// ordered lane is *abandoned*, not drained: a shutdown must not start new
+    /// commits, whose only reason to run in order is the determinism contract
+    /// of a live tick.
+    ///
+    /// Ownership contract: the queue's owner is the only caller, and it does not
+    /// run `shutdown` concurrently with `request` (a `Drop` implies exclusive
+    /// access). The stop/notify pair is fully synchronized regardless; only the
+    /// `handles` drain assumes single-owner discipline.
+    fn shutdown(&self) {
+        {
+            let mut st = self.lock();
+            st.stopped = true;
+            while let Some(t) = st.pending.pop_front() {
+                *t.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(false);
+                t.ready.notify_all();
+            }
+        }
+        self.shared.work_cv.notify_all();
+        self.shared.commit_cv.notify_all();
+        self.join_lanes();
+        let mut st = self.lock();
+        for (_, (ticket, _)) in std::mem::take(&mut st.prepared) {
+            *ticket.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(false);
+            ticket.ready.notify_all();
+        }
+    }
+
+    fn join_lanes(&self) {
+        let me = std::thread::current().id();
+        let mut skipped_self = false;
+        let mut handles = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+        for h in handles.drain(..) {
+            // A job that drops the last owner runs inside a lane: it cannot
+            // join itself, and that lane has already observed `stopped`.
+            if h.thread().id() == me {
+                skipped_self = true;
+                continue;
+            }
+            let _ = h.join();
+        }
+        debug_assert!(
+            skipped_self || self.shared.live.load(Ordering::Relaxed) == 0,
+            "a lane outlived its join: the stop flag or notify_all did not reach it"
+        );
+    }
+
+    /// The queue's shared half, for tests that assert the lanes really exited.
+    #[cfg(test)]
+    fn shared_handle(&self) -> Arc<QueueShared<J>> {
+        Arc::clone(&self.shared)
+    }
+}
+
+impl<J: StreamJob> Drop for Queue<J> {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+impl<J: StreamJob> QueueShared<J> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, QueueState<J::Prepared>> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Worker loop: claim the next pending ticket, build its pure half, hand it
@@ -294,12 +429,19 @@ impl<J: StreamJob> Queue<J> {
         // Same attribution the scoped prefetch workers get: off-owner terrain
         // work is billed to the worker bucket, not the owner's.
         let _m3w = worldgen::M3WorkerScope::enter();
+        self.live.fetch_add(1, Ordering::Relaxed);
+        let _live = LiveGuard(&self.live);
         loop {
             let ticket = {
                 let mut st = self.lock();
                 loop {
                     if let Some(t) = st.pending.pop_front() {
                         break t;
+                    }
+                    // Checked under the lock `shutdown` sets it under, and
+                    // re-checked by every wakeup: no missed wakeup exists.
+                    if st.stopped {
+                        return;
                     }
                     st = self.work_cv.wait(st).unwrap_or_else(|e| e.into_inner());
                 }
@@ -329,10 +471,18 @@ impl<J: StreamJob> Queue<J> {
     /// outcome to the job's own asynchronous tail — populate order, the
     /// determinism contract, is complete either way.
     fn commit_loop(self: &Arc<Self>) {
+        self.live.fetch_add(1, Ordering::Relaxed);
+        let _live = LiveGuard(&self.live);
         loop {
             let (ticket, prepared) = {
                 let mut st = self.lock();
                 loop {
+                    // Stop is checked before claiming more work: `shutdown`
+                    // resolves whatever is already in `prepared` failed, so the
+                    // ordered lane can be abandoned without stranding a waiter.
+                    if st.stopped {
+                        return;
+                    }
                     let next = st.commit_next;
                     if let Some(v) = st.prepared.remove(&next) {
                         break v;
@@ -375,13 +525,6 @@ impl<J: StreamJob> Queue<J> {
             }
         }
     }
-}
-
-fn spawn_named(name: &str, f: impl FnOnce() + Send + 'static) -> bool {
-    std::thread::Builder::new()
-        .name(name.to_string())
-        .spawn(f)
-        .is_ok()
 }
 
 // ---------- the worldgen job ----------
@@ -476,6 +619,26 @@ struct SectionState {
     /// Queued plus in-flight: the bound `submit` checks, so a stalled pool
     /// declines rather than growing without limit.
     outstanding: usize,
+    /// Set by [`SectionPool::shutdown`] while holding this mutex — the same
+    /// lock the workers park on, so the stop can never be missed.
+    stopped: bool,
+}
+
+/// One committed chunk's post-FEATURES half, as a plain function pointer so the
+/// pool owns no job knowledge: production passes [`run_section_task`], a test
+/// passes a stub, and the shutdown/join mechanics are the same code either way.
+type SectionRun = fn(DimId, i32, i32) -> bool;
+
+/// Everything a `streamgen-sect*` worker shares with the pool owner. Workers
+/// hold an `Arc<Self>`, never an `Arc<SectionPool>`, so dropping the owner can
+/// still stop and join them.
+struct SectionShared {
+    inner: Mutex<SectionState>,
+    cv: Condvar,
+    run: SectionRun,
+    /// Workers currently inside the loop — the exit proof a `Drop`-join is
+    /// complete.
+    live: AtomicUsize,
 }
 
 /// The section lane: a small FIFO of committed chunks drained by worker
@@ -483,38 +646,53 @@ struct SectionState {
 /// ticket map above already caps how many commits can be outstanding, so the
 /// queue itself only needs the same cap for the declined-spawn case.
 struct SectionPool {
-    inner: Mutex<SectionState>,
-    cv: Condvar,
+    shared: Arc<SectionShared>,
     spawned: OnceLock<bool>,
     workers: usize,
     cap: usize,
+    handles: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
+/// The process-lifetime section lane. A `OnceLock` static has no teardown hook,
+/// so it stays resident for the whole run by design (idle threads, no lock
+/// held); [`SectionPool`] itself owns the stop flag and the `Drop` join, so a
+/// locally constructed pool goes away cleanly.
 fn section_pool() -> &'static SectionPool {
     static POOL: OnceLock<SectionPool> = OnceLock::new();
-    POOL.get_or_init(|| SectionPool {
-        inner: Mutex::new(SectionState {
-            queue: VecDeque::new(),
-            outstanding: 0,
-        }),
-        cv: Condvar::new(),
-        spawned: OnceLock::new(),
-        workers: stream_gen_jobs(),
-        cap: STREAM_GEN_CAP,
-    })
+    POOL.get_or_init(|| SectionPool::new(stream_gen_jobs(), STREAM_GEN_CAP, run_section_task))
 }
 
 impl SectionPool {
+    fn new(workers: usize, cap: usize, run: SectionRun) -> Self {
+        SectionPool {
+            shared: Arc::new(SectionShared {
+                inner: Mutex::new(SectionState {
+                    queue: VecDeque::new(),
+                    outstanding: 0,
+                    stopped: false,
+                }),
+                cv: Condvar::new(),
+                run,
+                live: AtomicUsize::new(0),
+            }),
+            spawned: OnceLock::new(),
+            workers,
+            cap,
+            handles: Mutex::new(Vec::new()),
+        }
+    }
+
     /// Park `(dim, cx, cz)`'s section publication for the workers. `false`
-    /// when the lanes could not start or the queue is at its bound — the
-    /// caller then resolves its ticket failed and the waiter builds inline.
+    /// when the lanes could not start, the queue is at its bound, or the pool is
+    /// stopping — the caller then resolves its ticket failed and the waiter
+    /// builds inline.
     fn submit(&self, dim: DimId, cx: i32, cz: i32, ticket: Ticket) -> bool {
         if !self.ensure_spawned() {
             return false;
         }
         {
-            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if st.outstanding >= self.cap {
+            let mut st = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if st.stopped || st.outstanding >= self.cap {
                 return false;
             }
             st.outstanding += 1;
@@ -525,60 +703,121 @@ impl SectionPool {
                 ticket,
             });
         }
-        self.cv.notify_one();
+        self.shared.cv.notify_one();
         true
     }
 
     fn ensure_spawned(&self) -> bool {
         *self.spawned.get_or_init(|| {
+            let mut handles = self.handles.lock().unwrap_or_else(|e| e.into_inner());
             let mut ok = true;
             for i in 0..self.workers {
-                ok &= spawn_named(&format!("streamgen-sect{i}"), || section_worker_loop());
+                let shared = Arc::clone(&self.shared);
+                match std::thread::Builder::new()
+                    .name(format!("streamgen-sect{i}"))
+                    .spawn(move || section_worker_loop(shared))
+                {
+                    Ok(h) => handles.push(h),
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
             }
             ok
         })
     }
+
+    /// Stop the lane and join it. Queued tasks are resolved failed (their
+    /// waiter rebuilds inline); a task already running finishes and settles its
+    /// own ticket, exactly as an in-flight prepare does on the queue above.
+    fn shutdown(&self) {
+        {
+            let mut st = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.stopped = true;
+            for task in std::mem::take(&mut st.queue) {
+                st.outstanding = st.outstanding.saturating_sub(1);
+                task.ticket.resolve(false);
+            }
+        }
+        self.shared.cv.notify_all();
+        let me = std::thread::current().id();
+        let mut skipped_self = false;
+        let mut handles = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+        for h in handles.drain(..) {
+            if h.thread().id() == me {
+                skipped_self = true;
+                continue;
+            }
+            let _ = h.join();
+        }
+        debug_assert!(
+            skipped_self || self.shared.live.load(Ordering::Relaxed) == 0,
+            "a section worker outlived its join: the stop flag or notify_all did not reach it"
+        );
+    }
+
+    /// The pool's shared half, for tests that assert the workers really exited.
+    #[cfg(test)]
+    fn shared_handle(&self) -> Arc<SectionShared> {
+        Arc::clone(&self.shared)
+    }
+}
+
+impl Drop for SectionPool {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// The production body of one section-lane task: publish the chunk's sections,
+/// then run its first-visit creature herd. Each half keeps its own panic guard;
+/// the pool's outer guard only covers its own bookkeeping.
+fn run_section_task(dim: DimId, cx: i32, cz: i32) -> bool {
+    let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        publish_chunk_sections(dim, cx, cz)
+    }))
+    .unwrap_or(false);
+    // `NoiseBasedChunkGenerator.spawnOriginalMobs`: the first-visit creature
+    // herd is part of generation, so it runs here on the section worker — off
+    // the tick thread, whose `block_at` reads used to generate whole chunks
+    // synchronously. A panic in the pass must not fail the chunk's ticket: the
+    // sections are already published.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::chunkgen_spawn_committed(dim, cx, cz);
+    }));
+    ok
 }
 
 /// Worker loop for the section lane: build, pack and publish every section of
-/// the chunk, then settle its ticket. A panic anywhere in the pass resolves
-/// the ticket failed — the waiter regenerates inline, the same fallback a
-/// failed prepare takes.
-fn section_worker_loop() {
+/// the chunk, then settle its ticket. A panic anywhere in the pass resolves the
+/// ticket failed — the waiter regenerates inline, the same fallback a failed
+/// prepare takes.
+fn section_worker_loop(shared: Arc<SectionShared>) {
     let _m3w = worldgen::M3WorkerScope::enter();
+    shared.live.fetch_add(1, Ordering::Relaxed);
+    let _live = LiveGuard(&shared.live);
     loop {
         let task = {
-            let mut st = section_pool()
-                .inner
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut st = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if let Some(t) = st.queue.pop_front() {
                     break t;
                 }
-                st = section_pool()
-                    .cv
-                    .wait(st)
-                    .unwrap_or_else(|e| e.into_inner());
+                // Checked under the lock `shutdown` sets it under: a parked
+                // worker cannot miss the stop.
+                if st.stopped {
+                    return;
+                }
+                st = shared.cv.wait(st).unwrap_or_else(|e| e.into_inner());
             }
         };
         let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            publish_chunk_sections(task.dim, task.cx, task.cz)
+            (shared.run)(task.dim, task.cx, task.cz)
         }))
         .unwrap_or(false);
-        // `NoiseBasedChunkGenerator.spawnOriginalMobs`: the first-visit
-        // creature herd is part of generation, so it runs here on the section
-        // worker — off the tick thread, whose `block_at` reads used to
-        // generate whole chunks synchronously. A panic in the pass must not
-        // fail the chunk's ticket: the sections are already published.
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::chunkgen_spawn_committed(task.dim, task.cx, task.cz);
-        }));
         {
-            let mut st = section_pool()
-                .inner
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut st = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
             st.outstanding = st.outstanding.saturating_sub(1);
         }
         if ok {
@@ -780,14 +1019,18 @@ mod tests {
             assert!(t.wait());
         }
         assert_eq!(
-            q.job.committed_order(),
+            q.shared.job.committed_order(),
             (0..8).map(key).collect::<Vec<_>>(),
             "commit order must equal request order even when prepares race"
         );
-        for (_, tid) in q.job.committed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        let job = &q.shared.job;
+        let committed = job.committed.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, tid) in committed.iter() {
             assert_ne!(*tid, caller, "commits must run on the committer thread");
         }
-        for (_, tid) in q.job.prepared_on.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        drop(committed);
+        let prepared_on = job.prepared_on.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, tid) in prepared_on.iter() {
             assert_ne!(*tid, caller, "prepares must run on worker threads");
         }
     }
@@ -810,7 +1053,7 @@ mod tests {
         for t in threads {
             t.join().unwrap();
         }
-        let committed = q.job.committed_order();
+        let committed = q.shared.job.committed_order();
         let mut sorted = committed.clone();
         sorted.sort();
         sorted.dedup();
@@ -897,7 +1140,7 @@ mod tests {
         // generation must produce a fresh ticket that resolves on its own.
         let t2 = q.request(key(1), 2).unwrap();
         assert!(t2.wait());
-        assert_eq!(q.job.committed_order().len(), 2);
+        assert_eq!(q.shared.job.committed_order().len(), 2);
     }
 
     #[test]
@@ -935,11 +1178,212 @@ mod tests {
         for client in clients {
             assert_eq!(client.join().expect("client thread completes"), CHUNKS_PER_CLIENT);
         }
-        let committed = q.job.committed_order();
+        let committed = q.shared.job.committed_order();
         for client in 0..CLIENTS {
             for index in 0..CHUNKS_PER_CLIENT {
                 assert!(committed.contains(&key((client * 100 + index) as i32)));
             }
         }
+    }
+
+    /// Stub section body: counts the pass for [`section_pool_drop_joins_idle_workers`].
+    static STUB_SECTION_RUNS: AtomicUsize = AtomicUsize::new(0);
+
+    fn stub_section_run(_dim: DimId, _cx: i32, _cz: i32) -> bool {
+        STUB_SECTION_RUNS.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    fn ticket_for(key: GenKey) -> Ticket {
+        Ticket(Arc::new(TicketInner {
+            seq: 0,
+            generation: 0,
+            key,
+            outcome: Mutex::new(None),
+            ready: Condvar::new(),
+        }))
+    }
+
+    #[test]
+    fn dropping_the_queue_stops_and_joins_every_lane() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
+        let q = Queue::new(TestJob::new(), 2, 64);
+        let shared = q.shared_handle();
+        // One job through the lane proves every lane started; right after it
+        // all of them are parked on their condvars — the state a stop that
+        // forgot to notify would strand forever.
+        assert!(q.request(key(1), 1).expect("request within cap").wait());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while shared.live.load(Ordering::Relaxed) < 3 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "two workers and the committer must all be live"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        q.shutdown();
+        assert_eq!(
+            shared.live.load(Ordering::Relaxed),
+            0,
+            "every lane must leave its loop before shutdown returns"
+        );
+        assert!(
+            q.request(key(2), 1).is_none(),
+            "a stopped queue must decline so the caller generates inline"
+        );
+        // The `Drop` join is idempotent with the explicit shutdown above.
+        drop(q);
+    }
+
+    #[test]
+    fn shutdown_joins_an_in_flight_prepare_and_resolves_its_waiter() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut job = TestJob::new();
+        job.gate = Some(gate.clone());
+        let q = Queue::new(job, 1, 64);
+        let shared = q.shared_handle();
+        let ticket = q.request(key(1), 1).expect("request within cap");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        // The ticket leaving `pending` proves the single worker claimed it and
+        // is now parked inside the gated `prepare`, so the shutdown below
+        // provably races an in-flight stage rather than an idle lane.
+        while !shared.lock().pending.is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the worker must claim the queued ticket"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                // Stop + join: blocks until the in-flight prepare returns.
+                drop(q);
+                let _ = tx.send(());
+            });
+            // Parked inside `prepare`: the join above cannot finish until this
+            // opens the gate. The prepared result then lands in `prepared` with
+            // the committer already gone, so `shutdown`'s post-join drain is
+            // the only thing that can settle the ticket.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            *gate.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            gate.1.notify_all();
+            rx.recv_timeout(std::time::Duration::from_secs(10))
+                .expect("drop must join the in-flight worker");
+        });
+        assert_eq!(
+            ticket.peek(),
+            Some(false),
+            "a prepared ticket the abandoned ordered lane never consumed must \
+             resolve failed, not hang its waiter"
+        );
+        assert_eq!(shared.live.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn section_pool_drop_joins_idle_workers() {
+        let before = STUB_SECTION_RUNS.load(Ordering::Relaxed);
+        let pool = SectionPool::new(2, 8, stub_section_run);
+        let shared = pool.shared_handle();
+        for cx in 0..4 {
+            let t = ticket_for((DimId::Overworld, cx, 0));
+            assert!(pool.submit(DimId::Overworld, cx, 0, t.clone()));
+            assert_eq!(
+                t.wait_timeout(std::time::Duration::from_secs(5)),
+                Some(true),
+                "the section lane must run a submitted chunk"
+            );
+        }
+        assert_eq!(STUB_SECTION_RUNS.load(Ordering::Relaxed) - before, 4);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while shared.live.load(Ordering::Relaxed) < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "both section workers must be live"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        pool.shutdown();
+        assert_eq!(
+            shared.live.load(Ordering::Relaxed),
+            0,
+            "every section worker must leave its loop before shutdown returns"
+        );
+        assert!(
+            !pool.submit(DimId::Overworld, 9, 9, ticket_for((DimId::Overworld, 9, 9))),
+            "a stopped section pool must decline so the waiter builds inline"
+        );
+        drop(pool);
+    }
+
+    /// Gate for [`section_pool_shutdown_resolves_queued_work`]'s blocking run:
+    /// `true` while the single worker is parked inside the pass.
+    static SECTION_GATE: Mutex<bool> = Mutex::new(false);
+    static SECTION_GATE_CV: Condvar = Condvar::new();
+    static SECTION_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+    fn gated_section_run(_dim: DimId, _cx: i32, _cz: i32) -> bool {
+        SECTION_IN_FLIGHT.fetch_add(1, Ordering::Relaxed);
+        let mut open = SECTION_GATE.lock().unwrap_or_else(|e| e.into_inner());
+        while !*open {
+            open = SECTION_GATE_CV
+                .wait(open)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        true
+    }
+
+    #[test]
+    fn section_pool_shutdown_resolves_queued_work() {
+        // One worker, two chunks: the first parks inside the pass, the second is
+        // still queued when shutdown drains the FIFO, so it must resolve failed
+        // instead of stranding its waiter — while the in-flight chunk finishes
+        // and still settles its own ticket.
+        *SECTION_GATE.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        SECTION_IN_FLIGHT.store(0, Ordering::Relaxed);
+        let pool = SectionPool::new(1, 8, gated_section_run);
+        let shared = pool.shared_handle();
+        let running = ticket_for((DimId::Overworld, 0, 0));
+        let queued = ticket_for((DimId::Overworld, 1, 0));
+        assert!(pool.submit(DimId::Overworld, 0, 0, running.clone()));
+        assert!(pool.submit(DimId::Overworld, 1, 0, queued.clone()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while SECTION_IN_FLIGHT.load(Ordering::Relaxed) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the first chunk must reach the pass"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                drop(pool);
+                let _ = tx.send(());
+            });
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            *SECTION_GATE.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            SECTION_GATE_CV.notify_all();
+            rx.recv_timeout(std::time::Duration::from_secs(10))
+                .expect("drop must join the parked section worker");
+        });
+        assert_eq!(
+            running.peek(),
+            Some(true),
+            "an in-flight chunk finishes its pass and settles its own ticket"
+        );
+        assert_eq!(
+            queued.peek(),
+            Some(false),
+            "queued work drains as failed so its waiter rebuilds inline"
+        );
+        assert_eq!(shared.live.load(Ordering::Relaxed), 0);
     }
 }

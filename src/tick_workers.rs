@@ -40,7 +40,7 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicI64, AtomicI8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicI8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::LocalKey;
 use std::time::{Duration, Instant};
@@ -706,11 +706,49 @@ enum Work {
     Test(Box<dyn FnOnce() + Send>),
 }
 
-struct Pool {
-    pending: Mutex<VecDeque<Work>>,
+/// Queue plus stop flag, both under one mutex.
+///
+/// `stopped` deliberately lives *inside* the condvar-guarded state rather than
+/// in a sibling `AtomicBool`: `shutdown` sets it while holding this lock and
+/// every worker re-checks it under the same lock after waking, so there is no
+/// window in which a worker has decided to park and the owner has already
+/// stopped. Either the worker acquires the lock first and observes `stopped`,
+/// or `shutdown` acquires it first and the worker's park happens before the
+/// `notify_all`, which then cannot be lost.
+struct PoolState {
+    pending: VecDeque<Work>,
+    stopped: bool,
+}
+
+/// Everything a tick worker shares with the pool owner. Workers hold an
+/// `Arc<Self>`, never an `Arc<Pool>`: a pool whose owner is dropped must still
+/// be able to stop and join its workers, which is impossible if the workers'
+/// own handles are what keeps the owner alive.
+struct PoolShared {
+    state: Mutex<PoolState>,
     work_cv: Condvar,
+    /// Workers currently inside [`PoolShared::worker_loop`], incremented on
+    /// entry and decremented when the loop returns (panic included). It is the
+    /// exit proof a `Drop`-join completed: `JoinHandle::join` returning while
+    /// this is non-zero would mean the loop never observed `stopped`.
+    live: AtomicUsize,
+}
+
+/// Keeps [`PoolShared::live`] exact on every exit path, including a panic that
+/// unwinds out of a job arm.
+struct LiveGuard<'a>(&'a AtomicUsize);
+
+impl Drop for LiveGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct Pool {
+    shared: Arc<PoolShared>,
     spawned: OnceLock<bool>,
     workers: usize,
+    handles: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
 fn worker_count() -> usize {
@@ -729,74 +767,170 @@ fn worker_count() -> usize {
     })
 }
 
+/// The process-lifetime pool. A `OnceLock` static has no teardown hook, so
+/// `POOL` is resident for the whole run by design: the pool exists to avoid a
+/// per-burst `clone`/`join` of its worker set, keeps no lock while idle, and
+/// the OS reclaims the parked threads at process exit. That is a deliberate
+/// lifetime choice, not a missing shutdown path — [`Pool`] itself now owns the
+/// stop flag, the handles and the `Drop` join, and a locally constructed pool
+/// (tests, or any future sub-burst owner) goes away cleanly.
 fn pool() -> &'static Pool {
     static POOL: OnceLock<Pool> = OnceLock::new();
-    POOL.get_or_init(|| Pool {
-        pending: Mutex::new(VecDeque::new()),
-        work_cv: Condvar::new(),
-        spawned: OnceLock::new(),
-        workers: worker_count(),
-    })
+    POOL.get_or_init(|| Pool::new(worker_count()))
 }
 
 impl Pool {
-    fn ensure_spawned(&'static self) -> bool {
+    fn new(workers: usize) -> Self {
+        Pool {
+            shared: Arc::new(PoolShared {
+                state: Mutex::new(PoolState {
+                    pending: VecDeque::new(),
+                    stopped: false,
+                }),
+                work_cv: Condvar::new(),
+                live: AtomicUsize::new(0),
+            }),
+            spawned: OnceLock::new(),
+            workers: workers.max(1),
+            handles: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Start every worker once. `false` when a spawn failed: the caller then
+    /// takes its inline path instead of parking on a batch no worker drains.
+    fn ensure_spawned(&self) -> bool {
         *self.spawned.get_or_init(|| {
-            (0..self.workers).all(|i| {
-                std::thread::Builder::new()
+            let mut handles = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ok = true;
+            for i in 0..self.workers {
+                let shared = Arc::clone(&self.shared);
+                match std::thread::Builder::new()
                     .name(format!("tickpar-{i}"))
-                    .spawn(move || worker_loop(pool()))
-                    .is_ok()
-            })
+                    .spawn(move || shared.worker_loop())
+                {
+                    Ok(h) => handles.push(h),
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            ok
         })
     }
 
-    fn submit(&self, w: Work) {
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push_back(w);
-        self.work_cv.notify_one();
+    /// Enqueue one job. `false` once the pool is stopping: a batch submitted
+    /// into a dead pool would never be drained, so the caller must fall back
+    /// to the serial path rather than park on it.
+    fn submit(&self, w: Work) -> bool {
+        {
+            let mut state = self.lock();
+            if state.stopped {
+                return false;
+            }
+            state.pending.push_back(w);
+        }
+        self.shared.work_cv.notify_one();
+        true
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, PoolState> {
+        self.shared.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Set the stop flag, wake every worker and join them.
+    ///
+    /// Running jobs finish first — a range worker already committed to a
+    /// `start..end` still lands its results, exactly as `shutdown` in
+    /// `async_chunk_delivery` lets in-flight builds publish. Queued jobs are
+    /// dropped, which the [`Pool::submit`] refusal above makes unreachable
+    /// for a live batch: whichever side of the flag a submit lands on, the
+    /// owner either got its job accepted or kept the serial path.
+    ///
+    /// Ownership contract: the pool's owner is the only caller, and it does not
+    /// run `shutdown` concurrently with `submit` (a `Drop` implies it has
+    /// exclusive access). The stop/notify pair itself is fully synchronized —
+    /// only the `handles` drain assumes single-owner discipline.
+    fn shutdown(&self) {
+        {
+            let mut state = self.lock();
+            state.stopped = true;
+            state.pending.clear();
+        }
+        self.shared.work_cv.notify_all();
+        let me = std::thread::current().id();
+        let mut skipped_self = false;
+        let mut handles = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+        for h in handles.drain(..) {
+            // A job that drops the last owner runs inside its own worker: it
+            // cannot join itself, and by the time this returns that loop has
+            // already observed `stopped`.
+            if h.thread().id() == me {
+                skipped_self = true;
+                continue;
+            }
+            let _ = h.join();
+        }
+        debug_assert!(
+            skipped_self || self.shared.live.load(Ordering::Relaxed) == 0,
+            "a worker outlived its join: the stop flag or notify_all did not reach it"
+        );
     }
 }
 
-fn worker_loop(pool: &'static Pool) {
-    loop {
-        let work = {
-            let mut pending = pool.pending.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if let Some(w) = pending.pop_front() {
-                    break w;
+impl Drop for Pool {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+impl PoolShared {
+    fn worker_loop(self: &Arc<Self>) {
+        self.live.fetch_add(1, Ordering::Relaxed);
+        let _live = LiveGuard(&self.live);
+        loop {
+            let work = {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(w) = state.pending.pop_front() {
+                        break w;
+                    }
+                    // Checked under the same lock `shutdown` sets it under:
+                    // no missed wakeup is possible, and the notify that
+                    // follows the store reaches this park.
+                    if state.stopped {
+                        return;
+                    }
+                    state = self.work_cv.wait(state).unwrap_or_else(|e| e.into_inner());
                 }
-                pending = pool.work_cv.wait(pending).unwrap_or_else(|e| e.into_inner());
-            }
-        };
-        match work {
-            Work::Plan { batch, start, end } => {
-                // Per-job catch inside `run_plan_range`; this outer catch
-                // only guards the commit path — a panic there fails every
-                // still-pending slot in the range so the tick falls back
-                // inline instead of stalling on the condvar timeout.
-                if catch_unwind(AssertUnwindSafe(|| run_plan_range(&batch, start, end)))
-                    .is_err()
-                {
-                    let mut results = batch.results.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut failed = false;
-                    for idx in start..end {
-                        if batch.jobs[idx].is_some() && results[idx].is_none() {
-                            results[idx] = Some(Slot::Failed);
-                            failed = true;
+            };
+            match work {
+                Work::Plan { batch, start, end } => {
+                    // Per-job catch inside `run_plan_range`; this outer catch
+                    // only guards the commit path — a panic there fails every
+                    // still-pending slot in the range so the tick falls back
+                    // inline instead of stalling on the condvar timeout.
+                    if catch_unwind(AssertUnwindSafe(|| run_plan_range(&batch, start, end)))
+                        .is_err()
+                    {
+                        let mut results = batch.results.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut failed = false;
+                        for idx in start..end {
+                            if batch.jobs[idx].is_some() && results[idx].is_none() {
+                                results[idx] = Some(Slot::Failed);
+                                failed = true;
+                            }
+                        }
+                        drop(results);
+                        if failed {
+                            batch.done_cv.notify_all();
                         }
                     }
-                    drop(results);
-                    if failed {
-                        batch.done_cv.notify_all();
-                    }
                 }
-            }
-            #[cfg(test)]
-            Work::Test(job) => {
-                let _ = catch_unwind(AssertUnwindSafe(job));
+                #[cfg(test)]
+                Work::Test(job) => {
+                    let _ = catch_unwind(AssertUnwindSafe(job));
+                }
             }
         }
     }
@@ -1117,18 +1251,32 @@ pub(crate) fn mob_plans(
     let batch_size = mob_batch_size();
     let mut n = 0u64;
     let mut start = 0usize;
+    let mut refused = false;
     while start < batch.jobs.len() {
         let end = (start + batch_size).min(batch.jobs.len());
         let pending = batch.jobs[start..end].iter().filter(|j| j.is_some()).count();
         if pending > 0 {
             n += pending as u64;
-            pool.submit(Work::Plan {
+            if !pool.submit(Work::Plan {
                 batch: batch.clone(),
                 start,
                 end,
-            });
+            }) {
+                refused = true;
+                break;
+            }
         }
         start = end;
+    }
+    if refused {
+        // The pool is stopping: drop this batch and let the whole dimension
+        // tick run the untouched serial expressions inline — the same fallback
+        // a failed spawn takes, instead of parking the tick on slots no worker
+        // will ever drain. Ranges already accepted still compute; their plans
+        // are simply never consumed (`set.batch` stays `None`), and the last
+        // `Arc` drop returns the two buffers to the scratch pools.
+        TICKPAR_FAILED.fetch_add(n, Ordering::Relaxed);
+        return set;
     }
     TICKPAR_REQUESTED.fetch_add(n, Ordering::Relaxed);
     set.batch = Some(batch);
@@ -1342,13 +1490,13 @@ mod tests {
         assert!(pool().ensure_spawned());
         let ran = Arc::new(AtomicUsize::new(0));
         for _ in 0..4 {
-            pool().submit(Work::Test(Box::new(|| panic!("boom"))));
+            assert!(pool().submit(Work::Test(Box::new(|| panic!("boom")))));
         }
         for _ in 0..4 {
             let ran = ran.clone();
-            pool().submit(Work::Test(Box::new(move || {
+            assert!(pool().submit(Work::Test(Box::new(move || {
                 ran.fetch_add(1, Ordering::Relaxed);
-            })));
+            }))));
         }
         let deadline = Instant::now() + Duration::from_secs(10);
         while ran.load(Ordering::Relaxed) < 4 {
@@ -1363,9 +1511,9 @@ mod tests {
         let ran = Arc::new(AtomicUsize::new(0));
         for _ in 0..32 {
             let ran = ran.clone();
-            pool().submit(Work::Test(Box::new(move || {
+            assert!(pool().submit(Work::Test(Box::new(move || {
                 ran.fetch_add(1, Ordering::Relaxed);
-            })));
+            }))));
         }
         let deadline = Instant::now() + Duration::from_secs(10);
         while ran.load(Ordering::Relaxed) < 32 {
@@ -1374,6 +1522,72 @@ mod tests {
         }
         std::thread::sleep(Duration::from_millis(20));
         assert_eq!(ran.load(Ordering::Relaxed), 32);
+    }
+
+    #[test]
+    fn dropping_a_local_pool_stops_and_joins_every_worker() {
+        // A local pool owns its threads: the drop below must park them out of
+        // `worker_loop` and join them, which the global pool never has to do.
+        let pool = Pool::new(2);
+        let shared = Arc::clone(&pool.shared);
+        assert!(pool.ensure_spawned());
+        let ran = Arc::new(AtomicUsize::new(0));
+        for _ in 0..8 {
+            let ran = Arc::clone(&ran);
+            assert!(pool.submit(Work::Test(Box::new(move || {
+                ran.fetch_add(1, Ordering::Relaxed);
+            }))));
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ran.load(Ordering::Relaxed) < 8 {
+            assert!(Instant::now() < deadline, "the local pool ran no job");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Both workers are spawned and idle — i.e. parked in `work_cv.wait`,
+        // the state a `stopped`-without-notify would strand forever.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while shared.live.load(Ordering::Relaxed) < 2 {
+            assert!(Instant::now() < deadline, "both workers must be live");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        pool.shutdown();
+        assert_eq!(
+            shared.live.load(Ordering::Relaxed),
+            0,
+            "every worker must leave worker_loop before shutdown returns"
+        );
+        assert!(
+            !pool.submit(Work::Test(Box::new(|| {}))),
+            "a stopped pool refuses work instead of accepting a batch no one drains"
+        );
+        // The `Drop` join is idempotent with the explicit shutdown above.
+        drop(pool);
+    }
+
+    #[test]
+    fn shutdown_wakes_parked_workers_off_the_tick_thread() {
+        let pool = Pool::new(2);
+        let shared = Arc::clone(&pool.shared);
+        assert!(pool.ensure_spawned());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while shared.live.load(Ordering::Relaxed) < 2 {
+            assert!(Instant::now() < deadline, "both workers must be live");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // The only reason `shutdown` can return is that both parked workers
+        // observed `stopped` and exited: the flag is set under the queue lock
+        // and the following `notify_all` cannot be lost. A lost wakeup parks
+        // this join forever, so bound it and fail instead of hanging the suite.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                pool.shutdown();
+                let _ = tx.send(());
+            });
+            rx.recv_timeout(Duration::from_secs(10))
+                .expect("shutdown must wake parked workers and join them");
+        });
+        assert_eq!(shared.live.load(Ordering::Relaxed), 0);
     }
 
     #[test]
