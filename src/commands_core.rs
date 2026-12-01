@@ -411,10 +411,123 @@ struct DatapackContent {
     custom_recipes: Vec<CustomRecipeEntry>,
 }
 
+/// One `data/<ns>/tags/function/<hook>.json` file's `values` list, parsed with
+/// the real JSON reader ([`jparse`]) rather than the `"values"`-split scraping
+/// the hook loader used before. Members come back with the same normalization
+/// [`DatapackContent::read_tag_entry`] applies: `#other_tag` keeps its `#`
+/// prefix, a plain id gains `minecraft:` when it has no namespace, and a
+/// `{"id": …, "required": false}` member is dropped here (the optional-member
+/// resolver in `resolve_optional_tags` owns that case for the registry).
+fn function_tag_values(body: &str) -> Vec<String> {
+    let Some(J::Obj(fields)) = jparse(body.as_bytes()) else {
+        return Vec::new();
+    };
+    let Some(J::Arr(items)) = fields
+        .iter()
+        .find(|(key, _)| key == "values")
+        .map(|(_, value)| value)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let (id, required) = match item {
+            J::Str(id) => (id.as_str(), true),
+            J::Obj(fields) => {
+                let mut id = None;
+                let mut required = true;
+                for (key, value) in fields {
+                    match key.as_str() {
+                        "id" => {
+                            if let J::Str(text) = value {
+                                id = Some(text.as_str());
+                            }
+                        }
+                        "required" => required = !matches!(value, J::Num(n) if *n == 0.0),
+                        _ => {}
+                    }
+                }
+                match id {
+                    Some(id) => (id, required),
+                    None => continue,
+                }
+            }
+            _ => continue,
+        };
+        let id = id.trim();
+        if id.is_empty() || !required {
+            continue;
+        }
+        out.push(match id.strip_prefix('#') {
+            Some(reference) => format!("#{}", dp_norm_id(reference.trim())),
+            None => dp_norm_id(id),
+        });
+    }
+    out
+}
+
+/// Vanilla `TagLoader`'s recursive membership walk for one function tag:
+/// `#other_tag` members are expanded against the same merged map, and `seen` is
+/// the walk path so a `#` cycle terminates at the first repeat instead of
+/// recursing forever. Duplicate function ids collapse to one entry, which is
+/// what a function tag's `List<CommandFunction>` behaves like when run.
+fn expand_function_tag(
+    tags: &HashMap<String, Vec<String>>,
+    tag: &str,
+    seen: &mut Vec<String>,
+    out: &mut Vec<Arc<str>>,
+) {
+    if seen.iter().any(|visited| visited == tag) {
+        return;
+    }
+    let Some(members) = tags.get(tag) else {
+        return;
+    };
+    seen.push(tag.to_owned());
+    for member in members {
+        match member.strip_prefix('#') {
+            Some(nested) => expand_function_tag(tags, nested, seen, out),
+            None if out.iter().any(|existing| existing.as_ref() == member.as_str()) => {}
+            None => out.push(Arc::from(member.as_str())),
+        }
+    }
+    seen.pop();
+}
+
+/// Both `ServerFunctionLibrary` hooks for the loaded pack set. A pack declaring
+/// neither tag contributes nothing — vanilla's `ServerFunctionLibrary` treats a
+/// missing `load`/`tick` tag as empty rather than as an error.
+fn function_hook_lists(tags: &HashMap<String, Vec<String>>) -> (Vec<Arc<str>>, Vec<Arc<str>>) {
+    let mut load = Vec::new();
+    let mut tick = Vec::new();
+    expand_function_tag(tags, "minecraft:load", &mut Vec::new(), &mut load);
+    expand_function_tag(tags, "minecraft:tick", &mut Vec::new(), &mut tick);
+    (load, tick)
+}
+
 impl DatapackContent {
     fn publish(mut self) {
         self.resolve_optional_tags();
         apply_live_mod_loot_underlay_to_content(&mut self);
+        // `ServerFunctionLibrary`'s `load`/`tick` hooks are the members of the
+        // `minecraft:load`/`minecraft:tick` *tags*, not the union of each pack's
+        // own file: `read_tag_entry` already merged every pack's `values` with
+        // its `"replace"` semantics, and a `#nested_tag` member may name a tag a
+        // later pack defines. Resolve once here, after every pack contributed.
+        // The list lands on the first pack because `packs()` flat-maps the hook
+        // vectors — a per-pack copy would run every function once per pack.
+        if let Some(function_tags) = self.registry.tags.get("function") {
+            let (load, tick) = function_hook_lists(function_tags);
+            for (index, pack) in self.packs.iter_mut().enumerate() {
+                if index == 0 {
+                    pack.load = load.clone();
+                    pack.tick = tick.clone();
+                } else {
+                    pack.load.clear();
+                    pack.tick.clear();
+                }
+            }
+        }
         // `block`/`item` mirror into the legacy globals consumed elsewhere.
         let block_map = self
             .registry
@@ -505,34 +618,24 @@ impl DatapackContent {
                     return;
                 };
                 if category == "function" {
-                    // Function hooks keep their existing wiring; only the
-                    // vanilla `load`/`tick` hooks run, arbitrary function tags
-                    // are still indexed below in the registry for `execute if`.
+                    // Function hooks: `read_tag_entry` below merges this file
+                    // into the `function` tag registry, `"replace"` included,
+                    // and `publish` resolves the `minecraft:load` /
+                    // `minecraft:tick` hooks from that merged registry — a
+                    // `#nested_tag` member can name a tag a *different* pack
+                    // defines, so it cannot be expanded while this pack is the
+                    // only one read. A pack's own file still seeds its
+                    // `load`/`tick` with its direct members, so the parse log
+                    // names what each pack declared.
                     match name {
                         "load" | "tick" => {
+                            let members = function_tag_values(body);
                             let dst = if name == "load" {
                                 &mut pack.load
                             } else {
                                 &mut pack.tick
                             };
-                            if let Some(values) = body.split("\"values\"").nth(1) {
-                                dst.extend(
-                                    values
-                                        .split('"')
-                                        .skip(1)
-                                        .step_by(2)
-                                        .filter(|m| m.starts_with('#') || m.contains(':'))
-                                        .map(|m| {
-                                            let m = m.trim_start_matches('#');
-                                            if m.contains(':') {
-                                                m.to_owned()
-                                            } else {
-                                                format!("minecraft:{m}")
-                                            }
-                                        })
-                                        .map(Arc::from),
-                                );
-                            }
+                            dst.extend(members.into_iter().map(Arc::from));
                         }
                         _ => {}
                     }
@@ -1432,16 +1535,22 @@ fn reload_datapacks(
         }
     }
     let count = content.packs.len();
-    let loads: Vec<Arc<str>> = content
-        .packs
-        .iter()
-        .flat_map(|pack| pack.load.iter().cloned())
-        .collect();
     {
         let mut disabled_packs = disabled_datapacks().lock().unwrap_or_else(|e| e.into_inner());
         content.publish();
         *disabled_packs = disabled;
     }
+    // `publish` resolves the `minecraft:load` hook from the merged function-tag
+    // registry (nested `#tag` members and `"replace"` included), so the hook
+    // list is read back from the published packs rather than from the
+    // pre-publish staging copy — on a warm reload the staging copy never re-read
+    // the tag files at all.
+    let loads: Vec<Arc<str>> = packs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .flat_map(|pack| pack.load.iter().cloned())
+        .collect();
     // A recipe type this port does not model (`mymod:crushing`) is retained
     // verbatim rather than dropped, so a pack relying on one shows up in the log
     // with the type it needs a consumer for.
@@ -1620,23 +1729,78 @@ fn function_macro_args(args: &[&str]) -> Result<Option<BTreeMap<String, String>>
         rest => rest.join(" "),
     };
     let mut reader = brigadier::StringReader::new(&text);
-    let Some(ExecTag::Compound(fields)) = execute_read_snbt(&mut reader, 0) else {
+    let Some(tag) = execute_read_snbt(&mut reader, 0) else {
         return Err(format!("Expected macro arguments as a compound, got '{text}'"));
     };
     if reader.can_read() {
         return Err(format!("Unexpected trailing macro arguments '{text}'"));
     }
+    macro_arguments_from_tag(&tag)
+        .map(Some)
+        .map_err(|_| format!("Expected macro arguments as a compound, got '{text}'"))
+}
+
+/// `MacroFunction`'s argument map for one resolved compound: every field becomes
+/// a `$(name)` substitution, strings verbatim and every other tag in SNBT form.
+fn macro_arguments_from_tag(tag: &ExecTag) -> Result<BTreeMap<String, String>, String> {
+    let ExecTag::Compound(fields) = tag else {
+        return Err("Expected a compound".to_owned());
+    };
     let mut out = BTreeMap::new();
     for (name, tag) in fields {
         out.insert(
             String::from_utf16_lossy(&name.0),
             match tag {
                 ExecTag::String(s) => String::from_utf16_lossy(&s.0),
-                other => execute_tag_snbt(&other),
+                other => execute_tag_snbt(other),
             },
         );
     }
-    Ok(Some(out))
+    Ok(out)
+}
+
+/// `/function <name> with <source>`: vanilla `FunctionCommand`'s `With`
+/// sub-tree accepts a literal compound (`with <compound>`) or one of the three
+/// NBT sources — `with block <x> <y> <z> [<path>]`, `with entity <target>
+/// [<path>]` and `with storage <id> [<path>]`. The source forms resolve through
+/// the `/data` reader (`data_parse_target` → `data_read_root` →
+/// `ExecuteNbtPath`), so macro arguments and `/data get` can never disagree
+/// about what a path names.
+fn function_macro_arguments(
+    ctx: &CmdCtx,
+    args: &[&str],
+) -> Result<Option<BTreeMap<String, String>>, String> {
+    const USAGE: &str = "usage: /function <id> [with <compound>|with block <x> <y> <z> [<path>]|with entity <target> [<path>]|with storage <id> [<path>]]";
+    let source_form = args.first() == Some(&"with")
+        && matches!(args.get(1), Some(&("block" | "entity" | "storage")));
+    if !source_form {
+        return function_macro_args(args);
+    }
+    let source = ExecuteSource::new(ctx);
+    let (target, rest) = data_parse_target(&source, &args[1..])?;
+    let (_, root) = data_read_root(&source, &target)?;
+    let resolved = match rest {
+        [] => root,
+        [path] => {
+            let parsed = ExecuteNbtPath::parse(path)?;
+            let values: Vec<ExecTag> = parsed
+                .get(&root)
+                .into_iter()
+                .map(|value| value.into_owned())
+                .collect();
+            // `NbtPathArgument` resolves the path and the command needs exactly
+            // one compound: zero is "found no elements", several is ambiguous.
+            match values.as_slice() {
+                [] => return Err(format!("Found no elements at '{path}'")),
+                [value] => value.clone(),
+                _ => return Err(format!("Expected a single element at '{path}'")),
+            }
+        }
+        _ => return Err(USAGE.into()),
+    };
+    macro_arguments_from_tag(&resolved)
+        .map(Some)
+        .map_err(|_| "Expected the macro arguments to be a compound tag".to_owned())
 }
 thread_local! {
     /// Remaining `maxCommandChainLength` budget of the live command chain:
@@ -3111,6 +3275,58 @@ fn scoreboard_entry_available(board: &ScoreboardEngine, owner: &str, objective: 
         .is_none_or(|scores| scores.len() < SCOREBOARD_ENTRY_LIMIT || scores.contains_key(owner))
 }
 
+/// `NumberFormat` (`Objective.numberFormat`) as `/scoreboard objectives modify
+/// <obj> numberformat` writes it. `Blank` is `NumberFormat.blank()`,
+/// `Styled`/`Fixed` carry the component JSON the argument parsed.
+#[derive(Clone, Debug, Default, PartialEq)]
+enum ObjectiveNumberFormat {
+    /// No override — the objective's own `NumberFormat` default.
+    #[default]
+    Default,
+    Blank,
+    Styled(String),
+    Fixed(String),
+}
+
+/// `Objective.displayAutoUpdate`: a command-writable `Objective` field the
+/// scoreboard engine record (`ScoreboardObjective` in `world_mechanisms.rs`)
+/// does not model. Keyed by objective name, dropped with the objective.
+fn scoreboard_objective_auto_update() -> &'static Mutex<HashMap<String, bool>> {
+    static AUTO_UPDATE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+    AUTO_UPDATE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// `Objective.numberFormat`, same ownership split as [`scoreboard_objective_auto_update`].
+fn scoreboard_objective_number_formats(
+) -> &'static Mutex<HashMap<String, ObjectiveNumberFormat>> {
+    static FORMATS: OnceLock<Mutex<HashMap<String, ObjectiveNumberFormat>>> = OnceLock::new();
+    FORMATS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// `ScoreboardCommand.parseNumberFormat`'s three alternatives: a bare `blank`,
+/// a `styled <style>` JSON object, or a `fixed <component>` JSON text.
+fn parse_objective_number_format(rest: &[&str]) -> Result<ObjectiveNumberFormat, String> {
+    let (kind, payload) = match rest {
+        [] => return Err("usage: /scoreboard objectives modify <obj> numberformat <blank|styled <style>|fixed <component>>".into()),
+        [kind, rest @ ..] => (*kind, rest.join(" ")),
+    };
+    let component = |text: &str| -> Result<String, String> {
+        if text.trim().is_empty() {
+            return Err("Expected a JSON text component".into());
+        }
+        match jparse(text.as_bytes()) {
+            Some(value) if !matches!(value, J::Null) => Ok(text.trim().to_owned()),
+            _ => Err(format!("Invalid JSON text component '{text}'")),
+        }
+    };
+    match kind {
+        "blank" if payload.is_empty() => Ok(ObjectiveNumberFormat::Blank),
+        "styled" => component(&payload).map(ObjectiveNumberFormat::Styled),
+        "fixed" => component(&payload).map(ObjectiveNumberFormat::Fixed),
+        other => Err(format!("Unknown number format '{other}'")),
+    }
+}
+
 fn apply_scoreboard_command(board: &mut ScoreboardEngine, args: &[&str]) -> Result<String, String> {
     // Vanilla `ObjectiveCriteria` accepts every core, team-kill and stat
     // criterion name at parse time; `ScoreboardCriteria::parse` owns that
@@ -3177,6 +3393,44 @@ fn apply_scoreboard_command(board: &mut ScoreboardEngine, args: &[&str]) -> Resu
             objective.render_type = render_type;
             format!("Changed render type of objective {name}")
         }
+        ["objectives", "modify", name, "displayautoupdate", flag] => {
+            let auto_update = match *flag {
+                "true" => true,
+                "false" => false,
+                other => return Err(format!("Invalid boolean '{other}'")),
+            };
+            if !board.objectives.contains_key(*name) {
+                return Err(format!("Unknown objective: {name}"));
+            }
+            scoreboard_objective_auto_update()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((*name).to_owned(), auto_update);
+            format!("Changed auto-update of objective {name}")
+        }
+        ["objectives", "modify", name, "numberformat", rest @ ..] => {
+            let format = parse_objective_number_format(rest)?;
+            if !board.objectives.contains_key(*name) {
+                return Err(format!("Unknown objective: {name}"));
+            }
+            scoreboard_objective_number_formats()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((*name).to_owned(), format);
+            // `encode_scoreboard_objective` writes the format through
+            // `world_mechanisms::write_number_format`, whose payload type is
+            // `Infallible` outside `cfg(test)` and whose objective record has no
+            // field for it, so the parsed format cannot reach `0x5e` yet.
+            // Observable once rather than silently dropped (AGENTS.md).
+            static WIRE_GAP_LOGGED: AtomicBool = AtomicBool::new(false);
+            if !WIRE_GAP_LOGGED.swap(true, Ordering::Relaxed) {
+                eprintln!(
+                    "[spine] scoreboard number format stored but not yet encoded on 0x5e \
+                     (world_mechanisms::ScoreboardNumberFormat is test-only)"
+                );
+            }
+            format!("Changed number format of objective {name}")
+        }
         ["players", "list"] => {
             let mut holders: Vec<String> = board
                 .scores
@@ -3208,6 +3462,18 @@ fn apply_scoreboard_command(board: &mut ScoreboardEngine, args: &[&str]) -> Resu
         }
         _ => execute_scoreboard_command(board, args)?,
     };
+    // `ServerScoreboard.removeObjective` drops the objective record; the
+    // command-layer facts follow it out.
+    if let ["objectives", "remove", name] = args {
+        scoreboard_objective_auto_update()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(*name);
+        scoreboard_objective_number_formats()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(*name);
+    }
     for &(owner, objective) in entries {
         broadcast_score(board, owner, objective);
     }
@@ -5143,7 +5409,7 @@ fn command_usage(name: &str) -> String {
         "fill" => "/fill <from> <to> <block> [replace|destroy|keep|hollow|outline]",
         "fillbiome" => "/fillbiome <from> <to> <biome> [replace <filter>]",
         "forceload" => "/forceload add|remove <x> <z> [<x2> <z2>] | remove all | query [<x> <z>]",
-        "function" => "/function <name> [<arguments>]",
+        "function" => "/function <name> [with <compound>|with block <x> <y> <z> [<path>]|with entity <target> [<path>]|with storage <id> [<path>]]",
         "gamemode" => "/gamemode <survival|creative|adventure|spectator> [player]",
         "gamerule" => "/gamerule <rule> [<value>]",
         "give" => "/give <player> <item> [<count>]",
@@ -5152,7 +5418,7 @@ fn command_usage(name: &str) -> String {
         "jfr" => "/jfr start|stop",
         "kick" => "/kick <player> [<reason>]",
         "kill" => "/kill [<targets>]",
-        "list" => "no arguments; list online players",
+        "list" => "/list [uuids]",
         "locate" => "/locate structure|biome|poi <id>",
         "loot" => "/loot spawn|give|insert|replace <target> <source>",
         "me" => "/me <action>",
@@ -5492,6 +5758,1099 @@ fn policy_command_argument(name: &str) -> PlayCommandBuilder {
     PlayCommandBuilder::argument(name, Box::new(brigadier::StringArgumentType::word()))
 }
 
+// ---------------------------------------------------------------------------
+// The advertised grammar (`ClientboundCommandsPacket`, protocol 767 `0x11`)
+//
+// Vanilla has one owner: `Commands.<init>` builds typed `ArgumentType` nodes and
+// the same tree both advertises and executes. Megu keeps the execution in
+// `run_command_ctx` (a hand-written matcher), but the *advertised* shape has to
+// be the grammar that matcher already accepts — otherwise a vanilla client gets
+// no subcommand completion and no red-squiggle validation for the command.
+//
+// What is a literal here and what is an argument follows one rule: the command
+// *grammar* (the keywords vanilla's own command class registers, e.g. `grant`,
+// `only`, `from`) is code, exactly as it is code in `Commands.<init>`; a
+// position where vanilla accepts a *registry* value (an entity selector, a
+// block-state, a dimension, a sound source, a chat colour) is one word argument,
+// because its membership is content that must come from the loaded registry
+// rather than from a literal list here. Parser ids above `brigadier:string` are
+// also refused by `brigadier_wire` (`PARSER_STRING` is the last implemented id),
+// so a selector/coordinate/NBT leaf is advertised as a single word.
+// ---------------------------------------------------------------------------
+
+/// One advertised child node: a literal or a typed word argument, plus the
+/// nodes below it.
+struct AdvertisedNode {
+    name: &'static str,
+    /// `true` when `name` is an argument node, `false` when it is a literal.
+    argument: bool,
+    children: &'static [AdvertisedNode],
+}
+
+const fn shape(name: &'static str, children: &'static [AdvertisedNode]) -> AdvertisedNode {
+    AdvertisedNode {
+        name,
+        argument: false,
+        children,
+    }
+}
+
+const fn shape_arg(name: &'static str, children: &'static [AdvertisedNode]) -> AdvertisedNode {
+    AdvertisedNode {
+        name,
+        argument: true,
+        children,
+    }
+}
+
+fn advertised_builder(spec: &AdvertisedNode) -> PlayCommandBuilder {
+    let mut builder = if spec.argument {
+        PlayCommandBuilder::argument(spec.name, Box::new(brigadier::StringArgumentType::word()))
+    } else {
+        PlayCommandBuilder::literal(spec.name)
+    };
+    if spec.children.is_empty() {
+        // A leaf is a complete command; an intermediate literal is not.
+        return builder.executes(|_| Ok(0));
+    }
+    for child in spec.children {
+        builder = builder.then(advertised_builder(child));
+    }
+    builder
+}
+
+/// Chain one `/execute` clause path (literal/argument steps) and attach every
+/// node of `next` below its deepest step — `next` is passed as a slice of
+/// already-built nodes so a level's subtrees are shared (the node handles are
+/// `Arc`s; `brigadier_wire::index_nodes` indexes each one once).
+fn chain_node(steps: &[(&'static str, bool)], next: &[CommandNode<()>]) -> CommandNode<()> {
+    let (name, is_argument) = steps[0];
+    let mut builder = if is_argument {
+        PlayCommandBuilder::argument(name, Box::new(brigadier::StringArgumentType::word()))
+    } else {
+        PlayCommandBuilder::literal(name)
+    };
+    if steps.len() > 1 {
+        builder = builder.then_node(chain_node(&steps[1..], next));
+    } else {
+        for node in next {
+            builder = builder.then_node(node.clone());
+        }
+        if next.is_empty() {
+            builder = builder.executes(|_| Ok(0));
+        }
+    }
+    builder.build()
+}
+
+/// How many `/execute` clauses the advertised tree unrolls. Vanilla's tree is
+/// cyclic — every clause redirects back to the `execute` root — and
+/// `brigadier::ArgumentBuilder` owns its children, so a redirect back to an
+/// ancestor cannot be constructed here. Unrolling a fixed depth keeps completion
+/// and validation for every realistic chain while staying a finite, shared
+/// (DAG-shaped) tree; `run_command_ctx` still parses an unbounded pipeline.
+const EXECUTE_ADVERTISEMENT_DEPTH: usize = 3;
+
+/// The `if`/`unless` condition paths, without the leading check literal
+/// (`ExecuteConditionKind` in `src/brigadier.rs`).
+const EXECUTE_CONDITION_PATHS: &[&[(&str, bool)]] = &[
+    &[("block", false), ("pos", true), ("block_predicate", true)],
+    &[
+        ("blocks", false),
+        ("start", true),
+        ("end", true),
+        ("destination", true),
+        ("all", false),
+    ],
+    &[
+        ("blocks", false),
+        ("start", true),
+        ("end", true),
+        ("destination", true),
+        ("masked", false),
+    ],
+    &[
+        ("data", false),
+        ("block", false),
+        ("pos", true),
+        ("path", true),
+        ("nbt", true),
+    ],
+    &[
+        ("data", false),
+        ("entity", false),
+        ("target", true),
+        ("path", true),
+        ("nbt", true),
+    ],
+    &[
+        ("data", false),
+        ("storage", false),
+        ("id", true),
+        ("path", true),
+        ("nbt", true),
+    ],
+    &[("dimension", false), ("dimension", true)],
+    &[("entity", false), ("targets", true)],
+    &[("function", false), ("id", true)],
+    &[
+        ("items", false),
+        ("block", false),
+        ("pos", true),
+        ("slot", true),
+        ("item_predicate", true),
+    ],
+    &[
+        ("items", false),
+        ("entity", false),
+        ("target", true),
+        ("slot", true),
+        ("item_predicate", true),
+    ],
+    &[("loaded", false), ("pos", true)],
+    &[("predicate", false), ("id", true)],
+    &[
+        ("score", false),
+        ("target", true),
+        ("objective", true),
+        ("matches", false),
+        ("range", true),
+    ],
+    &[
+        ("score", false),
+        ("target", true),
+        ("objective", true),
+        ("operation", true),
+        ("source", true),
+        ("source_objective", true),
+    ],
+    &[("biome", false), ("pos", true), ("biome", true)],
+];
+
+/// The non-terminal `/execute` modifiers (`ExecuteModifier`).
+const EXECUTE_MODIFIER_PATHS: &[&[(&str, bool)]] = &[
+    &[("as", false), ("targets", true)],
+    &[("at", false), ("targets", true)],
+    &[("positioned", false), ("pos", true)],
+    &[("positioned", false), ("as", false), ("targets", true)],
+    &[("positioned", false), ("over", false), ("heightmap", true)],
+    &[("rotated", false), ("yaw", true), ("pitch", true)],
+    &[("rotated", false), ("as", false), ("targets", true)],
+    &[("facing", false), ("pos", true)],
+    &[
+        ("facing", false),
+        ("entity", false),
+        ("targets", true),
+        ("anchor", true),
+    ],
+    &[("align", false), ("axes", true)],
+    &[("anchored", false), ("anchor", true)],
+    &[("in", false), ("dimension", true)],
+    &[("summon", false), ("entity", true)],
+    &[("on", false), ("relation", true)],
+];
+
+/// The `/execute store` paths (`ExecuteStore`): `<result|success>` then one of
+/// the five targets.
+const EXECUTE_STORE_PATHS: &[&[(&str, bool)]] = &[
+    &[
+        ("store", false),
+        ("result", false),
+        ("block", false),
+        ("pos", true),
+        ("path", true),
+        ("type", true),
+        ("scale", true),
+    ],
+    &[
+        ("store", false),
+        ("result", false),
+        ("entity", false),
+        ("target", true),
+        ("path", true),
+        ("type", true),
+        ("scale", true),
+    ],
+    &[
+        ("store", false),
+        ("result", false),
+        ("storage", false),
+        ("id", true),
+        ("path", true),
+        ("type", true),
+        ("scale", true),
+    ],
+    &[
+        ("store", false),
+        ("result", false),
+        ("score", false),
+        ("targets", true),
+        ("objective", true),
+    ],
+    &[
+        ("store", false),
+        ("result", false),
+        ("bossbar", false),
+        ("id", true),
+        ("value", false),
+    ],
+    &[
+        ("store", false),
+        ("success", false),
+        ("block", false),
+        ("pos", true),
+        ("path", true),
+        ("type", true),
+        ("scale", true),
+    ],
+    &[
+        ("store", false),
+        ("success", false),
+        ("entity", false),
+        ("target", true),
+        ("path", true),
+        ("type", true),
+        ("scale", true),
+    ],
+    &[
+        ("store", false),
+        ("success", false),
+        ("storage", false),
+        ("id", true),
+        ("path", true),
+        ("type", true),
+        ("scale", true),
+    ],
+    &[
+        ("store", false),
+        ("success", false),
+        ("score", false),
+        ("targets", true),
+        ("objective", true),
+    ],
+    &[
+        ("store", false),
+        ("success", false),
+        ("bossbar", false),
+        ("id", true),
+        ("value", false),
+    ],
+];
+
+/// One `/execute` pipeline level's clause nodes, sharing the level below.
+fn execute_level_nodes(remaining: usize) -> Vec<CommandNode<()>> {
+    let next = if remaining == 0 {
+        Vec::new()
+    } else {
+        execute_level_nodes(remaining - 1)
+    };
+    let mut nodes = vec![
+        // `run <command>` is terminal: its argument is the whole rest of the
+        // line, so vanilla offers no completion there either.
+        chain_node(&[("run", false), ("command", true)], &[]),
+    ];
+    for &path in EXECUTE_MODIFIER_PATHS {
+        nodes.push(chain_node(path, &next));
+    }
+    for &path in EXECUTE_STORE_PATHS {
+        nodes.push(chain_node(path, &next));
+    }
+    for check in ["if", "unless"] {
+        for &path in EXECUTE_CONDITION_PATHS {
+            let mut steps: Vec<(&'static str, bool)> = Vec::with_capacity(path.len() + 1);
+            steps.push((check, false));
+            steps.extend_from_slice(path);
+            nodes.push(chain_node(&steps, &next));
+        }
+    }
+    nodes
+}
+
+/// The `/execute` node: the root literal plus the first pipeline level.
+fn execute_command_node() -> PlayCommandBuilder {
+    let mut builder = PlayCommandBuilder::literal("execute");
+    for node in execute_level_nodes(EXECUTE_ADVERTISEMENT_DEPTH) {
+        builder = builder.then_node(node);
+    }
+    builder
+}
+
+/// A command whose advertised sub-tree is another command's: `/xp` is
+/// `/experience` and `/tp` is `/teleport`, and vanilla registers the alias on
+/// the same node.
+const COMMAND_SHAPE_ALIASES: &[(&str, &str)] = &[("tp", "teleport"), ("xp", "experience")];
+
+/// One command's advertised children, or `None` for a name the table does not
+/// describe.
+fn advertised_shape(name: &str) -> Option<&'static [AdvertisedNode]> {
+    COMMAND_SHAPES
+        .iter()
+        .find(|(candidate, _)| *candidate == name)
+        .map(|(_, children)| *children)
+}
+
+/// The advertised sub-tree of every command whose children `run_command_ctx`
+/// already accepts. Provenance: each command class's `register` method reached
+/// from `Commands.<init>` (the extraction the audit lane recorded in
+/// `/data/tmp/cmd_table.json`); the argument *names* follow vanilla's own
+/// `argument("…")` calls. Registry-valued positions stay single word arguments
+/// — see the block comment above.
+static COMMAND_SHAPES: &[(&str, &[AdvertisedNode])] = &[
+    (
+        "advancement",
+        &[
+            shape(
+                "grant",
+                &[shape_arg(
+                    "targets",
+                    &[
+                        shape("only", &[shape_arg("advancement", &[shape_arg("criterion", &[])])]),
+                        shape("from", &[shape_arg("advancement", &[])]),
+                        shape("until", &[shape_arg("advancement", &[])]),
+                        shape("through", &[shape_arg("advancement", &[])]),
+                        shape("everything", &[]),
+                    ],
+                )],
+            ),
+            shape(
+                "revoke",
+                &[shape_arg(
+                    "targets",
+                    &[
+                        shape("only", &[shape_arg("advancement", &[shape_arg("criterion", &[])])]),
+                        shape("from", &[shape_arg("advancement", &[])]),
+                        shape("until", &[shape_arg("advancement", &[])]),
+                        shape("through", &[shape_arg("advancement", &[])]),
+                        shape("everything", &[]),
+                    ],
+                )],
+            ),
+        ],
+    ),
+    (
+        "attribute",
+        &[shape_arg(
+            "target",
+            &[shape_arg(
+                "attribute",
+                &[
+                    shape("get", &[shape_arg("scale", &[])]),
+                    shape(
+                        "base",
+                        &[shape("set", &[shape_arg("value", &[])]), shape("get", &[shape_arg("scale", &[])])],
+                    ),
+                    shape(
+                        "modifier",
+                        &[
+                            shape(
+                                "add",
+                                &[shape_arg(
+                                    "id",
+                                    &[shape_arg(
+                                        "value",
+                                        &[
+                                            shape("add_value", &[]),
+                                            shape("add_multiplied_base", &[]),
+                                            shape("add_multiplied_total", &[]),
+                                        ],
+                                    )],
+                                )],
+                            ),
+                            shape("remove", &[shape_arg("id", &[])]),
+                            shape(
+                                "value",
+                                &[shape("get", &[shape_arg("id", &[shape_arg("scale", &[])])])],
+                            ),
+                        ],
+                    ),
+                ],
+            )],
+        )],
+    ),
+    (
+        "bossbar",
+        &[
+            shape("add", &[shape_arg("id", &[shape_arg("name", &[])])]),
+            shape("remove", &[shape_arg("id", &[])]),
+            shape("list", &[]),
+            shape(
+                "get",
+                &[shape_arg(
+                    "id",
+                    &[
+                        shape("value", &[]),
+                        shape("max", &[]),
+                        shape("players", &[]),
+                        shape("visible", &[]),
+                    ],
+                )],
+            ),
+            shape(
+                "set",
+                &[shape_arg(
+                    "id",
+                    &[
+                        // `BossBarColor`/`BossBarOverlay` membership is registry
+                        // content, not grammar.
+                        shape("color", &[shape_arg("color", &[])]),
+                        shape("style", &[shape_arg("style", &[])]),
+                        shape("value", &[shape_arg("value", &[])]),
+                        shape("max", &[shape_arg("value", &[])]),
+                        shape("visible", &[shape_arg("visible", &[])]),
+                        shape("players", &[shape_arg("targets", &[])]),
+                    ],
+                )],
+            ),
+        ],
+    ),
+    (
+        "clear",
+        &[shape_arg("targets", &[shape_arg("item", &[])])],
+    ),
+    (
+        "clone",
+        &[
+            shape(
+                "from",
+                &[
+                    shape_arg("sourceDimension", &[shape_arg("begin", &[shape_arg("end", &[shape("to", &[shape_arg("targetDimension", &[shape_arg("destination", &[])])])])])]),
+                ],
+            ),
+            shape_arg(
+                "begin",
+                &[shape_arg(
+                    "end",
+                    &[shape_arg(
+                        "destination",
+                        &[
+                            shape("replace", &[shape("force", &[]), shape("move", &[]), shape("normal", &[])]),
+                            shape("masked", &[shape("force", &[]), shape("move", &[]), shape("normal", &[])]),
+                        ],
+                    )],
+                )],
+            ),
+        ],
+    ),
+    (
+        "damage",
+        &[shape_arg(
+            "target",
+            &[shape_arg(
+                "amount",
+                &[
+                    shape("at", &[shape_arg("location", &[])]),
+                    shape("by", &[shape_arg("entity", &[shape("from", &[shape_arg("cause", &[])])])]),
+                ],
+            )],
+        )],
+    ),
+    (
+        "data",
+        &[
+            shape(
+                "get",
+                &[
+                    shape("block", &[shape_arg("targetPos", &[shape_arg("path", &[shape_arg("scale", &[])])])]),
+                    shape("entity", &[shape_arg("target", &[shape_arg("path", &[shape_arg("scale", &[])])])]),
+                    shape("storage", &[shape_arg("target", &[shape_arg("path", &[shape_arg("scale", &[])])])]),
+                ],
+            ),
+            shape(
+                "merge",
+                &[
+                    shape("block", &[shape_arg("targetPos", &[shape_arg("nbt", &[])])]),
+                    shape("entity", &[shape_arg("target", &[shape_arg("nbt", &[])])]),
+                    shape("storage", &[shape_arg("target", &[shape_arg("nbt", &[])])]),
+                ],
+            ),
+            shape(
+                "modify",
+                &[
+                    shape("block", &[shape_arg("targetPos", &[shape_arg("path", &[shape("set", &[shape_arg("value", &[])]), shape("merge", &[shape_arg("value", &[])]), shape("append", &[shape_arg("value", &[])]), shape("prepend", &[shape_arg("value", &[])]), shape("insert", &[shape_arg("index", &[shape_arg("value", &[])])])])])]),
+                    shape("entity", &[shape_arg("target", &[shape_arg("path", &[shape("set", &[shape_arg("value", &[])]), shape("merge", &[shape_arg("value", &[])]), shape("append", &[shape_arg("value", &[])]), shape("prepend", &[shape_arg("value", &[])]), shape("insert", &[shape_arg("index", &[shape_arg("value", &[])])])])])]),
+                    shape("storage", &[shape_arg("target", &[shape_arg("path", &[shape("set", &[shape_arg("value", &[])]), shape("merge", &[shape_arg("value", &[])]), shape("append", &[shape_arg("value", &[])]), shape("prepend", &[shape_arg("value", &[])]), shape("insert", &[shape_arg("index", &[shape_arg("value", &[])])])])])]),
+                ],
+            ),
+            shape(
+                "remove",
+                &[
+                    shape("block", &[shape_arg("targetPos", &[shape_arg("path", &[])])]),
+                    shape("entity", &[shape_arg("target", &[shape_arg("path", &[])])]),
+                    shape("storage", &[shape_arg("target", &[shape_arg("path", &[])])]),
+                ],
+            ),
+        ],
+    ),
+    (
+        "datapack",
+        &[
+            shape("list", &[shape("enabled", &[]), shape("available", &[])]),
+            shape(
+                "enable",
+                &[shape_arg(
+                    "name",
+                    &[
+                        shape("first", &[]),
+                        shape("last", &[]),
+                        shape("before", &[shape_arg("existing", &[])]),
+                        shape("after", &[shape_arg("existing", &[])]),
+                    ],
+                )],
+            ),
+            shape("disable", &[shape_arg("name", &[])]),
+        ],
+    ),
+    (
+        "effect",
+        &[
+            shape(
+                "give",
+                &[shape_arg(
+                    "targets",
+                    &[shape_arg(
+                        "effect",
+                        &[
+                            shape("infinite", &[shape_arg("amplifier", &[shape_arg("hideParticles", &[])])]),
+                            shape_arg("seconds", &[shape_arg("amplifier", &[shape_arg("hideParticles", &[])])]),
+                        ],
+                    )],
+                )],
+            ),
+            shape(
+                "clear",
+                &[shape_arg("targets", &[shape_arg("effect", &[])])],
+            ),
+        ],
+    ),
+    (
+        "enchant",
+        &[shape_arg(
+            "targets",
+            &[shape_arg("enchantment", &[shape_arg("level", &[])])],
+        )],
+    ),
+    (
+        "experience",
+        &[
+            shape(
+                "add",
+                &[shape_arg("targets", &[shape_arg("amount", &[shape("points", &[]), shape("levels", &[])])])],
+            ),
+            shape(
+                "set",
+                &[shape_arg("targets", &[shape_arg("amount", &[shape("points", &[]), shape("levels", &[])])])],
+            ),
+            shape(
+                "query",
+                &[shape_arg("target", &[shape("points", &[]), shape("levels", &[])])],
+            ),
+        ],
+    ),
+    (
+        "fill",
+        &[shape_arg(
+            "from",
+            &[shape_arg(
+                "to",
+                &[shape_arg(
+                    "block",
+                    &[
+                        shape("destroy", &[]),
+                        shape("hollow", &[]),
+                        shape("keep", &[]),
+                        shape("outline", &[]),
+                        shape("replace", &[shape_arg("filter", &[])]),
+                    ],
+                )],
+            )],
+        )],
+    ),
+    (
+        "fillbiome",
+        &[shape_arg(
+            "from",
+            &[shape_arg("to", &[shape_arg("biome", &[shape("replace", &[shape_arg("filter", &[])])])])],
+        )],
+    ),
+    (
+        "forceload",
+        &[
+            shape("add", &[shape_arg("from", &[shape_arg("to", &[])])]),
+            shape("remove", &[shape("all", &[]), shape_arg("from", &[shape_arg("to", &[])])]),
+            shape("query", &[shape_arg("pos", &[])]),
+        ],
+    ),
+    (
+        "function",
+        &[shape_arg(
+            "name",
+            &[shape(
+                "with",
+                &[
+                    shape("block", &[shape_arg("pos", &[shape_arg("path", &[])])]),
+                    shape("entity", &[shape_arg("target", &[shape_arg("path", &[])])]),
+                    shape("storage", &[shape_arg("id", &[shape_arg("path", &[])])]),
+                    shape_arg("compound", &[]),
+                ],
+            )],
+        )],
+    ),
+    (
+        "gamerule",
+        &[shape_arg("rule", &[shape_arg("value", &[])])],
+    ),
+    (
+        "item",
+        &[
+            shape(
+                "replace",
+                &[
+                    shape("block", &[shape_arg("pos", &[shape_arg("slot", &[shape("with", &[shape_arg("item", &[shape_arg("count", &[])])]), shape("from", &[shape_arg("source", &[shape_arg("modifier", &[])])])])])]),
+                    shape("entity", &[shape_arg("targets", &[shape_arg("slot", &[shape("with", &[shape_arg("item", &[shape_arg("count", &[])])]), shape("from", &[shape_arg("source", &[shape_arg("modifier", &[])])])])])]),
+                ],
+            ),
+            shape(
+                "modify",
+                &[
+                    shape("block", &[shape_arg("pos", &[shape_arg("slot", &[shape_arg("modifier", &[])])])]),
+                    shape("entity", &[shape_arg("targets", &[shape_arg("slot", &[shape_arg("modifier", &[])])])]),
+                ],
+            ),
+        ],
+    ),
+    (
+        "locate",
+        &[
+            shape("structure", &[shape_arg("structure", &[])]),
+            shape("biome", &[shape_arg("biome", &[])]),
+            shape("poi", &[shape_arg("poi", &[])]),
+        ],
+    ),
+    (
+        "loot",
+        &[
+            shape("give", &[shape_arg("players", &[shape_arg("loot_table", &[])])]),
+            shape(
+                "insert",
+                &[shape_arg("targetPos", &[shape_arg("slot", &[shape_arg("loot_table", &[])])])],
+            ),
+            shape("spawn", &[shape_arg("targetPos", &[shape_arg("loot_table", &[])])]),
+            shape(
+                "replace",
+                &[
+                    shape("block", &[shape_arg("targetPos", &[shape_arg("slot", &[shape_arg("loot_table", &[])])])]),
+                    shape("entity", &[shape_arg("target", &[shape_arg("slot", &[shape_arg("loot_table", &[])])])]),
+                ],
+            ),
+            shape("fish", &[shape_arg("loot_table", &[shape_arg("pos", &[shape_arg("tool", &[])])])]),
+            shape("mine", &[shape_arg("pos", &[shape_arg("tool", &[])])]),
+        ],
+    ),
+    (
+        "particle",
+        &[shape_arg(
+            "name",
+            &[shape_arg(
+                "pos",
+                &[shape_arg(
+                    "delta",
+                    &[shape_arg(
+                        "speed",
+                        &[shape_arg(
+                            "count",
+                            &[
+                                shape("force", &[shape_arg("viewers", &[])]),
+                                shape("normal", &[shape_arg("viewers", &[])]),
+                            ],
+                        )],
+                    )],
+                )],
+            )],
+        )],
+    ),
+    (
+        "place",
+        &[
+            shape("feature", &[shape_arg("feature", &[shape_arg("pos", &[])])]),
+            shape(
+                "jigsaw",
+                &[shape_arg("pool", &[shape_arg("target", &[])])],
+            ),
+            shape(
+                "structure",
+                &[shape_arg("structure", &[shape_arg("pos", &[])])],
+            ),
+            shape(
+                "template",
+                &[shape_arg(
+                    "template",
+                    &[shape_arg(
+                        "pos",
+                        &[shape_arg(
+                            "rotation",
+                            &[shape_arg(
+                                "mirror",
+                                &[shape_arg(
+                                    "integrity",
+                                    &[shape_arg("seed", &[])],
+                                )],
+                            )],
+                        )],
+                    )],
+                )],
+            ),
+        ],
+    ),
+    (
+        "playsound",
+        &[shape_arg(
+            "sound",
+            &[shape_arg(
+                "source",
+                &[shape_arg(
+                    "targets",
+                    &[shape_arg(
+                        "pos",
+                        &[shape_arg(
+                            "volume",
+                            &[shape_arg("pitch", &[shape_arg("minVolume", &[])])],
+                        )],
+                    )],
+                )],
+            )],
+        )],
+    ),
+    (
+        "random",
+        &[
+            shape(
+                "value",
+                &[shape("sequence", &[shape_arg("seed", &[])]), shape_arg("range", &[])],
+            ),
+            shape("roll", &[shape("sequence", &[shape_arg("seed", &[])]), shape_arg("range", &[])]),
+            shape(
+                "reset",
+                &[shape("sequence", &[shape_arg("seed", &[])])],
+            ),
+        ],
+    ),
+    (
+        "recipe",
+        &[
+            shape("give", &[shape_arg("targets", &[shape_arg("recipe", &[])])]),
+            shape("take", &[shape_arg("targets", &[shape_arg("recipe", &[])])]),
+        ],
+    ),
+    ("reload", &[]),
+    (
+        "return",
+        &[
+            shape_arg("value", &[]),
+            shape("fail", &[]),
+            shape("run", &[shape_arg("command", &[])]),
+        ],
+    ),
+    (
+        "ride",
+        &[shape_arg(
+            "target",
+            &[shape("mount", &[shape_arg("vehicle", &[])]), shape("dismount", &[])],
+        )],
+    ),
+    (
+        "save-all",
+        &[shape("flush", &[])],
+    ),
+    (
+        "schedule",
+        &[
+            shape(
+                "function",
+                &[shape_arg(
+                    "function",
+                    &[shape_arg(
+                        "time",
+                        &[shape("append", &[]), shape("replace", &[])],
+                    )],
+                )],
+            ),
+            shape("clear", &[shape_arg("function", &[])]),
+        ],
+    ),
+    (
+        "scoreboard",
+        &[
+            shape(
+                "objectives",
+                &[
+                    shape("list", &[]),
+                    shape(
+                        "add",
+                        &[shape_arg(
+                            "objective",
+                            &[shape_arg("criteria", &[shape_arg("displayName", &[])])],
+                        )],
+                    ),
+                    shape("remove", &[shape_arg("objective", &[])]),
+                    shape(
+                        "modify",
+                        &[shape_arg(
+                            "objective",
+                            &[
+                                shape("displayname", &[shape_arg("displayName", &[])]),
+                                shape(
+                                    "rendertype",
+                                    &[shape("hearts", &[]), shape("integer", &[])],
+                                ),
+                                shape(
+                                    "displayautoupdate",
+                                    &[shape("true", &[]), shape("false", &[])],
+                                ),
+                                shape(
+                                    "numberformat",
+                                    &[
+                                        shape("blank", &[]),
+                                        shape("styled", &[shape_arg("style", &[])]),
+                                        shape("fixed", &[shape_arg("component", &[])]),
+                                    ],
+                                ),
+                            ],
+                        )],
+                    ),
+                    shape(
+                        "setdisplay",
+                        &[shape_arg("slot", &[shape_arg("objective", &[])])],
+                    ),
+                ],
+            ),
+            shape(
+                "players",
+                &[
+                    shape("list", &[shape_arg("target", &[])]),
+                    shape(
+                        "set",
+                        &[shape_arg("targets", &[shape_arg("objective", &[shape_arg("score", &[])])])],
+                    ),
+                    shape(
+                        "get",
+                        &[shape_arg("target", &[shape_arg("objective", &[])])],
+                    ),
+                    shape(
+                        "add",
+                        &[shape_arg("targets", &[shape_arg("objective", &[shape_arg("score", &[])])])],
+                    ),
+                    shape(
+                        "remove",
+                        &[shape_arg("targets", &[shape_arg("objective", &[shape_arg("score", &[])])])],
+                    ),
+                    shape(
+                        "reset",
+                        &[shape_arg("targets", &[shape_arg("objective", &[])])],
+                    ),
+                    shape(
+                        "enable",
+                        &[shape_arg("targets", &[shape_arg("objective", &[])])],
+                    ),
+                    shape(
+                        "display",
+                        &[
+                            shape("name", &[shape_arg("targets", &[shape_arg("objective", &[shape_arg("displayName", &[])])])]),
+                            shape("numberformat", &[shape_arg("targets", &[shape_arg("objective", &[shape_arg("format", &[])])])]),
+                        ],
+                    ),
+                    shape(
+                        "operation",
+                        &[shape_arg(
+                            "targets",
+                            &[shape_arg(
+                                "targetObjective",
+                                &[shape_arg(
+                                    "operation",
+                                    &[shape_arg(
+                                        "source",
+                                        &[shape_arg("sourceObjective", &[])],
+                                    )],
+                                )],
+                            )],
+                        )],
+                    ),
+                ],
+            ),
+        ],
+    ),
+    (
+        "setblock",
+        &[shape_arg(
+            "pos",
+            &[shape_arg(
+                "block",
+                &[shape("destroy", &[]), shape("keep", &[]), shape("replace", &[])],
+            )],
+        )],
+    ),
+    (
+        "setworldspawn",
+        &[shape_arg("pos", &[shape_arg("angle", &[])])],
+    ),
+    (
+        "spawnpoint",
+        &[shape_arg(
+            "targets",
+            &[shape_arg("pos", &[shape_arg("angle", &[])])],
+        )],
+    ),
+    (
+        "spectate",
+        &[shape_arg("target", &[shape_arg("player", &[])])],
+    ),
+    (
+        "spreadplayers",
+        &[shape_arg(
+            "center",
+            &[shape_arg(
+                "spreadDistance",
+                &[shape_arg(
+                    "maxRange",
+                    &[shape_arg(
+                        "targets",
+                        &[
+                            shape("under", &[shape_arg("maxHeight", &[])]),
+                            shape_arg("respectTeams", &[]),
+                        ],
+                    )],
+                )],
+            )],
+        )],
+    ),
+    (
+        "stopsound",
+        &[shape_arg(
+            "targets",
+            &[shape_arg("source", &[shape_arg("sound", &[])])],
+        )],
+    ),
+    (
+        "summon",
+        &[shape_arg(
+            "entity",
+            &[shape_arg("pos", &[shape_arg("nbt", &[])])],
+        )],
+    ),
+    (
+        "tag",
+        &[shape_arg(
+            "targets",
+            &[
+                shape("add", &[shape_arg("name", &[])]),
+                shape("remove", &[shape_arg("name", &[])]),
+                shape("list", &[]),
+            ],
+        )],
+    ),
+    (
+        "team",
+        &[
+            shape("list", &[shape_arg("team", &[])]),
+            shape("add", &[shape_arg("team", &[shape_arg("displayName", &[])])]),
+            shape("remove", &[shape_arg("team", &[])]),
+            shape("empty", &[shape_arg("team", &[])]),
+            shape("join", &[shape_arg("team", &[shape_arg("members", &[])])]),
+            shape("leave", &[shape_arg("members", &[])]),
+            shape(
+                "modify",
+                &[shape_arg(
+                    "team",
+                    &[
+                        shape("displayName", &[shape_arg("displayName", &[])]),
+                        shape("color", &[shape_arg("value", &[])]),
+                        shape("friendlyfire", &[shape_arg("allowed", &[])]),
+                        shape("collisionRule", &[shape_arg("rule", &[])]),
+                        shape("nametagVisibility", &[shape_arg("rule", &[])]),
+                        shape("deathMessageVisibility", &[shape_arg("rule", &[])]),
+                        shape("prefix", &[shape_arg("prefix", &[])]),
+                        shape("suffix", &[shape_arg("suffix", &[])]),
+                        shape("members", &[shape_arg("members", &[])]),
+                    ],
+                )],
+            ),
+        ],
+    ),
+    (
+        "teleport",
+        &[
+            shape_arg(
+                "destination",
+                &[shape_arg("location", &[]), shape_arg("rotation", &[]), shape("facing", &[shape_arg("entity", &[shape_arg("anchor", &[])])])],
+            ),
+            shape_arg(
+                "targets",
+                &[shape_arg(
+                    "location",
+                    &[shape_arg("rotation", &[]), shape("facing", &[shape_arg("pos", &[]), shape("entity", &[shape_arg("anchor", &[])])])],
+                )],
+            ),
+        ],
+    ),
+    (
+        "tellraw",
+        &[shape_arg("targets", &[shape_arg("message", &[])])],
+    ),
+    (
+        "tick",
+        &[
+            shape("query", &[]),
+            shape("rate", &[shape_arg("rate", &[])]),
+            shape("freeze", &[]),
+            shape("unfreeze", &[]),
+            shape("step", &[shape_arg("time", &[])]),
+            shape("sprint", &[shape_arg("time", &[])]),
+            shape("stop", &[]),
+        ],
+    ),
+    (
+        "title",
+        &[shape_arg(
+            "targets",
+            &[
+                shape("clear", &[]),
+                shape("reset", &[]),
+                shape("title", &[shape_arg("title", &[])]),
+                shape("subtitle", &[shape_arg("subtitle", &[])]),
+                shape("actionbar", &[shape_arg("actionbar", &[])]),
+                shape(
+                    "times",
+                    &[shape_arg("fadeIn", &[shape_arg("stay", &[shape_arg("fadeOut", &[])])])],
+                ),
+            ],
+        )],
+    ),
+    (
+        "trigger",
+        &[
+            shape("add", &[shape_arg("value", &[])]),
+            shape("set", &[shape_arg("value", &[])]),
+        ],
+    ),
+    (
+        "worldborder",
+        &[
+            shape("add", &[shape_arg("distance", &[])]),
+            shape("center", &[shape_arg("pos", &[])]),
+            shape("damage", &[shape("amount", &[shape_arg("damagePerBlock", &[])]), shape("buffer", &[shape_arg("distance", &[])])]),
+            shape("get", &[]),
+            shape(
+                "set",
+                &[shape_arg("distance", &[shape_arg("time", &[]), shape_arg("seconds", &[])])],
+            ),
+            shape("warning", &[shape("distance", &[shape_arg("distance", &[])]), shape("time", &[shape_arg("seconds", &[])])]),
+        ],
+    ),
+    (
+        "list",
+        &[shape("uuids", &[])],
+    ),
+];
+
 #[cfg(test)]
 fn command_tree(admin: bool) -> brigadier::CommandNode<()> {
     command_tree_at_level(if admin { 4 } else { 0 })
@@ -5755,6 +7114,18 @@ fn run_custom_mod_command(
     Some(outcome)
 }
 
+/// The level-`level` advertised command tree, minus every mod literal
+/// (`command_dispatcher_at_level` merges those in).
+///
+/// The release-server literal set is 78 primary commands / 83 root nodes. The
+/// eight `Commands.<init>` registrations guarded by
+/// `SharedConstants.IS_RUNNING_IN_IDE` **do not exist on a release dedicated
+/// server**, so they are intentionally absent here and must not be re-filed as
+/// missing: `test`, `raid`, `debugpath`, `debugmobspawning`,
+/// `warden_spawn_tracker`, `spawn_armor_trims`, `serverpack`, `debugconfig`
+/// (the last additionally gated on `Commands$CommandSelection.e`). `/jfr` is
+/// registered, matching this server's always-available profiler rather than
+/// vanilla's `JvmProfiler.isAvailable()` gate.
 fn native_command_dispatcher(
     level: u8,
     completions: Option<&CommandCompletions>,
@@ -5809,7 +7180,9 @@ fn native_command_dispatcher(
         }
     };
     let help = literal("help").executes(|_| Ok(0)).then(completion_argument("command", word(), None));
-    for node in [help, done("list"), time] {
+    // `/list [uuids]` is a level-0 command (`ListPlayersCommand` carries no
+    // `requires`), so its one literal child is advertised at every level.
+    for node in [help, done("list").then(done("uuids")), time] {
         register(node);
     }
     register(done("me").then(message()));
@@ -5886,27 +7259,8 @@ fn native_command_dispatcher(
         )
         .then(player()),
     );
-    // Vanilla level-2 literals wired this lane.
-    register_at_level(
-        "team",
-        literal("team").then(args("arguments")),
-    );
-    for name in ["locate", "random", "return", "recipe"] {
-        register_at_level(name, literal(name).then(args("arguments")));
-    }
-    // P3 commands are permission level 2 (vanilla `requires(2)`) — exposed to
-    // ops through `register_at_level` like every other cheat command.
-    for name in ["fillbiome", "place", "ride", "spectate"] {
-        register_at_level(name, literal(name).then(args("arguments")));
-    }
-    register_at_level(
-        "tick",
-        choices(
-            literal("tick"),
-            &["query", "rate", "freeze", "unfreeze", "step", "sprint"],
-        )
-        .then(args("arguments")),
-    );
+    // Vanilla level-2 literals wired this lane. Their sub-trees come from
+    // `COMMAND_SHAPES` below, which owns one row per command.
     register_at_level("aero", literal("aero").then(args("arguments")));
     register(
         literal("datapack")
@@ -5975,46 +7329,47 @@ fn native_command_dispatcher(
             .then(args("targets, item and count")),
     );
     register(literal("say").then(args("message")));
-    register(literal("function").then(args("function")));
-    // The remaining legacy handlers accept shapes such as selectors, relative
-    // coordinates and NBT which the protocol module cannot serialize as types.
-    for name in [
-        "advancement",
-        "attribute",
-        "bossbar",
-        "clone",
-        "damage",
-        "data",
-        "effect",
-        "enchant",
-        "execute",
-        "experience",
-        "fill",
-        "forceload",
-        "item",
-        "loot",
-        "particle",
-        "player",
-        "playsound",
-        "schedule",
-        "scoreboard",
-        "setblock",
-        "spreadplayers",
-        "stopsound",
-        "summon",
-        "tag",
-        "teleport",
-        "tellraw",
-        "title",
-        "tp",
-        "worldborder",
-        "xp",
-    ] {
-        register_at_level(name, literal(name).then(args("arguments")));
+    // P0-5/P1-1 — every command whose children `run_command_ctx` already
+    // accepts is advertised with them, from one declarative table, so a vanilla
+    // client gets subcommand completion and red-squiggle validation instead of a
+    // single greedy `arguments` blob. `/execute` is the sharpest case: its
+    // parser (`src/brigadier.rs`, `src/commands_execute.rs`) is complete, so only
+    // the advertisement was wrong.
+    for &(name, children) in COMMAND_SHAPES {
+        if !command_allowed_at_level(name, level) {
+            continue;
+        }
+        let mut node = literal(name);
+        for child in children {
+            node = node.then(advertised_builder(child));
+        }
+        if children.is_empty() {
+            // `reload` and friends are complete commands on their own.
+            node = node.executes(|_| Ok(0));
+        }
+        register(node);
     }
-    for name in ["clear", "gamerule", "setworldspawn", "spawnpoint", "world"] {
-        register_at_level(name, done(name).then(args("arguments")));
+    // `/xp` is `/experience` and `/tp` is `/teleport`: vanilla registers the
+    // alias on the same node, so the two literals carry one sub-tree.
+    for &(alias, target) in COMMAND_SHAPE_ALIASES {
+        let Some(children) = advertised_shape(target) else {
+            continue;
+        };
+        if !command_allowed_at_level(alias, level) {
+            continue;
+        }
+        let mut node = literal(alias);
+        for child in children {
+            node = node.then(advertised_builder(child));
+        }
+        register(node);
     }
+    register_at_level("execute", execute_command_node());
+    // `/world` is a Megu extension (managed worlds), not a vanilla literal.
+    register_at_level("world", done("world").then(args("arguments")));
+    // `/player` is the Carpet-style actor driver; its verbs have no vanilla
+    // shape to mirror.
+    register_at_level("player", literal("player").then(args("arguments")));
     // Vanilla's `/transfer` literal sits at level 3; `/profile` is the owner
     // diagnostic PERF-1's profiler feeds at level 4. `register_at_level` keys
     // on `required_permission_level` — which this lane cannot narrow — so both
@@ -8345,10 +9700,17 @@ fn run_hub_command(me: Option<&Arc<Client>>) -> String {
 }
 
 /// Apply one gamemode to a live player: the stored `Client.gm`, the 0x22
-/// GameMode packet, the 0x38 abilities sync, and the anti-xray lane that reads
-/// the new mode. `/gamemode` and managed-world entry share this one path.
+/// GameMode packet, the 0x38 abilities sync, the Spectator lifecycle
+/// (`ServerPlayer.setGameMode`'s camera / sleep / shoulder / effect-visibility
+/// tail) and the anti-xray lane that reads the new mode. `/gamemode` and
+/// managed-world entry share this one path.
 fn apply_player_gamemode(client: &Arc<Client>, mode: u8) {
-    *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = mode;
+    let previous = {
+        let mut gm = client.gm.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = *gm;
+        *gm = mode;
+        previous
+    };
     let mut packet = vec![3u8];
     packet.extend_from_slice(&f32::from(mode).to_be_bytes());
     let abilities = sync_player_flying(client.eid, mode, None);
@@ -8356,9 +9718,101 @@ fn apply_player_gamemode(client: &Arc<Client>, mode: u8) {
         let _ = send_packet(&mut socket, 0x22, packet);
         let _ = send_packet(&mut socket, 0x38, abilities);
     }
+    // `ServerPlayerGameMode.changeGameModeForPlayer` refuses a no-op, so the
+    // lifecycle below only runs on a real transition. `ServerPlayer.setGameMode`
+    // then splits into two arms on the *new* type, and the leaving arm keys on
+    // the mode being left.
+    if previous != mode {
+        if mode == GAMEMODE_SPECTATOR {
+            enter_spectator_lifecycle(client);
+        } else if previous == GAMEMODE_SPECTATOR {
+            leave_spectator_lifecycle(client);
+        }
+        // `ServerPlayer.onUpdateAbilities` runs for every transition; the 0x38
+        // above is its wire half. `updateEffectVisibility` follows it, before the
+        // chunk lane reacts.
+        resync_effect_visibility(client, mode == GAMEMODE_SPECTATOR);
+    }
     // Gamemode feeds the anti-xray lane: switching to spectator reveals,
     // switching back re-arms the hysteresis.
     update_underground_lane(client);
+}
+
+/// `GameType.SPECTATOR`'s ordinal in the 1.21.1 enum (`survival`, `creative`,
+/// `adventure`, `spectator`), the same numbering `/gamemode` accepts.
+const GAMEMODE_SPECTATOR: u8 = 3;
+
+/// `ServerPlayer.setGameMode`'s Spectator arm: `stopSleeping()` followed by
+/// `removeEntitiesOnShoulder()`. The vanilla call is unconditional — it is not
+/// the hazard-driven `removeEntitiesOnShoulder` the parrot tick models, so the
+/// 20-tick perch guard does not gate it.
+fn enter_spectator_lifecycle(client: &Client) {
+    wake_if_sleeping(client);
+    drop_shoulder_entities(client);
+}
+
+/// `Player.removeEntitiesOnShoulder` forced by a gamemode change: every parrot
+/// perched on `client` leaves the shoulder slot and becomes a world entity
+/// again, which is exactly the state `live_parrot_utility_step` reads back
+/// (an `on_shoulder == false` parrot is no longer glued to its owner).
+fn drop_shoulder_entities(client: &Client) {
+    let owner = client.uuid;
+    let mut states = live_native_utility_states()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for state in states.values_mut() {
+        if let NativeUtilityState::Parrot(parrot) = state {
+            if parrot.on_shoulder && parrot.owner == Some(owner) {
+                parrot.on_shoulder = false;
+                // `ShoulderRidingEntity.setEntityOnShoulder` restarts the
+                // re-perch cooldown on every dismount.
+                parrot.shoulder_ticks = 0;
+                parrot.perched_ticks = 0;
+            }
+        }
+    }
+}
+
+/// `ServerPlayer.setGameMode`'s non-Spectator arm: `setCamera(this)`. The
+/// `ServerPlayer.camera` stand-in (`spectator_cameras()`) is pointed back at
+/// the player and the clientbound `set_camera` (protocol 767 `0x52`, the id
+/// bare `/spectate` also sends) is re-emitted, so a client that was rendering
+/// through a mob or another player snaps back to itself instead of staying
+/// glued to the spectated entity.
+fn leave_spectator_lifecycle(client: &Client) {
+    spectator_cameras()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(client.eid, client.eid);
+    let mut body = Vec::new();
+    write_varint(&mut body, i64::from(client.eid));
+    let _ = send_packet(
+        &mut client.sock.lock().unwrap_or_else(|e| e.into_inner()),
+        SET_CAMERA_PACKET_767,
+        body,
+    );
+}
+
+/// `LivingEntity.updateEffectVisibility` driven by a gamemode change: a
+/// spectator's own active effects emit no particles, every other mode shows
+/// them. `Client.effs` is the authoritative active list, so the resend is that
+/// list with the particle flag the new mode implies.
+fn resync_effect_visibility(client: &Client, spectating: bool) {
+    let effects: Vec<(i32, i32, i32)> = client
+        .effs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|effect| (effect.id, effect.amp, effect.left))
+        .collect();
+    if effects.is_empty() {
+        return;
+    }
+    let mut socket = client.sock.lock().unwrap_or_else(|e| e.into_inner());
+    for (id, amp, left) in effects {
+        let packet = entity_effect_pkt_flags(client.eid, id, amp, left, spectating);
+        let _ = send_packet(&mut socket, 0x76, packet);
+    }
 }
 
 /// The graceful stop every operator entry point funnels through: final save,
@@ -9572,14 +11026,14 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
         }
         "function" => {
             if let Some(name) = args.first() {
-                match function_macro_args(&args[1..]) {
+                match function_macro_arguments(ctx, &args[1..]) {
                     Ok(macro_args) => format!(
                         "ran {} commands",
                         run_function_depth(name, me.cloned(), s, 0, macro_args.as_ref())
                     ),
                     Err(error) => error,
                 }
-            } else { "usage: /function <ns:name> [with <compound>]".into() }
+            } else { "usage: /function <ns:name> [with <compound>|with block <x> <y> <z> [<path>]|with entity <target> [<path>]|with storage <id> [<path>]]".into() }
         }
         "loot" => run_loot_command(ctx, &args, me),
         "playsound" => playsound_command(ctx, &args, me),
@@ -9919,8 +11373,24 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
         "perf" => run_perf_command(level, &args),
         "publish" => run_publish_command(level, &args),
         "list" => {
+            // Vanilla `ListPlayersCommand`: `list [uuids]`, where the `uuids`
+            // variant prints `name (uuid)` per player instead of the bare name.
+            let uuids = match args.as_slice() {
+                [] => false,
+                ["uuids"] => true,
+                _ => return "usage: /list [uuids]".into(),
+            };
             let c = clients().lock().unwrap_or_else(|e| e.into_inner());
-            let names: Vec<String> = c.iter().map(|x| x.name.clone()).collect();
+            let names: Vec<String> = c
+                .iter()
+                .map(|x| {
+                    if uuids {
+                        format!("{} ({})", x.name, uuid_text(&x.uuid))
+                    } else {
+                        x.name.clone()
+                    }
+                })
+                .collect();
             record_command_result(names.len() as i32);
             format!("{} players: {}", names.len(), names.join(", "))
         }
@@ -13918,5 +15388,595 @@ mod vanilla_command_feedback_tests {
             &mut s,
         );
         drop_feedback_client(client.eid, "lv19probe");
+    }
+}
+
+/// Lane GCMD-2A: the Spectator lifecycle (`ServerPlayer.setGameMode`), the
+/// advertised Brigadier grammar (`0x11`), `/list uuids`, the two missing
+/// `scoreboard objectives modify` arms, `/function … with <NBT source>`, and the
+/// JSON function-tag hooks.
+#[cfg(test)]
+mod gcmd2a_tests {
+    use super::*;
+    use std::net::TcpStream;
+    use std::time::{Duration, Instant};
+
+    fn gcmd2a_ctx(me: Option<Arc<Client>>) -> CmdCtx {
+        CmdCtx {
+            me,
+            x: 0.5,
+            y: 16.0,
+            z: 0.5,
+        }
+    }
+
+    /// Live client whose outbound bytes land on a socket this test reads. The
+    /// camera packet is a wire fact, so the assertions read frames instead of a
+    /// side table.
+    fn gcmd2a_client(eid: i32, name: &str, uuid: [u8; 16]) -> (Arc<Client>, TcpStream) {
+        let (mut client, receiver) = crate::effect_tests::client_pair_with_eid(eid);
+        client.name = name.into();
+        client.uuid = uuid;
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        (Arc::new(client), receiver)
+    }
+
+    /// Every frame already queued; the read stops at `deadline`.
+    fn gcmd2a_frames(rx: &mut TcpStream) -> Vec<(i64, Vec<u8>)> {
+        let mut frames = Vec::new();
+        let deadline = Instant::now() + Duration::from_millis(400);
+        while let Some((id, body)) = read_packet(rx, deadline) {
+            frames.push((id, body));
+        }
+        frames
+    }
+
+    #[test]
+    fn leaving_spectator_points_the_camera_back_at_the_player() {
+        let _world = world_guard();
+        let (client, mut rx) = gcmd2a_client(19181, "gcmd2a_spec", [0x31u8; 16]);
+        *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = GAMEMODE_SPECTATOR;
+        // The client had been rendering through a mob: `ServerPlayer.camera`
+        // names it, and nothing used to clear that on a gamemode change.
+        spectator_cameras()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(client.eid, 31337);
+
+        apply_player_gamemode(&client, 0);
+
+        assert_eq!(
+            spectator_cameras()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&client.eid),
+            Some(&client.eid),
+            "setCamera(this) must repoint the camera stand-in at the player"
+        );
+        let frames = gcmd2a_frames(&mut rx);
+        let (_, camera) = frames
+            .iter()
+            .find(|(id, _)| *id == SET_CAMERA_PACKET_767)
+            .expect("leaving spectator must emit a 0x52 set_camera");
+        let mut body = camera.as_slice();
+        assert_eq!(
+            read_varint(&mut body).expect("camera eid"),
+            i64::from(client.eid),
+            "the camera target is the player's own entity id"
+        );
+        assert!(
+            frames.iter().any(|(id, _)| *id == 0x22),
+            "the gamemode packet still goes out"
+        );
+        spectator_cameras()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&client.eid);
+    }
+
+    #[test]
+    fn entering_spectator_drops_the_shoulder_parrot() {
+        let _world = world_guard();
+        let (client, _rx) = gcmd2a_client(19182, "gcmd2a_perch", [0x32u8; 16]);
+        let owner = client.uuid;
+        let parrot_eid = 918_273;
+        {
+            let mut states = live_native_utility_states()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut parrot = ParrotState::new(0);
+            parrot.tamed = true;
+            parrot.owner = Some(owner);
+            parrot.on_shoulder = true;
+            states.insert(parrot_eid, NativeUtilityState::Parrot(parrot));
+        }
+
+        apply_player_gamemode(&client, GAMEMODE_SPECTATOR);
+
+        {
+            let states = live_native_utility_states()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(NativeUtilityState::Parrot(parrot)) = states.get(&parrot_eid) else {
+                panic!("the parrot state vanished");
+            };
+            assert!(
+                !parrot.on_shoulder,
+                "removeEntitiesOnShoulder must drop the perch on entering spectator"
+            );
+        }
+        live_native_utility_states()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&parrot_eid);
+    }
+
+    /// `updateEffectVisibility`: a spectator's own effects keep the icon but stop
+    /// emitting particles, so the flags byte loses its particle bit.
+    #[test]
+    fn entering_spectator_hides_the_players_own_effect_particles() {
+        let _world = world_guard();
+        let (client, mut rx) = gcmd2a_client(19183, "gcmd2a_fx", [0x33u8; 16]);
+        client
+            .effs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Eff {
+                id: name_to_effect("poison").expect("poison is a vanilla effect"),
+                amp: 0,
+                left: 200,
+            });
+
+        apply_player_gamemode(&client, GAMEMODE_SPECTATOR);
+
+        let frames = gcmd2a_frames(&mut rx);
+        let (_, effect) = frames
+            .iter()
+            .find(|(id, _)| *id == 0x76)
+            .expect("the effect visibility resend reaches the client");
+        assert_eq!(
+            effect.last(),
+            Some(&0x04),
+            "spectator keeps the icon flag and loses the particle flag"
+        );
+
+        // Leaving spectator restores the particles.
+        let frames = {
+            let mut rx2 = rx;
+            apply_player_gamemode(&client, 0);
+            gcmd2a_frames(&mut rx2)
+        };
+        let (_, effect) = frames
+            .iter()
+            .find(|(id, _)| *id == 0x76)
+            .expect("the normal-mode resend reaches the client");
+        assert_eq!(effect.last(), Some(&0x06));
+    }
+
+    /// `/execute` advertises the `ExecuteClause` grammar instead of one greedy
+    /// `arguments` blob, and the pipeline continues past a clause.
+    #[test]
+    fn execute_advertises_its_typed_clause_tree() {
+        let tree = command_tree(true);
+        let execute = tree.child("execute").expect("the /execute literal");
+        assert!(
+            execute.child("arguments").is_none(),
+            "the greedy arguments blob must be gone"
+        );
+        for clause in [
+            "run",
+            "if",
+            "unless",
+            "as",
+            "at",
+            "positioned",
+            "rotated",
+            "facing",
+            "align",
+            "anchored",
+            "in",
+            "summon",
+            "on",
+            "store",
+        ] {
+            assert!(
+                execute.child(clause).is_some(),
+                "/execute must advertise the `{clause}` clause"
+            );
+        }
+        // `as <targets>` is a typed argument node, and the pipeline continues
+        // under it — the shape `run_command_ctx` already accepts.
+        let targets = execute
+            .child("as")
+            .expect("as")
+            .child("targets")
+            .expect("as takes a targets argument");
+        assert!(targets.child("run").is_some());
+        assert!(targets.child("at").is_some());
+        // `run` takes the rest of the line as one greedy argument, like vanilla.
+        let run_command = execute.child("run").expect("run").child("command").expect("run <command>");
+        assert_eq!(run_command.child_count(), 0);
+    }
+
+    /// The commands that were one greedy blob now advertise real sub-literals.
+    #[test]
+    fn upgraded_commands_advertise_real_sub_literals() {
+        let tree = command_tree(true);
+        let shapes: &[(&str, &[&str])] = &[
+            ("data", &["get", "merge", "modify", "remove"]),
+            ("scoreboard", &["objectives", "players"]),
+            ("teleport", &["destination", "targets"]),
+            ("loot", &["give", "insert", "spawn", "replace", "fish", "mine"]),
+            ("effect", &["give", "clear"]),
+            ("team", &["list", "add", "remove", "empty", "join", "leave", "modify"]),
+            ("worldborder", &["add", "center", "damage", "get", "set", "warning"]),
+            ("schedule", &["function", "clear"]),
+            ("gamemode", &["survival", "creative", "adventure", "spectator"]),
+            ("gamerule", &["rule"]),
+            ("list", &["uuids"]),
+            ("tick", &["query", "rate", "freeze", "unfreeze", "step", "sprint", "stop"]),
+            ("setblock", &["pos"]),
+            ("summon", &["entity"]),
+            ("playsound", &["sound"]),
+            ("spreadplayers", &["center"]),
+            ("place", &["feature", "jigsaw", "structure", "template"]),
+            ("attribute", &["target"]),
+            ("bossbar", &["add", "remove", "list", "get", "set"]),
+            ("clone", &["from", "begin"]),
+            ("forceload", &["add", "remove", "query"]),
+            ("enchant", &["targets"]),
+            ("stopsound", &["targets"]),
+            ("spectate", &["target"]),
+            ("ride", &["target"]),
+            ("return", &["value", "fail", "run"]),
+            ("recipe", &["give", "take"]),
+            ("random", &["value", "roll", "reset"]),
+            ("particle", &["name"]),
+            ("damage", &["target"]),
+            ("clear", &["targets"]),
+        ];
+        for &(command, children) in shapes {
+            let node = tree
+                .child(command)
+                .unwrap_or_else(|| panic!("/{command} is not advertised"));
+            assert!(
+                node.child("arguments").is_none(),
+                "/{command} still advertises the greedy arguments blob"
+            );
+            for child in children {
+                assert!(
+                    node.child(child).is_some(),
+                    "/{command} must advertise `{child}`"
+                );
+            }
+        }
+        // Commands whose first position is a target argument nest their
+        // sub-literals under it, exactly as `/title <targets> title …` parses.
+        for (command, children) in [
+            ("title", &["clear", "reset", "title", "subtitle", "actionbar", "times"][..]),
+            ("tag", &["add", "remove", "list"][..]),
+            ("advancement", &["grant", "revoke"][..]),
+        ] {
+            let node = tree
+                .child(command)
+                .unwrap_or_else(|| panic!("/{command} is not advertised"));
+            assert!(node.child("arguments").is_none());
+            let holder = node
+                .child("targets")
+                .or_else(|| node.child("target"))
+                .unwrap_or_else(|| panic!("/{command} must take a target argument first"));
+            for child in children {
+                assert!(
+                    holder.child(child).is_some(),
+                    "/{command} <targets> must advertise `{child}`"
+                );
+            }
+        }
+        // `/function <id> with …` — the `with` sub-tree hangs off the name.
+        let function = tree.child("function").expect("the /function literal");
+        assert!(function.child("arguments").is_none());
+        let name = function.child("name").expect("/function takes a function id");
+        let with = name.child("with").expect("/function … with <source>");
+        for source in ["block", "entity", "storage"] {
+            assert!(
+                with.child(source).is_some(),
+                "/function … with must advertise `{source}`"
+            );
+        }
+        // `/xp` is `/experience`'s alias, so it carries the same sub-tree.
+        let xp = tree.child("xp").expect("the /xp alias");
+        for child in ["add", "set", "query"] {
+            assert!(xp.child(child).is_some(), "/xp must advertise `{child}`");
+        }
+    }
+
+    /// `ListPlayersCommand`'s `uuids` variant prints `name (uuid)`.
+    #[test]
+    fn list_uuids_prints_each_players_uuid() {
+        let _world = world_guard();
+        let (client, _rx) = gcmd2a_client(19184, "gcmd2a_list", [0x34u8; 16]);
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(client.clone());
+        let ctx = gcmd2a_ctx(None);
+
+        let plain = run_command_ctx(&ctx, "/list", &mut None);
+        assert!(plain.contains("gcmd2a_list"), "{plain}");
+        assert!(
+            !plain.contains(uuid_text(&[0x34u8; 16]).as_str()),
+            "{plain}"
+        );
+
+        let uuids = run_command_ctx(&ctx, "/list uuids", &mut None);
+        assert!(
+            uuids.contains(&format!("gcmd2a_list ({})", uuid_text(&[0x34u8; 16]))),
+            "{uuids}"
+        );
+        assert!(
+            run_command_ctx(&ctx, "/list bogus", &mut None).contains("usage: /list [uuids]")
+        );
+
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|candidate| candidate.eid != client.eid);
+    }
+
+    /// `scoreboard objectives modify <obj> displayautoupdate|numberformat`.
+    #[test]
+    fn scoreboard_objectives_modify_writes_auto_update_and_number_format() {
+        let _world = world_guard();
+        let ctx = gcmd2a_ctx(None);
+        assert!(
+            run_command_ctx(&ctx, "/scoreboard objectives add gcmd2a_obj dummy", &mut None)
+                .contains("Added objective")
+        );
+
+        assert_eq!(
+            run_command_ctx(
+                &ctx,
+                "/scoreboard objectives modify gcmd2a_obj displayautoupdate false",
+                &mut None
+            ),
+            "Changed auto-update of objective gcmd2a_obj"
+        );
+        assert_eq!(
+            scoreboard_objective_auto_update()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get("gcmd2a_obj"),
+            Some(&false)
+        );
+        run_command_ctx(
+            &ctx,
+            "/scoreboard objectives modify gcmd2a_obj displayautoupdate true",
+            &mut None,
+        );
+        assert_eq!(
+            scoreboard_objective_auto_update()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get("gcmd2a_obj"),
+            Some(&true)
+        );
+        assert_eq!(
+            run_command_ctx(
+                &ctx,
+                "/scoreboard objectives modify gcmd2a_obj displayautoupdate maybe",
+                &mut None
+            ),
+            "Invalid boolean 'maybe'"
+        );
+
+        for (line, want) in [
+            (
+                "/scoreboard objectives modify gcmd2a_obj numberformat blank",
+                ObjectiveNumberFormat::Blank,
+            ),
+            (
+                "/scoreboard objectives modify gcmd2a_obj numberformat styled {\"bold\":true}",
+                ObjectiveNumberFormat::Styled("{\"bold\":true}".into()),
+            ),
+            (
+                "/scoreboard objectives modify gcmd2a_obj numberformat fixed {\"text\":\"7\"}",
+                ObjectiveNumberFormat::Fixed("{\"text\":\"7\"}".into()),
+            ),
+        ] {
+            assert_eq!(
+                run_command_ctx(&ctx, line, &mut None),
+                "Changed number format of objective gcmd2a_obj"
+            );
+            assert_eq!(
+                scoreboard_objective_number_formats()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get("gcmd2a_obj"),
+                Some(&want)
+            );
+        }
+        assert!(
+            run_command_ctx(
+                &ctx,
+                "/scoreboard objectives modify gcmd2a_obj numberformat fixed not-json",
+                &mut None
+            )
+            .contains("Invalid JSON text component")
+        );
+        assert_eq!(
+            run_command_ctx(
+                &ctx,
+                "/scoreboard objectives modify absent_obj numberformat blank",
+                &mut None
+            ),
+            "Unknown objective: absent_obj"
+        );
+
+        // `removeObjective` takes the command-layer facts with it.
+        run_command_ctx(&ctx, "/scoreboard objectives remove gcmd2a_obj", &mut None);
+        assert!(!scoreboard_objective_auto_update()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key("gcmd2a_obj"));
+        assert!(!scoreboard_objective_number_formats()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key("gcmd2a_obj"));
+    }
+
+    /// `/function <id> with storage <id> <path>`: the compound comes from the
+    /// `/data` storage reader and drives the macro substitution.
+    #[test]
+    fn function_with_storage_resolves_macro_arguments() {
+        let _world = world_guard();
+        let ctx = gcmd2a_ctx(None);
+        packs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Datapack {
+                name: "gcmd2a-macro".into(),
+                functions: [(
+                    "a9src:macro".to_owned(),
+                    vec!["$scoreboard objectives add $(name) dummy".to_owned()],
+                )]
+                .into_iter()
+                .collect(),
+                load: Vec::new(),
+                tick: Vec::new(),
+            });
+        {
+            let mut inner = BTreeMap::new();
+            inner.insert(
+                NbtString::text("name"),
+                ExecTag::String(NbtString::text("gcmd2a_macro_obj")),
+            );
+            let mut root = BTreeMap::new();
+            root.insert(NbtString::text("args"), ExecTag::Compound(inner));
+            execute_storage()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert("a9src:vars".to_owned(), ExecTag::Compound(root));
+        }
+
+        let reply = run_command_ctx_level(
+            &ctx,
+            "/function a9src:macro with storage a9src:vars args",
+            &mut None,
+            Some(4),
+        );
+        assert_eq!(reply, "ran 1 commands");
+        assert!(
+            scoreboard()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .objectives
+                .contains_key("gcmd2a_macro_obj"),
+            "the macro substituted $(name) from the storage compound"
+        );
+
+        // The source forms fail loudly on a missing path instead of running an
+        // unsubstituted function.
+        assert!(
+            run_command_ctx_level(
+                &ctx,
+                "/function a9src:macro with storage a9src:vars nope",
+                &mut None,
+                Some(4),
+            )
+            .contains("Found no elements")
+        );
+
+        packs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|pack| pack.name != "gcmd2a-macro");
+        execute_storage()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove("a9src:vars");
+        scoreboard()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .objectives
+            .remove("gcmd2a_macro_obj");
+    }
+
+    /// `FunctionTagLoader`: a `tags/function/tick.json` `values` list is real
+    /// JSON, `#nested` members resolve across packs, and `"replace": true` in a
+    /// later pack clears what an earlier pack declared.
+    #[test]
+    fn function_hooks_expand_nested_tags_and_honour_replace() {
+        let mut content = DatapackContent::default();
+        content.read_tag_entry(
+            "function",
+            "minecraft:inner",
+            r#"{"values": ["demo:one", "demo:two"]}"#,
+        );
+        content.read_tag_entry(
+            "function",
+            "minecraft:tick",
+            r##"{"values": ["demo:outer", "#minecraft:inner", {"id": "demo:optional", "required": false}]}"##,
+        );
+        let (load, tick) = function_hook_lists(
+            content
+                .registry
+                .tags
+                .get("function")
+                .expect("the function tag category"),
+        );
+        assert!(load.is_empty(), "no `minecraft:load` tag was declared");
+        assert_eq!(
+            tick.iter().map(|id| id.as_ref()).collect::<Vec<_>>(),
+            vec!["demo:outer", "demo:one", "demo:two"],
+            "the `#minecraft:inner` member expands in place"
+        );
+
+        // A later pack replaces the hook outright.
+        content.read_tag_entry(
+            "function",
+            "minecraft:tick",
+            r#"{"replace": true, "values": ["demo:replacement"]}"#,
+        );
+        let (_, tick) = function_hook_lists(
+            content
+                .registry
+                .tags
+                .get("function")
+                .expect("the function tag category"),
+        );
+        assert_eq!(
+            tick.iter().map(|id| id.as_ref()).collect::<Vec<_>>(),
+            vec!["demo:replacement"],
+            "\"replace\": true drops the earlier pack's members"
+        );
+    }
+
+    /// A `#` cycle terminates instead of recursing forever.
+    #[test]
+    fn function_tag_cycles_terminate() {
+        let mut content = DatapackContent::default();
+        content.read_tag_entry(
+            "function",
+            "minecraft:tick",
+            r##"{"values": ["demo:entry", "#minecraft:loop"]}"##,
+        );
+        content.read_tag_entry(
+            "function",
+            "minecraft:loop",
+            r##"{"values": ["#minecraft:tick"]}"##,
+        );
+        let (_, tick) = function_hook_lists(
+            content
+                .registry
+                .tags
+                .get("function")
+                .expect("the function tag category"),
+        );
+        assert_eq!(
+            tick.iter().map(|id| id.as_ref()).collect::<Vec<_>>(),
+            vec!["demo:entry"]
+        );
     }
 }

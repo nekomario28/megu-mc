@@ -8895,7 +8895,7 @@ mod p5d_parity_tests {
         let player_help = p5d_run(&player_ctx, "/help");
         assert!(player_help.split_whitespace().any(|c| c == "help"), "{player_help}");
         assert!(!player_help.split_whitespace().any(|c| c == "op"), "{player_help}");
-        assert_eq!(p5d_run(&player_ctx, "/help list"), "Usage: /list no arguments; list online players");
+        assert_eq!(p5d_run(&player_ctx, "/help list"), "Usage: /list [uuids]");
         assert_eq!(
             p5d_run(&player_ctx, "/help op"),
             "Unknown command or insufficient permissions"
@@ -13774,5 +13774,165 @@ mod damage_type_tests {
         assert_eq!(parsed.integrity, 0.5);
         assert_eq!(parsed.seed, -42);
         assert!(place_template_args(&["none", "none", "0.5", "1", "2"]).is_err());
+    }
+}
+
+/// Lane GCMD-2A: the Spectator camera reset reached through the `/gamemode`
+/// command, and `/function … with <NBT source>` resolved by the `/data` reader.
+#[cfg(test)]
+mod gcmd2a_teams_tests {
+    use super::*;
+    use std::net::TcpStream;
+    use std::time::{Duration, Instant};
+
+    fn gcmd2a_ctx(me: Option<Arc<Client>>) -> CmdCtx {
+        CmdCtx {
+            me,
+            x: 0.5,
+            y: 16.0,
+            z: 0.5,
+        }
+    }
+
+    fn gcmd2a_client(eid: i32, name: &str, uuid: [u8; 16]) -> (Arc<Client>, TcpStream) {
+        let (mut client, receiver) = crate::effect_tests::client_pair_with_eid(eid);
+        client.name = name.into();
+        client.uuid = uuid;
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        (Arc::new(client), receiver)
+    }
+
+    fn gcmd2a_frames(rx: &mut TcpStream) -> Vec<(i64, Vec<u8>)> {
+        let mut frames = Vec::new();
+        let deadline = Instant::now() + Duration::from_millis(400);
+        while let Some((id, body)) = read_packet(rx, deadline) {
+            frames.push((id, body));
+        }
+        frames
+    }
+
+    /// `/spectate <target>` then `/gamemode survival <player>`: the ex-spectator's
+    /// client is told to render itself again, which is
+    /// `ServerPlayer.setGameMode`'s `setCamera(this)`.
+    #[test]
+    fn gamemode_away_from_spectator_resets_the_spectate_camera() {
+        let _world = world_guard();
+        let (viewer, mut rx) = gcmd2a_client(19201, "gcmd2a_spec", [0x41u8; 16]);
+        let (target, _other) = gcmd2a_client(19202, "gcmd2a_prey", [0x42u8; 16]);
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend([viewer.clone(), target.clone()]);
+        *viewer.gm.lock().unwrap_or_else(|e| e.into_inner()) = 3;
+        let ctx = gcmd2a_ctx(None);
+
+        assert_eq!(
+            run_command_ctx(&ctx, "/spectate gcmd2a_prey gcmd2a_spec", &mut None),
+            "Now spectating minecraft:player"
+        );
+        let (id, payload) = gcmd2a_frames(&mut rx)
+            .into_iter()
+            .find(|(id, _)| *id == SET_CAMERA_PACKET_767)
+            .expect("/spectate emits set_camera");
+        assert_eq!(id, 0x52);
+        let mut expected = Vec::new();
+        write_varint(&mut expected, i64::from(target.eid));
+        assert_eq!(payload, expected);
+        assert_eq!(
+            spectator_cameras()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&viewer.eid),
+            Some(&target.eid)
+        );
+
+        // Leaving spectator resets it, and the client is told on the wire.
+        let reply = run_command_ctx(&ctx, "/gamemode survival gcmd2a_spec", &mut None);
+        assert!(reply.contains("gcmd2a_spec"), "{reply}");
+        assert_eq!(
+            spectator_cameras()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&viewer.eid),
+            Some(&viewer.eid),
+            "setCamera(this) repoints the camera at the player"
+        );
+        let camera = gcmd2a_frames(&mut rx)
+            .into_iter()
+            .find(|(id, _)| *id == SET_CAMERA_PACKET_767)
+            .expect("leaving spectator emits set_camera");
+        let mut expected = Vec::new();
+        write_varint(&mut expected, i64::from(viewer.eid));
+        assert_eq!(camera.1, expected, "the camera target is the player's own eid");
+
+        *viewer.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        spectator_cameras()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&viewer.eid);
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|candidate| candidate.eid != viewer.eid && candidate.eid != target.eid);
+    }
+
+    /// `FunctionCommand`'s `with` sources resolve through the `/data` NBT-path
+    /// reader, so a nested path and a missing path behave exactly like `/data`.
+    #[test]
+    fn function_macro_sources_resolve_through_the_data_reader() {
+        let _world = world_guard();
+        let ctx = gcmd2a_ctx(None);
+        {
+            let mut inner = BTreeMap::new();
+            inner.insert(
+                NbtString::text("name"),
+                ExecTag::String(NbtString::text("nested")),
+            );
+            let mut outer = BTreeMap::new();
+            outer.insert(NbtString::text("inner"), ExecTag::Compound(inner));
+            let mut root = BTreeMap::new();
+            root.insert(NbtString::text("args"), ExecTag::Compound(outer));
+            execute_storage()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert("a9src:gcmd2a".to_owned(), ExecTag::Compound(root));
+        }
+
+        // A nested NBT path, not a top-level key.
+        let resolved = function_macro_arguments(
+            &ctx,
+            &["with", "storage", "a9src:gcmd2a", "args.inner"],
+        )
+        .expect("the nested compound resolves")
+        .expect("some arguments");
+        assert_eq!(resolved.get("name").map(String::as_str), Some("nested"));
+
+        // The literal-compound form is unchanged.
+        let literal =
+            function_macro_arguments(&ctx, &["with", "{value: 3}"]).expect("a literal compound")
+                .expect("some arguments");
+        assert_eq!(literal.get("value").map(String::as_str), Some("3"));
+
+        // A path with no element fails with the reader's own message.
+        assert!(
+            function_macro_arguments(&ctx, &["with", "storage", "a9src:gcmd2a", "args.missing"])
+                .unwrap_err()
+                .contains("Found no elements")
+        );
+        // An unknown storage is the `/data` error, not an SNBT parse error.
+        assert!(
+            function_macro_arguments(&ctx, &["with", "storage", "a9src:absent", "args"])
+                .unwrap_err()
+                .contains("Unknown storage")
+        );
+        // `with block` reaches the same reader (a non-block-entity fails there).
+        assert!(function_macro_arguments(&ctx, &["with", "block", "0", "0", "0"]).is_err());
+
+        execute_storage()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove("a9src:gcmd2a");
     }
 }
