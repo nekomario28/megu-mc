@@ -1591,10 +1591,42 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
 fn play_c2s_use_entity(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacketControl {
     let me = Arc::clone(cx.me);
     let held_slot = *cx.held_slot;
-    // use_entity: attack mobs
-    let mut sl = b;
-    let target = read_varint(&mut sl).unwrap_or(-1) as i32;
-    let mouse = read_varint(&mut sl).unwrap_or(-1);
+    // `ServerboundInteractPacket` (`0x16`): `V entityId`, `V action`, that
+    // action's own payload, then the packet's one trailing `usingSecondaryAction`.
+    // `decode_serverbound_interact` is the single implementation of that layout,
+    // so a truncated frame is rejected here instead of being read as a 2-byte
+    // "attack", and INTERACT_AT's hit point is decoded rather than skipped by a
+    // magic `get(12..)`.
+    let Some(interact) = decode_serverbound_interact(b) else {
+        return PlayPacketControl::Skip;
+    };
+    // `ServerGamePacketListenerImpl.handleInteract` applies
+    // `player.setShiftKeyDown(packet.isUsingSecondaryAction())` before the
+    // dispatch, so `isSecondaryUseActive()` answers this packet's own flag for the
+    // whole interaction (a sneaking right-click bypasses block/item use). Megu's
+    // sneak flag is that state; it is restored afterwards because the pose every
+    // other player sees is driven by the next `player_command`, which is vanilla's
+    // correction channel too.
+    let previous_sneaking = {
+        let mut sneaking = lk(&me.sneaking);
+        let previous = *sneaking;
+        *sneaking = interact.using_secondary_action();
+        previous
+    };
+    let control = play_c2s_use_entity_action(&me, held_slot, interact);
+    *lk(&me.sneaking) = previous_sneaking;
+    control
+}
+
+fn play_c2s_use_entity_action(
+    me: &Arc<Client>,
+    held_slot: i16,
+    interact: ServerboundInteract,
+) -> PlayPacketControl {
+    let me = Arc::clone(me);
+    let target = interact.target();
+    let at = interact.hit_offset();
+    let attack = interact.action_ordinal() == 1;
     // vanilla entity_interaction_range = 3.0; gate all attack/interact
     // uses so distant entities can't be hit/sheared/bred cross-map.
     {
@@ -1651,7 +1683,24 @@ fn play_c2s_use_entity(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacketCo
         if !ok {
             return PlayPacketControl::Skip;
         }
-        if mouse == 1 {
+        // The centre rule above is Megu's stand-in for vanilla's
+        // `isWithinEntityInteractionRange(entity.getBoundingBox(), 1.0)`. An
+        // INTERACT_AT also names the point the crosshair hit, so that point must
+        // be inside the same reach the box rule would accept: vanilla inflates the
+        // box by `1.0` before measuring, which is the furthest a point on the
+        // entity's surface can sit from the centre rule and still be a legal hit.
+        // Without this the packet's `Vec3` was decoded and then ignored.
+        if let Some([ax, ay, az]) = at {
+            let (dx, dy, dz) = (
+                f64::from(ax) - px,
+                f64::from(ay) - eye_y,
+                f64::from(az) - pz,
+            );
+            if dx * dx + dy * dy + dz * dz > 4.2 * 4.2 {
+                return PlayPacketControl::Skip;
+            }
+        }
+        if attack {
             if let Some((tx, ty, tz, is_cart)) = tp {
                 let target_center = [tx, ty + if is_cart { 0.35 } else { 0.9 }, tz];
                 if !ac_check_attack(&me, dim, target_center, target) {
@@ -1671,7 +1720,7 @@ fn play_c2s_use_entity(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacketCo
                 }
             }
         }
-        if mouse == 0 || mouse == 2 {
+        if !attack {
             if let Some((tx, _ty, tz, _is_cart)) = tp {
                 // Persistent claims: interacting with an entity
                 // inside a claim needs the entity-interact
@@ -1689,25 +1738,18 @@ fn play_c2s_use_entity(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacketCo
             }
         }
     }
-    if mouse == 0 || mouse == 2 {
-        // INTERACT_AT prefixes its hand with three hit-location floats.
-        if mouse == 2 {
-            let Some(rest) = sl.get(12..) else {
-                return PlayPacketControl::Skip;
-            };
-            sl = rest;
-        }
-        let slot = match read_varint(&mut sl) {
-            Some(0) => held_player_menu_slot(held_slot),
-            Some(1) => 45,
-            _ => return PlayPacketControl::Skip,
-        };
-        return play_c2s_use_entity_interact(&me, target, slot);
-    }
-    if mouse == 1 {
+    // The action's own payload already carried the hand ordinal, so the packet's
+    // `InteractionHand` selects the equipment slot instead of the old skip-then-
+    // reparse: 0 main hand (the held menu slot), 1 off hand (45).
+    let Some(hand) = interact.hand() else {
         return play_c2s_use_entity_attack(&me, target, held_slot);
-    }
-    PlayPacketControl::Handled
+    };
+    let slot = match hand {
+        0 => held_player_menu_slot(held_slot),
+        1 => 45,
+        _ => return PlayPacketControl::Skip,
+    };
+    play_c2s_use_entity_interact(&me, target, slot)
 }
 
 #[cfg(test)]

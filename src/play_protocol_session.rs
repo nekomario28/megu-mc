@@ -1011,6 +1011,12 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
             .unwrap_or_else(|e| e.into_inner())
             .insert(me.eid, pong);
     }
+    // Seed the full Configuration `ClientInformation` (0x00) into the Play
+    // session table BEFORE any join-time system chat so `HIDDEN` / skin parts /
+    // main hand take effect from tick 0; the lease's `Drop` cleans up on both
+    // normal exit and panic unwind.
+    let client_information_lease = ClientInformationLease::new(me.eid);
+    link.seed_play_client_information(me.eid);
     send_attrs(&me);
     // echo restored inventory slots so the client sees them
     {
@@ -1055,9 +1061,6 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
             }
         }
     }
-    // Taken before the session exists so the entry can never outlive it: the
-    // lease's `Drop` runs on a clean loop exit and on a panic unwind alike.
-    let client_information_lease = ClientInformationLease::new(me.eid);
     Some(PlaySession {
         s,
         client_information_lease,

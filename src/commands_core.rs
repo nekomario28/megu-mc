@@ -5549,7 +5549,7 @@ fn command_usage(name: &str) -> String {
         "op" => "/op <player>",
         "pardon" => "/pardon <player>",
         "pardon-ip" => "/pardon-ip <target>",
-        "particle" => "/particle <particle> [<x> <y> <z> [<dx> <dy> <dz> [<speed> [<count> [<mode> [<viewers>]]]]]]",
+        "particle" => "/particle <particle> [<options>] [<x> <y> <z> [<dx> <dy> <dz> [<speed> [<count> [<mode> [<viewers>]]]]]]",
         "perf" => "/perf start|stop",
         "place" => "/place feature|template <id> [<pos>]",
         "player" => "/player <name> spawn|look|attack|use|stop|kill",
@@ -7987,16 +7987,37 @@ fn spreadplayers_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) 
 
 // ---------- /particle ----------
 // world_particles 0x29 (minecraft-data 1.21.1): longDistance, x/y/z f64,
-// offsetX/Y/Z f32, velocityOffset f32, amount i32, particle varint last.
+// offsetX/Y/Z f32, velocityOffset f32, amount i32, then the particle id varint
+// followed by that particle's own `ParticleOptions` body — the last field, and
+// never optional for a particle whose codec carries data.
 fn particle_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> String {
-    const USAGE: &str = "usage: /particle <name> [<pos>] | <name> <pos> <delta> <speed> <count> [force|normal] [<viewers>]";
+    const USAGE: &str = "usage: /particle <name> [<options>] [<pos>] | <name> [<options>] <pos> <delta> <speed> <count> [force|normal] [<viewers>]";
     let Some(name) = args.first() else {
         return USAGE.into();
     };
-    let Some(pid) = particle_id(name.trim_start_matches("minecraft:")) else {
+    let bare_name = name.trim_start_matches("minecraft:");
+    let Some(pid) = particle_id(bare_name) else {
         return format!("Unknown particle '{name}'");
     };
-    let rest = &args[1..];
+    // The particle's own `ParticleOptions` body comes first, exactly like the
+    // `{...}` compound vanilla's `ParticleArgument` decodes before the position
+    // arguments. A wrong arity or an unparsable token is a syntax error: the
+    // packet must never be truncated mid-record, because the client then reads
+    // the next packet's bytes as this particle's payload.
+    let arity = particle_option_arity(bare_name);
+    let mut rest = &args[1..];
+    let options = if arity > 0 {
+        if rest.len() < arity {
+            return USAGE.into();
+        }
+        let Some(payload) = particle_options_wire(bare_name, &rest[..arity]) else {
+            return format!("Invalid particle options for '{name}'");
+        };
+        rest = &rest[arity..];
+        payload
+    } else {
+        Vec::new()
+    };
     let (px, py, pz, dx, dy, dz, speed, count, force, viewer_sel) = if rest.len() <= 3 {
         // Simple form: /particle <name> [<pos>] — a single particle at pos.
         let (px, py, pz) = match rest.len() {
@@ -8118,6 +8139,9 @@ fn particle_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> St
     packet.extend_from_slice(&speed.to_be_bytes());
     packet.extend_from_slice(&count.to_be_bytes());
     write_varint(&mut packet, pid as i64);
+    // The particle's own `ParticleOptions` body, which vanilla writes as part of
+    // the same record; a client reads it before the next packet's bytes.
+    packet.extend_from_slice(&options);
     for c in &recipients {
         if let Ok(mut w) = c.sock.lock() {
             let _ = send_packet(&mut w, 0x29, packet.clone());
@@ -8127,9 +8151,11 @@ fn particle_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> St
 }
 
 // ---------- /playsound ----------
-// sound_effect 0x68: ItemSoundHolder (registry id + 1 varint, matching
-// sound_pkt_named), source varint, fixed-point x/y/z (x8 i32), volume f32,
-// pitch f32, seed i64.
+// sound_effect 0x68: `Holder<SoundEvent>` (registry `id + 1` varint for a
+// `minecraft:` event, `0` + identifier + absent fixed range for a modded
+// namespace), source varint, fixed-point x/y/z (x8 i32), volume f32, pitch f32,
+// seed i64. The holder prefix comes from `write_sound_event_holder`, which is
+// the only place the registry offset is applied.
 const SOUNDSOURCE_IDS: [(&str, i64); 10] = [
     ("master", 0),
     ("music", 1),
@@ -8148,9 +8174,14 @@ fn playsound_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> S
     let Some(name) = args.first() else {
         return USAGE.into();
     };
-    let Some(sid) = sound_id(name.trim_start_matches("minecraft:")) else {
+    // `SoundEventArgumentType` resolves a `minecraft:` name against the synced
+    // `sound_event` registry, so an unregistered vanilla name fails the command; a
+    // name from another namespace is a modded event no registry here holds and is
+    // written as the inline direct holder instead of being refused.
+    let mut holder = Vec::new();
+    if write_sound_event_holder(&mut holder, name).is_none() {
         return format!("Unknown sound '{name}'");
-    };
+    }
     let mut i = 1;
     let mut source = "master";
     if let Some(tok) = args.get(i) {
@@ -8249,8 +8280,7 @@ fn playsound_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> S
         } else {
             continue;
         };
-        let mut packet = Vec::new();
-        write_varint(&mut packet, sid as i64 + 1);
+        let mut packet = holder.clone();
         write_varint(&mut packet, source_id);
         packet.extend_from_slice(&((sx * 8.0).floor() as i32).to_be_bytes());
         packet.extend_from_slice(&((sy * 8.0).floor() as i32).to_be_bytes());
@@ -14421,13 +14451,96 @@ mod issue225_parity_tests {
         // [sound varint = registry id + 1][source varint][x,y,z i32*3]
         // [volume f32][pitch f32][seed i64]
         let mut body = payload.as_slice();
-        assert_eq!(read_varint(&mut body), Some(9)); // ambient.cave + 1
+        // `ambient.cave` is raw `minecraft:sound_event` id 7, so the reference
+        // holder is 8 — one offset, applied by `write_sound_event_holder`. The
+        // old `sound_id(...) + 1` wrote 9 and selected the next event.
+        assert_eq!(read_varint(&mut body), Some(8));
         assert_eq!(read_varint(&mut body), Some(0)); // master source
         body = &body[12..]; // x,y,z fixed-point
         let (volume, rest) = body.split_at(4);
         assert_eq!(f32::from_be_bytes(volume.try_into().unwrap()), 2.0);
         let (pitch, _) = rest.split_at(4);
         assert_eq!(f32::from_be_bytes(pitch.try_into().unwrap()), 0.5);
+        c225_remove_client(&client);
+    }
+
+    // NET-CLEANUP-2 — the sound holder is the registry id + 1 written once, a
+    // modded name falls back to the inline direct holder, and `/particle` writes
+    // the particle's own options body instead of ending the record at the id.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn playsound_and_particle_write_vanilla_holder_and_options_payloads() {
+        let _guard = crate::world_guard();
+        let ctx = c225_ctx(None);
+        let (client, mut rx) = c225_client(7213, "c225-nc2");
+        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 16.0, 0.5, 0.0, 0.0, true);
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(client.clone());
+
+        // `block.stone.break` is raw `minecraft:sound_event` id 1361, so the
+        // reference holder on the wire is 1362 — not 1363, the value the old
+        // `sound_id(...) + 1` double offset wrote.
+        assert_eq!(
+            c225_run(&ctx, "/playsound minecraft:block.stone.break @a[name=c225-nc2]"),
+            "Played sound to 1 player(s)"
+        );
+        let (id, payload) = c225_frame(&mut rx).expect("playsound packet");
+        assert_eq!(id, 0x68);
+        let mut body = payload.as_slice();
+        assert_eq!(read_varint(&mut body), Some(1362));
+
+        // A modded namespace has no ordinal here: `0`, the identifier, then the
+        // absent fixed range.
+        assert_eq!(
+            c225_run(&ctx, "/playsound mymod:zap @a[name=c225-nc2]"),
+            "Played sound to 1 player(s)"
+        );
+        let (id, payload) = c225_frame(&mut rx).expect("modded playsound packet");
+        assert_eq!(id, 0x68);
+        let mut body = payload.as_slice();
+        assert_eq!(read_varint(&mut body), Some(0));
+        let len = usize::try_from(read_varint(&mut body).expect("identifier length")).unwrap();
+        assert_eq!(std::str::from_utf8(&body[..len]).unwrap(), "mymod:zap");
+        assert_eq!(body[len], 0, "absent fixed range closes the holder");
+
+        // `dust` carries its colour and scale after the type id: without the
+        // options body the client read the next packet's bytes as this record.
+        assert_eq!(
+            c225_run(
+                &ctx,
+                "/particle minecraft:dust 1 0 0 1 0.5 16 0.5 0 0 0 0 3 force @a[name=c225-nc2]"
+            ),
+            "Displayed 3 minecraft:dust"
+        );
+        let (id, payload) = c225_frame(&mut rx).expect("dust packet");
+        assert_eq!(id, 0x29);
+        // force(1) + x/y/z f64 (24) + delta f32×3 (12) + speed (4) + count (4).
+        let mut tail = &payload[45..];
+        assert_eq!(read_varint(&mut tail), Some(13), "dust");
+        assert_eq!(tail.len(), 16, "4 f32: red, green, blue, scale");
+        assert_eq!(f32::from_be_bytes(tail[12..16].try_into().unwrap()), 1.0);
+
+        // `block` carries the `ByteBufCodecs.registry` block-state id — a plain
+        // VarInt, with no `+1`.
+        assert_eq!(
+            c225_run(
+                &ctx,
+                "/particle minecraft:block minecraft:stone 0.5 16 0.5 0 0 0 0 1 force @a[name=c225-nc2]"
+            ),
+            "Displayed 1 minecraft:block"
+        );
+        let (id, payload) = c225_frame(&mut rx).expect("block particle packet");
+        assert_eq!(id, 0x29);
+        let mut tail = &payload[45..];
+        assert_eq!(read_varint(&mut tail), Some(1), "block");
+        assert_eq!(
+            read_varint(&mut tail),
+            name_to_state("minecraft:stone").map(i64::from),
+            "the block-state id is the registry id"
+        );
+        assert!(tail.is_empty(), "the block-state varint closes the record");
         c225_remove_client(&client);
     }
 

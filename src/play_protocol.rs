@@ -6684,14 +6684,25 @@ fn spawn_falling_pkt(eid: i32, state: u32, x: f64, y: f64, z: f64) -> Vec<u8> {
 // sound/particle id subsets
 //
 // `sound_effect` (0x68) carries the event either as a registry holder
-// (`ordinal + 1`) or as an inline `Holder.direct` reference (`0`, identifier,
-// fixed-range flag). The ordinal form is only valid when the client shares the
-// server's `minecraft:sound_event` registry; megu does not sync that registry,
-// and the old `sound_id(name).unwrap_or(0) + 1` turned every unlisted name into
-// holder 1 — registry entry 0, `entity.allay.ambient_with_item` — so a typo
-// played an unrelated sound instead of failing. The identifier form is exact
-// for both a vanilla client and ours, and no name can collapse onto another
-// event.
+// (`Registry.getId + 1`) or as an inline `Holder.direct` reference (`0`,
+// identifier, fixed-range flag). Both forms are byte-legal, and the split below
+// is deliberate:
+//
+// - The **live** emitters (`sound_pkt_named*`, i.e. `Level.playSound`-shaped
+//   sends) use the identifier form. It is exact for a vanilla client and for
+//   ours, and no name can collapse onto another event: the old
+//   `sound_id(name).unwrap_or(0) + 1` turned every unlisted name into holder 1 —
+//   registry entry 0, `entity.allay.ambient_with_item` — so a typo played an
+//   unrelated sound instead of failing, and a drifted table shifted by up to 9.
+// - The **command** surface (`/playsound`) uses the reference form through
+//   [`write_sound_event_holder`]: vanilla's `SoundEventArgumentType` resolves a
+//   `minecraft:` name against `Registries.SOUND_EVENT` and fails the command for
+//   anything else, so a resolved vanilla event is written as its registry id and
+//   a name from another namespace — the one case vanilla has no registry for —
+//   falls back to the identifier form.
+//
+// The id now comes from `assets/sound_facts_1211.json` (all 1611 events) instead
+// of a hand table, and the `+ 1` is applied exactly once, in the writer.
 const SOUND_SOURCE_MASTER: u32 = 0;
 /// `SoundSource.BLOCKS`
 const SOUND_SOURCE_BLOCKS: u32 = 4;
@@ -6772,59 +6783,62 @@ fn play_world_sound(
     }
 }
 
-/// The `minecraft:sound_event` holder value (`registry ordinal + 1`, the value
-/// `Registry.writeById` puts on the wire) for the events megu's *numeric*
-/// senders name — the `/playsound` command table. Values are the 1.21.1
-/// `sounds.json` ids, whose order was verified against the pinned jar:
-/// `SoundEvents`' static initializer registers the events in registry order, and
-/// every probed name sits at the ordinal this table's value minus one. The live
-/// play path uses [`sound_pkt_named_ex`] and never sends an ordinal.
-fn sound_id(n: &str) -> Option<i32> {
-    for (k, v) in [
-        ("entity.player.levelup", 1115),
-        ("entity.experience_orb.pickup", 502),
-        ("ui.toast.challenge_complete", 1434),
-        ("entity.generic.explode", 577),
-        ("entity.lightning_bolt.thunder", 783),
-        ("block.chest.open", 303),
-        ("entity.item.pickup", 763),
-        ("entity.item.break", 762),
-        ("entity.arrow.hit_player", 84),
-        ("block.anvil.land", 51),
-        ("block.note_block.pling", 995),
-        ("block.note_block.bell", 989),
-        ("ambient.cave", 8),
-        ("entity.zombie.ambient", 1586),
-        ("entity.villager.yes", 1461),
-        ("entity.enderman.teleport", 483),
-        ("entity.player.hurt", 1110),
-        ("entity.zombie.death", 1591),
-        ("entity.skeleton.ambient", 1256),
-        ("entity.creeper.primed", 375),
-        ("entity.spider.ambient", 1344),
-        ("block.grass.break", 629),
-        ("block.stone.break", 1362),
-        ("entity.firework_rocket.launch", 510),
-        ("entity.wither.spawn", 1548),
-        ("entity.ender_dragon.death", 470),
-        ("entity.egg.throw", 456),
-        ("entity.firework_rocket.blast", 506),
-        ("block.portal.travel", 1133),
-        ("entity.item_frame.place", 759),
-        ("entity.glow_item_frame.place", 602),
-        ("entity.painting.place", 1014),
-        ("entity.armor_stand.place", 82),
-        ("entity.warden.sonic_charge", 1512),
-        ("item.totem.use", 1384),
-        ("block.sign.waxed_interact_fail", 1516),
-        ("block.note_block.harp", 993),
-    ] {
-        if k == n {
-            return Some(v);
-        }
-    }
-    None
+/// Raw (`Registry.getId`) `minecraft:sound_event` id of the named event — the
+/// zero-based ordinal of `assets/sound_facts_1211.json`'s `sound_events`, which
+/// is extracted from the pinned 1.21.1 jar (all 1611 events, ids `0..=1610`).
+///
+/// The wire form of a `Holder<SoundEvent>` reference is `id + 1` and
+/// [`write_sound_event_holder`] is the one place that offset is applied; every
+/// sound sender goes through it, so no call site can add the offset twice.
+fn sound_id(name: &str) -> Option<i32> {
+    crate::item_registry::sound_event_id_by_name(name).map(|id| id as i32)
 }
+
+/// Write the `Holder<SoundEvent>` prefix every sound packet starts with.
+///
+/// A `minecraft:`-namespaced event resolves through [`sound_id`] and is written
+/// as `VarInt(id + 1)`, the reference form `Registry.writeById` produces. Any
+/// other namespace is a modded event no 1.21.1 registry holds, so it is written
+/// as the inline direct holder (`0`, identifier, absent fixed range) — the form
+/// a vanilla client decodes for an event outside the synced registry, and the
+/// only truthful encoding for a name no ordinal names.
+///
+/// `None` for a `minecraft:` event the pinned registry does not carry: vanilla's
+/// `SoundEventArgumentType` resolves that namespace against
+/// `Registries.SOUND_EVENT` and fails the command, so the caller reports the
+/// unknown name instead of playing a neighbour's sound.
+fn write_sound_event_holder(out: &mut Vec<u8>, name: &str) -> Option<()> {
+    let (namespace, path) = match name.split_once(':') {
+        Some((namespace, path)) => (namespace, path),
+        None => ("minecraft", name),
+    };
+    if namespace == "minecraft" {
+        write_varint(out, i64::from(sound_id(path)?) + 1);
+    } else {
+        write_varint(out, 0);
+        write_str(out, name);
+        out.push(0); // no fixed audible range
+    }
+    Some(())
+}
+
+/// Zero-based `minecraft:particle_type` id of the named particle.
+///
+/// The payload families below are the ones whose `ParticleOptions` stream codec
+/// carries data ([`particle_options_wire`]); the ids are the pinned 1.21.1
+/// registry order (`ParticleTypes`' static initializer registers in registry
+/// order), and `client-app`'s `DecodedParticleOptions` decoder keys off the same
+/// numbers.
+///
+/// Debt (AGENTS.md §Data-driven vanilla parity): this table is the one remaining
+/// hand-maintained registry mapping on the particle path. It has no extractor
+/// yet — `assets/` carries no `particle_type` column and
+/// `tools/vanilla_data/Extract.java` does not dump `ParticleTypes` — so the
+/// rows below are transcribed from the pinned jar rather than loaded. Adding a
+/// `particle_facts_1211.json` (name -> raw id, header-pinned like
+/// `sound_facts_1211.json`) and reading it here retires the whole function; the
+/// ids are the only part that must come from data, the payload shapes are codec
+/// behaviour.
 fn particle_id(n: &str) -> Option<i32> {
     for (k, v) in [
         ("flame", 31),
@@ -6855,12 +6869,145 @@ fn particle_id(n: &str) -> Option<i32> {
         ("sonic_boom", 27),
         ("cherry_leaves", 33),
         ("poof", 53),
+        // The families `/particle` must be able to name: the payload-bearing
+        // ones above, plus the three `item_*` siblings, which are
+        // `SimpleParticleType` and therefore carry no payload.
+        ("block", 1),
+        ("block_marker", 2),
+        ("dust", 13),
+        ("dust_color_transition", 14),
+        ("entity_effect", 20),
+        ("falling_dust", 28),
+        ("sculk_charge", 35),
+        ("item", 44),
+        ("vibration", 45),
+        ("item_slime", 46),
+        ("item_cobweb", 47),
+        ("item_snowball", 48),
+        ("shriek", 99),
+        ("dust_pillar", 105),
     ] {
         if k == n {
             return Some(v);
         }
     }
     None
+}
+
+/// How many command tokens the particle's own options take, i.e. the `{...}`
+/// compound vanilla's `ParticleArgument` decodes through
+/// `ParticleType.codec()`. `0` for a `SimpleParticleType`, whose `level_particles`
+/// entry ends at the type id.
+///
+/// Megu spells the same values positionally (`/particle dust 1 0 0 1`) because
+/// the `{...}` compound is parsed by `brigadier`'s SNBT reader, which is private
+/// to `mod brigadier`; the payload [`particle_options_wire`] writes is the
+/// vanilla codec's, so the two spellings agree on the wire.
+fn particle_option_arity(name: &str) -> usize {
+    match name {
+        "block" | "block_marker" | "falling_dust" | "dust_pillar" => 1,
+        "dust" => 4,
+        "dust_color_transition" => 7,
+        "item" => 1,
+        "sculk_charge" => 1,
+        "shriek" => 1,
+        "entity_effect" => 1,
+        "vibration" => 4,
+        _ => 0,
+    }
+}
+
+/// `ParticleOptions.STREAM_CODEC`'s per-family body: the bytes vanilla writes
+/// *after* the particle type id.
+///
+/// Every arm is read off the pinned jar's option codec, and each one is what
+/// `client-app`'s `DecodedParticleOptions` (`read_particle_options`) reads back:
+///
+/// | id | family | body |
+/// |---|---|---|
+/// | 1, 2, 28, 105 | `block`, `block_marker`, `falling_dust`, `dust_pillar` | `VarInt` block-state id (`ByteBufCodecs.registry`, no `+1`) |
+/// | 13 | `dust` | 4 × `f32`: red, green, blue, scale (`Vector3f` + `FLOAT`) |
+/// | 14 | `dust_color_transition` | 7 × `f32`: from RGB, to RGB, scale |
+/// | 20 | `entity_effect` | `i32` ARGB (`ByteBufCodecs.INT`) |
+/// | 35 | `sculk_charge` | `f32` roll |
+/// | 44 | `item` | `ItemStack.STREAM_CODEC` (count, item, components) |
+/// | 45 | `vibration` | position source (`VarInt` 0 block = packed pos, 1 entity = id + eye height), then `VarInt` ticks |
+/// | 99 | `shriek` | `VarInt` delay |
+///
+/// `item_slime`, `item_cobweb` and `item_snowball` are `SimpleParticleType` in
+/// 1.21.1 even though their names suggest the item codec: they end at the type
+/// id, so giving them an item argument would emit a payload the client never
+/// reads and desync every later packet.
+///
+/// `None` when the name takes no options, when `args` is not the arity
+/// [`particle_option_arity`] asked for, or when a token does not parse — the
+/// caller reports the syntax error instead of emitting a truncated record, which
+/// a client would read as the head of the next packet.
+fn particle_options_wire(name: &str, args: &[&str]) -> Option<Vec<u8>> {
+    if args.len() != particle_option_arity(name) {
+        return None;
+    }
+    let mut out = Vec::new();
+    let float = |token: &str| token.parse::<f32>().ok().filter(|f| f.is_finite());
+    match name {
+        "block" | "block_marker" | "falling_dust" | "dust_pillar" => {
+            let state = name_to_state(args[0])?;
+            write_varint(&mut out, i64::from(state));
+        }
+        "dust" | "dust_color_transition" => {
+            for &token in args {
+                out.extend_from_slice(&float(token)?.to_be_bytes());
+            }
+        }
+        "entity_effect" => {
+            let argb = particle_color_argb(args[0])?;
+            out.extend_from_slice(&argb.to_be_bytes());
+        }
+        "sculk_charge" => {
+            out.extend_from_slice(&float(args[0])?.to_be_bytes());
+        }
+        "item" => {
+            let item = item_id_by_name(args[0].trim_start_matches("minecraft:"))?;
+            out.extend_from_slice(&slot_wire(&(item, 1, Vec::new())));
+        }
+        "shriek" => {
+            let delay = args[0].parse::<i32>().ok().filter(|d| *d >= 0)?;
+            write_varint(&mut out, i64::from(delay));
+        }
+        "vibration" => {
+            // Block position source only: `BlockPositionSource`'s payload is the
+            // packed `BlockPos` long, and an entity source needs a live entity id
+            // this command has no argument for.
+            let coord = |token: &str| token.parse::<f64>().ok().filter(|v| v.abs() < 3.0e7);
+            let (x, y, z) = (coord(args[0])?, coord(args[1])?, coord(args[2])?);
+            let ticks = args[3].parse::<i32>().ok().filter(|t| *t >= 0)?;
+            write_varint(&mut out, 0);
+            write_pos(&mut out, x.floor() as i32, y.floor() as i32, z.floor() as i32);
+            write_varint(&mut out, i64::from(ticks));
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+/// `ColorParticleOption`'s `i32` argument: `#RRGGBB`, `0xRRGGBB` (both opaque) or
+/// a decimal/`0x` ARGB value.
+fn particle_color_argb(token: &str) -> Option<i32> {
+    let (digits, opaque) = if let Some(hex) = token.strip_prefix('#') {
+        (hex, true)
+    } else if let Some(hex) = token.strip_prefix("0x").or_else(|| token.strip_prefix("0X")) {
+        (hex, hex.len() <= 6)
+    } else {
+        return token
+            .parse::<i64>()
+            .ok()
+            .and_then(|v| i32::try_from(v).ok());
+    };
+    let value = u32::from_str_radix(digits, 16).ok()?;
+    if value > 0x00FF_FFFF && opaque {
+        return None;
+    }
+    Some(if opaque { (0xFF00_0000 | value) as i32 } else { value as i32 })
 }
 
 fn resource_pack_pkt() -> Option<Vec<u8>> {
@@ -7724,6 +7871,112 @@ fn client_info_view_distance(body: &[u8]) -> Option<i32> {
     Some(view)
 }
 
+/// Configuration `0x00 client_information`: keep the requested view distance and
+/// the **whole** announced record on the link.
+///
+/// Vanilla's `ClientInformation` is one value on the connection cookie
+/// (`this.k = packet.clientInformation()`), so the play phase reads chat
+/// visibility, skin parts, main hand, text filtering and server listing off it
+/// before the client ever re-announces. Storing only the view distance is what
+/// made a player who joined with chat `HIDDEN` keep receiving chat until they
+/// touched an option.
+///
+/// `None` for a body the connection rejects, which the caller disconnects on.
+/// The two decoders apply the same bounds, so `decode_client_information`
+/// failing here means the validators disagree — fail closed rather than silently
+/// keeping the vanilla defaults.
+fn record_config_client_information(link: &mut ConfigLink, body: &[u8]) -> Option<i32> {
+    let view = client_info_view_distance(body)?;
+    link.client_information = Some(decode_client_information(body)?);
+    link.client_view = view;
+    Some(view)
+}
+
+#[cfg(test)]
+mod config_client_information_tests {
+    use super::*;
+
+    /// One configuration `0x00` body in vanilla field order: `str locale`,
+    /// `u8 viewDistance`, `V chatVisibility`, `bool colors`, `u8 skinParts`,
+    /// `V mainHand`, `bool textFiltering`, `bool allowsListing`.
+    fn body(
+        locale: &str,
+        view: i8,
+        chat: i64,
+        colors: bool,
+        skin: u8,
+        hand: i64,
+        filtering: bool,
+        listing: bool,
+    ) -> Vec<u8> {
+        let mut p = Vec::new();
+        write_varint(&mut p, locale.len() as i64);
+        p.extend_from_slice(locale.as_bytes());
+        p.push(view as u8);
+        write_varint(&mut p, chat);
+        p.push(u8::from(colors));
+        p.push(skin);
+        write_varint(&mut p, hand);
+        p.push(u8::from(filtering));
+        p.push(u8::from(listing));
+        p
+    }
+
+    /// `ConfigLink` keeps the whole announced record, and the seed installs it in
+    /// the play-phase store under this connection's entity id — the two halves of
+    /// "a client that joined with chat HIDDEN is honoured from tick 0".
+    #[test]
+    fn configuration_client_information_is_carried_into_the_play_store() {
+        let mut link = ConfigLink::new(8);
+        assert!(link.client_information.is_none(), "nothing announced yet");
+        let wire = body("ja_jp", 12, 2, false, 0x45, 0, true, false);
+        assert_eq!(record_config_client_information(&mut link, &wire), Some(12));
+        assert_eq!(link.client_view, 12);
+        let record = link
+            .client_information
+            .clone()
+            .expect("the full record is stored next to the view distance");
+        assert_eq!(record.locale, "ja_jp");
+        assert_eq!(record.view_distance, 12);
+        assert_eq!(record.chat_visibility, ChatVisibility::Hidden);
+        assert!(!record.chat_colors);
+        assert_eq!(record.model_customisation, 0x45);
+        assert_eq!(record.main_hand, MainHand::Left);
+        assert!(record.enable_text_filtering);
+        assert!(!record.allows_listing);
+
+        link.seed_play_client_information(947_001);
+        let stored = client_information_table()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&947_001)
+            .cloned();
+        assert_eq!(stored.as_ref(), Some(&record));
+        forget_client_information(947_001);
+        assert!(client_information_table()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&947_001)
+            .is_none());
+
+        // A body the validator rejects stores nothing and is not silently
+        // accepted: the caller disconnects.
+        let mut rejected = ConfigLink::new(8);
+        let bad = body("en_us", 8, 3, true, 0x7f, 1, false, true);
+        assert_eq!(record_config_client_information(&mut rejected, &bad), None);
+        assert!(rejected.client_information.is_none());
+        assert_eq!(rejected.client_view, 8, "the previous view distance stands");
+
+        // A link that never announced seeds nothing.
+        ConfigLink::new(8).seed_play_client_information(947_002);
+        assert!(client_information_table()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&947_002)
+            .is_none());
+    }
+}
+
 /// Per-connection configuration-phase link state. Vanilla runs the
 /// configuration stage under the same `CommonListenerCookie` keep-alive
 /// machinery the play loop uses; `ConfigLink` carries that state plus the
@@ -7735,6 +7988,12 @@ struct ConfigLink {
     keepalive: connection_limits::KeepaliveState,
     next_keepalive_id: i64,
     client_view: i32,
+    /// The whole record the client announced in configuration `0x00`, not just
+    /// the view distance. Vanilla keeps it on the cookie (`ars.a(aaa)` stores
+    /// `packet.clientInformation()`) and installs it on the `ServerPlayer`, so a
+    /// client that never re-announces in play still has its chat visibility,
+    /// skin parts and main hand honoured from the first tick.
+    client_information: Option<ClientInformation>,
     /// Latest resource-pack status the client reported; when a pack was
     /// pushed the finish packet is held until a *terminal* one (loaded,
     /// declined, failed download, invalid url or failed reload) lands,
@@ -7750,10 +8009,40 @@ impl ConfigLink {
             keepalive: connection_limits::KeepaliveState::new(Instant::now()),
             next_keepalive_id: 1,
             client_view,
+            client_information: None,
             rp_status: None,
             last_pong: None,
             cookies: HashMap::new(),
         }
+    }
+
+    /// Install the configuration-phase record as the play-phase announcement for
+    /// `eid`, before the first chunk and before any consumer reads it.
+    ///
+    /// Vanilla does this once, on the cookie, when the `ServerPlayer` is created;
+    /// Megu's store is keyed by entity id, so the handoff happens at the same
+    /// point — `play_protocol_session.rs::enter_play_session`, next to the
+    /// `link.cookies`/`link.last_pong` merge, immediately after Join Game and
+    /// before `accepts_chat_delivery` reads the record:
+    ///
+    /// ```ignore
+    /// link.seed_play_client_information(me.eid);
+    /// ```
+    ///
+    /// `ClientInformationLease` then releases the entry with the session. That
+    /// one line lives in a file this lane does not own (SET-CLIENTINFO-1 and the
+    /// session lane do), so the seam is complete and named here while the call
+    /// site lands there; the alternative — writing the table from this file with
+    /// no entity id — cannot key the record.
+    #[allow(dead_code)]
+    fn seed_play_client_information(&self, eid: i32) {
+        let Some(record) = self.client_information.clone() else {
+            return;
+        };
+        client_information_table()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(eid, record);
     }
 }
 
@@ -7831,8 +8120,8 @@ enum ConfigPoll {
 
 /// Poll one inbound frame during configuration. Keep-alive answers (`0x04`)
 /// are checked against the outstanding challenge, pongs (`0x05`) are
-/// recorded, client-information (`0x00`) re-reads the requested view
-/// distance, cookie responses (`0x01`) land on the pre-entity store, and
+/// recorded, client-information (`0x00`) stores the whole announced record (view
+/// distance and every option), cookie responses (`0x01`) land on the pre-entity store, and
 /// resource-pack responses (`0x06`) apply the required/stale-pack policy —
 /// including the `remove_resource_pack` (`0x08`, uuid omitted = pop all) a
 /// client with an old pack needs when this server advertises none. The ids a
@@ -7865,11 +8154,8 @@ fn config_next_frame(
         return ConfigPoll::Serviced;
     }
     match id {
-        0x00 => match client_info_view_distance(&b) {
-            Some(v) => {
-                link.client_view = v;
-                ConfigPoll::Serviced
-            }
+        0x00 => match record_config_client_information(link, &b) {
+            Some(_) => ConfigPoll::Serviced,
             None => {
                 send_config_disconnect(s, compression, "Invalid client information");
                 ConfigPoll::Abort
@@ -18194,15 +18480,72 @@ pub(crate) enum ServerboundInteract {
     },
 }
 
+impl ServerboundInteract {
+    /// `ahd.a(aqu)`'s entity id — the interaction's target.
+    pub(crate) fn target(&self) -> i32 {
+        match *self {
+            Self::Interact { target, .. }
+            | Self::Attack { target, .. }
+            | Self::InteractAt { target, .. } => target,
+        }
+    }
+
+    /// `ahd$b`'s action ordinal: 0 INTERACT, 1 ATTACK, 2 INTERACT_AT.
+    pub(crate) fn action_ordinal(&self) -> u8 {
+        match self {
+            Self::Interact { .. } => 0,
+            Self::Attack { .. } => 1,
+            Self::InteractAt { .. } => 2,
+        }
+    }
+
+    /// `ahd.b()` — the packet's trailing `usingSecondaryAction`, which
+    /// `ServerGamePacketListenerImpl.handleInteract` applies as
+    /// `player.setShiftKeyDown(...)` before the dispatch.
+    pub(crate) fn using_secondary_action(&self) -> bool {
+        match *self {
+            Self::Interact {
+                using_secondary_action,
+                ..
+            }
+            | Self::Attack {
+                using_secondary_action,
+                ..
+            }
+            | Self::InteractAt {
+                using_secondary_action,
+                ..
+            } => using_secondary_action,
+        }
+    }
+
+    /// `InteractionHand` ordinal, for the two actions whose payload carries one.
+    pub(crate) fn hand(&self) -> Option<u8> {
+        match *self {
+            Self::Interact { hand, .. } | Self::InteractAt { hand, .. } => Some(hand),
+            Self::Attack { .. } => None,
+        }
+    }
+
+    /// The crosshair's world hit point, `Some` only for INTERACT_AT — the value
+    /// `Entity.interactAt` receives and the centre-of-hitbox approximation threw
+    /// away.
+    pub(crate) fn hit_offset(&self) -> Option<[f32; 3]> {
+        match *self {
+            Self::InteractAt { at, .. } => Some(at),
+            _ => None,
+        }
+    }
+}
+
 /// Decodes `0x16 interact` in vanilla field order. `None` for a truncated frame,
 /// an action ordinal outside `ahd$b`'s three values, a hand ordinal outside
 /// `InteractionHand`'s two, or trailing bytes — the shapes the vanilla decoder
 /// rejects before `handleInteract` runs.
 ///
 /// Owning seam: `play_c2s_use_entity` in `src/play_protocol_combat.rs` is the
-/// handler. It currently reads only `entityId` + action and `sl.get(12..)`s past
-/// the hit point, so this is the single decoder it should call; the signature is
-/// pinned below so that call can land without a second copy of the layout.
+/// handler and calls this as the single decoder for the layout, so the reach
+/// gate, the equipment slot and the interaction itself all read one parse.
 pub(crate) fn decode_serverbound_interact(b: &[u8]) -> Option<ServerboundInteract> {
     let mut sl = b;
     let target = i32::try_from(read_varint(&mut sl)?).ok()?;
@@ -20574,8 +20917,11 @@ mod decoration_placement_tests {
 
     #[test]
     fn every_live_sound_name_is_a_1211_registry_event() {
-        // The names the live server emits, with the `sounds.json` holder value
-        // (`registry ordinal + 1`) the pinned jar produced.
+        // The names the live server emits, with the wire holder value
+        // (`Registry.getId` + 1) the pinned jar produced. The id itself is read
+        // from `assets/sound_facts_1211.json`, so this test pins the mapping
+        // rather than a copy of it: a registry shift moves `sound_id` and the
+        // assertion together only for the value vanilla actually writes.
         for (name, holder) in [
             ("entity.item.break", 762),
             ("entity.warden.sonic_charge", 1512),
@@ -20586,7 +20932,16 @@ mod decoration_placement_tests {
             ("entity.item_frame.place", 759),
             ("entity.glow_item_frame.place", 602),
         ] {
-            assert_eq!(sound_id(name), Some(holder), "{name}");
+            assert_eq!(sound_id(name).map(|id| id + 1), Some(holder), "{name}");
+            let mut prefix = Vec::new();
+            assert_eq!(
+                write_sound_event_holder(&mut prefix, name),
+                Some(()),
+                "{name}"
+            );
+            let mut pl = &prefix[..];
+            assert_eq!(read_varint(&mut pl), Some(i64::from(holder)), "{name}");
+            assert!(pl.is_empty(), "the holder prefix is the id and nothing else");
             let body = sound_pkt_named(name, 0.0, 0.0, 0.0);
             let (inline, decoded, ranged, _) = sound_body_name(&body);
             // Holder 0 is the inline reference; the identifier follows, so the
@@ -20598,6 +20953,109 @@ mod decoration_placement_tests {
         // The 1.21.1 spelling; the pre-1.21 name is not an event at all.
         assert!(sound_id("block.waxed_sign_interact_fail").is_none());
         assert!(sound_id("block.sign.waxed_interact_fail").is_some());
+    }
+
+    /// `Holder<SoundEvent>`: `id + 1` once for a registered event, the inline
+    /// direct form for a modded namespace, and no encoding at all for a
+    /// `minecraft:` name the pinned registry does not carry (vanilla's
+    /// `SoundEventArgumentType` refuses it too).
+    #[test]
+    fn sound_holder_writes_the_registry_id_once_and_inlines_modded_names() {
+        // Verified 1.21.1 zero-based `minecraft:sound_event` id of
+        // `block.stone.break` is 1361, so the wire holder is 1362 — not 1363,
+        // which is what the old `sound_id(...) + 1` double offset wrote.
+        assert_eq!(sound_id("block.stone.break"), Some(1361));
+        let mut prefix = Vec::new();
+        assert_eq!(write_sound_event_holder(&mut prefix, "minecraft:block.stone.break"), Some(()));
+        let mut pl = &prefix[..];
+        assert_eq!(read_varint(&mut pl), Some(1362));
+        assert!(pl.is_empty());
+        // The bare spelling resolves to the same event.
+        let mut bare = Vec::new();
+        assert_eq!(write_sound_event_holder(&mut bare, "block.stone.break"), Some(()));
+        assert_eq!(bare, prefix);
+
+        // A modded event has no ordinal here: the inline direct form is `0`, the
+        // identifier, then the absent-range flag.
+        let mut modded = Vec::new();
+        assert_eq!(write_sound_event_holder(&mut modded, "mymod:zap"), Some(()));
+        let mut ml = &modded[..];
+        assert_eq!(read_varint(&mut ml), Some(0));
+        let len = usize::try_from(read_varint(&mut ml).expect("identifier length")).unwrap();
+        assert_eq!(std::str::from_utf8(&ml[..len]).unwrap(), "mymod:zap");
+        assert_eq!(&ml[len..], &[0u8][..], "absent fixed range closes the holder");
+        assert_eq!(sound_id("mymod:zap"), None);
+
+        // A `minecraft:` name outside the registry is an error, not a neighbour.
+        assert_eq!(write_sound_event_holder(&mut Vec::new(), "minecraft:not_a_sound"), None);
+    }
+
+    /// `level_particles`' `ParticleOptions` body per family: the bytes vanilla's
+    /// option stream codec writes after the type id, and exactly what
+    /// `client-app`'s `read_particle_options` reads back.
+    #[test]
+    #[cfg(megu_vanilla_data)] // the block/item arms read the loaded registries
+    fn particle_options_emit_the_vanilla_codec_payload() {
+        // `DustParticleOptions` = `Vector3f` colour + `FLOAT` scale.
+        let dust = particle_options_wire("dust", &["1", "0", "0", "1"]).expect("dust payload");
+        assert_eq!(dust.len(), 16);
+        let floats: Vec<f32> = dust
+            .chunks_exact(4)
+            .map(|c| f32::from_be_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(floats, [1.0, 0.0, 0.0, 1.0]);
+
+        // `DustColorTransitionOptions` = from RGB, to RGB, scale.
+        let transition =
+            particle_options_wire("dust_color_transition", &["1", "0", "0", "0", "0", "1", "0.5"])
+                .expect("dust_color_transition payload");
+        assert_eq!(transition.len(), 28);
+
+        // `BlockParticleOption` = the registry's block-state id as a VarInt, with
+        // no `+1` (it is `ByteBufCodecs.registry`, not a holder).
+        let state = name_to_state("stone").expect("stone state");
+        let block = particle_options_wire("block", &["minecraft:stone"]).expect("block payload");
+        let mut bl = &block[..];
+        assert_eq!(read_varint(&mut bl), Some(i64::from(state)));
+        assert!(bl.is_empty());
+
+        // `ItemParticleOption` = a whole `ItemStack`, which `slot_wire` already
+        // owns, so the particle payload and every inventory slot agree.
+        let stone = name_to_item("stone").expect("stone item");
+        let item = particle_options_wire("item", &["minecraft:stone"]).expect("item payload");
+        assert_eq!(item, slot_wire(&(stone, 1, Vec::new())));
+
+        // `ColorParticleOption` = one ARGB int; `#RRGGBB` is opaque.
+        let effect = particle_options_wire("entity_effect", &["#123456"]).expect("effect payload");
+        assert_eq!(i32::from_be_bytes(effect[..4].try_into().unwrap()), 0xff12_3456);
+
+        // `SculkChargeParticleOptions` = the roll float; `ShriekParticleOption` =
+        // the delay VarInt.
+        assert_eq!(particle_options_wire("sculk_charge", &["1.25"]).unwrap().len(), 4);
+        let shriek = particle_options_wire("shriek", &["8"]).expect("shriek payload");
+        let mut shl = &shriek[..];
+        assert_eq!(read_varint(&mut shl), Some(8));
+        assert!(shl.is_empty());
+
+        // `VibrationParticleOption` = block source (VarInt 0 + packed BlockPos),
+        // then the arrival ticks.
+        let vibration =
+            particle_options_wire("vibration", &["1", "64", "3", "20"]).expect("vibration payload");
+        let mut vl = &vibration[..];
+        assert_eq!(read_varint(&mut vl), Some(0), "BlockPositionSource");
+        let mut packed = [0u8; 8];
+        packed.copy_from_slice(&vl[..8]);
+        assert_eq!(i64::from_be_bytes(packed), ((1i64 << 38) | (3i64 << 12) | 64));
+        assert_eq!(read_varint(&mut &vl[8..]), Some(20));
+
+        // A simple particle takes no payload at all, and a malformed or missing
+        // option is rejected instead of emitting a truncated record.
+        assert_eq!(particle_option_arity("flame"), 0);
+        assert_eq!(particle_options_wire("flame", &[]), None);
+        assert_eq!(particle_options_wire("dust", &["1", "0", "0"]), None);
+        assert_eq!(particle_options_wire("dust", &["1", "0", "x", "1"]), None);
+        assert_eq!(particle_options_wire("block", &["not_a_block"]), None);
+        assert_eq!(particle_options_wire("shriek", &["-1"]), None);
     }
 
     #[test]

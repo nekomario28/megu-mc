@@ -14773,60 +14773,64 @@ fn armor_removal_blocked(slot: i16, stack: Option<&Stack>, creative: bool) -> bo
         && stack.is_some_and(|stack| stack.1 > 0 && enchant_level(&stack.2, 2) > 0))
 }
 
-// which armor slot (5=helm..8=boots) an item equips into, or -1
+// Which player-menu armour slot (5=helm .. 8=boots) the item equips into, or -1.
+//
+// Vanilla has no armour item list: `ArmorSlot.mayPlace` is
+// `this.slot == owner.getEquipmentSlotForItem(stack)`, and
+// `Player.getEquipmentSlotForItem` reads the stack's `minecraft:equippable`
+// component (`Equipment.fromStack(...).getSlotType()`). The pinned
+// `assets/item_facts_1211.json` `equipment_slots` section is that component for
+// every wearable item, so `carved_pumpkin`, `turtle_helmet`, the seven
+// skulls/heads and `elytra` resolve by the same predicate the game uses instead
+// of by a name list that drift can miss.
 fn armor_slot_for(it: i64) -> i16 {
-    let n = |x: &str| name_to_item(x).unwrap_or(-1);
-    if [
-        n("leather_helmet"),
-        n("golden_helmet"),
-        n("chainmail_helmet"),
-        n("iron_helmet"),
-        n("diamond_helmet"),
-        n("netherite_helmet"),
-        n("turtle_helmet"),
-    ]
-    .contains(&it)
-    {
-        return 5;
+    let slot = item_to_name(it).and_then(crate::item_registry::item_equipment_slot);
+    match slot {
+        Some("head") => 5,
+        Some("chest") => 6,
+        Some("legs") => 7,
+        Some("feet") => 8,
+        // `offhand` (the shield) and `body` (horse/wolf armour, carpets) are
+        // wearable but are not player-menu armour slots, and an item that is not
+        // equippable answers `mainhand`, which is the absence of a slot.
+        _ => -1,
     }
-    if [
-        n("leather_chestplate"),
-        n("golden_chestplate"),
-        n("chainmail_chestplate"),
-        n("iron_chestplate"),
-        n("diamond_chestplate"),
-        n("netherite_chestplate"),
-        n("elytra"),
-    ]
-    .contains(&it)
-    {
-        return 6;
+}
+
+#[cfg(all(test, megu_vanilla_data))]
+mod armor_slot_tests {
+    use super::*;
+
+    /// `ArmorSlot.mayPlace` is `slot == player.getEquipmentSlotForItem(stack)`,
+    /// which reads the `minecraft:equippable` component. The pinned
+    /// `equipment_slots` section answers it, so an item that is wearable but was
+    /// never in the old helmet/chestplate/leggings/boots lists resolves too —
+    /// and nothing that is not equippable lands in an armour slot.
+    #[test]
+    fn armor_slots_resolve_from_the_equippable_component() {
+        let slot_of = |name: &str| armor_slot_for(name_to_item(name).expect(name));
+        // The four armour families the old lists carried.
+        assert_eq!(slot_of("leather_helmet"), 5);
+        assert_eq!(slot_of("netherite_chestplate"), 6);
+        assert_eq!(slot_of("golden_leggings"), 7);
+        assert_eq!(slot_of("iron_boots"), 8);
+        // Wearables the old helmet list refused: `turtle_helmet` was the one
+        // exception it did carry, so the refusals were the pumpkin and the heads.
+        assert_eq!(slot_of("turtle_helmet"), 5);
+        assert_eq!(slot_of("carved_pumpkin"), 5);
+        assert_eq!(slot_of("zombie_head"), 5);
+        assert_eq!(slot_of("skeleton_skull"), 5);
+        assert_eq!(slot_of("dragon_head"), 5);
+        assert_eq!(slot_of("elytra"), 6);
+        // Wearable, but not a player-menu armour slot (`offhand`/`body`).
+        assert_eq!(slot_of("shield"), -1);
+        assert_eq!(slot_of("white_carpet"), -1);
+        assert_eq!(slot_of("leather_horse_armor"), -1);
+        // Not equippable at all.
+        assert_eq!(slot_of("stone"), -1);
+        assert_eq!(slot_of("diamond_sword"), -1);
+        assert_eq!(armor_slot_for(-1), -1);
     }
-    if [
-        n("leather_leggings"),
-        n("golden_leggings"),
-        n("chainmail_leggings"),
-        n("iron_leggings"),
-        n("diamond_leggings"),
-        n("netherite_leggings"),
-    ]
-    .contains(&it)
-    {
-        return 7;
-    }
-    if [
-        n("leather_boots"),
-        n("golden_boots"),
-        n("chainmail_boots"),
-        n("iron_boots"),
-        n("diamond_boots"),
-        n("netherite_boots"),
-    ]
-    .contains(&it)
-    {
-        return 8;
-    }
-    -1
 }
 // remove up to n items of the stack at k (n>=stack size takes all);
 // returns what was removed
