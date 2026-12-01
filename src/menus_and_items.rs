@@ -5940,6 +5940,70 @@ fn note_dropped_trim_component(item: &str, err: &LootMaterializeError) {
     }
 }
 
+/// Count of `set_components`/`copy_components` entries a looted stack shipped
+/// without. One entry whose shape this encoder does not model must not erase
+/// the item from the roll (vanilla keeps the stack and the other components),
+/// but the gap must stay visible, so a dropped entry is counted and logged
+/// instead of silently disappearing.
+static DROPPED_LOOT_COMPONENTS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn dropped_loot_component_count() -> u64 {
+    DROPPED_LOOT_COMPONENTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn note_dropped_loot_component(item: &str, component: &str, err: &LootMaterializeError) {
+    use std::sync::atomic::Ordering;
+    DROPPED_LOOT_COMPONENTS.fetch_add(1, Ordering::Relaxed);
+    let dropped = dropped_loot_component_count();
+    if dropped == 1 || crate::trace_env::env_flag!("LOOT_TRACE") {
+        eprintln!(
+            "megu-server: loot: {item} kept without its {component} component ({err:?}); \
+             this encoder has no payload for that component yet [dropped {dropped}]"
+        );
+    }
+}
+
+/// The failure-mode seam of the loot materializer. A component whose payload
+/// this encoder cannot produce is dropped from the stack and counted; a payload
+/// outside its own component domain stays fatal, because a datapack document
+/// that spells it that way is invalid rather than merely unmodelled.
+fn drop_loot_component(
+    item: &str,
+    component: &str,
+    err: &LootMaterializeError,
+) -> Result<(), LootMaterializeError> {
+    match err {
+        LootMaterializeError::UnsupportedComponent(_) => {
+            note_dropped_loot_component(item, component, err);
+            Ok(())
+        }
+        _ => Err(err.clone()),
+    }
+}
+
+/// Encode one component entry into `comps`, or drop just that entry. The trim
+/// keeps its own counter: its payload is a synchronized registry id, not an
+/// unmodelled shape, and the two gaps deserve different messages.
+fn loot_encode_component_or_drop(
+    comps: &mut Comps,
+    item: &str,
+    component: &str,
+    value: &crate::chest_loot::J,
+) -> Result<(), LootMaterializeError> {
+    match loot_encode_component(component, value) {
+        Ok((ty, payload)) => {
+            comp_set(comps, ty, payload);
+            Ok(())
+        }
+        Err(err) if loot_component_is_trim(component) => {
+            note_dropped_trim_component(item, &err);
+            Ok(())
+        }
+        Err(err) => drop_loot_component(item, component, &err),
+    }
+}
+
 fn loot_json_item_stack(j: &crate::chest_loot::J) -> Result<Stack, LootMaterializeError> {
     use crate::chest_loot::J;
     let id_name = crate::chest_loot::jstr(j, "id")
@@ -5951,8 +6015,7 @@ fn loot_json_item_stack(j: &crate::chest_loot::J) -> Result<Stack, LootMateriali
     let mut comps: Comps = Vec::new();
     if let Some(J::Obj(fields)) = j.get("components") {
         for (name, value) in fields {
-            let (ty, payload) = loot_encode_component(name, value)?;
-            comp_set(&mut comps, ty, payload);
+            loot_encode_component_or_drop(&mut comps, &id_name, name, value)?;
         }
     }
     let max = item_stack_max(id, &comps).clamp(1, 99).min(127);
@@ -5965,6 +6028,355 @@ fn loot_json_item_stack(j: &crate::chest_loot::J) -> Result<Stack, LootMateriali
         .unwrap_or(1)
         .clamp(0, max) as u8;
     Ok((id, count, comps))
+}
+
+/// The datapack JSON of a `Unit` component is an empty object and the wire
+/// payload is empty: `hide_tooltip`/`hide_additional_tooltip`,
+/// `creative_slot_lock` and `fire_resistant` carry only their presence.
+fn loot_unit_payload(
+    value: &crate::chest_loot::J,
+    component: &str,
+) -> Result<Vec<u8>, LootMaterializeError> {
+    use crate::chest_loot::J;
+    let unit = match value {
+        J::Obj(fields) => fields.is_empty(),
+        J::Null => true,
+        _ => false,
+    };
+    if unit {
+        Ok(Vec::new())
+    } else {
+        Err(loot_malformed(component, "unit component must be an empty object"))
+    }
+}
+
+/// A bare component boolean (`enchantment_glint_override`). The shared loot
+/// parser lowers JSON `true`/`false` to 1/0, so both spellings are accepted.
+fn loot_flag(
+    value: &crate::chest_loot::J,
+    component: &str,
+    detail: &'static str,
+) -> Result<bool, LootMaterializeError> {
+    use crate::chest_loot::J;
+    match value {
+        J::Num(n) => Ok(*n != 0.0),
+        J::Str(text) if text == "true" => Ok(true),
+        J::Str(text) if text == "false" => Ok(false),
+        _ => Err(loot_malformed(component, detail)),
+    }
+}
+
+/// An enum component's codec name (`rarity`, `map_post_processing`).
+fn loot_enum_name<'a>(
+    value: &'a crate::chest_loot::J,
+    component: &str,
+    detail: &'static str,
+) -> Result<&'a str, LootMaterializeError> {
+    use crate::chest_loot::J;
+    match value {
+        J::Str(name) => Ok(name.strip_prefix("minecraft:").unwrap_or(name)),
+        _ => Err(loot_malformed(component, detail)),
+    }
+}
+
+/// A component integer in `lo..=hi` (VarInt payloads are 32-bit on the wire).
+fn loot_int_in(
+    value: &crate::chest_loot::J,
+    component: &str,
+    lo: i64,
+    hi: i64,
+    detail: &'static str,
+) -> Result<i64, LootMaterializeError> {
+    loot_int(value)
+        .filter(|n| (lo..=hi).contains(n))
+        .ok_or_else(|| loot_malformed(component, detail))
+}
+
+/// `minecraft:attribute_modifiers`: the payload [`attr_modifiers_data`] writes
+/// for the item's own modifiers, with each attribute name resolved through the
+/// registry table (`attr_key_id`) and both enums through their codec names.
+fn loot_attribute_modifiers_payload(
+    value: &crate::chest_loot::J,
+    component: &str,
+) -> Result<Vec<u8>, LootMaterializeError> {
+    use crate::chest_loot::J;
+    if !matches!(value, J::Obj(_)) {
+        return Err(loot_malformed(component, "attribute_modifiers must be an object"));
+    }
+    let mut modifiers = Vec::new();
+    if let Some(entries) = value.get("modifiers").and_then(|v| v.as_arr()) {
+        for entry in entries {
+            let name = crate::chest_loot::jstr(entry, "type")
+                .ok_or_else(|| loot_malformed(component, "attribute modifier without a type"))?;
+            let attribute_id = attr_key_id(&name).ok_or_else(|| {
+                LootMaterializeError::UnsupportedComponent(format!("{component} type={name}"))
+            })?;
+            let modifier_id = crate::chest_loot::jstr(entry, "id")
+                .ok_or_else(|| loot_malformed(component, "attribute modifier without an id"))?;
+            let amount = match entry.get("amount") {
+                Some(J::Num(n)) if n.is_finite() => *n,
+                _ => {
+                    return Err(loot_malformed(
+                        component,
+                        "attribute modifier without a finite amount",
+                    ));
+                }
+            };
+            let operation = crate::chest_loot::jstr(entry, "operation")
+                .as_deref()
+                .map(ItemAttrOp::from_snbt)
+                .unwrap_or(Some(ItemAttrOp::AddValue))
+                .ok_or_else(|| {
+                    loot_malformed(component, "unknown attribute modifier operation")
+                })?;
+            let slot = crate::chest_loot::jstr(entry, "slot")
+                .as_deref()
+                .map(ItemAttrSlotGroup::from_snbt)
+                .unwrap_or(Some(ItemAttrSlotGroup::Any))
+                .ok_or_else(|| loot_malformed(component, "unknown attribute modifier slot"))?;
+            modifiers.push(ItemAttributeModifier {
+                attribute_id: i32::try_from(attribute_id).map_err(|_| {
+                    loot_malformed(component, "attribute id outside the wire range")
+                })?,
+                modifier_id,
+                amount,
+                operation,
+                slot,
+            });
+        }
+    }
+    Ok(attr_modifiers_data(&AttributeModifiersComponent {
+        modifiers,
+        show_in_tooltip: crate::chest_loot::jbool(value, "show_in_tooltip", true),
+    }))
+}
+
+/// `charged_projectiles`/`bundle_contents`: nested stacks in the
+/// `count + slot_wire` list [`decode_stack_list`] reads back. A nested item this
+/// server cannot name makes the component unencodable, not the looted stack.
+fn loot_stack_list_payload(
+    value: &crate::chest_loot::J,
+    component: &str,
+) -> Result<Vec<u8>, LootMaterializeError> {
+    let Some(entries) = value.as_arr() else {
+        return Err(loot_malformed(component, "must be a list of item stacks"));
+    };
+    let mut stacks = Vec::with_capacity(entries.len());
+    for entry in entries {
+        match loot_json_item_stack(entry) {
+            Ok(st) => stacks.push(st),
+            Err(err @ LootMaterializeError::MalformedComponent { .. }) => return Err(err),
+            Err(err) => {
+                return Err(LootMaterializeError::UnsupportedComponent(format!(
+                    "{component} entry: {err:?}"
+                )))
+            }
+        }
+    }
+    Ok(encode_stack_list(&stacks))
+}
+
+/// `suspicious_stew_effects`: `(effect registry id, ticks)` pairs. Shared by the
+/// `suspicious_stew` roll and an explicit component patch so the two spellings
+/// of the same loot can never encode differently.
+fn loot_stew_effects_payload(
+    effects: &[(String, i32)],
+    component: &str,
+) -> Result<Vec<u8>, LootMaterializeError> {
+    let mut payload = Vec::new();
+    write_varint(&mut payload, effects.len() as i64);
+    for (effect, duration) in effects {
+        if *duration < 0 {
+            return Err(loot_malformed(component, "stew effect duration must be a tick count"));
+        }
+        let id = name_to_effect(effect).ok_or_else(|| {
+            LootMaterializeError::UnsupportedComponent(format!("{component}={effect}"))
+        })?;
+        write_varint(&mut payload, effect_wire_id(id));
+        write_varint(&mut payload, i64::from(*duration));
+    }
+    Ok(payload)
+}
+
+/// `minecraft:pot_decorations`: at most four sherd item ids in decorated-pot
+/// `sherds` order (back, left, right, front); an id of 0 is an empty side.
+fn loot_pot_decorations_payload(
+    value: &crate::chest_loot::J,
+    component: &str,
+) -> Result<Vec<u8>, LootMaterializeError> {
+    use crate::chest_loot::J;
+    let Some(entries) = value.as_arr() else {
+        return Err(loot_malformed(component, "pot_decorations must be a list of item ids"));
+    };
+    if entries.len() > 4 {
+        return Err(loot_malformed(component, "pot_decorations holds at most 4 sherds"));
+    }
+    let mut payload = Vec::new();
+    write_varint(&mut payload, entries.len() as i64);
+    for entry in entries {
+        let J::Str(id) = entry else {
+            return Err(loot_malformed(component, "pot_decorations entries must be item ids"));
+        };
+        let item = name_to_item(id).ok_or_else(|| {
+            LootMaterializeError::UnsupportedComponent(format!("{component}={id}"))
+        })?;
+        write_varint(&mut payload, item);
+    }
+    Ok(payload)
+}
+
+/// `minecraft:dyed_color`: a packed colour int and `show_in_tooltip`, the
+/// `u32` + bool pair [`apply_item_component_behavior`] and the item NBT codec
+/// both read for this component.
+fn loot_dyed_color_payload(
+    value: &crate::chest_loot::J,
+    component: &str,
+) -> Result<Vec<u8>, LootMaterializeError> {
+    use crate::chest_loot::J;
+    let lo = i64::from(i32::MIN);
+    let hi = i64::from(i32::MAX);
+    let (rgb, show) = match value {
+        J::Num(_) => (
+            loot_int_in(value, component, lo, hi, "dyed_color must be a colour integer")?,
+            true,
+        ),
+        J::Obj(_) => {
+            let rgb = value
+                .get("rgb")
+                .ok_or_else(|| loot_malformed(component, "dyed_color needs an rgb colour"))?;
+            (
+                loot_int_in(rgb, component, lo, hi, "dyed_color rgb must be a colour integer")?,
+                crate::chest_loot::jbool(value, "show_in_tooltip", true),
+            )
+        }
+        _ => {
+            return Err(loot_malformed(
+                component,
+                "dyed_color must be a colour integer or object",
+            ));
+        }
+    };
+    let mut payload = (rgb as i32 as u32).to_be_bytes().to_vec();
+    payload.push(u8::from(show));
+    Ok(payload)
+}
+
+/// `minecraft:container_loot`: the `SeededContainerLoot` compound
+/// [`container_loot_entry`] reads back (`loot_table` + an optional `seed`).
+fn loot_container_loot_payload(
+    value: &crate::chest_loot::J,
+    component: &str,
+) -> Result<Vec<u8>, LootMaterializeError> {
+    use crate::nbt::{NbtString, Tag};
+    let Some(table) = crate::chest_loot::jstr(value, "loot_table") else {
+        return Err(loot_malformed(component, "container_loot needs a loot_table"));
+    };
+    let mut fields = std::collections::BTreeMap::new();
+    fields.insert(
+        NbtString::text("loot_table"),
+        Tag::String(NbtString::text(&table)),
+    );
+    if let Some(seed) = value.get("seed").and_then(loot_int) {
+        fields.insert(NbtString::text("seed"), Tag::Long(seed));
+    }
+    crate::nbt::write_network_nbt(&Tag::Compound(fields))
+        .map_err(|_| loot_malformed(component, "container_loot NBT is not encodable"))
+}
+
+/// `minecraft:jukebox_playable`: `{song, show_in_tooltip}`. A datapack names the
+/// song id, which is the `ResourceKey` arm of the component's
+/// `Either<Holder, ResourceKey>`; [`jukebox_playable_data`] is the one encoder
+/// for that wire form, so this only builds the compound it reads.
+fn loot_jukebox_playable_payload(
+    value: &crate::chest_loot::J,
+    component: &str,
+) -> Result<Vec<u8>, LootMaterializeError> {
+    use crate::nbt::{NbtString, Tag};
+    let Some(song) = crate::chest_loot::jstr(value, "song").filter(|song| !song.is_empty()) else {
+        return Err(loot_malformed(component, "jukebox_playable needs a song"));
+    };
+    let mut fields = BlockEntityNbtFields::new();
+    fields.insert(
+        NbtString::text("song"),
+        Tag::String(NbtString::text(&song)),
+    );
+    fields.insert(
+        NbtString::text("show_in_tooltip"),
+        Tag::Byte(i8::from(crate::chest_loot::jbool(
+            value,
+            "show_in_tooltip",
+            true,
+        ))),
+    );
+    jukebox_playable_data(&Tag::Compound(fields))
+        .ok_or_else(|| loot_malformed(component, "jukebox_playable song is not encodable"))
+}
+
+/// One packed colour list of a firework explosion (`colors`/`fade_colors`): a
+/// count and the big-endian RGB ints `slot_read_firework_explosion` skips.
+fn loot_firework_colors(
+    value: Option<&crate::chest_loot::J>,
+    component: &str,
+) -> Result<Vec<u8>, LootMaterializeError> {
+    let mut payload = Vec::new();
+    let Some(value) = value else {
+        write_varint(&mut payload, 0);
+        return Ok(payload);
+    };
+    let Some(entries) = value.as_arr() else {
+        return Err(loot_malformed(component, "firework colours must be a list"));
+    };
+    if entries.len() > 256 {
+        return Err(loot_malformed(component, "firework colour list is too long"));
+    }
+    write_varint(&mut payload, entries.len() as i64);
+    for entry in entries {
+        let rgb = loot_int_in(
+            entry,
+            component,
+            i64::from(i32::MIN),
+            i64::from(i32::MAX),
+            "firework colour must be an integer",
+        )?;
+        payload.extend_from_slice(&(rgb as i32).to_be_bytes());
+    }
+    Ok(payload)
+}
+
+/// `minecraft:firework_explosion` (and one `minecraft:fireworks` entry): the
+/// shape ordinal, the two colour lists, then the two flags —
+/// [`decode_firework_explosion`]'s shape exactly.
+fn loot_firework_explosion_payload(
+    value: &crate::chest_loot::J,
+    component: &str,
+) -> Result<Vec<u8>, LootMaterializeError> {
+    use crate::chest_loot::J;
+    if !matches!(value, J::Obj(_)) {
+        return Err(loot_malformed(component, "firework explosion must be an object"));
+    }
+    // `FireworkExplosion.Shape` ordinal its codec name resolves through.
+    let shape_val = value
+        .get("shape")
+        .ok_or_else(|| loot_malformed(component, "firework explosion needs a shape"))?;
+    let shape = match loot_enum_name(shape_val, component, "firework explosion needs a shape")? {
+        "small_ball" => 0,
+        "large_ball" => 1,
+        "star" => 2,
+        "creeper" => 3,
+        "burst" => 4,
+        _ => return Err(loot_malformed(component, "unknown firework explosion shape")),
+    };
+    let mut payload = Vec::new();
+    write_varint(&mut payload, shape);
+    payload.extend_from_slice(&loot_firework_colors(value.get("colors"), component)?);
+    payload.extend_from_slice(&loot_firework_colors(value.get("fade_colors"), component)?);
+    payload.push(u8::from(crate::chest_loot::jbool(value, "has_trail", false)));
+    payload.push(u8::from(crate::chest_loot::jbool(
+        value,
+        "has_twinkle",
+        false,
+    )));
+    Ok(payload)
 }
 
 fn loot_encode_component(
@@ -6011,6 +6423,148 @@ fn loot_encode_component(
                 }
             };
             vec![u8::from(show)]
+        }
+        COMP_HIDE_ADDITIONAL_TOOLTIP | COMP_HIDE_TOOLTIP | COMP_CREATIVE_SLOT_LOCK
+        | COMP_FIRE_RESISTANT => loot_unit_payload(value, component)?,
+        COMP_ENCHANTMENT_GLINT_OVERRIDE => vec![u8::from(loot_flag(
+            value,
+            component,
+            "enchantment_glint_override must be a boolean",
+        )?)],
+        COMP_REPAIR_COST => {
+            let n = loot_int_in(
+                value,
+                component,
+                0,
+                i64::from(i32::MAX),
+                "repair_cost must be a non-negative integer",
+            )?;
+            varint(n)
+        }
+        COMP_CUSTOM_MODEL_DATA => {
+            let n = loot_int_in(
+                value,
+                component,
+                i64::from(i32::MIN),
+                i64::from(i32::MAX),
+                "custom_model_data must be an integer",
+            )?;
+            varint(n)
+        }
+        COMP_RARITY => {
+            // `Rarity` enum ordinal the `EnumCodec` name resolves through.
+            let n = match loot_enum_name(value, component, "rarity must be a name")? {
+                "common" => 0,
+                "uncommon" => 1,
+                "rare" => 2,
+                "epic" => 3,
+                _ => return Err(loot_malformed(component, "unknown rarity")),
+            };
+            varint(n)
+        }
+        COMP_MAP_POST_PROCESSING => {
+            let mode = match loot_enum_name(
+                value,
+                component,
+                "map_post_processing must be a name",
+            )? {
+                "lock" => WM_MAP_POST_LOCK,
+                "scale" => WM_MAP_POST_SCALE,
+                _ => return Err(loot_malformed(component, "unknown map_post_processing")),
+            };
+            varint(mode)
+        }
+        COMP_BASE_COLOR => {
+            let name = loot_enum_name(value, component, "base_color must be a dye name")?;
+            let color = megu_core::dye_and_items::DyeColor::ALL
+                .iter()
+                .find(|color| color.name() == name)
+                .ok_or_else(|| loot_malformed(component, "unknown base_color dye"))?;
+            varint(i64::from(color.id()))
+        }
+        COMP_MAP_COLOR => {
+            let rgb = loot_int_in(
+                value,
+                component,
+                i64::from(i32::MIN),
+                i64::from(i32::MAX),
+                "map_color must be a colour integer",
+            )?;
+            (rgb as i32 as u32).to_be_bytes().to_vec()
+        }
+        COMP_DYED_COLOR => loot_dyed_color_payload(value, component)?,
+        COMP_NOTE_BLOCK_SOUND => {
+            let J::Str(id) = value else {
+                return Err(loot_malformed(
+                    component,
+                    "note_block_sound must be an id string",
+                ));
+            };
+            if id.is_empty() {
+                return Err(loot_malformed(
+                    component,
+                    "note_block_sound must be an id string",
+                ));
+            }
+            let mut payload = Vec::new();
+            comp_write_string(&mut payload, id);
+            payload
+        }
+        // `minecraft:lock` is a text `Component`, i.e. the same anonymous-NBT
+        // form `custom_name` uses: `decode_lock_predicate` reads the TAG_String
+        // name and the compound predicate out of exactly this payload.
+        COMP_LOCK => loot_text_nbt(value)?,
+        COMP_CHARGED_PROJECTILES | COMP_BUNDLE_CONTENTS => {
+            loot_stack_list_payload(value, component)?
+        }
+        COMP_POT_DECORATIONS => loot_pot_decorations_payload(value, component)?,
+        COMP_SUSPICIOUS_STEW_EFFECTS => {
+            let Some(entries) = value.as_arr() else {
+                return Err(loot_malformed(
+                    component,
+                    "suspicious_stew_effects must be a list",
+                ));
+            };
+            let mut effects = Vec::with_capacity(entries.len());
+            for entry in entries {
+                let id = crate::chest_loot::jstr(entry, "id")
+                    .ok_or_else(|| loot_malformed(component, "stew effect without an id"))?;
+                let duration = match entry.get("duration") {
+                    Some(given) => loot_int(given).filter(|d| (0..=i64::from(i32::MAX)).contains(d)),
+                    // `SuspiciousStewEffect`'s `duration` defaults to 160 ticks.
+                    None => Some(160),
+                }
+                .ok_or_else(|| {
+                    loot_malformed(component, "stew effect duration must be a tick count")
+                })?;
+                effects.push((id, duration as i32));
+            }
+            loot_stew_effects_payload(&effects, component)?
+        }
+        COMP_ATTRIBUTE_MODIFIERS => loot_attribute_modifiers_payload(value, component)?,
+        COMP_CONTAINER_LOOT => loot_container_loot_payload(value, component)?,
+        COMP_JUKEBOX_PLAYABLE => loot_jukebox_playable_payload(value, component)?,
+        COMP_FIREWORK_EXPLOSION => loot_firework_explosion_payload(value, component)?,
+        COMP_FIREWORKS => {
+            // `Fireworks` record: the flight byte, then one entry per explosion.
+            let flight = match value.get("flight_duration") {
+                Some(given) => loot_int(given).filter(|n| (0..=255).contains(n)),
+                None => Some(1),
+            }
+            .ok_or_else(|| loot_malformed(component, "flight_duration must be a byte"))?;
+            let Some(explosions) = value.get("explosions").and_then(|v| v.as_arr()) else {
+                return Err(loot_malformed(component, "fireworks needs an explosion list"));
+            };
+            if explosions.len() > 256 {
+                return Err(loot_malformed(component, "fireworks holds at most 256 explosions"));
+            }
+            let mut payload = Vec::new();
+            write_varint(&mut payload, flight);
+            write_varint(&mut payload, explosions.len() as i64);
+            for explosion in explosions {
+                payload.extend_from_slice(&loot_firework_explosion_payload(explosion, component)?);
+            }
+            payload
         }
         COMP_CUSTOM_NAME | COMP_ITEM_NAME => loot_text_nbt(value)?,
         COMP_LORE => {
@@ -6081,8 +6635,10 @@ fn loot_encode_component(
 
 /// The one production conversion from an evaluated
 /// [`crate::chest_loot::LootItem`] to a live `Stack`. Every component the
-/// evaluator carries is either encoded into the real component wire or
-/// rejected, so a caller never publishes a stack that silently lost loot data.
+/// evaluator carries is either encoded into the real component wire or dropped
+/// on its own (counted through [`dropped_loot_component_count`]), so a caller
+/// never publishes a stack that silently lost loot data and never loses a whole
+/// stack to one unmodelled component.
 /// `extra_components` carries runtime-resolved payloads (the exploration-map
 /// id/decorations) that the pure evaluator cannot know.
 pub(crate) fn loot_item_to_stack(
@@ -6110,15 +6666,7 @@ pub(crate) fn loot_item_to_stack(
                 loot_malformed(component, "component value is not valid JSON")
             })?
         };
-        match loot_encode_component(component, &value) {
-            Ok((ty, payload)) => comp_set(&mut comps, ty, payload),
-            // A trim whose material/pattern cannot be named from the mounted
-            // trim registry loses only the trim component: the armour piece is
-            // real loot and must not vanish from the roll. Counted and logged
-            // so the data-less state is never mistaken for vanilla.
-            Err(err) if loot_component_is_trim(component) => note_dropped_trim_component(&item.item, &err),
-            Err(err) => return Err(err),
-        }
+        loot_encode_component_or_drop(&mut comps, &item.item, component, &value)?;
     }
 
     if item.damage != 0 && comp_get(&comps, COMP_DAMAGE).is_none() {
@@ -6126,18 +6674,11 @@ pub(crate) fn loot_item_to_stack(
     }
 
     if !item.stew_effects.is_empty() && comp_get(&comps, COMP_SUSPICIOUS_STEW_EFFECTS).is_none() {
-        let mut payload = Vec::new();
-        write_varint(&mut payload, item.stew_effects.len() as i64);
-        for (effect, duration) in &item.stew_effects {
-            let id = name_to_effect(effect).ok_or_else(|| {
-                LootMaterializeError::UnsupportedComponent(format!(
-                    "minecraft:suspicious_stew_effects={effect}"
-                ))
-            })?;
-            write_varint(&mut payload, effect_wire_id(id));
-            write_varint(&mut payload, i64::from(*duration));
+        let component = "minecraft:suspicious_stew_effects";
+        match loot_stew_effects_payload(&item.stew_effects, component) {
+            Ok(payload) => comp_set(&mut comps, COMP_SUSPICIOUS_STEW_EFFECTS, payload),
+            Err(err) => drop_loot_component(&item.item, component, &err)?,
         }
-        comp_set(&mut comps, COMP_SUSPICIOUS_STEW_EFFECTS, payload);
     }
 
     if let Some(potion) = &item.potion {
@@ -6152,11 +6693,11 @@ pub(crate) fn loot_item_to_stack(
                 comp_set_varint(&mut comps, COMP_OMINOUS_BOTTLE_AMPLIFIER, amplifier);
             }
         } else if comp_get(&comps, COMP_POTION_CONTENTS).is_none() {
-            let payload = loot_potion_payload(
-                &crate::chest_loot::J::Str(potion.clone()),
-                "minecraft:potion_contents",
-            )?;
-            comp_set(&mut comps, COMP_POTION_CONTENTS, payload);
+            let component = "minecraft:potion_contents";
+            match loot_potion_payload(&crate::chest_loot::J::Str(potion.clone()), component) {
+                Ok(payload) => comp_set(&mut comps, COMP_POTION_CONTENTS, payload),
+                Err(err) => drop_loot_component(&item.item, component, &err)?,
+            }
         }
     }
 
@@ -6167,21 +6708,28 @@ pub(crate) fn loot_item_to_stack(
         } else {
             COMP_ENCHANTMENTS
         };
-        let id = enchant_id(name).ok_or_else(|| {
-            LootMaterializeError::UnsupportedComponent(format!("enchantment={name}"))
-        })?;
-        let (mut pairs, show) = comp_get(&comps, ty)
-            .map(|data| {
-                loot_enchantment_pairs(data).ok_or_else(|| {
-                    loot_malformed("minecraft:enchantments", "existing enchantment component is malformed")
-                })
-            })
-            .transpose()?
-            .unwrap_or_else(|| (Vec::new(), true));
-        if !pairs.iter().any(|(existing, _)| *existing == id) {
-            pairs.push((id, i64::from(*level)));
+        let component = comp_wire_name(ty).unwrap_or("minecraft:enchantments");
+        match enchant_id(name) {
+            Some(id) => {
+                let (mut pairs, show) = comp_get(&comps, ty)
+                    .map(|data| {
+                        loot_enchantment_pairs(data).ok_or_else(|| {
+                            loot_malformed("minecraft:enchantments", "existing enchantment component is malformed")
+                        })
+                    })
+                    .transpose()?
+                    .unwrap_or_else(|| (Vec::new(), true));
+                if !pairs.iter().any(|(existing, _)| *existing == id) {
+                    pairs.push((id, i64::from(*level)));
+                }
+                comp_set(&mut comps, ty, enchantments_data(&pairs, show));
+            }
+            None => drop_loot_component(
+                &item.item,
+                component,
+                &LootMaterializeError::UnsupportedComponent(format!("enchantment={name}")),
+            )?,
         }
-        comp_set(&mut comps, ty, enchantments_data(&pairs, show));
     }
 
     if item.exploration_map.is_some() && comp_get(&comps, COMP_MAP_ID).is_none() {
@@ -6467,6 +7015,7 @@ mod loot_materializer_tests {
 
         let _guard = crate::world_guard();
 
+        let dropped_before = dropped_loot_component_count();
         let mut checked_stew = false;
         for table in [
             "minecraft:chests/shipwreck_supply",
@@ -6510,6 +7059,11 @@ mod loot_materializer_tests {
             checked_stew || !crate::chest_loot::loot_table_available("minecraft:chests/shipwreck_supply"),
             "a mounted shipwreck table must produce a suspicious stew across 64 seeds"
         );
+        assert_eq!(
+            dropped_loot_component_count(),
+            dropped_before,
+            "mounted vanilla loot tables must not lose a component to the drop path"
+        );
         if !crate::chest_loot::loot_table_available("minecraft:equipment/trial_chamber") {
             return;
         }
@@ -6547,16 +7101,13 @@ mod loot_materializer_tests {
     }
 
     #[test]
-    fn materializer_rejects_unsupported_and_malformed_components() {
+    fn materializer_rejects_malformed_components() {
         // Touches process-global server state; serialized on the world guard.
 
         let _guard = crate::world_guard();
 
-        let unsupported = component(loot("minecraft:stick", 1), "minecraft:bees", "[]");
-        assert_eq!(
-            loot_item_to_stack(&unsupported, None),
-            Err(LootMaterializeError::UnsupportedComponent("minecraft:bees".to_string()))
-        );
+        // A payload outside its own component domain is invalid datapack data,
+        // not a shape this encoder merely lacks, so it stays fatal.
         let malformed = component(loot("minecraft:stick", 1), "minecraft:custom_name", "not json");
         assert!(matches!(
             loot_item_to_stack(&malformed, None),
@@ -6567,6 +7118,307 @@ mod loot_materializer_tests {
             loot_item_to_stack(&bad_cap, None),
             Err(LootMaterializeError::MalformedComponent { .. })
         ));
+    }
+
+    /// One component whose payload this encoder cannot produce must cost that
+    /// component only: the item, its count and every other component still reach
+    /// the roll, and the drop is counted instead of swallowed.
+    #[test]
+    fn materializer_keeps_the_stack_when_one_component_cannot_encode() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
+        let item = component(
+            component(
+                component(
+                    loot("minecraft:diamond_sword", 1),
+                    "minecraft:custom_name",
+                    r#"{"text":"Dropped Patch"}"#,
+                ),
+                "minecraft:bees",
+                "[]",
+            ),
+            "minecraft:repair_cost",
+            "3",
+        );
+        let before = dropped_loot_component_count();
+        let (id, count, comps) = loot_item_to_stack(&item, None)
+            .expect("an unencodable component must not erase the looted stack");
+        assert_eq!(id, name_to_item("diamond_sword").unwrap());
+        assert_eq!(count, 1);
+        assert_eq!(
+            dropped_loot_component_count(),
+            before + 1,
+            "the dropped component is counted, not silent"
+        );
+        assert!(comp_get(&comps, COMP_BEES).is_none());
+        assert_eq!(
+            comp_text_string(comp_get(&comps, COMP_CUSTOM_NAME).unwrap()).as_deref(),
+            Some("Dropped Patch")
+        );
+        assert_eq!(comp_varint(&comps, COMP_REPAIR_COST), Some(3));
+
+        // The logged production wrapper keeps the same stack instead of None.
+        let logged = loot_item_to_stack_logged(&item, None)
+            .expect("the production wrapper must not drop the stack either");
+        assert_eq!(logged.0, id);
+        assert_eq!(logged.1, count);
+    }
+
+    #[test]
+    fn materializer_encodes_unit_flag_and_enum_components() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
+        let mut item = loot("minecraft:stick", 1);
+        for (id, value) in [
+            ("minecraft:hide_tooltip", "{}"),
+            ("minecraft:hide_additional_tooltip", "{}"),
+            ("minecraft:creative_slot_lock", "{}"),
+            ("minecraft:fire_resistant", "{}"),
+            ("minecraft:enchantment_glint_override", "false"),
+            ("minecraft:repair_cost", "5"),
+            ("minecraft:custom_model_data", "9"),
+            ("minecraft:rarity", "\"epic\""),
+            ("minecraft:map_post_processing", "\"scale\""),
+            ("minecraft:base_color", "\"red\""),
+            ("minecraft:note_block_sound", "\"minecraft:block.note_block.pling\""),
+            ("minecraft:map_color", "16711680"),
+            (
+                "minecraft:dyed_color",
+                r#"{"rgb":16711680,"show_in_tooltip":false}"#,
+            ),
+        ] {
+            item = component(item, id, value);
+        }
+        let (_, _, comps) = loot_item_to_stack(&item, None).expect("every arm here encodes");
+
+        // `Unit` components carry presence only: an empty payload.
+        for ty in [
+            COMP_HIDE_ADDITIONAL_TOOLTIP,
+            COMP_HIDE_TOOLTIP,
+            COMP_CREATIVE_SLOT_LOCK,
+            COMP_FIRE_RESISTANT,
+        ] {
+            assert_eq!(comp_get(&comps, ty), Some(&[][..]), "unit component {ty}");
+            assert!(matches!(
+                apply_item_component_behavior(ty, comp_get(&comps, ty).unwrap()),
+                Some(ComponentEffect::Marker)
+            ));
+        }
+        assert_eq!(comp_get(&comps, COMP_ENCHANTMENT_GLINT_OVERRIDE), Some(&[0u8][..]));
+        assert!(matches!(
+            apply_item_component_behavior(COMP_ENCHANTMENT_GLINT_OVERRIDE, &[0]),
+            Some(ComponentEffect::Glint(false))
+        ));
+        assert_eq!(comp_varint(&comps, COMP_REPAIR_COST), Some(5));
+        assert!(matches!(
+            apply_item_component_behavior(COMP_REPAIR_COST, &[5]),
+            Some(ComponentEffect::RepairCost(5))
+        ));
+        assert_eq!(comp_varint(&comps, COMP_CUSTOM_MODEL_DATA), Some(9));
+        assert!(matches!(
+            apply_item_component_behavior(COMP_CUSTOM_MODEL_DATA, &[9]),
+            Some(ComponentEffect::ModelData(9))
+        ));
+        assert_eq!(comp_varint(&comps, COMP_RARITY), Some(3));
+        assert!(matches!(
+            apply_item_component_behavior(COMP_RARITY, &[3]),
+            Some(ComponentEffect::Rarity(3))
+        ));
+        assert_eq!(comp_varint(&comps, COMP_MAP_POST_PROCESSING), Some(WM_MAP_POST_SCALE));
+        assert!(matches!(
+            apply_item_component_behavior(COMP_MAP_POST_PROCESSING, &[1]),
+            Some(ComponentEffect::MapPostProcessing(1))
+        ));
+        assert_eq!(
+            comp_varint(&comps, COMP_BASE_COLOR),
+            Some(i64::from(megu_core::dye_and_items::DyeColor::Red.id()))
+        );
+        // `map_color`/`dyed_color` are the packed u32 colour, not a VarInt.
+        assert_eq!(
+            comp_get(&comps, COMP_MAP_COLOR),
+            Some(&16711680u32.to_be_bytes()[..])
+        );
+        assert_eq!(
+            comp_get(&comps, COMP_DYED_COLOR),
+            Some(&[0x00, 0xFF, 0x00, 0x00, 0][..]),
+            "colour bytes then show_in_tooltip=false"
+        );
+        let mut sound = Vec::new();
+        comp_write_string(&mut sound, "minecraft:block.note_block.pling");
+        assert_eq!(comp_get(&comps, COMP_NOTE_BLOCK_SOUND), Some(&sound[..]));
+        assert!(matches!(
+            apply_item_component_behavior(COMP_NOTE_BLOCK_SOUND, &sound),
+            Some(ComponentEffect::Sound(name)) if name == "minecraft:block.note_block.pling"
+        ));
+    }
+
+    #[test]
+    fn materializer_encodes_nested_and_record_components() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
+        let mut item = loot("minecraft:crossbow", 1);
+        for (id, value) in [
+            (
+                "minecraft:charged_projectiles",
+                r#"[{"id":"minecraft:arrow","count":5}]"#,
+            ),
+            (
+                "minecraft:bundle_contents",
+                r#"[{"id":"minecraft:diamond","count":2}]"#,
+            ),
+            (
+                "minecraft:pot_decorations",
+                r#"["minecraft:angler_pottery_sherd","minecraft:air"]"#,
+            ),
+            (
+                "minecraft:suspicious_stew_effects",
+                r#"[{"id":"minecraft:night_vision","duration":9}]"#,
+            ),
+            ("minecraft:lock", "\"key\""),
+            (
+                "minecraft:container_loot",
+                r#"{"loot_table":"minecraft:chests/simple_dungeon","seed":42}"#,
+            ),
+            (
+                "minecraft:attribute_modifiers",
+                r#"{"modifiers":[{"type":"minecraft:generic.attack_damage","id":"megu:loot","amount":2.5,"operation":"add_multiplied_base","slot":"mainhand"}],"show_in_tooltip":false}"#,
+            ),
+            (
+                "minecraft:jukebox_playable",
+                r#"{"song":"minecraft:cat","show_in_tooltip":false}"#,
+            ),
+            (
+                "minecraft:fireworks",
+                r#"{"flight_duration":2,"explosions":[{"shape":"star","colors":[11743532],"fade_colors":[11743532],"has_trail":true,"has_twinkle":false}]}"#,
+            ),
+            (
+                "minecraft:firework_explosion",
+                r#"{"shape":"creeper","colors":[],"fade_colors":[],"has_trail":false,"has_twinkle":true}"#,
+            ),
+        ] {
+            item = component(item, id, value);
+        }
+        let (_, _, comps) = loot_item_to_stack(&item, None).expect("every arm here encodes");
+
+        let charged = comp_get(&comps, COMP_CHARGED_PROJECTILES).unwrap();
+        let stacks = decode_stack_list(charged, 3).expect("charged_projectiles is a stack list");
+        assert_eq!(stacks.len(), 1);
+        assert_eq!(
+            (stacks[0].0, stacks[0].1),
+            (name_to_item("arrow").unwrap(), 5)
+        );
+        assert!(matches!(
+            apply_item_component_behavior(COMP_CHARGED_PROJECTILES, charged),
+            Some(ComponentEffect::StackList(_))
+        ));
+        let bundle = decode_stack_list(comp_get(&comps, COMP_BUNDLE_CONTENTS).unwrap(), 256)
+            .expect("bundle_contents is a stack list");
+        assert_eq!(
+            (bundle[0].0, bundle[0].1),
+            (name_to_item("diamond").unwrap(), 2)
+        );
+        assert!(matches!(
+            apply_item_component_behavior(
+                COMP_POT_DECORATIONS,
+                comp_get(&comps, COMP_POT_DECORATIONS).unwrap()
+            ),
+            Some(ComponentEffect::Sherds(sherds))
+                if sherds == vec![name_to_item("angler_pottery_sherd").unwrap(), 0]
+        ));
+        let effects = comp_get(&comps, COMP_SUSPICIOUS_STEW_EFFECTS)
+            .and_then(decode_suspicious_stew_effects)
+            .expect("suspicious_stew_effects round-trips");
+        assert_eq!(
+            effects,
+            vec![(
+                i64::from(effect_wire_id(name_to_effect("minecraft:night_vision").unwrap())),
+                9
+            )]
+        );
+        // `lock` is a text component: the TAG_String form `custom_name` uses.
+        assert_eq!(comp_get(&comps, COMP_LOCK), Some(&nbt_string("key")[..]));
+        assert!(matches!(
+            apply_item_component_behavior(COMP_LOCK, comp_get(&comps, COMP_LOCK).unwrap()),
+            Some(ComponentEffect::Lock(LockPredicate::CustomName(name))) if name == "key"
+        ));
+        assert!(matches!(
+            apply_item_component_behavior(
+                COMP_CONTAINER_LOOT,
+                comp_get(&comps, COMP_CONTAINER_LOOT).unwrap()
+            ),
+            Some(ComponentEffect::LootEntry((table, seed)))
+                if table == "minecraft:chests/simple_dungeon" && seed == 42
+        ));
+        let modifiers = stack_attr_modifiers(&comps).expect("attribute_modifiers round-trips");
+        assert_eq!(
+            modifiers,
+            AttributeModifiersComponent {
+                modifiers: vec![ItemAttributeModifier {
+                    attribute_id: attr_key_id("minecraft:generic.attack_damage").unwrap() as i32,
+                    modifier_id: "megu:loot".to_string(),
+                    amount: 2.5,
+                    operation: ItemAttrOp::AddMultipliedBase,
+                    slot: ItemAttrSlotGroup::MainHand,
+                }],
+                show_in_tooltip: false,
+            }
+        );
+        assert!(matches!(
+            apply_item_component_behavior(
+                COMP_ATTRIBUTE_MODIFIERS,
+                comp_get(&comps, COMP_ATTRIBUTE_MODIFIERS).unwrap()
+            ),
+            Some(ComponentEffect::Marker)
+        ));
+        let mut jukebox = vec![0u8];
+        comp_write_string(&mut jukebox, "minecraft:cat");
+        jukebox.push(0);
+        assert_eq!(comp_get(&comps, COMP_JUKEBOX_PLAYABLE), Some(&jukebox[..]));
+        assert!(matches!(
+            apply_item_component_behavior(
+                COMP_JUKEBOX_PLAYABLE,
+                comp_get(&comps, COMP_JUKEBOX_PLAYABLE).unwrap()
+            ),
+            Some(ComponentEffect::Marker)
+        ));
+        let star = comp_get(&comps, COMP_FIREWORK_EXPLOSION)
+            .and_then(decode_firework_explosion)
+            .expect("firework_explosion round-trips");
+        assert_eq!(
+            star,
+            FireworkExplosion {
+                shape: 3,
+                colors: Vec::new(),
+                fade: Vec::new(),
+                has_trail: false,
+                has_twinkle: true,
+            }
+        );
+        let rockets = comp_get(&comps, COMP_FIREWORKS).unwrap();
+        assert_eq!(decode_fireworks(rockets), Some((2, 1)));
+        assert!(matches!(
+            apply_item_component_behavior(COMP_FIREWORKS, rockets),
+            Some(ComponentEffect::Fireworks(2, 1))
+        ));
+        // Flight duration and the explosion count are the two leading single-byte
+        // VarInts, so the one explosion starts at index 2.
+        let burst = decode_firework_explosion(&rockets[2..]).expect("the nested explosion");
+        assert_eq!(
+            burst,
+            FireworkExplosion {
+                shape: 2,
+                colors: vec![11743532],
+                fade: vec![11743532],
+                has_trail: true,
+                has_twinkle: false,
+            }
+        );
     }
 }
 
