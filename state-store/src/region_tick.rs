@@ -545,7 +545,7 @@ mod tests {
         let dim = DimensionState::new("minecraft:overworld");
         let order = Mutex::new(Vec::new());
         tick_dimension_regions_parallel(&dim, &chunks, 1, |_dim, region, slice| {
-            order.lock().unwrap().push((region, slice.len()));
+            order.lock().unwrap_or_else(|e| e.into_inner()).push((region, slice.len()));
         });
         let order = order.into_inner().unwrap();
 

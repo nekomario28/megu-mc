@@ -304,7 +304,7 @@ fn spawn_mock_relay(status: u16, body: String, expected: usize) -> MockRelay {
             let Some(request_body) = read_request_body(&mut stream) else {
                 break;
             };
-            sink.lock().unwrap().push(request_body);
+            sink.lock().unwrap_or_else(|e| e.into_inner()).push(request_body);
             let reason = match status {
                 200 => "OK",
                 400 => "Bad Request",
@@ -376,7 +376,7 @@ fn flush_sends_pending_report_over_loopback_when_confirmed() {
     );
 
     // The relay received exactly one well-formed megu-report/1 payload.
-    let bodies = relay.bodies.lock().unwrap();
+    let bodies = relay.bodies.lock().unwrap_or_else(|e| e.into_inner());
     assert_eq!(bodies.len(), 1, "expected one report on the wire");
     assert!(bodies[0].contains("\"schema\":\"megu-report/1\""));
     assert!(bodies[0].contains("\"kind\":\"crash\""));
@@ -425,7 +425,7 @@ fn flush_under_ask_without_confirm_sends_nothing() {
     // Ask mode without --confirm-send: summary printed, nothing sent,
     // payload still queued.
     assert_eq!(
-        relay.bodies.lock().unwrap().len(),
+        relay.bodies.lock().unwrap_or_else(|e| e.into_inner()).len(),
         0,
         "Ask mode transmitted without consent"
     );
@@ -473,7 +473,7 @@ fn flush_json_summary_and_policy_off() {
     assert!(stdout.contains("\"status\":\"blocked\""), "stdout: {stdout}");
     assert!(stdout.contains("\"sent\":0"), "stdout: {stdout}");
     assert!(pending_path.exists(), "Off mode must keep the payload");
-    assert_eq!(relay.bodies.lock().unwrap().len(), 0);
+    assert_eq!(relay.bodies.lock().unwrap_or_else(|e| e.into_inner()).len(), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

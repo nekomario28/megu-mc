@@ -4626,7 +4626,6 @@ fn set_block_entity_loot(out: &mut PlacementOut, pos: Pos, table: &str, seed: i6
 // the `worldgen` layer this module may not name; drop-in datapacks are the
 // input here.
 
-#[allow(dead_code)]
 pub(crate) mod generic_structures {
     use super::*;
     use crate::json::{jparse, J};
@@ -10034,13 +10033,11 @@ mod support_shape_matrix_tests {
         #[test]
         fn generic_packs_later_pack_wins() {
             let Some(reg) = breg() else { return };
+            static TEMPDIR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let root = std::env::temp_dir().join(format!(
                 "genjig-packs-{}-{}",
                 std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0)
+                TEMPDIR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             ));
             let pack_a = root.join("aaa_first");
             let pack_b = root.join("zzz_second");

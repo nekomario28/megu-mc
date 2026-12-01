@@ -115,7 +115,6 @@ fn encode_lod_v1(cx: i32, cz: i32, resolution: u8, cells: &[LodCellV1]) -> Optio
 /// Decode a `LOD1` frame with the same rejections as the client codec:
 /// truncated, trailing bytes, wrong magic/version, bad resolution or a cell
 /// count that does not match `resolution * resolution`.
-#[allow(dead_code)]
 fn decode_lod_v1_frame(frame: &[u8]) -> Option<LodFrameV1> {
     if frame.len() < LOD_V1_HEADER || !frame.starts_with(LOD_V1_MAGIC) {
         return None;

@@ -9192,7 +9192,6 @@ fn chat_ack_offsets() -> &'static Mutex<HashMap<i32, i64>> {
 /// The most recent `ServerboundChatSessionUpdatePacket` a connection sent:
 /// session id, expiry and the public-key material sizes. The packet is
 /// recorded, not trusted — the P7a signed-chat verification lane consumes it.
-#[allow(dead_code)]
 struct ChatSessionMeta {
     session: [u8; 16],
     expires_at: i64,
@@ -9255,7 +9254,6 @@ fn reconfigure_acked() -> &'static Mutex<HashSet<i32>> {
 
 /// Jigsaw-block edit metadata an OP+creative client committed, keyed by the
 /// edited block position like the command-block lane's records.
-#[allow(dead_code)]
 struct JigsawBlockUpdate {
     name: String,
     target: String,
@@ -9273,7 +9271,6 @@ fn jigsaw_block_updates() -> &'static Mutex<HashMap<DimBlockPos, JigsawBlockUpda
 }
 
 /// Structure-block edit metadata an OP+creative client committed.
-#[allow(dead_code)]
 struct StructureBlockUpdate {
     action: i64,
     mode: i64,

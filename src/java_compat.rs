@@ -1603,7 +1603,6 @@ fn dual_loader_rank(loader: Loader) -> u8 {
 /// Rust commit path with all-or-nothing rollback.
 #[cfg(test)]
 #[derive(Debug)]
-#[allow(dead_code)] // variant fields mirror the JNI event payload; dispatch reads the subset it needs.
 pub(crate) enum DualLoaderEvent {
     BlockBreak {
         dim: u8,

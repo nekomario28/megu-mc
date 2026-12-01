@@ -3057,7 +3057,6 @@ fn live_block_audit_len() -> usize {
 /// What one `/megu rollback` pass did, persisted so operators can audit the
 /// audit tool itself.
 #[derive(Clone, Debug)]
-#[allow(dead_code)] // fields are written by /megu rollback and only inspected by audit tests.
 struct LiveRollbackSummary {
     tick: u64,
     op: String,
@@ -5016,7 +5015,6 @@ fn valid_remote_host(host: &str) -> bool {
 
 /// Generator preset for a managed extra world.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // Nether/End arms are matched by commands_core but never constructed yet.
 enum WorldGenerator {
     Overworld,
     Flat,
@@ -5037,7 +5035,6 @@ enum WorldGameMode {
 /// One `[[worlds]]` row. Worlds are plain dimensions on disk — the save
 /// layout is the standard Vanilla/NeoForge
 /// `dimensions/megu/<id>/region` tree, no custom format.
-#[allow(dead_code)] // seed/pvp/default_gamemode are persisted for the datapack writer; only tests read them today.
 struct ManagedWorld {
     id: String,
     generator: WorldGenerator,

@@ -3215,11 +3215,12 @@ pub(crate) fn spawn_scatter_offsets(
 fn throwaway_random_u64() -> u64 {
     use std::hash::{BuildHasher, Hasher};
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    // `RandomState` keys itself per process from the OS entropy source, so the
+    // pair (process key, counter) is already unique per process and per call;
+    // vanilla's time-mixing adds nothing the OS key does not cover and the
+    // wall clock cannot be saved, replayed or compared.
     let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
     hasher.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
-    if let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-        hasher.write_u128(now.as_nanos());
-    }
     hasher.finish()
 }
 

@@ -199,7 +199,7 @@ fn handle_mock_connection(mut stream: TcpStream, mode: MockMode, bodies: Arc<Mut
         data.extend_from_slice(&buf[..n]);
     }
     let body = String::from_utf8_lossy(&data[header_end..header_end + content_length]).into_owned();
-    bodies.lock().unwrap().push(body.clone());
+    bodies.lock().unwrap_or_else(|e| e.into_inner()).push(body.clone());
 
     let parsed = parse_json(&body).unwrap();
     let user = parsed
@@ -405,7 +405,7 @@ fn end_to_end_translation_writes_standard_resource_pack_and_manifest() {
     assert!(manifest.contains("standard-2b"));
     assert!(manifest.contains("ja_jp"));
     assert_eq!(mock.count(), 1);
-    let bodies = mock.bodies.lock().unwrap();
+    let bodies = mock.bodies.lock().unwrap_or_else(|e| e.into_inner());
     assert_eq!(bodies.len(), 1);
     assert!(bodies[0].contains("[plamo-translate]"));
     assert!(bodies[0].contains("target_lang=ja"));

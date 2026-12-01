@@ -3689,7 +3689,6 @@ fn dispense_kind_overrides() -> &'static Mutex<HashMap<String, DispenseKind>> {
 /// takes effect immediately.
 // The mod-registration lane calls this once profiles declare dispense
 // behaviors; until then it is the registry's public surface.
-#[allow(dead_code)]
 pub(crate) fn register_dispense_behavior(item: &str, kind: DispenseKind) {
     let mut overrides = dispense_kind_overrides()
         .lock()

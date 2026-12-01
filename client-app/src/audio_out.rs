@@ -4329,7 +4329,7 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let seen_rx = seen.clone();
         let mut pipe = DecodePipeline::spawn_with(move |job| {
-            seen_rx.lock().unwrap().push(job.order);
+            seen_rx.lock().unwrap_or_else(|e| e.into_inner()).push(job.order);
             decoded_outcome()
         })
         .unwrap();
@@ -4346,7 +4346,7 @@ mod tests {
         }
         pipe.shutdown();
         assert_eq!(got, vec![0, 1, 2, 3, 4], "results must stay in order");
-        assert_eq!(*seen.lock().unwrap(), vec![0, 1, 2, 3, 4]);
+        assert_eq!(*seen.lock().unwrap_or_else(|e| e.into_inner()), vec![0, 1, 2, 3, 4]);
     }
 
     #[test]
@@ -4742,7 +4742,7 @@ mod tests {
 
     impl AudioSink for CaptureSink {
         fn push(&mut self, pcm: &[i16]) -> Result<(), String> {
-            self.blocks.lock().unwrap().extend_from_slice(pcm);
+            self.blocks.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(pcm);
             Ok(())
         }
         fn label(&self) -> &'static str {
@@ -4869,7 +4869,7 @@ mod tests {
         for _ in 0..12 {
             core.step_one_block(&ring, &telemetry);
         }
-        let pcm_i16 = captured.lock().unwrap().clone();
+        let pcm_i16 = captured.lock().unwrap_or_else(|e| e.into_inner()).clone();
         assert!(pcm_i16.len() > 2048, "capture too short: {}", pcm_i16.len());
         let l = rms_channel(&pcm_i16, 0);
         let r = rms_channel(&pcm_i16, 1);
@@ -4893,18 +4893,18 @@ mod tests {
 
         // Distance law: a second voice at 15.9 m (fade ≈ 0.006) is ~silent
         // while a 1 m voice is full level — measure via fresh captures.
-        captured.lock().unwrap().clear();
+        captured.lock().unwrap_or_else(|e| e.into_inner()).clear();
         assert!(ring.try_push(play_cmd(2, &mono_tone(4096), [0.0, 64.0, 15.9], 3)));
         for _ in 0..4 {
             core.step_one_block(&ring, &telemetry);
         }
-        let far = rms_channel(&captured.lock().unwrap(), 0);
-        captured.lock().unwrap().clear();
+        let far = rms_channel(&captured.lock().unwrap_or_else(|e| e.into_inner()), 0);
+        captured.lock().unwrap_or_else(|e| e.into_inner()).clear();
         assert!(ring.try_push(play_cmd(3, &mono_tone(4096), [0.0, 64.0, 1.0], 3)));
         for _ in 0..4 {
             core.step_one_block(&ring, &telemetry);
         }
-        let near = rms_channel(&captured.lock().unwrap(), 0);
+        let near = rms_channel(&captured.lock().unwrap_or_else(|e| e.into_inner()), 0);
         assert!(
             far < near * 0.2,
             "vanilla linear fade wrong: near={near} far={far}"

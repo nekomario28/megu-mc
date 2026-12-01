@@ -594,7 +594,7 @@ fn atomic_store_writes_work_for_absolute_and_bare_relative_directories() {
 
     // Bare relative store path (no parent component). The process-wide cwd is
     // held only inside this test and restored before the guard is dropped.
-    let _cwd_guard = CWD_LOCK.lock().unwrap();
+    let _cwd_guard = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let original_cwd = std::env::current_dir().unwrap();
     std::env::set_current_dir(&dir.0).unwrap();
     {

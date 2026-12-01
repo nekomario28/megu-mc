@@ -795,7 +795,6 @@ fn server_config_reread() -> Result<(ServerConfigDoc, Vec<String>), String> {
 /// `[lifecycle]` — the sleep/shutdown policy for an empty server. `None` when
 /// the table is absent; the loop that owns `ServerLifecycleController` reads
 /// this once at startup.
-#[allow(dead_code)] // consumed by the supervisor loop owned by the main.rs lane
 pub(crate) struct LifecycleBootConfig {
     /// Seconds with zero players before the world saves and the server
     /// hibernates (`sleeping_motd` + `RejectLogin` wake).
@@ -807,7 +806,6 @@ pub(crate) struct LifecycleBootConfig {
 
 /// `[remote_control]` — the loopback admin page's bind and tokens. `None`
 /// when `enabled` is absent or not true.
-#[allow(dead_code)] // consumed by the remote-control listener owned by the main.rs lane
 pub(crate) struct RemoteControlBootConfig {
     pub bind_addr: String,
     pub admin_token: String,
@@ -815,7 +813,6 @@ pub(crate) struct RemoteControlBootConfig {
 }
 
 /// What the operator tables resolved to at boot.
-#[allow(dead_code)] // fields are read by the lanes that own the supervisor and the admin listener
 pub(crate) struct OperatorTablesConfig {
     pub lifecycle: Option<LifecycleBootConfig>,
     pub remote_control: Option<RemoteControlBootConfig>,
@@ -825,7 +822,6 @@ static OPERATOR_TABLES: OnceLock<OperatorTablesConfig> = OnceLock::new();
 
 /// The boot-resolved `[lifecycle]`/`[remote_control]` pair — empty before
 /// `server_config_boot` runs or when neither table is present.
-#[allow(dead_code)]
 pub(crate) fn operator_tables() -> &'static OperatorTablesConfig {
     OPERATOR_TABLES.get_or_init(|| OperatorTablesConfig {
         lifecycle: None,

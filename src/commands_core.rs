@@ -5550,7 +5550,6 @@ fn exclude_native_neoforge_literals(literals: &mut Vec<String>) {
 /// executor's identity and position — the same context `CmdCtx` hands the vanilla
 /// handlers. Field reads happen inside the registered `dyn Fn` handlers, which
 /// dead-code analysis cannot see.
-#[allow(dead_code)]
 #[derive(Clone)]
 pub(crate) struct ModCommandCall {
     /// The root literal as invoked.

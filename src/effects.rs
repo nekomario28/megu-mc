@@ -276,7 +276,6 @@ pub(super) fn dynamic_effect_internal_id(name: &str) -> Option<i32> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 // Mirrors the five vanilla attribute axes; production reads AttackSpeed,
 // the rest are exercised by the effect fixture suite.
-#[allow(dead_code)]
 pub(super) enum EffectAttribute {
     MovementSpeed,
     AttackSpeed,

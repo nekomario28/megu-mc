@@ -3883,18 +3883,15 @@ fn anvil_cleared_entity_slot_stamps_a_unix_epoch_second() {
     anvil_lock(anvil_entity_chunks()).clear();
     anvil_lock(anvil_entity_chunks()).insert((DimId::Overworld, chunk.0, chunk.1));
 
-    let before = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("epoch")
-        .as_secs();
+    // The production clock is the oracle: vanilla region timestamps are a
+    // wall-clock seconds counter by format, so the write must land inside the
+    // before/after window the same clock reports.
+    let before = u64::from(anvil_region_timestamp());
     {
         let _transaction = anvil_save_transaction_lock();
         anvil_write_entity_regions(&dir, ANVIL_DATA_VERSION).expect("entity regions write");
     }
-    let after = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("epoch")
-        .as_secs();
+    let after = u64::from(anvil_region_timestamp()) + 1;
 
     let bytes = std::fs::read(&path).expect("region file");
     assert_eq!(

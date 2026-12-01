@@ -43,7 +43,6 @@ mod worldgen;
 // in `drop_tick`'s pickup pass. The movement half of the model
 // (`follow_impulse`, `orbs_mut`) still waits for the orb physics pass, and that
 // is what keeps the allowance here.
-#[allow(dead_code)]
 mod xp_orbs;
 use megu_server_files::server_tui::*;
 include!("paletted.rs");
@@ -94,10 +93,8 @@ include!("../server-files/src/directional_shadow.rs");
 // `megu_proto` crate: `seamless_portal.rs` depends only on `crate::wire`, so
 // the two files mount as a self-contained module pair here — the `megu`
 // binary does not link `megu_proto` directly.
-#[allow(dead_code)]
 #[path = "../proto/src/wire.rs"]
 mod wire;
-#[allow(dead_code)]
 #[path = "../proto/src/seamless_portal.rs"]
 mod seamless_portal;
 use seamless_portal::{

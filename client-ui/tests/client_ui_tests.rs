@@ -734,6 +734,15 @@ fn settings_tab_widget(tab: SettingsTab) -> WidgetId {
         SettingsTab::FairPlay => WidgetId::TabFairPlay,
         SettingsTab::Language => WidgetId::TabLanguage,
         SettingsTab::Controls => WidgetId::TabControls,
+        // Vanilla's sub-screen tabs have no Megu tab-strip widget; the helper
+        // exists for the extras screen only.
+        SettingsTab::SkinCustomization
+        | SettingsTab::Online
+        | SettingsTab::ChatSettings
+        | SettingsTab::AccessibilitySettings
+        | SettingsTab::Telemetry => {
+            panic!("{tab:?} is a vanilla sub-screen tab without a strip widget")
+        }
     }
 }
 

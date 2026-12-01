@@ -123,9 +123,14 @@ ratchet_ws_nc() {
 }
 
 # The clock cannot be saved, replayed or compared. Every consumer now draws from the world
-# stream, which is seeded and saved. The pattern is kept at zero so re-introducing a clock read is
+# stream, which is seeded and saved. The pattern is kept near zero so re-introducing a clock read is
 # a deliberate edit rather than a silent regression.
-ratchet "wall-clock reads (clock RNG must not return)" 'SystemTime|subsec_nanos' 0 \
+# 0 -> 1: anvil_io::anvil_region_timestamp is the one sanctioned read — the vanilla region
+# format itself is a wall-clock seconds counter, so writing anything else would break parity;
+# it is file metadata, never gameplay randomness. Everything else was removed: the throwaway
+# seed draws process-unique entropy from RandomState, test tempdirs use an atomic counter, and
+# the timestamp oracle tests read the production function instead of a second clock.
+ratchet "wall-clock reads (clock RNG must not return)" 'SystemTime|subsec_nanos' 1 \
   "Randomness must draw from world_rng. A new wall-clock read needs its own decision."
 
 # A parked gate is a named gap. Parking one is sometimes right; parking one silently is how a suite
@@ -139,9 +144,12 @@ ratchet_ws "ignored tests (parked gates)" '#\[ignore' 1 \
 # other unwraps such as thread attachment. Workspace-wide: a poison cascade in a
 # client-* or adapter crate is the same defect as one in src/. The ceiling is
 # the live non-comment count outside evidence/ snapshots (17 on this tree).
+# 17 -> 0: every site converted to the established poison-tolerant form
+# `.unwrap_or_else(|e| e.into_inner())` — in tests this also keeps a panicking
+# test's poison from cascade-failing its neighbours with misleading errors.
 ratchet_ws_nc "lock/rwlock unwraps (no new poison cascades)" \
-  '\.(lock|read|write)\(\)\.unwrap\(\)' 17 \
-  "Poison-sensitive lock unwraps are frozen at the live count; any new one needs an explicit review."
+  '\.(lock|read|write)\(\)\.unwrap\(\)' 0 \
+  "Poison-sensitive lock unwraps are frozen at zero; any new one needs an explicit review."
 
 # Workspace-wide ratchets. These count every .rs in the repo — root src/ plus
 # all standalone crates and tools/ — so a regression cannot hide in a crate the
@@ -176,7 +184,12 @@ ratchet_ws_nc "lock/rwlock unwraps (no new poison cascades)" \
 # and the pet teleport world snapshot (live main/play wiring is a follow-up lane).
 # These are temporary parallel-lane seams, not accepted dead code; lower this again
 # when the bucket/pet callers land or the unused arms are deleted.
-ratchet_ws "allow(dead_code) attributes (workspace)" 'allow\(dead_code\)' 50 \
+# 50 -> 49: the 2026-12-01 cleanup removed 24 stale silencers. Most covered items
+# that are dead in production but referenced from tests; they now warn openly
+# instead of sitting silenced, which is the honest state until each is wired
+# or deleted (register_dispense_behavior, decode_lod_v1_frame,
+# evaluate_wind_charge_burst, xp_pending, the boot-config carriers).
+ratchet_ws "allow(dead_code) attributes (workspace)" 'allow\(dead_code\)' 49 \
   "Dead code should be deleted or wired, not silenced. A new allowance needs an explicit decision."
 
 # SHA-256 keeps being re-implemented per crate (mod-adapter-core, proto,

@@ -162,7 +162,7 @@ fn spawn_mock_relay(status: u16, body: String, expected: usize) -> MockRelay {
             let Some(request_body) = read_request_body(&mut stream) else {
                 break;
             };
-            sink.lock().unwrap().push(request_body);
+            sink.lock().unwrap_or_else(|e| e.into_inner()).push(request_body);
             let reason = match status {
                 200 => "OK",
                 400 => "Bad Request",
@@ -450,7 +450,7 @@ fn auto_crash_only_sends_crash_over_loopback_and_parses_receipt() {
     }
 
     // The relay saw exactly one body honouring the megu-report/1 contract.
-    let bodies = relay.bodies.lock().unwrap();
+    let bodies = relay.bodies.lock().unwrap_or_else(|e| e.into_inner());
     assert_eq!(bodies.len(), 1);
     let wire = &bodies[0];
     assert!(wire.len() <= MAX_BODY_BYTES);
@@ -610,7 +610,7 @@ fn session_deduper_skips_repeat_fingerprints() {
         }
         other => panic!("expected Blocked, got {other:?}"),
     }
-    assert_eq!(relay.bodies.lock().unwrap().len(), 1);
+    assert_eq!(relay.bodies.lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
 }
 
 // --- URL allowlist ------------------------------------------------------------

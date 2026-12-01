@@ -546,7 +546,6 @@ fn xp_merge_pending() {}
 /// joins in place instead — but the MEGA-SCALE fixture in `menus_and_items.rs`
 /// saves and restores it, so it goes with that fixture.
 static XP_PENDING: OnceLock<Mutex<HashSet<i32>>> = OnceLock::new();
-#[allow(dead_code)]
 fn xp_pending() -> &'static Mutex<HashSet<i32>> {
     XP_PENDING.get_or_init(|| Mutex::new(HashSet::new()))
 }
@@ -1502,7 +1501,6 @@ fn wind_charge_profile(kind: WindChargeKind) -> WindChargeProfile {
 /// (`explosion_knockback_impulse` + `spec.knockback_multiplier`), so this
 /// stand-alone form is the fixture oracle for the wind-charge numbers rather
 /// than a second production path.
-#[allow(dead_code)]
 fn evaluate_wind_charge_burst(
     kind: WindChargeKind,
     impact: [f64; 3],

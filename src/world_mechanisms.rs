@@ -15130,10 +15130,8 @@ fn quiescent_chunk_tick() {
 // on unload. Nothing here runs unless a mod arms the weather/sunlight pass —
 // vanilla snow rules stay bit-identical while the rule is `None`.
 //
-// `#[allow(dead_code)]`: the mod-facing attach/query/arm surface is the
 // contract snow and season mods code against; the first consumer lanes land
 // separately, so the seam is intentionally wider than today's call graph.
-#[allow(dead_code)]
 mod block_overlay {
     use super::*;
 

@@ -7609,7 +7609,7 @@ mod tests {
 
     #[test]
     fn map_patches_preserve_pixels_and_optional_decorations() {
-        *MAP_COLOR_TEST_FACTS.write().unwrap() = Some(map_color_fixture_facts());
+        *MAP_COLOR_TEST_FACTS.write().unwrap_or_else(|e| e.into_inner()) = Some(map_color_fixture_facts());
         let mut world = WorldState::new(DimensionMeta::default(), BlockTable::load(None));
         world
             .apply_play_event(&PlayEvent::MapItemData {

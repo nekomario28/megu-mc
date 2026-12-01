@@ -58,7 +58,7 @@ fn serve_request(
     }
     let request = String::from_utf8_lossy(&head);
     let path = request.split_whitespace().nth(1).unwrap_or("/").to_owned();
-    seen.lock().unwrap().push(path.clone());
+    seen.lock().unwrap_or_else(|e| e.into_inner()).push(path.clone());
     let reply = routes.get(&path).cloned().unwrap_or(Reply {
         body: b"missing".to_vec(),
         declared_length: 7,
@@ -249,7 +249,7 @@ fn full_bootstrap_prioritizes_fonts_and_lang_and_reports_fonts_ready_before_musi
             bytes
         );
     }
-    let requested = seen.lock().unwrap().clone();
+    let requested = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let music = requested
         .iter()
         .position(|p| p.contains(&sha1_hex(b"music track")))
@@ -293,7 +293,7 @@ fn verified_local_objects_are_reused_without_object_gets_on_second_run() {
         matches!(first_result, AssetBootstrapProgress::Ready { .. }),
         "{first_result:?}"
     );
-    let before = seen.lock().unwrap().len();
+    let before = seen.lock().unwrap_or_else(|e| e.into_inner()).len();
     let second = bootstrap(
         "17",
         "https://piston-meta.mojang.com/version.json",
@@ -305,7 +305,7 @@ fn verified_local_objects_are_reused_without_object_gets_on_second_run() {
         terminal(&second),
         AssetBootstrapProgress::Ready { .. }
     ));
-    let after = seen.lock().unwrap().len();
+    let after = seen.lock().unwrap_or_else(|e| e.into_inner()).len();
     assert_eq!(
         after, before,
         "local-first run made unexpected HTTP requests"

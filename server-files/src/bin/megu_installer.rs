@@ -3547,7 +3547,15 @@ mod tests {
     }
 
     fn scratch_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        // Canonicalize first: on macOS `temp_dir()` is under `/var`, which is
+        // itself a symlink to `/private/var`, and the portable installer's
+        // fail-closed symlink guard rejects every scratch path built on it.
+        // The guard is correct for user-supplied paths; the fixture must
+        // simply start from the real filesystem layout.
+        let base = std::env::temp_dir()
+            .canonicalize()
+            .unwrap_or_else(|_| std::env::temp_dir());
+        let dir = base.join(format!(
             "megu-installer-runtime-{name}-{}",
             std::process::id()
         ));

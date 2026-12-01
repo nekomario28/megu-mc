@@ -5098,7 +5098,6 @@ fn anvil_storage_mode() -> AnvilStorageMode {
 }
 
 /// What `live_anvil_load_dir` did with a world directory.
-#[allow(dead_code)] // Diagnostic DTO: production reads it through `Debug`; tests read the fields.
 #[derive(Clone, Debug, Default)]
 struct AnvilLoadSummary {
     /// The directory held no Anvil data: a fresh `level.dat` was stamped into
