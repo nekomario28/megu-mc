@@ -11,7 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use megu_client::visual_facts;
 use megu_client_mesh::entity_rig::{
-    classify_entity_rig, ARMOR_SLOT_CHEST, ARMOR_SLOT_FEET, ARMOR_SLOT_HEAD, ARMOR_SLOT_LEGS,
+    classify_entity_rig, ARMOR_INFLATE_INNER, ARMOR_INFLATE_OUTER, ARMOR_SLOT_CHEST,
+    ARMOR_SLOT_FEET, ARMOR_SLOT_HEAD, ARMOR_SLOT_LEGS,
 };
 use megu_core::dye_and_items::{equip_slot, EquipSlot};
 use megu_core::hash::crc32_ieee;
@@ -101,12 +102,14 @@ pub struct EntityVisualLayers {
     /// At least one worn armor piece reports `ItemStack.hasFoil()`.
     ///
     /// Vanilla draws that as `HumanoidArmorLayer`'s `ARMOR_ENTITY_GLINT` pass:
-    /// additive, lightmap-free, scrolling `misc/enchanted_glint_entity.png`.
-    /// That texture is fully opaque, so it cannot reuse the lit,
-    /// alpha-blended entity stream without hiding the armor it decorates —
-    /// the dedicated additive lane (`EM-1`) is still missing. The fact is
-    /// transported here so that lane can consume it, and nothing paints it
-    /// today.
+    /// additive, lightmap-free, scrolling `misc/enchanted_glint_entity.png`
+    /// (`gfh.<clinit>` offsets 447-526, field `bt`). The texture is fully
+    /// opaque, so it cannot reuse the lit alpha-blended entity stream without
+    /// hiding the armor it decorates; the additive owner is
+    /// [`crate::entity_overlay_pass`], which paints the armor-shell quads of
+    /// the rig on the `ArmorGlint` lane
+    /// ([`crate::entity_overlay_pass::armor_glint_requested`]) and depth-tests
+    /// them `EQUAL` the way the vanilla render type does.
     pub armor_glint: bool,
 }
 
@@ -669,6 +672,22 @@ impl RuntimeEntityAppearanceAtlas {
         }
     }
 
+    /// `LayerDefinitions.<clinit>` (`fyh` offsets 13-34): the outer armor model
+    /// carries `CubeDeformation(1.0f)` and the leggings model
+    /// `CubeDeformation(0.5f)`, in model pixels of `1/16` block. The leggings
+    /// dilation is the *smaller* of the two (`gol.b(bsy)` makes `LEGS` the inner
+    /// model), which is what the pre-fix 0.06/0.08 pair had inverted.
+    #[test]
+    fn armor_layer_inflation_matches_the_vanilla_cube_deformation() {
+        assert_eq!(armor_inflation(1), 1.0 / 16.0);
+        assert_eq!(armor_inflation(2), 0.5 / 16.0);
+        assert_eq!(armor_inflation(1), ARMOR_INFLATE_OUTER);
+        assert_eq!(armor_inflation(2), ARMOR_INFLATE_INNER);
+        assert!(armor_inflation(2) < armor_inflation(1));
+        assert_eq!(armor_inflation(1), 0.0625);
+        assert_eq!(armor_inflation(2), 0.03125);
+    }
+
     /// `TropicalFishRenderer` (`gna`) + `TropicalFishPatternLayer` (`gpf`).
     ///
     /// `cge.a(pattern, body_dye, pattern_dye)` packs the variant as
@@ -1224,11 +1243,23 @@ pub fn resolve_armor_trim_sprite_id(pattern: &str, material: &str, leggings: boo
     format!("minecraft:trims/models/armor/{pattern}{layer}_{material}")
 }
 
+/// `LayerDefinitions.<clinit>` (`fyh` offsets 13-34): `HumanoidArmorLayer` holds
+/// two armor models and both carry a `CubeDeformation` — `new fyo(1.0f)` for the
+/// outer head/chest/feet model (`fyh` field `b`, `HumanoidArmorModel.a` at
+/// offsets 19-32) and `new fyo(0.5f)` for the inner leggings model (field `c`,
+/// offsets 53-66).
+///
+/// `EquipmentSlot.LEGS` is the only slot `gol.b(bsy)` (offsets 0-12) routes to
+/// the inner model, so **layer 2 (leggings) is the smaller dilation** — the
+/// value this produced before was both inverted and six times too small.
+/// `CubeDeformation` inflates every cube in model pixels, one pixel being
+/// `1/16` block, which is the unit [`EntityOverlayLayer::inflated`] is carried
+/// in: `0.5/16` = 0.03125 for the leggings and `1.0/16` = 0.0625 otherwise.
 fn armor_inflation(layer: u8) -> f32 {
     if layer == 2 {
-        0.08
+        ARMOR_INFLATE_INNER
     } else {
-        0.06
+        ARMOR_INFLATE_OUTER
     }
 }
 

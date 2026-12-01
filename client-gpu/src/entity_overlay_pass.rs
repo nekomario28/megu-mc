@@ -40,8 +40,17 @@
 //! [`overlay_uniforms`] calls [`megu_client_mesh::glint`], the same owner the
 //! first-person pass uses.
 //!
-//! Deferred: the equivalent 2D item-icon foil layer, which composites over the
-//! GUI sprite sheet instead of world geometry.
+//! `RenderType.entityGlint(...)` shares the whole shard set of
+//! `armorEntityGlint` — the same `misc/enchanted_glint_entity.png` under
+//! `ENTITY_GLINT_TEXTURING(0.16f)`, the same `GLINT_TRANSPARENCY`, the same
+//! `COLOR_WRITE` and the same `EQUAL` depth test (`gfh.<clinit>` field `bw`,
+//! offsets 687-766) — so a foil **dropped item / held item / item frame**
+//! rides the [`EntityOverlayLane::ArmorGlint`] stream through
+//! [`entity_glint_overlay`]. That is the 3-D foil `ItemRenderer` paints on the
+//! world model.
+//!
+//! Deferred: the 2-D item-icon foil layer, which composites over the GUI sprite
+//! sheet instead of world geometry (a different owner: the HUD item draw).
 
 use megu_client_mesh::glint::{
     glint_fade, glint_scroll, glint_speed_or_default, glint_strength_or_default, GlintVariant,
@@ -153,6 +162,24 @@ impl EntityOverlayLane {
     ///
     /// `EntityOverlayPass::new` reads exactly this struct, so a contract test
     /// that pins it pins the production pipeline rather than a copy of it.
+    pub const fn depth_compare(self) -> wgpu::CompareFunction {
+        // `RenderType.<clinit>` (`gfh`) builds `armor_entity_glint` (field `bt`,
+        // offsets 447-526), `entity_glint` (field `bw`, offsets 687-766) and
+        // `entity_glint_direct` (field `bx`, offsets 769-842) with the
+        // `DepthTestStateShard` field `gfg.ax` — `"=="` / `514`, i.e.
+        // `GL_EQUAL`. The glint only paints the texels the base pass already
+        // wrote at exactly this depth, which is what keeps it from bleeding
+        // through a neighbouring shell or z-fighting the surface it decorates.
+        //
+        // `eyes` (`gfh.a(akr, gfg$p)` offsets 11-55) and `energy_swirl`
+        // (`gfh.b(akr, F, F)` offsets 0-79) bind **no** depth-test shard at
+        // all, so the `CompositeRenderType` default `LEQUAL` applies.
+        match self {
+            Self::ArmorGlint => wgpu::CompareFunction::Equal,
+            Self::Emissive | Self::EnergySwirl => wgpu::CompareFunction::LessEqual,
+        }
+    }
+
     pub const fn pipeline_state(self) -> EntityOverlayPipelineState {
         EntityOverlayPipelineState {
             blend: self.blend(),
@@ -162,7 +189,7 @@ impl EntityOverlayLane {
             // default `aA` (`write_color + write_depth`) applies — the swirl
             // writes depth exactly like vanilla.
             depth_write: matches!(self, Self::EnergySwirl),
-            depth_compare: wgpu::CompareFunction::LessEqual,
+            depth_compare: self.depth_compare(),
             // The lit entity stream is double-sided, so the overlay is too.
             cull: None,
         }
@@ -211,6 +238,40 @@ pub struct EntityAdditiveOverlay<'a> {
 /// at least one worn piece reported `ItemStack.hasFoil()`.
 pub fn armor_glint_requested(layers: &EntityVisualLayers) -> bool {
     layers.armor_glint
+}
+
+/// One `ItemStack.hasFoil()` **world item** — a dropped item, a held item or an
+/// item frame's contents — as a `RenderType.entityGlint(...)` draw.
+///
+/// Vanilla owner: `ItemRenderer.render` (`glh`) branches on
+/// `itemStack.hasFoil()` and re-submits the already-built item model through
+/// `RenderType.entityGlint()` (`gfh.<clinit>` field `bw`, offsets 687-766) —
+/// the foil is *not* a tint on the item. `gfh`'s `entity_glint`,
+/// `entity_glint_direct` and `armor_entity_glint` share one texture
+/// (`misc/enchanted_glint_entity.png`), one `ENTITY_GLINT_TEXTURING(0.16f)`,
+/// one `GLINT_TRANSPARENCY`, one `COLOR_WRITE` write mask and one `EQUAL` depth
+/// test, so this lane paints all three.
+///
+/// Megu owner: this constructor. `mesh` is the item model in model space
+/// (the same quads the lit stream draws), `origin` its world position. The UV
+/// window stays `None` because the glint sheet is bound standalone in model-UV
+/// space — an atlas window would offset the scroll.
+///
+/// The foil therefore needs no new lane, no new pipeline and no new texture
+/// binding; a staging loop only has to forward the fact it already decodes
+/// (`item_stack_has_foil`) instead of dropping it.
+pub fn entity_glint_overlay<'a>(
+    mesh: &'a ExtrudedMesh,
+    origin: [f32; 3],
+) -> EntityAdditiveOverlay<'a> {
+    EntityAdditiveOverlay {
+        mesh,
+        origin,
+        uv: None,
+        tint: [1.0, 1.0, 1.0],
+        scroll: [0.0, 0.0],
+        lane: EntityOverlayLane::ArmorGlint,
+    }
 }
 
 /// The emissive overlays of a resolved layer stack, in draw order.
@@ -1142,6 +1203,64 @@ mod tests {
         );
         // The eyes lane keeps its own contract: additive but depth-read-only.
         assert!(!EntityOverlayLane::Emissive.pipeline_state().depth_write);
+    }
+
+    /// `gfh.<clinit>`: the three glint render types bind the `EQUAL` depth test
+    /// (`gfg.ax`, `"=="`/514) with the `COLOR_WRITE` mask, while `eyes` and
+    /// `energy_swirl` bind no depth-test shard at all and keep the
+    /// `CompositeRenderType` default `LEQUAL`.
+    #[test]
+    fn glint_lanes_depth_test_equal_while_eyes_and_swirl_stay_lequal() {
+        let glint = EntityOverlayLane::ArmorGlint.pipeline_state();
+        assert_eq!(glint.depth_compare, wgpu::CompareFunction::Equal);
+        assert!(!glint.depth_write, "COLOR_WRITE keeps depth read-only");
+        assert_eq!(glint.cull, None);
+        for lane in [EntityOverlayLane::Emissive, EntityOverlayLane::EnergySwirl] {
+            assert_eq!(
+                lane.pipeline_state().depth_compare,
+                wgpu::CompareFunction::LessEqual,
+                "{} binds no depth-test shard",
+                lane.label()
+            );
+        }
+        assert_eq!(
+            EntityOverlayLane::ArmorGlint.depth_compare(),
+            wgpu::CompareFunction::Equal
+        );
+    }
+
+    /// A foil world item rides the glint lane verbatim: model-space UVs, white
+    /// vertex colour, no `TextureMat` scroll, and the same standalone glint
+    /// sheet the armor pass binds.
+    #[test]
+    fn foil_world_items_stage_on_the_entity_glint_lane() {
+        use megu_client_mesh::vanilla_plus_3d::ExtrudedQuad;
+        let mesh = ExtrudedMesh {
+            quads: vec![ExtrudedQuad {
+                positions: [
+                    [0.0, 0.0, 0.0],
+                    [0.125, 0.0, 0.0],
+                    [0.125, 0.125, 0.0],
+                    [0.0, 0.125, 0.0],
+                ],
+                normal: [0.0, 0.0, 1.0],
+                uv: [[0.0, 0.5], [0.25, 0.5], [0.25, 0.75], [0.0, 0.75]],
+                tint_index: 0,
+            }],
+        };
+        let overlay = entity_glint_overlay(&mesh, [4.0, 65.0, -2.0]);
+        assert_eq!(overlay.lane, EntityOverlayLane::ArmorGlint);
+        assert_eq!(overlay.uv, None, "the glint sheet is bound standalone");
+        assert_eq!(overlay.tint, [1.0, 1.0, 1.0]);
+        assert_eq!(overlay.scroll, [0.0, 0.0]);
+
+        let geometry = EntityOverlayGeometry::build(&[overlay]);
+        assert_eq!(geometry.quad_counts(), (1, 0, 0));
+        assert_eq!(geometry.glint_vertices[0].position, [4.0, 65.0, -2.0]);
+        // Model UVs reach the stage untouched, and the glint stage ignores the
+        // vertex colour (`rendertype_armor_entity_glint.fsh` samples only).
+        assert_eq!(geometry.glint_vertices[1].uv, [0.25, 0.5]);
+        assert_eq!(geometry.glint_vertices[1].tint, [1.0, 1.0, 1.0, 1.0]);
     }
 
     /// `EntityOverlayKind::CreeperCharge` is the only kind the energy-swirl

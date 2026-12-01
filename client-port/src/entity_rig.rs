@@ -1213,6 +1213,23 @@ pub struct EntityRigPose {
     /// `None` for every other entity. `TntRenderer` reads it for the
     /// last-ten-tick swell and the five-tick white-pulse overlay.
     pub primed_fuse: Option<i32>,
+    /// `ExperienceOrb`'s XP value (`btc.i`, the `count` field of the
+    /// `add_experience_orb` packet), or `None` for every other entity.
+    /// `ExperienceOrb.getIcon()` (`btc.s()`) turns it into the sprite frame;
+    /// see [`experience_orb_icon`].
+    pub experience_value: Option<i32>,
+    /// The frame's `(camera right, camera up)` vectors, i.e. the basis
+    /// `EntityRenderDispatcher.cameraOrientation()` supplies to every
+    /// camera-facing billboard (`ExperienceOrbRenderer.render`, `renderNameTag`,
+    /// `renderFlame`).
+    ///
+    /// A rig mesh is normally rebuilt only when its pose fingerprint moves, and
+    /// a camera-facing quad has no pose of its own — so a caller that stages
+    /// `ExperienceOrbRenderer`'s quad must supply this basis *and* fold it into
+    /// that fingerprint. `None` keeps the rig-frame fallback documented on
+    /// [`experience_orb_frame_uv`]'s consumer, which stays visible and
+    /// correctly scaled but does not turn with the camera.
+    pub camera_billboard: Option<[[f32; 3]; 2]>,
     /// Local translation applied to the generated main-hand item prism.
     pub main_hand_offset: [f32; 3],
     /// Local XYZ rotation in degrees applied to the main-hand item prism.
@@ -1264,6 +1281,8 @@ impl From<EntityPose> for EntityRigPose {
             open_amount: 0.0,
             swell_amount: 0.0,
             primed_fuse: None,
+            experience_value: None,
+            camera_billboard: None,
             main_hand_offset: [0.0; 3],
             main_hand_rotation_deg: [0.0; 3],
             offhand_offset: [0.0; 3],
@@ -1290,6 +1309,13 @@ impl EntityRigPose {
             cape_yaw_deg: finite_or_zero(self.cape_yaw_deg).clamp(-360.0, 360.0),
             armor_trim_slots: self.armor_trim_slots & ARMOR_SLOT_ALL,
             player_parts_mask: self.player_parts_mask & PLAYER_PARTS_ALL,
+            camera_billboard: self.camera_billboard.and_then(|[right, up]| {
+                right
+                    .iter()
+                    .chain(up.iter())
+                    .all(|v| v.is_finite())
+                    .then_some([right, up])
+            }),
             ..self
         }
     }
@@ -1531,8 +1557,15 @@ const PRIMED_TNT_ENTITY_TYPE_ID: u16 = 106;
 /// indices used by rails (`0`/`1`) and hurt flash (`1`).
 const MOUTH_ITEM_TINT_FLAG: i32 = 1 << 30;
 
-fn mouth_item_tint(rgb: [u8; 3]) -> i32 {
+/// Pack one 8-bit-per-channel colour into the `tint_index` lane's
+/// packed-RGB form: bit 30 marks the slot and the low 24 bits carry the
+/// colour, which `entity_quad_tint` decodes back through sRGB.
+fn packed_rgb_tint(rgb: [u8; 3]) -> i32 {
     MOUTH_ITEM_TINT_FLAG | (i32::from(rgb[0]) << 16) | (i32::from(rgb[1]) << 8) | i32::from(rgb[2])
+}
+
+fn mouth_item_tint(rgb: [u8; 3]) -> i32 {
+    packed_rgb_tint(rgb)
 }
 
 /// Flat-white quad colour for `TntRenderer`'s pulse pass.
@@ -2350,6 +2383,65 @@ fn articulation(part: EntityRigPart, pose: EntityRigPose) -> [f32; 3] {
     }
 }
 
+/// `LivingEntityRenderer.render` (`glk` offsets 126-155) clamps the head to
+/// ±85° off the body axis. The jar's literal is **85**, not 75
+/// (`ldc -85.0f` at offset 135 and `ldc 85.0f` at 147).
+pub const VANILLA_NET_HEAD_YAW_LIMIT_DEG: f32 = 85.0;
+
+/// `LivingEntityRenderer.render` offsets 164-183: a head yaw further than
+/// `sqrt(2500) = 50°` from the body additionally rotates the body by
+/// `delta * 0.2` (`ldc 2500.0f`, `ldc 0.2f`).
+pub const VANILLA_BODY_YAW_ABSORB_LIMIT_SQR: f32 = 2500.0;
+
+/// The `0.2F` of that absorb term.
+pub const VANILLA_BODY_YAW_ABSORB_SCALE: f32 = 0.2;
+
+/// `Mth.wrapDegrees(float)` (`ayo.g`, offsets 0-…): the result lies in
+/// `[-180, 180)`, with exactly `180` wrapping to `-180` via `%`.
+pub fn wrap_degrees_180(degrees: f32) -> f32 {
+    if !degrees.is_finite() {
+        return 0.0;
+    }
+    let mut wrapped = degrees % 360.0;
+    if wrapped >= 180.0 {
+        wrapped -= 360.0;
+    }
+    if wrapped < -180.0 {
+        wrapped += 360.0;
+    }
+    wrapped
+}
+
+/// The clamped `netHeadYaw` that reaches `HumanoidModel.setupAnim`.
+///
+/// `head_yaw_delta_deg` is `headYaw - bodyYaw` — the value the staging loop
+/// computes after `Mth.wrapDegrees` (`glk` offsets 40-73). `glk` then clamps
+/// that delta to ±[`VANILLA_NET_HEAD_YAW_LIMIT_DEG`] before the body yaw is
+/// recomputed, which is the only clamp vanilla applies: the head never twists
+/// further than 85° off the body no matter what the wire reports.
+pub fn vanilla_net_head_yaw_deg(head_yaw_delta_deg: f32) -> f32 {
+    wrap_degrees_180(head_yaw_delta_deg)
+        .clamp(-VANILLA_NET_HEAD_YAW_LIMIT_DEG, VANILLA_NET_HEAD_YAW_LIMIT_DEG)
+}
+
+/// `LivingEntityRenderer.render`'s full head/body yaw resolution (`glk`
+/// offsets 40-190), returned as `(body_yaw_deg, net_head_yaw_deg)`.
+///
+/// `head_yaw_deg` and `body_yaw_deg` are the interpolated `yHeadRot` /
+/// `yBodyRot` samples. The sequence is
+/// `delta = wrapDegrees(head - body)` → `delta = clamp(delta, ±85)` →
+/// `body = head - delta` → `if delta² > 2500 { body += delta * 0.2 }` →
+/// `net = wrapDegrees(head - body)`. The *body* therefore absorbs whatever the
+/// clamp removed; the head keeps its clamped 85° offset.
+pub fn vanilla_living_render_yaws(head_yaw_deg: f32, body_yaw_deg: f32) -> (f32, f32) {
+    let delta = vanilla_net_head_yaw_deg(head_yaw_deg - body_yaw_deg);
+    let mut body = head_yaw_deg - delta;
+    if delta * delta > VANILLA_BODY_YAW_ABSORB_LIMIT_SQR {
+        body += delta * VANILLA_BODY_YAW_ABSORB_SCALE;
+    }
+    (body, wrap_degrees_180(head_yaw_deg - body))
+}
+
 /// Head rotation for every rig family.
 ///
 /// Vanilla stores the head as `(headPitch, netHeadYaw)` degrees, where positive
@@ -2364,9 +2456,12 @@ fn articulation(part: EntityRigPart, pose: EntityRigPose) -> [f32; 3] {
 fn head_transform(base: EntityPose, pose: EntityRigPose) -> [f32; 3] {
     let head_scale = if pose.sleeping { 0.35 } else { 1.0 };
     let sleeping = if pose.sleeping { 1.0 } else { 0.0 };
+    // `LivingEntityRenderer.render` (`glk` 126-155): the net head yaw is
+    // clamped to ±85° off the body axis for every living rig, humanoid or not.
+    let head_yaw = vanilla_net_head_yaw_deg(base.head_yaw_deg);
     [
         -(base.head_pitch_deg.to_radians() * head_scale) + sleeping * 0.35,
-        -(base.head_yaw_deg.to_radians() * head_scale),
+        -(head_yaw.to_radians() * head_scale),
         0.0,
     ]
 }
@@ -2478,7 +2573,9 @@ pub fn humanoid_setup_anim(anim: HumanoidAnim) -> HumanoidModelPose {
     let f = 1.0_f32; // `setupAnim` offsets 175-220; see the deferral note above.
     pose.head.rotation = [
         anim.head_pitch_deg.to_radians(),
-        anim.head_yaw_deg.to_radians(),
+        // `LivingEntityRenderer.render` (`glk` 126-155) hands `setupAnim` the
+        // ±85°-clamped `netHeadYaw`, never the raw wire delta.
+        vanilla_net_head_yaw_deg(anim.head_yaw_deg).to_radians(),
         0.0,
     ];
     // `setupAnim` offsets 220-372: legs alternate on `cos(limbSwing*0.6662)`,
@@ -3734,6 +3831,42 @@ fn humanoid_arm_width(spec: EntityRigSpec, pose: EntityRigPose, limb_w: f32) -> 
 const PLAYER_HAT_INFLATE: f32 = 0.5 / 16.0;
 const PLAYER_OVERLAY_INFLATE: f32 = 0.25 / 16.0;
 
+/// `LayerDefinitions.<clinit>` (`fyh` offsets 13-21): `new CubeDeformation(1.0f)`
+/// is the **outer** armor model (`fyh` field `b`, fed to `HumanoidArmorModel.a`
+/// at offsets 19-32), the dilation `HumanoidArmorLayer` uses for HEAD, CHEST and
+/// FEET (`gol.b(bsy)` offsets 0-12: only `EquipmentSlot.LEGS` takes the inner
+/// model).
+///
+/// `CubeDeformation(float)` (`fyo.<init>` offsets 0-19) stores the scalar on all
+/// three axes, and `ModelPart.Cube` inflates every cube by it **in model
+/// pixels**, so one pixel is `1/16` block in this rig's units.
+pub const ARMOR_INFLATE_OUTER: f32 = 1.0 / 16.0;
+
+/// `LayerDefinitions.<clinit>` (`fyh` offsets 24-34): `new CubeDeformation(0.5f)`
+/// is the **inner** armor model (`fyh` field `c`, fed to `HumanoidArmorModel.a`
+/// at offsets 53-66) — the leggings model `gol.b(bsy)` selects for
+/// `EquipmentSlot.LEGS`. Half the outer dilation, exactly as the jar has it.
+pub const ARMOR_INFLATE_INNER: f32 = 0.5 / 16.0;
+
+/// The `renderTrim` overlay's extra stand-off over the base armor shell.
+///
+/// Debt: vanilla draws `HumanoidArmorLayer.renderTrim` (`gol.a(jm,…)` offsets
+/// 0-74) on the **same** model with the **same** dilation — the trim render type
+/// carries the polygon offset, which this rig cannot express. The `+0.002` is
+/// the substitute depth bias, so it is a renderer limitation rather than a
+/// vanilla fact.
+pub const ARMOR_TRIM_SHELL_OFFSET: f32 = 0.002;
+
+/// The per-slot armor dilation `HumanoidArmorLayer.getArmorModel` (`gol.a(bsy)`
+/// offsets 0-19: `usesInnerModel ? inner : outer`) applies, in blocks.
+pub const fn armor_shell_inflate(slot: u8) -> f32 {
+    if slot & ARMOR_SLOT_LEGS != 0 && slot & !ARMOR_SLOT_LEGS == 0 {
+        ARMOR_INFLATE_INNER
+    } else {
+        ARMOR_INFLATE_OUTER
+    }
+}
+
 /// Generic hand-item and armor attachment shells. The item prisms are
 /// deliberately simple; their importance is that they bind to the correct
 /// hand pivots and inherit walk/attack articulation.
@@ -3785,12 +3918,12 @@ fn add_humanoid_attachments(
         } else {
             pose.armor_slots & ARMOR_SLOT_ALL
         };
-        add_armor_shell_pass(mesh, spec, pose, dims, slots, dims.w * 0.018, armor_shell_tint);
+        add_armor_shell_pass(mesh, spec, pose, dims, slots, 0.0, armor_shell_tint);
     }
     // `HumanoidArmorLayer.renderTrim` (`gol`): each trimmed armor piece adds
-    // a second shell `+0.002` over the base armor so the overlay cannot
-    // z-fight. Independent of `armor_visible`: the trim mask is the caller's
-    // authoritative per-piece fact.
+    // a second shell [`ARMOR_TRIM_SHELL_OFFSET`] over the base armor so the
+    // overlay cannot z-fight. Independent of `armor_visible`: the trim mask is
+    // the caller's authoritative per-piece fact.
     let trim_slots = pose.armor_trim_slots & ARMOR_SLOT_ALL;
     if trim_slots != 0 {
         add_armor_shell_pass(
@@ -3799,7 +3932,7 @@ fn add_humanoid_attachments(
             pose,
             dims,
             trim_slots,
-            dims.w * 0.018 + 0.002,
+            ARMOR_TRIM_SHELL_OFFSET,
             armor_trim_tint,
         );
     }
@@ -3810,18 +3943,26 @@ fn add_humanoid_attachments(
 /// layer-2 geometry and FEET the legs layer-1 geometry. `tint` packs the
 /// quad's slot marker — [`armor_shell_tint`] for the base armor pass,
 /// [`armor_trim_tint`] for the `renderTrim` overlay.
+///
+/// Every shell carries the dilation of the *model* it re-renders
+/// ([`armor_shell_inflate`]): `fyh`'s `CubeDeformation(1.0f)` for the outer
+/// head/chest/feet model and `CubeDeformation(0.5f)` for the LEGS leggings
+/// model. `extra_inflate` is the caller's own stand-off
+/// ([`ARMOR_TRIM_SHELL_OFFSET`] on the trim pass, `0` otherwise) and is added
+/// on top of the model dilation, never instead of it.
 fn add_armor_shell_pass(
     mesh: &mut ExtrudedMesh,
     spec: EntityRigSpec,
     pose: EntityRigPose,
     dims: &HumanoidDims,
     slots: u8,
-    inflate: f32,
+    extra_inflate: f32,
     tint: fn(u8) -> i32,
 ) {
     use EntityRigPart::*;
     let w = spec.width;
     let h = spec.height;
+    let inflate = |slot: u8| armor_shell_inflate(slot) + extra_inflate;
     let arm_size = [
         w * humanoid_arm_width(spec, pose, dims.limb_w),
         h * 0.40,
@@ -3836,25 +3977,25 @@ fn add_armor_shell_pass(
     let torso_center = [0.0, h * (dims.leg_h + dims.torso_h * 0.5), 0.0];
     if slots & ARMOR_SLOT_HEAD != 0 {
         add_tinted(mesh, spec, pose, Head, [0.0, h * 0.875, 0.0], dims.head_size,
-            dims.head_pivot, [0.0; 3], inflate, tint(ARMOR_SLOT_HEAD));
+            dims.head_pivot, [0.0; 3], inflate(ARMOR_SLOT_HEAD), tint(ARMOR_SLOT_HEAD));
     }
     if slots & ARMOR_SLOT_CHEST != 0 {
         add_tinted(mesh, spec, pose, Torso, torso_center, torso_size,
-            dims.torso_pivot, [0.0; 3], inflate, tint(ARMOR_SLOT_CHEST));
+            dims.torso_pivot, [0.0; 3], inflate(ARMOR_SLOT_CHEST), tint(ARMOR_SLOT_CHEST));
         for (part, side) in [(LeftArm, -1.0_f32), (RightArm, 1.0)] {
             add_tinted(mesh, spec, pose, part, [side * w * 0.43, h * 0.50, 0.0], arm_size,
-                [side * w * 0.43, h * 0.72, 0.0], [0.0; 3], inflate,
+                [side * w * 0.43, h * 0.72, 0.0], [0.0; 3], inflate(ARMOR_SLOT_CHEST),
                 tint(ARMOR_SLOT_CHEST));
         }
     }
     if slots & ARMOR_SLOT_LEGS != 0 {
         // Vanilla's layer-2 (leggings) armor model renders body+legs.
         add_tinted(mesh, spec, pose, Torso, torso_center, torso_size,
-            dims.torso_pivot, [0.0; 3], inflate, tint(ARMOR_SLOT_LEGS));
+            dims.torso_pivot, [0.0; 3], inflate(ARMOR_SLOT_LEGS), tint(ARMOR_SLOT_LEGS));
         for (part, side) in [(LeftLeg, -1.0_f32), (RightLeg, 1.0)] {
             add_tinted(mesh, spec, pose, part,
                 [side * w * 0.18, h * dims.leg_h * 0.5, 0.0], leg_size,
-                [side * w * 0.18, h * dims.leg_h, 0.0], [0.0; 3], inflate,
+                [side * w * 0.18, h * dims.leg_h, 0.0], [0.0; 3], inflate(ARMOR_SLOT_LEGS),
                 tint(ARMOR_SLOT_LEGS));
         }
     }
@@ -3863,7 +4004,7 @@ fn add_armor_shell_pass(
         for (part, side) in [(LeftLeg, -1.0_f32), (RightLeg, 1.0)] {
             add_tinted(mesh, spec, pose, part,
                 [side * w * 0.18, h * dims.leg_h * 0.5, 0.0], leg_size,
-                [side * w * 0.18, h * dims.leg_h, 0.0], [0.0; 3], inflate,
+                [side * w * 0.18, h * dims.leg_h, 0.0], [0.0; 3], inflate(ARMOR_SLOT_FEET),
                 tint(ARMOR_SLOT_FEET));
         }
     }
@@ -5547,6 +5688,197 @@ fn add_vanilla_flat_hanging(mesh: &mut ExtrudedMesh, spec: EntityRigSpec, pose: 
     }
 }
 
+// ---------------------------------------------------------------------------
+// Experience orbs — `ExperienceOrbRenderer` (`gkn`)
+//
+// Reference: `gkn` from the pinned 1.21.1 client jar (sha1
+// `30c73b1c5da787909b2f73340419fdf13b9def88`), read with
+// `javap -p -c -constants`:
+//
+// * `gkn.<clinit>` offsets 0-14: `textures/entity/experience_orb.png` through
+//   `RenderType.entityTranslucent(...)`.
+// * `gkn.a(btc,FF,fbi,gez,I)` offsets 11-71: the 16-frame sub-texture, keyed
+//   by `btc.s()` = `ExperienceOrb.getIcon()`.
+// * offsets 88-139: the two-channel pulse. `t = (age + partialTick) / 2`,
+//   `j = (int)((Mth.cos(t) + 1) * 0.5 * 255)` is the **red** vertex channel,
+//   `k = 255` the green one and `l = (int)((Mth.cos(t + 4.1887903) + 1) * 0.1 *
+//   255)` the blue one — hence an orb drifting yellow-green to pale blue.
+// * offsets 141-174: `translate(0, 0.1, 0)`, `mulPose(cameraOrientation())`,
+//   `scale(0.3, 0.3, 0.3)`.
+// * offsets 196-289: one quad over local `x ∈ [-0.5, 0.5]`,
+//   `y ∈ [-0.25, 0.75]`, vertex colour `(j, 255, l, 128)` (`sipush 128` in the
+//   vertex helper at offsets 16-19) and the entity's packed light.
+// * `gkn.a(btc,jd)` offsets 0-15: `Mth.clamp(getBlockLightLevel + 7, 0, 15)`.
+//
+// The sprite is radially symmetric, so the quad's in-plane handedness carries
+// no visible information — only its facing plane and the frame UV do.
+// ---------------------------------------------------------------------------
+
+/// Protocol-767 `minecraft:experience_orb`.
+pub const EXPERIENCE_ORB_ENTITY_TYPE_ID: u16 = 38;
+
+/// `gkn.a` offset 162-174: `0.3F` on all three axes.
+pub const EXPERIENCE_ORB_SCALE: f32 = 0.3;
+
+/// `gkn.a` offset 141-147: `translate(0, 0.1F, 0)` in entity space, applied
+/// *outside* the camera rotation, so it is world up and not camera up.
+pub const EXPERIENCE_ORB_TRANSLATE_Y: f32 = 0.1;
+
+/// `sipush 128` in `gkn`'s vertex helper (offsets 16-19): the quad's vertex
+/// alpha, which is what makes an orb translucent on top of the sheet's own
+/// binary alpha.
+pub const EXPERIENCE_ORB_ALPHA: u8 = 128;
+
+/// `gkn.a(btc,jd)`: block light is raised by seven levels before the clamp, so
+/// an orb is visibly brighter than the block it floats in.
+pub const EXPERIENCE_ORB_LIGHT_BONUS: u8 = 7;
+
+/// `ExperienceOrb.getIcon()` (`btc.s()`) — the descending XP-value ladder that
+/// selects one of the sheet's eleven authored frames. Read straight off the
+/// bytecode (`sipush 2477` … `iconst_3`), and the same ladder the server's
+/// owning module pins (`src/xp_orbs.rs` `LADDER`), so the two cannot drift.
+///
+/// Debt: the ladder is the `getIcon` algorithm itself (it is a threshold
+/// chain, not a content table), but it still lives in code. The data path
+/// would be an `experience_orb_frames` section in
+/// `assets/vanilla_world_facts_1211.json`; that extractor
+/// (`tools/vanilla_world_facts.py`) is outside this module's ownership.
+const EXPERIENCE_ORB_ICON_THRESHOLDS: [i32; 10] = [2477, 1237, 617, 307, 149, 73, 37, 17, 7, 3];
+
+/// `ExperienceOrb.getIcon()`: the frame index `0..=10` for one orb value.
+pub fn experience_orb_icon(value: i32) -> u8 {
+    for (index, threshold) in EXPERIENCE_ORB_ICON_THRESHOLDS.iter().enumerate() {
+        if value >= *threshold {
+            return (10 - index) as u8;
+        }
+    }
+    0
+}
+
+/// The frame's normalized atlas rectangle `[u0, v0, u1, v1]` inside
+/// `textures/entity/experience_orb.png`.
+///
+/// `gkn.a` offsets 11-71: a 4×4 grid of 16-texel cells in a 64×64 sheet, so
+/// `u = (icon % 4) * 16 / 64` and `v = (icon / 4) * 16 / 64`.
+pub fn experience_orb_frame_uv(icon: u8) -> [f32; 4] {
+    let icon = u32::from(icon.min(15));
+    let sheet = 64.0_f32;
+    let cell = 16.0_f32;
+    let column = (icon % 4) as f32;
+    let row = (icon / 4) as f32;
+    [
+        column * cell / sheet,
+        row * cell / sheet,
+        (column * cell + cell) / sheet,
+        (row * cell + cell) / sheet,
+    ]
+}
+
+/// `gkn.a` offsets 88-139: the RGB vertex colour for an orb of
+/// `age_ticks + partial_ticks` ticks. Returns `(red, green, blue)` in the
+/// channel order the vanilla vertex helper receives.
+pub fn experience_orb_tint(age_ticks: f32) -> [u8; 3] {
+    let age = if age_ticks.is_finite() {
+        age_ticks
+    } else {
+        0.0
+    };
+    let t = age / 2.0;
+    let red = ((t.cos() + 1.0) * 0.5 * 255.0).clamp(0.0, 255.0) as u8;
+    // `cos + 1` is already in `0..=2`; the clamp only guards the `int` cast.
+    let blue = (((t + 4.188_790_3).cos() + 1.0) * 0.1 * 255.0).clamp(0.0, 255.0) as u8;
+    [red, 255, blue]
+}
+
+/// [`experience_orb_tint`] as the packed-RGB `tint_index` word the lit entity
+/// stream decodes. The alpha half of the vanilla vertex colour is
+/// [`EXPERIENCE_ORB_ALPHA`], which that lane has no attribute for yet.
+pub fn experience_orb_tint_index(age_ticks: f32) -> i32 {
+    packed_rgb_tint(experience_orb_tint(age_ticks))
+}
+
+/// The two in-plane axes of the orb quad, in the space the mesh is emitted in.
+///
+/// The vanilla quad is oriented by `mulPose(dispatcher.cameraOrientation())`.
+/// [`EntityRigPose::camera_billboard`] carries that basis when the staging loop
+/// knows it; without it the quad faces the rig's own front (`-Z`), which keeps
+/// the orb visible and correctly sized instead of substituting a model.
+fn experience_orb_axes(pose: EntityRigPose) -> ([f32; 3], [f32; 3]) {
+    // Rig space, `-Z` forward: `x` points left so `x × y` is the front normal.
+    let fallback = ([-1.0_f32, 0.0, 0.0], [0.0_f32, 1.0, 0.0]);
+    let Some([right, up]) = pose.camera_billboard else {
+        return fallback;
+    };
+    let normalized = |v: [f32; 3]| {
+        let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        if len.is_finite() && len > 1e-6 {
+            [v[0] / len, v[1] / len, v[2] / len]
+        } else {
+            [0.0; 3]
+        }
+    };
+    let right = normalized(right);
+    if right == [0.0; 3] {
+        return fallback;
+    }
+    // Gram-Schmidt so a non-orthogonal camera pair cannot shear the quad.
+    let up = normalized(up);
+    let projection = right[0] * up[0] + right[1] * up[1] + right[2] * up[2];
+    let up = normalized([
+        up[0] - right[0] * projection,
+        up[1] - right[1] * projection,
+        up[2] - right[2] * projection,
+    ]);
+    if up == [0.0; 3] {
+        return fallback;
+    }
+    (right, up)
+}
+
+/// `ExperienceOrbRenderer.render`'s single camera-facing quad, in rig space.
+///
+/// Vanilla's vertex order and UV pairing are preserved: `(-0.5, -0.25)` takes
+/// the frame's bottom-left texel, `(0.5, -0.25)` the bottom-right, `(0.5, 0.75)`
+/// the top-right and `(-0.5, 0.75)` the top-left (`gkn` offsets 196-289 with
+/// `f = u0`, `f1 = u1`, `f2 = v0`, `f3 = v1`).
+fn experience_orb_quad(icon: u8, age_ticks: f32, pose: EntityRigPose) -> ExtrudedQuad {
+    let [u0, v0, u1, v1] = experience_orb_frame_uv(icon);
+    let (right, up) = experience_orb_axes(pose);
+    let corner = |x: f32, y: f32| {
+        [
+            right[0] * x * EXPERIENCE_ORB_SCALE + up[0] * y * EXPERIENCE_ORB_SCALE,
+            right[1] * x * EXPERIENCE_ORB_SCALE + up[1] * y * EXPERIENCE_ORB_SCALE
+                + EXPERIENCE_ORB_TRANSLATE_Y,
+            right[2] * x * EXPERIENCE_ORB_SCALE + up[2] * y * EXPERIENCE_ORB_SCALE,
+        ]
+    };
+    ExtrudedQuad {
+        positions: [
+            corner(-0.5, -0.25),
+            corner(0.5, -0.25),
+            corner(0.5, 0.75),
+            corner(-0.5, 0.75),
+        ],
+        // `cameraOrientation()` maps the quad normal to the camera-facing
+        // `back` axis: `right × up` for both the transported basis and the
+        // rig-front fallback.
+        normal: cross(right, up),
+        uv: [[u0, v1], [u1, v1], [u1, v0], [u0, v0]],
+        tint_index: experience_orb_tint_index(age_ticks),
+    }
+}
+
+/// `ExperienceOrbRenderer` (`gkn`): one billboard quad and nothing else —
+/// vanilla's orb has no model, no hurt overlay and no shadow geometry of its
+/// own (the shadow is the dispatcher's per-cell disc).
+fn add_vanilla_experience_orb(mesh: &mut ExtrudedMesh, _spec: EntityRigSpec, pose: EntityRigPose) {
+    let icon = experience_orb_icon(pose.experience_value.unwrap_or(0));
+    let quad = experience_orb_quad(icon, pose.base.age_ticks, pose);
+    if quad.positions.iter().flatten().all(|v| v.is_finite()) {
+        mesh.quads.push(quad);
+    }
+}
+
 /// Dropped item / item display / generic throwable item placeholder: a small
 /// tilted item prism with a bright edge cap. Its bob and spin are the
 /// `ItemEntityRenderer` transform (`dropped_item_pose`), not pose geometry.
@@ -5745,7 +6077,8 @@ fn build_dedicated_vanilla_rig(
         33 => add_vanilla_enderman(mesh, spec, pose),
         34 | 90 => add_vanilla_segmented_pest(mesh, spec, pose),
         36 => add_vanilla_evoker_fangs(mesh, spec, pose),
-        38 | 58 => add_vanilla_item_entity(mesh, spec, pose),
+        38 => add_vanilla_experience_orb(mesh, spec, pose),
+        58 => add_vanilla_item_entity(mesh, spec, pose),
         40 | 106 => add_vanilla_block_entity(mesh, spec, pose),
         41 => add_vanilla_firework(mesh, spec, pose),
         42 => add_fox(mesh, spec, pose, mouth_item_rgb),
@@ -7250,5 +7583,242 @@ mod modded_classifier_tests {
         bare.armor_trim_slots = 0;
         let bare_mesh = build_entity_rig_mesh_with_pose(spec, bare);
         assert!(armor_trim_mesh(&bare_mesh).quads.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod experience_orb_renderer_tests {
+    use super::*;
+
+    /// `ExperienceOrb.getIcon()` (`btc.s()`): eleven frames over the descending
+    /// ladder `[2477, 1237, 617, 307, 149, 73, 37, 17, 7, 3]`, frame `0` below
+    /// three points.
+    #[test]
+    fn experience_orb_icon_walks_the_vanilla_value_ladder() {
+        let bands = [
+            (0, 0),
+            (2, 0),
+            (3, 1),
+            (6, 1),
+            (7, 2),
+            (16, 2),
+            (17, 3),
+            (36, 3),
+            (37, 4),
+            (72, 4),
+            (73, 5),
+            (148, 5),
+            (149, 6),
+            (306, 6),
+            (307, 7),
+            (616, 7),
+            (617, 8),
+            (1236, 8),
+            (1237, 9),
+            (2476, 9),
+            (2477, 10),
+            (i32::MAX, 10),
+        ];
+        for (value, icon) in bands {
+            assert_eq!(experience_orb_icon(value), icon, "value {value}");
+        }
+    }
+
+    /// `gkn.a` offsets 11-71: a 4×4 grid of 16-texel cells in a 64×64 sheet.
+    #[test]
+    fn experience_orb_frame_uv_selects_the_sixteen_frame_grid() {
+        assert_eq!(experience_orb_frame_uv(0), [0.0, 0.0, 0.25, 0.25]);
+        assert_eq!(experience_orb_frame_uv(1), [0.25, 0.0, 0.5, 0.25]);
+        assert_eq!(experience_orb_frame_uv(3), [0.75, 0.0, 1.0, 0.25]);
+        assert_eq!(experience_orb_frame_uv(4), [0.0, 0.25, 0.25, 0.5]);
+        assert_eq!(experience_orb_frame_uv(5), [0.25, 0.25, 0.5, 0.5]);
+        assert_eq!(experience_orb_frame_uv(10), [0.5, 0.5, 0.75, 0.75]);
+    }
+
+    /// `gkn.a` offsets 88-139: `j` (red) is `(cos(t) + 1) · 0.5 · 255`, green is
+    /// the constant `255` and `l` (blue) is `(cos(t + 4π/3) + 1) · 0.1 · 255`
+    /// with `t = (age + partial) / 2`.
+    #[test]
+    fn experience_orb_tint_matches_the_vanilla_pulse() {
+        // t = 0: cos(0) = 1 -> red 255; cos(4π/3) = -0.5 -> blue 12.75 -> 12.
+        assert_eq!(experience_orb_tint(0.0), [255, 255, 12]);
+        // t = π (age 2π): red 0; cos(π + 4π/3) = cos(π/3) = 0.5 -> 38.25 -> 38.
+        let age = 2.0 * PI;
+        assert_eq!(experience_orb_tint(age), [0, 255, 38]);
+        // Green is never modulated and the blue channel never reaches 255.
+        for step in 0..64 {
+            let tint = experience_orb_tint(step as f32 * 0.5);
+            assert_eq!(tint[1], 255);
+            assert!(tint[2] <= 51, "blue {} leaves the 0.1 scale", tint[2]);
+        }
+        // A non-finite clock pins the phase at zero instead of poisoning it.
+        assert_eq!(experience_orb_tint(f32::NAN), [255, 255, 12]);
+    }
+
+    /// The tint reaches the lit stream through the packed-RGB `tint_index`
+    /// lane, flagged so `entity_quad_tint` decodes it as a colour.
+    #[test]
+    fn experience_orb_tint_index_packs_the_pulse() {
+        let index = experience_orb_tint_index(0.0);
+        assert_eq!(index, packed_rgb_tint([255, 255, 12]));
+        assert_eq!(index as u32 & (1 << 30), 1 << 30);
+        assert_eq!(index & 0x00ff_ffff, 0x00ff_ff0c);
+        assert!(mouth_item_tint([1, 2, 3]) == packed_rgb_tint([1, 2, 3]));
+    }
+
+    fn orb_pose(value: i32, camera: Option<[[f32; 3]; 2]>) -> EntityRigPose {
+        EntityRigPose {
+            experience_value: Some(value),
+            camera_billboard: camera,
+            ..EntityRigPose::default()
+        }
+    }
+
+    /// Entity type 38 selects `ExperienceOrbRenderer`'s single quad — not the
+    /// dropped-item plate — at vanilla's 0.3 scale, `+0.1` lift, frame UV and
+    /// quad tint.
+    #[test]
+    fn entity_type_38_builds_the_vanilla_orb_quad() {
+        let spec = classify_entity_rig(EXPERIENCE_ORB_ENTITY_TYPE_ID).expect("orb classifies");
+        assert_eq!(spec.name, "minecraft:experience_orb");
+        assert_eq!(
+            spec.entity_type_id,
+            EXPERIENCE_ORB_ENTITY_TYPE_ID,
+            "the orb id must stay the protocol-767 experience_orb"
+        );
+
+        let mut pose = orb_pose(7, None);
+        pose.base.age_ticks = 0.0;
+        let mesh = build_entity_rig_mesh_with_pose(spec, pose);
+        assert_eq!(mesh.quads.len(), 1, "`gkn` emits one quad and no model");
+        let quad = mesh.quads[0];
+
+        // `translate(0, 0.1, 0)` outside `scale(0.3, 0.3, 0.3)`, with the rig
+        // front (`-Z`) fallback basis.
+        assert_eq!(quad.positions[0], [0.15, 0.025, 0.0]);
+        assert_eq!(quad.positions[1], [-0.15, 0.025, 0.0]);
+        assert_eq!(quad.positions[2], [-0.15, 0.325, 0.0]);
+        assert_eq!(quad.positions[3], [0.15, 0.325, 0.0]);
+        assert_eq!(quad.normal, [0.0, 0.0, -1.0]);
+        // Value 7 is frame 2; vertex 0 takes the frame's bottom-left texel.
+        assert_eq!(quad.uv, [[0.5, 0.25], [0.75, 0.25], [0.75, 0.0], [0.5, 0.0]]);
+        assert_eq!(quad.tint_index, packed_rgb_tint([255, 255, 12]));
+
+        // A camera basis orients the quad exactly like `cameraOrientation()`.
+        let camera = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let posed = build_entity_rig_mesh_with_pose(spec, orb_pose(7, Some(camera)));
+        assert_eq!(posed.quads.len(), 1);
+        assert_eq!(posed.quads[0].positions[0], [-0.15, 0.025, 0.0]);
+        assert_eq!(posed.quads[0].positions[2], [0.15, 0.325, 0.0]);
+        assert_eq!(posed.quads[0].normal, [0.0, 0.0, 1.0]);
+
+        // A degenerate basis falls back instead of emitting a sheared quad.
+        let degenerate = build_entity_rig_mesh_with_pose(
+            spec,
+            orb_pose(7, Some([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]])),
+        );
+        assert_eq!(degenerate.quads[0].normal, [0.0, 0.0, -1.0]);
+    }
+
+    /// `fyh.<clinit>`: `CubeDeformation(1.0f)` for the outer armor model and
+    /// `CubeDeformation(0.5f)` for the leggings model — one and a half model
+    /// pixels, i.e. `1/16` and `0.5/16` blocks.
+    #[test]
+    fn armor_layer_inflation_is_one_and_a_half_model_pixels() {
+        assert_eq!(ARMOR_INFLATE_OUTER, 1.0 / 16.0);
+        assert_eq!(ARMOR_INFLATE_INNER, 0.5 / 16.0);
+        assert_eq!(armor_shell_inflate(ARMOR_SLOT_HEAD), ARMOR_INFLATE_OUTER);
+        assert_eq!(armor_shell_inflate(ARMOR_SLOT_CHEST), ARMOR_INFLATE_OUTER);
+        assert_eq!(armor_shell_inflate(ARMOR_SLOT_FEET), ARMOR_INFLATE_OUTER);
+        assert_eq!(armor_shell_inflate(ARMOR_SLOT_LEGS), ARMOR_INFLATE_INNER);
+
+        // The shells that reach the mesh follow `setPartVisibility`: HEAD is
+        // the head cube alone, LEGS the torso plus both legs.
+        let spec = classify_entity_rig(128).expect("player");
+        let pose = EntityRigPose {
+            armor_visible: true,
+            armor_slots: ARMOR_SLOT_HEAD | ARMOR_SLOT_LEGS,
+            // The second skin layer (`PlayerModel.createMesh`) rides its own
+            // dilation; mask it off so the head cube under the helm is the
+            // tallest body geometry and the delta below is the armor one.
+            player_parts_mask: 0,
+            ..EntityRigPose::default()
+        };
+        let mesh = build_entity_rig_mesh_with_pose(spec, pose);
+        assert_eq!(
+            armor_shell_mesh_for_slots(&mesh, ARMOR_SLOT_HEAD).quads.len(),
+            6,
+            "one head cube, six faces"
+        );
+        assert_eq!(
+            armor_shell_mesh_for_slots(&mesh, ARMOR_SLOT_LEGS).quads.len(),
+            18,
+            "torso and both legs, three cubes"
+        );
+        // Every shell sits outside the body it decorates, by its own model
+        // dilation and never coplanar with the skin.
+        let body = build_entity_rig_mesh_with_pose(
+            spec,
+            EntityRigPose {
+                armor_visible: false,
+                ..pose
+            },
+        );
+        let reach = |m: &ExtrudedMesh| {
+            m.quads
+                .iter()
+                .flat_map(|quad| quad.positions)
+                .fold(f32::NEG_INFINITY, |acc, p| acc.max(p[1]))
+        };
+        let shell_top = reach(&armor_shell_mesh_for_slots(&mesh, ARMOR_SLOT_HEAD));
+        let body_top = reach(&body);
+        assert!(
+            (shell_top - body_top - ARMOR_INFLATE_OUTER).abs() < 1e-6,
+            "helm shell top {shell_top} vs head top {body_top}"
+        );
+    }
+
+    /// `LivingEntityRenderer.render` (`glk` 126-190): the ±85° clamp plus the
+    /// `|delta| > 50°` body absorb.
+    #[test]
+    fn living_head_yaw_clamps_to_eighty_five_degrees() {
+        assert_eq!(VANILLA_NET_HEAD_YAW_LIMIT_DEG, 85.0);
+        assert_eq!(wrap_degrees_180(190.0), -170.0);
+        assert_eq!(wrap_degrees_180(-190.0), 170.0);
+        assert_eq!(wrap_degrees_180(540.0), -180.0);
+        // Under the clamp the delta is untouched.
+        assert_eq!(vanilla_net_head_yaw_deg(30.0), 30.0);
+        assert_eq!(vanilla_net_head_yaw_deg(-30.0), -30.0);
+        // Past it the head stops at 85° and the body absorbs the remainder.
+        assert_eq!(vanilla_net_head_yaw_deg(120.0), 85.0);
+        assert_eq!(vanilla_net_head_yaw_deg(-120.0), -85.0);
+        let (body, net) = vanilla_living_render_yaws(120.0, 0.0);
+        // body = 120 - 85 = 35, then + 85 * 0.2 = 52; net = 120 - 52 = 68.
+        assert_eq!(body, 52.0);
+        assert_eq!(net, 68.0);
+        // A clamped-small delta (<= 50°) takes no absorb at all.
+        let (body, net) = vanilla_living_render_yaws(45.0, 0.0);
+        assert_eq!(body, 0.0);
+        assert_eq!(net, 45.0);
+
+        // The animator is the seam that applies it to the model.
+        let anim = HumanoidAnim {
+            head_yaw_deg: 170.0,
+            ..HumanoidAnim::default()
+        };
+        let model = humanoid_setup_anim(anim);
+        assert!((model.head.rotation[1] - 85.0_f32.to_radians()).abs() < 1e-6);
+        assert!(
+            head_transform(
+                EntityPose {
+                    head_yaw_deg: 170.0,
+                    ..EntityPose::default()
+                },
+                EntityRigPose::default()
+            )[1]
+            .abs()
+                - 85.0_f32.to_radians()
+                < 1e-6
+        );
     }
 }

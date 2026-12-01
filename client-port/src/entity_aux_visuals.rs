@@ -219,7 +219,20 @@ const SHADOW_KERNEL_SUBDIVISIONS: usize = 8;
 
 /// `render()`'s shadow gate arithmetic: `(1 - dist²/256) * shadowOpacity`,
 /// `<= 0` meaning vanilla draws nothing. `shadow_opacity` is the renderer's
-/// `shadowOpacity` field (`gki.f`, `1.0` for every vanilla renderer).
+/// `shadowOpacity` field — `EntityRenderer.f`, which is **not** `1.0`
+/// everywhere: the base ctor stores `1.0F`, while `ItemEntityRenderer`
+/// (`glf.<init>` offsets 20-29) and `ExperienceOrbRenderer` (`gkn.<init>`
+/// offsets 5-14) both overwrite it with `0.75F` next to a `0.15F` shadow
+/// radius. A dropped item or an XP orb therefore casts a quarter weaker shadow
+/// than a mob of the same radius.
+///
+/// Debt: the fact has no data path yet. `entity_shadow_radii` in
+/// `assets/vanilla_world_facts_1211.json` carries the radius per renderer but
+/// not the opacity, so a consumer that hard-codes `1.0` (the staging loop
+/// today) overstates exactly those two renderers. The extractor
+/// (`tools/vanilla_world_facts.py`) owes an `opacity` field beside `radius`;
+/// until it lands, this parameter is the only honest seam and callers must
+/// thread the renderer's own value through it rather than assume `1.0`.
 pub fn entity_shadow_opacity(distance_sqr: f64, shadow_opacity: f32) -> f32 {
     ((1.0 - distance_sqr / ENTITY_SHADOW_DISTANCE_FADE_SQR) * f64::from(shadow_opacity)) as f32
 }
@@ -405,6 +418,100 @@ pub fn entity_shadow_cell_quad(
         uv,
         tint_index: shadow_tint_index(darkness),
     })
+}
+
+/// Sub-quads per cell edge in [`entity_shadow_cell_quads`]: the resolution at
+/// which a boundary cell reproduces vanilla's per-texel disc.
+///
+/// Vanilla fetches `misc/shadow.png` once per vertex and lets the hardware
+/// interpolate, so the disc's outline is resolved to 1/64 of the entity's
+/// `±radius` window. One Megu quad carries a single `tint_index`, so the shape
+/// only exists if the cell is subdivided; `4` gives 16 samples per cell, which
+/// is the same order as the sheet's own 1-texel rim at the small radii players
+/// actually see (`shadow.png`'s fade band is `0.464..0.487` of the half-extent,
+/// i.e. ~1.5 texels, so a finer grid would not add information).
+pub const SHADOW_DISC_SUBDIVISIONS: usize = 4;
+
+/// Cell coverage above which the whole cell is inside the full-alpha disc and
+/// one quad reproduces the kernel exactly — the cheap path that keeps a
+/// large-radius entity from emitting `16 × cells` quads.
+const SHADOW_CELL_UNIFORM_COVERAGE: f32 = 0.999;
+
+/// `renderShadowPart`'s cell, resolved to the `shadow.png` disc.
+///
+/// Vanilla emits **one** quad per accepted cell and lets the texture's alpha do
+/// the shaping: `renderShadowPart` computes a single `f` for the cell and
+/// `shadowVertex` writes `(uv, alpha)` per corner, with the UVs spanning the
+/// cell's window of the disc. Megu's lit stream carries no per-texel alpha, so
+/// folding the disc into one `tint_index` turned a round shadow into a
+/// uniformly dark square of the same mean value.
+///
+/// This function resolves the shape instead: a cell the disc covers completely
+/// still emits its single quad, and a cell the disc only clips is subdivided
+/// [`SHADOW_DISC_SUBDIVISIONS`]² and each sub-quad carries its own kernel
+/// sample. `entity_shadow_cell_quad` stays the single-quad form for callers that
+/// cannot afford the extra geometry.
+pub fn entity_shadow_cell_quads(
+    scan: &EntityShadowScan,
+    cell: [i32; 3],
+    brightness: f32,
+) -> Vec<ExtrudedQuad> {
+    let alpha = entity_shadow_part_alpha(scan.opacity, scan.pos[1], cell[1], brightness);
+    if !(alpha > 0.0) {
+        return Vec::new();
+    }
+    let alpha = alpha.min(1.0);
+    let coverage = entity_shadow_cell_coverage(scan, cell[0], cell[2]);
+    if coverage >= SHADOW_CELL_UNIFORM_COVERAGE {
+        return entity_shadow_cell_quad(scan, cell, brightness)
+            .into_iter()
+            .collect();
+    }
+    if coverage * alpha <= 0.0 {
+        return Vec::new();
+    }
+    let n = SHADOW_DISC_SUBDIVISIONS;
+    let step = 1.0 / n as f32;
+    let inv_diameter = 1.0 / (2.0 * scan.radius);
+    let y = cell[1] as f32 + ENTITY_SHADOW_SURFACE_LIFT as f32;
+    let mut quads = Vec::new();
+    for row in 0..n {
+        for column in 0..n {
+            let x0 = cell[0] as f32 + column as f32 * step;
+            let z0 = cell[2] as f32 + row as f32 * step;
+            let (x1, z1) = (x0 + step, z0 + step);
+            // The sub-cell centre is the kernel sample: vanilla interpolates
+            // the same way between the sheet's texels.
+            let u = 0.5 - ((x0 + x1) * 0.5 - scan.pos[0] as f32) * inv_diameter;
+            let v = 0.5 - ((z0 + z1) * 0.5 - scan.pos[2] as f32) * inv_diameter;
+            let darkness = entity_shadow_kernel(u, v) * alpha;
+            if darkness <= 0.0 {
+                continue;
+            }
+            let positions = [
+                [x0, y, z0],
+                [x0, y, z1],
+                [x1, y, z1],
+                [x1, y, z0],
+            ];
+            if !positions.iter().flatten().all(|value| value.is_finite()) {
+                continue;
+            }
+            let uv = [
+                [0.5 - (x0 - scan.pos[0] as f32) * inv_diameter, 0.5 - (z0 - scan.pos[2] as f32) * inv_diameter],
+                [0.5 - (x0 - scan.pos[0] as f32) * inv_diameter, 0.5 - (z1 - scan.pos[2] as f32) * inv_diameter],
+                [0.5 - (x1 - scan.pos[0] as f32) * inv_diameter, 0.5 - (z1 - scan.pos[2] as f32) * inv_diameter],
+                [0.5 - (x1 - scan.pos[0] as f32) * inv_diameter, 0.5 - (z0 - scan.pos[2] as f32) * inv_diameter],
+            ];
+            quads.push(ExtrudedQuad {
+                positions,
+                normal: [0.0, 1.0, 0.0],
+                uv,
+                tint_index: shadow_tint_index(darkness),
+            });
+        }
+    }
+    quads
 }
 
 /// Vertex format for the auxiliary renderers that need more than
@@ -1239,6 +1346,68 @@ mod tests {
         let high = scan_at([0.5, 70.0, 0.5], [0.5, 70.0, 0.5], 0.5);
         // scan_y 64 is 6 below feet: h = 1 - 3 = -2 -> g < 0.
         assert!(entity_shadow_cell_quad(&high, [0, 64, 0], 1.0).is_none());
+    }
+
+    /// `shadow.png` measured from the pinned jar: alpha is `255` out to
+    /// `29.65/64 = 0.4633` of the half-window and reaches `0` at
+    /// `31.25/64 = 0.4883`, with the rim resolving one palette step per texel.
+    #[test]
+    fn shadow_kernel_matches_the_jar_alpha_profile() {
+        assert_eq!(SHADOW_KERNEL_FADE_START, 0.464);
+        assert_eq!(SHADOW_KERNEL_FADE_END, 0.487);
+        // Inside the disc, at the rim's inner edge, past its outer edge.
+        assert_eq!(entity_shadow_kernel(0.5, 0.5), 1.0);
+        assert_eq!(entity_shadow_kernel(0.5 + 0.46, 0.5), 1.0);
+        assert_eq!(entity_shadow_kernel(0.5 + 0.49, 0.5), 0.0);
+        // Half-way through the rim the profile is linear (one texel band).
+        let mid = entity_shadow_kernel(0.5 + (0.464 + 0.487) * 0.5, 0.5);
+        assert!((mid - 0.5).abs() < 0.05, "rim sample {mid}");
+        // Radially symmetric.
+        assert_eq!(
+            entity_shadow_kernel(0.5 + 0.47, 0.5),
+            entity_shadow_kernel(0.5, 0.5 + 0.47)
+        );
+    }
+
+    /// A cell the disc only clips is resolved into sub-quads so the shadow is a
+    /// disc, not a dark square of the same mean value. A radius-0.5 orb fills
+    /// `π/4` of one cell, so the four corner sub-cells fall outside the kernel.
+    #[test]
+    fn boundary_cells_resolve_the_shadow_disc() {
+        let scan = scan_at([0.5, 64.0, 0.5], [0.5, 64.0, 0.5], 0.5);
+        let quads = entity_shadow_cell_quads(&scan, [0, 64, 0], 1.0);
+        assert_eq!(
+            quads.len(),
+            SHADOW_DISC_SUBDIVISIONS * SHADOW_DISC_SUBDIVISIONS - 4,
+            "the four corner sub-cells lie outside the disc"
+        );
+        let top = (64.0 + ENTITY_SHADOW_SURFACE_LIFT) as f32;
+        for quad in &quads {
+            assert_eq!(quad.normal, [0.0, 1.0, 0.0]);
+            assert!(quad.positions.iter().all(|p| (p[1] - top).abs() < 1e-6));
+            // Each sub-quad keeps the packed-RGB darkening the lane decodes.
+            let packed = quad.tint_index as u32;
+            assert_eq!(packed & (1 << 30), 1 << 30, "packed-RGB darkening");
+        }
+        // Cells outside the disc emit nothing at all.
+        assert!(entity_shadow_cell_quads(&scan, [3, 64, 0], 1.0).is_empty());
+        // The single-quad form stays the coarse path for the same cell.
+        assert!(entity_shadow_cell_quad(&scan, [0, 64, 0], 1.0).is_some());
+    }
+
+    /// A cell fully inside the full-alpha disc keeps its single quad, so a
+    /// large-radius entity never pays `16 × cells` quads.
+    #[test]
+    fn fully_covered_cells_keep_one_quad() {
+        let scan = scan_at([0.5, 64.0, 0.5], [0.5, 64.0, 0.5], 2.0);
+        let quads = entity_shadow_cell_quads(&scan, [0, 64, 0], 1.0);
+        assert_eq!(quads.len(), 1);
+        let single = entity_shadow_cell_quad(&scan, [0, 64, 0], 1.0).expect("single");
+        assert_eq!(quads[0].positions, single.positions);
+        assert_eq!(quads[0].tint_index, single.tint_index);
+        // The height falloff gates the disc path exactly like the single quad.
+        let high = scan_at([0.5, 70.0, 0.5], [0.5, 70.0, 0.5], 2.0);
+        assert!(entity_shadow_cell_quads(&high, [0, 64, 0], 1.0).is_empty());
     }
 
     #[test]
