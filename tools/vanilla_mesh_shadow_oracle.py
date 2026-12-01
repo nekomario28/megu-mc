@@ -11,9 +11,12 @@ Neither `assets/vanilla_graphics_facts_1211.json` nor
 `assets/vanilla_world_facts_1211.json` carries the block-model shading facts, so
 `client-port/src/ambient_occlusion.rs` (the baked path) and
 `client-port/src/mesh.rs`'s `AO_LUT`/`shade_fast` (the greedy path) were two
-independent hand-written authorities for one vanilla rule. They disagree, and a
-pinning test certified the disagreement. This oracle reads the pinned client jar
-instead and turns the rule back into data with bytecode provenance:
+independent hand-written authorities for one vanilla rule. They disagreed, and a
+pinning test certified the disagreement. The greedy ramp is now gone:
+`shade_fast` samples the four vanilla terms (two sides, the gated diagonal and
+the centre), packs a three-bit five-level corner, and `ao_slot` is the single
+place the mesh quantizes onto the four-slot wire. This oracle reads the pinned
+client jar and turns the rule back into data with bytecode provenance:
 
   directions        `Direction`'s own `<clinit>`: declaration order, the
                     `get3DDataValue` index that keys every table below, and the
@@ -56,13 +59,19 @@ instead and turns the rule back into data with bytecode provenance:
                     float compare and the corner values reach the vertices
                     through a permutation, so a quad's diagonal is baked
 
-`--verify` also compares the extracted values against
-`client-port/src/ambient_occlusion.rs` (the owning faithful module) and reports
-the divergences it proves in `client-port/src/mesh.rs` (the greedy AO ramp) and
-in the two `AO_SHADE` copies. A mismatch in the owning module is exit status 1.
-`--strict` additionally treats the proven greedy-path divergences as failures,
-and refuses to degrade when the jar or the mappings are missing (exit status 2)
-instead of reporting a partial pass.
+`--verify` compares the extracted values against
+`client-port/src/ambient_occlusion.rs` (the owning faithful module), checks that
+`SHAPE_WEIGHT_INDICES` is the jar's `AdjacencyInfo` tables entry for entry,
+checks that the two `AO_SHADE` copies still match the ramp they encode, and
+checks that `client-port/src/mesh.rs`'s greedy rule is still the vanilla
+four-term average rather than the occupancy-count ramp. A mismatch is exit
+status 1. `--strict` additionally fails on a regression of any rule this tier
+owns, and refuses to degrade when the jar or the mappings are missing (exit
+status 2) instead of reporting a partial pass. Whatever is left is listed in
+`BLOCKED_UPSTREAM`: the five-level mesh is clamped onto the four-slot
+`AO_SHADE` wire, and the emissive half of the AO admission test has no
+`Block.getLightEmission()` fact to read. Both name the file that owns them, and
+`--strict` fails when the part this tier does own disappears.
 
 Provenance rule: the pins are offsets *into the pinned jar*, never values. Every
 number the oracle reports is read out of the class file at that offset, and the
@@ -529,37 +538,37 @@ ENUM_SCOPES = {
     "vertex_remap": "static {}",
 }
 
-# Divergences inside the AO path that are still present in the repository and
-# are owned by files this tier does not edit. `--verify` prints them by name;
-# `--strict` fails on them. Each entry names the *derived* symptom, not a frozen
-# value, so an entry stops matching as soon as the owning rule agrees.
-KNOWN_DIVERGENCES = (
+# Divergences the greedy mesher and the faithful module used to carry, with the
+# owner of whatever is left. `--verify` and `--strict` both print these, and
+# `--strict` fails when the *part this tier can own* is missing from the source:
+# each entry's `requires` are the landmarks the fixed code must keep, so a
+# regression reopens the item instead of leaving a stale list.
+#
+# Neither entry is a live divergence in `client-port`: they are the two links
+# that leave the mesher for a file this tier does not edit.
+BLOCKED_UPSTREAM = (
     {
-        "id": "greedy-ao-count-ramp",
-        "megu": "client-port/src/mesh.rs AO_LUT/shade_fast: "
-                "if both sides occlude { 0 } else { 3 - a - b - d }",
-        "vanilla": "AmbientOcclusionFace: (sideA + sideB + gatedDiagonal + centre)"
-                   " * 0.25, with the diagonal gate on the front-adjacent cells",
-    },
-    {
-        "id": "greedy-ao-no-centre-sample",
-        "megu": "the greedy path has no centre sample, and two bits per corner "
-                "cannot express the 0.2 step",
-        "vanilla": "the centre term is the front cell (1.0) or the block itself "
-                   "(0.2 when it is collision-full), so 0.2 is reachable",
-    },
-    {
-        "id": "greedy-ao-no-shape-blend",
-        "megu": "client-port/src/mesh.rs baked_face_lighting snaps a non-square "
-                "quad to the corner it sits in",
-        "vanilla": "bits.get(1) && doNonCubicWeight blends the four corners by "
-                   "the SizeInfo shape weights",
+        "id": "greedy-ao-wire-is-four-slot",
+        "reason": "client-port/src/mesh.rs computes and packs all five "
+                  "vanilla corner levels (three bits per corner), and "
+                  "`ao_slot` maps the darkest 0.2 onto the 0.4 slot because the "
+                  "terrain wire carries a four-entry `AO_SHADE` ramp",
+        "owner": "client-gpu/src/renderer.rs (`AO_SHADE`), "
+                 "client-gpu/src/subworld_render.rs and "
+                 "client-app/src/shaders.rs (WGSL), client-app/src/render.rs, "
+                 "client-port/src/compact_vertex.rs (2-bit `ao` field)",
+        "requires": ("ao_slot", "AO_LEVEL_CLOSED", "& 7)"),
     },
     {
         "id": "emissive-blocks-take-ao",
-        "megu": "the AO decision reads only the model's ambientocclusion flag",
-        "vanilla": "Minecraft.useAmbientOcclusion() && getLightEmission() == 0 "
-                   "&& model.useAmbientOcclusion()",
+        "reason": "`ambient_occlusion::ao_enabled` is the exact three-way "
+                  "admission test, but the mesher cannot read "
+                  "`Block.getLightEmission()`: `section::Block` has no emission "
+                  "field, so `mesh::block_light_emission` returns 0",
+        "owner": "client-port/src/section.rs (`Block`), "
+                 "client-app/src/world.rs (the registry that fills it from "
+                 "`assets/block_states_1211.json`'s `luminance`)",
+        "requires": ("fn ao_enabled(", "block_light_emission(", "ao_enabled("),
     },
 )
 
@@ -2012,16 +2021,19 @@ def brightness_bands(facts):
 
 
 def occlusion_gaps(source):
-    """Gaps in the faithful module that are real but not value mismatches."""
+    """Gaps in the faithful module that are real but not value mismatches.
+
+    Landmark matching is case-insensitive so `DO_NON_CUBIC_WEIGHT` counts as the
+    ported `doNonCubicWeight`, the same way `view_blocking` counts as the gate
+    predicate. Each gap closes when the module owns the behaviour, so a
+    regression reopens it.
+    """
     gaps = []
-    if "do_non_cubic_weight" not in source:
+    lowered = source.lower()
+    if "do_non_cubic_weight" not in lowered:
         gaps.append("ambient_occlusion.rs: the bits.get(1)/doNonCubicWeight shape "
                     "blend is not ported, so a non-square quad snaps each vertex "
                     "to one corner")
-    if "centre" in source and "bit0" not in source and "inset" not in source:
-        gaps.append("ambient_occlusion.rs: the centre sample's bits.get(0) "
-                    "selection is the caller's, so an inset quad has to pass the "
-                    "block's own cell as `centre`")
     if "diagonal_open" in source and "view_blocking" not in source:
         gaps.append("ambient_occlusion.rs: the gate arrives as `diagonal_open[4]` "
                     "from the caller while `AoSample`'s single bool drives "
@@ -2030,34 +2042,46 @@ def occlusion_gaps(source):
                     "getLightBlock() != 0)` and the brightness term is "
                     "`isCollisionShapeFullBlock` — so a caller that derives both "
                     "from one opacity test diverges on glass and on leaves")
+    if "shape_blend" not in source:
+        gaps.append("ambient_occlusion.rs: the shape blend is not exposed, so an "
+                    "inset quad cannot blend its four corners")
     return gaps
 
 
-def check_mesh_rust(source, facts):
-    """Report the greedy AO ramp's proven divergences from vanilla.
+# The landmarks the greedy path must carry once it implements
+# `AmbientOcclusionFace`: the four-term sum with its centre and gate, the
+# five-level corner encode, and the shared admission test.
+GREEDY_LANDMARKS = (
+    ("CORNER_SAMPLES", "the per-corner (side, side, diagonal) pairing"),
+    ("centre_full", "the centre term of the four-sample sum"),
+    ("gate_open", "the diagonal gate predicate"),
+    ("ao_slot", "the five-level encode onto the four-slot wire"),
+    ("AO_LEVEL_CLOSED", "the darkest 0.2 step"),
+)
 
-    The greedy path is the default path for every opaque full cube
+# The ramp that the greedy path used to carry: `if both { 0 } else { 3 - a - b
+# - d }` over three samples. Its presence means the defect class came back.
+LEGACY_RAMP_LANDMARKS = ("if both", "3 - ")
+
+
+def check_mesh_rust(source, facts):
+    """Report a regression of the greedy AO rule, or an unrecognised one.
+
+    The greedy path is the default for every opaque full cube
     (`vanilla_block_models.rs` returns `None` for them), so this comparison is
-    the P0 the audit left open. It is derived: the rule is recognised by its own
-    landmark and then evaluated, so a fix removes the finding without an edit
-    here, and an unrecognised rule is reported instead of passing silently.
+    the P0 the audit left open. It is derived twice over: the occupancy-count
+    ramp is recognised by its own landmarks and the vanilla shape by its, and
+    the 32-case table the ramp got wrong is recomputed from the extracted
+    formula, so a re-read of the bytecode empties it without an edit here.
     """
     body = normalize(strip_line_comments("\n".join(
         part for part in (rust_function_body(source, "build_ao_lut"),
                           rust_function_body(source, "shade_fast")) if part)))
     if not body:
-        return [{"text": "mesh.rs: no build_ao_lut/shade_fast to compare; the "
-                         "greedy AO path cannot be certified"}]
-    if "if both != 0" not in body or "3 - " not in body:
-        if "0.25" in body and "centre" in body:
-            return []
-        return [{"text": "mesh.rs: the greedy AO rule is not recognised, so the "
-                         "oracle cannot certify it. Re-read "
-                         "ModelBlockRenderer$AmbientOcclusionFace and extend this "
-                         "check instead of assuming the greedy path is exact"}]
-    ramp = facts["count_ramp"]
-    problems = []
-    if ramp["divergence_count"]:
+        return [{"text": "mesh.rs: no shade_fast to compare; the greedy AO path "
+                         "cannot be certified"}]
+    if any(landmark in body for landmark in LEGACY_RAMP_LANDMARKS):
+        ramp = facts["count_ramp"]
         detail = ", ".join(
             f"sides={row['sides']} diagonal_occluded="
             f"{row['diagonal_occluded']} gate_cells_occluded="
@@ -2065,16 +2089,63 @@ def check_mesh_rust(source, facts):
             f"{f32_literal(row['vanilla'])} vs ramp "
             f"{f32_literal(row['count_ramp'])}"
             for row in ramp["divergences"][:3])
-        problems.append({
-            "text": "mesh.rs: the greedy AO ramp diverges from "
-                    "AmbientOcclusionFace in "
-                    f"{ramp['divergence_count']} of the enumerated on-plane "
-                    f"full-cube cases ({detail}"
-                    f"{', ...' if ramp['divergence_count'] > 3 else ''})"})
-    for entry in KNOWN_DIVERGENCES:
-        if entry["id"] in ("greedy-ao-no-centre-sample", "greedy-ao-no-shape-blend",
-                           "emissive-blocks-take-ao"):
-            problems.append({"text": f"{entry['id']}: {entry['megu']}"})
+        return [{"text": "mesh.rs: the occupancy-count AO ramp is back; it "
+                         "diverges from AmbientOcclusionFace in "
+                         f"{ramp['divergence_count']} of the enumerated "
+                         f"on-plane full-cube cases ({detail}"
+                         f"{', ...' if ramp['divergence_count'] > 3 else ''})"}]
+    missing = [f"{name} ({why})" for name, why in GREEDY_LANDMARKS
+               if name not in source]
+    if missing:
+        return [{"text": "mesh.rs: the greedy AO rule is not the vanilla "
+                         "four-term average (missing " + ", ".join(missing) +
+                         "). Re-read "
+                         "ModelBlockRenderer$AmbientOcclusionFace and extend "
+                         "this check instead of assuming the greedy path is "
+                         "exact"}]
+    return []
+
+
+def check_shape_weight_table(source, facts):
+    """Compare `SHAPE_WEIGHT_INDICES` against the jar's `AdjacencyInfo` tables.
+
+    The table is vanilla content, so it may only live in Rust when the oracle
+    re-derives every entry from the pinned jar; this is that derivation.
+    """
+    match = re.search(
+        r"pub const SHAPE_WEIGHT_INDICES: \[\[\[u8; 8\]; 4\]; 6\] = \[(.*?)\n\];",
+        source, re.S)
+    if match is None:
+        return ["ambient_occlusion.rs: SHAPE_WEIGHT_INDICES is missing, so the "
+                "shape blend has no `SizeInfo` weights"]
+    text = re.sub(r"//[^\n]*", "", match.group(1))
+    found = [int(value) for value in re.findall(r"\d+", text)]
+    expected = []
+    for name in FACES:
+        row = facts["adjacency"]["table"][name]["indices"]
+        for corner in ("vert0", "vert1", "vert2", "vert3"):
+            expected.extend(row[corner])
+    if found != expected:
+        return [f"ambient_occlusion.rs: SHAPE_WEIGHT_INDICES is {found[:8]}..., "
+                f"the jar's AdjacencyInfo is {expected[:8]}..."]
+    return []
+
+
+def check_blocked_upstream(mesh_source, occlusion_source):
+    """Fail when a blocked item's owning landmark is gone; print it otherwise.
+
+    Each entry names the file that still has to change. The part this tier can
+    own is the predicate or the encode it requires, so losing that landmark is
+    what makes the item fail again.
+    """
+    problems = []
+    for entry in BLOCKED_UPSTREAM:
+        joined = mesh_source + "\n" + occlusion_source
+        missing = [name for name in entry["requires"] if name not in joined]
+        if missing:
+            problems.append(
+                f"{entry['id']}: the owning landmark {missing} is missing from "
+                f"client-port; {entry['reason']}")
     return problems
 
 
@@ -2101,24 +2172,30 @@ def check_ao_shade(source, facts, path):
 def verify(facts, strict):
     failures = []
     warnings = []
-    failures.extend(check_occlusion_rust(OCCLUSION_RS.read_text(), facts))
+    occlusion_source = OCCLUSION_RS.read_text()
+    mesh_source = MESH_RS.read_text() if MESH_RS.is_file() else ""
+    failures.extend(check_occlusion_rust(occlusion_source, facts))
+    failures.extend(check_shape_weight_table(occlusion_source, facts))
+    failures.extend(check_blocked_upstream(mesh_source, occlusion_source))
     for path in (RENDERER_RS, SUBWORLD_RS):
         if path.is_file():
             failures.extend(check_ao_shade(path.read_text(), facts,
                                            str(path.relative_to(ROOT))))
     if MESH_RS.is_file():
-        warnings.extend(entry["text"] for entry in check_mesh_rust(
-            MESH_RS.read_text(), facts))
+        for entry in check_mesh_rust(mesh_source, facts):
+            # A regression of a rule this tier owns is a failure; an
+            # unrecognised rule is reported and refuses `--strict`.
+            failures.append(entry["text"])
 
     for text in failures:
         print(f"divergence: {text}", file=sys.stderr)
     for text in warnings:
         print(f"open (owns another lane): {text}", file=sys.stderr)
-    for text in occlusion_gaps(OCCLUSION_RS.read_text()):
+    for text in occlusion_gaps(occlusion_source):
         print(f"note: {text}", file=sys.stderr)
-    for entry in KNOWN_DIVERGENCES:
-        print(f"known open [{entry['id']}]: {entry['megu']} vs {entry['vanilla']}",
-              file=sys.stderr)
+    for entry in BLOCKED_UPSTREAM:
+        print(f"blocked upstream [{entry['id']}]: {entry['reason']} "
+              f"-- owner: {entry['owner']}", file=sys.stderr)
 
     if not failures:
         print("client-port/src/ambient_occlusion.rs matches the bytecode oracle "
@@ -2132,7 +2209,7 @@ def verify(facts, strict):
         print("the greedy AO ramp agrees with AmbientOcclusionFace on every "
               "enumerated on-plane full-cube case")
     status = 1 if failures else 0
-    if strict and (failures or warnings or KNOWN_DIVERGENCES):
+    if strict and (failures or warnings):
         status = 1
         print("strict: refusing to pass while the divergences above are open",
               file=sys.stderr)

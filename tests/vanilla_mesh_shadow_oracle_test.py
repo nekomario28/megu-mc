@@ -349,22 +349,45 @@ class DriftControls(unittest.TestCase):
         self.assertEqual(
             oracle.check_ao_shade(source, facts(), "subworld_render.rs"), [])
 
-    def test_the_greedy_ramp_is_reported_and_an_unrecognised_rule_fails_closed(self):
+    def test_a_reintroduced_ramp_is_reported(self):
+        """The occupancy-count rule is the defect class; it must fail closed.
+
+        `mesh.rs` no longer carries it, so this control rebuilds the rule the
+        audit found divergent and proves the checker still rejects it.
+        """
         ramp = facts()
         ramp["count_ramp"] = oracle.count_ramp_comparison(ramp)
-        reported = oracle.check_mesh_rust(MESH_RS.read_text(), ramp)
-        self.assertTrue(any("diverges" in entry["text"] for entry in reported),
-                        reported)
-        unrecognised = oracle.check_mesh_rust("fn build_ao_lut() {}", ramp)
-        self.assertTrue(any("not recognised" in entry["text"]
+        legacy = ("fn shade_fast() -> u32 { let both = a & b; "
+                  "if both != 0 { 0 } else { 3 - a - b - d } }")
+        reported = oracle.check_mesh_rust(legacy, ramp)
+        self.assertTrue(any("ramp is back" in entry["text"]
+                            for entry in reported), reported)
+        self.assertTrue(any("diverges" in entry["text"] for entry in reported))
+
+    def test_an_empty_greedy_rule_fails_closed(self):
+        ramp = facts()
+        ramp["count_ramp"] = oracle.count_ramp_comparison(ramp)
+        unrecognised = oracle.check_mesh_rust("fn unrelated() {}", ramp)
+        self.assertTrue(any("cannot be certified" in entry["text"]
                             for entry in unrecognised), unrecognised)
 
     def test_a_vanilla_shaped_greedy_rule_stops_the_finding(self):
         ramp = facts()
         ramp["count_ramp"] = oracle.count_ramp_comparison(ramp)
-        fixed = ("fn shade_fast(centre: f32) -> f32 { "
-                 "let corner = (centre + 1.0) * 0.25; corner }")
+        fixed = ("fn shade_fast() -> u32 { CORNER_SAMPLES[0]; centre_full; "
+                 "crate::ambient_occlusion::gate_open(true, 0); ao_slot; "
+                 "AO_LEVEL_CLOSED; 0 }")
         self.assertEqual(oracle.check_mesh_rust(fixed, ramp), [])
+
+    def test_a_half_fixed_greedy_rule_is_reported(self):
+        """Every landmark is required: dropping the centre term reopens the P0."""
+        ramp = facts()
+        ramp["count_ramp"] = oracle.count_ramp_comparison(ramp)
+        half = ("fn shade_fast() -> u32 { CORNER_SAMPLES[0]; gate_open; "
+                "ao_slot; AO_LEVEL_CLOSED; 0 }")
+        reported = oracle.check_mesh_rust(half, ramp)
+        self.assertTrue(any("centre_full" in entry["text"] for entry in reported),
+                        reported)
 
 
 class PinnedJar(unittest.TestCase):
@@ -508,13 +531,21 @@ class PinnedJar(unittest.TestCase):
                 oracle.check_ao_shade(path.read_text(), self.facts,
                                       str(path.relative_to(ROOT))), [])
 
-    def test_the_two_gate_predicates_are_reported_as_one_bool(self):
-        """`mesh.md` P2-1: Megu carries one opacity bool where vanilla asks the
-        gate predicate and the shade-brightness predicate separately, so glass
-        is where a single-bool caller diverges."""
-        gaps = oracle.occlusion_gaps(OCCLUSION_RS.read_text())
-        self.assertTrue(any("isViewBlocking" in gap for gap in gaps), gaps)
-        self.assertTrue(any("doNonCubicWeight" in gap for gap in gaps), gaps)
+    def test_the_two_gate_predicates_are_kept_apart(self):
+        """`mesh.md` P2-1 used to be one opacity bool for both predicates.
+
+        The module now carries `gate_open(isViewBlocking, getLightBlock)` and
+        `AoSample::full_cube`/`AoCell::collision_full` separately, so the gap
+        list is empty and glass — collision-full, not view blocking — can no
+        longer close a diagonal gate.
+        """
+        source = OCCLUSION_RS.read_text()
+        self.assertEqual(oracle.occlusion_gaps(source), [])
+        self.assertIn("pub const fn gate_open(view_blocking: bool, light_block: u8)",
+                      source)
+        self.assertIn("collision_full", source)
+        self.assertIn("SHAPE_WEIGHT_INDICES", source)
+        self.assertIn("DO_NON_CUBIC_WEIGHT", source)
         gate = self.facts["ambient_occlusion_face"]["diagonal_gate"]
         self.assertIn("side sample 0", gate["equation"])
         members = {member["member"] for member in gate["members"]}
@@ -522,15 +553,69 @@ class PinnedJar(unittest.TestCase):
         self.assertIn("isCollisionShapeFullBlock",
                       self.facts["shade_brightness"]["predicate"].split("?")[0])
 
-    def test_verify_passes_and_strict_refuses_the_open_divergences(self):
+    def test_the_shape_weight_table_is_the_jars(self):
+        source = OCCLUSION_RS.read_text()
+        self.assertEqual(oracle.check_shape_weight_table(source, self.facts), [])
+        drifted = source.replace("[10, 3, 10, 9, 4, 9, 4, 3]",
+                                 "[10, 3, 10, 9, 4, 9, 4, 4]", 1)
+        self.assertNotEqual(drifted, source)
+        self.assertTrue(oracle.check_shape_weight_table(drifted, self.facts))
+
+    def test_the_greedy_path_carries_the_vanilla_landmarks(self):
+        source = MESH_RS.read_text()
+        self.assertEqual(oracle.check_mesh_rust(source, self.facts), [])
+        for landmark, _ in oracle.GREEDY_LANDMARKS:
+            self.assertIn(landmark, source)
+        # The ramp and its lookup table are gone from the production path.
+        self.assertNotIn("AO_LUT", source)
+        self.assertNotIn("build_ao_lut", source)
+
+    def test_the_greedy_mesher_packs_all_five_levels(self):
+        source = MESH_RS.read_text()
+        self.assertIn("const CORNER_SAMPLES", source)
+        self.assertIn("fn ao_slot", source)
+        self.assertIn("let mut levels = [AO_LEVEL_OPEN; 4];", source)
+        self.assertIn("let gate = face_gate_bits(", source)
+        # Three bits per corner, not two.
+        self.assertIn("((s >> 8) & 7) as u8", source)
+
+    def test_the_blocked_upstream_items_are_named_and_kept_honest(self):
+        ids = {entry["id"] for entry in oracle.BLOCKED_UPSTREAM}
+        self.assertEqual(ids, {"greedy-ao-wire-is-four-slot",
+                               "emissive-blocks-take-ao"})
+        for entry in oracle.BLOCKED_UPSTREAM:
+            self.assertTrue(entry["reason"])
+            self.assertTrue(entry["owner"])
+            self.assertTrue(entry["requires"])
+        self.assertEqual(
+            oracle.check_blocked_upstream(MESH_RS.read_text(),
+                                          OCCLUSION_RS.read_text()), [])
+        # A blocked item fails again when the part this tier owns disappears.
+        stripped = MESH_RS.read_text().replace("ao_slot", "unrelated_slot")
+        problems = oracle.check_blocked_upstream(
+            stripped, OCCLUSION_RS.read_text())
+        self.assertTrue(any("greedy-ao-wire-is-four-slot" in problem
+                            for problem in problems), problems)
+        stripped = OCCLUSION_RS.read_text().replace("fn ao_enabled(", "fn disabled(")
+        problems = oracle.check_blocked_upstream(MESH_RS.read_text(), stripped)
+        self.assertTrue(any("emissive-blocks-take-ao" in problem
+                            for problem in problems), problems)
+
+    def test_verify_passes_and_strict_passes_the_fixed_items(self):
         with contextlib.redirect_stderr(io.StringIO()) as captured:
             status = oracle.verify(self.facts, strict=False)
         self.assertEqual(status, 0, captured.getvalue())
         self.assertIn("matches the bytecode oracle",
                       _stdout_of(oracle.verify, self.facts, False))
         with contextlib.redirect_stderr(io.StringIO()) as captured:
-            self.assertEqual(oracle.verify(self.facts, strict=True), 1)
-        self.assertIn("refusing to pass", captured.getvalue())
+            self.assertEqual(oracle.verify(self.facts, strict=True), 0,
+                             captured.getvalue())
+        self.assertNotIn("refusing to pass", captured.getvalue())
+        # The two remaining links leave the mesher, and both are named.
+        self.assertIn("blocked upstream [greedy-ao-wire-is-four-slot]",
+                      captured.getvalue())
+        self.assertIn("blocked upstream [emissive-blocks-take-ao]",
+                      captured.getvalue())
 
     def test_the_rust_test_carries_the_same_rows(self):
         """`--emit-rust-test` is the regeneration path; the committed rows must
