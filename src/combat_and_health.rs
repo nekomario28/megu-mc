@@ -1032,22 +1032,26 @@ fn note_unmounted_item_tag(tag: &str) {
     }
 }
 
-/// The weapon class the melee path distinguishes: `0` for a sword, `3` for an axe, `-1`
-/// for anything else (so neither sweep nor shield disable applies).
+/// `Player.attack`'s sweeping branch: `getMainHandItem()` is in `ItemTags.SWORDS`.
+const TOOL_KIND_SWORD: i64 = 0;
+/// `LivingEntity.canDisableShield`'s axe branch: `ItemTags.AXES`, the item set
+/// `AxeItem` covers in the pinned 1.21.1 registry.
+const TOOL_KIND_AXE: i64 = 3;
+/// Neither a sword nor an axe: no sweep and no shield disable.
+const TOOL_KIND_NONE: i64 = -1;
+
+/// The weapon class the melee path distinguishes: [`TOOL_KIND_SWORD`],
+/// [`TOOL_KIND_AXE`] or [`TOOL_KIND_NONE`].
 fn vanilla_tool_kind(item: i64) -> i64 {
-    /// `Player.attack`'s sweeping branch: `getMainHandItem()` is in `ItemTags.SWORDS`.
-    const SWORD: i64 = 0;
-    /// `LivingEntity.canDisableShield`'s axe branch: `ItemTags.AXES`.
-    const AXE: i64 = 3;
     let Some(name) = item_to_name(item) else {
-        return -1;
+        return TOOL_KIND_NONE;
     };
     if pack_item_tag_contains("minecraft:swords", name) {
-        SWORD
+        TOOL_KIND_SWORD
     } else if pack_item_tag_contains("minecraft:axes", name) {
-        AXE
+        TOOL_KIND_AXE
     } else {
-        -1
+        TOOL_KIND_NONE
     }
 }
 
@@ -2874,10 +2878,49 @@ fn shield_hit_ctx(c: &Client, attacker: [f64; 3], damage: f32) -> ShieldAttackCt
     }
 }
 
-/// `LivingEntity.canDisableShield` for the mobs this registry fields: the
-/// axe-wielding Vindicator (114) and Piglin Brute (79).
-fn mob_can_disable_shield(etype: i64) -> bool {
-    matches!(etype, 79 | 114)
+/// Vanilla `LivingEntity.canDisableShield()` (`btn.fK` in the pinned 1.21.1
+/// mappings): `getMainHandItem().getItem() instanceof AxeItem`. It is a
+/// held-item predicate with no mob-type term, so the answer follows the loadout:
+/// a zombie that picked an axe up disables a shield, and a Vindicator whose axe
+/// was replaced by a stick does not.
+///
+/// The axe class is the `#minecraft:axes` tag [`vanilla_tool_kind`] reads — the
+/// same item set `AxeItem` covers in the pinned registry, resolved through the
+/// mounted packs so a pack that extends the tag reaches this answer too.
+///
+/// `Warden.canDisableShield()` (`cmb.fK`) is the only override in the jar and
+/// returns `iconst_1`, i.e. the warden disables a shield with an empty hand.
+fn mob_can_disable_shield(mob: &Mob) -> bool {
+    mob_disable_shield_without_a_weapon(mob.etype) || mob_main_hand_is_axe(mob)
+}
+
+/// DEBT (AGENTS.md exception): `Warden.canDisableShield`'s constant-`true`
+/// override is a method body on the class, so no datapack or item file carries
+/// it. The owner is the per-class `canDisableShield` override set, and the missing
+/// extractor is a `can_disable_shield` column of
+/// `assets/vanilla_world_facts_1211.json#entity_types` (lane MA-1's artefact).
+/// Until that column lands this names the single overriding class from the
+/// pinned `cmb` bytecode — it is not a mob-family guess.
+fn mob_disable_shield_without_a_weapon(etype: i64) -> bool {
+    entity_spec_by_name("warden").is_some_and(|spec| spec.id == etype)
+}
+
+/// A mob's live `EquipmentSlot.MainHand` stack. `mob_equipment` (`play_protocol.rs`)
+/// is filled by `mob_equipment_packet` when the entity's spawn packets are built,
+/// so an absent entry means the loadout was never announced: vanilla's empty
+/// main hand, which cannot disable a shield.
+fn mob_main_hand_stack(mob: &Mob) -> Stack {
+    mob_equipment()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&mob.eid)
+        .map(|eq| eq.get(EquipmentSlot::MainHand).clone())
+        .unwrap_or_default()
+}
+
+/// `getMainHandItem().getItem() instanceof AxeItem`.
+fn mob_main_hand_is_axe(mob: &Mob) -> bool {
+    vanilla_tool_kind(mob_main_hand_stack(mob).0) == TOOL_KIND_AXE
 }
 
 /// `LivingEntity.blockUsingShield`'s disable arm applied to the live fields.
@@ -7769,10 +7812,11 @@ fn live_mob_damage_player_typed(
 }
 
 fn live_mob_melee(mob: &Mob, player: &Arc<Client>, pos: [f64; 3], amount: f32, up: f64) {
-    // Vanilla `blockUsingShield`: a blocking hit from an axe-wielding mob
-    // (Vindicator / Piglin Brute — `canDisableShield`) arms the 100-tick
-    // shield disable even though the blocked hit itself still costs durability.
-    if mob_can_disable_shield(mob.etype) {
+    // Vanilla `blockUsingShield`: a blocking hit from a mob whose main hand
+    // holds an axe (`LivingEntity.canDisableShield`) — or from a warden, which
+    // overrides it to `true` — arms the 100-tick shield disable even though the
+    // blocked hit itself still costs durability.
+    if mob_can_disable_shield(mob) {
         let mut ctx = shield_hit_ctx(player, pos, diff_mob_dmg(amount));
         ctx.attacker_can_disable = true;
         let eval = evaluate_shield_block(&ctx);
@@ -10992,14 +11036,18 @@ mod vanilla_combat2_tests {
         // `ItemTags.AXES` / `ItemTags.SWORDS` come from the enabled packs, so the class
         // membership the melee caller reads has to be mounted here.
         load_datapacks();
-        // `LivingEntity.canDisableShield` is `getWeaponItem().getItem()
+        // `LivingEntity.canDisableShield` is `getMainHandItem().getItem()
         // instanceof AxeItem`; the melee caller derives it from the held tool
-        // kind (3 = axe).
-        assert_eq!(vanilla_tool_kind(name_to_item("diamond_axe").unwrap()), 3);
-        assert_ne!(vanilla_tool_kind(name_to_item("diamond_sword").unwrap()), 3);
-        assert!(mob_can_disable_shield(79)); // Piglin Brute, golden axe
-        assert!(mob_can_disable_shield(114)); // Vindicator, iron axe
-        assert!(!mob_can_disable_shield(0));
+        // kind (`TOOL_KIND_AXE`).
+        assert_eq!(
+            vanilla_tool_kind(name_to_item("diamond_axe").unwrap()),
+            TOOL_KIND_AXE
+        );
+        assert_eq!(
+            vanilla_tool_kind(name_to_item("diamond_sword").unwrap()),
+            TOOL_KIND_SWORD
+        );
+        assert_eq!(vanilla_tool_kind(name_to_item("stick").unwrap()), TOOL_KIND_NONE);
         // `Player.blockedByShield` calls `disableShield` outright: every blocked
         // main-hand-axe hit arms the full 100-tick cooldown, with no roll.
         let mut ctx = shield_ctx();
@@ -11017,6 +11065,79 @@ mod vanilla_combat2_tests {
         let eval = evaluate_shield_block(&ctx);
         assert!(!eval.blocked);
         assert_eq!(eval.disable_ticks, None);
+    }
+
+    /// Puts a mob's main-hand stack in the live equipment map the melee caller
+    /// reads, so the shield-disable answer follows the loadout and not the type.
+    fn seat_mob_main_hand(mob: &Mob, item: &str) {
+        let mut equipment = EntityEquipment::default();
+        if let Some(id) = name_to_item(item) {
+            equipment.set(EquipmentSlot::MainHand, (id, 1u8, Vec::new()));
+        }
+        lk(mob_equipment()).insert(mob.eid, equipment);
+    }
+
+    /// An empty main hand: an `EntityEquipment` with no main-hand stack.
+    fn clear_mob_main_hand(mob: &Mob) {
+        lk(mob_equipment()).insert(mob.eid, EntityEquipment::default());
+    }
+
+    /// `LivingEntity.canDisableShield` (`btn.fK`) is
+    /// `getMainHandItem().getItem() instanceof AxeItem`, so an axe in the main
+    /// hand disables and anything else does not — regardless of the mob type.
+    /// `Warden.canDisableShield` (`cmb.fK`) is the jar's only override and
+    /// returns `true` with an empty hand.
+    #[test]
+    fn vanilla_combat2_shield_disable_follows_the_main_hand_axe() {
+        let _guard = crate::world_guard();
+        // The axe class comes from `#minecraft:axes`, so the packs must be mounted.
+        load_datapacks();
+        let piglin = test_mob_etype(9101, name_to_etype("piglin").unwrap());
+        let vindicator = test_mob_etype(9102, name_to_etype("vindicator").unwrap());
+        let warden = test_mob_etype(9103, name_to_etype("warden").unwrap());
+        let unseated = test_mob_etype(9104, name_to_etype("vindicator").unwrap());
+        for mob in [&piglin, &vindicator, &warden, &unseated] {
+            lk(mobs()).push(Arc::clone(mob));
+        }
+        // A piglin holding an axe disables the shield for the full 100 ticks.
+        for axe in ["iron_axe", "golden_axe"] {
+            seat_mob_main_hand(&piglin, axe);
+            assert!(mob_can_disable_shield(&piglin), "piglin with {axe}");
+            let mut ctx = shield_ctx();
+            ctx.attacker_can_disable = mob_can_disable_shield(&piglin);
+            assert_eq!(evaluate_shield_block(&ctx).disable_ticks, Some(100));
+        }
+        // A vindicator holding a stick does not, and neither does one holding a
+        // sword: the old type list answered `true` for every vindicator,
+        // including these two.
+        for held in ["stick", "diamond_sword"] {
+            seat_mob_main_hand(&vindicator, held);
+            assert!(!mob_can_disable_shield(&vindicator), "vindicator with {held}");
+            let mut ctx = shield_ctx();
+            ctx.attacker_can_disable = mob_can_disable_shield(&vindicator);
+            assert_eq!(evaluate_shield_block(&ctx).disable_ticks, None);
+        }
+        clear_mob_main_hand(&vindicator);
+        assert!(!mob_can_disable_shield(&vindicator), "empty main hand");
+        // A vindicator holding an iron axe does disable the shield.
+        seat_mob_main_hand(&vindicator, "iron_axe");
+        assert!(mob_can_disable_shield(&vindicator));
+        let mut ctx = shield_ctx();
+        ctx.attacker_can_disable = mob_can_disable_shield(&vindicator);
+        assert_eq!(evaluate_shield_block(&ctx).disable_ticks, Some(100));
+        // `Warden.canDisableShield` returns `true` for an empty hand.
+        clear_mob_main_hand(&warden);
+        assert!(
+            mob_can_disable_shield(&warden),
+            "the warden's canDisableShield override ignores the held item"
+        );
+        // A mob whose loadout was never announced reads as an empty main hand.
+        lk(mob_equipment()).remove(&unseated.eid);
+        assert!(lk(mob_equipment()).get(&unseated.eid).is_none());
+        assert!(!mob_can_disable_shield(&unseated));
+        for mob in [&piglin, &vindicator, &warden] {
+            lk(mob_equipment()).remove(&mob.eid);
+        }
     }
 
     #[test]

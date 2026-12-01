@@ -565,63 +565,18 @@ impl GrindstoneMenu {
 }
 
 // ---------- loom ----------
-const WM_DYE_COLORS: &[&str] = &[
-    "white",
-    "orange",
-    "magenta",
-    "light_blue",
-    "yellow",
-    "lime",
-    "pink",
-    "gray",
-    "light_gray",
-    "cyan",
-    "purple",
-    "blue",
-    "brown",
-    "green",
-    "red",
-    "black",
-];
-
-// Vanilla `#minecraft:no_item_required` banner patterns in registry order — the
-// 33 shapes a loom offers without a banner-pattern item.
-const WM_LOOM_PATTERNS: &[&str] = &[
-    "square_bottom_left",
-    "square_bottom_right",
-    "square_top_left",
-    "square_top_right",
-    "stripe_bottom",
-    "stripe_top",
-    "stripe_left",
-    "stripe_right",
-    "stripe_center",
-    "stripe_middle",
-    "stripe_downright",
-    "stripe_downleft",
-    "small_stripes",
-    "cross",
-    "straight_cross",
-    "triangle_bottom",
-    "triangle_top",
-    "triangles_bottom",
-    "triangles_top",
-    "diagonal_left",
-    "diagonal_up_right",
-    "diagonal_up_left",
-    "diagonal_right",
-    "circle",
-    "rhombus",
-    "half_vertical",
-    "half_horizontal",
-    "half_vertical_right",
-    "half_horizontal_bottom",
-    "border",
-    "curly_border",
-    "gradient",
-    "gradient_up",
-    "bricks",
-];
+// `DyeColor.values()` and the `minecraft:banner_pattern` registry are the two
+// vanilla owners of the loom's colour and shape lists. The 16 colours come from
+// the `megu_core::dye_and_items` kernel (`DyeColor.<clinit>`, provenance-pinned
+// in `core/src/dye_and_items.rs`), and the shapes come from the packs'
+// `data/<ns>/tags/banner_pattern/*.json` tags, which is exactly what
+// `LoomMenu.getSelectablePatterns` reads:
+//
+//    0: aload_1 / cuq.e:()Z           // patternSlot.isEmpty()
+//    7: getstatic awc.a               // BannerPatternTags.NO_ITEM_REQUIRED
+//   11: invokeinterface jn.a:(Lawu;)  // patternGetter.get(tag)
+//   37: aload_3 / instanceof csm      // BannerPatternItem
+//   59: invokevirtual csm.b:()Lawu;   // getBannerPattern() -> TagKey
 
 const WM_MAX_BANNER_LAYERS: usize = 6;
 
@@ -640,36 +595,78 @@ struct LoomMenu {
     selected_pattern: Option<String>,
 }
 
+/// The `<color>_banner` item name a dyeable banner stack carries: a banner is
+/// dyeable exactly when its item id is one of the 16 `DyeColor` names plus
+/// `_banner`, so the colour list stays the core dye kernel's table.
 fn wm_banner_name(st: &Stack) -> Option<&'static str> {
-    item_to_name(st.0).and_then(|n| {
-        WM_DYE_COLORS
-            .iter()
-            .any(|c| n == format!("{c}_banner"))
-            .then_some(n)
-    })
+    let name = item_to_name(st.0)?;
+    let color = name.strip_suffix("_banner")?;
+    megu_core::dye_and_items::DyeColor::ALL
+        .iter()
+        .any(|c| c.name() == color)
+        .then_some(name)
 }
 
+/// `DyeItem.getDyeColor().getId()` for a `<color>_dye` stack, from the core dye
+/// kernel's `DyeColor::from_item` — the same table the rest of the server reads,
+/// not a second copy of the 16 names.
 fn wm_dye_color_index(st: &Stack) -> Option<u8> {
-    item_to_name(st.0).and_then(|n| {
-        WM_DYE_COLORS
-            .iter()
-            .position(|c| n == format!("{c}_dye"))
-            .map(|i| i as u8)
-    })
+    item_to_name(st.0)
+        .and_then(megu_core::dye_and_items::DyeColor::from_item)
+        .map(|color| color.id())
 }
 
+/// The `banner_pattern` registry tag a banner-pattern item selects, i.e.
+/// `BannerPatternItem.getBannerPattern()`'s `TagKey`, as the tag's path.
+///
+/// DEBT (AGENTS.md exception): the item → tag edge is a constructor argument of
+/// `BannerPatternItem` (`csm`), so no datapack file carries it; the packs do
+/// carry the tag's *members*. The vanilla item ids spell the tag path
+/// (`creeper_banner_pattern` → `minecraft:pattern_item/creeper`), so the edge is
+/// the item id's own stem and the tag's existence is what keeps a non-pattern
+/// item out. The missing extractor is a `provides_banner_patterns` column of
+/// `assets/item_facts_1211.json` (`Items.<x>_banner_pattern`'s
+/// `DataComponents.PROVIDES_BANNER_PATTERNS`), which would replace the naming
+/// convention with the component value.
 fn wm_pattern_item_name(st: &Stack) -> Option<&'static str> {
-    item_to_name(st.0).and_then(|n| match n {
-        "flower_banner_pattern" => Some("flower"),
-        "creeper_banner_pattern" => Some("creeper"),
-        "skull_banner_pattern" => Some("skull"),
-        "mojang_banner_pattern" => Some("mojang"),
-        "globe_banner_pattern" => Some("globe"),
-        "piglin_banner_pattern" => Some("piglin"),
-        "flow_banner_pattern" => Some("flow"),
-        "guster_banner_pattern" => Some("guster"),
-        _ => None,
-    })
+    let name = item_to_name(st.0)?;
+    let stem = name.strip_suffix("_banner_pattern")?;
+    let tag = format!("minecraft:pattern_item/{stem}");
+    datapack_tag_known("banner_pattern", &tag).then_some(stem)
+}
+
+/// Members of one `banner_pattern` tag in tag-file order with the namespace
+/// stripped — the shape a `BannerLayer.pattern` carries. The packs are the only
+/// owner: a tag they do not define is reported once and offers nothing, rather
+/// than a baked copy of the vanilla membership.
+fn wm_banner_pattern_tag_members(tag: &str) -> Vec<String> {
+    match datapack_tag_members_loaded("banner_pattern", tag) {
+        Some(members) => members
+            .iter()
+            .map(|member| dp_bare_id(member).to_owned())
+            .collect(),
+        None => {
+            note_unmounted_banner_pattern_tag(tag);
+            Vec::new()
+        }
+    }
+}
+
+/// One line per tag per process for the absent-tag arm of
+/// [`wm_banner_pattern_tag_members`]: a loom with no mountable pack is a missing
+/// data path, and it must say so instead of quietly offering fewer shapes.
+fn note_unmounted_banner_pattern_tag(tag: &str) {
+    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let mut seen = SEEN
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if seen.insert(tag.to_owned()) {
+        eprintln!(
+            "megu-server: banner patterns: `#{tag}` is not defined by any enabled pack, so the \
+             loom offers no shape for it; mount the vanilla datapack for the banner_pattern tags"
+        );
+    }
 }
 
 impl LoomMenu {
@@ -693,13 +690,20 @@ impl LoomMenu {
         self.selected_pattern = None;
     }
 
-    // With a pattern item the loom offers exactly its pattern; without one it
-    // offers the no-item-required list (vanilla LoomMenu.updateSelectablePatterns).
+    // `LoomMenu.getSelectablePatterns(ItemStack)` has three arms, and all three
+    // read packs: an empty pattern slot offers `#minecraft:no_item_required`, a
+    // `BannerPatternItem` offers its own `pattern_item/<x>` tag, and any other
+    // item offers nothing at all (`List.of()`).
     fn selectable_patterns(&self) -> Vec<String> {
-        if let Some(pattern) = wm_pattern_item_name(&self.pattern_item) {
-            return vec![pattern.to_string()];
+        if self.pattern_item.1 == 0 {
+            return wm_banner_pattern_tag_members("minecraft:no_item_required");
         }
-        WM_LOOM_PATTERNS.iter().map(|p| p.to_string()).collect()
+        match wm_pattern_item_name(&self.pattern_item) {
+            Some(stem) => {
+                wm_banner_pattern_tag_members(&format!("minecraft:pattern_item/{stem}"))
+            }
+            None => Vec::new(),
+        }
     }
 
     #[cfg(test)]
@@ -1106,44 +1110,147 @@ fn decode_set_equipment(b: &[u8]) -> Option<(i32, Vec<(u8, Stack)>)> {
     rest.is_empty().then_some((eid, entries))
 }
 
-// Vanilla `Mob.finalizeSpawn` equipment picks (weapon-only core; armor rolls are
-// a P2-C follow-up). `roll` bits: low byte drives the drowned weapon chance,
-// bits 8..16 the piglin sword/crossbow pick.
+// ---------- vanilla `Mob.finalizeSpawn` default equipment ----------
+// Megu owner: this function, called from `mob_equipment_packet` when an entity's
+// spawn packets are built. Vanilla owners, all read from the pinned 1.21.1
+// server jar (inner sha1 `59353fb40c36d304f2035d51e7d6e6baa98dc05c`):
+//
+// * `Mob.populateDefaultEquipmentSlots` (`btp.a(Layw;Lbqp;)V`) — the *armour*
+//   roll, and the only difficulty-gated part of the base class:
+//   `nextFloat() < 0.15F * getSpecialMultiplier()`, then `nextInt(2)` and three
+//   `nextFloat() < 0.095F` tier bumps, then one `HARD ? 0.1F : 0.25F` gate per
+//   `HUMANOID_ARMOR` slot. The `Mob` constants are `ConstantValue`s, not
+//   datapack JSON: `MAX_WEARING_ARMOR_CHANCE 0.15F`,
+//   `MAX_PICKUP_LOOT_CHANCE 0.55F`, `MAX_ENCHANTED_ARMOR_CHANCE 0.5F`,
+//   `MAX_ENCHANTED_WEAPON_CHANCE 0.25F`, `DEFAULT_EQUIPMENT_DROP_CHANCE 0.085F`.
+// * Per-class main-hand overrides, each called from its class's
+//   `finalizeSpawn`: `AbstractSkeleton` (`cjl`) bow, `Zombie` (`ckw`)
+//   `nextFloat() < (HARD ? 0.05F : 0.01F)` then `nextInt(3)` — `0` is the iron
+//   sword, `1..=2` the iron shovel, `Drowned` (`cjr`) `nextFloat() > 0.9F` then
+//   `nextInt(16) < 10` trident else fishing rod (and *no* `super` call, so no
+//   armour), `Vindicator` (`cks`) iron axe while `getCurrentRaid() == null`,
+//   `Pillager` (`ckg`) crossbow, `WitherSkeleton` (`cku`) stone sword,
+//   `ZombifiedPiglin` (`cky`) golden sword, `Piglin` (`cln`) adult
+//   `nextFloat() < 0.5F ? crossbow : golden sword` plus a golden armour set,
+//   `PiglinBrute` (`clq`) golden axe, `Vex` (`ckr`) iron sword.
+//
+// DEBT (AGENTS.md exception): the armour roll is not implemented and no natural
+// mob spawns with armour. Two facts are missing rather than misplaced: the tier
+// ladder (`Mob.getEquipmentForSlot`, `btp.a(Lbsy;I)Lcul;` — leather → golden →
+// chainmail → iron → diamond for the four `HUMANOID_ARMOR` slots) is a content
+// table with no datapack JSON, so it needs a `tools/mob_equipment_oracle.py`
+// oracle; and `DifficultyInstance.getSpecialMultiplier()` (`bqp.d()`) is the
+// clamped local difficulty over world day, per-chunk inhabited time and moon
+// phase, which this server does not model at all. The `super` call is likewise
+// what gives skeletons, zombies, adult piglins and vexes their armour — the
+// weapon rows below are their overrides only. [`note_mob_armor_spawn_debt`]
+// reports the gap once per process so the missing armour is never silent.
 fn default_mob_equipment(entity_name: &str, difficulty: u8, roll: u64) -> EntityEquipment {
-    let _ = difficulty;
     let mut eq = EntityEquipment::default();
     let name = entity_name.trim_start_matches("minecraft:");
-    let stack = |n: &str| name_to_item(n).map(|id| (id, 1u8, Vec::new()));
-    let main = match name {
-        "skeleton" | "stray" | "bogged" => stack("bow"),
-        "wither_skeleton" => stack("stone_sword"),
-        "pillager" => stack("crossbow"),
-        "vindicator" => stack("iron_axe"),
-        "piglin" => {
-            if (roll >> 8) & 1 == 0 {
-                stack("golden_sword")
+    let Some((weapon, calls_base_roll)) = mob_spawn_main_hand(name, difficulty, roll) else {
+        return eq;
+    };
+    // A class that calls `super.populateDefaultEquipmentSlots` also rolls armour
+    // in vanilla, and this build cannot: say so once instead of spawning a
+    // silently under-equipped mob.
+    if calls_base_roll {
+        note_mob_armor_spawn_debt(name);
+    }
+    if let Some(item) = weapon {
+        eq.set(EquipmentSlot::MainHand, (item, 1u8, Vec::new()));
+    }
+    eq
+}
+
+/// The main-hand arm of one class's `populateDefaultEquipmentSlots`, plus whether
+/// that class then calls `Mob`'s own (armour) implementation. `None` means the
+/// class arms nothing at spawn.
+///
+/// `roll` is one `world_rng::next_u64()` sliced into independent draws; vanilla
+/// draws them in sequence from one `RandomSource`, so the slices keep the draws
+/// independent and each band keeps its vanilla probability.
+fn mob_spawn_main_hand(name: &str, difficulty: u8, roll: u64) -> Option<(Option<i64>, bool)> {
+    let stack = |item: &str| name_to_item(item);
+    // `level.getDifficulty() == Difficulty.HARD`; `DIFFICULTY` carries
+    // `Difficulty.getId()`, so 3 is HARD.
+    let hard = difficulty == 3;
+    let arm = |item: &str, calls_base_roll: bool| Some((stack(item), calls_base_roll));
+    match name {
+        // `AbstractSkeleton.populateDefaultEquipmentSlots`: `super` then a bow.
+        // `Stray` and `Bogged` are `AbstractSkeleton` subclasses.
+        "skeleton" | "stray" | "bogged" => arm("bow", true),
+        "wither_skeleton" => arm("stone_sword", false),
+        "pillager" => arm("crossbow", false),
+        // `Vindicator`: iron axe only while `getCurrentRaid() == null`. The raid
+        // lookup is not reachable from this spawn seam (it is keyed on the
+        // entity, and the caller passes a bare name), so a raider vindicator is
+        // armed here when vanilla would leave it to the raid's own loadout.
+        "vindicator" => arm("iron_axe", false),
+        // `Zombie.populateDefaultEquipmentSlots`: `super`, then
+        // `nextFloat() < (HARD ? 0.05F : 0.01F)` and `nextInt(3)` — index 0 is
+        // the iron sword and 1..=2 the iron shovel. `Husk` and `ZombieVillager`
+        // inherit it.
+        "zombie" | "husk" | "zombie_villager" => {
+            // 0.01F on EASY/NORMAL, 0.05F on HARD, in 1/10000 steps.
+            let gate = if hard { 50 } else { 10 };
+            if (roll >> 32) % 10_000 < gate {
+                if roll % 3 == 0 {
+                    arm("iron_sword", true)
+                } else {
+                    arm("iron_shovel", true)
+                }
             } else {
-                stack("crossbow")
+                Some((None, true))
             }
         }
-        "zombified_piglin" => stack("golden_sword"),
-        "drowned" => {
-            // Java: ~6.25% trident, ~3.75% fishing rod on natural spawn.
-            let pct = roll % 100;
-            if pct < 6 {
-                stack("trident")
-            } else if pct < 10 {
-                stack("fishing_rod")
+        // `Piglin.finalizeSpawn`: 20% of non-structure spawns are babies and get
+        // nothing; an adult's `gt()` is `nextFloat() < 0.5F ? crossbow : golden
+        // sword`. Megu does not track the baby flag on live mobs, so the 20% baby
+        // arm is the part missing here.
+        "piglin" => {
+            if roll & 1 == 0 {
+                arm("golden_sword", true)
             } else {
-                None
+                arm("crossbow", true)
+            }
+        }
+        "zombified_piglin" => arm("golden_sword", false),
+        "piglin_brute" => arm("golden_axe", false),
+        "vex" => arm("iron_sword", true),
+        // `Drowned.populateDefaultEquipmentSlots` has no `super` call: a 10%
+        // `nextFloat() > 0.9F` gate, then `nextInt(16) < 10` trident else rod.
+        "drowned" => {
+            if (roll >> 32) % 1_000 >= 100 {
+                return Some((None, false));
+            }
+            if roll % 16 < 10 {
+                arm("trident", false)
+            } else {
+                arm("fishing_rod", false)
             }
         }
         _ => None,
-    };
-    if let Some(st) = main {
-        eq.set(EquipmentSlot::MainHand, st);
     }
-    eq
+}
+
+/// One line per class per process for the missing armour roll (see the debt note
+/// above [`default_mob_equipment`]): a mob that spawned with a weapon and no
+/// armour must not look like a complete vanilla spawn.
+fn note_mob_armor_spawn_debt(class: &str) {
+    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let mut seen = SEEN
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if seen.insert(class.to_owned()) {
+        eprintln!(
+            "megu-server: mob equipment: `{class}` spawned without the vanilla \
+             `Mob.populateDefaultEquipmentSlots` armour roll (no `getEquipmentForSlot` ladder \
+             oracle and no `DifficultyInstance.getSpecialMultiplier` model yet), so natural \
+             spawns carry their weapon only"
+        );
+    }
 }
 
 // ---------- mount / passenger graph (S2C 0x5f SetPassengers + C2S vehicles) ----------
@@ -2145,8 +2252,29 @@ mod workstations_and_mounts_tests {
         assert_eq!(out.1, 1);
     }
 
+    /// The loom's shape list is the `banner_pattern` tag the mounted packs
+    /// define, so a test that asserts on it needs the vanilla pack. A checkout
+    /// without the generated `datapacks/vanilla` tree reports the missing data
+    /// path and skips: the assertion here is the tag wiring, not the extractor.
+    fn loom_packs_mounted() -> bool {
+        load_datapacks();
+        let mounted = datapack_tag_known("banner_pattern", "minecraft:no_item_required");
+        if !mounted {
+            eprintln!(
+                "megu-server: loom tests: no `banner_pattern` tags are mounted \
+                 (datapacks/vanilla/data/minecraft/tags/banner_pattern), so the shape-list \
+                 assertions are skipped; run tools/vanilla_pack_from_jar.sh"
+            );
+        }
+        mounted
+    }
+
     #[test]
     fn loom_applies_patterns_up_to_six_layers_and_preserves_pattern_item() {
+        let _guard = crate::world_guard();
+        if !loom_packs_mounted() {
+            return;
+        }
         assert_eq!(LoomMenu::screen().0, 18);
         let mut menu = LoomMenu::default();
         menu.set_slots(
@@ -2154,7 +2282,13 @@ mod workstations_and_mounts_tests {
             st("red_dye", 3, Vec::new()),
             Stack::default(),
         );
-        assert_eq!(menu.selectable_patterns().len(), WM_LOOM_PATTERNS.len());
+        // The free arm is `#minecraft:no_item_required`, in tag-file order.
+        let offered = menu.selectable_patterns();
+        assert!(offered.contains(&"border".to_string()), "{offered:?}");
+        assert!(
+            offered.len() > 1,
+            "one shape would auto-select: {offered:?}"
+        );
         assert!(!menu.select_pattern("creeper")); // needs the pattern item
         assert!(menu.select_pattern("border"));
         assert!(menu.can_apply());
@@ -2205,6 +2339,10 @@ mod workstations_and_mounts_tests {
     fn loom_auto_selects_a_lone_pattern_index_zero() {
         // `LoomMenu#slotsChanged`: a single offered pattern is selected at index
         // 0 without any explicit selection.
+        let _guard = crate::world_guard();
+        if !loom_packs_mounted() {
+            return;
+        }
         let mut menu = LoomMenu::default();
         menu.set_slots(
             st("white_banner", 1, Vec::new()),
@@ -2212,6 +2350,11 @@ mod workstations_and_mounts_tests {
             st("creeper_banner_pattern", 1, Vec::new()),
         );
         assert!(menu.selected_pattern.is_none());
+        // The pattern item's own tag is `#minecraft:pattern_item/creeper`.
+        assert_eq!(
+            menu.selectable_patterns(),
+            wm_banner_pattern_tag_members("minecraft:pattern_item/creeper")
+        );
         assert_eq!(menu.effective_pattern(), Some("creeper".to_string()));
         assert!(menu.can_apply());
         assert_eq!(menu.result().0, item("white_banner"));
@@ -2224,8 +2367,9 @@ mod workstations_and_mounts_tests {
                 color: 11,
             }]
         );
-        // Without a pattern item the loom offers the 34 free shapes, so nothing
-        // is auto-selected and the result stays empty until one is chosen.
+        // Without a pattern item the loom offers the free shapes from
+        // `#minecraft:no_item_required`, so nothing is auto-selected and the
+        // result stays empty until one is chosen.
         let mut free = LoomMenu::default();
         free.set_slots(
             st("white_banner", 1, Vec::new()),
@@ -2236,6 +2380,83 @@ mod workstations_and_mounts_tests {
         assert!(!free.can_apply());
         assert!(free.select_pattern("bricks"));
         assert!(free.can_apply());
+    }
+
+    /// The loom's 16 colours are `DyeColor.values()`, read through the core dye
+    /// kernel rather than a second name table: every `<color>_dye` answers its
+    /// `DyeColor.getId()` and every `<color>_banner` is a dyeable banner.
+    #[test]
+    fn loom_dye_colors_come_from_the_core_dye_kernel() {
+        let _guard = crate::world_guard();
+        for (id, color) in megu_core::dye_and_items::DyeColor::ALL.iter().enumerate() {
+            assert_eq!(color.id() as usize, id, "{color:?} registry order");
+            let dye = st(&format!("{}_dye", color.name()), 1, Vec::new());
+            assert_eq!(wm_dye_color_index(&dye), Some(id as u8), "{dye:?}");
+            let banner = st(&format!("{}_banner", color.name()), 1, Vec::new());
+            assert_eq!(
+                wm_banner_name(&banner),
+                item_to_name(banner.0),
+                "{} is a dyeable banner",
+                color.name()
+            );
+        }
+        assert_eq!(megu_core::dye_and_items::DyeColor::ALL.len(), 16);
+        // A non-dye is not a colour, and a non-banner is not a banner: the old
+        // table answered these by string prefix and could not tell.
+        assert_eq!(wm_dye_color_index(&st("stick", 1, Vec::new())), None);
+        assert_eq!(wm_dye_color_index(&st("white_wool", 1, Vec::new())), None);
+        assert_eq!(wm_banner_name(&st("white_wool", 1, Vec::new())), None);
+        assert_eq!(wm_banner_name(&st("firework_rocket", 1, Vec::new())), None);
+    }
+
+    /// The loom's shape list is the packs' `banner_pattern` tags — the
+    /// `#minecraft:no_item_required` arm for an empty pattern slot and each
+    /// `#minecraft:pattern_item/<x>` arm for a pattern item — with no baked copy
+    /// of either membership.
+    #[test]
+    fn loom_shapes_come_from_the_datapack_banner_pattern_tags() {
+        let _guard = crate::world_guard();
+        if !loom_packs_mounted() {
+            return;
+        }
+        let free = wm_banner_pattern_tag_members("minecraft:no_item_required");
+        assert!(free.contains(&"border".to_string()), "{free:?}");
+        assert!(free.contains(&"bricks".to_string()), "{free:?}");
+        // The loom's pattern names are registry paths, not namespaced ids.
+        assert!(free.iter().all(|pattern| !pattern.contains(':')), "{free:?}");
+        // `#minecraft:pattern_item/<x>` is a one-pattern tag; the vanilla item id
+        // spells the tag path.
+        for pattern in [
+            "creeper",
+            "flow",
+            "flower",
+            "globe",
+            "guster",
+            "mojang",
+            "piglin",
+            "skull",
+        ] {
+            let item_stack = st(&format!("{pattern}_banner_pattern"), 1, Vec::new());
+            assert_eq!(wm_pattern_item_name(&item_stack), Some(pattern));
+            assert_eq!(
+                wm_banner_pattern_tag_members(&format!("minecraft:pattern_item/{pattern}")),
+                vec![pattern.to_string()]
+            );
+        }
+        // An item that is not a banner-pattern item offers no shape at all
+        // (`LoomMenu.getSelectablePatterns` returns `List.of()`), so the free
+        // list is unreachable from a filled pattern slot.
+        let mut menu = LoomMenu::default();
+        menu.set_slots(
+            st("white_banner", 1, Vec::new()),
+            st("red_dye", 1, Vec::new()),
+            st("stick", 1, Vec::new()),
+        );
+        assert!(menu.selectable_patterns().is_empty());
+        assert!(!menu.can_apply());
+        // A tag no pack defines offers nothing and reports the missing data path;
+        // it is never answered from a pinned membership copy.
+        assert!(wm_banner_pattern_tag_members("minecraft:pattern_item/nonexistent").is_empty());
     }
 
     #[test]
@@ -2537,45 +2758,52 @@ mod workstations_and_mounts_tests {
 
     #[test]
     fn default_mob_equipment_assigns_vanilla_weapons() {
-        let bow = item("bow");
+        let main = |name: &str, difficulty: u8, roll: u64| {
+            default_mob_equipment(name, difficulty, roll)
+                .get(EquipmentSlot::MainHand)
+                .0
+        };
         assert_eq!(
             *default_mob_equipment("skeleton", 3, 0).get(EquipmentSlot::MainHand),
-            (bow, 1, Vec::new())
+            (item("bow"), 1, Vec::new())
         );
-        assert_eq!(
-            default_mob_equipment("wither_skeleton", 3, 0).get(EquipmentSlot::MainHand).0,
-            item("stone_sword")
-        );
-        assert_eq!(
-            default_mob_equipment("pillager", 3, 0).get(EquipmentSlot::MainHand).0,
-            item("crossbow")
-        );
-        assert_eq!(
-            default_mob_equipment("zombified_piglin", 3, 0).get(EquipmentSlot::MainHand).0,
-            item("golden_sword")
-        );
-        // Piglin: bit 8 of the roll picks golden sword vs crossbow.
-        assert_eq!(
-            default_mob_equipment("piglin", 3, 0).get(EquipmentSlot::MainHand).0,
-            item("golden_sword")
-        );
-        assert_eq!(
-            default_mob_equipment("piglin", 3, 1 << 8).get(EquipmentSlot::MainHand).0,
-            item("crossbow")
-        );
-        // Drowned: low roll percentile yields trident, next band a fishing rod.
-        assert_eq!(
-            default_mob_equipment("drowned", 3, 0).get(EquipmentSlot::MainHand).0,
-            item("trident")
-        );
-        assert_eq!(
-            default_mob_equipment("drowned", 3, 7).get(EquipmentSlot::MainHand).0,
-            item("fishing_rod")
-        );
-        assert_eq!(
-            default_mob_equipment("drowned", 3, 50).get(EquipmentSlot::MainHand).1,
-            0
-        );
+        // `Stray` and `Bogged` inherit `AbstractSkeleton`'s bow.
+        assert_eq!(main("stray", 3, 0), item("bow"));
+        assert_eq!(main("bogged", 3, 0), item("bow"));
+        assert_eq!(main("wither_skeleton", 3, 0), item("stone_sword"));
+        assert_eq!(main("pillager", 3, 0), item("crossbow"));
+        assert_eq!(main("zombified_piglin", 3, 0), item("golden_sword"));
+        assert_eq!(main("piglin_brute", 3, 0), item("golden_axe"));
+        assert_eq!(main("vex", 3, 0), item("iron_sword"));
+        // Piglin: bit 0 of the roll picks golden sword vs crossbow.
+        assert_eq!(main("piglin", 3, 0), item("golden_sword"));
+        assert_eq!(main("piglin", 3, 1), item("crossbow"));
+        // A class with no weapon override is bare-handed.
+        assert_eq!(main("cow", 3, 0), 0);
+
+        // Zombie: `nextFloat() < (HARD ? 0.05F : 0.01F)` then `nextInt(3)` — 0 is
+        // the iron sword, 1..=2 the iron shovel. The gate reads the roll's high
+        // slice, the pick its low one.
+        assert_eq!(main("zombie", 3, 0), item("iron_sword"));
+        assert_eq!(main("zombie", 3, 1), item("iron_shovel"));
+        assert_eq!(main("husk", 3, 2), item("iron_shovel"));
+        assert_eq!(main("zombie_villager", 3, 0), item("iron_sword"));
+        // 100/10000 is above the HARD 0.05F gate and above the 0.01F one.
+        assert_eq!(main("zombie", 3, 100 << 32), 0);
+        assert_eq!(main("zombie", 2, 100 << 32), 0);
+        // 20/10000 is inside the HARD gate only.
+        assert_eq!(main("zombie", 3, 20 << 32), item("iron_sword"));
+        assert_eq!(main("zombie", 2, 20 << 32), 0);
+
+        // Drowned: 10% `nextFloat() > 0.9F` gate, then `nextInt(16) < 10` trident
+        // else fishing rod — and no armour roll at all.
+        assert_eq!(main("drowned", 3, 0), item("trident"));
+        assert_eq!(main("drowned", 3, 14), item("fishing_rod"));
+        assert_eq!(main("drowned", 3, 15), item("fishing_rod"));
+        // 100/1000 is outside the 10% gate.
+        assert_eq!(main("drowned", 3, 100 << 32), 0);
+        // The gate does not depend on difficulty.
+        assert_eq!(main("drowned", 1, 100 << 32), 0);
     }
 
     #[test]
