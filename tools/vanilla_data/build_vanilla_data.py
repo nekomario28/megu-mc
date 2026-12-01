@@ -6,11 +6,14 @@ after checking it against the data generator's own reports.
 
 Reads   <extract-dir>/{state_facts.tsv,state_shapes.tsv,biome_tree.json,biome_probe.tsv,biome_probe_ties.tsv,
         random_next_int.tsv,vanilla_vectors.tsv,item_facts.tsv,instrument_registry.tsv,
+        item_attribute_modifiers.tsv,item_food_effects.tsv,item_tool.tsv,item_tool_rules.tsv,
         mob_effect_facts.tsv,potion_registry.tsv,potion_effects.tsv,game_version.tsv}   (Extract.java)
         <datagen-reports-dir>/{blocks.json,registries.json,biome_parameters/minecraft/*.json}  (vanilla --reports)
 Writes  assets/block_states_1211.json        per-state light / flag / face / collision facts, our schema
-        assets/item_facts_1211.json          per-item max count / max damage / enchantability and the
-                                             instrument registry order, cross-checked against the report
+        assets/item_facts_1211.json          per-item max count / max damage / enchantability, the
+                                             instrument registry order and the three gameplay
+                                             components (`attribute_modifiers`, `food_effects`,
+                                             `tools`), cross-checked against the report
         assets/potion_facts_1211.json        potion / mob-effect registry ids, potion effects and each
                                              effect's colour, category and instant flag, cross-checked
                                              against the same report
@@ -323,6 +326,138 @@ for fields in read_registry_tsv("instrument_registry.tsv", 2):
 assert len(instruments) == len(instrument_entries), \
     f"game has {len(instruments)} instruments, the data generator reports {len(instrument_entries)}"
 
+# ---- item component facts ---------------------------------------------------------------------
+# The three item components that decide melee damage, swing rate, armour, food effects and mining
+# speed - the facts four hand tables in the gameplay crates used to restate. Extract.java answers
+# them from the bootstrapped game (`Item.getComponents()` for `FOOD`/`TOOL`, and the same
+# component-then-item-override precedence `ItemStack.applyAttributeModifiers` uses for
+# `ATTRIBUTE_MODIFIERS`); this block checks every row against the item table above and against the
+# data generator's own registry reports, so a name that is not a registry entry, a row for an item
+# the table does not carry, or a field outside the vanilla domain fails the build.
+#
+# Sections are keyed by the registry name the `items` rows carry, so a lookup is name-keyed the way
+# every other fact in the artifact is. They are additive: a reader that predates them still parses
+# `items` and `instruments` unchanged.
+ATTRIBUTE_OPERATIONS = ("add_value", "add_multiplied_base", "add_multiplied_total")
+# `AttributeModifierSlot` constants, lower-cased: the slot groups Protocol 767 `EquipmentSlotGroup`
+# writes and `ItemAttrSlotGroup` names.
+ATTRIBUTE_SLOTS = ("any", "mainhand", "offhand", "hand", "feet", "legs", "chest", "head", "armor",
+                   "body")
+
+
+def block_selector_ok(selector):
+    """A rule's block selector: `#tag` (the form a datapack ingredient uses for a tag reference)
+    or a block registry name. Tags are not expanded here - the datapack carries their membership."""
+    body = selector[1:] if selector.startswith("#") else selector
+    if not body.startswith("minecraft:") or len(body) == len("minecraft:"):
+        return False
+    return selector.count(":") == 1
+
+
+def build_item_component_facts(item_names):
+    """`item_names` maps raw item id -> registry name, from the checked item table above."""
+    attribute_report = report_entries("minecraft:attribute")
+    effect_report = report_entries("minecraft:mob_effect")
+    block_report = report_entries("minecraft:block")
+
+    modifiers_by_id = {}
+    for fields in read_registry_tsv("item_attribute_modifiers.tsv", 6):
+        raw_id, attribute, modifier_id, amount, operation, slot = fields
+        raw_id = int(raw_id)
+        assert raw_id in item_names, f"attribute modifier for unknown item id {raw_id}"
+        assert attribute in attribute_report, \
+            f"item {item_names[raw_id]}: {attribute} is not in the data generator's attribute registry"
+        assert operation in ATTRIBUTE_OPERATIONS, \
+            f"item {item_names[raw_id]}: operation {operation}"
+        assert slot in ATTRIBUTE_SLOTS, f"item {item_names[raw_id]}: slot group {slot}"
+        assert not modifier_id.startswith("#") and ":" in modifier_id, \
+            f"item {item_names[raw_id]}: modifier id {modifier_id}"
+        value = float(amount)
+        assert value == value and abs(value) != float("inf"), \
+            f"item {item_names[raw_id]}: modifier amount {amount}"
+        modifiers_by_id.setdefault(raw_id, []).append({
+            "attribute": attribute,
+            "id": modifier_id,
+            "amount": value,
+            "operation": operation,
+            "slot": slot,
+        })
+
+    effect_rows_by_id = {}
+    for fields in read_registry_tsv("item_food_effects.tsv", 8):
+        raw_id, effect, duration, amplifier, probability, ambient, visible, show_icon = fields
+        raw_id, duration, amplifier = int(raw_id), int(duration), int(amplifier)
+        assert raw_id in item_names, f"food effect for unknown item id {raw_id}"
+        assert effect in effect_report, \
+            f"item {item_names[raw_id]}: {effect} is not in the data generator's mob effect registry"
+        assert duration >= 0 and amplifier >= 0, f"item {item_names[raw_id]}: negative food effect field"
+        assert all(flag in ("0", "1") for flag in (ambient, visible, show_icon)), \
+            f"item {item_names[raw_id]}: a boolean food effect field is {ambient}/{visible}/{show_icon}"
+        chance = float(probability)
+        assert 0.0 <= chance <= 1.0, f"item {item_names[raw_id]}: food effect probability {probability}"
+        effect_rows_by_id.setdefault(raw_id, []).append({
+            "effect_id": effect,
+            "duration_ticks": duration,
+            "amplifier": amplifier,
+            "probability": chance,
+            "ambient": ambient == "1",
+            "show_particles": visible == "1",
+            "show_icon": show_icon == "1",
+        })
+
+    tool_rows = {}
+    for fields in read_registry_tsv("item_tool.tsv", 3):
+        raw_id, default_speed, damage_per_block = int(fields[0]), float(fields[1]), int(fields[2])
+        assert raw_id in item_names, f"tool facts for unknown item id {raw_id}"
+        assert raw_id not in tool_rows, f"item {item_names[raw_id]}: two tool rows"
+        assert default_speed >= 0.0 and damage_per_block >= 0, \
+            f"item {item_names[raw_id]}: tool speed {default_speed} / damage {damage_per_block}"
+        tool_rows[raw_id] = (default_speed, damage_per_block)
+
+    rules_by_id = {}
+    for fields in read_registry_tsv("item_tool_rules.tsv", 5):
+        raw_id, index, blocks, speed, correct = int(fields[0]), int(fields[1]), fields[2], \
+            fields[3], fields[4]
+        assert raw_id in tool_rows, f"a tool rule for item id {raw_id}, which carries no tool component"
+        assert index == len(rules_by_id.get(raw_id, [])), \
+            f"item {item_names[raw_id]}: rule index {index} is out of order"
+        selectors = blocks.split(",")
+        for selector in selectors:
+            assert block_selector_ok(selector), \
+                f"item {item_names[raw_id]}: block selector {selector}"
+            if not selector.startswith("#"):
+                assert selector in block_report, \
+                    f"item {item_names[raw_id]}: {selector} is not in the data generator's block registry"
+        parsed_speed = None if speed == "-" else float(speed)
+        assert parsed_speed is None or parsed_speed >= 0.0, \
+            f"item {item_names[raw_id]}: rule speed {speed}"
+        assert correct in ("-", "0", "1"), f"item {item_names[raw_id]}: correct for drops {correct}"
+        rules_by_id.setdefault(raw_id, []).append({
+            "blocks": selectors,
+            "speed": parsed_speed,
+            "correct_for_drops": None if correct == "-" else correct == "1",
+        })
+
+    attribute_modifiers = {item_names[raw_id]: modifiers_by_id[raw_id] for raw_id in sorted(modifiers_by_id)}
+    food_effects = {item_names[raw_id]: effect_rows_by_id[raw_id] for raw_id in sorted(effect_rows_by_id)}
+    tools = {}
+    for raw_id in sorted(tool_rows):
+        default_speed, damage_per_block = tool_rows[raw_id]
+        tools[item_names[raw_id]] = {
+            "default_mining_speed": default_speed,
+            "damage_per_block": damage_per_block,
+            "rules": rules_by_id.pop(raw_id, []),
+        }
+    assert not rules_by_id, f"tool rules for items with no tool row: {sorted(rules_by_id)}"
+    return attribute_modifiers, food_effects, tools
+
+
+item_names = {row[0]: row[1] for row in items}
+assert len(item_names) == len(items), "duplicate item raw id"
+attribute_modifiers, food_effects, tools = build_item_component_facts(item_names)
+print(f"item components: {len(attribute_modifiers)} items with attribute modifiers, "
+      f"{len(food_effects)} with food effects, {len(tools)} with a tool spec")
+
 item_facts = {
     "format": 1,
     "minecraft": "1.21.1",
@@ -333,9 +468,38 @@ item_facts = {
              "bootstrapped: the raw registry id, the registry name, Item.getMaxCount(), the "
              "default stack's getMaxDamage() and Item.getEnchantability(). `instruments` is the "
              "instrument registry in raw-id order, the ids `Holder<Instrument>` is written with. "
-             "Not derived from any other implementation.",
+             "`attribute_modifiers`, `food_effects` and `tools` are the three gameplay components, "
+             "keyed by the same registry names the `items` rows carry. Not derived from any other "
+             "implementation.",
+    "derivation": {
+        "items": "Item.getMaxCount(), the default stack's ItemStack.getMaxDamage() and "
+                 "Item.getEnchantability(), in registry raw-id order, every id and name checked "
+                 "against the data generator's registries.json",
+        "attribute_modifiers": "the same precedence ItemStack.applyAttributeModifiers reads: the "
+                               "default stack's `minecraft:attribute_modifiers` component when it "
+                               "carries an entry, otherwise Item.getAttributeModifiers() (the "
+                               "armour path, where ArmorItem answers the material's "
+                               "defence/toughness/knockback modifiers). `attribute` and `id` are "
+                               "registry/Identifier names, `operation` is the EntityAttributeModifier "
+                               "Operation name, `slot` is the AttributeModifierSlot constant "
+                               "(lower-cased) and `amount` is the modifier's double value, i.e. a "
+                               "float the game widened (attack speed -2.4 reads as "
+                               "-2.4000000953674316)",
+        "food_effects": "FoodProperties.effects() in list order; each entry is the "
+                        "StatusEffectInstance (registry name, duration, amplifier, ambient, "
+                        "show-particles, show-icon) and its probability. Single-precision fields "
+                        "keep Float's own shortest round-tripping spelling",
+        "tools": "Tool.defaultMiningSpeed(), Tool.damagePerBlock() and Tool.rules() in order. A "
+                 "rule's `blocks` lists `#tag` for a tag reference (not expanded: the datapack "
+                 "carries the tag's membership) or explicit block names; `speed` and "
+                 "`correct_for_drops` are null where the rule carries none, which is how "
+                 "Tool.getSpeed/isCorrectForDrops fall through to the default and to false",
+    },
     "items": items,
     "instruments": instruments,
+    "attribute_modifiers": attribute_modifiers,
+    "food_effects": food_effects,
+    "tools": tools,
 }
 
 # ---- biome trees ----------------------------------------------------------------------------

@@ -14,6 +14,13 @@
 // `assets/item_facts_1211.json` by `build_vanilla_data.py`. Nothing here lists
 // vanilla items by hand. A checkout without the generated file logs one line
 // naming the generator and answers None / 0 instead of guessing.
+//
+// The same artifact carries the three gameplay components the combat and
+// player lanes used to restate as hand tables: `attribute_modifiers` (weapon
+// damage/speed and every armour piece's defence/toughness/knockback
+// resistance), `food_effects` and `tools`. Each section is keyed by the item
+// names the `items` rows carry, and every section is optional on parse, so a
+// fixture or an older artifact without them still loads.
 
 /// Registry item id -> item name, through the loaded registry table.
 #[cfg(test)]
@@ -40,11 +47,96 @@ struct ItemFact {
     enchantability: i32,
 }
 
+/// One `minecraft:attribute_modifiers` entry: the attribute registry name, the
+/// modifier's own `Identifier`, its value, `Operation` and slot group. This is
+/// the shape `ItemAttrSlotGroup`/`ItemAttrOp` (the wire vocabulary the
+/// equipment path already speaks) consumes, so a consumer compares against the
+/// same enums it applies modifiers with.
+struct ItemAttributeModifierFact {
+    /// Registry name, e.g. `minecraft:generic.attack_damage`.
+    attribute: String,
+    /// `ResourceLocation` of the modifier, e.g. `minecraft:base_attack_damage`.
+    id: String,
+    /// The modifier value exactly as the game holds it: a float vanilla widened,
+    /// so attack speed -2.4 is -2.4000000953674316 here.
+    amount: f64,
+    operation: ItemAttrOp,
+    slot: ItemAttrSlotGroup,
+}
+
+/// One `minecraft:food` effect entry: `FoodProperties.effects()` keeps the
+/// `StatusEffectInstance` and the chance it is applied.
+struct ItemFoodEffect {
+    effect_id: String,
+    duration_ticks: i32,
+    amplifier: i32,
+    probability: f32,
+    ambient: bool,
+    show_particles: bool,
+    show_icon: bool,
+}
+
+/// One `minecraft:tool` rule: the block selector set, plus the speed and the
+/// drop correctness the rule carries (both optional, which is how vanilla falls
+/// through to the default speed and to `false`).
+struct ItemToolRule {
+    /// `#minecraft:mineable/pickaxe` for a tag reference (not expanded: the
+    /// datapack carries the tag's membership) or explicit block names.
+    blocks: Vec<String>,
+    speed: Option<f32>,
+    correct_for_drops: Option<bool>,
+}
+
+/// `Tool.defaultMiningSpeed()`, `Tool.damagePerBlock()` and `Tool.rules()` in
+/// order: `Tool.getSpeed(state)` is the first rule that matches and carries a
+/// speed, else the default, and `isCorrectForDrops` is the first rule that
+/// matches and carries the flag, else `false`.
+struct ItemToolSpec {
+    default_mining_speed: f32,
+    damage_per_block: i32,
+    rules: Vec<ItemToolRule>,
+}
+
 struct ItemFacts {
     by_name: std::collections::HashMap<String, ItemFact>,
     /// Instrument registry names in raw-id order: the id `Holder<Instrument>`
     /// is written with is the index into this list.
     instruments: Vec<String>,
+    /// `minecraft:attribute_modifiers`, keyed by the bare item path.
+    attribute_modifiers: std::collections::HashMap<String, Vec<ItemAttributeModifierFact>>,
+    /// `minecraft:food` effects, keyed by the bare item path.
+    food_effects: std::collections::HashMap<String, Vec<ItemFoodEffect>>,
+    /// `minecraft:tool`, keyed by the bare item path.
+    tools: std::collections::HashMap<String, ItemToolSpec>,
+}
+
+impl ItemFacts {
+    /// Every component section is keyed by an item the `items` table carries; a
+    /// row under any other name could never be reached through the name-keyed
+    /// lookups, so it fails the load instead of becoming a silent miss.
+    fn check_section_names(&self) -> Result<(), String> {
+        let check = |section: &str, name: &str| {
+            // Section keys carry the `minecraft:` prefix the `items` rows carry;
+            // `by_name` is keyed by the bare path the accessors speak.
+            if self.by_name.contains_key(item_fact_key(name)) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{section} names item {name}, which the items table lacks"
+                ))
+            }
+        };
+        for name in self.attribute_modifiers.keys() {
+            check("attribute_modifiers", name)?;
+        }
+        for name in self.food_effects.keys() {
+            check("food_effects", name)?;
+        }
+        for name in self.tools.keys() {
+            check("tools", name)?;
+        }
+        Ok(())
+    }
 }
 
 /// Facts are keyed by the bare item path: every in-tree caller speaks the
@@ -188,14 +280,222 @@ fn parse_item_facts(bytes: &[u8]) -> Result<ItemFacts, String> {
     if instruments.is_empty() {
         return Err("instruments is empty".to_string());
     }
-    Ok(ItemFacts {
+    let facts = ItemFacts {
         by_name,
         instruments,
-    })
+        attribute_modifiers: parse_attribute_modifiers(&doc)?,
+        food_effects: parse_food_effects(&doc)?,
+        tools: parse_tool_specs(&doc)?,
+    };
+    facts.check_section_names()?;
+    Ok(facts)
 }
 
 fn item_fact(name: &str) -> Option<&'static ItemFact> {
     item_facts()?.by_name.get(item_fact_key(name))
+}
+
+/// The object sections of the artifact are `{ item name: [rows] }`. A section
+/// that is absent is an empty one: the columns are additive, so an artifact
+/// written before them (or a fixture carrying only `items`) still loads.
+fn item_fact_section<'a>(
+    doc: &'a crate::json::J,
+    section: &str,
+) -> Result<Option<&'a Vec<(String, crate::json::J)>>, String> {
+    use crate::json::{js, J};
+    match js(doc, section) {
+        None => Ok(None),
+        Some(J::Obj(pairs)) => Ok(Some(pairs)),
+        Some(_) => Err(format!("{section} is not an object")),
+    }
+}
+
+/// `minecraft:attribute_modifiers` per item, checked as an assembled set: an
+/// amount that is not finite, an empty attribute or modifier id, or the same
+/// attribute+modifier+operation+slot twice (which would double a bonus) fails
+/// the load instead of being applied.
+fn parse_attribute_modifiers(
+    doc: &crate::json::J,
+) -> Result<std::collections::HashMap<String, Vec<ItemAttributeModifierFact>>, String> {
+    use crate::json::{jnum, jstr};
+    let mut out = std::collections::HashMap::new();
+    let Some(pairs) = item_fact_section(doc, "attribute_modifiers")? else {
+        return Ok(out);
+    };
+    for (name, rows) in pairs {
+        let rows = rows
+            .as_arr()
+            .ok_or_else(|| format!("{name} modifiers is not a list"))?;
+        let mut parsed = Vec::with_capacity(rows.len());
+        for row in rows {
+            let attribute = jstr(row, "attribute").ok_or("a modifier has no attribute")?;
+            let id = jstr(row, "id").ok_or("a modifier has no id")?;
+            let amount = jnum(row, "amount").ok_or("a modifier has no amount")?;
+            let operation = jstr(row, "operation")
+                .as_deref()
+                .and_then(ItemAttrOp::from_snbt);
+            let Some(operation) = operation else {
+                return Err(format!("item {name} names an unknown modifier operation"));
+            };
+            let slot = jstr(row, "slot")
+                .as_deref()
+                .and_then(ItemAttrSlotGroup::from_snbt);
+            let Some(slot) = slot else {
+                return Err(format!("item {name} names an unknown modifier slot group"));
+            };
+            parsed.push(ItemAttributeModifierFact {
+                attribute,
+                id,
+                amount,
+                operation,
+                slot,
+            });
+        }
+        for (index, modifier) in parsed.iter().enumerate() {
+            if !modifier.amount.is_finite() {
+                return Err(format!("item {name} has a non-finite modifier amount"));
+            }
+            if modifier.attribute.is_empty() || modifier.id.is_empty() {
+                return Err(format!("item {name} has an unnamed modifier"));
+            }
+            if parsed[..index].iter().any(|held| {
+                held.attribute == modifier.attribute
+                    && held.id == modifier.id
+                    && held.operation == modifier.operation
+                    && held.slot == modifier.slot
+            }) {
+                return Err(format!("item {name} lists one modifier twice"));
+            }
+        }
+        if !parsed.is_empty() && out.insert(item_fact_key(name).to_owned(), parsed).is_some() {
+            return Err(format!("duplicate item name {name} in attribute_modifiers"));
+        }
+    }
+    Ok(out)
+}
+
+/// `minecraft:food` effects per item. The probabilities are `f32` in the game
+/// and the artifact keeps Float's own shortest spelling, so a cast here is the
+/// value the eat path rolls against.
+fn parse_food_effects(
+    doc: &crate::json::J,
+) -> Result<std::collections::HashMap<String, Vec<ItemFoodEffect>>, String> {
+    use crate::json::{jbool, jnum, jstr};
+    let mut out = std::collections::HashMap::new();
+    let Some(pairs) = item_fact_section(doc, "food_effects")? else {
+        return Ok(out);
+    };
+    for (name, rows) in pairs {
+        let rows = rows
+            .as_arr()
+            .ok_or_else(|| format!("{name} food effects is not a list"))?;
+        let mut parsed = Vec::with_capacity(rows.len());
+        for row in rows {
+            let effect_id = jstr(row, "effect_id").ok_or("a food effect has no effect id")?;
+            let duration_ticks =
+                jnum(row, "duration_ticks").ok_or("a food effect has no duration")? as i32;
+            let amplifier = jnum(row, "amplifier").ok_or("a food effect has no amplifier")? as i32;
+            let probability =
+                jnum(row, "probability").ok_or("a food effect has no probability")? as f32;
+            parsed.push(ItemFoodEffect {
+                effect_id,
+                duration_ticks,
+                amplifier,
+                probability,
+                ambient: jbool(row, "ambient", false),
+                show_particles: jbool(row, "show_particles", true),
+                show_icon: jbool(row, "show_icon", true),
+            });
+        }
+        for effect in &parsed {
+            if effect.effect_id.is_empty() {
+                return Err(format!("item {name} has an unnamed food effect"));
+            }
+            if effect.duration_ticks < 0 || effect.amplifier < 0 {
+                return Err(format!("item {name} has a negative food effect field"));
+            }
+            if !(0.0..=1.0).contains(&effect.probability) {
+                return Err(format!("item {name} has a food effect probability outside 0..=1"));
+            }
+        }
+        if !parsed.is_empty() && out.insert(item_fact_key(name).to_owned(), parsed).is_some() {
+            return Err(format!("duplicate item name {name} in food_effects"));
+        }
+    }
+    Ok(out)
+}
+
+/// An optional number or boolean in a rule: absent and `null` both mean "the
+/// rule does not carry it", which is how vanilla falls through.
+fn optional_number(row: &crate::json::J, key: &str) -> Result<Option<f64>, String> {
+    use crate::json::{js, J};
+    match js(row, key) {
+        None | Some(J::Null) => Ok(None),
+        Some(J::Num(value)) => Ok(Some(*value)),
+        Some(_) => Err(format!("rule field {key} is not a number")),
+    }
+}
+
+/// `minecraft:tool` per item, with its rules in the order the game evaluates
+/// them. A rule that names no block selector, or a speed/`damagePerBlock`
+/// outside the vanilla domain, fails the load: a rule that can never match and
+/// a negative rule speed both read as "the tool is slow here", silently.
+fn parse_tool_specs(
+    doc: &crate::json::J,
+) -> Result<std::collections::HashMap<String, ItemToolSpec>, String> {
+    use crate::json::{jarr, jf32, jint};
+    let mut out = std::collections::HashMap::new();
+    let Some(pairs) = item_fact_section(doc, "tools")? else {
+        return Ok(out);
+    };
+    for (name, spec) in pairs {
+        let default_mining_speed = jf32(spec, "default_mining_speed", 1.0);
+        let damage_per_block = jint(spec, "damage_per_block", 0);
+        let mut rules = Vec::new();
+        if let Some(rows) = jarr(spec, "rules") {
+            for row in rows {
+                let blocks: Vec<String> = jarr(row, "blocks")
+                    .ok_or_else(|| format!("item {name} has a tool rule without blocks"))?
+                    .iter()
+                    .map(|selector| selector.str().to_owned())
+                    .collect();
+                let speed = optional_number(row, "speed")?.map(|value| value as f32);
+                let correct_for_drops =
+                    optional_number(row, "correct_for_drops")?.map(|flag| flag != 0.0);
+                rules.push(ItemToolRule {
+                    blocks,
+                    speed,
+                    correct_for_drops,
+                });
+            }
+        }
+        let spec = ItemToolSpec {
+            default_mining_speed,
+            damage_per_block,
+            rules,
+        };
+        if !spec.default_mining_speed.is_finite() || spec.default_mining_speed < 0.0 {
+            return Err(format!("item {name} has an invalid default mining speed"));
+        }
+        if spec.damage_per_block < 0 {
+            return Err(format!("item {name} has a negative damage per block"));
+        }
+        for rule in &spec.rules {
+            if rule.blocks.is_empty() || rule.blocks.iter().any(|held| held.is_empty()) {
+                return Err(format!("item {name} has a tool rule with no block selector"));
+            }
+            if rule
+                .speed
+                .is_some_and(|speed| !speed.is_finite() || speed < 0.0)
+            {
+                return Err(format!("item {name} has a tool rule with an invalid speed"));
+            }
+        }
+        if out.insert(item_fact_key(name).to_owned(), spec).is_some() {
+            return Err(format!("duplicate item name {name} in tools"));
+        }
+    }
+    Ok(out)
 }
 
 /// `minecraft:max_damage` for the item, from the pinned per-item table.
@@ -216,6 +516,48 @@ pub(crate) fn item_enchantability_value(name: &str) -> Option<i32> {
 /// `Item.getMaxCount()` for the item, from the pinned per-item table.
 pub(crate) fn item_max_stack_size(name: &str) -> Option<i32> {
     Some(item_fact(name)?.max_count)
+}
+
+// The three gameplay-component lookups. The artifact section each one answers was added by the
+// item-facts lane, whose consumers live in `combat_and_health.rs` (weapon damage/attack speed,
+// armour rows, food effects - GP-FIX-1/4) and `player_mechanisms.rs` (`tool` mining speed -
+// GP-FIX-3/4). Those files are outside this lane, so the lookups have no live caller yet and are
+// compiled for the tests; the lane that replaces the inline tables drops the `#[cfg(test)]` line on
+// the one it wires. The parse and its validation above are live either way: a malformed section
+// fails the load instead of surfacing as a silent `None` later.
+
+/// `minecraft:attribute_modifiers` of the item, in component order: every
+/// weapon's `generic.attack_damage`/`generic.attack_speed` and every armour
+/// piece's `generic.armor`/`generic.armor_toughness`/
+/// `generic.knockback_resistance`.
+#[cfg(test)]
+pub(crate) fn item_attribute_modifiers(name: &str) -> Option<&'static [ItemAttributeModifierFact]> {
+    Some(
+        item_facts()?
+            .attribute_modifiers
+            .get(item_fact_key(name))?
+            .as_slice(),
+    )
+}
+
+/// The `minecraft:food` effects of the item, in `FoodProperties.effects()`
+/// order: golden apple, enchanted golden apple, rotten flesh, chicken,
+/// pufferfish, spider eye and the rest.
+#[cfg(test)]
+pub(crate) fn item_food_effects(name: &str) -> Option<&'static [ItemFoodEffect]> {
+    Some(
+        item_facts()?
+            .food_effects
+            .get(item_fact_key(name))?
+            .as_slice(),
+    )
+}
+
+/// The `minecraft:tool` spec of the item: default mining speed, damage per
+/// block and the ordered block rules `Tool.getSpeed` walks.
+#[cfg(test)]
+pub(crate) fn item_tool_spec(name: &str) -> Option<&'static ItemToolSpec> {
+    item_facts()?.tools.get(item_fact_key(name))
 }
 
 /// Raw registry id of an instrument (`minecraft:ponder_goat_horn`), which is
@@ -454,5 +796,337 @@ mod p5e_parity_item_tests {
         // An id with no name, and a named but undamageable item, both fail closed.
         assert_eq!(max_durability_for_item_id(-1), None);
         assert_eq!(max_durability_for_item_id(item_id("stone").unwrap()), None);
+    }
+}
+
+#[cfg(test)]
+mod pinned_item_component_facts_tests {
+    use super::*;
+
+    /// The production loader on the shipped artifact, not just the accessors: a
+    /// parse error leaves `item_facts()` empty, which the accessor tests below
+    /// read as "no artifact" and skip. This one fails instead, and it pins that
+    /// the three sections really were parsed out of the file this build ships.
+    #[test]
+    fn pinned_artifact_parses_through_the_production_loader() {
+        let path = "assets/item_facts_1211.json";
+        let Some(bytes) = crate::structure_transform::pinned_data_bytes(path) else {
+            eprintln!("skipping: no pinned item facts artifact ({path})");
+            return;
+        };
+        let facts = parse_item_facts(&bytes).unwrap_or_else(|error| panic!("{path}: {error}"));
+        assert!(item_facts().is_some(), "the loader must publish the parsed facts");
+        assert_eq!(facts.attribute_modifiers.len(), 62, "items with attribute modifiers");
+        assert_eq!(facts.food_effects.len(), 7, "items with food effects");
+        assert_eq!(facts.tools.len(), 33, "items with a tool spec");
+        // Every section key is a row of the item table, under the bare path the
+        // accessors speak, so a lookup cannot miss for a prefix reason.
+        for name in facts.attribute_modifiers.keys() {
+            assert!(facts.by_name.contains_key(name), "{name} is not an item row");
+        }
+    }
+
+    /// The attack `attribute_modifiers` of every sword tier and the mace, as
+    /// `Player.attack` reads them (`ATTACK_DAMAGE` is the base 1.0 plus this
+    /// modifier). The attack speed value is a float vanilla widened, so it is
+    /// compared with a float32-sized tolerance rather than a round decimal.
+    #[test]
+    fn pinned_weapon_modifiers_match_the_1211_jar() {
+        if !item_facts_test_ready() {
+            return;
+        }
+        for (name, damage, speed) in [
+            ("wooden_sword", 3.0, -2.4),
+            ("stone_sword", 4.0, -2.4),
+            ("iron_sword", 5.0, -2.4),
+            ("golden_sword", 3.0, -2.4),
+            ("diamond_sword", 6.0, -2.4),
+            ("netherite_sword", 7.0, -2.4),
+            ("mace", 5.0, -3.4),
+        ] {
+            let modifiers = item_attribute_modifiers(name).expect(name);
+            let attack_damage = modifiers
+                .iter()
+                .find(|m| m.attribute == "minecraft:generic.attack_damage")
+                .unwrap_or_else(|| panic!("{name} has no attack damage modifier"));
+            assert_eq!(attack_damage.amount, damage, "{name} attack damage");
+            assert_eq!(attack_damage.id, "minecraft:base_attack_damage", "{name}");
+            assert_eq!(attack_damage.operation, ItemAttrOp::AddValue, "{name}");
+            assert_eq!(attack_damage.slot, ItemAttrSlotGroup::MainHand, "{name}");
+            let attack_speed = modifiers
+                .iter()
+                .find(|m| m.attribute == "minecraft:generic.attack_speed")
+                .unwrap_or_else(|| panic!("{name} has no attack speed modifier"));
+            assert!(
+                (attack_speed.amount - speed).abs() < 1.0e-6,
+                "{name} attack speed {} != {speed}",
+                attack_speed.amount
+            );
+        }
+        // The band this replaces decided by numeric id: a name the table does
+        // not know answers None instead of a neighbouring tier's damage.
+        assert_eq!(
+            item_attribute_modifiers("minecraft:netherite_sword").map(|modifiers| modifiers.len()),
+            Some(2)
+        );
+        assert!(item_attribute_modifiers("stick").is_none());
+        assert!(item_attribute_modifiers("definitely_not_an_item").is_none());
+    }
+
+    /// Armour defence/toughness/knockback resistance as `LivingEntity` reads
+    /// them, for every material and the two odd pieces (`turtle_helmet`,
+    /// `wolf_armor`). Every armour piece answers its own modifiers; the hand
+    /// table these replace also had to special-case "no explicit component".
+    #[test]
+    fn pinned_armour_modifiers_match_the_1211_jar() {
+        if !item_facts_test_ready() {
+            return;
+        }
+        let defence = |name: &str, attribute: &str| -> Option<f64> {
+            item_attribute_modifiers(name)?
+                .iter()
+                .find(|m| m.attribute == attribute)
+                .map(|m| m.amount)
+        };
+        for (material, helmet, chest, legs, boots, toughness) in [
+            ("leather", 1.0, 3.0, 2.0, 1.0, 0.0),
+            ("chainmail", 2.0, 5.0, 4.0, 1.0, 0.0),
+            ("iron", 2.0, 6.0, 5.0, 2.0, 0.0),
+            ("golden", 2.0, 5.0, 3.0, 1.0, 0.0),
+            ("diamond", 3.0, 8.0, 6.0, 3.0, 2.0),
+            ("netherite", 3.0, 8.0, 6.0, 3.0, 3.0),
+        ] {
+            for (piece, armor) in [
+                ("helmet", helmet),
+                ("chestplate", chest),
+                ("leggings", legs),
+                ("boots", boots),
+            ] {
+                let name = format!("{material}_{piece}");
+                assert_eq!(
+                    defence(&name, "minecraft:generic.armor"),
+                    Some(armor),
+                    "{name} armor"
+                );
+                assert_eq!(
+                    defence(&name, "minecraft:generic.armor_toughness"),
+                    Some(toughness),
+                    "{name} toughness"
+                );
+            }
+        }
+        let chestplate =
+            item_attribute_modifiers("netherite_chestplate").expect("netherite chestplate");
+        assert!(
+            chestplate
+                .iter()
+                .all(|m| m.slot == ItemAttrSlotGroup::Chest),
+            "a chestplate modifier outside the chest slot"
+        );
+        let knockback = chestplate
+            .iter()
+            .find(|m| m.attribute == "minecraft:generic.knockback_resistance")
+            .expect("netherite chestplate knockback resistance");
+        assert!((knockback.amount - 0.1).abs() < 1.0e-6, "{}", knockback.amount);
+        assert_eq!(
+            defence("turtle_helmet", "minecraft:generic.armor"),
+            Some(2.0)
+        );
+        assert_eq!(
+            item_attribute_modifiers("turtle_helmet").expect("turtle helmet")[0].slot,
+            ItemAttrSlotGroup::Head
+        );
+        assert_eq!(defence("wolf_armor", "minecraft:generic.armor"), Some(11.0));
+        // An item with no armour modifiers at all is not an armour piece.
+        assert!(item_attribute_modifiers("elytra").is_none());
+    }
+
+    /// `FoodProperties.effects()` in list order, which is the order the eat path
+    /// applies them in (a fixed order, not sorted).
+    #[test]
+    fn pinned_food_effects_match_the_1211_jar() {
+        if !item_facts_test_ready() {
+            return;
+        }
+        let enchanted =
+            item_food_effects("enchanted_golden_apple").expect("enchanted golden apple");
+        assert_eq!(
+            enchanted
+                .iter()
+                .map(|e| (e.effect_id.as_str(), e.duration_ticks, e.amplifier, e.probability))
+                .collect::<Vec<_>>(),
+            vec![
+                ("minecraft:regeneration", 400, 1, 1.0),
+                ("minecraft:resistance", 6_000, 0, 1.0),
+                ("minecraft:fire_resistance", 6_000, 0, 1.0),
+                ("minecraft:absorption", 2_400, 3, 1.0),
+            ]
+        );
+        assert!(enchanted
+            .iter()
+            .all(|e| !e.ambient && e.show_particles && e.show_icon));
+        let pufferfish = item_food_effects("pufferfish").expect("pufferfish");
+        assert_eq!(
+            pufferfish
+                .iter()
+                .map(|e| (e.effect_id.as_str(), e.duration_ticks, e.amplifier))
+                .collect::<Vec<_>>(),
+            vec![
+                ("minecraft:poison", 1_200, 1),
+                ("minecraft:hunger", 300, 2),
+                ("minecraft:nausea", 300, 0),
+            ]
+        );
+        // A food item that carries no effect answers no list, and a non-food item
+        // never has one: the old table returned a static slice for both.
+        let potato = item_food_effects("poisonous_potato").expect("poisonous potato");
+        assert_eq!(potato.len(), 1);
+        assert!((potato[0].probability - 0.6).abs() < 1.0e-6, "{}", potato[0].probability);
+        assert!(item_food_effects("apple").is_none());
+        assert!(item_food_effects("stone").is_none());
+    }
+
+    /// `Tool.getSpeed`/`isCorrectForDrops`: the first matching rule that carries
+    /// the value wins, `defaultMiningSpeed` is the fallback, and a rule with no
+    /// flag never decides correctness.
+    #[test]
+    fn pinned_tool_specs_match_the_1211_jar() {
+        if !item_facts_test_ready() {
+            return;
+        }
+        let pickaxe = item_tool_spec("netherite_pickaxe").expect("netherite pickaxe");
+        assert_eq!(pickaxe.default_mining_speed, 1.0);
+        assert_eq!(pickaxe.damage_per_block, 1);
+        let mineable = pickaxe
+            .rules
+            .iter()
+            .find(|rule| rule.blocks.iter().any(|b| b == "#minecraft:mineable/pickaxe"))
+            .expect("netherite pickaxe mineable rule");
+        assert_eq!(mineable.speed, Some(9.0));
+        assert_eq!(mineable.correct_for_drops, Some(true));
+
+        let sword = item_tool_spec("diamond_sword").expect("diamond sword");
+        assert_eq!(sword.default_mining_speed, 1.0);
+        assert_eq!(sword.damage_per_block, 2);
+        let cobweb = sword
+            .rules
+            .iter()
+            .find(|rule| rule.blocks.iter().any(|b| b == "minecraft:cobweb"))
+            .expect("diamond sword cobweb rule");
+        assert_eq!(cobweb.speed, Some(15.0));
+        assert_eq!(cobweb.correct_for_drops, Some(true));
+        let efficient = sword
+            .rules
+            .iter()
+            .find(|rule| rule.blocks.iter().any(|b| b == "#minecraft:sword_efficient"))
+            .expect("diamond sword sword_efficient rule");
+        assert_eq!(efficient.speed, Some(1.5));
+        assert_eq!(efficient.correct_for_drops, None);
+
+        // The tier speeds the string table restated: each comes from the tool's
+        // own rule now, and the golden/netherite swap it had is gone.
+        for (name, speed) in [
+            ("wooden_pickaxe", 2.0),
+            ("stone_pickaxe", 4.0),
+            ("iron_pickaxe", 6.0),
+            ("golden_pickaxe", 12.0),
+            ("diamond_pickaxe", 8.0),
+            ("netherite_pickaxe", 9.0),
+        ] {
+            let spec = item_tool_spec(name).unwrap_or_else(|| panic!("{name} has no tool spec"));
+            let rule = spec
+                .rules
+                .iter()
+                .find(|rule| rule.blocks.iter().any(|b| b == "#minecraft:mineable/pickaxe"))
+                .unwrap_or_else(|| panic!("{name} has no pickaxe rule"));
+            assert_eq!(rule.speed, Some(speed), "{name}");
+        }
+        assert!(item_tool_spec("stick").is_none());
+    }
+
+    /// The component sections are additive: an artifact that predates them (the
+    /// shape every stripped fixture in the tree carries) parses, and a malformed
+    /// section fails the load instead of being read as "no modifiers".
+    #[test]
+    fn pinned_component_sections_are_additive_and_fail_closed() {
+        // The smallest artifact the loader accepts: one item row and one instrument. Each case
+        // below appends the one section it is about, so a failure names that section.
+        let header = format!(
+            concat!(
+                r#"{{"format":1.0,"minecraft":"1.21.1","jar_sha1":"{}","#,
+                r#""extractor":"{}","items":[[0,"minecraft:test_item",64,0,0]],"#,
+                r#""instruments":[[0,"minecraft:test_instrument"]]"#
+            ),
+            ITEM_FACTS_JAR_SHA1, ITEM_FACTS_EXTRACTOR
+        );
+        // One `attribute_modifiers` entry, with the slot and operation a case varies.
+        let modifier = |slot: &str, operation: &str| {
+            format!(
+                concat!(
+                    r#"{{"attribute":"minecraft:generic.armor","#,
+                    r#""id":"minecraft:armor.helmet","amount":2.0,"#,
+                    r#""operation":"{operation}","slot":"{slot}"}}"#
+                )
+            )
+        };
+
+        let pre_component = format!("{header}}}");
+        let facts =
+            parse_item_facts(pre_component.as_bytes()).expect("a pre-component artifact parses");
+        assert!(facts.attribute_modifiers.is_empty());
+        assert!(facts.food_effects.is_empty());
+        assert!(facts.tools.is_empty());
+        assert_eq!(facts.by_name.len(), 1);
+
+        let with_modifier = format!(
+            r#"{header},"attribute_modifiers":{{"minecraft:test_item":[{}]}}}}"#,
+            modifier("head", "add_value")
+        );
+        let facts =
+            parse_item_facts(with_modifier.as_bytes()).expect("a component artifact parses");
+        assert_eq!(facts.attribute_modifiers.len(), 1);
+        assert_eq!(
+            facts.attribute_modifiers["test_item"][0].slot,
+            ItemAttrSlotGroup::Head
+        );
+
+        // The same modifier twice would double the bonus it grants.
+        let doubled = format!(
+            r#"{header},"attribute_modifiers":{{"minecraft:test_item":[{},{}]}}}}"#,
+            modifier("head", "add_value"),
+            modifier("head", "add_value")
+        );
+        assert!(parse_item_facts(doubled.as_bytes()).is_err());
+
+        // A slot group or an operation the equipment path cannot name.
+        for (slot, operation) in [("elbow", "add_value"), ("head", "multiply_everything")] {
+            let unknown = format!(
+                r#"{header},"attribute_modifiers":{{"minecraft:test_item":[{}]}}}}"#,
+                modifier(slot, operation)
+            );
+            assert!(
+                parse_item_facts(unknown.as_bytes()).is_err(),
+                "{slot}/{operation} must not parse"
+            );
+        }
+
+        // A tool rule that can never match, and a food probability outside 0..=1.
+        let empty_rule = format!(
+            concat!(
+                r#"{header},"tools":{{"minecraft:test_item":{{"default_mining_speed":1.0,"#,
+                r#""damage_per_block":1,"rules":[{{"blocks":[],"speed":null,"#,
+                r#""correct_for_drops":null}}]}}}}}}"#
+            )
+        );
+        assert!(parse_item_facts(empty_rule.as_bytes()).is_err());
+        let bad_chance = format!(
+            concat!(
+                r#"{header},"food_effects":{{"minecraft:test_item":["#,
+                r#"{{"effect_id":"minecraft:poison","duration_ticks":100,"#,
+                r#""amplifier":0,"probability":1.5,"ambient":false,"#,
+                r#""show_particles":true,"show_icon":true}}]}}}}"#
+            )
+        );
+        assert!(parse_item_facts(bad_chance.as_bytes()).is_err());
     }
 }

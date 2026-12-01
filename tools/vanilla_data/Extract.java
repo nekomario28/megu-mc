@@ -12,8 +12,10 @@
 //   `--candidates` prints extra candidate predicates for diagnosis.
 //   `--queries FILE` answers the queries in FILE (same line format as vanilla_vectors.tsv, without
 //   the answer) instead of the generated ones, to check some other table of points against the game.
-//   `--items-only` writes item_facts.tsv + instrument_registry.tsv and skips the world data, so the
-//   per-item facts can be re-checked without rerunning the data generator.
+//   `--items-only` writes item_facts.tsv + instrument_registry.tsv plus the component facts
+//   (item_attribute_modifiers.tsv, item_food_effects.tsv, item_tool.tsv, item_tool_rules.tsv) and
+//   skips the world data, so the per-item facts can be re-checked without rerunning the data
+//   generator.
 //   `--potions-only` writes potion_registry.tsv, potion_effects.tsv, mob_effect_facts.tsv and
 //   game_version.tsv and skips the world data, so the potion/effect registries can be re-checked
 //   without the block-state sweep.
@@ -176,6 +178,7 @@ public class Extract {
         method(cls("net/minecraft/Bootstrap"), "initialize").invoke(null);
 
         extractItemFacts(out);
+        extractItemComponentFacts(out);
         if (itemsOnly) return;
 
         extractPotionFacts(out);
@@ -521,6 +524,201 @@ public class Extract {
                 throw new IllegalStateException("duplicate instrument id " + id);
         }
         writeContiguous("instrument", out.resolve("instrument_registry.tsv"), instruments);
+    }
+
+    /// The three item components that decide gameplay and that megu used to carry as hand tables:
+    /// `minecraft:attribute_modifiers` (every weapon's damage/speed and every armour piece's
+    /// defence/toughness/knockback resistance), `minecraft:food` (each food item's effect list) and
+    /// `minecraft:tool` (default mining speed, per-block-rule speed and drop correctness).
+    ///
+    /// Four files, each row starting with the raw item id the item table already uses, so a row can
+    /// only be read against the item registry it was extracted from:
+    ///
+    /// `item_attribute_modifiers.tsv`  id, attribute registry name, modifier id, amount,
+    ///                                 `Operation` name (`add_value`, ...), slot group name
+    /// `item_food_effects.tsv`         id, effect registry name, duration, amplifier, probability,
+    ///                                 ambient, show-particles, show-icon
+    /// `item_tool.tsv`                 id, `Tool.defaultMiningSpeed()`, `Tool.damagePerBlock()`
+    /// `item_tool_rules.tsv`           id, rule index, blocks (a `#tag` reference followed by the
+    ///                                 tag's own registry name, or explicit block names separated by
+    ///                                 commas), speed (`-` when the rule carries none), correct
+    ///                                 for drops (`1`/`0`, `-` when the rule carries none)
+    ///
+    /// Attribute modifiers are read the way `ItemStack.applyAttributeModifiers` reads them: the
+    /// default stack's `ATTRIBUTE_MODIFIERS` component when it carries any entry (every tool and the
+    /// mace), otherwise `Item.getAttributeModifiers()` (every armour piece, whose defence/toughness/
+    /// knockback modifiers `ArmorItem` answers from the armour material rather than a component).
+    /// `FOOD` and `TOOL` have no such fallback and are read from `Item.getComponents()`, the map
+    /// `ItemStack.getDestroySpeed` and the eat path read at run time.
+    ///
+    /// Rules keep their tag form instead of being expanded: a tag rule is one fact about
+    /// `minecraft:mineable/pickaxe`, and expanding it here would duplicate the tag's membership the
+    /// datapack already carries.
+    static void extractItemComponentFacts(Path out) throws Exception {
+        Class<?> indexedC = cls("net/minecraft/util/collection/IndexedIterable");
+        Class<?> regC = cls("net/minecraft/registry/Registry");
+        Class<?> registriesC = cls("net/minecraft/registry/Registries");
+        Class<?> entryC = cls("net/minecraft/registry/entry/RegistryEntry");
+        Method mRawId = method(indexedC, "getRawId", Object.class);
+        Method mName = method(regC, "getId", Object.class);
+        Method mEntryValue = method(entryC, "value");
+        Object itemReg = field(registriesC, "ITEM").get(null);
+        Object attrReg = field(registriesC, "ATTRIBUTE").get(null);
+        Object effectReg = field(registriesC, "STATUS_EFFECT").get(null);
+        Object blockReg = field(registriesC, "BLOCK").get(null);
+
+        Class<?> itemC = cls("net/minecraft/item/Item");
+        Class<?> mapC = cls("net/minecraft/component/ComponentMap");
+        Class<?> typeC = cls("net/minecraft/component/ComponentType");
+        Method mComponents = method(itemC, "getComponents");
+        Method mComponentGet = method(mapC, "get", typeC);
+        Class<?> typesC = cls("net/minecraft/component/DataComponentTypes");
+        Object typeAttrMods = field(typesC, "ATTRIBUTE_MODIFIERS").get(null);
+        Object typeFood = field(typesC, "FOOD").get(null);
+        Object typeTool = field(typesC, "TOOL").get(null);
+
+        Method mAttributeModifiers = method(itemC, "getAttributeModifiers");
+        Class<?> attrModsC = cls("net/minecraft/component/type/AttributeModifiersComponent");
+        Method mModifiers = method(attrModsC, "modifiers");
+        Class<?> attrEntryC = cls("net/minecraft/component/type/AttributeModifiersComponent$Entry");
+        Method mEntryAttribute = method(attrEntryC, "attribute");
+        Method mEntryModifier = method(attrEntryC, "modifier");
+        Method mEntrySlot = method(attrEntryC, "slot");
+        Class<?> modifierC = cls("net/minecraft/entity/attribute/EntityAttributeModifier");
+        Method mModifierId = method(modifierC, "id");
+        Method mModifierValue = method(modifierC, "value");
+        Method mModifierOperation = method(modifierC, "operation");
+        Class<?> operationC = cls("net/minecraft/entity/attribute/EntityAttributeModifier$Operation");
+        Field fOperationName = field(operationC, "name");
+
+        Class<?> foodC = cls("net/minecraft/component/type/FoodComponent");
+        Method mFoodEffects = method(foodC, "effects");
+        Class<?> foodEntryC = cls("net/minecraft/component/type/FoodComponent$StatusEffectEntry");
+        Method mFoodEntryEffect = method(foodEntryC, "effect");
+        Method mFoodEntryProbability = method(foodEntryC, "probability");
+        Class<?> instanceC = cls("net/minecraft/entity/effect/StatusEffectInstance");
+        Method mInstanceType = method(instanceC, "getEffectType");
+        Method mInstanceDuration = method(instanceC, "getDuration");
+        Method mInstanceAmplifier = method(instanceC, "getAmplifier");
+        Method mInstanceAmbient = method(instanceC, "isAmbient");
+        Method mInstanceVisible = method(instanceC, "shouldShowParticles");
+        Method mInstanceIcon = method(instanceC, "shouldShowIcon");
+
+        Class<?> toolC = cls("net/minecraft/component/type/ToolComponent");
+        Method mDefaultSpeed = method(toolC, "defaultMiningSpeed");
+        Method mDamagePerBlock = method(toolC, "damagePerBlock");
+        Method mRules = method(toolC, "rules");
+        Class<?> ruleC = cls("net/minecraft/component/type/ToolComponent$Rule");
+        Method mRuleBlocks = method(ruleC, "blocks");
+        Method mRuleSpeed = method(ruleC, "speed");
+        Method mRuleCorrect = method(ruleC, "correctForDrops");
+        Class<?> namedListC = cls("net/minecraft/registry/entry/RegistryEntryList$Named");
+        Method mNamedTag = method(namedListC, "getTag");
+        Class<?> tagKeyC = cls("net/minecraft/registry/tag/TagKey");
+        Method mTagId = method(tagKeyC, "id");
+
+        StringBuilder modifierRows = new StringBuilder();
+        StringBuilder foodRows = new StringBuilder();
+        StringBuilder toolRows = new StringBuilder();
+        StringBuilder ruleRows = new StringBuilder();
+        for (Object item : (Iterable<?>) itemReg) {
+            int id = (Integer) mRawId.invoke(itemReg, item);
+            String name = String.valueOf(mName.invoke(itemReg, item));
+            Object components = mComponents.invoke(item);
+
+            // `ItemStack.applyAttributeModifiers`: the component decides when it has any entry, and the
+            // item override is the armour path (the material's defence/toughness/knockback modifiers).
+            Object attrMods = mComponentGet.invoke(components, typeAttrMods);
+            List<?> modifiers = attrMods == null ? List.of() : (List<?>) mModifiers.invoke(attrMods);
+            if (modifiers.isEmpty()) {
+                Object fromItem = mAttributeModifiers.invoke(item);
+                modifiers = fromItem == null ? List.of() : (List<?>) mModifiers.invoke(fromItem);
+            }
+            for (Object entry : modifiers) {
+                Object attribute = mEntryAttribute.invoke(entry);
+                Object modifier = mEntryModifier.invoke(entry);
+                Object slot = mEntrySlot.invoke(entry);
+                if (slot == null) throw new IllegalStateException("item " + name + " modifier without a slot");
+                // The slot group is the game's own enum constant (ANY, MAINHAND, HEAD, ...), so the
+                // artifact names it by that constant instead of transcribing a name table.
+                String slotName = ((Enum<?>) slot).name().toLowerCase(Locale.ROOT);
+                String attributeName = String.valueOf(mName.invoke(attrReg, mEntryValue.invoke(attribute)));
+                String operationName = String.valueOf(fOperationName.get(mModifierOperation.invoke(modifier)));
+                double amount = (Double) mModifierValue.invoke(modifier);
+                if (!Double.isFinite(amount))
+                    throw new IllegalStateException("item " + name + " modifier amount " + amount);
+                modifierRows.append(id).append('\t').append(attributeName)
+                    .append('\t').append(mModifierId.invoke(modifier))
+                    .append('\t').append(Double.toString(amount))
+                    .append('\t').append(operationName)
+                    .append('\t').append(slotName)
+                    .append('\n');
+            }
+
+            Object food = mComponentGet.invoke(components, typeFood);
+            if (food != null) {
+                for (Object entry : (List<?>) mFoodEffects.invoke(food)) {
+                    Object instance = mFoodEntryEffect.invoke(entry);
+                    float probability = (Float) mFoodEntryProbability.invoke(entry);
+                    if (!Float.isFinite(probability) || probability < 0.0f || probability > 1.0f)
+                        throw new IllegalStateException("item " + name + " food probability " + probability);
+                    Object effect = mEntryValue.invoke(mInstanceType.invoke(instance));
+                    int duration = (Integer) mInstanceDuration.invoke(instance);
+                    int amplifier = (Integer) mInstanceAmplifier.invoke(instance);
+                    if (duration < 0 || amplifier < 0)
+                        throw new IllegalStateException("item " + name + " food effect carries a negative field");
+                    foodRows.append(id).append('\t').append(mName.invoke(effectReg, effect))
+                        .append('\t').append(duration)
+                        .append('\t').append(amplifier)
+                        .append('\t').append(Float.toString(probability))
+                        .append('\t').append((Boolean) mInstanceAmbient.invoke(instance) ? 1 : 0)
+                        .append('\t').append((Boolean) mInstanceVisible.invoke(instance) ? 1 : 0)
+                        .append('\t').append((Boolean) mInstanceIcon.invoke(instance) ? 1 : 0)
+                        .append('\n');
+                }
+            }
+
+            Object tool = mComponentGet.invoke(components, typeTool);
+            if (tool != null) {
+                float defaultSpeed = (Float) mDefaultSpeed.invoke(tool);
+                int damagePerBlock = (Integer) mDamagePerBlock.invoke(tool);
+                if (!Float.isFinite(defaultSpeed) || defaultSpeed < 0.0f)
+                    throw new IllegalStateException("item " + name + " default mining speed " + defaultSpeed);
+                if (damagePerBlock < 0)
+                    throw new IllegalStateException("item " + name + " damage per block " + damagePerBlock);
+                toolRows.append(id).append('\t').append(Float.toString(defaultSpeed))
+                    .append('\t').append(damagePerBlock).append('\n');
+                List<?> ruleList = (List<?>) mRules.invoke(tool);
+                for (int r = 0; r < ruleList.size(); r++) {
+                    Object rule = ruleList.get(r);
+                    Object blocks = mRuleBlocks.invoke(rule);
+                    StringBuilder blockNames = new StringBuilder();
+                    if (namedListC.isInstance(blocks)) {
+                        // A tag rule stays one fact: `#` plus the tag's registry name, the same spelling
+                        // a datapack ingredient uses for a tag reference.
+                        blockNames.append('#').append(mTagId.invoke(mNamedTag.invoke(blocks)));
+                    } else {
+                        for (Object held : (Iterable<?>) blocks) {
+                            if (blockNames.length() > 0) blockNames.append(',');
+                            blockNames.append(mName.invoke(blockReg, mEntryValue.invoke(held)));
+                        }
+                    }
+                    if (blockNames.length() == 0)
+                        throw new IllegalStateException("item " + name + " tool rule " + r + " matches no block");
+                    Optional<?> speed = (Optional<?>) mRuleSpeed.invoke(rule);
+                    Optional<?> correct = (Optional<?>) mRuleCorrect.invoke(rule);
+                    ruleRows.append(id).append('\t').append(r)
+                        .append('\t').append(blockNames)
+                        .append('\t').append(speed.isPresent() ? Float.toString((Float) speed.get()) : "-")
+                        .append('\t').append(correct.isPresent() ? (((Boolean) correct.get()) ? "1" : "0") : "-")
+                        .append('\n');
+                }
+            }
+        }
+        Files.writeString(out.resolve("item_attribute_modifiers.tsv"), modifierRows.toString());
+        Files.writeString(out.resolve("item_food_effects.tsv"), foodRows.toString());
+        Files.writeString(out.resolve("item_tool.tsv"), toolRows.toString());
+        Files.writeString(out.resolve("item_tool_rules.tsv"), ruleRows.toString());
     }
 
     /// Per-potion and per-mob-effect facts the vanilla registries answer once they are
