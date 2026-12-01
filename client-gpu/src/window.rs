@@ -37,7 +37,7 @@ use megu_client::server_list::{ServerEntry, ServerListStore};
 use megu_client::settings::CloudMode;
 use megu_client::settings::{
     BoundAction, ClientSettings, CrashReportMode as ClientCrashReportMode, DistantHorizon,
-    HostMinimapMode, HostPlayerRadarScope, KeyContext, QualityPreset, VanillaAction,
+    HostMinimapMode, HostPlayerRadarScope, KeyContext, ParticleLevel, QualityPreset, VanillaAction,
 };
 use megu_client::spatial_audio::{AcousticEnvironment, SpatialAudioPreset, TerrainEchoProbe};
 use megu_client::visual_facts;
@@ -151,7 +151,7 @@ use crate::live_session::{
     EntityContactShadowQuad, EntityShadowQuad, LiveSession, LiveStatusEffectView, PlayerMovement,
     PlayerPose, RenderFramePose, SessionPaths, SessionStatus, CLOUD_SUBWORLD_ID,
 };
-use crate::panorama_pass::vanilla_panorama_angles;
+use crate::panorama_pass::vanilla_panorama_angles_with_speed;
 use crate::renderer::{
     build_portal_camera_uniforms, item_frame_map_light, item_frame_map_pose, one_handed_map_pose,
     request_gpu_device, two_handed_map_pose, EntityOutlineTriangle, FirstPersonUseKind,
@@ -512,6 +512,41 @@ fn viewmodel_held_is_block(name: &str) -> bool {
     ]
     .iter()
     .any(|kind| name.contains(kind))
+}
+
+/// Next latch value for a rebindable hold action, honouring vanilla's
+/// `Options.toggleCrouch` / `Options.toggleSprint` modes.
+///
+/// Vanilla switches the `KeyMapping` between `HOLD` and `TOGGLE`: in toggle
+/// mode a *press* flips the state and the matching *release* is ignored, while
+/// hold mode tracks the key directly. The caller emits the
+/// `player_command` edge from the returned value, so both modes share one
+/// transition site.
+fn latched_key_state(current: bool, pressed: bool, toggle_mode: bool) -> bool {
+    if toggle_mode {
+        if pressed {
+            !current
+        } else {
+            current
+        }
+    } else {
+        pressed
+    }
+}
+
+/// `GameRenderer.renderLevel`'s main-hand gate: first person, not sleeping,
+/// game mode not spectator and `!options.hideGui` (F1).
+///
+/// Vanilla reads the last term off `Minecraft.options.hideGui`, which `F1`
+/// flips; Megu's equivalent is `HudState::hud_hidden`, so the HUD and the
+/// hand are hidden by the same flag and can never disagree.
+fn first_person_hand_visible(
+    first_person: bool,
+    sleeping: bool,
+    game_mode: i32,
+    hud_hidden: bool,
+) -> bool {
+    first_person && !sleeping && game_mode != 3 && !hud_hidden
 }
 
 /// Build the left-hand first-person viewmodel snapshot. `main` is this
@@ -1781,6 +1816,95 @@ fn finite_clamp(value: f32, fallback: f32, low: f32, high: f32) -> f32 {
     }
 }
 
+/// One `options.txt` accessibility slider (`glintSpeed`, `glintStrength`,
+/// `damageTiltStrength`, `fovEffectScale`) as the `f32` its consumer takes.
+///
+/// Vanilla registers each of them as `OptionInstance<Double>` over
+/// `fgr.a(0.0, 1.0, 0.1)`, so the codec already bounds the stored value; the
+/// clamp only defends a hand-edited `options.txt`, and a non-finite value
+/// falls back to the pinned vanilla default instead of reaching a uniform.
+fn vanilla_unit_option(raw: f64, fallback: f32) -> f32 {
+    if raw.is_finite() {
+        raw.clamp(0.0, 1.0) as f32
+    } else {
+        fallback
+    }
+}
+
+/// `options.particles` (`fgt`) ordinal → the render config's
+/// [`ParticleLevel`].
+///
+/// `fgt`'s constants are `ALL(0)`, `DECREASED(1)`, `MINIMAL(2)`; this is the
+/// same ordinal decode `client-app` applies to `ClientSettings::particles`.
+/// It lives here because the Video screen writes the `VanillaOptions` bag
+/// (`options.txt`) rather than the TOML mirror, so the windowed render config
+/// has to read that bag.
+fn particle_level_from_vanilla(raw: u8) -> ParticleLevel {
+    match raw {
+        0 => ParticleLevel::All,
+        1 => ParticleLevel::Decreased,
+        _ => ParticleLevel::Minimal,
+    }
+}
+
+/// Upper bound on `Backspace` replays when a delegated search field is cleared.
+/// Every search field is capped well below this by its own model, so the bound
+/// only guards against a pathological loop.
+const SEARCH_CLEAR_MAX_STEPS: usize = 512;
+
+/// Banner pattern layers the host saw and could not draw.
+///
+/// Vanilla `BannerRenderer` emits the base quad plus one tinted quad per
+/// `BannerPatternLayer`, in application order. The transported snapshot
+/// (`BlockEntityVisualSnapshot::Banner::patterns`) carries the layer list all the
+/// way into `animated_ber_state`, but the BER state it produces
+/// (`VanillaBerExtendedState::Banner`, owned by `client-port/src/ber_instancing.rs`)
+/// has no layer field, so a patterned banner currently renders as its base
+/// colour only. That file is outside this crate, so the gap is recorded here as
+/// a counter — an observable metric instead of a silent `..` — and pinned by
+/// `banner_pattern_layers_are_counted_not_silently_dropped`.
+///
+/// Closing it needs, in `client-port`: a `patterns: Vec<(String, u8)>` field on
+/// the extended Banner state, and one tinted quad per layer in
+/// `build_extended_ber_mesh` (plus the layer sheet in the banner atlas).
+static BANNER_PATTERN_LAYERS_UNRENDERED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Record `layers` banner pattern layers that could not reach the mesh.
+fn note_banner_pattern_layers(layers: usize) {
+    if layers == 0 {
+        return;
+    }
+    BANNER_PATTERN_LAYERS_UNRENDERED
+        .fetch_add(layers as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Total banner pattern layers dropped by the BER layer gap.
+///
+/// Public so the metric can be surfaced by a diagnostics overlay or a test
+/// without the counter becoming dead code when nothing reads it.
+pub fn banner_pattern_layers_unrendered() -> u64 {
+    BANNER_PATTERN_LAYERS_UNRENDERED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `(glintSpeed, glintStrength)` off the options bag — the pair
+/// `GpuRenderer::set_glint_options` forwards to every glint lane.
+///
+/// Free rather than a `&self` method because the frame path reads it while
+/// `self.live` / `self.active` are already mutably borrowed.
+fn vanilla_glint_uniforms(vanilla: &megu_ui::vanilla_options::VanillaOptions) -> (f32, f32) {
+    (
+        vanilla_unit_option(
+            vanilla.glint_speed,
+            megu_client_mesh::glint::DEFAULT_GLINT_SPEED,
+        ),
+        vanilla_unit_option(
+            vanilla.glint_strength,
+            megu_client_mesh::glint::DEFAULT_GLINT_STRENGTH,
+        ),
+    )
+}
+
 /// Movement-speed attribute ratio behind the FOV pipeline: vanilla `speed`
 /// adds `+20%` and `slowness` `-15%` per level as total multipliers, so the
 /// ratio is `1 + 0.2·speedLevel - 0.15·slownessLevel` relative to the
@@ -2423,6 +2547,49 @@ fn deferred_assets_bootstrap_run(
     }
 }
 
+/// Which text-editing surface owns typing, and therefore the
+/// `Ctrl`/`Cmd` editing chords (`A` select-all, `C` copy, `X` cut,
+/// `V` paste).
+///
+/// Vanilla has one `EditBox` implementation behind every field, so all four
+/// chords work everywhere. Megu's surfaces are separate models with separate
+/// key routers, and before this enum two hand-maintained lists disagreed:
+/// `clipboard_chord` matched only `V`/`C` while `clipboard_copy`'s fallback
+/// knew only five of the fields `text_input_active` accepted, which left
+/// `Ctrl+C` dead in the sign editor, the anvil rename, the book editor, the
+/// creative search and both search browsers. One enum now names every surface
+/// once, and [`GpuApp::text_surface_selection`] / [`GpuApp::text_surface_clear`]
+/// give each of them the selection semantics the chords need.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextSurface {
+    /// `ChatScreen` input — the only surface with a real caret + selection.
+    ChatBar,
+    /// Sign editor overlay (four lines, caret per line).
+    SignEditor,
+    /// Writable-book editor (page text or the signing title).
+    BookEditor,
+    /// Anvil rename field on the open container screen.
+    ContainerRename,
+    /// Creative inventory search tab.
+    CreativeSearch,
+    /// Recipe-overlay search inside an open container.
+    RecipeOverlaySearch,
+    /// Recipe browser screen search.
+    RecipeSearch,
+    /// Mod manager screen search.
+    ModSearch,
+    /// Video screen custom-FPS field.
+    FpsField,
+    /// Friends "join code" field.
+    JoinField,
+    /// Singleplayer world-name field.
+    WorldNameField,
+    /// Singleplayer seed field.
+    WorldSeedField,
+    /// Multiplayer direct-connect field.
+    ServerAddressField,
+}
+
 /// The `ApplicationHandler` `EventLoop::run_app` drives.
 pub struct GpuApp {
     config: GpuCliConfig,
@@ -2468,6 +2635,12 @@ pub struct GpuApp {
     container_tooltip_advanced: bool,
     screenshot_pending: bool,
     screenshot_sequence: u64,
+    /// A latched `Ctrl+A` on a text surface whose model has no caret
+    /// (`TextSurface`): the next insert replaces that surface's whole content,
+    /// which is the observable half of `EditBox.selectAll`. `None` outside that
+    /// window; `consume_select_all` clears it on the next insert and drops it
+    /// if focus moved to a different surface.
+    text_select_all: Option<TextSurface>,
     container_screen: Option<ContainerScreenState>,
     /// The accepted `megu:mod_menu_open_v1` (`DMO1`) descriptor whose runtime
     /// container screen is up. A mod `MenuType` has no `minecraft:menu` registry
@@ -3689,7 +3862,7 @@ impl GpuApp {
                 )
             })
         };
-        let render_config = RenderConfig {
+        let mut render_config = RenderConfig {
             vsync: config.vsync,
             gpu_backend: config.gpu_backend,
             shader_pack: config.shader_pack.as_ref().map(|p| p.display().to_string()),
@@ -3725,6 +3898,10 @@ impl GpuApp {
                 ui.settings.apply_options_txt(&text);
             }
         }
+        // `options.particles` is one of the keys `options.txt` owns, so the
+        // windowed render config has to be seeded from the hydrated bag
+        // instead of `RenderConfig::default()`'s `All`.
+        render_config.particles = particle_level_from_vanilla(ui.settings.vanilla.particles);
         // Straight into gameplay when a world/server is already targeted;
         // the title screen otherwise — like a vanilla launch with no
         // quick-play argument.
@@ -3768,6 +3945,7 @@ impl GpuApp {
             container_tooltip_advanced: false,
             screenshot_pending: false,
             screenshot_sequence: 0,
+            text_select_all: None,
             container_screen: None,
             dynamic_menu_open: None,
             dynamic_menu_bar_fills: Vec::new(),
@@ -7220,6 +7398,24 @@ impl GpuApp {
         self.render_config.vsync = video.vsync;
         self.render_config.smooth_lighting = video.smooth_lighting;
         self.render_config.view_distance = Some(i32::from(video.view_distance));
+        // `options.particles` lives on the vanilla options bag, and the render
+        // config is its live consumer: a density change applies without a
+        // restart.
+        self.render_config.particles = particle_level_from_vanilla(settings.vanilla.particles);
+        // Front-end font options: vanilla re-resolves the font provider chain
+        // (`flb`) when Force Unicode Font or Japanese glyph variants change, so
+        // publish the new state and drop the boot latch that keeps
+        // `maybe_load_vanilla_fonts` from re-probing. Idempotent — once the
+        // probe reinstalls, the stored state matches and this is a no-op.
+        let desired_font_options = crate::vanilla_font::VanillaFontOptions {
+            force_unicode_font: settings.vanilla.force_unicode_font,
+            japanese_glyph_variants: settings.vanilla.japanese_glyph_variants,
+        };
+        if crate::vanilla_font::font_options() != desired_font_options {
+            crate::vanilla_font::set_font_options(desired_font_options);
+            self.vanilla_ascii_loaded = false;
+            self.vanilla_unifont_loaded = false;
+        }
         self.inventory_sort.enabled = settings.builtin_inventory_sort_active(false);
         // The renderer's frustum and section culler read `camera.far`;
         // updating RenderConfig alone does not alter the active GPU path.
@@ -7497,33 +7693,76 @@ impl GpuApp {
         self.paused || self.ui.screen != Screen::InGameHud
     }
 
-    /// `true` while an editable text surface owns typing: the in-game
-    /// chat bar, the server-driven sign editor, any focused UI text
-    /// field, or a delegated sub-screen's search field. IME enablement
-    /// and the clipboard chords key off this — during raw WASD gameplay
-    /// it is `false`.
+    /// The text surface that owns typing this frame, in
+    /// [`Self::committed_text_actions`] priority order.
+    ///
+    /// This is the single owner of "who has the caret": the input swallower,
+    /// the IME gate and every `Ctrl`/`Cmd` editing chord read it, so a surface
+    /// can never accept `Ctrl+V` while being invisible to `Ctrl+C` (the
+    /// two-list drift the client audit found). `None` means no surface owns
+    /// typing and gameplay input flows normally.
+    fn text_surface(&self) -> Option<TextSurface> {
+        use TextSurface as S;
+        if self.ui.sign_editor.is_some() {
+            return Some(S::SignEditor);
+        }
+        if self.chat_bar.is_some() {
+            return Some(S::ChatBar);
+        }
+        if self.book_editor.is_some() {
+            return Some(S::BookEditor);
+        }
+        if self
+            .container_screen
+            .as_ref()
+            .is_some_and(|s| s.rename_focused)
+        {
+            return Some(S::ContainerRename);
+        }
+        if self
+            .creative_inventory
+            .as_ref()
+            .is_some_and(|state| state.tab == megu_ui::creative_screen::CreativeTab::Search)
+        {
+            return Some(S::CreativeSearch);
+        }
+        if self.ui.settings.qol.recipe_overlay_enabled
+            && self.container_screen.is_some()
+            && self.ui.recipe_browser.search_focused()
+        {
+            return Some(S::RecipeOverlaySearch);
+        }
+        if self.ui.fps_field_active() {
+            return Some(S::FpsField);
+        }
+        if self.ui.join_field_active() {
+            return Some(S::JoinField);
+        }
+        if self.ui.world_name_field_active() {
+            return Some(S::WorldNameField);
+        }
+        if self.ui.world_seed_field_active() {
+            return Some(S::WorldSeedField);
+        }
+        if self.ui.server_address_field_active() {
+            return Some(S::ServerAddressField);
+        }
+        if self.ui.screen == Screen::RecipeBrowser && self.ui.recipe_browser.search_focused() {
+            return Some(S::RecipeSearch);
+        }
+        if self.ui.screen == Screen::ModManager && self.ui.mod_manager.search_focused() {
+            return Some(S::ModSearch);
+        }
+        None
+    }
+
+    /// `true` while an editable text surface owns typing: the in-game chat
+    /// bar, the server-driven sign editor, any focused UI text field, or a
+    /// delegated sub-screen's search field. IME enablement, the gameplay-input
+    /// swallow and the clipboard chords all key off this — during raw WASD
+    /// gameplay it is `false`.
     fn text_input_active(&self) -> bool {
-        self.chat_bar.is_some()
-            || self.book_editor.is_some()
-            || self
-                .container_screen
-                .as_ref()
-                .is_some_and(|s| s.rename_focused)
-            || self
-                .creative_inventory
-                .as_ref()
-                .is_some_and(|state| state.tab == megu_ui::creative_screen::CreativeTab::Search)
-            || self.ui.sign_editor.is_some()
-            || self.ui.fps_field_active()
-            || self.ui.join_field_active()
-            || self.ui.world_name_field_active()
-            || self.ui.world_seed_field_active()
-            || self.ui.server_address_field_active()
-            || (self.ui.screen == Screen::RecipeBrowser && self.ui.recipe_browser.search_focused())
-            || (self.ui.screen == Screen::ModManager && self.ui.mod_manager.search_focused())
-            || (self.ui.settings.qol.recipe_overlay_enabled
-                && self.container_screen.is_some()
-                && self.ui.recipe_browser.search_focused())
+        self.text_surface().is_some()
     }
 
     /// Forward device wheel motion to the scrollable menu screens owned by
@@ -7556,13 +7795,38 @@ impl GpuApp {
         self.modifiers.control_key() || (cfg!(target_os = "macos") && self.modifiers.super_key())
     }
 
-    /// `true` when a `V`/`C` press is a clipboard chord
+    /// `true` when an `A`/`C`/`X`/`V` press is an editing chord
     /// (`Ctrl`/`Cmd`+key) with a live text surface to feed.
+    ///
+    /// All four vanilla `EditBox` chords share this one gate — `Ctrl+A`
+    /// select-all, `Ctrl+C` copy, `Ctrl+X` cut, `Ctrl+V` paste — so a surface
+    /// can never accept one and drop another.
     fn clipboard_chord(&self, code: KeyCode, state: ElementState) -> bool {
         state == ElementState::Pressed
             && self.clipboard_modifier_held()
             && self.text_input_active()
-            && matches!(code, KeyCode::KeyV | KeyCode::KeyC)
+            && matches!(
+                code,
+                KeyCode::KeyA | KeyCode::KeyC | KeyCode::KeyX | KeyCode::KeyV
+            )
+    }
+
+    /// Run one [`Self::clipboard_chord`] press against the active text
+    /// surface. Every key router (global `handle_key`, `chat_bar_key`,
+    /// `sign_editor_key`) funnels here, so the four chords behave identically
+    /// on every surface.
+    fn handle_clipboard_chord(&mut self, code: KeyCode, event_loop: &ActiveEventLoop) {
+        match code {
+            KeyCode::KeyV => {
+                for action in self.clipboard_paste_actions() {
+                    self.apply_ui_action(&action, event_loop);
+                }
+            }
+            KeyCode::KeyC => self.clipboard_copy(),
+            KeyCode::KeyX => self.clipboard_cut(),
+            KeyCode::KeyA => self.clipboard_select_all(),
+            _ => {}
+        }
     }
 
     /// Push the current text-input state to the OS's IME: allowed while
@@ -7639,6 +7903,10 @@ impl GpuApp {
     /// `UiInputEvent::CharTyped` so each field's own filter and cap
     /// applies.
     fn committed_text_actions(&mut self, text: &str) -> Vec<UiAction> {
+        // A latched `Ctrl+A` is consumed here, before anything lands: the first
+        // insert into a caret-less surface replaces its whole content, which is
+        // `EditBox.selectAll` followed by a character.
+        self.consume_select_all();
         // The sign-edit overlay outranks every other surface while open:
         // committed strings land on the active line verbatim (the model
         // strips control chars and caps the vanilla line length).
@@ -7766,24 +8034,20 @@ impl GpuApp {
         self.committed_text_actions(&text)
     }
 
-    /// `Ctrl`/`Cmd`+`C`: copy the active text surface's contents to the
-    /// OS clipboard (or the in-app fallback) and report which store
-    /// took them. Vanilla `EditBox` copies the selected range; with a
-    /// collapsed caret the chat bar keeps Megu's copy-the-draft behaviour.
+    /// `Ctrl`/`Cmd`+`C`: copy the active text surface's selection to the OS
+    /// clipboard (or the in-app fallback) and report which store took it.
+    ///
+    /// Vanilla `EditBox` copies the selected range; the chat bar keeps Megu's
+    /// copy-the-draft behaviour when its caret is collapsed, and every other
+    /// surface is a caret-less field whose whole content is the selection (see
+    /// [`Self::text_surface_selection`]).
     fn clipboard_copy(&mut self) {
-        let text = if let Some(editor) = &self.ui.sign_editor {
-            editor.lines()[editor.active_line()].clone()
-        } else if let Some(bar) = &self.chat_bar {
-            bar.selected_text().unwrap_or_else(|| bar.text()).to_owned()
-        } else {
-            match self.active_field_text() {
-                Some(text) => text.to_owned(),
-                None => return,
-            }
-        };
-        if text.is_empty() {
+        let Some(surface) = self.text_surface() else {
             return;
-        }
+        };
+        let Some(text) = self.text_surface_selection(surface) else {
+            return;
+        };
         match self.clipboard.set_text(&text) {
             ClipboardOutcome::System => self.status_line("Copied to clipboard"),
             ClipboardOutcome::Fallback => self.status_line("Copied (in-app buffer)"),
@@ -7807,41 +8071,252 @@ impl GpuApp {
         true
     }
 
-    /// `Ctrl`/`Cmd`+`X` on the chat bar: vanilla `EditBox` cut copies the
-    /// selected range and deletes it, so a collapsed caret cuts nothing —
-    /// `Ctrl`+`A` first is what turns the pair into "cut the whole line".
+    /// `Ctrl`/`Cmd`+`X`: vanilla `EditBox` cut — copy the selection, then
+    /// delete it.
+    ///
+    /// On the chat bar a collapsed caret cuts nothing (`Ctrl+A` first is what
+    /// turns the pair into "cut the whole line"), exactly like vanilla's
+    /// `deleteSelected`-driven cut. The caret-less surfaces treat their whole
+    /// content as the selection, so cut is their clear.
     fn clipboard_cut(&mut self) {
-        let Some(text) = self
-            .chat_bar
-            .as_ref()
-            .and_then(|bar| bar.selected_text().map(str::to_owned))
-        else {
+        let Some(surface) = self.text_surface() else {
+            return;
+        };
+        let text = if surface == TextSurface::ChatBar {
+            self.chat_bar
+                .as_ref()
+                .and_then(|bar| bar.selected_text().map(str::to_owned))
+        } else {
+            self.text_surface_selection(surface)
+        };
+        let Some(text) = text else {
             return;
         };
         match self.clipboard.set_text(&text) {
             ClipboardOutcome::System => self.status_line("Cut to clipboard"),
             ClipboardOutcome::Fallback => self.status_line("Cut (in-app buffer)"),
         }
-        if let Some(bar) = &mut self.chat_bar {
-            bar.delete_selection();
+        if surface == TextSurface::ChatBar {
+            if let Some(bar) = &mut self.chat_bar {
+                bar.delete_selection();
+            }
+            self.refresh_chat_suggestions();
+            return;
         }
-        self.refresh_chat_suggestions();
+        self.text_surface_clear(surface);
+        self.text_select_all = None;
     }
 
-    /// Contents of whichever single-line UI field owns typing.
-    fn active_field_text(&self) -> Option<&str> {
-        if self.ui.fps_field_active() {
-            Some(self.ui.fps_field_text())
-        } else if self.ui.join_field_active() {
-            Some(&self.ui.join_code_text)
-        } else if self.ui.world_name_field_active() {
-            Some(&self.ui.singleplayer.new_name)
-        } else if self.ui.world_seed_field_active() {
-            Some(&self.ui.singleplayer.seed_text)
-        } else if self.ui.server_address_field_active() {
-            Some(&self.ui.multiplayer.address_text)
-        } else {
-            None
+    /// `Ctrl`/`Cmd`+`A`: vanilla `EditBox.selectAll`.
+    ///
+    /// The chat bar owns a real selection, so it selects in place. Every other
+    /// surface has no caret and no selection range to store, so the selection is
+    /// latched and consumed by the next insert
+    /// ([`Self::consume_select_all`]): select-all then type replaces the field,
+    /// and `Ctrl+C`/`Ctrl+X` already act on the whole field either way.
+    fn clipboard_select_all(&mut self) {
+        let Some(surface) = self.text_surface() else {
+            return;
+        };
+        if surface == TextSurface::ChatBar {
+            if let Some(bar) = &mut self.chat_bar {
+                bar.select_all();
+            }
+            self.text_select_all = None;
+            return;
+        }
+        self.text_select_all = Some(surface);
+    }
+
+    /// Consume a latched `Ctrl+A` ahead of an insert: the first character typed
+    /// or pasted into a caret-less surface replaces its whole content, which is
+    /// what `EditBox.selectAll` followed by a character does in vanilla.
+    ///
+    /// Self-healing: if focus moved to a different surface in between, the latch
+    /// dies with the old surface instead of clearing the new one.
+    fn consume_select_all(&mut self) {
+        let Some(surface) = self.text_select_all.take() else {
+            return;
+        };
+        if self.text_surface() == Some(surface) {
+            self.text_surface_clear(surface);
+        }
+    }
+
+    /// The text `Ctrl+C` / `Ctrl+X` act on for `surface`.
+    ///
+    /// The chat bar reports its real selection and falls back to the draft
+    /// (Megu's long-standing copy-the-draft behaviour); every other surface is a
+    /// caret-less field whose whole content is the selection. `None` when that
+    /// text is empty, so a chord never overwrites the clipboard with nothing.
+    fn text_surface_selection(&self, surface: TextSurface) -> Option<String> {
+        use TextSurface as S;
+        let text = match surface {
+            S::ChatBar => {
+                let bar = self.chat_bar.as_ref()?;
+                bar.selected_text()
+                    .unwrap_or_else(|| bar.text())
+                    .to_owned()
+            }
+            S::SignEditor => {
+                let editor = self.ui.sign_editor.as_ref()?;
+                editor.lines()[editor.active_line()].clone()
+            }
+            S::BookEditor => {
+                let book = self.book_editor.as_ref()?;
+                if book.title_entry {
+                    book.title.clone()
+                } else {
+                    book.pages.get(book.page).cloned().unwrap_or_default()
+                }
+            }
+            S::ContainerRename => self.container_screen.as_ref()?.rename_text.clone(),
+            S::CreativeSearch => self.creative_inventory.as_ref()?.search.clone(),
+            S::RecipeOverlaySearch | S::RecipeSearch => self.ui.recipe_browser.search.clone(),
+            S::ModSearch => self.ui.mod_manager.search.clone(),
+            S::FpsField => self.ui.fps_field_text().to_owned(),
+            S::JoinField => self.ui.join_code_text.clone(),
+            S::WorldNameField => self.ui.singleplayer.new_name.clone(),
+            S::WorldSeedField => self.ui.singleplayer.seed_text.clone(),
+            S::ServerAddressField => self.ui.multiplayer.address_text.clone(),
+        };
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// Delete `surface`'s whole content — the "delete the selection" half of
+    /// `Ctrl+X`, and what a latched `Ctrl+A` clears before the next insert.
+    ///
+    /// Every branch goes through the surface's own editing API where one exists,
+    /// so its wrapping, caps and validation still apply. The caret-less UI
+    /// fields delete through `UiInputEvent::KeyPressed(UiKey::Backspace)` — the
+    /// exact path their `Backspace` key uses — because their text is private to
+    /// `UiState`.
+    fn text_surface_clear(&mut self, surface: TextSurface) {
+        use TextSurface as S;
+        match surface {
+            S::ChatBar => {
+                if let Some(bar) = &mut self.chat_bar {
+                    bar.set_text("");
+                }
+                self.refresh_chat_suggestions();
+            }
+            S::SignEditor => self.clear_sign_editor_line(),
+            S::BookEditor => {
+                if let Some(book) = self.book_editor.as_mut() {
+                    if !book.is_read_only() {
+                        let page = book.page;
+                        if book.title_entry {
+                            book.title.clear();
+                        } else if let Some(text) = book.pages.get_mut(page) {
+                            text.clear();
+                        }
+                    }
+                }
+            }
+            S::ContainerRename => {
+                let action = self
+                    .container_screen
+                    .as_mut()
+                    .and_then(|screen| screen.set_rename_text(""));
+                if let Some(action) = action {
+                    self.dispatch_workstation_action(action);
+                }
+            }
+            S::CreativeSearch => {
+                if let Some(creative) = &mut self.creative_inventory {
+                    creative.set_search(String::new());
+                }
+            }
+            S::RecipeOverlaySearch | S::RecipeSearch | S::ModSearch => {
+                self.clear_delegated_search(surface);
+            }
+            S::FpsField | S::JoinField | S::WorldNameField | S::WorldSeedField
+            | S::ServerAddressField => {
+                let len = match surface {
+                    S::FpsField => self.ui.fps_field_text().chars().count(),
+                    S::JoinField => self.ui.join_code_text.chars().count(),
+                    S::WorldNameField => self.ui.singleplayer.new_name.chars().count(),
+                    S::WorldSeedField => self.ui.singleplayer.seed_text.chars().count(),
+                    _ => self.ui.multiplayer.address_text.chars().count(),
+                };
+                for _ in 0..len {
+                    let actions = self
+                        .ui
+                        .handle_input(UiInputEvent::KeyPressed(UiKey::Backspace));
+                    for action in actions {
+                        self.dispatch_ui_action(&action);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Clear a delegated search field by replaying `Backspace` through its own
+    /// model, so the model's own view reset (`after_view_change`: selection and
+    /// grid scroll back to the top) runs per character instead of being skipped
+    /// by a raw `String::clear`.
+    ///
+    /// The bound is `SEARCH_CLEAR_MAX_STEPS` rather than the string length
+    /// because the mod manager's active query is private (`active_query_mut`): a
+    /// `Backspace` on an empty query is its documented no-op, so a few extra
+    /// presses cannot damage state.
+    fn clear_delegated_search(&mut self, surface: TextSurface) {
+        let (w, h) = self
+            .active
+            .as_ref()
+            .map(|a| (a.size.width, a.size.height))
+            .unwrap_or((0, 0));
+        for _ in 0..SEARCH_CLEAR_MAX_STEPS {
+            let empty = match surface {
+                TextSurface::ModSearch => {
+                    self.ui.mod_manager.search.is_empty()
+                        && self.ui.mod_manager.browse_query.is_empty()
+                }
+                _ => self.ui.recipe_browser.search.is_empty(),
+            };
+            if empty {
+                break;
+            }
+            match surface {
+                // `UiState::handle_input` owns the routing for the mod manager
+                // screen, so the key goes through the same seam the user's
+                // Backspace does.
+                TextSurface::ModSearch => {
+                    let actions = self
+                        .ui
+                        .handle_input(UiInputEvent::KeyPressed(UiKey::Backspace));
+                    for action in actions {
+                        self.dispatch_ui_action(&action);
+                    }
+                }
+                _ => {
+                    let actions = self.ui.recipe_browser.handle_input(
+                        UiInputEvent::KeyPressed(UiKey::Backspace),
+                        w,
+                        h,
+                    );
+                    for action in &actions {
+                        self.dispatch_recipe_browser_action(action);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Clear the sign editor's active line through its public caret API: jump the
+    /// caret to the end (`move_right` clamps at the line length), then delete
+    /// back to the start. `SignEditorState` exposes no line setter, and this is
+    /// the exact sequence a user performs.
+    fn clear_sign_editor_line(&mut self) {
+        let Some(editor) = self.ui.sign_editor.as_mut() else {
+            return;
+        };
+        let len = editor.lines()[editor.active_line()].chars().count();
+        for _ in 0..len {
+            editor.move_right();
+        }
+        for _ in 0..len {
+            editor.backspace();
         }
     }
 
@@ -10127,6 +10602,20 @@ impl GpuApp {
                 }
             }
         }
+        // `Player.hasInfiniteMaterials()` (`Abilities.instabuild`) is a
+        // transported fact: the creative-mode abilities packet owns it, and
+        // nothing in the screen may re-derive it from a menu id or a settings
+        // flag. Stamp it on whichever surface is open, every frame, so a
+        // game-mode change reaches the pick-key clone path
+        // (`ContainerScreenState::click_mode`) and the clone drag on the very
+        // next click.
+        let infinite_materials = self
+            .live
+            .as_ref()
+            .is_some_and(|live| live.player_abilities.instabuild());
+        if let Some(screen) = self.container_screen.as_mut() {
+            screen.set_infinite_materials(infinite_materials);
+        }
     }
 
     /// Forward one UI click action as the matching `container_click` /
@@ -10510,25 +10999,25 @@ impl GpuApp {
                 }
                 if let Some(slot_index) = screen.slot_at_device(space, mx, my) {
                     if button_id == 2 {
-                        if self.live.as_ref().is_some_and(|live| live.game_mode == 1) {
-                            if let (Some(live), Some(stack)) = (
-                                self.live.as_mut(),
-                                screen
-                                    .slot(slot_index as usize)
-                                    .filter(|stack| !stack.is_empty()),
-                            ) {
-                                Self::forward_click_action(
-                                    live,
-                                    megu_ui::container_screen::ClickWindowAction {
-                                        window_id: screen.window_id,
-                                        state_id: screen.state_id,
-                                        slot: slot_index,
-                                        button: 2,
-                                        mode: 3,
-                                        changed_slots: Vec::new(),
-                                        carried_item: Some(stack.clone()),
-                                    },
-                                );
+                        // `AbstractContainerScreen.mouseClicked` resolves the
+                        // pick key inside the screen: an empty cursor clones
+                        // the hovered stack at `getMaxStackSize()`, a filled
+                        // one starts the kind-2 clone drag. Both gate on
+                        // `Player.hasInfiniteMaterials()`, which
+                        // `sync_container_screen` feeds from the abilities
+                        // packet — so survival gets a vanilla no-op here.
+                        let clone_action = if screen
+                            .cursor
+                            .as_ref()
+                            .is_some_and(|stack| !stack.is_empty())
+                        {
+                            screen.drag_start(slot_index, 2)
+                        } else {
+                            screen.click_mode(slot_index, 2, 0)
+                        };
+                        if let Some(action) = clone_action {
+                            if let Some(live) = &mut self.live {
+                                Self::forward_click_action(live, action);
                             }
                         }
                         return true;
@@ -10705,21 +11194,40 @@ impl GpuApp {
         }
     }
 
-    /// Solid-block probe behind `Camera.getMaxZoom`: unloaded columns and
-    /// fluid cells read as empty so the third-person view never collapses
-    /// against terrain the client has not streamed in.
+    /// Solid-block probe behind `Camera.getMaxZoom`: unloaded columns read as
+    /// empty so the third-person view never collapses against terrain the
+    /// client has not streamed in, and a cell only stops the camera when its
+    /// block state actually carries collision geometry.
+    ///
+    /// Vanilla `Camera.getMaxZoom` clips with `ClipContext.Block.VISUAL`, i.e.
+    /// the state's own shape, and a state with an empty shape never stops the
+    /// ray. Megu's transported per-state geometry is the collision-shape table
+    /// (`assets/block_states_1211.json` → `BlockTable::push_collision_aabbs`,
+    /// which also answers for mod-registered dynamic states through their
+    /// opacity), so "carries a collision box" is the membership test — there is
+    /// no block-name list here and none may be added.
+    ///
+    /// Residual: the traversal below is voxel-granular, so a *thin* shape
+    /// (torch, button, pressure plate) stops the camera at the cell face rather
+    /// than at the shape. Removing that needs visual shapes transported to the
+    /// client plus a shape-granular ray test; until then the passable-block
+    /// class (grass, flowers, crops, rails, dust, sugar cane, fluid) is fixed
+    /// because those states carry no collision box at all.
     fn camera_cell_is_solid(&self, cell: [i32; 3]) -> bool {
         let Some(live) = self.live.as_ref() else {
             return false;
         };
-        match live.world.get_block_state(cell[0], cell[1], cell[2]) {
-            Some(0) | None => false,
-            Some(_) => live
-                .world
-                .fluid_cell_at(cell[0], cell[1], cell[2])
-                .kind
-                .is_none(),
+        let Some(state) = live.world.get_block_state(cell[0], cell[1], cell[2]) else {
+            return false;
+        };
+        if state == 0 || live.world.blocks.is_air(state) {
+            return false;
         }
+        let mut boxes: Vec<Aabb> = Vec::new();
+        live.world
+            .blocks
+            .push_collision_aabbs(state, cell[0], cell[1], cell[2], &mut boxes);
+        !boxes.is_empty()
     }
 
     /// Resolve this frame's vanilla camera-effect state before any consumer
@@ -10761,6 +11269,13 @@ impl GpuApp {
     fn fov_modifier_inputs(&self) -> FovModifierInputs {
         let mut inputs = FovModifierInputs {
             death_ticks: self.death_ticks(),
+            // `Options.fovEffectScale`: the accessibility slider
+            // `GameRenderer.getFov` folds in as `Mth.lerp(scale, 1, modifier)`,
+            // so `0.0` pins the FOV to the settings value.
+            fov_effect_scale: vanilla_unit_option(
+                self.ui.settings.vanilla.fov_effect_scale,
+                DEFAULT_FOV_EFFECT_SCALE,
+            ),
             ..FovModifierInputs::default()
         };
         let Some(live) = self.live.as_ref() else {
@@ -10815,8 +11330,25 @@ impl GpuApp {
             // window camera runs the protocol-767 pose yaw.
             (self.camera.yaw_deg - 180.0).rem_euclid(360.0),
             hurt.yaw_deg,
-            DEFAULT_DAMAGE_TILT_STRENGTH,
+            // `Options.damageTiltStrength`: vanilla's accessibility slider
+            // scales `GameRenderer.bobHurt`'s 14° peak, and `0.0` is the
+            // vanilla "no screen tilt" setting.
+            vanilla_unit_option(
+                self.ui.settings.vanilla.damage_tilt_strength,
+                DEFAULT_DAMAGE_TILT_STRENGTH,
+            ),
         )
+    }
+
+    /// The `glintSpeed` / `glintStrength` pair forwarded to every glint lane
+    /// (entity overlay, viewmodel, offhand) this frame.
+    ///
+    /// Both are vanilla `0..=1` accessibility sliders (`Options.bZ`, `Options.cb`)
+    /// stored on the options bag; the pinned `DEFAULT_GLINT_*` values are only
+    /// the fallback for a non-finite file value, and they equal the shipped
+    /// defaults, so an untouched `options.txt` renders the same glint as before.
+    fn glint_uniforms(&self) -> (f32, f32) {
+        vanilla_glint_uniforms(&self.ui.settings.vanilla)
     }
 
     /// Use the same camera for rendering and mesh-priority culling.
@@ -11104,34 +11636,16 @@ impl GpuApp {
         if event.state != ElementState::Pressed {
             return;
         }
-        let control = self.clipboard_modifier_held();
-        // Clipboard/editing chords reach the chat bar before the per-key
-        // match: `Ctrl`/`Cmd`+`V` pastes sanitized single-line text, `+C`
-        // copies the draft, `+X` cuts it, `+A` selects the whole line — and
-        // none of them leaks a control char into the buffer.
-        if control {
-            match event.physical_key {
-                PhysicalKey::Code(KeyCode::KeyV) => {
-                    for action in self.clipboard_paste_actions() {
-                        self.apply_ui_action(&action, event_loop);
-                    }
-                    return;
-                }
-                PhysicalKey::Code(KeyCode::KeyC) => {
-                    self.clipboard_copy();
-                    return;
-                }
-                PhysicalKey::Code(KeyCode::KeyX) => {
-                    self.clipboard_cut();
-                    return;
-                }
-                PhysicalKey::Code(KeyCode::KeyA) => {
-                    if let Some(bar) = &mut self.chat_bar {
-                        bar.select_all();
-                    }
-                    return;
-                }
-                _ => {}
+        // Editing chords reach the chat bar before the per-key match:
+        // `Ctrl`/`Cmd`+`V` pastes sanitized single-line text, `+C` copies the
+        // draft, `+X` cuts the selection, `+A` selects the whole line — and
+        // none of them leaks a control char into the buffer. The shared router
+        // is the same one every other surface uses, so the four chords cannot
+        // drift apart again.
+        if let PhysicalKey::Code(code) = event.physical_key {
+            if self.clipboard_chord(code, event.state) {
+                self.handle_clipboard_chord(code, event_loop);
+                return;
             }
         }
         let mut close = false;
@@ -11302,6 +11816,10 @@ impl GpuApp {
         while self.cooldown_tick_accum >= 0.05 {
             self.cooldown_tick_accum -= 0.05;
             live.tick_item_cooldowns();
+            // `options.chatDelay` drains against the same 20 Hz clock:
+            // vanilla's `ChatComponent` releases a queued line when
+            // `chatDelay * 20` ticks have passed since it arrived.
+            self.ui.chat_session.advance_display_clock(1);
         }
     }
 
@@ -11349,19 +11867,13 @@ impl GpuApp {
         if event.state != ElementState::Pressed {
             return;
         }
-        if self.clipboard_modifier_held() {
-            match event.physical_key {
-                PhysicalKey::Code(KeyCode::KeyV) => {
-                    for action in self.clipboard_paste_actions() {
-                        self.apply_ui_action(&action, event_loop);
-                    }
-                    return;
-                }
-                PhysicalKey::Code(KeyCode::KeyC) => {
-                    self.clipboard_copy();
-                    return;
-                }
-                _ => {}
+        // The sign editor gets the same four chords as every other surface:
+        // they act on the active line (`Ctrl+C`/`Ctrl+X` on a caret-less line
+        // take the whole line, `Ctrl+A` latches the replace-on-next-insert).
+        if let PhysicalKey::Code(code) = event.physical_key {
+            if self.clipboard_chord(code, event.state) {
+                self.handle_clipboard_chord(code, event_loop);
+                return;
             }
         }
         let mut close = false;
@@ -11693,6 +12205,11 @@ impl GpuApp {
         let elapsed_secs = frame_begin
             .saturating_duration_since(self.ui_anim_epoch)
             .as_secs_f32();
+        // `§k`: vanilla re-draws every obfuscated glyph with a fresh
+        // `FontSet.getRandomGlyph` pick each frame, so the host publishes a
+        // per-frame seed on the same animation clock the UI uses. Without it
+        // the picker stays at its default seed and obfuscated text is frozen.
+        megu_ui::draw::set_obfuscation_seed((elapsed_secs * 1000.0) as u64);
 
         self.update_scene_settings(elapsed_secs);
         self.sync_live_scene(rain_level, elapsed_secs);
@@ -12039,7 +12556,13 @@ impl GpuApp {
             self.ui.settings.video.comfort_exposure,
             self.ui.settings.video.indirect_light_bounce,
         );
-        let (panorama_yaw, panorama_pitch) = vanilla_panorama_angles(elapsed_secs);
+        // `Options.accessibility.panorama_speed`: the title panorama's spin
+        // rate read straight off the live options, so a slider drag is
+        // visible on the next frame (`0.0` is vanilla's "does not spin").
+        let (panorama_yaw, panorama_pitch) = vanilla_panorama_angles_with_speed(
+            elapsed_secs,
+            self.ui.settings.vanilla.panorama_scroll_speed as f32,
+        );
         let panorama_active =
             title_panorama_is_visible(self.ui.screen, active.renderer.has_title_panorama());
         active.renderer.set_title_panorama_state(
@@ -12129,23 +12652,26 @@ impl GpuApp {
                 live,
                 Some(camera_position.map(f64::from)),
             ));
-        // `ItemInHandRenderer`/`LevelRenderer` glint uniforms: vanilla has
-        // no speed/strength settings, so the pinned defaults are the live
-        // values `GpuRenderer::set_glint_options` forwards to every glint
-        // lane (entity overlay, viewmodel, offhand).
-        active.renderer.set_glint_options(
-            megu_client_mesh::glint::DEFAULT_GLINT_SPEED,
-            megu_client_mesh::glint::DEFAULT_GLINT_STRENGTH,
-        );
-        // `GameRenderer.renderLevel`'s hand gate is first person, not
-        // sleeping, game mode not spectator and GUI not hidden. Megu has no
-        // F1 source for the last term; screens and the pause menu are *not*
-        // part of it — vanilla draws them over a frame that still has the
-        // hand.
+        // `ItemInHandRenderer`/`LevelRenderer` glint uniforms: vanilla reads
+        // `Options.glintSpeed` / `Options.glintStrength` straight out of the
+        // option instance, so both sliders are live here.
+        let (glint_speed, glint_strength) = vanilla_glint_uniforms(&self.ui.settings.vanilla);
+        active
+            .renderer
+            .set_glint_options(glint_speed, glint_strength);
+        // `GameRenderer.renderLevel`'s hand gate: first person, not sleeping,
+        // game mode not spectator, and `!options.hideGui`. The F1 source for
+        // the last term is `hud.hud_hidden` — the same flag the HUD hides
+        // behind, so the key can never hide one without the other. Screens and
+        // the pause menu are *not* part of it — vanilla draws them over a
+        // frame that still has the hand.
         let vm = live.first_person_viewmodel(
-            self.camera_controller.mode == CameraMode::FirstPerson
-                && !live.is_sleeping()
-                && live.game_mode != 3,
+            first_person_hand_visible(
+                self.camera_controller.mode == CameraMode::FirstPerson,
+                live.is_sleeping(),
+                live.game_mode,
+                self.ui.hud.hud_hidden,
+            ),
             (0.0, 0.0),
         );
         // The session keeps one swing/use clock for both hands; hand it
@@ -12160,6 +12686,13 @@ impl GpuApp {
             self.viewmodel_item_use_hand,
         );
         let mut vm = vm;
+        if !self.ui.settings.vanilla.view_bobbing {
+            // `ItemInHandRenderer.tick` computes both bob axes only while
+            // `Options.bobView` is on and leaves them at `0` otherwise; the
+            // session keeps computing them for other consumers.
+            vm.walk_bob_x = 0.0;
+            vm.walk_bob_y = 0.0;
+        }
         if self.viewmodel_swing_hand == LiveSession::OFF_HAND {
             vm.swing_progress = 0.0;
         }
@@ -13776,24 +14309,37 @@ impl GpuApp {
         }
         if bound.has(VanillaAction::Sneak) {
             // Sneak transitions ride `player_command` (0 start / 1 stop) —
-            // emitted once per edge, not per frame.
-            if pressed != self.keys.down {
-                self.keys.down = pressed;
+            // emitted once per edge, not per frame. `Options.toggleCrouch`
+            // switches the edge source from the key state to the latch, so a
+            // press flips and the release is ignored.
+            let next = latched_key_state(
+                self.keys.down,
+                pressed,
+                self.ui.settings.vanilla.toggle_crouch,
+            );
+            if next != self.keys.down {
+                self.keys.down = next;
                 if !self.paused {
                     if let Some(live) = &mut self.live {
-                        live.player_command(if pressed { 0 } else { 1 });
+                        live.player_command(if next { 0 } else { 1 });
                     }
                 }
             }
         }
         if bound.has(VanillaAction::Sprint) {
             // Sprint transitions ride `player_command` (3 start / 4 stop) —
-            // emitted once per edge.
-            if pressed != self.keys.sprint {
-                self.keys.sprint = pressed;
+            // emitted once per edge, with the same
+            // `Options.toggleSprint` latch rule as sneak.
+            let next = latched_key_state(
+                self.keys.sprint,
+                pressed,
+                self.ui.settings.vanilla.toggle_sprint,
+            );
+            if next != self.keys.sprint {
+                self.keys.sprint = next;
                 if !self.paused {
                     if let Some(live) = &mut self.live {
-                        live.player_command(if pressed { 3 } else { 4 });
+                        live.player_command(if next { 3 } else { 4 });
                     }
                 }
             }
@@ -13922,6 +14468,17 @@ impl GpuApp {
             self.save_instant_replay();
             return;
         }
+        // OS clipboard/edit chords on text surfaces run before any surface's
+        // own key router and before the gameplay path, so `Ctrl`/`Cmd`+`A`/
+        // `C`/`X`/`V` reaches the focused field instead of the bound action
+        // (`A` is `key.left`, `V` is unbound, ...). This sits above the
+        // `book_editor` router and the `text_input_active` swallow below —
+        // those two used to return first, which is what made every chord except
+        // the chat bar's silently dead.
+        if self.clipboard_chord(code, state) {
+            self.handle_clipboard_chord(code, event_loop);
+            return;
+        }
         // Resolve this physical input once, against the live binding model.
         // Every gameplay/inventory branch below tests the resolved action and
         // never the raw key: a key rebound away fires nothing, and an action
@@ -14020,20 +14577,6 @@ impl GpuApp {
         }
         let f3_chord_pressed =
             pressed && self.input_router.f3_held && f3_chord_for_key(code).is_some();
-        // OS clipboard chords on text surfaces — before the input
-        // router so `Ctrl`/`Cmd`+`V`/`C` reaches the focused field
-        // instead of gameplay bindings (zoom, drop-stack, debug chords).
-        if self.clipboard_chord(code, state) {
-            match code {
-                KeyCode::KeyV => {
-                    for action in self.clipboard_paste_actions() {
-                        self.apply_ui_action(&action, event_loop);
-                    }
-                }
-                _ => self.clipboard_copy(),
-            }
-            return;
-        }
         if pressed
             && code == KeyCode::Backspace
             && self
@@ -16010,9 +16553,18 @@ fn apply_client_settings_to_ui(src: &ClientSettings, ui: &mut UiSettings) {
     ui.video.host_total_ram_mib = megu_ui::state::detect_host_total_ram_mib();
     ui.audio.master = src.volume_master;
     ui.audio.music = src.volume_music;
+    // The five `avq` buses the first slice of the Sound screen shipped
+    // without: `record` (`avq.c`), `weather` (`avq.d`), `player` (`avq.h`),
+    // `ambient` (`avq.i`) and `voice` (`avq.j`), plus vanilla's HRTF toggle.
+    ui.audio.record = src.volume_record;
+    ui.audio.weather = src.volume_weather;
     ui.audio.blocks = src.volume_blocks;
     ui.audio.hostile = src.volume_hostile;
     ui.audio.friendly = src.volume_friendly;
+    ui.audio.players = src.volume_players;
+    ui.audio.ambient = src.volume_ambient;
+    ui.audio.voice = src.volume_voice;
+    ui.audio.directional_audio = src.directional_audio;
     ui.audio.max_volume_cap = (src.qol.max_volume_cap * 100.0).round() as u8;
     ui.audio.max_concurrent_same_sound = src.qol.max_concurrent_same_sound;
     ui.fov_deg = u16::from(src.fov);
@@ -16200,9 +16752,17 @@ fn ui_to_client_settings(ui: &UiSettings, base: &ClientSettings) -> ClientSettin
     out.ram_budget_mib = ui.video.ram_budget_mib;
     out.volume_master = ui.audio.master;
     out.volume_music = ui.audio.music;
+    // Same ten `SoundSource` buses in the other direction, so a slider drag
+    // reaches `megu-client.toml` instead of staying UI-local.
+    out.volume_record = ui.audio.record;
+    out.volume_weather = ui.audio.weather;
     out.volume_blocks = ui.audio.blocks;
     out.volume_hostile = ui.audio.hostile;
     out.volume_friendly = ui.audio.friendly;
+    out.volume_players = ui.audio.players;
+    out.volume_ambient = ui.audio.ambient;
+    out.volume_voice = ui.audio.voice;
+    out.directional_audio = ui.audio.directional_audio;
     out.qol.max_volume_cap = f32::from(ui.audio.max_volume_cap.min(100)) / 100.0;
     out.qol.max_concurrent_same_sound = ui.audio.max_concurrent_same_sound;
     out.fov = ui.fov_deg.clamp(30, 110) as u8;
@@ -16667,17 +17227,27 @@ fn animated_ber_state(
                 Some(S::Banner {
                     rotation,
                     wall: banner_wall,
-                    ..
-                }) => VanillaBerExtendedState::Banner {
-                    wall: *banner_wall,
-                    sway_rad,
-                    facing_yaw: if *banner_wall {
-                        VanillaBerFacing::from_two_d_data_value(i32::from(*rotation)).yaw_rad()
-                    } else {
-                        -(*rotation as f32 * 22.5).to_radians()
-                    },
-                    dye,
-                },
+                    patterns,
+                }) => {
+                    // Vanilla `BannerRenderer` draws the base quad plus one
+                    // tinted layer per `BannerPatternLayer`, in application
+                    // order. `VanillaBerExtendedState::Banner` (in
+                    // `client-port/src/ber_instancing.rs`) has no layer field,
+                    // so those layers cannot reach the mesh from here: count
+                    // them instead of swallowing them in a `..`, which keeps the
+                    // gap observable rather than silent.
+                    note_banner_pattern_layers(patterns.len());
+                    VanillaBerExtendedState::Banner {
+                        wall: *banner_wall,
+                        sway_rad,
+                        facing_yaw: if *banner_wall {
+                            VanillaBerFacing::from_two_d_data_value(i32::from(*rotation)).yaw_rad()
+                        } else {
+                            -(*rotation as f32 * 22.5).to_radians()
+                        },
+                        dye,
+                    }
+                }
                 _ => VanillaBerExtendedState::Banner {
                     wall: false,
                     sway_rad,
@@ -26625,5 +27195,283 @@ mod entity_flame_staging_tests {
         assert!((point[0] - 9.0).abs() < 1e-5);
         assert!((point[1] - 64.25).abs() < 1e-5);
         assert!((point[2] - 20.16875).abs() < 1e-5);
+    }
+}
+
+#[cfg(test)]
+mod set_window_2_consumer_tests {
+    use super::*;
+
+    /// Every `avq` bus plus vanilla's `directionalAudio` toggle survives both
+    /// directions of the settings mirror. Before this lane the six new fields
+    /// were UI-only: `megu-client.toml` never received them and a restart reset
+    /// them to defaults.
+    #[test]
+    fn applies_and_persists_all_ten_sound_buses_and_directional_audio() {
+        let src = ClientSettings {
+            volume_master: 11,
+            volume_music: 22,
+            volume_record: 33,
+            volume_weather: 44,
+            volume_blocks: 55,
+            volume_hostile: 66,
+            volume_friendly: 77,
+            volume_players: 88,
+            volume_ambient: 99,
+            volume_voice: 100,
+            directional_audio: true,
+            ..ClientSettings::default()
+        };
+
+        let mut ui = UiSettings::default();
+        apply_client_settings_to_ui(&src, &mut ui);
+        assert_eq!(ui.audio.master, 11);
+        assert_eq!(ui.audio.music, 22);
+        assert_eq!(ui.audio.record, 33);
+        assert_eq!(ui.audio.weather, 44);
+        assert_eq!(ui.audio.blocks, 55);
+        assert_eq!(ui.audio.hostile, 66);
+        assert_eq!(ui.audio.friendly, 77);
+        assert_eq!(ui.audio.players, 88);
+        assert_eq!(ui.audio.ambient, 99);
+        assert_eq!(ui.audio.voice, 100);
+        assert!(ui.audio.directional_audio);
+
+        // Reverse direction, with the base deliberately different so a missing
+        // assignment shows up as the stale value instead of a coincidence.
+        let base = ClientSettings {
+            volume_record: 1,
+            volume_weather: 2,
+            volume_players: 3,
+            volume_ambient: 4,
+            volume_voice: 5,
+            directional_audio: false,
+            ..ClientSettings::default()
+        };
+        let out = ui_to_client_settings(&ui, &base);
+        assert_eq!(out.volume_master, 11);
+        assert_eq!(out.volume_music, 22);
+        assert_eq!(out.volume_record, 33);
+        assert_eq!(out.volume_weather, 44);
+        assert_eq!(out.volume_blocks, 55);
+        assert_eq!(out.volume_hostile, 66);
+        assert_eq!(out.volume_friendly, 77);
+        assert_eq!(out.volume_players, 88);
+        assert_eq!(out.volume_ambient, 99);
+        assert_eq!(out.volume_voice, 100);
+        assert!(out.directional_audio);
+
+        // Round trip: mirroring the persisted file back into the UI reproduces
+        // the same ten buses, so `SettingsChanged` cannot oscillate.
+        let mut round_tripped = UiSettings::default();
+        apply_client_settings_to_ui(&out, &mut round_tripped);
+        assert_eq!(round_tripped.audio.master, ui.audio.master);
+        assert_eq!(round_tripped.audio.record, ui.audio.record);
+        assert_eq!(round_tripped.audio.weather, ui.audio.weather);
+        assert_eq!(round_tripped.audio.players, ui.audio.players);
+        assert_eq!(round_tripped.audio.ambient, ui.audio.ambient);
+        assert_eq!(round_tripped.audio.voice, ui.audio.voice);
+        assert_eq!(
+            round_tripped.audio.directional_audio,
+            ui.audio.directional_audio
+        );
+    }
+
+    /// `F1` hides the HUD *and* the first-person hand: vanilla's hand gate is
+    /// `!options.hideGui` on top of the first-person/not-sleeping/not-spectator
+    /// terms, so the two surfaces share one flag.
+    #[test]
+    fn hud_hidden_suppresses_the_first_person_hand() {
+        // The plain first-person case draws the hand.
+        assert!(first_person_hand_visible(true, false, 0, false));
+        assert!(first_person_hand_visible(true, false, 1, false));
+        // F1 hides the HUD, and therefore the hand.
+        assert!(!first_person_hand_visible(true, false, 0, true));
+        // The pre-existing terms are unchanged.
+        assert!(!first_person_hand_visible(false, false, 0, false));
+        assert!(!first_person_hand_visible(true, true, 0, false));
+        assert!(!first_person_hand_visible(true, false, 3, false));
+        // F1 in spectator stays hidden for both reasons.
+        assert!(!first_person_hand_visible(true, false, 3, true));
+    }
+
+    /// `Options.toggleCrouch` / `toggleSprint`: a press flips the latch, the
+    /// release is ignored, and the next press flips it back. Hold mode tracks
+    /// the key directly so the pre-existing behaviour is untouched.
+    #[test]
+    fn toggle_crouch_and_toggle_sprint_latch_on_press() {
+        // Toggle mode: the press latches the action on...
+        let on = latched_key_state(false, true, true);
+        assert!(on, "press must latch the action on");
+        // ...the release that follows it changes nothing...
+        assert!(latched_key_state(on, false, true));
+        // ...and the next press flips it back off, then on again.
+        let off = latched_key_state(on, true, true);
+        assert!(!off);
+        assert!(latched_key_state(off, true, true));
+        assert!(!latched_key_state(off, false, true));
+
+        // Hold mode: the latch is the key state, so the old behaviour is
+        // byte-for-byte what it was.
+        assert!(latched_key_state(false, true, false));
+        assert!(!latched_key_state(true, false, false));
+        assert!(!latched_key_state(false, false, false));
+        assert!(latched_key_state(true, true, false));
+    }
+
+    /// The four `options.txt` accessibility sliders reach their live consumers
+    /// instead of the pinned constants.
+    #[test]
+    fn vanilla_sliders_flow_into_fov_tilt_and_glint() {
+        let mut app = GpuApp::new(GpuCliConfig::default());
+
+        // `fovEffectScale` rides `FovModifierInputs`, which the frame path
+        // installs on the camera controller.
+        app.ui.settings.vanilla.fov_effect_scale = 0.0;
+        assert_eq!(app.fov_modifier_inputs().fov_effect_scale, 0.0);
+        app.ui.settings.vanilla.fov_effect_scale = 0.35;
+        assert!((app.fov_modifier_inputs().fov_effect_scale - 0.35).abs() < 1e-6);
+
+        // `glintSpeed` / `glintStrength` ride `set_glint_options`.
+        app.ui.settings.vanilla.glint_speed = 0.25;
+        app.ui.settings.vanilla.glint_strength = 0.5;
+        assert_eq!(app.glint_uniforms(), (0.25, 0.5));
+        // The shipped defaults still reproduce the pinned constants.
+        app.ui.settings.vanilla.glint_speed = 0.5;
+        app.ui.settings.vanilla.glint_strength = 0.75;
+        assert_eq!(
+            app.glint_uniforms(),
+            (
+                megu_client_mesh::glint::DEFAULT_GLINT_SPEED,
+                megu_client_mesh::glint::DEFAULT_GLINT_STRENGTH
+            )
+        );
+
+        // `damageTiltStrength` scales `bobHurt`; `0.0` is vanilla's
+        // "no screen tilt", which the default strength is not.
+        let tilted = compute_hurt_tilt(
+            0.5,
+            90.0,
+            90.0,
+            vanilla_unit_option(
+                app.ui.settings.vanilla.damage_tilt_strength,
+                DEFAULT_DAMAGE_TILT_STRENGTH,
+            ),
+        );
+        assert!(tilted.roll_rad.abs() > 1e-4, "default tilt strength tilts");
+        app.ui.settings.vanilla.damage_tilt_strength = 0.0;
+        let flat = compute_hurt_tilt(
+            0.5,
+            90.0,
+            90.0,
+            vanilla_unit_option(
+                app.ui.settings.vanilla.damage_tilt_strength,
+                DEFAULT_DAMAGE_TILT_STRENGTH,
+            ),
+        );
+        assert_eq!(flat, HurtTilt::default());
+
+        // `particles` feeds the windowed render config through the same
+        // ordinal decode the Video screen persists.
+        app.ui.settings.vanilla.particles = 2;
+        let settings = app.ui.settings.clone();
+        app.apply_settings(&settings);
+        assert_eq!(app.render_config().particles, ParticleLevel::Minimal);
+        app.ui.settings.vanilla.particles = 0;
+        let settings = app.ui.settings.clone();
+        app.apply_settings(&settings);
+        assert_eq!(app.render_config().particles, ParticleLevel::All);
+    }
+
+    /// The `banner` arm no longer swallows `patterns` in a `..`: every layer it
+    /// cannot draw is counted, so the gap is observable (and closeable) rather
+    /// than silent. The mesh side lives in `client-port/src/ber_instancing.rs`,
+    /// which the extended Banner state has to grow a layer field for.
+    #[test]
+    fn banner_pattern_layers_are_counted_not_silently_dropped() {
+        use megu_client::world::{BlockEntityVisualSnapshot as S, BlockEntityVisualState as V};
+
+        let snapshot = S::Banner {
+            rotation: 3,
+            wall: false,
+            patterns: vec![
+                ("minecraft:stripe_bottom".to_owned(), 2),
+                ("minecraft:cross".to_owned(), 5),
+            ],
+        };
+        let inputs = BerVisualInputs {
+            snapshot: Some(&snapshot),
+            beacon_yaw_rad: 0.0,
+            sign_hanging: false,
+        };
+        let identity = &mut |_: [i32; 3], target: f32| target;
+
+        let before = banner_pattern_layers_unrendered();
+        let state = animated_ber_state(
+            V::Banner {
+                base_color: 4,
+                pattern_count: 2,
+            },
+            [0, 64, 0],
+            0.0,
+            &inputs,
+            identity,
+        );
+        assert!(matches!(
+            state,
+            Some(VanillaBerExtendedState::Banner { wall: false, .. })
+        ));
+        assert_eq!(
+            banner_pattern_layers_unrendered() - before,
+            2,
+            "both pattern layers must be counted"
+        );
+
+        // A plain banner adds nothing.
+        let plain = S::Banner {
+            rotation: 0,
+            wall: true,
+            patterns: Vec::new(),
+        };
+        let plain_inputs = BerVisualInputs {
+            snapshot: Some(&plain),
+            beacon_yaw_rad: 0.0,
+            sign_hanging: false,
+        };
+        let before_plain = banner_pattern_layers_unrendered();
+        let _ = animated_ber_state(
+            V::Banner {
+                base_color: 0,
+                pattern_count: 0,
+            },
+            [0, 64, 0],
+            0.0,
+            &plain_inputs,
+            identity,
+        );
+        assert_eq!(banner_pattern_layers_unrendered() - before_plain, 0);
+    }
+
+    /// All four editing chords share one gate, so no surface can accept one and
+    /// drop another (`Ctrl+A`/`X` used to be chat-bar only).
+    #[test]
+    fn every_editing_chord_shares_one_gate() {
+        let mut app = GpuApp::new(GpuCliConfig::default());
+        app.modifiers = ModifiersState::CONTROL;
+        app.ui.screen = Screen::InGameHud;
+        for code in [KeyCode::KeyA, KeyCode::KeyC, KeyCode::KeyX, KeyCode::KeyV] {
+            assert!(
+                !app.clipboard_chord(code, ElementState::Pressed),
+                "no text surface in raw gameplay"
+            );
+        }
+        app.chat_bar = Some(ZshCommandBar::new());
+        for code in [KeyCode::KeyA, KeyCode::KeyC, KeyCode::KeyX, KeyCode::KeyV] {
+            assert!(app.clipboard_chord(code, ElementState::Pressed));
+        }
+        // A bound gameplay key that is not a chord still passes through.
+        assert!(!app.clipboard_chord(KeyCode::KeyW, ElementState::Pressed));
+        // Release events never count.
+        assert!(!app.clipboard_chord(KeyCode::KeyC, ElementState::Released));
     }
 }
