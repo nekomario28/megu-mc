@@ -102,6 +102,10 @@ const MAX_MODEL_COORD: f32 = 32.0;
 /// `parent` links followed before the chain is treated as a cycle.
 const MAX_PARENT_DEPTH: usize = 32;
 
+/// `overrides` hops followed from one item model before the chain is treated as
+/// a cycle (`bow` → `bow_pulling_2` → …).
+const MAX_OVERRIDE_DEPTH: usize = 4;
+
 /// The model `ItemRenderer` treats as "this item is drawn by a
 /// `BlockEntityWithoutLevelRenderer`", as written in the JAR's model JSON.
 const BUILTIN_ENTITY_MODEL: &str = "minecraft:builtin/entity";
@@ -109,6 +113,20 @@ const BUILTIN_ENTITY_MODEL: &str = "minecraft:builtin/entity";
 /// `textures` entries read from one model file. Vanilla items use `layer0`
 /// and at most a handful of named slots.
 const MAX_TEXTURE_ENTRIES: usize = 16;
+
+/// `elements` entries read from one model file.
+///
+/// Vanilla has no cap; a hostile model with thousands of boxes would blow the
+/// hand pass's fixed vertex budget, so the read stops at the same order of
+/// magnitude the pass can draw.
+const MAX_ELEMENTS: usize = 128;
+
+/// `overrides` entries read from one model file.
+///
+/// The largest vanilla table is the trim set (ten entries); a mod's
+/// `custom_model_data` list can be longer, and only the matching entries
+/// matter, so the bound stays well above the observed maximum.
+const MAX_OVERRIDES: usize = 512;
 
 /// `#name` texture references followed before the slot is treated as a cycle.
 const MAX_TEXTURE_REF_DEPTH: usize = 8;
@@ -281,6 +299,181 @@ pub struct HeldSideElement {
     pub uv: [f32; 4],
 }
 
+/// Vanilla `Direction`, in the order `BlockFace` iterates and
+/// `elements[].faces` is keyed by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeldFaceDirection {
+    Down,
+    Up,
+    North,
+    South,
+    West,
+    East,
+}
+
+impl HeldFaceDirection {
+    /// Declaration order (`Direction.values()`): `DOWN, UP, NORTH, SOUTH,
+    /// WEST, EAST`.
+    pub const ALL: [Self; 6] = [
+        Self::Down,
+        Self::Up,
+        Self::North,
+        Self::South,
+        Self::West,
+        Self::East,
+    ];
+
+    /// The JSON key this direction is written with.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Down => "down",
+            Self::Up => "up",
+            Self::North => "north",
+            Self::South => "south",
+            Self::West => "west",
+            Self::East => "east",
+        }
+    }
+
+    /// Parse the JSON key.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|face| face.as_str() == name)
+    }
+
+    /// The outward face normal in model space (`y` up, `0..16` per block).
+    pub const fn normal(self) -> [f32; 3] {
+        match self {
+            Self::Down => [0.0, -1.0, 0.0],
+            Self::Up => [0.0, 1.0, 0.0],
+            Self::North => [0.0, 0.0, -1.0],
+            Self::South => [0.0, 0.0, 1.0],
+            Self::West => [-1.0, 0.0, 0.0],
+            Self::East => [1.0, 0.0, 0.0],
+        }
+    }
+
+    /// `Direction.Axis` of the normal (`BlockElementRotation`'s axis letters).
+    pub const fn axis(self) -> HeldAxis {
+        match self {
+            Self::Down | Self::Up => HeldAxis::Y,
+            Self::North | Self::South => HeldAxis::Z,
+            Self::West | Self::East => HeldAxis::X,
+        }
+    }
+}
+
+/// `Direction.Axis`, the rotation axes `BlockElementRotation` names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeldAxis {
+    X,
+    Y,
+    Z,
+}
+
+impl HeldAxis {
+    /// Parse the JSON key (`"x"`, `"y"`, `"z"`).
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "x" => Some(Self::X),
+            "y" => Some(Self::Y),
+            "z" => Some(Self::Z),
+            _ => None,
+        }
+    }
+}
+
+/// `BlockElementRotation`: an element rotated about `origin` on `axis`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeldElementRotation {
+    /// Rotation centre, in `0..16` model units.
+    pub origin: [f32; 3],
+    /// Axis to rotate about.
+    pub axis: HeldAxis,
+    /// Angle in degrees.
+    pub angle_degrees: f32,
+    /// `rescale`: scale the element back to its unrotated extent.
+    pub rescale: bool,
+}
+
+/// One `elements[].faces.<direction>` quad.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeldElementFace {
+    /// Which face of the box the quad is.
+    pub direction: HeldFaceDirection,
+    /// Sprite the quad samples, namespace-qualified and resolved through the
+    /// model's `textures` map; empty when the slot does not resolve.
+    pub texture: String,
+    /// `uv` rect in texture pixels (`0..16`), `[u0, v0, u1, v1]`.
+    pub uv: [f32; 4],
+    /// `tintindex`, when the face is tinted.
+    pub tint_index: Option<u32>,
+    /// `cullface`, which the held-item pass does not cull against (there is no
+    /// world occlusion in the hand) but which the icon path may read.
+    pub cullface: Option<HeldFaceDirection>,
+    /// `rotation` of the UV rect, in quarter turns (`0..3`).
+    pub uv_rotation: u8,
+}
+
+/// One `elements[]` box of a block model.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeldElement {
+    /// `from`, in `0..16` model units.
+    pub from: [f32; 3],
+    /// `to`, in `0..16` model units.
+    pub to: [f32; 3],
+    /// `rotation`, when the element is rotated.
+    pub rotation: Option<HeldElementRotation>,
+    /// `shade`: `false` disables the light mix on this element's quads.
+    pub shade: bool,
+    /// The element's faces, in [`HeldFaceDirection::ALL`] order.
+    pub faces: Vec<HeldElementFace>,
+}
+
+/// One `overrides[]` entry: the model a matching predicate selects.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeldModelOverride {
+    /// Namespace-qualified model id the entry selects.
+    pub model: String,
+    /// `predicate` map; every entry must reach its threshold for the entry to
+    /// match. Empty for `custom_model_data`-style entries that vanilla treats
+    /// as always matching.
+    pub predicates: BTreeMap<String, f32>,
+}
+
+/// Vanilla `ItemOverrides.resolve`'s selection rule.
+///
+/// The jar writes each `overrides` list with ascending thresholds, and vanilla
+/// keeps the **last** entry every predicate admits, i.e. the highest threshold
+/// that the stack reaches. A predicate the caller cannot answer (`None`)
+/// disqualifies the entry rather than being treated as zero, because a
+/// four-way `pulling` curve would otherwise snap to its first frame.
+pub fn select_override<'a>(
+    overrides: &'a [HeldModelOverride],
+    value_of: impl Fn(&str) -> Option<f32>,
+) -> Option<&'a HeldModelOverride> {
+    let mut selected = None;
+    for entry in overrides {
+        let mut matches = true;
+        for (predicate, threshold) in &entry.predicates {
+            match value_of(predicate) {
+                Some(value) if value >= *threshold => {}
+                Some(_) => {
+                    matches = false;
+                    break;
+                }
+                None => {
+                    matches = false;
+                    break;
+                }
+            }
+        }
+        if matches {
+            selected = Some(entry);
+        }
+    }
+    selected
+}
+
 /// One held item's model data, resolved through its `parent` chain.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HeldItemModel {
@@ -288,6 +481,21 @@ pub struct HeldItemModel {
     pub kind: HeldModelKind,
     /// Cuboid the pass draws for it.
     pub model_box: HeldModelBox,
+    /// The model's real `elements` boxes, in `0..16` model units.
+    ///
+    /// Vanilla draws these quads verbatim (`glh` = `ItemRenderer.render`
+    /// offsets 364-376), one per element face, each with its own sprite, UV
+    /// rect, normal and `cullface`. Empty for a `item/generated` model, whose
+    /// geometry is the sprite slab plus [`Self::side_elements`].
+    pub elements: Vec<HeldElement>,
+    /// `overrides` of the chain, child entries first.
+    ///
+    /// Vanilla `ItemOverrides` (`gps`) replaces the model when a predicate
+    /// matches — a bow's `pulling` 0/1/2, a crossbow's `charged`/`firework`, a
+    /// clock's `time`, `custom_model_data`, and any modded predicate. The JAR
+    /// records the table in the item model itself, so an item lane that ignores
+    /// it can only ever draw the un-overridden model.
+    pub overrides: Vec<HeldModelOverride>,
     /// Silhouette strips `ItemModelGenerator.createSideElements` cuts from the
     /// generated model's `layer0` sprite.
     ///
@@ -584,8 +792,14 @@ pub struct ItemModelJson {
     /// `parent`, namespace-qualified as written in the file.
     pub parent: Option<String>,
     /// `elements`, in `0..16` pixels; `None` inherits the parent's elements and
-    /// `Some(empty)` replaces them with nothing, per vanilla semantics.
-    pub elements: Option<Option<ElementBounds>>,
+    /// `Some(empty)` replaces them with nothing, per vanilla semantics. Each
+    /// element keeps its own `faces` table, so a held `grass_block` draws its
+    /// `up`/`north`/`south`/`east`/`west`/`down` quads with their own sprites
+    /// and UVs instead of one sprite over a bounding box.
+    pub elements: Option<Option<Vec<HeldElement>>>,
+    /// `overrides`, in file order (ascending thresholds, as the jar writes
+    /// them).
+    pub overrides: Vec<HeldModelOverride>,
     /// `textures`, as written: values are sprite ids or `#slot` references.
     ///
     /// `ItemModelGenerator.generateBlockModel` reads `layer0` from the merged
@@ -628,7 +842,7 @@ impl ItemModelJson {
         // would draw a shape the model does not describe.
         let elements = value
             .get("elements")
-            .map(|elements| elements.as_array().and_then(ElementBounds::from_elements));
+            .map(|elements| elements.as_array().map(parse_elements));
         let display = value.get("display");
         let context = |key: &str| -> Option<ItemDisplayTransform> {
             match display.and_then(|display| display.get(key)) {
@@ -639,6 +853,7 @@ impl ItemModelJson {
         Some(Self {
             parent,
             elements,
+            overrides: value.get("overrides").map(parse_overrides).unwrap_or_default(),
             textures: value.get("textures").and_then(texture_map),
             firstperson_right: context("firstperson_righthand"),
             firstperson_left: context("firstperson_lefthand"),
@@ -656,17 +871,11 @@ impl ItemModelJson {
 }
 
 impl ElementBounds {
-    /// Union of every element's `from`/`to`, or `None` when the array is empty
-    /// or every element is malformed.
-    fn from_elements(elements: &[JsonValue]) -> Option<Self> {
+    /// Union of every element's `from`/`to`.
+    fn of(elements: &[HeldElement]) -> Option<Self> {
         let mut bounds: Option<Self> = None;
         for element in elements {
-            let (Some(from), Some(to)) = (element.get("from"), element.get("to")) else {
-                continue;
-            };
-            let (Some(from), Some(to)) = (coordinate(from), coordinate(to)) else {
-                continue;
-            };
+            let (from, to) = (element.from, element.to);
             bounds = Some(match bounds {
                 Some(bounds) => Self {
                     min: [
@@ -705,6 +914,126 @@ impl ElementBounds {
     }
 }
 
+/// Parse one model's `elements` array into box/face entries.
+///
+/// A malformed element is dropped rather than failing the file: vanilla throws
+/// `JsonParseException` on one, and a single bad element in a mod pack must not
+/// remove every other box from the model. An element with no usable face is
+/// still kept, because its extents bound the model.
+fn parse_elements(elements: &[JsonValue]) -> Vec<HeldElement> {
+    let mut out = Vec::new();
+    for element in elements.iter().take(MAX_ELEMENTS) {
+        let (Some(from), Some(to)) = (
+            element.get("from").and_then(coordinate),
+            element.get("to").and_then(coordinate),
+        ) else {
+            continue;
+        };
+        let mut faces = Vec::new();
+        if let Some(table) = element.get("faces").and_then(JsonValue::as_object) {
+            for (name, face) in table {
+                let Some(direction) = HeldFaceDirection::from_name(name) else {
+                    continue;
+                };
+                let Some(texture) = face.get("texture").and_then(JsonValue::as_str) else {
+                    continue;
+                };
+                faces.push(HeldElementFace {
+                    direction,
+                    texture: texture.to_owned(),
+                    // `BlockFaceUV`'s default rect is the whole sprite.
+                    uv: face.get("uv").and_then(uv_rect).unwrap_or([0.0, 0.0, 16.0, 16.0]),
+                    tint_index: face
+                        .get("tintindex")
+                        .and_then(JsonValue::as_u64)
+                        .and_then(|index| u32::try_from(index).ok()),
+                    cullface: face
+                        .get("cullface")
+                        .and_then(JsonValue::as_str)
+                        .and_then(HeldFaceDirection::from_name),
+                    uv_rotation: face
+                        .get("rotation")
+                        .and_then(JsonValue::as_u64)
+                        .map_or(0, |rotation| (rotation % 4) as u8),
+                });
+            }
+        }
+        // `Direction.values()` order, which is the order a baked model's quads
+        // come back in and therefore the order neighbouring faces must be
+        // emitted in for a translucent hand pass.
+        faces.sort_by_key(|face| {
+            HeldFaceDirection::ALL
+                .iter()
+                .position(|direction| *direction == face.direction)
+        });
+        out.push(HeldElement {
+            from,
+            to,
+            rotation: element.get("rotation").and_then(parse_element_rotation),
+            shade: element
+                .get("shade")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(true),
+            faces,
+        });
+    }
+    out
+}
+
+/// `BlockElementRotation`: `origin`, `axis`, `angle`, `rescale`.
+fn parse_element_rotation(value: &JsonValue) -> Option<HeldElementRotation> {
+    Some(HeldElementRotation {
+        origin: coordinate(value.get("origin")?)?,
+        axis: HeldAxis::from_name(value.get("axis")?.as_str()?)?,
+        // Vanilla only accepts multiples of 22.5°; the clamp keeps a hostile
+        // angle from producing a non-finite basis later.
+        angle_degrees: finite_f32(value.get("angle")?)?.clamp(-45.0, 45.0),
+        rescale: value
+            .get("rescale")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false),
+    })
+}
+
+/// `overrides`: the `{model, predicate}` entries of one model file.
+fn parse_overrides(value: &JsonValue) -> Vec<HeldModelOverride> {
+    let Some(entries) = value.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.iter().take(MAX_OVERRIDES) {
+        let Some(model) = entry.get("model").and_then(JsonValue::as_str) else {
+            continue;
+        };
+        let mut predicates = BTreeMap::new();
+        if let Some(table) = entry.get("predicate").and_then(JsonValue::as_object) {
+            for (name, threshold) in table {
+                if let Some(threshold) = finite_f32(threshold) {
+                    predicates.insert(name.clone(), threshold);
+                }
+            }
+        }
+        out.push(HeldModelOverride {
+            model: qualify(model),
+            predicates,
+        });
+    }
+    out
+}
+
+/// Four-element `uv` rect in texture pixels.
+fn uv_rect(value: &JsonValue) -> Option<[f32; 4]> {
+    let values = value.as_array()?;
+    if values.len() != 4 {
+        return None;
+    }
+    let mut out = [0.0; 4];
+    for (out, value) in out.iter_mut().zip(values) {
+        *out = finite_f32(value)?;
+    }
+    Some(out)
+}
+
 /// Walk `model_id`'s `parent` chain and fold it into one [`HeldItemModel`].
 ///
 /// Later links only fill what an earlier one left unset, which is vanilla's
@@ -734,7 +1063,8 @@ pub fn resolve_model_with_spans(
     mut lookup: impl FnMut(&str) -> Option<ItemModelJson>,
     mut spans: impl FnMut(&str) -> Option<Vec<HeldSideElement>>,
 ) -> Option<HeldItemModel> {
-    let mut elements: Option<Option<ElementBounds>> = None;
+    let mut elements: Option<Option<Vec<HeldElement>>> = None;
+    let mut overrides: Vec<HeldModelOverride> = Vec::new();
     let mut textures: BTreeMap<String, String> = BTreeMap::new();
     let mut firstperson_right = None;
     let mut firstperson_left = None;
@@ -757,6 +1087,10 @@ pub fn resolve_model_with_spans(
         if elements.is_none() {
             elements = model.elements;
         }
+        // Vanilla `ItemOverrides(BlockModel, parent, list, …)` concatenates the
+        // child's entries ahead of the parent's, so the nearest entry wins a
+        // tie and the highest matching threshold still selects last.
+        overrides.extend(model.overrides);
         if let Some(model_textures) = model.textures {
             for (slot, texture) in model_textures {
                 textures.entry(slot).or_insert(texture);
@@ -778,22 +1112,36 @@ pub fn resolve_model_with_spans(
     if !found {
         return None;
     }
-    let solid = elements.flatten();
-    let model_box = match solid {
-        Some(bounds) => bounds.model_box(),
-        None => HeldItemModel::FLAT_BOX,
-    };
-    let side_elements = match solid {
-        Some(_) => None,
-        None => layer0_sprite(&textures).and_then(|sprite| spans(&sprite)),
+    // A present-but-empty `elements` array is not geometry: vanilla replaces the
+    // parent's boxes with nothing, which leaves `ItemModelGenerator` to supply
+    // the generated item's slab.
+    let mut solid_elements = elements
+        .flatten()
+        .filter(|elements| !elements.is_empty())
+        .unwrap_or_default();
+    for element in &mut solid_elements {
+        for face in &mut element.faces {
+            if let Some(slot) = face.texture.strip_prefix('#') {
+                face.texture = resolve_texture_slot(&textures, slot).unwrap_or_default();
+            }
+        }
+    }
+    let model_box = ElementBounds::of(&solid_elements)
+        .map_or(HeldItemModel::FLAT_BOX, ElementBounds::model_box);
+    let side_elements = if solid_elements.is_empty() {
+        layer0_sprite(&textures).and_then(|sprite| spans(&sprite))
+    } else {
+        None
     };
     Some(HeldItemModel {
-        kind: if solid.is_some() {
-            HeldModelKind::Solid
-        } else {
+        kind: if solid_elements.is_empty() {
             HeldModelKind::Flat
+        } else {
+            HeldModelKind::Solid
         },
         model_box,
+        elements: solid_elements,
+        overrides,
         side_elements,
         firstperson_right,
         firstperson_left,
@@ -927,13 +1275,48 @@ impl HeldItemModelIndex {
 
     /// Resolved model for one item id, `None` when no model data is available.
     pub fn model_for(&mut self, item_id: &str) -> Option<Arc<HeldItemModel>> {
-        let key = item_model_id(item_id);
+        self.model_for_model_id(&item_model_id(item_id))
+    }
+
+    /// Resolved model for one model resource id
+    /// (`minecraft:item/bow_pulling_1`).
+    pub fn model_for_model_id(&mut self, model_id: &str) -> Option<Arc<HeldItemModel>> {
+        let key = qualify(model_id);
         if let Some(cached) = self.resolved.get(&key) {
             return cached.clone();
         }
         let model = self.load(&key).map(Arc::new);
         self.resolved.insert(key, model.clone());
         model
+    }
+
+    /// [`Self::model_for`] followed through the model's `overrides` — vanilla
+    /// `ItemOverrides.resolve`.
+    ///
+    /// `value_of` answers one registered predicate (`pulling`, `pull`,
+    /// `charged`, `firework`, `time`, `compass`, `custom_model_data`, …). `None`
+    /// means the caller cannot answer it, which disqualifies every entry naming
+    /// it: a bow's curve would otherwise snap to its first frame on a stack the
+    /// client cannot read.
+    pub fn model_for_with(
+        &mut self,
+        item_id: &str,
+        value_of: impl Fn(&str) -> Option<f32>,
+    ) -> Option<Arc<HeldItemModel>> {
+        let mut model = self.model_for(item_id)?;
+        for _ in 0..MAX_OVERRIDE_DEPTH {
+            let Some(selected) = select_override(&model.overrides, &value_of) else {
+                break;
+            };
+            let Some(next) = self.model_for_model_id(&selected.model) else {
+                break;
+            };
+            if Arc::ptr_eq(&next, &model) {
+                break;
+            }
+            model = next;
+        }
+        Some(model)
     }
 
     fn load(&mut self, model_id: &str) -> Option<HeldItemModel> {
@@ -1406,7 +1789,8 @@ mod tests {
     #[test]
     fn element_bounds_clamp_out_of_range_coordinates() {
         let parsed = model(r#"{"elements":[{"from":[-40,0,0],"to":[48,16,16]}]}"#);
-        let bounds = parsed.elements.flatten().expect("bounds");
+        let elements = parsed.elements.flatten().expect("elements");
+        let bounds = ElementBounds::of(&elements).expect("bounds");
         assert_eq!(
             bounds,
             ElementBounds {
@@ -1846,5 +2230,170 @@ mod tests {
             "the second lookup answers the cached model, not a re-read"
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// P0-6: the held item keeps its model's real `elements` — one box per
+    /// `elements[]` entry, one face per `faces` key, each face's `#slot`
+    /// resolved through the folded `textures` map.
+    ///
+    /// `block/grass_block` is the shape that matters: the icon/texture of a
+    /// grass block is *not* one sprite, so a lane that only carries a bounding
+    /// box can never draw it.
+    #[test]
+    fn held_elements_keep_each_face_texture_and_uv() {
+        let grass = model(
+            r##"{
+                "parent": "minecraft:block/block",
+                "textures": {
+                    "particle": "block/dirt",
+                    "bottom": "block/dirt",
+                    "top": "block/grass_block_top",
+                    "side": "block/grass_block_side",
+                    "overlay": "block/grass_block_side_overlay"
+                },
+                "elements": [
+                    {
+                        "from": [0, 0, 0],
+                        "to": [16, 16, 16],
+                        "faces": {
+                            "down":  {"uv": [0, 0, 16, 16], "texture": "#bottom"},
+                            "up":    {"uv": [0, 0, 16, 16], "texture": "#top", "tintindex": 0},
+                            "north": {"uv": [0, 0, 16, 16], "texture": "#side"},
+                            "south": {"uv": [4, 4, 12, 12], "texture": "#side"},
+                            "west":  {"uv": [0, 0, 16, 16], "texture": "#side"},
+                            "east":  {"uv": [0, 0, 16, 16], "texture": "#side"}
+                        }
+                    },
+                    {
+                        "from": [0, 0, 0],
+                        "to": [16, 16, 16],
+                        "faces": {
+                            "north": {"texture": "#overlay", "tintindex": 0},
+                            "south": {"texture": "#overlay", "tintindex": 0}
+                        }
+                    }
+                ]
+            }"##,
+        );
+        let resolver = |id: &str| -> Option<ItemModelJson> {
+            (id == "minecraft:item/grass_block").then(|| grass.clone())
+        };
+        let resolved = resolve_model("minecraft:item/grass_block", resolver).expect("resolves");
+        assert_eq!(resolved.kind, HeldModelKind::Solid);
+        assert_eq!(resolved.elements.len(), 2);
+        let base = &resolved.elements[0];
+        assert_eq!(base.from, [0.0; 3]);
+        assert_eq!(base.to, [16.0; 3]);
+        assert_eq!(base.faces.len(), 6);
+        let face = |direction: HeldFaceDirection| {
+            base.faces
+                .iter()
+                .find(|face| face.direction == direction)
+                .expect("face present")
+        };
+        assert_eq!(face(HeldFaceDirection::Up).texture, "minecraft:block/grass_block_top");
+        assert_eq!(face(HeldFaceDirection::Up).tint_index, Some(0));
+        assert_eq!(face(HeldFaceDirection::Down).texture, "minecraft:block/dirt");
+        assert_eq!(
+            face(HeldFaceDirection::North).texture,
+            "minecraft:block/grass_block_side"
+        );
+        assert_eq!(face(HeldFaceDirection::South).uv, [4.0, 4.0, 12.0, 12.0]);
+        // The overlay element keeps its own slot and tint.
+        assert_eq!(
+            resolved.elements[1].faces[0].texture,
+            "minecraft:block/grass_block_side_overlay"
+        );
+        // Faces are stored in `Direction.values()` order.
+        assert_eq!(base.faces[0].direction, HeldFaceDirection::Down);
+        assert_eq!(base.faces[1].direction, HeldFaceDirection::Up);
+    }
+
+    /// A malformed element is dropped, a slot that does not resolve leaves the
+    /// face's texture empty rather than guessing, and an element rotation is
+    /// carried through.
+    #[test]
+    fn malformed_elements_drop_and_rotations_are_carried() {
+        let value = model(
+            r##"{
+                "textures": {"all": "block/stone"},
+                "elements": [
+                    {"from": [0, 0], "to": [16, 16, 16]},
+                    {
+                        "from": [4, 0, 4],
+                        "to": [12, 16, 12],
+                        "rotation": {"origin": [8, 8, 8], "axis": "y", "angle": 45, "rescale": true},
+                        "shade": false,
+                        "faces": {"up": {"texture": "#all"}, "down": {"texture": "#missing"}}
+                    }
+                ]
+            }"##,
+        );
+        let resolver = |id: &str| -> Option<ItemModelJson> {
+            (id == "minecraft:item/test").then(|| value.clone())
+        };
+        let resolved = resolve_model("minecraft:item/test", resolver).expect("resolves");
+        assert_eq!(resolved.elements.len(), 1, "the two-coordinate element drops");
+        let element = &resolved.elements[0];
+        assert!(!element.shade);
+        let rotation = element.rotation.expect("rotation parses");
+        assert_eq!(rotation.axis, HeldAxis::Y);
+        assert_eq!(rotation.angle_degrees, 45.0);
+        assert_eq!(rotation.origin, [8.0, 8.0, 8.0]);
+        assert!(rotation.rescale);
+        assert_eq!(element.faces[1].direction, HeldFaceDirection::Up);
+        assert_eq!(element.faces[1].texture, "minecraft:block/stone");
+        assert_eq!(
+            element.faces[0].texture, "",
+            "an unresolved slot leaves the face untextured instead of guessing"
+        );
+    }
+
+    /// P1-27: `overrides` parse in file order and the selector keeps the last
+    /// (highest) threshold every predicate admits — the bow's own table.
+    #[test]
+    fn overrides_select_the_highest_matching_threshold() {
+        let bow = model(
+            r##"{
+                "parent": "item/generated",
+                "textures": {"layer0": "item/bow"},
+                "overrides": [
+                    {"predicate": {"pulling": 1}, "model": "item/bow_pulling_0"},
+                    {"predicate": {"pulling": 1, "pull": 0.65}, "model": "item/bow_pulling_1"},
+                    {"predicate": {"pulling": 1, "pull": 0.9}, "model": "item/bow_pulling_2"}
+                ]
+            }"##,
+        );
+        let resolver = |id: &str| -> Option<ItemModelJson> {
+            (id == "minecraft:item/bow").then(|| bow.clone())
+        };
+        let resolved = resolve_model("minecraft:item/bow", resolver).expect("resolves");
+        assert_eq!(resolved.overrides.len(), 3);
+        assert_eq!(resolved.overrides[0].model, "minecraft:item/bow_pulling_0");
+        assert_eq!(resolved.overrides[1].predicates.get("pull"), Some(&0.65));
+
+        let select = |pulling: f32, pull: f32| {
+            select_override(&resolved.overrides, |predicate| match predicate {
+                "pulling" => Some(pulling),
+                "pull" => Some(pull),
+                _ => None,
+            })
+            .map(|entry| entry.model.as_str())
+        };
+        assert_eq!(select(0.0, 0.0), None, "an undrawn bow keeps the base model");
+        assert_eq!(select(1.0, 0.10), Some("minecraft:item/bow_pulling_0"));
+        assert_eq!(select(1.0, 0.65), Some("minecraft:item/bow_pulling_1"));
+        assert_eq!(select(1.0, 0.99), Some("minecraft:item/bow_pulling_2"));
+        // An unanswerable predicate disqualifies its entries instead of
+        // defaulting to zero.
+        let unknown = select_override(&resolved.overrides, |predicate| match predicate {
+            "pulling" => Some(1.0),
+            _ => None,
+        });
+        assert_eq!(
+            unknown.map(|entry| entry.model.as_str()),
+            Some("minecraft:item/bow_pulling_0"),
+            "the entry naming only `pulling` still matches"
+        );
     }
 }

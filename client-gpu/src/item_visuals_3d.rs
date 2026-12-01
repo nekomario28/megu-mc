@@ -10,6 +10,8 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use megu_core::json::{parse_json_with_limits, JsonLimits, JsonValue};
+
 use crate::held_item_model::{ItemDisplayPose, ItemDisplayTransform, MODEL_UNITS_PER_BLOCK};
 use crate::vanilla_i18n_data::VanillaTextsAndFonts;
 use crate::vanilla_official_extras::{VanillaOfficialExtras, WindowIconRgba};
@@ -22,9 +24,18 @@ use crate::vanilla_official_extras::{VanillaOfficialExtras, WindowIconRgba};
 pub const MAX_ISOMETRIC_ICON_SIZE: u32 = 1024;
 
 /// Directional face lighting used by Minecraft's inventory block rendering.
+///
+/// Vanilla has no per-direction table: `light.glsl`'s `minecraft_mix_light`
+/// evaluates `min(1, (max(0, L0·n) + max(0, L1·n)) * 0.6 + 0.4)` with the
+/// `Lighting` static pair `L0 = normalize(0.2, 1, -0.7)`,
+/// `L1 = normalize(-0.2, 1, 0.7)`, the normal pose-transformed, and the
+/// `display.gui` rotation `[30, 225, 0]` of `models/block/block.json` composed
+/// with `GuiGraphics.renderItem`'s `scale(16, -16, 16)`. Those three inputs give
+/// top `1.000`, EAST `0.651` and NORTH `0.400` — the two visible side faces of
+/// the GUI cube projection.
 pub const ISO_TOP_LIGHT: f32 = 1.0;
-pub const ISO_LEFT_LIGHT: f32 = 0.80;
-pub const ISO_RIGHT_LIGHT: f32 = 0.60;
+pub const ISO_LEFT_LIGHT: f32 = 0.651;
+pub const ISO_RIGHT_LIGHT: f32 = 0.400;
 
 /// One borrowed RGBA8 sprite in tightly packed row-major order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +79,372 @@ fn in_unit_range(value: f32) -> bool {
     (-EPSILON..=1.0 + EPSILON).contains(&value)
 }
 
+// ---------------------------------------------------------------------------
+// `ItemColors` — the vanilla item tint provider
+// ---------------------------------------------------------------------------
+//
+// Vanilla (`fhu` = `client.color.item.ItemColors`) is a registry of
+// `ItemColor` implementations looked up by item id; `ItemColors.createDefault`
+// (`fhu.a(fhq)`, offsets 8-321) registers exactly these providers:
+//
+// * leather armour, horse armour and wolf armour — the `minecraft:dyed_color`
+//   component, `0xFFA06540` when absent for leather (`ldc -6265536`) and `0` for
+//   wolf armour, applied to `tintIndex == 0` (leather) / `== 1` (wolf armour);
+// * potions, splash/lingering potions and tipped arrows —
+//   `PotionContents.getColorOr(0xFF385DC6)`, applied to `tintIndex == 0`;
+// * firework stars — `FireworkExplosion.getColors()`, `0xFF8A8A8A` when the
+//   explosion names no colour, averaged per channel, applied to
+//   `tintIndex == 1`;
+// * every `SpawnEggItem` — two colours, background at `tintIndex == 0` and
+//   highlight at `tintIndex == 1`;
+// * filled maps — `MapItemColor.calculate()`, default `0xFF46402E`;
+// * eleven block items and one foliage block item — the same
+//   `BlockColors`/`FoliageColor` answers the block path uses, including
+//   `GrassColor.getDefaultColor` and `FoliageColor.getDefaultColor`.
+//
+// The *algorithms* above live here. Which item id uses which provider — and
+// each provider's default colour — is vanilla **code**, so it is content: the
+// pinned jar's `ItemColors.createDefault` registration list has to come from
+// `assets/vanilla_graphics_facts_1211.json` (`item_color_providers`), which
+// `tools/vanilla_graphics_facts.py` owns. An artifact without that section
+// yields an empty registry, i.e. the documented no-fact path: icons render
+// untinted rather than guessing leather/brown for a name that merely looks like
+// armour. Consumers that have a craft-report counter must surface
+// [`ItemColors::is_empty`] so the missing rows are visible instead of silent.
+
+/// Which vanilla `ItemColor` implementation a rule selects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemColorKind {
+    /// `DyedItemColor.getOrDefault(stack, 0xFFA06540)` — leather armour.
+    Dyed,
+    /// `DyedItemColor.getOrDefault(stack, 0)` — wolf armour's dyed layer.
+    WolfArmor,
+    /// `PotionContents.getColorOr(0xFF385DC6)`.
+    Potion,
+    /// `SpawnEggItem.getColor(tintIndex)`: background then highlight.
+    SpawnEgg,
+    /// `FireworkExplosion.getColors()`'s per-channel mean, `0xFF8A8A8A` empty.
+    Firework,
+    /// `MapItemColor.calculate()`, default `0xFF46402E`.
+    Map,
+    /// `GrassColor.getDefaultColor()` / `BiomeColors.getAverageGrassColor`.
+    Grass,
+    /// `FoliageColor.getDefaultColor()` and its birch/evergreen constants.
+    Foliage,
+    /// `BlockColors.getColor(state, null, null, tintIndex)` — the block items
+    /// vanilla registers against its block colour registry.
+    BlockTint,
+    /// A fixed colour the jar's registration returns unconditionally (lily pad,
+    /// melon/pumpkin stem).
+    Constant,
+}
+
+impl ItemColorKind {
+    /// The name this kind is written with in the facts artifact.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dyed => "dyed",
+            Self::WolfArmor => "wolf_armor",
+            Self::Potion => "potion",
+            Self::SpawnEgg => "spawn_egg",
+            Self::Firework => "firework",
+            Self::Map => "map",
+            Self::Grass => "grass",
+            Self::Foliage => "foliage",
+            Self::BlockTint => "block_tint",
+            Self::Constant => "constant",
+        }
+    }
+
+    /// Parse the artifact's kind name.
+    pub fn from_name(name: &str) -> Option<Self> {
+        [
+            Self::Dyed,
+            Self::WolfArmor,
+            Self::Potion,
+            Self::SpawnEgg,
+            Self::Firework,
+            Self::Map,
+            Self::Grass,
+            Self::Foliage,
+            Self::BlockTint,
+            Self::Constant,
+        ]
+        .into_iter()
+        .find(|kind| kind.as_str() == name)
+    }
+}
+
+/// `tintIndex` gate of one registration: `ItemColor.getColor` answers `-1`
+/// (no tint) for the indices it does not own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemTintGate {
+    /// Every `tintIndex` reaches the provider (`BlockColors`-backed rules).
+    Any,
+    /// Only this `tintIndex` reaches the provider (leather `0`, wolf armour and
+    /// firework stars `1`, potions `0`).
+    Index(u32),
+}
+
+impl ItemTintGate {
+    /// Whether `tint_index` reaches the provider.
+    pub const fn admits(self, tint_index: u32) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Index(index) => index == tint_index,
+        }
+    }
+}
+
+/// One `ItemColors.createDefault` registration, as data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ItemTintRule {
+    /// Namespaced item id this registration covers.
+    pub item: String,
+    /// Provider implementation.
+    pub kind: ItemColorKind,
+    /// Indices the provider owns.
+    pub gate: ItemTintGate,
+    /// `0xAARRGGBB` the provider answers when the stack carries no colour
+    /// component (`DyedItemColor.LEATHER_COLOR` for leather, the water potion
+    /// colour, the firework fallback, `MapItemColor`'s default, the grass or
+    /// foliage default).
+    pub default_argb: u32,
+    /// Second colour of a two-colour provider (spawn eggs).
+    pub highlight_argb: Option<u32>,
+}
+
+impl ItemTintRule {
+    /// A single-colour rule.
+    pub fn new(item: impl Into<String>, kind: ItemColorKind, gate: ItemTintGate, default_argb: u32) -> Self {
+        Self {
+            item: item.into(),
+            kind,
+            gate,
+            default_argb,
+            highlight_argb: None,
+        }
+    }
+}
+
+/// The colour-carrying components one stack brings to a tint query.
+///
+/// Everything here is replicated component data the caller already holds:
+/// `minecraft:dyed_color`, `minecraft:potion_contents`' colour,
+/// `minecraft:map_color`, `minecraft:firework_explosion`'s colours and the
+/// spawn egg's two entity colours. A field left `None` means the stack has no
+/// such component, so the rule's default answers — which is exactly vanilla's
+/// `getOrDefault` shape, not an approximation.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ItemColorComponents {
+    /// `DyedItemColor.rgb` of `minecraft:dyed_color`.
+    pub dyed_argb: Option<u32>,
+    /// `PotionContents.getColor()` — the caller resolves `custom_color` or the
+    /// effect-colour mean, because only it holds the component.
+    pub potion_argb: Option<u32>,
+    /// `MapItemColor.calculate()` of `minecraft:map_color`.
+    pub map_argb: Option<u32>,
+    /// `FireworkExplosion.getColors()`.
+    pub firework_colors: Vec<u32>,
+    /// `SpawnEggItem`'s `(background, highlight)` pair.
+    pub spawn_egg_colors: Option<[u32; 2]>,
+    /// The block colour provider's answer for a block item's default state.
+    pub block_argb: Option<u32>,
+}
+
+/// `ItemColors`-equivalent registry: item id → tint provider.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ItemColors {
+    rules: BTreeMap<String, ItemTintRule>,
+}
+
+impl ItemColors {
+    /// Empty registry: every tint query answers `None` (the no-fact path).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registry pre-filled from rules.
+    pub fn with_rules(rules: impl IntoIterator<Item = ItemTintRule>) -> Self {
+        let mut colors = Self::new();
+        for rule in rules {
+            colors.register(rule);
+        }
+        colors
+    }
+
+    /// Register one rule; `false` when a rule for the item already exists
+    /// (the jar registers one provider per item id).
+    pub fn register(&mut self, rule: ItemTintRule) -> bool {
+        if self.rules.contains_key(&rule.item) {
+            return false;
+        }
+        self.rules.insert(rule.item.clone(), rule);
+        true
+    }
+
+    /// Number of registered item ids.
+    pub fn len(&self) -> usize {
+        self.rules.len()
+    }
+
+    /// `true` when no tint provider is registered.
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    /// The rule registered for `item`.
+    pub fn rule(&self, item: &str) -> Option<&ItemTintRule> {
+        self.rules.get(item)
+    }
+
+    /// `ItemColors.getColor(stack, tintIndex)` for `item`, as `0xAARRGGBB`.
+    ///
+    /// `None` is vanilla's `-1` answer: no provider, or a `tintIndex` the
+    /// provider does not own.
+    pub fn tint_argb(
+        &self,
+        item: &str,
+        tint_index: u32,
+        components: &ItemColorComponents,
+    ) -> Option<u32> {
+        let rule = self.rules.get(item)?;
+        if !rule.gate.admits(tint_index) {
+            return None;
+        }
+        provider_argb(rule, tint_index, components)
+    }
+
+    /// [`Self::tint_argb`] as the `[r, g, b]` multiplier a quad's vertex colour
+    /// carries.
+    pub fn tint_rgb(
+        &self,
+        item: &str,
+        tint_index: u32,
+        components: &ItemColorComponents,
+    ) -> Option<[u8; 3]> {
+        let argb = self.tint_argb(item, tint_index, components)?;
+        Some([
+            ((argb >> 16) & 0xFF) as u8,
+            ((argb >> 8) & 0xFF) as u8,
+            (argb & 0xFF) as u8,
+        ])
+    }
+
+    /// Read the `item_color_providers` section of
+    /// `assets/vanilla_graphics_facts_1211.json`.
+    ///
+    /// `Some(empty)` when the artifact predates the section (nothing to read,
+    /// nothing broken); `None` when the section is present but malformed, so a
+    /// broken row is reported instead of silently untinting an item.
+    pub fn from_facts(value: &JsonValue) -> Option<Self> {
+        let Some(rows) = value.get("item_color_providers") else {
+            return Some(Self::new());
+        };
+        let rows = rows.as_array()?;
+        let mut colors = Self::new();
+        for row in rows {
+            let items = row.get("items")?.as_array()?;
+            let kind = ItemColorKind::from_name(row.get("kind")?.as_str()?)?;
+            let gate = match row.get("gate") {
+                None => ItemTintGate::Any,
+                Some(JsonValue::Null) => ItemTintGate::Any,
+                Some(gate) => ItemTintGate::Index(u32::try_from(gate.as_u64()?).ok()?),
+            };
+            let default_argb = parse_argb(row.get("default")?.as_str()?)?;
+            let highlight_argb = match row.get("highlight") {
+                None => None,
+                Some(value) => Some(parse_argb(value.as_str()?)?),
+            };
+            for item in items {
+                colors.register(ItemTintRule {
+                    item: item.as_str()?.to_owned(),
+                    kind,
+                    gate,
+                    default_argb,
+                    highlight_argb,
+                });
+            }
+        }
+        Some(colors)
+    }
+
+    /// [`Self::from_facts`] over artifact text.
+    pub fn from_facts_text(text: &str) -> Option<Self> {
+        const LIMITS: JsonLimits = JsonLimits {
+            max_depth: 16,
+            max_nodes: 400_000,
+            max_bytes: 4 * 1024 * 1024,
+        };
+        let value = parse_json_with_limits(text, LIMITS, true).ok()?;
+        Self::from_facts(&value)
+    }
+}
+
+/// The provider's own answer, after the gate admitted the index.
+fn provider_argb(
+    rule: &ItemTintRule,
+    tint_index: u32,
+    components: &ItemColorComponents,
+) -> Option<u32> {
+    match rule.kind {
+        ItemColorKind::Dyed | ItemColorKind::WolfArmor => {
+            Some(components.dyed_argb.unwrap_or(rule.default_argb))
+        }
+        ItemColorKind::Potion => Some(components.potion_argb.unwrap_or(rule.default_argb)),
+        ItemColorKind::Map => Some(components.map_argb.unwrap_or(rule.default_argb)),
+        ItemColorKind::Firework => Some(
+            firework_color_average(&components.firework_colors).unwrap_or(rule.default_argb),
+        ),
+        // `SpawnEggItem.getColor(tintIndex)`: index 0 is the background, index 1
+        // the highlight; no other index has a colour.
+        ItemColorKind::SpawnEgg => match tint_index {
+            0 => Some(
+                components
+                    .spawn_egg_colors
+                    .map(|colors| colors[0])
+                    .unwrap_or(rule.default_argb),
+            ),
+            1 => components
+                .spawn_egg_colors
+                .map(|colors| colors[1])
+                .or(rule.highlight_argb),
+            _ => None,
+        },
+        ItemColorKind::Grass
+        | ItemColorKind::Foliage
+        | ItemColorKind::BlockTint
+        | ItemColorKind::Constant => Some(components.block_argb.unwrap_or(rule.default_argb)),
+    }
+}
+
+/// `FireworkExplosion.getColors()`'s per-channel integer mean, `None` when the
+/// explosion names no colour (`fhu.e` offsets 0-150 then answer `0xFF8A8A8A`).
+fn firework_color_average(colors: &[u32]) -> Option<u32> {
+    if colors.is_empty() {
+        return None;
+    }
+    let count = u32::try_from(colors.len()).ok()?;
+    let mut red = 0u32;
+    let mut green = 0u32;
+    let mut blue = 0u32;
+    for color in colors {
+        red += (color >> 16) & 0xFF;
+        green += (color >> 8) & 0xFF;
+        blue += color & 0xFF;
+    }
+    Some(0xFF00_0000 | ((red / count) << 16) | ((green / count) << 8) | (blue / count))
+}
+
+/// `#AARRGGBB` (the spelling the facts artifact already uses for its colours).
+fn parse_argb(text: &str) -> Option<u32> {
+    let digits = text.strip_prefix('#').unwrap_or(text);
+    if digits.len() != 8 {
+        return None;
+    }
+    u32::from_str_radix(digits, 16).ok()
+}
+
 // Vanilla's GUI item transform is the block model's `display.gui`:
 // `rotation [30, 225, 0]`, `scale 0.625`, `gui_light: side`
 // (`assets/minecraft/models/block/block.json`), applied inside
@@ -106,10 +483,11 @@ pub enum IsoFace {
 }
 
 impl IsoFace {
-    /// `Lighting.setupFor3DItems` directional shade for the face, from
-    /// `GuiGraphics.renderItem`'s GUI lighting: top faces take the full
-    /// `DIFFUSE_LIGHT_0`/`DIFFUSE_LIGHT_1` sum, the two visible sides take the
-    /// `0.8`/`0.6` split vanilla's `setupGui3DDiffuseLighting` matrix produces.
+    /// `minecraft_mix_light` value for the face under the GUI item pose.
+    ///
+    /// Top faces take the full `L0 + L1` sum; the two visible sides take the
+    /// `0.651`/`0.400` split `setupGui3DDiffuseLighting`'s matrix produces for
+    /// `display.gui = [30, 225, 0]` (see [`ISO_TOP_LIGHT`]).
     pub const fn directional_light(self) -> f32 {
         match self {
             Self::Top => ISO_TOP_LIGHT,
@@ -195,9 +573,9 @@ fn shade_pixel(pixel: [u8; 4], light: f32, tint: Option<[u8; 3]>) -> [u8; 4] {
 /// `top`, `left`, and `right` are borrowed RGBA sprite views. `out_size` is
 /// both width and height of the returned image. The output is tightly packed
 /// RGBA8, fully transparent outside the hexagonal cube silhouette. Texel
-/// lookup is nearest-neighbor; face lighting is top `1.0`, left `0.80`, and
-/// right `0.60`. `top_tint` applies biome/grass-style multiplication before
-/// the unit top-face light.
+/// lookup is nearest-neighbor; face lighting is top `1.0`, left `0.651`, and
+/// right `0.400` ([`ISO_TOP_LIGHT`]). `top_tint` applies biome/grass-style
+/// multiplication before the unit top-face light.
 ///
 /// Invalid sprite views, zero dimensions, and sizes above
 /// [`MAX_ISOMETRIC_ICON_SIZE`] yield an empty vector rather than panicking or
@@ -305,9 +683,28 @@ pub fn upgrade_item_icon_atlas_with_3d_block_faces<'a>(
 }
 
 fn composite_sprite_overlay_rgba(base: &SpriteRgba<'_>, overlay: &SpriteRgba<'_>) -> Vec<u8> {
+    composite_tinted_overlay_rgba(base, overlay, None)
+}
+
+/// Alpha-composite `overlay` onto `base` with an optional `ItemColors` tint on
+/// the overlay.
+///
+/// The GUI isometric icon of a `grass_block` is one cube element whose side
+/// faces carry `block/grass_block_side` plus a second full-cube element whose
+/// side faces carry the cut-out `block/grass_block_side_overlay` at
+/// `tintindex: 0` — the biome grass colour. Tinting the overlay before
+/// compositing is what makes the icon's side band green instead of white,
+/// matching `ItemRenderer.renderModelLists`, which multiplies each quad's
+/// `ItemColors` answer into that quad's vertex colour.
+pub fn composite_tinted_overlay_rgba(
+    base: &SpriteRgba<'_>,
+    overlay: &SpriteRgba<'_>,
+    tint: Option<[u8; 3]>,
+) -> Vec<u8> {
     if !base.is_valid() || !overlay.is_valid() {
         return base.rgba.to_vec();
     }
+    let tint = tint.unwrap_or([255; 3]);
     let mut out = base.rgba.to_vec();
     for y in 0..base.height {
         for x in 0..base.width {
@@ -317,7 +714,8 @@ fn composite_sprite_overlay_rgba(base: &SpriteRgba<'_>, overlay: &SpriteRgba<'_>
             let index = (y as usize * base.width as usize + x as usize) * 4;
             let alpha = f32::from(over[3]) / 255.0;
             for channel in 0..3 {
-                out[index + channel] = (f32::from(over[channel]) * alpha
+                let tinted = f32::from(over[channel]) * f32::from(tint[channel]) / 255.0;
+                out[index + channel] = (tinted * alpha
                     + f32::from(out[index + channel]) * (1.0 - alpha))
                     .round() as u8;
             }
@@ -1581,9 +1979,14 @@ mod tests {
         assert!(!opaque(0, 7), "left of the diamond stays transparent");
     }
 
-    /// IR-1: `block/block.json`'s `display.gui` and
-    /// `Lighting.setupFor3DItems`'s directional split — the constants the GUI
-    /// isometric icon path implements.
+    /// IR-1: `block/block.json`'s `display.gui` and the `minecraft_mix_light`
+    /// values that pose produces for the GUI isometric icon path.
+    ///
+    /// The three numbers come from `light.glsl` (`min(1, (max(0, L0·n) +
+    /// max(0, L1·n)) * 0.6 + 0.4)`), the `Lighting` static pair
+    /// `normalize(±0.2, 1, ∓0.7)` and `GlStateManager.setupGui3DDiffuseLighting`
+    /// (`S(1,-1,1) · Ry(62°)Rx(185.5°) · Ry(-22.5°)Rx(135°)`) against the quad
+    /// normals rotated by `display.gui = [30, 225, 0]` under `scale(16,-16,16)`.
     #[test]
     fn gui_block_display_and_directional_lights_match_vanilla() {
         assert_eq!(GUI_BLOCK_DISPLAY.rotation_degrees, [30.0, 225.0, 0.0]);
@@ -1592,6 +1995,9 @@ mod tests {
         assert_eq!(IsoFace::Top.directional_light(), ISO_TOP_LIGHT);
         assert_eq!(IsoFace::Left.directional_light(), ISO_LEFT_LIGHT);
         assert_eq!(IsoFace::Right.directional_light(), ISO_RIGHT_LIGHT);
+        assert_eq!(ISO_TOP_LIGHT, 1.0);
+        assert!((ISO_LEFT_LIGHT - 0.651).abs() < 5.0e-4);
+        assert!((ISO_RIGHT_LIGHT - 0.400).abs() < 5.0e-4);
         assert!(ISO_TOP_LIGHT > ISO_LEFT_LIGHT && ISO_LEFT_LIGHT > ISO_RIGHT_LIGHT);
     }
 
@@ -1891,5 +2297,204 @@ mod tests {
         assert!(conduit
             .iter()
             .all(|quad| quad.texture == "entity/conduit/base"));
+    }
+}
+
+#[cfg(test)]
+mod item_color_tests {
+    use super::*;
+
+    fn rule(item: &str, kind: ItemColorKind, gate: ItemTintGate, argb: u32) -> ItemTintRule {
+        ItemTintRule::new(item, kind, gate, argb)
+    }
+
+    /// `fhu.h` (leather armour) offsets 0-12: `tintIndex > 0 ? -1 :
+    /// DyedItemColor.getOrDefault(stack, 0xFFA06540)`.
+    #[test]
+    fn leather_armour_tints_layer_0_with_the_leather_default() {
+        let colors = ItemColors::with_rules([rule(
+            "minecraft:leather_helmet",
+            ItemColorKind::Dyed,
+            ItemTintGate::Index(0),
+            0xFFA0_6540,
+        )]);
+        let components = ItemColorComponents::default();
+        assert_eq!(
+            colors.tint_rgb("minecraft:leather_helmet", 0, &components),
+            Some([0xA0, 0x65, 0x40])
+        );
+        // `tintIndex > 0` answers -1, i.e. no tint at all.
+        assert_eq!(colors.tint_rgb("minecraft:leather_helmet", 1, &components), None);
+        // A dyed stack wins over the default.
+        let dyed = ItemColorComponents {
+            dyed_argb: Some(0xFF12_3456),
+            ..ItemColorComponents::default()
+        };
+        assert_eq!(
+            colors.tint_rgb("minecraft:leather_helmet", 0, &dyed),
+            Some([0x12, 0x34, 0x56])
+        );
+        // `fhu.g` (wolf armour) gates on `tintIndex == 1` and defaults to 0.
+        let wolf = ItemColors::with_rules([rule(
+            "minecraft:wolf_armor",
+            ItemColorKind::WolfArmor,
+            ItemTintGate::Index(1),
+            0xFF00_0000,
+        )]);
+        assert_eq!(wolf.tint_rgb("minecraft:wolf_armor", 1, &components), Some([0, 0, 0]));
+        assert_eq!(wolf.tint_rgb("minecraft:wolf_armor", 0, &components), None);
+    }
+
+    /// `fhu.d` (potions / tipped arrows): `tintIndex > 0 ? -1 :
+    /// PotionContents.getColorOr(0xFF385DC6)`.
+    #[test]
+    fn potions_and_tipped_arrows_tint_layer_0_with_the_water_default() {
+        let colors = ItemColors::with_rules([
+            rule("minecraft:potion", ItemColorKind::Potion, ItemTintGate::Index(0), 0xFF38_5DC6),
+            rule(
+                "minecraft:tipped_arrow",
+                ItemColorKind::Potion,
+                ItemTintGate::Index(0),
+                0xFF38_5DC6,
+            ),
+        ]);
+        let water = ItemColorComponents::default();
+        for item in ["minecraft:potion", "minecraft:tipped_arrow"] {
+            assert_eq!(
+                colors.tint_rgb(item, 0, &water),
+                Some([0x38, 0x5D, 0xC6]),
+                "{item} must take the water default"
+            );
+            assert_eq!(colors.tint_rgb(item, 1, &water), None);
+        }
+        // A resolved `potion_contents` colour is what a real bottle carries; the
+        // caller owns that formula because it holds the component.
+        let poison = ItemColorComponents {
+            potion_argb: Some(0xFF4E_9331),
+            ..ItemColorComponents::default()
+        };
+        assert_eq!(
+            colors.tint_rgb("minecraft:potion", 0, &poison),
+            Some([0x4E, 0x93, 0x31])
+        );
+    }
+
+    /// `fhu.e` (firework stars): per-channel integer mean of
+    /// `FireworkExplosion.getColors()`, `0xFF8A8A8A` when the list is empty.
+    #[test]
+    fn firework_stars_average_their_explosion_colours() {
+        let colors = ItemColors::with_rules([rule(
+            "minecraft:firework_star",
+            ItemColorKind::Firework,
+            ItemTintGate::Index(1),
+            0xFF8A_8A8A,
+        )]);
+        let empty = ItemColorComponents::default();
+        assert_eq!(
+            colors.tint_rgb("minecraft:firework_star", 1, &empty),
+            Some([0x8A, 0x8A, 0x8A])
+        );
+        assert_eq!(colors.tint_rgb("minecraft:firework_star", 0, &empty), None);
+        let two = ItemColorComponents {
+            firework_colors: vec![0xFF10_2030, 0xFF30_4050],
+            ..ItemColorComponents::default()
+        };
+        // (0x10+0x30)/2 = 0x20, (0x20+0x40)/2 = 0x30, (0x30+0x50)/2 = 0x40.
+        assert_eq!(
+            colors.tint_rgb("minecraft:firework_star", 1, &two),
+            Some([0x20, 0x30, 0x40])
+        );
+    }
+
+    /// `SpawnEggItem.getColor(tintIndex)`: background then highlight, no third.
+    #[test]
+    fn spawn_eggs_expose_a_background_and_a_highlight() {
+        let mut base = rule(
+            "minecraft:zombie_spawn_egg",
+            ItemColorKind::SpawnEgg,
+            ItemTintGate::Any,
+            0xFF7A_9A2E,
+        );
+        base.highlight_argb = Some(0xFF5E_7A26);
+        let colors = ItemColors::with_rules([base]);
+        let components = ItemColorComponents::default();
+        assert_eq!(
+            colors.tint_rgb("minecraft:zombie_spawn_egg", 0, &components),
+            Some([0x7A, 0x9A, 0x2E])
+        );
+        assert_eq!(
+            colors.tint_rgb("minecraft:zombie_spawn_egg", 1, &components),
+            Some([0x5E, 0x7A, 0x26])
+        );
+        assert_eq!(
+            colors.tint_rgb("minecraft:zombie_spawn_egg", 2, &components),
+            None
+        );
+        // The entity's own colours replace both entries.
+        let entity = ItemColorComponents {
+            spawn_egg_colors: Some([0xFF00_0001, 0xFF00_0002]),
+            ..ItemColorComponents::default()
+        };
+        assert_eq!(
+            colors.tint_rgb("minecraft:zombie_spawn_egg", 0, &entity),
+            Some([0, 0, 1])
+        );
+        assert_eq!(
+            colors.tint_rgb("minecraft:zombie_spawn_egg", 1, &entity),
+            Some([0, 0, 2])
+        );
+    }
+
+    /// An artifact without the section leaves the documented no-fact path; a
+    /// malformed section is refused instead of half-read.
+    #[test]
+    fn the_facts_reader_is_fail_closed_and_accepts_the_registration_schema() {
+        let empty = ItemColors::from_facts_text("{\"format\":1}").expect("absent section");
+        assert!(empty.is_empty());
+        assert_eq!(empty.tint_rgb("minecraft:potion", 0, &ItemColorComponents::default()), None);
+
+        let text = "{\"item_color_providers\":[\
+            {\"items\":[\"minecraft:potion\",\"minecraft:splash_potion\"],\
+             \"kind\":\"potion\",\"gate\":0,\"default\":\"#FF385DC6\"},\
+            {\"items\":[\"minecraft:zombie_spawn_egg\"],\"kind\":\"spawn_egg\",\
+             \"default\":\"#FF7A9A2E\",\"highlight\":\"#FF5E7A26\"},\
+            {\"items\":[\"minecraft:oak_leaves\"],\"kind\":\"foliage\",\"default\":\"#FF59AE30\"}]}";
+        let colors = ItemColors::from_facts_text(text).expect("valid section");
+        assert_eq!(colors.len(), 4);
+        let components = ItemColorComponents::default();
+        assert_eq!(
+            colors.tint_rgb("minecraft:splash_potion", 0, &components),
+            Some([0x38, 0x5D, 0xC6])
+        );
+        assert_eq!(
+            colors.tint_rgb("minecraft:oak_leaves", 3, &components),
+            Some([0x59, 0xAE, 0x30]),
+            "a BlockColors-backed rule answers every tint index"
+        );
+        // `kind` is a closed vocabulary: an unknown provider is a broken row.
+        assert!(ItemColors::from_facts_text(
+            "{\"item_color_providers\":[{\"items\":[\"minecraft:x\"],\"kind\":\"nope\",\"default\":\"#FF000000\"}]}"
+        )
+        .is_none());
+        assert!(ItemColors::from_facts_text(
+            "{\"item_color_providers\":[{\"items\":[\"minecraft:x\"],\"kind\":\"potion\",\"default\":\"#zz\"}]}"
+        )
+        .is_none());
+    }
+
+    /// The isometric icon's side overlay is tinted before it is composited, so a
+    /// `grass_block` side band takes the biome colour instead of staying white.
+    #[test]
+    fn a_tinted_overlay_multiplies_before_it_composites() {
+        let base = [100u8, 100, 100, 255, 100, 100, 100, 255];
+        let overlay = [255u8, 255, 255, 128, 0, 0, 0, 0];
+        let base = SpriteRgba::new(2, 1, &base);
+        let overlay = SpriteRgba::new(2, 1, &overlay);
+        let untinted = composite_tinted_overlay_rgba(&base, &overlay, None);
+        let tinted = composite_tinted_overlay_rgba(&base, &overlay, Some([0x59, 0xAE, 0x30]));
+        assert_eq!(&untinted[0..3], &[178, 178, 178]);
+        assert!(tinted[0] < untinted[0] && tinted[2] < tinted[0]);
+        // A transparent overlay texel leaves the base alone.
+        assert_eq!(&tinted[4..7], &[100, 100, 100]);
     }
 }

@@ -11,7 +11,8 @@ use crate::gpu_texture::{
     write_rgba8_subresource,
 };
 use crate::held_item_model::{
-    HeldItemModel, HeldItemModelIndex, HeldModelBox, HeldModelKind, HeldSideElement, HeldSideFace,
+    HeldAxis, HeldElement, HeldElementRotation, HeldFaceDirection, HeldItemModel,
+    HeldItemModelIndex, HeldModelBox, HeldModelKind, HeldSideElement, HeldSideFace,
     ItemDisplayTransform, MODEL_UNITS_PER_BLOCK,
 };
 use crate::item_visuals_3d::{resolve_builtin_entity_item_mesh, third_person_hand_pose};
@@ -64,14 +65,28 @@ impl Default for HeldFaceUvs {
     }
 }
 
-/// Per-face shades in [`GeometryWriter::append_box`] order: `up`, `down`,
-/// `east`, `west`, `south`, `north`.
+/// `light.glsl`'s `minecraft_mix_light` inputs, from `Lighting.<clinit>`.
 ///
-/// The item tables are also indexed by the generated item's silhouette
-/// strips, so a strip is shaded like the box face it replaces instead of
-/// standing out as a second lighting scheme.
-const HELD_BLOCK_SHADES: [f32; 6] = [1.0, 0.50, 0.80, 0.60, 0.86, 0.70];
-const HELD_ITEM_SHADES: [f32; 6] = [0.92, 0.58, 0.72, 0.66, 1.0, 0.78];
+/// `faf.<clinit>` offsets **0-33** set `DIFFUSE_LIGHT_0 = normalize(0.2, 1,
+/// -0.7)` and `DIFFUSE_LIGHT_1 = normalize(-0.2, 1, 0.7)`; the level pass that
+/// draws the hand keeps those two (only `setupGui3DDiffuseLighting` replaces
+/// them, and that is the GUI item pass). `assets/minecraft/shaders/include/
+/// light.glsl` then computes
+/// `min(1, (max(0, dot(L0, n)) + max(0, dot(L1, n))) * MINECRAFT_LIGHT_POWER +
+/// MINECRAFT_AMBIENT_LIGHT)`, with `Normal` pose-transformed on the CPU by
+/// `VertexConsumer.putBulkData` (`fbm.a` offsets 15-50 → `PoseStack$Pose
+/// .transformNormal`).
+///
+/// That is why vanilla has no per-direction shade table for a held item: the
+/// value is a function of the pose, which is what [`FaceShade`] computes.
+/// Values below are the normalised vectors.
+const LIGHTING_DIFFUSE_0: [f32; 3] = [0.161_690_4, 0.808_452_1, -0.565_916_4];
+const LIGHTING_DIFFUSE_1: [f32; 3] = [-0.161_690_4, 0.808_452_1, 0.565_916_4];
+/// `MINECRAFT_LIGHT_POWER` from `light.glsl`.
+const MINECRAFT_LIGHT_POWER: f32 = 0.6;
+/// `MINECRAFT_AMBIENT_LIGHT` from `light.glsl`.
+const MINECRAFT_AMBIENT_LIGHT: f32 = 0.4;
+
 
 /// Skin sheet column and row where vanilla's arm unwrap starts
 /// (`CubeListBuilder.texOffs(40, 16)` for both the `player` and `player_slim`
@@ -283,9 +298,16 @@ const CHARGE_FINAL_ROT_Y: f32 = 45.0;
 /// used stack's `getUseDuration`, which is item data.
 const BOW_USE_TICKS: f32 = 20.0;
 /// `CrossbowItem.getChargeDuration` at the unenchanted charge modifier,
-/// `Mth.floor(1.25F * 20)`; Quick Charge is enchantment data the client does
-/// not resolve yet.
+/// `Mth.floor(1.25F * 20)` — `item_use.crossbow.charge_ticks` of the graphics
+/// facts. Quick Charge shortens the charge duration while `getUseDuration`
+/// stays fixed, so the enchanted curve needs the stack's
+/// `minecraft:enchantments` level on the wire, which
+/// [`FirstPersonViewmodel`] does not carry yet; without it this is the value.
 const CROSSBOW_CHARGE_TICKS: f32 = 25.0;
+/// `CrossbowItem.getUseDuration` is `getChargeDuration + 3`
+/// (`item_use.crossbow.use_duration_extra_ticks`), so a resolved duration
+/// divides down to the charge duration the animation curve needs.
+const CROSSBOW_USE_DURATION_TAIL_TICKS: f32 = 3.0;
 /// `UseAnim.SPEAR` wind-up length; the branch divides its tick count by ten.
 const SPEAR_USE_TICKS: f32 = 10.0;
 
@@ -1308,8 +1330,12 @@ impl FirstPersonViewmodelPass {
     /// It stays a separate method so [`Self::encode_hand`] holds no
     /// allocation-shaped code of its own.
     fn held_item_model(&mut self, vm: &FirstPersonViewmodel) -> Option<Arc<HeldItemModel>> {
+        let name = vm.held_item_name.as_deref()?;
+        // Vanilla `ItemRenderer.getModel` (`glh` offset 494) resolves the item's
+        // baked model through `ItemOverrides` before anything is drawn, so a
+        // drawn bow is `item/bow_pulling_1` and not `item/bow`.
         self.held_item_models
-            .model_for(vm.held_item_name.as_deref()?)
+            .model_for_with(name, |predicate| item_predicate_value(vm, predicate))
     }
 
     fn upload_pending_fallbacks(&mut self, queue: &wgpu::Queue, bare_arm: bool) {
@@ -1445,6 +1471,37 @@ pub fn classify_held_model(
     }
 }
 
+/// `ItemProperties` value the wire can answer for one override predicate.
+///
+/// Vanilla registers these in `ItemProperties` (`gps`): `pulling` is
+/// `ItemProperties.PULLING` (1 while the stack is being drawn), `pull` is
+/// `.PULL` (`getTicksUsingItem / 20`), and the rest read components the client
+/// does not mirror yet. `None` (no answer) is what keeps an unanswerable
+/// override from matching.
+fn item_predicate_value(vm: &FirstPersonViewmodel, predicate: &str) -> Option<f32> {
+    let using = finite_or(vm.use_ticks, 0.0).max(0.0);
+    match predicate {
+        "pulling" => Some(if matches!(
+            vm.using_kind,
+            FirstPersonUseKind::BowDraw | FirstPersonUseKind::CrossbowCharge
+        ) {
+            1.0
+        } else {
+            0.0
+        }),
+        "pull" => match vm.using_kind {
+            FirstPersonUseKind::BowDraw => Some((using / BOW_USE_TICKS).clamp(0.0, 1.0)),
+            FirstPersonUseKind::CrossbowCharge => {
+                Some((using / crossbow_charge_ticks(vm.use_duration_ticks)).clamp(0.0, 1.0))
+            }
+            _ => Some(0.0),
+        },
+        // `custom_model_data`, `time` (clock), `compass`, `charged` and
+        // `firework` read stack components the held-item mirror does not carry.
+        _ => None,
+    }
+}
+
 /// Cuboid the pass draws when no model data resolved for the held item.
 ///
 /// Both are vanilla's own geometry, just not this item's: `block/cube` is a
@@ -1470,6 +1527,7 @@ fn write_hand_model_geometry(
     vm: &FirstPersonViewmodel,
     model: Option<&HeldItemModel>,
     face_uvs: Option<&HeldFaceUvs>,
+    shade: &FaceShade,
 ) -> bool {
     let model_box = model
         .map(|model| model.model_box)
@@ -1484,22 +1542,34 @@ fn write_hand_model_geometry(
             [1.0; 4],
             arm_model.face_uvs(),
         ),
-        ViewmodelGeometryKind::HeldBlock => writer.append_box(
-            model_box.half_extents,
-            HELD_BLOCK_SHADES,
-            held_color(vm),
-            held_uvs,
-        ),
+        ViewmodelGeometryKind::HeldBlock => {
+            // The model's real geometry when the chain carried `elements`: one
+            // quad per element face with its own sprite slot and UV rect, which
+            // is what `ItemRenderer.renderModelLists` draws. Only a model with
+            // no resolvable elements (or no model at all) falls back to the
+            // bounding cuboid.
+            let elements = model.map(|model| model.elements.as_slice()).unwrap_or(&[]);
+            if elements.is_empty() {
+                writer.append_box(
+                    model_box.half_extents,
+                    shade.box_shades(),
+                    held_color(vm),
+                    held_uvs,
+                )
+            } else {
+                append_elements(writer, elements, held_color(vm), face_uvs, shade)
+            }
+        }
         ViewmodelGeometryKind::HeldItem => {
             match model.and_then(|model| model.side_elements.as_deref()) {
                 Some(side_elements) => {
-                    append_generated_item(writer, side_elements, held_color(vm), model_box)
+                    append_generated_item(writer, side_elements, held_color(vm), model_box, shade)
                 }
                 // No sprite was read, so the silhouette is unknown: the
                 // documented fallback is the 1/16-thick sprite cuboid.
                 None => writer.append_box(
                     model_box.half_extents,
-                    HELD_ITEM_SHADES,
+                    shade.box_shades(),
                     held_color(vm),
                     held_uvs,
                 ),
@@ -1640,8 +1710,13 @@ fn push_charge_tail(
 ///
 /// Vanilla dispatches `BOW`, `CROSSBOW` and `SPEAR` by item and `EAT`/`DRINK`/
 /// `BLOCK` by `UseAnim`; the client HUD already collapsed that into
-/// [`FirstPersonUseKind`]. `SPYGLASS`, `TOOT_HORN` and `BRUSH` need the item
-/// model to read correctly and stay with the model lane.
+/// [`FirstPersonUseKind`]. `SPYGLASS` is selected from the wire's `scoping`
+/// flag instead of a use-kind variant: vanilla's `Player.isScoping()` is
+/// `usingItem && useItem.is(Items.SPYGLASS)`, so the flag *is* the spyglass
+/// case and needs no `FirstPersonUseKind` variant (which would have to be
+/// matched exhaustively in `renderer.rs`).
+/// `TOOT_HORN` and `BRUSH` need the item model to read correctly and stay with
+/// the model lane.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HandUseAnim {
     /// `UseAnim.NONE`: the plain swing and attack chain.
@@ -1659,6 +1734,8 @@ pub enum HandUseAnim {
     Crossbow,
     /// `UseAnim.SPEAR`, the trident wind-up.
     Spear,
+    /// `UseAnim.SPYGLASS`'s raise, and the `isScoping()` pose on top of it.
+    Spyglass,
 }
 
 impl HandUseAnim {
@@ -1693,6 +1770,9 @@ impl HandUseAnim {
             Self::Bow => Some(BOW_USE_TICKS),
             Self::Crossbow => Some(CROSSBOW_CHARGE_TICKS),
             Self::Spear => Some(SPEAR_USE_TICKS),
+            // The spyglass branch counts `getUseItemRemainingTicks() % 10`, so
+            // its clock input is the stack's own duration.
+            Self::Spyglass => None,
         }
     }
 }
@@ -1800,7 +1880,7 @@ pub fn render_arm_with_item_chain(
             chain.push(HandTransformOp::RotateX(radians(CROSSBOW_TILT_X)));
             chain.push(HandTransformOp::RotateY(radians(sign * CROSSBOW_TILT_Y)));
             chain.push(HandTransformOp::RotateZ(radians(sign * CHARGE_TILT_Z)));
-            let charge = (use_ticks / CROSSBOW_CHARGE_TICKS).min(1.0);
+            let charge = (use_ticks / crossbow_charge_ticks(use_duration_ticks)).min(1.0);
             push_charge_tail(&mut chain, sign, use_ticks, charge, BOW_CHARGE_Z_POS_SCALE);
         }
         HandUseAnim::Spear => {
@@ -1816,8 +1896,52 @@ pub fn render_arm_with_item_chain(
             let charge = (use_ticks / SPEAR_USE_TICKS).min(1.0);
             push_charge_tail(&mut chain, sign, use_ticks, charge, BOW_CHARGE_Z_SCALE);
         }
+        HandUseAnim::Spyglass => {
+            push_item_arm_transform(&mut chain, sign, equip);
+            // `renderSpyglass`: `f = getUseItemRemainingTicks() % 10`,
+            // `x = -15 + 75 * cos(f * 2π)`, then `translate`, `X(-80)`, `Y(±90)`
+            // and the wobble `X(x)` around the eyepiece. The `-0.25, 0.22,
+            // 0.35` placement is vanilla's *right*-arm branch; the left arm is
+            // `0.1, 0.83, 0.35` … `-0.3, 0.22, 0.35`, which is not the mirror
+            // image, so a left-hand spyglass needs a per-arm branch (the
+            // current pass mirrors the right-arm chain; see the module report).
+            let duration = finite_or(use_duration_ticks, 0.0);
+            let remaining = (duration - use_ticks).max(0.0);
+            let wobble = remaining % 10.0;
+            let angle = -15.0 + 75.0 * (wobble * TAU).cos();
+            match arm {
+                HandArm::Right => {
+                    chain.push(HandTransformOp::Translate([-0.25, 0.22, 0.35]));
+                    chain.push(HandTransformOp::RotateX(radians(-80.0)));
+                    chain.push(HandTransformOp::RotateY(radians(90.0)));
+                    chain.push(HandTransformOp::RotateZ(radians(0.0)));
+                    chain.push(HandTransformOp::RotateX(radians(angle)));
+                }
+                HandArm::Left => {
+                    chain.push(HandTransformOp::Translate([0.1, 0.83, 0.35]));
+                    chain.push(HandTransformOp::RotateX(radians(-80.0)));
+                    chain.push(HandTransformOp::RotateY(radians(-90.0)));
+                    chain.push(HandTransformOp::RotateX(radians(angle)));
+                    chain.push(HandTransformOp::Translate([-0.3, 0.22, 0.35]));
+                }
+            }
+        }
     }
     chain
+}
+
+/// `CrossbowItem.getChargeDuration` from the wire's `getUseDuration`.
+///
+/// `getUseDuration` is `getChargeDuration + 3`, so the resolved duration is the
+/// data path and [`CROSSBOW_CHARGE_TICKS`] is only the no-fact answer. A Quick
+/// Charge stack needs the enchanted value, which the wire does not carry yet.
+fn crossbow_charge_ticks(use_duration_ticks: f32) -> f32 {
+    let duration = finite_or(use_duration_ticks, 0.0);
+    if duration > CROSSBOW_USE_DURATION_TAIL_TICKS {
+        duration - CROSSBOW_USE_DURATION_TAIL_TICKS
+    } else {
+        CROSSBOW_CHARGE_TICKS
+    }
 }
 
 /// Camera bob applied to the hand.
@@ -1890,9 +2014,14 @@ pub fn viewmodel_transform_chain_with(
             chain.push(HandTransformOp::Translate(arm_model.part_offset()));
         }
         ViewmodelGeometryKind::HeldBlock | ViewmodelGeometryKind::HeldItem => {
+            let anim = if vm.scoping {
+                HandUseAnim::Spyglass
+            } else {
+                HandUseAnim::from_using_kind(vm.using_kind)
+            };
             chain.append(&render_arm_with_item_chain(
                 HandArm::Right,
-                HandUseAnim::from_using_kind(vm.using_kind),
+                anim,
                 equip_progress,
                 swing_progress,
                 use_ticks,
@@ -2131,11 +2260,6 @@ pub fn stage_builtin_entity_held_item(
     if writer.vertex_count == 0 {
         return None;
     }
-    let transform = if left_arm {
-        transform.mirrored_x()
-    } else {
-        transform
-    };
     for vertex in &mut writer.vertices[..writer.vertex_count] {
         vertex.position = transform.transform_point(vertex.position);
         if !vertex.position.iter().all(|value| value.is_finite()) {
@@ -2187,7 +2311,16 @@ fn build_hand_geometry(
     }
     let kind = classify_held_model(vm, model);
     let left_arm = hand_draws_left_arm(vm, offhand);
-    let transform = viewmodel_transform_chain_with(vm, arm_model, left_arm, model).compose();
+    // The mirror is folded in *before* the quads are emitted: vanilla transforms
+    // each vertex normal by the final pose (`putBulkData`), so a left-hand quad
+    // takes the mirrored normal's `minecraft_mix_light` value, not the
+    // unmirrored one. Applying `mirrored_x` to the composed transform and then
+    // transforming positions is the same point mapping as before.
+    let mut transform = viewmodel_transform_chain_with(vm, arm_model, left_arm, model).compose();
+    if left_arm {
+        transform = transform.mirrored_x();
+    }
+    let shade = FaceShade::new(&transform);
     let vertex_capacity = vertices.len();
     let index_capacity = indices.len();
     let mut writer = GeometryWriter {
@@ -2196,7 +2329,7 @@ fn build_hand_geometry(
         vertex_count: 0,
         index_count: 0,
     };
-    if !write_hand_model_geometry(&mut writer, kind, arm_model, vm, model, face_uvs) {
+    if !write_hand_model_geometry(&mut writer, kind, arm_model, vm, model, face_uvs, &shade) {
         return None;
     }
     // Vanilla `ItemInHandRenderer.renderPlayerArm` re-renders the arm cuboid
@@ -2215,11 +2348,6 @@ fn build_hand_geometry(
             arm_overlay_face_uvs(arm_model),
         );
     }
-    let transform = if left_arm {
-        transform.mirrored_x()
-    } else {
-        transform
-    };
     for vertex in &mut writer.vertices[..writer.vertex_count] {
         vertex.position = transform.transform_point(vertex.position);
         if !vertex.position.iter().all(|value| value.is_finite()) {
@@ -2243,6 +2371,75 @@ fn build_hand_geometry(
         index_count: writer.index_count,
         pose,
     })
+}
+
+/// Per-face `minecraft_mix_light` value for one hand's composed pose.
+///
+/// Vanilla shades a quad from its **pose-transformed** normal
+/// (`VertexConsumer.putBulkData` → `PoseStack$Pose.transformNormal`) through
+/// `light.glsl`'s `minecraft_mix_light`, so the same model face is brighter in
+/// the GUI than in a swinging hand. [`HandTransform::basis`] is the pose's
+/// linear part, so transforming the model-space normal by it and mixing that
+/// against the level diffuse pair is the same computation the shader performs.
+#[derive(Clone, Copy, Debug)]
+struct FaceShade {
+    basis: [[f32; 3]; 3],
+}
+
+impl FaceShade {
+    /// Shading for a pose.
+    fn new(transform: &HandTransform) -> Self {
+        Self {
+            basis: transform.basis,
+        }
+    }
+
+    /// `minecraft_mix_light` for a model-space normal.
+    fn normal(&self, normal: [f32; 3]) -> f32 {
+        let n = self.transform_normal(normal);
+        let d0 = dot3(LIGHTING_DIFFUSE_0, n).max(0.0);
+        let d1 = dot3(LIGHTING_DIFFUSE_1, n).max(0.0);
+        ((d0 + d1) * MINECRAFT_LIGHT_POWER + MINECRAFT_AMBIENT_LIGHT).min(1.0)
+    }
+
+    /// Shading for a box face.
+    fn direction(&self, direction: HeldFaceDirection) -> f32 {
+        self.normal(direction.normal())
+    }
+
+    /// [`GeometryWriter::append_box`]'s six faces: `up`, `down`, `east`, `west`,
+    /// `south`, `north`.
+    fn box_shades(&self) -> [f32; 6] {
+        [
+            self.direction(HeldFaceDirection::Up),
+            self.direction(HeldFaceDirection::Down),
+            self.direction(HeldFaceDirection::East),
+            self.direction(HeldFaceDirection::West),
+            self.direction(HeldFaceDirection::South),
+            self.direction(HeldFaceDirection::North),
+        ]
+    }
+
+    /// [`Self::normal`]'s vector step: `basis * n`, normalised.
+    fn transform_normal(&self, normal: [f32; 3]) -> [f32; 3] {
+        let mut out = [0.0; 3];
+        for (value, row) in out.iter_mut().zip(self.basis) {
+            *value = row[0] * normal[0] + row[1] * normal[1] + row[2] * normal[2];
+        }
+        normalize3(out)
+    }
+}
+
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn normalize3(v: [f32; 3]) -> [f32; 3] {
+    let length = dot3(v, v).sqrt();
+    if !length.is_finite() || length <= f32::EPSILON {
+        return [0.0, 1.0, 0.0];
+    }
+    [v[0] / length, v[1] / length, v[2] / length]
 }
 
 fn held_color(vm: &FirstPersonViewmodel) -> [f32; 4] {
@@ -2350,6 +2547,7 @@ fn append_generated_item(
     side_elements: &[HeldSideElement],
     color: [f32; 4],
     model_box: HeldModelBox,
+    shade: &FaceShade,
 ) -> bool {
     let [x, y, z] = model_box.half_extents;
     let origin = model_box.center;
@@ -2358,12 +2556,12 @@ fn append_generated_item(
     let slab = [
         (
             [[x, -y, z], [-x, -y, z], [-x, y, z], [x, y, z]],
-            HELD_ITEM_SHADES[4],
+            shade.direction(HeldFaceDirection::South),
             [0.0, 0.0, 1.0, 1.0],
         ),
         (
             [[-x, -y, -z], [x, -y, -z], [x, y, -z], [-x, y, -z]],
-            HELD_ITEM_SHADES[5],
+            shade.direction(HeldFaceDirection::North),
             [1.0, 0.0, 0.0, 1.0],
         ),
     ];
@@ -2381,20 +2579,219 @@ fn append_generated_item(
             // item: keep the slab and the strips already written.
             break;
         }
-        writer.append_quad(corners, held_side_shade(element.face), color, uv);
+        writer.append_quad(corners, shade.direction(strip_direction(element.face)), color, uv);
     }
     true
 }
 
-/// Shade for one silhouette strip, from the `HeldItem` box table.
-fn held_side_shade(face: HeldSideFace) -> f32 {
-    let index = match face {
-        HeldSideFace::Up => 0,
-        HeldSideFace::Down => 1,
-        HeldSideFace::East => 2,
-        HeldSideFace::West => 3,
+/// `Direction` a generated item's silhouette strip faces (`SpanFacing
+/// .getDirection`), i.e. the model direction whose normal shades it.
+fn strip_direction(face: HeldSideFace) -> HeldFaceDirection {
+    match face {
+        HeldSideFace::Up => HeldFaceDirection::Up,
+        HeldSideFace::Down => HeldFaceDirection::Down,
+        HeldSideFace::East => HeldFaceDirection::East,
+        HeldSideFace::West => HeldFaceDirection::West,
+    }
+}
+
+/// Emit a block model's `elements` as quads.
+///
+/// One quad per element face, with the face's own UV rect (`BlockFaceUV`, in
+/// `0..16` texture pixels) and its pose-derived `minecraft_mix_light` value —
+/// what `ItemRenderer.renderModelLists` draws for a held block. `face_uvs`
+/// overrides the rect per box face when a caller resolved six rects into a
+/// bound atlas (IR-3); otherwise the model's own rect is used, which reads
+/// correctly whenever the bound surface *is* the sprite the face names.
+fn append_elements(
+    writer: &mut GeometryWriter<'_>,
+    elements: &[HeldElement],
+    color: [f32; 4],
+    face_uvs: Option<&HeldFaceUvs>,
+    shade: &FaceShade,
+) -> bool {
+    let resolved = face_uvs.filter(|uvs| !uvs.is_uniform());
+    for element in elements {
+        for face in &element.faces {
+            let corners = element_face_corners(element, face.direction);
+            let uv = match resolved {
+                Some(uvs) => uvs.0[box_face_index(face.direction)],
+                None => face.uv.map(|unit| unit / MODEL_UNITS_PER_BLOCK),
+            };
+            let normal = match element.rotation {
+                Some(rotation) => rotate_direction(face.direction.normal(), rotation),
+                None => face.direction.normal(),
+            };
+            let face_shade = if element.shade {
+                shade.normal(normal)
+            } else {
+                // `"shade": false` opts the element out of the light mix;
+                // vanilla draws it at full brightness.
+                1.0
+            };
+            if !writer.has_quad_capacity() {
+                // The hand pass has a fixed vertex budget; a model with more
+                // faces than it can hold keeps the quads already written
+                // instead of dropping the whole hand.
+                return true;
+            }
+            writer.append_quad(corners, face_shade, color, uv);
+        }
+    }
+    true
+}
+
+/// [`GeometryWriter::append_box`]'s face order: `up`, `down`, `east`, `west`,
+/// `south`, `north`.
+fn box_face_index(direction: HeldFaceDirection) -> usize {
+    match direction {
+        HeldFaceDirection::Up => 0,
+        HeldFaceDirection::Down => 1,
+        HeldFaceDirection::East => 2,
+        HeldFaceDirection::West => 3,
+        HeldFaceDirection::South => 4,
+        HeldFaceDirection::North => 5,
+    }
+}
+
+/// One element face's four corners in block space, in
+/// [`GeometryWriter::append_quad`]'s order, with the element's rotation and
+/// `rescale` applied and vanilla's `translate(-0.5, -0.5, -0.5)` folded in.
+fn element_face_corners(
+    element: &HeldElement,
+    direction: HeldFaceDirection,
+) -> [[f32; 3]; 4] {
+    let [x0, y0, z0] = element.from;
+    let [x1, y1, z1] = element.to;
+    let corners = match direction {
+        HeldFaceDirection::Up => [
+            [x0, y1, z0],
+            [x1, y1, z0],
+            [x1, y1, z1],
+            [x0, y1, z1],
+        ],
+        HeldFaceDirection::Down => [
+            [x0, y0, z1],
+            [x1, y0, z1],
+            [x1, y0, z0],
+            [x0, y0, z0],
+        ],
+        HeldFaceDirection::East => [
+            [x1, y0, z0],
+            [x1, y0, z1],
+            [x1, y1, z1],
+            [x1, y1, z0],
+        ],
+        HeldFaceDirection::West => [
+            [x0, y0, z1],
+            [x0, y0, z0],
+            [x0, y1, z0],
+            [x0, y1, z1],
+        ],
+        HeldFaceDirection::South => [
+            [x1, y0, z1],
+            [x0, y0, z1],
+            [x0, y1, z1],
+            [x1, y1, z1],
+        ],
+        HeldFaceDirection::North => [
+            [x0, y0, z0],
+            [x1, y0, z0],
+            [x1, y1, z0],
+            [x0, y1, z0],
+        ],
     };
-    HELD_ITEM_SHADES[index]
+    corners.map(|corner| {
+        let corner = match element.rotation {
+            Some(rotation) => rotate_point(corner, rotation),
+            None => corner,
+        };
+        corner.map(|unit| unit / MODEL_UNITS_PER_BLOCK - 0.5)
+    })
+}
+
+/// `BlockElementRotation` applied to one model-space point.
+///
+/// Vanilla rotates the element about `origin` on `axis` by `angle`, and scales
+/// the two axes perpendicular to `axis` by `1 / cos(angle)` when `rescale` is
+/// set. Both are plain formulas, and the origin/point share the same frame, so
+/// the `-0.5` translate can be applied afterwards.
+fn rotate_point(point: [f32; 3], rotation: HeldElementRotation) -> [f32; 3] {
+    let (sin, cos) = rotation.angle_degrees.to_radians().sin_cos();
+    let rescaled = if rotation.rescale && cos.abs() > f32::EPSILON {
+        scale_perpendicular(point, rotation.origin, rotation.axis, 1.0 / cos.abs())
+    } else {
+        point
+    };
+    let offset = [
+        rescaled[0] - rotation.origin[0],
+        rescaled[1] - rotation.origin[1],
+        rescaled[2] - rotation.origin[2],
+    ];
+    let rotated = match rotation.axis {
+        HeldAxis::X => [
+            offset[0],
+            offset[1] * cos - offset[2] * sin,
+            offset[1] * sin + offset[2] * cos,
+        ],
+        HeldAxis::Y => [
+            offset[0] * cos + offset[2] * sin,
+            offset[1],
+            -offset[0] * sin + offset[2] * cos,
+        ],
+        HeldAxis::Z => [
+            offset[0] * cos - offset[1] * sin,
+            offset[0] * sin + offset[1] * cos,
+            offset[2],
+        ],
+    };
+    [
+        rotated[0] + rotation.origin[0],
+        rotated[1] + rotation.origin[1],
+        rotated[2] + rotation.origin[2],
+    ]
+}
+
+fn scale_perpendicular(
+    point: [f32; 3],
+    origin: [f32; 3],
+    axis: HeldAxis,
+    factor: f32,
+) -> [f32; 3] {
+    let mut out = point;
+    for index in 0..3 {
+        let is_axis = matches!(
+            (axis, index),
+            (HeldAxis::X, 0) | (HeldAxis::Y, 1) | (HeldAxis::Z, 2)
+        );
+        if !is_axis {
+            out[index] = origin[index] + (point[index] - origin[index]) * factor;
+        }
+    }
+    out
+}
+
+/// Rotate a normal by an element's rotation (translation-free).
+fn rotate_direction(normal: [f32; 3], rotation: HeldElementRotation) -> [f32; 3] {
+    let (sin, cos) = rotation.angle_degrees.to_radians().sin_cos();
+    let rotated = match rotation.axis {
+        HeldAxis::X => [
+            normal[0],
+            normal[1] * cos - normal[2] * sin,
+            normal[1] * sin + normal[2] * cos,
+        ],
+        HeldAxis::Y => [
+            normal[0] * cos + normal[2] * sin,
+            normal[1],
+            -normal[0] * sin + normal[2] * cos,
+        ],
+        HeldAxis::Z => [
+            normal[0] * cos - normal[1] * sin,
+            normal[0] * sin + normal[1] * cos,
+            normal[2],
+        ],
+    };
+    normalize3(rotated)
 }
 
 /// Corners and UV rect for one silhouette strip, in the order
@@ -2606,6 +3003,7 @@ fn unit_interval(value: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::held_item_model::HeldElementFace;
     use crate::renderer::{probe_adapters, request_gpu_device, GpuDevice};
     use megu_client_mesh::glint::{DEFAULT_GLINT_SPEED, DEFAULT_GLINT_STRENGTH};
     use megu_client_mesh::RenderBackendPreference;
@@ -3355,6 +3753,8 @@ mod tests {
         HeldItemModel {
             kind: HeldModelKind::Flat,
             model_box: HeldItemModel::FLAT_BOX,
+            elements: Vec::new(),
+            overrides: Vec::new(),
             side_elements,
             firstperson_right: None,
             firstperson_left: None,
@@ -3365,11 +3765,35 @@ mod tests {
         }
     }
 
+    /// `block/cube`'s single element: a full `0..16` box with one face per
+    /// direction, each sampling its own slot.
+    fn cube_element() -> HeldElement {
+        HeldElement {
+            from: [0.0; 3],
+            to: [16.0; 3],
+            rotation: None,
+            shade: true,
+            faces: HeldFaceDirection::ALL
+                .into_iter()
+                .map(|direction| HeldElementFace {
+                    direction,
+                    texture: format!("minecraft:block/test_{}", direction.as_str()),
+                    uv: [0.0, 0.0, 16.0, 16.0],
+                    tint_index: None,
+                    cullface: Some(direction),
+                    uv_rotation: 0,
+                })
+                .collect(),
+        }
+    }
+
     /// A block-shaped model, which never carries strips.
     fn solid_model() -> HeldItemModel {
         HeldItemModel {
             kind: HeldModelKind::Solid,
             model_box: HeldItemModel::SOLID_BOX,
+            elements: vec![cube_element()],
+            overrides: Vec::new(),
             side_elements: None,
             firstperson_right: None,
             firstperson_left: None,
@@ -3653,14 +4077,46 @@ mod tests {
     }
 
     #[test]
-    fn a_strip_is_shaded_like_the_box_face_it_replaces() {
-        assert_eq!(held_side_shade(HeldSideFace::Up), HELD_ITEM_SHADES[0]);
-        assert_eq!(held_side_shade(HeldSideFace::Down), HELD_ITEM_SHADES[1]);
-        assert_eq!(held_side_shade(HeldSideFace::East), HELD_ITEM_SHADES[2]);
-        assert_eq!(held_side_shade(HeldSideFace::West), HELD_ITEM_SHADES[3]);
-        // The slab keeps the `south`/`north` entries of the same table.
-        assert_eq!(HELD_ITEM_SHADES[4], 1.0);
-        assert_eq!(HELD_ITEM_SHADES[5], 0.78);
+    fn a_strip_is_shaded_by_the_pose_transformed_normal_it_faces() {
+        // `SpanFacing.getDirection`: a `LEFT` strip is the EAST face, a `RIGHT`
+        // strip the WEST one, and the shading is `minecraft_mix_light` of that
+        // direction's normal through the composed pose — not a table entry.
+        assert_eq!(strip_direction(HeldSideFace::Up), HeldFaceDirection::Up);
+        assert_eq!(strip_direction(HeldSideFace::Down), HeldFaceDirection::Down);
+        assert_eq!(strip_direction(HeldSideFace::East), HeldFaceDirection::East);
+        assert_eq!(strip_direction(HeldSideFace::West), HeldFaceDirection::West);
+        let identity = FaceShade::new(&HandTransform::IDENTITY);
+        for direction in HeldFaceDirection::ALL {
+            let value = identity.direction(direction);
+            assert!(
+                (0.4..=1.0).contains(&value),
+                "mix_light must stay inside [0.4, 1.0], got {value} for {direction:?}"
+            );
+        }
+        // `light.glsl`'s ambient floor is 0.4 and the up normal's mix is the
+        // saturated top value.
+        assert!((identity.direction(HeldFaceDirection::Up) - 1.0).abs() < 1e-6);
+        assert!(
+            identity.direction(HeldFaceDirection::Down) >= MINECRAFT_AMBIENT_LIGHT - 1e-6
+        );
+    }
+
+    /// The pose changes the shade, which is exactly what a per-direction table
+    /// could not express: the same `up` normal under a 90° pitch is the old
+    /// `south` face.
+    #[test]
+    fn the_same_normal_shades_differently_under_a_rotated_pose() {
+        let mut chain = HandTransformChain::new();
+        chain.push(HandTransformOp::RotateX(std::f32::consts::FRAC_PI_2));
+        let rotated = FaceShade::new(&chain.compose());
+        let identity = FaceShade::new(&HandTransform::IDENTITY);
+        assert!(
+            (rotated.direction(HeldFaceDirection::Up)
+                - identity.direction(HeldFaceDirection::South))
+            .abs()
+                < 1e-5,
+            "a +90° X rotation must turn the up normal into south's shading"
+        );
     }
 
     #[test]
@@ -3702,11 +4158,13 @@ mod tests {
             max: [16.0, 16.0, 8.5],
             uv: [0.0, 0.0, 1.0, 0.0625],
         }];
+        let shade = FaceShade::new(&HandTransform::IDENTITY);
         assert!(append_generated_item(
             &mut writer,
             &strips,
             [1.0; 4],
-            HeldItemModel::FLAT_BOX
+            HeldItemModel::FLAT_BOX,
+            &shade
         ));
         assert_eq!(writer.vertex_count, 8);
         assert_eq!(writer.index_count, 12);
@@ -4002,5 +4460,130 @@ mod tests {
         .expect("the quads that fit are staged");
         assert_eq!(info.vertex_count, 8);
         assert_eq!(info.index_count, 12);
+    }
+
+    /// P0-6: a held block emits its model's element quads, so the up face and
+    /// the north face carry their own UV rects instead of one sprite stretched
+    /// over the bounding box's six faces.
+    #[test]
+    fn held_block_elements_emit_their_own_per_face_uvs() {
+        let face = |direction: HeldFaceDirection, uv: [f32; 4]| HeldElementFace {
+            direction,
+            texture: format!("minecraft:block/test_{}", direction.as_str()),
+            uv,
+            tint_index: None,
+            cullface: None,
+            uv_rotation: 0,
+        };
+        let mut model = solid_model();
+        model.elements = vec![HeldElement {
+            from: [0.0; 3],
+            to: [16.0; 3],
+            rotation: None,
+            shade: true,
+            faces: vec![
+                face(HeldFaceDirection::Up, [0.0, 0.0, 16.0, 16.0]),
+                face(HeldFaceDirection::North, [0.0, 0.0, 16.0, 8.0]),
+                face(HeldFaceDirection::East, [8.0, 8.0, 16.0, 16.0]),
+            ],
+        }];
+        let (info, vertices, _) = write_model_geometry(&held_item_vm(), &model);
+        assert_eq!(info.kind, ViewmodelGeometryKind::HeldBlock);
+        assert_eq!(info.vertex_count, 12, "three element faces, one quad each");
+        // `append_quad` writes `[u0,v1], [u1,v1], [u1,v0], [u0,v0]`.
+        assert_eq!(quad_corner_uvs(&vertices, 0)[0], [0.0, 1.0]);
+        assert_eq!(quad_corner_uvs(&vertices, 1)[0], [0.0, 0.5]);
+        assert_eq!(quad_corner_uvs(&vertices, 2)[0], [0.5, 1.0]);
+        assert_ne!(
+            quad_corner_uvs(&vertices, 0),
+            quad_corner_uvs(&vertices, 1),
+            "the up and north faces of `block/grass_block` are different rects"
+        );
+    }
+
+    /// The element's `0..16` model coordinates become vanilla's centred block
+    /// space, so a `block/cube` element spans `-0.5..0.5` exactly.
+    #[test]
+    fn element_corners_are_centred_like_vanillas_translate() {
+        let element = cube_element();
+        let up = element_face_corners(&element, HeldFaceDirection::Up);
+        for corner in up {
+            assert_eq!(corner[1], 0.5, "the up face sits at +0.5");
+            assert!(corner[0] == -0.5 || corner[0] == 0.5);
+            assert!(corner[2] == -0.5 || corner[2] == 0.5);
+        }
+        // A half-height element keeps its own extent instead of the box's.
+        let mut slab = element;
+        slab.to = [16.0, 8.0, 16.0];
+        let up = element_face_corners(&slab, HeldFaceDirection::Up);
+        for corner in up {
+            assert_eq!(corner[1], 0.0, "a slab's top is the block's centre");
+        }
+    }
+
+    /// P1-24: the crossbow branch divides the use clock by the stack's resolved
+    /// `getUseDuration` minus its tail, not by a renderer constant.
+    #[test]
+    fn the_crossbow_charge_duration_comes_from_the_resolved_use_duration() {
+        // `minecraft:crossbow` is 28 ticks, i.e. 25 + 3.
+        assert_eq!(crossbow_charge_ticks(28.0), CROSSBOW_CHARGE_TICKS);
+        // No resolved duration keeps the artifact's unenchanted answer.
+        assert_eq!(crossbow_charge_ticks(0.0), CROSSBOW_CHARGE_TICKS);
+        // A modded crossbow with a longer pull animates over its own duration.
+        assert_eq!(crossbow_charge_ticks(38.0), 35.0);
+        assert_ne!(crossbow_charge_ticks(38.0), CROSSBOW_CHARGE_TICKS);
+    }
+
+    /// P1-25: `isScoping()` selects the spyglass raise, which no
+    /// `FirstPersonUseKind` can express — vanilla's `SPYGLASS` case is a
+    /// pose-only branch gated on `player.isScoping()`.
+    #[test]
+    fn scoping_raises_the_hand_into_the_spyglass_pose() {
+        let mut vm = held_item_vm();
+        vm.held_item_name = Some("minecraft:spyglass".to_owned());
+        vm.use_duration_ticks = 1200.0;
+        vm.use_ticks = 20.0;
+        let resting = viewmodel_transform_chain(&vm, ArmModel::Wide).compose();
+        vm.scoping = true;
+        let chain = viewmodel_transform_chain(&vm, ArmModel::Wide);
+        let scoped = chain.compose();
+        assert_ne!(
+            resting.offset, scoped.offset,
+            "the scoped hand must not stay in the plain swing pose"
+        );
+        assert!(
+            chain.ops().iter().any(|op| matches!(
+                op,
+                HandTransformOp::RotateX(angle) if (angle.to_degrees() + 80.0).abs() < 1e-3
+            )),
+            "vanilla's spyglass raise applies `X(-80)`"
+        );
+        assert!(
+            chain.ops().iter().any(|op| matches!(
+                op,
+                HandTransformOp::RotateY(angle) if (angle.to_degrees() - 90.0).abs() < 1e-3
+            )),
+            "vanilla's spyglass raise applies `Y(90)` for the right arm"
+        );
+    }
+
+    /// P1-27: the override predicates the wire can answer come from the use
+    /// kind and clock; the component-driven ones answer `None` instead of
+    /// guessing.
+    #[test]
+    fn override_predicates_come_from_the_use_kind_and_clock() {
+        let mut vm = held_item_vm();
+        vm.held_item_name = Some("minecraft:bow".to_owned());
+        assert_eq!(item_predicate_value(&vm, "pulling"), Some(0.0));
+        vm.using_kind = FirstPersonUseKind::BowDraw;
+        vm.use_ticks = 10.0;
+        assert_eq!(item_predicate_value(&vm, "pulling"), Some(1.0));
+        assert_eq!(item_predicate_value(&vm, "pull"), Some(0.5));
+        assert_eq!(item_predicate_value(&vm, "charged"), None);
+        assert_eq!(item_predicate_value(&vm, "custom_model_data"), None);
+        vm.using_kind = FirstPersonUseKind::CrossbowCharge;
+        vm.use_duration_ticks = 28.0;
+        vm.use_ticks = 12.5;
+        assert_eq!(item_predicate_value(&vm, "pull"), Some(0.5));
     }
 }

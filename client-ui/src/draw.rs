@@ -1723,6 +1723,106 @@ fn tile_uv(tile: u32) -> [f32; 4] {
 pub const ITEM_ICON_CELL: u32 = 16;
 /// Hard cap on distinct item ids the atlas can hold — `64×64` cells.
 pub const ITEM_ICON_MAX: usize = 4096;
+/// RGBA8 bytes of one [`ITEM_ICON_CELL`] square.
+pub const ITEM_ICON_CELL_BYTES: usize = (ITEM_ICON_CELL * ITEM_ICON_CELL * 4) as usize;
+
+/// One layer of a GUI item icon, in the units the icon builder reads.
+///
+/// Vanilla's item model chain is a list of textured layers (`layer0`..`layer4`
+/// for a generated item, the block face slots for a block model), each drawn
+/// as a quad with its `ItemColors` tint. This is the borrowed form of one such
+/// layer: the decoded sprite plus the tint the item's colour provider answered
+/// for its `tintindex`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ItemIconLayer<'a> {
+    /// Sprite texel width.
+    pub width: u32,
+    /// Sprite texel height; an animated vertical strip keeps its first square
+    /// frame.
+    pub height: u32,
+    /// `width * height * 4` RGBA8 texels.
+    pub rgba: &'a [u8],
+    /// `ItemColors` tint, `[r, g, b]`; `None` draws the sprite untinted.
+    pub tint: Option<[u8; 3]>,
+}
+
+impl<'a> ItemIconLayer<'a> {
+    /// An untinted layer.
+    pub const fn new(width: u32, height: u32, rgba: &'a [u8]) -> Self {
+        Self {
+            width,
+            height,
+            rgba,
+            tint: None,
+        }
+    }
+
+    /// The same layer with an `ItemColors` tint.
+    pub const fn tinted(mut self, tint: Option<[u8; 3]>) -> Self {
+        self.tint = tint;
+        self
+    }
+
+    /// `true` when the dimensions are non-zero and match the byte slice.
+    pub fn is_valid(&self) -> bool {
+        self.width != 0
+            && self.height != 0
+            && self.rgba.len() == self.width as usize * self.height as usize * 4
+    }
+}
+
+/// Normalise one sprite into a [`ITEM_ICON_CELL`] square and multiply its
+/// `ItemColors` tint in, or `None` when the layer is malformed.
+///
+/// Animated vertical strips (`h` a multiple of `w` taller than one frame)
+/// contribute only their first `w×w` frame; any other aspect ratio samples the
+/// whole image, which is what the pre-layer builder did too.
+fn icon_cell_from_sprite(layer: ItemIconLayer<'_>) -> Option<[u8; ITEM_ICON_CELL_BYTES]> {
+    if !layer.is_valid() {
+        return None;
+    }
+    let (w, h, rgba) = (layer.width, layer.height, layer.rgba);
+    let cell = ITEM_ICON_CELL as usize;
+    let frame_h = if h > w && h.is_multiple_of(w) { w } else { h };
+    let tint = layer.tint.unwrap_or([255; 3]);
+    let mut out = [0u8; ITEM_ICON_CELL_BYTES];
+    for cy in 0..cell {
+        let sy = (cy as u32 * frame_h / ITEM_ICON_CELL) as usize;
+        for cx in 0..cell {
+            let sx = (cx as u32 * w / ITEM_ICON_CELL) as usize;
+            let s = (sy * w as usize + sx) * 4;
+            let d = (cy * cell + cx) * 4;
+            for channel in 0..3 {
+                out[d + channel] = (u32::from(rgba[s + channel]) * u32::from(tint[channel]) / 255)
+                    .min(255) as u8;
+            }
+            out[d + 3] = rgba[s + 3];
+        }
+    }
+    Some(out)
+}
+
+/// Src-over blend one normalised icon cell onto the accumulated icon,
+/// `dst = src + dst * (1 - src.a)` per channel.
+fn blend_icon_cell(dst: &mut [u8; ITEM_ICON_CELL_BYTES], src: &[u8; ITEM_ICON_CELL_BYTES]) {
+    for (dst_px, src_px) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+        let alpha = u32::from(src_px[3]);
+        if alpha == 0 {
+            continue;
+        }
+        if alpha == 255 {
+            dst_px.copy_from_slice(src_px);
+            continue;
+        }
+        let keep = 255 - alpha;
+        for channel in 0..3 {
+            dst_px[channel] = (u32::from(src_px[channel]) * alpha / 255
+                + u32::from(dst_px[channel]) * keep / 255)
+                .min(255) as u8;
+        }
+        dst_px[3] = (alpha + u32::from(dst_px[3]) * keep / 255).min(255) as u8;
+    }
+}
 
 /// Packed RGBA8 item-icon atlas plus the `item_id → uv` lookup the
 /// tessellator resolves [`UiCommand::ItemIcon`] against. Built once by
@@ -1770,7 +1870,7 @@ impl ItemIconAtlas {
 /// icon — same contract as recipe dedup).
 #[derive(Default)]
 pub struct ItemIconAtlasBuilder {
-    sprites: Vec<(String, [u8; (ITEM_ICON_CELL * ITEM_ICON_CELL * 4) as usize])>,
+    sprites: Vec<(String, [u8; ITEM_ICON_CELL_BYTES])>,
     seen: std::collections::HashSet<String>,
 }
 
@@ -1784,29 +1884,41 @@ impl ItemIconAtlasBuilder {
     /// frame; any other aspect ratio samples the whole image. Returns
     /// `false` for malformed payloads, duplicates, or a full atlas.
     pub fn add(&mut self, id: &str, w: u32, h: u32, rgba: &[u8]) -> bool {
-        if id.is_empty()
-            || w == 0
-            || h == 0
-            || rgba.len() != w as usize * h as usize * 4
-            || self.sprites.len() >= ITEM_ICON_MAX
-            || !self.seen.insert(id.to_owned())
-        {
+        self.add_layered(id, &[ItemIconLayer::new(w, h, rgba)])
+    }
+
+    /// Add `id` composed from `layers`, in the order vanilla's
+    /// `ItemRenderer.renderModelLists` draws them: layer 0 first, each later
+    /// layer alpha-blended over the accumulated cell.
+    ///
+    /// Vanilla renders every quad of the item model with the `ItemColors`
+    /// tint of its `tintindex`, so a potion is its coloured liquid layer under
+    /// its glass, a leather cap is the dye colour under its trim layer, and a
+    /// spawn egg is two tinted sprites. `ItemIconLayer::tint` carries that
+    /// per-layer colour; the composite here is the same multiply-then-src-over
+    /// the GUI rasteriser would produce for those quads.
+    ///
+    /// Layers with malformed dimensions are skipped; `false` is returned when
+    /// the id is empty, already packed, the atlas is full, or no layer was
+    /// usable.
+    pub fn add_layered(&mut self, id: &str, layers: &[ItemIconLayer<'_>]) -> bool {
+        if id.is_empty() || self.sprites.len() >= ITEM_ICON_MAX || !self.seen.insert(id.to_owned()) {
             return false;
         }
-        let cell = ITEM_ICON_CELL as usize;
-        // Animated vertical strips: the first square frame is the icon.
-        let frame_h = if h > w && h.is_multiple_of(w) { w } else { h };
-        let mut out = [0u8; (ITEM_ICON_CELL * ITEM_ICON_CELL * 4) as usize];
-        for cy in 0..cell {
-            let sy = (cy as u32 * frame_h / ITEM_ICON_CELL) as usize;
-            for cx in 0..cell {
-                let sx = (cx as u32 * w / ITEM_ICON_CELL) as usize;
-                let s = (sy * w as usize + sx) * 4;
-                let d = (cy * cell + cx) * 4;
-                out[d..d + 4].copy_from_slice(&rgba[s..s + 4]);
-            }
+        let mut cell = [0u8; ITEM_ICON_CELL_BYTES];
+        let mut composited = false;
+        for layer in layers {
+            let Some(sprite) = icon_cell_from_sprite(*layer) else {
+                continue;
+            };
+            blend_icon_cell(&mut cell, &sprite);
+            composited = true;
         }
-        self.sprites.push((id.to_owned(), out));
+        if !composited {
+            self.seen.remove(id);
+            return false;
+        }
+        self.sprites.push((id.to_owned(), cell));
         true
     }
 

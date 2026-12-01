@@ -48,6 +48,10 @@ use megu_ui::recipe_browser::{
 };
 use megu_ui::state::UiLang;
 
+use crate::item_visuals_3d::{
+    composite_tinted_overlay_rgba, render_isometric_block_icon_rgba, ItemColorComponents,
+    ItemColors, SpriteRgba,
+};
 use crate::live_session::SessionPaths;
 use crate::vanilla_bootstrap::VanillaAssetResolver;
 
@@ -428,30 +432,706 @@ pub fn ingest_lang_into_ui(paths: &SessionPaths, browser: &mut RecipeBrowserStat
 }
 
 // ---------------------------------------------------------------------------
-// UI item-icon atlas — pack decoded `assets/*/textures/{item,block}` sprites
+// UI item-icon atlas — pack sprites resolved through the item model chain
 // ---------------------------------------------------------------------------
+//
+// Vanilla never keys an item icon by name: `GuiGraphics.renderItem` (`fhz`
+// offsets 25-143) asks `ItemRenderer.render` (`glh` 99-124) for the item's
+// *baked model* and draws its quads, each with its own sprite, `tintindex` and
+// `ItemColors` answer. The model itself is
+// `assets/<ns>/models/item/<id>.json` walked through its `parent` chain
+// (`ItemModelGenerator` for a generated item, the block's `elements` for a block
+// item), which is exactly what [`resolve_icon_chain`] reproduces from the pack
+// layers the asset pipeline already decoded.
+//
+// That is the whole difference between this and the flat lookup it replaces:
+// `zombie_spawn_egg` resolves through `item/template_spawn_egg`
+// (`item/spawn_egg` + `item/spawn_egg_overlay`), `tipped_arrow` through
+// `item/tipped_arrow_head` + `item/tipped_arrow_base`, `oak_stairs` through
+// `block/oak_stairs`, and a modded item through whatever its own JSON says.
+// Only an id whose chain and whose same-named sprite are both absent keeps the
+// GUI swatch, and [`ItemIconResolutionReport`] counts it.
+
+/// `parent` links followed before the chain is treated as a cycle.
+const MAX_ICON_PARENT_DEPTH: usize = 32;
+/// `#slot` texture references followed before the slot is treated as a cycle.
+const MAX_ICON_TEXTURE_REF_DEPTH: usize = 8;
+/// `ItemModelGenerator.LAYERS` — `layer0`..`layer4`.
+const MAX_ICON_LAYERS: usize = 5;
+/// Elements read from one model before the icon resolver stops.
+const MAX_ICON_ELEMENTS: usize = 64;
+/// One model unit, in the `0..16` element coordinate space.
+const ICON_MODEL_UNITS: f32 = 16.0;
+
+const ICON_JSON_LIMITS: JsonLimits = JsonLimits {
+    max_depth: 32,
+    max_nodes: 20_000,
+    max_bytes: MAX_JSON_BYTES,
+};
+
+/// Block texture slots, in the order the GUI isometric icon samples them.
+///
+/// The cube's `+y` face is `up`/`top`, its `+x` (vanilla EAST, icon left) face
+/// is `east`/`side`, and its `-z` (vanilla NORTH, icon right) face is
+/// `north`/`front` — `block/cube`'s own slot names, with the
+/// `cube_all`/`cube_bottom_top`/`orientable` aliases behind them.
+const ICON_TOP_SLOTS: [&str; 5] = ["up", "top", "all", "particle", "side"];
+const ICON_LEFT_SLOTS: [&str; 6] = ["east", "side", "all", "particle", "up", "top"];
+const ICON_RIGHT_SLOTS: [&str; 7] = ["north", "front", "side", "all", "particle", "east", "up"];
+/// The one-sprite fallback for a block model that is not a full cube
+/// (stairs, slabs, torches, fences): the face vanilla's own item preview shows
+/// most of, `particle` first because that is the slot `BlockModel`'s
+/// deserializer resolves an omitted face to.
+const ICON_BLOCK_FACE_SLOTS: [&str; 8] = [
+    "particle", "all", "side", "front", "top", "up", "north", "east",
+];
+
+/// How the icon resolver answered the pack's item ids.
+///
+/// A boot that resolves every id reports `unresolved == 0`; the counts are the
+/// observable form of the fallback AGENTS.md requires, so a lane never has to
+/// guess whether an item fell back to the swatch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ItemIconResolutionReport {
+    /// `models/**` documents the pack stack supplied.
+    pub models: usize,
+    /// Item ids packed into the atlas.
+    pub icons: usize,
+    /// Icons drawn from the model's `layer0..layer4` sprites.
+    pub generated: usize,
+    /// Icons drawn as the full-cube isometric render (the vanilla GUI image).
+    pub isometric: usize,
+    /// Block items whose model is not a cube; the icon is their face sprite.
+    pub flat_blocks: usize,
+    /// Icons that fell back to a same-named sprite with no model behind them.
+    pub sprite_fallbacks: usize,
+    /// Ids with no model and no sprite: the GUI swatch.
+    pub unresolved: usize,
+    /// Sprite slots a model named but the pack stack did not carry.
+    pub missing_sprites: usize,
+    /// Items whose chain reaches `builtin/entity` (shield, trident, chest, …):
+    /// vanilla draws them with a `BlockEntityWithoutLevelRenderer`, so no
+    /// sprite icon exists to build.
+    pub builtin_entity: usize,
+    /// Layers whose `ItemColors` tint was applied.
+    pub tinted_layers: usize,
+}
+
+impl ItemIconResolutionReport {
+    /// `true` when every candidate id produced an icon with no missing sprite.
+    pub fn is_complete(&self) -> bool {
+        self.unresolved == 0 && self.missing_sprites == 0
+    }
+}
+
+/// One `elements` entry of a block model, in the fields the icon needs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct IconElement {
+    from: [f32; 3],
+    to: [f32; 3],
+    /// `tintindex` of the `up` face, if it carries one.
+    up_tint: Option<u32>,
+    /// `tintindex` of a side face (`north`, else `east`).
+    side_tint: Option<u32>,
+}
+
+/// The folded `parent` chain of one item model.
+#[derive(Clone, Debug, Default)]
+struct IconModelChain {
+    /// Merged `textures` map: the child wins per slot.
+    textures: BTreeMap<String, String>,
+    /// First `elements` array in the chain (a child's replaces the parent's
+    /// wholesale, exactly as `BlockModel` inherits geometry).
+    elements: Option<Vec<IconElement>>,
+    /// The chain reaches `minecraft:builtin/entity`.
+    block_entity: bool,
+}
 
 /// Build the UI item-icon atlas from the *already decoded* pack layers the
 /// block atlas pipeline assembled (zero extra JAR reads). Highest-priority
-/// layer wins per id, matching resource-pack semantics; `item/` sprites
-/// outrank `block/` for the same id; `ns:item/foo` → icon id `ns:foo`.
+/// layer wins per id, matching resource-pack semantics.
+///
+/// Tints are the no-fact path here: the caller that holds the graphics facts
+/// should use [`build_item_icon_atlas_with_colors`] instead, because
+/// `assets/vanilla_graphics_facts_1211.json` is read by exactly one production
+/// module (`megu_client::visual_facts`), not by this crate.
 pub fn build_item_icon_atlas(
     layers: &[megu_client_mesh::asset_pipeline::ResourcePackLayer],
 ) -> megu_ui::draw::ItemIconAtlas {
-    let mut builder = megu_ui::draw::ItemIconAtlasBuilder::new();
+    build_item_icon_atlas_with_colors(layers, &ItemColors::default()).0
+}
+
+/// [`build_item_icon_atlas`] with the jar's `ItemColors` registrations applied
+/// per layer, plus the resolution report.
+///
+/// Layers are ordered lowest priority first (the same order
+/// [`discover_asset_layers`](crate::live_session::discover_asset_layers)
+/// returns), so the reversed walk lets a resource pack's model, sprite or
+/// height override the vanilla one exactly as the game does.
+pub fn build_item_icon_atlas_with_colors(
+    layers: &[megu_client_mesh::asset_pipeline::ResourcePackLayer],
+    colors: &ItemColors,
+) -> (megu_ui::draw::ItemIconAtlas, ItemIconResolutionReport) {
+    let mut model_texts: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut sprites: BTreeMap<&str, &(u32, u32, Vec<u8>)> = BTreeMap::new();
     for layer in layers.iter().rev() {
-        for (key, (w, h, rgba)) in &layer.sprites {
-            let Some((ns, stem)) = key.split_once(':') else {
-                continue;
-            };
-            for prefix in ["item/", "block/"] {
-                if let Some(path) = stem.strip_prefix(prefix) {
-                    builder.add(&format!("{ns}:{path}"), *w, *h, rgba);
-                }
+        for (key, text) in &layer.models {
+            model_texts.entry(key.as_str()).or_insert(text.as_str());
+        }
+        for (key, sprite) in &layer.sprites {
+            sprites.entry(key.as_str()).or_insert(sprite);
+        }
+    }
+    let mut report = ItemIconResolutionReport {
+        models: model_texts.len(),
+        ..ItemIconResolutionReport::default()
+    };
+    let mut ids: BTreeSet<String> = BTreeSet::new();
+    for model_id in model_texts.keys() {
+        if let Some((namespace, path)) = model_id.split_once(':') {
+            if let Some(name) = path.strip_prefix("item/") {
+                ids.insert(format!("{namespace}:{name}"));
             }
         }
     }
-    builder.finish()
+    // A sprite with no model still names an item id: keep the pre-chain
+    // behaviour for packs that ship textures only.
+    for sprite_id in sprites.keys() {
+        let Some((namespace, path)) = sprite_id.split_once(':') else {
+            continue;
+        };
+        for prefix in ["item/", "block/"] {
+            if let Some(name) = path.strip_prefix(prefix) {
+                ids.insert(format!("{namespace}:{name}"));
+            }
+        }
+    }
+    let components = ItemColorComponents::default();
+    let mut builder = megu_ui::draw::ItemIconAtlasBuilder::new();
+    for id in &ids {
+        let (namespace, name) = id
+            .split_once(':')
+            .filter(|(namespace, name)| !namespace.is_empty() && !name.is_empty())
+            .unwrap_or(("minecraft", id.as_str()));
+        let chain = resolve_icon_chain(
+            &crate::held_item_model::item_model_id(id),
+            &model_texts,
+        );
+        if chain.block_entity {
+            report.builtin_entity += 1;
+        }
+        // `Some` once the id has a model-backed icon; the sprite fallback only
+        // runs when the chain produced nothing.
+        let iso_cell: Option<Vec<u8>>;
+        let mut layers: Vec<megu_ui::draw::ItemIconLayer<'_>> = Vec::new();
+        let mut source = IconSource::None;
+        match chain.elements.as_deref() {
+            Some(elements) if icon_is_full_cube(elements) => {
+                iso_cell = isometric_icon(id, &chain, elements, &sprites, colors, &components);
+                if let Some(cell) = iso_cell.as_deref() {
+                    layers.push(megu_ui::draw::ItemIconLayer::new(
+                        megu_ui::draw::ITEM_ICON_CELL,
+                        megu_ui::draw::ITEM_ICON_CELL,
+                        cell,
+                    ));
+                    source = IconSource::Isometric;
+                } else {
+                    report.missing_sprites += 1;
+                }
+            }
+            _ => iso_cell = None,
+        }
+        if source == IconSource::None && chain.elements.is_none() {
+            for index in 0..MAX_ICON_LAYERS {
+                let slot = format!("layer{index}");
+                let Some(sprite_id) = icon_slot_sprite(&chain.textures, &slot) else {
+                    break;
+                };
+                let Some((width, height, rgba)) = icon_sprite(&sprites, &sprite_id) else {
+                    report.missing_sprites += 1;
+                    break;
+                };
+                let tint = colors.tint_rgb(id, index as u32, &components);
+                report.tinted_layers += usize::from(tint.is_some());
+                layers.push(
+                    megu_ui::draw::ItemIconLayer::new(*width, *height, rgba).tinted(tint),
+                );
+                source = IconSource::Generated;
+            }
+        }
+        if source == IconSource::None && chain.elements.is_some() {
+            // A block model that is not a full cube (stairs, slab, torch,
+            // fence): one representative face sprite, which is the flat item
+            // icon the jar itself previews for those shapes.
+            if let Some(sprite_id) = icon_first_sprite(&chain.textures, &ICON_BLOCK_FACE_SLOTS) {
+                match icon_sprite(&sprites, &sprite_id) {
+                    Some((width, height, rgba)) => {
+                        let tint = colors.tint_rgb(id, 0, &components);
+                        report.tinted_layers += usize::from(tint.is_some());
+                        layers.push(
+                            megu_ui::draw::ItemIconLayer::new(*width, *height, rgba)
+                                .tinted(tint),
+                        );
+                        source = IconSource::FlatBlock;
+                    }
+                    None => report.missing_sprites += 1,
+                }
+            }
+        }
+        if source == IconSource::None {
+            for prefix in ["item/", "block/"] {
+                let Some((width, height, rgba)) =
+                    icon_sprite(&sprites, &format!("{namespace}:{prefix}{name}"))
+                else {
+                    continue;
+                };
+                layers.push(megu_ui::draw::ItemIconLayer::new(*width, *height, rgba));
+                source = IconSource::SpriteFallback;
+                break;
+            }
+        }
+        if source == IconSource::None {
+            report.unresolved += 1;
+            continue;
+        }
+        if !builder.add_layered(id, &layers) {
+            // A duplicate id or a full atlas: the id has no cell of its own.
+            continue;
+        }
+        report.icons += 1;
+        match source {
+            IconSource::Generated => report.generated += 1,
+            IconSource::Isometric => report.isometric += 1,
+            IconSource::FlatBlock => report.flat_blocks += 1,
+            IconSource::SpriteFallback => report.sprite_fallbacks += 1,
+            IconSource::None => {}
+        }
+    }
+    (builder.finish(), report)
+}
+
+/// Where one packed icon came from, so the report can count it after the atlas
+/// actually accepted the cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IconSource {
+    /// Nothing resolved; the id keeps the GUI swatch.
+    None,
+    /// The model's `layer0..layer4` sprites.
+    Generated,
+    /// The full-cube isometric render.
+    Isometric,
+    /// One face sprite of a non-cube block model.
+    FlatBlock,
+    /// A same-named sprite with no model behind it.
+    SpriteFallback,
+}
+
+/// Fold `model_id`'s `parent` chain into the textures and geometry an icon
+/// needs.
+fn resolve_icon_chain(model_id: &str, models: &BTreeMap<&str, &str>) -> IconModelChain {
+    let mut chain = IconModelChain::default();
+    let mut visited: Vec<String> = Vec::new();
+    let mut current = icon_qualify(model_id);
+    for _ in 0..MAX_ICON_PARENT_DEPTH {
+        if visited.iter().any(|seen| *seen == current) {
+            break;
+        }
+        visited.push(current.clone());
+        let Some(text) = models.get(current.as_str()) else {
+            break;
+        };
+        let Some(value) = parse_json_with_limits(*text, ICON_JSON_LIMITS, true).ok() else {
+            break;
+        };
+        if let Some(textures) = value.get("textures").and_then(JsonValue::as_object) {
+            for (slot, texture) in textures {
+                if let Some(sprite) = texture.as_str() {
+                    chain
+                        .textures
+                        .entry(slot.clone())
+                        .or_insert_with(|| sprite.to_owned());
+                }
+            }
+        }
+        if chain.elements.is_none() {
+            if let Some(elements) = value.get("elements") {
+                chain.elements = Some(icon_elements(elements));
+            }
+        }
+        let Some(parent) = value.get("parent").and_then(JsonValue::as_str) else {
+            break;
+        };
+        current = icon_qualify(parent);
+        chain.block_entity |= current == "minecraft:builtin/entity";
+    }
+    chain
+}
+
+/// `elements` of one model, in the fields the icon uses.
+fn icon_elements(value: &JsonValue) -> Vec<IconElement> {
+    let Some(elements) = value.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for element in elements.iter().take(MAX_ICON_ELEMENTS) {
+        let (Some(from), Some(to)) = (
+            element.get("from").and_then(icon_coordinate),
+            element.get("to").and_then(icon_coordinate),
+        ) else {
+            continue;
+        };
+        let faces = element.get("faces");
+        let tint_index = |face: &str| -> Option<u32> {
+            let index = faces?.get(face)?.get("tintindex")?.as_u64()?;
+            u32::try_from(index).ok()
+        };
+        out.push(IconElement {
+            from,
+            to,
+            up_tint: tint_index("up"),
+            side_tint: tint_index("north").or_else(|| tint_index("east")),
+        });
+    }
+    out
+}
+
+/// `true` when every element spans the whole `0..16` block — the shape
+/// `block/cube` describes, and the only one the isometric icon renderer can
+/// draw without inventing geometry.
+fn icon_is_full_cube(elements: &[IconElement]) -> bool {
+    !elements.is_empty()
+        && elements
+            .iter()
+            .all(|element| element.from == [0.0; 3] && element.to == [ICON_MODEL_UNITS; 3])
+}
+
+/// The vanilla GUI image of a full-cube block item: the isometric cube
+/// (`ItemRenderer` drawing the model under `display.gui`), with the model's
+/// own `tintindex` faces coloured by [`ItemColors`] and a `grass_block`-style
+/// side overlay composited before lighting.
+fn isometric_icon(
+    item_id: &str,
+    chain: &IconModelChain,
+    elements: &[IconElement],
+    sprites: &BTreeMap<&str, &(u32, u32, Vec<u8>)>,
+    colors: &ItemColors,
+    components: &ItemColorComponents,
+) -> Option<Vec<u8>> {
+    let top = icon_sprite(
+        sprites,
+        &icon_first_sprite(&chain.textures, &ICON_TOP_SLOTS)?,
+    )?;
+    let side = icon_first_sprite(&chain.textures, &ICON_LEFT_SLOTS)
+        .and_then(|sprite| icon_sprite(sprites, &sprite))
+        .unwrap_or(top);
+    let north = icon_first_sprite(&chain.textures, &ICON_RIGHT_SLOTS)
+        .and_then(|sprite| icon_sprite(sprites, &sprite))
+        .unwrap_or(side);
+    let up_tint_index = elements.iter().find_map(|element| element.up_tint).unwrap_or(0);
+    let side_tint_index = elements
+        .iter()
+        .find_map(|element| element.side_tint)
+        .unwrap_or(0);
+    let top_tint = colors.tint_rgb(item_id, up_tint_index, components);
+    let side_tint = colors.tint_rgb(item_id, side_tint_index, components);
+    let top_sprite = SpriteRgba::new(top.0, top.1, &top.2);
+    let right_sprite = SpriteRgba::new(north.0, north.1, &north.2);
+    let rgba = match icon_slot_sprite(&chain.textures, "overlay")
+        .and_then(|sprite| icon_sprite(sprites, &sprite))
+    {
+        Some(overlay) => {
+            let overlay = SpriteRgba::new(overlay.0, overlay.1, &overlay.2);
+            let left = composite_tinted_overlay_rgba(
+                &SpriteRgba::new(side.0, side.1, &side.2),
+                &overlay,
+                side_tint,
+            );
+            let right = composite_tinted_overlay_rgba(&right_sprite, &overlay, side_tint);
+            render_isometric_block_icon_rgba(
+                &top_sprite,
+                &SpriteRgba::new(side.0, side.1, &left),
+                &SpriteRgba::new(north.0, north.1, &right),
+                megu_ui::draw::ITEM_ICON_CELL,
+                top_tint,
+            )
+        }
+        None => render_isometric_block_icon_rgba(
+            &top_sprite,
+            &SpriteRgba::new(side.0, side.1, &side.2),
+            &right_sprite,
+            megu_ui::draw::ITEM_ICON_CELL,
+            top_tint,
+        ),
+    };
+    (!rgba.is_empty()).then_some(rgba)
+}
+
+/// The decoded sprite `sprite_id` names, if this pack stack carries it.
+fn icon_sprite<'a>(
+    sprites: &BTreeMap<&str, &'a (u32, u32, Vec<u8>)>,
+    sprite_id: &str,
+) -> Option<&'a (u32, u32, Vec<u8>)> {
+    sprites.get(sprite_id).copied()
+}
+
+/// Resolve texture slot `slot` to a namespace-qualified sprite id, following
+/// `#slot` references with `TextureSlots.getMaterial`'s cycle guard.
+fn icon_slot_sprite(textures: &BTreeMap<String, String>, slot: &str) -> Option<String> {
+    let mut current = slot.to_owned();
+    for _ in 0..MAX_ICON_TEXTURE_REF_DEPTH {
+        let value = textures.get(&current)?;
+        match value.strip_prefix('#') {
+            Some(reference) => current = reference.to_owned(),
+            None => return Some(icon_qualify(value)),
+        }
+    }
+    None
+}
+
+/// First slot of `slots` that resolves to a sprite id.
+fn icon_first_sprite(textures: &BTreeMap<String, String>, slots: &[&str]) -> Option<String> {
+    slots
+        .iter()
+        .find_map(|slot| icon_slot_sprite(textures, slot))
+}
+
+/// Namespace-qualify a sprite or model reference written without a namespace.
+fn icon_qualify(resource: &str) -> String {
+    if resource.contains(':') {
+        resource.to_owned()
+    } else {
+        format!("minecraft:{resource}")
+    }
+}
+
+/// Three-element coordinate array (`from`/`to`).
+fn icon_coordinate(value: &JsonValue) -> Option<[f32; 3]> {
+    let array = value.as_array()?;
+    if array.len() != 3 {
+        return None;
+    }
+    let mut out = [0.0; 3];
+    for (slot, value) in out.iter_mut().zip(array) {
+        *slot = value.as_f64()? as f32;
+        if !slot.is_finite() {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+
+#[cfg(test)]
+mod icon_tests {
+    use super::*;
+    use crate::item_visuals_3d::{ItemColorKind, ItemTintGate, ItemTintRule};
+    use megu_client_mesh::asset_pipeline::ResourcePackLayer;
+
+    fn sprite(r: u8, g: u8, b: u8, a: u8) -> (u32, u32, Vec<u8>) {
+        let mut rgba = Vec::with_capacity(16 * 16 * 4);
+        for _ in 0..16 * 16 {
+            rgba.extend_from_slice(&[r, g, b, a]);
+        }
+        (16, 16, rgba)
+    }
+
+    fn layer(models: &[(&str, &str)], sprites: &[(&str, (u32, u32, Vec<u8>))]) -> ResourcePackLayer {
+        ResourcePackLayer {
+            name: "test".to_owned(),
+            models: models
+                .iter()
+                .map(|(id, text)| ((*id).to_owned(), (*text).to_owned()))
+                .collect(),
+            sprites: sprites
+                .iter()
+                .map(|(id, sprite)| ((*id).to_owned(), sprite.clone()))
+                .collect(),
+            ..ResourcePackLayer::default()
+        }
+    }
+
+    /// First pixel of `id`'s icon cell, read back out of the packed atlas.
+    fn icon_pixel(atlas: &megu_ui::draw::ItemIconAtlas, id: &str) -> [u8; 4] {
+        let [u0, v0, _, _] = atlas.uv(id).expect("the id is packed");
+        let x = (u0 * atlas.width as f32 - 0.5).round() as usize;
+        let y = (v0 * atlas.height as f32 - 0.5).round() as usize;
+        let index = (y * atlas.width as usize + x) * 4;
+        atlas.rgba[index..index + 4].try_into().unwrap()
+    }
+
+    /// Distinct opaque colours of one icon cell: the shape of the composite.
+    fn icon_colors(atlas: &megu_ui::draw::ItemIconAtlas, id: &str) -> Vec<[u8; 3]> {
+        let [u0, v0, u1, v1] = atlas.uv(id).expect("the id is packed");
+        let x0 = (u0 * atlas.width as f32 - 0.5).round() as usize;
+        let y0 = (v0 * atlas.height as f32 - 0.5).round() as usize;
+        let x1 = (u1 * atlas.width as f32 - 0.5).round() as usize + 1;
+        let y1 = (v1 * atlas.height as f32 - 0.5).round() as usize + 1;
+        let mut colors = Vec::new();
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let index = (y * atlas.width as usize + x) * 4;
+                let pixel = &atlas.rgba[index..index + 4];
+                if pixel[3] == 0 {
+                    continue;
+                }
+                let rgb = [pixel[0], pixel[1], pixel[2]];
+                if !colors.contains(&rgb) {
+                    colors.push(rgb);
+                }
+            }
+        }
+        colors
+    }
+
+    /// P0-4: `zombie_spawn_egg` has no `textures/item/zombie_spawn_egg.png`; its
+    /// model is `item/template_spawn_egg`, which is `item/spawn_egg` plus
+    /// `item/spawn_egg_overlay`. Resolving the parent chain therefore produces a
+    /// layered icon instead of the GUI swatch, and the `ItemColors` background
+    /// tint reaches the bottom layer.
+    #[test]
+    fn a_spawn_egg_resolves_through_template_spawn_egg_with_its_tint() {
+        let pack = layer(
+            &[
+                ("minecraft:item/generated", r##"{"textures":{}}"#),
+                (
+                    "minecraft:item/template_spawn_egg",
+                    r##"{"parent":"item/generated","textures":{"layer0":"item/spawn_egg","layer1":"item/spawn_egg_overlay"}}"##,
+                ),
+                (
+                    "minecraft:item/zombie_spawn_egg",
+                    r##"{"parent":"minecraft:item/template_spawn_egg"}"##,
+                ),
+            ],
+            &[
+                ("minecraft:item/spawn_egg", sprite(200, 200, 200, 255)),
+                // A fully transparent overlay: the cell must show the tinted
+                // background layer, not the unlayered sprite and not a swatch.
+                ("minecraft:item/spawn_egg_overlay", sprite(0, 0, 0, 0)),
+            ],
+        );
+        let colors = ItemColors::with_rules([ItemTintRule {
+            item: "minecraft:zombie_spawn_egg".to_owned(),
+            kind: ItemColorKind::SpawnEgg,
+            gate: ItemTintGate::Any,
+            default_argb: 0xFF00_8000,
+            highlight_argb: Some(0xFF00_0000),
+        }]);
+        let (tinted, report) = build_item_icon_atlas_with_colors(&[pack.clone()], &colors);
+        assert!(
+            tinted.uv("minecraft:zombie_spawn_egg").is_some(),
+            "the spawn egg must resolve through its model chain, not fall back"
+        );
+        assert!(report.generated >= 1, "the chain is the generated path");
+        assert!(report.tinted_layers >= 1, "layer0 carries the background tint");
+        assert!(
+            !report.is_complete() || report.sprite_fallbacks == 0,
+            "the spawn egg is model-backed, not a sprite lookup: {report:?}"
+        );
+        // 200 * 0x80 / 255 = 100 on green; red and blue are 0x00.
+        assert_eq!(
+            icon_pixel(&tinted, "minecraft:zombie_spawn_egg"),
+            [0, 100, 0, 255]
+        );
+
+        // Without a tint provider the same chain still produces the icon, at the
+        // sprite's own colour: the tint is a fact, not a guess.
+        let (untinted, report) = build_item_icon_atlas_with_colors(&[pack], &ItemColors::default());
+        assert!(report.generated >= 1);
+        assert_eq!(
+            icon_pixel(&untinted, "minecraft:zombie_spawn_egg"),
+            [200, 200, 200, 255]
+        );
+    }
+
+    /// P0-4: a full-cube block item resolves to the vanilla GUI image — the
+    /// isometric cube over its own `up`/`east`/`north` sprites, each face lit by
+    /// its own directional value — instead of a flat single-sprite swatch.
+    #[test]
+    fn a_full_cube_block_icon_is_the_isometric_cube_of_its_own_faces() {
+        let pack = layer(
+            &[
+                ("minecraft:block/block", r##"{"display":{}}"#),
+                (
+                    "minecraft:block/test_cube",
+                    r##"{"parent":"minecraft:block/block","textures":{"up":"block/test_top","east":"block/test_side","north":"block/test_front"},"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{"up":{"texture":"#up"},"east":{"texture":"#east"},"north":{"texture":"#north"},"down":{"texture":"#up"},"south":{"texture":"#north"},"west":{"texture":"#east"}}}]}"##,
+                ),
+                (
+                    "minecraft:item/test_block",
+                    r##"{"parent":"minecraft:block/test_cube"}"##,
+                ),
+            ],
+            &[
+                ("minecraft:block/test_top", sprite(100, 200, 100, 255)),
+                ("minecraft:block/test_side", sprite(40, 40, 40, 255)),
+                ("minecraft:block/test_front", sprite(200, 0, 0, 255)),
+            ],
+        );
+        let (atlas, report) = build_item_icon_atlas_with_colors(&[pack], &ItemColors::default());
+        assert_eq!(report.isometric, 1, "a cube model takes the isometric path");
+        assert_eq!(report.flat_blocks, 0);
+        let colors = icon_colors(&atlas, "minecraft:test_block");
+        assert_eq!(
+            colors.len(),
+            3,
+            "the three visible faces keep their own sprites and lighting, got {colors:?}"
+        );
+        let shade = |rgb: [u8; 3], light: f32| {
+            [
+                (f32::from(rgb[0]) * light).round() as u8,
+                (f32::from(rgb[1]) * light).round() as u8,
+                (f32::from(rgb[2]) * light).round() as u8,
+            ]
+        };
+        for expected in [
+            shade([100, 200, 100], crate::item_visuals_3d::ISO_TOP_LIGHT),
+            shade([40, 40, 40], crate::item_visuals_3d::ISO_LEFT_LIGHT),
+            shade([200, 0, 0], crate::item_visuals_3d::ISO_RIGHT_LIGHT),
+        ] {
+            assert!(
+                colors.contains(&expected),
+                "missing {expected:?} in {colors:?}"
+            );
+        }
+    }
+
+    /// A model that is not a cube keeps a single face sprite rather than being
+    /// forced into one, and an id with neither model nor sprite is the only one
+    /// that reaches the swatch.
+    #[test]
+    fn a_non_cube_block_uses_one_face_and_an_unknown_id_is_counted() {
+        let pack = layer(
+            &[
+                (
+                    "minecraft:block/test_slab",
+                    r##"{"textures":{"all":"block/test_side","particle":"block/test_side"},"elements":[{"from":[0,0,0],"to":[16,8,16],"faces":{"up":{"texture":"#all"}}}]}"##,
+                ),
+                (
+                    "minecraft:item/test_slab",
+                    r##"{"parent":"minecraft:block/test_slab"}"##,
+                ),
+                (
+                    "minecraft:item/mystery",
+                    r##"{"parent":"minecraft:builtin/entity"}"##,
+                ),
+            ],
+            &[
+                ("minecraft:block/test_side", sprite(30, 60, 90, 255)),
+                ("minecraft:item/orphan", sprite(1, 2, 3, 255)),
+            ],
+        );
+        let (atlas, report) = build_item_icon_atlas_with_colors(&[pack], &ItemColors::default());
+        assert_eq!(report.flat_blocks, 1, "a slab is one face sprite");
+        assert_eq!(report.isometric, 0);
+        assert_eq!(
+            icon_colors(&atlas, "minecraft:test_slab"),
+            vec![[30, 60, 90]]
+        );
+        assert_eq!(report.builtin_entity, 1);
+        assert!(report.unresolved >= 1, "`mystery` has no sprite at all");
+        // A texture with no model keeps its pre-chain behaviour.
+        assert!(atlas.uv("minecraft:orphan").is_some());
+        assert!(report.sprite_fallbacks >= 1);
+    }
 }
 
 /// Humanized catalog title (`"some_mod:my_item/thing"` → `"Thing"` → title case).
