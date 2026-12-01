@@ -4812,29 +4812,125 @@ fn pick_item(me: &Arc<Client>, held_slot: &mut i16, slot: i64) {
 const COMP_CAN_PLACE_ON: i64 = 10;
 const COMP_CAN_BREAK: i64 = 11;
 
-/// A `PropertyMatcher`'s min/max arm: `true` when `value` falls inside the
-/// closed range. Ordered property values compare numerically when every side
-/// parses (vanilla's ordered properties are index-ordered and overwhelmingly
-/// numeric); anything else takes the lexicographic answer. Only used where a
-/// missing matcher already failed the predicate.
-fn prop_value_in_range(value: &str, min: &str, max: &str) -> bool {
-    match (value.parse::<i64>(), min.parse::<i64>(), max.parse::<i64>()) {
-        (Ok(v), Ok(lo), Ok(hi)) => v >= lo && v <= hi,
-        _ => value >= min && value <= max,
+/// The `BlockInWorld` an `AdventureModePredicate` tests: the state at the
+/// clicked cell plus the position its `nbt` clause reads the block entity
+/// from. `pos` is `None` where the caller has no world position (the
+/// state-only matcher tests), which makes an NBT clause deny *and* log instead
+/// of silently matching.
+#[derive(Clone, Copy)]
+struct AdventureTarget {
+    state: u32,
+    pos: Option<(DimId, i32, i32, i32)>,
+}
+
+impl AdventureTarget {
+    fn at(state: u32, dim: DimId, x: i32, y: i32, z: i32) -> Self {
+        Self {
+            state,
+            pos: Some((dim, x, y, z)),
+        }
+    }
+
+    #[cfg(test)]
+    fn state_only(state: u32) -> Self {
+        Self { state, pos: None }
     }
 }
 
-/// Parse one `BlockPredicate` off `b` and test the parts a block state can
-/// answer: the holder-set (explicit ids or a named tag) and the property
-/// matchers. Returns `Ok(false)` for a parsed-but-unmatched predicate and
-/// `Err(())` for truncated/unsupported input — including a present NBT clause,
-/// which needs a block entity this layer does not see and therefore fails the
-/// whole component closed.
-fn adventure_predicate_match(
+/// One trace line per (block, reason) for an `AdventureModePredicate` arm the
+/// server cannot evaluate. A pack that legitimately relies on
+/// `BlockPredicate.nbt` used to be denied with no evidence anywhere; the bound
+/// keeps a client that spams digs from turning that into a log flood.
+fn log_unevaluable_adventure_predicate(block: &str, reason: &str) {
+    static LOGGED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let mut seen = LOGGED
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let key = format!("{block}\u{1}{reason}");
+    if seen.len() < 64 && seen.insert(key) {
+        eprintln!(
+            "[adventure] {block}: can_break/can_place_on predicate denied \
+             (cannot be evaluated: {reason})"
+        );
+    }
+}
+
+/// `Property<T>` ordering for a `PropertyMatcher` range arm. Vanilla compares
+/// through the property's own `Comparable`: `IntegerProperty` numerically,
+/// `BooleanProperty` `false < true`, `EnumProperty` by declaration order.
+///
+/// The registry's state ids are an odometer over the declared value lists (the
+/// first property varies slowest), so setting the same property to two
+/// candidate values on one base state moves the id by exactly
+/// `ordinal * stride`. The ids therefore order like the property's values, and
+/// no per-property table is needed. `None` means the pair cannot be ordered by
+/// this property at all.
+fn prop_value_cmp(
     reg: &block_registry::BReg,
     st: u32,
+    prop: &str,
+    a: &str,
+    b: &str,
+) -> Option<std::cmp::Ordering> {
+    // `BooleanProperty`'s value type is `Boolean`, whose natural order is
+    // `false < true` — the reverse of the property's declaration order
+    // (`true` is created first), so the enum-odometer answer would invert
+    // every `boolean` range. The value pair itself is the type evidence.
+    match (a, b) {
+        ("false", "true") => return Some(std::cmp::Ordering::Less),
+        ("true", "false") => return Some(std::cmp::Ordering::Greater),
+        ("true", "true") | ("false", "false") => return Some(std::cmp::Ordering::Equal),
+        _ => {}
+    }
+    let block_idx = u32::try_from(reg.block_id_of(st)?).ok()?;
+    let base = reg.default_state(block_idx);
+    let sa = reg.with_prop(base, prop, a);
+    let sb = reg.with_prop(base, prop, b);
+    // `with_prop` answers the input state unchanged for a name or value it does
+    // not know, so reading the property back is what proves both sides landed.
+    if reg.get_prop(sa, prop).as_deref() != Some(a) || reg.get_prop(sb, prop).as_deref() != Some(b) {
+        return None;
+    }
+    Some(sa.cmp(&sb))
+}
+
+/// A `PropertyMatcher`'s min/max arm: `true` when `value` falls inside the
+/// closed range under the property's own ordering. An unorderable pair fails
+/// the predicate and leaves a trace rather than guessing.
+fn prop_value_in_range(
+    reg: &block_registry::BReg,
+    st: u32,
+    prop: &str,
+    value: &str,
+    min: &str,
+    max: &str,
+) -> bool {
+    let order = |a: &str, b: &str| prop_value_cmp(reg, st, prop, a, b);
+    match (order(value, min), order(value, max)) {
+        (Some(low), Some(high)) => {
+            low != std::cmp::Ordering::Less && high != std::cmp::Ordering::Greater
+        }
+        _ => {
+            log_unevaluable_adventure_predicate(
+                reg.name_of(st),
+                &format!("property '{prop}' range {min}..{max} is not orderable"),
+            );
+            false
+        }
+    }
+}
+
+/// Parse one `BlockPredicate` off `b` and test it against `target`: the
+/// holder-set (explicit ids or a named tag), the property matchers and the
+/// block-entity NBT clause. Returns `Ok(false)` for a parsed-but-unmatched
+/// predicate and `Err(())` for truncated/unsupported input.
+fn adventure_predicate_match(
+    reg: &block_registry::BReg,
+    target: AdventureTarget,
     b: &mut &[u8],
 ) -> Result<bool, ()> {
+    let AdventureTarget { state: st, pos } = target;
     // Optional<HolderSet<Block>>: absent matches every block. On the wire a
     // negative size (-1) names a registry tag; otherwise `n` VarInt block ids.
     let has_blocks = *b.first().ok_or(())? != 0;
@@ -4879,7 +4975,7 @@ fn adventure_predicate_match(
                 1 => {
                     let min = read_string_bounded(b, 32767).ok_or(())?;
                     let max = read_string_bounded(b, 32767).ok_or(())?;
-                    value.is_some_and(|v| prop_value_in_range(&v, &min, &max))
+                    value.is_some_and(|v| prop_value_in_range(reg, st, &name, &v, &min, &max))
                 }
                 _ => return Err(()),
             };
@@ -4888,20 +4984,54 @@ fn adventure_predicate_match(
             }
         }
     }
-    // Optional<Nbt>: a present clause needs the block entity and cannot be
-    // skipped byte-wise here, so the component fails closed.
+    // Optional<Nbt>: `BlockPredicate.test` compares it with the block entity's
+    // own NBT (`NbtUtils.compareNbt(pattern, blockEntity.saveWithFullMetadata(),
+    // true)`), so the clause is answerable here — the block entity is read from
+    // the same writer `/execute if block` and `/data get block` use. A cell
+    // without a block entity, or one whose data this server cannot materialise,
+    // fails the clause exactly as vanilla fails a missing block entity does —
+    // but with a trace, because a pack's legitimate NBT predicate must not
+    // disappear silently.
     if *b.first().ok_or(())? != 0 {
-        return Err(());
+        *b = &b[1..];
+        let pattern = match nbt::read_network_nbt(b) {
+            Ok(pattern) => pattern,
+            Err(reason) => {
+                log_unevaluable_adventure_predicate(reg.name_of(st), reason);
+                return Ok(false);
+            }
+        };
+        let Some((dim, x, y, z)) = pos else {
+            log_unevaluable_adventure_predicate(
+                reg.name_of(st),
+                "the caller supplied no block position for the block entity",
+            );
+            return Ok(false);
+        };
+        let stored = execute_block_data(dim, (x, y, z));
+        let Some(stored) = stored else {
+            log_unevaluable_adventure_predicate(
+                reg.name_of(st),
+                "no block-entity data at the tested cell",
+            );
+            return Ok(false);
+        };
+        return Ok(execute_nbt_matches(&pattern, &stored));
     }
     *b = &b[1..];
     Ok(true)
 }
 
 /// `AdventureModePredicate.test` over a held stack's `can_place_on` /
-/// `can_break` component against one block state. A stack without the
-/// component allows nothing in adventure mode; a malformed or
-/// NBT-bearing component is treated the same — deny.
-fn adventure_stack_allows(reg: &block_registry::BReg, st: u32, held: &Stack, comp: i64) -> bool {
+/// `can_break` component against one clicked cell. A stack without the
+/// component allows nothing in adventure mode; a malformed component is treated
+/// the same — deny.
+fn adventure_stack_allows(
+    reg: &block_registry::BReg,
+    target: AdventureTarget,
+    held: &Stack,
+    comp: i64,
+) -> bool {
     let Some(data) = comp_get(&held.2, comp) else {
         return false;
     };
@@ -4913,7 +5043,7 @@ fn adventure_stack_allows(reg: &block_registry::BReg, st: u32, held: &Stack, com
         return false;
     }
     for _ in 0..count {
-        match adventure_predicate_match(reg, st, &mut b) {
+        match adventure_predicate_match(reg, target, &mut b) {
             Ok(true) => return true,
             Ok(false) => {}
             Err(()) => return false,
@@ -4982,7 +5112,12 @@ fn finish_block_break_one(me: &Arc<Client>, dim: DimId, x: i32, y: i32, z: i32, 
     // still finishes only while the held stack's can_break matches.
     if game_mode == 2 {
         let allowed = block_registry::breg().is_some_and(|reg| {
-            adventure_stack_allows(reg, old, &held, COMP_CAN_BREAK)
+            adventure_stack_allows(
+                reg,
+                AdventureTarget::at(old, dim, x, y, z),
+                &held,
+                COMP_CAN_BREAK,
+            )
         });
         if !allowed {
             return;
@@ -5329,6 +5464,34 @@ fn live_scaled_tick_budget(base: usize, scale: f32) -> usize {
     ((base as f64 * f64::from(scale)).ceil() as usize).clamp(1, base)
 }
 
+/// `ServerPlayer.broadcastToPlayer(ServerPlayer)` (`aqv.a(aqv)`, protocol 767):
+///
+/// ```text
+/// if (other.isSpectator()) return this.getCamera() == this;
+/// return !this.isSpectator() && super.broadcastToPlayer(other);
+/// ```
+///
+/// `this` is the player this spawn describes and `other` the viewer. A
+/// non-spectator viewer therefore never tracks a spectator, and a spectator
+/// viewer tracks a player only while that player's camera is itself — the
+/// same `camera` field `/spectate` moves, which this server keeps in
+/// `spectator_cameras`. `super.broadcastToPlayer` (the `Entity` default) only
+/// answers `!isRemoved()`; the rows here are live players, so it is `true`.
+fn player_broadcast_to_player(viewer: &Client, target: &Client) -> bool {
+    if viewer.is_spectator() {
+        // Only a spectating player can have a camera redirect, so the check
+        // is scoped to them: a stale entry for a player who left spectator
+        // must not hide them from the spectators watching.
+        return !(target.is_spectator()
+            && spectator_cameras()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&target.eid)
+                .is_some_and(|camera| *camera != target.eid));
+    }
+    !target.is_spectator()
+}
+
 fn interest_entity_eligible(
     client: &Client,
     entity: &TrackedSpawn,
@@ -5339,6 +5502,15 @@ fn interest_entity_eligible(
 ) -> bool {
     if entity.eid == client.eid || entity.dim != dim {
         return false;
+    }
+    // Vanilla's per-entity `broadcastToPlayer` gate. Every tracked set reads it
+    // — this sweep's spawns and `0x42` removals, and `pair_chunk_entities` —
+    // so a player who switches into spectator leaves the viewers that may no
+    // longer see them on the next sweep instead of only on a rejoin.
+    if let SpawnDescriptor::Player(target) = &entity.spawn {
+        if !player_broadcast_to_player(client, target) {
+            return false;
+        }
     }
     // Integer chunk-gap rejection before the float distance check: two chunk
     // cells `d` apart leave at least `16 * max(0, d - 1)` blocks between them
@@ -18294,7 +18466,12 @@ fn play_c2s_world_interaction(
                 // can_break predicates match the block may dig it.
                 let may_destroy = game_mode != 2
                     || block_registry::breg().is_some_and(|reg| {
-                        adventure_stack_allows(reg, old, &held, COMP_CAN_BREAK)
+                        adventure_stack_allows(
+                            reg,
+                            AdventureTarget::at(old, dim, x, y, z),
+                            &held,
+                            COMP_CAN_BREAK,
+                        )
                     });
                 // MEGA-W2 §3.1: claim/spawn protection — a non-OP dig inside
                 // a protected chunk never mutates the world; the client
@@ -18529,6 +18706,19 @@ fn play_c2s_world_interaction(
                 let _ = send_packet(&mut socket, 0x05, ack(seq));
                 return PlayPacketControl::Skip;
             }
+            // `megu:mod_menu_open_v1` (`DMO1`): a modded block whose
+            // `BlockBehaviorProfile` declares a dynamic container screen opens
+            // it on right-click — the loader owns the declaration
+            // (`declare_mod_dynamic_menu`), this seam owns the click. A block
+            // with no declared screen answers `false` and falls through to
+            // vanilla placement/interaction unchanged. `block_use` is
+            // `useItemOn`'s own gate: a sneaking player with a stack in hand
+            // bypasses the block, so no screen opens for them either.
+            if block_use && modded_block_dynamic_menu(&me, clicked) {
+                let mut socket = me.sock.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = send_packet(&mut socket, 0x05, ack(seq));
+                return PlayPacketControl::Skip;
+            }
             let place_inner = |pos: BlockPos, state, check_hook: bool| {
                 // Universal block-place seam: every placement family funnels
                 // through this closure (or the pre-check ahead of
@@ -18582,7 +18772,12 @@ fn play_c2s_world_interaction(
                         .cloned()
                         .unwrap_or((0, 0, Vec::new()));
                     let allowed = block_registry::breg().is_some_and(|reg| {
-                        adventure_stack_allows(reg, clicked, &held, COMP_CAN_PLACE_ON)
+                        adventure_stack_allows(
+                            reg,
+                            AdventureTarget::at(clicked, dim, x, y, z),
+                            &held,
+                            COMP_CAN_PLACE_ON,
+                        )
                     });
                     if !allowed {
                         return false;
@@ -25805,21 +26000,240 @@ mod p5c_live_tests {
             (COMP_CAN_BREAK, data.clone()),
             (COMP_CAN_PLACE_ON, data),
         ]);
-        assert!(adventure_stack_allows(reg, stone, &held, COMP_CAN_BREAK));
-        assert!(!adventure_stack_allows(reg, dirt, &held, COMP_CAN_BREAK));
-        assert!(adventure_stack_allows(reg, stone, &held, COMP_CAN_PLACE_ON));
-        assert!(!adventure_stack_allows(reg, dirt, &held, COMP_CAN_PLACE_ON));
+        assert!(adventure_stack_allows(
+            reg,
+            AdventureTarget::state_only(stone),
+            &held,
+            COMP_CAN_BREAK
+        ));
+        assert!(!adventure_stack_allows(
+            reg,
+            AdventureTarget::state_only(dirt),
+            &held,
+            COMP_CAN_BREAK
+        ));
+        assert!(adventure_stack_allows(
+            reg,
+            AdventureTarget::state_only(stone),
+            &held,
+            COMP_CAN_PLACE_ON
+        ));
+        assert!(!adventure_stack_allows(
+            reg,
+            AdventureTarget::state_only(dirt),
+            &held,
+            COMP_CAN_PLACE_ON
+        ));
 
         // A stack without the component allows nothing; one unconstrained
         // predicate allows every block.
         let bare: Stack = (held.0, 1, Vec::new());
-        assert!(!adventure_stack_allows(reg, stone, &bare, COMP_CAN_BREAK));
+        assert!(!adventure_stack_allows(
+            reg,
+            AdventureTarget::state_only(stone),
+            &bare,
+            COMP_CAN_BREAK
+        ));
         let mut open = Vec::new();
         write_varint(&mut open, 1);
         open.extend_from_slice(&[0, 0, 0]);
         let any: Stack = (held.0, 1, vec![(COMP_CAN_BREAK, open)]);
-        assert!(adventure_stack_allows(reg, stone, &any, COMP_CAN_BREAK));
-        assert!(adventure_stack_allows(reg, dirt, &any, COMP_CAN_BREAK));
+        assert!(adventure_stack_allows(
+            reg,
+            AdventureTarget::state_only(stone),
+            &any,
+            COMP_CAN_BREAK
+        ));
+        assert!(adventure_stack_allows(
+            reg,
+            AdventureTarget::state_only(dirt),
+            &any,
+            COMP_CAN_BREAK
+        ));
+    }
+
+
+    /// A `can_break`/`can_place_on` component body with one `BlockPredicate`:
+    /// `block_id`, an optional property-matcher list and an optional NBT clause.
+    /// Byte order is `AdventureModePredicate`'s own (VarInt predicate count,
+    /// then per predicate: holder-set, property matchers, NBT).
+    fn adventure_component(
+        block_id: i64,
+        properties: &[(&str, &str, &str)],
+        nbt: Option<&nbt::Tag>,
+    ) -> Vec<u8> {
+        let mut data = Vec::new();
+        write_varint(&mut data, 1); // one predicate
+        data.push(1); // holder set present
+        write_varint(&mut data, 1);
+        write_varint(&mut data, block_id);
+        if properties.is_empty() {
+            data.push(0);
+        } else {
+            data.push(1);
+            write_varint(&mut data, properties.len() as i64);
+            for (name, min, max) in properties {
+                write_str(&mut data, name);
+                data.push(1); // range arm
+                write_str(&mut data, min);
+                write_str(&mut data, max);
+            }
+        }
+        match nbt {
+            Some(tag) => {
+                data.push(1);
+                data.extend(nbt::write_network_nbt(tag).expect("compound NBT body"));
+            }
+            None => data.push(0),
+        }
+        data
+    }
+
+    fn sign_entity_nbt(is_waxed: i8) -> nbt::Tag {
+        let mut fields = std::collections::BTreeMap::new();
+        fields.insert(nbt::NbtString::text("is_waxed"), nbt::Tag::Byte(is_waxed));
+        nbt::Tag::Compound(fields)
+    }
+
+    /// P1-4: `BlockPredicate.nbt` is tested against the block entity rather
+    /// than failing the whole component closed. Pre-fix, a present NBT clause
+    /// returned `Err(())`, so a pack whose predicate *matched* was denied.
+    #[test]
+    fn p1_4_adventure_nbt_clause_matches_the_block_entity() {
+        // Touches process-global server state; serialized on the world guard.
+        let _guard = crate::world_guard();
+
+        crate::test_support::require_vanilla_data();
+        let reg = crate::block_registry::breg().unwrap();
+        let sign = reg.state_of("minecraft:oak_sign", None);
+        if reg.name_of(sign) != "minecraft:oak_sign" {
+            return;
+        }
+        let block_id = i64::from(reg.block_id_of(sign).unwrap());
+        let mut cells = Cells::new();
+        cells.set(6, 100, 0, sign);
+        let target = AdventureTarget::at(sign, DimId::Overworld, 6, 100, 0);
+        // The same writer `/execute if block … {nbt}` and `/data get block` read.
+        let stored = execute_block_data(DimId::Overworld, (6, 100, 0))
+            .expect("the sign's block entity has NBT");
+        assert!(matches!(stored, nbt::Tag::Compound(_)));
+
+        let matching = adventure_component(block_id, &[], Some(&sign_entity_nbt(0)));
+        let held: Stack = (name_to_item("diamond_pickaxe").unwrap(), 1, vec![(
+            COMP_CAN_BREAK,
+            matching,
+        )]);
+        assert!(
+            adventure_stack_allows(reg, target, &held, COMP_CAN_BREAK),
+            "an NBT clause that matches the block entity must allow the break"
+        );
+
+        let mismatched = adventure_component(block_id, &[], Some(&sign_entity_nbt(1)));
+        let held: Stack = (name_to_item("diamond_pickaxe").unwrap(), 1, vec![(
+            COMP_CAN_BREAK,
+            mismatched,
+        )]);
+        assert!(
+            !adventure_stack_allows(reg, target, &held, COMP_CAN_BREAK),
+            "an NBT clause that disagrees with the block entity must deny"
+        );
+
+        // No cell to read the block entity from: the clause denies, and the
+        // deny is traced instead of vanishing.
+        let held: Stack = (name_to_item("diamond_pickaxe").unwrap(), 1, vec![(
+            COMP_CAN_BREAK,
+            adventure_component(block_id, &[], Some(&sign_entity_nbt(0))),
+        )]);
+        assert!(
+            !adventure_stack_allows(
+                reg,
+                AdventureTarget::state_only(sign),
+                &held,
+                COMP_CAN_BREAK
+            ),
+            "an NBT clause with no block-entity position must fail closed"
+        );
+    }
+
+    /// P1-5: a `PropertyMatcher` range compares by the property's declared
+    /// order (`EnumProperty` ordinals, `BooleanProperty` false < true), not by
+    /// the lexicographic order of the value names. Both arms below invert under
+    /// the old string comparison.
+    #[test]
+    fn p1_5_adventure_property_range_uses_the_declared_order() {
+        // Touches process-global server state; serialized on the world guard.
+        let _guard = crate::world_guard();
+
+        crate::test_support::require_vanilla_data();
+        let reg = crate::block_registry::breg().unwrap();
+        let stairs = reg.state_of("minecraft:oak_stairs", None);
+        if reg.name_of(stairs) != "minecraft:oak_stairs" {
+            return;
+        }
+        let block_id = i64::from(reg.block_id_of(stairs).unwrap());
+        // `half` is declared `top, bottom`, so `top..bottom` is the whole range
+        // and a bottom stair is inside it. "bottom" >= "top" is false.
+        let bottom = reg.with_prop(stairs, "half", "bottom");
+        let reversed = adventure_component(block_id, &[("half", "top", "bottom")], None);
+        let held: Stack = (name_to_item("diamond_pickaxe").unwrap(), 1, vec![(
+            COMP_CAN_BREAK,
+            reversed,
+        )]);
+        assert!(
+            adventure_stack_allows(
+                reg,
+                AdventureTarget::state_only(bottom),
+                &held,
+                COMP_CAN_BREAK
+            ),
+            "half=top..bottom covers the declared order, bottom included"
+        );
+
+        // `facing` is declared `north, south, west, east`, so `east..west` is
+        // empty: east follows west. "east" <= "west" is true.
+        let east = reg.with_prop(stairs, "facing", "east");
+        let empty = adventure_component(block_id, &[("facing", "east", "west")], None);
+        let held: Stack = (name_to_item("diamond_pickaxe").unwrap(), 1, vec![(
+            COMP_CAN_BREAK,
+            empty,
+        )]);
+        assert!(
+            !adventure_stack_allows(
+                reg,
+                AdventureTarget::state_only(east),
+                &held,
+                COMP_CAN_BREAK
+            ),
+            "facing=east..west is empty in declaration order"
+        );
+
+        // The same range with the declared order (`west..east`) matches west.
+        let west = reg.with_prop(stairs, "facing", "west");
+        let held: Stack = (name_to_item("diamond_pickaxe").unwrap(), 1, vec![(
+            COMP_CAN_BREAK,
+            adventure_component(block_id, &[("facing", "west", "east")], None),
+        )]);
+        assert!(
+            adventure_stack_allows(
+                reg,
+                AdventureTarget::state_only(west),
+                &held,
+                COMP_CAN_BREAK
+            ),
+            "facing=west..east covers west in declaration order"
+        );
+
+        // `waterlogged` is a boolean: `false < true` is the value's own order,
+        // which the declaration order (`true` first) would invert.
+        let dry = reg.with_prop(stairs, "waterlogged", "false");
+        let held: Stack = (name_to_item("diamond_pickaxe").unwrap(), 1, vec![(
+            COMP_CAN_BREAK,
+            adventure_component(block_id, &[("waterlogged", "false", "true")], None),
+        )]);
+        assert!(
+            adventure_stack_allows(reg, AdventureTarget::state_only(dry), &held, COMP_CAN_BREAK),
+            "waterlogged=false..true is the whole boolean range"
+        );
     }
 
     #[test]
@@ -31577,6 +31991,120 @@ mod interest_sync_tests {
             .unwrap_or_else(|e| e.into_inner())
             .insert((1, 0));
         (client, peer)
+    }
+
+    /// One `SpawnDescriptor::Player` row as `interest_tick` builds it: the
+    /// shared chunk-cell fields plus the live `Arc<Client>` the broadcast rule
+    /// reads the target's mode from.
+    fn player_entity(dim: DimId, target: &Arc<Client>, x: f64, z: f64) -> TrackedSpawn {
+        TrackedSpawn {
+            dim,
+            range: 4,
+            eid: target.eid,
+            x,
+            z,
+            cx: spatial_chunk_coord(x),
+            cz: spatial_chunk_coord(z),
+            spawn: SpawnDescriptor::Player(target.clone()),
+        }
+    }
+
+    /// A live client on its own entity id, with its play wire armed like
+    /// [`tracked_client`] so a spawn it receives can be read back.
+    fn peer_client(eid: i32) -> (Arc<Client>, std::net::TcpStream) {
+        let (client, peer) = effect_tests::client_pair_with_eid(eid);
+        let client = Arc::new(client);
+        client.enter_play_wire(None, Default::default());
+        (client, peer)
+    }
+
+    /// P0-2: vanilla `ServerPlayer.broadcastToPlayer(ServerPlayer)`
+    /// (`aqv.a(aqv)`) hides a spectator from every non-spectator viewer and
+    /// shows them to a spectator. Pre-fix, every player spawned for every
+    /// in-range player, so a spectator was rendered by survival clients.
+    #[test]
+    fn a_spectator_reaches_only_spectators() {
+        // Touches process-global server state; serialized on the world guard.
+        let _guard = crate::world_guard();
+
+        let (viewer, mut viewer_peer) = tracked_client();
+        let (watcher, _watcher_peer) = peer_client(991_337);
+        *watcher.gm.lock().unwrap_or_else(|e| e.into_inner()) = 3;
+        let entities = [player_entity(DimId::Overworld, &watcher, 16.0, 0.0)];
+
+        sync_entity_interest(&viewer, &entities);
+        assert!(
+            !viewer
+                .seen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&watcher.eid),
+            "a survival viewer must not track a spectator"
+        );
+        assert_eq!(
+            read_packet(&mut viewer_peer, Instant::now()),
+            None,
+            "no spawn may reach the survival viewer"
+        );
+
+        // The same row for a spectating viewer: vanilla's
+        // `this.getCamera() == this` arm accepts another spectator whose
+        // camera is itself.
+        *viewer.gm.lock().unwrap_or_else(|e| e.into_inner()) = 3;
+        sync_entity_interest(&viewer, &entities);
+        assert!(
+            viewer
+                .seen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&watcher.eid),
+            "a spectator viewer must see another spectator"
+        );
+    }
+
+    /// P0-2: switching into spectator must despawn the player from every
+    /// tracked set, not only on the next rejoin. Vanilla answers the same way —
+    /// the next broadcast skips the entity, so `ServerEntity` sends the
+    /// `0x42` removal for it.
+    #[test]
+    fn a_player_who_enters_spectator_despawns_from_a_survival_viewer() {
+        // Touches process-global server state; serialized on the world guard.
+        let _guard = crate::world_guard();
+
+        let (viewer, mut viewer_peer) = tracked_client();
+        let (watcher, _watcher_peer) = peer_client(991_338);
+        let entities = [player_entity(DimId::Overworld, &watcher, 16.0, 0.0)];
+        sync_entity_interest(&viewer, &entities);
+        assert!(
+            viewer
+                .seen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&watcher.eid),
+            "two survival players track each other"
+        );
+        // Drain the spawn burst (spawn + equipment, bundled) so the removal
+        // assertion below reads the frame that actually matters.
+        let drain_until = Instant::now() + Duration::from_millis(200);
+        assert!(read_packet(&mut viewer_peer, drain_until).is_some());
+        while read_packet(&mut viewer_peer, drain_until).is_some() {}
+
+        *watcher.gm.lock().unwrap_or_else(|e| e.into_inner()) = 3;
+        sync_entity_interest(&viewer, &entities);
+        assert!(
+            !viewer
+                .seen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&watcher.eid),
+            "the spectator leaves the survival viewer's tracked set"
+        );
+        let (id, payload) = read_packet(&mut viewer_peer, deadline()).expect("one removal frame");
+        assert_eq!(id, 0x42);
+        let mut body = payload.as_slice();
+        assert_eq!(read_varint(&mut body), Some(1));
+        assert_eq!(read_varint(&mut body), Some(i64::from(watcher.eid)));
+        assert!(body.is_empty());
     }
 
     #[test]

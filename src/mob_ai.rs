@@ -823,14 +823,57 @@ impl NearbyMob {
     }
 }
 
-/// The per-tick mob-vs-mob observation shared with every goal. `nearby_mobs`
-/// defaults to empty so callers that supply no mob perception see no change.
+/// Vanilla `LivingEntity.canBeSeenAsEnemy` / `Player.canBeSeenAsEnemy`
+/// (1.21.1): `!abilities.invulnerable && isAlive() && !isSpectator()`.
+/// `ServerPlayer` sets `abilities.invulnerable` for creative and spectator, so
+/// both modes answer `false` here and `TargetingConditions.test` rejects them
+/// before any goal-specific predicate runs. Adventure players *are* enemies.
+pub(crate) fn player_can_be_seen_as_enemy(game_mode: u8, alive: bool) -> bool {
+    alive && matches!(game_mode, 0 | 2)
+}
+
+/// One player in view of the ticking mob, carrying the two authoritative facts
+/// `Player.canBeSeenAsEnemy()` reads. The owner (the live player scan) already
+/// holds the geometry; what the goals cannot know on their own is the player's
+/// mode, so that is what this row transports.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ObservedPlayer {
+    pub entity_id: i32,
+    /// `Player.getGameMode()` — 0 survival, 1 creative, 2 adventure, 3 spectator.
+    pub game_mode: u8,
+    pub alive: bool,
+}
+
+impl ObservedPlayer {
+    /// `Player.canBeSeenAsEnemy()`.
+    fn enemy_eligible(&self) -> bool {
+        player_can_be_seen_as_enemy(self.game_mode, self.alive)
+    }
+}
+
+/// The per-tick mob-vs-mob and mob-vs-player observation shared with every
+/// goal. Both lists default to empty so callers that supply no perception see
+/// no change.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct MobPerception {
     pub nearby_mobs: Vec<NearbyMob>,
+    /// Players in view of the ticking mob. Empty until an owner supplies them,
+    /// which keeps every caller that only tracks mobs unchanged.
+    pub nearby_players: Vec<ObservedPlayer>,
 }
 
 impl MobPerception {
+    /// `TargetingConditions.test`'s enemy gate for one candidate id: a player
+    /// the owner observed must pass `Player.canBeSeenAsEnemy()`, and an id the
+    /// owner did not classify (a mob, or a caller that supplies no player
+    /// observation) keeps the caller's own verdict.
+    fn enemy_eligible(&self, eid: i32) -> bool {
+        self.nearby_players
+            .iter()
+            .find(|player| player.entity_id == eid)
+            .is_none_or(ObservedPlayer::enemy_eligible)
+    }
+
     /// Nearest mob satisfying `accept` within `max_dist` of `position`.
     fn nearest(
         &self,
@@ -3897,10 +3940,16 @@ pub(crate) fn tick_mob_ai_step(
     } else {
         profile.target_selector.tick_running_goals(ctx)
     };
-    let ctx = &GoalContext {
-        target: ctx.target.or_else(|| profile.mob_target_perception(&targets)),
-        ..*ctx
-    };
+    // `TargetingConditions.test`: a candidate that cannot be seen as an enemy
+    // never reaches a goal, whichever scan proposed it. The player scan owns the
+    // mode read (it is the only place with the session state); the goals read
+    // the resulting verdict here so no goal can act on a creative or spectator
+    // player even when a caller hands one over.
+    let target = ctx
+        .target
+        .filter(|target| profile.perception.enemy_eligible(target.entity_id))
+        .or_else(|| profile.mob_target_perception(&targets));
+    let ctx = &GoalContext { target, ..*ctx };
     let mut goal = if full {
         profile.selector.tick(ctx)
     } else {
@@ -5255,6 +5304,68 @@ mod mob_ai_tests {
         assert_eq!(
             profile.navigation.next_waypoint(&world),
             Some((2.5, 1.0, 0.5))
+        );
+    }
+
+    /// P1-12: `LivingEntity.canBeSeenAsEnemy` / `Player.canBeSeenAsEnemy`
+    /// (1.21.1) keep a creative or spectator player out of every mob goal.
+    /// Pre-fix a caller's `ctx.target` reached the goals unchanged, so a
+    /// spectator standing in front of a hostile mob was chased and hit.
+    #[test]
+    fn a_creative_or_spectator_player_is_never_a_mob_target() {
+        assert!(player_can_be_seen_as_enemy(0, true), "survival is an enemy");
+        assert!(
+            player_can_be_seen_as_enemy(2, true),
+            "adventure is an enemy"
+        );
+        assert!(
+            !player_can_be_seen_as_enemy(1, true),
+            "creative sets abilities.invulnerable"
+        );
+        assert!(
+            !player_can_be_seen_as_enemy(3, true),
+            "spectator is not an enemy"
+        );
+        assert!(
+            !player_can_be_seen_as_enemy(0, false),
+            "a dead player is no enemy"
+        );
+
+        // The goal that moves on `ctx.target` for this family answers the target
+        // as long as the player scan did not classify it as unattackable.
+        let step_for = |game_mode: u8| {
+            let mut profile = MobAiProfile::new(124);
+            profile.perception.nearby_players = vec![ObservedPlayer {
+                entity_id: 42,
+                game_mode,
+                alive: true,
+            }];
+            let view = GoalContext {
+                position: (0.0, 1.0, 0.0),
+                target: Some(target(42, 5.0, 1.0, 0.0)),
+                ..GoalContext::default()
+            };
+            tick_mob_ai_step(&mut profile, &view)
+        };
+        assert_eq!(
+            step_for(0).move_target,
+            Some((5.0, 1.0, 0.0)),
+            "a survival player is still a target"
+        );
+        assert_eq!(
+            step_for(2).move_target,
+            Some((5.0, 1.0, 0.0)),
+            "an adventure player is still a target"
+        );
+        assert_eq!(
+            step_for(1).move_target,
+            None,
+            "a creative player must never be a target"
+        );
+        assert_eq!(
+            step_for(3).move_target,
+            None,
+            "a spectator must never be a target"
         );
     }
 
@@ -7045,6 +7156,7 @@ mod mob_ai_tests {
         let acquired = (0..40).any(|_| {
             goal.perceive((0.5, 1.0, 0.5), &MobPerception {
                 nearby_mobs: vec![seen(true)],
+                ..MobPerception::default()
             });
             goal.can_use(&ctx)
         });
@@ -7054,11 +7166,13 @@ mod mob_ai_tests {
         for _ in 0..30 {
             goal.perceive((0.5, 1.0, 0.5), &MobPerception {
                 nearby_mobs: vec![seen(false)],
+                ..MobPerception::default()
             });
             assert!(goal.can_continue_to_use(&ctx));
         }
         goal.perceive((0.5, 1.0, 0.5), &MobPerception {
             nearby_mobs: vec![seen(false)],
+            ..MobPerception::default()
         });
         assert!(!goal.can_continue_to_use(&ctx));
     }
@@ -7082,6 +7196,7 @@ mod mob_ai_tests {
         for _ in 0..40 {
             goal.perceive((0.5, 1.0, 0.5), &MobPerception {
                 nearby_mobs: vec![blind],
+                ..MobPerception::default()
             });
             assert!(!goal.can_use(&ctx));
         }

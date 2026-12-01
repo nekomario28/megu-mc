@@ -627,7 +627,23 @@ pub fn cow_land(mob: &Arc<Mob>, position: (i32, i32, i32), distance: f32) -> boo
     }
 }
 
+/// `Entity.noPhysics` decides whether a landing can touch the world at all:
+/// `Entity.move` (`bsr.a(bts,exc)`) reads that field before collision, so an
+/// entity without physics never reaches `Entity.checkFallDamage`, a block's
+/// `fallOn` (`FarmBlock.fallOn` included) or the fall-damage branch. A
+/// spectator is the no-physics case.
+fn landing_reaches_the_world(game_mode: u8) -> bool {
+    game_mode != 3
+}
+
 pub fn player_move(me: &Arc<Client>, previous_ground: bool) {
+    // A spectator's move never lands on anything, so no trample, no fall
+    // damage and no fall bookkeeping runs for them — the client still reports
+    // `on_ground`, but vanilla never acts on it.
+    let game_mode = *me.gm.lock().unwrap_or_else(|e| e.into_inner());
+    if !landing_reaches_the_world(game_mode) {
+        return;
+    }
     let (x, y, z, _, _, ground) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
     if !x.is_finite() || !y.is_finite() || !z.is_finite() {
         return;
@@ -696,10 +712,9 @@ pub fn player_move(me: &Arc<Client>, previous_ground: bool) {
         }
     }
     // Cancellation changes farmland conversion only; the existing damage path still runs.
-    if !wet
-        && *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1
-        && GR_FALL_DAMAGE.load(Ordering::Relaxed) != 0
-    {
+    // Creative (`abilities.invulnerable`) lands without fall damage — the same
+    // mode read the no-physics gate above already took.
+    if !wet && game_mode != 1 && GR_FALL_DAMAGE.load(Ordering::Relaxed) != 0 {
         let suppressing_bounce = *me.sneaking.lock().unwrap_or_else(|e| e.into_inner());
         // Jump Boost's safe-fall-distance modifier is part of the vanilla
         // `calculateFallDamage` attribute total, so read it under the effects
@@ -743,6 +758,43 @@ pub fn player_move(me: &Arc<Client>, previous_ground: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// P1-11: a spectator has `Entity.noPhysics`, so vanilla never runs their
+    /// `checkFallDamage`/`FarmBlock.fallOn`. The landing bookkeeping is the
+    /// observable proxy: the fall peak is consumed only when a landing is
+    /// processed, so a spectating player's peak must survive untouched while a
+    /// survival player's is reset to the landing height.
+    #[test]
+    fn a_spectator_landing_never_reaches_the_world() {
+        // Touches process-global server state; serialized on the world guard.
+        let _guard = crate::world_guard();
+
+        assert!(!landing_reaches_the_world(3));
+        for mode in [0u8, 1, 2] {
+            assert!(landing_reaches_the_world(mode), "game mode {mode} lands");
+        }
+
+        let (client, _peer) = crate::effect_tests::client_pair();
+        let client = Arc::new(client);
+        let land = |mode: u8| {
+            *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = mode;
+            *client.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+                (0.5, 70.0, 0.5, 0.0, 0.0, true);
+            *client.fall_from.lock().unwrap_or_else(|e| e.into_inner()) = 70.5;
+            player_move(&client, false);
+            *client.fall_from.lock().unwrap_or_else(|e| e.into_inner())
+        };
+        assert_eq!(
+            land(3),
+            70.5,
+            "a spectator's landing must not consume the fall"
+        );
+        assert_eq!(
+            land(0),
+            70.0,
+            "a survival landing consumes the fall exactly once"
+        );
+    }
+
     /// The attribute totals a vanilla player with no stored row lands with.
     fn vanilla_attributes(jump_boost: f32) -> FallAttributes {
         FallAttributes {

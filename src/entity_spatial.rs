@@ -187,6 +187,19 @@ fn mob_type_is_pushable(etype: i64) -> bool {
     !matches!(etype, 3 | 6)
 }
 
+impl SpatialEntity {
+    /// Vanilla `Entity.noPhysics` (`bsr.ag`) inverted. `Entity.move`
+    /// (`bsr.a(bts,exc)`) reads that field before anything else, so an entity
+    /// without physics never reaches collision, `Entity.checkFallDamage` or a
+    /// block's `entityInside` — which is why a spectator cannot stand on a
+    /// pressure plate, trip a tripwire, emit a sculk game event or trample
+    /// farmland. This is the one authority for "can this row touch a block";
+    /// block-contact consumers read it instead of re-testing the game mode.
+    fn physical_contact(&self) -> bool {
+        !self.no_physics
+    }
+}
+
 impl std::ops::Drop for EntitySpatialGrid {
     fn drop(&mut self) {
         spatial_pool_stash(
@@ -324,24 +337,29 @@ impl EntitySpatialGrid {
         for (idx, c) in cls_snap.iter().enumerate() {
             let (x, y, z, _, _, _) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
             let alive = *c.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0;
-            let spectator = c.is_spectator();
+            let no_physics = c.is_spectator();
             let sneaking = *c.sneaking.lock().unwrap_or_else(|e| e.into_inner());
             let fall_fly = *c.fall_fly.lock().unwrap_or_else(|e| e.into_inner());
             let aabb = player_bounding_box(x, y, z, sneaking, fall_fly);
-            entities.push(SpatialEntity {
+            let mut row = SpatialEntity {
                 idx,
                 eid: c.eid,
                 is_mob: false,
-                is_spectator: spectator,
-                is_pushable: alive && !spectator,
+                is_spectator: no_physics,
+                is_pushable: false,
                 is_passenger: false,
                 is_vehicle: false,
-                no_physics: spectator,
+                no_physics,
                 etype: 128,
                 aabb,
                 x,
                 z,
-            });
+            };
+            // Pushing reads the same `noPhysics` authority the block contacts
+            // read, so a spectator is both unpushable and unable to trip a
+            // plate, a tripwire or a farmland trample.
+            row.is_pushable = alive && row.physical_contact();
+            entities.push(row);
         }
         Self::from_entities(entities)
     }
@@ -707,6 +725,41 @@ mod entity_spatial_tests {
         assert_eq!(section_nonempty_masks(&air, &light),
             (vec![false, true, false], vec![true, false, true, false]));
         assert_eq!(section_nonempty_masks(&[], &[]), (vec![], vec![]));
+    }
+
+    /// P1-11: the grid row is where block-contact consumers learn a spectator
+    /// has no physics. Pre-fix, `no_physics` existed but nothing derived a
+    /// "can touch blocks" verdict from it, so a plate/tripwire/trample query
+    /// had to re-test the game mode (and the plate, tripwire and trample
+    /// owners did not).
+    #[test]
+    fn a_spectating_client_row_is_no_physics_and_no_block_contact() {
+        // Touches process-global server state; serialized on the world guard.
+        let _guard = crate::world_guard();
+
+        let (survivor, _survivor_peer) = crate::effect_tests::client_pair();
+        let (watcher, _watcher_peer) = crate::effect_tests::client_pair_with_eid(991_340);
+        *watcher.gm.lock().unwrap_or_else(|e| e.into_inner()) = 3;
+        let clients = vec![Arc::new(survivor), Arc::new(watcher)];
+        let grid = EntitySpatialGrid::build_mobs_and_clients(&[], &clients);
+        let survival = grid
+            .entities
+            .iter()
+            .find(|entity| entity.eid == 4242)
+            .expect("the survival client has a grid row");
+        assert!(!survival.no_physics, "a survival player has physics");
+        assert!(survival.physical_contact());
+        let spectator = grid
+            .entities
+            .iter()
+            .find(|entity| entity.eid == 991_340)
+            .expect("the spectator client has a grid row");
+        assert!(spectator.no_physics, "a spectator carries Entity.noPhysics");
+        assert!(
+            !spectator.physical_contact(),
+            "a spectator must never be a block contact"
+        );
+        assert!(!spectator.is_pushable);
     }
 
     fn make_test_entity(idx: usize, eid: i32, x: f64, y: f64, z: f64, w: f32, h: f32) -> SpatialEntity {

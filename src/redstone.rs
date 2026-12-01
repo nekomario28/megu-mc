@@ -631,11 +631,33 @@ trait RedstoneWorld {
 
 /// One game event reaching a sculk sensor: the vanilla game-event name, the
 /// Euclidean distance to the source and whether wool blocked the path.
+///
+/// `emitter_no_physics` is `Entity.noPhysics` (`bsr.ag`) of the entity that
+/// produced the event. Vanilla reads that field first in `Entity.move`, so a
+/// no-physics entity (a spectator) never reaches the block-interaction point
+/// that submits a step/land/interact game event: there is no vibration to hear.
+/// The host that delivers events owns this flag; the power math below refuses
+/// the vibration rather than trusting a distance.
 #[derive(Clone, Debug)]
 struct RsSculkVibration {
     event: String,
     distance: f64,
     wool_occluded: bool,
+    emitter_no_physics: bool,
+}
+
+impl RsSculkVibration {
+    /// A vibration from an entity that can physically interact with blocks, the
+    /// only kind `ServerLevel.gameEvent` can receive from a mover.
+    #[cfg(test)]
+    fn from_physical_source(event: &str, distance: f64, wool_occluded: bool) -> Self {
+        Self {
+            event: event.into(),
+            distance,
+            wool_occluded,
+            emitter_no_physics: false,
+        }
+    }
 }
 
 // These evaluators intentionally take the environmental observations as inputs. The
@@ -708,11 +730,49 @@ struct RsAabb {
     max: [f64; 3],
 }
 
+/// One entity the block-contact queries see: its bounding box plus
+/// `Entity.noPhysics` (`bsr.ag`). `TripWireBlock` is powered from
+/// `Block.entityInside`, which only runs from `Entity.move` — and `move`
+/// answers a no-physics entity before collision, so a spectator standing in a
+/// wire cell never trips it. Carrying the flag here is what stops a caller from
+/// having to remember to filter spectators out of the entity list.
 #[cfg(test)]
-fn rs_tripwire_entity_intersects(wire: RsAabb, entities: &[RsAabb]) -> bool {
-    entities.iter().any(|entity| {
-        (0..3).all(|axis| wire.min[axis] < entity.max[axis] && wire.max[axis] > entity.min[axis])
-    })
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RsContactEntity {
+    aabb: RsAabb,
+    no_physics: bool,
+}
+
+#[cfg(test)]
+impl RsContactEntity {
+    /// An entity that can physically touch blocks — a mob or a non-spectator
+    /// player.
+    fn physical(aabb: RsAabb) -> Self {
+        Self {
+            aabb,
+            no_physics: false,
+        }
+    }
+
+    /// A spectator: `Entity.noPhysics` is set while `isSpectator()`.
+    fn spectator(aabb: RsAabb) -> Self {
+        Self {
+            aabb,
+            no_physics: true,
+        }
+    }
+}
+
+#[cfg(test)]
+fn rs_tripwire_entity_intersects(wire: RsAabb, entities: &[RsContactEntity]) -> bool {
+    entities
+        .iter()
+        .filter(|entity| !entity.no_physics)
+        .any(|entity| {
+            let entity = &entity.aabb;
+            (0..3)
+                .all(|axis| wire.min[axis] < entity.max[axis] && wire.max[axis] > entity.min[axis])
+        })
 }
 
 /// One `RsTripwireResult` literal; `wire_count` always mirrors `wires.len()`.
@@ -810,9 +870,14 @@ fn rs_sculk_sensor_evaluate(
     calibrated_frequency: Option<u8>,
     calibrated: bool,
     elapsed_ticks: Option<u8>,
+    emitter_no_physics: bool,
 ) -> RsSculkEvaluation {
     let frequency = rs_sculk_frequency(event).unwrap_or(0);
-    let in_range = !wool_occluded && range > 0 && distance <= f64::from(range);
+    // A no-physics source produces no game event at all: `Entity.move` returns
+    // before the block interaction that submits one, so the sensor stays
+    // inactive and unpowered for a spectator's step.
+    let in_range =
+        !emitter_no_physics && !wool_occluded && range > 0 && distance <= f64::from(range);
     let matches_calibration = !calibrated || calibrated_frequency == Some(frequency);
     let power = if in_range && matches_calibration && frequency > 0 {
         15 - ((distance * 15.0 / f64::from(range)).floor() as u8).min(15)
@@ -2283,6 +2348,7 @@ fn rs_sculk_incoming_power(
         filter,
         calibrated,
         Some(0),
+        vibration.emitter_no_physics,
     );
     (evaluation.power > 0).then_some(evaluation.power)
 }
@@ -3548,7 +3614,7 @@ mod redstone_tests {
         analog: BTreeMap<RsPos, u8>,
         item_frames: BTreeMap<RsPos, (RsDir, u8)>,
         daylight: BTreeMap<RsPos, (u8, i64, bool, bool)>,
-        entities: Vec<RsAabb>,
+        entities: Vec<RsContactEntity>,
         vibrations: BTreeMap<RsPos, RsSculkVibration>,
         dispensed: Vec<RsPos>,
         updates: VecDeque<RsPos>,
@@ -4205,6 +4271,116 @@ mod redstone_tests {
         );
     }
 
+    /// P1-11: `Entity.noPhysics` keeps a spectator out of every block-contact
+    /// input. `TripWireBlock` powers from `Block.entityInside` and `SculkSensor`
+    /// from `ServerLevel.gameEvent`, and `Entity.move` reaches neither for a
+    /// no-physics entity — so a spectator standing in a wire cell or walking on
+    /// a sensor must leave both unpressed. Pre-fix the entity rows carried only
+    /// an AABB (indistinguishable from a player's) and the sculk evaluator had
+    /// no emitter flag.
+    #[test]
+    fn a_spectator_emitter_presses_neither_a_tripwire_nor_a_sculk_sensor() {
+        use RsTripwireCell::{Hook, Wire};
+
+        // ---- tripwire line ----
+        let wire_cell = RsAabb {
+            min: [0.0, 0.0, 0.0],
+            max: [1.0, 0.125, 1.0],
+        };
+        let body = RsAabb {
+            min: [0.25, 0.0, 0.25],
+            max: [0.75, 1.8, 0.75],
+        };
+        let line = |entity_intersects: bool| {
+            rs_tripwire_line(
+                RsDir::East,
+                &[
+                    Wire {
+                        powered: false,
+                        disarmed: false,
+                        entity_intersects,
+                    },
+                    Hook {
+                        facing: RsDir::West,
+                        attached: true,
+                    },
+                ],
+            )
+        };
+        let pressed_by = |entity: RsContactEntity| {
+            line(rs_tripwire_entity_intersects(wire_cell, &[entity])).powered
+        };
+        assert!(
+            pressed_by(RsContactEntity::physical(body)),
+            "a mob or non-spectator player in the cell presses the wire"
+        );
+        assert!(
+            !pressed_by(RsContactEntity::spectator(body)),
+            "a spectator in the cell must leave the wire unpressed"
+        );
+
+        // ---- sculk sensor ----
+        let step = |no_physics: bool| {
+            rs_sculk_sensor_evaluate("step", 1.0, 8, false, None, false, Some(0), no_physics)
+        };
+        let physical = step(false);
+        assert_eq!(physical.phase, RsSculkPhase::Active);
+        assert_eq!(physical.power, 14);
+        let spectator = step(true);
+        assert_eq!(
+            spectator.phase,
+            RsSculkPhase::Inactive,
+            "a no-physics emitter submits no game event"
+        );
+        assert_eq!(spectator.power, 0);
+    }
+
+    /// The host-side vibration row carries the emitter's physics verdict all the
+    /// way into the sensor's power, so a spectator's step cannot power dust.
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn a_spectator_vibration_never_reaches_a_sculk_sensor() {
+        crate::test_support::require_vanilla_data();
+        let reg = crate::block_registry::breg().unwrap();
+        let mut world = MemoryWorld::new(reg);
+        let sensor = RsPos(30, 0, 0);
+        let dust = RsPos(30, 0, 1);
+        world.states.insert(sensor, registered(reg, "sculk_sensor", &[]));
+        world
+            .states
+            .insert(dust, registered(reg, "redstone_wire", &[("power", "0")]));
+        let mut torches = BTreeMap::new();
+        world.vibrations.insert(
+            sensor,
+            RsSculkVibration {
+                event: "step".into(),
+                distance: 1.0,
+                wool_occluded: false,
+                emitter_no_physics: true,
+            },
+        );
+        RedstoneWorldAdapter::new(reg, &mut world, &mut torches).propagate(&[sensor]);
+        assert_eq!(
+            prop(&world, sensor, "sculk_sensor_phase").as_deref(),
+            Some("inactive")
+        );
+        assert_eq!(prop(&world, sensor, "power").as_deref(), Some("0"));
+        world.drain_updates(&mut torches);
+        assert_eq!(prop(&world, dust, "power").as_deref(), Some("0"));
+
+        // The same vibration from a physical emitter does power it, so the test
+        // is about the flag and not about a sensor that cannot work at all.
+        world.vibrations.insert(
+            sensor,
+            RsSculkVibration::from_physical_source("step", 1.0, false),
+        );
+        RedstoneWorldAdapter::new(reg, &mut world, &mut torches).propagate(&[sensor]);
+        assert_eq!(
+            prop(&world, sensor, "sculk_sensor_phase").as_deref(),
+            Some("active")
+        );
+    }
+
     #[test]
     fn tripwire_requires_opposed_attached_hooks_and_respects_shears() {
         use RsTripwireCell::{Hook, Other, Wire};
@@ -4278,19 +4454,26 @@ mod redstone_tests {
             min: [0.1, 0.1, 0.1],
             max: [0.9, 0.2, 0.9],
         };
+        let inside = RsAabb {
+            min: [0.5, 0.15, 0.5],
+            max: [1.5, 1.5, 1.5],
+        };
         assert!(rs_tripwire_entity_intersects(
             wire_box,
-            &[RsAabb {
-                min: [0.5, 0.15, 0.5],
-                max: [1.5, 1.5, 1.5],
-            }]
+            &[RsContactEntity::physical(inside)]
+        ));
+        // The same box carrying `Entity.noPhysics` is a spectator: vanilla never
+        // runs their `Block.entityInside`, so the wire stays unpressed.
+        assert!(!rs_tripwire_entity_intersects(
+            wire_box,
+            &[RsContactEntity::spectator(inside)]
         ));
         assert!(!rs_tripwire_entity_intersects(
             wire_box,
-            &[RsAabb {
+            &[RsContactEntity::physical(RsAabb {
                 min: [1.0, 0.0, 0.0],
                 max: [2.0, 1.0, 1.0],
-            }]
+            })]
         ));
         for cells in [
             vec![
@@ -4401,7 +4584,16 @@ mod redstone_tests {
         assert_eq!(rs_sculk_frequency("unknown_event"), None);
 
         let sensor = |distance, occluded, filter, calibrated, elapsed| {
-            rs_sculk_sensor_evaluate("step", distance, 8, occluded, filter, calibrated, elapsed)
+            rs_sculk_sensor_evaluate(
+                "step",
+                distance,
+                8,
+                occluded,
+                filter,
+                calibrated,
+                elapsed,
+                false,
+            )
         };
         assert_eq!(sensor(0.0, false, None, false, Some(0)).power, 15);
         assert_eq!(sensor(4.0, false, None, false, Some(0)).power, 8);
@@ -4611,10 +4803,10 @@ mod redstone_tests {
         assert_eq!(prop(&world, hook, "powered").as_deref(), Some("false"));
         assert_eq!(prop(&world, dust, "power").as_deref(), Some("0"));
 
-        world.entities.push(RsAabb {
+        world.entities.push(RsContactEntity::physical(RsAabb {
             min: [11.25, 0.0, 0.25],
             max: [11.75, 1.0, 0.75],
-        });
+        }));
         RedstoneWorldAdapter::new(reg, &mut world, &mut torches).propagate(&[hook]);
         assert_eq!(prop(&world, hook, "attached").as_deref(), Some("true"));
         assert_eq!(prop(&world, hook, "powered").as_deref(), Some("true"));
@@ -4644,6 +4836,7 @@ mod redstone_tests {
                 event: "block_place".into(),
                 distance: 2.0,
                 wool_occluded: false,
+                emitter_no_physics: false,
             },
         );
         RedstoneWorldAdapter::new(reg, &mut world, &mut torches).propagate(&[sensor]);
@@ -4707,6 +4900,7 @@ mod redstone_tests {
                 event: "lightning_strike".into(), // frequency 15 = filter input
                 distance: 2.0,
                 wool_occluded: false,
+                emitter_no_physics: false,
             },
         );
         RedstoneWorldAdapter::new(reg, &mut world, &mut torches).propagate(&[sensor]);
@@ -4726,6 +4920,7 @@ mod redstone_tests {
                 event: "explode".into(), // frequency 14 != filter 15
                 distance: 1.0,
                 wool_occluded: false,
+                emitter_no_physics: false,
             },
         );
         world.advance(20, &mut torches);
@@ -6494,6 +6689,7 @@ mod p6c_redstone_parity_tests {
                 event: "block_place".into(),
                 distance: 2.0,
                 wool_occluded: false,
+                emitter_no_physics: false,
             },
         );
         grid.set_block(
