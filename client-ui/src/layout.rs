@@ -17,9 +17,9 @@ use std::borrow::Cow;
 
 use crate::state::{
     ChatTrustBadge, CompactDebugHudAnchor, CompactDebugHudPreset, FPS_CAP_STEPS, HeartStyle,
-    HitRegion, HudState, HudSubtitle, LiveStatusEffect, MinimapMode, ModSyncChange, Screen,
-    SettingKey, SettingsLayoutMode, SettingsTab, SubtitleDirection, UiLang, UiModal, UiState,
-    VanillaPage, VisualStylePreset, WidgetId, tr,
+    HitRegion, HudState, HudSubtitle, KeyBindsView, LiveStatusEffect, MinimapMode, ModSyncChange,
+    Screen, SettingKey, SettingsLayoutMode, SettingsTab, SubtitleDirection, UiLang, UiModal,
+    UiState, VanillaPage, VisualStylePreset, WidgetId, tr,
 };
 use megu_core::i18n::UiTextKey;
 use megu_core::sys_metrics::format_mini_hud_lines as format_compact_debug_hud_lines;
@@ -2073,6 +2073,10 @@ const OPT_SUB_LIST_TOP: i32 = OPT_HEADER_H + OPT_ROW_INSET;
 /// The `150×20` widget size every vanilla options row uses.
 const OPT_W: i32 = 150;
 const OPT_H: i32 = 20;
+/// Key cell width of one Key Binds row (vanilla `KeyBindsList` uses 75).
+const KEYBIND_CELL_W: i32 = 75;
+/// Per-row `Reset` button width on the Key Binds list.
+const KEYBIND_RESET_W: i32 = 44;
 /// Advance from one row column to the next: `Entry` adds a flat `160`.
 const OPT_COL_ADVANCE: i32 = 160;
 /// Width of the `Done` button every options sub-screen puts in its footer.
@@ -3644,6 +3648,7 @@ pub fn format_key_label(raw: &str, lang: UiLang) -> Cow<'_, str> {
         "Grave" | "Backquote" => "`",
         "BracketLeft" => "[",
         "BracketRight" => "]",
+        "Unbound" | "key.keyboard.unknown" => tr(lang, "Not Bound", "未設定"),
         "MouseLeft" | "Mouse1" => "LMB",
         "MouseRight" | "Mouse2" => "RMB",
         "MouseMiddle" | "Mouse3" => "MMB",
@@ -3652,27 +3657,71 @@ pub fn format_key_label(raw: &str, lang: UiLang) -> Cow<'_, str> {
     })
 }
 
+/// The seventeen original `ControlsScreen` bind rows, in the shipped `[keys]`
+/// order: `(canonical action id, English, Japanese)`. The Key Binds list reuses
+/// these labels so both Controls surfaces name a bind the same way.
+const CONTROL_KEY_LABELS: [(&str, &str, &str); 17] = [
+    ("key.forward", "Forward", "前進"),
+    ("key.back", "Back", "後退"),
+    ("key.left", "Left", "左"),
+    ("key.right", "Right", "右"),
+    ("key.jump", "Jump", "ジャンプ"),
+    ("key.sneak", "Sneak", "スニーク"),
+    ("key.sprint", "Sprint", "ダッシュ"),
+    ("key.inventory", "Inventory", "インベントリ"),
+    ("key.drop", "Drop", "ドロップ"),
+    ("key.swapOffhand", "Swap Offhand", "オフハンド"),
+    ("key.chat", "Chat", "チャット"),
+    ("key.command", "Command", "コマンド"),
+    ("key.zoom", "Zoom", "ズーム"),
+    ("key.togglePerspective", "Perspective", "カメラ切替"),
+    ("key.fullscreen", "Fullscreen", "フルスクリーン"),
+    ("key.advancements", "Advancements", "進捗"),
+    ("key.sort_inventory", "Item Sort", "アイテム整理"),
+];
+
+/// Localized label of one bind row: the shipped Controls translations for the
+/// seventeen original binds, then the action name the registry carries (a mod's
+/// own `<modid>.key.<name>` translation is resolved by the host catalog before
+/// it reaches this crate).
+fn control_key_label<'a>(lang: UiLang, id: &str, fallback: &'a str) -> &'a str {
+    for (known_id, en, ja) in CONTROL_KEY_LABELS {
+        if known_id == id {
+            return tr(lang, en, ja);
+        }
+    }
+    fallback
+}
+
+/// Human-readable header of a `key.categories.*` id. Vanilla's six categories
+/// get their translated names; anything else — a mod's own category key —
+/// shows its leaf segment capitalized, so a new mod category needs no code.
+fn keybind_category_label(lang: UiLang, category: &str) -> String {
+    match category {
+        "key.categories.movement" => tr(lang, "Movement", "移動").to_owned(),
+        "key.categories.gameplay" => tr(lang, "Gameplay", "ゲームプレイ").to_owned(),
+        "key.categories.inventory" => tr(lang, "Inventory", "インベントリ").to_owned(),
+        "key.categories.multiplayer" => tr(lang, "Multiplayer", "マルチプレイ").to_owned(),
+        "key.categories.misc" => tr(lang, "Miscellaneous", "共通").to_owned(),
+        "key.categories.spectator" => tr(lang, "Spectator", "スペクテイター").to_owned(),
+        "key.categories.megu" => "Megu".to_owned(),
+        other => {
+            let leaf = other.rsplit('.').next().unwrap_or(other);
+            let mut chars = leaf.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().chain(chars).collect(),
+                None => other.to_owned(),
+            }
+        }
+    }
+}
+
 fn controls_tab(ctx: &mut Ctx, y0: i32) {
+    if ctx.state.keybinds_view == KeyBindsView::Binds {
+        key_binds_list(ctx, y0);
+        return;
+    }
     let lang = ctx.lang;
-    const LABELS: [(&str, &str); 17] = [
-        ("Forward", "前進"),
-        ("Back", "後退"),
-        ("Left", "左"),
-        ("Right", "右"),
-        ("Jump", "ジャンプ"),
-        ("Sneak", "スニーク"),
-        ("Sprint", "ダッシュ"),
-        ("Inventory", "インベントリ"),
-        ("Drop", "ドロップ"),
-        ("Swap Offhand", "オフハンド"),
-        ("Chat", "チャット"),
-        ("Command", "コマンド"),
-        ("Zoom", "ズーム"),
-        ("Perspective", "カメラ切替"),
-        ("Fullscreen", "フルスクリーン"),
-        ("Advancements", "進捗"),
-        ("Item Sort", "アイテム整理"),
-    ];
     let w = ctx.w;
     let row = |i: i32, col: i32| opt_rect(w, y0, i, col);
 
@@ -3680,7 +3729,12 @@ fn controls_tab(ctx: &mut Ctx, y0: i32) {
     // "Mouse Settings..." and "Key Binds..." are plain buttons that open
     // sub-screens in vanilla; this client renders both inline, below.
     ctx.inert_button(row(0, 0), tr(lang, "Mouse Settings...", "マウス設定..."));
-    ctx.inert_button(row(0, 1), tr(lang, "Key Binds...", "キー割り当て..."));
+    ctx.button(
+        WidgetId::ControlKeyBinds,
+        row(0, 1),
+        tr(lang, "Key Binds...", "キー割り当て..."),
+        true,
+    );
     // `Options.toggleCrouch()` / `toggleSprint()` are captioned with the
     // vanilla key names.
     opt_cycle(
@@ -3738,7 +3792,7 @@ fn controls_tab(ctx: &mut Ctx, y0: i32) {
     // dedicated Key Binds sub-screen does not exist in the screen state
     // yet (see the slice report): one column would push the last binds
     // below an unscrollable viewport.
-    for (index, (en, ja)) in LABELS.iter().enumerate() {
+    for (index, (_, en, ja)) in CONTROL_KEY_LABELS.iter().enumerate() {
         let col = (index / 9) as i32;
         let i = 5 + (index % 9) as i32;
         let r = row(i, col);
@@ -3781,6 +3835,117 @@ fn controls_tab(ctx: &mut Ctx, y0: i32) {
                     lang,
                     "Press any key… Esc cancels",
                     "キーを押してください… (Escでキャンセル)",
+                ),
+            );
+        }
+    }
+}
+
+/// Vanilla `KeyBindsScreen`: every vanilla and mod rebind under its category
+/// header, with a per-row `Reset` and a `Reset All` footer.
+///
+/// Rows paint in [`UiState::keybind_row_order`]'s order, so
+/// `WidgetId::KeyBindRow(i)` / `WidgetId::KeyBindReset(i)` address exactly the
+/// row the player sees. A binding that collides with another row in an
+/// overlapping context paints red with the same `[!]` badge the other settings
+/// pages use, an unbound row reads `Not Bound`, and an armed capture shows the
+/// press-a-key prompt in its cell.
+fn key_binds_list(ctx: &mut Ctx, y0: i32) {
+    let lang = ctx.lang;
+    let categories = ctx.state.keybind_categories();
+    let x = opt_col_x(ctx.w, 0);
+    let label_px = (OPT_ROW_W - KEYBIND_CELL_W - KEYBIND_RESET_W - 8).max(20) as usize;
+    let mut line = 0i32;
+    let mut flat = 0usize;
+    for category in &categories {
+        let header = lr(x, opt_row_y(y0, line), OPT_ROW_W, OPT_H);
+        line += 1;
+        if header.y >= ctx.clip_top && header.bottom() <= ctx.band_top {
+            let title = keybind_category_label(lang, &category.category);
+            ctx.text(
+                header.x,
+                header.y + (OPT_H - 8) / 2,
+                1,
+                pal::ACCENT,
+                crate::draw::first_px(&title, OPT_ROW_W as usize),
+            );
+        }
+        for row in &category.rows {
+            let r = lr(x, opt_row_y(y0, line), OPT_ROW_W, OPT_H);
+            line += 1;
+            let index = flat;
+            flat += 1;
+            if r.y < ctx.clip_top || r.bottom() > ctx.band_top {
+                continue;
+            }
+            let label = control_key_label(lang, &row.id, &row.action);
+            let caption = if row.conflicted {
+                format!("{label} [!]")
+            } else {
+                label.to_string()
+            };
+            ctx.text(
+                r.x,
+                r.y + (OPT_H - 8) / 2,
+                1,
+                if row.conflicted { pal::WARNING } else { pal::TEXT },
+                crate::draw::first_px(&caption, label_px),
+            );
+            let reset = lr(
+                r.right() - KEYBIND_CELL_W - KEYBIND_RESET_W - 4,
+                r.y,
+                KEYBIND_RESET_W,
+                OPT_H,
+            );
+            ctx.btn(
+                WidgetId::KeyBindReset(index),
+                reset,
+                tr(lang, "Reset", "リセット"),
+            );
+            let cell = lr(r.right() - KEYBIND_CELL_W, r.y, KEYBIND_CELL_W, OPT_H);
+            let binding = if row.capturing {
+                Cow::Borrowed(tr(lang, "Press…", "キーを押す"))
+            } else {
+                format_key_label(&row.key, lang)
+            };
+            ctx.btn(WidgetId::KeyBindRow(index), cell, &binding);
+            if row.conflicted {
+                ctx.border(
+                    cell.x,
+                    cell.y,
+                    cell.right() - cell.x,
+                    cell.bottom() - cell.y,
+                    pal::WARNING,
+                );
+            }
+        }
+    }
+    let actions = lr(x, opt_row_y(y0, line), OPT_ROW_W, OPT_H);
+    if actions.y >= ctx.clip_top && actions.bottom() <= ctx.band_top {
+        let half = (OPT_ROW_W - 4) / 2;
+        ctx.btn(
+            WidgetId::KeyBindResetAll,
+            lr(actions.x, actions.y, half, OPT_H),
+            tr(lang, "Reset All", "全部リセット"),
+        );
+        ctx.btn(
+            WidgetId::KeyBindBack,
+            lr(actions.x + half + 4, actions.y, half, OPT_H),
+            tr(lang, "Done", "戻す"),
+        );
+    }
+    if ctx.state.capturing_keybind_id.is_some() {
+        let prompt = lr(x, opt_row_y(y0, line + 1), OPT_ROW_W, OPT_H);
+        if prompt.y >= ctx.clip_top && prompt.y + 8 <= ctx.band_top {
+            ctx.text(
+                prompt.x,
+                prompt.y + 6,
+                1,
+                pal::ACCENT,
+                tr(
+                    lang,
+                    "Press any key… Esc unbinds",
+                    "キーを押してください… (Escで未設定)",
                 ),
             );
         }
@@ -8537,7 +8702,9 @@ fn modal(ctx: &mut Ctx) {
 mod tests {
     use super::*;
     use crate::draw::UiCommand;
-    use crate::qol_helpers::{KeyBindings, KeybindEntry, ToastKind};
+    use crate::qol_helpers::{
+        KeyBindings, KeybindContext, KeybindEntry, ModKeybindDescriptor, ToastKind,
+    };
 
     fn rect_of(cmd: &UiCommand) -> Option<UiRect> {
         match cmd {
@@ -10202,5 +10369,130 @@ mod tests {
                 V::NarratorHotkey,
             ]
         );
+    }
+
+    // -------------------------------------------------------------------
+    // Controls → Key Binds (generic vanilla + mod rebinding)
+    // -------------------------------------------------------------------
+
+    fn jetpack_descriptor() -> ModKeybindDescriptor {
+        ModKeybindDescriptor {
+            mod_id: "zzzmod".to_string(),
+            translation_key: "key.zzzmod.toggle_jetpack".to_string(),
+            category_key: "key.categories.zzzmod".to_string(),
+            default_key: "KeyG".to_string(),
+            context: KeybindContext::InGame,
+        }
+    }
+
+    #[test]
+    fn key_binds_list_groups_mod_binds_and_flags_cross_vanilla_conflicts() {
+        let mut ui = menu_state(UiLang::En, Screen::Settings(SettingsTab::Controls));
+        ui.keybinds = KeyBindings::vanilla_defaults();
+        ui.register_mod_keybinds(&[jetpack_descriptor()]);
+        ui.keybinds_view = KeyBindsView::Binds;
+        // The mod rows register after the vanilla set, so the tail of the list
+        // is where they land; scroll there before measuring.
+        let _ = ui.render(1280, 720);
+        ui.scroll_menu(10_000);
+        let (draw, regions) = layout_screen(&ui, 1280, 720);
+        let texts: Vec<&str> = draw
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                UiCommand::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|text| *text == "Zzzmod"),
+            "mod category header missing: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text.contains("toggle_jetpack")),
+            "mod bind row missing: {texts:?}"
+        );
+        let rows = ui.keybind_row_order();
+        let index = rows
+            .iter()
+            .position(|id| id == "key.zzzmod.toggle_jetpack")
+            .expect("mod row registered");
+        assert!(regions.iter().any(|region| region.id == WidgetId::KeyBindRow(index)));
+        assert!(regions
+            .iter()
+            .any(|region| region.id == WidgetId::KeyBindReset(index)));
+        assert!(regions
+            .iter()
+            .any(|region| region.id == WidgetId::KeyBindResetAll));
+        assert!(regions.iter().any(|region| region.id == WidgetId::KeyBindBack));
+
+        // Taking a vanilla key paints the row red with the `[!]` badge.
+        let mut conflicted = ui.clone();
+        assert!(conflicted.rebind_key("key.zzzmod.toggle_jetpack", "W"));
+        let (draw, _) = layout_screen(&conflicted, 1280, 720);
+        let mut warning_text = false;
+        let mut red_border = false;
+        for command in &draw.commands {
+            match command {
+                // The mod row is the one on screen at max scroll: its caption
+                // carries the `[!]` conflict badge in the warning palette.
+                UiCommand::Text { text, color, .. }
+                    if *color == pal::WARNING && text.contains("[!]") =>
+                {
+                    warning_text = true;
+                }
+                UiCommand::BorderRect { color, .. } if *color == pal::WARNING => {
+                    red_border = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(warning_text, "conflicting row must paint in the warning palette");
+        assert!(red_border, "conflicting key cell must be outlined");
+    }
+
+    #[test]
+    fn key_binds_list_ja_labels_are_fully_covered_by_the_font() {
+        // Regression: a category header or reset caption in a glyph the
+        // bitmap font lacks would ship as tofu on the Key Binds screen.
+        let mut ui = menu_state(UiLang::Ja, Screen::Settings(SettingsTab::Controls));
+        ui.keybinds = KeyBindings::vanilla_defaults();
+        ui.register_mod_keybinds(&[jetpack_descriptor()]);
+        ui.keybinds_view = KeyBindsView::Binds;
+        let mut offenders: Vec<String> = Vec::new();
+        for (w, h) in [(1280u32, 720u32), (640u32, 360u32)] {
+            let _ = ui.render(w, h);
+            ui.scroll_menu(10_000);
+            let (draw, _) = layout_screen(&ui, w, h);
+            for command in &draw.commands {
+                if let UiCommand::Text { text, .. } = command {
+                    if text.chars().any(|c| !crate::draw::glyph_is_covered(c)) {
+                        offenders.push(format!("{w}x{h}: {text:?}"));
+                    }
+                }
+            }
+        }
+        assert!(offenders.is_empty(), "JA tofu on Key Binds: {offenders:?}");
+    }
+
+    #[test]
+    fn controls_overview_keeps_its_shipped_bind_grid() {
+        // The overview half of the Controls page must not grow the Key Binds
+        // list: the shipped two-column preview and its `Key Binds...` entry
+        // stay exactly where they were.
+        let mut ui = menu_state(UiLang::En, Screen::Settings(SettingsTab::Controls));
+        ui.keybinds = KeyBindings::vanilla_defaults();
+        ui.keybinds_view = KeyBindsView::Overview;
+        // Unscrolled: row 0 carries the `Key Binds...` entry beside the bind
+        // preview, and no Key Binds list widget exists on this surface.
+        let _ = ui.render(1280, 720);
+        let (_draw, regions) = layout_screen(&ui, 1280, 720);
+        assert!(regions.iter().any(|region| region.id == WidgetId::ControlKeyBinds));
+        assert!(regions
+            .iter()
+            .any(|region| matches!(region.id, WidgetId::ControlKey(_))));
+        assert!(!regions
+            .iter()
+            .any(|region| matches!(region.id, WidgetId::KeyBindRow(_))));
     }
 }

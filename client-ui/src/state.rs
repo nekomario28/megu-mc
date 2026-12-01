@@ -269,6 +269,53 @@ pub enum SettingsLayoutMode {
     MeguTabbed,
 }
 
+/// Which half of the Controls page is painted.
+///
+/// Vanilla's `ControlsScreen` opens `KeyBindsScreen` as its own surface; this
+/// client keeps the overview (mouse settings, sensitivity, the two column
+/// bind preview) in place and swaps in the full category-grouped Key Binds
+/// list when the player presses `Key Binds...`. The overview keeps the row
+/// layout the shipped tests pin, and the list gets the scrolling it needs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KeyBindsView {
+    /// `ControlsScreen`: pointer settings plus the shipped bind grid.
+    #[default]
+    Overview,
+    /// `KeyBindsScreen`: every vanilla and mod bind, grouped by category.
+    Binds,
+}
+
+/// One row of the Controls → Key Binds list: the registry row merged with the
+/// live binding the settings own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeybindRow {
+    /// Canonical action id (`key.forward`, `key.zzzmod.toggle_jetpack`).
+    pub id: String,
+    /// Display name of the action.
+    pub action: String,
+    /// Category header key the row groups under.
+    pub category: String,
+    /// Live binding (canonical input name, or `Unbound`).
+    pub key: String,
+    /// The binding `Reset` restores.
+    pub default_key: String,
+    /// Namespace of the registering mod, if any.
+    pub mod_id: Option<String>,
+    /// The binding competes for its physical input with another row.
+    pub conflicted: bool,
+    /// The player is capturing a new binding for this row.
+    pub capturing: bool,
+}
+
+/// One category header of the Key Binds list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeybindCategory {
+    /// Category key (`key.categories.movement`, `key.categories.zzzmod`).
+    pub category: String,
+    /// Rows under this header, in registration order.
+    pub rows: Vec<KeybindRow>,
+}
+
 /// The top-level screen the UI is showing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Screen {
@@ -1275,6 +1322,36 @@ impl KeyBindings {
         *slot = value;
         true
     }
+
+    /// Index of the canonical `key.*` action id in the [`KeyBindings::get`] /
+    /// [`KeyBindings::set`] order, or `None` when this struct does not store
+    /// that action.
+    ///
+    /// The order is the wire order the controls UI and the host both use; the
+    /// ids are the canonical translation keys, so one id names one slot
+    /// everywhere (settings, `options.txt`, mod keybinds).
+    pub fn index_of_id(&self, id: &str) -> Option<usize> {
+        Some(match id {
+            "key.forward" => 0,
+            "key.back" => 1,
+            "key.left" => 2,
+            "key.right" => 3,
+            "key.jump" => 4,
+            "key.sneak" => 5,
+            "key.sprint" => 6,
+            "key.inventory" => 7,
+            "key.drop" => 8,
+            "key.swapOffhand" => 9,
+            "key.chat" => 10,
+            "key.command" => 11,
+            "key.zoom" => 12,
+            "key.togglePerspective" => 13,
+            "key.fullscreen" => 14,
+            "key.advancements" => 15,
+            "key.sort_inventory" => 16,
+            _ => return None,
+        })
+    }
 }
 
 impl Default for VisualStyleSettings {
@@ -1325,6 +1402,11 @@ pub struct UiSettings {
     /// `0` = automatic, `1..=4` are fixed UI scale factors.
     pub gui_scale: u8,
     pub keys: KeyBindings,
+    /// Bindings outside the legacy [`KeyBindings`] slots — the rest of the
+    /// vanilla 1.21.1 action set plus every registered mod `KeyMapping`,
+    /// keyed by canonical `key.*` translation key. Mirrors the persisted
+    /// `client-app` `extra_keybinds` map 1:1; the host syncs both ways.
+    pub extra_keybinds: std::collections::BTreeMap<String, String>,
     pub audio: AudioSettings,
     pub shader_quick: ShaderQuickSettings,
     pub qol: QolSettings,
@@ -1375,6 +1457,7 @@ impl Default for UiSettings {
             gamma_pct: 100,
             gui_scale: 0,
             keys: KeyBindings::default(),
+            extra_keybinds: std::collections::BTreeMap::new(),
             audio: AudioSettings::default(),
             shader_quick: ShaderQuickSettings::default(),
             qol: QolSettings::default(),
@@ -3107,6 +3190,18 @@ pub enum WidgetId {
     TabLanguage,
     TabControls,
     ControlKey(usize),
+    /// `ControlsScreen`'s `Key Binds...` button — swaps the Controls page to
+    /// [`KeyBindsView::Binds`].
+    ControlKeyBinds,
+    /// One row of the Key Binds list (index into
+    /// [`KeyBindsView`]'s flattened row order).
+    KeyBindRow(usize),
+    /// The per-row `Reset` button of the Key Binds list.
+    KeyBindReset(usize),
+    /// `Reset All` — restores every vanilla and mod default binding.
+    KeyBindResetAll,
+    /// `Done` on the Key Binds list, back to the Controls overview.
+    KeyBindBack,
     /// Vanilla `Options.sensitivity()`: the percent slider over
     /// [`UiSettings::mouse_sensitivity_pct`] on the Controls tab. Its track
     /// is the `10..=200` percent the setting already prints, so a click maps
@@ -4026,6 +4121,12 @@ pub struct UiState {
     /// section audits it with
     /// [`crate::qol_helpers::detect_keybind_conflicts`].
     pub keybinds: crate::qol_helpers::KeyBindings,
+    /// Which Controls surface is painted — the overview or the
+    /// category-grouped Key Binds list.
+    pub keybinds_view: KeyBindsView,
+    /// Action id waiting for a physical input while the Key Binds list is up.
+    /// The host completes it; `Escape` unbinds the action instead.
+    pub capturing_keybind_id: Option<String>,
     /// Opt-in auto-reconnect countdown state; the host ticks it and
     /// dials [`crate::qol_helpers::AutoReconnectController::dial_target`].
     pub auto_reconnect: crate::qol_helpers::AutoReconnectController,
@@ -4107,6 +4208,8 @@ impl Default for UiState {
             recipe_browser: crate::recipe_browser::RecipeBrowserState::default(),
             toasts: crate::qol_helpers::ToastQueue::default(),
             keybinds: crate::qol_helpers::KeyBindings::vanilla_defaults(),
+            keybinds_view: KeyBindsView::Overview,
+            capturing_keybind_id: None,
             auto_reconnect: crate::qol_helpers::AutoReconnectController::default(),
             chat_scroll: crate::qol_helpers::ChatScrollLockState::default(),
             chat_session: ChatSession::default(),
@@ -4931,7 +5034,9 @@ impl UiState {
             | SettingsTab::AccessibilitySettings
             | SettingsTab::Telemetry => opt_row_bottom(0, OPT_ROW_H),
             SettingsTab::Controls => {
-                if self.capturing_key_binding.is_some() {
+                if self.keybinds_view == KeyBindsView::Binds {
+                    opt_row_bottom(self.keybind_list_last_line(), OPT_ROW_H)
+                } else if self.capturing_key_binding.is_some() {
                     opt_row_bottom(14, line_row)
                 } else {
                     opt_row_bottom(13, OPT_ROW_H)
@@ -4956,7 +5061,9 @@ impl UiState {
             VanillaPage::Audio => opt_sub_row_bottom(6, OPT_ROW_H),
             // Same row model as the tabbed page minus the Megu block.
             VanillaPage::Controls => {
-                if self.capturing_key_binding.is_some() {
+                if self.keybinds_view == KeyBindsView::Binds {
+                    opt_sub_row_bottom(self.keybind_list_last_line(), OPT_ROW_H)
+                } else if self.capturing_key_binding.is_some() {
                     opt_sub_row_bottom(14, OPT_ROW_LINE_DY + OPT_LINE_H)
                 } else {
                     opt_sub_row_bottom(13, OPT_ROW_H)
@@ -5071,6 +5178,21 @@ impl UiState {
                 if self.capturing_key_binding.take().is_some() =>
             {
                 Vec::new()
+            }
+            // Vanilla's `KeyBindsList` sets the binding to `Not Bound` when
+            // Escape lands while a rebind is capturing — it never restores the
+            // previous key.
+            UiInputEvent::KeyPressed(UiKey::Escape) if self.capturing_keybind_id.is_some() => {
+                let Some(id) = self.capturing_keybind_id.take() else {
+                    return Vec::new();
+                };
+                let prior = self.settings.clone();
+                self.unbind_key(&id);
+                if self.settings == prior {
+                    return Vec::new();
+                }
+                self.push_settings_undo(prior);
+                vec![UiAction::SettingsChanged]
             }
             UiInputEvent::KeyPressed(key) => self.handle_key(key),
             UiInputEvent::CharTyped(c) => self.handle_char(c),
@@ -5642,6 +5764,14 @@ impl UiState {
         if self.modal.take().is_some() {
             return Vec::new(); // modal dismissed only
         }
+        // The Key Binds list closes back to the Controls overview, exactly like
+        // vanilla's `KeyBindsScreen.onClose`.
+        if self.keybinds_view == KeyBindsView::Binds && matches!(self.screen, Screen::Settings(_)) {
+            self.keybinds_view = KeyBindsView::Overview;
+            self.capturing_keybind_id = None;
+            self.focus_index = None;
+            return Vec::new();
+        }
         // A Settings child surface (a vanilla sub-screen or Megu's extras
         // screen) closes to the vanilla options grid, exactly like
         // vanilla's `OptionsSubScreen.onClose` returning to
@@ -6117,6 +6247,42 @@ impl UiState {
             WidgetId::ControlKey(index) => {
                 self.capturing_key_binding = (index < 17).then_some(index);
                 Vec::new()
+            }
+            WidgetId::ControlKeyBinds => {
+                self.keybinds_view = KeyBindsView::Binds;
+                self.capturing_keybind_id = None;
+                Vec::new()
+            }
+            WidgetId::KeyBindBack => {
+                self.keybinds_view = KeyBindsView::Overview;
+                self.capturing_keybind_id = None;
+                Vec::new()
+            }
+            WidgetId::KeyBindRow(index) => {
+                // Clicking a bind cell starts capture for that action; the
+                // host completes it on the next physical key.
+                self.capturing_keybind_id = self.keybind_id_at(index).filter(|id| !id.is_empty());
+                Vec::new()
+            }
+            WidgetId::KeyBindReset(index) => {
+                let Some(id) = self.keybind_id_at(index) else {
+                    return Vec::new();
+                };
+                let prior = self.settings.clone();
+                if !self.reset_keybind(&id) || self.settings == prior {
+                    return Vec::new();
+                }
+                self.push_settings_undo(prior);
+                vec![UiAction::SettingsChanged]
+            }
+            WidgetId::KeyBindResetAll => {
+                let prior = self.settings.clone();
+                self.reset_all_keybinds();
+                if self.settings == prior {
+                    return Vec::new();
+                }
+                self.push_settings_undo(prior);
+                vec![UiAction::SettingsChanged]
             }
             WidgetId::ControlSensitivity => {
                 // Slider click: map x onto the 10..=200 percent track the
@@ -7274,6 +7440,195 @@ fn clamp_i(v: i32, lo: i32, hi: i32) -> u8 {
     v.clamp(lo, hi) as u8
 }
 
+// ---------------------------------------------------------------------------
+// Key Binds registry (generic vanilla + mod rebinding)
+// ---------------------------------------------------------------------------
+
+impl UiState {
+    /// Register the mod key bindings a jar scan discovered so they show up in
+    /// Controls → Key Binds under their own category.
+    ///
+    /// Re-registering (a mod reload, a second scan) is idempotent and keeps the
+    /// binding the player already chose; only identity, category, default and
+    /// context are refreshed from the descriptor.
+    pub fn register_mod_keybinds(&mut self, mods: &[crate::qol_helpers::ModKeybindDescriptor]) {
+        self.keybinds.register_mods(mods);
+    }
+
+    /// Live binding of one action id: the legacy `[keys]` slot first, then the
+    /// extra-keybind map, then the registry row's own value.
+    pub fn keybind_binding(&self, id: &str) -> String {
+        if let Some(index) = self.settings.keys.index_of_id(id) {
+            if let Some(value) = self.settings.keys.get(index) {
+                return value.to_string();
+            }
+        }
+        if let Some(value) = self.settings.extra_keybinds.get(id) {
+            return value.clone();
+        }
+        self.keybinds
+            .index_of_id(id)
+            .and_then(|index| self.keybinds.entries.get(index))
+            .map(|entry| entry.key.clone())
+            .unwrap_or_default()
+    }
+
+    /// Push the live bindings onto the registry rows so the Key Binds list and
+    /// its conflict check see exactly what the game dispatches on. The host
+    /// calls this after loading settings or importing an `options.txt`.
+    pub fn sync_keybind_rows(&mut self) {
+        for index in 0..self.keybinds.entries.len() {
+            let id = self.keybinds.entries[index].id.clone();
+            if id.is_empty() {
+                continue;
+            }
+            let binding = self.keybind_binding(&id);
+            if !binding.is_empty() {
+                self.keybinds.entries[index].key = binding;
+            }
+        }
+    }
+
+    /// Bind action `id` (vanilla or mod) to `input`, writing the owning
+    /// settings slot and the registry row together. Returns whether the action
+    /// is known.
+    pub fn rebind_key(&mut self, id: &str, input: &str) -> bool {
+        let binding = crate::qol_helpers::canonical_binding_name(input);
+        let legacy = self.settings.keys.index_of_id(id);
+        if legacy.is_none() && self.keybinds.index_of_id(id).is_none() {
+            return false;
+        }
+        match legacy {
+            Some(index) => {
+                self.settings.keys.set(index, binding.clone());
+            }
+            None => {
+                self.settings
+                    .extra_keybinds
+                    .insert(id.to_string(), binding.clone());
+            }
+        }
+        self.keybinds.rebind(id, &binding);
+        if self.capturing_keybind_id.as_deref() == Some(id) {
+            self.capturing_keybind_id = None;
+        }
+        true
+    }
+
+    /// Unbind action `id`. This is what `Escape` does while a rebind is
+    /// capturing, exactly like vanilla's `KeyBindsList`.
+    pub fn unbind_key(&mut self, id: &str) -> bool {
+        self.rebind_key(id, crate::qol_helpers::UNBOUND_BINDING)
+    }
+
+    /// Restore one action's default binding — the legacy `[keys]` default for
+    /// the original seventeen, the registered default for everything else
+    /// (including mod binds).
+    pub fn reset_keybind(&mut self, id: &str) -> bool {
+        if let Some(index) = self.settings.keys.index_of_id(id) {
+            let default = KeyBindings::default()
+                .get(index)
+                .unwrap_or_default()
+                .to_string();
+            return self.rebind_key(id, &default);
+        }
+        let Some(default) = self
+            .keybinds
+            .index_of_id(id)
+            .and_then(|index| self.keybinds.entries.get(index))
+            .map(|entry| entry.default_key.clone())
+        else {
+            return false;
+        };
+        self.rebind_key(id, &default)
+    }
+
+    /// Restore every vanilla and mod binding to its default.
+    pub fn reset_all_keybinds(&mut self) {
+        self.settings.keys = KeyBindings::default();
+        self.settings.extra_keybinds.clear();
+        self.keybinds.reset_all();
+        self.capturing_keybind_id = None;
+    }
+
+    /// The Key Binds list: every registered row grouped by category, with the
+    /// live binding and the conflict/capture state the painter needs.
+    ///
+    /// Category order is the registry's first-registration order, so vanilla
+    /// categories keep vanilla's order and a mod category lands where its mod
+    /// registered it — no hardcoded category list anywhere.
+    pub fn keybind_categories(&self) -> Vec<KeybindCategory> {
+        let conflicts = crate::qol_helpers::detect_keybind_conflicts(&self.keybinds);
+        let conflicted = crate::qol_helpers::conflicted_bind_indices(&conflicts);
+        let mut categories: Vec<KeybindCategory> = Vec::new();
+        for (category, rows) in self.keybinds.category_groups() {
+            let mut entries = Vec::with_capacity(rows.len());
+            for index in rows {
+                let Some(entry) = self.keybinds.entries.get(index) else {
+                    continue;
+                };
+                let key = if entry.id.is_empty() {
+                    entry.key.clone()
+                } else {
+                    self.keybind_binding(&entry.id)
+                };
+                entries.push(KeybindRow {
+                    id: entry.id.clone(),
+                    action: entry.action.clone(),
+                    category: entry.category_key().to_string(),
+                    key: if key.is_empty() { entry.key.clone() } else { key },
+                    default_key: entry.default_key.clone(),
+                    mod_id: entry.mod_id.clone(),
+                    conflicted: conflicted.contains(&index),
+                    capturing: !entry.id.is_empty()
+                        && self.capturing_keybind_id.as_deref() == Some(entry.id.as_str()),
+                });
+            }
+            categories.push(KeybindCategory {
+                category,
+                rows: entries,
+            });
+        }
+        categories
+    }
+
+    /// Flattened Key Binds row order — the index space
+    /// [`WidgetId::KeyBindRow`] and [`WidgetId::KeyBindReset`] use, shared by
+    /// the painter and the click router so they cannot disagree.
+    pub fn keybind_row_order(&self) -> Vec<String> {
+        self.keybind_categories()
+            .into_iter()
+            .flat_map(|category| category.rows.into_iter().map(|row| row.id))
+            .collect()
+    }
+
+    /// Canonical action id at `index` in [`Self::keybind_row_order`].
+    pub fn keybind_id_at(&self, index: usize) -> Option<String> {
+        self.keybind_row_order().into_iter().nth(index)
+    }
+
+    /// Lines the Key Binds list paints above its footer: one per category
+    /// header plus one per binding row. Layout and the scroll limit both
+    /// measure with it, so the last row can always be scrolled into view.
+    pub fn keybind_list_lines(&self) -> i32 {
+        self.keybind_categories()
+            .iter()
+            .map(|category| 1 + category.rows.len() as i32)
+            .sum()
+    }
+
+    /// Index of the last row the Key Binds list paints: the `Reset All` / `Done`
+    /// row, or the capture prompt below it while a rebind is armed.
+    pub fn keybind_list_last_line(&self) -> i32 {
+        let lines = self.keybind_list_lines();
+        if self.capturing_keybind_id.is_some() {
+            lines + 1
+        } else {
+            lines
+        }
+    }
+}
+
 /// `!slot` — the adjust helpers' `changed` contract for bool toggles.
 fn flip(slot: &mut bool) -> bool {
     *slot = !*slot;
@@ -8338,5 +8693,125 @@ mod sign_editor_escape_tests {
         let actions = ui.handle_input(UiInputEvent::KeyPressed(UiKey::Escape));
         assert_eq!(actions, vec![UiAction::OpenScreen(Screen::Pause)]);
         assert_eq!(ui.screen, Screen::Pause);
+    }
+}
+
+#[cfg(test)]
+mod keybind_registry_tests {
+    use super::*;
+
+    fn jetpack() -> crate::qol_helpers::ModKeybindDescriptor {
+        crate::qol_helpers::ModKeybindDescriptor {
+            mod_id: "zzzmod".to_string(),
+            translation_key: "key.zzzmod.toggle_jetpack".to_string(),
+            category_key: "key.categories.zzzmod".to_string(),
+            default_key: "KeyG".to_string(),
+            context: crate::qol_helpers::KeybindContext::InGame,
+        }
+    }
+
+    #[test]
+    fn registering_mod_keybinds_makes_them_visible_rebindable_and_resettable() {
+        let mut ui = UiState::new();
+        assert_eq!(ui.keybind_binding("key.forward"), "KeyW");
+        ui.register_mod_keybinds(&[jetpack()]);
+
+        // The row is listed under the mod's own category, exactly once.
+        let categories = ui.keybind_categories();
+        let group = categories
+            .iter()
+            .find(|category| category.category == "key.categories.zzzmod")
+            .expect("mod category listed");
+        assert_eq!(group.rows.len(), 1);
+        assert_eq!(group.rows[0].id, "key.zzzmod.toggle_jetpack");
+        assert_eq!(group.rows[0].key, "KeyG");
+        assert_eq!(group.rows[0].default_key, "KeyG");
+        assert!(!group.rows[0].conflicted);
+
+        // Rebinding writes the extra map and the row together.
+        assert!(ui.rebind_key("key.zzzmod.toggle_jetpack", "KeyJ"));
+        assert_eq!(
+            ui.settings
+                .extra_keybinds
+                .get("key.zzzmod.toggle_jetpack")
+                .map(String::as_str),
+            Some("KeyJ")
+        );
+        assert_eq!(ui.keybind_binding("key.zzzmod.toggle_jetpack"), "KeyJ");
+
+        // Escape-on-capture unbinds rather than restoring.
+        assert!(ui.unbind_key("key.zzzmod.toggle_jetpack"));
+        assert_eq!(
+            ui.keybind_binding("key.zzzmod.toggle_jetpack"),
+            crate::qol_helpers::UNBOUND_BINDING
+        );
+
+        // Reset restores the mod default; Reset All restores everything.
+        assert!(ui.reset_keybind("key.zzzmod.toggle_jetpack"));
+        assert_eq!(ui.keybind_binding("key.zzzmod.toggle_jetpack"), "KeyG");
+        assert!(ui.rebind_key("key.zzzmod.toggle_jetpack", "KeyJ"));
+        ui.reset_all_keybinds();
+        assert_eq!(ui.keybind_binding("key.zzzmod.toggle_jetpack"), "KeyG");
+        assert!(ui.settings.extra_keybinds.is_empty());
+        // Unknown ids are rejected instead of inventing a row.
+        assert!(!ui.rebind_key("key.nobody.nothing", "KeyP"));
+    }
+
+    #[test]
+    fn legacy_binds_mirror_into_the_settings_slot() {
+        let mut ui = UiState::new();
+        assert!(ui.rebind_key("key.forward", "KeyI"));
+        assert_eq!(ui.settings.keys.forward, "KeyI");
+        assert_eq!(ui.keybind_binding("key.forward"), "KeyI");
+        // A later host sync keeps the row and the settings slot in step.
+        ui.sync_keybind_rows();
+        let index = ui
+            .keybinds
+            .index_of_id("key.forward")
+            .expect("forward row");
+        assert_eq!(ui.keybinds.entries[index].key, "KeyI");
+        assert!(ui.reset_keybind("key.forward"));
+        assert_eq!(ui.settings.keys.forward, "KeyW");
+    }
+
+    #[test]
+    fn escape_while_capturing_unbinds_then_closes_the_list() {
+        let mut ui = UiState::new();
+        ui.screen = Screen::Settings(SettingsTab::Controls);
+        ui.keybinds_view = KeyBindsView::Binds;
+        ui.capturing_keybind_id = Some("key.jump".to_string());
+        let actions = ui.handle_input(UiInputEvent::KeyPressed(UiKey::Escape));
+        assert!(
+            matches!(actions.as_slice(), [UiAction::SettingsChanged]),
+            "{actions:?}"
+        );
+        assert_eq!(ui.capturing_keybind_id, None);
+        assert_eq!(ui.settings.keys.jump, "Unbound");
+        assert_eq!(ui.keybind_binding("key.jump"), "Unbound");
+
+        // The next Escape closes the list back to the Controls overview.
+        let actions = ui.handle_input(UiInputEvent::KeyPressed(UiKey::Escape));
+        assert!(actions.is_empty(), "{actions:?}");
+        assert_eq!(ui.keybinds_view, KeyBindsView::Overview);
+        assert_eq!(ui.screen, Screen::Settings(SettingsTab::Controls));
+    }
+
+    #[test]
+    fn key_bind_rows_share_one_index_space_with_the_painter() {
+        let mut ui = UiState::new();
+        ui.register_mod_keybinds(&[jetpack()]);
+        let order = ui.keybind_row_order();
+        assert_eq!(
+            order.last().map(String::as_str),
+            Some("key.zzzmod.toggle_jetpack")
+        );
+        for (index, id) in order.iter().enumerate() {
+            assert_eq!(ui.keybind_id_at(index).as_deref(), Some(id.as_str()));
+        }
+        // One line per category header plus one per row.
+        let lines = ui.keybind_list_lines();
+        let rows = order.len() as i32;
+        let categories = ui.keybind_categories().len() as i32;
+        assert_eq!(lines, rows + categories);
     }
 }

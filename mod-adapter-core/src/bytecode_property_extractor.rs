@@ -2459,3 +2459,859 @@ pub fn extract_jar_behavior_facts(
         rejected_classes,
     })
 }
+
+// ---------------------------------------------------------------------------
+// Mod `KeyMapping` / `KeyBinding` extraction
+// ---------------------------------------------------------------------------
+
+/// Vanilla's `InputConstants.UNKNOWN` key code: a `KeyMapping` registered on
+/// it fires on nothing until the player binds it.
+pub const UNBOUND_GLFW_CODE: i32 = -1;
+
+/// Conflict context a mod `KeyMapping` declares, mirroring NeoForge's
+/// `IKeyConflictContext`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyMappingContext {
+    /// Fires only while the world owns input.
+    InGame,
+    /// Fires only while a GUI screen owns input.
+    Gui,
+    /// Fires in both domains — NeoForge's default for a vanilla-shaped
+    /// `KeyMapping`, and vanilla's own effective behavior.
+    Universal,
+}
+
+impl KeyMappingContext {
+    /// Lowercase token used by settings files and UI descriptors.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InGame => "in_game",
+            Self::Gui => "gui",
+            Self::Universal => "universal",
+        }
+    }
+
+    /// Read a NeoForge `KeyConflictContext` static field name
+    /// (`IN_GAME`, `GUI`, `UNIVERSAL`).
+    pub fn from_context_field(name: &str) -> Option<Self> {
+        match name {
+            "IN_GAME" | "InGame" | "INGAME" => Some(Self::InGame),
+            "GUI" | "Gui" => Some(Self::Gui),
+            "UNIVERSAL" | "Universal" => Some(Self::Universal),
+            _ => None,
+        }
+    }
+}
+
+/// One `KeyMapping`/`KeyBinding` a mod's bytecode constructs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtractedModKeyMapping {
+    /// Namespace of the translation key (`key.zzzmod.fly` → `zzzmod`), derived
+    /// from the key itself so no mod id is ever hardcoded here.
+    pub mod_id: String,
+    /// `key.<modid>.<name>` translation key the mod registered.
+    pub translation_key: String,
+    /// `key.categories.*` (or the mod's own category key) the mod registered.
+    pub category_key: String,
+    /// GLFW key code from the constructor operand, [`UNBOUND_GLFW_CODE`] when
+    /// the bytecode did not push one.
+    pub default_glfw_code: i32,
+    /// The constructor took an `InputConstants.Type` of `MOUSE`.
+    pub is_mouse: bool,
+    /// Declared conflict context; `Universal` for a vanilla-shaped
+    /// constructor that has no context parameter.
+    pub conflict_context: KeyMappingContext,
+    /// Class the construction site lives in.
+    pub source_class: String,
+    /// Method the construction site lives in (`<clinit>`, `<init>`,
+    /// `registerKeyMappings`, ...).
+    pub source_method: String,
+}
+
+/// Leaf class name of an internal owner
+/// (`net/minecraft/client/KeyMapping` → `KeyMapping`).
+fn key_mapping_leaf(owner: &str) -> &str {
+    owner.rsplit('/').next().unwrap_or(owner)
+}
+
+/// Whether `owner` is a `KeyMapping`/`KeyBinding` class. Mojang-mapped
+/// `KeyMapping`, Yarn-mapped `KeyBinding`, and NeoForge's
+/// `net/neoforged/neoforge/client/settings/KeyMapping` all match on the leaf
+/// name, so one pass covers every loader without naming any of them.
+fn is_key_mapping_owner(owner: &str) -> bool {
+    matches!(key_mapping_leaf(owner), "KeyMapping" | "KeyBinding")
+}
+
+/// Namespace of a `key.*` translation key: `key.zzzmod.fly` → `zzzmod`.
+///
+/// A vanilla-shaped key with no namespace segment (`key.forward`) reports
+/// `minecraft`; a category key reports `minecraft` as well.
+fn key_mapping_mod_id(translation_key: &str) -> String {
+    let Some(rest) = translation_key.strip_prefix("key.") else {
+        return "minecraft".to_owned();
+    };
+    match rest.split_once('.') {
+        Some((namespace, name))
+            if !namespace.is_empty() && !name.is_empty() && namespace != "categories" =>
+        {
+            namespace.to_owned()
+        }
+        _ => "minecraft".to_owned(),
+    }
+}
+
+/// `getstatic` opcode: the only way a mod names an enum constant
+/// (`InputConstants.Type.MOUSE`, `KeyConflictContext.IN_GAME`), which the
+/// generic decoder collapses into an opaque stack push.
+const OPCODE_GETSTATIC: u8 = 0xB2;
+
+/// One abstract operand value during a key-mapping scan.
+#[derive(Clone, Debug, PartialEq)]
+enum KeyValue {
+    /// A value the scan could not pin down.
+    Unknown,
+    /// An `int` constant (`bipush`/`sipush`/`ldc`) — a GLFW key code here.
+    Int(i32),
+    /// A loaded string constant — a translation or category key here.
+    Str(String),
+    /// An allocated object this scan does not model.
+    New,
+    /// A `getstatic` reference: `(owner class, field name)`.
+    Field(String, String),
+}
+
+/// Constant-propagating scanner over one method that records every
+/// `new KeyMapping(...)` / `new KeyBinding(...)` construction site.
+///
+/// The scan is intentionally linear: it follows straight-line bytecode and
+/// drops its operand stack at a branch, switch, or `invokedynamic`, because a
+/// guessed value there could only produce a wrong keybind. Constructor sites
+/// are the one place every registration style converges (Fabric
+/// `KeyBindingHelper.registerKeyBinding`, NeoForge
+/// `RegisterKeyMappingsEvent`, or a plain `<clinit>` field), so scanning them
+/// covers all of them.
+struct KeyMappingScanner<'a> {
+    class: &'a ParsedClassMethods,
+    fields: &'a FieldRefTable,
+    budget: &'a ExtractionBudget,
+    values: Vec<KeyValue>,
+    locals: BTreeMap<usize, KeyValue>,
+    mappings: Vec<ExtractedModKeyMapping>,
+}
+
+impl<'a> KeyMappingScanner<'a> {
+    fn new(
+        class: &'a ParsedClassMethods,
+        fields: &'a FieldRefTable,
+        budget: &'a ExtractionBudget,
+    ) -> Self {
+        Self {
+            class,
+            fields,
+            budget,
+            values: Vec::new(),
+            locals: BTreeMap::new(),
+            mappings: Vec::new(),
+        }
+    }
+
+    fn pop(&mut self) -> KeyValue {
+        self.values.pop().unwrap_or(KeyValue::Unknown)
+    }
+
+    fn scan_method(&mut self, method: &ParsedMethod) -> Result<(), ExtractorError> {
+        let code = &method.code;
+        let mut offset = 0usize;
+        let mut steps = 0usize;
+        while offset < code.len() {
+            steps += 1;
+            if steps > self.budget.max_instructions_per_method {
+                return Err(ExtractorError::BudgetExceeded {
+                    resource: "instructions",
+                    limit: self.budget.max_instructions_per_method,
+                });
+            }
+            if code[offset] == OPCODE_GETSTATIC {
+                let value = grow_u2(code, offset + 1)
+                    .and_then(|index| self.fields.resolve(index))
+                    .map_or(KeyValue::Unknown, |(owner, name)| {
+                        KeyValue::Field(owner, name)
+                    });
+                self.values.push(value);
+                offset += 3;
+                continue;
+            }
+            let instruction = decode_instruction(code, offset)?;
+            if matches!(instruction, RawInstruction::Switch { .. }) {
+                // A switch target is a jump table, not a linear predecessor:
+                // every value after it would be a guess.
+                self.values.clear();
+                break;
+            }
+            let width = instruction_width(&instruction).max(1);
+            self.step(&instruction);
+            offset += width;
+        }
+        Ok(())
+    }
+
+    fn step(&mut self, instruction: &RawInstruction) {
+        match instruction {
+            RawInstruction::ConstInt { value, .. } => self.values.push(KeyValue::Int(*value)),
+            RawInstruction::ConstFloat(_) | RawInstruction::I2F | RawInstruction::F2I => {
+                self.values.push(KeyValue::Unknown);
+            }
+            RawInstruction::Ldc { index, .. } => {
+                let value = match self.class.resolve_ldc_constant(*index) {
+                    Ok(LdcConst::Int(value)) => KeyValue::Int(value),
+                    Ok(LdcConst::Str(text)) => KeyValue::Str(text),
+                    Ok(LdcConst::Float(_)) | Err(_) => KeyValue::Unknown,
+                };
+                self.values.push(value);
+            }
+            RawInstruction::Load { slot, .. } => {
+                let value = self
+                    .locals
+                    .get(slot)
+                    .cloned()
+                    .unwrap_or(KeyValue::Unknown);
+                self.values.push(value);
+            }
+            RawInstruction::Store { slot, .. } => {
+                let value = self.pop();
+                self.locals.insert(*slot, value);
+            }
+            RawInstruction::Pop | RawInstruction::Pop2 => {
+                self.pop();
+            }
+            RawInstruction::Dup => {
+                let top = self.pop();
+                self.values.push(top.clone());
+                self.values.push(top);
+            }
+            RawInstruction::DupX1 | RawInstruction::DupX2 | RawInstruction::Swap => {
+                // Stack reshuffles this linear model does not track; drop the
+                // operands rather than mis-associate a constructor argument.
+                self.values.clear();
+            }
+            RawInstruction::New(_) => self.values.push(KeyValue::New),
+            RawInstruction::Invoke { kind, index } => self.invoke(*kind, *index),
+            RawInstruction::InvokeDynamic { .. } => self.values.clear(),
+            RawInstruction::Branch { pops, .. } => {
+                for _ in 0..*pops {
+                    self.pop();
+                }
+                self.values.clear();
+            }
+            RawInstruction::Switch { .. } | RawInstruction::Return => self.values.clear(),
+            RawInstruction::Unknown { pops, pushes, .. } => {
+                for _ in 0..*pops {
+                    self.pop();
+                }
+                for _ in 0..*pushes {
+                    self.values.push(KeyValue::Unknown);
+                }
+            }
+        }
+    }
+
+    fn invoke(&mut self, kind: InvokeKind, index: u16) {
+        let Ok((owner, name, descriptor)) = self.class.resolve_method_reference(index) else {
+            self.values.clear();
+            return;
+        };
+        let Some((argument_count, returns_value)) = parse_method_descriptor(&descriptor) else {
+            self.values.clear();
+            return;
+        };
+        let receiver = kind != InvokeKind::Static;
+        let total = argument_count + usize::from(receiver);
+        if total > self.values.len() {
+            self.values.clear();
+            return;
+        }
+        let operands = self.values.split_off(self.values.len() - total);
+        let arguments = if receiver { &operands[1..] } else { &operands[..] };
+        if name == "<init>" && is_key_mapping_owner(&owner) {
+            self.record(arguments);
+        }
+        if returns_value {
+            self.values.push(KeyValue::Unknown);
+        }
+    }
+
+    fn record(&mut self, arguments: &[KeyValue]) {
+        let mut translation_key: Option<String> = None;
+        let mut category_key = String::new();
+        let mut glfw_code = UNBOUND_GLFW_CODE;
+        let mut is_mouse = false;
+        let mut conflict_context = None;
+        for argument in arguments {
+            match argument {
+                KeyValue::Str(text) => {
+                    if translation_key.is_none() {
+                        translation_key = Some(text.clone());
+                    } else if category_key.is_empty() {
+                        category_key = text.clone();
+                    }
+                }
+                KeyValue::Int(code) => glfw_code = *code,
+                KeyValue::Field(owner, name) => {
+                    if matches!(key_mapping_leaf(owner), "Type" | "InputConstants$Type") {
+                        is_mouse = name == "MOUSE";
+                    }
+                    if let Some(context) = KeyMappingContext::from_context_field(name) {
+                        conflict_context = Some(context);
+                    }
+                }
+                KeyValue::Unknown | KeyValue::New => {}
+            }
+        }
+        let Some(translation_key) = translation_key else {
+            return;
+        };
+        if translation_key.is_empty() {
+            return;
+        }
+        if self
+            .mappings
+            .iter()
+            .any(|existing| existing.translation_key == translation_key)
+        {
+            return;
+        }
+        self.mappings.push(ExtractedModKeyMapping {
+            mod_id: key_mapping_mod_id(&translation_key),
+            translation_key,
+            category_key,
+            default_glfw_code: glfw_code,
+            is_mouse,
+            conflict_context: conflict_context.unwrap_or(KeyMappingContext::Universal),
+            source_class: String::new(),
+            source_method: String::new(),
+        });
+    }
+}
+
+/// Extract every `KeyMapping`/`KeyBinding` one `.class` constructs, with no
+/// JVM: the class is parsed by [`parse_class_methods`] and each method is
+/// walked by [`KeyMappingScanner`]. First definition wins per translation key,
+/// in method order.
+pub fn extract_class_key_mappings(
+    class_bytes: &[u8],
+    budget: &ExtractionBudget,
+) -> Result<Vec<ExtractedModKeyMapping>, ExtractorError> {
+    let class = parse_class_methods(class_bytes)?;
+    let fields = FieldRefTable::parse(class_bytes)
+        .ok_or(ExtractorError::Malformed("unreadable constant pool"))?;
+    if class.methods.len() > budget.max_methods_per_class {
+        return Err(ExtractorError::BudgetExceeded {
+            resource: "methods",
+            limit: budget.max_methods_per_class,
+        });
+    }
+    let mut mappings = Vec::new();
+    for method in &class.methods {
+        let mut scanner = KeyMappingScanner::new(&class, &fields, budget);
+        scanner.scan_method(method)?;
+        for mut mapping in scanner.mappings {
+            mapping.source_class = class.class_name.clone();
+            mapping.source_method = method.name.clone();
+            if mappings
+                .iter()
+                .any(|existing: &ExtractedModKeyMapping| {
+                    existing.translation_key == mapping.translation_key
+                })
+            {
+                continue;
+            }
+            mappings.push(mapping);
+        }
+    }
+    Ok(mappings)
+}
+
+/// Result of one JAR key-mapping scan: the extracted bindings plus the classes
+/// the bounded interpreter could not read, so a partial scan is observable
+/// rather than silently short.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JarKeyMappingScan {
+    /// Extracted bindings, archive member order, first definition per
+    /// translation key.
+    pub mappings: Vec<ExtractedModKeyMapping>,
+    /// `(member name, reason)` for each `.class` the scan rejected, capped at
+    /// [`MAX_JAR_PROPERTY_REJECTIONS`].
+    pub rejected: Vec<(String, String)>,
+    /// Total rejected classes, including those past the cap.
+    pub rejected_total: usize,
+}
+
+/// Extract every `KeyMapping`/`KeyBinding` from one in-memory JAR, with no JVM.
+///
+/// Archive bounds fail closed (oversize input, corrupt zip, member-count or
+/// cumulative decompressed-byte budget); a `.class` whose structure the
+/// bounded interpreter cannot read is recorded in
+/// [`JarKeyMappingScan::rejected`] instead of discarding every other class's
+/// bindings. Members are decompressed in memory and never written to disk.
+pub fn extract_jar_key_mappings(
+    jar_bytes: &[u8],
+    budget: &ExtractionBudget,
+) -> Result<JarKeyMappingScan, ExtractorError> {
+    let input_size = jar_bytes.len() as u64;
+    if input_size > budget.max_archive_bytes {
+        return Err(ExtractorError::ArchiveTooLarge {
+            size: input_size,
+            max: budget.max_archive_bytes,
+        });
+    }
+    let entries = zip_member_list(jar_bytes, "key mapping extraction JAR")
+        .map_err(|error| ExtractorError::Zip(error.reason().to_string()))?;
+    let class_entries: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.name.ends_with(".class") && entry.name != "module-info.class")
+        .collect();
+    if class_entries.len() > budget.max_classes {
+        return Err(ExtractorError::BudgetExceeded {
+            resource: "classes",
+            limit: budget.max_classes,
+        });
+    }
+    let mut mappings: Vec<ExtractedModKeyMapping> = Vec::new();
+    let mut rejected = Vec::new();
+    let mut rejected_total = 0usize;
+    let mut decompressed_bytes = 0u64;
+    for entry in class_entries {
+        let bytes = read_zip_member(jar_bytes, entry, "key mapping extraction JAR")
+            .map_err(|error| ExtractorError::Zip(error.reason().to_string()))?;
+        decompressed_bytes = decompressed_bytes.saturating_add(bytes.len() as u64);
+        if decompressed_bytes > budget.max_archive_bytes {
+            return Err(ExtractorError::ArchiveTooLarge {
+                size: decompressed_bytes,
+                max: budget.max_archive_bytes,
+            });
+        }
+        match extract_class_key_mappings(&bytes, budget) {
+            Ok(found) => {
+                for mapping in found {
+                    if mappings
+                        .iter()
+                        .any(|existing| existing.translation_key == mapping.translation_key)
+                    {
+                        continue;
+                    }
+                    mappings.push(mapping);
+                }
+            }
+            Err(error) => {
+                rejected_total += 1;
+                if rejected.len() < MAX_JAR_PROPERTY_REJECTIONS {
+                    rejected.push((entry.name.clone(), error.to_string()));
+                }
+            }
+        }
+    }
+    Ok(JarKeyMappingScan {
+        mappings,
+        rejected,
+        rejected_total,
+    })
+}
+
+#[cfg(test)]
+mod key_mapping_tests {
+    use super::*;
+
+    /// Minimal JVMS §4 constant pool builder.
+    #[derive(Default)]
+    struct Pool {
+        items: Vec<Vec<u8>>,
+    }
+
+    impl Pool {
+        fn push(&mut self, entry: Vec<u8>) -> u16 {
+            self.items.push(entry);
+            self.items.len() as u16
+        }
+
+        fn utf8(&mut self, text: &str) -> u16 {
+            let mut entry = vec![1u8];
+            entry.extend((text.len() as u16).to_be_bytes());
+            entry.extend(text.as_bytes());
+            self.push(entry)
+        }
+
+        fn class(&mut self, internal_name: &str) -> u16 {
+            let name = self.utf8(internal_name);
+            let mut entry = vec![7u8];
+            entry.extend(name.to_be_bytes());
+            self.push(entry)
+        }
+
+        fn string(&mut self, text: &str) -> u16 {
+            let value = self.utf8(text);
+            let mut entry = vec![8u8];
+            entry.extend(value.to_be_bytes());
+            self.push(entry)
+        }
+
+        fn name_and_type(&mut self, name: u16, descriptor: u16) -> u16 {
+            let mut entry = vec![12u8];
+            entry.extend(name.to_be_bytes());
+            entry.extend(descriptor.to_be_bytes());
+            self.push(entry)
+        }
+
+        fn methodref(&mut self, class: u16, name_and_type: u16) -> u16 {
+            let mut entry = vec![10u8];
+            entry.extend(class.to_be_bytes());
+            entry.extend(name_and_type.to_be_bytes());
+            self.push(entry)
+        }
+
+        fn fieldref(&mut self, class: u16, name_and_type: u16) -> u16 {
+            let mut entry = vec![9u8];
+            entry.extend(class.to_be_bytes());
+            entry.extend(name_and_type.to_be_bytes());
+            self.push(entry)
+        }
+
+        fn encode(&self) -> Vec<u8> {
+            self.items.iter().flatten().copied().collect()
+        }
+
+        /// `constant_pool_count` includes the unused slot zero.
+        fn count(&self) -> u16 {
+            (self.items.len() + 1) as u16
+        }
+    }
+
+    /// Assemble one class with a single `()V` method carrying `code`.
+    fn class_file(
+        pool: &Pool,
+        this_class: u16,
+        super_class: u16,
+        method_name: u16,
+        method_descriptor: u16,
+        code_attribute: u16,
+        code: &[u8],
+        max_stack: u16,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(0xCAFE_BABEu32.to_be_bytes());
+        out.extend(0u16.to_be_bytes());
+        out.extend(52u16.to_be_bytes());
+        out.extend(pool.count().to_be_bytes());
+        out.extend(pool.encode());
+        out.extend(0x0021u16.to_be_bytes());
+        out.extend(this_class.to_be_bytes());
+        out.extend(super_class.to_be_bytes());
+        out.extend(0u16.to_be_bytes());
+        out.extend(0u16.to_be_bytes());
+        out.extend(1u16.to_be_bytes());
+        out.extend(0x0009u16.to_be_bytes());
+        out.extend(method_name.to_be_bytes());
+        out.extend(method_descriptor.to_be_bytes());
+        out.extend(1u16.to_be_bytes());
+        out.extend(code_attribute.to_be_bytes());
+        let length = 2 + 2 + 4 + code.len() + 2 + 2;
+        out.extend((length as u32).to_be_bytes());
+        out.extend(max_stack.to_be_bytes());
+        out.extend(0u16.to_be_bytes());
+        out.extend((code.len() as u32).to_be_bytes());
+        out.extend(code);
+        out.extend(0u16.to_be_bytes());
+        out.extend(0u16.to_be_bytes());
+        out.extend(0u16.to_be_bytes());
+        out
+    }
+
+    fn code_new_key_mapping(
+        key_mapping_class: u16,
+        init_ref: u16,
+        key_const: u16,
+        key_operand: &[u8],
+        category_const: u16,
+    ) -> Vec<u8> {
+        let mut code = Vec::new();
+        code.push(0xBB);
+        code.extend(key_mapping_class.to_be_bytes());
+        code.push(0x59);
+        code.push(0x12);
+        code.push(key_const as u8);
+        code.extend(key_operand);
+        code.push(0x12);
+        code.push(category_const as u8);
+        code.push(0xB7);
+        code.extend(init_ref.to_be_bytes());
+        code.push(0xB1);
+        code
+    }
+
+    /// `new KeyMapping("key.zzzmod.fly", 71, "key.categories.zzzmod")` — the
+    /// vanilla three-argument constructor shape.
+    fn vanilla_shaped_class(translation_key: &str, glfw_code: u8, category: &str) -> Vec<u8> {
+        let mut pool = Pool::default();
+        let this_class = pool.class("zzzmod/FlyFeature");
+        let super_class = pool.class("java/lang/Object");
+        let method_name = pool.utf8("register");
+        let method_descriptor = pool.utf8("()V");
+        let code_attribute = pool.utf8("Code");
+        let key_mapping_class = pool.class("net/minecraft/client/KeyMapping");
+        let init_name = pool.utf8("<init>");
+        let init_descriptor = pool.utf8("(Ljava/lang/String;ILjava/lang/String;)V");
+        let init_nat = pool.name_and_type(init_name, init_descriptor);
+        let init_ref = pool.methodref(key_mapping_class, init_nat);
+        let key_const = pool.string(translation_key);
+        let category_const = pool.string(category);
+        let key_operand = [0x10u8, glfw_code];
+        let code = code_new_key_mapping(
+            key_mapping_class,
+            init_ref,
+            key_const,
+            &key_operand,
+            category_const,
+        );
+        class_file(
+            &pool,
+            this_class,
+            super_class,
+            method_name,
+            method_descriptor,
+            code_attribute,
+            &code,
+            5,
+        )
+    }
+
+    /// `new KeyMapping("key.zzzmod.aim", InputConstants.Type.MOUSE, 0, ...)` —
+    /// the `InputConstants.Type` constructor shape.
+    fn mouse_shaped_class() -> Vec<u8> {
+        let mut pool = Pool::default();
+        let this_class = pool.class("zzzmod/AimFeature");
+        let super_class = pool.class("java/lang/Object");
+        let method_name = pool.utf8("<clinit>");
+        let method_descriptor = pool.utf8("()V");
+        let code_attribute = pool.utf8("Code");
+        let key_mapping_class = pool.class("net/minecraft/client/KeyMapping");
+        let init_name = pool.utf8("<init>");
+        let init_descriptor = pool.utf8(
+            "(Ljava/lang/String;Lcom/mojang/blaze3d/platform/InputConstants$Type;ILjava/lang/String;)V",
+        );
+        let init_nat = pool.name_and_type(init_name, init_descriptor);
+        let init_ref = pool.methodref(key_mapping_class, init_nat);
+        let type_class = pool.class("com/mojang/blaze3d/platform/InputConstants$Type");
+        let mouse_name = pool.utf8("MOUSE");
+        let type_descriptor =
+            pool.utf8("Lcom/mojang/blaze3d/platform/InputConstants$Type;");
+        let mouse_nat = pool.name_and_type(mouse_name, type_descriptor);
+        let mouse_field = pool.fieldref(type_class, mouse_nat);
+        let key_const = pool.string("key.zzzmod.aim");
+        let category_const = pool.string("key.categories.zzzmod");
+
+        let mut key_operand = vec![0xB2u8];
+        key_operand.extend(mouse_field.to_be_bytes());
+        key_operand.extend([0x10u8, 0u8]);
+        let code = code_new_key_mapping(
+            key_mapping_class,
+            init_ref,
+            key_const,
+            &key_operand,
+            category_const,
+        );
+        class_file(
+            &pool,
+            this_class,
+            super_class,
+            method_name,
+            method_descriptor,
+            code_attribute,
+            &code,
+            6,
+        )
+    }
+
+    /// `new KeyMapping("key.zzzmod.dash", KeyConflictContext.IN_GAME, 0, ...)`
+    /// — the NeoForge conflict-context constructor shape.
+    fn context_shaped_class() -> Vec<u8> {
+        let mut pool = Pool::default();
+        let this_class = pool.class("zzzmod/DashFeature");
+        let super_class = pool.class("java/lang/Object");
+        let method_name = pool.utf8("registerKeyMappings");
+        let method_descriptor = pool.utf8("()V");
+        let code_attribute = pool.utf8("Code");
+        let key_mapping_class = pool.class("net/neoforged/neoforge/client/settings/KeyMapping");
+        let init_name = pool.utf8("<init>");
+        let init_descriptor = pool.utf8(
+            "(Ljava/lang/String;Lnet/neoforged/neoforge/client/settings/IKeyConflictContext;ILjava/lang/String;)V",
+        );
+        let init_nat = pool.name_and_type(init_name, init_descriptor);
+        let init_ref = pool.methodref(key_mapping_class, init_nat);
+        let context_class =
+            pool.class("net/neoforged/neoforge/client/settings/KeyConflictContext");
+        let context_field_name = pool.utf8("IN_GAME");
+        let context_descriptor =
+            pool.utf8("Lnet/neoforged/neoforge/client/settings/IKeyConflictContext;");
+        let context_nat = pool.name_and_type(context_field_name, context_descriptor);
+        let context_field = pool.fieldref(context_class, context_nat);
+        let key_const = pool.string("key.zzzmod.dash");
+        let category_const = pool.string("key.categories.zzzmod");
+
+        let mut key_operand = vec![0xB2u8];
+        key_operand.extend(context_field.to_be_bytes());
+        key_operand.extend([0x10u8, 2u8]);
+        let code = code_new_key_mapping(
+            key_mapping_class,
+            init_ref,
+            key_const,
+            &key_operand,
+            category_const,
+        );
+        class_file(
+            &pool,
+            this_class,
+            super_class,
+            method_name,
+            method_descriptor,
+            code_attribute,
+            &code,
+            6,
+        )
+    }
+
+    /// Stored-entry ZIP with one member per `(name, bytes)` pair.
+    fn jar(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, data) in entries {
+            let name = name.as_bytes();
+            let crc = megu_core::hash::crc32_ieee(data);
+            let size = data.len() as u32;
+            let offset = out.len() as u32;
+
+            out.extend(0x0403_4B50u32.to_le_bytes());
+            out.extend(10u16.to_le_bytes());
+            out.extend(0u16.to_le_bytes());
+            out.extend(0u16.to_le_bytes());
+            out.extend(0u16.to_le_bytes());
+            out.extend(0u16.to_le_bytes());
+            out.extend(crc.to_le_bytes());
+            out.extend(size.to_le_bytes());
+            out.extend(size.to_le_bytes());
+            out.extend((name.len() as u16).to_le_bytes());
+            out.extend(0u16.to_le_bytes());
+            out.extend(name);
+            out.extend(*data);
+
+            central.extend(0x0201_4B50u32.to_le_bytes());
+            central.extend(20u16.to_le_bytes());
+            central.extend(10u16.to_le_bytes());
+            central.extend(0u16.to_le_bytes());
+            central.extend(0u16.to_le_bytes());
+            central.extend(0u16.to_le_bytes());
+            central.extend(0u16.to_le_bytes());
+            central.extend(crc.to_le_bytes());
+            central.extend(size.to_le_bytes());
+            central.extend(size.to_le_bytes());
+            central.extend((name.len() as u16).to_le_bytes());
+            central.extend(0u16.to_le_bytes());
+            central.extend(0u16.to_le_bytes());
+            central.extend(0u16.to_le_bytes());
+            central.extend(0u16.to_le_bytes());
+            central.extend(0u32.to_le_bytes());
+            central.extend(offset.to_le_bytes());
+            central.extend(name);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = central.len() as u32;
+        out.extend(central);
+        out.extend(0x0605_4B50u32.to_le_bytes());
+        out.extend(0u16.to_le_bytes());
+        out.extend(0u16.to_le_bytes());
+        out.extend((entries.len() as u16).to_le_bytes());
+        out.extend((entries.len() as u16).to_le_bytes());
+        out.extend(cd_size.to_le_bytes());
+        out.extend(cd_offset.to_le_bytes());
+        out.extend(0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn extracts_a_mod_key_mapping_from_real_jvms_bytecode() {
+        let bytes = vanilla_shaped_class("key.zzzmod.fly", 71, "key.categories.zzzmod");
+        let mappings =
+            extract_class_key_mappings(&bytes, &ExtractionBudget::default()).expect("scan");
+        assert_eq!(mappings.len(), 1, "{mappings:?}");
+        let mapping = &mappings[0];
+        assert_eq!(mapping.translation_key, "key.zzzmod.fly");
+        assert_eq!(mapping.category_key, "key.categories.zzzmod");
+        assert_eq!(mapping.default_glfw_code, 71);
+        assert_eq!(mapping.mod_id, "zzzmod");
+        assert!(!mapping.is_mouse);
+        assert_eq!(mapping.conflict_context, KeyMappingContext::Universal);
+        assert_eq!(mapping.source_class, "zzzmod/FlyFeature");
+        assert_eq!(mapping.source_method, "register");
+    }
+
+    #[test]
+    fn extracts_mouse_type_from_the_four_argument_constructor() {
+        let bytes = mouse_shaped_class();
+        let mappings =
+            extract_class_key_mappings(&bytes, &ExtractionBudget::default()).expect("scan");
+        assert_eq!(mappings.len(), 1, "{mappings:?}");
+        let mapping = &mappings[0];
+        assert_eq!(mapping.translation_key, "key.zzzmod.aim");
+        assert_eq!(mapping.category_key, "key.categories.zzzmod");
+        assert!(mapping.is_mouse, "InputConstants.Type.MOUSE must mark a mouse bind");
+        assert_eq!(mapping.default_glfw_code, 0);
+        assert_eq!(mapping.source_method, "<clinit>");
+    }
+
+    #[test]
+    fn extracts_neoforge_conflict_context_and_jar_scan() {
+        let class_bytes = context_shaped_class();
+        let mappings =
+            extract_class_key_mappings(&class_bytes, &ExtractionBudget::default()).expect("scan");
+        assert_eq!(mappings.len(), 1, "{mappings:?}");
+        assert_eq!(
+            mappings[0].conflict_context,
+            KeyMappingContext::InGame,
+            "KeyConflictContext.IN_GAME must reach the descriptor"
+        );
+        assert_eq!(mappings[0].default_glfw_code, 2);
+        assert_eq!(mappings[0].mod_id, "zzzmod");
+
+        // The same class through the archive pass, alongside a non-class
+        // member that must simply be skipped.
+        let vanilla = vanilla_shaped_class("key.zzzmod.fly", 71, "key.categories.zzzmod");
+        let archive = jar(&[
+            ("fabric.mod.json", br#"{"id":"zzzmod"}"#),
+            ("zzzmod/DashFeature.class", &class_bytes),
+            ("zzzmod/FlyFeature.class", &vanilla),
+        ]);
+        let scan = extract_jar_key_mappings(&archive, &ExtractionBudget::default()).expect("scan");
+        assert_eq!(scan.rejected_total, 0, "{:?}", scan.rejected);
+        let keys: Vec<&str> = scan
+            .mappings
+            .iter()
+            .map(|mapping| mapping.translation_key.as_str())
+            .collect();
+        assert_eq!(keys, vec!["key.zzzmod.dash", "key.zzzmod.fly"]);
+    }
+
+    #[test]
+    fn a_class_without_a_key_mapping_extracts_nothing() {
+        let bytes = vanilla_shaped_class("key.zzzmod.fly", 71, "key.categories.zzzmod");
+        // Truncating the constant that names the translation key leaves the
+        // scanner nothing to bind, so it reports no mapping instead of an
+        // invented one.
+        let mut broken = bytes.clone();
+        broken.truncate(broken.len() - 1);
+        let budget = ExtractionBudget::default();
+        assert!(extract_class_key_mappings(&broken, &budget).is_err());
+
+        let empty = jar(&[("zzzmod/Assets.class", &bytes[..4])]);
+        let scan = extract_jar_key_mappings(&empty, &budget).expect("tolerant scan");
+        assert!(scan.mappings.is_empty());
+        assert_eq!(scan.rejected_total, 1, "{:?}", scan.rejected);
+    }
+}

@@ -565,82 +565,496 @@ pub fn food_preview_stats(item_name: &str) -> Option<(u8, f32)> {
 }
 
 // ---------------------------------------------------------------------------
-// Keybind conflict detection
+// Keybind registry, rebinding and conflict detection
 // ---------------------------------------------------------------------------
 
-/// One assignable control row shown on `Settings -> Controls`.
+/// Input domain a binding fires in — vanilla's `KeyMapping` conflict context.
+///
+/// A `Universal` binding competes for the same physical input in *both* the
+/// in-game and GUI domains, so it overlaps both; the two specific domains only
+/// overlap themselves. Comparing domains this way is what keeps a GUI-only
+/// binding from flagging a gameplay binding on the same key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum KeybindContext {
+    /// Fires while the world owns input.
+    #[default]
+    InGame,
+    /// Fires while a GUI screen owns input.
+    Gui,
+    /// Fires in both domains.
+    Universal,
+}
+
+impl KeybindContext {
+    /// Map the legacy `gui_context` flag onto a domain.
+    pub const fn from_gui_context(gui_context: bool) -> Self {
+        if gui_context {
+            Self::Gui
+        } else {
+            Self::InGame
+        }
+    }
+
+    /// `true` when a binding in `self` also fires in `other`'s domain, so the
+    /// two rows really compete for one physical input.
+    pub const fn overlaps(self, other: Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::Universal, _)
+                | (_, Self::Universal)
+                | (Self::InGame, Self::InGame)
+                | (Self::Gui, Self::Gui)
+        )
+    }
+
+    /// Lowercase token used by settings files and mod descriptors.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InGame => "in_game",
+            Self::Gui => "gui",
+            Self::Universal => "universal",
+        }
+    }
+
+    /// Parse a lowercase-or-mixed-case context token; `None` when unknown.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "in_game" | "ingame" => Some(Self::InGame),
+            "gui" => Some(Self::Gui),
+            "universal" | "in_game_gui" => Some(Self::Universal),
+            _ => None,
+        }
+    }
+}
+
+/// One assignable control row shown on `Settings -> Controls > Key Binds`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeybindEntry {
+    /// Canonical action identity (`key.forward`, `key.zzzmod.toggle_jetpack`).
+    /// Empty for a bare display row that predates the registry.
+    pub id: String,
     /// Human-readable action name (`"Forward"`, `"Open Chat"`).
     pub action: String,
     /// The key it currently fires on (`"W"`, `"Space"`, `"LControl"`).
     /// Empty = unbound; unbound rows never conflict.
     pub key: String,
-    /// `true` for bindings that only fire inside a GUI context (chat,
-    /// inventory, menus). GUI-context keys collide only with other
-    /// GUI-context bindings — a chat key sharing a letter with a
-    /// movement key is not a real conflict.
-    pub gui_context: bool,
+    /// Input domain the binding fires in.
+    pub context: KeybindContext,
+    /// Grouping header key: a vanilla `key.categories.*` id or the mod's own
+    /// category key. Empty groups under `key.categories.misc`.
+    pub category: String,
+    /// The binding `Reset` restores.
+    pub default_key: String,
+    /// Namespace of the mod that registered the row; `None` for a built-in.
+    pub mod_id: Option<String>,
 }
 
 impl KeybindEntry {
+    /// One row in the pre-registry display shape. Kept for the existing
+    /// Controls callers: it has no identity, so it cannot be rebound or reset.
     pub fn new(action: &str, key: &str, gui_context: bool) -> Self {
         Self {
+            id: String::new(),
             action: action.to_string(),
             key: key.to_string(),
-            gui_context,
+            context: KeybindContext::from_gui_context(gui_context),
+            category: String::new(),
+            default_key: String::new(),
+            mod_id: None,
+        }
+    }
+
+    /// Attach the identity a rebindable row needs: canonical `key.*` id, the
+    /// category header, and the default binding `Reset` restores.
+    pub fn with_identity(mut self, id: &str, category: &str, default_key: &str) -> Self {
+        self.id = id.to_string();
+        self.category = category.to_string();
+        self.default_key = default_key.to_string();
+        self
+    }
+
+    /// Attach the mod that registered the row and the context it declared.
+    pub fn from_mod(mut self, mod_id: &str, context: KeybindContext) -> Self {
+        self.mod_id = Some(mod_id.to_string());
+        self.context = context;
+        self
+    }
+
+    /// Grouping header key, defaulting to vanilla's `Misc` bucket.
+    pub fn category_key(&self) -> &str {
+        if self.category.is_empty() {
+            "key.categories.misc"
+        } else {
+            &self.category
+        }
+    }
+
+    /// `true` when this row fires on nothing.
+    pub fn is_unbound(&self) -> bool {
+        is_unbound_key(&self.key)
+    }
+
+    /// Rebind the row to `input`; `Unbound` (or an empty name) unbinds it.
+    pub fn rebind(&mut self, input: &str) {
+        self.key = canonical_binding_name(input);
+    }
+
+    /// Unbind the row (vanilla's Escape-during-capture behavior).
+    pub fn unbind(&mut self) {
+        self.key = UNBOUND_BINDING.to_string();
+    }
+
+    /// Restore the row's declared default binding.
+    pub fn reset(&mut self) {
+        self.key = self.default_key.clone();
+    }
+}
+
+/// Canonical spelling of a row bound to nothing.
+pub const UNBOUND_BINDING: &str = "Unbound";
+
+/// Whether `key` names no binding at all: the empty string, whitespace,
+/// `Unbound`/`None`/`-`, or vanilla's `options.txt` spelling
+/// `key.keyboard.unknown`.
+pub fn is_unbound_key(key: &str) -> bool {
+    let trimmed = key.trim();
+    trimmed.is_empty()
+        || trimmed == "-"
+        || trimmed.eq_ignore_ascii_case(UNBOUND_BINDING)
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("key.keyboard.unknown")
+}
+
+/// Normalize a host-supplied input name into the row's stored spelling, so
+/// `""` becomes [`UNBOUND_BINDING`] and everything else keeps its name (the
+/// host owns the canonical `winit`/GLFW naming).
+pub fn canonical_binding_name(input: &str) -> String {
+    if is_unbound_key(input) {
+        UNBOUND_BINDING.to_string()
+    } else {
+        input.trim().to_string()
+    }
+}
+
+/// One mod `KeyMapping` as the host hands it to the Controls screen — the
+/// runtime mirror of `mod-adapter-core`'s extracted mapping, with no bytecode
+/// dependency in this crate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModKeybindDescriptor {
+    /// Namespace of the mod that registered it (`zzzmod`).
+    pub mod_id: String,
+    /// Canonical translation key (`key.zzzmod.toggle_jetpack`).
+    pub translation_key: String,
+    /// Category key the mod registered (`key.categories.zzzmod`, or a vanilla
+    /// `key.categories.*` it reused).
+    pub category_key: String,
+    /// Default binding as a canonical input name; `Unbound` when the mod
+    /// registered the key on `InputConstants.UNKNOWN`.
+    pub default_key: String,
+    /// Conflict context the mod declared.
+    pub context: KeybindContext,
+}
+
+impl ModKeybindDescriptor {
+    /// The row this descriptor registers.
+    pub fn entry(&self) -> KeybindEntry {
+        let action = self
+            .translation_key
+            .rsplit('.')
+            .next()
+            .unwrap_or(&self.translation_key)
+            .to_string();
+        KeybindEntry {
+            id: self.translation_key.clone(),
+            action,
+            key: canonical_binding_name(&self.default_key),
+            context: self.context,
+            category: self.category_key.clone(),
+            default_key: canonical_binding_name(&self.default_key),
+            mod_id: Some(self.mod_id.clone()),
         }
     }
 }
 
-/// The Controls page binding table. Pure display data — the host owns
-/// rebinding; this crate only detects and highlights collisions.
+/// The Controls page binding table: registered row identity plus the live
+/// binding each row shows. The host owns canonical rebinding; this crate
+/// detects collisions, groups rows and applies the reset rules.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KeyBindings {
-    /// Rows in display order; conflict reports index into this.
+    /// Rows in registration order; conflict reports index into this.
     pub entries: Vec<KeybindEntry>,
 }
 
 impl KeyBindings {
-    /// The stock client control set, pre-populated so `Settings ->
-    /// Controls` has something to audit before the host syncs real
-    /// bindings in.
+    /// The stock control set, pre-populated so `Settings -> Controls` has
+    /// something to audit before the host syncs real bindings in.
+    ///
+    /// Row order is pinned by the shipped Controls layout and its tests
+    /// (`Sprint` at index 6, `Zoom` at index 16), so rows added after the
+    /// original list are appended rather than re-sorted; the Key Binds screen
+    /// groups them by [`KeybindEntry::category_key`] for display.
     pub fn vanilla_defaults() -> Self {
-        let entries = [
-            ("Forward", "W", false),
-            ("Back", "S", false),
-            ("Left", "A", false),
-            ("Right", "D", false),
-            ("Jump", "Space", false),
-            ("Sneak", "LShift", false),
-            ("Sprint", "LControl", false),
-            ("Attack", "MouseLeft", false),
-            ("Use Item", "MouseRight", false),
-            ("Pick Block", "MouseMiddle", false),
-            ("Drop", "Q", false),
-            ("Hotbar 1", "1", false),
-            ("Hotbar 9", "9", false),
-            ("Swap Hands", "F", false),
-            ("Perspective", "F5", false),
-            ("Screenshot", "F2", false),
-            ("Zoom", "C", false),
-            ("Inventory", "E", true),
-            ("Chat", "T", true),
-            ("Command", "/", true),
-            ("Player List", "Tab", true),
-            ("Sort Inventory", "R", true),
+        let entries = vec![
+            KeybindEntry::new("Forward", "W", false).with_identity(
+                "key.forward",
+                "key.categories.movement",
+                "W",
+            ),
+            KeybindEntry::new("Back", "S", false).with_identity(
+                "key.back",
+                "key.categories.movement",
+                "S",
+            ),
+            KeybindEntry::new("Left", "A", false).with_identity(
+                "key.left",
+                "key.categories.movement",
+                "A",
+            ),
+            KeybindEntry::new("Right", "D", false).with_identity(
+                "key.right",
+                "key.categories.movement",
+                "D",
+            ),
+            KeybindEntry::new("Jump", "Space", false).with_identity(
+                "key.jump",
+                "key.categories.movement",
+                "Space",
+            ),
+            KeybindEntry::new("Sneak", "LShift", false).with_identity(
+                "key.sneak",
+                "key.categories.movement",
+                "LShift",
+            ),
+            KeybindEntry::new("Sprint", "LControl", false).with_identity(
+                "key.sprint",
+                "key.categories.movement",
+                "LControl",
+            ),
+            KeybindEntry::new("Attack", "MouseLeft", false).with_identity(
+                "key.attack",
+                "key.categories.gameplay",
+                "MouseLeft",
+            ),
+            KeybindEntry::new("Use Item", "MouseRight", false).with_identity(
+                "key.use",
+                "key.categories.gameplay",
+                "MouseRight",
+            ),
+            KeybindEntry::new("Pick Block", "MouseMiddle", false).with_identity(
+                "key.pickItem",
+                "key.categories.gameplay",
+                "MouseMiddle",
+            ),
+            KeybindEntry::new("Drop", "Q", false).with_identity(
+                "key.drop",
+                "key.categories.gameplay",
+                "Q",
+            ),
+            KeybindEntry::new("Hotbar 1", "1", false).with_identity(
+                "key.hotbar.1",
+                "key.categories.inventory",
+                "1",
+            ),
+            KeybindEntry::new("Hotbar 9", "9", false).with_identity(
+                "key.hotbar.9",
+                "key.categories.inventory",
+                "9",
+            ),
+            KeybindEntry::new("Swap Hands", "F", false).with_identity(
+                "key.swapOffhand",
+                "key.categories.gameplay",
+                "F",
+            ),
+            KeybindEntry::new("Perspective", "F5", false).with_identity(
+                "key.togglePerspective",
+                "key.categories.misc",
+                "F5",
+            ),
+            KeybindEntry::new("Screenshot", "F2", false).with_identity(
+                "key.screenshot",
+                "key.categories.misc",
+                "F2",
+            ),
+            KeybindEntry::new("Zoom", "C", false).with_identity(
+                "key.zoom",
+                "key.categories.megu",
+                "C",
+            ),
+            KeybindEntry::new("Inventory", "E", true).with_identity(
+                "key.inventory",
+                "key.categories.inventory",
+                "E",
+            ),
+            KeybindEntry::new("Chat", "T", true).with_identity(
+                "key.chat",
+                "key.categories.multiplayer",
+                "T",
+            ),
+            KeybindEntry::new("Command", "/", true).with_identity(
+                "key.command",
+                "key.categories.multiplayer",
+                "/",
+            ),
+            KeybindEntry::new("Player List", "Tab", true).with_identity(
+                "key.playerList",
+                "key.categories.multiplayer",
+                "Tab",
+            ),
+            KeybindEntry::new("Sort Inventory", "R", true).with_identity(
+                "key.sort_inventory",
+                "key.categories.megu",
+                "R",
+            ),
+            // Rows appended after the original list: the hotbar slots between
+            // the two the Controls preview already showed, then the binds the
+            // pre-registry table never listed.
+            KeybindEntry::new("Hotbar 2", "2", false).with_identity(
+                "key.hotbar.2",
+                "key.categories.inventory",
+                "2",
+            ),
+            KeybindEntry::new("Hotbar 3", "3", false).with_identity(
+                "key.hotbar.3",
+                "key.categories.inventory",
+                "3",
+            ),
+            KeybindEntry::new("Hotbar 4", "4", false).with_identity(
+                "key.hotbar.4",
+                "key.categories.inventory",
+                "4",
+            ),
+            KeybindEntry::new("Hotbar 5", "5", false).with_identity(
+                "key.hotbar.5",
+                "key.categories.inventory",
+                "5",
+            ),
+            KeybindEntry::new("Hotbar 6", "6", false).with_identity(
+                "key.hotbar.6",
+                "key.categories.inventory",
+                "6",
+            ),
+            KeybindEntry::new("Hotbar 7", "7", false).with_identity(
+                "key.hotbar.7",
+                "key.categories.inventory",
+                "7",
+            ),
+            KeybindEntry::new("Hotbar 8", "8", false).with_identity(
+                "key.hotbar.8",
+                "key.categories.inventory",
+                "8",
+            ),
+            KeybindEntry::new("Advancements", "L", true).with_identity(
+                "key.advancements",
+                "key.categories.misc",
+                "L",
+            ),
+            KeybindEntry::new("Fullscreen", "F11", false).with_identity(
+                "key.fullscreen",
+                "key.categories.misc",
+                "F11",
+            ),
+            KeybindEntry::new("Smooth Camera", UNBOUND_BINDING, false).with_identity(
+                "key.smoothCamera",
+                "key.categories.misc",
+                UNBOUND_BINDING,
+            ),
+            KeybindEntry::new("Spectator Outlines", UNBOUND_BINDING, false).with_identity(
+                "key.spectatorOutlines",
+                "key.categories.spectator",
+                UNBOUND_BINDING,
+            ),
         ];
-        Self {
-            entries: entries
-                .iter()
-                .map(|(a, k, g)| KeybindEntry::new(a, k, *g))
-                .collect(),
+        Self { entries }
+    }
+
+    /// Index of the row whose canonical id matches `id`.
+    pub fn index_of_id(&self, id: &str) -> Option<usize> {
+        self.entries.iter().position(|entry| entry.id == id)
+    }
+
+    /// Rebind `id` to `input`. Returns whether the row exists.
+    pub fn rebind(&mut self, id: &str, input: &str) -> bool {
+        match self.index_of_id(id) {
+            Some(index) => {
+                self.entries[index].rebind(input);
+                true
+            }
+            None => false,
         }
+    }
+
+    /// Unbind `id` (what Escape does while a rebind is capturing).
+    pub fn unbind(&mut self, id: &str) -> bool {
+        match self.index_of_id(id) {
+            Some(index) => {
+                self.entries[index].unbind();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Restore `id`'s declared default. Returns whether the row exists.
+    pub fn reset_row(&mut self, id: &str) -> bool {
+        match self.index_of_id(id) {
+            Some(index) => {
+                self.entries[index].reset();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Restore every row's declared default — vanilla and mod rows alike.
+    pub fn reset_all(&mut self) {
+        for entry in &mut self.entries {
+            entry.reset();
+        }
+    }
+
+    /// Register (or refresh) the mod rows this client discovered.
+    ///
+    /// Re-registering is idempotent and non-destructive: an existing row keeps
+    /// the binding the player chose, and only its identity/default/context are
+    /// refreshed from the descriptor. New rows are appended, so the vanilla
+    /// rows keep their indices.
+    pub fn register_mods(&mut self, mods: &[ModKeybindDescriptor]) {
+        for descriptor in mods {
+            let fresh = descriptor.entry();
+            match self.index_of_id(&fresh.id) {
+                Some(index) => {
+                    let existing = &mut self.entries[index];
+                    if existing.key.is_empty() {
+                        existing.key = fresh.key;
+                    }
+                    existing.action = fresh.action;
+                    existing.category = fresh.category;
+                    existing.default_key = fresh.default_key;
+                    existing.context = fresh.context;
+                    existing.mod_id = fresh.mod_id;
+                }
+                None => self.entries.push(fresh),
+            }
+        }
+    }
+
+    /// Category headers in first-registration order, each with its row
+    /// indices in display order — the grouping the Key Binds screen paints.
+    pub fn category_groups(&self) -> Vec<(String, Vec<usize>)> {
+        let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+        for (index, entry) in self.entries.iter().enumerate() {
+            let key = entry.category_key().to_string();
+            match groups.iter_mut().find(|(name, _)| *name == key) {
+                Some((_, rows)) => rows.push(index),
+                None => groups.push((key, vec![index])),
+            }
+        }
+        groups
     }
 }
 
 /// One detected collision: two binding rows sharing a normalized key in
-/// the same context. `(first_index, second_index, normalized_key)`.
+/// overlapping contexts. `(first_index, second_index, normalized_key)`.
 pub type KeybindConflict = (usize, usize, String);
 
 /// Normalize a key name for comparison: case-insensitive, whitespace
@@ -652,19 +1066,21 @@ fn normalize_key(key: &str) -> String {
         .collect()
 }
 
-/// Find every colliding key assignment — red flags on the Controls
-/// page. Unbound rows never conflict, and gameplay keys
-/// only collide with gameplay keys (GUI-context bindings live in a
-/// separate input domain). Pairs are reported in stable index order.
+/// Find every colliding key assignment — red flags on the Key Binds screen.
+///
+/// Unbound rows never conflict, and a `Universal` row conflicts with a row in
+/// either domain. Vanilla and mod rows live in the same table, so a mod bind
+/// that takes a vanilla key is reported exactly like a vanilla collision.
+/// Pairs are reported in stable index order.
 pub fn detect_keybind_conflicts(bindings: &KeyBindings) -> Vec<KeybindConflict> {
     let mut conflicts = Vec::new();
     for (i, a) in bindings.entries.iter().enumerate() {
-        let ka = normalize_key(&a.key);
-        if ka.is_empty() {
+        if a.is_unbound() {
             continue;
         }
+        let ka = normalize_key(&a.key);
         for (j, b) in bindings.entries.iter().enumerate().skip(i + 1) {
-            if a.gui_context != b.gui_context {
+            if b.is_unbound() || !a.context.overlaps(b.context) {
                 continue;
             }
             if normalize_key(&b.key) == ka {
@@ -676,7 +1092,7 @@ pub fn detect_keybind_conflicts(bindings: &KeyBindings) -> Vec<KeybindConflict> 
 }
 
 /// Indices of every row participating in at least one conflict — the
-/// set the Controls page badges with `[!]`.
+/// set the Key Binds screen badges in red.
 pub fn conflicted_bind_indices(conflicts: &[KeybindConflict]) -> Vec<usize> {
     let mut indices: Vec<usize> = Vec::new();
     for &(i, j, _) in conflicts {
@@ -1350,6 +1766,89 @@ mod tests {
             ],
         };
         assert!(detect_keybind_conflicts(&unbound).is_empty());
+    }
+
+    #[test]
+    fn mod_keybinds_register_in_their_category_and_reset_to_their_default() {
+        let mut binds = KeyBindings::vanilla_defaults();
+        binds.register_mods(&[ModKeybindDescriptor {
+            mod_id: "zzzmod".to_string(),
+            translation_key: "key.zzzmod.toggle_jetpack".to_string(),
+            category_key: "key.categories.zzzmod".to_string(),
+            default_key: "KeyG".to_string(),
+            context: KeybindContext::Universal,
+        }]);
+        let index = binds
+            .index_of_id("key.zzzmod.toggle_jetpack")
+            .expect("mod row registered");
+        assert_eq!(binds.entries[index].key, "KeyG");
+        assert_eq!(binds.entries[index].mod_id.as_deref(), Some("zzzmod"));
+        assert_eq!(binds.entries[index].action, "toggle_jetpack");
+        // It groups under the mod's own category, which needs no code.
+        let groups = binds.category_groups();
+        assert!(
+            groups.iter().any(|(name, rows)| {
+                name == "key.categories.zzzmod" && rows.contains(&index)
+            }),
+            "{groups:?}"
+        );
+        // Re-registering keeps the player's binding.
+        binds.rebind("key.zzzmod.toggle_jetpack", "KeyJ");
+        binds.register_mods(&[ModKeybindDescriptor {
+            mod_id: "zzzmod".to_string(),
+            translation_key: "key.zzzmod.toggle_jetpack".to_string(),
+            category_key: "key.categories.zzzmod".to_string(),
+            default_key: "KeyG".to_string(),
+            context: KeybindContext::Universal,
+        }]);
+        assert_eq!(binds.entries[index].key, "KeyJ");
+        // Reset restores the mod default, not a vanilla one.
+        assert!(binds.reset_row("key.zzzmod.toggle_jetpack"));
+        assert_eq!(binds.entries[index].key, "KeyG");
+        // `Reset All` restores the mod default too.
+        binds.rebind("key.zzzmod.toggle_jetpack", "KeyJ");
+        binds.reset_all();
+        assert_eq!(binds.entries[index].key, "KeyG");
+    }
+
+    #[test]
+    fn universal_contexts_and_unbound_rows_drive_conflict_reporting() {
+        let binds = KeyBindings {
+            entries: vec![
+                KeybindEntry::new("Mod Aim", "MouseLeft", false)
+                    .with_identity("key.zzzmod.aim", "key.categories.zzzmod", "MouseLeft")
+                    .from_mod("zzzmod", KeybindContext::Universal),
+                KeybindEntry::new("Attack", "MouseLeft", false).with_identity(
+                    "key.attack",
+                    "key.categories.gameplay",
+                    "MouseLeft",
+                ),
+                KeybindEntry::new("Smooth Camera", UNBOUND_BINDING, false).with_identity(
+                    "key.smoothCamera",
+                    "key.categories.misc",
+                    UNBOUND_BINDING,
+                ),
+                KeybindEntry::new("Chat", "T", true)
+                    .with_identity("key.chat", "key.categories.multiplayer", "T"),
+            ],
+        };
+        // A Universal mod bind overlaps the in-game domain, so the two mouse
+        // binds collide even though neither is GUI-scoped.
+        let conflicts = detect_keybind_conflicts(&binds);
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        assert_eq!((conflicts[0].0, conflicts[0].1), (0, 1));
+        // An unbound row never conflicts, even on a shared key.
+        let mut rebound = binds.clone();
+        rebound.entries[2].rebind("T");
+        let conflicted = conflicted_bind_indices(&detect_keybind_conflicts(&rebound));
+        assert!(!conflicted.contains(&2), "{conflicted:?}");
+        // Unbinding the GUI row leaves only the Universal/in-game collision.
+        rebound.entries[3].unbind();
+        let remaining = detect_keybind_conflicts(&rebound);
+        assert_eq!(remaining.len(), 1, "{remaining:?}");
+        assert_eq!((remaining[0].0, remaining[0].1), (0, 1));
+        assert!(is_unbound_key("key.keyboard.unknown"));
+        assert_eq!(canonical_binding_name(""), UNBOUND_BINDING);
     }
 
     // -- auto-replenish ----------------------------------------------------

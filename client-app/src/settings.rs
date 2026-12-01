@@ -14,6 +14,7 @@
 //! from the official launcher keep their FOV, render distance, clouds,
 //! particles, and VSync automatically. Pure std Rust; zero dependencies.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use megu_client_mesh::RenderBackendPreference;
@@ -147,6 +148,28 @@ macro_rules! define_key_binding_accessors {
                 )+
                 false
             }
+
+            /// The bound input of the canonical field slot (`"keys.forward"`).
+            fn field_ref(&self, canonical: &str) -> Option<&str> {
+                $(
+                    if canonical == $canonical {
+                        return Some(self.$field.as_str());
+                    }
+                )+
+                None
+            }
+
+            /// Overwrite the canonical field slot; `false` when the slot does
+            /// not exist.
+            fn set_canonical(&mut self, canonical: &str, value: &str) -> bool {
+                $(
+                    if canonical == $canonical {
+                        self.$field = value.to_owned();
+                        return true;
+                    }
+                )+
+                false
+            }
         }
     };
 }
@@ -169,6 +192,642 @@ define_key_binding_accessors! {
     ("fullscreen", "keys.fullscreen", fullscreen),
     ("advancements", "keys.advancements", advancements),
     ("sort_inventory", "keys.sort_inventory", sort_inventory),
+}
+
+// ---------------------------------------------------------------------------
+// Generic rebindable input model
+// ---------------------------------------------------------------------------
+
+/// Canonical spelling of an input that is deliberately bound to nothing.
+/// Vanilla's `options.txt` spelling of the same state is
+/// `key.keyboard.unknown`.
+pub const UNBOUND_INPUT: &str = "Unbound";
+
+/// Physical device family behind a canonical input name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum InputKind {
+    /// Keyboard key (a GLFW key code is known for it).
+    Keyboard,
+    /// Mouse button (`MouseLeft`/`MouseRight`/`MouseMiddle`/`Mouse4`...).
+    MouseButton,
+    /// Deliberately bound to nothing — never dispatches, never conflicts.
+    Unbound,
+}
+
+/// Input domain an action fires in — vanilla's `KeyMapping` conflict
+/// context, spelled the way NeoForge's `IKeyConflictContext` is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum KeyContext {
+    /// Fires while the world owns input.
+    InGame,
+    /// Fires while a GUI screen owns input.
+    Gui,
+    /// Fires in both domains.
+    Universal,
+}
+
+impl KeyContext {
+    /// Lowercase token used by settings files and mod metadata.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InGame => "in_game",
+            Self::Gui => "gui",
+            Self::Universal => "universal",
+        }
+    }
+
+    /// Parse a lowercase-or-mixed-case context token; `None` when unknown.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "in_game" | "ingame" => Some(Self::InGame),
+            "gui" => Some(Self::Gui),
+            "universal" | "in_game_gui" => Some(Self::Universal),
+            _ => None,
+        }
+    }
+
+    /// Whether an action bound in `self` also fires in `other`'s domain, so
+    /// the two bindings really compete for the same physical input.
+    pub const fn overlaps(self, other: Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::Universal, _)
+                | (_, Self::Universal)
+                | (Self::InGame, Self::InGame)
+                | (Self::Gui, Self::Gui)
+        )
+    }
+}
+
+/// Named keyboard inputs: canonical input name (the `winit::keyboard::KeyCode`
+/// `Debug` spelling the window host stores), GLFW 3.3 key code, and the
+/// vanilla `options.txt`/`InputConstants` token for the same key.
+///
+/// This is a platform naming contract, not extracted game content: GLFW's key
+/// numbering is a frozen ABI (`glfw3.h`), and `InputConstants`' token spelling
+/// is its own hand-written table, so neither can be read out of a jar. The
+/// regular series (letters, digits, `F1..=F25`) is derived arithmetically in
+/// [`input_name_series`] instead of being listed here.
+const NAMED_INPUTS: &[(&str, i32, &str)] = &[
+    ("Space", 32, "key.keyboard.space"),
+    ("Quote", 39, "key.keyboard.apostrophe"),
+    ("Comma", 44, "key.keyboard.comma"),
+    ("Minus", 45, "key.keyboard.minus"),
+    ("Period", 46, "key.keyboard.period"),
+    ("Slash", 47, "key.keyboard.slash"),
+    ("Semicolon", 59, "key.keyboard.semicolon"),
+    ("Equal", 61, "key.keyboard.equal"),
+    ("BracketLeft", 91, "key.keyboard.left.bracket"),
+    ("Backslash", 92, "key.keyboard.backslash"),
+    ("BracketRight", 93, "key.keyboard.right.bracket"),
+    ("Backquote", 96, "key.keyboard.grave.accent"),
+    ("Escape", 256, "key.keyboard.escape"),
+    ("Enter", 257, "key.keyboard.enter"),
+    ("Tab", 258, "key.keyboard.tab"),
+    ("Backspace", 259, "key.keyboard.backspace"),
+    ("Insert", 260, "key.keyboard.insert"),
+    ("Delete", 261, "key.keyboard.delete"),
+    ("ArrowRight", 262, "key.keyboard.right"),
+    ("ArrowLeft", 263, "key.keyboard.left"),
+    ("ArrowDown", 264, "key.keyboard.down"),
+    ("ArrowUp", 265, "key.keyboard.up"),
+    ("PageUp", 266, "key.keyboard.page.up"),
+    ("PageDown", 267, "key.keyboard.page.down"),
+    ("Home", 268, "key.keyboard.home"),
+    ("End", 269, "key.keyboard.end"),
+    ("CapsLock", 280, "key.keyboard.caps.lock"),
+    ("ScrollLock", 281, "key.keyboard.scroll.lock"),
+    ("NumLock", 282, "key.keyboard.num.lock"),
+    ("PrintScreen", 283, "key.keyboard.print.screen"),
+    ("Pause", 284, "key.keyboard.pause"),
+    ("ContextMenu", 348, "key.keyboard.menu"),
+    ("Numpad0", 320, "key.keyboard.keypad.0"),
+    ("Numpad1", 321, "key.keyboard.keypad.1"),
+    ("Numpad2", 322, "key.keyboard.keypad.2"),
+    ("Numpad3", 323, "key.keyboard.keypad.3"),
+    ("Numpad4", 324, "key.keyboard.keypad.4"),
+    ("Numpad5", 325, "key.keyboard.keypad.5"),
+    ("Numpad6", 326, "key.keyboard.keypad.6"),
+    ("Numpad7", 327, "key.keyboard.keypad.7"),
+    ("Numpad8", 328, "key.keyboard.keypad.8"),
+    ("Numpad9", 329, "key.keyboard.keypad.9"),
+    ("NumpadDecimal", 330, "key.keyboard.keypad.decimal"),
+    ("NumpadDivide", 331, "key.keyboard.keypad.divide"),
+    ("NumpadMultiply", 332, "key.keyboard.keypad.multiply"),
+    ("NumpadSubtract", 333, "key.keyboard.keypad.subtract"),
+    ("NumpadAdd", 334, "key.keyboard.keypad.add"),
+    ("NumpadEnter", 335, "key.keyboard.keypad.enter"),
+    ("NumpadEqual", 336, "key.keyboard.keypad.equal"),
+    ("ShiftLeft", 340, "key.keyboard.left.shift"),
+    ("ControlLeft", 341, "key.keyboard.left.control"),
+    ("AltLeft", 342, "key.keyboard.left.alt"),
+    ("SuperLeft", 343, "key.keyboard.left.super"),
+    ("ShiftRight", 344, "key.keyboard.right.shift"),
+    ("ControlRight", 345, "key.keyboard.right.control"),
+    ("AltRight", 346, "key.keyboard.right.alt"),
+    ("SuperRight", 347, "key.keyboard.right.super"),
+];
+
+/// Mouse buttons: canonical input name and its `options.txt` token.
+const MOUSE_INPUTS: &[(&str, &str)] = &[
+    ("MouseLeft", "key.mouse.left"),
+    ("MouseRight", "key.mouse.right"),
+    ("MouseMiddle", "key.mouse.middle"),
+    ("Mouse4", "key.mouse.4"),
+    ("Mouse5", "key.mouse.5"),
+];
+
+/// The regular keyboard series as `(canonical name, GLFW code, options token)`
+/// derived from the code alone, so letters, digits and function keys never
+/// need hand-written rows. `None` for a code outside every series.
+fn input_name_series(code: i32) -> Option<(String, String)> {
+    // GLFW_KEY_A..=GLFW_KEY_Z
+    if (65..=90).contains(&code) {
+        let letter = char::from(u8::try_from(code).ok()?);
+        let lower = letter.to_ascii_lowercase();
+        return Some((format!("Key{letter}"), format!("key.keyboard.{lower}")));
+    }
+    // GLFW_KEY_0..=GLFW_KEY_9
+    if (48..=57).contains(&code) {
+        let digit = char::from(u8::try_from(code).ok()?);
+        return Some((format!("Digit{digit}"), format!("key.keyboard.{digit}")));
+    }
+    // GLFW_KEY_F1..=GLFW_KEY_F25
+    if (290..=314).contains(&code) {
+        let number = code - 289;
+        return Some((format!("F{number}"), format!("key.keyboard.f{number}")));
+    }
+    None
+}
+
+/// Parse the canonical-name shapes [`input_name_series`] generates, so a
+/// hand-edited or lowercase settings value normalizes back to the same name.
+fn input_name_from_series_name(raw: &str) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("key") {
+        if rest.len() == 1 && rest.chars().all(|c| c.is_ascii_alphabetic()) {
+            return Some(format!("Key{}", rest.to_ascii_uppercase()));
+        }
+    }
+    if let Some(rest) = lower.strip_prefix("digit") {
+        if rest.len() == 1 && rest.chars().all(|c| c.is_ascii_digit()) {
+            return Some(format!("Digit{rest}"));
+        }
+    }
+    if let Some(rest) = lower.strip_prefix('f') {
+        if let Ok(number) = rest.parse::<i32>() {
+            if (1..=25).contains(&number) && rest.chars().all(|c| c.is_ascii_digit()) {
+                return Some(format!("F{number}"));
+            }
+        }
+    }
+    None
+}
+
+/// GLFW key code → canonical input name; [`UNBOUND_INPUT`] for a code with no
+/// name, which is exactly vanilla's `InputConstants.UNKNOWN` behavior.
+pub fn glfw_keycode_to_input_name(code: i32) -> String {
+    if let Some((name, _)) = input_name_series(code) {
+        return name;
+    }
+    for (name, key, _) in NAMED_INPUTS {
+        if *key == code {
+            return (*name).to_owned();
+        }
+    }
+    UNBOUND_INPUT.to_owned()
+}
+
+/// Canonical input name → GLFW key code, or `None` for an unbound/mouse/
+/// unknown name. `KeyW`, `key.keyboard.w` and `w` all resolve to
+/// `GLFW_KEY_W`.
+pub fn input_name_to_glfw_code(name: &str) -> Option<i32> {
+    let canonical = normalize_input_name(name);
+    for (table_name, key, _) in NAMED_INPUTS {
+        if *table_name == canonical {
+            return Some(*key);
+        }
+    }
+    for code in (48..=57).chain(65..=90).chain(290..=314) {
+        if input_name_series(code).is_some_and(|(series, _)| series == canonical) {
+            return Some(code);
+        }
+    }
+    None
+}
+
+/// Vanilla `options.txt`/`InputConstants` token for a canonical input name.
+pub fn input_name_options_token(name: &str) -> Option<String> {
+    let canonical = normalize_input_name(name);
+    if canonical == UNBOUND_INPUT {
+        return Some("key.keyboard.unknown".to_owned());
+    }
+    for (table_name, token) in MOUSE_INPUTS {
+        if *table_name == canonical {
+            return Some((*token).to_owned());
+        }
+    }
+    for (table_name, _, token) in NAMED_INPUTS {
+        if *table_name == canonical {
+            return Some((*token).to_owned());
+        }
+    }
+    for code in (48..=57).chain(65..=90).chain(290..=314) {
+        if let Some((series, token)) = input_name_series(code) {
+            if series == canonical {
+                return Some(token);
+            }
+        }
+    }
+    None
+}
+
+/// Resolve one `InputConstants` token body (`"keyboard.w"`, `"mouse.left"`,
+/// `"keyboard.unknown"`) to a canonical input name. `None` for a token this
+/// client's input space cannot express — vanilla's own `byName` lookup fails
+/// the same way.
+fn options_token_input_name(token: &str) -> Option<String> {
+    if let Some(rest) = token.strip_prefix("keyboard.") {
+        if rest == "unknown" {
+            return Some(UNBOUND_INPUT.to_owned());
+        }
+        for (name, _, table_token) in NAMED_INPUTS {
+            if table_token.strip_prefix("key.keyboard.") == Some(rest) {
+                return Some((*name).to_owned());
+            }
+        }
+        return input_name_from_series_name(rest);
+    }
+    if let Some(rest) = token.strip_prefix("mouse.") {
+        for (name, table_token) in MOUSE_INPUTS {
+            if table_token.strip_prefix("key.mouse.") == Some(rest) {
+                return Some((*name).to_owned());
+            }
+        }
+        return None;
+    }
+    None
+}
+
+/// `options.txt` value → canonical input name. `key.keyboard.w` becomes
+/// `KeyW`, `key.mouse.left` becomes `MouseLeft`, `key.keyboard.unknown`
+/// becomes [`UNBOUND_INPUT`]. Values that are not `key.*` tokens are read as
+/// input names, so hand-edited files keep working.
+pub fn options_txt_key_to_input_name(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    if trimmed.is_empty() {
+        return UNBOUND_INPUT.to_owned();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("key.") {
+        return options_token_input_name(rest).unwrap_or_else(|| UNBOUND_INPUT.to_owned());
+    }
+    normalize_input_name(trimmed)
+}
+
+/// The single canonical spelling of an input name. Empty, `none`, `-` and
+/// `key.keyboard.unknown` all mean [`UNBOUND_INPUT`]; `key.*` tokens are
+/// translated; known names are case-canonicalized. A name this client does
+/// not know is preserved verbatim — dropping it would silently unbind a key
+/// the host reported with a spelling this table has not learned yet.
+pub fn normalize_input_name(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    if trimmed.is_empty() || trimmed == "-" {
+        return UNBOUND_INPUT.to_owned();
+    }
+    if trimmed.eq_ignore_ascii_case(UNBOUND_INPUT)
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("key.keyboard.unknown")
+    {
+        return UNBOUND_INPUT.to_owned();
+    }
+    if trimmed.to_ascii_lowercase().starts_with("key.") {
+        return options_txt_key_to_input_name(trimmed);
+    }
+    for (name, _) in MOUSE_INPUTS {
+        if name.eq_ignore_ascii_case(trimmed) {
+            return (*name).to_owned();
+        }
+    }
+    for (name, _, _) in NAMED_INPUTS {
+        if name.eq_ignore_ascii_case(trimmed) {
+            return (*name).to_owned();
+        }
+    }
+    if let Some(name) = input_name_from_series_name(trimmed) {
+        return name;
+    }
+    // A lone character is the key itself: `w` → `KeyW`, `1` → `Digit1`.
+    let mut chars = trimmed.chars();
+    if let (Some(character), None) = (chars.next(), chars.next()) {
+        if character.is_ascii_alphabetic() {
+            return format!("Key{}", character.to_ascii_uppercase());
+        }
+        if character.is_ascii_digit() {
+            return format!("Digit{character}");
+        }
+    }
+    trimmed.to_owned()
+}
+
+/// Whether `raw` names an input that is deliberately bound to nothing.
+pub fn is_unbound_input_name(raw: &str) -> bool {
+    normalize_input_name(raw) == UNBOUND_INPUT
+}
+
+/// One physical input an action can be bound to: a keyboard key, a mouse
+/// button, or [`UNBOUND_INPUT`]. Construction always normalizes, so two
+/// bindings for the same physical input compare equal regardless of how the
+/// settings file, `options.txt`, or the window host spelled it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct InputBinding {
+    name: String,
+}
+
+impl InputBinding {
+    /// Normalize `raw` into a binding.
+    pub fn parse(raw: &str) -> Self {
+        Self {
+            name: normalize_input_name(raw),
+        }
+    }
+
+    /// The binding that deliberately dispatches nothing.
+    pub fn unbound() -> Self {
+        Self {
+            name: UNBOUND_INPUT.to_owned(),
+        }
+    }
+
+    /// Build a binding from a GLFW key code (`InputConstants.UNKNOWN` is
+    /// unbound).
+    pub fn from_glfw_code(code: i32) -> Self {
+        Self {
+            name: glfw_keycode_to_input_name(code),
+        }
+    }
+
+    /// Canonical input name.
+    pub fn as_str(&self) -> &str {
+        &self.name
+    }
+
+    /// `false` only for [`UNBOUND_INPUT`]; every other name is a real binding
+    /// even when this client has not learned its GLFW code yet.
+    pub fn is_bound(&self) -> bool {
+        self.name != UNBOUND_INPUT
+    }
+
+    /// Device family of the binding.
+    pub fn kind(&self) -> InputKind {
+        if !self.is_bound() {
+            return InputKind::Unbound;
+        }
+        if self.name.starts_with("Mouse") {
+            return InputKind::MouseButton;
+        }
+        InputKind::Keyboard
+    }
+
+    /// GLFW key code, when this is a keyboard key this client can address.
+    pub fn glfw_code(&self) -> Option<i32> {
+        input_name_to_glfw_code(&self.name)
+    }
+
+    /// Vanilla `options.txt` token (`key.keyboard.w`, `key.mouse.left`,
+    /// `key.keyboard.unknown`). An input this client cannot address keeps its
+    /// own name so the file still round-trips through our parser.
+    pub fn options_token(&self) -> String {
+        input_name_options_token(&self.name).unwrap_or_else(|| self.name.clone())
+    }
+}
+
+impl From<&str> for InputBinding {
+    fn from(raw: &str) -> Self {
+        Self::parse(raw)
+    }
+}
+
+impl std::fmt::Display for InputBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.name)
+    }
+}
+
+/// Vanilla's `key.categories.*` grouping, plus the Megu-only category that
+/// owns this client's extension bindings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum KeyCategory {
+    Movement,
+    Gameplay,
+    Inventory,
+    Multiplayer,
+    /// `key.categories.misc`
+    Misc,
+    Spectator,
+    /// This client's own extension bindings (zoom, inventory sort).
+    Megu,
+}
+
+impl KeyCategory {
+    /// Canonical `key.categories.*` translation key.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Movement => "key.categories.movement",
+            Self::Gameplay => "key.categories.gameplay",
+            Self::Inventory => "key.categories.inventory",
+            Self::Multiplayer => "key.categories.multiplayer",
+            Self::Misc => "key.categories.misc",
+            Self::Spectator => "key.categories.spectator",
+            Self::Megu => "key.categories.megu",
+        }
+    }
+}
+
+/// Every rebindable vanilla 1.21.1 action this client knows, plus its own
+/// extension bindings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum VanillaAction {
+    Forward,
+    Back,
+    Left,
+    Right,
+    Jump,
+    Sneak,
+    Sprint,
+    Attack,
+    UseItem,
+    PickBlock,
+    Drop,
+    SwapOffhand,
+    Hotbar1,
+    Hotbar2,
+    Hotbar3,
+    Hotbar4,
+    Hotbar5,
+    Hotbar6,
+    Hotbar7,
+    Hotbar8,
+    Hotbar9,
+    Inventory,
+    Chat,
+    Command,
+    PlayerList,
+    Advancements,
+    Fullscreen,
+    Screenshot,
+    CameraToggle,
+    SmoothCamera,
+    SpectatorOutlines,
+    Zoom,
+    SortInventory,
+}
+
+/// One rebindable action row:
+/// `(action, canonical id, legacy KeyBindings slot, category, context, default)`.
+///
+/// `default` is `Some` only for the actions newer than the `[keys]` settings
+/// struct; the seventeen legacy rows resolve their default from
+/// [`KeyBindings::default`], so each default has exactly one owner.
+///
+/// DEBT(vanilla-keybind-extractor): these rows are hand-written vanilla
+/// content because this lane may not touch the extractor pipeline. The
+/// owning fact is `Minecraft`'s `KeyMapping` registration list in the pinned
+/// 1.21.1 jar; `tools/vanilla_data/Extract.java` must emit
+/// `assets/vanilla_keybinds_1211.json` (`{translation_key, glfw_code, type,
+/// category}` per registration) and this table must be replaced by that
+/// artifact. Until then `key.spectatorOutlines`/`key.smoothCamera` defaults
+/// are recorded as unbound from the bytecode's `InputConstants.UNKNOWN`
+/// operands, which the extractor is expected to confirm.
+const VANILLA_KEYBINDS: &[(
+    VanillaAction,
+    &str,
+    Option<&str>,
+    KeyCategory,
+    KeyContext,
+    Option<&str>,
+)] = &[
+    (VanillaAction::Forward, "key.forward", Some("keys.forward"), KeyCategory::Movement, KeyContext::InGame, None),
+    (VanillaAction::Back, "key.back", Some("keys.back"), KeyCategory::Movement, KeyContext::InGame, None),
+    (VanillaAction::Left, "key.left", Some("keys.left"), KeyCategory::Movement, KeyContext::InGame, None),
+    (VanillaAction::Right, "key.right", Some("keys.right"), KeyCategory::Movement, KeyContext::InGame, None),
+    (VanillaAction::Jump, "key.jump", Some("keys.jump"), KeyCategory::Movement, KeyContext::InGame, None),
+    (VanillaAction::Sneak, "key.sneak", Some("keys.sneak"), KeyCategory::Movement, KeyContext::InGame, None),
+    (VanillaAction::Sprint, "key.sprint", Some("keys.sprint"), KeyCategory::Movement, KeyContext::InGame, None),
+    (VanillaAction::Attack, "key.attack", None, KeyCategory::Gameplay, KeyContext::InGame, Some("MouseLeft")),
+    (VanillaAction::UseItem, "key.use", None, KeyCategory::Gameplay, KeyContext::InGame, Some("MouseRight")),
+    (VanillaAction::PickBlock, "key.pickItem", None, KeyCategory::Gameplay, KeyContext::InGame, Some("MouseMiddle")),
+    (VanillaAction::Drop, "key.drop", Some("keys.drop"), KeyCategory::Gameplay, KeyContext::InGame, None),
+    (VanillaAction::SwapOffhand, "key.swapOffhand", Some("keys.swap_offhand"), KeyCategory::Gameplay, KeyContext::InGame, None),
+    (VanillaAction::Hotbar1, "key.hotbar.1", None, KeyCategory::Inventory, KeyContext::InGame, Some("Digit1")),
+    (VanillaAction::Hotbar2, "key.hotbar.2", None, KeyCategory::Inventory, KeyContext::InGame, Some("Digit2")),
+    (VanillaAction::Hotbar3, "key.hotbar.3", None, KeyCategory::Inventory, KeyContext::InGame, Some("Digit3")),
+    (VanillaAction::Hotbar4, "key.hotbar.4", None, KeyCategory::Inventory, KeyContext::InGame, Some("Digit4")),
+    (VanillaAction::Hotbar5, "key.hotbar.5", None, KeyCategory::Inventory, KeyContext::InGame, Some("Digit5")),
+    (VanillaAction::Hotbar6, "key.hotbar.6", None, KeyCategory::Inventory, KeyContext::InGame, Some("Digit6")),
+    (VanillaAction::Hotbar7, "key.hotbar.7", None, KeyCategory::Inventory, KeyContext::InGame, Some("Digit7")),
+    (VanillaAction::Hotbar8, "key.hotbar.8", None, KeyCategory::Inventory, KeyContext::InGame, Some("Digit8")),
+    (VanillaAction::Hotbar9, "key.hotbar.9", None, KeyCategory::Inventory, KeyContext::InGame, Some("Digit9")),
+    (VanillaAction::Inventory, "key.inventory", Some("keys.inventory"), KeyCategory::Inventory, KeyContext::InGame, None),
+    (VanillaAction::Chat, "key.chat", Some("keys.chat"), KeyCategory::Multiplayer, KeyContext::InGame, None),
+    (VanillaAction::Command, "key.command", Some("keys.command"), KeyCategory::Multiplayer, KeyContext::InGame, None),
+    (VanillaAction::PlayerList, "key.playerList", None, KeyCategory::Multiplayer, KeyContext::Gui, Some("Tab")),
+    (VanillaAction::Advancements, "key.advancements", Some("keys.advancements"), KeyCategory::Misc, KeyContext::Gui, None),
+    (VanillaAction::Fullscreen, "key.fullscreen", Some("keys.fullscreen"), KeyCategory::Misc, KeyContext::Universal, None),
+    (VanillaAction::Screenshot, "key.screenshot", None, KeyCategory::Misc, KeyContext::Universal, Some("F2")),
+    (VanillaAction::CameraToggle, "key.togglePerspective", Some("keys.camera_toggle"), KeyCategory::Misc, KeyContext::InGame, None),
+    (VanillaAction::SmoothCamera, "key.smoothCamera", None, KeyCategory::Misc, KeyContext::InGame, Some(UNBOUND_INPUT)),
+    (VanillaAction::SpectatorOutlines, "key.spectatorOutlines", None, KeyCategory::Spectator, KeyContext::InGame, Some(UNBOUND_INPUT)),
+    (VanillaAction::Zoom, "key.zoom", Some("keys.zoom"), KeyCategory::Megu, KeyContext::InGame, None),
+    (VanillaAction::SortInventory, "key.sort_inventory", Some("keys.sort_inventory"), KeyCategory::Megu, KeyContext::Gui, None),
+];
+
+impl VanillaAction {
+    /// Every known action, in display order (category order then vanilla
+    /// registration order).
+    pub fn all() -> impl Iterator<Item = Self> {
+        VANILLA_KEYBINDS.iter().map(|row| row.0)
+    }
+
+    fn row(self) -> &'static (
+        VanillaAction,
+        &'static str,
+        Option<&'static str>,
+        KeyCategory,
+        KeyContext,
+        Option<&'static str>,
+    ) {
+        VANILLA_KEYBINDS
+            .iter()
+            .find(|row| row.0 == self)
+            .expect("every VanillaAction has a VANILLA_KEYBINDS row")
+    }
+
+    /// Canonical `key.*` translation key (`key.forward`, `key.hotbar.1`).
+    pub fn id(self) -> &'static str {
+        self.row().1
+    }
+
+    /// The `KeyBindings` field slot that stores this action, if it predates
+    /// the generic model.
+    pub fn legacy_field(self) -> Option<&'static str> {
+        self.row().2
+    }
+
+    /// `key.categories.*` grouping.
+    pub fn category(self) -> KeyCategory {
+        self.row().3
+    }
+
+    /// Input domain the action fires in.
+    pub fn context(self) -> KeyContext {
+        self.row().4
+    }
+
+    /// The action a `key.*` translation key names.
+    pub fn from_id(id: &str) -> Option<Self> {
+        let wanted = id.trim();
+        VANILLA_KEYBINDS
+            .iter()
+            .find(|row| row.1 == wanted)
+            .map(|row| row.0)
+    }
+
+    /// Default binding: the legacy `[keys]` default when one owns it.
+    fn declared_default(self) -> Option<&'static str> {
+        self.row().5
+    }
+}
+
+/// One action a physical input dispatches, resolved from the live bindings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BoundAction {
+    /// A vanilla (or Megu extension) action.
+    Vanilla(VanillaAction),
+    /// A mod `KeyMapping`, identified by its canonical translation key.
+    Mod {
+        /// `key.<modid>.<name>`.
+        translation_key: String,
+        /// Namespace segment of the translation key.
+        mod_id: String,
+    },
+}
+
+/// Namespace a `key.*` translation key belongs to: the second segment for a
+/// mod key (`key.zzzmod.fly` → `zzzmod`), `minecraft` for a vanilla key, a
+/// category key, or a key with no namespace segment at all.
+pub fn mod_id_from_translation_key(translation_key: &str) -> String {
+    let key = translation_key.trim();
+    if VanillaAction::from_id(key).is_some() || key.starts_with("key.categories.") {
+        return "minecraft".to_owned();
+    }
+    let Some(rest) = key.strip_prefix("key.") else {
+        return "minecraft".to_owned();
+    };
+    match rest.split_once('.') {
+        Some((namespace, name)) if !namespace.is_empty() && !name.is_empty() => namespace.to_owned(),
+        _ => "minecraft".to_owned(),
+    }
 }
 
 /// Named bundle of player-visible settings.
@@ -684,6 +1343,14 @@ pub struct ClientSettings {
     /// `0` = automatic, `1..=4` are fixed UI scale factors.
     pub gui_scale: u8,
     pub keys: KeyBindings,
+    /// Bindings for every action outside the legacy [`KeyBindings`] struct —
+    /// the rest of the vanilla 1.21.1 action set plus arbitrary mod
+    /// `KeyMapping`s. Keyed by the canonical `key.*` translation key
+    /// (`key.hotbar.3`, `key.zzzmod.toggle_jetpack`); a value is a canonical
+    /// input name, and [`UNBOUND_INPUT`] means the action fires on nothing.
+    /// Actions with a legacy [`KeyBindings`] slot are stored there instead,
+    /// so each binding has exactly one owner.
+    pub extra_keybinds: BTreeMap<String, String>,
 }
 
 impl Default for ClientSettings {
@@ -697,6 +1364,16 @@ impl Default for ClientSettings {
 // reflexivity holds in practice; `Eq` is still required by `CliConfig`'s
 // derive in `cli.rs`.
 impl Eq for ClientSettings {}
+
+/// One parsed `megu-client.toml` document: the resolved settings, the
+/// warnings, and which keys the document actually defined — static setting
+/// keys plus the dynamic `[keybinds]` ids.
+struct ParsedSettingsToml {
+    settings: ClientSettings,
+    warnings: Vec<String>,
+    seen: Vec<&'static str>,
+    seen_keybinds: Vec<String>,
+}
 
 macro_rules! define_setting_key_handlers {
     (
@@ -965,6 +1642,7 @@ impl ClientSettings {
             gamma_pct: 100,
             gui_scale: 0,
             keys: KeyBindings::default(),
+            extra_keybinds: BTreeMap::new(),
         };
         match preset {
             QualityPreset::Fast => {
@@ -1201,7 +1879,30 @@ impl ClientSettings {
             self.keys.fullscreen,
             self.keys.advancements,
             self.keys.sort_inventory,
-        )
+        ) + &self.to_toml_keybinds()
+    }
+
+    /// The `[keybinds]` table: quoted canonical `key.*` ids mapped to their
+    /// canonical input name. Emitted only when an action outside the legacy
+    /// `[keys]` struct is bound, so a default file stays unchanged.
+    fn to_toml_keybinds(&self) -> String {
+        if self.extra_keybinds.is_empty() {
+            return String::new();
+        }
+        let mut out = String::from("\n[keybinds]\n");
+        for (translation_key, binding) in &self.extra_keybinds {
+            // A control character or quote would break the line format; the
+            // canonical ids this map is keyed by can carry neither, but a
+            // hand-built id from a mod descriptor must never corrupt the file.
+            if translation_key.chars().any(|c| c == '"' || c.is_control()) {
+                continue;
+            }
+            out.push_str(&format!(
+                "\"{translation_key}\" = \"{}\"\n",
+                InputBinding::parse(binding).as_str()
+            ));
+        }
+        out
     }
 
     /// Parse a `megu-client.toml` document. Returns the resolved
@@ -1209,36 +1910,54 @@ impl ClientSettings {
     /// clamped out-of-range value — malformed files degrade gracefully to
     /// defaults instead of failing.
     pub fn from_toml(text: &str) -> (ClientSettings, Vec<String>) {
-        let (settings, warnings, _) = Self::parse_toml(text);
-        (settings, warnings)
+        let parsed = Self::parse_toml(text);
+        (parsed.settings, parsed.warnings)
     }
 
     /// Apply only the keys a `megu-client.toml` document actually
     /// defines onto `self`, keeping every field the file does not mention.
     /// Returns the same warnings [`ClientSettings::from_toml`] would.
     pub fn apply_toml(&mut self, text: &str) -> Vec<String> {
-        let (parsed, warnings, seen) = Self::parse_toml(text);
+        let parsed = Self::parse_toml(text);
+        let ParsedSettingsToml {
+            settings: document,
+            warnings,
+            seen,
+            seen_keybinds,
+        } = parsed;
         for key in seen {
-            if self.keys.copy_field(&parsed.keys, key)
-                || apply_declared_setting_key(self, &parsed, key)
+            if self.keys.copy_field(&document.keys, key)
+                || apply_declared_setting_key(self, &document, key)
             {
                 continue;
             }
             match key {
-                "max_fps" => self.max_fps = parsed.max_fps,
-                "shader_pack" => self.shader_pack = parsed.shader_pack.clone(),
-                "shader_profile" => self.shader_profile = parsed.shader_profile.clone(),
+                "max_fps" => self.max_fps = document.max_fps,
+                "shader_pack" => self.shader_pack = document.shader_pack.clone(),
+                "shader_profile" => self.shader_profile = document.shader_profile.clone(),
                 "minimap_fair_play" | "minimap_mode" => {
                     // The mirrored pair is already consistent in `parsed`.
-                    self.map_fair_play.minimap_fair_play = parsed.map_fair_play.minimap_fair_play;
-                    self.map_fair_play.minimap_mode = parsed.map_fair_play.minimap_mode;
+                    self.map_fair_play.minimap_fair_play =
+                        document.map_fair_play.minimap_fair_play;
+                    self.map_fair_play.minimap_mode = document.map_fair_play.minimap_mode;
                 }
                 "allow_entity_radar" | "allow_mob_radar" => {
-                    self.map_fair_play.allow_entity_radar = parsed.map_fair_play.allow_entity_radar;
-                    self.map_fair_play.allow_mob_radar = parsed.map_fair_play.allow_mob_radar;
+                    self.map_fair_play.allow_entity_radar =
+                        document.map_fair_play.allow_entity_radar;
+                    self.map_fair_play.allow_mob_radar = document.map_fair_play.allow_mob_radar;
                 }
-                "report_endpoint" => self.report_endpoint = parsed.report_endpoint.clone(),
+                "report_endpoint" => self.report_endpoint = document.report_endpoint.clone(),
                 _ => {}
+            }
+        }
+        // `[keybinds]` ids are dynamic, so they overlay by id rather than
+        // through the static `seen` list.
+        for id in seen_keybinds {
+            if let Some(action) = VanillaAction::from_id(&id) {
+                let binding = document.action_binding(action);
+                self.set_action_binding(action, &binding);
+            } else if let Some(binding) = document.extra_keybinds.get(&id).cloned() {
+                self.extra_keybinds.insert(id, binding);
             }
         }
         warnings
@@ -1260,10 +1979,11 @@ impl ClientSettings {
     /// Shared TOML parser: resolved settings, warnings, and the list of
     /// keys that parsed successfully (so overlays only touch what the
     /// document defined).
-    fn parse_toml(text: &str) -> (ClientSettings, Vec<String>, Vec<&'static str>) {
+    fn parse_toml(text: &str) -> ParsedSettingsToml {
         let mut settings = ClientSettings::default();
         let mut warnings = Vec::new();
         let mut seen: Vec<&'static str> = Vec::new();
+        let mut seen_keybinds: Vec<String> = Vec::new();
         let mut section = "";
         for raw_line in text.lines() {
             let line = raw_line.split('#').next().unwrap_or("").trim();
@@ -1285,17 +2005,36 @@ impl ClientSettings {
                     warnings.push(format!("unknown key '{key}' in [keys]"));
                     continue;
                 };
-                if !value.is_empty()
-                    && value.len() <= 32
+                // Any canonical input name is accepted, including the empty
+                // string and `Unbound` (both mean "fires on nothing") and the
+                // mouse/newer key names the legacy writer never produced.
+                if value.len() <= 32
                     && value
                         .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
                 {
-                    *slot = value.to_owned();
+                    *slot = normalize_input_name(value);
                     seen.push(canonical);
                 } else {
                     invalid_toml_value(key, value, &mut warnings);
                 }
+                continue;
+            }
+            if section == "keybinds" {
+                let id = unquote(key).trim();
+                if id.is_empty() {
+                    warnings.push("ignored empty action id in [keybinds]".to_owned());
+                    continue;
+                }
+                let binding = InputBinding::parse(value);
+                if let Some(action) = VanillaAction::from_id(id) {
+                    settings.set_action_binding(action, binding.as_str());
+                } else {
+                    settings
+                        .extra_keybinds
+                        .insert(id.to_owned(), binding.as_str().to_owned());
+                }
+                seen_keybinds.push(id.to_owned());
                 continue;
             }
             if parse_declared_setting_key(&mut settings, key, value, &mut warnings, &mut seen) {
@@ -1404,7 +2143,12 @@ impl ClientSettings {
                 other => warnings.push(format!("unknown key '{other}' ignored")),
             }
         }
-        (settings, warnings, seen)
+        ParsedSettingsToml {
+            settings,
+            warnings,
+            seen,
+            seen_keybinds,
+        }
     }
 
     /// Import a Vanilla `options.txt` (`key:value` lines) so a migrating
@@ -1530,8 +2274,32 @@ impl ClientSettings {
             applied = true;
             self.entity_shadows = v.eq_ignore_ascii_case("true");
         }
+        // Key binds travel in the same file as `key_<translationKey>` lines,
+        // so a migrating player keeps their rebinds as well as their sliders.
+        if self.apply_vanilla_options_txt_key_binds(text) > 0 {
+            applied = true;
+        }
         if applied {
             self.preset = QualityPreset::Custom;
+        }
+        applied
+    }
+
+    /// Apply one `options.txt` document's `key_*` binds only (no graphics
+    /// keys), for hosts that merge vanilla key binds without touching the
+    /// rest of the profile. Returns how many binds were applied.
+    pub fn apply_vanilla_options_txt_key_binds(&mut self, text: &str) -> usize {
+        let mut applied = 0usize;
+        for line in text.lines() {
+            let Some((key, value)) = line.trim().split_once(':') else {
+                continue;
+            };
+            let Some(translation_key) = key.trim().strip_prefix("key_") else {
+                continue;
+            };
+            if self.apply_options_txt_key_bind(translation_key, value.trim()) {
+                applied += 1;
+            }
         }
         applied
     }
@@ -1545,6 +2313,162 @@ pub enum SettingsFlush {
     /// The serialized content differed; the file was written atomically
     /// exactly once.
     Written,
+}
+
+// ---------------------------------------------------------------------------
+// Rebindable actions
+// ---------------------------------------------------------------------------
+
+impl ClientSettings {
+    /// The default binding of `action` — the value `Reset` restores. Legacy
+    /// actions read [`KeyBindings::default`] so their default has one owner.
+    pub fn default_action_binding(action: VanillaAction) -> String {
+        if let Some(field) = action.legacy_field() {
+            return KeyBindings::default()
+                .field_ref(field)
+                .unwrap_or(UNBOUND_INPUT)
+                .to_owned();
+        }
+        action
+            .declared_default()
+            .unwrap_or(UNBOUND_INPUT)
+            .to_owned()
+    }
+
+    /// The input `action` currently fires on.
+    pub fn action_binding(&self, action: VanillaAction) -> String {
+        if let Some(field) = action.legacy_field() {
+            return self
+                .keys
+                .field_ref(field)
+                .unwrap_or(UNBOUND_INPUT)
+                .to_owned();
+        }
+        self.extra_keybinds
+            .get(action.id())
+            .map_or_else(|| Self::default_action_binding(action), Clone::clone)
+    }
+
+    /// Bind `action` to `input`. [`UNBOUND_INPUT`] is a real binding: the
+    /// action then fires on nothing.
+    pub fn set_action_binding(&mut self, action: VanillaAction, input: &str) {
+        let binding = InputBinding::parse(input);
+        if let Some(field) = action.legacy_field() {
+            self.keys.set_canonical(field, binding.as_str());
+            self.extra_keybinds.remove(action.id());
+            return;
+        }
+        self.extra_keybinds
+            .insert(action.id().to_owned(), binding.as_str().to_owned());
+    }
+
+    /// Bind an arbitrary mod action (`key.<modid>.<name>`). A vanilla id is
+    /// routed to its own slot so it keeps a single owner.
+    pub fn set_mod_binding(&mut self, translation_key: &str, input: &str) {
+        if let Some(action) = VanillaAction::from_id(translation_key) {
+            self.set_action_binding(action, input);
+            return;
+        }
+        let binding = InputBinding::parse(input);
+        self.extra_keybinds.insert(
+            translation_key.trim().to_owned(),
+            binding.as_str().to_owned(),
+        );
+    }
+
+    /// The input an extra (non-legacy) action is stored on. Vanilla actions
+    /// outside the legacy struct answer too; the legacy seventeen use
+    /// [`Self::action_binding`].
+    pub fn extra_binding(&self, translation_key: &str) -> Option<&str> {
+        self.extra_keybinds
+            .get(translation_key.trim())
+            .map(String::as_str)
+    }
+
+    /// Reset one action to its default binding.
+    pub fn reset_action_binding(&mut self, action: VanillaAction) {
+        self.set_action_binding(action, &Self::default_action_binding(action));
+    }
+
+    /// Reset every vanilla and mod binding to its default.
+    pub fn reset_all_keybinds(&mut self) {
+        self.keys = KeyBindings::default();
+        self.extra_keybinds.clear();
+    }
+
+    /// Every action a physical input dispatches in `context`.
+    ///
+    /// Deliberately no `unwrap_or(raw_key)` fallback: an action rebound away
+    /// from an input stops answering on it, and an [`UNBOUND_INPUT`] binding
+    /// answers nowhere. Multiple actions may share one input — vanilla flags
+    /// that as a conflict instead of hiding one binding.
+    pub fn actions_for_physical_input(
+        &self,
+        input: &str,
+        context: KeyContext,
+    ) -> Vec<BoundAction> {
+        let wanted = normalize_input_name(input);
+        if wanted == UNBOUND_INPUT {
+            return Vec::new();
+        }
+        let mut actions = Vec::new();
+        for action in VanillaAction::all() {
+            if !action.context().overlaps(context) {
+                continue;
+            }
+            if normalize_input_name(&self.action_binding(action)) == wanted {
+                actions.push(BoundAction::Vanilla(action));
+            }
+        }
+        // A mod `KeyMapping` declares no context of its own here; vanilla's
+        // default for one is the in-game domain.
+        if KeyContext::InGame.overlaps(context) {
+            for (translation_key, binding) in &self.extra_keybinds {
+                if VanillaAction::from_id(translation_key).is_some() {
+                    continue;
+                }
+                if normalize_input_name(binding) == wanted {
+                    actions.push(BoundAction::Mod {
+                        translation_key: translation_key.clone(),
+                        mod_id: mod_id_from_translation_key(translation_key),
+                    });
+                }
+            }
+        }
+        actions
+    }
+
+    /// Apply one `options.txt` `key_<translationKey>` → input pair.
+    pub fn apply_options_txt_key_bind(&mut self, translation_key: &str, value: &str) -> bool {
+        let key = translation_key.trim();
+        if key.is_empty() {
+            return false;
+        }
+        let binding = InputBinding::parse(value);
+        if let Some(action) = VanillaAction::from_id(key) {
+            self.set_action_binding(action, binding.as_str());
+        } else {
+            self.extra_keybinds
+                .insert(key.to_owned(), binding.as_str().to_owned());
+        }
+        true
+    }
+
+    /// The `key_*` lines a vanilla `options.txt` carries for these bindings,
+    /// in vanilla's own token spelling (`key_keyboard...`-free form:
+    /// `key_<translationKey>:<InputConstants token>`).
+    pub fn options_txt_key_binds(&self) -> String {
+        let mut out = String::new();
+        for action in VanillaAction::all() {
+            let token = InputBinding::parse(&self.action_binding(action)).options_token();
+            out.push_str(&format!("key_{}:{}\n", action.id(), token));
+        }
+        for (translation_key, binding) in &self.extra_keybinds {
+            let token = InputBinding::parse(binding).options_token();
+            out.push_str(&format!("key_{translation_key}:{token}\n"));
+        }
+        out
+    }
 }
 
 /// Debounced, dirty-only persistence gate for the settings file
@@ -1881,6 +2805,10 @@ mod tests {
                 forward: "KeyI".to_owned(),
                 ..KeyBindings::default()
             },
+            extra_keybinds: BTreeMap::from([(
+                "key.zzzmod.toggle_jetpack".to_owned(),
+                "KeyG".to_owned(),
+            )]),
         };
         let text = s.to_toml();
         let (back, warnings) = ClientSettings::from_toml(&text);
@@ -2228,5 +3156,191 @@ mod tests {
         assert_eq!(back, s);
         assert!(warnings.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -----------------------------------------------------------------------
+    // Generic rebindable input model
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn glfw_codes_names_and_options_tokens_share_one_input_space() {
+        assert_eq!(glfw_keycode_to_input_name(87), "KeyW");
+        assert_eq!(glfw_keycode_to_input_name(71), "KeyG");
+        assert_eq!(glfw_keycode_to_input_name(32), "Space");
+        assert_eq!(glfw_keycode_to_input_name(49), "Digit1");
+        assert_eq!(glfw_keycode_to_input_name(290), "F1");
+        assert_eq!(glfw_keycode_to_input_name(340), "ShiftLeft");
+        assert_eq!(glfw_keycode_to_input_name(-1), UNBOUND_INPUT);
+        assert_eq!(input_name_to_glfw_code("key.keyboard.g"), Some(71));
+        assert_eq!(input_name_to_glfw_code("KeyW"), Some(87));
+        assert_eq!(input_name_to_glfw_code("MouseLeft"), None);
+        assert_eq!(InputBinding::from_glfw_code(71).options_token(), "key.keyboard.g");
+        assert_eq!(InputBinding::parse("key.mouse.4").as_str(), "Mouse4");
+        assert_eq!(InputBinding::parse("key.mouse.4").kind(), InputKind::MouseButton);
+        assert_eq!(InputBinding::parse("w").as_str(), "KeyW");
+        assert_eq!(InputBinding::parse("space").as_str(), "Space");
+        assert_eq!(InputBinding::parse("").kind(), InputKind::Unbound);
+        assert_eq!(InputBinding::parse("").as_str(), UNBOUND_INPUT);
+        assert_eq!(options_txt_key_to_input_name("key.keyboard.unknown"), UNBOUND_INPUT);
+        assert_eq!(options_txt_key_to_input_name("key.keyboard.w"), "KeyW");
+        assert_eq!(options_txt_key_to_input_name("key.mouse.left"), "MouseLeft");
+        // Contexts only overlap inside one domain, or through Universal.
+        assert!(KeyContext::Universal.overlaps(KeyContext::Gui));
+        assert!(KeyContext::InGame.overlaps(KeyContext::InGame));
+        assert!(!KeyContext::InGame.overlaps(KeyContext::Gui));
+    }
+
+    #[test]
+    fn rebinding_forward_kills_the_ghost_key() {
+        let mut settings = ClientSettings::default();
+        assert_eq!(
+            settings.actions_for_physical_input("KeyW", KeyContext::InGame),
+            vec![BoundAction::Vanilla(VanillaAction::Forward)]
+        );
+        settings.set_action_binding(VanillaAction::Forward, "KeyI");
+        assert_eq!(settings.keys.forward, "KeyI");
+        assert!(
+            settings
+                .actions_for_physical_input("KeyW", KeyContext::InGame)
+                .is_empty(),
+            "the abandoned physical key must dispatch nothing"
+        );
+        assert_eq!(
+            settings.actions_for_physical_input("KeyI", KeyContext::InGame),
+            vec![BoundAction::Vanilla(VanillaAction::Forward)]
+        );
+        // The default is unchanged, so Reset has something to restore.
+        assert_eq!(
+            ClientSettings::default_action_binding(VanillaAction::Forward),
+            "KeyW"
+        );
+        settings.reset_action_binding(VanillaAction::Forward);
+        assert_eq!(settings.keys.forward, "KeyW");
+    }
+
+    #[test]
+    fn unbound_action_never_dispatches_and_never_conflicts() {
+        let mut settings = ClientSettings::default();
+        settings.set_action_binding(VanillaAction::Jump, "");
+        assert_eq!(settings.keys.jump, UNBOUND_INPUT);
+        for context in [
+            KeyContext::InGame,
+            KeyContext::Gui,
+            KeyContext::Universal,
+        ] {
+            assert!(settings.actions_for_physical_input("Space", context).is_empty());
+            assert!(settings
+                .actions_for_physical_input(UNBOUND_INPUT, context)
+                .is_empty());
+        }
+        // A rebind onto `Space` from elsewhere still works.
+        settings.set_action_binding(VanillaAction::Sprint, "Space");
+        assert_eq!(
+            settings.actions_for_physical_input("Space", KeyContext::InGame),
+            vec![BoundAction::Vanilla(VanillaAction::Sprint)]
+        );
+    }
+
+    #[test]
+    fn mouse_bindings_and_mod_keybinds_round_trip_through_the_file() {
+        let mut settings = ClientSettings::default();
+        settings.set_action_binding(VanillaAction::Attack, "Mouse4");
+        assert_eq!(settings.action_binding(VanillaAction::Attack), "Mouse4");
+        assert_eq!(settings.extra_binding("key.attack"), Some("Mouse4"));
+        assert!(settings
+            .actions_for_physical_input("MouseLeft", KeyContext::InGame)
+            .is_empty());
+        assert_eq!(
+            settings.actions_for_physical_input("Mouse4", KeyContext::InGame),
+            vec![BoundAction::Vanilla(VanillaAction::Attack)]
+        );
+        // A mod keybind is arbitrary data, not a known mod id.
+        settings.set_mod_binding("key.zzzmod.toggle_jetpack", "KeyG");
+        let text = settings.to_toml();
+        assert!(text.contains("[keybinds]"), "{text}");
+        assert!(
+            text.contains("\"key.zzzmod.toggle_jetpack\" = \"KeyG\""),
+            "{text}"
+        );
+        let (back, warnings) = ClientSettings::from_toml(&text);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(back, settings);
+        assert_eq!(back.extra_binding("key.zzzmod.toggle_jetpack"), Some("KeyG"));
+        assert_eq!(
+            back.actions_for_physical_input("KeyG", KeyContext::InGame),
+            vec![BoundAction::Mod {
+                translation_key: "key.zzzmod.toggle_jetpack".to_owned(),
+                mod_id: "zzzmod".to_owned(),
+            }]
+        );
+        // Overlaying a document only touches the ids it defines.
+        let mut overlaid = ClientSettings::default();
+        let warnings = overlaid.apply_toml("[keybinds]\n\"key.zzzmod.toggle_jetpack\" = \"KeyH\"\n");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            overlaid.extra_binding("key.zzzmod.toggle_jetpack"),
+            Some("KeyH")
+        );
+        assert_eq!(overlaid.keys.forward, "KeyW", "undefined binds keep values");
+
+        let mut reset = settings.clone();
+        reset.reset_all_keybinds();
+        assert_eq!(reset.action_binding(VanillaAction::Attack), "MouseLeft");
+        assert_eq!(reset.extra_binding("key.zzzmod.toggle_jetpack"), None);
+        assert_eq!(reset.keys.forward, "KeyW");
+    }
+
+    #[test]
+    fn vanilla_action_set_covers_hotbar_and_options_txt_binds() {
+        let settings = ClientSettings::default();
+        assert_eq!(settings.action_binding(VanillaAction::Hotbar3), "Digit3");
+        assert_eq!(settings.action_binding(VanillaAction::PlayerList), "Tab");
+        assert_eq!(settings.action_binding(VanillaAction::UseItem), "MouseRight");
+        assert_eq!(
+            settings.action_binding(VanillaAction::SpectatorOutlines),
+            UNBOUND_INPUT
+        );
+        assert_eq!(VanillaAction::from_id("key.pickItem"), Some(VanillaAction::PickBlock));
+        assert_eq!(VanillaAction::from_id("key.zzzmod.fly"), None);
+        assert_eq!(VanillaAction::Forward.category(), KeyCategory::Movement);
+        assert_eq!(VanillaAction::Forward.legacy_field(), Some("keys.forward"));
+
+        let text = settings.options_txt_key_binds();
+        assert!(text.contains("key_key.forward:key.keyboard.w"), "{text}");
+        assert!(text.contains("key_key.hotbar.3:key.keyboard.3"), "{text}");
+        assert!(text.contains("key_key.pickItem:key.mouse.middle"), "{text}");
+        assert!(
+            text.contains("key_key.smoothCamera:key.keyboard.unknown"),
+            "{text}"
+        );
+
+        let mut imported = ClientSettings::from_preset(QualityPreset::Fast);
+        assert!(imported.apply_vanilla_options_txt(&text));
+        assert_eq!(imported.keys.forward, "KeyW");
+        assert_eq!(imported.preset, QualityPreset::Custom);
+
+        // A file that rebinds, including a mod key, lands verbatim.
+        let mut rebound = ClientSettings::default();
+        assert!(rebound.apply_vanilla_options_txt(
+            "key_key.forward:key.keyboard.i\nkey_key.zzzmod.boost:key.mouse.5\n"
+        ));
+        assert_eq!(rebound.keys.forward, "KeyI");
+        assert_eq!(rebound.extra_binding("key.zzzmod.boost"), Some("Mouse5"));
+        assert_eq!(
+            rebound.actions_for_physical_input("Mouse5", KeyContext::InGame),
+            vec![BoundAction::Mod {
+                translation_key: "key.zzzmod.boost".to_owned(),
+                mod_id: "zzzmod".to_owned(),
+            }]
+        );
+
+        // Vanilla keys keep their own namespace; mod keys expose theirs.
+        assert_eq!(mod_id_from_translation_key("key.hotbar.1"), "minecraft");
+        assert_eq!(mod_id_from_translation_key("key.forward"), "minecraft");
+        assert_eq!(
+            mod_id_from_translation_key("key.categories.movement"),
+            "minecraft"
+        );
+        assert_eq!(mod_id_from_translation_key("key.zzzmod.fly"), "zzzmod");
     }
 }
