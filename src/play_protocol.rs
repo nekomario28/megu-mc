@@ -2721,6 +2721,14 @@ fn kick_skin(name: String, target: &Arc<Client>) {
 /// = 0x3f. Display name and chat session ride as absent optionals — offline
 /// players have neither, matching vanilla's `getTabListDisplayName`/`chatSession`
 /// for a non-session profile.
+///
+/// `ClientboundPlayerInfoUpdatePacket.Action` ordinals own the field order
+/// (`aea$a.<clinit>`: ADD_PLAYER 0, **INITIALIZE_CHAT 1**, UPDATE_GAME_MODE 2,
+/// UPDATE_LISTED 3, UPDATE_LATENCY 4, UPDATE_DISPLAY_NAME 5) because
+/// `aea.a(vw, aea$b)` iterates the packet's `EnumSet` in ordinal order and runs
+/// each action's `write`. The chat-session byte therefore sits between the
+/// properties list and the game-mode VarInt, not at the end of the entry — the
+/// same layout `client-app/src/protocol.rs` decodes.
 fn player_info_entry_write(
     out: &mut Vec<u8>,
     uuid: &[u8; 16],
@@ -2744,11 +2752,11 @@ fn player_info_entry_write(
             write_varint(out, 0); // properties
         }
     }
+    out.push(0); // INITIALIZE_CHAT (ordinal 1): no chat session
     write_varint(out, i64::from(gamemode));
     out.push(u8::from(listed));
     write_varint(out, i64::from(latency));
-    out.push(0); // no display-name override
-    out.push(0); // no chat session
+    out.push(0); // UPDATE_DISPLAY_NAME (ordinal 5): no override
 }
 
 /// The 0x3e body carrying `entries` — used by the join burst, where the
@@ -16279,74 +16287,204 @@ fn update_recipes_body() -> Vec<u8> {
     cache.1.clone()
 }
 
-/// The craft-grid recipes `handlePlaceRecipe` can lay out — a bounded set that
-/// matches what `craft_result`/`craft3_result` actually produce, so a placed
-/// pattern immediately shows its result slot. Cells are row-major; `""` is
-/// air, `"#planks"`/`"#logs"` match the tag, anything else is an item name.
-struct W3PlaceRecipe {
-    id: &'static str,
-    pattern: &'static [&'static str],
+/// One placeable crafting recipe out of the loaded recipe set, in the shape
+/// `ServerPlaceRecipe` needs: a trimmed shaped pattern or a shapeless
+/// ingredient sequence, both expressed as wire `Ingredient`s (an alternative
+/// list of item ids, tags already expanded by `rbs_tag_stacks`).
+///
+/// Nothing here enumerates recipes. The set is the same
+/// `data/<ns>/(recipe|recipes)/**/*.json` walk the `0x77` recipe packet is
+/// built from (`update_recipe_files`), so a recipe the client can see in the
+/// recipe book is by construction one the server can lay out.
+#[derive(Clone)]
+struct PlaceableRecipe {
+    /// Trimmed pattern width; `0` for a shapeless recipe.
     width: usize,
-    needs_3x3: bool,
+    /// Trimmed pattern height; `0` for a shapeless recipe.
+    height: usize,
+    /// `width * height` row-major trimmed cells; `None` is an empty cell.
+    cells: Vec<Option<RbsIngredient>>,
+    /// A shapeless recipe's ingredients in JSON order.
+    ingredients: Vec<RbsIngredient>,
 }
 
-const W3_PLACE_RECIPES: &[W3PlaceRecipe] = &[
-    W3PlaceRecipe {
-        id: "minecraft:crafting_table",
-        pattern: &["#planks", "#planks", "#planks", "#planks"],
-        width: 2,
-        needs_3x3: false,
-    },
-    W3PlaceRecipe {
-        id: "minecraft:stick",
-        pattern: &["#planks", "", "#planks", ""],
-        width: 2,
-        needs_3x3: false,
-    },
-    W3PlaceRecipe {
-        id: "minecraft:torch",
-        pattern: &["coal", "", "stick", ""],
-        width: 2,
-        needs_3x3: false,
-    },
-    W3PlaceRecipe {
-        id: "minecraft:oak_planks",
-        pattern: &["#logs"],
-        width: 1,
-        needs_3x3: false,
-    },
-    W3PlaceRecipe {
-        id: "minecraft:chest",
-        pattern: &[
-            "#planks", "#planks", "#planks", "#planks", "", "#planks", "#planks", "#planks",
-            "#planks",
-        ],
-        width: 3,
-        needs_3x3: true,
-    },
-    W3PlaceRecipe {
-        id: "minecraft:furnace",
-        pattern: &[
-            "cobblestone", "cobblestone", "cobblestone", "cobblestone", "", "cobblestone",
-            "cobblestone", "cobblestone", "cobblestone",
-        ],
-        width: 3,
-        needs_3x3: true,
-    },
-    W3PlaceRecipe {
-        id: "minecraft:bread",
-        pattern: &["wheat", "wheat", "wheat"],
-        width: 3,
-        needs_3x3: true,
-    },
-];
-
-fn w3_ingredient_matches(matcher: &str, item: i64) -> bool {
-    match matcher {
-        "#planks" => tag_planks(item),
-        "#logs" => planks_for_log(item).is_some(),
-        name => name_to_item(name) == Some(item),
+impl PlaceableRecipe {
+    /// `(window slot, ingredient)` for a `dim`x`dim` craft grid, or `None` when
+    /// the recipe does not fit it.
+    ///
+    /// Vanilla trims a shaped pattern to its occupied bounding box
+    /// (`ShapedRecipePattern.shrink`) and lays the trimmed pattern at the grid
+    /// origin, which is the slot numbering the craft grid already uses
+    /// (`row * dim + column + 1`). A shapeless recipe fills the grid row-major
+    /// in ingredient order.
+    fn placement(&self, dim: usize) -> Option<Vec<(i16, &RbsIngredient)>> {
+        if !self.ingredients.is_empty() {
+            if self.ingredients.len() > dim * dim {
+                return None;
+            }
+            return Some(
+                self.ingredients
+                    .iter()
+                    .enumerate()
+                    .map(|(i, ingredient)| (((i / dim) * dim + i % dim + 1) as i16, ingredient))
+                    .collect(),
+            );
+        }
+        if self.width == 0 || self.width > dim || self.height > dim {
+            return None;
+        }
+        Some(
+            self.cells
+                .iter()
+                .enumerate()
+                .filter_map(|(i, cell)| {
+                    cell.as_ref().map(|ingredient| {
+                        (((i / self.width) * dim + i % self.width + 1) as i16, ingredient)
+                    })
+                })
+                .collect(),
+        )
     }
+}
+
+/// One recipe file as a [`PlaceableRecipe`], or `None` for a recipe that is not
+/// a craft-grid recipe (cooking, stonecutting, smithing, special) or whose
+/// pattern is malformed. A pattern cell whose char has no `key` entry and an
+/// ingredient whose tag/item does not resolve both drop the recipe, the verdict
+/// vanilla's codec reaches on the same file.
+fn placeable_recipe_from_json(json: &J) -> Option<PlaceableRecipe> {
+    let r#type = dp_bare_id(json.get("type").map_or("", J::str));
+    if r#type == "crafting_shapeless" {
+        let list = json.get("ingredients").and_then(J::as_arr)?;
+        if list.is_empty() || list.len() > 9 {
+            return None;
+        }
+        let ingredients = list.iter().map(rbs_json_ingredient).collect::<Vec<_>>();
+        // An ingredient with no alternatives can never be satisfied: vanilla
+        // fails the file's codec, so the recipe never enters the manager.
+        if ingredients.iter().any(|ingredient| ingredient.is_empty()) {
+            return None;
+        }
+        return Some(PlaceableRecipe {
+            width: 0,
+            height: 0,
+            cells: Vec::new(),
+            ingredients,
+        });
+    }
+    if r#type != "crafting_shaped" {
+        return None;
+    }
+    // `pattern` is a list of row strings; the codec also takes one bare string
+    // as a single row.
+    let rows: Vec<&str> = match json.get("pattern") {
+        Some(J::Str(row)) => vec![row.as_str()],
+        Some(J::Arr(list))
+            if !list.is_empty() && list.iter().all(|row| matches!(row, J::Str(_))) =>
+        {
+            list.iter().map(J::str).collect()
+        }
+        _ => return None,
+    };
+    let width = rows.iter().map(|row| row.chars().count()).max()?;
+    if width == 0 || width > 8 || rows.len() > 8 {
+        return None;
+    }
+    let mut keys: HashMap<char, &J> = HashMap::new();
+    if let Some(J::Obj(pairs)) = json.get("key") {
+        for (k, v) in pairs {
+            let mut chars = k.chars();
+            if let (Some(c), None) = (chars.next(), chars.next()) {
+                keys.insert(c, v);
+            }
+        }
+    }
+    let mut cells: Vec<Option<RbsIngredient>> = Vec::with_capacity(width * rows.len());
+    for row in &rows {
+        let chars: Vec<char> = row.chars().collect();
+        for x in 0..width {
+            let ch = chars.get(x).copied().unwrap_or(' ');
+            cells.push(if ch == ' ' {
+                None
+            } else {
+                let ingredient = rbs_json_ingredient(keys.get(&ch)?);
+                // An empty alternative list is an ingredient that matches
+                // nothing; vanilla's `Ingredient.CODEC` refuses it, so the
+                // recipe never reaches the manager.
+                if ingredient.is_empty() {
+                    return None;
+                }
+                Some(ingredient)
+            });
+        }
+    }
+    // `ShapedRecipePattern.shrink`: drop the empty rows and columns around the
+    // occupied bounding box, so a pattern drawn offset in the file still lands
+    // at the grid origin.
+    let (mut min_x, mut max_x) = (width, 0usize);
+    let (mut min_y, mut max_y) = (rows.len(), 0usize);
+    for (i, cell) in cells.iter().enumerate() {
+        if cell.is_some() {
+            let (x, y) = (i % width, i / width);
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+    }
+    if max_x < min_x || max_y < min_y {
+        return None;
+    }
+    let (trim_w, trim_h) = (max_x - min_x + 1, max_y - min_y + 1);
+    let mut trimmed = Vec::with_capacity(trim_w * trim_h);
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            trimmed.push(cells[y * width + x].clone());
+        }
+    }
+    Some(PlaceableRecipe {
+        width: trim_w,
+        height: trim_h,
+        cells: trimmed,
+        ingredients: Vec::new(),
+    })
+}
+
+/// Every placeable craft-grid recipe the loaded datapack set publishes, keyed by
+/// recipe id. Rebuilt only when a datapack publish bumps `CONTENT_REVISION`, the
+/// same cache edge `update_recipes_body` uses.
+fn placeable_recipe(id: &str) -> Option<PlaceableRecipe> {
+    static CACHE: OnceLock<Mutex<(u64, HashMap<String, PlaceableRecipe>)>> = OnceLock::new();
+    let revision = CONTENT_REVISION.load(Ordering::Acquire);
+    let mut cache = CACHE
+        .get_or_init(|| Mutex::new((u64::MAX, HashMap::new())))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if cache.0 != revision {
+        let mut recipes = HashMap::new();
+        for (path, body) in update_recipe_files() {
+            let Some(id) = rbs_recipe_id(&path) else {
+                continue;
+            };
+            let Some(json) = jparse(body.as_bytes()) else {
+                continue;
+            };
+            if let Some(recipe) = placeable_recipe_from_json(&json) {
+                recipes.insert(id, recipe);
+            }
+        }
+        cache.1 = recipes;
+        cache.0 = revision;
+    }
+    cache.1.get(id).cloned()
+}
+
+/// `Ingredient.test(item)`: any alternative stack in the wire ingredient names
+/// the item. Tags were expanded to member stacks at pack-load time.
+fn place_ingredient_accepts(ingredient: &RbsIngredient, item: i64) -> bool {
+    ingredient
+        .iter()
+        .any(|slot| i64::from(slot.item_id) == item)
 }
 
 /// `ServerGamePacketListenerImpl.handlePlaceRecipe`: the client asks the server
@@ -16361,15 +16499,11 @@ fn place_live_recipe(me: &Arc<Client>, place: &PlaceRecipe) {
     } else {
         return;
     };
-    let Some(recipe) = W3_PLACE_RECIPES
-        .iter()
-        .find(|r| r.id == place.recipe_id)
-    else {
+    // `ServerPlaceRecipe.recipeClicked` resolves the recipe through the loaded
+    // `RecipeManager.byKey`, never a list in code.
+    let Some(recipe) = placeable_recipe(&place.recipe_id) else {
         return;
     };
-    if recipe.needs_3x3 && !grid_is_3x3 {
-        return;
-    }
     // `GameRules.RULE_DO_LIMITED_CRAFTING`: the unlock check only gates the
     // ghost-placement when the gamerule is on — off means every recipe the
     // server knows may lay out, matching `ServerRecipeBook` semantics.
@@ -16382,13 +16516,11 @@ fn place_live_recipe(me: &Arc<Client>, place: &PlaceRecipe) {
         return;
     }
     let dim = if grid_is_3x3 { 3usize } else { 2 };
-    let wants: Vec<(i16, &str)> = recipe
-        .pattern
-        .iter()
-        .enumerate()
-        .filter(|(_, cell)| !cell.is_empty())
-        .map(|(i, cell)| (((i / recipe.width) * dim + i % recipe.width + 1) as i16, *cell))
-        .collect();
+    // `canCraftInDimensions`: the trimmed pattern (or the shapeless ingredient
+    // count) has to fit the grid the player actually has open.
+    let Some(wants) = recipe.placement(dim) else {
+        return;
+    };
     let repeats = if place.make_all { 64 } else { 1 };
     let mut placed = false;
     {
@@ -16404,16 +16536,16 @@ fn place_live_recipe(me: &Arc<Client>, place: &PlaceRecipe) {
             let mut try_inv = inv.clone();
             let mut try_grid = grid.clone();
             let mut fits = true;
-            for &(slot, matcher) in &wants {
-                let takes = try_grid.get(&slot).is_none_or(|st| st.1 == 0)
-                    || try_grid.get(&slot).is_some_and(|st| {
-                        w3_ingredient_matches(matcher, st.0)
+            for (slot, ingredient) in &wants {
+                let takes = try_grid.get(slot).is_none_or(|st| st.1 == 0)
+                    || try_grid.get(slot).is_some_and(|st| {
+                        place_ingredient_accepts(ingredient, st.0)
                             && i64::from(st.1) < item_stack_max(st.0, &st.2)
                     });
                 let pick = if takes {
                     try_inv
                         .iter()
-                        .find(|(_, st)| st.1 > 0 && w3_ingredient_matches(matcher, st.0))
+                        .find(|(_, st)| st.1 > 0 && place_ingredient_accepts(ingredient, st.0))
                         .map(|(&islot, st)| (islot, st.0, st.2.clone()))
                 } else {
                     None
@@ -16491,6 +16623,106 @@ fn place_live_recipe(me: &Arc<Client>, place: &PlaceRecipe) {
     for slot in 9..=44i16 {
         let st = inv.get(&slot).cloned().unwrap_or((0, 0, Vec::new()));
         echo(slot + offset, &st);
+    }
+}
+
+#[cfg(test)]
+mod place_recipe_tests {
+    use super::*;
+
+    fn slots(recipe: &PlaceableRecipe, dim: usize) -> Vec<(i16, i64)> {
+        recipe
+            .placement(dim)
+            .expect("the recipe fits the grid")
+            .into_iter()
+            .map(|(slot, ingredient)| {
+                assert_eq!(
+                    ingredient.len(),
+                    1,
+                    "the fixture ingredient names exactly one item"
+                );
+                (slot, i64::from(ingredient[0].item_id))
+            })
+            .collect()
+    }
+
+    /// The deleted `W3_PLACE_RECIPES` held seven recipes and `minecraft:iron_pickaxe`
+    /// was not one of them, so a recipe-book click on it did nothing. Resolution
+    /// now comes from the loaded recipe set, and the placed layout is the
+    /// trimmed pattern at the grid origin.
+    #[test]
+    fn place_recipe_resolves_a_recipe_outside_the_old_seven() {
+        let _guard = world_guard();
+        let Some(recipe) = placeable_recipe("minecraft:iron_pickaxe") else {
+            eprintln!(
+                "skipping: {} carries no recipe datapack to resolve from",
+                DATAPACK_DIRECTORY
+            );
+            return;
+        };
+        let iron = name_to_item("iron_ingot").expect("iron ingot exists");
+        let stick = name_to_item("stick").expect("stick exists");
+        // 1.21.1 `minecraft:iron_pickaxe`: ["XXX", " # ", " # "]
+        assert_eq!(
+            slots(&recipe, 3),
+            vec![(1, iron), (2, iron), (3, iron), (5, stick), (8, stick)]
+        );
+        // A pickaxe does not fit the 2x2 grid: `canCraftInDimensions(2, 2)`.
+        assert_eq!(recipe.placement(2), None);
+    }
+
+    /// A shaped pattern is trimmed to its occupied bounding box
+    /// (`ShapedRecipePattern.shrink`), so a pattern drawn with an empty leading
+    /// row/column still lands at the grid origin.
+    #[test]
+    fn shaped_pattern_is_trimmed_before_placement() {
+        let body = r#"{"type":"minecraft:crafting_shaped","pattern":["  X","  S"],"key":{"X":{"item":"minecraft:iron_ingot"},"S":{"item":"minecraft:stick"}},"result":{"id":"minecraft:iron_sword"}}"#;
+        let json = jparse(body.as_bytes()).expect("fixture parses");
+        let recipe = placeable_recipe_from_json(&json).expect("shaped fixture is placeable");
+        let iron = name_to_item("iron_ingot").unwrap();
+        let stick = name_to_item("stick").unwrap();
+        assert_eq!(recipe.width, 1);
+        assert_eq!(recipe.height, 2);
+        assert_eq!(slots(&recipe, 2), vec![(1, iron), (3, stick)]);
+        assert_eq!(slots(&recipe, 3), vec![(1, iron), (4, stick)]);
+    }
+
+    /// Shapeless recipes fill the grid row-major in ingredient order.
+    #[test]
+    fn shapeless_recipe_fills_the_grid_in_order() {
+        let body = r#"{"type":"minecraft:crafting_shapeless","ingredients":[{"item":"minecraft:oak_planks"},{"item":"minecraft:oak_planks"},{"item":"minecraft:red_dye"}],"result":{"id":"minecraft:stick"}}"#;
+        let json = jparse(body.as_bytes()).expect("fixture parses");
+        let recipe = placeable_recipe_from_json(&json).expect("shapeless fixture is placeable");
+        let planks = name_to_item("oak_planks").unwrap();
+        let dye = name_to_item("red_dye").unwrap();
+        assert_eq!(
+            slots(&recipe, 3),
+            vec![(1, planks), (2, planks), (3, dye)]
+        );
+        // Three ingredients do not fit the 2x2 grid.
+        assert_eq!(recipe.placement(2).map(|wants| wants.len()), Some(3));
+        assert_eq!(recipe.placement(1), None);
+    }
+
+    /// Only craft-grid recipes are placeable; the same file for a cooking,
+    /// stonecutting or special recipe is not a `ServerPlaceRecipe` target.
+    #[test]
+    fn non_grid_recipes_are_not_placeable() {
+        for body in [
+            r#"{"type":"minecraft:smelting","ingredient":{"item":"minecraft:iron_ore"},"result":{"id":"minecraft:iron_ingot"}}"#,
+            r#"{"type":"minecraft:stonecutting","ingredient":{"item":"minecraft:stone"},"result":{"id":"minecraft:stone_slab"}}"#,
+            r#"{"type":"minecraft:crafting_special_repairitem"}"#,
+            // A pattern char with no `key` entry fails the vanilla codec too.
+            r#"{"type":"minecraft:crafting_shaped","pattern":["Q"],"key":{},"result":{"id":"minecraft:stone"}}"#,
+            // An unresolvable ingredient leaves an empty alternative list.
+            r#"{"type":"minecraft:crafting_shapeless","ingredients":[{"item":"minecraft:not_an_item"}],"result":{"id":"minecraft:stone"}}"#,
+        ] {
+            let json = jparse(body.as_bytes()).expect("fixture parses");
+            assert!(
+                placeable_recipe_from_json(&json).is_none(),
+                "not a placeable crafting-grid recipe: {body}"
+            );
+        }
     }
 }
 
@@ -17922,6 +18154,209 @@ fn try_open_storage(me: &Client, (dim, x, y, z): DimBlockPos, clicked: u32) -> b
     true
 }
 
+/// One decoded `ServerboundInteractPacket` (`0x16 interact`).
+///
+/// Vanilla writes `V entityId`, `V action` (`ahd$b` ordinals: 0 INTERACT,
+/// 1 ATTACK, 2 INTERACT_AT), that action's own payload (`ahd$a.write`), then
+/// **one** trailing `bool usingSecondaryAction` for every action
+/// (`ahd.a(vw)`: `vw.c(id)`, `vw.a(action.getType())`, `action.write(buf)`,
+/// `vw.a(usingSecondaryAction)`):
+///
+/// | action | payload after the action VarInt |
+/// |---|---|
+/// | 0 INTERACT | `V hand` (`ahd$d`) |
+/// | 1 ATTACK | nothing (`ahd$b.a(vw)` returns the shared instance) |
+/// | 2 INTERACT_AT | `f32 x`, `f32 y`, `f32 z` then `V hand` (`ahd$e`) |
+///
+/// The `f32` triple is the crosshair's **world** hit point (the client builds it
+/// from `EntityHitResult.getLocation()` and `ahd$e.a(vw)` writes it as three
+/// floats), and it is what `Entity.interactAt`/`Mob.interact` receive — dropping
+/// it makes every interact-at behave like a centre-of-hitbox click.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ServerboundInteract {
+    /// Action 0: right-click the entity with `hand` (0 main, 1 off hand).
+    Interact {
+        target: i32,
+        hand: u8,
+        using_secondary_action: bool,
+    },
+    /// Action 1: attack the entity.
+    Attack {
+        target: i32,
+        using_secondary_action: bool,
+    },
+    /// Action 2: right-click the entity at the crosshair's world hit point.
+    InteractAt {
+        target: i32,
+        at: [f32; 3],
+        hand: u8,
+        using_secondary_action: bool,
+    },
+}
+
+/// Decodes `0x16 interact` in vanilla field order. `None` for a truncated frame,
+/// an action ordinal outside `ahd$b`'s three values, a hand ordinal outside
+/// `InteractionHand`'s two, or trailing bytes — the shapes the vanilla decoder
+/// rejects before `handleInteract` runs.
+///
+/// Owning seam: `play_c2s_use_entity` in `src/play_protocol_combat.rs` is the
+/// handler. It currently reads only `entityId` + action and `sl.get(12..)`s past
+/// the hit point, so this is the single decoder it should call; the signature is
+/// pinned below so that call can land without a second copy of the layout.
+pub(crate) fn decode_serverbound_interact(b: &[u8]) -> Option<ServerboundInteract> {
+    let mut sl = b;
+    let target = i32::try_from(read_varint(&mut sl)?).ok()?;
+    let action = read_varint(&mut sl)?;
+    // `ahd$b` ordinal selects the action's own payload (`ahd$a.write`); attack
+    // carries none.
+    let (hand, at) = match action {
+        0 => (Some(interaction_hand(&mut sl)?), None),
+        1 => (None, None),
+        2 => {
+            let (hit, tail) = sl.split_first_chunk::<12>()?;
+            let [x, y, z] = hit.as_chunks::<4>().0;
+            let at = [
+                f32::from_be_bytes(*x),
+                f32::from_be_bytes(*y),
+                f32::from_be_bytes(*z),
+            ];
+            sl = tail;
+            (Some(interaction_hand(&mut sl)?), Some(at))
+        }
+        _ => return None,
+    };
+    // `vw.a(usingSecondaryAction)` trails every action: exactly one byte, and
+    // the packet ends there.
+    let [flag] = sl else {
+        return None;
+    };
+    let using_secondary_action = *flag != 0;
+    Some(match (action, at) {
+        (2, Some(at)) => ServerboundInteract::InteractAt {
+            target,
+            at,
+            hand: hand?,
+            using_secondary_action,
+        },
+        (1, _) => ServerboundInteract::Attack {
+            target,
+            using_secondary_action,
+        },
+        _ => ServerboundInteract::Interact {
+            target,
+            hand: hand?,
+            using_secondary_action,
+        },
+    })
+}
+
+/// `vw.b(InteractionHand.class)`: the hand enum's VarInt ordinal, 0 main / 1 off.
+fn interaction_hand(sl: &mut &[u8]) -> Option<u8> {
+    let hand = u8::try_from(read_varint(sl)?).ok()?;
+    (hand <= 1).then_some(hand)
+}
+
+#[cfg(test)]
+mod serverbound_interact_tests {
+    use super::*;
+
+    fn frame(target: i32, action: i64, payload: &[u8]) -> Vec<u8> {
+        let mut p = Vec::new();
+        write_varint(&mut p, i64::from(target));
+        write_varint(&mut p, action);
+        p.extend_from_slice(payload);
+        p
+    }
+
+    /// Action ordinals come from `ahd$b.<clinit>` (`iconst_3`, fields a/b/c):
+    /// 0 INTERACT, 1 ATTACK, 2 INTERACT_AT, each followed by the packet's one
+    /// trailing `usingSecondaryAction` byte.
+    #[test]
+    fn interact_hand_and_secondary_action_decode_in_jar_order() {
+        let mut payload = Vec::new();
+        write_varint(&mut payload, 1); // hand: off hand
+        payload.push(1); // usingSecondaryAction
+        assert_eq!(
+            decode_serverbound_interact(&frame(42, 0, &payload)),
+            Some(ServerboundInteract::Interact {
+                target: 42,
+                hand: 1,
+                using_secondary_action: true,
+            })
+        );
+
+        assert_eq!(
+            decode_serverbound_interact(&frame(42, 1, &[1])),
+            Some(ServerboundInteract::Attack {
+                target: 42,
+                using_secondary_action: true,
+            })
+        );
+    }
+
+    /// `ahd$e`: three `f32` hit-point components, then the hand VarInt, then the
+    /// one trailing byte. This is the payload the old `sl.get(12..)` skip threw
+    /// away.
+    #[test]
+    fn interact_at_carries_the_hit_point_and_hand() {
+        let mut payload = Vec::new();
+        for value in [1.5f32, 64.25, -3.0] {
+            payload.extend_from_slice(&value.to_be_bytes());
+        }
+        write_varint(&mut payload, 0); // hand: main hand
+        payload.push(0);
+        assert_eq!(
+            decode_serverbound_interact(&frame(7, 2, &payload)),
+            Some(ServerboundInteract::InteractAt {
+                target: 7,
+                at: [1.5, 64.25, -3.0],
+                hand: 0,
+                using_secondary_action: false,
+            })
+        );
+        // Byte-for-byte agreement with the client's `encode_interact_at`
+        // (entityId, action, x, y, z, hand, sneaking): `client-app/src/protocol.rs`
+        // writes exactly this, so the two ends cannot disagree about the packet.
+        let mut client = Vec::new();
+        write_varint(&mut client, 7);
+        write_varint(&mut client, 2);
+        client.extend_from_slice(&1.5f32.to_be_bytes());
+        client.extend_from_slice(&64.25f32.to_be_bytes());
+        client.extend_from_slice(&(-3.0f32).to_be_bytes());
+        write_varint(&mut client, 0);
+        client.push(0);
+        assert_eq!(frame(7, 2, &payload), client);
+    }
+
+    #[test]
+    fn interact_rejects_unrepresentable_frames() {
+        // Unknown action ordinal (`ahd$b` has three values).
+        assert_eq!(decode_serverbound_interact(&frame(1, 3, &[0])), None);
+        // Hand outside `InteractionHand`.
+        assert_eq!(decode_serverbound_interact(&frame(1, 0, &[2, 0])), None);
+        // Truncated hit point.
+        let mut short = Vec::new();
+        short.extend_from_slice(&1.0f32.to_be_bytes());
+        assert_eq!(decode_serverbound_interact(&frame(1, 2, &short)), None);
+        // Missing trailing `usingSecondaryAction`.
+        let mut no_flag = Vec::new();
+        for value in [0.0f32, 0.0, 0.0] {
+            no_flag.extend_from_slice(&value.to_be_bytes());
+        }
+        write_varint(&mut no_flag, 0);
+        assert_eq!(decode_serverbound_interact(&frame(1, 2, &no_flag)), None);
+        // Trailing bytes after the flag.
+        let mut extra = Vec::new();
+        write_varint(&mut extra, 0);
+        extra.extend_from_slice(&[0, 0]);
+        assert_eq!(decode_serverbound_interact(&frame(1, 0, &extra)), None);
+        // Empty frame.
+        assert_eq!(decode_serverbound_interact(&[]), None);
+    }
+}
+
+const _: fn(&[u8]) -> Option<ServerboundInteract> = decode_serverbound_interact;
+
 fn play_c2s_world_interaction(
     cx: &mut PlayPacketContext<'_>,
     pid: i64,
@@ -18487,7 +18922,20 @@ fn play_c2s_world_interaction(
                     // `ServerPlayerGameMode`: an insta-minable block
                     // breaks on START_DESTROY_BLOCK — the insta-mine
                     // client never sends STOP_DESTROY_BLOCK.
-                    if (gm_creative && status == 0) || instant {
+                    //
+                    // `ServerPlayerGameMode.destroyBlock` asks the held stack
+                    // first: `ItemStack.canAttackBlock` -> `Item.canAttackBlock`,
+                    // which swords, tridents and maces answer `!isCreative()`
+                    // and the debug stick answers `false` for everyone. Only the
+                    // creative arms change (a survival player passes), so a
+                    // creative sword starts no destroy — not even on a
+                    // hardness-0 block that the `instant` arm would break.
+                    // The override set is `assets/item_facts_1211.json`
+                    // `block_attack`, not a list in this file.
+                    let creative_may_attack = !gm_creative
+                        || item_to_name(held.0)
+                            .is_none_or(|name| item_can_attack_block_in_creative(name));
+                    if creative_may_attack && ((gm_creative && status == 0) || instant) {
                         break_now = true;
                     } else if let Some(t) = req {
                         if status == 0 {
@@ -18634,7 +19082,9 @@ fn play_c2s_world_interaction(
                 Some((dim, x, y, z, face));
             let clicked = block_at_dim(dim, x, y, z);
             if me.is_spectator() {
-                if !try_open_storage(&me, (dim, x, y, z), clicked) && furnace_named(clicked) {
+                if !try_open_storage(&me, (dim, x, y, z), clicked)
+                    && (furnace_named(clicked) || opens_container_window(clicked))
+                {
                     open_live_block_menu_for_hand(&me, (dim, x, y, z), clicked, held_slot, true);
                 }
                 let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
@@ -19667,6 +20117,136 @@ fn play_c2s_world_interaction(
 #[cfg(test)]
 mod gamemode_interaction_tests {
     use super::*;
+
+    /// `Item.canAttackBlock` in creative: a creative player holding a sword,
+    /// trident, mace or the debug stick starts no destroy at all, while a
+    /// pickaxe or the bare hand still breaks. The held stack's answer is
+    /// `assets/item_facts_1211.json`'s `block_attack` column, so this fails
+    /// against the plain `gm_creative && status == 0` gate.
+    #[test]
+    fn creative_cannot_attack_block_items_start_no_destroy() {
+        let _guard = world_guard();
+        if !item_facts_test_ready() {
+            return;
+        }
+        let (me, _peer) = crate::effect_tests::client_pair();
+        let me = Arc::new(me);
+        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 1;
+        let (x, y, z) = (0, 70, 3);
+        let stone = name_to_state("stone").unwrap();
+        let previous = block_at(x, y, z);
+        let now = Instant::now();
+        let held_slot = held_player_menu_slot(0);
+        let mut inventory = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+        let default = name_to_item("stone").unwrap();
+        *inventory.entry(held_slot).or_insert((default, 1, Vec::new())) = (default, 1, Vec::new());
+        drop(inventory);
+
+        let dig = |item: Option<&str>| {
+            {
+                let mut inventory = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                match item {
+                    Some(name) => {
+                        let id = name_to_item(name).expect("held item exists");
+                        inventory.insert(held_slot, (id, 1, Vec::new()));
+                    }
+                    None => {
+                        inventory.remove(&held_slot);
+                    }
+                }
+            }
+            set_block(x, y, z, stone);
+            let mut cx = PlayPacketContext {
+                me: &me,
+                retry_chunks: &mut false,
+                keepalive: &mut connection_limits::KeepaliveState::new(now),
+                keepalive_sent_at: &mut None,
+                view: &mut 2,
+                held_slot: &mut 0,
+                chat_throttle: &mut connection_limits::ChatThrottle::new(now),
+                move_guard: &mut ingress_guard::MovementFloodGuard::new(),
+            };
+            let mut packet = Vec::new();
+            write_varint(&mut packet, 0); // START_DESTROY_BLOCK
+            write_pos(&mut packet, x, y, z);
+            packet.push(1);
+            write_varint(&mut packet, 1);
+            play_c2s_world_interaction(&mut cx, 0x24, &packet);
+            me.dig.lock().unwrap_or_else(|e| e.into_inner()).take();
+            block_at(x, y, z) == stone
+        };
+        for blocking in [
+            "diamond_sword",
+            "wooden_sword",
+            "netherite_sword",
+            "trident",
+            "mace",
+            "debug_stick",
+        ] {
+            assert!(
+                dig(Some(blocking)),
+                "creative {blocking} must not break a block"
+            );
+        }
+        for breaking in ["diamond_pickaxe", "wooden_axe", "stone_shovel"] {
+            assert!(
+                !dig(Some(breaking)),
+                "creative {breaking} still breaks a block"
+            );
+        }
+        assert!(!dig(None), "the bare hand still breaks a block");
+        set_block(x, y, z, previous);
+        me.inv.lock().unwrap_or_else(|e| e.into_inner()).remove(&held_slot);
+    }
+
+    /// The gate is creative-only: a survival player holding the same sword
+    /// still starts a normal destroy, so the survival arm of the timing model
+    /// is untouched.
+    #[test]
+    fn survival_sword_still_starts_a_destroy() {
+        let _guard = world_guard();
+        if !item_facts_test_ready() {
+            return;
+        }
+        let (me, _peer) = crate::effect_tests::client_pair();
+        let me = Arc::new(me);
+        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        let (x, y, z) = (0, 70, 2);
+        let stone = name_to_state("stone").unwrap();
+        let previous = block_at(x, y, z);
+        set_block(x, y, z, stone);
+        let held_slot = held_player_menu_slot(0);
+        let sword = name_to_item("diamond_sword").unwrap();
+        me.inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(held_slot, (sword, 1, Vec::new()));
+        let now = Instant::now();
+        let mut cx = PlayPacketContext {
+            me: &me,
+            retry_chunks: &mut false,
+            keepalive: &mut connection_limits::KeepaliveState::new(now),
+            keepalive_sent_at: &mut None,
+            view: &mut 2,
+            held_slot: &mut 0,
+            chat_throttle: &mut connection_limits::ChatThrottle::new(now),
+            move_guard: &mut ingress_guard::MovementFloodGuard::new(),
+        };
+        let mut packet = Vec::new();
+        write_varint(&mut packet, 0);
+        write_pos(&mut packet, x, y, z);
+        packet.push(1);
+        write_varint(&mut packet, 1);
+        play_c2s_world_interaction(&mut cx, 0x24, &packet);
+        let pending = me.dig.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        *me.dig.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        set_block(x, y, z, previous);
+        me.inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&held_slot);
+        assert!(pending, "a survival sword records a pending dig");
+    }
 
     #[test]
     fn spectator_cannot_break_blocks() {
@@ -31286,6 +31866,11 @@ mod security_hardening_tests {
     /// Vanilla `aea.a(Collection)`: the join-burst player-info packet carries
     /// the full six-action bitset (0x3f) and each entry's real game mode —
     /// not the hardcoded creative the old 0x1d subset sent.
+    ///
+    /// The entry is decoded here in `Action` **ordinal** order, the order
+    /// `aea.a(vw, aea$b)` writes and `client-app/src/protocol.rs` reads, so the
+    /// assertion fails against the old layout that appended the chat-session
+    /// byte after the display-name byte.
     #[test]
     fn player_info_update_body_uses_full_action_set_and_entry_fields() {
         let uuid = [0x2au8; 16];
@@ -31299,12 +31884,79 @@ mod security_hardening_tests {
             text.contains("tex-value"),
             "entry carries the skin property"
         );
-        // The entry closes with the two absent optionals (display name, chat
-        // session) — two zero bytes after the latency varint.
-        assert!(
-            body.ends_with(&[0, 0]),
-            "absent display-name and chat-session"
+        // Walk the entry in Action ordinal order (0 add_player, 1
+        // initialize_chat, 2 update_game_mode, 3 update_listed, 4
+        // update_latency, 5 update_display_name) and require every payload to
+        // land on the field the mask bit names.
+        let mut r = &body[2..];
+        assert_eq!(
+            r.get(..16),
+            Some(&uuid[..]),
+            "ordinal 0 add_player: uuid"
         );
+        r = &r[16..];
+        let name_len = read_varint(&mut r).expect("name length");
+        assert_eq!(name_len, 5, "name length");
+        assert_eq!(&r[..5], b"Steve", "ordinal 0 add_player: name");
+        r = &r[5..];
+        assert_eq!(read_varint(&mut r), Some(1), "one property");
+        let key_len = read_varint(&mut r).expect("property key length");
+        r = &r[key_len as usize..];
+        let value_len = read_varint(&mut r).expect("property value length");
+        assert_eq!(&r[..value_len as usize], b"tex-value", "property value");
+        r = &r[value_len as usize..];
+        assert_eq!(r.first(), Some(&1u8), "property is signed");
+        r = &r[1..];
+        let sig_len = read_varint(&mut r).expect("signature length");
+        r = &r[sig_len as usize..];
+        assert_eq!(
+            r.first(),
+            Some(&0u8),
+            "ordinal 1 initialize_chat: no session before the game mode"
+        );
+        r = &r[1..];
+        assert_eq!(
+            read_varint(&mut r),
+            Some(1),
+            "ordinal 2 update_game_mode: creative lands on the game-mode field"
+        );
+        assert_eq!(
+            r.first(),
+            Some(&1u8),
+            "ordinal 3 update_listed: the player is listed"
+        );
+        r = &r[1..];
+        assert_eq!(read_varint(&mut r), Some(0), "ordinal 4 update_latency");
+        assert_eq!(
+            r.first(),
+            Some(&0u8),
+            "ordinal 5 update_display_name: no override"
+        );
+        assert_eq!(r.len(), 1, "the entry ends after the display-name flag");
+    }
+
+    /// The same entry with a survival game mode. This is the shape that made
+    /// the old order misread itself: with `chat` written last, a reader taking
+    /// the vanilla ordinals saw `hasChatSession := gameMode != 0` and reported
+    /// every survival player as listed.
+    #[test]
+    fn player_info_survival_entry_keeps_listed_and_latency_on_their_own_fields() {
+        let uuid = [0x11u8; 16];
+        let body = player_info_update_body(&[(&uuid, "Alex", &None, 0, true, 250)]);
+        let mut r = &body[2..];
+        assert_eq!(r.get(..16), Some(&uuid[..]), "uuid");
+        r = &r[16..];
+        let name_len = read_varint(&mut r).expect("name length");
+        r = &r[name_len as usize..];
+        assert_eq!(read_varint(&mut r), Some(0), "no property");
+        assert_eq!(r.first(), Some(&0u8), "ordinal 1: no chat session");
+        r = &r[1..];
+        assert_eq!(read_varint(&mut r), Some(0), "ordinal 2: survival");
+        assert_eq!(r.first(), Some(&1u8), "ordinal 3: listed");
+        r = &r[1..];
+        assert_eq!(read_varint(&mut r), Some(250), "ordinal 4: latency");
+        assert_eq!(r.first(), Some(&0u8), "ordinal 5: no display name");
+        assert_eq!(r.len(), 1, "nothing trails the display-name flag");
     }
 
     /// Vanilla `PlayerList.disconnectAllPlayersWithProfile`: a duplicate login

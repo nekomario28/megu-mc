@@ -8452,55 +8452,238 @@ fn invalidate_client_chest_window(
 
 // ---------- block-state classification ----------
 //
-// Container/hopper/furnace classification asks the registry for the block
-// name and properties, never the raw state id: state ids shift between
-// versions and a mod suite renumbers them entirely, while `minecraft:chest`
-// keeps its name. The 1.21.1 numeric ranges remain as the fallback for when
-// the registry did not load — the same answer the arithmetic gave before
-// names were consulted.
+// Container classification asks the registry for the block **name**, never the
+// raw state id: state ids shift between versions and a mod suite renumbers them
+// entirely, while `minecraft:chest` keeps its name. There is no numeric
+// fallback — a state id range is a second copy of the registry written in code,
+// and it silently reclassifies every container when the registry order moves.
+// The one remaining source is `breg()`, and its absence is reported rather than
+// answered with arithmetic.
 
+/// The block registry, or `None` with one log line naming the consequence.
+///
+/// Every container classifier below shares this: the registry is the only
+/// source for "is this state a chest", so an unmounted registry means those
+/// blocks cannot be opened, and that has to be observable instead of silently
+/// mis-classified.
+fn container_registry() -> Option<&'static block_registry::BReg> {
+    let reg = breg();
+    if reg.is_none() {
+        static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        if WARNED.set(()).is_ok() {
+            eprintln!(
+                "megu-server: block registry is not mounted, so container, furnace and ender-chest \
+                 classification answers `no container` for every state; run the registry loader \
+                 (`assets/blocks_1211.json` + `assets/block_states_1211.json`)"
+            );
+        }
+    }
+    reg
+}
+
+/// The `BlockEntityType` the registry gives a block, or `None` when no block
+/// entity lists it. This is how the container family is recognized: every dyed
+/// shulker box block carries `minecraft:shulker_box` as its block entity type,
+/// so the family needs no name-suffix rule.
+fn block_entity_type_of(name: &str) -> Option<&'static str> {
+    block_behaviour_facts()?.block(name)?.block_entity_type
+}
+
+/// The 27-slot chest store family: `ChestBlockEntity` and `BarrelBlockEntity`.
 fn container_kind(st: u32) -> Option<&'static str> {
-    if let Some(reg) = breg() {
-        return match reg.name_of(st) {
-            "minecraft:chest" | "minecraft:trapped_chest" => Some("Chest"),
-            "minecraft:barrel" => Some("Barrel"),
-            n if n == "minecraft:shulker_box"
-                || (n.starts_with("minecraft:") && n.ends_with("_shulker_box")) =>
-            {
-                Some("Shulker Box")
-            }
-            _ => None,
-        };
+    let reg = container_registry()?;
+    match block_entity_type_of(reg.name_of(st)) {
+        // `BlockEntityType.CHEST` lists chest; the trapped chest has its own
+        // type but the same 27-slot `ChestMenu`.
+        Some("minecraft:chest" | "minecraft:trapped_chest") => Some("Chest"),
+        Some("minecraft:barrel") => Some("Barrel"),
+        Some("minecraft:shulker_box") => Some("Shulker Box"),
+        _ => None,
     }
-    // 27-slot generic container blocks, 1.21.1 state ids
-    if (2954..=2977).contains(&st) {
-        return Some("Chest");
-    }
-    if (9119..=9142).contains(&st) {
-        return Some("Chest");
-    } // trapped_chest
-    if (18408..=18419).contains(&st) {
-        return Some("Barrel");
-    }
-    if (12562..=12663).contains(&st) {
-        return Some("Shulker Box");
-    }
-    None
 }
 /// Vanilla furnace-family blocks share the legacy three-slot furnace store.
 fn furnace_named(st: u32) -> bool {
-    match breg() {
-        Some(reg) => furnace_kind_name(reg.name_of(st)).is_some(),
-        None => (4295..=4302).contains(&st),
-    }
+    container_registry().is_some_and(|reg| furnace_kind_name(reg.name_of(st)).is_some())
 }
 /// `minecraft:ender_chest`: every facing state of the ender chest block.
 fn ender_chest_named(st: u32) -> bool {
-    match breg() {
-        Some(reg) => reg.name_of(st) == "minecraft:ender_chest",
-        None => (7513..=7520).contains(&st),
+    container_registry().is_some_and(|reg| reg.name_of(st) == "minecraft:ender_chest")
+}
+
+// ---------- container windows ----------
+//
+// Every container window Megu opens is named here once: the block's `MenuType`
+// (the client picks its screen from this id) and the container slot count from
+// `Container.getContainerSize()` of the block entity vanilla creates
+// (`assets/block_behaviour_facts_1211.json`'s `containerSlots` column). A block
+// whose native menu Megu does not model answers `None` instead of opening a
+// generic 27-slot chest in its place.
+
+// `MenuType` ids, as the index of the name in protocol 767's `minecraft:menu`
+// registry (`proto/src/data_v767.rs` `V767_MENUS`, mined from
+// `BuiltInRegistries.MENU`). `src/` does not link `megu-proto`, so the five ids
+// this file needs live here once; `menu_type_ids_match_the_protocol_registry`
+// re-derives them from that table so the literals cannot drift.
+const MENU_TYPE_GENERIC_9X3: i64 = 2;
+const MENU_TYPE_GENERIC_9X6: i64 = 5;
+const MENU_TYPE_GENERIC_3X3: i64 = 6;
+const MENU_TYPE_HOPPER: i64 = 16;
+const MENU_TYPE_SHULKER_BOX: i64 = 20;
+
+/// A container window over a position-keyed block-entity store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockMenu {
+    /// `ChestMenu`: `generic_9x3` (27) or `generic_9x6` for a double chest (54).
+    Chest { wide: bool },
+    /// `ShulkerBoxMenu`: `shulker_box`, 27 slots at the shulker origin.
+    ShulkerBox,
+    /// `HopperMenu`: `hopper`, 5 slots.
+    Hopper,
+    /// `DispenserMenu`: `generic_3x3`, 9 slots — dispenser and dropper alike.
+    Dispenser,
+}
+
+impl BlockMenu {
+    /// The protocol `MenuType` id the open-window packet carries.
+    fn menu_type(self) -> i64 {
+        match self {
+            Self::Chest { wide: true } => MENU_TYPE_GENERIC_9X6,
+            Self::Chest { wide: false } => MENU_TYPE_GENERIC_9X3,
+            Self::ShulkerBox => MENU_TYPE_SHULKER_BOX,
+            Self::Hopper => MENU_TYPE_HOPPER,
+            Self::Dispenser => MENU_TYPE_GENERIC_3X3,
+        }
+    }
+
+    /// The block name whose `Container.getContainerSize()` is the container half.
+    fn block_name(self) -> &'static str {
+        match self {
+            Self::Chest { .. } => "minecraft:chest",
+            Self::ShulkerBox => "minecraft:shulker_box",
+            Self::Hopper => "minecraft:hopper",
+            Self::Dispenser => "minecraft:dispenser",
+        }
+    }
+
+    /// `Container.getContainerSize()` of the block entity, doubled for a double
+    /// chest's `CompoundContainer`. `None` when the behaviour facts are absent,
+    /// which the loader has already reported.
+    fn container_slots(self) -> Option<i16> {
+        let slots = i16::try_from(block_behaviour_facts()?.block(self.block_name())?.container_slots)
+            .ok()?;
+        if slots == 0 {
+            return None;
+        }
+        Some(if matches!(self, Self::Chest { wide: true }) {
+            slots.saturating_mul(2)
+        } else {
+            slots
+        })
+    }
+
+    /// The default window title. Vanilla shows the block entity's own
+    /// `getDisplayName()`; a renamed container is P2-13, still open.
+    fn title(self) -> &'static str {
+        match self {
+            Self::Chest { wide: true } => "Large Chest",
+            Self::Chest { wide: false } => "Chest",
+            Self::ShulkerBox => "Shulker Box",
+            Self::Hopper => "Hopper",
+            Self::Dispenser => "Dispenser",
+        }
     }
 }
+
+/// The window a placed block opens, from its registered block name.
+///
+/// `wide` only refines the chest family (a paired chest is `generic_9x6`). The
+/// answer is `None` for a block with no menu Megu opens — including a
+/// decorated pot, whose single slot is not a `Container` window in vanilla
+/// either.
+fn block_menu(name: &str, wide: bool) -> Option<BlockMenu> {
+    Some(match block_entity_type_of(name)? {
+        // `ChestBlockEntity` (chest, trapped chest) and `BarrelBlockEntity`.
+        "minecraft:chest" | "minecraft:trapped_chest" | "minecraft:barrel" => {
+            BlockMenu::Chest { wide }
+        }
+        // Every dyed shulker box block carries the same block entity type.
+        "minecraft:shulker_box" => BlockMenu::ShulkerBox,
+        "minecraft:hopper" => BlockMenu::Hopper,
+        "minecraft:dispenser" => BlockMenu::Dispenser,
+        _ => return None,
+    })
+}
+
+/// The window for the block behind a chest-family `open_chest` key.
+///
+/// A key with a second half is a double chest (`generic_9x6`); otherwise the
+/// block's own menu decides, so a shulker box opens `shulker_box` (27 slots at
+/// the shulker origin) instead of a 3-row chest. A cart key keeps the chest
+/// menu, which is what `MinecartChest` uses.
+fn chest_window_menu(open: (ContainerKey, Option<ContainerKey>)) -> BlockMenu {
+    match (open.1.is_some(), block_menu_for_key(open.0)) {
+        (true, _) => BlockMenu::Chest { wide: true },
+        (false, Some(BlockMenu::ShulkerBox)) => BlockMenu::ShulkerBox,
+        _ => BlockMenu::Chest { wide: false },
+    }
+}
+
+/// `HopperBlock.useWithoutItem` / `DispenserBlock.useWithoutItem`: a use click on
+/// these blocks opens their container window and consumes the click.
+fn opens_container_window(state: u32) -> bool {
+    container_registry()
+        .and_then(|reg| block_menu(reg.name_of(state), false))
+        .is_some_and(|menu| matches!(menu, BlockMenu::Hopper | BlockMenu::Dispenser))
+}
+
+fn block_menu_for_key(key: ContainerKey) -> Option<BlockMenu> {
+    let ContainerKey::Block((dim, x, y, z)) = key else {
+        return None;
+    };
+    let reg = container_registry()?;
+    block_menu(reg.name_of(block_at_dim(dim, x, y, z)), false)
+}
+
+/// The container half of a store-backed window: slots `0..container_slots` of
+/// the position-keyed `chests()` entry, in window order. The count is the block
+/// entity's `Container.getContainerSize()`, so a hopper window is five slots and
+/// a dispenser window nine.
+fn container_menu_slots(dim: DimId, pos: BlockPos, menu: BlockMenu) -> Option<Vec<Stack>> {
+    let slots = menu.container_slots()?;
+    let key = ContainerKey::Block((dim, pos.0, pos.1, pos.2));
+    let mut out = vec![(0, 0, Vec::new()); slots as usize];
+    let stores = chests().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(store) = stores.get(&key) {
+        for (index, stack) in out.iter_mut().enumerate() {
+            let slot = index as i16;
+            if let Some(stored) = store.get(&slot) {
+                if stored.1 > 0 {
+                    *stack = stored.clone();
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+/// One [`Slot.set`] on a store-backed window: an emptied slot drops the store
+/// entry rather than keeping a zero-count stack.
+fn container_menu_set_slot(
+    dim: DimId,
+    pos: BlockPos,
+    slot: i16,
+    stack: &Stack,
+) {
+    let key = ContainerKey::Block((dim, pos.0, pos.1, pos.2));
+    let mut stores = chests().lock().unwrap_or_else(|e| e.into_inner());
+    let store = stores.entry(key).or_default();
+    if stack.1 == 0 {
+        store.remove(&slot);
+    } else {
+        store.insert(slot, stack.clone());
+    }
+}
+
 // ---------- chest world state (ChestBlock / ChestBlockEntity, 1.21.1) ----------
 //
 // A chest is not "a container at a position": its block state says whether this cell
@@ -14482,7 +14665,7 @@ mod creative_slot_wire_tests {
 }
 fn write_open_chest_packets(
     s: &mut TcpStream,
-    wide: bool,
+    menu: BlockMenu,
     initial: &[Stack],
     inv: &HashMap<i16, Stack>,
     title: &str,
@@ -14494,8 +14677,14 @@ fn write_open_chest_packets(
     let rows = initial.len() as i16;
     let mut p = Vec::new();
     write_varint(&mut p, 1); // windowId
-    write_varint(&mut p, if wide { 5 } else { 2 }); // generic_9x6 / generic_9x3
-    p.extend_from_slice(&chat_nbt(if wide { "Large Chest" } else { title }));
+    // The client picks its screen from this `MenuType`, so a shulker box gets
+    // `shulker_box` (27 slots at the shulker origin) rather than a 3-row chest.
+    write_varint(&mut p, menu.menu_type());
+    p.extend_from_slice(&chat_nbt(if menu == (BlockMenu::Chest { wide: true }) {
+        menu.title()
+    } else {
+        title
+    }));
     let _ = send_packet(s, 0x33, p);
     let mut q = vec![1u8];
     write_varint(&mut q, i64::from(state_id));
@@ -14521,7 +14710,14 @@ fn open_chest_window(
     state_id: i32,
 ) {
     let initial = chest_window_slots((first, second));
-    write_open_chest_packets(s, second.is_some(), &initial, inv, title, state_id);
+    write_open_chest_packets(
+        s,
+        chest_window_menu((first, second)),
+        &initial,
+        inv,
+        title,
+        state_id,
+    );
 }
 fn open_chest_for_client(
     me: &Client,
@@ -14558,7 +14754,14 @@ fn open_chest_for_client(
         sync.state_id
     };
     if let Ok(mut w) = me.sock.lock() {
-        write_open_chest_packets(&mut w, window.1.is_some(), &initial, inv, title, open_state_id);
+        write_open_chest_packets(
+            &mut w,
+            chest_window_menu(window),
+            &initial,
+            inv,
+            title,
+            open_state_id,
+        );
     }
 }
 fn armor_removal_blocked(slot: i16, stack: Option<&Stack>, creative: bool) -> bool {
@@ -15375,6 +15578,68 @@ fn copy_components_except(source: &Comps, remove: &[i64]) -> Comps {
 /// non-book/banner copying inputs as consumed; vanilla item-container
 /// remainders (notably buckets) are supplied by the shared grid-consumption
 /// path, while recipe-specific exemplar remainders are returned here.
+/// The `#minecraft:curse` enchantment names, from the loaded datapack's
+/// `enchantment` tag category, normalized to bare paths for comparison with
+/// [`enchant_name`]'s spellings. Empty when no pack supplies that category.
+fn curse_enchantment_names() -> Vec<String> {
+    datapack_tag_members("enchantment", "minecraft:curse")
+        .into_iter()
+        .map(|name| dp_bare_id(&name).to_owned())
+        .collect()
+}
+
+/// `#minecraft:curse` as protocol enchantment ids.
+fn curse_enchantment_ids() -> Vec<i64> {
+    let names = curse_enchantment_names();
+    if names.is_empty() {
+        return Vec::new();
+    }
+    ENCHANT_SPECS
+        .iter()
+        .filter(|spec| names.iter().any(|name| name == dp_bare_id(spec.name)))
+        .map(|spec| spec.id)
+        .collect()
+}
+
+/// `RepairItemRecipe.assemble`'s curse merge: the result starts from the first
+/// input's whole set (`copy_components_except` above), then every
+/// `EnchantmentTags.CURSE` enchantment takes `max(levelA, levelB)`, so a curse
+/// carried only by the second input survives the repair instead of being
+/// silently dropped.
+fn merge_repair_curses(first: &Comps, second: &Comps, out: &mut Comps) {
+    let curses = curse_enchantment_ids();
+    if curses.is_empty() {
+        return;
+    }
+    let mut levels = enchantments_get(first);
+    let mut changed = false;
+    for id in curses {
+        let level = enchant_level(first, id).max(enchant_level(second, id));
+        if level == 0 {
+            continue;
+        }
+        match levels.iter_mut().find(|(entry, _)| *entry == id) {
+            Some(entry) if entry.1 != level => {
+                entry.1 = level;
+                changed = true;
+            }
+            Some(_) => {}
+            None => {
+                levels.push((id, level));
+                changed = true;
+            }
+        }
+    }
+    if !changed {
+        return;
+    }
+    // `showTooltip` rides as the blob's last byte and vanilla's default is on.
+    let show_tip = comp_get(first, COMP_ENCHANTMENTS)
+        .and_then(|data| data.last())
+        .is_none_or(|flag| *flag != 0);
+    comp_set(out, COMP_ENCHANTMENTS, enchantments_data(&levels, show_tip));
+}
+
 fn special_craft_match(grid: &HashMap<i16, Stack>, width: i16) -> Option<SpecialCraft> {
     let entries: Vec<(i16, Stack)> = (1..=width * width)
         .filter_map(|slot| {
@@ -15419,8 +15684,14 @@ fn special_craft_match(grid: &HashMap<i16, Stack>, width: i16) -> Option<Special
         }
     }
 
-    // `crafting_special_repairitem`: exactly two matching damageable items.
-    if entries.len() == 2 && entries[0].1.0 == entries[1].1.0 {
+    // `crafting_special_repairitem`: exactly two matching damageable items, one
+    // of each — `RepairItemRecipe.canCombine` requires `count == 1` on both, so a
+    // stack of two does not combine with itself.
+    if entries.len() == 2
+        && entries[0].1.0 == entries[1].1.0
+        && entries[0].1.1 == 1
+        && entries[1].1.1 == 1
+    {
         let item = entries[0].1.0;
         let max_damage = comp_varint(&entries[0].1.2, COMP_MAX_DAMAGE)
             .or_else(|| tool_max_damage(item))
@@ -15435,6 +15706,7 @@ fn special_craft_match(grid: &HashMap<i16, Stack>, width: i16) -> Option<Special
                 if damage > 0 {
                     comp_set_varint(&mut comps, COMP_DAMAGE, damage);
                 }
+                merge_repair_curses(&entries[0].1.2, &entries[1].1.2, &mut comps);
                 return no_remainders((item, 1, comps));
             }
         }
@@ -16543,6 +16815,10 @@ enum LiveMenu {
     Loom(LoomMenu),
     Cartography(CartographyMenu),
     Beacon(BeaconMenu),
+    /// A block-entity container whose slots live in the position-keyed
+    /// `chests()` store: vanilla `HopperMenu` (5 slots) and `DispenserMenu`
+    /// (`generic_3x3`, 9 slots). The block at `anchor` decides which.
+    Container(BlockMenu),
 }
 
 impl LiveMenu {
@@ -16565,6 +16841,7 @@ impl LiveMenu {
             Self::Grindstone(_) => GrindstoneMenu::screen(),
             Self::Loom(_) => LoomMenu::screen(),
             Self::Cartography(_) => CartographyMenu::screen(),
+            Self::Container(menu) => (menu.menu_type(), menu.title()),
         }
     }
 
@@ -16579,7 +16856,10 @@ impl LiveMenu {
             Self::Loom(menu) => vec![&mut menu.banner, &mut menu.dye, &mut menu.pattern_item],
             Self::Cartography(menu) => vec![&mut menu.map, &mut menu.addition],
             Self::Beacon(menu) => vec![&mut menu.payment],
-            Self::Brewing | Self::Crafter | Self::Lectern => Vec::new(),
+            // Store-backed menus keep their contents in the block entity, so
+            // nothing is held in the menu struct and nothing is returned to the
+            // player when the window closes.
+            Self::Brewing | Self::Crafter | Self::Lectern | Self::Container(_) => Vec::new(),
         }
     }
 }
@@ -16589,6 +16869,11 @@ struct LiveMenuSession {
     state_id: i32,
     anchor: Option<DimBlockPos>,
     menu: LiveMenu,
+    /// The container slots last sent for a [`LiveMenu::Container`]. The store
+    /// moves under an open window (the hopper's own tick, another viewer, a
+    /// dropper firing), so the tick compares against this snapshot and resyncs
+    /// only when it changed — vanilla `broadcastChanges`.
+    sent_container: Vec<Stack>,
 }
 
 struct LiveMenuConnection {
@@ -16826,10 +17111,36 @@ fn open_live_block_menu_for_hand(
             anchor: Some(key),
             ..Default::default()
         }),
-        _ => return use_live_block_entity(c, key, state, held_player_menu_slot(held), default_block_use),
+        name => {
+            let Some(menu @ (BlockMenu::Hopper | BlockMenu::Dispenser)) = block_menu(name, false)
+            else {
+                return use_live_block_entity(
+                    c,
+                    key,
+                    state,
+                    held_player_menu_slot(held),
+                    default_block_use,
+                );
+            };
+            LiveMenu::Container(menu)
+        }
     };
     if !default_block_use {
         return false;
+    }
+    if matches!(menu, LiveMenu::Container(_))
+        && !can_player_open_container(
+            dim,
+            x,
+            z,
+            &uuid_text(&c.uuid),
+            &c.name,
+            client_permission_level(c) >= 4,
+        )
+    {
+        // Same claim gate `try_open_storage` applies to a chest: the click is
+        // consumed and no window opens.
+        return true;
     }
     if !c.is_spectator() {
         // Recheck under the block transaction lock before creating the stand entity.
@@ -16897,6 +17208,7 @@ fn open_live_menu(c: &Client, anchor: Option<DimBlockPos>, menu: LiveMenu) {
         state_id: 0,
         anchor,
         menu,
+        sent_container: Vec::new(),
     });
     refresh_live_enchanting(&connection, session);
     let (kind, title) = session.menu.screen();
@@ -17439,7 +17751,20 @@ fn sync_live_menu(c: &Client, session: &mut LiveMenuSession, send_offers: bool) 
             ]);
             vec![menu.payment.clone()]
         }
+        LiveMenu::Container(menu) => {
+            let Some((dim, x, y, z)) = session.anchor else { return };
+            let Some(slots) = container_menu_slots(dim, (x, y, z), *menu) else {
+                return;
+            };
+            slots
+        }
     };
+    // The container half of a store-backed window is also the snapshot the tick
+    // diffs against, so an open hopper resyncs when the hopper itself moves an
+    // item under the window.
+    if matches!(session.menu, LiveMenu::Container(_)) {
+        session.sent_container = slots.clone();
+    }
     session.state_id = (session.state_id + 1) & 0x7fff;
     let inventory = c.inv.lock().unwrap_or_else(|e| e.into_inner());
     let cursor = c.cursor.lock().unwrap_or_else(|e| e.into_inner());
@@ -18102,6 +18427,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
         LiveMenu::Grindstone(_) | LiveMenu::Cartography(_) => 3,
         LiveMenu::Loom(_) => 4,
         LiveMenu::Beacon(_) => 1,
+        LiveMenu::Container(menu) => menu.container_slots().unwrap_or(0),
     };
     let output_slot = match session.menu {
         LiveMenu::Crafter => CRAFTER_OUTPUT_SLOT,
@@ -18122,6 +18448,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
     let mut crafter_changed = false;
     let mut grind_xp = 0i64;
     let mut carto_state = None;
+    let mut container_changed = false;
 
     // `SWAP`, `CLONE`, `THROW` and `PICKUP_ALL` never reach the region chain
     // below: that chain is `PICKUP`/`QUICK_MOVE`'s take-and-place path, whose
@@ -18166,14 +18493,22 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                 }
             }
         } else if (0..slots).contains(&slot) {
-            let index = slot as usize;
             let source = inventory
                 .get(&swap_source_slot(button).unwrap_or(-1))
                 .cloned()
                 .unwrap_or_default();
-            let limit = live_input_limit(&session.menu, index, &source);
-            let mut inputs = session.menu.input_slots();
-            if let Some(target) = inputs.get_mut(index) {
+            if let LiveMenu::Container(menu) = session.menu {
+                // `SWAP`/`CLONE`/`THROW` on a container slot: the slot's stack
+                // is the store's, so the click runs on a copy and the result is
+                // written back.
+                let Some((dim, x, y, z)) = session.anchor else { return };
+                let Some(mut stacks) = container_menu_slots(dim, (x, y, z), menu) else {
+                    return;
+                };
+                let Some(target) = stacks.get_mut(slot as usize) else {
+                    return;
+                };
+                let limit = stack_max_of(&source) as u8;
                 live_slot_click(
                     target,
                     &mut cursor,
@@ -18185,6 +18520,26 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                     selected,
                     &mut drop_item,
                 );
+                let after = target.clone();
+                container_menu_set_slot(dim, (x, y, z), slot, &after);
+                container_changed = true;
+            } else {
+                let index = slot as usize;
+                let limit = live_input_limit(&session.menu, index, &source);
+                let mut inputs = session.menu.input_slots();
+                if let Some(target) = inputs.get_mut(index) {
+                    live_slot_click(
+                        target,
+                        &mut cursor,
+                        &mut inventory,
+                        click,
+                        button,
+                        limit,
+                        creative,
+                        selected,
+                        &mut drop_item,
+                    );
+                }
             }
         }
     } else if click == ClickType::PickupAll && !matches!(session.menu, LiveMenu::Merchant(..)) {
@@ -18201,15 +18556,31 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                 pickup_all_into_cursor(&mut inputs, &mut inventory, &mut cursor, button);
             }
         } else if (0..slots).contains(&slot) {
-            let index = slot as usize;
-            let clicked_empty = session
-                .menu
-                .input_slots()
-                .get(index)
-                .is_none_or(|st| st.1 == 0);
-            if clicked_empty {
-                let mut inputs = session.menu.input_slots();
-                pickup_all_into_cursor(&mut inputs, &mut inventory, &mut cursor, button);
+            if let LiveMenu::Container(menu) = session.menu {
+                let Some((dim, x, y, z)) = session.anchor else { return };
+                let Some(mut stacks) = container_menu_slots(dim, (x, y, z), menu) else {
+                    return;
+                };
+                if stacks.get(slot as usize).is_none_or(|st| st.1 == 0) {
+                    let mut targets: Vec<&mut Stack> = stacks.iter_mut().collect();
+                    pickup_all_into_cursor(&mut targets, &mut inventory, &mut cursor, button);
+                    drop(targets);
+                    for (index, stack) in stacks.iter().enumerate() {
+                        container_menu_set_slot(dim, (x, y, z), index as i16, stack);
+                    }
+                    container_changed = true;
+                }
+            } else {
+                let index = slot as usize;
+                let clicked_empty = session
+                    .menu
+                    .input_slots()
+                    .get(index)
+                    .is_none_or(|st| st.1 == 0);
+                if clicked_empty {
+                    let mut inputs = session.menu.input_slots();
+                    pickup_all_into_cursor(&mut inputs, &mut inventory, &mut cursor, button);
+                }
             }
         }
     } else if pick_or_move && slot == output_slot && slot >= 0 {
@@ -18398,6 +18769,34 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                     crafter_changed = true;
                 }
             }
+        } else if let LiveMenu::Container(menu) = session.menu {
+            // `HopperMenu`/`DispenserMenu` container slots: the store owns the
+            // stack, so the click runs on it directly.
+            let Some((dim, x, y, z)) = session.anchor else { return };
+            let Some(slots_len) = menu.container_slots() else { return };
+            if !(0..slots_len).contains(&slot) {
+                return;
+            }
+            let Some(mut stacks) = container_menu_slots(dim, (x, y, z), menu) else {
+                return;
+            };
+            let Some(target) = stacks.get_mut(slot as usize) else {
+                return;
+            };
+            if click == ClickType::Pickup {
+                let limit = stack_max_of(&cursor) as u8;
+                click_live_input(target, &mut cursor, button, limit);
+            } else {
+                pickup_into_inventory(
+                    &mut inventory,
+                    *c.held.lock().unwrap_or_else(|e| e.into_inner()),
+                    false,
+                    target,
+                );
+            }
+            let after = target.clone();
+            container_menu_set_slot(dim, (x, y, z), slot, &after);
+            container_changed = true;
         } else {
             // Vanilla `StonecutterMenu.slotsChanged`: a different input item
             // resets the selected recipe index (count changes do not).
@@ -18460,6 +18859,20 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                         while crafter.insert(&mut remaining, limit).is_some() {}
                         source.1 = remaining.as_ref().map_or(0, BlockEntityItem::count);
                         crafter_changed = true;
+                    }
+                }
+            } else if let LiveMenu::Container(menu) = session.menu {
+                // `HopperMenu`/`DispenserMenu.quickMoveStack` sends a shift-clicked
+                // player stack to `moveItemStackTo(stack, 0, size, false)`: merge
+                // into a matching container stack first, then the first empty slot.
+                if let Some(slots_len) = menu.container_slots() {
+                    if let Some((dim, x, y, z)) = session.anchor {
+                        let key = ContainerKey::Block((dim, x, y, z));
+                        let mut stores = chests().lock().unwrap_or_else(|e| e.into_inner());
+                        let store = stores.entry(key).or_default();
+                        if move_item_stack_to(store, &mut source, 0..slots_len, false) {
+                            container_changed = true;
+                        }
                     }
                 }
             } else if !matches!(session.menu, LiveMenu::Merchant(..)) {
@@ -18556,6 +18969,14 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
             wake_comparator_output_signal(dim, (x, y, z));
         }
     }
+    if container_changed {
+        // Same signal path for the store-backed windows: a hopper's and a
+        // dispenser's contents are their comparator output, and a hopper that
+        // had nothing to move is asleep on a neighbour update.
+        if let Some((dim, x, y, z)) = anchor {
+            wake_comparator_output_signal(dim, (x, y, z));
+        }
+    }
     if offer_changed {
         let (x, y, z, ..) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
         xp_spawn(x, y + 1.0, z, (3 + world_rng::next_u64() % 4) as i16);
@@ -18608,6 +19029,11 @@ fn live_menu_valid(c: &Client, session: &LiveMenuSession) -> bool {
         return reg.name_of(state) == "minecraft:lectern"
             && reg.get_prop(state, "has_book").as_deref() == Some("true");
     }
+    if let LiveMenu::Container(menu) = session.menu {
+        // `AbstractContainerMenu.stillValid`: the window is a view of this block
+        // entity, so it closes when the block is no longer that container.
+        return block_menu(reg.name_of(state), false) == Some(menu);
+    }
     matches!(
         (&session.menu, reg.name_of(state)),
         (
@@ -18645,6 +19071,27 @@ fn live_menu_tick() {
             // same ID, since the connection can open a new menu between them.
             drop(active);
             close_live_menu_id(&c, Some(id), true, true);
+            continue;
+        }
+        // A store-backed container window is a view of a block entity that
+        // moves on its own (a hopper pushing into a chest, a dropper firing),
+        // so the tick resyncs when the store no longer matches what was sent —
+        // vanilla `AbstractContainerMenu.broadcastChanges`.
+        let moved = active.as_ref().is_some_and(|session| {
+            let LiveMenu::Container(menu) = session.menu else {
+                return false;
+            };
+            let Some((dim, x, y, z)) = session.anchor else {
+                return false;
+            };
+            container_menu_slots(dim, (x, y, z), menu)
+                .is_some_and(|slots| slots != session.sent_container)
+        });
+        if moved {
+            let mut active = active;
+            if let Some(session) = active.as_mut() {
+                sync_live_menu(&c, session, false);
+            }
         }
     }
     if TICK_IDX
@@ -29003,6 +29450,7 @@ mod jukebox_song_table_and_potion_anvil_wiring_tests {
                 right,
                 rename: rename.map(str::to_owned),
             }),
+            sent_container: Vec::new(),
         }
     }
 
@@ -31444,6 +31892,395 @@ mod stage12_lane2_wiring_tests {
         // there instead of merging onto the later partial stack.
         assert_eq!(container_at(dim, (hx + 3, PY, 0)), vec![(0, dirt, 1), (5, dirt, 1)]);
         restore(saved);
+    }
+}
+
+#[cfg(test)]
+mod repair_item_tests {
+    use super::*;
+
+    /// Installs the vanilla `#minecraft:curse` enchantment tag for the duration
+    /// of a test and restores the registry afterwards.
+    struct CurseTag(Option<Vec<String>>);
+
+    impl CurseTag {
+        fn install() -> Self {
+            let mut registry = datapack_registry().lock().unwrap_or_else(|e| e.into_inner());
+            let previous = registry
+                .tags
+                .entry("enchantment".to_owned())
+                .or_default()
+                .insert(
+                    "minecraft:curse".to_owned(),
+                    vec![
+                        "minecraft:binding_curse".to_owned(),
+                        "minecraft:vanishing_curse".to_owned(),
+                    ],
+                );
+            Self(previous)
+        }
+    }
+
+    impl Drop for CurseTag {
+        fn drop(&mut self) {
+            let mut registry = datapack_registry().lock().unwrap_or_else(|e| e.into_inner());
+            let map = registry.tags.entry("enchantment".to_owned()).or_default();
+            match self.0.take() {
+                Some(previous) => {
+                    map.insert("minecraft:curse".to_owned(), previous);
+                }
+                None => {
+                    map.remove("minecraft:curse");
+                }
+            }
+        }
+    }
+
+    fn damaged_sword(damage: i64, enchants: &[(i64, i64)], count: u8) -> Stack {
+        let item = name_to_item("diamond_sword").expect("diamond sword exists");
+        let mut comps = Vec::new();
+        comp_set_varint(&mut comps, COMP_DAMAGE, damage);
+        comp_set(
+            &mut comps,
+            COMP_ENCHANTMENTS,
+            enchantments_data(enchants, true),
+        );
+        (item, count, comps)
+    }
+
+    fn grid(first: Stack, second: Stack) -> HashMap<i16, Stack> {
+        HashMap::from([(1, first), (2, second)])
+    }
+
+    fn repaired(grid: &HashMap<i16, Stack>) -> Option<Stack> {
+        special_craft_match(grid, 2).map(|craft| craft.output)
+    }
+
+    /// `RepairItemRecipe.assemble` merges `max(levelA, levelB)` of every
+    /// `EnchantmentTags.CURSE` enchantment, so a curse carried only by the
+    /// second input is not lost. The old arm copied the first input's set only.
+    #[test]
+    fn repair_keeps_a_curse_carried_only_by_the_second_input() {
+        let _guard = world_guard();
+        let _tag = CurseTag::install();
+        assert!(
+            !curse_enchantment_ids().is_empty(),
+            "the curse tag resolves to protocol ids"
+        );
+        // 2 = `minecraft:binding_curse`, 40 = `minecraft:vanishing_curse`.
+        let output = repaired(&grid(
+            damaged_sword(1500, &[(2, 1)], 1),
+            damaged_sword(1500, &[(40, 1)], 1),
+        ))
+        .expect("two damaged swords combine");
+        let enchants = enchantments_get(&output.2);
+        assert!(
+            enchants.contains(&(2, 1)),
+            "the first input's binding curse survives: {enchants:?}"
+        );
+        assert!(
+            enchants.contains(&(40, 1)),
+            "the second input's vanishing curse survives: {enchants:?}"
+        );
+        // Vanilla's damage arithmetic is unchanged: `max - ((max-d0)+(max-d1)+max/20)`.
+        let max = tool_max_damage(output.0).expect("diamond sword durability");
+        assert_eq!(
+            comp_varint(&output.2, COMP_DAMAGE),
+            Some(max - ((max - 1500) * 2 + max / 20))
+        );
+    }
+
+    /// The same curse on both inputs takes the higher level, never the sum.
+    #[test]
+    fn repair_takes_the_higher_curse_level() {
+        let _guard = world_guard();
+        let _tag = CurseTag::install();
+        let output = repaired(&grid(
+            damaged_sword(1500, &[(2, 1)], 1),
+            damaged_sword(1500, &[(2, 1), (40, 3)], 1),
+        ))
+        .expect("two damaged swords combine");
+        let enchants = enchantments_get(&output.2);
+        let level = |id: i64| {
+            enchants
+                .iter()
+                .find(|(e, _)| *e == id)
+                .map(|(_, level)| *level)
+        };
+        assert_eq!(level(2), Some(1), "binding curse stays level 1");
+        assert_eq!(level(40), Some(3), "vanishing curse keeps its level");
+    }
+
+    /// `canCombine` requires `count == 1` on both inputs: a stack of two does
+    /// not combine with itself.
+    #[test]
+    fn repair_rejects_stacks_larger_than_one() {
+        let _guard = world_guard();
+        let _tag = CurseTag::install();
+        assert_eq!(
+            repaired(&grid(
+                damaged_sword(1500, &[], 2),
+                damaged_sword(1500, &[], 1)
+            )),
+            None
+        );
+        assert_eq!(
+            repaired(&grid(
+                damaged_sword(1500, &[], 2),
+                damaged_sword(1500, &[], 2)
+            )),
+            None
+        );
+        assert!(
+            repaired(&grid(
+                damaged_sword(1500, &[], 1),
+                damaged_sword(1500, &[], 1)
+            ))
+            .is_some(),
+            "two single items still combine"
+        );
+    }
+}
+
+#[cfg(test)]
+mod container_window_tests {
+    use super::*;
+
+    /// The `MenuType` ids this file writes are literals because `src/` does not
+    /// link `megu-proto`; this re-derives them from the protocol's own
+    /// `minecraft:menu` registry so a registry change breaks the build here
+    /// instead of mis-opening every container.
+    #[test]
+    fn menu_type_ids_match_the_protocol_registry() {
+        let source = include_str!("../proto/src/data_v767.rs");
+        let start = source.find("static V767_MENUS").expect("V767_MENUS table");
+        let table = &source[start..];
+        let table = &table[..table.find(']').expect("menu table end")];
+        let names: Vec<&str> = table.split(',').filter_map(|e| e.split('"').nth(1)).collect();
+        assert_eq!(names.len(), 25, "protocol 767 registers 25 menus");
+        let id = |name: &str| {
+            names
+                .iter()
+                .position(|candidate| *candidate == name)
+                .map(|index| index as i64)
+        };
+        assert_eq!(id("minecraft:generic_9x3"), Some(MENU_TYPE_GENERIC_9X3));
+        assert_eq!(id("minecraft:generic_9x6"), Some(MENU_TYPE_GENERIC_9X6));
+        assert_eq!(id("minecraft:generic_3x3"), Some(MENU_TYPE_GENERIC_3X3));
+        assert_eq!(id("minecraft:hopper"), Some(MENU_TYPE_HOPPER));
+        assert_eq!(id("minecraft:shulker_box"), Some(MENU_TYPE_SHULKER_BOX));
+    }
+
+    /// The slot counts are `Container.getContainerSize()` from the behaviour
+    /// facts artifact, so the window sizes are read rather than restated.
+    #[test]
+    fn container_slot_counts_come_from_the_behaviour_facts() {
+        if !block_behaviour_facts_test_ready() {
+            return;
+        }
+        assert_eq!(BlockMenu::Hopper.container_slots(), Some(5));
+        assert_eq!(BlockMenu::Dispenser.container_slots(), Some(9));
+        assert_eq!(BlockMenu::ShulkerBox.container_slots(), Some(27));
+        assert_eq!(BlockMenu::Chest { wide: false }.container_slots(), Some(27));
+        assert_eq!(BlockMenu::Chest { wide: true }.container_slots(), Some(54));
+    }
+
+    /// The menu a block opens is its own, never a generic chest: a dispenser is
+    /// `generic_3x3` (9), a hopper is `hopper` (5), a shulker box is
+    /// `shulker_box` (27).
+    #[test]
+    fn block_menus_are_the_blocks_own_menu_type() {
+        assert_eq!(
+            block_menu("minecraft:dispenser", false),
+            Some(BlockMenu::Dispenser)
+        );
+        assert_eq!(
+            block_menu("minecraft:dropper", false),
+            Some(BlockMenu::Dispenser)
+        );
+        assert_eq!(block_menu("minecraft:hopper", false), Some(BlockMenu::Hopper));
+        assert_eq!(
+            block_menu("minecraft:shulker_box", false),
+            Some(BlockMenu::ShulkerBox)
+        );
+        assert_eq!(
+            block_menu("minecraft:red_shulker_box", false),
+            Some(BlockMenu::ShulkerBox)
+        );
+        assert_eq!(
+            block_menu("minecraft:chest", false),
+            Some(BlockMenu::Chest { wide: false })
+        );
+        assert_eq!(
+            block_menu("minecraft:trapped_chest", false),
+            Some(BlockMenu::Chest { wide: false })
+        );
+        assert_eq!(
+            block_menu("minecraft:barrel", false),
+            Some(BlockMenu::Chest { wide: false })
+        );
+        assert_eq!(block_menu("minecraft:stone", false), None);
+        assert_eq!(block_menu("minecraft:decorated_pot", false), None);
+    }
+
+    #[cfg(megu_vanilla_data)]
+    use crate::effect_tests::client_pair;
+    #[cfg(megu_vanilla_data)]
+    use std::io::Read;
+
+    #[cfg(megu_vanilla_data)]
+    fn attach(c: &Client) {
+        c.enter_play_wire(None, Default::default());
+        player_mechanism_sessions().lock().unwrap_or_else(|e| e.into_inner()).insert(
+            c.eid,
+            PlayerMechanismSession {
+                xp_bar: (0, 0.0),
+                food_timer: 0,
+                menus: Arc::new(LiveMenuConnection {
+                    active: Mutex::new(None),
+                    next_id: std::sync::atomic::AtomicU8::new(4),
+                    enchantment_seed: Mutex::new(0),
+                }),
+            },
+        );
+    }
+
+    /// Drain every frame the fixture socket received.
+    #[cfg(megu_vanilla_data)]
+    fn read_frames(rx: &mut TcpStream) -> Vec<(i64, Vec<u8>)> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        while let Ok(n) = rx.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let mut frames = Vec::new();
+        let mut rest = buf.as_slice();
+        while !rest.is_empty() {
+            let mut view = rest;
+            let Some(len) = read_varint(&mut view) else { break };
+            let len = len as usize;
+            if view.len() < len {
+                break;
+            }
+            let mut body = &view[..len];
+            rest = &view[len..];
+            let Some(id) = read_varint(&mut body) else { break };
+            frames.push((id, body.to_vec()));
+        }
+        frames
+    }
+
+    /// `(menu type, container slot count)` of the open-window + window-items
+    /// pair, read off the wire.
+    #[cfg(megu_vanilla_data)]
+    fn opened_window(frames: &[(i64, Vec<u8>)]) -> (i64, i64) {
+        let (_, open) = frames
+            .iter()
+            .find(|(id, _)| *id == 0x33)
+            .expect("0x33 open-window packet");
+        let mut body = open.as_slice();
+        read_varint(&mut body).expect("window id");
+        let menu_type = read_varint(&mut body).expect("menu type");
+        let (_, items) = frames
+            .iter()
+            .find(|(id, _)| *id == 0x13)
+            .expect("0x13 window-items packet");
+        let mut body = items.as_slice();
+        // Window id, then the menu's stateId, then the slot count.
+        read_varint(&mut body).expect("window id");
+        read_varint(&mut body).expect("state id");
+        let total = read_varint(&mut body).expect("slot count");
+        (menu_type, total)
+    }
+
+    #[cfg(megu_vanilla_data)]
+    fn placed(state: u32, key: DimBlockPos, player: &Client) {
+        let (dim, x, y, z) = key;
+        place_block_dim(dim, x, y, z, state);
+        *player.pos.lock().unwrap_or_else(|e| e.into_inner()) = (
+            f64::from(x) + 0.5,
+            f64::from(y) + 1.0,
+            f64::from(z) + 0.5,
+            0.0,
+            0.0,
+            true,
+        );
+    }
+
+    /// `HopperBlock.useWithoutItem` opens `HopperMenu`: menu type 16 and five
+    /// container slots above the 36 player slots. Before this, a hopper's
+    /// contents could not be opened at all.
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn hopper_opens_menu_16_with_five_slots() {
+        let _guard = world_guard();
+        let state = name_to_state("hopper").expect("hopper exists");
+        let key @ (dim, x, y, z) = (DimId::Overworld, 9_400_000, 200, 9_400_000);
+        let previous = block_at_dim(dim, x, y, z);
+        let (mut c, mut rx) = client_pair();
+        c.eid = 6_101;
+        placed(state, key, &c);
+        attach(&c);
+        assert!(open_live_block_menu_for_hand(&c, key, state, 0, true));
+        let (menu_type, total) = opened_window(&read_frames(&mut rx));
+        close_live_menu(&c, false, false);
+        place_block_dim(dim, x, y, z, previous);
+        assert_eq!(menu_type, MENU_TYPE_HOPPER, "MenuType.hopper");
+        assert_eq!(total, 5 + 36, "five container slots then 36 player slots");
+    }
+
+    /// `DispenserBlock.useWithoutItem` (dispenser *and* dropper) opens
+    /// `DispenserMenu` = `generic_3x3`: menu type 6, nine container slots.
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn dispenser_and_dropper_open_menu_6_with_nine_slots() {
+        let _guard = world_guard();
+        for (index, block) in ["dispenser", "dropper"].into_iter().enumerate() {
+            let state = name_to_state(block).expect("block exists");
+            let key @ (dim, x, y, z) = (
+                DimId::Overworld,
+                9_400_010 + index as i32,
+                200,
+                9_400_010,
+            );
+            let previous = block_at_dim(dim, x, y, z);
+            let (mut c, mut rx) = client_pair();
+            c.eid = 6_110 + index as i32;
+            placed(state, key, &c);
+            attach(&c);
+            assert!(open_live_block_menu_for_hand(&c, key, state, 0, true));
+            let (menu_type, total) = opened_window(&read_frames(&mut rx));
+            close_live_menu(&c, false, false);
+            place_block_dim(dim, x, y, z, previous);
+            assert_eq!(menu_type, MENU_TYPE_GENERIC_3X3, "{block} menu type");
+            assert_eq!(total, 9 + 36, "{block} nine container slots");
+        }
+    }
+
+    /// A shulker box is `ShulkerBoxMenu` (menu type 20), not a three-row chest
+    /// (2): the vanilla client picks its screen from this id, so the old id
+    /// drew a chest at the chest inventory origin.
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn shulker_box_opens_menu_20_with_twenty_seven_slots() {
+        let _guard = world_guard();
+        let state = name_to_state("shulker_box").expect("shulker box exists");
+        let (dim, x, y, z) = (DimId::Overworld, 9_400_020, 200, 9_400_020);
+        let previous = block_at_dim(dim, x, y, z);
+        let (mut c, mut rx) = client_pair();
+        c.eid = 6_120;
+        placed(state, (dim, x, y, z), &c);
+        let window = (ContainerKey::Block((dim, x, y, z)), None);
+        open_chest_for_client(&c, window, None, &HashMap::new(), "Shulker Box");
+        let (menu_type, total) = opened_window(&read_frames(&mut rx));
+        *c.open_chest.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *c.chest_sync.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        place_block_dim(dim, x, y, z, previous);
+        assert_eq!(menu_type, MENU_TYPE_SHULKER_BOX, "MenuType.shulker_box");
+        assert_eq!(total, 27 + 36, "twenty-seven container slots");
     }
 }
 
