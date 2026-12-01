@@ -22,10 +22,22 @@
 //!   through full water sources, back to `water` when the base is neither.
 //!
 //! A fourth block-shaped answer is [`Reader::can_pass_through_wall`] — vanilla's
-//! `canPassThroughWall`. It is not a block *identity* but a question about the two cells'
-//! shapes: whether the fluid may cross one face at all. Vanilla asks it in exactly two places,
-//! the horizontal count in `getNewLiquid` and the DOWN test in `isWaterHole`, and so does this
-//! machine.
+//! `canPassThroughWall (FlowingFluid.java:212-239)`. It is not a block *identity* but a
+//! question about the two cells' shapes: `!Shapes.mergedFaceOccludes(state.getCollisionShape(pos),
+//! spreadState.getCollisionShape(spreadPos), direction)`, i.e. whether the two shapes jointly
+//! close the face between them (a full cube on either side, or a partial shape whose face
+//! slice covers the whole square, closes it). Vanilla asks it in exactly three places and so
+//! does this machine:
+//!
+//! * the horizontal count in `getNewLiquid (:176)`,
+//! * the **UP** test of `getNewLiquid`'s falling branch `(:199)`, which is why a face closed
+//!   above the cell stops it from becoming a falling column even when the fluid above is the
+//!   same fluid, and
+//! * the DOWN test in `isWaterHole (:318-326)`.
+//!
+//! `canPassThrough (:330-332)` — [`Context::can_pass`] — is the same face gate with the
+//! cell-level tests around it, so the horizontal spread and the slope search ask it there
+//! too.
 use megu_core::coords::CoordMap;
 use megu_core::ext_gate::ExtGate;
 use megu_core::id::ResourceLocation;
@@ -79,44 +91,91 @@ impl Fluid {
     }
 }
 
-/// `DimensionType.ultraWarm` as a function of the protocol dimension index
-/// (Overworld 0, Nether -1, End 1): the only vanilla dimension where lava
-/// flows at water speed and reach.
-pub(crate) fn lava_spreads_fast_in_dim(dim: i32) -> bool {
-    dim == -1
-}
-
-/// `LavaFluid.getTickDelay`: 10 game ticks in an ultrawarm dimension, 30 game
-/// ticks everywhere else.
-pub(crate) fn lava_tick_delay_for_dim(dim: i32) -> u32 {
-    if lava_spreads_fast_in_dim(dim) {
+/// `DimensionType.ultraWarm` — the fact vanilla lava reads, taken as the resolved
+/// boolean rather than re-derived from a dimension id.
+///
+/// `LavaFluid.getTickDelay (LavaFluid.java:159)`, `LavaFluid.getDropOff (:149)` and
+/// `LavaFluid.getSlopeFindDistance (:134)` all read `level.dimensionType().ultraWarm()`
+/// (`LevelReader.dimensionType`, `DimensionType.ultraWarm`). No vanilla fluid reads a
+/// dimension *identity*, so neither does this machine: the three numbers below take the
+/// fact, and a caller resolves it from the dimension type it owns —
+/// `crate::dim_ultrawarm(DimId)`, which is `worldgen`'s datapack `DimensionSpec` for a
+/// custom dimension and the built-in row for the vanilla three.
+///
+/// [`lava_spreads_fast_in_dim`] is the fallback spelling for a caller that has only the
+/// protocol index and therefore only knows the three built-in dimension types. It is the
+/// answer for the Nether and for nothing else, so it must never be the normal path: a
+/// datapack dimension with `ultra_warm: true` gets the water values only through the
+/// fact.
+///
+/// `LavaFluid.getTickDelay`: 10 game ticks in an ultrawarm dimension, 30 game ticks
+/// everywhere else.
+pub(crate) fn lava_tick_delay(ultra_warm: bool) -> u32 {
+    if ultra_warm {
         10
     } else {
         30
     }
 }
 
-/// `LavaFluid.getDropOff`: ultrawarm lava loses 1 level per step and so reaches
-/// 7 blocks horizontally like water; elsewhere it loses 2 and reaches 3.
-pub(crate) fn lava_drop_off_for_dim(dim: i32) -> u8 {
-    if lava_spreads_fast_in_dim(dim) {
+/// `LavaFluid.getDropOff`: ultrawarm lava loses 1 level per step and so reaches 7 blocks
+/// horizontally like water; elsewhere it loses 2 and reaches 3.
+pub(crate) fn lava_drop_off(ultra_warm: bool) -> u8 {
+    if ultra_warm {
         1
     } else {
         2
     }
 }
 
-/// `FlowingFluid.getTickDelay` for a scheduled tick of `kind` in `dim`: water is
-/// always 5 game ticks; lava is dimension-aware (10 in the Nether, 30 elsewhere).
+/// `LavaFluid.getSlopeFindDistance`: 4 in an ultrawarm dimension, 2 elsewhere — the same
+/// pair `WaterFluid.getSlopeFindDistance` pins at 4 for water.
+pub(crate) fn lava_slope_find_distance(ultra_warm: bool) -> u8 {
+    if ultra_warm {
+        4
+    } else {
+        2
+    }
+}
+
+/// `Fluid.getTickDelay` for a scheduled tick of `kind`: water is always 5 game ticks
+/// (`WaterFluid.getTickDelay (WaterFluid.java:95)`); lava is ultrawarm-aware.
 ///
 /// This is the delay a scheduler reschedules a fluid tick with, so it is part of this
-/// machine's contract and not a test-only helper: a scheduler that hardcodes 5 for
-/// water and 30 for lava makes Nether lava run at Overworld speed.
-pub(crate) fn fluid_tick_delay_for_dim(kind: Kind, dim: i32) -> u64 {
+/// machine's contract and not a test-only helper: a scheduler that hardcodes 5 for water
+/// and 30 for lava makes Nether lava run at Overworld speed, and one that keys the 10 on
+/// `dim == -1` makes a datapack ultrawarm dimension run at Overworld speed.
+pub(crate) fn fluid_tick_delay(kind: Kind, ultra_warm: bool) -> u64 {
     match kind {
         Kind::Water => 5,
-        Kind::Lava => u64::from(lava_tick_delay_for_dim(dim)),
+        Kind::Lava => u64::from(lava_tick_delay(ultra_warm)),
     }
+}
+
+/// The built-in `dimension_type` rows as a protocol dimension index (Overworld 0, Nether
+/// -1, End 1): `the_nether` is the only vanilla dimension whose `ultra_warm` is true.
+///
+/// This is the **fallback** for a caller with no dimension type in hand — see
+/// [`lava_tick_delay`]. A caller that knows its `DimId` resolves the fact with
+/// `crate::dim_ultrawarm` instead, and [`Reader::ultra_warm`] is where a scheduled tick
+/// picks it up.
+pub(crate) fn lava_spreads_fast_in_dim(dim: i32) -> bool {
+    dim == -1
+}
+
+/// [`lava_tick_delay`] from the protocol index, i.e. from the built-in rows only.
+pub(crate) fn lava_tick_delay_for_dim(dim: i32) -> u32 {
+    lava_tick_delay(lava_spreads_fast_in_dim(dim))
+}
+
+/// [`lava_drop_off`] from the protocol index, i.e. from the built-in rows only.
+pub(crate) fn lava_drop_off_for_dim(dim: i32) -> u8 {
+    lava_drop_off(lava_spreads_fast_in_dim(dim))
+}
+
+/// [`fluid_tick_delay`] from the protocol index, i.e. from the built-in rows only.
+pub(crate) fn fluid_tick_delay_for_dim(kind: Kind, dim: i32) -> u64 {
+    fluid_tick_delay(kind, lava_spreads_fast_in_dim(dim))
 }
 
 /// `FluidState.getOwnHeight` — `getAmount() / 9` — ordered the way
@@ -137,7 +196,7 @@ fn lava_step_raises_height(old_level: u8, new_level: u8) -> bool {
 /// `LavaFluid.getSpreadDelay`, the delay a fluid tick reschedules *itself* with.
 ///
 /// `FlowingFluid.getSpreadDelay` is `return getTickDelay(level)` and `WaterFluid` does
-/// not override it, so water is always [`fluid_tick_delay_for_dim`]. `LavaFluid` does
+/// not override it, so water is always [`fluid_tick_delay`]. `LavaFluid` does
 /// override it: a step that keeps both states non-empty and non-`FALLING` and raises
 /// the fluid's own height takes **four times** as long, unless
 /// `level.getRandom().nextInt(4)` comes back zero. A rising lava strand therefore
@@ -153,18 +212,28 @@ fn lava_step_raises_height(old_level: u8, new_level: u8) -> bool {
 ///
 /// `rising` is [`Plan::rising_lava_step`]; a caller with no committed self-update passes
 /// `false` and draws nothing.
+pub(crate) fn fluid_spread_delay(
+    kind: Kind,
+    ultra_warm: bool,
+    rising: bool,
+    roll: impl FnOnce() -> u32,
+) -> u64 {
+    let base = fluid_tick_delay(kind, ultra_warm);
+    if matches!(kind, Kind::Lava) && rising && roll() != 0 {
+        base * 4
+    } else {
+        base
+    }
+}
+
+/// [`fluid_spread_delay`] from the protocol index, i.e. from the built-in rows only.
 pub(crate) fn fluid_spread_delay_for_dim(
     kind: Kind,
     dim: i32,
     rising: bool,
     roll: impl FnOnce() -> u32,
 ) -> u64 {
-    let base = fluid_tick_delay_for_dim(kind, dim);
-    if matches!(kind, Kind::Lava) && rising && roll() != 0 {
-        base * 4
-    } else {
-        base
-    }
+    fluid_spread_delay(kind, lava_spreads_fast_in_dim(dim), rising, roll)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -330,8 +399,31 @@ pub(crate) trait Reader {
     ///
     /// The default is the Overworld: a reader built on one dimension must override
     /// this, or the fluid it ticks flows at Overworld speed and reach.
+    ///
+    /// The index is the *built-in row* of a dimension type and nothing more: a datapack
+    /// dimension collapses onto 0, so a reader that can name its `DimId` must also answer
+    /// [`Reader::ultra_warm`].
     fn dim(&self) -> i32 {
         0
+    }
+
+    /// `level.dimensionType().ultraWarm()` (`LevelReader.dimensionType` +
+    /// `DimensionType.ultraWarm`) for this reader's dimension, or `None` when the reader cannot
+    /// name the `dimension_type` it ticks in.
+    ///
+    /// Vanilla lava reads this fact in three getters — `getTickDelay`, `getDropOff` and
+    /// `getSlopeFindDistance` — and never reads a dimension id, so this is the one place a
+    /// scheduled tick can get them from. A reader that holds a `DimId` answers
+    /// `Some(crate::dim_ultrawarm(id))`: that function is the datapack `DimensionSpec`'s
+    /// `ultra_warm` for a custom dimension and the built-in row for the vanilla three.
+    ///
+    /// `None` is not a guess: it is the honest "no dimension type here", and the only case
+    /// [`tick_in_dim`] falls back on [`Reader::dim`]'s protocol index — which resolves the
+    /// three built-in dimension types and cannot resolve a datapack one. Answering `None`
+    /// from a reader that *does* know its dimension is therefore the difference between
+    /// Nether lava speed in a custom ultrawarm dimension and Overworld speed in it.
+    fn ultra_warm(&mut self) -> Option<bool> {
+        None
     }
 
     /// `level.getBlockState(pos)` for the rules in [`Contact`]. The default is
@@ -344,19 +436,26 @@ pub(crate) trait Reader {
     }
 
     /// `FlowingFluid.canPassThroughWall(direction, level, pos, state, pos.relative(direction),
-    /// spreadState)`: whether this fluid may cross the face between `pos` and its neighbour
-    /// `direction` away.
+    /// spreadState)` (`FlowingFluid.java:212-239`): whether this fluid may cross the face
+    /// between `pos` and its neighbour `direction` away.
     ///
-    /// Vanilla passes both block *states* because the answer is geometric — the shapes are
-    /// intersected, so a face one of them closes is a wall — and a [`Cell`] carries no shape. A
-    /// reader whose world can answer the two states closes its own faces here; everything else
-    /// keeps the base class' answer, which is `true` for both vanilla fluids (`WaterFluid` and
-    /// `LavaFluid` inherit it and override nothing).
+    /// Vanilla passes both block *states* because the answer is geometric —
+    /// `!Shapes.mergedFaceOccludes(state.getCollisionShape(pos),
+    /// spreadState.getCollisionShape(spreadPos), direction)`, i.e. the two shapes do not
+    /// jointly cover the shared face — and a [`Cell`] carries no shape. A reader whose world
+    /// can answer the two states closes its own faces here; everything else keeps the base
+    /// class' answer, which is `true` for both vanilla fluids (`WaterFluid` and `LavaFluid`
+    /// inherit it and override nothing).
     ///
-    /// The two call sites are the horizontal count in [`Context::new_liquid`] and the DOWN test
-    /// in [`Context::hole`]. `canSpreadTo` — [`Context::can_pass`] — is the sibling gate on the
-    /// same face: it asks whether a *cell* may take the fluid, where this asks whether the face
+    /// The three call sites are the horizontal count and the UP test in
+    /// [`Context::new_liquid`] and the DOWN test in [`Context::hole`]; `canPassThrough` —
+    /// [`Context::can_pass`] — asks it as well. `canSpreadTo` is the sibling gate on the same
+    /// face: it asks whether a *cell* may take the fluid, where this asks whether the face
     /// between the two cells is closed at all.
+    ///
+    /// The answer is a property of the face, not of a direction: vanilla's DOWN test for the
+    /// pair `(pos, below)` and its UP test for `(below, pos)` are the same predicate, so a
+    /// reader may key it on either spelling as long as the pair agrees.
     fn can_pass_through_wall(&mut self, pos: Pos, direction: Pos) -> Result<bool, Self::Error> {
         let _ = (pos, direction);
         Ok(true)
@@ -525,27 +624,60 @@ impl<W: Reader> Context<'_, '_, W> {
         }
         Ok(())
     }
-    fn can_pass(&mut self, p: Pos) -> Result<bool, W::Error> {
-        let cell = self.get(p)?;
-        Ok(!matches!(cell, LiquidCell::Solid) && !self.same(cell).is_some_and(is_source_level))
+    /// `FlowingFluid.canPassThrough(direction, level, pos, state, spreadPos, spreadState,
+    /// spreadFluidState)` (`FlowingFluid.java:330-332`): `!isSourceBlockOfThisType(spreadState)
+    /// && canPassThroughWall(...) && canHoldFluid(level, spreadPos, spreadState)`.
+    ///
+    /// The three arms are asked in that order, which is the order vanilla's short-circuit
+    /// uses: a source of *this* fluid is refused before the face is looked at, and a face one
+    /// of the two shapes closes is refused before the target cell's own shape is.
+    /// `isSourceBlockOfThisType` is `isSource() && isSame(getType())`, so a *flowing* cell of
+    /// this fluid, and any cell of another fluid, both pass the first arm.
+    ///
+    /// `from` is the cell the fluid is in and `direction` points at the target, so the face
+    /// question is [`Context::can_pass_through_wall`] with vanilla's own argument order.
+    fn can_pass(&mut self, from: Pos, direction: Pos) -> Result<bool, W::Error> {
+        let cell = self.get(add(from, direction))?;
+        if self.same(cell).is_some_and(is_source_level) {
+            return Ok(false);
+        }
+        if !self.can_pass_through_wall(from, direction)? {
+            return Ok(false);
+        }
+        Ok(can_hold_fluid(cell))
     }
     /// `FlowingFluid.canPassThroughWall` for the face from `p` towards `direction`.
     ///
     /// The two block states are the world's, so this reads the world and never the overlay: no
-    /// write this machine plans can change a block shape. `canSpreadTo` — [`Context::can_pass`]
+    /// write this machine plans can change a block shape. `canPassThrough` — [`Context::can_pass`]
     /// — is the sibling gate for the same face, and vanilla asks both.
     fn can_pass_through_wall(&mut self, p: Pos, direction: Pos) -> Result<bool, W::Error> {
         self.world.can_pass_through_wall(p, direction)
     }
-    /// `FlowingFluid.isWaterHole` for the cell below `p`: the DOWN face has to pass first, and
-    /// the cell below then answers either a source of this fluid or [`can_hold_fluid`].
+    /// `FlowingFluid.isWaterHole(below)` (`FlowingFluid.java:318-326`): the DOWN face has to
+    /// pass first, and the cell below then answers either a fluid **of this type** or
+    /// [`can_hold_fluid`].
+    ///
+    /// The second arm is `belowState.getFluidState().getType().isSame(getFlowing())`
+    /// (`Fluid.isSame` is overridden by both vanilla fluids to compare the *kind*: water and
+    /// flowing water are the same fluid, lava and flowing lava are), i.e. the same fluid type
+    /// — **not** a source of it. Vanilla never asks `isSource()` here, so a flowing or falling
+    /// cell of this fluid below is a hole too.
+    ///
+    /// In this cell vocabulary that arm is not load-bearing: a `LiquidBlock` blocks no motion,
+    /// so `canHoldFluid` already answers `true` for every [`LiquidCell::Fluid`], and
+    /// [`can_hold_fluid`] therefore accepts every non-[`LiquidCell::Solid`] cell. The arm is
+    /// still spelled out exactly as vanilla spells it, because the narrowing it replaces
+    /// (`is_source_level`) is a different predicate and a reader whose `Solid`/`Passable` split
+    /// distinguishes a fluid-carrying host (a waterlogged stair: `canPlaceLiquid` refuses, so
+    /// `canHoldFluid` is false while the cell does hold water) would inherit the wrong answer.
     fn hole(&mut self, p: Pos) -> Result<bool, W::Error> {
         let down = (0, -1, 0);
         if !self.can_pass_through_wall(p, down)? {
             return Ok(false);
         }
         let cell = self.get(add(p, down))?;
-        Ok(self.same(cell).is_some_and(is_source_level) || can_hold_fluid(cell))
+        Ok(self.same(cell).is_some() || can_hold_fluid(cell))
     }
     fn new_liquid(&mut self, p: Pos) -> Result<Option<u8>, W::Error> {
         let mut maximum = 0;
@@ -572,8 +704,14 @@ impl<W: Reader> Context<'_, '_, W> {
                 return Ok(Some(0));
             }
         }
-        let above = self.get(add(p, (0, 1, 0)))?;
-        if self.same(above).is_some() {
+        // The falling branch is `!above.isEmpty() && getType().isSame(this) &&
+        // canPassThroughWall(UP, ...)` (`FlowingFluid.java:195-200`), and the face test is a
+        // real conjunct: a cell whose own shape closes its top face — a waterlogged host with a
+        // full face, or any block whose collision shape covers the shared square — does not
+        // become a falling column even though the fluid above is the same fluid.
+        let up = (0, 1, 0);
+        let above = self.get(add(p, up))?;
+        if self.same(above).is_some() && self.can_pass_through_wall(p, up)? {
             return Ok(Some(8));
         }
         let amount = maximum.saturating_sub(self.drop_off);
@@ -585,8 +723,8 @@ impl<W: Reader> Context<'_, '_, W> {
             if d == back {
                 continue;
             }
-            let q = add(p, d);
-            if self.can_pass(q)? {
+            if self.can_pass(p, d)? {
+                let q = add(p, d);
                 if self.hole(q)? {
                     return Ok(u16::from(depth));
                 }
@@ -698,7 +836,7 @@ impl<W: Reader> Context<'_, '_, W> {
         let mut chosen = 0;
         for (i, d) in HORIZONTAL.into_iter().enumerate() {
             let q = add(p, d);
-            if !self.can_pass(q)? {
+            if !self.can_pass(p, d)? {
                 continue;
             }
             let next = self.new_liquid(q)?;
@@ -773,9 +911,9 @@ impl<W: Reader> Context<'_, '_, W> {
 }
 
 /// [`tick_in_dim`] in the dimension the reader says its world belongs to, i.e.
-/// [`Reader::dim`]. A reader bound to the Nether therefore gets Nether lava speed and
-/// reach without restating the dimension here; a reader that leaves [`Reader::dim`] at
-/// its Overworld default gets Overworld rules.
+/// [`Reader::dim`] and [`Reader::ultra_warm`]. A reader bound to the Nether therefore gets
+/// Nether lava speed and reach without restating the dimension here; a reader that leaves
+/// [`Reader::dim`] at its Overworld default gets Overworld rules.
 pub(crate) fn tick<W: Reader>(
     world: &mut W,
     p: Pos,
@@ -879,7 +1017,8 @@ fn run_flow<W: Reader>(
             Some(_) => {}
         }
     }
-    let below = add(p, (0, -1, 0));
+    let down = (0, -1, 0);
+    let below = add(p, down);
     let below_state = cx.get(below)?;
     if let LiquidCell::Fluid {
         liquid: other,
@@ -919,12 +1058,29 @@ fn run_flow<W: Reader>(
             });
         }
     }
-    // `canSpreadTo(level, pos, blockState, DOWN, below, belowState, level.getFluidState(below),
-    // newLiquid.getType())` is exactly `can_pass` for this cell model: a *source* of this fluid
-    // below is already the full column and blocks the fall, while a *flowing* cell of this fluid
-    // does not — `spreadTo` overwrites it with the computed falling state, which is what turns a
-    // half-filled hole under a source into a cascade.
-    if cx.can_pass(below)? {
+    // `spread`'s DOWN gate is `canSpreadTo(level, pos, blockState, DOWN, below, belowState,
+    // level.getFluidState(below), newLiquid.getType())` (`FlowingFluid.java:435-437`), whose
+    // cell-level half is `canPassThrough` — `!isSourceBlockOfThisType(belowFluidState) &&
+    // canPassThroughWall(DOWN, ...) && canHoldFluid(...)`. For this cell model that is
+    // `can_pass(p, DOWN)`: a *source* of this fluid below is already the full column and blocks
+    // the fall, while a *flowing* cell of this fluid does not — `spreadTo` overwrites it with
+    // the computed falling state, which is what turns a half-filled hole under a source into a
+    // cascade.
+    //
+    // One arm of vanilla's `canSpreadTo` is **not** modelled here: its first conjunct is
+    // `belowFluidState.canBeReplacedWith(level, below, newLiquid.getType(), DOWN)
+    // (FluidState.java:124)`, which is per-fluid — `WaterFluid.java:100` answers
+    // `direction == DOWN && !incoming.is(FluidTags.WATER)` and `LavaFluid.java:154` answers
+    // `belowState.getHeight(level, below) >= 4/9 && incoming.is(FluidTags.LAVA)`, where
+    // `getHeight` is `1.0F` whenever the same fluid sits above the below cell
+    // (`FlowingFluid.getHeight :481-484` + `hasSameAbove :476`). For lava-under-lava that arm is
+    // therefore always true, so vanilla's DOWN gate allows spreading into a same-fluid *source*
+    // — `canSpreadTo` carries no `isSourceBlockOfThisType` — while the gate below refuses it.
+    // The fact has no owner in this module's vocabulary ([`FluidTypeSpec`] carries no
+    // `canBeReplacedWith`), and modelling it changes whether lava destroys a lava source, which
+    // needs a runtime oracle first. Recorded, not hidden: see `lane-rs-fluid-c-report.md`
+    // (P2: `canSpreadTo`'s `canBeReplacedWith` arm).
+    if cx.can_pass(p, down)? {
         if let Some(next) = cx.new_liquid(below)? {
             cx.spread_to(below, next)?;
         }
@@ -1022,14 +1178,16 @@ fn custom_plan(spec: &FluidTypeSpec, id: u16, flow: Flow) -> CustomPlan {
     }
 }
 
-/// The entry point: one scheduled `FlowingFluid.tick` of `kind` at `p`, in the
-/// dimension whose protocol index is `dim` (Overworld 0, Nether -1, End 1).
+/// The entry point: one scheduled `FlowingFluid.tick` of `kind` at `p`, in the dimension
+/// whose protocol index is `dim` (Overworld 0, Nether -1, End 1).
 ///
-/// Only lava's rules are dimension-aware in vanilla 1.21.1: `LavaFluid.getDropOff` and
-/// `getSlopeFindDistance` take the water values in an ultrawarm dimension, which is why
-/// Nether lava reaches 7 blocks horizontally with levels 1..=7 instead of 3 with levels
-/// 2, 4, 6. [`Reader::dim`] is where a caller-scheduled tick gets that index from, and
-/// [`fluid_tick_delay_for_dim`] is the `getTickDelay` (10 vs 30) the same index implies.
+/// Only lava's rules are dimension-aware in vanilla 1.21.1, and they are dimension-*type*
+/// aware: `LavaFluid.getDropOff`, `getSlopeFindDistance` and `getTickDelay` all read
+/// `DimensionType.ultraWarm`. [`Reader::ultra_warm`] is that fact; `dim` is only the
+/// fallback for a reader that cannot name its `dimension_type`, and then only the three
+/// built-in rows are resolvable. Nether lava reaches 7 blocks horizontally with levels 1..=7
+/// instead of 3 with levels 2, 4, 6 — and a datapack dimension declaring `ultra_warm: true`
+/// reaches them too, which a `dim == -1` test could not express.
 pub(crate) fn tick_in_dim<W: Reader>(
     world: &mut W,
     p: Pos,
@@ -1038,11 +1196,14 @@ pub(crate) fn tick_in_dim<W: Reader>(
     source_conversion: bool,
     dim: i32,
 ) -> Result<Plan, W::Error> {
+    let ultra_warm = world
+        .ultra_warm()
+        .unwrap_or_else(|| lava_spreads_fast_in_dim(dim));
     let (drop_off, slope_limit) = match kind {
         Kind::Water => (1, 4),
         Kind::Lava => (
-            lava_drop_off_for_dim(dim),
-            if lava_spreads_fast_in_dim(dim) { 4 } else { 2 },
+            lava_drop_off(ultra_warm),
+            lava_slope_find_distance(ultra_warm),
         ),
     };
     let flow = run_flow(
@@ -1081,9 +1242,12 @@ const MAX_CUSTOM_SLOPE_DISTANCE: u8 = 4;
 /// the same cell forever, so the bound is enforced rather than trusted.
 const MIN_CUSTOM_TICK_DELAY: u32 = 1;
 
-/// `DimensionType.ultraWarm` as a function of the protocol dimension index. Ultrawarm is
-/// exactly the predicate vanilla lava reads, so a modded fluid's `ultrawarm_*` fields answer
-/// from the same one place instead of re-deciding which dimension is warm.
+/// `DimensionType.ultraWarm` from the protocol dimension index, for the modded-fluid path.
+///
+/// Ultrawarm is exactly the predicate a fluid's `ultrawarm_*` fields answer from, so they are
+/// resolved from the one fact ([`lava_tick_delay`] and friends) instead of re-deciding which
+/// dimension is warm. The index spelling only resolves the three built-in dimension types;
+/// [`Reader::ultra_warm`] is the fact a scheduled tick actually carries.
 fn is_ultrawarm_dim(dim: i32) -> bool {
     lava_spreads_fast_in_dim(dim)
 }
@@ -1173,31 +1337,50 @@ impl FluidTypeSpec {
         }
     }
 
-    /// `getTickDelay` for this fluid in `dim`.
-    pub(crate) fn tick_delay_for_dim(&self, dim: i32) -> u64 {
-        u64::from(if is_ultrawarm_dim(dim) {
+    /// `getTickDelay` for this fluid, from the `ultraWarm` fact.
+    pub(crate) fn tick_delay_for_ultra_warm(&self, ultra_warm: bool) -> u64 {
+        u64::from(if ultra_warm {
             self.ultrawarm_tick_delay
         } else {
             self.tick_delay
         })
     }
 
-    /// `getDropOff` for this fluid in `dim`.
-    pub(crate) fn drop_off_for_dim(&self, dim: i32) -> u8 {
-        if is_ultrawarm_dim(dim) {
+    /// `getTickDelay` for this fluid in `dim`, i.e. from the built-in dimension rows only.
+    ///
+    /// [`tick_custom_fluid_in_dim`] reads [`Reader::ultra_warm`] instead; this spelling is the
+    /// fallback for a caller that only has a protocol index.
+    pub(crate) fn tick_delay_for_dim(&self, dim: i32) -> u64 {
+        self.tick_delay_for_ultra_warm(is_ultrawarm_dim(dim))
+    }
+
+    /// `getDropOff` for this fluid, from the `ultraWarm` fact.
+    pub(crate) fn drop_off_for_ultra_warm(&self, ultra_warm: bool) -> u8 {
+        if ultra_warm {
             self.ultrawarm_drop_off
         } else {
             self.drop_off
         }
     }
 
-    /// `getSlopeFindDistance` for this fluid in `dim`.
-    pub(crate) fn slope_distance_for_dim(&self, dim: i32) -> u8 {
-        if is_ultrawarm_dim(dim) {
+    /// `getDropOff` for this fluid in `dim`, i.e. from the built-in dimension rows only.
+    pub(crate) fn drop_off_for_dim(&self, dim: i32) -> u8 {
+        self.drop_off_for_ultra_warm(is_ultrawarm_dim(dim))
+    }
+
+    /// `getSlopeFindDistance` for this fluid, from the `ultraWarm` fact.
+    pub(crate) fn slope_distance_for_ultra_warm(&self, ultra_warm: bool) -> u8 {
+        if ultra_warm {
             self.ultrawarm_slope_distance
         } else {
             self.slope_distance
         }
+    }
+
+    /// `getSlopeFindDistance` for this fluid in `dim`, i.e. from the built-in dimension rows
+    /// only.
+    pub(crate) fn slope_distance_for_dim(&self, dim: i32) -> u8 {
+        self.slope_distance_for_ultra_warm(is_ultrawarm_dim(dim))
     }
 
     /// The spec with every numeric field inside its `FlowingFluid` range.
@@ -1368,7 +1551,10 @@ pub(crate) fn clear_custom_fluids() {
 /// The `getTickDelay` a scheduler reschedules a modded fluid tick with, in `dim`.
 ///
 /// This is the counterpart of [`fluid_tick_delay_for_dim`] for a fluid the engine has no
-/// `Kind` for: a scheduler that hardcodes 5 would run a 40-tick fluid at water speed.
+/// `Kind` for: a scheduler that hardcodes 5 would run a 40-tick fluid at water speed. It keys
+/// on the protocol index and therefore only resolves the built-in dimension types; a caller
+/// that knows its `DimId` resolves `DimensionType.ultraWarm` itself and calls
+/// [`FluidTypeSpec::tick_delay_for_ultra_warm`].
 pub(crate) fn custom_fluid_tick_delay(id: u16, dim: i32) -> Option<u64> {
     CUSTOM_FLUIDS
         .spec(id)
@@ -1376,7 +1562,7 @@ pub(crate) fn custom_fluid_tick_delay(id: u16, dim: i32) -> Option<u64> {
 }
 
 /// [`tick_custom_fluid_in_dim`] in the dimension the reader says its world belongs to, i.e.
-/// [`Reader::dim`], mirroring [`tick`] for the vanilla kinds.
+/// [`Reader::dim`] and [`Reader::ultra_warm`], mirroring [`tick`] for the vanilla kinds.
 pub(crate) fn tick_custom_fluid<W: Reader>(
     world: &mut W,
     p: Pos,
@@ -1392,8 +1578,10 @@ pub(crate) fn tick_custom_fluid<W: Reader>(
 ///
 /// The algorithm is [`run_flow`], i.e. the one [`tick_in_dim`] runs; what differs is where
 /// the physics come from. `drop_off`, `slope_distance` and `can_convert_to_source` are read
-/// off the spec for `dim`, and the contact arms are its [`FluidTypeSpec::contact_reactions`]
-/// table matched against the names the world answers — instead of vanilla's two kinds.
+/// off the spec for the dimension's `ultraWarm` fact ([`Reader::ultra_warm`], with `dim` as the
+/// built-in-row fallback), and the contact arms are its
+/// [`FluidTypeSpec::contact_reactions`] table matched against the names the world answers —
+/// instead of vanilla's two kinds.
 ///
 /// An id nothing registered answers an empty plan rather than an error: the machine has no
 /// error to report, and a modded fluid that is not in the registry is a fluid this engine was
@@ -1411,9 +1599,12 @@ pub(crate) fn tick_custom_fluid_in_dim<W: Reader>(
     let Some(spec) = CUSTOM_FLUIDS.spec(fluid) else {
         return Ok(CustomPlan::default());
     };
+    let ultra_warm = world
+        .ultra_warm()
+        .unwrap_or_else(|| is_ultrawarm_dim(dim));
     let physics = Physics {
-        drop_off: spec.drop_off_for_dim(dim),
-        slope_limit: spec.slope_distance_for_dim(dim),
+        drop_off: spec.drop_off_for_ultra_warm(ultra_warm),
+        slope_limit: spec.slope_distance_for_ultra_warm(ultra_warm),
         source_conversion: spec.can_convert_to_source,
     };
     let flow = run_flow(
@@ -1455,6 +1646,18 @@ const _: fn(&str) -> FluidTypeSpec = FluidTypeSpec::new;
 const _: fn(&str, &str, &str) -> FluidContactReaction = FluidContactReaction::new;
 const _: fn(&mut AirWorld, Pos, u16, bool) -> Result<CustomPlan, Pos> =
     tick_custom_fluid::<AirWorld>;
+
+// The protocol-index spellings of the `DimensionType.ultraWarm` facts: the fallback for a caller
+// that holds only [`Reader::dim`]'s index, which resolves the three built-in rows and no datapack
+// one. A live scheduler resolves the dimension type itself and calls the fact-keyed functions
+// (`lava_drop_off`, `lava_slope_find_distance`, `lava_tick_delay`, `fluid_spread_delay`), so the
+// index spellings are pinned here rather than deleted: they keep the callers that legitimately
+// have only an index compiling, and the tests above are their other reader.
+const _: fn(i32) -> u32 = lava_tick_delay_for_dim;
+const _: fn(i32) -> u8 = lava_drop_off_for_dim;
+const _: fn(Kind, i32) -> u64 = fluid_tick_delay_for_dim;
+const _: fn(&FluidTypeSpec, i32) -> u8 = FluidTypeSpec::drop_off_for_dim;
+const _: fn(&FluidTypeSpec, i32) -> u8 = FluidTypeSpec::slope_distance_for_dim;
 
 /// `Direction.values()` in ordinal order — DOWN, UP, NORTH, SOUTH, WEST, EAST — which is
 /// the order `SpongeBlock.removeWaterBreadthFirstSearch` drains its queue in and the
@@ -1662,14 +1865,18 @@ mod tests {
         }
     }
 
-    /// A world that also answers [`Contact`] and [`Reader::dim`], for the rules that
-    /// read a block identity rather than a fluid. Unlisted cells are air and unlisted
-    /// block identities are [`Contact::Other`], which is what an open sky and plain
-    /// stone answer to the three contact rules.
+    /// A world that also answers [`Contact`], [`Reader::dim`] and [`Reader::ultra_warm`], for
+    /// the rules that read a block identity or a `dimension_type` rather than a fluid. Unlisted
+    /// cells are air and unlisted block identities are [`Contact::Other`], which is what an open
+    /// sky and plain stone answer to the three contact rules.
+    ///
+    /// `ultra_warm` is `None` by default, i.e. "this world cannot name its dimension type", which
+    /// is the only case [`tick_in_dim`] falls back on [`Reader::dim`]'s protocol index.
     struct ContactWorld {
         cells: HashMap<Pos, Cell>,
         contacts: HashMap<Pos, Contact>,
         dim: i32,
+        ultra_warm: Option<bool>,
     }
     impl ContactWorld {
         fn new(dim: i32) -> Self {
@@ -1677,7 +1884,15 @@ mod tests {
                 cells: HashMap::new(),
                 contacts: HashMap::new(),
                 dim,
+                ultra_warm: None,
             }
+        }
+
+        /// Answer `dimension_type.ultraWarm` from the dimension type, the way a reader holding a
+        /// `DimId` answers `Some(crate::dim_ultrawarm(id))`.
+        fn warm(mut self, ultra_warm: bool) -> Self {
+            self.ultra_warm = Some(ultra_warm);
+            self
         }
     }
     impl Reader for ContactWorld {
@@ -1690,6 +1905,9 @@ mod tests {
         }
         fn dim(&self) -> i32 {
             self.dim
+        }
+        fn ultra_warm(&mut self) -> Option<bool> {
+            self.ultra_warm
         }
         fn contact(&mut self, p: Pos) -> Result<Contact, Pos> {
             Ok(self.contacts.get(&p).copied().unwrap_or(Contact::Other))
@@ -2046,9 +2264,10 @@ mod tests {
     /// and dries up; with one closed the open side still sets its level, which is what makes the
     /// gate per face rather than per cell.
     ///
-    /// The recorded questions are the second half of the contract: the wall is asked for the two
-    /// same-fluid neighbours and for no one else, i.e. after vanilla's type test, and the closed
-    /// scene asks the same two faces.
+    /// The recorded questions are the second half of the contract. `canPassThrough`
+    /// (`FlowingFluid.java:330-332`) asks the face **before** it reads the target cell's shape,
+    /// so the DOWN face and the three horizontal faces the spread pass walks are asked too —
+    /// the same set vanilla asks, in this machine's evaluation order.
     #[test]
     fn get_new_liquid_counts_horizontal_sources_only_across_open_faces() {
         let scene = |closed: &[(Pos, Pos)]| {
@@ -2062,8 +2281,16 @@ mod tests {
             }
             world
         };
+        const E: (Pos, Pos) = ((0, 0, 0), (1, 0, 0));
+        const W: (Pos, Pos) = ((0, 0, 0), (-1, 0, 0));
+        const D: (Pos, Pos) = ((0, 0, 0), (0, -1, 0));
+        const N: (Pos, Pos) = ((0, 0, 0), (0, 0, -1));
+        const S: (Pos, Pos) = ((0, 0, 0), (0, 0, 1));
 
         // Open faces: two sources on a supported floor turn the flowing cell into a source.
+        // `new_liquid` asks the two same-fluid faces (N/S are solid, so their type test fails
+        // first), then `canPassThrough(DOWN)` asks the floor, then `spreadToSides` walks the
+        // four horizontal faces — E/W stop at the same-fluid *source* test before the wall.
         let mut open = scene(&[]);
         let plan = tick(&mut open, (0, 0, 0), Kind::Water, false, true).unwrap();
         assert_eq!(
@@ -2072,11 +2299,7 @@ mod tests {
             "two counted sources convert the cell: {:?}",
             plan.writes
         );
-        let same_fluid_faces = vec![((0, 0, 0), (1, 0, 0)), ((0, 0, 0), (-1, 0, 0))];
-        assert_eq!(
-            open.asked, same_fluid_faces,
-            "only same-fluid neighbours are asked, in HORIZONTAL order"
-        );
+        assert_eq!(open.asked, vec![E, W, D, N, S]);
 
         // One closed face: the open one still sets the level — 8 - 1 — and the closed side's
         // amount does not count, so the cell is no longer a source.
@@ -2087,16 +2310,97 @@ mod tests {
             plan.writes,
             vec![((0, 0, 0), Cell::Fluid(fluid(Kind::Water, 1)))]
         );
+        // The DOWN face is asked twice: once by `canSpreadTo`'s `canPassThrough` and once by
+        // `isWaterHole` in the `else` arm — vanilla asks it twice too, which is why
+        // `canPassThroughWall` carries an occlusion cache.
+        assert_eq!(half.asked, vec![E, W, D, D, N, S]);
 
         // Both closed: nothing counts, `getDropOff` leaves no amount, and the cell empties.
         let mut shut = scene(&[((0, 0, 0), (-1, 0, 0)), ((0, 0, 0), (1, 0, 0))]);
         let plan = tick(&mut shut, (0, 0, 0), Kind::Water, false, true).unwrap();
         assert_eq!(plan.updated_self, None);
         assert_eq!(plan.writes, vec![((0, 0, 0), Cell::Air)]);
+        assert_eq!(shut.asked, vec![E, W], "a closed face is asked, not skipped");
+    }
+
+    /// `getNewLiquid`'s falling branch is
+    /// `!above.isEmpty() && getType().isSame(this) && canPassThroughWall(UP, ...)`
+    /// (`FlowingFluid.java:195-200`): the face test is a real conjunct, so a cell whose own
+    /// shape closes its top face never becomes a falling column even though the same fluid sits
+    /// directly above it. With the face open the cell takes level 8; with it closed the
+    /// horizontal count is all that is left — none here — so `getDropOff` empties it, which is
+    /// `getNewLiquid`'s `i <= 0 -> Fluids.EMPTY` arm.
+    #[test]
+    fn falling_column_needs_the_up_face_to_pass() {
+        let scene = |closed: bool| {
+            let mut cells = open_floor();
+            cells.insert((0, 0, 0), Cell::Fluid(fluid(Kind::Water, 3)));
+            cells.insert((0, 1, 0), Cell::Fluid(fluid(Kind::Water, 0)));
+            let mut world = WallWorld::new(cells);
+            if closed {
+                world.close((0, 0, 0), (0, 1, 0));
+            }
+            world
+        };
+        const UP: (Pos, Pos) = ((0, 0, 0), (0, 1, 0));
+
+        let mut open = scene(false);
+        let plan = tick(&mut open, (0, 0, 0), Kind::Water, false, true).unwrap();
         assert_eq!(
-            shut.asked, same_fluid_faces,
-            "a closed face is asked, not skipped"
+            plan.updated_self,
+            Some(fluid(Kind::Water, 8)),
+            "the same fluid above makes a falling column: {:?}",
+            plan.writes
         );
+        assert!(open.asked.contains(&UP));
+
+        let mut shut = scene(true);
+        let plan = tick(&mut shut, (0, 0, 0), Kind::Water, false, true).unwrap();
+        assert_eq!(
+            plan.updated_self, None,
+            "a closed UP face stops the falling state: {:?}",
+            plan.writes
+        );
+        assert!(
+            plan.writes.contains(&((0, 0, 0), Cell::Air)),
+            "the cell dries up instead of falling: {:?}",
+            plan.writes
+        );
+        assert!(shut.asked.contains(&UP));
+    }
+
+    /// `canPassThrough` asks `canPassThroughWall` for the face it is about, so a closed
+    /// horizontal face stops a side spread even when the target cell itself is air.
+    #[test]
+    fn side_spread_needs_the_face_to_pass() {
+        let scene = |closed: bool| {
+            let mut cells = open_floor();
+            cells.insert((0, 0, 0), Cell::Fluid(fluid(Kind::Water, 0)));
+            // The floor layer is solid in `open_floor`; open the one cell the spread can reach.
+            cells.insert((1, 0, 0), Cell::Air);
+            let mut world = WallWorld::new(cells);
+            if closed {
+                world.close((0, 0, 0), (1, 0, 0));
+            }
+            world
+        };
+
+        let mut open = scene(false);
+        let plan = tick(&mut open, (0, 0, 0), Kind::Water, true, true).unwrap();
+        assert_eq!(
+            plan.writes,
+            vec![((1, 0, 0), Cell::Fluid(fluid(Kind::Water, 1)))],
+            "an open face spreads level 1 into the air beside it"
+        );
+
+        let mut shut = scene(true);
+        let plan = tick(&mut shut, (0, 0, 0), Kind::Water, true, true).unwrap();
+        assert!(
+            plan.writes.is_empty(),
+            "the closed face takes no fluid: {:?}",
+            plan.writes
+        );
+        assert!(shut.asked.contains(&((0, 0, 0), (1, 0, 0))));
     }
 
     /// `isWaterHole` guards its DOWN face before it reads the cell: a flowing cell resting on a
@@ -2483,6 +2787,138 @@ mod tests {
             assert!(plan.writes.contains(&(
                 (1, 0, 0),
                 Cell::Fluid(fluid(Kind::Lava, lava_drop_off_for_dim(dim)))
+            )));
+        }
+    }
+
+    /// `LavaFluid` reads `DimensionType.ultraWarm`, never a dimension id, so the three numbers
+    /// must follow the *dimension type*: a datapack dimension that declares `ultra_warm: true`
+    /// keeps the Overworld protocol index 0 and still gets drop-off 1, slope distance 4 and tick
+    /// delay 10, while a Nether-like dimension declaring `ultra_warm: false` keeps index -1 and
+    /// gets drop-off 2, slope distance 2 and delay 30. Both directions are checked here because
+    /// only the pair rules out a `dim == -1` shortcut.
+    #[test]
+    fn ultra_warm_comes_from_the_dimension_type_not_the_dimension_id() {
+        // The fact-keyed primitives first: they are what every caller above resolves to.
+        assert_eq!(lava_drop_off(true), 1);
+        assert_eq!(lava_drop_off(false), 2);
+        assert_eq!(lava_slope_find_distance(true), 4);
+        assert_eq!(lava_slope_find_distance(false), 2);
+        assert_eq!(lava_tick_delay(true), 10);
+        assert_eq!(lava_tick_delay(false), 30);
+        assert_eq!(fluid_tick_delay(Kind::Lava, true), 10);
+        assert_eq!(fluid_tick_delay(Kind::Lava, false), 30);
+        assert_eq!(fluid_tick_delay(Kind::Water, true), 5);
+        assert_eq!(fluid_tick_delay(Kind::Water, false), 5);
+        // A rising lava step quadruples the type's delay, not the index's.
+        assert_eq!(fluid_spread_delay(Kind::Lava, true, true, || 1), 40);
+        assert_eq!(fluid_spread_delay(Kind::Lava, false, true, || 1), 120);
+
+        // An open channel, ticked cell by cell the way the live scheduler would.
+        let channel = |ultra_warm: bool, dim: i32| {
+            let mut world = ContactWorld::new(dim).warm(ultra_warm);
+            for x in -10..=10 {
+                for z in -10..=10 {
+                    world.cells.insert((x, -1, z), Cell::Solid);
+                    world.cells.insert((x, 0, z), Cell::Solid);
+                    world.cells.insert((x, 1, z), Cell::Air);
+                }
+            }
+            for x in 0..=8 {
+                world.cells.insert((x, 0, 0), Cell::Air);
+            }
+            world
+                .cells
+                .insert((0, 0, 0), Cell::Fluid(fluid(Kind::Lava, 0)));
+            world
+        };
+        let walk = |world: &mut ContactWorld| {
+            let mut frontier = vec![((0, 0, 0), fluid(Kind::Lava, 0))];
+            let mut spread: HashMap<Pos, u8> = HashMap::new();
+            for _ in 0..64 {
+                let Some((p, f)) = frontier.pop() else { break };
+                let plan = tick(world, p, Kind::Lava, f.source(), false).unwrap();
+                for (q, cell) in plan.writes {
+                    let Cell::Fluid(next) = cell else { continue };
+                    if spread.insert(q, next.level).is_none() {
+                        world.cells.insert(q, cell);
+                        frontier.push((q, next));
+                    }
+                }
+            }
+            spread
+        };
+
+        // `ultra_warm: true` on protocol index 0: water's reach, one level per step.
+        let mut warm = channel(true, 0);
+        let spread = walk(&mut warm);
+        assert_eq!(spread.len(), 7, "ultrawarm lava reaches 7: {spread:?}");
+        for x in 1..=7 {
+            assert_eq!(
+                spread.get(&(x, 0, 0)),
+                Some(&(x as u8)),
+                "ultrawarm level at distance {x}: {spread:?}"
+            );
+        }
+
+        // `ultra_warm: false` on protocol index -1: the Overworld reach, two levels per step.
+        let mut cold = channel(false, -1);
+        let spread = walk(&mut cold);
+        assert_eq!(spread.len(), 3, "non-ultrawarm lava reaches 3: {spread:?}");
+        for (x, level) in [(1u8, 2u8), (2, 4), (3, 6)] {
+            assert_eq!(
+                spread.get(&(x as i32, 0, 0)),
+                Some(&level),
+                "cold level at distance {x}: {spread:?}"
+            );
+        }
+
+        // `None` is the only fallback: the built-in row of the protocol index, which resolves
+        // the Nether and nothing else. Answering `None` from a dimension-aware reader is the
+        // defect this test rules out for the fact-keyed path.
+        let mut unknown = ContactWorld::new(-1);
+        unknown
+            .cells
+            .insert((0, -1, 0), Cell::Solid);
+        unknown
+            .cells
+            .insert((0, 0, 0), Cell::Fluid(fluid(Kind::Lava, 0)));
+        let plan = tick(&mut unknown, (0, 0, 0), Kind::Lava, true, false).unwrap();
+        assert!(
+            plan.writes
+                .contains(&((1, 0, 0), Cell::Fluid(fluid(Kind::Lava, 1)))),
+            "a reader with no dimension type falls back to the -1 row: {:?}",
+            plan.writes
+        );
+    }
+
+    /// `getSlopeFindDistance` is the third ultrawarm-keyed number: 4 in an ultrawarm dimension
+    /// (the distant downhill route is found, so the four directions no longer tie) and 2
+    /// elsewhere (they tie and all of them spread). Keyed on the fact, the pair holds whatever
+    /// protocol index the dimension type collapsed onto.
+    #[test]
+    fn ultra_warm_switches_the_slope_find_distance() {
+        for (ultra_warm, dim, writes_west) in [(true, 0, false), (false, -1, true)] {
+            let mut world = ContactWorld::new(dim).warm(ultra_warm);
+            world.cells = open_floor();
+            world
+                .cells
+                .insert((0, 0, 0), Cell::Fluid(fluid(Kind::Lava, 0)));
+            for x in [-1, 1, 2, 3, 4] {
+                world.cells.insert((x, 0, 0), Cell::Air);
+            }
+            // The only drop in reach: four blocks east, one block down.
+            world.cells.insert((4, -1, 0), Cell::Air);
+            let plan = tick(&mut world, (0, 0, 0), Kind::Lava, true, false).unwrap();
+            assert_eq!(
+                plan.writes.iter().any(|(pos, _)| *pos == (-1, 0, 0)),
+                writes_west,
+                "ultra_warm {ultra_warm} at dim {dim}: {:?}",
+                plan.writes
+            );
+            assert!(plan.writes.contains(&(
+                (1, 0, 0),
+                Cell::Fluid(fluid(Kind::Lava, lava_drop_off(ultra_warm)))
             )));
         }
     }
