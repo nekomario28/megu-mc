@@ -9934,6 +9934,22 @@ fn block_entity_int(tag: &Tag, key: &str) -> i32 {
         .unwrap_or_default()
 }
 
+/// `CompoundTag.getBoolean`: any numeric tag is the flag's value, and a missing
+/// key is `false`.
+fn block_entity_bool(tag: &Tag, key: &str) -> bool {
+    tag.get(key).and_then(nbt_int_val).is_some_and(|n| n != 0)
+}
+
+/// `CompoundTag.getFloat`: `None` when the key is missing or holds no number, so
+/// a caller can tell "absent" from "zero" and apply the vanilla default itself.
+fn block_entity_float(tag: &Tag, key: &str) -> Option<f32> {
+    match tag.get(key) {
+        Some(Tag::Float(bits)) => Some(f32::from_bits(*bits)),
+        Some(Tag::Double(bits)) => Some(f64::from_bits(*bits) as f32),
+        other => other.and_then(nbt_int_val).map(|n| n as f32),
+    }
+}
+
 fn block_entity_list(kind: u8, values: Vec<Tag>) -> Tag {
     Tag::List(if values.is_empty() { 0 } else { kind }, values)
 }
@@ -11242,6 +11258,220 @@ impl Skull {
     }
 }
 
+/// `net.minecraft.world.level.block.entity.JigsawBlockEntity`'s persisted fields.
+///
+/// Vanilla owns the key set: `JigsawBlockEntity.saveAdditional`
+/// (`dri.b(ub, jo$a)` in the pinned 1.21.1 server jar) writes `name`, `target`,
+/// `pool`, `final_state`, `joint`, `placement_priority` and `selection_priority`,
+/// and `loadAdditional` reads the same keys. The payload is operator data — a
+/// jigsaw block's name/target/pool is what a structure generator connects on — so
+/// it has to survive a save cycle instead of vanishing with the chunk.
+#[derive(Debug, PartialEq)]
+pub(crate) struct JigsawBlock {
+    /// `JigsawBlockEntity.getName`: a resource-location string.
+    pub(crate) name: String,
+    /// `JigsawBlockEntity.getTarget`: a resource-location string.
+    pub(crate) target: String,
+    /// The `minecraft:template_pool` key `getPool` holds as a direct holder.
+    pub(crate) pool: String,
+    /// `getFinalState`: the block-state string the aligned joint places.
+    pub(crate) final_state: String,
+    /// `JigsawBlockEntity.JointType`'s serialized name spelling is lower case,
+    /// but `saveAdditional` writes `toString()`, i.e. `ROLLABLE`/`ALIGNED`.
+    pub(crate) joint: String,
+    pub(crate) placement_priority: i32,
+    pub(crate) selection_priority: i32,
+}
+
+impl Default for JigsawBlock {
+    fn default() -> Self {
+        Self {
+            // `JigsawBlockEntity`'s constructor: `ResourceLocation("empty")` for
+            // name/target and the direct `empty` pool, which is also the only
+            // well-formed stand-in for a payload that omits the key (vanilla's
+            // `ResourceLocation.parse("")` throws).
+            name: "minecraft:empty".to_string(),
+            target: "minecraft:empty".to_string(),
+            pool: "minecraft:empty".to_string(),
+            final_state: "minecraft:air".to_string(),
+            // `JointType.ROLLABLE` (`dri$a.a`), the constructor's joint and the
+            // value `loadAdditional` keeps when the stored name is not a vanilla
+            // joint — the packet decoder's `ALIGNED` fallback is a different
+            // question.
+            joint: "ROLLABLE".to_string(),
+            placement_priority: 0,
+            selection_priority: 0,
+        }
+    }
+}
+
+impl JigsawBlock {
+    fn from_nbt(tag: &Tag) -> Self {
+        let default = Self::default();
+        Self {
+            name: block_entity_str_field(tag, "name").unwrap_or(default.name),
+            target: block_entity_str_field(tag, "target").unwrap_or(default.target),
+            pool: block_entity_str_field(tag, "pool").unwrap_or(default.pool),
+            final_state: block_entity_str_field(tag, "final_state").unwrap_or(default.final_state),
+            joint: block_entity_str_field(tag, "joint").unwrap_or(default.joint),
+            placement_priority: block_entity_int(tag, "placement_priority"),
+            selection_priority: block_entity_int(tag, "selection_priority"),
+        }
+    }
+
+    fn to_nbt(&self) -> Tag {
+        let mut fields = BlockEntityNbtFields::new();
+        block_entity_put(&mut fields, "name", block_entity_string(&self.name));
+        block_entity_put(&mut fields, "target", block_entity_string(&self.target));
+        block_entity_put(&mut fields, "pool", block_entity_string(&self.pool));
+        block_entity_put(
+            &mut fields,
+            "final_state",
+            block_entity_string(&self.final_state),
+        );
+        block_entity_put(&mut fields, "joint", block_entity_string(&self.joint));
+        block_entity_put(
+            &mut fields,
+            "placement_priority",
+            Tag::Int(self.placement_priority),
+        );
+        block_entity_put(
+            &mut fields,
+            "selection_priority",
+            Tag::Int(self.selection_priority),
+        );
+        Tag::Compound(fields)
+    }
+}
+
+/// `net.minecraft.world.level.block.entity.StructureBlockEntity`'s persisted
+/// fields, in the key set `saveAdditional` (`drx.b(ub, jo$a)`) writes: `name`,
+/// `author`, `metadata`, the `posX`/`posY`/`posZ` offset, the
+/// `sizeX`/`sizeY`/`sizeZ` box, `rotation`, `mirror`, `mode`, `ignoreEntities`,
+/// `powered`, `showair`, `showboundingbox`, `integrity` and `seed`.
+///
+/// The three enum-valued keys are the spellings `toString()` produces (`NONE`,
+/// `CLOCKWISE_90`, `LEFT_RIGHT`, `SAVE`…), which is what `valueOf` reads back.
+/// They are carried verbatim: no Megu consumer parses them yet, and a value
+/// vanilla would reject is the file's, not this struct's, to lose.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct StructureBlock {
+    pub(crate) name: String,
+    pub(crate) author: String,
+    pub(crate) metadata: String,
+    pub(crate) offset: (i32, i32, i32),
+    pub(crate) size: (i32, i32, i32),
+    pub(crate) rotation: String,
+    pub(crate) mirror: String,
+    pub(crate) mode: String,
+    pub(crate) ignore_entities: bool,
+    pub(crate) powered: bool,
+    pub(crate) show_air: bool,
+    pub(crate) show_bounding_box: bool,
+    pub(crate) integrity: f32,
+    pub(crate) seed: i64,
+}
+
+impl Default for StructureBlock {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            author: String::new(),
+            metadata: String::new(),
+            // `StructureBlockEntity`'s constructor: `new BlockPos(0, 1, 0)` and
+            // `Vec3i.ZERO`.
+            offset: (0, 1, 0),
+            size: (0, 0, 0),
+            // `Rotation.NONE`, `Mirror.NONE`, `StructureMode.DATA`: the fallbacks
+            // `loadAdditional` reaches when `valueOf` cannot read the key.
+            rotation: "NONE".to_string(),
+            mirror: "NONE".to_string(),
+            mode: "DATA".to_string(),
+            // The constructor's flags: `ignoreEntities` and `showBoundingBox` are
+            // on, `showAir` is off.
+            ignore_entities: true,
+            powered: false,
+            show_air: false,
+            show_bounding_box: true,
+            // `loadAdditional` keeps 1.0 when the key is absent.
+            integrity: 1.0,
+            seed: 0,
+        }
+    }
+}
+
+impl StructureBlock {
+    fn from_nbt(tag: &Tag) -> Self {
+        let default = Self::default();
+        // `StructureBlockEntity.MAX_OFFSET`/`MAX_SIZE`, the same class constants
+        // `ServerboundSetStructureBlockPacket`'s decode clamps with: a stored box
+        // or offset outside them is clamped on load, not refused.
+        let clamp_offset = |key| {
+            block_entity_int(tag, key).clamp(-STRUCTURE_BLOCK_MAX_OFFSET, STRUCTURE_BLOCK_MAX_OFFSET)
+        };
+        let clamp_size = |key| block_entity_int(tag, key).clamp(0, STRUCTURE_BLOCK_MAX_SIZE);
+        Self {
+            name: block_entity_str_field(tag, "name").unwrap_or(default.name),
+            author: block_entity_str_field(tag, "author").unwrap_or(default.author),
+            metadata: block_entity_str_field(tag, "metadata").unwrap_or(default.metadata),
+            offset: (
+                clamp_offset("posX"),
+                clamp_offset("posY"),
+                clamp_offset("posZ"),
+            ),
+            size: (
+                clamp_size("sizeX"),
+                clamp_size("sizeY"),
+                clamp_size("sizeZ"),
+            ),
+            rotation: block_entity_str_field(tag, "rotation").unwrap_or(default.rotation),
+            mirror: block_entity_str_field(tag, "mirror").unwrap_or(default.mirror),
+            mode: block_entity_str_field(tag, "mode").unwrap_or(default.mode),
+            ignore_entities: block_entity_bool(tag, "ignoreEntities"),
+            powered: block_entity_bool(tag, "powered"),
+            show_air: block_entity_bool(tag, "showair"),
+            show_bounding_box: block_entity_bool(tag, "showboundingbox"),
+            integrity: block_entity_float(tag, "integrity").unwrap_or(default.integrity),
+            seed: block_entity_number(tag, "seed").unwrap_or(default.seed),
+        }
+    }
+
+    fn to_nbt(&self) -> Tag {
+        let mut fields = BlockEntityNbtFields::new();
+        block_entity_put(&mut fields, "name", block_entity_string(&self.name));
+        block_entity_put(&mut fields, "author", block_entity_string(&self.author));
+        block_entity_put(&mut fields, "metadata", block_entity_string(&self.metadata));
+        for (key, value) in [
+            ("posX", self.offset.0),
+            ("posY", self.offset.1),
+            ("posZ", self.offset.2),
+            ("sizeX", self.size.0),
+            ("sizeY", self.size.1),
+            ("sizeZ", self.size.2),
+        ] {
+            block_entity_put(&mut fields, key, Tag::Int(value));
+        }
+        block_entity_put(&mut fields, "rotation", block_entity_string(&self.rotation));
+        block_entity_put(&mut fields, "mirror", block_entity_string(&self.mirror));
+        block_entity_put(&mut fields, "mode", block_entity_string(&self.mode));
+        block_entity_put(
+            &mut fields,
+            "ignoreEntities",
+            Tag::Byte(i8::from(self.ignore_entities)),
+        );
+        block_entity_put(&mut fields, "powered", Tag::Byte(i8::from(self.powered)));
+        block_entity_put(&mut fields, "showair", Tag::Byte(i8::from(self.show_air)));
+        block_entity_put(
+            &mut fields,
+            "showboundingbox",
+            Tag::Byte(i8::from(self.show_bounding_box)),
+        );
+        block_entity_put(&mut fields, "integrity", Tag::Float(self.integrity.to_bits()));
+        block_entity_put(&mut fields, "seed", Tag::Long(self.seed));
+        Tag::Compound(fields)
+    }
+}
+
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Brushable {
     pub(crate) item: Option<BlockEntityItem>,
@@ -12038,69 +12268,109 @@ enum LiveBlockEntity {
     Brushable(Brushable),
     TrialSpawner(TrialSpawner),
     Vault(Vault),
+    Jigsaw(JigsawBlock),
+    StructureBlock(StructureBlock),
 }
 
-// DEBT (AGENTS.md exception): half of this answers a vanilla fact — the
-// `BlockEntityType` registry's block -> type mapping, which
-// `assets/block_behaviour_facts_1211.json` now carries as `blockEntityType` — and half
-// answers Megu's own question: which block-entity families this module materializes as
-// `LiveBlockEntity` variants (`load` below). A data version of the second half would be a
-// block-entity-type membership list, i.e. the same registry copy in a new place. The
-// missing extractor is nothing here; the missing piece is a data-side identity for the
-// model families, so the vanilla half cannot be separated from the model half today.
+/// The `BlockEntityType` a block carries, when this module materializes that
+/// type as a [`LiveBlockEntity`].
+///
+/// Vanilla owns the block -> block-entity-type mapping in the `BlockEntityType`
+/// registry's valid-block sets (`BlockEntityType.BEACON` and friends), and
+/// `assets/block_behaviour_facts_1211.json` already carries it as the
+/// `blockEntityType` column, so this reads that artifact instead of repeating
+/// each block name. Megu owns only the second half: which types this module keeps
+/// a live record for ([`live_block_entity_family`]). Every other type already has
+/// an owner — `chests()` and `signs()` for containers and signs, the furnace
+/// records, the brewing stands — so materializing a record for it here would
+/// duplicate that state.
+///
+/// The artifact is the only source. When it is absent the loader has already
+/// logged the missing file and named the generator, and the answer is `None`
+/// rather than a hand-written block-name table that would silently answer
+/// wrongly for the blocks it forgot.
 fn live_block_entity_id(name: &str) -> Option<&'static str> {
-    let bare = name.strip_prefix("minecraft:").unwrap_or(name);
-    Some(match bare {
-        "beacon" => "minecraft:beacon",
-        "campfire" | "soul_campfire" => "minecraft:campfire",
-        "lectern" => "minecraft:lectern",
-        "chiseled_bookshelf" => "minecraft:chiseled_bookshelf",
-        "decorated_pot" => "minecraft:decorated_pot",
-        "crafter" => "minecraft:crafter",
-        "jukebox" => "minecraft:jukebox",
-        "suspicious_sand" | "suspicious_gravel" => "minecraft:brushable_block",
-        "trial_spawner" => "minecraft:trial_spawner",
-        "vault" => "minecraft:vault",
-        name if name.ends_with("_banner") => "minecraft:banner",
-        "skeleton_skull"
-        | "wither_skeleton_skull"
-        | "zombie_head"
-        | "player_head"
-        | "creeper_head"
-        | "dragon_head"
-        | "piglin_head"
-        | "skeleton_wall_skull"
-        | "wither_skeleton_wall_skull"
-        | "zombie_wall_head"
-        | "player_wall_head"
-        | "creeper_wall_head"
-        | "dragon_wall_head"
-        | "piglin_wall_head" => "minecraft:skull",
+    let id = block_behaviour_facts()?.block(name)?.block_entity_type?;
+    live_block_entity_family(id).map(|_| id)
+}
+
+/// The [`LiveBlockEntity`] family one `BlockEntityType` id maps to, or `None`
+/// when another owner holds that type.
+///
+/// Megu's list, not a vanilla fact: vanilla has one `BlockEntityType` per family
+/// and Megu materializes only the families whose contents the simulation reads
+/// directly. `jigsaw` and `structure_block` are here because their payloads are
+/// operator data (`name`/`target`/`pool`, the structure box) that must survive a
+/// save/load cycle and reach clients through the block-entity packet.
+enum LiveBlockEntityFamily {
+    Beacon,
+    Campfire,
+    Lectern,
+    ChiseledBookshelf,
+    DecoratedPot,
+    Crafter,
+    Jukebox,
+    Banner,
+    Skull,
+    Brushable,
+    TrialSpawner,
+    Vault,
+    Jigsaw,
+    StructureBlock,
+}
+
+fn live_block_entity_family(id: &str) -> Option<LiveBlockEntityFamily> {
+    Some(match id {
+        "minecraft:beacon" => LiveBlockEntityFamily::Beacon,
+        "minecraft:campfire" => LiveBlockEntityFamily::Campfire,
+        "minecraft:lectern" => LiveBlockEntityFamily::Lectern,
+        "minecraft:chiseled_bookshelf" => LiveBlockEntityFamily::ChiseledBookshelf,
+        "minecraft:decorated_pot" => LiveBlockEntityFamily::DecoratedPot,
+        "minecraft:crafter" => LiveBlockEntityFamily::Crafter,
+        "minecraft:jukebox" => LiveBlockEntityFamily::Jukebox,
+        "minecraft:banner" => LiveBlockEntityFamily::Banner,
+        "minecraft:skull" => LiveBlockEntityFamily::Skull,
+        "minecraft:brushable_block" => LiveBlockEntityFamily::Brushable,
+        "minecraft:trial_spawner" => LiveBlockEntityFamily::TrialSpawner,
+        "minecraft:vault" => LiveBlockEntityFamily::Vault,
+        "minecraft:jigsaw" => LiveBlockEntityFamily::Jigsaw,
+        "minecraft:structure_block" => LiveBlockEntityFamily::StructureBlock,
         _ => return None,
     })
 }
 
 impl LiveBlockEntity {
+    /// `id` is the `BlockEntityType` id `live_block_entity_id` answered, so the
+    /// family is always modelled; a type outside that list never reaches here.
     fn load(reg: &BReg, state: u32, id: &str, tag: &Tag) -> Self {
-        match id {
-            "minecraft:beacon" => Self::Beacon(Beacon::from_nbt(tag)),
-            "minecraft:campfire" => Self::Campfire(Campfire::from_nbt(tag)),
-            "minecraft:lectern" => Self::Lectern(
+        let Some(family) = live_block_entity_family(id) else {
+            unreachable!("live_block_entity_id gates the materialized families")
+        };
+        match family {
+            LiveBlockEntityFamily::Beacon => Self::Beacon(Beacon::from_nbt(tag)),
+            LiveBlockEntityFamily::Campfire => Self::Campfire(Campfire::from_nbt(tag)),
+            LiveBlockEntityFamily::Lectern => Self::Lectern(
                 Lectern::from_nbt(tag),
                 (reg.get_prop(state, "powered").as_deref() == Some("true"))
                     .then(|| live_block_entity_time().saturating_add(2)),
             ),
-            "minecraft:chiseled_bookshelf" => {
+            LiveBlockEntityFamily::ChiseledBookshelf => {
                 Self::ChiseledBookshelf(ChiseledBookshelf::from_nbt(tag))
             }
-            "minecraft:decorated_pot" => Self::DecoratedPot(DecoratedPot::from_nbt(tag)),
-            "minecraft:crafter" => Self::Crafter(Box::new(Crafter::from_nbt(tag)), None),
-            "minecraft:jukebox" => Self::Jukebox(Jukebox::from_nbt(tag, jukebox_song_for)),
-            "minecraft:banner" => Self::Banner(Banner::from_nbt(tag)),
-            "minecraft:skull" => Self::Skull(Skull::from_nbt(tag)),
-            "minecraft:brushable_block" => Self::Brushable(Brushable::from_nbt(tag)),
-            "minecraft:trial_spawner" => Self::TrialSpawner(TrialSpawner::from_nbt(tag)),
-            "minecraft:vault" => {
+            LiveBlockEntityFamily::DecoratedPot => Self::DecoratedPot(DecoratedPot::from_nbt(tag)),
+            LiveBlockEntityFamily::Crafter => Self::Crafter(Box::new(Crafter::from_nbt(tag)), None),
+            LiveBlockEntityFamily::Jukebox => {
+                Self::Jukebox(Jukebox::from_nbt(tag, jukebox_song_for))
+            }
+            LiveBlockEntityFamily::Banner => Self::Banner(Banner::from_nbt(tag)),
+            LiveBlockEntityFamily::Skull => Self::Skull(Skull::from_nbt(tag)),
+            LiveBlockEntityFamily::Brushable => Self::Brushable(Brushable::from_nbt(tag)),
+            LiveBlockEntityFamily::TrialSpawner => Self::TrialSpawner(TrialSpawner::from_nbt(tag)),
+            LiveBlockEntityFamily::Jigsaw => Self::Jigsaw(JigsawBlock::from_nbt(tag)),
+            LiveBlockEntityFamily::StructureBlock => {
+                Self::StructureBlock(StructureBlock::from_nbt(tag))
+            }
+            LiveBlockEntityFamily::Vault => {
                 let phase = match reg.get_prop(state, "vault_state").as_deref() {
                     Some("active") => VaultPhase::Active,
                     Some("unlocking") => VaultPhase::Unlocking,
@@ -12120,7 +12390,6 @@ impl LiveBlockEntity {
                 }
                 Self::Vault(vault)
             }
-            _ => unreachable!("unsupported block entity type"),
         }
     }
 
@@ -12139,6 +12408,8 @@ impl LiveBlockEntity {
             Self::Brushable(entity) => entity.to_nbt(),
             Self::TrialSpawner(entity) => entity.to_nbt(),
             Self::Vault(entity) => entity.to_nbt(),
+            Self::Jigsaw(entity) => entity.to_nbt(),
+            Self::StructureBlock(entity) => entity.to_nbt(),
         }
     }
 }
@@ -13349,6 +13620,10 @@ fn tick_live_block_entities(players: &[Arc<Client>]) {
                         | LiveBlockEntity::Skull(_)
                         | LiveBlockEntity::DecoratedPot(_)
                         | LiveBlockEntity::ChiseledBookshelf(_)
+                        // `JigsawBlockEntity` and `StructureBlockEntity` have no
+                        // tick: their whole payload is operator data.
+                        | LiveBlockEntity::Jigsaw(_)
+                        | LiveBlockEntity::StructureBlock(_)
                 ) {
                     continue;
                 }
@@ -13774,10 +14049,15 @@ fn slot_read_sound_holder(b: &[u8], p: &mut usize) -> Option<()> {
     Some(())
 }
 
+/// The inline `Instrument` a registry-`0` holder carries: `Instrument.b` in the
+/// pinned 1.21.1 server jar is a three-component composite — the `SoundEvent`
+/// holder, `use_duration` as a VarInt and `range` as a float. The `description`
+/// component and the doubled duration/range float pair belong to no 1.21.1
+/// `Instrument` record.
 fn slot_read_instrument_data(b: &[u8], p: &mut usize) -> Option<()> {
     slot_read_sound_holder(b, p)?;
-    slot_read_bytes(b, p, 8)?;
-    slot_read_nbt(b, p)
+    slot_read_varint(b, p)?;
+    slot_read_bytes(b, p, 4)
 }
 
 fn slot_read_jukebox_song_data(b: &[u8], p: &mut usize) -> Option<()> {
@@ -13799,6 +14079,56 @@ fn slot_read_firework_explosion(b: &[u8], p: &mut usize) -> Option<()> {
     slot_read_bool(b, p)?;
     slot_read_bool(b, p)?;
     Some(())
+}
+
+/// One `MobEffectInstance` (`brz.e` in the pinned 1.21.1 server jar): the
+/// `MobEffect` registry id, then the effect `Details` — VarInt amplifier, VarInt
+/// duration, the `ambient`/`show_particles`/`show_icon` flags, and the recursive
+/// `hidden_effect` behind its own presence flag.
+fn slot_read_mob_effect_instance(b: &[u8], p: &mut usize) -> Option<i64> {
+    let mut rest = b.get(*p..)?;
+    let id = i64::from(read_protocol_i32(&mut rest)?);
+    read_live_potion_effect_details(&mut rest, 0)?;
+    *p = b.len() - rest.len();
+    Some(id)
+}
+
+/// `FoodProperties.DIRECT_STREAM_CODEC` (`cpr.b` in the pinned 1.21.1 server
+/// jar): VarInt nutrition, float saturation, bool `can_always_eat`, float
+/// `eat_seconds`, `using_converts_to` as `ByteBufCodecs.optional(ItemStack)`
+/// (presence flag, then the full stack), then the effect list — each entry a
+/// whole `MobEffectInstance` followed by its float probability.
+///
+/// This is the one owner of that shape: `slot_read_component` walks it and
+/// [`decode_food_component`] decodes the same bytes for the eat path, so a
+/// boundary read and a gameplay read cannot disagree.
+fn slot_read_food_component(b: &[u8], p: &mut usize, depth: usize) -> Option<FoodComponent> {
+    let nutrition = slot_read_varint(b, p)?;
+    let saturation = comp_read_f32(b, p)?;
+    let can_always_eat = slot_read_bool(b, p)?;
+    let eat_seconds = comp_read_f32(b, p)?;
+    // Absent `using_converts_to` is the empty stack, the same spelling the item
+    // default and the eat path already use.
+    let converts_to = if slot_read_bool(b, p)? {
+        slot_read_stack(b, p, depth + 1)?
+    } else {
+        (0, 0, Vec::new())
+    };
+    let count = slot_read_count(b, p, 256)?;
+    let mut effects = Vec::with_capacity(count);
+    for _ in 0..count {
+        let id = slot_read_mob_effect_instance(b, p)?;
+        let probability = comp_read_f32(b, p)?;
+        effects.push((id, probability));
+    }
+    Some(FoodComponent {
+        nutrition,
+        saturation,
+        can_always_eat,
+        eat_seconds,
+        converts_to,
+        effects,
+    })
 }
 
 fn slot_read_component(b: &[u8], p: &mut usize, ty: i64, depth: usize) -> Option<()> {
@@ -13836,15 +14166,7 @@ fn slot_read_component(b: &[u8], p: &mut usize, ty: i64, depth: usize) -> Option
         14 | 15 | 17 | 21 => {} // Unit components have zero-byte payloads.
         19 | 27 | 36..=39 | 43 | 55 | 56 => slot_read_nbt(b, p)?,
         20 => {
-            slot_read_varint(b, p)?; // nutrition
-            slot_read_bytes(b, p, 4)?; // saturation
-            slot_read_bool(b, p)?; // can always eat
-            slot_read_bytes(b, p, 4)?; // eating seconds
-            slot_read_stack(b, p, depth + 1)?; // conversion item, possibly empty
-            for _ in 0..slot_read_count(b, p, 256)? {
-                slot_read_varint(b, p)?;
-                slot_read_bytes(b, p, 4)?; // probability
-            }
+            slot_read_food_component(b, p, depth)?;
         }
         22 => {
             for _ in 0..slot_read_count(b, p, 256)? {
@@ -21078,8 +21400,15 @@ mod p8b2_parity_component_wire_tests {
         ].concat();
         let food = [
             vi(5), 0.6f32.to_be_bytes().to_vec(), vec![1],
-            1.6f32.to_be_bytes().to_vec(), empty.clone(), vi(1), vi(2),
-            0.4f32.to_be_bytes().to_vec(),
+            1.6f32.to_be_bytes().to_vec(),
+            // `using_converts_to` is `optional(ItemStack)`: the absent case is the
+            // presence flag alone.
+            empty.clone(),
+            vi(1), // one effect
+            // `MobEffectInstance`: registry id, amplifier, duration, the three
+            // flags, then no nested `hidden_effect`.
+            vi(2), vi(0), vi(200), vec![1, 1, 1], vec![0],
+            0.4f32.to_be_bytes().to_vec(), // probability
         ].concat();
         let potion = [
             vec![1], vi(2), vec![1], vec![0x00, 0x33, 0x55, 0x77], vi(1),
@@ -21148,8 +21477,7 @@ mod p8b2_parity_component_wire_tests {
             (37, compound()), // entity_data
             (38, compound()), // bucket_entity_data
             (39, compound()), // block_entity_data
-            (40, [vi(0), vi(0), sound_event, 1.0f32.to_be_bytes().to_vec(),
-                  16.0f32.to_be_bytes().to_vec(), named_text()].concat()), // instrument
+            (40, [vi(0), vi(0), sound_event, vi(16), 1.0f32.to_be_bytes().to_vec()].concat()), // instrument
             (41, vi(3)), // ominous_bottle_amplifier
             (42, [vec![1], vi(0), song, vec![1]].concat()), // jukebox_playable
             (43, compound()), // recipes
@@ -23518,39 +23846,28 @@ struct FoodComponent {
 }
 
 fn decode_food_component(data: &[u8]) -> Option<FoodComponent> {
+    // The wire shape is owned by `slot_read_food_component`; this adds only the
+    // gameplay domain the eat path relies on. Vanilla's codecs carry no such
+    // bounds, so a payload that violates them is refused here instead of being
+    // eaten with nonsense values.
     let mut p = 0;
-    let nutrition = slot_read_varint(data, &mut p)?;
-    if nutrition < 0 {
+    let food = slot_read_food_component(data, &mut p, 1)?;
+    if p != data.len() {
         return None;
     }
-    let saturation = comp_read_f32(data, &mut p)?;
-    if !saturation.is_finite() || saturation < 0.0 {
+    if food.nutrition < 0
+        || !food.saturation.is_finite()
+        || food.saturation < 0.0
+        || !food.eat_seconds.is_finite()
+        || food.eat_seconds <= 0.0
+        || food
+            .effects
+            .iter()
+            .any(|&(_, probability)| !(0.0..=1.0).contains(&probability))
+    {
         return None;
     }
-    let can_always_eat = slot_read_bool(data, &mut p)?;
-    let eat_seconds = comp_read_f32(data, &mut p)?;
-    if !eat_seconds.is_finite() || eat_seconds <= 0.0 {
-        return None;
-    }
-    let converts_to = slot_read_stack(data, &mut p, 1)?;
-    let n = slot_read_count(data, &mut p, 256)?;
-    let mut effects = Vec::with_capacity(n);
-    for _ in 0..n {
-        let id = slot_read_varint(data, &mut p)?;
-        let probability = comp_read_f32(data, &mut p)?;
-        if !(0.0..=1.0).contains(&probability) {
-            return None;
-        }
-        effects.push((id, probability));
-    }
-    (p == data.len()).then_some(FoodComponent {
-        nutrition,
-        saturation,
-        can_always_eat,
-        eat_seconds,
-        converts_to,
-        effects,
-    })
+    Some(food)
 }
 
 /// `minecraft:tool`: `Tool.rules` + `defaultMiningSpeed` + `damagePerBlock`.
@@ -24088,7 +24405,9 @@ fn instrument_sound(data: &[u8]) -> Option<String> {
         }
         return Some(format!("minecraft:item.goat_horn.sound.{sound}"));
     }
-    // Inline `Instrument` data: sound-event holder, use duration, range, nbt.
+    // Inline `Instrument` data, whose tail `slot_read_instrument_data` walks:
+    // sound-event holder, `use_duration`, `range`. The sound is all this reader
+    // needs, so it stops after the sound event and leaves the tail alone.
     let kind = slot_read_varint(data, &mut p)?;
     if kind != 0 {
         return Some(format!("minecraft:item.goat_horn.sound.{}", (kind - 1).clamp(0, 7)));
@@ -24756,23 +25075,54 @@ fn debug_stick_cycle(state: u32, comps: &Comps) -> Option<u32> {
 }
 
 /// `minecraft:recipes` on a knowledge book: recipe ids to grant.
+///
+/// Vanilla registers the component `persistent(...)` with no network codec, so the
+/// wire form is the `NbtOps` encoding of `List<ResourceLocation>` — a **TAG_List**
+/// root. [`crate::nbt::read_network_nbt`] only accepts a compound root, so the
+/// vanilla shape used to read as "no recipes" and a knowledge book granted
+/// nothing. The compound spelling with a nested `recipes` list is the
+/// pre-1.20.5 item form and still reads.
 fn knowledge_book_recipes(st: &Stack) -> Vec<String> {
     let Some(raw) = comp_get(&st.2, COMP_RECIPES) else {
         return Vec::new();
     };
+    if let Some(ids) = recipes_wire_ids(raw) {
+        return ids;
+    }
     let mut rest = raw;
     let Ok(tag) = crate::nbt::read_network_nbt(&mut rest) else {
         return Vec::new();
     };
-    let entries = tag
-        .get("recipes")
+    tag.get("recipes")
         .and_then(|t| t.list())
-        .map(<[_]>::to_vec)
-        .unwrap_or_else(|| vec![tag]);
-    entries
-        .iter()
+        .into_iter()
+        .flatten()
         .filter_map(|t| t.string().and_then(|s| s.to_utf8().ok()))
         .collect()
+}
+
+/// The ids of a TAG_List-of-TAG_String `minecraft:recipes` payload: root `9`,
+/// element `8`, `i32` length, then 2-byte-length strings. `None` for any other
+/// root, which leaves the compound form to the NBT reader.
+fn recipes_wire_ids(raw: &[u8]) -> Option<Vec<String>> {
+    let (&root, rest) = raw.split_first()?;
+    if root != 9 {
+        return None;
+    }
+    let (&element, rest) = rest.split_first()?;
+    if element != 8 {
+        return None;
+    }
+    let count = usize::try_from(i32::from_be_bytes(rest.get(..4)?.try_into().ok()?)).ok()?;
+    let mut p = 4;
+    let mut ids = Vec::with_capacity(count.min(256));
+    for _ in 0..count {
+        let size = usize::from(u16::from_be_bytes(rest.get(p..p + 2)?.try_into().ok()?));
+        p += 2;
+        ids.push(std::str::from_utf8(rest.get(p..p + size)?).ok()?.to_string());
+        p += size;
+    }
+    (p == rest.len()).then_some(ids)
 }
 
 fn learned_recipes() -> &'static Mutex<HashMap<i32, std::collections::BTreeSet<String>>> {
@@ -26104,20 +26454,68 @@ mod v1211_comp_tests {
         name_to_item(name).unwrap_or_else(|| panic!("unknown item {name}"))
     }
 
+    /// One `MobEffectInstance.Details` payload: amplifier, duration, the three
+    /// flags, then the optional nested `hidden_effect`.
+    fn effect_details(amplifier: i64, duration: i64, hidden: Option<Vec<u8>>) -> Vec<u8> {
+        let mut d = vi(amplifier);
+        d.extend_from_slice(&vi(duration));
+        d.extend_from_slice(&[1, 1, 1]); // ambient, show_particles, show_icon
+        match hidden {
+            Some(inner) => {
+                d.push(1);
+                d.extend_from_slice(&inner);
+            }
+            None => d.push(0),
+        }
+        d
+    }
+
+    /// One `MobEffectInstance`: the effect id then its `Details`.
+    fn effect_instance(id: i64, hidden: Option<Vec<u8>>) -> Vec<u8> {
+        let mut d = vi(id);
+        d.extend_from_slice(&effect_details(0, 200, hidden));
+        d
+    }
+
     /// `minecraft:food` payload: nutrition, saturation, can_always_eat,
-    /// eat_seconds, empty converts_to stack, then `(effect, probability)` rows.
-    fn food_payload(nutrition: i64, saturation: f32, effects: &[(i64, f32)]) -> Vec<u8> {
+    /// eat_seconds, `using_converts_to` (presence flag, then the full stack),
+    /// then the effect list — each entry a `MobEffectInstance` and its
+    /// probability.
+    fn food_payload_with(
+        nutrition: i64,
+        saturation: f32,
+        converts_to: Option<&str>,
+        effects: &[(Vec<u8>, f32)],
+    ) -> Vec<u8> {
         let mut d = vi(nutrition);
         d.extend_from_slice(&saturation.to_be_bytes());
         d.push(1); // can_always_eat
         d.extend_from_slice(&1.6f32.to_be_bytes());
-        d.extend_from_slice(&vi(0)); // converts_to: empty stack
+        match converts_to {
+            Some(name) => {
+                d.push(1);
+                d.extend_from_slice(&vi(1)); // count
+                d.extend_from_slice(&vi(item(name))); // item holder
+                d.extend_from_slice(&vi(0)); // added components
+                d.extend_from_slice(&vi(0)); // removed components
+            }
+            None => d.push(0),
+        }
         d.extend_from_slice(&vi(effects.len() as i64));
-        for (id, prob) in effects {
-            d.extend_from_slice(&vi(*id));
-            d.extend_from_slice(&prob.to_be_bytes());
+        for (instance, probability) in effects {
+            d.extend_from_slice(instance);
+            d.extend_from_slice(&probability.to_be_bytes());
         }
         d
+    }
+
+    /// The same payload with no converting stack and bare effect ids.
+    fn food_payload(nutrition: i64, saturation: f32, effects: &[(i64, f32)]) -> Vec<u8> {
+        let entries: Vec<(Vec<u8>, f32)> = effects
+            .iter()
+            .map(|&(id, probability)| (effect_instance(id, None), probability))
+            .collect();
+        food_payload_with(nutrition, saturation, None, &entries)
     }
 
     /// `minecraft:tool` payload with one explicit-block rule.
@@ -26226,6 +26624,112 @@ mod v1211_comp_tests {
         // Fallback keeps the server's vanilla item table values.
         let plain = (carrot, 1, Vec::new());
         assert_eq!(stack_food(&plain).unwrap().nutrition, i64::from(food_value(carrot)));
+    }
+
+    /// One creative `set_creative_mode_slot` body: slot 0, one item, the given
+    /// added components, no removed ones.
+    fn slot_wire_with(components: &[(i64, Vec<u8>)]) -> Vec<u8> {
+        let mut packet = 0i16.to_be_bytes().to_vec();
+        packet.extend_from_slice(&vi(1)); // count
+        packet.extend_from_slice(&vi(1)); // item
+        packet.extend_from_slice(&vi(components.len() as i64)); // added components
+        packet.extend_from_slice(&vi(0)); // removed components
+        for (ty, data) in components {
+            packet.extend_from_slice(&vi(*ty));
+            packet.extend_from_slice(data);
+        }
+        packet
+    }
+
+    #[test]
+    fn v1211_comp_food_converting_stack_and_nested_effects_hold_the_boundary() {
+        // The honey bottle shape, and the one the old walker mis-seeked:
+        // `using_converts_to = glass_bottle` (presence flag, then the full
+        // stack), then two effects, the first with a recursive
+        // `hidden_effect`. The trailing `custom_name` is the witness — a walker
+        // that reads the presence flag as a stack count, or an effect as
+        // `id + f32`, lands inside the food payload and either truncates or
+        // files the name under the wrong component.
+        let hidden = effect_details(2, 40, None);
+        let food = food_payload_with(
+            6,
+            0.1,
+            Some("glass_bottle"),
+            &[
+                (effect_instance(1, Some(hidden)), 1.0),
+                (effect_instance(10, None), 0.25),
+            ],
+        );
+        let name = nbt_str("minecraft:bowl");
+        let packet = slot_wire_with(&[
+            (COMP_FOOD, food.clone()),
+            (COMP_CUSTOM_NAME, name.clone()),
+        ]);
+        let (_, stack) = slot_read_wire(&packet).expect("the stack must walk cleanly");
+        assert_eq!(
+            stack.2,
+            vec![(COMP_FOOD, food.clone()), (COMP_CUSTOM_NAME, name)]
+        );
+
+        // The same bytes decode for the eat path: honey bottle nutrition, the
+        // glass bottle it converts to, and both effects, hidden one included.
+        let decoded = decode_food_component(&food).expect("the payload must decode");
+        assert_eq!(decoded.nutrition, 6);
+        assert_eq!(decoded.converts_to, (item("glass_bottle"), 1, Vec::new()));
+        assert_eq!(decoded.effects, vec![(1, 1.0), (10, 0.25)]);
+        // Pre-fix the walker and this decoder both mis-read the effect list, so
+        // the same stack was refused at the creative-slot gate and the eaten
+        // bottle left no glass bottle behind.
+        assert!(apply_item_component_behavior(COMP_FOOD, &food).is_some());
+    }
+
+    #[test]
+    fn v1211_comp_food_without_converting_stack_holds_the_boundary() {
+        // `using_converts_to = None`: the presence flag is the only byte the
+        // conversion slot contributes. An effect list still follows it, which the
+        // old `id + f32` effect reader could not skip.
+        let food = food_payload(4, 0.3, &[(3, 0.5)]);
+        let name = nbt_str("stew");
+        let packet = slot_wire_with(&[
+            (COMP_FOOD, food.clone()),
+            (COMP_CUSTOM_NAME, name.clone()),
+        ]);
+        let (_, stack) = slot_read_wire(&packet).expect("the stack must walk cleanly");
+        assert_eq!(
+            stack.2,
+            vec![(COMP_FOOD, food.clone()), (COMP_CUSTOM_NAME, name)]
+        );
+        let decoded = decode_food_component(&food).expect("the payload must decode");
+        assert_eq!(decoded.converts_to, (0, 0, Vec::new()));
+        assert_eq!(decoded.effects, vec![(3, 0.5)]);
+    }
+
+    #[test]
+    fn v1211_comp_recipes_list_root_holds_the_boundary() {
+        // `recipes` is registered without a network codec, so vanilla writes the
+        // `NbtOps` form of `List<ResourceLocation>` — a TAG_List root (id 9), not
+        // the TAG_Compound every other NBT-backed component uses.
+        let mut recipes = vec![9u8, 8u8]; // TAG_List of TAG_String
+        recipes.extend_from_slice(&2i32.to_be_bytes());
+        for id in ["minecraft:stick", "minecraft:torch"] {
+            recipes.extend_from_slice(&(id.len() as u16).to_be_bytes());
+            recipes.extend_from_slice(id.as_bytes());
+        }
+        let name = nbt_str("recipes");
+        let packet = slot_wire_with(&[
+            (COMP_RECIPES, recipes.clone()),
+            (COMP_CUSTOM_NAME, name.clone()),
+        ]);
+        let (_, stack) = slot_read_wire(&packet).expect("the stack must walk cleanly");
+        assert_eq!(
+            stack.2,
+            vec![(COMP_RECIPES, recipes.clone()), (COMP_CUSTOM_NAME, name)]
+        );
+        let book = (item("knowledge_book"), 1, vec![(COMP_RECIPES, recipes)]);
+        assert_eq!(
+            knowledge_book_recipes(&book),
+            vec!["minecraft:stick".to_string(), "minecraft:torch".to_string()]
+        );
     }
 
     #[test]
@@ -32377,5 +32881,247 @@ mod vp5b_component_wire_tests {
             added,
             "the decoded patch keeps the added components apart from the marker"
         );
+    }
+}
+
+#[cfg(test)]
+mod psa_c2_jigsaw_structure_block_tests {
+    use super::*;
+
+    /// Where these tests put their block: far from any cell a world edit or
+    /// another test touches.
+    const CELL: (i32, i32, i32) = (7_440, 70, 7_440);
+
+    /// Saves and restores the live block-entity store around one test.
+    struct LiveEntities(LiveBlockEntityStore);
+    impl LiveEntities {
+        fn take() -> Self {
+            Self(std::mem::take(
+                &mut *live_block_entities().lock().unwrap_or_else(|e| e.into_inner()),
+            ))
+        }
+    }
+    impl Drop for LiveEntities {
+        fn drop(&mut self) {
+            *live_block_entities().lock().unwrap_or_else(|e| e.into_inner()) =
+                std::mem::take(&mut self.0);
+        }
+    }
+
+    /// Puts `state` at `(dim, x, y, z)` and restores the previous cell on drop.
+    struct Cell {
+        dim: DimId,
+        pos: (i32, i32, i32),
+        previous: Option<u32>,
+    }
+    impl Cell {
+        fn set(dim: DimId, (x, y, z): (i32, i32, i32), state: u32) -> Self {
+            let key = (dim, x >> 4, z >> 4);
+            let cell = local_idx(x, y, z);
+            let previous = {
+                let mut world = world().write(&key);
+                let chunk = world.entry(key).or_default();
+                let previous = chunk.get(&cell).copied();
+                chunk.insert(cell, state);
+                previous
+            };
+            Self {
+                dim,
+                pos: (x, y, z),
+                previous,
+            }
+        }
+    }
+    impl Drop for Cell {
+        fn drop(&mut self) {
+            let (x, y, z) = self.pos;
+            let key = (self.dim, x >> 4, z >> 4);
+            let cell = local_idx(x, y, z);
+            let mut world = world().write_all();
+            let Some(chunk) = world.get_mut(&key) else {
+                return;
+            };
+            match self.previous {
+                Some(state) => chunk.insert(cell, state),
+                None => chunk.remove(&cell),
+            };
+        }
+    }
+
+    #[test]
+    fn jigsaw_and_structure_block_resolve_from_the_block_entity_type_column() {
+        // Touches process-global server state; serialized on the world guard.
+        let _guard = world_guard();
+        if !crate::block_behaviour_facts_test_ready() {
+            return;
+        }
+        assert_eq!(
+            live_block_entity_id("minecraft:jigsaw"),
+            Some("minecraft:jigsaw")
+        );
+        assert_eq!(
+            live_block_entity_id("minecraft:structure_block"),
+            Some("minecraft:structure_block")
+        );
+        // The artifact is keyed by bare registry name, and the accessor answers
+        // for either spelling.
+        assert_eq!(live_block_entity_id("jigsaw"), Some("minecraft:jigsaw"));
+        // A block with no block entity, and a family another owner holds.
+        assert_eq!(live_block_entity_id("minecraft:stone"), None);
+        assert_eq!(live_block_entity_id("minecraft:chest"), None);
+        // The families the previous block-name table spelled out now answer the
+        // same `BlockEntityType` id out of the registry column.
+        for (block, id) in [
+            ("minecraft:soul_campfire", "minecraft:campfire"),
+            ("minecraft:white_wall_banner", "minecraft:banner"),
+            ("minecraft:player_wall_head", "minecraft:skull"),
+            (
+                "minecraft:suspicious_gravel",
+                "minecraft:brushable_block",
+            ),
+            ("minecraft:decorated_pot", "minecraft:decorated_pot"),
+        ] {
+            assert_eq!(live_block_entity_id(block), Some(id), "{block}");
+        }
+    }
+
+    #[test]
+    fn jigsaw_edit_payload_survives_the_live_record() {
+        // Touches process-global server state; serialized on the world guard.
+        let _guard = world_guard();
+        if !crate::block_behaviour_facts_test_ready() {
+            return;
+        }
+        let _entities = LiveEntities::take();
+        let Some(reg) = breg() else { return };
+        let Some(state) = name_to_state("minecraft:jigsaw") else {
+            return;
+        };
+        let _cell = Cell::set(DimId::Overworld, CELL, state);
+        let key = (DimId::Overworld, CELL.0, CELL.1, CELL.2);
+        // The payload `JigsawBlockEntity.saveAdditional` writes, plus the
+        // `id`/`x`/`y`/`z` the chunk writer adds.
+        let payload = crate::nbt::registry_json_to_nbt(
+            br#"{"id":"minecraft:jigsaw","x":7440,"y":70,"z":7440,
+                 "name":"minecraft:empty","target":"minecraft:empty",
+                 "pool":"minecraft:empty","final_state":"minecraft:air",
+                 "joint":"ROLLABLE","placement_priority":3,"selection_priority":7}"#,
+        )
+        .expect("the vanilla payload parses");
+        assert!(restore_live_block_entity(key, &payload), "the record loads");
+        let (snapshot_state, snapshot) =
+            live_block_entity_snapshot(key).expect("the record snapshots");
+        assert_eq!(reg.name_of(snapshot_state), "minecraft:jigsaw");
+        assert_eq!(snapshot, payload, "the operator payload round-trips");
+    }
+
+    #[test]
+    fn structure_block_edit_payload_survives_the_live_record() {
+        // Touches process-global server state; serialized on the world guard.
+        let _guard = world_guard();
+        if !crate::block_behaviour_facts_test_ready() {
+            return;
+        }
+        let _entities = LiveEntities::take();
+        let Some(reg) = breg() else { return };
+        let Some(state) = name_to_state("minecraft:structure_block") else {
+            return;
+        };
+        let _cell = Cell::set(DimId::Overworld, CELL, state);
+        let key = (DimId::Overworld, CELL.0, CELL.1, CELL.2);
+        let block = StructureBlock {
+            name: "megu:lane_c2".to_string(),
+            author: "Operator".to_string(),
+            metadata: "meta".to_string(),
+            offset: (3, -4, 5),
+            size: (7, 8, 9),
+            rotation: "CLOCKWISE_90".to_string(),
+            mirror: "LEFT_RIGHT".to_string(),
+            mode: "SAVE".to_string(),
+            ignore_entities: true,
+            powered: true,
+            show_air: true,
+            show_bounding_box: false,
+            integrity: 0.75,
+            seed: 42,
+        };
+        let Tag::Compound(mut fields) = LiveBlockEntity::StructureBlock(block.clone()).to_nbt()
+        else {
+            unreachable!("a block entity payload is a compound");
+        };
+        for (field, value) in [("x", CELL.0), ("y", CELL.1), ("z", CELL.2)] {
+            block_entity_put(&mut fields, field, Tag::Int(value));
+        }
+        block_entity_put(
+            &mut fields,
+            "id",
+            block_entity_string("minecraft:structure_block"),
+        );
+        let payload = Tag::Compound(fields);
+        assert!(restore_live_block_entity(key, &payload), "the record loads");
+        let (snapshot_state, snapshot) =
+            live_block_entity_snapshot(key).expect("the record snapshots");
+        assert_eq!(reg.name_of(snapshot_state), "minecraft:structure_block");
+        assert_eq!(snapshot, payload, "the operator payload round-trips");
+        assert_eq!(StructureBlock::from_nbt(&snapshot), block);
+    }
+
+    #[test]
+    fn structure_block_payload_defaults_and_clamps_like_vanilla() {
+        // A payload that predates a key uses `StructureBlockEntity`'s own
+        // default; a box or offset outside `MAX_SIZE`/`MAX_OFFSET` is clamped on
+        // load instead of refused.
+        let minimal = crate::nbt::registry_json_to_nbt(
+            br#"{"id":"minecraft:structure_block","name":"megu:test",
+                 "sizeX":99,"sizeY":-4,"posX":-99,"posZ":50}"#,
+        )
+        .expect("the payload parses");
+        let loaded = StructureBlock::from_nbt(&minimal);
+        assert_eq!(loaded.name, "megu:test");
+        assert_eq!(loaded.size, (48, 0, 0));
+        assert_eq!(loaded.offset, (-48, 0, 48));
+        assert_eq!(loaded.rotation, "NONE");
+        assert_eq!(loaded.mirror, "NONE");
+        assert_eq!(loaded.mode, "DATA");
+        assert_eq!(loaded.integrity, 1.0);
+        assert!(!loaded.ignore_entities && !loaded.powered && !loaded.show_air);
+        assert!(!loaded.show_bounding_box);
+        assert_eq!(loaded.seed, 0);
+    }
+
+    #[test]
+    fn jigsaw_payload_defaults_like_vanilla() {
+        // A payload that omits a key answers `JigsawBlockEntity`'s own field
+        // defaults: `minecraft:empty` name/target/pool, `minecraft:air`
+        // final state and the constructor's `JointType.ROLLABLE`.
+        let minimal = crate::nbt::registry_json_to_nbt(br#"{"id":"minecraft:jigsaw"}"#)
+            .expect("the payload parses");
+        let loaded = JigsawBlock::from_nbt(&minimal);
+        assert_eq!(loaded.name, "minecraft:empty");
+        assert_eq!(loaded.target, "minecraft:empty");
+        assert_eq!(loaded.pool, "minecraft:empty");
+        assert_eq!(loaded.final_state, "minecraft:air");
+        assert_eq!(loaded.joint, "ROLLABLE");
+        assert_eq!(loaded.placement_priority, 0);
+        // `loadAdditional` keeps whatever spelling the file carries, so a name
+        // outside the vanilla vocabulary is not silently rewritten.
+        let unknown = crate::nbt::registry_json_to_nbt(br#"{"joint":"sideways"}"#)
+            .expect("the payload parses");
+        assert_eq!(JigsawBlock::from_nbt(&unknown).joint, "sideways");
+    }
+
+    #[test]
+    fn structure_block_fresh_record_writes_the_vanilla_constructor_state() {
+        // A block discovered with no payload yet serializes the values
+        // `StructureBlockEntity`'s constructor gives it, so a Megu-written chunk is
+        // the shape vanilla would have written.
+        let fresh = LiveBlockEntity::StructureBlock(StructureBlock::default()).to_nbt();
+        assert_eq!(block_entity_int(&fresh, "posY"), 1);
+        assert_eq!(block_entity_int(&fresh, "sizeX"), 0);
+        assert!(block_entity_bool(&fresh, "ignoreEntities"));
+        assert!(block_entity_bool(&fresh, "showboundingbox"));
+        assert!(!block_entity_bool(&fresh, "showair"));
+        assert_eq!(block_entity_float(&fresh, "integrity"), Some(1.0));
+        assert_eq!(block_entity_str_field(&fresh, "mode"), Some("DATA".to_string()));
     }
 }
