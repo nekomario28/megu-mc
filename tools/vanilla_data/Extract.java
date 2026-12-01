@@ -7,12 +7,16 @@
 // intermediary + Yarn mapping files, which the caller supplies (see gen_vanilla_data.sh). The
 // jar is never modified and nothing from Mojang is downloaded by this tool.
 //
-//   java Extract.java [--candidates] [--queries FILE] [--items-only] <out-dir> <intermediary.tiny> <yarn.tiny> <classpath-entry>...
+//   java Extract.java [--candidates] [--queries FILE] [--items-only] [--potions-only]
+//        <out-dir> <intermediary.tiny> <yarn.tiny> <classpath-entry>...
 //   `--candidates` prints extra candidate predicates for diagnosis.
 //   `--queries FILE` answers the queries in FILE (same line format as vanilla_vectors.tsv, without
 //   the answer) instead of the generated ones, to check some other table of points against the game.
 //   `--items-only` writes item_facts.tsv + instrument_registry.tsv and skips the world data, so the
 //   per-item facts can be re-checked without rerunning the data generator.
+//   `--potions-only` writes potion_registry.tsv, potion_effects.tsv, mob_effect_facts.tsv and
+//   game_version.tsv and skips the world data, so the potion/effect registries can be re-checked
+//   without the block-state sweep.
 import java.io.*;
 import java.lang.reflect.*;
 import java.net.*;
@@ -146,10 +150,12 @@ public class Extract {
         int ai = 0;
         boolean candidates = false;
         boolean itemsOnly = false;
+        boolean potionsOnly = false;
         Path queriesFile = null;
         while (a[ai].startsWith("--")) {
             if (a[ai].equals("--candidates")) { candidates = true; ai++; }
             else if (a[ai].equals("--items-only")) { itemsOnly = true; ai++; }
+            else if (a[ai].equals("--potions-only")) { potionsOnly = true; ai++; }
             else if (a[ai].equals("--queries")) { queriesFile = Paths.get(a[ai + 1]); ai += 2; }
             else throw new IllegalArgumentException(a[ai]);
         }
@@ -171,6 +177,9 @@ public class Extract {
 
         extractItemFacts(out);
         if (itemsOnly) return;
+
+        extractPotionFacts(out);
+        if (potionsOnly) return;
 
         Class<?> blockC = cls("net/minecraft/block/Block");
         Class<?> stateC = cls("net/minecraft/block/AbstractBlock$AbstractBlockState");
@@ -512,6 +521,121 @@ public class Extract {
                 throw new IllegalStateException("duplicate instrument id " + id);
         }
         writeContiguous("instrument", out.resolve("instrument_registry.tsv"), instruments);
+    }
+
+    /// Per-potion and per-mob-effect facts the vanilla registries answer once they are
+    /// bootstrapped, plus the game's own version strings.
+    ///
+    /// `mob_effect_facts.tsv`   id, registry name, `StatusEffect.getColor()`, `StatusEffect.isInstant()`
+    ///                          and `StatusEffect.getCategory()` named against the registry's own
+    ///                          three category singletons
+    /// `potion_registry.tsv`    id, registry name, `Potion.baseName` (empty when null), `Potion.getEffects().size()`
+    /// `potion_effects.tsv`     one row per `StatusEffectInstance`: potion id, effect registry id,
+    ///                          duration, amplifier, ambient, visible, show-icon
+    /// `game_version.tsv`       `SharedConstants`' version id/name and `getProtocolVersion()`
+    ///
+    /// The raw ids are what Protocol 767 writes: `minecraft:potion_contents` carries the potion
+    /// registry id as a VarInt and each `MobEffectInstance` carries the effect registry id. Rows are
+    /// checked for a contiguous 0..n-1 id range before they are written, so a shifted registry fails
+    /// the export instead of producing a plausible table.
+    static void extractPotionFacts(Path out) throws Exception {
+        Class<?> regC = cls("net/minecraft/registry/Registry");
+        Class<?> registriesC = cls("net/minecraft/registry/Registries");
+        Class<?> indexedC = cls("net/minecraft/util/collection/IndexedIterable");
+        Method mName = method(regC, "getId", Object.class);
+        Method mRawId = method(indexedC, "getRawId", Object.class);
+
+        // The version strings are the game's, not this file's: `createGameVersion()` above already
+        // filled them in, and a jar of another build fails the checks in build_vanilla_data.py.
+        Class<?> sharedC = cls("net/minecraft/SharedConstants");
+        Object gameVersion = method(sharedC, "getGameVersion").invoke(null);
+        Class<?> versionC = cls("net/minecraft/GameVersion");
+        int protocolVersion = (Integer) method(sharedC, "getProtocolVersion").invoke(null);
+        if (protocolVersion <= 0) throw new IllegalStateException("protocol version " + protocolVersion);
+        try (PrintWriter w = new PrintWriter(Files.newBufferedWriter(out.resolve("game_version.tsv")))) {
+            w.println("minecraft_version\t" + method(versionC, "getId").invoke(gameVersion));
+            w.println("game_version_name\t" + method(versionC, "getName").invoke(gameVersion));
+            w.println("protocol_version\t" + protocolVersion);
+        }
+
+        // `StatusEffectCategory` is an enum with three constants and no name string of its own, so the
+        // category is read by identity against those constants. The three spellings below are the
+        // artifact's vocabulary; a fourth category fails the export rather than being mislabelled.
+        Class<?> effectC = cls("net/minecraft/entity/effect/StatusEffect");
+        Class<?> categoryC = cls("net/minecraft/entity/effect/StatusEffectCategory");
+        Object[] categories = {
+            field(categoryC, "BENEFICIAL").get(null),
+            field(categoryC, "HARMFUL").get(null),
+            field(categoryC, "NEUTRAL").get(null),
+        };
+        String[] categoryNames = {"beneficial", "harmful", "neutral"};
+        Method mColor = method(effectC, "getColor");
+        Method mInstant = method(effectC, "isInstant");
+        Method mCategory = method(effectC, "getCategory");
+
+        Object effectReg = field(registriesC, "STATUS_EFFECT").get(null);
+        TreeMap<Integer, String> effects = new TreeMap<>();
+        for (Object effect : (Iterable<?>) effectReg) {
+            int id = (Integer) mRawId.invoke(effectReg, effect);
+            String name = String.valueOf(mName.invoke(effectReg, effect));
+            int color = (Integer) mColor.invoke(effect);
+            boolean instant = (Boolean) mInstant.invoke(effect);
+            Object category = mCategory.invoke(effect);
+            String categoryName = null;
+            for (int i = 0; i < categories.length; i++) if (categories[i] == category) categoryName = categoryNames[i];
+            if (categoryName == null)
+                throw new IllegalStateException("effect " + name + " has an unknown category " + category);
+            if (color < 0 || color > 0xFFFFFF)
+                throw new IllegalStateException("effect " + name + " colour " + color);
+            String row = id + "\t" + name + "\t" + color + "\t" + (instant ? 1 : 0) + "\t" + categoryName;
+            if (effects.put(id, row) != null) throw new IllegalStateException("duplicate effect id " + id);
+        }
+        writeContiguous("mob effect", out.resolve("mob_effect_facts.tsv"), effects);
+
+        Class<?> potionC = cls("net/minecraft/potion/Potion");
+        Class<?> instanceC = cls("net/minecraft/entity/effect/StatusEffectInstance");
+        Class<?> entryC = cls("net/minecraft/registry/entry/RegistryEntry");
+        Method mEffects = method(potionC, "getEffects");
+        Field fBaseName = field(potionC, "baseName");
+        Method mEffectType = method(instanceC, "getEffectType");
+        Method mDuration = method(instanceC, "getDuration");
+        Method mAmplifier = method(instanceC, "getAmplifier");
+        Method mAmbient = method(instanceC, "isAmbient");
+        Method mVisible = method(instanceC, "shouldShowParticles");
+        Method mIcon = method(instanceC, "shouldShowIcon");
+        Method mEntryValue = method(entryC, "value");
+
+        Object potionReg = field(registriesC, "POTION").get(null);
+        TreeMap<Integer, String> potions = new TreeMap<>();
+        StringBuilder effectRows = new StringBuilder();
+        for (Object potion : (Iterable<?>) potionReg) {
+            int id = (Integer) mRawId.invoke(potionReg, potion);
+            String name = String.valueOf(mName.invoke(potionReg, potion));
+            Object baseName = fBaseName.get(potion);
+            List<?> instances = (List<?>) mEffects.invoke(potion);
+            // The base potions are built through `Potion(MobEffectInstance...)`, which leaves
+            // `baseName` null; only the duration/amplifier variants pass the base potion's name. The
+            // artifact records no base name where the game holds none instead of inventing one.
+            String row = id + "\t" + name + "\t" + (baseName == null ? "" : baseName) + "\t" + instances.size();
+            if (potions.put(id, row) != null) throw new IllegalStateException("duplicate potion id " + id);
+            for (Object instance : instances) {
+                int effectId = (Integer) mRawId.invoke(effectReg, mEntryValue.invoke(mEffectType.invoke(instance)));
+                if (!effects.containsKey(effectId))
+                    throw new IllegalStateException("potion " + name + " names effect id " + effectId);
+                int duration = (Integer) mDuration.invoke(instance);
+                int amplifier = (Integer) mAmplifier.invoke(instance);
+                if (duration < 0 || amplifier < 0)
+                    throw new IllegalStateException("potion " + name + " carries a negative effect field");
+                effectRows.append(id).append('\t').append(effectId).append('\t').append(duration)
+                    .append('\t').append(amplifier)
+                    .append('\t').append((Boolean) mAmbient.invoke(instance) ? 1 : 0)
+                    .append('\t').append((Boolean) mVisible.invoke(instance) ? 1 : 0)
+                    .append('\t').append((Boolean) mIcon.invoke(instance) ? 1 : 0)
+                    .append('\n');
+            }
+        }
+        writeContiguous("potion", out.resolve("potion_registry.tsv"), potions);
+        Files.writeString(out.resolve("potion_effects.tsv"), effectRows.toString());
     }
 
     static void writeContiguous(String what, Path file, TreeMap<Integer, String> rows) throws IOException {

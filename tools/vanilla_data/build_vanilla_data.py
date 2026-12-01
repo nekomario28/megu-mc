@@ -2,19 +2,28 @@
 """Turn what Extract.java read out of the vanilla 1.21.1 server into megu's data files,
 after checking it against the data generator's own reports.
 
-  build_vanilla_data.py <extract-dir> <datagen-reports-dir> <repo-root> <jar-sha1>
+  build_vanilla_data.py [--potions-only] <extract-dir> <datagen-reports-dir> <repo-root> <jar-sha1>
 
 Reads   <extract-dir>/{state_facts.tsv,state_shapes.tsv,biome_tree.json,biome_probe.tsv,biome_probe_ties.tsv,
-        random_next_int.tsv,vanilla_vectors.tsv,item_facts.tsv,instrument_registry.tsv}   (Extract.java)
+        random_next_int.tsv,vanilla_vectors.tsv,item_facts.tsv,instrument_registry.tsv,
+        mob_effect_facts.tsv,potion_registry.tsv,potion_effects.tsv,game_version.tsv}   (Extract.java)
         <datagen-reports-dir>/{blocks.json,registries.json,biome_parameters/minecraft/*.json}  (vanilla --reports)
 Writes  assets/block_states_1211.json        per-state light / flag / face / collision facts, our schema
         assets/item_facts_1211.json          per-item max count / max damage / enchantability and the
                                              instrument registry order, cross-checked against the report
+        assets/potion_facts_1211.json        potion / mob-effect registry ids, potion effects and each
+                                             effect's colour, category and instant flag, cross-checked
+                                             against the same report
         tests/data/biome_probe_1211.tsv      points looked up through the game's tree
         tests/data/vanilla_vectors_1211.tsv  questions put to the game (xoroshiro draws, climate noise,
                                              biome lookups, aquifer helpers) and its answers
         tests/data/biome_probe_ties_1211.tsv tie-heavy points (range edges) for the scan order
         tests/data/random_next_int_1211.tsv  nextInt(bound) streams of the game's random classes
+
+`--potions-only` writes assets/potion_facts_1211.json alone, from the four potion TSVs and the
+report's registries.json, so the potion registries can be regenerated and re-checked without
+re-running the block-state sweep and the world vectors. It is a re-check mode, not the normal
+path: `gen_vanilla_data.sh` runs without it and produces every file above.
 
 The biome search tree itself is written by `tools/biome_tree_from_jar.py` (the schema
 `src/worldgen.rs` reads, with its own provenance block), so it is not duplicated here; this
@@ -26,7 +35,174 @@ import json, struct, sys
 from collections import Counter
 from pathlib import Path
 
-ex, reports, root, jar_sha1 = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4]
+# `--potions-only` is a re-check mode: it writes assets/potion_facts_1211.json from the potion TSVs
+# alone, so a lane can regenerate that one artifact without the block-state sweep.
+_args = [argument for argument in sys.argv[1:] if argument != "--potions-only"]
+POTIONS_ONLY = len(_args) != len(sys.argv) - 1
+ex, reports, root, jar_sha1 = Path(_args[0]), Path(_args[1]), Path(_args[2]), _args[3]
+
+# ---- shared report helpers ------------------------------------------------------------------
+# Every section cross-checks the game's own answer against the data generator's report, so the
+# report reader lives here instead of inside one section.
+registries = json.loads((reports / "registries.json").read_text())
+
+def report_entries(registry):
+    record = registries.get(registry)
+    assert isinstance(record, dict) and isinstance(record.get("entries"), dict), \
+        f"registries.json has no {registry} entries"
+    return record["entries"]
+
+def read_registry_tsv(name, columns):
+    rows = []
+    for line in (ex / name).read_text().splitlines():
+        fields = line.split("\t")
+        assert len(fields) == columns, f"{name}: invalid row {line!r}"
+        assert all(f.isdigit() for f in fields[0:1]), f"{name}: invalid id {line!r}"
+        rows.append(fields)
+    return rows
+
+def dump_compact(obj):
+    # arrays of numbers on one line each; everything else on its own lines
+    out = ["{"]
+    items = list(obj.items())
+    for i, (k, v) in enumerate(items):
+        comma = "," if i + 1 < len(items) else ""
+        if isinstance(v, list) and v and isinstance(v[0], (int, list, dict)):
+            body = "[\n" + ",\n".join(json.dumps(x, separators=(",", ":")) for x in v) + "\n]" if isinstance(v[0], (list, dict)) \
+                else json.dumps(v, separators=(",", ":"))
+            out.append(f"{json.dumps(k)}:{body}{comma}")
+        else:
+            out.append(f"{json.dumps(k)}:{json.dumps(v)}{comma}")
+    out.append("}")
+    return "\n".join(out) + "\n"
+
+# ---- potion and mob-effect facts ------------------------------------------------------------
+# `minecraft:potion_contents` carries the potion registry id as a VarInt and every
+# `MobEffectInstance` entry carries the effect registry id, so both tables are ordered by the game's
+# own raw ids. Extract.java answers StatusEffect.getColor/isInstant/getCategory,
+# Potion.baseName/getEffects and the StatusEffectInstance fields; the data generator's
+# registries.json is the independent claim about the same two registries, so both counts and every
+# id are checked against it. SharedConstants supplies the version strings, so neither the version
+# nor the protocol number is transcribed here.
+POTION_FACTS_SCHEMA = "megu.potion_facts.v1"
+POTION_FACTS_ASSET = "assets/potion_facts_1211.json"
+POTION_CATEGORIES = ("beneficial", "harmful", "neutral")
+
+def build_potion_facts():
+    version = dict(line.split("\t") for line in (ex / "game_version.tsv").read_text().splitlines())
+    assert version["minecraft_version"] == version["game_version_name"], \
+        f"the game reports two different version ids: {version}"
+    protocol_version = int(version["protocol_version"])
+    assert protocol_version > 0, f"protocol version {protocol_version}"
+
+    effect_report = report_entries("minecraft:mob_effect")
+    mob_effects = []
+    for fields in read_registry_tsv("mob_effect_facts.tsv", 5):
+        raw_id, name, color, instant, category = fields
+        raw_id, color = int(raw_id), int(color)
+        assert raw_id == len(mob_effects), f"mob effect {name}: raw id {raw_id} is out of order"
+        assert name in effect_report, f"mob effect {name} is not in the data generator's registry"
+        assert effect_report[name]["protocol_id"] == raw_id, \
+            f"mob effect {name}: game says {raw_id}, report says {effect_report[name]['protocol_id']}"
+        assert 0 <= color <= 0xFFFFFF, f"mob effect {name}: colour {color}"
+        assert instant in ("0", "1"), f"mob effect {name}: instant flag {instant}"
+        assert category in POTION_CATEGORIES, f"mob effect {name}: category {category}"
+        mob_effects.append({
+            "registry_id": raw_id,
+            "id": name,
+            "color": color,
+            "is_instantenous": instant == "1",
+            "category": category,
+        })
+    assert len(mob_effects) == len(effect_report), \
+        f"game has {len(mob_effects)} mob effects, the data generator reports {len(effect_report)}"
+    effect_names = {effect["registry_id"]: effect["id"] for effect in mob_effects}
+    assert len(effect_names) == len(mob_effects), "duplicate mob effect registry id"
+
+    effects_by_potion = {}
+    for fields in read_registry_tsv("potion_effects.tsv", 7):
+        potion_id, effect_id, duration, amplifier, ambient, visible, show_icon = map(int, fields)
+        assert effect_id in effect_names, \
+            f"potion {potion_id}: effect id {effect_id} is not a mob effect the game reports"
+        assert duration >= 0 and amplifier >= 0, f"potion {potion_id}: negative effect field"
+        assert all(flag in (0, 1) for flag in (ambient, visible, show_icon)), \
+            f"potion {potion_id}: a boolean effect field is {ambient}/{visible}/{show_icon}"
+        effects_by_potion.setdefault(potion_id, []).append({
+            "effect_id": effect_names[effect_id],
+            "effect_registry_id": effect_id,
+            "duration_ticks": duration,
+            "amplifier": amplifier,
+            "ambient": ambient == 1,
+            "visible": visible == 1,
+            "show_icon": show_icon == 1,
+        })
+
+    potion_report = report_entries("minecraft:potion")
+    potions = []
+    for fields in read_registry_tsv("potion_registry.tsv", 4):
+        raw_id, name, base_name, count = fields
+        raw_id, count = int(raw_id), int(count)
+        assert raw_id == len(potions), f"potion {name}: raw id {raw_id} is out of order"
+        assert name in potion_report, f"potion {name} is not in the data generator's registry"
+        assert potion_report[name]["protocol_id"] == raw_id, \
+            f"potion {name}: game says {raw_id}, report says {potion_report[name]['protocol_id']}"
+        if base_name:
+            # The base name a long_/strong_ variant shares with its base potion is a potion registry
+            # name, never a free string: a renamed or invented one fails here.
+            assert "minecraft:" + base_name in potion_report, \
+                f"potion {name}: base name {base_name!r} is not a potion registry name"
+        effects = effects_by_potion.pop(raw_id, [])
+        assert count == len(effects), \
+            f"potion {name}: {len(effects)} effect rows for a declared count of {count}"
+        potion = {"registry_id": raw_id, "id": name}
+        # `Potion.baseName` is null for the base potions and set for the variants that share a name
+        # with them, so the artifact carries the key only where the game holds a value.
+        if base_name:
+            potion["base_name"] = base_name
+        potion["effects"] = effects
+        potions.append(potion)
+    assert not effects_by_potion, f"effect rows for unknown potions: {sorted(effects_by_potion)}"
+    assert len(potions) == len(potion_report), \
+        f"game has {len(potions)} potions, the data generator reports {len(potion_report)}"
+
+    facts = {
+        "schema": POTION_FACTS_SCHEMA,
+        "format": 1,
+        "minecraft_version": version["minecraft_version"],
+        "protocol_version": protocol_version,
+        "provenance": {
+            "extractor": "tools/vanilla_data/Extract.java",
+            "generated_by": "tools/vanilla_data/gen_vanilla_data.sh",
+            "jar_sha1": jar_sha1,
+            "minecraft": version["minecraft_version"],
+        },
+        "derivation": {
+            "registries": "BuiltInRegistries.POTION and BuiltInRegistries.MOB_EFFECT in registry "
+                          "raw-id order; every id and both counts are checked against the data "
+                          "generator's registries.json before the artifact is written",
+            "mob_effects": "StatusEffect.getColor(), StatusEffect.isInstant() and "
+                           "StatusEffect.getCategory(), the last named by identity against "
+                           "StatusEffectCategory.BENEFICIAL/HARMFUL/NEUTRAL",
+            "potions": "Potion.getEffects() in list order, each StatusEffectInstance answering "
+                       "getEffectType/getDuration/getAmplifier/isAmbient/shouldShowParticles/"
+                       "shouldShowIcon; Potion.baseName is the shared-name field of the potion",
+            "version": "SharedConstants.getGameVersion() and getProtocolVersion() of the same jar",
+        },
+        "about": "The 1.21.1 potion and mob-effect registries as the game answers them: the raw ids "
+                 "Protocol 767 writes in `minecraft:potion_contents` and `MobEffectInstance`, each "
+                 "potion's effects in the order Potion.getEffects() returns them, and each mob "
+                 "effect's colour, category and instant flag. Not derived from any other "
+                 "implementation.",
+        "mob_effects": mob_effects,
+        "potions": potions,
+    }
+    (root / "assets").mkdir(parents=True, exist_ok=True)
+    (root / POTION_FACTS_ASSET).write_text(dump_compact(facts))
+
+if POTIONS_ONLY:
+    build_potion_facts()
+    print(f"wrote {POTION_FACTS_ASSET}")
+    raise SystemExit(0)
 
 # ---- block states ---------------------------------------------------------------------------
 rows = [l.rstrip("\n").split("\t") for l in (ex / "state_facts.tsv").read_text().splitlines()]
@@ -117,23 +293,6 @@ facts["about"] += (" `shapes` is the deduplicated collision-box table and `colli
 # the same registry, so the names, the count and every raw id are checked against it before the
 # table is written. The instrument registry goes through the same check: `set_instrument` writes
 # a `Holder<Instrument>`, whose wire id is that registry's raw id.
-registries = json.loads((reports / "registries.json").read_text())
-
-def report_entries(registry):
-    record = registries.get(registry)
-    assert isinstance(record, dict) and isinstance(record.get("entries"), dict), \
-        f"registries.json has no {registry} entries"
-    return record["entries"]
-
-def read_registry_tsv(name, columns):
-    rows = []
-    for line in (ex / name).read_text().splitlines():
-        fields = line.split("\t")
-        assert len(fields) == columns, f"{name}: invalid row {line!r}"
-        assert all(f.isdigit() for f in fields[0:1]), f"{name}: invalid id {line!r}"
-        rows.append(fields)
-    return rows
-
 item_entries = report_entries("minecraft:item")
 items = []
 for fields in read_registry_tsv("item_facts.tsv", 5):
@@ -220,21 +379,6 @@ for dim in tree:
     check_bounds(tree[dim])
 
 # ---- write ----------------------------------------------------------------------------------
-def dump_compact(obj):
-    # arrays of numbers on one line each; everything else on its own lines
-    out = ["{"]
-    items = list(obj.items())
-    for i, (k, v) in enumerate(items):
-        comma = "," if i + 1 < len(items) else ""
-        if isinstance(v, list) and v and isinstance(v[0], (int, list, dict)):
-            body = "[\n" + ",\n".join(json.dumps(x, separators=(",", ":")) for x in v) + "\n]" if isinstance(v[0], (list, dict)) \
-                else json.dumps(v, separators=(",", ":"))
-            out.append(f"{json.dumps(k)}:{body}{comma}")
-        else:
-            out.append(f"{json.dumps(k)}:{json.dumps(v)}{comma}")
-    out.append("}")
-    return "\n".join(out) + "\n"
-
 (root / "assets").mkdir(exist_ok=True)
 (root / "assets" / "block_states_1211.json").write_text(dump_compact(facts))
 item_body = (json.dumps(item_facts, separators=(",", ":")) + "\n")
@@ -245,6 +389,7 @@ item_body = (json.dumps(item_facts, separators=(",", ":")) + "\n")
 # Small reference vectors for the differential tests (numbers only, read from the running game).
 (root / "tests" / "data" / "biome_probe_ties_1211.tsv").write_text((ex / "biome_probe_ties.tsv").read_text())
 (root / "tests" / "data" / "random_next_int_1211.tsv").write_text((ex / "random_next_int.tsv").read_text())
-print("wrote assets/block_states_1211.json, assets/item_facts_1211.json, "
+build_potion_facts()
+print("wrote assets/block_states_1211.json, assets/item_facts_1211.json, assets/potion_facts_1211.json, "
       "tests/data/biome_probe_1211.tsv, tests/data/vanilla_vectors_1211.tsv, "
       "tests/data/biome_probe_ties_1211.tsv, tests/data/random_next_int_1211.tsv")
