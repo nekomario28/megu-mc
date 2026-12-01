@@ -26,6 +26,9 @@ struct PlaySession {
     disconnect_guard: ConnectionCleanupGuard,
     cipher_guard: Option<SocketCipherGuard>,
     compression_registration: Option<LoginCompression>,
+    /// Drops this connection's `ClientInformation` entry when the play session
+    /// ends, whether the loop broke cleanly or unwound through a panic.
+    client_information_lease: ClientInformationLease,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -67,6 +70,52 @@ fn kick_duplicate_login_sessions(uuid: &[u8; 16]) {
     }
 }
 
+/// One entry of the status `players.sample`: `MinecraftServer.buildPlayerStatus`
+/// (`bG()`) reads `ServerPlayer.allowsListing()` (`aa()`) and substitutes
+/// `ANONYMOUS_PLAYER_PROFILE` — `new GameProfile(Util.NIL_UUID,
+/// "Anonymous Player")` — for a player who turned server listing off. The
+/// sample therefore keeps its length and `players.online` still counts them;
+/// only the identity is withheld.
+fn status_sample_entry(client: &Client) -> (String, [u8; 16]) {
+    if player_allows_listing(client) {
+        (client.name.clone(), client.uuid)
+    } else {
+        ("Anonymous Player".to_owned(), [0u8; 16])
+    }
+}
+
+/// The `ClientboundCommandsPacket` (`0x11`) body for `level`: the
+/// permission-filtered Brigadier tree `run_command_ctx` parses, serialized by
+/// `brigadier_wire::commands_payload`. `send_packet` owns the length prefix and
+/// the connection's compression state, so the tree travels on the same path
+/// every other play packet does — `brigadier_wire::commands_packet` writes the
+/// same bytes as an uncompressed frame, which the tests pin.
+fn commands_tree_payload(level: u8) -> std::io::Result<Vec<u8>> {
+    brigadier_wire::commands_payload(&command_tree_at_level(level)).map_err(std::io::Error::other)
+}
+
+fn send_commands_tree(socket: &mut TcpStream, level: u8) -> std::io::Result<()> {
+    send_packet(
+        socket,
+        i64::from(brigadier_wire::CLIENTBOUND_COMMANDS),
+        commands_tree_payload(level)?,
+    )
+}
+
+/// `PlayerList.sendPlayerPermissionLevel`: the op-level entity event
+/// (`24 + level`) on the player's own entity, then the permission-filtered
+/// tree on `0x11`. Vanilla re-runs that pair whenever a player's level moves —
+/// `/op`, `/deop` and a `/reload` that re-reads `ops.json` — so the refresh is
+/// one call rather than a re-implementation per command.
+pub(crate) fn send_commands_tree_to_player(me: &Client) -> bool {
+    let level = client_permission_level(me);
+    let mut socket = me.sock.lock().unwrap_or_else(|e| e.into_inner());
+    if send_packet(&mut socket, 0x1f, permission_event(me.eid, level)).is_err() {
+        return false;
+    }
+    send_commands_tree(&mut socket, level).is_ok()
+}
+
 fn negotiate_preplay_session(mut s: TcpStream) -> Option<PreplaySession> {
     s.set_nodelay(true).ok();
     let mut peer = s
@@ -104,7 +153,7 @@ fn negotiate_preplay_session(mut s: TcpStream) -> Option<PreplaySession> {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .iter()
-                .map(|c| (c.name.clone(), c.uuid))
+                .map(|c| status_sample_entry(c))
                 .collect();
             let max = live_max_players();
             let motd = std::env::var("MEGU_MOTD").unwrap_or_else(|_| "megu".to_owned());
@@ -377,7 +426,7 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
     // `PlayerList.sendPlayerPermissionLevel`: entity event 24+level on the
     // joining entity, then the permission-filtered Brigadier tree.
     let _ = send_packet(&mut s, 0x1f, permission_event(player_eid, permission_level));
-    if send_commands_at_level(&mut s, permission_level).is_err() {
+    if send_commands_tree(&mut s, permission_level).is_err() {
         return None;
     }
     {
@@ -933,7 +982,9 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
     // An operator change can happen during the initial chunk stream, before
     // the client is present in the online list used by /op and /reload.
     if permission_level != client_permission_level(&me) {
-        update_client_commands(&me);
+        // Best-effort: a socket that already broke ends the play loop, which
+        // owns the disconnect path.
+        let _ = send_commands_tree_to_player(&me);
     }
     // A forwarded or session-verified skin is already on `me`; only run the
     // offline Mojang lookup when login left the player skinless.
@@ -994,13 +1045,22 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
                 me.name, policy.allow_cave_map, policy.allow_entity_radar
             );
         }
-        for chat in map_fair_play_join_chats(&policy) {
-            let mut sock = me.sock.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = send_packet(&mut sock, 0x6c, chat);
+        // `ServerPlayer.sendSystemMessage`'s gate: a client that hid chat
+        // receives no join-time control lines, and only the hotbar overlay lane
+        // survives `HIDDEN`.
+        if accepts_chat_delivery(&me, ChatDelivery::SystemMessage { overlay: false }) {
+            for chat in map_fair_play_join_chats(&policy) {
+                let mut sock = me.sock.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = send_packet(&mut sock, 0x6c, chat);
+            }
         }
     }
+    // Taken before the session exists so the entry can never outlive it: the
+    // lease's `Drop` runs on a clean loop exit and on a panic unwind alike.
+    let client_information_lease = ClientInformationLease::new(me.eid);
     Some(PlaySession {
         s,
+        client_information_lease,
         me,
         rx,
         compression,
@@ -1025,6 +1085,7 @@ fn run_play_session(session: PlaySession) {
         disconnect_guard: _disconnect_guard,
         cipher_guard: _cipher_guard,
         compression_registration: _compression_registration,
+        client_information_lease: _client_information_lease,
     } = session;
     // ---- consume loop ----
     s.set_write_timeout(Some(Duration::from_secs(2))).ok();
@@ -1321,4 +1382,129 @@ fn run_play_session(session: PlaySession) {
     }
     // The `_disconnect_guard` armed at registration runs `disconnect_cleanup`
     // here — and on any panic unwind — so every exit takes the same teardown.
+}
+
+#[cfg(test)]
+mod set_clientinfo_1_session_tests {
+    use super::*;
+
+    /// One uncompressed play frame: `(packet id, body)`.
+    fn read_frame(stream: &mut TcpStream) -> Option<(i64, Vec<u8>)> {
+        let mut length = 0i64;
+        let mut shift = 0;
+        loop {
+            let mut byte = [0u8; 1];
+            stream.read_exact(&mut byte).ok()?;
+            length |= i64::from(byte[0] & 0x7f) << shift;
+            if byte[0] & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+            if shift > 28 {
+                return None;
+            }
+        }
+        let mut body = vec![0u8; usize::try_from(length).ok()?];
+        stream.read_exact(&mut body).ok()?;
+        let mut rest = body.as_slice();
+        let id = read_varint(&mut rest)?;
+        Some((id, rest.to_vec()))
+    }
+
+    #[test]
+    fn commands_tree_payload_is_the_framed_commands_packet_body() {
+        let payload = commands_tree_payload(4).expect("the level-4 tree serializes");
+        let framed = brigadier_wire::commands_packet(&command_tree_at_level(4))
+            .expect("the framed builder accepts the same tree");
+
+        // The framed builder is length prefix + packet id + body; the payload
+        // the join burst sends through `send_packet` is that same body.
+        let mut rest = framed.as_slice();
+        let declared = read_varint(&mut rest).expect("length prefix");
+        assert_eq!(
+            usize::try_from(declared).expect("a positive frame length"),
+            rest.len()
+        );
+        assert_eq!(
+            read_varint(&mut rest).expect("packet id"),
+            i64::from(brigadier_wire::CLIENTBOUND_COMMANDS)
+        );
+        assert_eq!(
+            brigadier_wire::CLIENTBOUND_COMMANDS,
+            0x11,
+            "protocol 767 clientbound commands"
+        );
+        assert_eq!(rest, payload.as_slice());
+
+        // A Commands body starts with the node count, and a real tree has one.
+        let mut nodes = payload.as_slice();
+        assert!(read_varint(&mut nodes).expect("node count") > 0);
+    }
+
+    #[test]
+    fn play_join_sends_a_valid_commands_tree_frame() {
+        let (me, mut peer) = effect_tests::client_pair_with_eid(9_200_001);
+        {
+            let mut socket = me.sock.lock().unwrap_or_else(|e| e.into_inner());
+            send_commands_tree(&mut socket, 0).expect("the join burst sends the tree");
+        }
+        let (id, body) = read_frame(&mut peer).expect("the client receives 0x11");
+        assert_eq!(id, 0x11, "ClientboundCommandsPacket");
+        assert_eq!(
+            body,
+            commands_tree_payload(0).expect("the level-0 tree serializes")
+        );
+    }
+
+    #[test]
+    fn permission_refresh_sends_the_event_then_the_tree() {
+        let (me, mut peer) = effect_tests::client_pair_with_eid(9_200_011);
+        let level = client_permission_level(&me);
+        assert!(send_commands_tree_to_player(&me));
+
+        // `PlayerList.sendPlayerPermissionLevel` order: the entity event first.
+        let (event_id, event) = read_frame(&mut peer).expect("the permission event");
+        assert_eq!(event_id, 0x1f);
+        assert_eq!(event.last().copied(), Some(24 + level));
+
+        let (tree_id, tree) = read_frame(&mut peer).expect("the refreshed tree");
+        assert_eq!(tree_id, 0x11);
+        assert_eq!(
+            tree,
+            commands_tree_payload(level).expect("the level's tree serializes")
+        );
+    }
+
+    #[test]
+    fn status_sample_withholds_the_identity_of_a_player_who_disabled_listing() {
+        let (me, _peer) = effect_tests::client_pair_with_eid(9_200_021);
+        assert_eq!(status_sample_entry(&me), (me.name.clone(), me.uuid));
+
+        let hidden = decode_client_information(&{
+            let mut body = Vec::new();
+            write_str(&mut body, "en_us");
+            body.push(8);
+            write_varint(&mut body, 0);
+            body.push(1);
+            body.push(0x7f);
+            write_varint(&mut body, 1);
+            body.push(0);
+            body.push(0);
+            body
+        })
+        .expect("a listing-off body decodes");
+        client_information_table()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(me.eid, hidden);
+
+        // Vanilla substitutes `ANONYMOUS_PLAYER_PROFILE`: the nil UUID and the
+        // constant name, never the player's own identity.
+        assert_eq!(
+            status_sample_entry(&me),
+            ("Anonymous Player".to_owned(), [0u8; 16])
+        );
+        forget_client_information(me.eid);
+        assert_eq!(status_sample_entry(&me), (me.name.clone(), me.uuid));
+    }
 }
