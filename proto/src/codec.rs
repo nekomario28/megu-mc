@@ -653,11 +653,11 @@ fn write_item_stack(w: &mut WireWriter, stack: &ItemStack) {
     }
 }
 
-/// Consume one wire item stack. Component payloads have no length prefix, so
-/// boundaries can only be recovered for the component shapes megu
-/// understands — the same accepted-type table `slot_read_wire`/`wm_stack_decode`
-/// enforce. Unknown types fail the whole stack rather than desynchronizing the
-/// entry list.
+/// Consume one wire item stack. Component payloads have no length prefix, so a
+/// boundary can only be recovered by walking the shape the owning
+/// [`crate::item_components`] table defines — [`read_component_payload`] is
+/// that walker. Unknown types fail the whole stack rather than desynchronizing
+/// the entry list.
 ///
 /// The *type* of each component resolves through `table`'s
 /// `minecraft:data_component_type` registry, so a renumbered 1.21.4 table
@@ -769,11 +769,11 @@ fn read_item_stack(r: &mut WireReader<'_>, table: &ProtocolTable) -> Result<Item
     })
 }
 
-/// Skip one component *value* for the shapes the canonical codec understands:
-/// the exact accepted set of `slot_read_wire` (protocol 767). Values use the
-/// vanilla `DataComponentType` stream encodings. Keyed by resource name so
-/// any version's renumbered registry decodes the same shapes; an
-/// unrecognized name fails closed on its numeric id.
+/// Skip one component *value* for tables that are **not** protocol 767, keyed
+/// by resource name so any version's renumbered registry still resolves the
+/// same shapes. Protocol 767 never reaches this function: all 57 ids are owned
+/// by [`crate::item_components`] and go through [`read_component_payload`].
+/// An unrecognized name fails closed on its numeric id.
 fn skip_component_value(
     r: &mut WireReader<'_>,
     type_id: u32,
@@ -867,6 +867,80 @@ fn skip_effect_details(r: &mut WireReader<'_>, depth: usize) -> Result<(), Proto
         skip_effect_details(r, depth + 1)?;
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Protocol-767 item-component framing — the single owner
+// ---------------------------------------------------------------------------
+//
+// A `DataComponentPatch` entry is `VarInt type id` followed by the component
+// value with **no length prefix**, so the boundary walker and the decoder are
+// the same function: reading one field at the wrong width does not "fail to
+// read a field", it hands the next component's bytes to the wrong type.
+//
+// Vanilla's owner is `net.minecraft.core.component.DataComponentType`: the
+// type's own `StreamCodec` is the only authority on the payload shape.
+// [`crate::item_components`] owns those 57 shapes, byte-exactly and one arm per
+// `V767_COMPONENTS` entry. This module owns their *framing* — `(bytes,
+// position, type id) -> extent` — and nothing else may keep a second numeric
+// table of them. The canonical server codec (`read_item_stack` above) and the
+// client (`client-app/src/protocol.rs`) both come through here.
+
+/// `minecraft:data_component_type` entry count for protocol 767. Every id in
+/// `0..component_type_count()` has exactly one schema arm, in
+/// [`crate::item_components`].
+pub fn component_type_count() -> usize {
+    crate::V767_COMPONENT_COUNT
+}
+
+/// Slice the exact wire payload of one protocol-767 component, advancing `pos`
+/// past it, and return the bytes unchanged (they are re-emitted verbatim by the
+/// patch writers, so the client can keep the peer's own encoding).
+///
+/// Fails closed on an unknown type id, a truncated payload, or a shape the
+/// owning arm does not describe.
+pub fn read_component_payload<'a>(
+    data: &'a [u8],
+    pos: &mut usize,
+    type_id: u32,
+) -> Result<&'a [u8], ProtoError> {
+    let rest = data.get(*pos..).ok_or(ProtoError::UnexpectedEof {
+        needed: *pos,
+        remaining: data.len(),
+    })?;
+    let mut r = WireReader::new(rest);
+    crate::item_components::read_component_from_wire(type_id, &mut r)?;
+    let consumed = r.position();
+    *pos += consumed;
+    Ok(&rest[..consumed])
+}
+
+/// Advance `pos` over exactly one protocol-767 component payload.
+pub fn skip_component_payload(
+    data: &[u8],
+    pos: &mut usize,
+    type_id: u32,
+) -> Result<(), ProtoError> {
+    read_component_payload(data, pos, type_id).map(|_| ())
+}
+
+/// Offset just past the component whose payload starts at `pos`.
+pub fn component_extent(data: &[u8], pos: usize, type_id: u32) -> Result<usize, ProtoError> {
+    let mut cursor = pos;
+    skip_component_payload(data, &mut cursor, type_id)?;
+    Ok(cursor)
+}
+
+/// Decode one already-separated component payload into its typed value. The
+/// payload must be exactly one component: trailing bytes are an error.
+pub fn decode_component(
+    type_id: u32,
+    payload: &[u8],
+) -> Result<crate::item_components::VerifiedComponent, ProtoError> {
+    crate::item_components::VerifiedComponent::decode(&RawComponent {
+        type_id,
+        data: payload.to_vec(),
+    })
 }
 
 fn write_team_info(w: &mut WireWriter, info: &TeamInfo) {
@@ -2594,6 +2668,267 @@ mod tests {
         assert!(c
             .decode_s2c_in(PacketPhase::Play, &[5, 0x80, 0x80, 0x80, 0x80])
             .is_err());
+    }
+
+    // -- the single component-wire owner ---------------------------------
+    //
+    // One hand-written vanilla payload per protocol-767
+    // `minecraft:data_component_type` id, in registry order, exactly as the
+    // type's own `StreamCodec` writes it. `client-app/src/protocol.rs` and
+    // `src/menus_and_items.rs` pin the same payloads, so a table in any of the
+    // three owners that drifts from vanilla fails in that owner's own suite
+    // instead of silently mis-seeking the next component (component values
+    // carry no length prefix, so a wrong field width *is* a boundary bug).
+    const VANILLA_COMPONENT_PAYLOADS: [&str; 57] = [
+        "0a00", // 0 custom_data
+        "40", // 1 max_stack_size
+        "64", // 2 max_damage
+        "07", // 3 damage
+        "01", // 4 unbreakable
+        "08000178", // 5 custom_name
+        "08000179", // 6 item_name
+        "020800016108000162", // 7 lore
+        "02", // 8 rarity
+        "01010101", // 9 enchantments
+        "010000010a0000", // 10 can_place_on
+        "01010201010106666163696e670001056e6f727468000000", // 11 can_break
+        "0000", // 12 attribute_modifiers
+        "05", // 13 custom_model_data
+        "", // 14 hide_additional_tooltip
+        "", // 15 hide_tooltip
+        "03", // 16 repair_cost
+        "", // 17 creative_slot_lock
+        "01", // 18 enchantment_glint_override
+        "0a00", // 19 intangible_projectile
+        "143f19999a013fcccccd010101000001010064000101003f800000", // 20 food
+        "", // 21 fire_resistant
+        "01020100003f80000001", // 22 tool
+        "01010101", // 23 stored_enchantments
+        "004080c001", // 24 dyed_color
+        "00112233", // 25 map_color
+        "01", // 26 map_id
+        "0a00", // 27 map_decorations
+        "01", // 28 map_post_processing
+        "0101010000", // 29 charged_projectiles
+        "0101010000", // 30 bundle_contents
+        "0105010000ff000101006400010100", // 31 potion_contents
+        "010264", // 32 suspicious_stew_effects
+        "01047061676500", // 33 writable_book_content
+        "01740001610001080001700000", // 34 written_book_content
+        "00106d696e6563726166743a71756172747a013f000000000800017100106d696e6563726166743a73656e74727901080001700000", // 35 trim
+        "0a00", // 36 debug_stick_state
+        "0a00", // 37 entity_data
+        "0a00", // 38 bucket_entity_data
+        "0a00", // 39 block_entity_data
+        "0001013f800000", // 40 instrument
+        "02", // 41 ominous_bottle_amplifier
+        "000d6d696e6563726166743a63617400", // 42 jukebox_playable
+        "090000000000", // 43 recipes
+        "0001", // 44 lodestone_tracker
+        "0001000000ff000001", // 45 firework_explosion
+        "01010001000000ff000001", // 46 fireworks
+        "010553746576650000", // 47 profile
+        "0e6d696e6563726166743a62656c6c", // 48 note_block_sound
+        "010201", // 49 banner_patterns
+        "03", // 50 base_color
+        "0401020304", // 51 pot_decorations
+        "020001010000", // 52 container
+        "0106666163696e67056e6f727468", // 53 block_state
+        "010a000102", // 54 bees
+        "0a00", // 55 lock
+        "0a00", // 56 container_loot
+    ];
+
+    fn hex_payload(hex: &str) -> Vec<u8> {
+        let digits: Vec<u8> = hex
+            .bytes()
+            .filter(|b| !b.is_ascii_whitespace())
+            .collect();
+        assert_eq!(digits.len() % 2, 0, "odd hex length in {hex:?}");
+        digits
+            .chunks(2)
+            .map(|pair| {
+                u8::from_str_radix(std::str::from_utf8(pair).expect("ascii hex"), 16)
+                    .expect("hex digit")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_component_owner_frames_every_vanilla_payload_exactly() {
+        assert_eq!(
+            VANILLA_COMPONENT_PAYLOADS.len(),
+            component_type_count(),
+            "one payload per registry id"
+        );
+        for (id, hex) in VANILLA_COMPONENT_PAYLOADS.iter().enumerate() {
+            let payload = hex_payload(hex);
+            let name = crate::component_name_by_id(id as u32).expect("registry entry");
+            let mut pos = 0;
+            skip_component_payload(&payload, &mut pos, id as u32)
+                .unwrap_or_else(|e| panic!("component {id} ({name}) rejected: {e}"));
+            assert_eq!(
+                pos,
+                payload.len(),
+                "component {id} ({name}) framed {} of {} bytes",
+                pos,
+                payload.len()
+            );
+            assert_eq!(
+                component_extent(&payload, 0, id as u32).expect("extent"),
+                payload.len(),
+                "component {id} ({name}) extent"
+            );
+            // The slicing form keeps the peer's bytes verbatim.
+            let mut pos = 0;
+            let sliced = read_component_payload(&payload, &mut pos, id as u32).expect("slice");
+            assert_eq!(sliced, &payload[..], "component {id} ({name}) slice");
+            assert_eq!(pos, payload.len());
+            // One byte short is a truncated component, never a shorter one.
+            if let Some(last) = payload.len().checked_sub(1) {
+                let mut short = payload.clone();
+                short.truncate(last);
+                assert!(
+                    skip_component_payload(&short, &mut 0, id as u32).is_err(),
+                    "component {id} ({name}) accepted a truncated payload"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_component_owner_fails_closed_outside_the_registry() {
+        let one = hex_payload("01");
+        let mut pos = 0;
+        assert!(skip_component_payload(
+            &one,
+            &mut pos,
+            component_type_count() as u32
+        )
+        .is_err());
+        assert!(component_extent(&one, 0, u32::from(u16::MAX)).is_err());
+        // A start offset past the end is a truncation, not an empty component.
+        let mut past_end = 2;
+        assert!(skip_component_payload(&one, &mut past_end, 4).is_err());
+    }
+
+    #[test]
+    fn the_component_owner_keeps_the_vanilla_hard_shapes() {
+        use crate::item_components::{
+            Holder, Instrument, PotionContents, Trim, VerifiedComponent, MAX_CONTAINER_SLOTS,
+            MAX_LORE_LINES,
+        };
+
+        // food (20): VarInt nutrition, float saturation, the eat flags, then
+        // `usingConvertsTo` as a *presence bool* plus the whole stack, then each
+        // effect as a complete `MobEffectInstance` plus its probability.
+        let food = hex_payload(&VANILLA_COMPONENT_PAYLOADS[20]);
+        match decode_component(20, &food).expect("food") {
+            VerifiedComponent::Food(value) => {
+                let converts = value.converts_to.as_ref().expect("usingConvertsTo");
+                assert_eq!(converts.count, 1);
+                assert_eq!(converts.item_id, 1);
+                assert_eq!(value.effects.len(), 1);
+                assert_eq!(value.effects[0].effect.id, 1);
+                assert_eq!(value.effects[0].effect.duration, 100);
+                assert_eq!(value.effects[0].probability, 1.0);
+            }
+            other => panic!("food decoded as {other:?}"),
+        }
+
+        // potion_contents (31): the three-field record — no fourth field.
+        let potion = hex_payload(&VANILLA_COMPONENT_PAYLOADS[31]);
+        assert_eq!(
+            decode_component(31, &potion).expect("potion"),
+            VerifiedComponent::PotionContents(PotionContents {
+                potion: Some(5),
+                custom_color: Some(0x0000_ff00),
+                effects: vec![crate::item_components::PotionEffect {
+                    id: 1,
+                    amplifier: 0,
+                    duration: 100,
+                    ambient: false,
+                    show_particles: true,
+                    show_icon: true,
+                    hidden: None,
+                }],
+            })
+        );
+        let mut trailing = potion.clone();
+        trailing.push(0);
+        assert!(
+            decode_component(31, &trailing).is_err(),
+            "a fourth potion field is not a potion field"
+        );
+
+        // instrument (40): the inline holder is sound holder, VarInt
+        // useDuration, float range — no description tag.
+        match decode_component(40, &hex_payload(&VANILLA_COMPONENT_PAYLOADS[40]))
+            .expect("instrument")
+        {
+            VerifiedComponent::Instrument(Instrument::Inline {
+                use_duration,
+                range,
+                ..
+            }) => {
+                assert_eq!(use_duration, 1);
+                assert_eq!(range, 1.0);
+            }
+            other => panic!("instrument decoded as {other:?}"),
+        }
+
+        // trim (35): the inline `TrimMaterial` carries `itemModelIndex` as a
+        // four-byte FLOAT between the ingredient and the overrides map.
+        let trim = hex_payload(&VANILLA_COMPONENT_PAYLOADS[35]);
+        match decode_component(35, &trim).expect("trim") {
+            VerifiedComponent::Trim(Trim {
+                material: Holder::Inline(material),
+                pattern: Holder::Inline(pattern),
+                show_in_tooltip,
+            }) => {
+                assert_eq!(material.asset_name, "minecraft:quartz");
+                assert_eq!(material.item_model_index, 0.5);
+                assert!(material.overrides.is_empty());
+                assert_eq!(pattern.asset_id, "minecraft:sentry");
+                assert!(!show_in_tooltip);
+            }
+            other => panic!("trim decoded as {other:?}"),
+        }
+        // The pre-1.21.1 four-field spelling (no `itemModelIndex`) is four bytes
+        // short of the vanilla one, so dropping those bytes cannot reproduce it.
+        let mut no_index = trim.clone();
+        no_index.drain(19..23);
+        assert_ne!(
+            decode_component(35, &no_index).ok(),
+            decode_component(35, &trim).ok(),
+            "the itemModelIndex FLOAT must be part of the trim material"
+        );
+
+        // recipes (43): vanilla writes the anonymous TAG_List root.
+        assert_eq!(
+            decode_component(43, &hex_payload(&VANILLA_COMPONENT_PAYLOADS[43])).expect("recipes"),
+            VerifiedComponent::Recipes(vec![9, 0, 0, 0, 0, 0])
+        );
+        assert!(decode_component(43, &[10, 0]).is_err());
+
+        // lore (7) and container (52) reach vanilla's 256-entry caps.
+        let mut lore = vec![0x80, 0x02]; // VarInt 256
+        for _ in 0..MAX_LORE_LINES {
+            lore.extend_from_slice(&[0x08, 0x00, 0x01, 0x61]);
+        }
+        match decode_component(7, &lore).expect("256 lore lines") {
+            VerifiedComponent::Lore(lines) => assert_eq!(lines.len(), MAX_LORE_LINES),
+            other => panic!("lore decoded as {other:?}"),
+        }
+        let mut container = vec![0x80, 0x02]; // VarInt 256
+        container.resize(container.len() + MAX_CONTAINER_SLOTS, 0);
+        match decode_component(52, &container).expect("256 container slots") {
+            VerifiedComponent::Container(stacks) => {
+                assert_eq!(stacks.len(), MAX_CONTAINER_SLOTS);
+                assert!(stacks.iter().all(|stack| stack.count == 0));
+            }
+            other => panic!("container decoded as {other:?}"),
+        }
     }
 
     #[test]

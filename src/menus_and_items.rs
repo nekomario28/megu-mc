@@ -13863,6 +13863,23 @@ const SLOT_COMPONENT_TYPE_COUNT: i64 = 57;
 // Protocol 767 data-component boundaries. Keep each payload's original bytes
 // (including non-canonical VarInts and NBT) instead of decoding and rebuilding
 // values. The typed readers only establish where the next component begins.
+//
+// VANILLA OWNER: `net.minecraft.core.component.DataComponentType` — each type's
+// own `StreamCodec`. MEGU OWNER: `proto/src/item_components.rs`, which carries
+// exactly one byte-exact arm per `V767_COMPONENTS` entry, reached from the
+// client through `megu_proto::codec::skip_component_payload`.
+//
+// DEBT (AGENTS.md exception, not parity completion): this binary keeps a second
+// implementation of the same framing because root `Cargo.toml` has no
+// `megu-proto` dependency, so `src/` cannot name `megu_proto::codec` and there is
+// no `mod` for it either (`evidence/foundation/module-layers/policy.json` pins
+// the root module layers). The fix is a Cargo/layer change — add the path
+// dependency (`tools/layers.json` already ranks `megu`=platform above
+// `megu-proto`=engine, so the edge is legal) and route `slot_read_component`
+// through `megu_proto::codec::skip_component_payload` — not a missing extractor.
+// Until then `component_wire_owner_parity_tests` below pins the identical
+// vanilla payload bytes that `proto/src/codec.rs` and
+// `client-app/src/protocol.rs` pin, so a shape that drifts here fails here.
 fn slot_read_varint(b: &[u8], p: &mut usize) -> Option<i64> {
     let mut rest = b.get(*p..)?;
     let value = read_protocol_i32(&mut rest)?;
@@ -13965,6 +13982,20 @@ fn slot_read_nbt(b: &[u8], p: &mut usize) -> Option<()> {
     slot_read_nbt_payload(b, p, tag, 0)
 }
 
+/// Anonymous NBT whose root tag is part of the component's shape.
+///
+/// Vanilla writes a fixed root per component — `recipes` is the `TAG_List`
+/// `Codec.list(ResourceLocation.CODEC)` produces, and the opaque-compound
+/// components are `TAG_Compound` — so accepting any root would broaden the
+/// predicate beyond the bytecode.
+fn slot_read_nbt_root(b: &[u8], p: &mut usize, root: u8) -> Option<()> {
+    if *b.get(*p)? != root {
+        return None;
+    }
+    *p += 1;
+    slot_read_nbt_payload(b, p, root, 0)
+}
+
 fn slot_read_optional_nbt(b: &[u8], p: &mut usize) -> Option<()> {
     if *b.get(*p)? == 0 {
         *p += 1;
@@ -13998,6 +14029,13 @@ fn slot_read_holder_set(b: &[u8], p: &mut usize) -> Option<()> {
     Some(())
 }
 
+/// One `AdventureModePredicate` (`aw` in the pinned 1.21.1 server jar) entry.
+///
+/// All three members are `ByteBufCodecs.optional(..)`, so each is a presence
+/// BOOL followed by its value — `blocks`, `properties`, then the `NbtPredicate`
+/// compound. A `0x00` tag sentinel is a different wire language: it happens to
+/// agree when the predicate is absent, and desyncs the moment one carries `nbt`.
+/// `eb$d` (`RangedMatcher`) bounds are `optional(string)` for the same reason.
 fn slot_read_block_predicate(b: &[u8], p: &mut usize) -> Option<()> {
     if slot_read_bool(b, p)? {
         slot_read_holder_set(b, p)?;
@@ -14008,22 +14046,31 @@ fn slot_read_block_predicate(b: &[u8], p: &mut usize) -> Option<()> {
             if slot_read_bool(b, p)? {
                 slot_read_string(b, p)?;
             } else {
-                slot_read_string(b, p)?;
-                slot_read_string(b, p)?;
+                slot_read_optional_string(b, p)?;
+                slot_read_optional_string(b, p)?;
             }
         }
     }
-    slot_read_optional_nbt(b, p)
+    if slot_read_bool(b, p)? {
+        slot_read_nbt_root(b, p, 10)?;
+    }
+    Some(())
 }
 
+/// Vanilla `TrimMaterial.STREAM_CODEC` (`cwy.b`) is a five-field composite:
+/// `assetName` UTF-8, `ingredient` item id, **`itemModelIndex` FLOAT**, the
+/// `overrideArmorMaterials` map (armor-material id + UTF-8 name), and the
+/// description component. The float is a real wire field in 1.21.1 — omitting it
+/// makes every inline trim material four bytes short.
 fn slot_read_trim_material(b: &[u8], p: &mut usize) -> Option<()> {
     slot_read_string(b, p)?;
     slot_read_varint(b, p)?;
+    comp_read_f32(b, p)?;
     for _ in 0..slot_read_count(b, p, 256)? {
         slot_read_varint(b, p)?;
         slot_read_string(b, p)?;
     }
-    slot_read_nbt(b, p)
+    slot_read_text(b, p)
 }
 
 fn slot_read_trim_pattern(b: &[u8], p: &mut usize) -> Option<()> {
@@ -14133,7 +14180,7 @@ fn slot_read_food_component(b: &[u8], p: &mut usize, depth: usize) -> Option<Foo
 
 fn slot_read_component(b: &[u8], p: &mut usize, ty: i64, depth: usize) -> Option<()> {
     match ty {
-        0 => slot_read_nbt(b, p)?,
+        0 => slot_read_nbt_root(b, p, 10)?,
         1..=3 | 13 | 16 | 26 | 28 | 41 | 50 => {
             slot_read_varint(b, p)?;
         }
@@ -14164,7 +14211,13 @@ fn slot_read_component(b: &[u8], p: &mut usize, ty: i64, depth: usize) -> Option
             *p = b.len() - rest.len();
         }
         14 | 15 | 17 | 21 => {} // Unit components have zero-byte payloads.
-        19 | 27 | 36..=39 | 43 | 55 | 56 => slot_read_nbt(b, p)?,
+        // Opaque `TAG_Compound` values (`custom_data`, `intangible_projectile`,
+        // `map_decorations`, `debug_stick_state`, `entity_data`,
+        // `bucket_entity_data`, `block_entity_data`, `lock`, `container_loot`).
+        19 | 27 | 36..=39 | 55 | 56 => slot_read_nbt_root(b, p, 10)?,
+        // `recipes` has no network codec: the value is the anonymous tag
+        // `Codec.list(ResourceLocation.CODEC)` writes, whose root is `TAG_List`.
+        43 => slot_read_nbt_root(b, p, 9)?,
         20 => {
             slot_read_food_component(b, p, depth)?;
         }
@@ -21415,9 +21468,17 @@ mod p8b2_parity_component_wire_tests {
             vi(3), vi(1), vi(60), vec![0, 1, 1, 0],
         ].concat();
         let trim_material = [
-            string("minecraft:gold"), vi(1), vi(1), vi(2),
-            string("minecraft:gold"), named_text(),
-        ].concat();
+            // assetName, ingredient, `itemModelIndex` FLOAT (a real 1.21.1 wire
+            // field), then the armor-material override map and the description.
+            string("minecraft:gold"),
+            vi(1),
+            1.2f32.to_be_bytes().to_vec(),
+            vi(1),
+            vi(2),
+            string("minecraft:gold"),
+            named_text(),
+        ]
+        .concat();
         let trim_pattern = [
             string("minecraft:coast"), vi(2), named_text(), vec![1],
         ].concat();
@@ -21480,7 +21541,7 @@ mod p8b2_parity_component_wire_tests {
             (40, [vi(0), vi(0), sound_event, vi(16), 1.0f32.to_be_bytes().to_vec()].concat()), // instrument
             (41, vi(3)), // ominous_bottle_amplifier
             (42, [vec![1], vi(0), song, vec![1]].concat()), // jukebox_playable
-            (43, compound()), // recipes
+            (43, vec![9, 0, 0, 0, 0, 0]), // recipes: anonymous TAG_List root
             (44, [vec![1], string("minecraft:overworld"), vec![0; 8], vec![1]].concat()), // lodestone
             (45, firework_explosion.clone()), // firework_explosion
             (46, [vi(2), vi(1), firework_explosion].concat()), // fireworks
@@ -33123,5 +33184,206 @@ mod psa_c2_jigsaw_structure_block_tests {
         assert!(!block_entity_bool(&fresh, "showair"));
         assert_eq!(block_entity_float(&fresh, "integrity"), Some(1.0));
         assert_eq!(block_entity_str_field(&fresh, "mode"), Some("DATA".to_string()));
+    }
+}
+
+/// The shipping server's component-boundary walker against the single byte-exact
+/// owner in `proto/src/item_components.rs`.
+///
+/// The corpus below is the same one `proto/src/codec.rs` and
+/// `client-app/src/protocol.rs` pin: one hand-written vanilla 1.21.1 payload per
+/// `minecraft:data_component_type` id, in registry order. A component value has
+/// no length prefix, so a shape that disagrees with vanilla does not "fail to
+/// read a field" — it hands the next component's bytes to the wrong type. Pinning
+/// the bytes here means a drift in this file's table fails in this file.
+///
+/// The client half of the same corpus asserts `megu_proto::codec` and the client
+/// walker agree byte-for-byte, so the three owners are pinned to one set of
+/// vanilla facts even though `src/` cannot link `megu-proto` yet (see the DEBT
+/// note on `slot_read_varint`).
+#[cfg(test)]
+mod component_wire_owner_parity_tests {
+    use super::*;
+
+    const VANILLA_COMPONENT_PAYLOADS: [&str; 57] = [
+        "0a00", // 0 custom_data
+        "40", // 1 max_stack_size
+        "64", // 2 max_damage
+        "07", // 3 damage
+        "01", // 4 unbreakable
+        "08000178", // 5 custom_name
+        "08000179", // 6 item_name
+        "020800016108000162", // 7 lore
+        "02", // 8 rarity
+        "01010101", // 9 enchantments
+        "010000010a0000", // 10 can_place_on
+        "01010201010106666163696e670001056e6f727468000000", // 11 can_break
+        "0000", // 12 attribute_modifiers
+        "05", // 13 custom_model_data
+        "", // 14 hide_additional_tooltip
+        "", // 15 hide_tooltip
+        "03", // 16 repair_cost
+        "", // 17 creative_slot_lock
+        "01", // 18 enchantment_glint_override
+        "0a00", // 19 intangible_projectile
+        "143f19999a013fcccccd010101000001010064000101003f800000", // 20 food
+        "", // 21 fire_resistant
+        "01020100003f80000001", // 22 tool
+        "01010101", // 23 stored_enchantments
+        "004080c001", // 24 dyed_color
+        "00112233", // 25 map_color
+        "01", // 26 map_id
+        "0a00", // 27 map_decorations
+        "01", // 28 map_post_processing
+        "0101010000", // 29 charged_projectiles
+        "0101010000", // 30 bundle_contents
+        "0105010000ff000101006400010100", // 31 potion_contents
+        "010264", // 32 suspicious_stew_effects
+        "01047061676500", // 33 writable_book_content
+        "01740001610001080001700000", // 34 written_book_content
+        "00106d696e6563726166743a71756172747a013f000000000800017100106d696e6563726166743a73656e74727901080001700000", // 35 trim
+        "0a00", // 36 debug_stick_state
+        "0a00", // 37 entity_data
+        "0a00", // 38 bucket_entity_data
+        "0a00", // 39 block_entity_data
+        "0001013f800000", // 40 instrument
+        "02", // 41 ominous_bottle_amplifier
+        "000d6d696e6563726166743a63617400", // 42 jukebox_playable
+        "090000000000", // 43 recipes
+        "0001", // 44 lodestone_tracker
+        "0001000000ff000001", // 45 firework_explosion
+        "01010001000000ff000001", // 46 fireworks
+        "010553746576650000", // 47 profile
+        "0e6d696e6563726166743a62656c6c", // 48 note_block_sound
+        "010201", // 49 banner_patterns
+        "03", // 50 base_color
+        "0401020304", // 51 pot_decorations
+        "020001010000", // 52 container
+        "0106666163696e67056e6f727468", // 53 block_state
+        "010a000102", // 54 bees
+        "0a00", // 55 lock
+        "0a00", // 56 container_loot
+    ];
+
+    fn hex_payload(hex: &str) -> Vec<u8> {
+        let digits: Vec<u8> = hex.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+        assert_eq!(digits.len() % 2, 0, "odd hex length in {hex:?}");
+        digits
+            .chunks(2)
+            .map(|pair| {
+                u8::from_str_radix(std::str::from_utf8(pair).expect("ascii hex"), 16)
+                    .expect("hex digit")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_vanilla_component_payload_frames_exactly_once() {
+        assert_eq!(
+            VANILLA_COMPONENT_PAYLOADS.len(),
+            SLOT_COMPONENT_TYPE_COUNT as usize
+        );
+        for (id, hex) in VANILLA_COMPONENT_PAYLOADS.iter().enumerate() {
+            let payload = hex_payload(hex);
+            let mut position = 0;
+            let framed = slot_read_component(&payload, &mut position, id as i64, 0);
+            assert!(
+                framed.is_some(),
+                "component {id} rejected by the shipping walker"
+            );
+            assert_eq!(
+                position,
+                payload.len(),
+                "component {id} framed {position} of {} bytes",
+                payload.len()
+            );
+            // The same payload inside a full `Slot` keeps every byte.
+            let stack: Stack = (1, 1, vec![(id as i64, payload.clone())]);
+            let mut packet = 0i16.to_be_bytes().to_vec();
+            packet.extend_from_slice(&slot_wire(&stack));
+            let (_, decoded) = slot_read_wire(&packet).expect("slot decodes");
+            assert_eq!(decoded, stack, "component {id} round trip");
+            // One byte short is a truncated component, never a shorter one.
+            if let Some(last) = payload.len().checked_sub(1) {
+                let mut short = payload.clone();
+                short.truncate(last);
+                let mut position = 0;
+                assert!(
+                    slot_read_component(&short, &mut position, id as i64, 0).is_none(),
+                    "component {id} accepted a truncated payload"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_shipping_walker_keeps_the_vanilla_hard_shapes() {
+        // trim (35): the inline `TrimMaterial` spends four bytes on
+        // `itemModelIndex` between the ingredient and the overrides map, so the
+        // payload is 53 bytes and not 49.
+        let trim = hex_payload(&VANILLA_COMPONENT_PAYLOADS[35]);
+        assert_eq!(
+            trim.len(),
+            53,
+            "inline trim material must carry the itemModelIndex FLOAT"
+        );
+        let mut position = 0;
+        assert!(slot_read_component(&trim, &mut position, COMP_TRIM, 0).is_some());
+        assert_eq!(position, trim.len());
+
+        // food (20): a converting food (honey bottle, mushroom/rabbit stew,
+        // beetroot soup, ominous bottle) keeps the presence bool in front of the
+        // conversion stack and a whole `MobEffectInstance` per effect.
+        let food = hex_payload(&VANILLA_COMPONENT_PAYLOADS[20]);
+        let mut position = 0;
+        let decoded = slot_read_food_component(&food, &mut position, 0).expect("food decodes");
+        assert_eq!(position, food.len());
+        assert_ne!(decoded.converts_to, (0, 0, Vec::new()));
+        assert_eq!(decoded.effects.len(), 1);
+
+        // potion_contents (31) is the three-field record.
+        let potion = hex_payload(&VANILLA_COMPONENT_PAYLOADS[31]);
+        let mut position = 0;
+        assert!(slot_read_component(&potion, &mut position, COMP_POTION_CONTENTS, 0).is_some());
+        assert_eq!(position, potion.len());
+
+        // instrument (40) inline is the sound holder, a VarInt useDuration and a
+        // float range.
+        let instrument = hex_payload(&VANILLA_COMPONENT_PAYLOADS[40]);
+        let mut position = 0;
+        assert!(slot_read_component(&instrument, &mut position, COMP_INSTRUMENT, 0).is_some());
+        assert_eq!(position, instrument.len());
+
+        // recipes (43) is the anonymous TAG_List root; a compound root is not the
+        // shape vanilla writes.
+        let recipes = hex_payload(&VANILLA_COMPONENT_PAYLOADS[43]);
+        assert_eq!(recipes.first(), Some(&9));
+        let mut position = 0;
+        assert!(slot_read_component(&recipes, &mut position, COMP_RECIPES, 0).is_some());
+        assert_eq!(position, recipes.len());
+        let mut position = 0;
+        assert!(slot_read_component(&[10, 0], &mut position, COMP_RECIPES, 0).is_none());
+
+        // `can_place_on` with an `nbt` predicate: the member is `optional(..)`,
+        // so the presence BOOL is followed by the compound. The old `0x00`
+        // sentinel form read the compound's tag byte as the sentinel.
+        let predicate = hex_payload(&VANILLA_COMPONENT_PAYLOADS[10]);
+        let mut position = 0;
+        assert!(slot_read_component(&predicate, &mut position, 10, 0).is_some());
+        assert_eq!(position, predicate.len());
+
+        // lore (7) and container (52) reach vanilla's 256-entry caps.
+        let mut lore = vec![0x80, 0x02];
+        for _ in 0..256 {
+            lore.extend_from_slice(&[0x08, 0x00, 0x01, 0x61]);
+        }
+        let mut position = 0;
+        assert!(slot_read_component(&lore, &mut position, COMP_LORE, 0).is_some());
+        assert_eq!(position, lore.len());
+        let mut container = vec![0x80, 0x02];
+        container.resize(container.len() + 256, 0);
+        let mut position = 0;
+        assert!(slot_read_component(&container, &mut position, COMP_CONTAINER, 0).is_some());
+        assert_eq!(position, container.len());
     }
 }

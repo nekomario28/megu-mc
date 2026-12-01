@@ -3253,22 +3253,25 @@ fn read_uuid_list(r: &mut WireReader<'_>) -> Result<Vec<[u8; 16]>, String> {
     Ok(out)
 }
 
-// --- Bounded `Slot` / data-component skipper -------------------------------
+// --- Bounded `Slot` framing -------------------------------------------------
 //
 // A `Slot` is `VarInt count`; when non-zero: `VarInt itemId`,
 // `VarInt addedComponentCount`, `VarInt removedComponentCount`, then
 // `addedComponentCount` (component-type VarInt + payload) pairs and
-// `removedComponentCount` bare component-type VarInts. Component payloads are
-// walked — never interpreted — so hostile component bodies cannot desync the
-// parse or allocate unboundedly.
+// `removedComponentCount` bare component-type VarInts.
+//
+// The component *payloads* carry no length prefix, so their boundary can only
+// be recovered by walking the shape vanilla's `DataComponentType` stream codec
+// defines. That shape has exactly one owner in this tree —
+// `megu_proto::item_components`, reached through
+// `megu_proto::codec::skip_component_payload` — and this file must not keep a
+// second table of it: a wrong field width here does not "fail to read a field",
+// it hands the next component's bytes to the wrong type.
 
 /// Component-type ids a `Slot` may reference, sourced from `megu-proto`'s
 /// `V767_COMPONENTS` table rather than a local literal: a component added to
 /// the protocol must not leave this skipper rejecting valid ids.
 pub const SLOT_COMPONENT_TYPE_COUNT: i64 = megu_proto::V767_COMPONENT_COUNT as i64;
-const SLOT_MAX_DEPTH: usize = 16;
-const SLOT_MAX_NBT_DEPTH: usize = 64;
-const SLOT_MAX_LIST_LEN: usize = 1_000_000;
 
 /// VarInt reader over a raw slice mirroring the server's `read_protocol_i32`:
 /// at most five bytes, values must fit `u32`, then sign-extend like i32.
@@ -3285,464 +3288,24 @@ fn slot_varint(b: &[u8], p: &mut usize) -> Option<i64> {
     None
 }
 
-fn slot_bytes(b: &[u8], p: &mut usize, len: usize) -> Option<()> {
-    let end = (*p).checked_add(len)?;
-    b.get(*p..end)?;
-    *p = end;
-    Some(())
-}
-
-/// Strict boolean byte: only `0`/`1` are valid on the component wire.
-fn slot_bool(b: &[u8], p: &mut usize) -> Option<bool> {
-    let value = *b.get(*p)?;
-    if value > 1 {
-        return None;
-    }
-    *p += 1;
-    Some(value != 0)
-}
-
 fn slot_count(b: &[u8], p: &mut usize, max: i64) -> Option<usize> {
     usize::try_from(slot_varint(b, p)?)
         .ok()
         .filter(|&n| n <= max as usize)
 }
 
-fn slot_string(b: &[u8], p: &mut usize) -> Option<()> {
-    let len = slot_count(b, p, 98301)?;
-    let text = b.get(*p..(*p).checked_add(len)?)?;
-    std::str::from_utf8(text).ok()?;
-    *p += len;
-    Some(())
-}
-
-fn slot_nbt_payload(b: &[u8], p: &mut usize, tag: u8, depth: usize) -> Option<()> {
-    if depth > SLOT_MAX_NBT_DEPTH {
-        return None;
-    }
-    match tag {
-        1 => slot_bytes(b, p, 1)?,
-        2 => slot_bytes(b, p, 2)?,
-        3 | 5 => slot_bytes(b, p, 4)?,
-        4 | 6 => slot_bytes(b, p, 8)?,
-        7 | 11 | 12 => {
-            let length = i32::from_be_bytes(b.get(*p..(*p).checked_add(4)?)?.try_into().ok()?);
-            *p += 4;
-            let length = usize::try_from(length).ok()?;
-            let element_size = match tag {
-                7 => 1,
-                11 => 4,
-                12 => 8,
-                _ => return None,
-            };
-            slot_bytes(b, p, length.checked_mul(element_size)?)?;
-        }
-        8 => {
-            let length =
-                u16::from_be_bytes(b.get(*p..(*p).checked_add(2)?)?.try_into().ok()?) as usize;
-            slot_bytes(b, p, 2 + length)?;
-        }
-        9 => {
-            let element_tag = *b.get(*p)?;
-            *p += 1;
-            let length = i32::from_be_bytes(b.get(*p..(*p).checked_add(4)?)?.try_into().ok()?);
-            *p += 4;
-            let length = usize::try_from(length).ok()?;
-            if length > SLOT_MAX_LIST_LEN || (element_tag == 0 && length != 0) {
-                return None;
-            }
-            for _ in 0..length {
-                slot_nbt_payload(b, p, element_tag, depth + 1)?;
-            }
-        }
-        10 => loop {
-            let child_tag = *b.get(*p)?;
-            *p += 1;
-            if child_tag == 0 {
-                break;
-            }
-            if child_tag > 12 {
-                return None;
-            }
-            let name_length =
-                u16::from_be_bytes(b.get(*p..(*p).checked_add(2)?)?.try_into().ok()?) as usize;
-            slot_bytes(b, p, 2 + name_length)?;
-            slot_nbt_payload(b, p, child_tag, depth + 1)?;
-        },
-        _ => return None,
-    }
-    Some(())
-}
-
-fn slot_nbt(b: &[u8], p: &mut usize) -> Option<()> {
-    let tag = *b.get(*p)?;
-    if !(1..=12).contains(&tag) {
-        return None;
-    }
-    *p += 1;
-    slot_nbt_payload(b, p, tag, 0)
-}
-
-fn slot_optional_nbt(b: &[u8], p: &mut usize) -> Option<()> {
-    if *b.get(*p)? == 0 {
-        *p += 1;
-        Some(())
-    } else {
-        slot_nbt(b, p)
-    }
-}
-
-fn slot_text(b: &[u8], p: &mut usize) -> Option<()> {
-    slot_nbt(b, p)
-}
-
-fn slot_optional_string(b: &[u8], p: &mut usize) -> Option<()> {
-    if slot_bool(b, p)? {
-        slot_string(b, p)?;
-    }
-    Some(())
-}
-
-fn slot_holder_set(b: &[u8], p: &mut usize) -> Option<()> {
-    let kind = slot_varint(b, p)?;
-    if kind == 0 {
-        slot_string(b, p)?;
-    } else {
-        for _ in 0..usize::try_from(kind - 1).ok().filter(|&n| n <= 4096)? {
-            slot_varint(b, p)?;
-        }
-    }
-    Some(())
-}
-
-fn slot_block_predicate(b: &[u8], p: &mut usize) -> Option<()> {
-    if slot_bool(b, p)? {
-        slot_holder_set(b, p)?;
-    }
-    if slot_bool(b, p)? {
-        for _ in 0..slot_count(b, p, 256)? {
-            slot_string(b, p)?;
-            if slot_bool(b, p)? {
-                slot_string(b, p)?;
-            } else {
-                slot_string(b, p)?;
-                slot_string(b, p)?;
-            }
-        }
-    }
-    slot_optional_nbt(b, p)
-}
-
-fn slot_trim_material(b: &[u8], p: &mut usize) -> Option<()> {
-    slot_string(b, p)?;
-    slot_varint(b, p)?;
-    for _ in 0..slot_count(b, p, 256)? {
-        slot_varint(b, p)?;
-        slot_string(b, p)?;
-    }
-    slot_nbt(b, p)
-}
-
-fn slot_trim_pattern(b: &[u8], p: &mut usize) -> Option<()> {
-    slot_string(b, p)?;
-    slot_varint(b, p)?;
-    slot_nbt(b, p)?;
-    slot_bool(b, p)?;
-    Some(())
-}
-
-fn slot_sound_event(b: &[u8], p: &mut usize) -> Option<()> {
-    slot_string(b, p)?;
-    if slot_bool(b, p)? {
-        slot_bytes(b, p, 4)?;
-    }
-    Some(())
-}
-
-fn slot_sound_holder(b: &[u8], p: &mut usize) -> Option<()> {
-    if slot_varint(b, p)? == 0 {
-        slot_sound_event(b, p)?;
-    }
-    Some(())
-}
-
-fn slot_instrument_data(b: &[u8], p: &mut usize) -> Option<()> {
-    slot_sound_holder(b, p)?;
-    slot_bytes(b, p, 8)?;
-    slot_nbt(b, p)
-}
-
-fn slot_jukebox_song_data(b: &[u8], p: &mut usize) -> Option<()> {
-    slot_sound_holder(b, p)?;
-    slot_nbt(b, p)?;
-    slot_bytes(b, p, 4)?;
-    slot_varint(b, p)?;
-    Some(())
-}
-
-fn slot_firework_explosion(b: &[u8], p: &mut usize) -> Option<()> {
-    if !(0..=4).contains(&slot_varint(b, p)?) {
-        return None;
-    }
-    for _ in 0..2 {
-        let count = slot_count(b, p, 256)?;
-        slot_bytes(b, p, count.checked_mul(4)?)?;
-    }
-    slot_bool(b, p)?;
-    slot_bool(b, p)?;
-    Some(())
-}
-
-/// Skip an `attribute_modifiers` component payload (type 12): bounded
-/// modifier count, each {attribute varint, name varint+utf8, f64 amount,
-/// operation varint, slot varint}, then the show-in-tooltip byte.
-fn slot_attr_modifiers(b: &[u8], p: &mut usize) -> Option<()> {
-    let n = slot_varint(b, p)?;
-    if !(0..=1024).contains(&n) {
-        return None;
-    }
-    for _ in 0..n {
-        slot_varint(b, p)?; // attribute id
-        let id_len = usize::try_from(slot_varint(b, p)?).ok()?;
-        if id_len > 32767 {
-            return None;
-        }
-        slot_bytes(b, p, id_len)?;
-        slot_bytes(b, p, 8)?; // amount f64
-        slot_varint(b, p)?; // operation
-        slot_varint(b, p)?; // slot group
-    }
-    slot_bool(b, p)?;
-    Some(())
-}
-
-/// Skip the detail part of a mob-effect instance, including hidden effects.
-fn slot_potion_details(b: &[u8], p: &mut usize, depth: usize) -> Option<()> {
-    if depth == 16 {
-        return None;
-    }
-    slot_varint(b, p)?; // amplifier
-    slot_varint(b, p)?; // duration
-    for _ in 0..3 {
-        slot_bool(b, p)?; // ambient, visible, icon
-    }
-    if slot_bool(b, p)? {
-        slot_potion_details(b, p, depth + 1)?;
-    }
-    Some(())
-}
-
-fn slot_mob_effect(b: &[u8], p: &mut usize) -> Option<()> {
-    slot_varint(b, p)?; // effect registry ID
-    slot_potion_details(b, p, 0)
-}
-
-/// 1.21.1 potion contents: optional potion ID, optional color, and effects.
-fn slot_potion_contents(b: &[u8], p: &mut usize) -> Option<()> {
-    if slot_bool(b, p)? {
-        slot_varint(b, p)?;
-    }
-    if slot_bool(b, p)? {
-        slot_bytes(b, p, 4)?;
-    }
-    for _ in 0..slot_count(b, p, 256)? {
-        slot_mob_effect(b, p)?;
-    }
-    Some(())
-}
-
-/// Advance over a Protocol 767 data-component payload.
-fn slot_component(b: &[u8], p: &mut usize, ty: i64, depth: usize) -> Option<()> {
-    match ty {
-        0 => slot_nbt(b, p)?,
-        1..=3 | 13 | 16 | 26 | 28 | 41 | 50 => {
-            slot_varint(b, p)?;
-        }
-        8 => {
-            if !(0..=3).contains(&slot_varint(b, p)?) {
-                return None;
-            }
-        }
-        4 | 18 => {
-            slot_bool(b, p)?;
-        }
-        5 | 6 => slot_text(b, p)?,
-        7 => {
-            for _ in 0..slot_count(b, p, 256)? {
-                slot_optional_nbt(b, p)?;
-            }
-        }
-        9 | 23 => {
-            for _ in 0..slot_count(b, p, 256)? {
-                slot_varint(b, p)?;
-                slot_varint(b, p)?;
-            }
-            slot_bool(b, p)?;
-        }
-        10 | 11 => {
-            for _ in 0..slot_count(b, p, 256)? {
-                slot_block_predicate(b, p)?;
-            }
-            slot_bool(b, p)?;
-        }
-        12 => slot_attr_modifiers(b, p)?,
-        14 | 15 | 17 | 21 => {} // Unit components have zero-byte payloads.
-        19 | 27 | 36..=39 | 43 | 55 | 56 => slot_nbt(b, p)?,
-        20 => {
-            slot_varint(b, p)?; // nutrition
-            slot_bytes(b, p, 4)?; // saturation
-            slot_bool(b, p)?; // can always eat
-            slot_bytes(b, p, 4)?; // eating seconds
-            if slot_bool(b, p)? {
-                slot_stack(b, p, depth + 1)?; // conversion item
-            }
-            for _ in 0..slot_count(b, p, 256)? {
-                slot_mob_effect(b, p)?;
-                slot_bytes(b, p, 4)?; // probability
-            }
-        }
-        22 => {
-            for _ in 0..slot_count(b, p, 256)? {
-                slot_holder_set(b, p)?;
-                if slot_bool(b, p)? {
-                    slot_bytes(b, p, 4)?;
-                }
-                if slot_bool(b, p)? {
-                    slot_bool(b, p)?;
-                }
-            }
-            slot_bytes(b, p, 4)?;
-            slot_varint(b, p)?;
-        }
-        24 => {
-            slot_bytes(b, p, 4)?;
-            slot_bool(b, p)?;
-        }
-        25 => slot_bytes(b, p, 4)?,
-        29 | 30 | 52 => {
-            for _ in 0..slot_count(b, p, 256)? {
-                slot_stack(b, p, depth + 1)?;
-            }
-        }
-        31 => slot_potion_contents(b, p)?,
-        32 => {
-            for _ in 0..slot_count(b, p, 256)? {
-                slot_varint(b, p)?;
-                slot_varint(b, p)?;
-            }
-        }
-        33 => {
-            for _ in 0..slot_count(b, p, 100)? {
-                slot_string(b, p)?;
-                slot_optional_string(b, p)?;
-            }
-        }
-        34 => {
-            slot_string(b, p)?;
-            slot_optional_string(b, p)?;
-            slot_string(b, p)?;
-            slot_varint(b, p)?;
-            for _ in 0..slot_count(b, p, 100)? {
-                slot_text(b, p)?;
-                slot_optional_nbt(b, p)?;
-            }
-            slot_bool(b, p)?;
-        }
-        35 => {
-            if slot_varint(b, p)? == 0 {
-                slot_trim_material(b, p)?;
-            }
-            if slot_varint(b, p)? == 0 {
-                slot_trim_pattern(b, p)?;
-            }
-            slot_bool(b, p)?;
-        }
-        40 => {
-            if slot_varint(b, p)? == 0 {
-                slot_instrument_data(b, p)?;
-            }
-        }
-        42 => {
-            if slot_bool(b, p)? {
-                if slot_varint(b, p)? == 0 {
-                    slot_jukebox_song_data(b, p)?;
-                }
-            } else {
-                slot_string(b, p)?;
-            }
-            slot_bool(b, p)?;
-        }
-        44 => {
-            if slot_bool(b, p)? {
-                slot_string(b, p)?;
-                slot_bytes(b, p, 8)?;
-            }
-            slot_bool(b, p)?;
-        }
-        45 => slot_firework_explosion(b, p)?,
-        46 => {
-            slot_varint(b, p)?;
-            for _ in 0..slot_count(b, p, 256)? {
-                slot_firework_explosion(b, p)?;
-            }
-        }
-        47 => {
-            if slot_bool(b, p)? {
-                slot_string(b, p)?;
-            }
-            if slot_bool(b, p)? {
-                slot_bytes(b, p, 16)?;
-            }
-            for _ in 0..slot_count(b, p, 256)? {
-                slot_string(b, p)?;
-                slot_string(b, p)?;
-                if slot_bool(b, p)? {
-                    slot_string(b, p)?;
-                }
-            }
-        }
-        48 => slot_string(b, p)?,
-        49 => {
-            for _ in 0..slot_count(b, p, 256)? {
-                if slot_varint(b, p)? == 0 {
-                    slot_string(b, p)?;
-                    slot_string(b, p)?;
-                }
-                if !(0..=15).contains(&slot_varint(b, p)?) {
-                    return None;
-                }
-            }
-        }
-        51 => {
-            for _ in 0..slot_count(b, p, 4)? {
-                slot_varint(b, p)?;
-            }
-        }
-        53 => {
-            for _ in 0..slot_count(b, p, 256)? {
-                slot_string(b, p)?;
-                slot_string(b, p)?;
-            }
-        }
-        54 => {
-            for _ in 0..slot_count(b, p, 256)? {
-                slot_nbt(b, p)?;
-                slot_varint(b, p)?;
-                slot_varint(b, p)?;
-            }
-        }
-        _ => return None,
-    }
-    Some(())
+/// Advance `*p` over one protocol-767 component payload. Delegates to the one
+/// owner: the walker *is* the decoder, because a component value has no length
+/// prefix, so a second implementation here would be a second wire authority.
+fn slot_component(b: &[u8], p: &mut usize, ty: i64) -> Option<()> {
+    let type_id = u32::try_from(ty).ok()?;
+    megu_proto::codec::skip_component_payload(b, p, type_id).ok()
 }
 
 /// Skip one full `Slot` (count + optional item payload) starting at `*p`;
-/// advances `p` past it. Depth-capped for nested stacks (food conversion,
-/// bundle/container contents).
-fn slot_stack(b: &[u8], p: &mut usize, depth: usize) -> Option<()> {
-    if depth > SLOT_MAX_DEPTH {
-        return None;
-    }
+/// advances `p` past it. Nested stacks (food conversion, bundle/container
+/// contents) are bounded by the owner's own depth rules.
+fn slot_stack(b: &[u8], p: &mut usize) -> Option<()> {
     let cnt = slot_varint(b, p)?;
     if cnt == 0 {
         return Some(());
@@ -3761,7 +3324,7 @@ fn slot_stack(b: &[u8], p: &mut usize, depth: usize) -> Option<()> {
         if !(0..SLOT_COMPONENT_TYPE_COUNT).contains(&ty) {
             return None;
         }
-        slot_component(b, p, ty, depth)?;
+        slot_component(b, p, ty)?;
     }
     for _ in 0..nrem {
         let ty = slot_varint(b, p)?;
@@ -3775,7 +3338,7 @@ fn slot_stack(b: &[u8], p: &mut usize, depth: usize) -> Option<()> {
 /// Skip one `Slot` at `start`; returns the offset just past it.
 fn slot_skip_extent(b: &[u8], start: usize) -> Option<usize> {
     let mut p = start;
-    slot_stack(b, &mut p, 0)?;
+    slot_stack(b, &mut p)?;
     Some(p)
 }
 
@@ -3907,7 +3470,7 @@ pub fn decode_item_stack_components(wire: &[u8]) -> Result<(ItemStackComponents,
             return Err(MALFORMED.into());
         }
         let start = p;
-        slot_component(wire, &mut p, ty, 0).ok_or(MALFORMED)?;
+        slot_component(wire, &mut p, ty).ok_or(MALFORMED)?;
         added.push(ItemComponentPatch {
             type_id: ty as i32,
             data: wire[start..p].to_vec(),
@@ -3991,7 +3554,7 @@ fn read_merchant_item_cost(r: &mut WireReader<'_>) -> Result<MerchantItemCost, S
         if !(0..SLOT_COMPONENT_TYPE_COUNT).contains(&ty) {
             return Err("unknown component type".into());
         }
-        slot_component(body, &mut p, ty, 0).ok_or("malformed component payload")?;
+        slot_component(body, &mut p, ty).ok_or("malformed component payload")?;
     }
     let components_wire = r.take(p)?.to_vec();
     Ok(MerchantItemCost {
@@ -5455,7 +5018,7 @@ pub fn encode_item_stack_components(stack: &ItemStackComponents) -> Result<Vec<u
         let id = i64::from(patch.type_id);
         let mut end = 0;
         if !(0..SLOT_COMPONENT_TYPE_COUNT).contains(&id)
-            || slot_component(&patch.data, &mut end, id, 0).is_none()
+            || slot_component(&patch.data, &mut end, id).is_none()
             || end != patch.data.len()
         {
             return Err(format!("invalid item stack component payload for ID {id}"));
@@ -9221,4 +8784,215 @@ mod tests {
             assert_eq!(is_flat, flat, "is_flat lost for flat={flat}");
         }
     }
+    // -- one component-wire owner, three callers -------------------------
+    //
+    // The same vanilla payloads `proto/src/codec.rs` pins, in registry order.
+    // Component values carry no length prefix, so a table that disagrees with
+    // vanilla does not "fail to read a field" — it hands the next component's
+    // bytes to the wrong type. Pinning the identical byte set here and in the
+    // server keeps all three owners honest.
+    const VANILLA_COMPONENT_PAYLOADS: [&str; 57] = [
+        "0a00", // 0 custom_data
+        "40", // 1 max_stack_size
+        "64", // 2 max_damage
+        "07", // 3 damage
+        "01", // 4 unbreakable
+        "08000178", // 5 custom_name
+        "08000179", // 6 item_name
+        "020800016108000162", // 7 lore
+        "02", // 8 rarity
+        "01010101", // 9 enchantments
+        "010000010a0000", // 10 can_place_on
+        "01010201010106666163696e670001056e6f727468000000", // 11 can_break
+        "0000", // 12 attribute_modifiers
+        "05", // 13 custom_model_data
+        "", // 14 hide_additional_tooltip
+        "", // 15 hide_tooltip
+        "03", // 16 repair_cost
+        "", // 17 creative_slot_lock
+        "01", // 18 enchantment_glint_override
+        "0a00", // 19 intangible_projectile
+        "143f19999a013fcccccd010101000001010064000101003f800000", // 20 food
+        "", // 21 fire_resistant
+        "01020100003f80000001", // 22 tool
+        "01010101", // 23 stored_enchantments
+        "004080c001", // 24 dyed_color
+        "00112233", // 25 map_color
+        "01", // 26 map_id
+        "0a00", // 27 map_decorations
+        "01", // 28 map_post_processing
+        "0101010000", // 29 charged_projectiles
+        "0101010000", // 30 bundle_contents
+        "0105010000ff000101006400010100", // 31 potion_contents
+        "010264", // 32 suspicious_stew_effects
+        "01047061676500", // 33 writable_book_content
+        "01740001610001080001700000", // 34 written_book_content
+        "00106d696e6563726166743a71756172747a013f000000000800017100106d696e6563726166743a73656e74727901080001700000", // 35 trim
+        "0a00", // 36 debug_stick_state
+        "0a00", // 37 entity_data
+        "0a00", // 38 bucket_entity_data
+        "0a00", // 39 block_entity_data
+        "0001013f800000", // 40 instrument
+        "02", // 41 ominous_bottle_amplifier
+        "000d6d696e6563726166743a63617400", // 42 jukebox_playable
+        "090000000000", // 43 recipes
+        "0001", // 44 lodestone_tracker
+        "0001000000ff000001", // 45 firework_explosion
+        "01010001000000ff000001", // 46 fireworks
+        "010553746576650000", // 47 profile
+        "0e6d696e6563726166743a62656c6c", // 48 note_block_sound
+        "010201", // 49 banner_patterns
+        "03", // 50 base_color
+        "0401020304", // 51 pot_decorations
+        "020001010000", // 52 container
+        "0106666163696e67056e6f727468", // 53 block_state
+        "010a000102", // 54 bees
+        "0a00", // 55 lock
+        "0a00", // 56 container_loot
+    ];
+
+    fn hex_payload(hex: &str) -> Vec<u8> {
+        let digits: Vec<u8> = hex.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+        assert_eq!(digits.len() % 2, 0, "odd hex length in {hex:?}");
+        digits
+            .chunks(2)
+            .map(|pair| {
+                u8::from_str_radix(std::str::from_utf8(pair).expect("ascii hex"), 16)
+                    .expect("hex digit")
+            })
+            .collect()
+    }
+
+    /// `Slot` framing around one added component: count, item, one added, none
+    /// removed, then the type id and its payload.
+    fn slot_with_component(type_id: u32, payload: &[u8]) -> Vec<u8> {
+        let mut wire = vec![1u8, 1u8, 1u8, 0u8];
+        write_varint(&mut wire, type_id as i32);
+        wire.extend_from_slice(payload);
+        wire
+    }
+
+    #[test]
+    fn the_client_walker_frames_exactly_what_the_proto_owner_frames() {
+        assert_eq!(
+            VANILLA_COMPONENT_PAYLOADS.len(),
+            SLOT_COMPONENT_TYPE_COUNT as usize
+        );
+        for (id, hex) in VANILLA_COMPONENT_PAYLOADS.iter().enumerate() {
+            let payload = hex_payload(hex);
+            let type_id = id as u32;
+            let owner = megu_proto::codec::component_extent(&payload, 0, type_id)
+                .unwrap_or_else(|e| panic!("proto owner rejected component {id}: {e}"));
+            assert_eq!(owner, payload.len(), "proto extent for component {id}");
+            let mut pos = 0;
+            slot_component(&payload, &mut pos, id as i64)
+                .unwrap_or_else(|| panic!("client walker rejected component {id}"));
+            assert_eq!(
+                pos,
+                payload.len(),
+                "client walker framed {pos} of {} bytes for component {id}",
+                payload.len()
+            );
+            // The retained patch bytes are the peer's own payload, verbatim.
+            let wire = slot_with_component(type_id, &payload);
+            let (stack, consumed) =
+                decode_item_stack_components(&wire).expect("slot decodes through the owner");
+            assert_eq!(consumed, wire.len(), "slot extent for component {id}");
+            assert_eq!(stack.added.len(), 1);
+            assert_eq!(stack.added[0].type_id, id as i32);
+            assert_eq!(stack.added[0].data, payload, "component {id} bytes changed");
+            // One byte short is a truncated component, never a shorter one.
+            if let Some(last) = payload.len().checked_sub(1) {
+                let mut short = payload.clone();
+                short.truncate(last);
+                let mut pos = 0;
+                assert!(
+                    slot_component(&short, &mut pos, id as i64).is_none(),
+                    "client walker accepted a truncated component {id}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_client_walker_fails_closed_outside_the_registry() {
+        let mut pos = 0;
+        assert!(slot_component(&[0x01], &mut pos, SLOT_COMPONENT_TYPE_COUNT).is_none());
+        let mut pos = 0;
+        assert!(slot_component(&[0x01], &mut pos, -1).is_none());
+        // A negative count is not an empty slot.
+        assert!(decode_item_stack_components(&[0xff, 0xff, 0xff, 0xff, 0xff]).is_err());
+    }
+
+    #[test]
+    fn the_client_keeps_the_vanilla_hard_shapes() {
+        // trim (35): the inline `TrimMaterial` spends four bytes on
+        // `itemModelIndex` between the ingredient and the overrides map.
+        let trim = hex_payload(&VANILLA_COMPONENT_PAYLOADS[35]);
+        let expected_trim_len = 53;
+        assert_eq!(
+            trim.len(),
+            expected_trim_len,
+            "inline trim material must carry the itemModelIndex FLOAT"
+        );
+        match megu_proto::codec::decode_component(35, &trim).expect("trim") {
+            megu_proto::item_components::VerifiedComponent::Trim(trim) => {
+                match trim.material {
+                    megu_proto::item_components::Holder::Inline(material) => {
+                        assert_eq!(material.item_model_index, 0.5);
+                    }
+                    other => panic!("trim material decoded as {other:?}"),
+                }
+            }
+            other => panic!("trim decoded as {other:?}"),
+        }
+
+        // food (20): a converting food (honey bottle, stew, ominous bottle) must
+        // keep the presence bool in front of the conversion stack.
+        let food = hex_payload(&VANILLA_COMPONENT_PAYLOADS[20]);
+        match megu_proto::codec::decode_component(20, &food).expect("food") {
+            megu_proto::item_components::VerifiedComponent::Food(food) => {
+                assert!(food.converts_to.is_some(), "usingConvertsTo was dropped");
+                assert_eq!(food.effects.len(), 1);
+            }
+            other => panic!("food decoded as {other:?}"),
+        }
+
+        // potion_contents (31) is the three-field record; a fourth field is
+        // trailing data.
+        let potion = hex_payload(&VANILLA_COMPONENT_PAYLOADS[31]);
+        assert!(megu_proto::codec::decode_component(31, &potion).is_ok());
+        let mut trailing = potion.clone();
+        trailing.push(0);
+        assert!(megu_proto::codec::decode_component(31, &trailing).is_err());
+
+        // instrument (40) inline is sound holder + useDuration + float range.
+        assert!(megu_proto::codec::decode_component(
+            40,
+            &hex_payload(&VANILLA_COMPONENT_PAYLOADS[40])
+        )
+        .is_ok());
+
+        // recipes (43) is a TAG_List root, not a compound.
+        let recipes = hex_payload(&VANILLA_COMPONENT_PAYLOADS[43]);
+        assert_eq!(recipes.first(), Some(&9));
+        assert!(decode_item_stack_components(&slot_with_component(43, &recipes)).is_ok());
+
+        // lore (7) and container (52) reach vanilla's 256-entry caps through the
+        // client as well as through the owner.
+        let mut lore = vec![0x80, 0x02];
+        for _ in 0..256 {
+            lore.extend_from_slice(&[0x08, 0x00, 0x01, 0x61]);
+        }
+        let (stack, consumed) =
+            decode_item_stack_components(&slot_with_component(7, &lore)).expect("256 lore lines");
+        assert_eq!(consumed, 4 + 1 + lore.len());
+        assert_eq!(stack.added[0].data, lore);
+        let mut container = vec![0x80, 0x02];
+        container.resize(container.len() + 256, 0);
+        let (stack, _) = decode_item_stack_components(&slot_with_component(52, &container))
+            .expect("256 container slots");
+        assert_eq!(stack.added[0].data, container);
+    }
+
 }
