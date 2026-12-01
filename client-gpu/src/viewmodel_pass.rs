@@ -1821,34 +1821,27 @@ pub fn viewmodel_transform_chain(
     vm: &FirstPersonViewmodel,
     arm_model: ArmModel,
 ) -> HandTransformChain {
-    viewmodel_transform_chain_with(vm, arm_model, false, None)
+    viewmodel_transform_chain_with(vm, arm_model, None)
 }
 
 /// [`viewmodel_transform_chain`] for one hand, with the held model's
 /// `display` placement applied after vanilla's arm chain.
 ///
-/// `left_hand` selects the `display` entry only. The arm chain stays the
-/// right-arm one because the offhand pass mirrors its geometry afterwards, and
-/// that mirroring is exactly vanilla's own two reflections: the
-/// `HumanoidArm` sign flip in `renderArmWithItem` and
-/// `ItemTransform.apply`'s left-hand negation of `translation.x`,
-/// `rotation.y` and `rotation.z`. With `M` the `X` reflection, `A_right` the
-/// right-arm chain and `D_left` the `firstperson_lefthand` entry,
-///
-/// ```text
-/// vanilla left hand = M * A_right * D_left * M   (the trailing M is `f = -1`)
-/// this pass         = M * (A_right * D_left)     (mirror the emitted cuboid)
-/// ```
-///
-/// so the entry is recorded with `apply`'s terms unnegated — negating here as
-/// well would cancel the mirror. Selecting the entry per hand keeps the two
-/// genuinely different entries vanilla ships (`item/handheld` names both, the
-/// shield's differ), instead of deriving the left hand from the right one,
-/// which is only equivalent because the emitted cuboid is mirror symmetric.
+/// The chain is always composed in right-hand space: the arm chain is the
+/// right-arm one because the offhand pass mirrors its geometry afterwards,
+/// and the `display` entry is always `firstperson_righthand` for the same
+/// reason. Vanilla authors the `firstperson_lefthand` entry pre-mirrored for
+/// `ItemTransform.apply(true, ..)` — which negates `translation.x` and
+/// `rotation.y/z` — so feeding it into a chain that is mirrored only at the
+/// end double-counts the hand flip (the shield's +10/-10 x translations
+/// placed the offhand mesh more than a block outside the frustum). The
+/// right-hand entry is the unmirrored input both hands share in this
+/// architecture; the remaining approximation is that vanilla items whose two
+/// entries differ beyond the mirror (shield `y` 0 vs 2) render the offhand
+/// with the right-hand values, a sub-pixel difference in practice.
 pub fn viewmodel_transform_chain_with(
     vm: &FirstPersonViewmodel,
     arm_model: ArmModel,
-    left_hand: bool,
     model: Option<&HeldItemModel>,
 ) -> HandTransformChain {
     let mut chain = HandTransformChain::new();
@@ -1885,10 +1878,19 @@ pub fn viewmodel_transform_chain_with(
                 use_ticks,
                 vm.use_duration_ticks,
             ));
+            // The pass mirrors left-handed geometry at the end (vertex x
+            // negation + winding flip), so the whole chain is composed in
+            // right-hand space — the same space vanilla's unmirrored
+            // `ItemTransform.apply(false, ..)` produces. Feeding the
+            // `firstperson_lefthand` entry here double-counts the hand flip:
+            // vanilla authors that entry pre-mirrored for `apply(true, ..)`
+            // (shield x translation +10 vs -10), which pushed left-hand items
+            // more than a block offscreen. The right-hand entry is the
+            // correct input for both hands in this architecture.
             push_held_model_placement(
                 &mut chain,
                 model.map_or_else(|| held_model_fallback_box(kind), |model| model.model_box),
-                model.and_then(|model| model.display_for_arm(left_hand)),
+                model.and_then(|model| model.display_for_arm(false)),
             );
         }
     }
@@ -2095,7 +2097,7 @@ pub fn stage_builtin_entity_held_item(
     // canonical right-hand item placement and mirrors X once below for the
     // left arm (`hand_draws_left_arm`), matching vanilla's two reflections.
     let left_arm = hand_draws_left_arm(vm, offhand);
-    let transform = viewmodel_transform_chain_with(vm, ArmModel::Wide, left_arm, model).compose();
+    let transform = viewmodel_transform_chain_with(vm, ArmModel::Wide, model).compose();
     let color = held_color(vm);
     let mut writer = GeometryWriter {
         vertices,
@@ -2183,7 +2185,7 @@ fn build_hand_geometry(
     }
     let kind = classify_held_model(vm, model);
     let left_arm = hand_draws_left_arm(vm, offhand);
-    let transform = viewmodel_transform_chain_with(vm, arm_model, left_arm, model).compose();
+    let transform = viewmodel_transform_chain_with(vm, arm_model, model).compose();
     let vertex_capacity = vertices.len();
     let index_capacity = indices.len();
     let mut writer = GeometryWriter {
