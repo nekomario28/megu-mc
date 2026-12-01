@@ -594,13 +594,29 @@ image the container network is the isolation boundary and the operator's
 `-p` still decides exposure; all three stay overridable from the
 environment.
 
-The server reads `assets/`, `datapacks/` and `config_packets.bin` from
-its working directory. Without them it still starts, but worldgen and the
-client registry handshake have no data — mount a `/data` volume that
-carries the output of
-[tools/vanilla_data/gen_vanilla_data.sh](../tools/vanilla_data/gen_vanilla_data.sh)
-run against your own 1.21.1 server.jar. The full container data procedure
-is [docs/release-checklist.md](release-checklist.md) §5.
+The server reads `assets/` (the block registry), `datapacks/` (worldgen and
+registry content) and `config_packets.bin` (the pinned configuration-phase
+capture) from its working directory. None of them is committed to the
+repository, and the release archive ships the binary only, so a fresh install
+has to generate them **before** it boots: the server refuses to start without
+them, exits with code 2, and names the deficit in one line —
+`[spine] configuration exchange not ready: …` for the capture,
+`[spine] vanilla content not ready: …` for the block registry, or
+`[wg] refusing to boot: the world preset's generator could not be built …` for
+worldgen. Each of those lines ends with the `VANILLA_DATA_MISSING`
+instruction:
+
+```sh
+tools/vanilla_data/gen_vanilla_data.sh --jar /path/to/1.21.1/server.jar \
+    --fetch-fabric-mappings --accept-eula
+```
+
+That writes `assets/block_states_1211.json` and the rest of `assets/`, the
+`datapacks/vanilla` worldgen tree, and the configuration registry stream. The
+only boot that needs none of it is an explicit `level-type=flat` world, which
+carries its own layers. Mount a `/data` volume that carries the generated
+output. The full container data procedure is
+[docs/release-checklist.md](release-checklist.md) §5.
 
 ## 5. World inspection, migration and status probing
 

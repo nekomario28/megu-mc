@@ -797,6 +797,9 @@ const SPAWN_CYCLE_GT: u64 = 200; // 10s
 const CREEPER_FUSE_GT: u64 = 100; // 5s
 const BOBBER_PACKET_GT: u64 = 15; // 0.75s
 const BOLT_LIFE_GT: u64 = 10; // 0.5s visual
+/// `LightningRodBlock.onLightningStrike`: the rod schedules its own tick 8 game
+/// ticks out, and the callback clears `POWERED`.
+const LIGHTNING_ROD_POWERED_GT: u64 = 8;
 const TNT_FUSE_GT: u64 = 80; // 4s, TntBlock fuse
 const AIR_SUPPLY_GT: u64 = 300; // 15s, entity air supply
 const PICKUP_DELAY_GT: u64 = 10; // 0.5s, ItemEntity pickupDelay
@@ -1146,17 +1149,54 @@ const MAX_POWERED_PLATES: usize = 65536;
 fn powered_plates() -> &'static PoweredPlateSet {
     POWERED_PLATES.get_or_init(|| Mutex::new(HashSet::new()))
 }
-// plate states: unpowered id is odd, powered = id-1 (vanilla bool order true,false)
+// plate states: the plate family is the vanilla `minecraft:pressure_plates` tag
+// and the pressed state is the block's own property — `BasePressurePlateBlock.POWERED`
+// (`powered`) for the stone/wooden plates, `WeightedPressurePlateBlock.POWER`
+// (`power`, 0..=15, the entity weight) for the weighted pair. A numeric state
+// range here would be a copy of one jar's numbering and would silently stop
+// matching after `gen_vanilla_data.sh` regenerated the tables.
+/// `BasePressurePlateBlock.getSignalForState` / `WeightedPressurePlateBlock`: the
+/// signal this plate state emits, or `None` when the cell is not a plate.
+fn plate_signal(reg: &crate::block_registry::BReg, st: u32) -> Option<u32> {
+    if !reg.in_tag(st, "minecraft:pressure_plates") {
+        return None;
+    }
+    if let Some(power) = reg.get_prop(st, "powered") {
+        return Some(if power == "true" { 15 } else { 0 });
+    }
+    reg.get_prop(st, "power")
+        .and_then(|power| power.parse().ok())
+}
 fn plate_unpowered(st: u32) -> bool {
-    st == 5651 || (5717..=5733).contains(&st) && st % 2 == 1
+    // The contact scan's own predicate: a plate whose pressed state this scan
+    // can write, i.e. one that carries the boolean `powered` property and is
+    // currently up.
+    breg().is_some_and(|reg| {
+        reg.in_tag(st, "minecraft:pressure_plates")
+            && reg.get_prop(st, "powered").as_deref() == Some("false")
+    })
 }
 fn plate_powered(st: u32) -> bool {
-    st == 5650 || (5716..=5732).contains(&st) && st.is_multiple_of(2)
+    breg()
+        .and_then(|reg| plate_signal(reg, st))
+        .is_some_and(|signal| signal > 0)
+}
+
+/// The state a plate takes when an entity arrives or leaves.
+///
+/// Only the boolean `powered` plates are written here: a weighted plate's value
+/// is a count of the entities in its touch box
+/// (`WeightedPressurePlateBlock.getSignalStrength`), which this contact scan does
+/// not compute, so guessing `15` would power a heavy plate from one entity.
+/// `None` leaves the state alone and keeps the cell out of the contact set.
+fn plate_set_pressed(reg: &crate::block_registry::BReg, st: u32, pressed: bool) -> Option<u32> {
+    let power = reg.get_prop(st, "powered")?;
+    let want = if pressed { "true" } else { "false" };
+    (power != want).then(|| reg.with_prop(st, "powered", want))
 }
 
 /// Pressure plates: an entity standing on one powers it; the plate stays
-/// powered until the cell clears — vanilla bool order puts powered at the
-/// even id, unpowered odd. Contacts are keyed by `(DimId, x, y, z)` so a
+/// powered until the cell clears. Contacts are keyed by `(DimId, x, y, z)` so a
 /// Nether plate never shares state with an Overworld plate at the same xyz.
 fn pressure_plate_tick() {
     let __prof = tickprof::enabled();
@@ -1165,6 +1205,14 @@ fn pressure_plate_tick() {
         std::collections::HashSet::new();
     {
         for c in clients().lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            // `BasePressurePlateBlock.getSignalStrength` counts the entities in
+            // its touch box with `Level.getEntitiesOfClass`, whose default
+            // selector is `EntitySelector.NO_SPECTATORS`. A spectator therefore
+            // never presses a plate, and it also has no collision with the
+            // world, so it can stand inside the plate's cell unmoved.
+            if c.is_spectator() {
+                continue;
+            }
             let dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
             let p = c.pos.lock().unwrap_or_else(|e| e.into_inner());
             spots.insert((dim, p.0.floor() as i32, p.1.floor() as i32, p.2.floor() as i32));
@@ -1199,8 +1247,10 @@ fn pressure_plate_tick() {
             if __prof {
                 tickprof::PLATE_ON.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            set_block_dim(dim, x, y, z, st - 1);
-            note_block_update_dim(dim, x, y, z, st - 1);
+            if let Some(pressed) = breg().and_then(|reg| plate_set_pressed(reg, st, true)) {
+                set_block_dim(dim, x, y, z, pressed);
+                note_block_update_dim(dim, x, y, z, pressed);
+            }
             redstone_update_dim(dim, x, y - 1, z, true); // plate powers the block below
             if pw.len() < MAX_POWERED_PLATES || pw.contains(&(dim, x, y, z)) {
                 pw.insert((dim, x, y, z));
@@ -1226,8 +1276,10 @@ fn pressure_plate_tick() {
     for (dim, x, y, z) in off {
         let st = overlay_block_dim(dim, x, y, z).unwrap_or(0);
         if plate_powered(st) {
-            set_block_dim(dim, x, y, z, st + 1);
-            note_block_update_dim(dim, x, y, z, st + 1);
+            if let Some(released) = breg().and_then(|reg| plate_set_pressed(reg, st, false)) {
+                set_block_dim(dim, x, y, z, released);
+                note_block_update_dim(dim, x, y, z, released);
+            }
             redstone_update_dim(dim, x, y - 1, z, false);
         }
         pw.remove(&(dim, x, y, z));
@@ -1425,7 +1477,9 @@ fn note_lightning_rod_dim(dim: DimId, x: i32, y: i32, z: i32, old: u32, new: u32
 }
 
 /// `ServerLevel.findLightningRod`: the closest registered lightning rod within
-/// `LIGHTNING_ROD_SEARCH_RADIUS` of the strike column takes the bolt.
+/// `LIGHTNING_ROD_SEARCH_RADIUS` of the strike column takes the bolt. The
+/// answer is the *top* of the rod, i.e. the cell the bolt spawns in; the rod
+/// block itself is one below it.
 fn find_lightning_rod(dim: DimId, x: i32, y: i32, z: i32) -> Option<(i32, i32, i32)> {
     let r = i64::from(megu_core::world_cycle::LIGHTNING_ROD_SEARCH_RADIUS);
     let rods = lightning_rods().lock().unwrap_or_else(|e| e.into_inner());
@@ -1443,6 +1497,47 @@ fn find_lightning_rod(dim: DimId, x: i32, y: i32, z: i32) -> Option<(i32, i32, i
             dx * dx + dy * dy + dz * dz
         })
         .map(|&(_, rx, ry, rz)| (rx, ry + 1, rz))
+}
+
+/// `LightningRodBlock.onLightningStrike`: the struck rod takes `POWERED` and
+/// arms its own 8-game-tick callback, which clears it again
+/// (`LightningRodBlock.tick`). Vanilla's signal source then reads 15 while the
+/// property is set, so the bolt reaches adjacent dust and the block below.
+fn power_lightning_rod(dim: DimId, x: i32, y: i32, z: i32) {
+    let Some(reg) = breg() else { return };
+    let st = block_at_dim(dim, x, y, z);
+    // `minecraft:lightning_rod` is the only block whose name ends this way; the
+    // block identity is what `note_lightning_rod_dim` already keys the search
+    // index on, so the two cannot disagree about what a rod is.
+    if !reg.name_of(st).ends_with("lightning_rod") {
+        return;
+    }
+    let powered = reg.with_prop(st, "powered", "true");
+    if powered != st {
+        set_block_dim(dim, x, y, z, powered);
+        note_block_update_dim(dim, x, y, z, powered);
+    }
+    // The scheduled-block queue holds positions only, and a natural bolt strikes
+    // the Overworld (that is the only dimension `tickChunk` runs the weather roll
+    // in), so a rod elsewhere keeps `POWERED` until its cell is rewritten.
+    if dim != DimId::Overworld {
+        return;
+    }
+    let Some(block) = name_to_state("lightning_rod") else {
+        return;
+    };
+    let due = TICK_IDX.load(Ordering::Relaxed) as i64 + server_ticks(LIGHTNING_ROD_POWERED_GT) as i64;
+    let sub_order = BLOCK_TICK_ORDER.fetch_add(1, Ordering::Relaxed);
+    block_ticks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .schedule(scheduled_ticks::ScheduledTick {
+            pos: (x, y, z),
+            block,
+            due,
+            priority: 0,
+            sub_order,
+        });
 }
 
 /// One `ServerLevel.tickChunk` natural strike in a ticking Overworld chunk:
@@ -1478,7 +1573,11 @@ fn natural_lightning_strike(dim: DimId, x: i32, z: i32) {
     );
     broadcast(-1, |_c| (0x68, ts.clone()));
     if rod.is_some() {
-        // A lightning rod takes the bolt: no fire, no damage, no trap.
+        // A lightning rod takes the bolt: no fire, no entity damage, no skeleton
+        // trap — but it does become a powered signal source for 8 game ticks.
+        // `(bx, by - 1, bz)` is the rod block; `find_lightning_rod` answers the
+        // cell above it, where the bolt entity spawns.
+        power_lightning_rod(dim, bx, by - 1, bz);
         return;
     }
     // `LightningBolt` block effect: with `doFireTick` on, the strike can set
@@ -3868,11 +3967,50 @@ fn wash_away(x: i32, y: i32, z: i32) {
         drops().lock().unwrap_or_else(|e| e.into_inner()).push(d);
     }
 }
+/// The default state of a block the registry knows, or `None` when it does not.
+///
+/// `BReg::state_of` answers `0` (air) for an unknown name, so the name read
+/// back is what distinguishes "not in this registry" from a real state.
+fn block_state_named(reg: &crate::block_registry::BReg, name: &str) -> Option<u32> {
+    let state = reg.state_of(name, None);
+    (reg.name_of(state) == name).then_some(state)
+}
+
+/// A water/lava cell's `LiquidBlock.LEVEL` (`0..=15`; level 8 is the falling
+/// sheet), or `None` when this state is not that fluid.
+///
+/// The block name is the fluid and the property is its level. The numeric
+/// ranges this replaced (`80..=95` water, `96..=111` lava) are a copy of one
+/// jar's state numbering: they keep working only until the tables are
+/// regenerated, and then silently answer "not a fluid" for every cell.
+fn fluid_cell_level(reg: &crate::block_registry::BReg, st: u32, name: &str) -> Option<u32> {
+    if reg.name_of(st) != name {
+        return None;
+    }
+    reg.get_prop(st, "level").and_then(|level| level.parse().ok())
+}
+
+/// The state of the fluid block `name` at `level`, or `None` when the registry
+/// has no such block.
+fn fluid_cell_state(reg: &crate::block_registry::BReg, name: &str, level: u32) -> Option<u32> {
+    let state = block_state_named(reg, name)?;
+    Some(reg.with_prop(state, "level", &level.to_string()))
+}
+
+/// `minecraft:water` at any level — `LiquidBlock`'s water states and the
+/// falling sheet alike.
+fn is_water_cell(reg: &crate::block_registry::BReg, st: u32) -> bool {
+    fluid_cell_level(reg, st, "minecraft:water").is_some()
+}
+
 // vanilla fluid contact: lava into water solidifies — source-level lava
 // meeting water makes obsidian, flowing lava makes cobblestone, falling
 // lava onto water makes stone. Water into lava source makes obsidian,
 // into flowing lava makes cobblestone.
 fn solidify_on_contact(lx: i32, ly: i32, lz: i32, lava_lvl: u32) -> bool {
+    let Some(reg) = breg() else {
+        return false;
+    };
     let mut hit = false;
     for (dx, dy, dz) in [
         (1, 0, 0),
@@ -3882,7 +4020,7 @@ fn solidify_on_contact(lx: i32, ly: i32, lz: i32, lava_lvl: u32) -> bool {
         (0, 0, 1),
         (0, 0, -1),
     ] {
-        if (80..=95).contains(&block_at(lx + dx, ly + dy, lz + dz)) {
+        if is_water_cell(reg, block_at(lx + dx, ly + dy, lz + dz)) {
             hit = true;
             break;
         }
@@ -3890,7 +4028,16 @@ fn solidify_on_contact(lx: i32, ly: i32, lz: i32, lava_lvl: u32) -> bool {
     if !hit {
         return false;
     }
-    let st = if lava_lvl == 0 { 2354 } else { 14 }; // obsidian / cobblestone
+    // `LiquidBlock`'s lava-to-water contact: a source becomes obsidian, a
+    // flowing cell cobblestone.
+    let name = if lava_lvl == 0 {
+        "minecraft:obsidian"
+    } else {
+        "minecraft:cobblestone"
+    };
+    let Some(st) = block_state_named(reg, name) else {
+        return false;
+    };
     set_block(lx, ly, lz, st);
     note_block_update(lx, ly, lz, st);
     true
@@ -3911,25 +4058,30 @@ fn lava_tick() {
         return;
     }
     let region = region_guard();
+    let Some(reg) = breg() else {
+        return;
+    };
     for (x, y, z) in due {
         if !region.is_warm(x, z) || !sched_ready(x, y, z) {
             requeue_lava(x, y, z);
             continue;
         }
         let st = block_at(x, y, z);
-        if !(96..=111).contains(&st) {
+        let Some(lvl) = fluid_cell_level(reg, st, "minecraft:lava") else {
             lavas()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&(x, y, z));
             continue;
-        }
-        let lvl = st - 96;
+        };
         if water_intoable(block_at(x, y - 1, z)) {
             if !solidify_on_contact(x, y - 1, z, 8) {
+                // `LiquidBlock` pours downward as the falling sheet, level 8.
                 wash_away(x, y - 1, z);
-                set_block(x, y - 1, z, 104);
-                note_block_update(x, y - 1, z, 104);
+                if let Some(falling) = fluid_cell_state(reg, "minecraft:lava", 8) {
+                    set_block(x, y - 1, z, falling);
+                    note_block_update(x, y - 1, z, falling);
+                }
             }
             sched_result(x, y, z, true);
             requeue_lava(x, y, z);
@@ -3945,9 +4097,10 @@ fn lava_tick() {
             if water_intoable(block_at(x + dx, y, z + dz)) && block_at(x + dx, y - 1, z + dz) != 0 {
                 if !solidify_on_contact(x + dx, y, z + dz, lvl + 1) {
                     wash_away(x + dx, y, z + dz);
-                    let nst = 96 + lvl + 1;
-                    set_block(x + dx, y, z + dz, nst);
-                    note_block_update(x + dx, y, z + dz, nst);
+                    if let Some(nst) = fluid_cell_state(reg, "minecraft:lava", lvl + 1) {
+                        set_block(x + dx, y, z + dz, nst);
+                        note_block_update(x + dx, y, z + dz, nst);
+                    }
                 }
                 spread = true;
             }
@@ -3969,34 +4122,50 @@ fn water_tick() {
         return;
     }
     let region = region_guard();
+    let Some(reg) = breg() else {
+        return;
+    };
+    // `LiquidBlock`'s lava-to-water contact: a lava source becomes obsidian and
+    // a flowing lava cell cobblestone, resolved from the registry once per tick.
+    let obsidian = block_state_named(reg, "minecraft:obsidian");
+    let cobblestone = block_state_named(reg, "minecraft:cobblestone");
+    let solid_for = |lava: u32| {
+        if fluid_cell_level(reg, lava, "minecraft:lava") == Some(0) {
+            obsidian
+        } else {
+            cobblestone
+        }
+    };
     for (x, y, z) in due {
         if !region.is_warm(x, z) || !sched_ready(x, y, z) {
             requeue_water(x, y, z);
             continue;
         }
         let st = block_at(x, y, z);
-        if !(80..=95).contains(&st) {
+        let Some(lvl) = fluid_cell_level(reg, st, "minecraft:water") else {
             waters()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&(x, y, z));
             continue;
-        }
-        let lvl = st - 80;
+        };
         let below = block_at(x, y - 1, z);
-        if (96..=111).contains(&below) {
-            let st = if below == 96 { 2354u32 } else { 14 };
-            set_block(x, y - 1, z, st);
-            note_block_update(x, y - 1, z, st);
+        if fluid_cell_level(reg, below, "minecraft:lava").is_some() {
+            if let Some(st) = solid_for(below) {
+                set_block(x, y - 1, z, st);
+                note_block_update(x, y - 1, z, st);
+            }
             sched_result(x, y, z, true);
             requeue_water(x, y, z);
             continue;
         }
         if water_intoable(below) {
-            // falls downward as level-8 falling water
+            // falls downward as the level-8 falling water sheet
             wash_away(x, y - 1, z);
-            set_block(x, y - 1, z, 88);
-            note_block_update(x, y - 1, z, 88);
+            if let Some(falling) = fluid_cell_state(reg, "minecraft:water", 8) {
+                set_block(x, y - 1, z, falling);
+                note_block_update(x, y - 1, z, falling);
+            }
             sched_result(x, y, z, true);
             requeue_water(x, y, z);
             continue;
@@ -4009,19 +4178,21 @@ fn water_tick() {
         let mut spread = false;
         for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
             let cst = block_at(x + dx, y, z + dz);
-            if (96..=111).contains(&cst) {
+            if fluid_cell_level(reg, cst, "minecraft:lava").is_some() {
                 // water flowing into lava: source -> obsidian, flowing -> cobble
-                let st = if cst == 96 { 2354 } else { 14 };
-                set_block(x + dx, y, z + dz, st);
-                note_block_update(x + dx, y, z + dz, st);
+                if let Some(st) = solid_for(cst) {
+                    set_block(x + dx, y, z + dz, st);
+                    note_block_update(x + dx, y, z + dz, st);
+                }
                 spread = true;
                 continue;
             }
             if water_intoable(cst) && block_at(x + dx, y - 1, z + dz) != 0 {
                 wash_away(x + dx, y, z + dz);
-                let nst = 80 + lvl + 1;
-                set_block(x + dx, y, z + dz, nst);
-                note_block_update(x + dx, y, z + dz, nst);
+                if let Some(nst) = fluid_cell_state(reg, "minecraft:water", lvl + 1) {
+                    set_block(x + dx, y, z + dz, nst);
+                    note_block_update(x + dx, y, z + dz, nst);
+                }
                 spread = true;
             }
         }
@@ -5663,9 +5834,24 @@ fn live_mob_behavior_step(
 fn live_dragon_portal_y(dim: DimId) -> i32 {
     // The centre post of an active podium rises four blocks from the portal.
     let surface = height_at_dim(dim, 0, 0);
-    if block_at_dim(dim, 0, surface - 1, 0)
-        == name_to_state("bedrock").expect("block registry has bedrock")
-    {
+    // A registry lookup on the tick path must never `expect`: this runs from
+    // `tick_mob_behavior` once per dragon tick, and a panic there stops the
+    // whole server (exit 70). `validate_vanilla_content_ready` refuses to boot
+    // without `bedrock`, so this is unreachable in a running server — it stays
+    // a diagnostic instead of an assertion so a hot-reloaded or torn-down
+    // registry degrades to "no podium" for one tick.
+    let Some(bedrock) = name_to_state("bedrock") else {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            eprintln!(
+                "[wg] no block registry answering minecraft:bedrock; the End podium falls back \
+                 to the island surface. {}",
+                worldgen::VANILLA_DATA_MISSING
+            );
+        });
+        return surface;
+    };
+    if block_at_dim(dim, 0, surface - 1, 0) == bedrock {
         surface - 4
     } else {
         surface
@@ -7454,6 +7640,20 @@ fn live_mob_tick_dimension(
     // still gets its AI tick; at the baseline range this check never runs.
     let activation = current_load_budget().entity_activation_range;
     let activation_sq = (activation as f64) * (activation as f64);
+    // `TargetingConditions.test` asks `Player.canBeSeenAsEnemy()` about every
+    // candidate: creative and spectator carry `abilities.invulnerable`, so no
+    // goal may take one as a target. The goal layer cannot read a game mode on
+    // its own, so this scan — the owner of the player observation — transports
+    // it, once per dimension tick rather than once per mob.
+    let observed_players: Vec<ObservedPlayer> = players
+        .iter()
+        .filter(|player| player.dim == dim)
+        .map(|player| ObservedPlayer {
+            entity_id: player.client.eid,
+            game_mode: *player.client.gm.lock().unwrap_or_else(|e| e.into_inner()),
+            alive: *player.client.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0,
+        })
+        .collect();
     // H9/H10/H11: the pure per-mob probes (block/fluid/env reads, the pet
     // teleport search, player targeting) go to the tick worker pool; every
     // mutation below still runs on this thread in the same order.
@@ -7925,6 +8125,14 @@ fn live_mob_tick_dimension(
         let (result, waypoint_y) = LIVE_MOB_AI.with(|ai| {
             let mut ai = ai.borrow_mut();
             let profile = ai.entry(m.eid).or_insert_with(|| new_live_mob_profile(m));
+            // `clone_from` reuses the previous tick's buffer: the usual case is
+            // an unchanged player list, which then costs one comparison.
+            if profile.perception.nearby_players != observed_players {
+                profile
+                    .perception
+                    .nearby_players
+                    .clone_from(&observed_players);
+            }
             let result = tick_mob_ai_step(profile, &goal_ctx);
             (
                 result,
@@ -11151,6 +11359,19 @@ fn scheduled_block_tick_inner(prelude: ScheduledBlockReadPrelude) {
             }
             continue;
         }
+        // `LightningRodBlock.tick`: the rod's own callback clears `POWERED`
+        // after `LIGHTNING_ROD_POWERED_GT` game ticks. Both the scheduled block
+        // identity and the cell must still be a rod — replacing it cancels the
+        // callback, exactly like the leaf arm below.
+        if reg.name_of(tick.block).ends_with("lightning_rod") {
+            if reg.name_of(st).ends_with("lightning_rod") {
+                let reset = reg.with_prop(st, "powered", "false");
+                if reset != st && set_block_if(x, y, z, reset, Some(st)) {
+                    note_block_update(x, y, z, reset);
+                }
+            }
+            continue;
+        }
         if leaf_block(reg, st) != Some(tick.block) {
             continue;
         }
@@ -11248,11 +11469,10 @@ impl GeneratedFluidOwner {
     }
     fn schedule(&mut self, pos: BlockPos, fluid: flowing_fluid::Fluid, now: i64, immediate: bool) {
         self.owned.insert(pos);
-        let dim_idx = self.dim_index();
         let delay = if immediate {
             0
         } else {
-            self.spread_delay(fluid, dim_idx, false) as i64
+            self.spread_delay(fluid, false) as i64
         };
         self.push_tick(pos, fluid, now, delay);
     }
@@ -11272,20 +11492,8 @@ impl GeneratedFluidOwner {
         rising_lava_step: bool,
     ) {
         self.owned.insert(pos);
-        let delay = self.spread_delay(fluid, self.dim_index(), rising_lava_step) as i64;
+        let delay = self.spread_delay(fluid, rising_lava_step) as i64;
         self.push_tick(pos, fluid, now, delay);
-    }
-
-    /// This dimension's protocol index (Overworld 0, Nether -1, End 1), which is what
-    /// decides lava's `getTickDelay`, `getDropOff` and `getSlopeFindDistance`.
-    fn dim_index(&self) -> i32 {
-        if self.dim == DimId::Nether {
-            -1
-        } else if self.dim == DimId::End {
-            1
-        } else {
-            0
-        }
     }
 
     /// `Fluid.getSpreadDelay` for a reschedule of `fluid` in this dimension, drawing from
@@ -11294,9 +11502,14 @@ impl GeneratedFluidOwner {
     /// A plain wake-up (`rising == false`) never draws: `FlowingFluid.getSpreadDelay` is
     /// `getTickDelay` and water does not override it, so only a lava tick that raises its
     /// own height spends a `Level.random` value on the `nextInt(4)` that decides between
-    /// the base delay and four times it. See `flowing_fluid::fluid_spread_delay_for_dim`.
-    fn spread_delay(&self, fluid: flowing_fluid::Fluid, dim_idx: i32, rising: bool) -> u64 {
-        flowing_fluid::fluid_spread_delay_for_dim(fluid.kind, dim_idx, rising, || {
+    /// the base delay and four times it.
+    ///
+    /// The delay is a `dimension_type` fact, not a dimension id: `getTickDelay` reads
+    /// `level.dimensionType().ultraWarm()`, so this owner passes its own `DimId`'s
+    /// `ultra_warm` and a datapack dimension stops inheriting the Overworld's 30-tick
+    /// lava cadence.
+    fn spread_delay(&self, fluid: flowing_fluid::Fluid, rising: bool) -> u64 {
+        flowing_fluid::fluid_spread_delay(fluid.kind, dim_ultrawarm(self.dim), rising, || {
             world_rng::next_below(4)
         })
     }
@@ -11754,6 +11967,13 @@ impl flowing_fluid::Reader for DimFluidReader {
         } else {
             0
         }
+    }
+    /// `dimension_type.ultraWarm` for this reader's dimension. The reader holds
+    /// the `DimId`, so it can answer the `dimension_type` fact itself instead of
+    /// letting the machine fall back on the protocol index — which collapses a
+    /// datapack dimension onto the Overworld row.
+    fn ultra_warm(&mut self) -> Option<bool> {
+        Some(crate::dim_ultrawarm(self.0))
     }
     fn contact(&mut self, pos: BlockPos) -> Result<flowing_fluid::Contact, String> {
         let dim = self.0;
@@ -14310,8 +14530,12 @@ fn register_overworld_scheduled(x: i32, y: i32, z: i32, st: u32, native_fluid_co
         hh.remove(&(x, y, z));
     }
     drop(hh);
+    // `fluid_from_block` is this tree's single answer for "which fluid is this
+    // cell", so the scheduler asks it instead of repeating a state range: a
+    // regenerated table then cannot leave a scheduled liquid with no ticker.
+    let fluid = fluid_from_block(st);
     let mut wtr = waters().lock().unwrap_or_else(|e| e.into_inner());
-    if (80..=95).contains(&st) {
+    if fluid.is_some_and(|f| f.kind == flowing_fluid::Kind::Water) {
         if wtr.len() < DIM_SCHEDULED_CAP || wtr.contains(&(x, y, z)) {
             wtr.insert((x, y, z));
             if !native_fluid_controlled {
@@ -14326,7 +14550,7 @@ fn register_overworld_scheduled(x: i32, y: i32, z: i32, st: u32, native_fluid_co
     }
     drop(wtr);
     let mut lv = lavas().lock().unwrap_or_else(|e| e.into_inner());
-    if (96..=111).contains(&st) {
+    if fluid.is_some_and(|f| f.kind == flowing_fluid::Kind::Lava) {
         if lv.len() < DIM_SCHEDULED_CAP || lv.contains(&(x, y, z)) {
             lv.insert((x, y, z));
             if !native_fluid_controlled {
@@ -14579,8 +14803,11 @@ fn register_dim_scheduled(dim: DimId, x: i32, y: i32, z: i32, st: u32) {
         }
     }
     {
+        // Same single answer as the Overworld scheduler: the fluid identity
+        // comes from `fluid_from_block`, not from a repeated state range.
+        let fluid = fluid_from_block(st);
         let mut wtr = dim_waters().lock().unwrap_or_else(|e| e.into_inner());
-        if (80..=95).contains(&st) {
+        if fluid.is_some_and(|f| f.kind == flowing_fluid::Kind::Water) {
             if wtr.len() < DIM_SCHEDULED_CAP || wtr.contains(&(dim, x, y, z)) {
                 wtr.insert((dim, x, y, z));
                 dim_queue_schedule(dim_water_queues(), dim, (x, y, z), 1);
@@ -14590,8 +14817,9 @@ fn register_dim_scheduled(dim: DimId, x: i32, y: i32, z: i32, st: u32) {
         }
     }
     {
+        let fluid = fluid_from_block(st);
         let mut lv = dim_lavas().lock().unwrap_or_else(|e| e.into_inner());
-        if (96..=111).contains(&st) {
+        if fluid.is_some_and(|f| f.kind == flowing_fluid::Kind::Lava) {
             if lv.len() < DIM_SCHEDULED_CAP || lv.contains(&(dim, x, y, z)) {
                 lv.insert((dim, x, y, z));
                 dim_queue_schedule(dim_lava_queues(), dim, (x, y, z), 1);
@@ -14676,6 +14904,9 @@ fn wash_away_dim(dim: DimId, x: i32, y: i32, z: i32) {
 /// `solidify_on_contact` for a non-Overworld dimension: identical contact
 /// rules, dimension-aware reads and writes.
 fn solidify_on_contact_dim(dim: DimId, lx: i32, ly: i32, lz: i32, lava_lvl: u32) -> bool {
+    let Some(reg) = breg() else {
+        return false;
+    };
     let mut hit = false;
     for (dx, dy, dz) in [
         (1, 0, 0),
@@ -14685,7 +14916,7 @@ fn solidify_on_contact_dim(dim: DimId, lx: i32, ly: i32, lz: i32, lava_lvl: u32)
         (0, 0, 1),
         (0, 0, -1),
     ] {
-        if (80..=95).contains(&block_at_dim(dim, lx + dx, ly + dy, lz + dz)) {
+        if is_water_cell(reg, block_at_dim(dim, lx + dx, ly + dy, lz + dz)) {
             hit = true;
             break;
         }
@@ -14693,7 +14924,14 @@ fn solidify_on_contact_dim(dim: DimId, lx: i32, ly: i32, lz: i32, lava_lvl: u32)
     if !hit {
         return false;
     }
-    let st = if lava_lvl == 0 { 2354 } else { 14 }; // obsidian / cobblestone
+    let name = if lava_lvl == 0 {
+        "minecraft:obsidian"
+    } else {
+        "minecraft:cobblestone"
+    };
+    let Some(st) = block_state_named(reg, name) else {
+        return false;
+    };
     set_block_dim(dim, lx, ly, lz, st);
     note_block_update_dim(dim, lx, ly, lz, st);
     true
@@ -14706,33 +14944,47 @@ fn dim_water_tick(dim: DimId) {
         return;
     }
     let region = region_guard();
+    let Some(reg) = breg() else {
+        return;
+    };
+    let obsidian = block_state_named(reg, "minecraft:obsidian");
+    let cobblestone = block_state_named(reg, "minecraft:cobblestone");
+    let solid_for = |lava: u32| {
+        if fluid_cell_level(reg, lava, "minecraft:lava") == Some(0) {
+            obsidian
+        } else {
+            cobblestone
+        }
+    };
     for (x, y, z) in due {
         if !region.is_warm(x, z) || !sched_ready_dim(dim, x, y, z) {
             requeue_fluid_dim(dim_water_queues(), dim, (x, y, z), 1);
             continue;
         }
         let st = block_at_dim(dim, x, y, z);
-        if !(80..=95).contains(&st) {
+        let Some(lvl) = fluid_cell_level(reg, st, "minecraft:water") else {
             dim_waters()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&(dim, x, y, z));
             continue;
-        }
-        let lvl = st - 80;
+        };
         let below = block_at_dim(dim, x, y - 1, z);
-        if (96..=111).contains(&below) {
-            let st = if below == 96 { 2354u32 } else { 14 };
-            set_block_dim(dim, x, y - 1, z, st);
-            note_block_update_dim(dim, x, y - 1, z, st);
+        if fluid_cell_level(reg, below, "minecraft:lava").is_some() {
+            if let Some(st) = solid_for(below) {
+                set_block_dim(dim, x, y - 1, z, st);
+                note_block_update_dim(dim, x, y - 1, z, st);
+            }
             sched_result_dim(dim, x, y, z, true);
             requeue_fluid_dim(dim_water_queues(), dim, (x, y, z), 1);
             continue;
         }
         if water_intoable(below) {
             wash_away_dim(dim, x, y - 1, z);
-            set_block_dim(dim, x, y - 1, z, 88);
-            note_block_update_dim(dim, x, y - 1, z, 88);
+            if let Some(falling) = fluid_cell_state(reg, "minecraft:water", 8) {
+                set_block_dim(dim, x, y - 1, z, falling);
+                note_block_update_dim(dim, x, y - 1, z, falling);
+            }
             sched_result_dim(dim, x, y, z, true);
             requeue_fluid_dim(dim_water_queues(), dim, (x, y, z), 1);
             continue;
@@ -14745,19 +14997,21 @@ fn dim_water_tick(dim: DimId) {
         let mut spread = false;
         for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
             let cst = block_at_dim(dim, x + dx, y, z + dz);
-            if (96..=111).contains(&cst) {
+            if fluid_cell_level(reg, cst, "minecraft:lava").is_some() {
                 // water flowing into lava: source -> obsidian, flowing -> cobble
-                let st = if cst == 96 { 2354 } else { 14 };
-                set_block_dim(dim, x + dx, y, z + dz, st);
-                note_block_update_dim(dim, x + dx, y, z + dz, st);
+                if let Some(st) = solid_for(cst) {
+                    set_block_dim(dim, x + dx, y, z + dz, st);
+                    note_block_update_dim(dim, x + dx, y, z + dz, st);
+                }
                 spread = true;
                 continue;
             }
             if water_intoable(cst) && block_at_dim(dim, x + dx, y - 1, z + dz) != 0 {
                 wash_away_dim(dim, x + dx, y, z + dz);
-                let nst = 80 + lvl + 1;
-                set_block_dim(dim, x + dx, y, z + dz, nst);
-                note_block_update_dim(dim, x + dx, y, z + dz, nst);
+                if let Some(nst) = fluid_cell_state(reg, "minecraft:water", lvl + 1) {
+                    set_block_dim(dim, x + dx, y, z + dz, nst);
+                    note_block_update_dim(dim, x + dx, y, z + dz, nst);
+                }
                 spread = true;
             }
         }
@@ -14773,6 +15027,9 @@ fn dim_lava_tick(dim: DimId) {
         return;
     }
     let region = region_guard();
+    let Some(reg) = breg() else {
+        return;
+    };
     for (x, y, z) in due {
         if !region.is_warm(x, z) || !sched_ready_dim(dim, x, y, z) {
             requeue_fluid_dim(
@@ -14784,19 +15041,20 @@ fn dim_lava_tick(dim: DimId) {
             continue;
         }
         let st = block_at_dim(dim, x, y, z);
-        if !(96..=111).contains(&st) {
+        let Some(lvl) = fluid_cell_level(reg, st, "minecraft:lava") else {
             dim_lavas()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&(dim, x, y, z));
             continue;
-        }
-        let lvl = st - 96;
+        };
         if water_intoable(block_at_dim(dim, x, y - 1, z)) {
             if !solidify_on_contact_dim(dim, x, y - 1, z, 8) {
                 wash_away_dim(dim, x, y - 1, z);
-                set_block_dim(dim, x, y - 1, z, 104);
-                note_block_update_dim(dim, x, y - 1, z, 104);
+                if let Some(falling) = fluid_cell_state(reg, "minecraft:lava", 8) {
+                    set_block_dim(dim, x, y - 1, z, falling);
+                    note_block_update_dim(dim, x, y - 1, z, falling);
+                }
             }
             sched_result_dim(dim, x, y, z, true);
             requeue_fluid_dim(
@@ -14824,9 +15082,10 @@ fn dim_lava_tick(dim: DimId) {
             {
                 if !solidify_on_contact_dim(dim, x + dx, y, z + dz, lvl + 1) {
                     wash_away_dim(dim, x + dx, y, z + dz);
-                    let nst = 96 + lvl + 1;
-                    set_block_dim(dim, x + dx, y, z + dz, nst);
-                    note_block_update_dim(dim, x + dx, y, z + dz, nst);
+                    if let Some(nst) = fluid_cell_state(reg, "minecraft:lava", lvl + 1) {
+                        set_block_dim(dim, x + dx, y, z + dz, nst);
+                        note_block_update_dim(dim, x + dx, y, z + dz, nst);
+                    }
                 }
                 spread = true;
             }
@@ -27044,6 +27303,49 @@ fn boot_overworld_generator(anvil_level: Option<&AnvilLevelDat>) -> worldgen::Ov
     )
 }
 
+/// The block registry the tick loop cannot run without, checked before the
+/// game listener binds.
+///
+/// `validate_config_exchange_ready` only proves that the *configuration*
+/// registry stream can be served. The tick loop additionally reads block
+/// states by name — `bedrock` for the End podium, the plate and fluid
+/// properties for redstone and fluids, the `minecraft:*` tags the component
+/// predicates resolve — so an install with `config_packets.bin` but no
+/// `assets/` used to pass that gate, fall back to a flat generator, and then
+/// die inside tick on `name_to_state("bedrock").expect(..)` — a crash report
+/// and exit 70 a few seconds after printing `listening`.
+///
+/// The data itself is fine to be absent from a checkout (`assets/` is
+/// generated, not committed), so the failure is an operator instruction, not a
+/// bug: name the extractor and exit 2 like the other refused boots.
+fn validate_vanilla_content_ready() -> Result<(), String> {
+    // The parse is the expensive part of this gate (all 3 MB of the state and
+    // fact tables) and it now runs on the boot path instead of a helper thread,
+    // so it is timed here — the report line is the one operators already read
+    // for the registry cost.
+    let parsed = Instant::now();
+    let registry = crate::block_registry::breg();
+    startup_profile_parallel("block-registry", parsed.elapsed());
+    let Some(reg) = registry else {
+        return Err(format!(
+            "the block registry did not load from assets/ (block_states_1211.json, \
+             block_state_facts_1211.bin, block_predicates_1211.bin). {}",
+            worldgen::VANILLA_DATA_MISSING
+        ));
+    };
+    // `bedrock` is the canary: it is present in every vanilla version, it is
+    // the block the End podium test compares against, and a registry that
+    // answers it is one whose name index and default states are both usable.
+    if name_to_state("bedrock").is_none() {
+        return Err(format!(
+            "the block registry loaded {} states but has no minecraft:bedrock. {}",
+            reg.state_count(),
+            worldgen::VANILLA_DATA_MISSING
+        ));
+    }
+    Ok(())
+}
+
 fn main() {
     // `MEGU_STARTUP_PROFILE=1` prints one `[startup]` line per stage to stderr
     // (src/startup_bench.rs); unarmed it costs one `OnceLock` read per mark.
@@ -28121,11 +28423,31 @@ fn main() {
         eprintln!("[spine] configuration exchange not ready: {why}");
         std::process::exit(2);
     }
+    // The configuration stream and the block registry fail separately: a bare
+    // checkout with only `config_packets.bin` passes the check above and then
+    // dies in tick on a registry lookup. Gate the registry here, before the
+    // port is claimed, so the operator reads one instruction and no crash
+    // report is written.
+    if let Err(why) = validate_vanilla_content_ready() {
+        eprintln!("[spine] vanilla content not ready: {why}");
+        std::process::exit(2);
+    }
+    boot_prof.mark("vanilla-content");
     let port: u16 = std::env::var("MEGU_PORT")
         .ok()
         .and_then(|p| p.parse().ok())
         .unwrap_or(DEFAULT_LISTEN_PORT);
-    let l = TcpListener::bind((bind.as_str(), port)).expect("game listener bind failed");
+    // A port already in use, a privileged port without CAP_NET_BIND_SERVICE or
+    // an address this host does not own are operator configuration errors, not
+    // assertions: report the address and the OS verdict and exit 2 like every
+    // other refused boot instead of panicking (exit 101 + crash report).
+    let l = match TcpListener::bind((bind.as_str(), port)) {
+        Ok(listener) => listener,
+        Err(error) => {
+            eprintln!("[spine] cannot bind the game listener to {bind}:{port}: {error}");
+            std::process::exit(2);
+        }
+    };
     boot_prof.mark("tcp-bind");
     // Vanilla's "Open to LAN" multicast advertisement — opt-in, and only ever
     // armed on the port the listener actually owns.
@@ -28149,24 +28471,18 @@ fn main() {
     // a 0-cost no-op when `$NOTIFY_SOCKET` is absent (non-systemd hosts).
     megu_server_files::sd_notify::notify_ready();
     // ---- deferred init: nothing below is needed to own the port ----------
-    // The block registry parses ~3 MB of generated JSON/fact tables on its
-    // first `breg()` call; running that beside the seed/save load below keeps
-    // the parse out of whichever stage would otherwise pay it serially.
-    // `breg()`'s `OnceLock` keeps it a single load — the first caller that
-    // needs the registry simply blocks until this thread finishes.
-    thread::spawn(|| {
-        let t = Instant::now();
-        let _ = block_registry::breg();
-        startup_profile_parallel("block-registry", t.elapsed());
-    });
+    // The block registry is already loaded: `validate_vanilla_content_ready`
+    // above had to read it to prove `bedrock` resolves, and `breg()`'s
+    // `OnceLock` makes that the single parse for the process lifetime. The
+    // seed/save load below therefore starts with the registry warm.
     // The RSA-1024 keypair serves the whole process lifetime but is pure CPU
     // work: overlap it with the world/save load too. The join below stays
     // ahead of the accept loop, so no login can ever observe a missing
     // provider — online mode still fails closed if keygen fails.
     let online_auth = online_mode_enabled().then(|| thread::spawn(RsaOnlineAuth::new));
-    // The anti-xray hidden-tag scan (datapack tag walk + the registry the warm
-    // thread above is already parsing) is only consulted by the chunk encoder,
-    // which cannot run before the accept loop anyway.
+    // The anti-xray hidden-tag scan (datapack tag walk over the registry the
+    // gate above already loaded) is only consulted by the chunk encoder, which
+    // cannot run before the accept loop anyway.
     if real_boot {
         refresh_hidden_tags_from_datapacks(std::path::Path::new(DATAPACK_DIRECTORY));
         boot_prof.mark("hidden-tags");
@@ -28246,10 +28562,20 @@ fn main() {
                 worldgen::dfdump(&spec);
             }
         } else {
+            // `init_overworld` answers false only when the generator the world
+            // preset resolved to could not be built: the noise settings, the
+            // biome source or the density functions are not installed. The old
+            // behaviour was a flat generator plus one warning line, which made
+            // an empty install *look* alive and then diverge from vanilla
+            // everywhere (AGENTS.md: a silent approximate fallback is a
+            // defect). An explicit `level-type=flat` still boots — it resolves
+            // to `OverworldGenerator::Flat`, which needs no data.
             eprintln!(
-                "[wg] worldgen datapack missing — flat generator. {}",
+                "[wg] refusing to boot: the world preset's generator could not be built from \
+                 datapacks/vanilla. {}",
                 worldgen::VANILLA_DATA_MISSING
             );
+            std::process::exit(2);
         }
     }
     WORLD_SEED.store(wg_seed, Ordering::Relaxed);
@@ -35720,5 +36046,250 @@ mod loot_source_break_tests {
         );
         let drop_stack = (stacks[0].0, stacks[0].1, comps);
         assert_eq!(beehive_bees(&drop_stack).len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod main_rs_ops_tests {
+    use super::*;
+    use crate::flowing_fluid::Reader as _;
+
+    /// `BasePressurePlateBlock` / `WeightedPressurePlateBlock` states resolve
+    /// from the registry: the family is the `minecraft:pressure_plates` tag and
+    /// the signal is the block's own property. The ranges this replaced
+    /// (`5650`/`5651`, `5716..=5733`) were one jar's numbering, so this test
+    /// builds every state it asserts on from a name plus a property value and
+    /// never mentions a numeric state id.
+    #[test]
+    fn plate_states_resolve_from_registry_properties() {
+        crate::test_support::require_vanilla_data();
+        let Some(reg) = breg() else { return };
+        // Boolean plates: `powered` is the whole signal.
+        for name in [
+            "minecraft:stone_pressure_plate",
+            "minecraft:polished_blackstone_pressure_plate",
+            "minecraft:oak_pressure_plate",
+            "minecraft:cherry_pressure_plate",
+        ] {
+            let up = reg.with_prop(reg.state_of(name, None), "powered", "false");
+            let down = reg.with_prop(up, "powered", "true");
+            assert!(reg.in_tag(up, "minecraft:pressure_plates"), "{name} is a plate");
+            assert_ne!(up, down, "{name}'s two states are distinct");
+            assert!(plate_unpowered(up), "{name} reads up");
+            assert!(!plate_unpowered(down), "{name} pressed is not up");
+            assert!(plate_powered(down), "{name} pressed is a signal source");
+            assert!(!plate_powered(up), "{name} up is not a signal source");
+            assert_eq!(
+                plate_set_pressed(reg, up, true),
+                Some(down),
+                "{name}: pressing writes the property, not an id offset"
+            );
+            assert_eq!(plate_set_pressed(reg, down, false), Some(up));
+            // Idempotent: the tick re-reads every contact cell each pass.
+            assert_eq!(plate_set_pressed(reg, down, true), None);
+        }
+        // Weighted plates carry `power` (the entity weight) and no boolean, so
+        // the contact scan leaves them to the weight owner while the signal
+        // read still sees them.
+        for name in [
+            "minecraft:heavy_weighted_pressure_plate",
+            "minecraft:light_weighted_pressure_plate",
+        ] {
+            let empty = reg.with_prop(reg.state_of(name, None), "power", "0");
+            let loaded = reg.with_prop(empty, "power", "7");
+            assert!(reg.in_tag(empty, "minecraft:pressure_plates"), "{name} is a plate");
+            assert!(!plate_powered(empty), "{name} at weight 0 has no signal");
+            assert!(plate_powered(loaded), "{name} at weight 7 emits one");
+            assert!(!plate_unpowered(empty), "{name} is not a writable boolean plate");
+            assert_eq!(
+                plate_set_pressed(reg, empty, true),
+                None,
+                "{name}: the pressed value is an entity weight, not a guess"
+            );
+        }
+        // A non-plate state is never a plate, whatever its id.
+        let stone = reg.state_of("minecraft:stone", None);
+        assert!(!plate_powered(stone) && !plate_unpowered(stone));
+        assert_eq!(plate_set_pressed(reg, stone, true), None);
+    }
+
+    /// `LightningRodBlock.onLightningStrike` then `LightningRodBlock.tick`: the
+    /// bolt sets `POWERED`, and the rod's own scheduled callback 8 game ticks
+    /// later clears it. Both halves go through the production functions the
+    /// strike path and the scheduled-tick drain use.
+    #[test]
+    fn a_struck_lightning_rod_is_powered_then_released_by_its_own_tick() {
+        crate::test_support::require_vanilla_data();
+        let Some(reg) = breg() else { return };
+        let _guard = world_guard();
+        let (x, y, z) = (2_600_201, 70, -2_600_201);
+        let key = (DimId::Overworld, x >> 4, z >> 4);
+        let cell = local_idx(x, y, z);
+        let rod = block_state_named(reg, "minecraft:lightning_rod").expect("lightning rod");
+        {
+            let mut w = world().write(&key);
+            w.entry(key).or_default().insert(cell, rod);
+        }
+        // The scheduled-tick drain only collects ticks in a hot chunk.
+        let saved_hot = {
+            let region = region_guard();
+            let hot = region.hot.clone();
+            let warm = region.warm.clone();
+            drop(region);
+            (hot, warm)
+        };
+        set_test_region(HashSet::from([(x >> 4, z >> 4)]), HashSet::new());
+        let saved_idx = TICK_IDX.load(Ordering::Relaxed);
+        let saved_ticks = {
+            let mut queued = block_ticks().lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *queued, scheduled_ticks::ScheduledTicks::new())
+        };
+        TICK_IDX.store(1_000, Ordering::Relaxed);
+        power_lightning_rod(DimId::Overworld, x, y, z);
+        let struck = overlay_block_dim(DimId::Overworld, x, y, z).expect("the rod cell is live");
+        assert_eq!(
+            reg.get_prop(struck, "powered").as_deref(),
+            Some("true"),
+            "a rod that takes the bolt is POWERED"
+        );
+        assert_eq!(reg.name_of(struck), "minecraft:lightning_rod");
+        assert!(
+            plate_signal(reg, struck).is_none(),
+            "sanity: the rod is not a plate state"
+        );
+        // Before the callback's deadline the rod stays powered.
+        TICK_IDX.store(1_000 + server_ticks(LIGHTNING_ROD_POWERED_GT) - 1, Ordering::Relaxed);
+        scheduled_block_tick();
+        let still = overlay_block_dim(DimId::Overworld, x, y, z).expect("the rod cell is live");
+        assert_eq!(
+            reg.get_prop(still, "powered").as_deref(),
+            Some("true"),
+            "the release is 8 game ticks out, not immediate"
+        );
+        // On the deadline it clears.
+        TICK_IDX.store(1_000 + server_ticks(LIGHTNING_ROD_POWERED_GT), Ordering::Relaxed);
+        scheduled_block_tick();
+        let released = overlay_block_dim(DimId::Overworld, x, y, z).expect("the rod cell is live");
+        assert_eq!(
+            reg.get_prop(released, "powered").as_deref(),
+            Some("false"),
+            "LightningRodBlock.tick clears POWERED"
+        );
+        // Clean up: the queue, the index, the region and the fixture cell.
+        {
+            let mut queued = block_ticks().lock().unwrap_or_else(|e| e.into_inner());
+            *queued = saved_ticks;
+        }
+        TICK_IDX.store(saved_idx, Ordering::Relaxed);
+        set_test_region(saved_hot.0, saved_hot.1);
+        {
+            let mut w = world().write_all();
+            if let Some(chunk) = w.get_mut(&key) {
+                chunk.remove(&cell);
+                if chunk.is_empty() {
+                    w.remove(&key);
+                }
+            }
+        }
+    }
+
+    /// P1-8: the reader answers the `dimension_type` fact itself, so a datapack
+    /// dimension is not folded onto the Overworld row of the delay table.
+    #[test]
+    fn the_fluid_reader_answers_ultra_warm_from_the_dimension_type() {
+        assert_eq!(
+            DimFluidReader(DimId::Nether).ultra_warm(),
+            Some(true),
+            "the Nether's dimension_type is ultra_warm"
+        );
+        assert_eq!(
+            DimFluidReader(DimId::Overworld).ultra_warm(),
+            Some(false),
+            "the Overworld's is not"
+        );
+        assert_eq!(DimFluidReader(DimId::End).ultra_warm(), Some(false));
+    }
+
+    /// `BasePressurePlateBlock.getSignalStrength` counts its touch box through
+    /// `EntitySelector.NO_SPECTATORS`: a spectator standing in a plate's cell
+    /// must leave it up, while a survival player in the same cell presses it.
+    #[test]
+    fn a_spectator_never_presses_a_pressure_plate() {
+        crate::test_support::require_vanilla_data();
+        let Some(reg) = breg() else { return };
+        let _guard = world_guard();
+        let (x, y, z) = (2_600_301, 70, -2_600_301);
+        let key = (DimId::Overworld, x >> 4, z >> 4);
+        let cell = local_idx(x, y, z);
+        let up = reg.with_prop(
+            reg.state_of("minecraft:stone_pressure_plate", None),
+            "powered",
+            "false",
+        );
+        {
+            let mut w = world().write(&key);
+            w.entry(key).or_default().insert(cell, up);
+        }
+        let saved_mobs =
+            std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner()));
+        powered_plates()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+
+        let place = |eid: i32, game_mode: u8| -> Arc<Client> {
+            let (mut client, _sock) = crate::effect_tests::client_pair_with_eid(eid);
+            *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = game_mode;
+            *client.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Overworld;
+            *client.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+                (f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5, 0.0, 0.0, true);
+            let client = Arc::new(client);
+            clients()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(Arc::clone(&client));
+            client
+        };
+        let spectator = place(948_101, 3);
+        pressure_plate_tick();
+        let after_spectator = overlay_block_dim(DimId::Overworld, x, y, z);
+        assert_eq!(
+            after_spectator,
+            Some(up),
+            "a spectator in the plate's cell leaves it up"
+        );
+        // The same cell with an ordinary player must press it, or the assertion
+        // above would pass for a scan that never saw the plate.
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|c| c.eid != spectator.eid);
+        let survival = place(948_102, 0);
+        pressure_plate_tick();
+        let after_player = overlay_block_dim(DimId::Overworld, x, y, z);
+        assert_eq!(
+            after_player,
+            plate_set_pressed(reg, up, true),
+            "a survival player presses it"
+        );
+        // Clean up: the client fixture, the contact set and the fixture cell.
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|c| c.eid != survival.eid);
+        powered_plates()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        *mobs().lock().unwrap_or_else(|e| e.into_inner()) = saved_mobs;
+        {
+            let mut w = world().write_all();
+            if let Some(chunk) = w.get_mut(&key) {
+                chunk.remove(&cell);
+                if chunk.is_empty() {
+                    w.remove(&key);
+                }
+            }
+        }
     }
 }
