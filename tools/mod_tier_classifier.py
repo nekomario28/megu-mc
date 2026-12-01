@@ -2,41 +2,78 @@
 """Zero-JVM mod JAR tier classifier, minimal jlink module closure, and shim-surface diff.
 
 Parses JVMS §4 `.class` binaries inside `.jar` archives in pure Python (no JVM
-startup required) and partitions every class/method across Megu's 3 tiers:
+startup required) and partitions every class/method across Megu's three
+canonical tiers:
 
-- Tier 1 (`tier1_data_or_client_only`): data/resource-only mods, client-only
-  classes (`net/minecraft/client/*`, `@OnlyIn(CLIENT)`), datafix/gametest
-  classes, and pure marker interfaces/enums/annotations with no live gameplay
-  bytecode.
-- Tier 2 (`tier2_subset_wasm`): methods whose bytecode fits Megu's zero-JVM
+- Tier 1 `tier1_data_driven`: data/resource-only mods, client-only classes
+  (`net/minecraft/client/*`, `@OnlyIn(CLIENT)`), datafix/gametest classes, and
+  pure marker interfaces/enums/annotations with no live gameplay bytecode.
+- Tier 2 `tier2_zero_jvm_wasm`: methods whose bytecode fits Megu's zero-JVM
   Rust/WASM subset (`bytecode_subset_vm` + `wasm-mod-runtime`), including
   `long`/`double`, `tableswitch`/`lookupswitch`, mod-owned `getfield`/`putfield`,
-  allowlisted host calls, liftable Mixins, and GC-free per-hook bump-arena
-  value objects (`BlockPos`, `Vec3`, `ItemStack`, `ResourceLocation`, `Component`).
-- Tier 3 (`tier3_lazy_jvm`): methods that genuinely require the on-demand
+  host-lowered calls, liftable Mixins, and GC-free per-hook bump-arena value
+  objects (`BlockPos`, `Vec3`, `ItemStack`, `ResourceLocation`, `Component`).
+- Tier 3 `tier3_minimal_jvm`: methods that genuinely require the on-demand
   minimal JVM (reflection, I/O/network/process, `Unsafe`, non-trivial
   `invokedynamic`, `@Redirect`/`@Overwrite`, arbitrary foreign allocation,
-  exception handlers, or unmapped MC/NeoForge/Fabric symbols).
+  exception handlers, or unmapped Minecraft/NeoForge/Fabric symbols).
 
-Also computes:
-- The minimal JPMS `jlink --add-modules` closure required by Tier-3 classes.
-- The exact symbol closure diff against `compat/neoforge-events/shim-surface.json`.
+Both Tier-2 allowlists are *read from their owner*, never restated here:
+
+- the decodable opcode set comes from `decode_insn`'s `match opcode { .. }` in
+  `mod-adapter-core/src/bytecode_subset_vm.rs`;
+- the host-owner set comes from the extracted `compat/*/shim-surface.json`
+  surfaces plus the VM's own host-allowlist class families.
+
+`--check-vm-sync` proves the two sides still agree (audit P0-6) and that the
+bytecode walker has an operand width for every opcode the VM decodes.
+
+Report schema `megu-mod-tier-audit-v2` is the sole input to
+`tools/jlink_minimal_jre.py --from-audit` (audit P1-8, P1-12): it names each
+per-JAR tier, whether that JAR needs a JRE at all, and the exact
+`required_jvm_modules` closure it needs.
 """
 
 from __future__ import annotations
 
 import argparse
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass, field
+from functools import lru_cache
 import json
 from pathlib import Path
+import re
 import struct
 import sys
 from typing import Any
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_SURFACE = ROOT / "compat" / "neoforge-events" / "shim-surface.json"
+VM_SOURCE = ROOT / "mod-adapter-core" / "src" / "bytecode_subset_vm.rs"
+SHIM_SURFACES: dict[str, Path] = {
+    "fabric-probe": ROOT / "compat" / "fabric-probe" / "shim-surface.json",
+    "neoforge-events": ROOT / "compat" / "neoforge-events" / "shim-surface.json",
+}
+DEFAULT_SURFACE = SHIM_SURFACES["neoforge-events"]
+
+# Canonical tier vocabulary (audit P1-8). Rust `AdaptationTier` maps onto these
+# three names; no other spelling of a tier may leave this tool.
+REPORT_SCHEMA = "megu-mod-tier-audit-v2"
+SCHEMA_VERSION = 2
+TIER1_DATA_DRIVEN = "tier1_data_driven"
+TIER2_ZERO_JVM_WASM = "tier2_zero_jvm_wasm"
+TIER3_MINIMAL_JVM = "tier3_minimal_jvm"
+TIER_VOCABULARY: dict[str, str] = {
+    "tier1": TIER1_DATA_DRIVEN,
+    "tier2": TIER2_ZERO_JVM_WASM,
+    "tier3": TIER3_MINIMAL_JVM,
+}
+TIER_RANK: dict[str, int] = {
+    TIER1_DATA_DRIVEN: 1,
+    TIER2_ZERO_JVM_WASM: 2,
+    TIER3_MINIMAL_JVM: 3,
+}
 
 # JVMS §4.4 constant pool tags
 CP_UTF8 = 1
@@ -96,48 +133,352 @@ ARENA_VALUE_CLASSES = frozenset({
     "java/lang/StringBuilder",
 })
 
-# Standard safe math/boxed/value host owners allowed directly in Tier 2
-TIER2_SAFE_OWNERS = frozenset({
-    "java/lang/Math",
-    "java/lang/StrictMath",
-    "java/lang/String",
-    "java/lang/Object",
-    "java/lang/Integer",
-    "java/lang/Long",
-    "java/lang/Float",
-    "java/lang/Double",
-    "java/lang/Boolean",
-    "java/util/Objects",
-    "net/minecraft/util/Mth",
-    "net/minecraft/util/RandomSource",
-    "net/minecraft/world/entity/Entity",
-    "net/minecraft/world/entity/LivingEntity",
-    "net/minecraft/world/entity/Mob",
-    "net/minecraft/world/entity/player/Player",
-    "net/minecraft/server/level/ServerPlayer",
-    "net/minecraft/world/level/Level",
-    "net/minecraft/world/level/LevelAccessor",
-    "net/minecraft/world/level/block/state/BlockState",
-    "net/minecraft/core/BlockPos",
-    "net/minecraft/core/Direction",
-    "net/minecraft/world/phys/Vec3",
-    "net/minecraft/world/item/ItemStack",
-    "net/minecraft/world/Container",
-    "net/minecraft/resources/ResourceLocation",
-    "net/minecraft/network/chat/Component",
-    "net/neoforged/bus/api/ICancellableEvent",
-    "net/neoforged/neoforge/event/level/BlockEvent",
-    "net/neoforged/neoforge/event/level/BlockEvent$BreakEvent",
-    "net/neoforged/neoforge/event/level/BlockEvent$FarmlandTrampleEvent",
-    "net/neoforged/neoforge/event/level/BlockEvent$EntityPlaceEvent",
-    "net/neoforged/neoforge/event/entity/living/LivingDamageEvent$Pre",
-    "net/neoforged/neoforge/event/entity/living/LivingDamageEvent$Post",
-    "net/neoforged/neoforge/event/entity/living/LivingDeathEvent",
-    "net/neoforged/neoforge/event/entity/EntityJoinLevelEvent",
-    "net/neoforged/neoforge/items/IItemHandler",
-    "net/neoforged/neoforge/energy/IEnergyStorage",
-    "net/neoforged/neoforge/fluids/capability/IFluidHandler",
-})
+# ---------------------------------------------------------------------------
+# Single source of truth for the Tier-2 contract (audit P0-6, P0-8, P1-9)
+#
+# This tool owns no opcode table and no host-owner table. Both facts are read
+# from where they are implemented:
+#
+# - opcodes   <- `decode_insn`'s `match opcode { .. }` arms in
+#               `mod-adapter-core/src/bytecode_subset_vm.rs`. Those arms are the
+#               *widened* profile (`WidenProfile::Wide`), which is the profile
+#               Tier 2 claims to compile: `long`/`double`, switches, mod-owned
+#               field access, multi-subsystem host calls.
+# - owners    <- the `classes` maps of the extracted `compat/*/shim-surface.json`
+#               surfaces, plus the `classes:` families of the VM's own host
+#               allowlists (`HostAllow` / `ModHostRule` rows), plus the JDK rows
+#               documented in `JDK_TIER2_HOST_OWNERS`.
+#
+# A hand-maintained copy is exactly how 15 opcodes and ~40 owners came to be
+# blessed without a Rust binding, so a literal restatement of either set is a
+# test failure (`tests/mod_tier_classifier_test.py`).
+# ---------------------------------------------------------------------------
+
+
+class VmSyncError(Exception):
+    """Raised when the Rust VM source cannot be read as the opcode/owner truth."""
+
+
+# JDK owners the VM lowers as host calls. These stay explicit because each row
+# is a hand-written Rust *binding* (`HostCallKind` / `ModHostCall` rows): there
+# is no extractor that can decide intent from a class name. `check_vm_sync()`
+# proves each row still exists in the VM source, so deleting a binding shows up
+# as a divergence instead of staying a stale permission.
+#
+# Deliberately absent: `java/lang/Object` (`invokespecial` is not a decodable
+# opcode, and the VM has no `Object` host row, so blessing it would repeat
+# P1-9), `java/lang/String`/boxed values (no host rows; `StringBuilder` is
+# covered as an arena value object), and `net/minecraft/util/Mth`/
+# `RandomSource` (Minecraft owners, so they come from the VM host families and
+# the shim surfaces like every other MC owner).
+JDK_TIER2_HOST_OWNERS: dict[str, str] = {
+    "java/lang/Math": "HOST_ALLOWLIST MATH_CLASSES rows (abs/min/max/floor/ceil/sqrt/sin/cos/clamp)",
+    "java/util/Random": "MOD_HOST_ALLOWLIST MOD_RANDOM_CLASSES rows (nextInt/nextFloat/nextDouble)",
+}
+
+_RUST_OPCODE = re.compile(r"0x[0-9A-Fa-f]{2}")
+_RUST_STRING_LITERAL = re.compile(r'"([^"\n]*)"')
+_RUST_CONST_STR_ARRAY = re.compile(
+    r"\bconst\s+([A-Z_0-9]+)\s*:\s*&\[&str\]\s*=\s*&\[(.*?)\];",
+    re.DOTALL,
+)
+_RUST_CLASS_FAMILY_REF = re.compile(r"\bclasses:\s*([A-Z_0-9]+)\s*,")
+
+
+def _strip_rust_noise(source: str) -> str:
+    """Drop Rust comments, keeping literals so braces stay balanced."""
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        if ch == "/" and i + 1 < n and source[i + 1] == "/":
+            end = source.find("\n", i)
+            if end < 0:
+                break
+            i = end
+        elif ch == "/" and i + 1 < n and source[i + 1] == "*":
+            end = source.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+        elif ch == '"':
+            end = i + 1
+            while end < n:
+                if source[end] == "\\":
+                    end += 2
+                    continue
+                if source[end] == '"':
+                    break
+                end += 1
+            out.append(source[i : end + 1])
+            i = end + 1
+        elif ch == "'":
+            # `'\n'` / `'x'` are char literals; `'static` and `'a` are lifetimes.
+            if i + 3 < n and source[i + 1] == "\\" and source[i + 3] == "'":
+                out.append(source[i : i + 4])
+                i += 4
+            elif i + 2 < n and source[i + 2] == "'":
+                out.append(source[i : i + 3])
+                i += 3
+            else:
+                out.append(ch)
+                i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _expand_opcode_pattern(pattern: str) -> set[int]:
+    """Expand one arm pattern (`0x02..=0x08 | 0x57`) into opcode bytes."""
+    ops: set[int] = set()
+    flat = pattern.replace(" ", "").replace("\n", "").replace("\t", "")
+    for part in flat.split("|"):
+        if not part:
+            continue
+        low_text, sep, high_text = part.partition("..=")
+        if not _RUST_OPCODE.fullmatch(low_text) or (sep and not _RUST_OPCODE.fullmatch(high_text)):
+            raise VmSyncError(f"unparsable opcode pattern: {part!r}")
+        low = int(low_text, 16)
+        high = int(high_text, 16) if sep else low
+        if high < low:
+            raise VmSyncError(f"descending opcode range: {part!r}")
+        ops.update(range(low, high + 1))
+    return ops
+
+
+def _split_match_arms(text: str, start: int) -> list[tuple[str, str]]:
+    """Split one `match` body into `(pattern, body)` pairs.
+
+    An arm ends at the `,` after an expression body or at the `}` that closes a
+    block body — Rust needs no trailing comma after `=> { .. }`, so both forms
+    must terminate the arm or the following pattern is swallowed into the body.
+    """
+    arms: list[tuple[str, str]] = []
+    depth = 1
+    pattern: list[str] = []
+    body: list[str] = []
+    in_body = False
+
+    def finish() -> None:
+        arms.append(("".join(pattern).rstrip("=").strip(), "".join(body)))
+        pattern.clear()
+        body.clear()
+
+    i = start
+    while i < len(text):
+        ch = text[i]
+        if ch == "{":
+            depth += 1
+            if in_body:
+                body.append(ch)
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                if in_body:
+                    finish()
+                break
+            if in_body:
+                body.append(ch)
+                if depth == 1:
+                    finish()
+                    in_body = False
+        elif depth > 1:
+            if in_body:
+                body.append(ch)
+        elif in_body:
+            if ch == ",":
+                finish()
+                in_body = False
+            else:
+                body.append(ch)
+        elif ch == ">" and i > 0 and text[i - 1] == "=":
+            in_body = True
+            i += 1
+            continue
+        elif ch != ",":
+            pattern.append(ch)
+        i += 1
+    if depth != 0:
+        raise VmSyncError("unbalanced braces in match body")
+    return arms
+
+
+def _decode_insn_match_arms(source: str) -> list[tuple[str, str]]:
+    """`(pattern, body)` pairs of `decode_insn`'s top-level `match opcode`."""
+    text = _strip_rust_noise(source)
+    fn = re.search(r"\bfn\s+decode_insn\s*\(", text)
+    if fn is None:
+        raise VmSyncError("fn decode_insn not found in the Rust VM source")
+    opener = re.compile(r"\bmatch\s+opcode\s*\{").search(text, fn.end())
+    if opener is None:
+        raise VmSyncError("decode_insn has no `match opcode {`")
+    arms = _split_match_arms(text, opener.end())
+    if not arms:
+        raise VmSyncError("decode_insn declares no match arms")
+    return arms
+
+
+def parse_vm_decoded_opcodes(source: str) -> frozenset[int]:
+    """Opcode set `decode_insn` can decode (the Tier-2 claim's upper bound)."""
+    ops: set[int] = set()
+    for pattern, _body in _decode_insn_match_arms(source):
+        # A guard (`0x00 if cond`) still names the opcode; a bare catch-all
+        # (`_` / `other`) decodes nothing.
+        label = pattern.split(" if ", 1)[0]
+        if "0x" not in label:
+            continue
+        ops |= _expand_opcode_pattern(label)
+    if not ops:
+        raise VmSyncError("decode_insn arms yielded no opcodes")
+    return frozenset(ops)
+
+
+@dataclass(frozen=True)
+class DecodedArm:
+    """One `decode_insn` arm: the opcodes it accepts and its instruction width."""
+
+    opcodes: frozenset[int]
+    width: int | None
+    text: str
+
+
+def parse_vm_decoded_arms(source: str) -> list[DecodedArm]:
+    """Every `decode_insn` arm with its declared instruction width, if inline."""
+    arms: list[DecodedArm] = []
+    for pattern, body in _decode_insn_match_arms(source):
+        label = pattern.split(" if ", 1)[0]
+        if "0x" not in label:
+            continue
+        widths = {int(w) for w in re.findall(r"\bwidth:\s*(\d+)", body)}
+        arms.append(
+            DecodedArm(
+                opcodes=frozenset(_expand_opcode_pattern(label)),
+                width=widths.pop() if len(widths) == 1 else None,
+                text=label,
+            )
+        )
+    return arms
+
+
+def parse_vm_host_class_families(source: str) -> frozenset[str]:
+    """Class names of every `classes:` family in the VM's host allowlists."""
+    text = _strip_rust_noise(source)
+    consts: dict[str, set[str]] = {}
+    for name, body in _RUST_CONST_STR_ARRAY.findall(text):
+        consts[name] = set(_RUST_STRING_LITERAL.findall(body))
+    referenced = _RUST_CLASS_FAMILY_REF.findall(text)
+    if not referenced and not consts:
+        return frozenset()
+    families: set[str] = set()
+    for name in referenced:
+        values = consts.get(name)
+        if values is None:
+            raise VmSyncError(f"host allowlist references unknown const {name}")
+        families |= values
+    return frozenset(families)
+
+
+def load_shim_surface(surface_path: Path) -> dict[str, dict[str, set[str]]]:
+    """Load one `shim-surface.json` into `{class: {"methods": set, "fields": set}}`."""
+    raw = json.loads(surface_path.read_text(encoding="utf-8"))
+    out: dict[str, dict[str, set[str]]] = {}
+    for cls_name, spec in raw.get("classes", {}).items():
+        out[cls_name] = {
+            "methods": set(spec.get("methods", [])),
+            "fields": set(spec.get("fields", [])),
+        }
+    return out
+
+
+def load_tier2_host_surface(
+    surface_paths: Iterable[Path] | None = None,
+) -> dict[str, dict[str, set[str]]]:
+    """Merge the extracted shim surfaces into one owner -> members map."""
+    merged: dict[str, dict[str, set[str]]] = {}
+    paths = list(surface_paths) if surface_paths is not None else list(SHIM_SURFACES.values())
+    for path in paths:
+        for owner, spec in load_shim_surface(Path(path)).items():
+            slot = merged.setdefault(owner, {"methods": set(), "fields": set()})
+            slot["methods"] |= spec["methods"]
+            slot["fields"] |= spec["fields"]
+    return merged
+
+
+def _is_forbidden_owner(owner: str) -> bool:
+    return _classify_symbol_security(owner) is not None
+
+
+def tier2_safe_owners(
+    vm_source: Path = VM_SOURCE,
+    surface_paths: Iterable[Path] | None = None,
+) -> frozenset[str]:
+    """Host owners a Tier-2 method may call, read from the shim + VM data."""
+    owners: set[str] = set(load_tier2_host_surface(surface_paths))
+    owners |= parse_vm_host_class_families(vm_source.read_text(encoding="utf-8"))
+    owners |= set(JDK_TIER2_HOST_OWNERS)
+    return frozenset(o for o in owners if not _is_forbidden_owner(o))
+
+
+@lru_cache(maxsize=1)
+def tier2_allowed_opcodes(vm_source: Path = VM_SOURCE) -> frozenset[int]:
+    """Opcodes a Tier-2 method may contain, read from the Rust VM decoder."""
+    return parse_vm_decoded_opcodes(vm_source.read_text(encoding="utf-8"))
+
+
+@lru_cache(maxsize=1)
+def default_tier2_policy() -> Tier2Policy:
+    return Tier2Policy.from_data()
+
+
+@dataclass(frozen=True)
+class Tier2Policy:
+    """The Tier-2 contract this run classifies against."""
+
+    allowed_opcodes: frozenset[int]
+    safe_owners: frozenset[str]
+    blocker_reasons: dict[int, str]
+    vm_source: Path
+    surface_paths: tuple[Path, ...]
+
+    @classmethod
+    def from_data(
+        cls,
+        vm_source: Path = VM_SOURCE,
+        surface_paths: Iterable[Path] | None = None,
+    ) -> Tier2Policy:
+        paths = tuple(surface_paths) if surface_paths is not None else tuple(SHIM_SURFACES.values())
+        allowed = tier2_allowed_opcodes(vm_source)
+        return cls(
+            allowed_opcodes=allowed,
+            safe_owners=tier2_safe_owners(vm_source, paths),
+            blocker_reasons={
+                opcode: reason
+                for opcode, reason in BLOCKER_REASON_BY_OPCODE.items()
+                if opcode not in allowed
+            },
+            vm_source=vm_source,
+            surface_paths=paths,
+        )
+
+    def summary(self) -> dict[str, Any]:
+        """Deterministic, self-describing policy block for the JSON report."""
+        try:
+            vm_source_label = str(self.vm_source.relative_to(ROOT))
+        except ValueError:
+            vm_source_label = str(self.vm_source)
+        return {
+            "vm_source": vm_source_label,
+            "tier2_allowed_opcodes": [f"0x{o:02x}" for o in sorted(self.allowed_opcodes)],
+            "tier2_safe_owner_count": len(self.safe_owners),
+            "tier3_blocker_reasons": {
+                f"0x{opcode:02x}": reason for opcode, reason in sorted(self.blocker_reasons.items())
+            },
+            "jdk_tier2_host_owners": sorted(JDK_TIER2_HOST_OWNERS),
+            "host_surface_files": [
+                str(p.relative_to(ROOT)) if p.is_relative_to(ROOT) else str(p)
+                for p in self.surface_paths
+            ],
+        }
 
 # Mixin annotation descriptors
 LIFTABLE_MIXIN_ANNOTATIONS = frozenset({
@@ -220,45 +561,18 @@ OPCODE_OPERAND_LEN: dict[int, int] = {
     0xc8: 4, 0xc9: 4,  # goto_w, jsr_w
 }
 
-# Tier-2 allowed opcodes (scalar/long/double/branch/switch/mod-fields/host-calls/arena-new)
-TIER2_ALLOWED_OPCODES = frozenset({
-    # Constants & pushes
-    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
-    0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
-    0x10, 0x11, 0x12, 0x13, 0x14,
-    # Loads
-    0x15, 0x16, 0x17, 0x18, 0x19,
-    0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21,
-    0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29,
-    0x2a, 0x2b, 0x2c, 0x2d,
-    # Stores
-    0x36, 0x37, 0x38, 0x39, 0x3a,
-    0x3b, 0x3c, 0x3d, 0x3e, 0x3f, 0x40, 0x41, 0x42,
-    0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a,
-    0x4b, 0x4c, 0x4d, 0x4e,
-    # Stack ops
-    0x57, 0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5f,
-    # Arithmetic & bitwise & conversions
-    0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67,
-    0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x6f,
-    0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77,
-    0x78, 0x79, 0x7a, 0x7b, 0x7c, 0x7d, 0x7e, 0x7f,
-    0x80, 0x81, 0x82, 0x83, 0x84,
-    0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b, 0x8c,
-    0x8d, 0x8e, 0x8f, 0x90, 0x91, 0x92, 0x93,
-    # Comparisons & branches & switches
-    0x94, 0x95, 0x96, 0x97, 0x98,
-    0x99, 0x9a, 0x9b, 0x9c, 0x9d, 0x9e,
-    0x9f, 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6,
-    0xa7, 0xaa, 0xab,
-    0xc6, 0xc7, 0xc8,
-    # Returns
-    0xac, 0xad, 0xae, 0xaf, 0xb0, 0xb1,
-    # Fields & invokes & arena-eligible new (verified semantically per target!)
-    0xb2, 0xb3, 0xb4, 0xb5,
-    0xb6, 0xb7, 0xb8, 0xb9,
-    0xbb,
-})
+# Precise Tier-3 blocker labels instead of a generic `unsupported_opcode`.
+# Labels only: `Tier2Policy` drops any entry the VM decoder accepts, so widening
+# the decoder can never leave a stale "this is unsupported" reason behind.
+BLOCKER_REASON_BY_OPCODE: dict[int, str] = {
+    0xba: "invokedynamic_non_trivial",
+    0xbf: "exception_throw",
+    0xc2: "monitor_synchronization",
+    0xc3: "monitor_synchronization",
+    0xbc: "array_allocation",
+    0xbd: "array_allocation",
+    0xc5: "array_allocation",
+}
 
 
 class ClassParseError(Exception):
@@ -564,14 +878,15 @@ def _classify_symbol_security(owner: str) -> str | None:
     return None
 
 
-def _is_tier2_host_owner(owner: str, this_class: str, mod_classes: set[str]) -> bool:
-    return owner == this_class or owner in mod_classes or owner in TIER2_SAFE_OWNERS
+def _is_tier2_host_owner(owner: str, this_class: str, mod_classes: set[str], policy: Tier2Policy) -> bool:
+    return owner == this_class or owner in mod_classes or owner in policy.safe_owners
 
 
 def _scan_method(
     parsed: ParsedClass,
     method: ParsedMethod,
     mod_classes: set[str],
+    policy: Tier2Policy,
 ) -> tuple[str, list[str], bool]:
     """Classify one method -> (tier, blockers, used_arena_value_object)."""
     blockers: list[str] = []
@@ -585,8 +900,8 @@ def _scan_method(
         blockers.append("native_method")
     if method.code is None:
         if blockers:
-            return ("tier3_lazy_jvm", blockers, False)
-        return ("tier1_data_or_client_only", [], False)
+            return (TIER3_MINIMAL_JVM, blockers, False)
+        return (TIER1_DATA_DRIVEN, [], False)
 
     if method.exception_table_len > 0:
         blockers.append("exception_handler")
@@ -596,17 +911,9 @@ def _scan_method(
     pc = 0
     while pc < n:
         op = code[pc]
-        if op not in TIER2_ALLOWED_OPCODES:
-            if op == 0xba:  # invokedynamic
-                blockers.append("invokedynamic_non_trivial")
-            elif op == 0xbf:  # athrow
-                blockers.append("exception_throw")
-            elif op in (0xc2, 0xc3):
-                blockers.append("monitor_synchronization")
-            elif op in (0xbc, 0xbd, 0xc5):
-                blockers.append("array_allocation")
-            else:
-                blockers.append(f"unsupported_opcode:0x{op:02x}")
+        if op not in policy.allowed_opcodes:
+            reason = policy.blocker_reasons.get(op)
+            blockers.append(reason or f"unsupported_opcode:0x{op:02x}")
 
         if op == 0xaa:  # tableswitch
             pad = (4 - ((pc + 1) % 4)) % 4
@@ -646,8 +953,9 @@ def _scan_method(
             if sec:
                 blockers.append(sec)
             elif owner != parsed.this_class and owner not in mod_classes:
-                # Allow reading well-known constant enums/statics (e.g., Direction, ItemStack.EMPTY)
-                if not (op == 0xb2 and owner in TIER2_SAFE_OWNERS):
+                # Reading a well-known static (e.g. `Direction.NORTH`,
+                # `ItemStack.EMPTY`) is a host field read; writing one is not.
+                if not (op == 0xb2 and owner in policy.safe_owners):
                     blockers.append(f"foreign_field_access:{owner}.{fname}")
         elif op in (0xb6, 0xb7, 0xb8, 0xb9):  # invoke*
             idx = struct.unpack(">H", code[pc + 1 : pc + 3])[0]
@@ -657,7 +965,7 @@ def _scan_method(
                 blockers.append(sec)
             elif owner in ARENA_VALUE_CLASSES and mname == "<init>":
                 used_arena = True
-            elif not _is_tier2_host_owner(owner, parsed.this_class, mod_classes):
+            elif not _is_tier2_host_owner(owner, parsed.this_class, mod_classes, policy):
                 blockers.append(f"unmapped_symbol:{owner}.{mname}")
         elif op == 0xbb:  # new
             idx = struct.unpack(">H", code[pc + 1 : pc + 3])[0]
@@ -676,20 +984,8 @@ def _scan_method(
         # Deduplicate preserving order
         seen: set[str] = set()
         unique = [b for b in blockers if not (b in seen or seen.add(b))]
-        return ("tier3_lazy_jvm", unique, used_arena)
-    return ("tier2_subset_wasm", [], used_arena)
-
-
-def load_shim_surface(surface_path: Path) -> dict[str, dict[str, set[str]]]:
-    """Load `shim-surface.json` into `{class_name: {"methods": set, "fields": set}}`."""
-    raw = json.loads(surface_path.read_text(encoding="utf-8"))
-    out: dict[str, dict[str, set[str]]] = {}
-    for cls_name, spec in raw.get("classes", {}).items():
-        out[cls_name] = {
-            "methods": set(spec.get("methods", [])),
-            "fields": set(spec.get("fields", [])),
-        }
-    return out
+        return (TIER3_MINIMAL_JVM, unique, used_arena)
+    return (TIER2_ZERO_JVM_WASM, [], used_arena)
 
 
 def compute_jlink_modules(referenced_classes: set[str]) -> list[str]:
@@ -705,8 +1001,10 @@ def compute_jlink_modules(referenced_classes: set[str]) -> list[str]:
 def classify_jar(
     jar_path: Path,
     shim_surface: dict[str, dict[str, set[str]]] | None = None,
+    policy: Tier2Policy | None = None,
 ) -> dict[str, Any]:
     """Classify one mod JAR without launching a JVM."""
+    policy = policy if policy is not None else default_tier2_policy()
     tier1_classes = 0
     tier2_classes = 0
     tier2_arena_promoted = 0
@@ -763,12 +1061,12 @@ def classify_jar(
         for method in parsed.methods:
             if method.name == "<init>" and method.descriptor == "()V" and method.code is not None and len(method.code) <= 5:
                 continue
-            m_tier, m_blockers, m_arena = _scan_method(parsed, method, mod_class_names)
+            m_tier, m_blockers, m_arena = _scan_method(parsed, method, mod_class_names, policy)
             if method.code is not None:
                 has_live_code = True
             if m_arena:
                 class_used_arena = True
-            if m_tier == "tier3_lazy_jvm":
+            if m_tier == TIER3_MINIMAL_JVM:
                 class_blockers.extend(m_blockers)
 
         if not has_live_code and not class_blockers:
@@ -816,25 +1114,33 @@ def classify_jar(
     total_classes = tier1_classes + tier2_classes + tier3_classes
     avoiding_jvm = tier1_classes + tier2_classes
     avoid_pct = 100.0 if total_classes == 0 else round((avoiding_jvm / total_classes) * 100.0, 2)
-    needs_jvm = tier3_classes > 0
-    jlink_modules = compute_jlink_modules(tier3_jdk_refs) if needs_jvm else []
+    # A JAR needs the minimal JVM iff a Tier-3 class needs one, and the module
+    # closure is the exact set those classes reference (audit P1-12).
+    required_modules = compute_jlink_modules(tier3_jdk_refs) if tier3_classes > 0 else []
+    if tier3_classes > 0:
+        jar_tier = TIER3_MINIMAL_JVM
+    elif tier2_classes > 0:
+        jar_tier = TIER2_ZERO_JVM_WASM
+    else:
+        jar_tier = TIER1_DATA_DRIVEN
 
     return {
         "jar": str(jar_path),
+        "tier": jar_tier,
+        "needs_jre": bool(required_modules),
+        "required_jvm_modules": required_modules,
         "loader_hints": {
             "neoforge_toml": has_neoforge_toml,
             "fabric_json": has_fabric_json,
             "data_entries": data_entries,
             "asset_entries": asset_entries,
         },
-        "needs_jvm": needs_jvm,
         "total_classes": total_classes,
-        "tier1_data_or_client_only": tier1_classes,
-        "tier2_subset_wasm": tier2_classes,
+        TIER1_DATA_DRIVEN: tier1_classes,
+        TIER2_ZERO_JVM_WASM: tier2_classes,
         "tier2_arena_value_objects_promoted": tier2_arena_promoted,
-        "tier3_lazy_jvm": tier3_classes,
+        TIER3_MINIMAL_JVM: tier3_classes,
         "jvm_avoidance_percent": avoid_pct,
-        "jlink_modules": jlink_modules,
         "top_blockers": blocker_counts.most_common(20),
         "parse_errors": parse_errors,
         "tier3_classes": tier3_class_details[:50],
@@ -850,6 +1156,7 @@ def classify_jar(
 def classify_paths(
     inputs: list[Path],
     surface_path: Path | None = DEFAULT_SURFACE,
+    policy: Tier2Policy | None = None,
 ) -> dict[str, Any]:
     """Classify one or more JAR files or directories of JARs."""
     shim_surface = (
@@ -857,6 +1164,7 @@ def classify_paths(
         if surface_path is not None and surface_path.is_file()
         else None
     )
+    policy = policy if policy is not None else default_tier2_policy()
     jars: list[Path] = []
     for item in inputs:
         if item.is_dir():
@@ -866,42 +1174,132 @@ def classify_paths(
         else:
             raise FileNotFoundError(f"path not found: {item}")
 
-    reports = [classify_jar(jar, shim_surface) for jar in jars]
+    reports = [classify_jar(jar, shim_surface, policy) for jar in jars]
     total_classes = sum(r["total_classes"] for r in reports)
-    tier1 = sum(r["tier1_data_or_client_only"] for r in reports)
-    tier2 = sum(r["tier2_subset_wasm"] for r in reports)
+    classes_by_tier = {
+        TIER1_DATA_DRIVEN: sum(r[TIER1_DATA_DRIVEN] for r in reports),
+        TIER2_ZERO_JVM_WASM: sum(r[TIER2_ZERO_JVM_WASM] for r in reports),
+        TIER3_MINIMAL_JVM: sum(r[TIER3_MINIMAL_JVM] for r in reports),
+    }
     tier2_arena = sum(r["tier2_arena_value_objects_promoted"] for r in reports)
-    tier3 = sum(r["tier3_lazy_jvm"] for r in reports)
-    mods_avoiding_jvm = sum(1 for r in reports if not r["needs_jvm"])
-    needs_jvm = any(r["needs_jvm"] for r in reports)
+    jars_by_tier = {tier: 0 for tier in TIER_RANK}
+    for r in reports:
+        jars_by_tier[r["tier"]] += 1
+    needs_jre = jars_by_tier[TIER3_MINIMAL_JVM] > 0
 
     agg_modules: set[str] = set()
     agg_blockers: Counter[str] = Counter()
     agg_missing: Counter[str] = Counter()
     for r in reports:
-        agg_modules.update(r["jlink_modules"])
+        agg_modules.update(r["required_jvm_modules"])
         for k, v in r["top_blockers"]:
             agg_blockers[k] += v
         for k, v in r["shim_surface_diff"]["top_missing_symbols"]:
             agg_missing[k] += v
 
-    avoid_pct = 100.0 if total_classes == 0 else round(((tier1 + tier2) / total_classes) * 100.0, 2)
+    zero_jvm_classes = classes_by_tier[TIER1_DATA_DRIVEN] + classes_by_tier[TIER2_ZERO_JVM_WASM]
+    avoid_pct = (
+        100.0 if total_classes == 0 else round((zero_jvm_classes / total_classes) * 100.0, 2)
+    )
     return {
-        "schema": "megu-mod-tier-audit-v1",
+        "schema": REPORT_SCHEMA,
+        "schema_version": SCHEMA_VERSION,
+        "tier_vocabulary": dict(TIER_VOCABULARY),
+        "policy": policy.summary(),
         "jars_scanned": len(reports),
-        "mods_avoiding_jvm": mods_avoiding_jvm,
-        "mods_requiring_lazy_jvm": len(reports) - mods_avoiding_jvm,
-        "needs_jvm": needs_jvm,
+        "jars_by_tier": jars_by_tier,
+        "jars_zero_jvm": jars_by_tier[TIER1_DATA_DRIVEN] + jars_by_tier[TIER2_ZERO_JVM_WASM],
+        "jars_requiring_minimal_jvm": jars_by_tier[TIER3_MINIMAL_JVM],
+        "needs_jre": needs_jre,
+        "required_jvm_modules": sorted(agg_modules) if needs_jre else [],
         "total_classes": total_classes,
-        "tier1_data_or_client_only": tier1,
-        "tier2_subset_wasm": tier2,
+        "classes_by_tier": classes_by_tier,
         "tier2_arena_value_objects_promoted": tier2_arena,
-        "tier3_lazy_jvm": tier3,
         "jvm_avoidance_percent": avoid_pct,
-        "minimal_jlink_modules": sorted(agg_modules),
         "top_blockers": agg_blockers.most_common(25),
         "top_missing_shim_symbols": agg_missing.most_common(40),
         "jars": reports,
+    }
+
+
+def check_vm_sync(
+    vm_source: Path = VM_SOURCE,
+    surface_paths: Iterable[Path] | None = None,
+) -> dict[str, Any]:
+    """Prove the Tier-2 classifier cannot diverge from the Rust VM (audit P0-6, P1-9).
+
+    The classifier applies `default_tier2_policy()`, so comparing that set with
+    `decode_insn` in `vm_source` catches a reintroduced literal table (or a VM
+    decoder the classifier has not picked up) instead of letting it reach a mod
+    at runtime.
+    """
+    errors: list[str] = []
+    vm_ops: frozenset[int] = frozenset()
+    host_families: frozenset[str] = frozenset()
+    arms: list[DecodedArm] = []
+    source_text = ""
+    try:
+        source_text = vm_source.read_text(encoding="utf-8")
+        vm_ops = parse_vm_decoded_opcodes(source_text)
+        host_families = parse_vm_host_class_families(source_text)
+        arms = parse_vm_decoded_arms(source_text)
+    except (OSError, VmSyncError) as exc:
+        errors.append(f"vm source: {exc}")
+
+    policy = default_tier2_policy()
+    classifier_ops = policy.allowed_opcodes
+
+    # The bytecode walker must step exactly as far as the VM decoder does, or it
+    # desynchronizes on a method the VM accepts. Each arm's inline `width:` is
+    # the VM's own statement of its instruction length.
+    width_divergences: list[dict[str, Any]] = []
+    delegated_arms: list[str] = []
+    for arm in arms:
+        if arm.width is None:
+            delegated_arms.append(arm.text)
+            continue
+        for op in sorted(arm.opcodes):
+            walker = OPCODE_OPERAND_LEN.get(op, 0) + 1
+            if walker != arm.width:
+                width_divergences.append(
+                    {"opcode": f"0x{op:02x}", "vm_width": arm.width, "walker_width": walker}
+                )
+    active_reasons = sorted(policy.blocker_reasons)
+    stale_reasons = sorted(op for op in BLOCKER_REASON_BY_OPCODE if op in vm_ops)
+    missing_jdk_owners = sorted(
+        owner for owner in JDK_TIER2_HOST_OWNERS if f'"{owner}"' not in source_text
+    )
+    classifier_minus_vm = sorted(classifier_ops - vm_ops)
+    vm_minus_classifier = sorted(vm_ops - classifier_ops)
+
+    ok = (
+        not errors
+        and not width_divergences
+        and not missing_jdk_owners
+        and not classifier_minus_vm
+        and not vm_minus_classifier
+    )
+    try:
+        vm_source_label = str(vm_source.relative_to(ROOT))
+    except ValueError:
+        vm_source_label = str(vm_source)
+    return {
+        "schema": "megu-mod-tier2-vm-sync-v1",
+        "ok": ok,
+        "vm_source": vm_source_label,
+        "vm_decoded_opcode_count": len(vm_ops),
+        "classifier_opcode_count": len(classifier_ops),
+        "classifier_minus_vm": [f"0x{o:02x}" for o in classifier_minus_vm],
+        "vm_minus_classifier": [f"0x{o:02x}" for o in vm_minus_classifier],
+        "operand_width_divergences": width_divergences,
+        "operand_width_delegated_arms": delegated_arms,
+        "active_blocker_reasons": [f"0x{o:02x}" for o in active_reasons],
+        "widened_blocker_reasons": [f"0x{o:02x}" for o in stale_reasons],
+        "missing_documented_jdk_owners": missing_jdk_owners,
+        "vm_host_owner_family_count": len(host_families),
+        "shim_surface_owner_count": len(load_tier2_host_surface(surface_paths)),
+        "tier2_safe_owner_count": len(policy.safe_owners),
+        "errors": errors,
     }
 
 
@@ -916,12 +1314,32 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_SURFACE,
         help="path to shim-surface.json (default: compat/neoforge-events/shim-surface.json)",
     )
-    parser.add_argument("inputs", nargs="+", type=Path, metavar="jar-or-dir")
+    parser.add_argument(
+        "--check-vm-sync",
+        action="store_true",
+        help="verify the Tier-2 opcode/owner contract against the Rust VM decoder and exit",
+    )
+    parser.add_argument(
+        "--vm-source",
+        type=Path,
+        default=VM_SOURCE,
+        help="path to bytecode_subset_vm.rs (default: mod-adapter-core/src/bytecode_subset_vm.rs)",
+    )
+    parser.add_argument("inputs", nargs="*", type=Path, metavar="jar-or-dir")
     args = parser.parse_args(argv)
+
+    if args.check_vm_sync:
+        sync = check_vm_sync(args.vm_source)
+        print(json.dumps(sync, indent=2, sort_keys=True))
+        return 0 if sync["ok"] else 1
+
+    if not args.inputs:
+        print("mod_tier_classifier: no jar-or-dir given", file=sys.stderr)
+        return 2
 
     try:
         report = classify_paths(args.inputs, args.surface)
-    except (FileNotFoundError, zipfile.BadZipFile, OSError) as exc:
+    except (FileNotFoundError, zipfile.BadZipFile, OSError, VmSyncError) as exc:
         print(f"mod_tier_classifier: {exc}", file=sys.stderr)
         return 1
 
@@ -931,24 +1349,26 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         f"Scanned {report['jars_scanned']} JAR(s): "
-        f"{report['mods_avoiding_jvm']} zero-JVM / "
-        f"{report['mods_requiring_lazy_jvm']} lazy-JVM"
+        f"{report['jars_zero_jvm']} zero-JVM / "
+        f"{report['jars_requiring_minimal_jvm']} minimal-JVM"
     )
+    classes = report["classes_by_tier"]
     print(
         f"Classes: total={report['total_classes']} "
-        f"tier1={report['tier1_data_or_client_only']} "
-        f"tier2={report['tier2_subset_wasm']} (arena={report['tier2_arena_value_objects_promoted']}) "
-        f"tier3={report['tier3_lazy_jvm']} "
+        f"{TIER1_DATA_DRIVEN}={classes[TIER1_DATA_DRIVEN]} "
+        f"{TIER2_ZERO_JVM_WASM}={classes[TIER2_ZERO_JVM_WASM]} "
+        f"(arena={report['tier2_arena_value_objects_promoted']}) "
+        f"{TIER3_MINIMAL_JVM}={classes[TIER3_MINIMAL_JVM]} "
         f"-> {report['jvm_avoidance_percent']}% avoid JVM"
     )
-    if report["needs_jvm"]:
-        print(f"Minimal jlink modules: {', '.join(report['minimal_jlink_modules'])}")
+    if report["needs_jre"]:
+        print(f"Required JVM modules: {', '.join(report['required_jvm_modules'])}")
         if report["top_blockers"]:
             print("Top Tier-3 blockers:")
             for reason, count in report["top_blockers"][:10]:
                 print(f"  {count:4d}  {reason}")
     else:
-        print("Result: ZERO JVM needed for this mod set.")
+        print("Result: ZERO JVM needed for this mod set (no jlink JRE build).")
     return 0
 
 

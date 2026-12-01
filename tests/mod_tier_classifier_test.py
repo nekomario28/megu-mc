@@ -1,8 +1,16 @@
 #!/usr/bin/env python3
-"""Unit tests for tools/mod_tier_classifier.py and tools/jlink_minimal_jre.py."""
+"""Unit tests for tools/mod_tier_classifier.py and tools/jlink_minimal_jre.py.
+
+The tests exercise the production path: the classifier's CLI emits
+`megu-mod-tier-audit-v2`, and `jlink_minimal_jre.py --from-audit` consumes that
+exact document. Tier-2 permissions are read from the Rust VM decoder and the
+extracted `compat/*/shim-surface.json` surfaces, so the tests below pin the
+*data path* rather than a copy of the data.
+"""
 
 from __future__ import annotations
 
+from contextlib import redirect_stdout
 import io
 import json
 from pathlib import Path
@@ -19,6 +27,42 @@ if str(TOOLS_DIR) not in sys.path:
 
 import jlink_minimal_jre
 import mod_tier_classifier
+
+# The 15 opcodes the pre-audit hand table blessed that `decode_insn` rejected
+# (audit P0-6). Whatever the Rust decoder says today, the classifier must agree
+# with it — these are the exact bytes that used to diverge.
+P0_6_OPCODES = (0x5A, 0x5B, 0x72, 0x78, 0x7A, 0x7C, 0x7E, 0x80, 0x82, 0x91, 0x92, 0x93, 0xB7, 0xBB, 0xC8)
+
+SYNTHETIC_VM = """
+fn decode_insn(ctx: &mut DecodeCtx<'_>, offset: usize) -> DResult<Decoded> {
+    let code = ctx.code;
+    let opcode = code[offset];
+    Ok(match opcode {
+        0x00 => Decoded {
+            insn: Insn::Nop,
+            width: 1,
+        },
+        0x02..=0x08 => Decoded {
+            insn: Insn::IConst(0),
+            width: 1,
+        },
+        0x10 => Decoded {
+            insn: Insn::IConst(0),
+            width: 2,
+        },
+        0xBB => {
+            let index = operand_u2()?;
+            decode_field(ctx, at, opcode, index)?
+        }
+        other => {
+            return Err(verr(VmError::DisallowedOpcode {
+                offset: at,
+                opcode: other,
+            }))
+        }
+    })
+}
+"""
 
 
 class _ClassBuilder:
@@ -131,98 +175,478 @@ def _write_jar(path: Path, entries: dict[str, bytes]) -> None:
             zf.writestr(name, data)
 
 
-class ModTierClassifierTest(unittest.TestCase):
-    def test_pure_datapack_jar_needs_zero_jvm(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            jar = Path(td) / "pure_data.jar"
-            _write_jar(
-                jar,
-                {
-                    "META-INF/neoforge.mods.toml": b'modLoader="lowcodefml"\n',
-                    "data/example/recipes/soup.json": b'{"type":"minecraft:crafting_shapeless"}',
-                },
-            )
-            rep = mod_tier_classifier.classify_jar(jar, mod_tier_classifier.load_shim_surface(mod_tier_classifier.DEFAULT_SURFACE))
-            self.assertFalse(rep["needs_jvm"])
-            self.assertEqual(rep["total_classes"], 0)
-            self.assertEqual(rep["jvm_avoidance_percent"], 100.0)
-            self.assertEqual(rep["jlink_modules"], [])
+def _tier2_handler_jar(path: Path) -> None:
+    """One Tier-2 class: own field read/write plus an allowlisted host call."""
+    cb = _ClassBuilder("com/example/SafeHandler")
+    own_field = cb.add_fieldref("com/example/SafeHandler", "cooldown", "I")
+    get_health = cb.add_methodref("net/minecraft/world/entity/LivingEntity", "getHealth", "()F")
+    code = (
+        b"\x2a"  # aload_0
+        + struct.pack(">BH", 0xb4, own_field)  # getfield cooldown
+        + b"\x04\x60"  # iconst_1; iadd
+        + b"\x2a\x5f"  # aload_0; swap
+        + struct.pack(">BH", 0xb5, own_field)  # putfield cooldown
+        + b"\x2b"  # aload_1
+        + struct.pack(">BH", 0xb6, get_health)  # invokevirtual LivingEntity.getHealth
+        + b"\x57"  # pop
+        + b"\xb1"  # return
+    )
+    cb.add_method("tick", "(Lnet/minecraft/world/entity/LivingEntity;)V", code)
+    _write_jar(path, {"com/example/SafeHandler.class": cb.build()})
 
-    def test_tier2_arithmetic_mod_field_and_arena_value_object_avoid_jvm(self) -> None:
-        # Mod method reads its own field, calls LivingEntity.getHealth(), and allocates new BlockPos(0, 64, 0)
-        cb = _ClassBuilder("com/example/SafeHandler")
-        own_field = cb.add_fieldref("com/example/SafeHandler", "cooldown", "I")
-        get_health = cb.add_methodref("net/minecraft/world/entity/LivingEntity", "getHealth", "()F")
+
+def _tier3_logging_jar(path: Path) -> None:
+    """One Tier-3 class: reflection plus java.util.logging."""
+    cb = _ClassBuilder("com/example/DynamicBossMod")
+    reflect_invoke = cb.add_methodref(
+        "java/lang/reflect/Method", "invoke", "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;"
+    )
+    logger_info = cb.add_methodref("java/util/logging/Logger", "info", "(Ljava/lang/String;)V")
+    boss_call = cb.add_methodref("net/minecraft/world/entity/boss/CustomBoss", "castSpell", "()V")
+    covered_call = cb.add_methodref("net/minecraft/core/BlockPos", "getX", "()I")
+    code = (
+        b"\x2a\x01\x01"
+        + struct.pack(">BH", 0xb6, reflect_invoke)
+        + b"\x57\x01\x01"
+        + struct.pack(">BH", 0xb6, logger_info)
+        + b"\x01"
+        + struct.pack(">BH", 0xb6, boss_call)
+        + b"\x01"
+        + struct.pack(">BH", 0xb6, covered_call)
+        + b"\x57\xb1"
+    )
+    cb.add_method("tickBoss", "()V", code)
+    _write_jar(path, {"com/example/DynamicBossMod.class": cb.build()})
+
+
+def _run_main(module, argv: list[str]) -> tuple[int, str]:
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc = module.main(argv)
+    return rc, buf.getvalue()
+
+
+class ModTierClassifierTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    # -- tier classification ------------------------------------------------
+
+    def test_pure_datapack_jar_is_tier1_zero_jre(self) -> None:
+        jar = self.tmp / "pure_data.jar"
+        _write_jar(
+            jar,
+            {
+                "META-INF/neoforge.mods.toml": b'modLoader="lowcodefml"\n',
+                "data/example/recipes/soup.json": b'{"type":"minecraft:crafting_shapeless"}',
+            },
+        )
+        surface = mod_tier_classifier.load_shim_surface(mod_tier_classifier.DEFAULT_SURFACE)
+        rep = mod_tier_classifier.classify_jar(jar, surface)
+        self.assertEqual(rep["tier"], mod_tier_classifier.TIER1_DATA_DRIVEN)
+        self.assertFalse(rep["needs_jre"])
+        self.assertEqual(rep["required_jvm_modules"], [])
+        self.assertEqual(rep["total_classes"], 0)
+        self.assertEqual(rep["jvm_avoidance_percent"], 100.0)
+
+    def test_tier2_mod_field_and_host_call_avoid_jre(self) -> None:
+        jar = self.tmp / "tier2_mod.jar"
+        _tier2_handler_jar(jar)
+        surface = mod_tier_classifier.load_shim_surface(mod_tier_classifier.DEFAULT_SURFACE)
+        rep = mod_tier_classifier.classify_jar(jar, surface)
+        self.assertEqual(rep["tier"], mod_tier_classifier.TIER2_ZERO_JVM_WASM)
+        self.assertFalse(rep["needs_jre"])
+        self.assertEqual(rep[mod_tier_classifier.TIER2_ZERO_JVM_WASM], 1)
+        self.assertEqual(rep[mod_tier_classifier.TIER3_MINIMAL_JVM], 0)
+        self.assertEqual(rep["jvm_avoidance_percent"], 100.0)
+
+    def test_arena_allocation_tier_follows_vm_decoder(self) -> None:
+        """`new`/`invokespecial` are Tier-2 only once the VM decodes them.
+
+        This is the P0-6 property at class granularity: an arena value object is
+        never blessed above what `decode_insn` accepts, so the classifier cannot
+        promise Tier 2 for a method the VM would reject at runtime.
+        """
+        cb = _ClassBuilder("com/example/Alloc")
         block_pos_cls = cb.add_class("net/minecraft/core/BlockPos")
         block_pos_init = cb.add_methodref("net/minecraft/core/BlockPos", "<init>", "(III)V")
         code = (
-            b"\x2a"  # aload_0
-            + struct.pack(">BH", 0xb4, own_field)  # getfield cooldown
-            + b"\x04\x60"  # iconst_1; iadd
-            + b"\x2a\x5f"  # aload_0; swap
-            + struct.pack(">BH", 0xb5, own_field)  # putfield cooldown
-            + b"\x2b"  # aload_1
-            + struct.pack(">BH", 0xb6, get_health)  # invokevirtual getHealth
-            + b"\x57"  # pop
+            b"\x03\x10\x40\x03"  # iconst_0; bipush 64; iconst_0
             + struct.pack(">BH", 0xbb, block_pos_cls)  # new BlockPos
-            + b"\x59\x03\x10\x40\x03"  # dup; iconst_0; bipush 64; iconst_0
-            + struct.pack(">BH", 0xb7, block_pos_init)  # invokespecial BlockPos.<init>
+            + b"\x59"  # dup
+            + b"\x03\x10\x40\x03"
+            + struct.pack(">BH", 0xb7, block_pos_init)  # invokespecial <init>
             + b"\xb0"  # areturn
         )
-        cb.add_method("computePos", "(Lnet/minecraft/world/entity/LivingEntity;)Lnet/minecraft/core/BlockPos;", code)
+        cb.add_method("pos", "()Lnet/minecraft/core/BlockPos;", code)
+        jar = self.tmp / "arena.jar"
+        _write_jar(jar, {"com/example/Alloc.class": cb.build()})
 
-        with tempfile.TemporaryDirectory() as td:
-            jar = Path(td) / "tier2_mod.jar"
-            _write_jar(jar, {"com/example/SafeHandler.class": cb.build()})
-            rep = mod_tier_classifier.classify_jar(jar, mod_tier_classifier.load_shim_surface(mod_tier_classifier.DEFAULT_SURFACE))
-            self.assertFalse(rep["needs_jvm"])
-            self.assertEqual(rep["tier2_subset_wasm"], 1)
+        surface = mod_tier_classifier.load_shim_surface(mod_tier_classifier.DEFAULT_SURFACE)
+        rep = mod_tier_classifier.classify_jar(jar, surface)
+        vm_decodes_new = 0xBB in mod_tier_classifier.tier2_allowed_opcodes()
+        if vm_decodes_new:
+            self.assertEqual(rep["tier"], mod_tier_classifier.TIER2_ZERO_JVM_WASM)
             self.assertEqual(rep["tier2_arena_value_objects_promoted"], 1)
-            self.assertEqual(rep["tier3_lazy_jvm"], 0)
-            self.assertEqual(rep["jvm_avoidance_percent"], 100.0)
+        else:
+            self.assertEqual(rep["tier"], mod_tier_classifier.TIER3_MINIMAL_JVM)
+            blockers = dict(rep["top_blockers"])
+            self.assertIn("unsupported_opcode:0xbb", blockers)
+            self.assertEqual(rep["tier2_arena_value_objects_promoted"], 0)
 
     def test_tier3_reflection_logging_and_shim_diff(self) -> None:
-        cb = _ClassBuilder("com/example/DynamicBossMod")
-        reflect_invoke = cb.add_methodref("java/lang/reflect/Method", "invoke", "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;")
-        logger_info = cb.add_methodref("java/util/logging/Logger", "info", "(Ljava/lang/String;)V")
-        boss_call = cb.add_methodref("net/minecraft/world/entity/boss/CustomBoss", "castSpell", "()V")
-        covered_call = cb.add_methodref("net/minecraft/core/BlockPos", "getX", "()I")
-        code = (
-            b"\x2a\x01\x01"
-            + struct.pack(">BH", 0xb6, reflect_invoke)
-            + b"\x57\x01\x01"
-            + struct.pack(">BH", 0xb6, logger_info)
-            + b"\x01"
-            + struct.pack(">BH", 0xb6, boss_call)
-            + b"\x01"
-            + struct.pack(">BH", 0xb6, covered_call)
-            + b"\x57\xb1"
-        )
-        cb.add_method("tickBoss", "()V", code)
-
-        with tempfile.TemporaryDirectory() as td:
-            jar = Path(td) / "tier3_boss.jar"
-            _write_jar(jar, {"com/example/DynamicBossMod.class": cb.build()})
-            surface = mod_tier_classifier.load_shim_surface(mod_tier_classifier.DEFAULT_SURFACE)
-            rep = mod_tier_classifier.classify_jar(jar, surface)
-            self.assertTrue(rep["needs_jvm"])
-            self.assertEqual(rep["tier3_lazy_jvm"], 1)
-            self.assertEqual(rep["jlink_modules"], ["java.base", "java.logging"])
-            blockers = dict(rep["top_blockers"])
-            self.assertIn("reflection", blockers)
-            self.assertEqual(rep["shim_surface_diff"]["covered_symbol_refs"], 1)
-            self.assertEqual(rep["shim_surface_diff"]["missing_symbol_refs"], 1)
-            missing_names = [k for k, _ in rep["shim_surface_diff"]["top_missing_symbols"]]
-            self.assertIn("net/minecraft/world/entity/boss/CustomBoss.castSpell()V", missing_names)
+        jar = self.tmp / "tier3_boss.jar"
+        _tier3_logging_jar(jar)
+        surface = mod_tier_classifier.load_shim_surface(mod_tier_classifier.DEFAULT_SURFACE)
+        rep = mod_tier_classifier.classify_jar(jar, surface)
+        self.assertEqual(rep["tier"], mod_tier_classifier.TIER3_MINIMAL_JVM)
+        self.assertTrue(rep["needs_jre"])
+        self.assertEqual(rep["required_jvm_modules"], ["java.base", "java.logging"])
+        blockers = dict(rep["top_blockers"])
+        self.assertIn("reflection", blockers)
+        self.assertEqual(rep["shim_surface_diff"]["covered_symbol_refs"], 1)
+        self.assertEqual(rep["shim_surface_diff"]["missing_symbol_refs"], 1)
+        missing_names = [k for k, _ in rep["shim_surface_diff"]["top_missing_symbols"]]
+        self.assertIn("net/minecraft/world/entity/boss/CustomBoss.castSpell()V", missing_names)
 
     def test_malformed_class_fails_closed(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            jar = Path(td) / "broken.jar"
-            _write_jar(jar, {"com/example/Corrupt.class": b"\xde\xad\xbe\xef\x00\x01"})
-            rep = mod_tier_classifier.classify_jar(jar)
-            self.assertTrue(rep["needs_jvm"])
-            self.assertEqual(len(rep["parse_errors"]), 1)
-            self.assertEqual(rep["tier3_lazy_jvm"], 1)
+        jar = self.tmp / "broken.jar"
+        _write_jar(jar, {"com/example/Corrupt.class": b"\xde\xad\xbe\xef\x00\x01"})
+        rep = mod_tier_classifier.classify_jar(jar)
+        self.assertEqual(rep["tier"], mod_tier_classifier.TIER3_MINIMAL_JVM)
+        self.assertTrue(rep["needs_jre"])
+        self.assertEqual(len(rep["parse_errors"]), 1)
+        self.assertEqual(rep[mod_tier_classifier.TIER3_MINIMAL_JVM], 1)
+
+    # -- classifier report -> jlink --from-audit round trip -----------------
+
+    def test_report_round_trips_to_zero_jre_jlink_plan(self) -> None:
+        """All Tier-1/Tier-2 mods: the report must produce no JRE build at all."""
+        _write_jar(
+            self.tmp / "data.jar",
+            {
+                "META-INF/neoforge.mods.toml": b'modLoader="lowcodefml"\n',
+                "data/example/loot_tables/blocks/stone.json": b"{}",
+            },
+        )
+        _tier2_handler_jar(self.tmp / "tier2.jar")
+
+        rc, out = _run_main(mod_tier_classifier, ["--json", str(self.tmp)])
+        self.assertEqual(rc, 0)
+        report = json.loads(out)
+        self.assertEqual(report["schema"], "megu-mod-tier-audit-v2")
+        self.assertEqual(report["schema_version"], 2)
+        self.assertEqual(
+            report["tier_vocabulary"],
+            {
+                "tier1": "tier1_data_driven",
+                "tier2": "tier2_zero_jvm_wasm",
+                "tier3": "tier3_minimal_jvm",
+            },
+        )
+        self.assertFalse(report["needs_jre"])
+        self.assertEqual(report["required_jvm_modules"], [])
+        self.assertEqual(report["jars_requiring_minimal_jvm"], 0)
+        self.assertEqual(report["jars_zero_jvm"], 2)
+        self.assertEqual(set(report["jars_by_tier"]), set(mod_tier_classifier.TIER_RANK))
+
+        audit = self.tmp / "audit.json"
+        audit.write_text(out, encoding="utf-8")
+        self.assertEqual(jlink_minimal_jre.modules_from_classifier_report(report), [])
+
+        rc, plan_out = _run_main(
+            jlink_minimal_jre,
+            ["--from-audit", str(audit), "--output", str(self.tmp / "min-jre")],
+        )
+        self.assertEqual(rc, 0)
+        plan = json.loads(plan_out)
+        self.assertFalse(plan["needs_jvm"])
+        self.assertEqual(plan["modules"], [])
+        self.assertEqual(plan["jlink_command"], [])
+        self.assertEqual(plan["runtime_jvm_flags"], [])
+        self.assertIsNone(plan["image_java_bin"])
+        self.assertEqual(plan["skipped_reason"], "no_tier3_jars")
+        self.assertFalse((self.tmp / "min-jre").exists())
+
+    def test_report_round_trips_to_minimal_jlink_modules(self) -> None:
+        """Mixed Tier-2 + Tier-3: only the Tier-3 JAR contributes modules."""
+        _tier2_handler_jar(self.tmp / "tier2.jar")
+        _tier3_logging_jar(self.tmp / "tier3.jar")
+
+        rc, out = _run_main(mod_tier_classifier, ["--json", str(self.tmp)])
+        self.assertEqual(rc, 0)
+        report = json.loads(out)
+        self.assertTrue(report["needs_jre"])
+        self.assertEqual(report["jars_requiring_minimal_jvm"], 1)
+        self.assertEqual(report["jars_zero_jvm"], 1)
+        self.assertEqual(report["required_jvm_modules"], ["java.base", "java.logging"])
+
+        by_name = {Path(j["jar"]).name: j for j in report["jars"]}
+        self.assertEqual(by_name["tier2.jar"]["tier"], "tier2_zero_jvm_wasm")
+        self.assertEqual(by_name["tier2.jar"]["required_jvm_modules"], [])
+        self.assertEqual(by_name["tier3.jar"]["tier"], "tier3_minimal_jvm")
+        self.assertEqual(by_name["tier3.jar"]["required_jvm_modules"], ["java.base", "java.logging"])
+
+        audit = self.tmp / "audit.json"
+        audit.write_text(out, encoding="utf-8")
+        rc, plan_out = _run_main(
+            jlink_minimal_jre,
+            ["--from-audit", str(audit), "--dry-run", "--output", str(self.tmp / "min-jre")],
+        )
+        self.assertEqual(rc, 0)
+        plan = json.loads(plan_out)
+        self.assertTrue(plan["needs_jvm"])
+        self.assertEqual(plan["modules"], ["java.base", "java.logging"])
+        self.assertIn("java.base,java.logging", plan["jlink_command"])
+        self.assertNotIn("java.desktop", plan["modules"])
+        self.assertIsNone(plan["skipped_reason"])
+
+    def test_jlink_rejects_foreign_or_inconsistent_reports(self) -> None:
+        with self.assertRaises(ValueError):
+            jlink_minimal_jre.modules_from_classifier_report({"schema": "something-else"})
+
+        good = {
+            "schema": "megu-mod-tier-audit-v2",
+            "schema_version": 2,
+            "tier_vocabulary": dict(mod_tier_classifier.TIER_VOCABULARY),
+            "needs_jre": False,
+            "required_jvm_modules": [],
+            "jars": [],
+        }
+        self.assertEqual(jlink_minimal_jre.modules_from_classifier_report(good), [])
+
+        stale_version = dict(good, schema_version=1)
+        with self.assertRaises(ValueError):
+            jlink_minimal_jre.modules_from_classifier_report(stale_version)
+
+        other_vocabulary = dict(good, tier_vocabulary={"tier1": "tier1", "tier2": "tier2", "tier3": "tier3"})
+        with self.assertRaises(ValueError):
+            jlink_minimal_jre.modules_from_classifier_report(other_vocabulary)
+
+        # A zero-JVM JAR that declares JVM modules is a producer bug.
+        leaking_tier2 = dict(
+            good,
+            jars=[
+                {
+                    "jar": "a.jar",
+                    "tier": "tier2_zero_jvm_wasm",
+                    "needs_jre": False,
+                    "required_jvm_modules": ["java.base"],
+                }
+            ],
+        )
+        with self.assertRaises(ValueError):
+            jlink_minimal_jre.modules_from_classifier_report(leaking_tier2)
+
+        # The aggregate must be exactly the Tier-3 union, not a superset.
+        inflating = dict(
+            good,
+            needs_jre=True,
+            required_jvm_modules=["java.base", "java.logging"],
+            jars=[
+                {
+                    "jar": "a.jar",
+                    "tier": "tier3_minimal_jvm",
+                    "needs_jre": True,
+                    "required_jvm_modules": ["java.base"],
+                }
+            ],
+        )
+        with self.assertRaises(ValueError):
+            jlink_minimal_jre.modules_from_classifier_report(inflating)
+
+    # -- host owners come from the extracted surfaces -----------------------
+
+    def test_tier2_safe_owners_are_read_from_shim_surfaces(self) -> None:
+        policy = mod_tier_classifier.default_tier2_policy()
+        for surface_path in mod_tier_classifier.SHIM_SURFACES.values():
+            raw = json.loads(surface_path.read_text(encoding="utf-8"))
+            for owner in raw["classes"]:
+                self.assertIn(
+                    owner,
+                    policy.safe_owners,
+                    f"{owner} from {surface_path.name} is missing from the Tier-2 owners",
+                )
+
+        # A surface file the classifier was told to read is the only source.
+        custom = self.tmp / "custom-surface.json"
+        custom.write_text(
+            json.dumps(
+                {
+                    "schema": "test-surface",
+                    "classes": {
+                        "com/example/api/MagicBlock": {
+                            "methods": ["boost()V"],
+                            "fields": [],
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        narrow = mod_tier_classifier.Tier2Policy.from_data(
+            mod_tier_classifier.VM_SOURCE, [custom]
+        )
+        self.assertIn("com/example/api/MagicBlock", narrow.safe_owners)
+        # Owners that only the repo surfaces declare disappear with them; owners
+        # the VM's own host allowlists name stay, because that is the other half
+        # of the same data path.
+        self.assertNotIn("com/mojang/brigadier/CommandDispatcher", narrow.safe_owners)
+        self.assertIn("net/minecraft/util/Mth", narrow.safe_owners)
+
+        cb = _ClassBuilder("com/example/UsesMagic")
+        magic = cb.add_methodref("com/example/api/MagicBlock", "boost", "()V")
+        cb.add_method("apply", "(Lcom/example/api/MagicBlock;)V", b"\x2b" + struct.pack(">BH", 0xb6, magic) + b"\xb1")
+        jar = self.tmp / "uses_magic.jar"
+        _write_jar(jar, {"com/example/UsesMagic.class": cb.build()})
+
+        with_surface = mod_tier_classifier.classify_jar(jar, None, narrow)
+        self.assertEqual(with_surface["tier"], mod_tier_classifier.TIER2_ZERO_JVM_WASM)
+
+        without_surface = mod_tier_classifier.classify_jar(
+            jar, None, mod_tier_classifier.Tier2Policy.from_data(mod_tier_classifier.VM_SOURCE, [])
+        )
+        self.assertEqual(without_surface["tier"], mod_tier_classifier.TIER3_MINIMAL_JVM)
+        self.assertIn("unmapped_symbol:com/example/api/MagicBlock.boost", dict(without_surface["top_blockers"]))
+
+    def test_safe_owners_do_not_bless_owners_without_a_host_binding(self) -> None:
+        """P1-9: the pre-audit table blessed ~40 owners with no Rust host row."""
+        owners = mod_tier_classifier.default_tier2_policy().safe_owners
+        for unblessed in (
+            "net/minecraft/world/entity/Mob",  # never a host family, absent from both surfaces
+            "net/neoforged/neoforge/fluids/capability/IFluidHandler",  # surface has FluidStack, not this
+            "java/lang/StrictMath",
+            "java/lang/Object",  # no `Object` host row; `invokespecial` is not decodable
+            "java/util/Objects",
+            "java/lang/Integer",
+        ):
+            self.assertNotIn(unblessed, owners)
+        # Documented JDK rows the VM really lowers stay allowed.
+        for blessed in ("java/lang/Math", "java/util/Random"):
+            self.assertIn(blessed, owners)
+
+    # -- opcode single source of truth -------------------------------------
+
+    def test_opcode_set_is_derived_from_the_rust_decoder(self) -> None:
+        source = mod_tier_classifier.VM_SOURCE.read_text(encoding="utf-8")
+        vm_ops = mod_tier_classifier.parse_vm_decoded_opcodes(source)
+        self.assertEqual(mod_tier_classifier.tier2_allowed_opcodes(), vm_ops)
+        self.assertGreater(len(vm_ops), 100)
+        for opcode in P0_6_OPCODES:
+            self.assertEqual(
+                opcode in mod_tier_classifier.tier2_allowed_opcodes(),
+                opcode in vm_ops,
+                f"0x{opcode:02x} diverges between the classifier and decode_insn",
+            )
+
+        # Ranges, unions and block bodies must all be expanded.
+        parsed = mod_tier_classifier.parse_vm_decoded_opcodes(SYNTHETIC_VM)
+        self.assertEqual(parsed, frozenset({0x00, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x10, 0xBB}))
+
+        with self.assertRaises(mod_tier_classifier.VmSyncError):
+            mod_tier_classifier.parse_vm_decoded_opcodes("fn decode_insn() {}\n")
+
+    def test_check_vm_sync_runs_clean(self) -> None:
+        sync = mod_tier_classifier.check_vm_sync()
+        self.assertTrue(sync["ok"], sync)
+        self.assertEqual(sync["errors"], [])
+        self.assertEqual(sync["classifier_minus_vm"], [])
+        self.assertEqual(sync["vm_minus_classifier"], [])
+        self.assertEqual(sync["operand_width_divergences"], [])
+        self.assertEqual(sync["missing_documented_jdk_owners"], [])
+        # Every precise blocker label is either active (the VM rejects that
+        # opcode) or reports itself as widened — a label can never sit in the
+        # wrong bucket, and an active one can never describe a decoded opcode.
+        blessed = {f"0x{o:02x}" for o in mod_tier_classifier.tier2_allowed_opcodes()}
+        active = set(sync["active_blocker_reasons"])
+        widened = set(sync["widened_blocker_reasons"])
+        self.assertTrue(mod_tier_classifier.BLOCKER_REASON_BY_OPCODE)
+        self.assertEqual(active & blessed, set())
+        self.assertEqual(
+            active | widened,
+            {f"0x{o:02x}" for o in mod_tier_classifier.BLOCKER_REASON_BY_OPCODE},
+        )
+        self.assertEqual(sync["vm_decoded_opcode_count"], sync["classifier_opcode_count"])
+        # Switches and the delegated field/invoke arms carry their width in the
+        # helper they call, so they are reported instead of silently skipped —
+        # and every such opcode must still have a width the walker can step.
+        delegated = sync["operand_width_delegated_arms"]
+        self.assertIn("0xAA", delegated)
+        self.assertIn("0xAB", delegated)
+        for arm in delegated:
+            for part in arm.split("|"):
+                opcode = int(part.strip(), 16)
+                self.assertTrue(
+                    opcode in mod_tier_classifier.OPCODE_OPERAND_LEN or opcode in (0xAA, 0xAB, 0xC4),
+                    f"0x{opcode:02x} has no width for the bytecode walker",
+                )
+        self.assertGreater(sync["tier2_safe_owner_count"], 0)
+
+        rc, out = _run_main(mod_tier_classifier, ["--check-vm-sync"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(json.loads(out)["ok"])
+
+    def test_check_vm_sync_detects_a_divergent_decoder(self) -> None:
+        """A decoder the classifier did not pick up must fail, not pass silently."""
+        synthetic = self.tmp / "bytecode_subset_vm.rs"
+        synthetic.write_text(SYNTHETIC_VM, encoding="utf-8")
+        sync = mod_tier_classifier.check_vm_sync(synthetic)
+        self.assertFalse(sync["ok"])
+        # Narrower than the classifier: opcodes it blesses are not decodable here.
+        self.assertTrue(sync["classifier_minus_vm"])
+        self.assertEqual(sync["operand_width_divergences"], [])
+
+        # Wider than the classifier: an arm it has not picked up is reported by
+        # opcode instead of quietly changing what Tier 2 promises.
+        widened_source = SYNTHETIC_VM.replace(
+            "        other => {",
+            "        0xFF => Decoded {\n            insn: Insn::Nop,\n            width: 1,\n        },\n"
+            "        other => {",
+            1,
+        )
+        widened = self.tmp / "bytecode_subset_vm_widened.rs"
+        widened.write_text(widened_source, encoding="utf-8")
+        widened_sync = mod_tier_classifier.check_vm_sync(widened)
+        self.assertFalse(widened_sync["ok"])
+        self.assertEqual(widened_sync["vm_minus_classifier"], ["0xff"])
+
+        rc, out = _run_main(mod_tier_classifier, ["--check-vm-sync", "--vm-source", str(synthetic)])
+        self.assertEqual(rc, 1)
+        self.assertFalse(json.loads(out)["ok"])
+
+    def test_host_family_parser_fails_closed_on_unknown_const(self) -> None:
+        broken = SYNTHETIC_VM + """
+const HOST_ALLOWLIST: &[HostAllow] = &[HostAllow {
+    kind: HostCallKind::Nop,
+    classes: MISSING_CLASSES,
+    names: &["nop"],
+    descriptors: &["()V"],
+}];
+"""
+        with self.assertRaises(mod_tier_classifier.VmSyncError):
+            mod_tier_classifier.parse_vm_host_class_families(broken)
+
+        families = mod_tier_classifier.parse_vm_host_class_families(
+            """
+const PLAYER_CLASSES: &[&str] = &["net/minecraft/world/entity/player/Player", "megu/api/Player"];
+const HOST_ALLOWLIST: &[HostAllow] = &[HostAllow {
+    kind: HostCallKind::PlayerGetHealth,
+    classes: PLAYER_CLASSES,
+    names: &["getHealth"],
+    descriptors: &["()F"],
+}];
+"""
+        )
+        self.assertEqual(
+            families,
+            frozenset({"net/minecraft/world/entity/player/Player", "megu/api/Player"}),
+        )
+
+    # -- jlink plan ---------------------------------------------------------
 
     def test_jlink_plan_dry_run_and_invalid_module_rejection(self) -> None:
         plan = jlink_minimal_jre.build_runtime_plan(
@@ -232,6 +656,7 @@ class ModTierClassifierTest(unittest.TestCase):
             idle_reap_seconds=180,
         )
         self.assertTrue(plan["needs_jvm"])
+        self.assertIsNone(plan["skipped_reason"])
         self.assertEqual(plan["modules"], ["java.base", "java.logging"])
         self.assertIn("--strip-debug", plan["jlink_command"])
         self.assertIn("java.base,java.logging", plan["jlink_command"])

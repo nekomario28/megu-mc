@@ -1,7 +1,14 @@
 #!/usr/bin/env python3
 """Build a minimal on-demand `jlink` JRE + AppCDS instant-resume profile for Tier-3 mods.
 
-Only needed when `mod_tier_classifier.py` reports `needs_jvm == True` for a mod set.
+Only needed when `mod_tier_classifier.py` reports `needs_jre == True` for a mod
+set; when every JAR is Tier 1 (`tier1_data_driven`) or Tier 2
+(`tier2_zero_jvm_wasm`) no image is built at all.
+
+`--from-audit` consumes the classifier's own `megu-mod-tier-audit-v2` report and
+derives the exact `--add-modules` union from the Tier-3 JARs only (audit P1-12:
+the consumer and the producer now share one schema).
+
 Produces:
 - A stripped JPMS runtime image containing ONLY the required JDK modules
   (typically `java.base` alone -> ~25-35 MiB instead of a 300+ MiB full JDK).
@@ -27,9 +34,16 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 from java_toolchain import resolve_java_home, tool_path
-from mod_tier_classifier import DEFAULT_SURFACE, classify_paths
+from mod_tier_classifier import (
+    DEFAULT_SURFACE,
+    SCHEMA_VERSION,
+    TIER3_MINIMAL_JVM,
+    TIER_VOCABULARY,
+    classify_paths,
+)
 
 MODULE_NAME_RE = re.compile(r"^[a-z][a-z0-9_.]*$")
+AUDIT_SCHEMA = "megu-mod-tier-audit"
 
 # Known standard JDK/JPMS modules accepted by jlink (defense in depth)
 KNOWN_JPMS_MODULES = frozenset({
@@ -66,6 +80,52 @@ RECOMMENDED_LOW_RAM_JVM_FLAGS = [
     "-XX:-UsePerfData",
     "-Xshare:auto",
 ]
+
+
+def modules_from_classifier_report(report: dict[str, Any]) -> list[str]:
+    """Exact `--add-modules` union across the report's Tier-3 JARs.
+
+    Fails closed on anything but the classifier's own `megu-mod-tier-audit-v2`
+    schema, and re-derives the union from the per-JAR entries instead of trusting
+    the aggregate: a Tier-2 JAR that declared JVM modules, or an aggregate that
+    disagrees with its JARs, is a producer bug worth stopping for.
+    """
+    schema = report.get("schema")
+    version = report.get("schema_version")
+    if not isinstance(schema, str) or not schema.startswith(AUDIT_SCHEMA):
+        raise ValueError(f"not a {AUDIT_SCHEMA} report (schema={schema!r})")
+    if version != SCHEMA_VERSION:
+        raise ValueError(
+            f"unsupported classifier schema version {version!r} (expected {SCHEMA_VERSION})"
+        )
+    if report.get("tier_vocabulary") != dict(TIER_VOCABULARY):
+        raise ValueError(f"unexpected tier vocabulary: {report.get('tier_vocabulary')!r}")
+    jars = report.get("jars")
+    if not isinstance(jars, list):
+        raise TypeError("classifier report has no `jars` list")
+
+    tier3_modules: set[str] = set()
+    tier3_jars = 0
+    for jar in jars:
+        if not isinstance(jar, dict):
+            raise TypeError("classifier report contains a non-object JAR entry")
+        modules = jar.get("required_jvm_modules", [])
+        if not isinstance(modules, list) or not all(isinstance(m, str) for m in modules):
+            raise TypeError(f"required_jvm_modules must be a string list: {jar.get('jar')!r}")
+        if jar.get("tier") == TIER3_MINIMAL_JVM:
+            tier3_jars += 1
+            tier3_modules.update(modules)
+        elif modules:
+            raise ValueError(
+                f"{jar.get('jar')!r} is {jar.get('tier')!r} but declares JVM modules {modules!r}"
+            )
+
+    if bool(tier3_jars) != bool(report.get("needs_jre")):
+        raise ValueError("report `needs_jre` disagrees with its Tier-3 JAR count")
+    declared = report.get("required_jvm_modules", [])
+    if not isinstance(declared, list) or sorted(set(declared)) != sorted(tier3_modules):
+        raise ValueError("report `required_jvm_modules` is not the Tier-3 union")
+    return sorted(tier3_modules)
 
 
 def validate_modules(modules: list[str]) -> list[str]:
@@ -133,6 +193,7 @@ def build_runtime_plan(
     return {
         "schema": "megu-minimal-jvm-plan-v1",
         "needs_jvm": needs_jvm,
+        "skipped_reason": None if needs_jvm else "no_tier3_jars",
         "modules": valid,
         "output_dir": str(output_dir),
         "jlink_command": build_jlink_command(jlink_bin, valid, output_dir) if needs_jvm else [],
@@ -158,7 +219,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     src = parser.add_mutually_exclusive_group(required=True)
     src.add_argument("--modules", help="comma-separated JPMS modules (e.g. java.base,java.logging)")
-    src.add_argument("--from-audit", type=Path, help="JSON report produced by mod_tier_classifier.py --json")
+    src.add_argument(
+        "--from-audit",
+        type=Path,
+        help="megu-mod-tier-audit-v2 JSON report produced by mod_tier_classifier.py --json",
+    )
     src.add_argument("--scan", type=Path, nargs="+", help="mod JAR(s) or directory to classify directly")
 
     parser.add_argument("--surface", type=Path, default=DEFAULT_SURFACE)
@@ -175,12 +240,12 @@ def main(argv: list[str] | None = None) -> int:
             modules = [m for m in args.modules.split(",") if m.strip()]
         elif args.from_audit is not None:
             audit = json.loads(args.from_audit.read_text(encoding="utf-8"))
-            modules = list(audit.get("minimal_jlink_modules", audit.get("jlink_modules", [])))
+            modules = modules_from_classifier_report(audit)
         else:
-            audit = classify_paths(args.scan, args.surface)
-            modules = list(audit.get("minimal_jlink_modules", []))
+            modules = modules_from_classifier_report(classify_paths(args.scan, args.surface))
 
-        java_home = args.java_home or resolve_java_home()
+        # No Tier-3 JAR means no JRE: do not even look for jlink.
+        java_home = (args.java_home or resolve_java_home()) if modules else args.java_home
         plan = build_runtime_plan(
             modules=modules,
             output_dir=args.output,
@@ -188,7 +253,7 @@ def main(argv: list[str] | None = None) -> int:
             idle_reap_seconds=args.idle_reap_seconds,
             java_home=java_home,
         )
-    except (ValueError, OSError, json.JSONDecodeError) as exc:
+    except (TypeError, ValueError, OSError, json.JSONDecodeError) as exc:
         print(f"jlink_minimal_jre: {exc}", file=sys.stderr)
         return 1
 
