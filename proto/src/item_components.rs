@@ -15,11 +15,15 @@ use crate::wire::{BlockPos, ProtoError, WireReader, WireWriter};
 pub const MAX_COMPONENT_BYTES: usize = 4_096;
 pub const MAX_STACK_COMPONENTS_BYTES: usize = 8_192;
 pub const MAX_LIST_ENTRIES: usize = 64;
-pub const MAX_CONTAINER_SLOTS: usize = 27;
+/// Vanilla `ItemContainerContents.MAX_SIZE`, compiled into the
+/// `minecraft:container` stream codec as `ByteBufCodecs.list(256)`.
+pub const MAX_CONTAINER_SLOTS: usize = 256;
+/// Vanilla `ItemLore.MAX_LINES`, compiled into the `minecraft:lore` stream
+/// codec as `ByteBufCodecs.list(256)`.
+pub const MAX_LORE_LINES: usize = 256;
 pub const MAX_CONTAINER_DEPTH: usize = 1;
 const MAX_NBT_DEPTH: usize = 32;
 const MAX_BOOK_PAGES: usize = 100;
-const MAX_CHARGED_PROJECTILES: usize = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Enchantment {
@@ -48,12 +52,14 @@ pub struct PotionEffectDetails {
     pub hidden: Option<Box<PotionEffectDetails>>,
 }
 
+/// Vanilla 1.21.1 `PotionContents` (`cwu`), the 3-field record
+/// `(Optional<Holder<Potion>>, Optional<Integer>, List<MobEffectInstance>)`.
+/// There is no fourth field: `cwu.c` is a 3-component composite.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PotionContents {
     pub potion: Option<u32>,
     pub custom_color: Option<u32>,
     pub effects: Vec<PotionEffect>,
-    pub custom_name: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,15 +100,18 @@ pub struct Profile {
     pub properties: Vec<ProfileProperty>,
 }
 
+/// Vanilla 1.21.1 `Instrument` (`cui`): the 3-field record
+/// `(Holder<SoundEvent> sound, int useDuration, float range)`. `cui.b` is the
+/// direct codec and `cui.d = ByteBufCodecs.holder(INSTRUMENT, cui.b)`, so the
+/// component value is a registry id or an inline 3-field record — there is no
+/// `description` and no `fixedRange` in Instrument itself.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Instrument {
     Registry(u32),
     Inline {
-        sound: String,
-        fixed_range: Option<f32>,
-        use_duration: f32,
+        sound: Holder<SoundEvent>,
+        use_duration: u32,
         range: f32,
-        description: Vec<u8>,
     },
 }
 
@@ -115,7 +124,13 @@ pub enum IdSet {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BlockPropertyValue {
     Exact(String),
-    Range { min: String, max: String },
+    /// Vanilla `StatePropertiesPredicate.RangedMatcher` (`eb$d`) is
+    /// `(Optional<String> min, Optional<String> max)`: each bound carries its
+    /// own presence BOOL, so a one-sided or open range is legal wire data.
+    Range {
+        min: Option<String>,
+        max: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -142,7 +157,10 @@ pub struct AttributeModifier {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct FoodEffect {
-    pub effect: u32,
+    /// Vanilla `FoodProperties.Effect` (`cpr$b`) is
+    /// `(MobEffectInstance, float probability)`; the instance is the full
+    /// effect id plus amplifier/duration/flags/hidden chain, not a bare id.
+    pub effect: PotionEffect,
     pub probability: f32,
 }
 
@@ -152,7 +170,10 @@ pub struct Food {
     pub saturation: f32,
     pub can_always_eat: bool,
     pub seconds_to_eat: f32,
-    pub converts_to: ItemStack,
+    /// Vanilla keeps this as `Optional<ItemStack>`: `cpr.b` wraps
+    /// `ItemStack.OPTIONAL_STREAM_CODEC` in `ByteBufCodecs.optional()`, so the
+    /// wire form is a presence BOOL followed by the stack.
+    pub converts_to: Option<ItemStack>,
     pub effects: Vec<FoodEffect>,
 }
 
@@ -192,18 +213,27 @@ pub struct WrittenBook {
     pub resolved: bool,
 }
 
-/// The protocol's `ID or inline value` holder uses zero for inline data.
+/// The protocol's `ID or inline value` holder uses zero for inline data and
+/// `id + 1` for the zero-based registry `id` — the encoding of Vanilla
+/// `ByteBufCodecs.holder(registry, directCodec)`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Holder<T> {
     Registry(u32),
     Inline(T),
 }
 
+/// Vanilla 1.21.1 `TrimMaterial` (`cwy`), the 5-field record
+/// `(String assetName, Holder<Item> ingredient, float itemModelIndex,
+/// Map<Holder<ArmorMaterial>, String> overrideArmorMaterials, Component
+/// description)`. `cwy.b` composes `STRING_UTF8`, `holderRegistry(ITEM)`,
+/// `FLOAT`, `map(IntFunction, holderRegistry(ARMOR_MATERIAL), STRING_UTF8)` and
+/// the component codec, so an override entry is a registry id plus a string.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TrimMaterial {
     pub asset_name: String,
     pub ingredient: u32,
-    pub overrides: Vec<(String, String)>,
+    pub item_model_index: f32,
+    pub overrides: Vec<(u32, String)>,
     pub description: Vec<u8>,
 }
 
@@ -466,6 +496,51 @@ fn write_effect_details(w: &mut WireWriter, details: &PotionEffectDetails) {
     }
 }
 
+/// The flat [`PotionEffect`] view as the `brz$b` details record that follows
+/// the effect id in a Vanilla `MobEffectInstance`.
+fn effect_details(effect: &PotionEffect) -> PotionEffectDetails {
+    PotionEffectDetails {
+        amplifier: effect.amplifier,
+        duration: effect.duration,
+        ambient: effect.ambient,
+        show_particles: effect.show_particles,
+        show_icon: effect.show_icon,
+        hidden: effect.hidden.clone(),
+    }
+}
+
+/// Vanilla `MobEffectInstance` (`brz.e`): the effect holder id followed by the
+/// amplifier/duration/flags/hidden chain. Both `minecraft:potion_contents` and
+/// `minecraft:food` effects carry the full instance, not a bare id.
+fn read_mob_effect(r: &mut WireReader<'_>) -> Result<PotionEffect, ProtoError> {
+    let id = positive_id(r)?;
+    let details = read_effect_details(r, 0)?;
+    Ok(PotionEffect {
+        id,
+        amplifier: details.amplifier,
+        duration: details.duration,
+        ambient: details.ambient,
+        show_particles: details.show_particles,
+        show_icon: details.show_icon,
+        hidden: details.hidden,
+    })
+}
+
+fn write_mob_effect(w: &mut WireWriter, effect: &PotionEffect) {
+    w.write_varint(effect.id as i32);
+    write_effect_details(w, &effect_details(effect));
+}
+
+fn mob_effect_size(effect: &PotionEffect) -> Result<usize, ProtoError> {
+    let mut size = integer_size(effect.id)?;
+    add_size(
+        &mut size,
+        effect_details_size(&effect_details(effect))?,
+        MAX_COMPONENT_BYTES,
+    )?;
+    Ok(size)
+}
+
 fn read_explosion(r: &mut WireReader<'_>) -> Result<FireworkExplosion, ProtoError> {
     let shape = positive_id(r)?;
     if shape > 4 {
@@ -493,59 +568,30 @@ fn write_explosion(w: &mut WireWriter, explosion: &FireworkExplosion) {
 }
 
 fn read_instrument(r: &mut WireReader<'_>) -> Result<Instrument, ProtoError> {
-    let holder = positive_id(r)?;
-    if holder != 0 {
-        return Ok(Instrument::Registry(holder));
+    match read_holder_tag(r)? {
+        Some(id) => Ok(Instrument::Registry(id)),
+        None => Ok(Instrument::Inline {
+            sound: read_holder(r, read_sound_event)?,
+            use_duration: positive_id(r)?,
+            // `yv.i` is FLOAT; the inline record's `range` is the last field and
+            // there is no trailing description.
+            range: finite_nonnegative(r.read_f32()?)?,
+        }),
     }
-    let sound_holder = positive_id(r)?;
-    if sound_holder != 0 {
-        return Err(invalid("unresolved inline instrument sound holder"));
-    }
-    let sound = read_string(r)?;
-    let fixed_range = if r.read_bool()? {
-        let range = r.read_f32()?;
-        if !range.is_finite() || range < 0.0 {
-            return Err(invalid("invalid instrument sound range"));
-        }
-        Some(range)
-    } else {
-        None
-    };
-    let use_duration = r.read_f32()?;
-    let range = r.read_f32()?;
-    if !use_duration.is_finite() || use_duration < 0.0 || !range.is_finite() || range < 0.0 {
-        return Err(invalid("invalid instrument duration or range"));
-    }
-    let description = read_text(r)?;
-    Ok(Instrument::Inline {
-        sound,
-        fixed_range,
-        use_duration,
-        range,
-        description,
-    })
 }
 
 fn write_instrument(w: &mut WireWriter, instrument: &Instrument) {
     match instrument {
-        Instrument::Registry(id) => w.write_varint(*id as i32),
+        Instrument::Registry(id) => write_holder_tag(w, Some(*id)),
         Instrument::Inline {
             sound,
-            fixed_range,
             use_duration,
             range,
-            description,
         } => {
-            w.write_varint(0);
-            w.write_varint(0);
-            w.write_string(sound);
-            w.write_bool(fixed_range.is_some());
-            if let Some(value) = fixed_range {
-                w.write_f32(*value);
-            }
-            w.write_f32(*use_duration);
+            write_holder_tag(w, None);
+            write_holder(w, sound, write_sound_event);
+            w.write_varint(*use_duration as i32);
             w.write_f32(*range);
-            w.raw(description);
         }
     }
 }
@@ -707,11 +753,10 @@ fn read_opaque_nbt(r: &mut WireReader<'_>, root: u8) -> Result<Vec<u8>, ProtoErr
 }
 
 fn read_optional_opaque_nbt(r: &mut WireReader<'_>) -> Result<Option<Vec<u8>>, ProtoError> {
-    if r.rest().first() == Some(&0) {
-        r.read_u8()?;
-        Ok(None)
-    } else {
+    if r.read_bool()? {
         read_opaque_nbt(r, 10).map(Some)
+    } else {
+        Ok(None)
     }
 }
 
@@ -866,8 +911,8 @@ fn read_block_predicate(r: &mut WireReader<'_>) -> Result<BlockPredicate, ProtoE
                 BlockPropertyValue::Exact(read_string(r)?)
             } else {
                 BlockPropertyValue::Range {
-                    min: read_string(r)?,
-                    max: read_string(r)?,
+                    min: read_optional_string(r)?,
+                    max: read_optional_string(r)?,
                 }
             };
             Ok(BlockProperty { name, value })
@@ -875,12 +920,29 @@ fn read_block_predicate(r: &mut WireReader<'_>) -> Result<BlockPredicate, ProtoE
     } else {
         None
     };
+    // Vanilla wraps `NbtPredicate` in `ByteBufCodecs.optional()`: a presence
+    // BOOL followed by the compound, not a `0x00` sentinel.
     let nbt = read_optional_opaque_nbt(r)?;
     Ok(BlockPredicate {
         blocks,
         properties,
         nbt,
     })
+}
+
+fn read_optional_string(r: &mut WireReader<'_>) -> Result<Option<String>, ProtoError> {
+    if r.read_bool()? {
+        Ok(Some(read_string(r)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn write_optional_string(w: &mut WireWriter, value: Option<&String>) {
+    w.write_bool(value.is_some());
+    if let Some(value) = value {
+        w.write_string(value);
+    }
 }
 
 fn write_block_predicate(w: &mut WireWriter, value: &BlockPredicate) {
@@ -899,28 +961,53 @@ fn write_block_predicate(w: &mut WireWriter, value: &BlockPredicate) {
                 }
                 BlockPropertyValue::Range { min, max } => {
                     w.write_bool(false);
-                    w.write_string(min);
-                    w.write_string(max);
+                    write_optional_string(w, min.as_ref());
+                    write_optional_string(w, max.as_ref());
                 }
             }
         });
     }
+    w.write_bool(value.nbt.is_some());
     if let Some(nbt) = &value.nbt {
         w.raw(nbt);
-    } else {
-        w.write_u8(0);
     }
+}
+
+/// `VarInt` holder tag of Vanilla `ByteBufCodecs.holder(registry, direct)`:
+/// zero means inline data, `id + 1` means the zero-based registry `id`.
+fn read_holder_tag(r: &mut WireReader<'_>) -> Result<Option<u32>, ProtoError> {
+    let tag = positive_id(r)?;
+    if tag == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(tag - 1))
+    }
+}
+
+fn write_holder_tag(w: &mut WireWriter, registry: Option<u32>) {
+    match registry {
+        // `id + 1` cannot exceed `i32::MAX` because every writer path goes
+        // through `holder_registry_size`, which rejects that bound.
+        Some(id) => w.write_varint((id + 1) as i32),
+        None => w.write_varint(0),
+    }
+}
+
+/// `VarInt(id + 1)` size, shared by the encoder and its pre-flight check.
+fn holder_registry_size(id: u32) -> Result<usize, ProtoError> {
+    integer_size(
+        id.checked_add(1)
+            .ok_or_else(|| invalid("holder id overflow"))?,
+    )
 }
 
 fn read_holder<T>(
     r: &mut WireReader<'_>,
     read_inline: impl FnOnce(&mut WireReader<'_>) -> Result<T, ProtoError>,
 ) -> Result<Holder<T>, ProtoError> {
-    let id = positive_id(r)?;
-    if id == 0 {
-        Ok(Holder::Inline(read_inline(r)?))
-    } else {
-        Ok(Holder::Registry(id))
+    match read_holder_tag(r)? {
+        Some(id) => Ok(Holder::Registry(id)),
+        None => Ok(Holder::Inline(read_inline(r)?)),
     }
 }
 
@@ -930,9 +1017,9 @@ fn write_holder<T>(
     write_inline: impl FnOnce(&mut WireWriter, &T),
 ) {
     match value {
-        Holder::Registry(id) => w.write_varint(*id as i32),
+        Holder::Registry(id) => write_holder_tag(w, Some(*id)),
         Holder::Inline(value) => {
-            w.write_varint(0);
+            write_holder_tag(w, None);
             write_inline(w, value);
         }
     }
@@ -940,9 +1027,14 @@ fn write_holder<T>(
 
 fn read_trim_material(r: &mut WireReader<'_>) -> Result<TrimMaterial, ProtoError> {
     Ok(TrimMaterial {
+        // `STRING_UTF8` on the wire; kept to identifier syntax because the
+        // value is the client's trim-asset texture key. The restriction is a
+        // deliberate hardening of an untrusted creative-stack input, not a
+        // claim about Vanilla's accepted byte set.
         asset_name: read_identifier(r)?,
         ingredient: positive_id(r)?,
-        overrides: read_list(r, |r| Ok((read_string(r)?, read_identifier(r)?)))?,
+        item_model_index: r.read_f32()?,
+        overrides: read_list(r, |r| Ok((positive_id(r)?, read_string(r)?)))?,
         description: read_text(r)?,
     })
 }
@@ -950,8 +1042,9 @@ fn read_trim_material(r: &mut WireReader<'_>) -> Result<TrimMaterial, ProtoError
 fn write_trim_material(w: &mut WireWriter, material: &TrimMaterial) {
     w.write_string(&material.asset_name);
     w.write_varint(material.ingredient as i32);
-    put_list(w, &material.overrides, |w, (name, asset)| {
-        w.write_string(name);
+    w.write_f32(material.item_model_index);
+    put_list(w, &material.overrides, |w, (id, asset)| {
+        w.write_varint(*id as i32);
         w.write_string(asset);
     });
     w.raw(&material.description);
@@ -1354,6 +1447,19 @@ fn read_stack(r: &mut WireReader<'_>, depth: usize) -> Result<ItemStack, ProtoEr
     })
 }
 
+/// Vanilla `ByteBufCodecs.list()` (used by `cxg.c` `charged_projectiles` and
+/// `cxf.c` `bundle_contents`) has **no** entry cap, so no entry cap may reject
+/// the wire form. Each entry costs at least one byte, which makes the component
+/// byte budget the structural bound.
+fn read_stacks(r: &mut WireReader<'_>, depth: usize) -> Result<Vec<ItemStack>, ProtoError> {
+    let count = r.read_count(MAX_COMPONENT_BYTES)?;
+    let mut stacks = Vec::with_capacity(count.min(MAX_LIST_ENTRIES));
+    for _ in 0..count {
+        stacks.push(read_stack(r, depth + 1)?);
+    }
+    Ok(stacks)
+}
+
 fn write_stack(w: &mut WireWriter, stack: &ItemStack) {
     w.write_varint(i32::from(stack.count));
     if stack.count == 0 {
@@ -1517,7 +1623,7 @@ fn id_set_size(set: &IdSet) -> Result<usize, ProtoError> {
 }
 
 fn block_predicate_size(value: &BlockPredicate) -> Result<usize, ProtoError> {
-    let mut size = 2; // blocks and properties option booleans
+    let mut size = 3; // blocks, properties and nbt option booleans
     if let Some(blocks) = &value.blocks {
         add_size(&mut size, id_set_size(blocks)?, MAX_COMPONENT_BYTES)?;
     }
@@ -1538,24 +1644,25 @@ fn block_predicate_size(value: &BlockPredicate) -> Result<usize, ProtoError> {
                     add_size(&mut size, string_size(exact)?, MAX_COMPONENT_BYTES)?;
                 }
                 BlockPropertyValue::Range { min, max } => {
-                    add_size(
-                        &mut size,
-                        string_size(min)? + string_size(max)?,
-                        MAX_COMPONENT_BYTES,
-                    )?;
+                    let mut bounds = 2; // min and max presence booleans
+                    if let Some(min) = min {
+                        bounds += string_size(min)?;
+                    }
+                    if let Some(max) = max {
+                        bounds += string_size(max)?;
+                    }
+                    add_size(&mut size, bounds, MAX_COMPONENT_BYTES)?;
                 }
             }
         }
     }
-    add_size(
-        &mut size,
-        if let Some(nbt) = &value.nbt {
-            validate_opaque_nbt(nbt, 10)?
-        } else {
-            1
-        },
-        MAX_COMPONENT_BYTES,
-    )?;
+    if let Some(nbt) = &value.nbt {
+        add_size(
+            &mut size,
+            validate_opaque_nbt(nbt, 10)?,
+            MAX_COMPONENT_BYTES,
+        )?;
+    }
     Ok(size)
 }
 
@@ -1580,23 +1687,22 @@ fn holder_size<T>(
     inline_size: impl FnOnce(&T) -> Result<usize, ProtoError>,
 ) -> Result<usize, ProtoError> {
     match holder {
-        Holder::Registry(id) if *id > 0 => integer_size(*id),
-        Holder::Registry(_) => Err(invalid("zero registry holder")),
+        Holder::Registry(id) => holder_registry_size(*id),
         Holder::Inline(value) => Ok(1 + inline_size(value)?),
     }
 }
 
 fn trim_material_size(material: &TrimMaterial) -> Result<usize, ProtoError> {
-    let mut size = identifier_size(&material.asset_name)? + integer_size(material.ingredient)?;
+    let mut size = identifier_size(&material.asset_name)? + integer_size(material.ingredient)? + 4;
     add_size(
         &mut size,
         list_prefix(material.overrides.len(), MAX_LIST_ENTRIES)?,
         MAX_COMPONENT_BYTES,
     )?;
-    for (name, asset) in &material.overrides {
+    for (id, asset) in &material.overrides {
         add_size(
             &mut size,
-            string_size(name)? + identifier_size(asset)?,
+            integer_size(*id)? + string_size(asset)?,
             MAX_COMPONENT_BYTES,
         )?;
     }
@@ -1653,9 +1759,13 @@ fn verified_size(value: &VerifiedComponent) -> Result<usize, ProtoError> {
         | VerifiedComponent::EntityData(data)
         | VerifiedComponent::BucketEntityData(data)
         | VerifiedComponent::BlockEntityData(data)
-        | VerifiedComponent::Recipes(data)
         | VerifiedComponent::Lock(data)
         | VerifiedComponent::ContainerLoot(data) => size = validate_opaque_nbt(data, 10)?,
+        // `minecraft:recipes` is `Codec.list(ResourceLocation.CODEC)` with no
+        // `networkSynchronized` codec, so the derived
+        // `fromCodecWithRegistries` value is an anonymous NBT tag whose root is
+        // the list tag (`9`), not a compound.
+        VerifiedComponent::Recipes(data) => size = validate_opaque_nbt(data, 9)?,
         // Encoding goes through the same decoration schema as decoding so a
         // caller cannot fabricate a `MapDecorations` value vanilla rejects.
         VerifiedComponent::MapDecorations(data) => size = validate_map_decorations(data)?,
@@ -1672,7 +1782,7 @@ fn verified_size(value: &VerifiedComponent) -> Result<usize, ProtoError> {
             size = text_size(text)?;
         }
         VerifiedComponent::Lore(lines) => {
-            size = list_prefix(lines.len(), MAX_LIST_ENTRIES)?;
+            size = list_prefix(lines.len(), MAX_LORE_LINES)?;
             for line in lines {
                 add_size(&mut size, text_size(line)?, MAX_COMPONENT_BYTES)?;
             }
@@ -1746,11 +1856,15 @@ fn verified_size(value: &VerifiedComponent) -> Result<usize, ProtoError> {
             }
             size = integer_size((*value).into())?;
         }
+        // `cxg.c`/`cxf.c` are `ItemStack.OPTIONAL_STREAM_CODEC.apply(
+        // ByteBufCodecs.list())`: the Vanilla list has no entry cap, so the only
+        // legitimate bound is the component byte budget (each entry costs at
+        // least one byte).
         VerifiedComponent::ChargedProjectiles(stacks) => {
-            size = list_of_stacks_size(stacks, MAX_CHARGED_PROJECTILES)?;
+            size = list_of_stacks_size(stacks, MAX_COMPONENT_BYTES)?;
         }
         VerifiedComponent::BundleContents(stacks) => {
-            size = list_of_stacks_size(stacks, MAX_LIST_ENTRIES)?;
+            size = list_of_stacks_size(stacks, MAX_COMPONENT_BYTES)?;
         }
         VerifiedComponent::OminousBottleAmplifier(n) => {
             if *n > 4 {
@@ -1762,8 +1876,12 @@ fn verified_size(value: &VerifiedComponent) -> Result<usize, ProtoError> {
         VerifiedComponent::Food(food) => {
             finite_nonnegative(food.saturation)?;
             finite_nonnegative(food.seconds_to_eat)?;
-            size =
-                integer_size(food.nutrition)? + 4 + 1 + 4 + nested_stack_size(&food.converts_to)?;
+            // nutrition, saturation, canAlwaysEat, eatSeconds, the
+            // `usingConvertsTo` presence bool and its stack, then the effects.
+            size = integer_size(food.nutrition)? + 4 + 1 + 4 + 1;
+            if let Some(stack) = &food.converts_to {
+                add_size(&mut size, nested_stack_size(stack)?, MAX_COMPONENT_BYTES)?;
+            }
             add_size(
                 &mut size,
                 list_prefix(food.effects.len(), MAX_LIST_ENTRIES)?,
@@ -1773,7 +1891,7 @@ fn verified_size(value: &VerifiedComponent) -> Result<usize, ProtoError> {
                 probability(effect.probability)?;
                 add_size(
                     &mut size,
-                    integer_size(effect.effect)? + 4,
+                    mob_effect_size(&effect.effect)? + 4,
                     MAX_COMPONENT_BYTES,
                 )?;
             }
@@ -1793,7 +1911,7 @@ fn verified_size(value: &VerifiedComponent) -> Result<usize, ProtoError> {
             }
         }
         VerifiedComponent::PotionContents(potion) => {
-            size = 3; // optional potion, color and name flags
+            size = 2; // optional potion and colour presence flags
             if let Some(id) = potion.potion {
                 add_size(&mut size, integer_size(id)?, MAX_COMPONENT_BYTES)?;
             }
@@ -1806,17 +1924,7 @@ fn verified_size(value: &VerifiedComponent) -> Result<usize, ProtoError> {
                 MAX_COMPONENT_BYTES,
             )?;
             for effect in &potion.effects {
-                let mut bytes = integer_size(effect.id)?
-                    + integer_size(effect.amplifier)?
-                    + integer_size(effect.duration)?
-                    + 4;
-                if let Some(hidden) = &effect.hidden {
-                    bytes += effect_details_size(hidden)?;
-                }
-                add_size(&mut size, bytes, MAX_COMPONENT_BYTES)?;
-            }
-            if let Some(name) = &potion.custom_name {
-                add_size(&mut size, string_size(name)?, MAX_COMPONENT_BYTES)?;
+                add_size(&mut size, mob_effect_size(effect)?, MAX_COMPONENT_BYTES)?;
             }
         }
         VerifiedComponent::SuspiciousStewEffects(effects) => {
@@ -1850,11 +1958,9 @@ fn verified_size(value: &VerifiedComponent) -> Result<usize, ProtoError> {
                     return Err(invalid("invalid banner dye"));
                 }
                 match &pattern.pattern {
+                    // `dpx.d` writes `id + 1`, so registry id 0 is legal.
                     BannerPatternKind::Registry(id) => {
-                        if *id == 0 {
-                            return Err(invalid("invalid banner pattern registry id"));
-                        }
-                        add_size(&mut size, integer_size(*id)?, MAX_COMPONENT_BYTES)?;
+                        add_size(&mut size, holder_registry_size(*id)?, MAX_COMPONENT_BYTES)?;
                     }
                     BannerPatternKind::Inline {
                         asset_id,
@@ -1964,31 +2070,15 @@ fn verified_size(value: &VerifiedComponent) -> Result<usize, ProtoError> {
             }
         }
         VerifiedComponent::Instrument(instrument) => match instrument {
-            Instrument::Registry(id) => {
-                if *id == 0 {
-                    return Err(invalid("invalid instrument registry id"));
-                }
-                size = integer_size(*id)?;
-            }
+            Instrument::Registry(id) => size = holder_registry_size(*id)?,
             Instrument::Inline {
                 sound,
-                fixed_range,
                 use_duration,
                 range,
-                description,
             } => {
-                if fixed_range.is_some_and(|v| !v.is_finite() || v < 0.0)
-                    || !use_duration.is_finite()
-                    || *use_duration < 0.0
-                    || !range.is_finite()
-                    || *range < 0.0
-                {
-                    return Err(invalid("invalid instrument duration or range"));
-                }
-                size = 2 + string_size(sound)? + 1 + 8 + description.len();
-                if fixed_range.is_some() {
-                    add_size(&mut size, 4, MAX_COMPONENT_BYTES)?;
-                }
+                finite_nonnegative(*range)?;
+                // holder tag, sound holder, VarInt useDuration, FLOAT range.
+                size = 1 + holder_size(sound, sound_size)? + integer_size(*use_duration)? + 4;
             }
         },
         VerifiedComponent::BlockState(properties) => {
@@ -2190,9 +2280,12 @@ impl VerifiedComponent {
                 w.write_f32(food.saturation);
                 w.write_bool(food.can_always_eat);
                 w.write_f32(food.seconds_to_eat);
-                write_stack(&mut w, &food.converts_to);
+                w.write_bool(food.converts_to.is_some());
+                if let Some(stack) = &food.converts_to {
+                    write_stack(&mut w, stack);
+                }
                 put_list(&mut w, &food.effects, |w, effect| {
-                    w.write_varint(effect.effect as i32);
+                    write_mob_effect(w, &effect.effect);
                     w.write_f32(effect.probability);
                 });
             }
@@ -2220,24 +2313,7 @@ impl VerifiedComponent {
                 if let Some(color) = potion.custom_color {
                     w.write_u32(color);
                 }
-                put_list(&mut w, &potion.effects, |w, e| {
-                    w.write_varint(e.id as i32);
-                    write_effect_details(
-                        w,
-                        &PotionEffectDetails {
-                            amplifier: e.amplifier,
-                            duration: e.duration,
-                            ambient: e.ambient,
-                            show_particles: e.show_particles,
-                            show_icon: e.show_icon,
-                            hidden: e.hidden.clone(),
-                        },
-                    );
-                });
-                w.write_bool(potion.custom_name.is_some());
-                if let Some(name) = &potion.custom_name {
-                    w.write_string(name);
-                }
+                put_list(&mut w, &potion.effects, |w, e| write_mob_effect(w, e));
             }
             Self::SuspiciousStewEffects(effects) => {
                 put_list(&mut w, effects, |w, (id, duration)| {
@@ -2255,7 +2331,9 @@ impl VerifiedComponent {
             Self::FireworkExplosion(explosion) => write_explosion(&mut w, explosion),
             Self::BannerPatterns(patterns) => put_list(&mut w, patterns, |w, p| {
                 match &p.pattern {
-                    BannerPatternKind::Registry(id) => w.write_varint(*id as i32),
+                    // `dpx.d = ByteBufCodecs.holder(BANNER_PATTERN, dpx.b)`, so
+                    // a registry pattern is written as `id + 1`.
+                    BannerPatternKind::Registry(id) => write_holder_tag(w, Some(*id)),
                     BannerPatternKind::Inline {
                         asset_id,
                         translation_key,
@@ -2451,10 +2529,17 @@ fn decode_from_reader(
             let saturation = finite_nonnegative(r.read_f32()?)?;
             let can_always_eat = r.read_bool()?;
             let seconds_to_eat = finite_nonnegative(r.read_f32()?)?;
-            let converts_to = read_stack(r, depth + 1)?;
+            // `ItemStack.OPTIONAL_STREAM_CODEC` inside `ByteBufCodecs
+            // .optional()`: a presence BOOL, then the stack (whose own leading
+            // VarInt is zero for an empty stack).
+            let converts_to = if r.read_bool()? {
+                Some(read_stack(r, depth + 1)?)
+            } else {
+                None
+            };
             let effects = read_list(r, |r| {
                 Ok(FoodEffect {
-                    effect: positive_id(r)?,
+                    effect: read_mob_effect(r)?,
                     probability: probability(r.read_f32()?)?,
                 })
             })?;
@@ -2498,23 +2583,13 @@ fn decode_from_reader(
             if depth >= MAX_CONTAINER_DEPTH {
                 return Err(invalid("nested charged projectiles forbidden"));
             }
-            let count = r.read_count(MAX_CHARGED_PROJECTILES)?;
-            let mut stacks = Vec::with_capacity(count);
-            for _ in 0..count {
-                stacks.push(read_stack(r, depth + 1)?);
-            }
-            VerifiedComponent::ChargedProjectiles(stacks)
+            VerifiedComponent::ChargedProjectiles(read_stacks(r, depth)?)
         }
         "minecraft:bundle_contents" => {
             if depth >= MAX_CONTAINER_DEPTH {
                 return Err(invalid("nested bundle contents forbidden"));
             }
-            let count = r.read_count(MAX_LIST_ENTRIES)?;
-            let mut stacks = Vec::with_capacity(count);
-            for _ in 0..count {
-                stacks.push(read_stack(r, depth + 1)?);
-            }
-            VerifiedComponent::BundleContents(stacks)
+            VerifiedComponent::BundleContents(read_stacks(r, depth)?)
         }
         "minecraft:writable_book_content" => {
             let count = r.read_count(MAX_LIST_ENTRIES)?;
@@ -2587,7 +2662,10 @@ fn decode_from_reader(
                 show_in_tooltip: r.read_bool()?,
             })
         }
-        "minecraft:recipes" => VerifiedComponent::Recipes(read_opaque_nbt(r, 10)?),
+        // `recipes` has no `networkSynchronized` codec: the value is the
+        // anonymous tag `Codec.list(ResourceLocation.CODEC)` writes, whose
+        // root is the list tag (`9`), not a compound.
+        "minecraft:recipes" => VerifiedComponent::Recipes(read_opaque_nbt(r, 9)?),
         "minecraft:lodestone_tracker" => {
             let position = if r.read_bool()? {
                 Some((read_identifier(r)?, r.read_position()?))
@@ -2618,7 +2696,15 @@ fn decode_from_reader(
         "minecraft:container_loot" => VerifiedComponent::ContainerLoot(read_opaque_nbt(r, 10)?),
         "minecraft:custom_name" => VerifiedComponent::CustomName(read_text(r)?),
         "minecraft:item_name" => VerifiedComponent::ItemName(read_text(r)?),
-        "minecraft:lore" => VerifiedComponent::Lore(read_list(r, read_text)?),
+        // `cxp.d` is `COMPONENT.apply(ByteBufCodecs.list(256))`.
+        "minecraft:lore" => {
+            let count = r.read_count(MAX_LORE_LINES)?;
+            let mut lines = Vec::with_capacity(count.min(MAX_LIST_ENTRIES));
+            for _ in 0..count {
+                lines.push(read_text(r)?);
+            }
+            VerifiedComponent::Lore(lines)
+        }
         "minecraft:rarity" => {
             let rarity = positive_id(r)?;
             if rarity > 3 {
@@ -2668,29 +2754,11 @@ fn decode_from_reader(
             } else {
                 None
             };
-            let effects = read_list(r, |r| {
-                let id = positive_id(r)?;
-                let details = read_effect_details(r, 0)?;
-                Ok(PotionEffect {
-                    id,
-                    amplifier: details.amplifier,
-                    duration: details.duration,
-                    ambient: details.ambient,
-                    show_particles: details.show_particles,
-                    show_icon: details.show_icon,
-                    hidden: details.hidden,
-                })
-            })?;
-            let custom_name = if r.read_bool()? {
-                Some(read_string(r)?)
-            } else {
-                None
-            };
+            let effects = read_list(r, read_mob_effect)?;
             VerifiedComponent::PotionContents(PotionContents {
                 potion,
                 custom_color,
                 effects,
-                custom_name,
             })
         }
         "minecraft:suspicious_stew_effects" => {
@@ -2718,14 +2786,14 @@ fn decode_from_reader(
         }
         "minecraft:firework_explosion" => VerifiedComponent::FireworkExplosion(read_explosion(r)?),
         "minecraft:banner_patterns" => VerifiedComponent::BannerPatterns(read_list(r, |r| {
-            let holder = positive_id(r)?;
-            let pattern = if holder == 0 {
-                BannerPatternKind::Inline {
+            // `dpx.d = ByteBufCodecs.holder(BANNER_PATTERN, dpx.b)`: `0` is the
+            // inline pattern and `id + 1` is the zero-based registry id.
+            let pattern = match read_holder_tag(r)? {
+                Some(id) => BannerPatternKind::Registry(id),
+                None => BannerPatternKind::Inline {
                     asset_id: read_string(r)?,
                     translation_key: read_string(r)?,
-                }
-            } else {
-                BannerPatternKind::Registry(holder)
+                },
             };
             let color = positive_id(r)?;
             if color > 15 {
@@ -2862,10 +2930,13 @@ fn varint_length(mut id: u32) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{
-        put_nbt_string, sanitize_and_roundtrip_components, VerifiedComponent, MAX_COMPONENT_BYTES,
-        MAX_LIST_ENTRIES,
+        plain_text_component, put_nbt_string, sanitize_and_roundtrip_components, BannerPattern,
+        BannerPatternKind, BlockPredicate, BlockProperty, BlockPropertyValue, Food, FoodEffect,
+        Holder, IdSet, Instrument, PotionContents, PotionEffect, SoundEvent, Trim, TrimMaterial,
+        TrimPattern, VerifiedComponent, MAX_COMPONENT_BYTES, MAX_CONTAINER_SLOTS, MAX_LIST_ENTRIES,
+        MAX_LORE_LINES,
     };
-    use crate::codec::RawComponent;
+    use crate::codec::{ItemStack, RawComponent};
     use crate::data_v767::V767_COMPONENTS;
     use crate::wire::WireWriter;
 
@@ -3123,5 +3194,365 @@ mod tests {
             assert_eq!(sanitized.kept, 0, "{what}: must not be kept");
             assert_eq!(sanitized.dropped_invalid, 1, "{what}: counts as invalid");
         }
+    }
+
+    /// Vanilla 1.21.1 `FoodProperties.DIRECT_STREAM_CODEC` (`cpr.b`):
+    /// `(VarInt nutrition, FLOAT saturation, BOOL canAlwaysEat, FLOAT
+    /// eatSeconds, OPTIONAL ItemStack usingConvertsTo, LIST Effect)`, where
+    /// `Effect` (`cpr$b`) is `(MobEffectInstance, FLOAT probability)`.
+    #[test]
+    fn food_wire_matches_the_vanilla_six_field_composite() {
+        let mut w = WireWriter::new();
+        w.write_varint(4); // nutrition
+        w.write_f32(0.5); // saturation
+        w.write_bool(true); // canAlwaysEat
+        w.write_f32(1.6); // eatSeconds
+        w.write_bool(true); // usingConvertsTo presence
+        w.write_varint(1); // stack count
+        w.write_varint(1); // item id
+        w.write_varint(0); // added components
+        w.write_varint(0); // removed components
+        w.write_varint(1); // one possible effect
+        w.write_varint(2); // effect registry id
+        w.write_varint(1); // amplifier
+        w.write_varint(100); // duration
+        w.write_bool(false); // ambient
+        w.write_bool(true); // show particles
+        w.write_bool(true); // show icon
+        w.write_bool(false); // hidden details
+        w.write_f32(0.25); // probability
+        let payload = w.into_vec();
+        let raw = modded(registered_id("minecraft:food"), &payload);
+        let value = VerifiedComponent::Food(Food {
+            nutrition: 4,
+            saturation: 0.5,
+            can_always_eat: true,
+            seconds_to_eat: 1.6,
+            converts_to: Some(ItemStack {
+                item_id: 1,
+                count: 1,
+                added: vec![],
+                removed: vec![],
+            }),
+            effects: vec![FoodEffect {
+                effect: PotionEffect {
+                    id: 2,
+                    amplifier: 1,
+                    duration: 100,
+                    ambient: false,
+                    show_particles: true,
+                    show_icon: true,
+                    hidden: None,
+                },
+                probability: 0.25,
+            }],
+        });
+        assert_eq!(VerifiedComponent::decode(&raw).unwrap(), value);
+        assert_eq!(value.to_raw().unwrap(), raw);
+
+        // The presence bool is part of the shape: the pre-fix encoding that
+        // wrote the stack directly cannot decode to the same value.
+        let mut legacy = payload.clone();
+        legacy.remove(10);
+        assert!(VerifiedComponent::decode(&modded(raw.type_id, &legacy))
+            .map(|decoded| decoded != value)
+            .unwrap_or(true));
+    }
+
+    #[test]
+    fn food_without_using_converts_to_round_trips_the_absent_branch() {
+        let mut w = WireWriter::new();
+        w.write_varint(1); // nutrition
+        w.write_f32(0.0); // saturation
+        w.write_bool(false); // canAlwaysEat
+        w.write_f32(1.0); // eatSeconds
+        w.write_bool(false); // no converting stack
+        w.write_varint(0); // no effects
+        let payload = w.into_vec();
+        let raw = modded(registered_id("minecraft:food"), &payload);
+        let value = VerifiedComponent::Food(Food {
+            nutrition: 1,
+            saturation: 0.0,
+            can_always_eat: false,
+            seconds_to_eat: 1.0,
+            converts_to: None,
+            effects: vec![],
+        });
+        assert_eq!(VerifiedComponent::decode(&raw).unwrap(), value);
+        assert_eq!(value.to_raw().unwrap(), raw);
+    }
+
+    /// `PotionContents` (`cwu`) is a 3-field record; the invented trailing
+    /// `customName` field must not come back.
+    #[test]
+    fn potion_contents_is_the_vanilla_three_field_record() {
+        let mut w = WireWriter::new();
+        w.write_bool(true); // potion presence
+        w.write_varint(2); // potion id
+        w.write_bool(false); // colour presence
+        w.write_varint(0); // no effects
+        let payload = w.into_vec();
+        let raw = modded(registered_id("minecraft:potion_contents"), &payload);
+        let value = VerifiedComponent::PotionContents(PotionContents {
+            potion: Some(2),
+            custom_color: None,
+            effects: vec![],
+        });
+        assert_eq!(VerifiedComponent::decode(&raw).unwrap(), value);
+        assert_eq!(value.to_raw().unwrap(), raw);
+
+        let mut legacy = payload.clone();
+        legacy.push(0);
+        assert!(VerifiedComponent::decode(&modded(raw.type_id, &legacy)).is_err());
+    }
+
+    /// `Instrument` (`cui`) is `(Holder<SoundEvent>, int useDuration, float
+    /// range)` with `cui.d = ByteBufCodecs.holder(INSTRUMENT, cui.b)`.
+    #[test]
+    fn instrument_inline_is_sound_holder_use_duration_and_range() {
+        let mut w = WireWriter::new();
+        w.write_varint(0); // instrument holder tag: inline
+        w.write_varint(0); // sound holder tag: inline
+        w.write_string("minecraft:item.goat_horn.sound.0");
+        w.write_bool(false); // no fixed range
+        w.write_varint(7); // useDuration (VarInt)
+        w.write_f32(256.0); // range
+        let payload = w.into_vec();
+        let raw = modded(registered_id("minecraft:instrument"), &payload);
+        let value = VerifiedComponent::Instrument(Instrument::Inline {
+            sound: Holder::Inline(SoundEvent {
+                name: "minecraft:item.goat_horn.sound.0".to_owned(),
+                fixed_range: None,
+            }),
+            use_duration: 7,
+            range: 256.0,
+        });
+        assert_eq!(VerifiedComponent::decode(&raw).unwrap(), value);
+        assert_eq!(value.to_raw().unwrap(), raw);
+
+        // A trailing description tag is the pre-fix shape, not vanilla data.
+        let mut legacy = payload.clone();
+        legacy.extend_from_slice(&[8, 0, 1, b'x']);
+        assert!(VerifiedComponent::decode(&modded(raw.type_id, &legacy)).is_err());
+    }
+
+    #[test]
+    fn instrument_registry_ids_are_encoded_as_id_plus_one() {
+        let mut w = WireWriter::new();
+        w.write_varint(4); // registry id 3
+        let raw = modded(registered_id("minecraft:instrument"), &w.into_vec());
+        let value = VerifiedComponent::Instrument(Instrument::Registry(3));
+        assert_eq!(VerifiedComponent::decode(&raw).unwrap(), value);
+        assert_eq!(value.to_raw().unwrap(), raw);
+    }
+
+    /// `TrimMaterial` (`cwy`) is the 5-field record `(assetName,
+    /// Holder<Item> ingredient, float itemModelIndex,
+    /// Map<Holder<ArmorMaterial>, String> overrides, Component description)`.
+    #[test]
+    fn trim_material_is_the_vanilla_five_field_record() {
+        let description = plain_text_component("Quartz").unwrap();
+        let mut w = WireWriter::new();
+        w.write_varint(0); // Trim material holder tag: inline
+        w.write_string("quartz"); // assetName
+        w.write_varint(1); // ingredient item id
+        w.write_f32(0.5); // itemModelIndex
+        w.write_varint(1); // one override
+        w.write_varint(2); // armour material registry id
+        w.write_string("iron"); // override asset name
+        w.raw(&description); // description component
+        w.write_varint(0); // Trim pattern holder tag: inline
+        w.write_string("minecraft:spire"); // assetId
+        w.write_varint(1); // template item id
+        w.raw(&description); // description component
+        w.write_bool(false); // decal
+        w.write_bool(true); // showInTooltip
+        let payload = w.into_vec();
+        let raw = modded(registered_id("minecraft:trim"), &payload);
+        let value = VerifiedComponent::Trim(Trim {
+            material: Holder::Inline(TrimMaterial {
+                asset_name: "quartz".to_owned(),
+                ingredient: 1,
+                item_model_index: 0.5,
+                overrides: vec![(2, "iron".to_owned())],
+                description: description.clone(),
+            }),
+            pattern: Holder::Inline(TrimPattern {
+                asset_id: "minecraft:spire".to_owned(),
+                template: 1,
+                description,
+                decal: false,
+            }),
+            show_in_tooltip: true,
+        });
+        assert_eq!(VerifiedComponent::decode(&raw).unwrap(), value);
+        assert_eq!(value.to_raw().unwrap(), raw);
+    }
+
+    /// `minecraft:recipes` is `Codec.list(ResourceLocation.CODEC)` with no
+    /// `networkSynchronized` codec, so the value is an anonymous `TAG_List`.
+    #[test]
+    fn recipes_root_is_the_list_tag_vanilla_writes() {
+        let mut w = WireWriter::new();
+        w.write_u8(9); // root TAG_List
+        w.write_u8(8); // element TAG_String
+        w.write_i32(1);
+        put_nbt_string(&mut w, "minecraft:stick");
+        let payload = w.into_vec();
+        let raw = modded(registered_id("minecraft:recipes"), &payload);
+        let value = VerifiedComponent::Recipes(payload);
+        assert_eq!(VerifiedComponent::decode(&raw).unwrap(), value);
+        assert_eq!(value.to_raw().unwrap(), raw);
+
+        // A compound root is a different component's shape, not `recipes`.
+        assert!(VerifiedComponent::Recipes(vec![10, 0]).to_raw().is_err());
+    }
+
+    /// `AdventureModePredicate` (`aw.b`) wraps every member in
+    /// `ByteBufCodecs.optional()`; `RangedMatcher` (`eb$d`) is
+    /// `(Optional<String> min, Optional<String> max)`.
+    #[test]
+    fn predicate_nbt_and_range_bounds_use_presence_bools() {
+        let nbt = vec![10, 0];
+        let mut w = WireWriter::new();
+        w.write_varint(1); // one predicate
+        w.write_bool(false); // no blocks
+        w.write_bool(true); // properties present
+        w.write_varint(1); // one property
+        w.write_string("age");
+        w.write_bool(false); // RangedMatcher, not ExactMatcher
+        w.write_bool(true); // min present
+        w.write_string("1");
+        w.write_bool(false); // max absent
+        w.write_bool(true); // nbt present
+        w.raw(&nbt);
+        w.write_bool(true); // showInTooltip
+        let payload = w.into_vec();
+        let raw = modded(registered_id("minecraft:can_place_on"), &payload);
+        let value = VerifiedComponent::CanPlaceOn {
+            predicates: vec![BlockPredicate {
+                blocks: None,
+                properties: Some(vec![BlockProperty {
+                    name: "age".to_owned(),
+                    value: BlockPropertyValue::Range {
+                        min: Some("1".to_owned()),
+                        max: None,
+                    },
+                }]),
+                nbt: Some(nbt),
+            }],
+            show_in_tooltip: true,
+        };
+        assert_eq!(VerifiedComponent::decode(&raw).unwrap(), value);
+        assert_eq!(value.to_raw().unwrap(), raw);
+    }
+
+    #[test]
+    fn predicate_exact_property_and_tag_id_set_round_trip() {
+        let mut w = WireWriter::new();
+        w.write_varint(1); // one predicate
+        w.write_bool(true); // blocks present
+        w.write_varint(0); // holder set: tag
+        w.write_string("minecraft:stone_bricks");
+        w.write_bool(true); // properties present
+        w.write_varint(1); // one property
+        w.write_string("facing");
+        w.write_bool(true); // ExactMatcher
+        w.write_string("north");
+        w.write_bool(false); // no nbt
+        w.write_bool(false); // showInTooltip
+        let payload = w.into_vec();
+        let raw = modded(registered_id("minecraft:can_break"), &payload);
+        let value = VerifiedComponent::CanBreak {
+            predicates: vec![BlockPredicate {
+                blocks: Some(IdSet::Tag("minecraft:stone_bricks".to_owned())),
+                properties: Some(vec![BlockProperty {
+                    name: "facing".to_owned(),
+                    value: BlockPropertyValue::Exact("north".to_owned()),
+                }]),
+                nbt: None,
+            }],
+            show_in_tooltip: false,
+        };
+        assert_eq!(VerifiedComponent::decode(&raw).unwrap(), value);
+        assert_eq!(value.to_raw().unwrap(), raw);
+
+        // The pre-fix sentinel form wrote the compound tag where the presence
+        // bool belongs, which is not a boolean byte.
+        let mut legacy = payload.clone();
+        legacy[legacy.len() - 2] = 10;
+        assert!(VerifiedComponent::decode(&modded(raw.type_id, &legacy)).is_err());
+    }
+
+    /// `BannerPattern.pattern` uses `dpx.d = ByteBufCodecs.holder(
+    /// BANNER_PATTERN, dpx.b)`, so a registry pattern is `id + 1`.
+    #[test]
+    fn banner_pattern_registry_ids_are_encoded_as_id_plus_one() {
+        let mut w = WireWriter::new();
+        w.write_varint(2); // two patterns
+        w.write_varint(1); // registry id 0
+        w.write_varint(5); // DyeColor
+        w.write_varint(6); // registry id 5
+        w.write_varint(9); // DyeColor
+        let payload = w.into_vec();
+        let raw = modded(registered_id("minecraft:banner_patterns"), &payload);
+        let value = VerifiedComponent::BannerPatterns(vec![
+            BannerPattern {
+                pattern: BannerPatternKind::Registry(0),
+                color: 5,
+            },
+            BannerPattern {
+                pattern: BannerPatternKind::Registry(5),
+                color: 9,
+            },
+        ]);
+        assert_eq!(VerifiedComponent::decode(&raw).unwrap(), value);
+        assert_eq!(value.to_raw().unwrap(), raw);
+    }
+
+    #[test]
+    fn container_and_lore_accept_the_vanilla_256_entry_caps() {
+        assert_eq!(MAX_CONTAINER_SLOTS, 256);
+        assert_eq!(MAX_LORE_LINES, 256);
+
+        let container = VerifiedComponent::Container(vec![ItemStack::empty(); MAX_CONTAINER_SLOTS]);
+        let raw = container.to_raw().expect("256 slots is vanilla-legal");
+        assert_eq!(VerifiedComponent::decode(&raw).unwrap(), container);
+        assert!(
+            VerifiedComponent::Container(vec![ItemStack::empty(); MAX_CONTAINER_SLOTS + 1])
+                .to_raw()
+                .is_err()
+        );
+
+        let lines = vec![vec![0u8]; MAX_LORE_LINES];
+        let lore = VerifiedComponent::Lore(lines.clone());
+        let raw = lore.to_raw().expect("256 lines is vanilla-legal");
+        assert_eq!(VerifiedComponent::decode(&raw).unwrap(), lore);
+        let mut too_many = lines;
+        too_many.push(vec![0]);
+        assert!(VerifiedComponent::Lore(too_many).to_raw().is_err());
+    }
+
+    #[test]
+    fn charged_projectiles_and_bundle_contents_have_no_vanilla_entry_cap() {
+        // `cxg.c` and `cxf.c` are `OPTIONAL_STREAM_CODEC.apply(
+        // ByteBufCodecs.list())` with no entry cap, so 65 entries must be
+        // accepted (the removed `MAX_CHARGED_PROJECTILES = 3` rejected 4).
+        for value in [
+            VerifiedComponent::ChargedProjectiles(vec![ItemStack::empty(); MAX_LIST_ENTRIES + 1]),
+            VerifiedComponent::BundleContents(vec![ItemStack::empty(); MAX_LIST_ENTRIES + 1]),
+        ] {
+            let raw = value.to_raw().expect("vanilla list has no entry cap");
+            assert_eq!(VerifiedComponent::decode(&raw).unwrap(), value);
+        }
+
+        // The component byte budget still bounds the list, because every entry
+        // costs at least one byte.
+        assert!(VerifiedComponent::ChargedProjectiles(vec![
+            ItemStack::empty();
+            MAX_COMPONENT_BYTES + 1
+        ])
+        .to_raw()
+        .is_err());
     }
 }

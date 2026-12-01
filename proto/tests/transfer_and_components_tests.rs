@@ -7,7 +7,7 @@ use megu_proto::item_components::{
     Instrument, JukeboxPlayable, JukeboxSong, JukeboxSongRef, LodestoneTracker, PotionContents,
     PotionEffect, PotionEffectDetails, Profile, ProfileProperty, SoundEvent, Tool, ToolRule, Trim,
     TrimMaterial, TrimPattern, VerifiedComponent, WrittenBook, WrittenPage, MAX_COMPONENT_BYTES,
-    MAX_CONTAINER_SLOTS, MAX_LIST_ENTRIES, MAX_STACK_COMPONENTS_BYTES,
+    MAX_CONTAINER_SLOTS, MAX_LIST_ENTRIES, MAX_LORE_LINES, MAX_STACK_COMPONENTS_BYTES,
 };
 use megu_proto::table::{PacketDir, PacketPhase, ProtocolTable};
 use megu_proto::wire::{read_frame, write_frame, BlockPos, WireReader, WireWriter};
@@ -307,7 +307,6 @@ fn example_components() -> Vec<VerifiedComponent> {
             potion: Some(2),
             custom_color: Some(0x0066cc99),
             effects: vec![effect],
-            custom_name: Some("custom".into()),
         }),
         VerifiedComponent::SuspiciousStewEffects(vec![(2, 100)]),
         VerifiedComponent::OminousBottleAmplifier(4),
@@ -342,6 +341,18 @@ fn example_components() -> Vec<VerifiedComponent> {
 
 fn additional_v767_components() -> Vec<VerifiedComponent> {
     let empty_compound = vec![10, 0];
+    // `recipes` is `Codec.list(ResourceLocation.CODEC)` with no
+    // `networkSynchronized` codec, so its network value is the anonymous NBT
+    // tag `TAG_List` of `TAG_String` — never a compound.
+    let recipe_list = {
+        let mut w = WireWriter::new();
+        w.write_u8(9);
+        w.write_u8(8);
+        w.write_i32(1);
+        w.write_u16(15);
+        w.raw(b"minecraft:stick");
+        w.into_vec()
+    };
     let text = plain_text_component("Hello").unwrap();
     let nested = ItemStack {
         item_id: 1,
@@ -387,9 +398,17 @@ fn additional_v767_components() -> Vec<VerifiedComponent> {
             saturation: 0.5,
             can_always_eat: true,
             seconds_to_eat: 1.6,
-            converts_to: ItemStack::empty(),
+            converts_to: None,
             effects: vec![FoodEffect {
-                effect: 1,
+                effect: PotionEffect {
+                    id: 1,
+                    amplifier: 0,
+                    duration: 200,
+                    ambient: false,
+                    show_particles: true,
+                    show_icon: true,
+                    hidden: None,
+                },
                 probability: 0.25,
             }],
         }),
@@ -428,7 +447,8 @@ fn additional_v767_components() -> Vec<VerifiedComponent> {
             material: Holder::Inline(TrimMaterial {
                 asset_name: "quartz".into(),
                 ingredient: 1,
-                overrides: vec![("minecraft:iron".into(), "iron".into())],
+                item_model_index: 0.5,
+                overrides: vec![(2, "iron".into())],
                 description: text.clone(),
             }),
             pattern: Holder::Inline(TrimPattern {
@@ -455,7 +475,7 @@ fn additional_v767_components() -> Vec<VerifiedComponent> {
             })),
             show_in_tooltip: true,
         }),
-        VerifiedComponent::Recipes(empty_compound.clone()),
+        VerifiedComponent::Recipes(recipe_list.clone()),
         VerifiedComponent::LodestoneTracker(LodestoneTracker {
             position: Some(("minecraft:overworld".into(), BlockPos::new(12, 80, 13))),
             tracked: true,
@@ -558,16 +578,21 @@ fn expanded_components_reject_malformed_bounds_and_nested_stacks() {
         })
         .is_err());
     }
-    assert!(
-        VerifiedComponent::ChargedProjectiles(vec![ItemStack::empty(); 4])
-            .to_raw()
-            .is_err()
-    );
-    assert!(
-        VerifiedComponent::BundleContents(vec![ItemStack::empty(); MAX_LIST_ENTRIES + 1])
-            .to_raw()
-            .is_err()
-    );
+    // `charged_projectiles` and `bundle_contents` are Vanilla
+    // `ByteBufCodecs.list()` values with no entry cap, so more than three
+    // entries are legal wire data; only the component byte budget bounds them.
+    for value in [
+        VerifiedComponent::ChargedProjectiles(vec![ItemStack::empty(); MAX_LIST_ENTRIES + 1]),
+        VerifiedComponent::BundleContents(vec![ItemStack::empty(); MAX_LIST_ENTRIES + 1]),
+    ] {
+        value.to_raw().expect("vanilla list has no entry cap");
+    }
+    assert!(VerifiedComponent::ChargedProjectiles(vec![
+        ItemStack::empty();
+        MAX_COMPONENT_BYTES + 1
+    ])
+    .to_raw()
+    .is_err());
     assert!(VerifiedComponent::WritableBookContent(vec![
         BookPage {
             text: "ok".into(),
@@ -601,9 +626,17 @@ fn expanded_components_reject_malformed_bounds_and_nested_stacks() {
         saturation: 1.0,
         can_always_eat: false,
         seconds_to_eat: 1.0,
-        converts_to: ItemStack::empty(),
+        converts_to: None,
         effects: vec![FoodEffect {
-            effect: 1,
+            effect: PotionEffect {
+                id: 1,
+                amplifier: 0,
+                duration: 1,
+                ambient: false,
+                show_particles: true,
+                show_icon: true,
+                hidden: None,
+            },
             probability: 1.1
         }],
     })
@@ -633,7 +666,7 @@ fn expanded_components_reject_malformed_bounds_and_nested_stacks() {
         saturation: 1.0,
         can_always_eat: false,
         seconds_to_eat: 1.0,
-        converts_to: inner,
+        converts_to: Some(inner),
         effects: vec![],
     })
     .to_raw()
@@ -884,12 +917,11 @@ fn component_rejects_bombs_duplicates_and_invalid_values() {
     }
     .to_raw()
     .is_err());
-    assert!(VerifiedComponent::Lore(vec![
-        plain_text_component("x").unwrap();
-        MAX_LIST_ENTRIES + 1
-    ])
-    .to_raw()
-    .is_err());
+    assert!(
+        VerifiedComponent::Lore(vec![plain_text_component("x").unwrap(); MAX_LORE_LINES + 1])
+            .to_raw()
+            .is_err()
+    );
     assert!(
         VerifiedComponent::Container(vec![ItemStack::empty(); MAX_CONTAINER_SLOTS + 1])
             .to_raw()
@@ -929,7 +961,6 @@ fn component_rejects_bombs_duplicates_and_invalid_values() {
     let oversized_recursion = VerifiedComponent::PotionContents(PotionContents {
         potion: None,
         custom_color: None,
-        custom_name: None,
         effects: vec![PotionEffect {
             id: 1,
             amplifier: 0,
