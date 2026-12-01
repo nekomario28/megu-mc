@@ -41,6 +41,61 @@ pub const NARRATOR_ALL: u8 = 1;
 pub const NARRATOR_CHAT: u8 = 2;
 pub const NARRATOR_SYSTEM: u8 = 3;
 
+/// `Options.attackIndicator` (`ffx`): `0` OFF, `1` CROSSHAIR (the
+/// `fgs.<init>` default — it passes `ffx.b`), `2` HOTBAR. Serialized as
+/// the bare enum id, exactly like `chatVisibility`.
+pub const ATTACK_INDICATOR_OFF: u8 = 0;
+pub const ATTACK_INDICATOR_CROSSHAIR: u8 = 1;
+pub const ATTACK_INDICATOR_HOTBAR: u8 = 2;
+/// Every `ffx` constant in declaration order.
+pub const ATTACK_INDICATOR_ALL: [u8; 3] = [
+    ATTACK_INDICATOR_OFF,
+    ATTACK_INDICATOR_CROSSHAIR,
+    ATTACK_INDICATOR_HOTBAR,
+];
+
+/// `Options.particles` (`fgt`): `0` ALL (`fgs.<init>` default — `fgt.a`),
+/// `1` DECREASED, `2` MINIMAL. The two trailing constants are the same
+/// order vanilla's `Fancy`/`Minimal` cycle uses.
+pub const PARTICLES_ALL: u8 = 0;
+pub const PARTICLES_DECREASED: u8 = 1;
+pub const PARTICLES_MINIMAL: u8 = 2;
+
+/// `Options.prioritizeChunkUpdates` (`fgv`): `0` NONE, `1`
+/// PLAYER_AFFECTED, `2` NEARBY.
+pub const PRIORITIZE_CHUNK_UPDATES_NONE: u8 = 0;
+pub const PRIORITIZE_CHUNK_UPDATES_PLAYER_AFFECTED: u8 = 1;
+pub const PRIORITIZE_CHUNK_UPDATES_NEARBY: u8 = 2;
+
+/// `Options.simulationDistance`/`mipmapLevels`/`biomeBlendRadius` int
+/// ranges, straight from the `fgr.f(min, max, …)` constructor calls in
+/// `fgs.<init>`.
+pub const SIMULATION_DISTANCE_RANGE: (u8, u8) = (5, 32);
+pub const MIPMAP_LEVELS_RANGE: (u8, u8) = (0, 4);
+pub const BIOME_BLEND_RADIUS_RANGE: (u8, u8) = (0, 7);
+/// `options.entityDistanceScaling`'s `Codec.doubleRange(0.5, 5.0)`.
+pub const ENTITY_DISTANCE_SCALING_RANGE: (f64, f64) = (0.5, 5.0);
+/// `options.mouseWheelSensitivity`'s `Codec.doubleRange(0.0, 2.0)` after
+/// the `-200..=100` int range is mapped through `fgs.c(int)`.
+pub const MOUSE_WHEEL_SENSITIVITY_RANGE: (f64, f64) = (0.0, 2.0);
+
+/// `Options.aG()`: vanilla seeds `japaneseGlyphVariants` from
+/// `Locale.getDefault().getLanguage().equalsIgnoreCase("ja")`. A fresh
+/// bag answers the same question about the current OS locale rather than
+/// hardcoding `false`, so a Japanese host starts where vanilla would.
+pub fn default_japanese_glyph_variants() -> bool {
+    std::env::var("LANG")
+        .or_else(|_| std::env::var("LC_ALL"))
+        .or_else(|_| std::env::var("LC_MESSAGES"))
+        .map(|value| {
+            value
+                .split(['.', '_', '-'])
+                .next()
+                .is_some_and(|language| language.eq_ignore_ascii_case("ja"))
+        })
+        .unwrap_or(false)
+}
+
 /// `PlayerModelPart` (`cmy`) declaration order — the same order
 /// `SkinCustomizationScreen` lists its toggles and the bit positions
 /// `Options.ax()` ORs into the `client_information` model bitmask.
@@ -205,6 +260,53 @@ pub struct VanillaOptions {
     /// `options.accessibility.narrator_hotkey` (`aP`), default `true`.
     pub narrator_hotkey: bool,
 
+    // -- VideoSettingsScreen (`frl`) rows this bag owns --------------------
+    /// `options.attackIndicator` (`ffx`): `0` OFF, `1` CROSSHAIR (vanilla
+    /// default — `fgs.<init>` passes `ffx.b`), `2` HOTBAR.
+    pub attack_indicator: u8,
+    /// `options.particles` (`fgt`): `0` ALL (default — `fgt.a`),
+    /// `1` DECREASED, `2` MINIMAL.
+    pub particles: u8,
+    /// `options.simulationDistance` (`fgr$f(5, 16|32, false)`, default 12).
+    pub simulation_distance: u8,
+    /// `options.entityDistanceScaling` (`fgr$f(2, 20)` mapped onto the
+    /// `doubleRange(0.5, 5.0)` codec), default `1.0`.
+    pub entity_distance_scaling: f64,
+    /// `options.mipmapLevels` (`fgr$f(0, 4)`, default 4).
+    pub mipmap_levels: u8,
+    /// `options.biomeBlendRadius` (`fgr$f(0, 7, false)`, default 2).
+    pub biome_blend_radius: u8,
+    /// `options.prioritizeChunkUpdates` (`fgv`): `0` NONE (default),
+    /// `1` PLAYER_AFFECTED, `2` NEARBY.
+    pub prioritize_chunk_updates: u8,
+    /// `options.autosaveIndicator`, default `true`.
+    pub show_autosave_indicator: bool,
+
+    // -- ControlsScreen (`frm`) rows this bag owns ------------------------
+    /// `options.operatorItemsTab`, default `false`.
+    pub operator_items_tab: bool,
+    /// `options.rawMouseInput`, default `true`.
+    pub raw_mouse_input: bool,
+    /// `options.mouseWheelSensitivity` — the vanilla slider runs a
+    /// `-200..=100` int range mapped onto `0.0..=2.0` doubles with
+    /// `1.0` (100 %) the default; stored here as the multiplier itself.
+    pub mouse_wheel_sensitivity: f64,
+    /// `options.discrete_mouse_scroll`, default `false`.
+    pub discrete_mouse_scroll: bool,
+
+    // -- LanguageSelectScreen (`frk`) rows this bag owns ------------------
+    /// `options.forceUnicodeFont`, default `false`.
+    pub force_unicode_font: bool,
+    /// `options.japaneseGlyphVariants`. Vanilla seeds this from
+    /// `Options.aG()` — `Locale.getDefault().getLanguage().equals("ja")`
+    /// — so a fresh bag inherits the OS answer instead of a fixed value.
+    pub japanese_glyph_variants: bool,
+
+    // -- SoundOptionsScreen (`frj`, `options.directionalAudio`) -----------
+    /// `options.directionalAudio` (`fgr.a("options.directionalAudio",
+    /// …, iconst_0, …)`), default `false`.
+    pub directional_audio: bool,
+
     // -- TelemetryInfoScreen (`fsz`, option `bR`) --------------------------
     /// `options.telemetry.button` (`telemetryOptInExtra`), default `false`.
     /// Only meaningful when the build collects optional telemetry.
@@ -253,6 +355,21 @@ impl Default for VanillaOptions {
             panorama_scroll_speed: 1.0,
             hide_splash_texts: false,
             narrator_hotkey: true,
+            attack_indicator: ATTACK_INDICATOR_CROSSHAIR,
+            particles: PARTICLES_ALL,
+            simulation_distance: 12,
+            entity_distance_scaling: 1.0,
+            mipmap_levels: 4,
+            biome_blend_radius: 2,
+            prioritize_chunk_updates: PRIORITIZE_CHUNK_UPDATES_NONE,
+            show_autosave_indicator: true,
+            operator_items_tab: false,
+            raw_mouse_input: true,
+            mouse_wheel_sensitivity: 1.0,
+            discrete_mouse_scroll: false,
+            force_unicode_font: false,
+            japanese_glyph_variants: default_japanese_glyph_variants(),
+            directional_audio: false,
             telemetry_opt_in_extra: false,
         }
     }
@@ -390,6 +507,21 @@ impl VanillaOptions {
         double!(panorama_scroll_speed, "panoramaScrollSpeed");
         boolean!(hide_splash_texts, "hideSplashTexts");
         boolean!(narrator_hotkey, "narratorHotkey");
+        int_enum!(attack_indicator, "attackIndicator", 2);
+        int_enum!(particles, "particles", 2);
+        int_enum!(simulation_distance, "simulationDistance", 32);
+        double!(entity_distance_scaling, "entityDistanceScaling");
+        int_enum!(mipmap_levels, "mipmapLevels", 4);
+        int_enum!(biome_blend_radius, "biomeBlendRadius", 7);
+        int_enum!(prioritize_chunk_updates, "prioritizeChunkUpdates", 2);
+        boolean!(show_autosave_indicator, "autosaveIndicator");
+        boolean!(operator_items_tab, "operatorItemsTab");
+        boolean!(raw_mouse_input, "rawMouseInput");
+        double!(mouse_wheel_sensitivity, "mouseWheelSensitivity");
+        boolean!(discrete_mouse_scroll, "discrete_mouse_scroll");
+        boolean!(force_unicode_font, "forceUnicodeFont");
+        boolean!(japanese_glyph_variants, "japaneseGlyphVariants");
+        boolean!(directional_audio, "directionalAudio");
         boolean!(telemetry_opt_in_extra, "telemetryOptInExtra");
         false
     }
@@ -499,6 +631,62 @@ impl VanillaOptions {
         ));
         out.push(("hideSplashTexts".into(), bool_str(self.hide_splash_texts)));
         out.push(("narratorHotkey".into(), bool_str(self.narrator_hotkey)));
+        out.push((
+            "attackIndicator".into(),
+            self.attack_indicator.min(2).to_string(),
+        ));
+        out.push(("particles".into(), self.particles.min(2).to_string()));
+        out.push((
+            "simulationDistance".into(),
+            self.simulation_distance
+                .clamp(SIMULATION_DISTANCE_RANGE.0, SIMULATION_DISTANCE_RANGE.1)
+                .to_string(),
+        ));
+        out.push((
+            "entityDistanceScaling".into(),
+            json_f64(self.entity_distance_scaling),
+        ));
+        out.push((
+            "mipmapLevels".into(),
+            self.mipmap_levels.clamp(0, 4).to_string(),
+        ));
+        out.push((
+            "biomeBlendRadius".into(),
+            self.biome_blend_radius.clamp(0, 7).to_string(),
+        ));
+        out.push((
+            "prioritizeChunkUpdates".into(),
+            self.prioritize_chunk_updates.min(2).to_string(),
+        ));
+        out.push((
+            "autosaveIndicator".into(),
+            bool_str(self.show_autosave_indicator),
+        ));
+        out.push((
+            "operatorItemsTab".into(),
+            bool_str(self.operator_items_tab),
+        ));
+        out.push(("rawMouseInput".into(), bool_str(self.raw_mouse_input)));
+        out.push((
+            "mouseWheelSensitivity".into(),
+            json_f64(self.mouse_wheel_sensitivity),
+        ));
+        out.push((
+            "discrete_mouse_scroll".into(),
+            bool_str(self.discrete_mouse_scroll),
+        ));
+        out.push((
+            "forceUnicodeFont".into(),
+            bool_str(self.force_unicode_font),
+        ));
+        out.push((
+            "japaneseGlyphVariants".into(),
+            bool_str(self.japanese_glyph_variants),
+        ));
+        out.push((
+            "directionalAudio".into(),
+            bool_str(self.directional_audio),
+        ));
         out.push((
             "telemetryOptInExtra".into(),
             bool_str(self.telemetry_opt_in_extra),
@@ -681,6 +869,14 @@ pub enum VanillaOpt {
     HideSplashTexts,
     /// `options.accessibility.narrator_hotkey`.
     NarratorHotkey,
+    /// `options.forceUnicodeFont`. Vanilla hosts this on the
+    /// `LanguageSelectScreen` (`frk`); Megu's Language page is the locale
+    /// list, so the row lives with the other glyph/contrast options on
+    /// the accessibility grid — one live row, one state field.
+    ForceUnicodeFont,
+    /// `options.japaneseGlyphVariants`. Same placement note as
+    /// [`Self::ForceUnicodeFont`].
+    JapaneseGlyphVariants,
 }
 
 /// Slider domain `(min, max, keyboard step)` for [`VanillaOpt`] rows that
@@ -989,6 +1185,16 @@ impl VanillaOpt {
                 "ナレーターホットキー",
                 onoff(lang, v.narrator_hotkey),
             ),
+            VanillaOpt::ForceUnicodeFont => generic(
+                "Force Unicode Font",
+                "Unicodeフォントを強制",
+                onoff(lang, v.force_unicode_font),
+            ),
+            VanillaOpt::JapaneseGlyphVariants => generic(
+                "Japanese Glyph Variants",
+                "日本語の字形",
+                onoff(lang, v.japanese_glyph_variants),
+            ),
         }
     }
 
@@ -1120,6 +1326,8 @@ impl VanillaOpt {
             VanillaOpt::DarkMojangStudiosBackground => flip(&mut v.dark_mojang_studios_background),
             VanillaOpt::HideSplashTexts => flip(&mut v.hide_splash_texts),
             VanillaOpt::NarratorHotkey => flip(&mut v.narrator_hotkey),
+            VanillaOpt::ForceUnicodeFont => flip(&mut v.force_unicode_font),
+            VanillaOpt::JapaneseGlyphVariants => flip(&mut v.japanese_glyph_variants),
             _ => false,
         }
     }
@@ -1271,5 +1479,81 @@ mod tests {
         assert_eq!(chat_width_px(0.0), 40);
         assert_eq!(chat_height_px(1.0), 180);
         assert_eq!(chat_height_px(0.0), 20);
+    }
+}
+
+#[cfg(test)]
+mod vanilla_option_round_trip_tests {
+    use super::*;
+
+    #[test]
+    fn promoted_option_defaults_match_the_vanilla_options_constructor() {
+        let o = VanillaOptions::default();
+        // `fgs.<init>` bytecode evidence for each default.
+        assert_eq!(o.attack_indicator, ATTACK_INDICATOR_CROSSHAIR);
+        assert_eq!(o.particles, PARTICLES_ALL);
+        assert_eq!(o.simulation_distance, 12);
+        assert_eq!(o.entity_distance_scaling, 1.0);
+        assert_eq!(o.mipmap_levels, 4);
+        assert_eq!(o.biome_blend_radius, 2);
+        assert_eq!(o.prioritize_chunk_updates, PRIORITIZE_CHUNK_UPDATES_NONE);
+        assert!(o.show_autosave_indicator);
+        assert!(!o.operator_items_tab);
+        assert!(o.raw_mouse_input);
+        assert_eq!(o.mouse_wheel_sensitivity, 1.0);
+        assert!(!o.discrete_mouse_scroll);
+        assert!(!o.force_unicode_font);
+        assert!(!o.directional_audio);
+        // `Options.aG()` seeds this from the OS locale, so the value is
+        // whatever the build host reports — never a hardcoded literal.
+        assert_eq!(o.japanese_glyph_variants, default_japanese_glyph_variants());
+    }
+
+    #[test]
+    fn every_promoted_option_round_trips_through_options_txt() {
+        let mut written = VanillaOptions::default();
+        written.attack_indicator = ATTACK_INDICATOR_HOTBAR;
+        written.particles = PARTICLES_MINIMAL;
+        written.simulation_distance = 20;
+        written.entity_distance_scaling = 2.5;
+        written.mipmap_levels = 0;
+        written.biome_blend_radius = 7;
+        written.prioritize_chunk_updates = PRIORITIZE_CHUNK_UPDATES_NEARBY;
+        written.show_autosave_indicator = false;
+        written.operator_items_tab = true;
+        written.raw_mouse_input = false;
+        written.mouse_wheel_sensitivity = 1.5;
+        written.discrete_mouse_scroll = true;
+        written.force_unicode_font = true;
+        written.japanese_glyph_variants = !default_japanese_glyph_variants();
+        written.directional_audio = true;
+
+        let text: String = written
+            .options_txt_lines()
+            .into_iter()
+            .map(|(k, v)| format!("{k}:{v}\n"))
+            .collect();
+        let mut read = VanillaOptions::default();
+        assert!(read.apply_options_txt(&text));
+        assert_eq!(read, written);
+    }
+
+    #[test]
+    fn glyph_switches_are_addressable_options_txt_keys() {
+        // Vanilla's own key spellings — a hand-edited options.txt must
+        // reach the same fields the UI rows drive.
+        let mut o = VanillaOptions::default();
+        assert!(o.apply_options_txt("forceUnicodeFont:true"));
+        assert!(o.force_unicode_font);
+        let mut o = VanillaOptions::default();
+        assert!(o.apply_options_txt("japaneseGlyphVariants:true"));
+        assert!(o.japanese_glyph_variants);
+        let mut o = VanillaOptions::default();
+        assert!(o.apply_options_txt("attackIndicator:2"));
+        assert_eq!(o.attack_indicator, ATTACK_INDICATOR_HOTBAR);
+        // Out-of-range ids clamp instead of producing an unreachable mode.
+        let mut o = VanillaOptions::default();
+        assert!(o.apply_options_txt("attackIndicator:9"));
+        assert_eq!(o.attack_indicator, ATTACK_INDICATOR_HOTBAR);
     }
 }

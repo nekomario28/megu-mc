@@ -917,3 +917,209 @@ mod tests {
         assert_eq!(c2.tab_complete(&p, &[]), Some("Steve"));
     }
 }
+
+// ---------------------------------------------------------------------------
+// `ChatOptionsScreen` / `AccessibilityOptionsScreen` chat policy
+// ---------------------------------------------------------------------------
+//
+// Bytecode citations (megu-1.21.1.jar, javap):
+// * `cmv` — `ChatVisiblity` { FULL(0), SYSTEM(1), HIDDEN(2) }, the codec
+//   behind `options.chatVisibility`.
+// * `fin.h()` — `ChatComponent.getScale()` returns `options.chatScale`
+//   verbatim (no remap), and `fin.a(double)` derives the window width from
+//   it.
+// * `fin.a(...)`/`fin.getTimeFactor` — the message-age fade; the display
+//   queue itself drains after `options.chatDelay` seconds.
+// * `fzz.a(Component, boolean)` — `ChatListener.handleSystemMessage` drops
+//   a message outright when `options.hideMatchedNames()` is on and the
+//   `<Name>` sender resolves to a player the client hides.
+
+/// What the chat HUD may paint for one `options.chatVisibility` value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChatVisibilityPolicy {
+    /// Everything (vanilla `FULL`).
+    Everything,
+    /// Only server/system lines — player chat is dropped (vanilla `SYSTEM`).
+    SystemOnly,
+    /// No chat HUD rows at all (vanilla `HIDDEN`); the input bar still opens.
+    Hidden,
+}
+
+impl ChatVisibilityPolicy {
+    /// Decode the stored `chatVisibility` id.
+    pub const fn from_id(id: u8) -> Self {
+        match id {
+            1 => Self::SystemOnly,
+            2 => Self::Hidden,
+            _ => Self::Everything,
+        }
+    }
+
+    /// `true` when the chat row block is fully suppressed.
+    pub const fn hides_chat(self) -> bool {
+        matches!(self, Self::Hidden)
+    }
+
+    /// `true` when a line of `is_system` origin survives the filter.
+    pub const fn allows(self, is_system: bool) -> bool {
+        match self {
+            Self::Everything => true,
+            Self::SystemOnly => is_system,
+            Self::Hidden => false,
+        }
+    }
+}
+
+/// `ChatComponent.getScale()`: the raw `options.chatScale` multiplier.
+///
+/// `0.0` is vanilla's "OFF" (`options.chatTextSize` prints it instead of a
+/// percent) and hides the chat block entirely.
+pub fn chat_scale_factor(chat_scale: f64) -> f32 {
+    if !chat_scale.is_finite() || chat_scale <= 0.0 {
+        return 0.0;
+    }
+    chat_scale.clamp(0.0, 1.0) as f32
+}
+
+/// `fin.a(double)`'s `getWidth()` in screen pixels, scaled by
+/// [`chat_scale_factor`] — `Mth.floor(scale * 280 + 40)` from the 40..=320
+/// px track, then clamped to the viewport the caller can paint.
+pub fn scaled_chat_window_width(chat_scale: f64, chat_width: f64, viewport_px: i32) -> i32 {
+    let scale = chat_scale_factor(chat_scale);
+    if scale <= 0.0 {
+        return 0;
+    }
+    let base = crate::vanilla_options::chat_width_px(chat_width) as f32 * scale;
+    (base.floor() as i32).min(viewport_px.max(0))
+}
+
+/// `ChatComponent.getLineHeight()` scaled by `options.chatScale`: the row
+/// pitch shrinks with the chat text size, floored at one pixel so a
+/// non-zero scale always paints.
+pub fn scaled_chat_line_height(chat_scale: f64, line_height: i32) -> i32 {
+    let scale = chat_scale_factor(chat_scale);
+    if scale <= 0.0 {
+        return 0;
+    }
+    ((line_height.max(1) as f32) * scale).round().max(1.0) as i32
+}
+
+/// `ChatListener.handleSystemMessage`'s `hideMatchedNames` gate: `true`
+/// when the line's `<Name>` sender is one the client hides, so the whole
+/// message never reaches the chat HUD.
+///
+/// `hidden_senders` is the Social Interactions block list. Megu has no
+/// social screen yet (audited P2 gap), so the set is empty in production
+/// and this predicate is a no-op there — the option is still honoured the
+/// moment a sender is added.
+pub fn hides_matched_sender<'a>(
+    line: &str,
+    hidden_senders: impl IntoIterator<Item = &'a String>,
+) -> bool {
+    let Some(rest) = line.strip_prefix('<') else {
+        return false;
+    };
+    let Some((name, _)) = rest.split_once('>') else {
+        return false;
+    };
+    hidden_senders.into_iter().any(|hidden| hidden == name)
+}
+
+/// Number of chat log entries the display queue has released, given the
+/// `options.chatDelay` seconds-per-message drain and the entry stamps.
+///
+/// `ticks` is the display clock (`ChatSession::display_clock`); the
+/// identity case (`delay == 0` or a clock that never advanced) releases
+/// every entry, so a host that does not drive the clock never freezes
+/// chat.
+pub fn released_chat_entries(delay_secs: f64, now_tick: u64, stamps: &[u64], len: usize) -> usize {
+    if delay_secs <= 0.0 || now_tick == 0 {
+        return len;
+    }
+    let delay_ticks = (delay_secs.clamp(0.0, 6.0) * 20.0).round() as u64;
+    if delay_ticks == 0 {
+        return len;
+    }
+    let mut released = 0usize;
+    for stamp in stamps.iter().take(len) {
+        if now_tick >= *stamp + delay_ticks {
+            released += 1;
+        } else {
+            break;
+        }
+    }
+    released
+}
+
+#[cfg(test)]
+mod chat_option_policy_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn chat_visibility_filters_hidden_system_and_full() {
+        // `cmv`: FULL keeps both origins, SYSTEM keeps only server/system
+        // output (commands, join messages), HIDDEN keeps nothing.
+        assert!(ChatVisibilityPolicy::from_id(0).allows(false));
+        assert!(ChatVisibilityPolicy::from_id(0).allows(true));
+        assert!(!ChatVisibilityPolicy::from_id(1).allows(false));
+        assert!(ChatVisibilityPolicy::from_id(1).allows(true));
+        assert!(!ChatVisibilityPolicy::from_id(2).allows(false));
+        assert!(!ChatVisibilityPolicy::from_id(2).allows(true));
+        assert!(ChatVisibilityPolicy::from_id(2).hides_chat());
+        assert!(!ChatVisibilityPolicy::from_id(1).hides_chat());
+        // Unknown ids fail closed to vanilla's Shown.
+        assert!(!ChatVisibilityPolicy::from_id(7).hides_chat());
+        assert!(ChatVisibilityPolicy::from_id(7).allows(true));
+    }
+
+    #[test]
+    fn chat_scale_zero_is_off_and_one_is_the_full_window() {
+        // `ChatComponent.getScale()` is the raw option; `0` captions OFF.
+        assert_eq!(chat_scale_factor(0.0), 0.0);
+        assert_eq!(chat_scale_factor(1.0), 1.0);
+        assert_eq!(chat_scale_factor(0.5), 0.5);
+        assert_eq!(chat_scale_factor(f64::NAN), 0.0);
+        assert_eq!(chat_scale_factor(4.0), 1.0);
+
+        // Full scale keeps the 320 px window `chatWidth` asks for.
+        assert_eq!(scaled_chat_window_width(1.0, 1.0, 1000), 320);
+        // Half scale halves it, and the viewport always wins.
+        assert_eq!(scaled_chat_window_width(0.5, 1.0, 1000), 160);
+        assert_eq!(scaled_chat_window_width(1.0, 1.0, 120), 120);
+        assert_eq!(scaled_chat_window_width(0.0, 1.0, 1000), 0);
+
+        assert_eq!(scaled_chat_line_height(1.0, 9), 9);
+        assert_eq!(scaled_chat_line_height(0.5, 9), 5);
+        assert_eq!(scaled_chat_line_height(0.0, 9), 0);
+        // A non-zero scale always paints at least one pixel row.
+        assert_eq!(scaled_chat_line_height(0.01, 9), 1);
+    }
+
+    #[test]
+    fn hide_matched_names_only_drops_hidden_senders() {
+        let mut hidden = BTreeSet::new();
+        // No hidden players: vanilla's option is inert.
+        assert!(!hides_matched_sender("<Steve> hi", &hidden));
+        hidden.insert("Steve".to_string());
+        assert!(hides_matched_sender("<Steve> hi", hidden.iter()));
+        assert!(!hides_matched_sender("<Alex> hi", hidden.iter()));
+        // Server/system lines carry no `<name>` prefix.
+        assert!(!hides_matched_sender("Steve joined the game", hidden.iter()));
+        assert!(!hides_matched_sender("<unterminated", hidden.iter()));
+    }
+
+    #[test]
+    fn chat_delay_releases_entries_on_the_display_clock_only() {
+        // A missing clock (`now == 0`) or a zero delay releases everything,
+        // so chat can never freeze when the host does not tick.
+        assert_eq!(released_chat_entries(2.0, 0, &[0, 0, 0], 3), 3);
+        assert_eq!(released_chat_entries(0.0, 100, &[0, 0, 0], 3), 3);
+
+        // 1 s = 20 ticks: a burst pushed at tick 5 is released at 25.
+        let stamps = [5u64, 5, 30];
+        assert_eq!(released_chat_entries(1.0, 5, &stamps, 3), 0);
+        assert_eq!(released_chat_entries(1.0, 25, &stamps, 3), 2);
+        assert_eq!(released_chat_entries(1.0, 50, &stamps, 3), 3);
+    }
+}

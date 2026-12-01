@@ -1270,16 +1270,27 @@ pub struct ClientSettings {
     pub fov: u8,
     /// Mouse-look sensitivity percent `10..=200` (`100` = 1.0×).
     pub mouse_sensitivity_pct: u16,
-    /// Vanilla sound-category volume sliders, percent `0..=100`:
-    /// `volume_master` scales every source; `volume_music` covers the
-    /// music + records(jukebox) sources, `volume_blocks`/`volume_hostile`/
-    /// `volume_friendly` cover the blocks, hostile-mob and
-    /// neutral+players sources respectively.
+    /// Vanilla `SoundSource` (`avq`) volume sliders, percent `0..=100`,
+    /// one per bus. `volume_master` scales every source; the other nine
+    /// scale only their own category (`volume_friendly` is
+    /// `soundCategory.neutral`, keeping its historical key).
     pub volume_master: u8,
     pub volume_music: u8,
+    /// `soundCategory.record` (jukebox/note blocks).
+    pub volume_record: u8,
+    /// `soundCategory.weather`.
+    pub volume_weather: u8,
     pub volume_blocks: u8,
     pub volume_hostile: u8,
     pub volume_friendly: u8,
+    /// `soundCategory.player`.
+    pub volume_players: u8,
+    /// `soundCategory.ambient`.
+    pub volume_ambient: u8,
+    /// `soundCategory.voice`.
+    pub volume_voice: u8,
+    /// Vanilla `Options.directionalAudio`, default `false`.
+    pub directional_audio: bool,
     pub vsync: bool,
     /// `None` = unlimited; `Some(10..=2000)` otherwise.
     pub max_fps: Option<u32>,
@@ -1543,6 +1554,7 @@ define_setting_key_handlers! {
         ("vsync", vsync),
         ("fullscreen", fullscreen),
         ("mouse_invert_y", mouse_invert_y),
+        ("directional_audio", directional_audio),
         ("shaders_enabled", shaders_enabled),
         ("builtin_looking_at_hud", builtin_looking_at_hud),
         ("builtin_inventory_sort", builtin_inventory_sort),
@@ -1570,9 +1582,14 @@ define_setting_key_handlers! {
         ("mouse_sensitivity_pct", mouse_sensitivity_pct, u16, 10, 200),
         ("volume_master", volume_master, u8, 0, 100),
         ("volume_music", volume_music, u8, 0, 100),
+        ("volume_record", volume_record, u8, 0, 100),
+        ("volume_weather", volume_weather, u8, 0, 100),
         ("volume_blocks", volume_blocks, u8, 0, 100),
         ("volume_hostile", volume_hostile, u8, 0, 100),
         ("volume_friendly", volume_friendly, u8, 0, 100),
+        ("volume_players", volume_players, u8, 0, 100),
+        ("volume_ambient", volume_ambient, u8, 0, 100),
+        ("volume_voice", volume_voice, u8, 0, 100),
         ("background_fps_limit", background_fps_limit, u16, 0, i64::from(MAX_BACKGROUND_FPS)),
         ("ram_budget_mib", ram_budget_mib, u32, 0, i64::from(u32::MAX)),
         ("gamma_pct", gamma_pct, u16, 50, 200),
@@ -1613,9 +1630,15 @@ impl ClientSettings {
             mouse_sensitivity_pct: 100,
             volume_master: 50,
             volume_music: 45,
+            volume_record: 100,
+            volume_weather: 100,
             volume_blocks: 100,
             volume_hostile: 100,
             volume_friendly: 100,
+            volume_players: 100,
+            volume_ambient: 100,
+            volume_voice: 100,
+            directional_audio: false,
             vsync: true,
             max_fps: None,
             background_fps_limit: DEFAULT_BACKGROUND_FPS_LIMIT,
@@ -1766,9 +1789,14 @@ impl ClientSettings {
              mouse_sensitivity_pct = {}\n\
              volume_master = {}\n\
              volume_music = {}\n\
+             volume_record = {}\n\
+             volume_weather = {}\n\
              volume_blocks = {}\n\
              volume_hostile = {}\n\
              volume_friendly = {}\n\
+             volume_players = {}\n\
+             volume_ambient = {}\n\
+             volume_voice = {}\n\
              vsync = {}\n\
              max_fps = {}\n\
              background_fps_limit = {}\n\
@@ -1776,6 +1804,7 @@ impl ClientSettings {
              gpu_backend = \"{}\"\n\
              fullscreen = {}\n\
              mouse_invert_y = {}\n\
+             directional_audio = {}\n\
              gamma_pct = {}\n\
              gui_scale = {}\n\
              crash_report_mode = \"{}\"\n\
@@ -1825,9 +1854,14 @@ impl ClientSettings {
             self.mouse_sensitivity_pct,
             self.volume_master,
             self.volume_music,
+            self.volume_record,
+            self.volume_weather,
             self.volume_blocks,
             self.volume_hostile,
             self.volume_friendly,
+            self.volume_players,
+            self.volume_ambient,
+            self.volume_voice,
             self.vsync,
             max_fps,
             self.background_fps_limit,
@@ -1835,6 +1869,7 @@ impl ClientSettings {
             self.gpu_backend.as_str(),
             self.fullscreen,
             self.mouse_invert_y,
+            self.directional_audio,
             self.gamma_pct,
             self.gui_scale,
             self.crash_report_mode.as_str(),

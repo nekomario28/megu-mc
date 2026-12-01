@@ -1851,6 +1851,59 @@ pub const SOUND_CATEGORY_PLAYERS: i32 = 7;
 /// priority table alongside [`SOUND_CATEGORY_PLAYERS`].
 const SOUND_CATEGORY_MUSIC: i32 = 1;
 
+/// `SoundSource` (`avq`) ids as they ride `set_volume`/`sound` packets —
+/// `avq.ordinal()` order. `AudioCmd::SetVolumes`' `categories: [f32; 10]`
+/// gain table is indexed by exactly these values, so a per-bus volume
+/// slider reaches the matching voices without a second mapping.
+pub const SOUND_CATEGORY_MASTER: i32 = 0;
+pub const SOUND_CATEGORY_RECORD: i32 = 2;
+pub const SOUND_CATEGORY_WEATHER: i32 = 3;
+pub const SOUND_CATEGORY_BLOCK: i32 = 4;
+pub const SOUND_CATEGORY_HOSTILE: i32 = 5;
+pub const SOUND_CATEGORY_NEUTRAL: i32 = 6;
+pub const SOUND_CATEGORY_AMBIENT: i32 = 8;
+pub const SOUND_CATEGORY_VOICE: i32 = 9;
+
+/// Every vanilla `SoundSource` id in `avq` order — the index space of the
+/// mixer's `categories` gain table.
+pub const SOUND_CATEGORY_IDS: [i32; 10] = [
+    SOUND_CATEGORY_MASTER,
+    SOUND_CATEGORY_MUSIC,
+    SOUND_CATEGORY_RECORD,
+    SOUND_CATEGORY_WEATHER,
+    SOUND_CATEGORY_BLOCK,
+    SOUND_CATEGORY_HOSTILE,
+    SOUND_CATEGORY_NEUTRAL,
+    SOUND_CATEGORY_PLAYERS,
+    SOUND_CATEGORY_AMBIENT,
+    SOUND_CATEGORY_VOICE,
+];
+
+/// Build the mixer's `(master, categories[10])` gain pair from one gain per
+/// `SoundSource` id (`0.0..=1.0`, indexed by [`SOUND_CATEGORY_IDS`]).
+///
+/// `SoundSource` gains multiply independently in vanilla — every category
+/// is scaled only by its own slider, with `master` applied separately by
+/// the limiter path — so this is a straight copy of the caller's table with
+/// out-of-range gains clamped.
+pub fn category_gain_table(gains: [f32; 10]) -> (f32, [f32; 10]) {
+    let clamp = |gain: f32| {
+        if gain.is_finite() {
+            gain.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    let mut categories = [1.0f32; 10];
+    for id in SOUND_CATEGORY_IDS {
+        if id == SOUND_CATEGORY_MASTER {
+            continue;
+        }
+        categories[id as usize] = clamp(gains[id as usize]);
+    }
+    (clamp(gains[SOUND_CATEGORY_MASTER as usize]), categories)
+}
+
 /// Base of the caller-assigned `voice_id` space used for foley voices on
 /// the dedicated-mix-thread path — high enough never to collide with
 /// protocol-derived voice ids (irrelevant for the 2D bypass, but kept
@@ -5078,5 +5131,44 @@ mod tests {
             "volume > 1 must admit the long-range class: {:?}",
             engine.acoustic_class()
         );
+    }
+}
+
+#[cfg(test)]
+mod sound_category_table_tests {
+    use super::*;
+
+    #[test]
+    fn category_ids_are_the_vanilla_sound_source_ordinals() {
+        // `avq` declaration order: MASTER, MUSIC, RECORD, WEATHER, BLOCK,
+        // HOSTILE, NEUTRAL, PLAYER, AMBIENT, VOICE.
+        for (index, id) in SOUND_CATEGORY_IDS.iter().enumerate() {
+            assert_eq!(*id, index as i32, "category id order");
+        }
+        assert_eq!(SOUND_CATEGORY_MASTER, 0);
+        assert_eq!(SOUND_CATEGORY_MUSIC, 1);
+        assert_eq!(SOUND_CATEGORY_RECORD, 2);
+        assert_eq!(SOUND_CATEGORY_WEATHER, 3);
+        assert_eq!(SOUND_CATEGORY_BLOCK, 4);
+        assert_eq!(SOUND_CATEGORY_HOSTILE, 5);
+        assert_eq!(SOUND_CATEGORY_NEUTRAL, 6);
+        assert_eq!(SOUND_CATEGORY_PLAYERS, 7);
+        assert_eq!(SOUND_CATEGORY_AMBIENT, 8);
+        assert_eq!(SOUND_CATEGORY_VOICE, 9);
+    }
+
+    #[test]
+    fn gain_table_keeps_master_out_of_the_categories_and_clamps() {
+        let mut gains = [1.0f32; 10];
+        gains[SOUND_CATEGORY_MASTER as usize] = 0.5;
+        gains[SOUND_CATEGORY_RECORD as usize] = 0.25;
+        gains[SOUND_CATEGORY_VOICE as usize] = f32::NAN;
+        let (master, categories) = category_gain_table(gains);
+        assert_eq!(master, 0.5);
+        // The master slot never doubles into the category table.
+        assert_eq!(categories[SOUND_CATEGORY_MASTER as usize], 1.0);
+        assert_eq!(categories[SOUND_CATEGORY_RECORD as usize], 0.25);
+        assert_eq!(categories[SOUND_CATEGORY_VOICE as usize], 0.0);
+        assert_eq!(categories[SOUND_CATEGORY_MUSIC as usize], 1.0);
     }
 }

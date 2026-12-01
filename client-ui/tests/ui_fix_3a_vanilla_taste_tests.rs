@@ -163,27 +163,26 @@ fn controls_and_qol_scroll_reach_bottom_at_800x600_scale3_and_4() {
             "scale {scale} Controls bottom widget is unreachable: {bottom:?}"
         );
 
-        // QoL: the bottom of the list is the Accessibility block — vanilla
-        // chrome rows with no hit regions — so the reachability proof is
-        // the scroll offset plus the last caption painting inside the
-        // viewport above the footer band.
+        // Accessibility: the single authoritative VanillaSubScreen Accessibility
+        // page (after deleting the duplicated inert ACC block from QoL) scrolls
+        // to the bottom row so Narrator Hotkey paints inside the viewport.
         let mut ui = UiState::new();
-        ui.settings_layout = megu_client_ui::state::SettingsLayoutMode::MeguTabbed;
-        ui.screen = Screen::Settings(SettingsTab::Qol);
+        ui.settings_layout = megu_client_ui::state::SettingsLayoutMode::VanillaSubScreen;
+        ui.screen = Screen::Settings(SettingsTab::AccessibilitySettings);
         ui.ui_scale = scale;
         let _ = ui.render(800, 600);
         ui.scroll_menu(10_000);
         let draw = ui.render(800, 600);
         assert!(
-            ui.menu_scroll.settings_qol > 0,
-            "scale {scale} QoL list did not scroll"
+            ui.menu_scroll.settings_accessibility > 0,
+            "scale {scale} Accessibility list did not scroll"
         );
         assert!(
             draw.commands.iter().any(|cmd| matches!(
                 cmd,
                 UiCommand::Text { text, .. } if text.contains("Narrator Hotkey")
             )),
-            "scale {scale} QoL bottom Accessibility row did not paint"
+            "scale {scale} Accessibility bottom row did not paint"
         );
     }
 }

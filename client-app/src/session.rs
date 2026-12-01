@@ -117,10 +117,14 @@ pub struct BinauralMixParams {
 /// Live session state binding the protocol router, spatial audio engine,
 /// and crash containment together.
 pub struct ClientSession {
-    /// Binaural/spatial audio engine; default `Realistic` preset at
-    /// [`DEFAULT_SAMPLE_RATE`]. Each sounding source gets its own engine
-    /// upstream, but the session-level engine supplies the preset, sample
-    /// rate, and shared scene analysis used by
+    /// Binaural/spatial audio engine; default **vanilla** (`Off`, a
+    /// bit-exact passthrough) at [`DEFAULT_SAMPLE_RATE`]. Vanilla 1.21.1 has
+    /// no HRTF engine at all — its only directional knob is
+    /// `Options.directionalAudio` panning — so a non-vanilla
+    /// `SpatialAudioPreset` must stay strictly opt-in (AGENTS.md: the
+    /// default render/audio path is vanilla). Each sounding source gets its
+    /// own engine upstream, but the session-level engine supplies the
+    /// preset, sample rate, and shared scene analysis used by
     /// [`Self::evaluate_sound_event`].
     pub spatial_audio: SpatialAudioEngine,
     /// Crash-loop guard shared by all guarded subsystem boundaries.
@@ -142,16 +146,13 @@ pub struct ClientSession {
 }
 
 impl ClientSession {
-    /// A session with default opt-in configuration: `Realistic` spatial
-    /// audio at 48 kHz, a fresh default-threshold circuit breaker, and no
-    /// received season state. `report_env`/`crash_dir` feed the
+    /// A session with vanilla default configuration: `Off` spatial audio
+    /// (passthrough) at 48 kHz, a fresh default-threshold circuit breaker,
+    /// and no received season state. `report_env`/`crash_dir` feed the
     /// [`CrashGuard`] containment boundaries.
     pub fn new(report_env: ReportEnv, crash_dir: PathBuf) -> Self {
         Self {
-            spatial_audio: SpatialAudioEngine::new(
-                DEFAULT_SAMPLE_RATE,
-                SpatialAudioPreset::Realistic,
-            ),
+            spatial_audio: SpatialAudioEngine::new(DEFAULT_SAMPLE_RATE, SpatialAudioPreset::Off),
             crash_breaker: CrashCircuitBreaker::new(),
             latest_season: None,
             kinetic_sync: KineticSyncStore::default(),
@@ -1595,6 +1596,18 @@ mod tests {
 
     fn session(tag: &str) -> ClientSession {
         ClientSession::new(test_env(), scratch_dir(tag))
+    }
+
+    /// PSA-P3 / AGENTS.md "default path is vanilla": a fresh session must
+    /// not run the non-vanilla HRTF engine. Vanilla 1.21.1 has no spatial
+    /// audio engine at all — its only directional knob is
+    /// `Options.directionalAudio` panning — so `Realistic` (or any other
+    /// `SpatialAudioPreset`) is strictly opt-in.
+    #[test]
+    fn fresh_session_defaults_to_vanilla_passthrough_audio() {
+        let s = session("spatial-default");
+        assert_eq!(s.spatial_audio.preset(), SpatialAudioPreset::Off);
+        assert_ne!(s.spatial_audio.preset(), SpatialAudioPreset::Realistic);
     }
 
     fn ssn1_frame(sub_season_idx: u8, flags: u8) -> Vec<u8> {

@@ -576,6 +576,76 @@ impl CloudSetting {
     }
 }
 
+/// `Options.attackIndicator` (`ffx`) as the UI cycles it.
+///
+/// Vanilla `Gui.renderCrosshair` reads it twice: `OFF` skips the
+/// crosshair-adjacent attack plate, `CROSSHAIR` draws
+/// `hud/crosshair_attack_indicator_*` under the crosshair, `HOTBAR` moves
+/// the same gauge into the hotbar's right end (`Gui.renderItemHotbar`).
+/// The numeric ids are the wire/codec ids (`options.txt` `attackIndicator`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AttackIndicator {
+    /// `ffx.a` — no indicator.
+    Off,
+    /// `ffx.b` — the shipped default.
+    #[default]
+    Crosshair,
+    /// `ffx.c` — the hotbar gauge.
+    Hotbar,
+}
+
+impl AttackIndicator {
+    /// Every constant in `ffx` declaration order.
+    pub const ALL: [Self; 3] = [Self::Off, Self::Crosshair, Self::Hotbar];
+
+    /// Decode the stored `options.txt`/`VanillaOptions` id.
+    pub const fn from_id(id: u8) -> Self {
+        match id {
+            0 => Self::Off,
+            2 => Self::Hotbar,
+            _ => Self::Crosshair,
+        }
+    }
+
+    /// The stored id (`ffx` ordinal).
+    pub const fn id(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::Crosshair => 1,
+            Self::Hotbar => 2,
+        }
+    }
+
+    /// `CycleButton` step, wrapping like vanilla.
+    pub fn step(self, dir: i32) -> Self {
+        let index = Self::ALL
+            .iter()
+            .position(|v| *v == self)
+            .unwrap_or(Self::ALL.len() - 1) as i32;
+        let next = (index + dir).rem_euclid(Self::ALL.len() as i32);
+        Self::ALL[next as usize]
+    }
+
+    /// `options.attackIndicator.*` value text.
+    pub fn label(self, lang: UiLang) -> &'static str {
+        match self {
+            Self::Off => tr(lang, "OFF", "オフ"),
+            Self::Crosshair => tr(lang, "Crosshair", "クロスヘア"),
+            Self::Hotbar => tr(lang, "Hotbar", "ホットバー"),
+        }
+    }
+
+    /// `true` while the crosshair-adjacent plate may paint.
+    pub const fn draws_crosshair_plate(self) -> bool {
+        matches!(self, Self::Crosshair)
+    }
+
+    /// `true` while the hotbar gauge may paint.
+    pub const fn draws_hotbar_gauge(self) -> bool {
+        matches!(self, Self::Hotbar)
+    }
+}
+
 /// Video settings page state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VideoSettings {
@@ -779,14 +849,115 @@ impl VideoSettings {
     }
 }
 
+/// Vanilla `SoundSource` (`avq`) — the ten per-category volume buses the
+/// `SoundOptionsScreen` sliders and `SetVolumes` gain table are indexed by.
+///
+/// Named `SoundBus` rather than `SoundSource` because
+/// `megu_client::spatial_audio::SoundSource` is the 3D *emitter* record;
+/// the discriminants here are the wire ids `avq.ordinal()` produces, which
+/// is exactly the index `megu_client::audio_out` already uses for its
+/// `categories: [f32; 10]` gain table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SoundBus {
+    /// `avq.a` — the master bus (also `AudioSettings::master`).
+    Master,
+    /// `avq.b` — `soundCategory.music`.
+    Music,
+    /// `avq.c` — `soundCategory.record` (jukebox/note blocks).
+    Record,
+    /// `avq.d` — `soundCategory.weather`.
+    Weather,
+    /// `avq.e` — `soundCategory.block`.
+    Blocks,
+    /// `avq.f` — `soundCategory.hostile`.
+    Hostile,
+    /// `avq.g` — `soundCategory.neutral`.
+    Neutral,
+    /// `avq.h` — `soundCategory.player`.
+    Players,
+    /// `avq.i` — `soundCategory.ambient`.
+    Ambient,
+    /// `avq.j` — `soundCategory.voice`.
+    Voice,
+}
+
+impl SoundBus {
+    /// All ten buses in `avq` declaration order.
+    pub const ALL: [Self; 10] = [
+        Self::Master,
+        Self::Music,
+        Self::Record,
+        Self::Weather,
+        Self::Blocks,
+        Self::Hostile,
+        Self::Neutral,
+        Self::Players,
+        Self::Ambient,
+        Self::Voice,
+    ];
+
+    /// The `avq` ordinal — the index into the mixer's `categories` table.
+    pub const fn id(self) -> usize {
+        match self {
+            Self::Master => 0,
+            Self::Music => 1,
+            Self::Record => 2,
+            Self::Weather => 3,
+            Self::Blocks => 4,
+            Self::Hostile => 5,
+            Self::Neutral => 6,
+            Self::Players => 7,
+            Self::Ambient => 8,
+            Self::Voice => 9,
+        }
+    }
+
+    /// `soundCategory.*` caption (`options.generic_value` of the slider).
+    pub fn label(self, lang: UiLang) -> &'static str {
+        match self {
+            Self::Master => tr(lang, "Master Volume", "マスター音量"),
+            Self::Music => tr(lang, "Music", "音楽"),
+            Self::Record => tr(lang, "Jukebox/Note Blocks", "ジュークボックス/音符"),
+            Self::Weather => tr(lang, "Weather", "天候"),
+            Self::Blocks => tr(lang, "Blocks", "ブロック"),
+            Self::Hostile => tr(lang, "Hostile Creatures", "敵対クリーチャー"),
+            Self::Neutral => tr(lang, "Friendly Creatures", "友好クリーチャー"),
+            Self::Players => tr(lang, "Players", "プレイヤー"),
+            Self::Ambient => tr(lang, "Ambient/Environment", "環境音"),
+            Self::Voice => tr(lang, "Voice/Speech", "ボイス/スピーチ"),
+        }
+    }
+}
+
 /// Audio settings page state (volumes in percent `0..=100`).
+///
+/// One field per vanilla `SoundSource` (`avq`) bus, so a `soundCategory.*`
+/// slider always has a persisted owner. `master` is `SoundBus::Master`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AudioSettings {
     pub master: u8,
     pub music: u8,
+    /// `soundCategory.record` — the jukebox/note-block bus (`avq.c`).
+    pub record: u8,
+    /// `soundCategory.weather` (`avq.d`).
+    pub weather: u8,
     pub blocks: u8,
     pub hostile: u8,
+    /// `soundCategory.neutral` (`avq.g`). Kept under its historical Megu
+    /// name — the TOML key `volume_friendly` and every `client-gpu` read
+    /// site use it.
     pub friendly: u8,
+    /// `soundCategory.player` (`avq.h`).
+    pub players: u8,
+    /// `soundCategory.ambient` (`avq.i`).
+    pub ambient: u8,
+    /// `soundCategory.voice` (`avq.j`).
+    pub voice: u8,
+    /// `Options.directionalAudio` — vanilla's HRTF/panning toggle. Megu
+    /// owns the *same* knob under this name so the Sound screen has one
+    /// directional-audio row; the opt-in `SpatialAudioPreset` engine is a
+    /// separate, stronger Megu extra.
+    pub directional_audio: bool,
     /// Hard ceiling for the mixed buffer, percent `0..=100`.
     pub max_volume_cap: u8,
     /// Max instances of the same `(sound, cell)` per tick, `1..=32`.
@@ -798,9 +969,15 @@ impl Default for AudioSettings {
         Self {
             master: 50,
             music: 45,
+            record: 100,
+            weather: 100,
             blocks: 100,
             hostile: 100,
             friendly: 100,
+            players: 100,
+            ambient: 100,
+            voice: 100,
+            directional_audio: false,
             max_volume_cap: 85,
             max_concurrent_same_sound: 4,
         }
@@ -808,6 +985,58 @@ impl Default for AudioSettings {
 }
 
 impl AudioSettings {
+    /// Read one bus in percent.
+    pub const fn bus_percent(&self, bus: SoundBus) -> u8 {
+        match bus {
+            SoundBus::Master => self.master,
+            SoundBus::Music => self.music,
+            SoundBus::Record => self.record,
+            SoundBus::Weather => self.weather,
+            SoundBus::Blocks => self.blocks,
+            SoundBus::Hostile => self.hostile,
+            SoundBus::Neutral => self.friendly,
+            SoundBus::Players => self.players,
+            SoundBus::Ambient => self.ambient,
+            SoundBus::Voice => self.voice,
+        }
+    }
+
+    /// Write one bus in percent (clamped to `0..=100`).
+    pub fn set_bus_percent(&mut self, bus: SoundBus, percent: u8) {
+        let value = percent.min(100);
+        match bus {
+            SoundBus::Master => self.master = value,
+            SoundBus::Music => self.music = value,
+            SoundBus::Record => self.record = value,
+            SoundBus::Weather => self.weather = value,
+            SoundBus::Blocks => self.blocks = value,
+            SoundBus::Hostile => self.hostile = value,
+            SoundBus::Neutral => self.friendly = value,
+            SoundBus::Players => self.players = value,
+            SoundBus::Ambient => self.ambient = value,
+            SoundBus::Voice => self.voice = value,
+        }
+    }
+
+    /// The canonical `(master, categories[10])` gain pair the mixer applies
+    /// — `categories` indexed by [`SoundBus::id`], each bus scaled only by
+    /// its own slider (vanilla `SoundSource` gains multiply independently;
+    /// `master` is folded in separately by the limiter path).
+    ///
+    /// This is the single owner of the percent→gain mapping; hosts apply
+    /// it through `AudioRuntime::set_volume_profile`.
+    pub fn category_gains(&self) -> (f32, [f32; 10]) {
+        let to_gain = |percent: u8| f32::from(percent.min(100)) / 100.0;
+        let mut categories = [1.0f32; 10];
+        for bus in SoundBus::ALL {
+            if bus == SoundBus::Master {
+                continue;
+            }
+            categories[bus.id()] = to_gain(self.bus_percent(bus));
+        }
+        (to_gain(self.master), categories)
+    }
+
     /// Intuitive readout for the loud-sound limiter: `OFF` at `100`,
     /// `Muted` at `0`, otherwise a Gentle/Medium/Strong band label with
     /// the equivalent attenuation in dB (`20·log10(cap)`), so the slider
@@ -912,6 +1141,12 @@ pub struct QolSettings {
     /// screens — `false` by default (opt-in; `Ctrl+O` toggles it
     /// in-game too).
     pub recipe_overlay_enabled: bool,
+    /// Player names the client hides, feeding vanilla
+    /// `options.hideMatchedNames` (`ChatListener.handleSystemMessage`).
+    /// Empty until the Social Interactions screen exists (audited P2 gap);
+    /// `hide_matched_names` is a no-op while it stays empty, exactly like
+    /// vanilla with no hidden players.
+    pub blocked_chat_senders: std::collections::BTreeSet<String>,
 }
 
 impl Default for QolSettings {
@@ -941,6 +1176,7 @@ impl Default for QolSettings {
             chat_scroll_lock: true,
             toast_notifications: true,
             recipe_overlay_enabled: false,
+            blocked_chat_senders: std::collections::BTreeSet::new(),
         }
     }
 }
@@ -1678,16 +1914,69 @@ pub enum SettingKey {
     VideoRamBudget,
     /// Vanilla `Options.menuBackgroundBlurriness` (`0..=10`).
     VideoMenuBlur,
+    /// Vanilla `Options.attackIndicator` (`ffx`).
+    VideoAttackIndicator,
+    /// Vanilla `Options.particles` (`fgt`).
+    VideoParticles,
+    /// Vanilla `Options.prioritizeChunkUpdates` (`fgv`).
+    VideoPrioritizeChunkUpdates,
+    /// Vanilla `Options.simulationDistance` (`5..=32`).
+    VideoSimulationDistance,
+    /// Vanilla `Options.entityDistanceScaling` (`0.5..=5.0`).
+    VideoEntityDistanceScaling,
+    /// Vanilla `Options.mipmapLevels` (`0..=4`).
+    VideoMipmapLevels,
+    /// Vanilla `Options.biomeBlendRadius` (`0..=7`).
+    VideoBiomeBlendRadius,
+    /// Vanilla `Options.bobView`.
+    VideoViewBobbing,
+    /// Vanilla `Options.autosaveIndicator`.
+    VideoAutosaveIndicator,
+    /// Vanilla `Options.screenEffectScale` — the accessibility slider that
+    /// aliases [`UiSettings::vanilla`]'s own field.
+    VideoScreenEffectScale,
+    /// Vanilla `Options.fovEffectScale`.
+    VideoFovEffectScale,
+    /// Vanilla `Options.glintSpeed`.
+    VideoGlintSpeed,
+    /// Vanilla `Options.glintStrength`.
+    VideoGlintStrength,
     DisplayFullscreen,
     DisplayInvertY,
     DisplayGamma,
     DisplayGuiScale,
     KeyBindings,
+    /// Vanilla `Options.operatorItemsTab`.
+    ControlOperatorItemsTab,
+    /// Vanilla `Options.rawMouseInput`.
+    ControlRawMouseInput,
+    /// Vanilla `Options.mouseWheelSensitivity`.
+    ControlMouseWheelSensitivity,
+    /// Vanilla `Options.discrete_mouse_scroll`.
+    ControlDiscreteMouseScroll,
+    /// Vanilla `Options.toggleCrouch`.
+    ControlToggleCrouch,
+    /// Vanilla `Options.toggleSprint`.
+    ControlToggleSprint,
+    /// Vanilla `Options.autoJump`.
+    ControlAutoJump,
     AudioMaster,
     AudioMusic,
+    /// `soundCategory.record` (`avq.c`).
+    AudioRecord,
+    /// `soundCategory.weather` (`avq.d`).
+    AudioWeather,
     AudioBlocks,
     AudioHostile,
     AudioFriendly,
+    /// `soundCategory.player` (`avq.h`).
+    AudioPlayers,
+    /// `soundCategory.ambient` (`avq.i`).
+    AudioAmbient,
+    /// `soundCategory.voice` (`avq.j`).
+    AudioVoice,
+    /// `Options.directionalAudio`.
+    AudioDirectional,
     AudioMaxVolumeCap,
     AudioMaxConcurrentSameSound,
     AudioSpatial3d,
@@ -1793,16 +2082,70 @@ impl SettingsTransaction {
                 current.video.menu_background_blurriness
                     == opened.video.menu_background_blurriness
             }
+            K::VideoAttackIndicator => {
+                current.vanilla.attack_indicator == opened.vanilla.attack_indicator
+            }
+            K::VideoParticles => current.vanilla.particles == opened.vanilla.particles,
+            K::VideoPrioritizeChunkUpdates => {
+                current.vanilla.prioritize_chunk_updates == opened.vanilla.prioritize_chunk_updates
+            }
+            K::VideoSimulationDistance => {
+                current.vanilla.simulation_distance == opened.vanilla.simulation_distance
+            }
+            K::VideoEntityDistanceScaling => {
+                current.vanilla.entity_distance_scaling == opened.vanilla.entity_distance_scaling
+            }
+            K::VideoMipmapLevels => current.vanilla.mipmap_levels == opened.vanilla.mipmap_levels,
+            K::VideoBiomeBlendRadius => {
+                current.vanilla.biome_blend_radius == opened.vanilla.biome_blend_radius
+            }
+            K::VideoViewBobbing => current.vanilla.view_bobbing == opened.vanilla.view_bobbing,
+            K::VideoAutosaveIndicator => {
+                current.vanilla.show_autosave_indicator == opened.vanilla.show_autosave_indicator
+            }
+            K::VideoScreenEffectScale => {
+                current.vanilla.screen_effect_scale == opened.vanilla.screen_effect_scale
+            }
+            K::VideoFovEffectScale => {
+                current.vanilla.fov_effect_scale == opened.vanilla.fov_effect_scale
+            }
+            K::VideoGlintSpeed => current.vanilla.glint_speed == opened.vanilla.glint_speed,
+            K::VideoGlintStrength => current.vanilla.glint_strength == opened.vanilla.glint_strength,
             K::DisplayFullscreen => current.fullscreen == opened.fullscreen,
             K::DisplayInvertY => current.mouse_invert_y == opened.mouse_invert_y,
             K::DisplayGamma => current.gamma_pct == opened.gamma_pct,
             K::DisplayGuiScale => current.gui_scale == opened.gui_scale,
             K::KeyBindings => current.keys == opened.keys,
+            K::ControlOperatorItemsTab => {
+                current.vanilla.operator_items_tab == opened.vanilla.operator_items_tab
+            }
+            K::ControlRawMouseInput => {
+                current.vanilla.raw_mouse_input == opened.vanilla.raw_mouse_input
+            }
+            K::ControlMouseWheelSensitivity => {
+                current.vanilla.mouse_wheel_sensitivity == opened.vanilla.mouse_wheel_sensitivity
+            }
+            K::ControlDiscreteMouseScroll => {
+                current.vanilla.discrete_mouse_scroll == opened.vanilla.discrete_mouse_scroll
+            }
+            K::ControlToggleCrouch => {
+                current.vanilla.toggle_crouch == opened.vanilla.toggle_crouch
+            }
+            K::ControlToggleSprint => {
+                current.vanilla.toggle_sprint == opened.vanilla.toggle_sprint
+            }
+            K::ControlAutoJump => current.vanilla.auto_jump == opened.vanilla.auto_jump,
             K::AudioMaster => current.audio.master == opened.audio.master,
             K::AudioMusic => current.audio.music == opened.audio.music,
+            K::AudioRecord => current.audio.record == opened.audio.record,
+            K::AudioWeather => current.audio.weather == opened.audio.weather,
             K::AudioBlocks => current.audio.blocks == opened.audio.blocks,
             K::AudioHostile => current.audio.hostile == opened.audio.hostile,
             K::AudioFriendly => current.audio.friendly == opened.audio.friendly,
+            K::AudioPlayers => current.audio.players == opened.audio.players,
+            K::AudioAmbient => current.audio.ambient == opened.audio.ambient,
+            K::AudioVoice => current.audio.voice == opened.audio.voice,
+            K::AudioDirectional => current.audio.directional_audio == opened.audio.directional_audio,
             K::AudioMaxVolumeCap => current.audio.max_volume_cap == opened.audio.max_volume_cap,
             K::AudioMaxConcurrentSameSound => {
                 current.audio.max_concurrent_same_sound == opened.audio.max_concurrent_same_sound
@@ -1942,16 +2285,70 @@ impl SettingsTransaction {
                 current.video.menu_background_blurriness =
                     opened.video.menu_background_blurriness
             }
+            K::VideoAttackIndicator => {
+                current.vanilla.attack_indicator = opened.vanilla.attack_indicator
+            }
+            K::VideoParticles => current.vanilla.particles = opened.vanilla.particles,
+            K::VideoPrioritizeChunkUpdates => {
+                current.vanilla.prioritize_chunk_updates = opened.vanilla.prioritize_chunk_updates
+            }
+            K::VideoSimulationDistance => {
+                current.vanilla.simulation_distance = opened.vanilla.simulation_distance
+            }
+            K::VideoEntityDistanceScaling => {
+                current.vanilla.entity_distance_scaling = opened.vanilla.entity_distance_scaling
+            }
+            K::VideoMipmapLevels => current.vanilla.mipmap_levels = opened.vanilla.mipmap_levels,
+            K::VideoBiomeBlendRadius => {
+                current.vanilla.biome_blend_radius = opened.vanilla.biome_blend_radius
+            }
+            K::VideoViewBobbing => current.vanilla.view_bobbing = opened.vanilla.view_bobbing,
+            K::VideoAutosaveIndicator => {
+                current.vanilla.show_autosave_indicator = opened.vanilla.show_autosave_indicator
+            }
+            K::VideoScreenEffectScale => {
+                current.vanilla.screen_effect_scale = opened.vanilla.screen_effect_scale
+            }
+            K::VideoFovEffectScale => {
+                current.vanilla.fov_effect_scale = opened.vanilla.fov_effect_scale
+            }
+            K::VideoGlintSpeed => current.vanilla.glint_speed = opened.vanilla.glint_speed,
+            K::VideoGlintStrength => current.vanilla.glint_strength = opened.vanilla.glint_strength,
             K::DisplayFullscreen => current.fullscreen = opened.fullscreen,
             K::DisplayInvertY => current.mouse_invert_y = opened.mouse_invert_y,
             K::DisplayGamma => current.gamma_pct = opened.gamma_pct,
             K::DisplayGuiScale => current.gui_scale = opened.gui_scale,
             K::KeyBindings => current.keys = opened.keys.clone(),
+            K::ControlOperatorItemsTab => {
+                current.vanilla.operator_items_tab = opened.vanilla.operator_items_tab
+            }
+            K::ControlRawMouseInput => {
+                current.vanilla.raw_mouse_input = opened.vanilla.raw_mouse_input
+            }
+            K::ControlMouseWheelSensitivity => {
+                current.vanilla.mouse_wheel_sensitivity = opened.vanilla.mouse_wheel_sensitivity
+            }
+            K::ControlDiscreteMouseScroll => {
+                current.vanilla.discrete_mouse_scroll = opened.vanilla.discrete_mouse_scroll
+            }
+            K::ControlToggleCrouch => {
+                current.vanilla.toggle_crouch = opened.vanilla.toggle_crouch
+            }
+            K::ControlToggleSprint => {
+                current.vanilla.toggle_sprint = opened.vanilla.toggle_sprint
+            }
+            K::ControlAutoJump => current.vanilla.auto_jump = opened.vanilla.auto_jump,
             K::AudioMaster => current.audio.master = opened.audio.master,
             K::AudioMusic => current.audio.music = opened.audio.music,
+            K::AudioRecord => current.audio.record = opened.audio.record,
+            K::AudioWeather => current.audio.weather = opened.audio.weather,
             K::AudioBlocks => current.audio.blocks = opened.audio.blocks,
             K::AudioHostile => current.audio.hostile = opened.audio.hostile,
             K::AudioFriendly => current.audio.friendly = opened.audio.friendly,
+            K::AudioPlayers => current.audio.players = opened.audio.players,
+            K::AudioAmbient => current.audio.ambient = opened.audio.ambient,
+            K::AudioVoice => current.audio.voice = opened.audio.voice,
+            K::AudioDirectional => current.audio.directional_audio = opened.audio.directional_audio,
             K::AudioMaxVolumeCap => current.audio.max_volume_cap = opened.audio.max_volume_cap,
             K::AudioMaxConcurrentSameSound => {
                 current.audio.max_concurrent_same_sound = opened.audio.max_concurrent_same_sound
@@ -3244,6 +3641,32 @@ pub enum WidgetId {
     /// (`0..=10`) through `OptSlot::Live(WidgetId::VideoMenuBlur,
     /// SettingKey::VideoMenuBlur)`.
     VideoMenuBlur,
+    /// Vanilla `Options.attackIndicator` cycle on the Video tab.
+    VideoAttackIndicator,
+    /// Vanilla `Options.particles` cycle.
+    VideoParticles,
+    /// Vanilla `Options.prioritizeChunkUpdates` cycle.
+    VideoPrioritizeChunkUpdates,
+    /// Vanilla `Options.simulationDistance` slider.
+    VideoSimulationDistance,
+    /// Vanilla `Options.entityDistanceScaling` slider.
+    VideoEntityDistanceScaling,
+    /// Vanilla `Options.mipmapLevels` slider.
+    VideoMipmapLevels,
+    /// Vanilla `Options.biomeBlendRadius` slider.
+    VideoBiomeBlendRadius,
+    /// Vanilla `Options.bobView` cycle.
+    VideoViewBobbing,
+    /// Vanilla `Options.autosaveIndicator` cycle.
+    VideoAutosaveIndicator,
+    /// Vanilla `Options.screenEffectScale` slider.
+    VideoScreenEffectScale,
+    /// Vanilla `Options.fovEffectScale` slider.
+    VideoFovEffectScale,
+    /// Vanilla `Options.glintSpeed` slider.
+    VideoGlintSpeed,
+    /// Vanilla `Options.glintStrength` slider.
+    VideoGlintStrength,
     /// Vanilla `OptionsScreen`'s `FOV` slider, painted by the
     /// [`SettingsLayoutMode::VanillaOptionsGrid`] chrome. Click maps x
     /// onto the `30..=110` degree track [`UiSettings::fov_deg`] already
@@ -3296,12 +3719,32 @@ pub enum WidgetId {
     // Audio tab
     AudioMaster,
     AudioMusic,
+    /// `soundCategory.record` (`avq.c`).
+    AudioRecord,
+    /// `soundCategory.weather` (`avq.d`).
+    AudioWeather,
     AudioBlocks,
     AudioHostile,
     AudioFriendly,
+    /// `soundCategory.player` (`avq.h`).
+    AudioPlayers,
+    /// `soundCategory.ambient` (`avq.i`).
+    AudioAmbient,
+    /// `soundCategory.voice` (`avq.j`).
+    AudioVoice,
+    /// `Options.directionalAudio` cycle on the Sound screen.
+    AudioDirectional,
     AudioMaxVolumeCap,
     AudioMaxConcurrent,
     AudioSpatial3d,
+    /// Vanilla `Options.operatorItemsTab` cycle on the Controls tab.
+    ControlOperatorItemsTab,
+    /// Vanilla `Options.rawMouseInput` cycle on the Controls tab.
+    ControlRawMouseInput,
+    /// Vanilla `Options.mouseWheelSensitivity` slider on the Controls tab.
+    ControlMouseWheel,
+    /// Vanilla `Options.discrete_mouse_scroll` cycle on the Controls tab.
+    ControlDiscreteScroll,
     // QoL tab
     QolSmoothZoom,
     QolToolWarn,
@@ -3435,6 +3878,19 @@ impl WidgetId {
                 | Self::VideoEntityShadows
                 | Self::VideoRamBudget
                 | Self::VideoMenuBlur
+                | Self::VideoAttackIndicator
+                | Self::VideoParticles
+                | Self::VideoPrioritizeChunkUpdates
+                | Self::VideoSimulationDistance
+                | Self::VideoEntityDistanceScaling
+                | Self::VideoMipmapLevels
+                | Self::VideoBiomeBlendRadius
+                | Self::VideoViewBobbing
+                | Self::VideoAutosaveIndicator
+                | Self::VideoScreenEffectScale
+                | Self::VideoFovEffectScale
+                | Self::VideoGlintSpeed
+                | Self::VideoGlintStrength
                 | Self::OptionsFov
                 | Self::QolBuiltin(_)
                 | Self::CompactDebugHudSegment(_)
@@ -3450,12 +3906,22 @@ impl WidgetId {
                 | Self::VisualStellarNightSky
                 | Self::AudioMaster
                 | Self::AudioMusic
+                | Self::AudioRecord
+                | Self::AudioWeather
                 | Self::AudioBlocks
                 | Self::AudioHostile
                 | Self::AudioFriendly
+                | Self::AudioPlayers
+                | Self::AudioAmbient
+                | Self::AudioVoice
+                | Self::AudioDirectional
                 | Self::AudioMaxVolumeCap
                 | Self::AudioMaxConcurrent
                 | Self::AudioSpatial3d
+                | Self::ControlOperatorItemsTab
+                | Self::ControlRawMouseInput
+                | Self::ControlMouseWheel
+                | Self::ControlDiscreteScroll
                 | Self::ControlSensitivity
                 | Self::QolSmoothZoom
                 | Self::QolToolWarn
@@ -4999,8 +5465,8 @@ impl UiState {
             }
             // Below 400 logical px the tab tightens to an 18px/16px rhythm
             // so every toggle plus the Compact Debug HUD chip grid clears
-            // the footer; the 25 Accessibility rows follow on that same
-            // rhythm, two per row.
+            // the footer. The Accessibility rows are no longer duplicated
+            // here — that screen is the live `VanillaOpt` sub-screen.
             SettingsTab::Qol => {
                 let compact = logical_h < 400;
                 let (step, row_h) = if compact {
@@ -5014,8 +5480,7 @@ impl UiState {
                 } else {
                     10
                 };
-                let last = last_qol + 1 + 12;
-                top + last * step + row_h
+                top + last_qol * step + row_h
             }
             // Eight opt-in rows, then the scope note under the last one.
             SettingsTab::FairPlay => opt_row_bottom(4, line_row),
@@ -5081,8 +5546,9 @@ impl UiState {
             VanillaPage::Online => opt_sub_row_bottom(0, OPT_ROW_H),
             // `frb`'s 17 options fill rows 0..=8.
             VanillaPage::ChatSettings => opt_sub_row_bottom(8, OPT_ROW_H),
-            // `fra`'s 25 options fill rows 0..=12.
-            VanillaPage::AccessibilitySettings => opt_sub_row_bottom(12, OPT_ROW_H),
+            // `fra`'s 25 options fill rows 0..=12; `forceUnicodeFont` and
+            // `japaneseGlyphVariants` join them as a 13th row.
+            VanillaPage::AccessibilitySettings => opt_sub_row_bottom(13, OPT_ROW_H),
             // `fsz` is a plain `Screen` (no `OptionsList`); its content is
             // short enough that the scroll limit stays zero.
             VanillaPage::Telemetry => OPT_SUB_FIRST_ROW_Y,
@@ -6745,6 +7211,82 @@ impl UiState {
                     true
                 }
             }
+            WidgetId::VideoAttackIndicator => {
+                let v = &mut self.settings.vanilla;
+                let next = AttackIndicator::from_id(v.attack_indicator).step(dir);
+                if next.id() == v.attack_indicator {
+                    false
+                } else {
+                    v.attack_indicator = next.id();
+                    true
+                }
+            }
+            WidgetId::VideoParticles => {
+                vanilla_enum_step(&mut self.settings.vanilla.particles, dir, 2)
+            }
+            WidgetId::VideoPrioritizeChunkUpdates => {
+                vanilla_enum_step(&mut self.settings.vanilla.prioritize_chunk_updates, dir, 2)
+            }
+            WidgetId::VideoSimulationDistance => {
+                let range = crate::vanilla_options::SIMULATION_DISTANCE_RANGE;
+                vanilla_int_step(
+                    &mut self.settings.vanilla.simulation_distance,
+                    dir,
+                    range.0,
+                    range.1,
+                )
+            }
+            WidgetId::VideoEntityDistanceScaling => {
+                let range = crate::vanilla_options::ENTITY_DISTANCE_SCALING_RANGE;
+                vanilla_f64_step(
+                    &mut self.settings.vanilla.entity_distance_scaling,
+                    dir,
+                    range.0,
+                    range.1,
+                    0.25,
+                )
+            }
+            WidgetId::VideoMipmapLevels => {
+                let range = crate::vanilla_options::MIPMAP_LEVELS_RANGE;
+                vanilla_int_step(&mut self.settings.vanilla.mipmap_levels, dir, range.0, range.1)
+            }
+            WidgetId::VideoBiomeBlendRadius => {
+                let range = crate::vanilla_options::BIOME_BLEND_RADIUS_RANGE;
+                vanilla_int_step(
+                    &mut self.settings.vanilla.biome_blend_radius,
+                    dir,
+                    range.0,
+                    range.1,
+                )
+            }
+            WidgetId::VideoViewBobbing => flip(&mut self.settings.vanilla.view_bobbing),
+            WidgetId::VideoAutosaveIndicator => {
+                flip(&mut self.settings.vanilla.show_autosave_indicator)
+            }
+            WidgetId::VideoScreenEffectScale => vanilla_f64_step(
+                &mut self.settings.vanilla.screen_effect_scale,
+                dir,
+                0.0,
+                1.0,
+                0.01,
+            ),
+            WidgetId::VideoFovEffectScale => vanilla_f64_step(
+                &mut self.settings.vanilla.fov_effect_scale,
+                dir,
+                0.0,
+                1.0,
+                0.01,
+            ),
+            WidgetId::VideoGlintSpeed => {
+                vanilla_f64_step(&mut self.settings.vanilla.glint_speed, dir, 0.0, 1.0, 0.01)
+            }
+            WidgetId::VideoGlintStrength => vanilla_f64_step(
+                &mut self.settings.vanilla.glint_strength,
+                dir,
+                0.0,
+                1.0,
+                0.01,
+            ),
             _ => false,
         }
     }
@@ -6753,9 +7295,15 @@ impl UiState {
         match id {
             WidgetId::AudioMaster => pct_step(&mut self.settings.audio.master, dir),
             WidgetId::AudioMusic => pct_step(&mut self.settings.audio.music, dir),
+            WidgetId::AudioRecord => pct_step(&mut self.settings.audio.record, dir),
+            WidgetId::AudioWeather => pct_step(&mut self.settings.audio.weather, dir),
             WidgetId::AudioBlocks => pct_step(&mut self.settings.audio.blocks, dir),
             WidgetId::AudioHostile => pct_step(&mut self.settings.audio.hostile, dir),
             WidgetId::AudioFriendly => pct_step(&mut self.settings.audio.friendly, dir),
+            WidgetId::AudioPlayers => pct_step(&mut self.settings.audio.players, dir),
+            WidgetId::AudioAmbient => pct_step(&mut self.settings.audio.ambient, dir),
+            WidgetId::AudioVoice => pct_step(&mut self.settings.audio.voice, dir),
+            WidgetId::AudioDirectional => flip(&mut self.settings.audio.directional_audio),
             WidgetId::AudioMaxVolumeCap => pct_step(&mut self.settings.audio.max_volume_cap, dir),
             WidgetId::AudioMaxConcurrent => {
                 let a = &mut self.settings.audio;
@@ -6890,6 +7438,23 @@ impl UiState {
                     .set_mouse_sensitivity_pct(pct.clamp(10, 200) as u16);
                 self.settings.mouse_sensitivity_pct != before
             }
+            WidgetId::ControlOperatorItemsTab => {
+                flip(&mut self.settings.vanilla.operator_items_tab)
+            }
+            WidgetId::ControlRawMouseInput => flip(&mut self.settings.vanilla.raw_mouse_input),
+            WidgetId::ControlDiscreteScroll => {
+                flip(&mut self.settings.vanilla.discrete_mouse_scroll)
+            }
+            WidgetId::ControlMouseWheel => {
+                let range = crate::vanilla_options::MOUSE_WHEEL_SENSITIVITY_RANGE;
+                vanilla_f64_step(
+                    &mut self.settings.vanilla.mouse_wheel_sensitivity,
+                    dir,
+                    range.0,
+                    range.1,
+                    0.01,
+                )
+            }
             _ => false,
         }
     }
@@ -7005,6 +7570,9 @@ pub struct ChatLogEntry {
     pub text: String,
     /// `MessageSignature` trust level.
     pub badge: ChatTrustBadge,
+    /// Display clock stamp taken at push time — the `options.chatDelay`
+    /// drain measures each entry's age against it.
+    pub display_tick: u64,
 }
 
 /// Deterministic chat-input session: editable buffer + caret, Up/Down
@@ -7016,6 +7584,8 @@ pub struct ChatLogEntry {
 #[derive(Clone, Debug, Default)]
 pub struct ChatSession {
     text: String,
+    /// Monotonic 20 Hz display clock for the `options.chatDelay` drain.
+    display_clock: u64,
     /// Caret position in *chars* (matches `ChatInputOverlay::cursor_chars`).
     cursor_chars: usize,
     /// Recall ring, oldest first.
@@ -7097,11 +7667,34 @@ impl ChatSession {
         &self.chat_log
     }
 
+    /// Advance the chat display clock by `ticks` 20 Hz ticks. Hosts call
+    /// this from their game-tick accumulator; a host that never calls it
+    /// leaves the clock at `0`, which makes `options.chatDelay` a no-op
+    /// instead of a frozen log (see
+    /// [`crate::sign_and_chat::released_chat_entries`]).
+    pub fn advance_display_clock(&mut self, ticks: u32) {
+        self.display_clock = self.display_clock.saturating_add(u64::from(ticks));
+    }
+
+    /// How many log entries the `options.chatDelay` drain has released.
+    /// Equals [`Self::chat_log`]`.len()` whenever the delay is `0` or no
+    /// host drives the display clock.
+    pub fn released_chat_entries(&self, chat_delay_secs: f64) -> usize {
+        let stamps: Vec<u64> = self.chat_log.iter().map(|e| e.display_tick).collect();
+        crate::sign_and_chat::released_chat_entries(
+            chat_delay_secs,
+            self.display_clock,
+            &stamps,
+            stamps.len(),
+        )
+    }
+
     /// Append a rendered chat line with its trust badge.
     pub fn push_chat_line(&mut self, text: impl Into<String>, badge: ChatTrustBadge) {
         self.chat_log.push_back(ChatLogEntry {
             text: text.into(),
             badge,
+            display_tick: self.display_clock,
         });
         while self.chat_log.len() > CHAT_SESSION_LOG_CAP {
             self.chat_log.pop_front();
@@ -7638,6 +8231,41 @@ fn flip(slot: &mut bool) -> bool {
 /// `slot += 5 * dir` clamped to `0..=100` — volume/percent sliders.
 fn pct_step(slot: &mut u8, dir: i32) -> bool {
     *slot = clamp_i(*slot as i32 + 5 * dir, 0, 100);
+    true
+}
+
+/// Step an int-range vanilla option (`fgr.f` int slider) by `dir` inside
+/// `min..=max`, quantized to whole stops.
+fn vanilla_int_step(slot: &mut u8, dir: i32, min: u8, max: u8) -> bool {
+    let next = clamp_i(i32::from(*slot) + dir, i32::from(min), i32::from(max));
+    if next == *slot {
+        false
+    } else {
+        *slot = next;
+        true
+    }
+}
+
+/// Step a continuous vanilla option (`fgr.f`/`Codec.doubleRange` slider)
+/// by `dir` inside `min..=max` at `step` resolution. The value is rounded
+/// to three decimals so repeated steps land on the same stops vanilla's
+/// slider does instead of drifting.
+fn vanilla_f64_step(slot: &mut f64, dir: i32, min: f64, max: f64, step: f64) -> bool {
+    let next = ((*slot + f64::from(dir) * step) * 1000.0).round() / 1000.0;
+    let next = next.clamp(min, max);
+    if next == *slot {
+        false
+    } else {
+        *slot = next;
+        true
+    }
+}
+
+/// Cycle a `0..=max` int-enum vanilla option (the `fgr.e`
+/// `Codec.INT.xmap` shape) with `CycleButton` wrapping.
+fn vanilla_enum_step(slot: &mut u8, dir: i32, max: u8) -> bool {
+    let span = i32::from(max) + 1;
+    *slot = (i32::from(*slot) + dir).rem_euclid(span) as u8;
     true
 }
 
@@ -8813,5 +9441,141 @@ mod keybind_registry_tests {
         let rows = order.len() as i32;
         let categories = ui.keybind_categories().len() as i32;
         assert_eq!(lines, rows + categories);
+    }
+}
+
+#[cfg(test)]
+mod vanilla_option_settings_tests {
+    use super::*;
+
+    #[test]
+    fn attack_indicator_decodes_steps_and_selects_one_gauge() {
+        // `ffx` ids: OFF=0, CROSSHAIR=1 (vanilla `fgs.<init>` default),
+        // HOTBAR=2.
+        assert_eq!(AttackIndicator::from_id(0), AttackIndicator::Off);
+        assert_eq!(AttackIndicator::from_id(1), AttackIndicator::Crosshair);
+        assert_eq!(AttackIndicator::from_id(2), AttackIndicator::Hotbar);
+        // Out-of-range ids fail closed to the vanilla default.
+        assert_eq!(AttackIndicator::from_id(9), AttackIndicator::Crosshair);
+        assert_eq!(AttackIndicator::default(), AttackIndicator::Crosshair);
+
+        // Exactly one mode owns each gauge, and OFF owns neither.
+        assert!(!AttackIndicator::Off.draws_crosshair_plate());
+        assert!(!AttackIndicator::Off.draws_hotbar_gauge());
+        assert!(AttackIndicator::Crosshair.draws_crosshair_plate());
+        assert!(!AttackIndicator::Crosshair.draws_hotbar_gauge());
+        assert!(AttackIndicator::Hotbar.draws_hotbar_gauge());
+        assert!(!AttackIndicator::Hotbar.draws_crosshair_plate());
+
+        // `CycleButton` wrap: Crosshair -> Hotbar -> Off -> Crosshair.
+        let mut kind = AttackIndicator::Crosshair;
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            kind = kind.step(1);
+            seen.push(kind);
+        }
+        assert_eq!(
+            seen,
+            vec![
+                AttackIndicator::Hotbar,
+                AttackIndicator::Off,
+                AttackIndicator::Crosshair,
+                AttackIndicator::Hotbar
+            ]
+        );
+        assert_eq!(AttackIndicator::Off.step(-1), AttackIndicator::Hotbar);
+    }
+
+    #[test]
+    fn ten_sound_buses_persist_and_scale_independently() {
+        // `avq` ordinal order is the wire/category-table order.
+        let expected: Vec<usize> = (0..10).collect();
+        assert_eq!(
+            SoundBus::ALL.iter().map(|b| b.id()).collect::<Vec<_>>(),
+            expected
+        );
+
+        let mut audio = AudioSettings::default();
+        // Vanilla ships every category at 100 % except master/music, which
+        // are Megu's quieter defaults.
+        for bus in SoundBus::ALL {
+            if !matches!(bus, SoundBus::Master | SoundBus::Music) {
+                assert_eq!(audio.bus_percent(bus), 100, "{bus:?}");
+            }
+        }
+        assert!(!audio.directional_audio, "vanilla defaults directionalAudio off");
+
+        // Each slider moves only its own bus and its own gain slot.
+        for bus in SoundBus::ALL {
+            let mut one = AudioSettings::default();
+            one.set_bus_percent(bus, 0);
+            let (master, categories) = one.category_gains();
+            let id = bus.id();
+            if bus == SoundBus::Master {
+                assert_eq!(master, 0.0);
+                for other in SoundBus::ALL.into_iter().filter(|b| *b != SoundBus::Master) {
+                    assert_eq!(
+                        categories[other.id()],
+                        AudioSettings::default().category_gains().1[other.id()],
+                        "{other:?} must not follow master"
+                    );
+                }
+            } else {
+                assert_eq!(master, AudioSettings::default().category_gains().0);
+                assert_eq!(categories[id], 0.0, "{bus:?}");
+                for other in SoundBus::ALL.into_iter().filter(|b| *b != bus && *b != SoundBus::Master)
+                {
+                    assert_eq!(
+                        categories[other.id()],
+                        AudioSettings::default().category_gains().1[other.id()],
+                        "{other:?} must not follow {bus:?}"
+                    );
+                }
+            }
+        }
+
+        // out-of-range writes clamp instead of wrapping.
+        audio.set_bus_percent(SoundBus::Voice, 250);
+        assert_eq!(audio.voice, 100);
+    }
+
+    #[test]
+    fn vanilla_step_helpers_clamp_and_reject_no_ops() {
+        let mut int = 12;
+        assert!(vanilla_int_step(&mut int, 1, 5, 32));
+        assert_eq!(int, 13);
+        int = 32;
+        assert!(!vanilla_int_step(&mut int, 1, 5, 32));
+        assert_eq!(int, 32);
+
+        let mut frac = 0.5;
+        assert!(vanilla_f64_step(&mut frac, 1, 0.5, 5.0, 0.25));
+        assert_eq!(frac, 0.75);
+        frac = 5.0;
+        assert!(!vanilla_f64_step(&mut frac, 1, 0.5, 5.0, 0.25));
+        assert_eq!(frac, 5.0);
+
+        let mut kind = 2;
+        assert!(vanilla_enum_step(&mut kind, 1, 2));
+        assert_eq!(kind, 0, "enum cycles wrap");
+    }
+
+    #[test]
+    fn chat_delay_drain_is_fail_open_without_a_host_clock() {
+        let mut session = ChatSession::default();
+        session.push_chat_line("<a> one", ChatTrustBadge::Secure);
+        session.push_chat_line("<b> two", ChatTrustBadge::Secure);
+        // No host clock and no delay: both entries are released.
+        assert_eq!(session.released_chat_entries(0.0), 2);
+        assert_eq!(session.released_chat_entries(2.0), 2);
+
+        // With a clock, a 1 s (20 tick) delay holds the queued burst.
+        let mut session = ChatSession::default();
+        session.advance_display_clock(1);
+        session.push_chat_line("<a> one", ChatTrustBadge::Secure);
+        session.push_chat_line("<b> two", ChatTrustBadge::Secure);
+        assert_eq!(session.released_chat_entries(1.0), 0);
+        session.advance_display_clock(20);
+        assert_eq!(session.released_chat_entries(1.0), 2);
     }
 }

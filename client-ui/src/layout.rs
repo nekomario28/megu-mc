@@ -16,10 +16,10 @@
 use std::borrow::Cow;
 
 use crate::state::{
-    ChatTrustBadge, CompactDebugHudAnchor, CompactDebugHudPreset, FPS_CAP_STEPS, HeartStyle,
-    HitRegion, HudState, HudSubtitle, KeyBindsView, LiveStatusEffect, MinimapMode, ModSyncChange,
-    Screen, SettingKey, SettingsLayoutMode, SettingsTab, SubtitleDirection, UiLang, UiModal,
-    UiState, VanillaPage, VisualStylePreset, WidgetId, tr,
+    AttackIndicator, ChatTrustBadge, CompactDebugHudAnchor, CompactDebugHudPreset, FPS_CAP_STEPS,
+    HeartStyle, HitRegion, HudState, HudSubtitle, KeyBindsView, LiveStatusEffect, MinimapMode,
+    ModSyncChange, Screen, SettingKey, SettingsLayoutMode, SettingsTab, SoundBus, SubtitleDirection,
+    UiLang, UiModal, UiState, VanillaPage, VisualStylePreset, WidgetId, tr,
 };
 use megu_core::i18n::UiTextKey;
 use megu_core::sys_metrics::format_mini_hud_lines as format_compact_debug_hud_lines;
@@ -31,7 +31,8 @@ use crate::draw::{
 };
 use crate::hud_sprite_catalog::{
     CROSSHAIR_ATTACK_INDICATOR_BACKGROUND, CROSSHAIR_ATTACK_INDICATOR_PROGRESS, HeartAnimation,
-    HeartFamily, HeartJitter, HeartRow, HUD_AIR_BURSTING, REGENERATION_BOUNCE_PX, blink_ticks,
+    HeartFamily, HeartJitter, HeartRow, HOTBAR_ATTACK_INDICATOR_BACKGROUND,
+    HOTBAR_ATTACK_INDICATOR_PROGRESS, HUD_AIR_BURSTING, REGENERATION_BOUNCE_PX, blink_ticks,
     blink_visible, heart_row_for, hunger_food_keys, regeneration_bounces,
     regeneration_window_ticks, vehicle_heart_row,
 };
@@ -2150,6 +2151,24 @@ fn opt_value(lang: UiLang, en: &str, ja: &str, value: impl std::fmt::Display) ->
     format!("{}: {value}", tr(lang, en, ja))
 }
 
+/// `Options.particles` (`fgt`) value text.
+fn particles_label(lang: UiLang, id: u8) -> &'static str {
+    match id.min(2) {
+        1 => tr(lang, "Decreased", "減少"),
+        2 => tr(lang, "Minimal", "最小"),
+        _ => tr(lang, "All", "すべて"),
+    }
+}
+
+/// `Options.prioritizeChunkUpdates` (`fgv`) value text.
+fn prioritize_chunk_updates_label(lang: UiLang, id: u8) -> &'static str {
+    match id.min(2) {
+        1 => tr(lang, "Player Affected", "プレイヤー周辺"),
+        2 => tr(lang, "Nearby", "近傍"),
+        _ => tr(lang, "None", "なし"),
+    }
+}
+
 /// A full-width (`310`) options button: vanilla truncates to one 150px cell,
 /// but the Megu rows carry captions a half row cannot hold.
 fn opt_wide_button(ctx: &mut Ctx, r: UiRect, id: WidgetId, key: SettingKey, label: &str) {
@@ -2472,8 +2491,10 @@ const CHAT_OPTS: [VanillaOpt; 17] = [
     VanillaOpt::OnlyShowSecureChat,
 ];
 
-/// `fra.m()` — the 25 accessibility options in shipped order.
-const ACCESSIBILITY_OPTS: [VanillaOpt; 25] = [
+/// `fra.m()` — the 25 accessibility options in shipped order, plus the two
+/// glyph switches vanilla hosts on the Language screen
+/// (`forceUnicodeFont`, `japaneseGlyphVariants`).
+const ACCESSIBILITY_OPTS: [VanillaOpt; 27] = [
     VanillaOpt::Narrator,
     VanillaOpt::ShowSubtitles,
     VanillaOpt::HighContrast,
@@ -2499,6 +2520,8 @@ const ACCESSIBILITY_OPTS: [VanillaOpt; 25] = [
     VanillaOpt::PanoramaScrollSpeed,
     VanillaOpt::HideSplashTexts,
     VanillaOpt::NarratorHotkey,
+    VanillaOpt::ForceUnicodeFont,
+    VanillaOpt::JapaneseGlyphVariants,
 ];
 
 /// Paint `opts` as vanilla `OptionsList` cells: sequential entries fill
@@ -2569,7 +2592,26 @@ fn telemetry_footer(ctx: &mut Ctx) {
 fn vanilla_opt_page_rows(ctx: &mut Ctx, page: VanillaPage, y0: i32) {
     match page {
         VanillaPage::SkinCustomization => vanilla_opt_rows(ctx, y0, &SKIN_CUSTOMIZATION_OPTS),
-        VanillaPage::Online => vanilla_opt_rows(ctx, y0, &ONLINE_OPTS),
+        VanillaPage::Online => {
+            vanilla_opt_rows(ctx, y0, &ONLINE_OPTS);
+            // `realmsNotifications` has no consumer: Megu ships no Realms
+            // client, so the row is honestly labelled instead of pretending
+            // to gate something.
+            let note = opt_rect(ctx.w, y0, 1, 0);
+            if note.y >= ctx.clip_top && note.y + 8 <= ctx.band_top {
+                ctx.ctext(
+                    ctx.w / 2,
+                    note.y + 6,
+                    1,
+                    pal::TEXT_DIM,
+                    tr(
+                        ctx.lang,
+                        "* Realms News & Invites: not supported (no Realms backend)",
+                        "* Realmのニュースと招待: 未対応（Realmsバックエンドなし）",
+                    ),
+                );
+            }
+        }
         VanillaPage::ChatSettings => vanilla_opt_rows(ctx, y0, &CHAT_OPTS),
         VanillaPage::AccessibilitySettings => vanilla_opt_rows(ctx, y0, &ACCESSIBILITY_OPTS),
         VanillaPage::Telemetry => telemetry_rows(ctx, y0),
@@ -3251,21 +3293,35 @@ fn video_vanilla_rows(ctx: &mut Ctx, y0: i32) {
         v.fps_step_index() as f32 / (FPS_CAP_STEPS.len() - 1) as f32,
     );
 
-    // `Options.prioritizeChunkUpdates()`.
+    // `Options.prioritizeChunkUpdates()` (`fgv`).
     opt_cycle(
         ctx,
         row(2, 0),
-        OptSlot::Inert,
+        OptSlot::Live(
+            WidgetId::VideoPrioritizeChunkUpdates,
+            SettingKey::VideoPrioritizeChunkUpdates,
+        ),
         ("Chunk Builder", "チャンクビルダー"),
-        tr(lang, "Threaded", "並行"),
+        prioritize_chunk_updates_label(lang, ctx.state.settings.vanilla.prioritize_chunk_updates),
     );
-    // `Options.simulationDistance()`.
+    // `Options.simulationDistance()` — `fgr.f(5, 16|32, false)`.
+    let simulation_distance = ctx.state.settings.vanilla.simulation_distance;
+    let (sim_min, sim_max) = crate::vanilla_options::SIMULATION_DISTANCE_RANGE;
     opt_slider_row(
         ctx,
         row(2, 1),
-        OptSlot::Inert,
-        &opt_value(lang, "Simulation Distance", "シミュレーション距離", 12),
-        7.0 / 27.0,
+        OptSlot::Live(
+            WidgetId::VideoSimulationDistance,
+            SettingKey::VideoSimulationDistance,
+        ),
+        &opt_value(
+            lang,
+            "Simulation Distance",
+            "シミュレーション距離",
+            simulation_distance,
+        ),
+        (simulation_distance.saturating_sub(sim_min)) as f32
+            / (sim_max.saturating_sub(sim_min)).max(1) as f32,
     );
 
     // `Options.ambientOcclusion()` — this client's smooth-lighting switch.
@@ -3297,17 +3353,20 @@ fn video_vanilla_rows(ctx: &mut Ctx, y0: i32) {
     opt_cycle(
         ctx,
         row(4, 0),
-        OptSlot::Inert,
+        OptSlot::Live(WidgetId::VideoViewBobbing, SettingKey::VideoViewBobbing),
         ("View Bobbing", "視点の揺れ"),
-        tr(lang, "ON", "オン"),
+        onoff(ctx.state.settings.vanilla.view_bobbing),
     );
-    // `Options.attackIndicator()`.
+    // `Options.attackIndicator()` (`ffx`): OFF / Crosshair / Hotbar.
     opt_cycle(
         ctx,
         row(4, 1),
-        OptSlot::Inert,
+        OptSlot::Live(
+            WidgetId::VideoAttackIndicator,
+            SettingKey::VideoAttackIndicator,
+        ),
         ("Attack Indicator", "攻撃表示"),
-        tr(lang, "Crosshair", "クロスヘア"),
+        AttackIndicator::from_id(ctx.state.settings.vanilla.attack_indicator).label(lang),
     );
 
     // `Options.gamma()` — a percent slider in vanilla.
@@ -3335,22 +3394,23 @@ fn video_vanilla_rows(ctx: &mut Ctx, y0: i32) {
         ("Fullscreen", "フルスクリーン"),
         onoff(ctx.state.settings.fullscreen),
     );
-    // `Options.particles()`.
+    // `Options.particles()` (`fgt`).
     opt_cycle(
         ctx,
         row(6, 1),
-        OptSlot::Inert,
+        OptSlot::Live(WidgetId::VideoParticles, SettingKey::VideoParticles),
         ("Particles", "パーティクル"),
-        tr(lang, "All", "すべて"),
+        particles_label(lang, ctx.state.settings.vanilla.particles),
     );
 
-    // `Options.mipmapLevels()`.
+    // `Options.mipmapLevels()` — `fgr.f(0, 4)`, default 4.
+    let mipmap_levels = ctx.state.settings.vanilla.mipmap_levels;
     opt_slider_row(
         ctx,
         row(7, 0),
-        OptSlot::Inert,
-        &opt_value(lang, "Mipmap Levels", "ミップマップレベル", 4),
-        1.0,
+        OptSlot::Live(WidgetId::VideoMipmapLevels, SettingKey::VideoMipmapLevels),
+        &opt_value(lang, "Mipmap Levels", "ミップマップレベル", mipmap_levels),
+        f32::from(mipmap_levels) / 4.0,
     );
     // `Options.entityShadows()`.
     opt_cycle(
@@ -3362,54 +3422,95 @@ fn video_vanilla_rows(ctx: &mut Ctx, y0: i32) {
     );
 
     // `Options.screenEffectScale()`.
+    let screen_effect_scale = ctx.state.settings.vanilla.screen_effect_scale;
     opt_slider_row(
         ctx,
         row(8, 0),
-        OptSlot::Inert,
-        &opt_percent(lang, "Distortion Effects", "画面のひずみ", 100),
-        1.0,
+        OptSlot::Live(
+            WidgetId::VideoScreenEffectScale,
+            SettingKey::VideoScreenEffectScale,
+        ),
+        &opt_percent(
+            lang,
+            "Distortion Effects",
+            "画面のひずみ",
+            (screen_effect_scale * 100.0) as i32,
+        ),
+        screen_effect_scale as f32,
     );
-    // `Options.entityDistanceScaling()`.
+    // `Options.entityDistanceScaling()` — `doubleRange(0.5, 5.0)`, the
+    // caption is the vanilla multiplier (`options.multiplier_value`).
+    let entity_distance_scaling = ctx.state.settings.vanilla.entity_distance_scaling;
     opt_slider_row(
         ctx,
         row(8, 1),
-        OptSlot::Inert,
-        &opt_percent(lang, "Entity Distance", "エンティティ距離", 100),
-        0.5,
+        OptSlot::Live(
+            WidgetId::VideoEntityDistanceScaling,
+            SettingKey::VideoEntityDistanceScaling,
+        ),
+        &opt_value(
+            lang,
+            "Entity Distance",
+            "エンティティ距離",
+            format!("{entity_distance_scaling:.0}%"),
+        ),
+        entity_distance_scaling as f32 / 5.0,
     );
 
     // `Options.fovEffectScale()`.
+    let fov_effect_scale = ctx.state.settings.vanilla.fov_effect_scale;
     opt_slider_row(
         ctx,
         row(9, 0),
-        OptSlot::Inert,
-        &opt_percent(lang, "FOV Effects", "画角エフェクト", 100),
-        1.0,
+        OptSlot::Live(
+            WidgetId::VideoFovEffectScale,
+            SettingKey::VideoFovEffectScale,
+        ),
+        &opt_percent(
+            lang,
+            "FOV Effects",
+            "画角エフェクト",
+            (fov_effect_scale * 100.0) as i32,
+        ),
+        fov_effect_scale as f32,
     );
-    // `Options.showAutosaveIndicator()`.
+    // `Options.autosaveIndicator()`.
     opt_cycle(
         ctx,
         row(9, 1),
-        OptSlot::Inert,
+        OptSlot::Live(
+            WidgetId::VideoAutosaveIndicator,
+            SettingKey::VideoAutosaveIndicator,
+        ),
         ("Autosave Indicator", "オートセーブ表示"),
-        tr(lang, "ON", "オン"),
+        onoff(ctx.state.settings.vanilla.show_autosave_indicator),
     );
 
     // `Options.glintSpeed()`.
+    let glint_speed = ctx.state.settings.vanilla.glint_speed;
     opt_slider_row(
         ctx,
         row(10, 0),
-        OptSlot::Inert,
-        &opt_percent(lang, "Glint Speed", "グリントの速度", 50),
-        0.5,
+        OptSlot::Live(WidgetId::VideoGlintSpeed, SettingKey::VideoGlintSpeed),
+        &opt_percent(lang, "Glint Speed", "グリントの速度", (glint_speed * 100.0) as i32),
+        glint_speed as f32,
     );
     // `Options.glintStrength()`.
+    let glint_strength = ctx.state.settings.vanilla.glint_strength;
     opt_slider_row(
         ctx,
         row(10, 1),
-        OptSlot::Inert,
-        &opt_percent(lang, "Glint Strength", "グリントの量", 75),
-        0.75,
+        OptSlot::Live(
+            WidgetId::VideoGlintStrength,
+            SettingKey::VideoGlintStrength,
+        ),
+        &opt_percent(
+            lang,
+            "Glint Strength",
+            "グリントの量",
+            (glint_strength * 100.0) as i32,
+        ),
+        glint_strength as f32,
     );
 
     // `Options.menuBackgroundBlurriness()` — the live `0..=10` int the
@@ -3426,7 +3527,26 @@ fn video_vanilla_rows(ctx: &mut Ctx, y0: i32) {
         ),
         v.menu_blur_frac(),
     );
-
+    // `Options.biomeBlendRadius()` — `fgr.f(0, 7, false)`, default 2.
+    // Only the Fabulous/Fancy graphics modes offer it in vanilla; the row
+    // is always live here because Megu's renderer keeps biome blending
+    // available in every preset.
+    let biome_blend_radius = ctx.state.settings.vanilla.biome_blend_radius;
+    opt_slider_row(
+        ctx,
+        row(11, 1),
+        OptSlot::Live(
+            WidgetId::VideoBiomeBlendRadius,
+            SettingKey::VideoBiomeBlendRadius,
+        ),
+        &opt_value(
+            lang,
+            "Biome Blend",
+            "バイオームの混色",
+            biome_blend_radius,
+        ),
+        f32::from(biome_blend_radius) / 7.0,
+    );
 }
 
 /// Megu's video extras: preset, LOD, GPU backend, background FPS, host RAM
@@ -3727,44 +3847,76 @@ fn controls_tab(ctx: &mut Ctx, y0: i32) {
 
     // --- Vanilla `ControlsScreen` rows, in shipped order -----------------
     // "Mouse Settings..." and "Key Binds..." are plain buttons that open
-    // sub-screens in vanilla; this client renders both inline, below.
-    ctx.inert_button(row(0, 0), tr(lang, "Mouse Settings...", "マウス設定..."));
+    // sub-screens in vanilla; this client renders the pointer settings
+    // inline, so the first cell carries the vanilla `rawMouseInput`
+    // toggle instead of a button that would open nothing.
+    let vanilla = &ctx.state.settings.vanilla;
+    opt_cycle(
+        ctx,
+        row(0, 0),
+        OptSlot::Live(
+            WidgetId::ControlRawMouseInput,
+            SettingKey::ControlRawMouseInput,
+        ),
+        ("Raw Input", "生入力"),
+        onoff(vanilla.raw_mouse_input),
+    );
     ctx.button(
         WidgetId::ControlKeyBinds,
         row(0, 1),
         tr(lang, "Key Binds...", "キー割り当て..."),
         true,
     );
-    // `Options.toggleCrouch()` / `toggleSprint()` are captioned with the
-    // vanilla key names.
+    // `Options.toggleCrouch()` / `toggleSprint()` share the accessibility
+    // rows' `VanillaOpt` handlers so the two screens can never disagree.
     opt_cycle(
         ctx,
         row(1, 0),
-        OptSlot::Inert,
+        OptSlot::Live(
+            WidgetId::VanillaOpt(VanillaOpt::ToggleCrouch),
+            SettingKey::ControlToggleCrouch,
+        ),
         ("Sneak", "スニーク"),
-        tr(lang, "Hold", "長押し"),
+        if vanilla.toggle_crouch {
+            tr(lang, "Toggle", "トグル")
+        } else {
+            tr(lang, "Hold", "長押し")
+        },
     );
     opt_cycle(
         ctx,
         row(1, 1),
-        OptSlot::Inert,
+        OptSlot::Live(
+            WidgetId::VanillaOpt(VanillaOpt::ToggleSprint),
+            SettingKey::ControlToggleSprint,
+        ),
         ("Sprint", "ダッシュ"),
-        tr(lang, "Hold", "長押し"),
+        if vanilla.toggle_sprint {
+            tr(lang, "Toggle", "トグル")
+        } else {
+            tr(lang, "Hold", "長押し")
+        },
     );
     // `Options.autoJump()` / `operatorItemsTab()`.
     opt_cycle(
         ctx,
         row(2, 0),
-        OptSlot::Inert,
+        OptSlot::Live(
+            WidgetId::VanillaOpt(VanillaOpt::AutoJump),
+            SettingKey::ControlAutoJump,
+        ),
         ("Auto-Jump", "自動ジャンプ"),
-        tr(lang, "OFF", "オフ"),
+        onoff(vanilla.auto_jump),
     );
     opt_cycle(
         ctx,
         row(2, 1),
-        OptSlot::Inert,
+        OptSlot::Live(
+            WidgetId::ControlOperatorItemsTab,
+            SettingKey::ControlOperatorItemsTab,
+        ),
         ("Operator Items Tab", "管理アイテムタブ"),
-        tr(lang, "OFF", "オフ"),
+        onoff(vanilla.operator_items_tab),
     );
 
     // --- Megu extras: the pointer settings vanilla keeps in a sub-screen --
@@ -3784,6 +3936,30 @@ fn controls_tab(ctx: &mut Ctx, y0: i32) {
         OptSlot::Live(WidgetId::VideoInvertY, SettingKey::DisplayInvertY),
         ("Invert Mouse", "マウス反転"),
         onoff(ctx.state.settings.mouse_invert_y),
+    );
+    // `Options.mouseWheelSensitivity()` / `discrete_mouse_scroll()`.
+    let wheel = ctx.state.settings.vanilla.mouse_wheel_sensitivity;
+    opt_slider_row(
+        ctx,
+        row(4, 0),
+        OptSlot::Live(WidgetId::ControlMouseWheel, SettingKey::ControlMouseWheelSensitivity),
+        &opt_percent(
+            lang,
+            "Scroll Sensitivity",
+            "スクロール感度",
+            (wheel * 100.0) as i32,
+        ),
+        (wheel as f32 / 2.0).clamp(0.0, 1.0),
+    );
+    opt_cycle(
+        ctx,
+        row(4, 1),
+        OptSlot::Live(
+            WidgetId::ControlDiscreteScroll,
+            SettingKey::ControlDiscreteMouseScroll,
+        ),
+        ("Discrete Scroll", "離散スクロール"),
+        onoff(ctx.state.settings.vanilla.discrete_mouse_scroll),
     );
 
     // --- Key binds ------------------------------------------------------
@@ -3959,141 +4135,96 @@ fn audio_tab(ctx: &mut Ctx, y0: i32) {
     audio_megu_rows(ctx, y0);
 }
 
-/// Vanilla 1.21.1 `SoundOptionsScreen`, rows 0..=6 in shipped order: every
-/// `soundCategory.*` slider, the device cycler and `Show Subtitles`.
-/// Directional audio and the Megu mixer limits are extras.
+/// Vanilla 1.21.1 `SoundOptionsScreen` (`frj`): the two switches, the
+/// device cycler and all ten `SoundSource` (`avq`) volume sliders, in
+/// shipped order (`showSubtitles`, `directionalAudio`, `soundDevice`,
+/// then `soundSourceVolumes` in `avq` order). Every slider writes its own
+/// [`AudioSettings`] bus, so `SetVolumes` scales each category
+/// independently.
 fn audio_vanilla_rows(ctx: &mut Ctx, y0: i32) {
     let lang = ctx.lang;
-    let a = &ctx.state.settings.audio;
     let w = ctx.w;
     let row = |i: i32, col: i32| opt_rect(w, y0, i, col);
-    let volume = |pct: u8| pct as f32 / 100.0;
 
-    // --- Vanilla `SoundOptionsScreen` rows, in shipped order -------------
-    // `soundCategory.master`.
-    opt_slider_row(
-        ctx,
-        row(0, 0),
-        OptSlot::Live(WidgetId::AudioMaster, SettingKey::AudioMaster),
-        &opt_percent(lang, "Master Volume", "マスター音量", a.master as i32),
-        volume(a.master),
-    );
-    // `soundCategory.music`.
-    opt_slider_row(
-        ctx,
-        row(0, 1),
-        OptSlot::Live(WidgetId::AudioMusic, SettingKey::AudioMusic),
-        &opt_percent(lang, "Music", "音楽", a.music as i32),
-        volume(a.music),
-    );
-    // `soundCategory.record` — no per-category bus yet.
-    opt_slider_row(
-        ctx,
-        row(1, 0),
-        OptSlot::Inert,
-        &opt_percent(
-            lang,
-            "Jukebox/Note Blocks",
-            "ジュークボックス",
-            100,
-        ),
-        1.0,
-    );
-    // `soundCategory.weather`.
-    opt_slider_row(
-        ctx,
-        row(1, 1),
-        OptSlot::Inert,
-        &opt_percent(lang, "Weather", "ウェザー", 100),
-        1.0,
-    );
-    // `soundCategory.block`.
-    opt_slider_row(
-        ctx,
-        row(2, 0),
-        OptSlot::Live(WidgetId::AudioBlocks, SettingKey::AudioBlocks),
-        &opt_percent(lang, "Blocks", "ブロック", a.blocks as i32),
-        volume(a.blocks),
-    );
-    // `soundCategory.hostile`.
-    opt_slider_row(
-        ctx,
-        row(2, 1),
-        OptSlot::Live(WidgetId::AudioHostile, SettingKey::AudioHostile),
-        &opt_percent(
-            lang,
-            "Hostile Creatures",
-            "敵対クリーチャー",
-            a.hostile as i32,
-        ),
-        volume(a.hostile),
-    );
-    // `soundCategory.neutral`.
-    opt_slider_row(
-        ctx,
-        row(3, 0),
-        OptSlot::Live(WidgetId::AudioFriendly, SettingKey::AudioFriendly),
-        &opt_percent(
-            lang,
-            "Friendly Creatures",
-            "友好クリーチャー",
-            a.friendly as i32,
-        ),
-        volume(a.friendly),
-    );
-    // `soundCategory.player`.
-    opt_slider_row(
-        ctx,
-        row(3, 1),
-        OptSlot::Inert,
-        &opt_percent(lang, "Players", "プレイヤー", 100),
-        1.0,
-    );
-    // `soundCategory.ambient`.
-    opt_slider_row(
-        ctx,
-        row(4, 0),
-        OptSlot::Inert,
-        &opt_percent(lang, "Ambient/Environment", "環境音", 100),
-        1.0,
-    );
-    // `soundCategory.voice`.
-    opt_slider_row(
-        ctx,
-        row(4, 1),
-        OptSlot::Inert,
-        &opt_percent(lang, "Voice/Speech", "ボイス/スピーチ", 100),
-        1.0,
-    );
-    // `soundCategory.ui`.
-    opt_slider_row(
-        ctx,
-        row(5, 0),
-        OptSlot::Inert,
-        &opt_percent(lang, "UI", "UI", 100),
-        1.0,
-    );
-    // `Options.soundDevice()`.
+    // `Options.showSubtitles()`.
     opt_cycle(
         ctx,
-        row(5, 1),
+        row(0, 0),
+        OptSlot::Live(WidgetId::QolSubtitles, SettingKey::QolShowSubtitles),
+        ("Show Subtitles", "字幕を表示"),
+        onoff(ctx.state.settings.qol.show_subtitles),
+    );
+    // `Options.directionalAudio()` — vanilla defaults it off.
+    opt_cycle(
+        ctx,
+        row(0, 1),
+        OptSlot::Live(WidgetId::AudioDirectional, SettingKey::AudioDirectional),
+        ("Directional Audio", "方向性のある音"),
+        onoff(ctx.state.settings.audio.directional_audio),
+    );
+    // `Options.soundDevice()` — this client always opens the OS default
+    // device; the row reports it rather than offering a false choice.
+    opt_cycle(
+        ctx,
+        row(1, 0),
         OptSlot::Inert,
         ("Device", "デバイス"),
         tr(lang, "System Default", "システム標準"),
     );
 
-    // `Options.showSubtitles()`.
-    opt_cycle(
-        ctx,
-        row(6, 0),
-        OptSlot::Live(WidgetId::QolSubtitles, SettingKey::QolShowSubtitles),
-        ("Show Subtitles", "字幕を表示"),
-        onoff(ctx.state.settings.qol.show_subtitles),
-    );
+    // `soundSourceVolumes` — the ten vanilla buses, `avq` order. Master
+    // first, then the nine categories, laid out two per row.
+    let volume = |pct: u8| pct as f32 / 100.0;
+    for (index, bus) in SoundBus::ALL.iter().enumerate() {
+        let slot = index + 1;
+        let r = row(1 + (slot / 2) as i32, (slot % 2) as i32);
+        let percent = ctx.state.settings.audio.bus_percent(*bus);
+        let (id, key) = match bus {
+            SoundBus::Master => (WidgetId::AudioMaster, SettingKey::AudioMaster),
+            SoundBus::Music => (WidgetId::AudioMusic, SettingKey::AudioMusic),
+            SoundBus::Record => (WidgetId::AudioRecord, SettingKey::AudioRecord),
+            SoundBus::Weather => (WidgetId::AudioWeather, SettingKey::AudioWeather),
+            SoundBus::Blocks => (WidgetId::AudioBlocks, SettingKey::AudioBlocks),
+            SoundBus::Hostile => (WidgetId::AudioHostile, SettingKey::AudioHostile),
+            SoundBus::Neutral => (WidgetId::AudioFriendly, SettingKey::AudioFriendly),
+            SoundBus::Players => (WidgetId::AudioPlayers, SettingKey::AudioPlayers),
+            SoundBus::Ambient => (WidgetId::AudioAmbient, SettingKey::AudioAmbient),
+            SoundBus::Voice => (WidgetId::AudioVoice, SettingKey::AudioVoice),
+        };
+        let (en, ja) = audio_bus_caption(*bus);
+        opt_slider_row(
+            ctx,
+            r,
+            OptSlot::Live(id, key),
+            &opt_percent(lang, en, ja, i32::from(percent)),
+            volume(percent),
+        );
+    }
 }
 
-/// Megu's audio extras: the 3D-audio toggle, the spike limiter, the
-/// same-sound coalescing cap and the line that explains them.
+/// `soundCategory.*` caption pair for one [`SoundBus`] — the same strings
+/// [`SoundBus::label`] returns, split so `opt_percent` can preformat.
+fn audio_bus_caption(bus: SoundBus) -> (&'static str, &'static str) {
+    match bus {
+        SoundBus::Master => ("Master Volume", "マスター音量"),
+        SoundBus::Music => ("Music", "音楽"),
+        SoundBus::Record => ("Jukebox/Note Blocks", "ジュークボックス/音符"),
+        SoundBus::Weather => ("Weather", "天候"),
+        SoundBus::Blocks => ("Blocks", "ブロック"),
+        SoundBus::Hostile => ("Hostile Creatures", "敵対クリーチャー"),
+        SoundBus::Neutral => ("Friendly Creatures", "友好クリーチャー"),
+        SoundBus::Players => ("Players", "プレイヤー"),
+        SoundBus::Ambient => ("Ambient/Environment", "環境音"),
+        SoundBus::Voice => ("Voice/Speech", "ボイス/スピーチ"),
+    }
+}
+
+/// Megu's audio extras: the opt-in 3D-audio engine preset, the spike
+/// limiter, the same-sound coalescing cap and the line that explains them.
+///
+/// Vanilla's `directionalAudio` switch is a *vanilla* row on
+/// `audio_vanilla_rows`; this row is the stronger Megu extra (a full
+/// `SpatialAudioPreset` HRTF path), never the default.
 fn audio_megu_rows(ctx: &mut Ctx, y0: i32) {
     let lang = ctx.lang;
     let a = &ctx.state.settings.audio;
@@ -4101,13 +4232,12 @@ fn audio_megu_rows(ctx: &mut Ctx, y0: i32) {
     let row = |i: i32, col: i32| opt_rect(w, y0, i, col);
     let volume = |pct: u8| pct as f32 / 100.0;
 
-    // `Options.directionalAudio()` — this client drives it with its own 3D
-    // audio mixer, so it is a Megu extra rather than a vanilla row.
+    // Megu's own 3D-audio engine switch (`visual.spatial_audio_3d`).
     opt_cycle(
         ctx,
-        row(6, 1),
+        row(7, 0),
         OptSlot::Live(WidgetId::AudioSpatial3d, SettingKey::AudioSpatial3d),
-        ("Directional Audio", "方向性のある音"),
+        ("3D Audio (Megu)", "3Dオーディオ (Megu)"),
         onoff(ctx.state.settings.visual.spatial_audio_3d),
     );
 
@@ -4419,99 +4549,6 @@ fn qol_tab(ctx: &mut Ctx, y0: i32) {
                 lr(x + column * 104, qy(11 + row_index), OPT_ROW_W / 3, bh),
                 &format!("{label}: {}", onoff(*enabled)),
             );
-        }
-    }
-
-    // --- Accessibility (vanilla `AccessibilityOptionsScreen`) -----------
-    // Vanilla keeps these on their own screen; the tab set has no
-    // accessibility entry yet, so they are appended after the QoL rows, in
-    // shipped order, on the vanilla 25px / 150px grid. Rows whose state is
-    // not wired yet draw vanilla chrome with their vanilla default value.
-    enum Acc {
-        Cycle(&'static str, &'static str, &'static str, &'static str),
-        Slider(&'static str, &'static str, i32),
-    }
-    const ACC: [Acc; 25] = [
-        Acc::Cycle("Narrator", "ナレーター", "OFF", "オフ"),
-        Acc::Cycle("Show Subtitles", "字幕を表示", "ON", "オン"),
-        Acc::Cycle("High Contrast", "ハイコントラスト", "OFF", "オフ"),
-        Acc::Cycle("Auto-Jump", "自動ジャンプ", "OFF", "オフ"),
-        Acc::Slider(
-            "Menu Background Blur",
-            "メニューのぼかし",
-            50,
-        ),
-        Acc::Slider(
-            "Text BG Opacity",
-            "文字BGオパシティ",
-            100,
-        ),
-        Acc::Cycle("Text Background", "文字BG", "ON", "オン"),
-        Acc::Slider("Chat Text Opacity", "チャットオパシティ", 100),
-        Acc::Slider("Line Spacing", "行間", 100),
-        Acc::Cycle("Chat Delay", "チャット遅延", "None", "なし"),
-        Acc::Slider("Notification Time", "通知の表示時間", 100),
-        Acc::Cycle("View Bobbing", "視点の揺れ", "ON", "オン"),
-        Acc::Cycle("Sneak", "スニーク", "Hold", "長押し"),
-        Acc::Cycle("Sprint", "ダッシュ", "Hold", "長押し"),
-        Acc::Slider("Distortion Effects", "画面のひずみ", 100),
-        Acc::Slider("FOV Effects", "画角エフェクト", 100),
-        Acc::Slider("Darkness", "ダークネス", 100),
-        Acc::Slider("Damage Tilt", "ダメージの角度", 100),
-        Acc::Slider("Glint Speed", "グリントの速度", 50),
-        Acc::Slider("Glint Strength", "グリントの量", 75),
-        Acc::Cycle(
-            "Hide Lightning Flashes",
-            "ライトニングを隠す",
-            "OFF",
-            "オフ",
-        ),
-        Acc::Cycle(
-            "Dark Background",
-            "タイトルのバック",
-            "OFF",
-            "オフ",
-        ),
-        Acc::Slider("Panorama Speed", "パノラマ速度", 100),
-        Acc::Cycle(
-            "Hide Splash Texts",
-            "スプラッシュを隠す",
-            "OFF",
-            "オフ",
-        ),
-        Acc::Cycle("Narrator Hotkey", "ナレーターキー", "ON", "オン"),
-    ];
-    let acc_y0 = qy(last_row) + step;
-    for (index, entry) in ACC.iter().enumerate() {
-        // Same rhythm as the QoL rows above: compact windows tighten the
-        // whole tab to 18px/16px, and `state::settings_list_bottom`
-        // already mirrors that for the scroll limit.
-        let r = lr(
-            x + (index % 2) as i32 * OPT_COL_ADVANCE,
-            acc_y0 + (index / 2) as i32 * step,
-            OPT_W,
-            bh,
-        );
-        match entry {
-            // Subtitles are already wired: this is the same toggle the
-            // Sound screen exposes.
-            _ if index == 1 => opt_cycle(
-                ctx,
-                r,
-                OptSlot::Live(WidgetId::QolSubtitles, SettingKey::QolShowSubtitles),
-                ("Show Subtitles", "字幕を表示"),
-                onoff(ctx.state.settings.qol.show_subtitles),
-            ),
-            Acc::Cycle(en, ja, ven, vja) => {
-                opt_cycle(ctx, r, OptSlot::Inert, (*en, *ja), tr(lang, ven, vja))
-            }
-            Acc::Slider(en, ja, pct) => opt_slider_row(
-                ctx,
-                r,
-                OptSlot::Inert,
-                &opt_percent(lang, en, ja, *pct),
-                *pct as f32 / 100.0,
-            ),
         }
     }
 
@@ -5696,16 +5733,37 @@ impl HudStackGeom {
         } else {
             van.chat_height_unfocused
         };
-        let pitch = vm::chat_line_height(van.chat_line_spacing as f32).max(1);
-        let visible_rows =
+        // `options.chatVisibility` (`cmv`): HIDDEN suppresses every row,
+        // SYSTEM keeps only server/system lines. The input bar is painted
+        // separately, so opening chat still works under HIDDEN.
+        let visibility = crate::sign_and_chat::ChatVisibilityPolicy::from_id(van.chat_visibility);
+        // `options.chatScale` scales the row pitch and the wrap window;
+        // vanilla prints `OFF` at `0`, which hides the block.
+        let chat_scale = crate::sign_and_chat::chat_scale_factor(van.chat_scale);
+        let pitch = if chat_scale > 0.0 {
+            crate::sign_and_chat::scaled_chat_line_height(
+                van.chat_scale,
+                vm::chat_line_height(van.chat_line_spacing as f32).max(1),
+            )
+            .max(1)
+        } else {
+            1
+        };
+        let visible_rows = if visibility.hides_chat() || chat_scale <= 0.0 {
+            0
+        } else {
             vm::chat_visible_rows(vm::chat_window_height(chat_height as f32), pitch)
-        .saturating_sub(usize::from(scroll_locked));
+                .saturating_sub(usize::from(scroll_locked))
+        };
         // The window is 320 px wide by setting; a viewport narrower than that
         // clips the budget to the same 6 px right margin the rows have always
         // had, because the GUI cannot paint past `w`.
-        let window_px = vm::chat_window_width(van.chat_width as f32)
-            .min(w - 14)
-            .max(0) as usize;
+        let window_px = crate::sign_and_chat::scaled_chat_window_width(
+            van.chat_scale,
+            van.chat_width,
+            w - 14,
+        )
+        .max(0) as usize;
         let mut chat_top = i32::MAX;
         let mut chat_right = 0i32;
         let mut chat_rows: Vec<(String, i32, i32, Option<ChatTrustBadge>)> = Vec::new();
@@ -5715,13 +5773,37 @@ impl HudStackGeom {
         // a mismatched mirror would paint the wrong badge on a line.
         let chat_log = state.chat_session.chat_log();
         let badges_aligned = chat_log.len() == hud.chat_lines.len();
+        // `options.chatDelay` — how many log entries the display queue has
+        // released. Identity (`len`) unless a host drives the clock.
+        let released = state
+            .chat_session
+            .released_chat_entries(van.chat_delay)
+            .min(hud.chat_lines.len());
         'messages: for (msg_index, line) in hud.chat_lines.iter().enumerate().rev().skip(scroll_off)
         {
+            if msg_index >= released {
+                continue;
+            }
             let badge = if badges_aligned {
                 chat_log.get(msg_index).map(|entry| entry.badge)
             } else {
                 None
             };
+            // `chatVisibility == SYSTEM` keeps only server/system lines.
+            let is_system = matches!(badge, Some(ChatTrustBadge::System));
+            if !visibility.allows(is_system) {
+                continue;
+            }
+            // `hideMatchedNames`: a line whose `<Name>` sender the client
+            // hides never reaches the HUD (`ChatListener`).
+            if van.hide_matched_names
+                && crate::sign_and_chat::hides_matched_sender(
+                    line,
+                    state.settings.qol.blocked_chat_senders.iter(),
+                )
+            {
+                continue;
+            }
             // Newest row of the newest message first: rows stack upward.
             for wrapped in crate::draw::split_lines(line, window_px).into_iter().rev() {
                 if row >= visible_rows {
@@ -6408,15 +6490,18 @@ fn hud_bossbars(ctx: &mut Ctx, hud: &HudState, cx: i32, w: i32, h: i32) -> i32 {
     hud_bossbar_bottom(hud, h)
 }
 
-/// Crosshair plus vanilla's CROSSHAIR-mode attack indicator.
+/// Crosshair plus the mode-specific `Options.attackIndicator` gauge.
 ///
 /// `Gui.renderCrosshair`: the 15×15 crosshair at `((w-15)/2, (h-15)/2)` and,
-/// while the attack is recharging (`getAttackStrengthScale() < 1`), a 16×4
+/// only while `attackIndicator == CROSSHAIR` and the attack is recharging
+/// (`getAttackStrengthScale() < 1`), a 16×4
 /// `hud/crosshair_attack_indicator_background` plate at
 /// `(w/2 - 8, h/2 - 7 + 16)` with `hud/crosshair_attack_indicator_progress`
-/// cropped to `(int)(strength * 17)` pixels. The full indicator needs
-/// `crosshairPickEntity` and the item attack-speed delay, which the HUD
-/// snapshot does not carry, so this pass never invents one.
+/// cropped to `(int)(strength * 17)` pixels. `OFF` and `HOTBAR` draw no
+/// plate here — `HOTBAR` moves the gauge beside the hotbar
+/// ([`hud_hotbar`]). The full indicator needs `crosshairPickEntity` and the
+/// item attack-speed delay, which the HUD snapshot does not carry, so this
+/// pass never invents one.
 fn hud_crosshair(ctx: &mut Ctx, hud: &HudState, cx: i32, h: i32) {
     if hud.game_mode == 3 {
         return;
@@ -6426,12 +6511,13 @@ fn hud_crosshair(ctx: &mut Ctx, hud: &HudState, cx: i32, h: i32) {
         ctx.fill(cx - 5, h / 2, 11, 1, cc);
         ctx.fill(cx, h / 2 - 5, 1, 11, cc);
     }
+    let mode = AttackIndicator::from_id(ctx.state.settings.vanilla.attack_indicator);
     let strength = if hud.attack_cooldown.is_finite() {
         hud.attack_cooldown.clamp(0.0, 1.0)
     } else {
         1.0
     };
-    if strength < 1.0 {
+    if mode.draws_crosshair_plate() && strength < 1.0 {
         // `int l = screenHeight / 2 - 7 + 16; int i1 = screenWidth / 2 - 8;`
         let x = cx - 8;
         let y = h / 2 - 7 + 16;
@@ -6521,6 +6607,60 @@ fn hud_hotbar(ctx: &mut Ctx, hud: &HudState, hotbar: HotbarLayout) {
         );
         if let Some(frac) = item.as_ref().and_then(|n| hud.item_cooldowns.get(n)) {
             slot_cooldown_wipe(ctx, icon.x, icon.y, *frac);
+        }
+    }
+    // `Options.attackIndicator == HOTBAR`: the 18×18
+    // `hud/hotbar_attack_indicator_*` gauge beside the hotbar, on the
+    // offhand side. Geometry is vanilla's (`Gui.renderItemHotbar`) and
+    // lives in `hud_widgets::hotbar_attack_indicator`.
+    if AttackIndicator::from_id(ctx.state.settings.vanilla.attack_indicator)
+        .draws_hotbar_gauge()
+    {
+        if let Some(gauge) = crate::hud_widgets::hotbar_attack_indicator(
+            ctx.w,
+            ctx.h,
+            hud.attack_cooldown,
+            main_hand_right,
+        ) {
+            let background = gauge.background;
+            if !ctx.hud_sprite(
+                HOTBAR_ATTACK_INDICATOR_BACKGROUND,
+                background.x,
+                background.y,
+                background.w as i32,
+                background.h as i32,
+            ) {
+                ctx.fill(
+                    background.x,
+                    background.y,
+                    background.w as i32,
+                    background.h as i32,
+                    UiColor::rgb(35, 35, 35),
+                );
+            }
+            let (crop_v, crop_h) = gauge.progress_crop;
+            if crop_h > 0 {
+                let progress = gauge.progress;
+                if let Some(entry) = ctx.gui_atlas.and_then(|atlas| {
+                    atlas.named_sprite(HOTBAR_ATTACK_INDICATOR_PROGRESS)
+                }) {
+                    ctx.hud_sprite_entry(
+                        entry.subrect(0, crop_v, progress.w, crop_h),
+                        progress.x,
+                        progress.y,
+                        progress.w as i32,
+                        crop_h as i32,
+                    );
+                } else {
+                    ctx.fill(
+                        progress.x,
+                        progress.y,
+                        progress.w as i32,
+                        crop_h as i32,
+                        pal::TEXT,
+                    );
+                }
+            }
         }
     }
 }
@@ -6844,16 +6984,32 @@ fn chat_badge_color(badge: ChatTrustBadge) -> Option<UiColor> {
 /// Bottom-left stack: actionbar, subtitles, conflict switcher, chat
 /// scrollback (+ scroll-lock badge), and the open chat/command input.
 fn hud_lower_stack(ctx: &mut Ctx, hud: &HudState, stack: &HudStackGeom) {
+    // `Options.accessibility.text_background` (`backgroundForChatOnly`):
+    // `true` (default) shows the text background behind chat only, `false`
+    // draws it behind every text overlay — the actionbar included.
+    let text_bg_everywhere = !ctx.state.settings.vanilla.background_for_chat_only;
+    let text_bg_alpha = |opacity: f64| (110.0 * opacity.clamp(0.0, 1.0)) as u8;
     if let Some(text) = &stack.abar_text {
         // Vanilla `Gui.renderOverlayMessage` pins the actionbar to
         // `screenHeight - 68`, independent of the hotbar's own row.
-        ctx.ctext(
-            stack.cx,
-            stack.h - ACTIONBAR_Y_FROM_BOTTOM,
-            1,
-            pal::TEXT,
-            text,
-        );
+        let y = stack.h - ACTIONBAR_Y_FROM_BOTTOM;
+        if text_bg_everywhere {
+            let tw = text_width(text, 1) as i32;
+            let x = (stack.cx - tw / 2 - 3).max(0);
+            ctx.fill(
+                x,
+                y - 1,
+                tw + 6,
+                10,
+                UiColor::rgba(
+                    0,
+                    0,
+                    0,
+                    text_bg_alpha(ctx.state.settings.vanilla.text_background_opacity),
+                ),
+            );
+        }
+        ctx.ctext(stack.cx, y, 1, pal::TEXT, text);
     }
     for (label, y, left) in &stack.subtitle_rows {
         let rw = stack.w - 4 - left;
@@ -6871,7 +7027,7 @@ fn hud_lower_stack(ctx: &mut Ctx, hud: &HudState, stack: &HudStackGeom) {
         0,
         0,
         0,
-        (110.0 * van.text_background_opacity.clamp(0.0, 1.0)) as u8,
+        text_bg_alpha(van.text_background_opacity),
     );
     let chat_fg =
         pal::TEXT.with_alpha(((van.chat_opacity * 0.9 + 0.1).clamp(0.0, 1.0) * 255.0) as u8);
@@ -6924,6 +7080,12 @@ fn hud_chat_input(ctx: &mut Ctx, hud: &HudState, w: i32, h: i32) {
     // 10-row scroll window with the Tab-selected entry highlighted. The
     // legacy `hud.chat_input.completions` popup stays as the fallback
     // while the session has no candidates.
+    // `options.autoSuggestCommands` (`autoSuggestions`, default ON) gates
+    // the whole `CommandSuggestions` popup; the completion state itself is
+    // untouched, so re-enabling restores the pending matches.
+    if !ctx.state.settings.vanilla.auto_suggest_commands {
+        return;
+    }
     let session: &crate::state::ChatSession = &ctx.state.chat_session;
     let (s_start, s_end) = session.suggestion_rows();
     if s_end > s_start {

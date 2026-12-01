@@ -415,6 +415,14 @@ pub const CROSSHAIR_ATTACK_INDICATOR_BACKGROUND: &str = "hud/crosshair_attack_in
 /// `(attack strength * 17)` pixels.
 pub const CROSSHAIR_ATTACK_INDICATOR_PROGRESS: &str = "hud/crosshair_attack_indicator_progress";
 
+/// `hud/hotbar_attack_indicator_background` — the 18×18 plate
+/// `Gui.renderItemHotbar` draws beside the hotbar in HOTBAR mode.
+pub const HOTBAR_ATTACK_INDICATOR_BACKGROUND: &str = "hud/hotbar_attack_indicator_background";
+
+/// `hud/hotbar_attack_indicator_progress` — the same 18×18 cell cropped to
+/// its bottom `(int)(attack strength * 19)` rows.
+pub const HOTBAR_ATTACK_INDICATOR_PROGRESS: &str = "hud/hotbar_attack_indicator_progress";
+
 /// `Gui.renderFood`'s second food trio, bound while the Hunger mob effect is
 /// up: `hud/food_{empty,half,full}_hunger` (`fhy.<clinit>` fields v/w/x).
 ///

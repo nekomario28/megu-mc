@@ -28,10 +28,14 @@ use megu_client_ui::recipe_browser::{
     BrowserTab, DetailMode, ItemEntry, RecipeBrowserState, RecipeIndex,
 };
 use megu_client_ui::shader_screen::ShaderPackScreenState;
+use megu_client_ui::layout::layout_screen;
 use megu_client_ui::state::{
-    CraftingConflictOverlay, HitRegion, HudState, HudSubtitle, LanguageSetting, ModSyncEntry,
-    Screen, SettingsLayoutMode, SettingsTab, SubtitleDirection, UiInputEvent, UiLang, UiModal,
-    UiState, WidgetId,
+    AttackIndicator, ChatTrustBadge, CraftingConflictOverlay, HitRegion, HudState, HudSubtitle,
+    LanguageSetting, ModSyncEntry, Screen, SettingsLayoutMode, SettingsTab, SubtitleDirection,
+    UiInputEvent, UiLang, UiModal, UiState, WidgetId,
+};
+use megu_client_ui::vanilla_options::{
+    VanillaOpt, CHAT_VISIBILITY_COMMANDS, CHAT_VISIBILITY_HIDDEN, CHAT_VISIBILITY_SHOWN,
 };
 use megu_core::crash_report::CrashContext;
 use megu_client_ui::state::{CompactDebugHudAnchor, CompactDebugHudConfig, CompactDebugHudData};
@@ -1023,4 +1027,162 @@ fn no_button_or_tab_label_truncates_at_1280x720() {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Settings rows must be live, persisted controls (P0-1 / P0-2 / P0-4)
+// ---------------------------------------------------------------------------
+
+/// P0-1 regression: the tabbed QoL page used to append a hand-written
+/// 25-entry `ACC` table that painted 24 `OptSlot::Inert` rows — a second
+/// source of truth beside the live `VanillaOpt` accessibility screen, and a
+/// hard-coded table of vanilla content.
+///
+/// The single authoritative surface is now the vanilla
+/// `AccessibilityOptionsScreen` sub-screen, where every row is an
+/// interactive `WidgetId::VanillaOpt` region.
+#[test]
+fn accessibility_screen_is_the_only_live_option_surface() {
+    let mut ui = UiState::new();
+    ui.settings_layout = SettingsLayoutMode::VanillaSubScreen;
+    ui.screen = Screen::Settings(SettingsTab::AccessibilitySettings);
+    ui.render(1280, 720);
+
+    let rows: Vec<WidgetId> = ui
+        .hit_regions
+        .iter()
+        .map(|r| r.id)
+        .filter(|id| matches!(id, WidgetId::VanillaOpt(_)))
+        .collect();
+    // `fra.m()`'s 25 rows plus the two glyph switches vanilla hosts on the
+    // Language screen: 27 live cells, none of them inert.
+    assert_eq!(rows.len(), 27, "accessibility rows: {rows:?}");
+    for opt in [
+        VanillaOpt::ForceUnicodeFont,
+        VanillaOpt::JapaneseGlyphVariants,
+    ] {
+        assert!(
+            rows.contains(&WidgetId::VanillaOpt(opt)),
+            "{opt:?} row missing"
+        );
+    }
+
+    // The QoL tab no longer duplicates any of them.
+    ui.settings_layout = SettingsLayoutMode::MeguTabbed;
+    ui.screen = Screen::Settings(SettingsTab::Qol);
+    ui.render(1280, 720);
+    assert!(
+        !ui.hit_regions
+            .iter()
+            .any(|r| matches!(r.id, WidgetId::VanillaOpt(_))),
+        "the QoL tab must not paint vanilla sub-screen rows"
+    );
+}
+
+/// P0-2: `Options.attackIndicator` is a real three-state setting — the
+/// Video row cycles Off / Crosshair / Hotbar and the value persists in the
+/// `options.txt` bag.
+#[test]
+fn attack_indicator_row_cycles_all_three_vanilla_modes() {
+    let mut ui = UiState::new();
+    ui.settings_layout = SettingsLayoutMode::VanillaSubScreen;
+    ui.screen = Screen::Settings(SettingsTab::Video);
+    ui.render(1280, 720);
+
+    assert_eq!(
+        AttackIndicator::from_id(ui.settings.vanilla.attack_indicator),
+        AttackIndicator::Crosshair,
+        "vanilla ships Crosshair"
+    );
+
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        ui.render(1280, 720);
+        let r = ui
+            .hit_regions
+            .iter()
+            .find(|r| r.id == WidgetId::VideoAttackIndicator)
+            .expect("attack indicator row")
+            .rect;
+        ui.handle_input(UiInputEvent::Click {
+            x: r.x + 1,
+            y: r.y + 1,
+        });
+        seen.push(AttackIndicator::from_id(
+            ui.settings.vanilla.attack_indicator,
+        ));
+    }
+    assert_eq!(
+        seen,
+        vec![
+            AttackIndicator::Hotbar,
+            AttackIndicator::Off,
+            AttackIndicator::Crosshair
+        ]
+    );
+
+    // The value is part of the persisted bag, so it round-trips.
+    let text: String = ui
+        .settings
+        .vanilla
+        .options_txt_lines()
+        .into_iter()
+        .map(|(k, v)| format!("{k}:{v}\n"))
+        .collect();
+    assert!(text.contains("attackIndicator:1"));
+}
+
+/// P0-4: `chatVisibility == Hidden` stops every chat row from painting
+/// while `Shown` still paints them. The player chat lines come from the HUD
+/// snapshot and the badges from the chat session, exactly like production.
+#[test]
+fn chat_visibility_hidden_suppresses_the_chat_rows() {
+    let mut ui = UiState::new();
+    ui.screen = Screen::InGameHud;
+    ui.hud.chat_lines = vec!["<Steve> hello".to_string()];
+    ui.chat_session
+        .push_chat_line("<Steve> hello", ChatTrustBadge::Secure);
+    ui.settings.vanilla.chat_visibility = CHAT_VISIBILITY_SHOWN;
+    let shown = chat_text_rows(&ui);
+    assert_eq!(shown, 1, "Shown must paint the line");
+
+    ui.settings.vanilla.chat_visibility = CHAT_VISIBILITY_COMMANDS;
+    assert_eq!(
+        chat_text_rows(&ui),
+        0,
+        "Commands Only must drop player chat"
+    );
+
+    ui.settings.vanilla.chat_visibility = CHAT_VISIBILITY_HIDDEN;
+    assert_eq!(chat_text_rows(&ui), 0, "Hidden must drop everything");
+
+    // A server/system line survives Commands Only. The chat session's
+    // badge mirror must stay the same length as `hud.chat_lines`, exactly
+    // like production, so this uses a fresh state.
+    let mut system = UiState::new();
+    system.screen = Screen::InGameHud;
+    system.settings.vanilla.chat_visibility = CHAT_VISIBILITY_COMMANDS;
+    system.hud.chat_lines = vec!["Steve joined the game".to_string()];
+    system
+        .chat_session
+        .push_chat_line("Steve joined the game", ChatTrustBadge::System);
+    assert_eq!(
+        chat_text_rows(&system),
+        1,
+        "system output stays visible under Commands Only"
+    );
+}
+
+/// How many draw commands paint one of the seeded chat lines.
+fn chat_text_rows(ui: &UiState) -> usize {
+    let (list, _) = layout_screen(ui, 1280, 720);
+    list.commands
+        .iter()
+        .filter(|c| match c {
+            UiCommand::Text { text, .. } => {
+                text.contains("Steve") && !text.contains("chat")
+            }
+            _ => false,
+        })
+        .count()
 }

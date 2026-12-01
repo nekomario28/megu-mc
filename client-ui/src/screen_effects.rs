@@ -57,10 +57,12 @@ pub const PORTAL_OVERLAY_ALPHA_SPAN: f32 = 0.8;
 
 /// `Options.screenEffectScale` default: vanilla ships "Distortion Effects"
 /// at 100 %, and [`confusion_overlay_alpha`] is zero there — the wobble in
-/// `GameRenderer.renderLevel` carries the effect instead. Megu has no such
-/// accessibility option yet, so this default stands rather than a made-up
-/// value.
+/// `GameRenderer.renderLevel` carries the effect instead.
 pub const SCREEN_EFFECT_SCALE_DEFAULT: f32 = 1.0;
+
+/// `Options.darknessEffectScale` (`bX`) default: vanilla ships "Darkness
+/// Pulsing" at 100 %.
+pub const DARKNESS_EFFECT_SCALE_DEFAULT: f32 = 1.0;
 
 /// `LivingEntity.getTicksRequiredToFreeze()` — the powder-snow divisor.
 pub const TICKS_REQUIRED_TO_FREEZE: i32 = 140;
@@ -209,6 +211,30 @@ pub fn portal_overlay_alpha(spinning_effect_intensity: f32, has_confusion: bool)
 /// without a second blend state: `rgb * (1 - a)` == `rgb + (0 - rgb) * a`.
 pub fn vignette_darken_amount(texel_luma: f32, brightness: f32) -> f32 {
     level(texel_luma) * level(brightness)
+}
+
+/// `GameRenderer.renderLevel`'s darkness pulse:
+/// `Mth.lerp(partialTick, lastDarkenWorldAmount, darkenWorldAmount) *
+/// options.darknessEffectScale().get()`.
+///
+/// `darken_world_amount` is the raw Warden-effect pulse the caller already
+/// tracks; `darkness_effect_scale` is the accessibility slider. `0` fully
+/// disables the pulse (vanilla draws nothing at `f3 <= 0`), `1` is
+/// vanilla's untouched pulse.
+pub fn darkness_pulse_alpha(darken_world_amount: f32, darkness_effect_scale: f32) -> f32 {
+    level(darken_world_amount) * level(darkness_effect_scale)
+}
+
+/// The vignette multiplier with `Options.darknessEffectScale` applied: the
+/// same `1 - texel * brightness` product as [`vignette_darken_amount`],
+/// scaled by the darkness-pulse factor so "Darkness Pulsing: 0 %" keeps the
+/// lightmap vignette but drops the effect-driven darkening.
+pub fn scaled_vignette_darken_amount(
+    texel_luma: f32,
+    brightness: f32,
+    darkness_effect_scale: f32,
+) -> f32 {
+    vignette_darken_amount(texel_luma, brightness) * level(darkness_effect_scale)
 }
 
 /// `Gui.renderCameraOverlays`' pumpkin gate: first person, not scoping, and
@@ -457,5 +483,47 @@ mod tests {
         assert!((powder_snow_outline_alpha(70) - 0.5).abs() < 1e-6);
         assert!((powder_snow_outline_alpha(140) - 1.0).abs() < 1e-6);
         assert!((powder_snow_outline_alpha(400) - 1.0).abs() < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod accessibility_scale_tests {
+    use super::*;
+
+    #[test]
+    fn screen_effect_scale_gates_the_confusion_overlay() {
+        // `GameRenderer.render`: `intensity * (1 - screenEffectScale)`, and
+        // 100 % (the default) draws no overlay at all.
+        assert_eq!(
+            confusion_overlay_alpha(1.0, true, SCREEN_EFFECT_SCALE_DEFAULT),
+            0.0
+        );
+        assert_eq!(confusion_overlay_alpha(1.0, true, 0.0), 1.0);
+        assert_eq!(confusion_overlay_alpha(1.0, true, 0.75), 0.25);
+        // No confusion effect, no intensity, or hostile input => nothing.
+        assert_eq!(confusion_overlay_alpha(1.0, false, 0.0), 0.0);
+        assert_eq!(confusion_overlay_alpha(0.0, true, 0.0), 0.0);
+        assert_eq!(confusion_overlay_alpha(f32::NAN, true, 0.0), 0.0);
+        assert_eq!(confusion_overlay_alpha(1.0, true, f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn darkness_effect_scale_scales_the_pulse_and_the_vignette() {
+        // `Mth.lerp(...) * options.darknessEffectScale().get()`.
+        assert_eq!(
+            darkness_pulse_alpha(1.0, DARKNESS_EFFECT_SCALE_DEFAULT),
+            1.0
+        );
+        assert_eq!(darkness_pulse_alpha(1.0, 0.0), 0.0);
+        assert_eq!(darkness_pulse_alpha(1.0, 0.5), 0.5);
+        assert_eq!(darkness_pulse_alpha(0.4, 0.5), 0.2);
+        assert_eq!(darkness_pulse_alpha(f32::NAN, 0.5), 0.0);
+
+        // The lightmap vignette keeps its shape and only loses the
+        // effect-driven factor.
+        let full = vignette_darken_amount(0.8, 0.5);
+        assert_eq!(scaled_vignette_darken_amount(0.8, 0.5, 1.0), full);
+        assert_eq!(scaled_vignette_darken_amount(0.8, 0.5, 0.0), 0.0);
+        assert_eq!(scaled_vignette_darken_amount(0.8, 0.5, 0.5), full * 0.5);
     }
 }

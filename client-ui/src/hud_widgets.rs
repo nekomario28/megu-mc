@@ -1169,6 +1169,85 @@ impl HudWidgetsRenderer {
 // Layout context
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Vanilla HOTBAR attack indicator (`Gui.renderItemHotbar`, `fhy`)
+// ---------------------------------------------------------------------------
+
+/// `Gui`'s `hud/hotbar_attack_indicator_*` sprites are 18×18.
+pub const HOTBAR_ATTACK_INDICATOR_SIZE: i32 = 18;
+
+/// `Gui.renderItemHotbar`'s progress scale: `(int)(strength * 19.0F)`.
+pub const HOTBAR_ATTACK_INDICATOR_PROGRESS_SCALE: f32 = 19.0;
+
+/// `Gui.renderItemHotbar`'s two HOTBAR-mode sprite rects.
+///
+/// Bytecode (`fhy`, `Options.attackIndicator() == ffx.c` branch):
+///
+/// ```text
+/// int i = guiGraphics.guiHeight() - 20;
+/// int j = screenWidth / 2 + 91 + 6;              // right hand
+/// if (humanoidArm == btg.b /* left */) j = screenWidth / 2 - 91 - 22;
+/// int k = (int)(attackStrengthScale * 19.0F);
+/// guiGraphics.blitSprite(background, j, i, 18, 18);
+/// guiGraphics.blit(progress, 18, 18, 0, 18 - k, j, i + 18 - k, 18, k);
+/// ```
+///
+/// The background plate is drawn in full; the progress sprite is the
+/// **bottom** `k` rows of the same 18×18 cell (`vOffset = 18 - k`,
+/// `height = k`), so the gauge fills upward from the hotbar's bottom edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HotbarAttackIndicator {
+    /// Full 18×18 plate at `(j, i)`.
+    pub background: UiRect,
+    /// The visible `18 × k` fill, bottom-anchored inside the plate.
+    pub progress: UiRect,
+    /// Source `v` offset the `progress` sprite is cropped from
+    /// (`18 - k`), and its height (`k`).
+    pub progress_crop: (u32, u32),
+}
+
+/// Vanilla HOTBAR attack-indicator geometry, or `None` when the gauge must
+/// not paint: the setting is not `Hotbar`, the strength is already `1.0`,
+/// or the input is not finite.
+pub fn hotbar_attack_indicator(
+    logical_w: i32,
+    logical_h: i32,
+    attack_strength: f32,
+    main_hand_right: bool,
+) -> Option<HotbarAttackIndicator> {
+    if !attack_strength.is_finite() {
+        return None;
+    }
+    let strength = attack_strength.clamp(0.0, 1.0);
+    if strength >= 1.0 {
+        return None;
+    }
+    let cx = logical_w / 2;
+    let x = if main_hand_right {
+        cx + 91 + 6
+    } else {
+        cx - 91 - 22
+    };
+    let y = logical_h - 20;
+    let background = UiRect::new(x, y, HOTBAR_ATTACK_INDICATOR_SIZE as u32, HOTBAR_ATTACK_INDICATOR_SIZE as u32);
+    let filled = ((strength * HOTBAR_ATTACK_INDICATOR_PROGRESS_SCALE) as i32)
+        .clamp(0, HOTBAR_ATTACK_INDICATOR_SIZE);
+    let progress = UiRect::new(
+        x,
+        y + HOTBAR_ATTACK_INDICATOR_SIZE - filled,
+        HOTBAR_ATTACK_INDICATOR_SIZE as u32,
+        filled as u32,
+    );
+    Some(HotbarAttackIndicator {
+        background,
+        progress,
+        progress_crop: (
+            (HOTBAR_ATTACK_INDICATOR_SIZE - filled) as u32,
+            filled as u32,
+        ),
+    })
+}
+
 /// Per-frame layout state: the draw list, GUI scale, logical viewport,
 /// and the claim log (logical-px rects; converted to physical pixels for
 /// the report at the end).
@@ -2434,5 +2513,51 @@ mod tests {
         assert!(long.ends_with(" (Megu)"), "{long}");
         // `Minecraft ` (10 cells) + a 16-cell clipped version + ` (Megu)`.
         assert!(crate::draw::text_cells(&long) <= 10 + 16 + 7);
+    }
+}
+
+#[cfg(test)]
+mod hotbar_attack_indicator_tests {
+    use super::*;
+
+    #[test]
+    fn hotbar_gauge_matches_the_vanilla_item_hotbar_geometry() {
+        // `Gui.renderItemHotbar`, 854×480 logical px, right hand:
+        //   i = 480 - 20 = 460, j = 427 + 91 + 6 = 524.
+        let gauge = hotbar_attack_indicator(854, 480, 0.5, true).expect("gauge");
+        assert_eq!(gauge.background.x, 524);
+        assert_eq!(gauge.background.y, 460);
+        assert_eq!(gauge.background.w, 18);
+        assert_eq!(gauge.background.h, 18);
+        // k = (int)(0.5 * 19) = 9 rows, bottom-anchored.
+        assert_eq!(gauge.progress_crop, (9, 9));
+        assert_eq!(gauge.progress.x, 524);
+        assert_eq!(gauge.progress.y, 460 + 9);
+        assert_eq!(gauge.progress.h, 9);
+
+        // Left-handed play mirrors the plate to the hotbar's other side:
+        //   j = 427 - 91 - 22 = 314.
+        let left = hotbar_attack_indicator(854, 480, 0.5, false).expect("gauge");
+        assert_eq!(left.background.x, 314);
+    }
+
+    #[test]
+    fn hotbar_gauge_is_absent_at_full_strength_and_on_hostile_input() {
+        // `getAttackStrengthScale() < 1.0` is the vanilla gate.
+        assert!(hotbar_attack_indicator(854, 480, 1.0, true).is_none());
+        assert!(hotbar_attack_indicator(854, 480, 1.5, true).is_none());
+        assert!(hotbar_attack_indicator(854, 480, f32::NAN, true).is_none());
+        assert!(hotbar_attack_indicator(854, 480, 0.0, true).is_some());
+    }
+
+    #[test]
+    fn hotbar_gauge_stays_inside_tiny_viewports() {
+        for (w, h) in [(320, 240), (80, 60), (17, 11)] {
+            if let Some(gauge) = hotbar_attack_indicator(w, h, 0.5, true) {
+                assert_eq!(gauge.background.h, 18);
+                assert!(gauge.progress.y >= gauge.background.y);
+                assert!(gauge.progress.bottom() <= gauge.background.bottom());
+            }
+        }
     }
 }
