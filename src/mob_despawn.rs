@@ -97,29 +97,19 @@ pub(crate) fn mark_mob_picked_up_item(eid: i32, item_id: u32) {
     update_mob_persistence_flags(eid, |flags| flags.persistence_required = true);
 }
 
-/// `canPickUpLoot`/item-holding types in the pinned 1.21.1 registry: zombies
-/// and their variants, skeletons and their variants, piglins, and the
-/// item-carrying fox and allay. A mob not in this list drops nothing into
-/// `mob_picked_up_items` and keeps the normal despawn schedule.
+/// Whether the type's constructor or spawn finaliser arms
+/// `Mob.setCanPickUpLoot` — the pinned jar's `can_pick_up_loot` fact. The
+/// `always` sites (`dolphin`, `fox`, `panda`, `pillager`, `piglin_brute`,
+/// `villager`, the piglin line) and the `spawn_roll` sites (zombies, skeletons,
+/// drowned, husks, zombified piglins) answer true; `never` and the no-op
+/// `self_copy` (`allay`, whose item handling is its own goal) answer false.
+/// A mob that cannot pick items up drops nothing into `mob_picked_up_items`
+/// and keeps the normal despawn schedule.
 pub(crate) fn mob_can_pick_up_dropped_item(etype: i64) -> bool {
     let Some(spec) = entity_spec_by_id(etype) else {
         return false;
     };
-    matches!(
-        spec.name,
-        "minecraft:allay"
-            | "minecraft:bogged"
-            | "minecraft:drowned"
-            | "minecraft:fox"
-            | "minecraft:husk"
-            | "minecraft:piglin"
-            | "minecraft:skeleton"
-            | "minecraft:stray"
-            | "minecraft:wither_skeleton"
-            | "minecraft:zombie"
-            | "minecraft:zombie_villager"
-            | "minecraft:zombified_piglin"
-    )
+    entity_can_pick_up_loot(spec.name).unwrap_or(false)
 }
 
 /// A mob takes one dropped item only when its type picks items up and it is
@@ -381,6 +371,13 @@ pub(crate) fn mob_fire_and_persistence_tick_step(
 }
 
 fn live_despawn_exempt(mob: &Mob) -> bool {
+    should_exempt_from_despawn(live_persistence_flags(mob))
+}
+
+/// The persistence causes a live mob carries right now: the stored bits merged
+/// with the live registries, which are authoritative even when nobody set one —
+/// a name tag, a lead tether, a held found item, a live mount, a tamed owner.
+fn live_persistence_flags(mob: &Mob) -> MobPersistenceFlags {
     let mut flags = mob_persistence_flags()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -420,7 +417,104 @@ fn live_despawn_exempt(mob: &Mob) -> bool {
     // exemption from a stored bit.
     flags.from_bucket &=
         despawn_policy_1211(mob.etype).is_some_and(DespawnPolicy::persists_from_bucket);
-    should_exempt_from_despawn(flags)
+    flags
+}
+
+/// Entity ids of the raiders of a live raid — the mobs whose
+/// `Raider.getCurrentRaid()` answers non-null. Sampled once per despawn sweep,
+/// before the `mobs()` lock: the raid step takes the raid registry before the
+/// mob list and a sweep must never invert that order.
+fn live_raid_raider_eids() -> HashSet<i32> {
+    live_raid_mobs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .keys()
+        .copied()
+        .collect()
+}
+
+/// `Mob.removeWhenFarAway(double)` for one live mob. `always`/`never` are type
+/// facts; a `conditional` override is evaluated from its own extracted
+/// predicate list — the official method names the resolved body invokes — so no
+/// answer here is keyed on an entity name.
+fn live_removal_applies(mob: &Mob, policy: DespawnPolicy, raid_raiders: &HashSet<i32>) -> bool {
+    match policy.removal() {
+        RemoveWhenFarAway::Always => true,
+        RemoveWhenFarAway::Never => false,
+        RemoveWhenFarAway::Conditional => {
+            conditional_removal_applies(mob, raid_raiders).unwrap_or_else(|| {
+                warn_unmodelled_removal_override(mob);
+                // The pre-extraction answer: the type removes itself once the
+                // nearest player passes its category distance.
+                true
+            })
+        }
+    }
+}
+
+/// The override's own formula, in the shape its extracted predicate list names
+/// it. `None` means the predicate asks state this build does not carry; the
+/// caller answers the pre-extraction value and reports the gap once.
+fn conditional_removal_applies(mob: &Mob, raid_raiders: &HashSet<i32>) -> Option<bool> {
+    let spec = entity_spec_by_id(mob.etype)?;
+    let row = entity_type_fact_row(spec.name)?;
+    let predicates = row
+        .get("remove_when_far_away_predicates")?
+        .as_arr()?
+        .iter()
+        .map(J::str)
+        .collect::<Vec<_>>();
+    match predicates.as_slice() {
+        // `AbstractFish`/`Axolotl`: `!fromBucket() && !hasCustomName()`.
+        ["fromBucket", "hasCustomName"] => {
+            let flags = live_persistence_flags(mob);
+            Some(!flags.from_bucket && !flags.custom_named)
+        }
+        // `Piglin`/`Hoglin`: `!isPersistenceRequired()`.
+        ["isPersistenceRequired"] => Some(!live_persistence_flags(mob).persistence_required),
+        // `Raider`: `getCurrentRaid() == null ? super.removeWhenFarAway(d) :
+        // false`. The super is `PatrollingMonster`'s `!isPatrolling() || d >
+        // 16384`; this build carries no patrol flag (`live_spawn_patrol` spawns
+        // plain pillagers), so the non-raid answer is `true`. A raider of a
+        // live raid is never removed.
+        ["getCurrentRaid", "removeWhenFarAway"] => Some(!raid_raiders.contains(&mob.eid)),
+        // `Cat`: `!isTame() && tickCount > 2400`. Taming is live state; the
+        // entity age behind `tickCount` is not carried per mob.
+        ["isTame"] => None,
+        // `Ocelot`: `!isTrusting() && tickCount > 2400`.
+        ["isTrusting"] => None,
+        // `Chicken`: `isChickenJockey()`, so a plain chicken never removes
+        // itself at distance. A jockey chicken is a *vehicle*, which the
+        // persistence flags already exempt, so `false` is the whole answer this
+        // build can reach.
+        ["isChickenJockey"] => Some(false),
+        // `ZombieVillager`: `!isConverting() && villagerXp == 0`.
+        ["isConverting"] => None,
+        _ => None,
+    }
+}
+
+/// The `conditional` overrides whose live state this build does not model fall
+/// back to the pre-extraction answer, once per type, so the gap is observable
+/// rather than silent.
+fn warn_unmodelled_removal_override(mob: &Mob) {
+    static WARNED: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let Some(spec) = entity_spec_by_id(mob.etype) else {
+        return;
+    };
+    if WARNED
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(spec.name)
+    {
+        eprintln!(
+            "[mob-despawn] {} asks live state this build does not carry for its \
+             `removeWhenFarAway` override; it keeps the category-distance removal rule \
+             until that state is modelled.",
+            spec.name
+        );
+    }
 }
 
 thread_local! {
@@ -476,28 +570,22 @@ impl NaturalHostile {
         self.previous_hurt_tick = hurt_tick;
     }
 
-    fn check_despawn(&mut self, peaceful: bool, distance_sq: Option<f64>) -> bool {
-        let persistent = self.persistent_or_passenger
-            || self.mob.upgrade().is_some_and(|mob| live_despawn_exempt(&mob));
-        // Mob.checkDespawn draws before testing the inner radius, even after a far discard.
-        // These tracked mobs inherit both removal policies.
-        let roll = if !peaceful
-            && !persistent
-            && distance_sq.is_some()
-            && self.no_action_time > 600
-        {
-            self.rng.next_bound(800)
-        } else {
-            1
-        };
-        match evaluate_despawn_with_peaceful(
+    fn check_despawn(
+        &mut self,
+        mob: &Mob,
+        peaceful: bool,
+        distance_sq: Option<f64>,
+        raid_raiders: &HashSet<i32>,
+    ) -> bool {
+        match check_despawn_decision(
+            mob,
+            self.policy,
             peaceful,
             distance_sq,
             self.no_action_time,
-            persistent,
-            true,
-            self.policy,
-            roll,
+            self.persistent_or_passenger,
+            raid_raiders,
+            &mut self.rng,
         ) {
             DespawnDecision::DespawnNow | DespawnDecision::DespawnRandom => true,
             DespawnDecision::ResetNoActionTime => {
@@ -558,6 +646,9 @@ fn tick_natural_hostile_despawn() {
         let sky_darken = current_sky_darken();
         let mut lighting = HashMap::new();
         let mut discarded = HashMap::new();
+        // Sampled before the loop and never held across a mob read: the raid
+        // step takes the raid registry before the mob list.
+        let raid_raiders = live_raid_raider_eids();
         hostiles.retain_mut(|hostile| {
             let Some(mob) = hostile.mob.upgrade() else {
                 return false;
@@ -574,7 +665,7 @@ fn tick_natural_hostile_despawn() {
             let distance = players
                 .get(&mob.dim)
                 .and_then(|players| nearest_player_distance_sq(players, [x, y, z]));
-            if hostile.check_despawn(peaceful, distance) {
+            if hostile.check_despawn(&mob, peaceful, distance, &raid_raiders) {
                 discarded.insert(mob.eid, mob);
                 return false;
             }
@@ -709,15 +800,15 @@ mod mob_despawn_tests {
             let mut hostile = NaturalHostile::new(&mob, ZERO_ROLL_SEED);
             hostile.no_action_time = 601;
             let initial_rng = hostile.rng.state48();
-            assert!(!hostile.check_despawn(false, Some(129.0_f64.powi(2))));
-            assert!(!hostile.check_despawn(false, Some(64.0_f64.powi(2))));
+            assert!(!hostile.check_despawn(&mob, false, Some(129.0_f64.powi(2)), &HashSet::new()));
+            assert!(!hostile.check_despawn(&mob, false, Some(64.0_f64.powi(2)), &HashSet::new()));
             assert_eq!(hostile.no_action_time, 0);
             assert_eq!(hostile.rng.state48(), initial_rng);
-            assert!(hostile.check_despawn(true, None));
+            assert!(hostile.check_despawn(&mob, true, None, &HashSet::new()));
         }
         set_mob_persistence_flags(mob.eid, MobPersistenceFlags::default());
         let mut hostile = NaturalHostile::new(&mob, ZERO_ROLL_SEED);
-        assert!(hostile.check_despawn(false, Some(129.0_f64.powi(2))));
+        assert!(hostile.check_despawn(&mob, false, Some(129.0_f64.powi(2)), &HashSet::new()));
     }
 
     fn zombie(eid: i32, pos: (f64, f64, f64)) -> Arc<Mob> {
@@ -758,33 +849,33 @@ mod mob_despawn_tests {
         let mut hostile = NaturalHostile::new(&mob, ZERO_ROLL_SEED);
         let initial_rng = hostile.rng.state48();
         for _ in 0..600 {
-            assert!(!hostile.check_despawn(false, Some(64.0_f64.powi(2))));
+            assert!(!hostile.check_despawn(&mob, false, Some(64.0_f64.powi(2)), &HashSet::new()));
             hostile.advance_ai_step(false);
         }
-        assert!(!hostile.check_despawn(false, Some(64.0_f64.powi(2))));
+        assert!(!hostile.check_despawn(&mob, false, Some(64.0_f64.powi(2)), &HashSet::new()));
         assert_eq!(hostile.rng.state48(), initial_rng);
         hostile.advance_ai_step(false);
-        assert!(hostile.check_despawn(false, Some(64.0_f64.powi(2))));
+        assert!(hostile.check_despawn(&mob, false, Some(64.0_f64.powi(2)), &HashSet::new()));
 
         let mut nonzero = NaturalHostile::new(&mob, 0);
         nonzero.no_action_time = 601;
-        assert!(!nonzero.check_despawn(false, Some(64.0_f64.powi(2))));
+        assert!(!nonzero.check_despawn(&mob, false, Some(64.0_f64.powi(2)), &HashSet::new()));
     }
 
     #[test]
     fn distance_boundaries_and_proximity_reset() {
         let mob = zombie(10, (0.0, 70.0, 0.0));
         let mut hostile = NaturalHostile::new(&mob, ZERO_ROLL_SEED);
-        assert!(!hostile.check_despawn(false, Some(128.0_f64.powi(2))));
-        assert!(hostile.check_despawn(false, Some(128.01_f64.powi(2))));
+        assert!(!hostile.check_despawn(&mob, false, Some(128.0_f64.powi(2)), &HashSet::new()));
+        assert!(hostile.check_despawn(&mob, false, Some(128.01_f64.powi(2)), &HashSet::new()));
 
         hostile.no_action_time = 599;
-        assert!(!hostile.check_despawn(false, Some(32.0_f64.powi(2))));
+        assert!(!hostile.check_despawn(&mob, false, Some(32.0_f64.powi(2)), &HashSet::new()));
         assert_eq!(hostile.no_action_time, 599);
         hostile.advance_ai_step(true);
         assert_eq!(hostile.no_action_time, 602);
         let initial_rng = hostile.rng.state48();
-        assert!(!hostile.check_despawn(false, Some(31.99_f64.powi(2))));
+        assert!(!hostile.check_despawn(&mob, false, Some(31.99_f64.powi(2)), &HashSet::new()));
         assert_ne!(hostile.rng.state48(), initial_rng);
         assert_eq!(hostile.no_action_time, 0);
     }
@@ -795,15 +886,15 @@ mod mob_despawn_tests {
         let mut hostile = NaturalHostile::new(&mob, ZERO_ROLL_SEED);
         hostile.no_action_time = 601;
         let initial_rng = hostile.rng.state48();
-        assert!(!hostile.check_despawn(false, None));
+        assert!(!hostile.check_despawn(&mob, false, None, &HashSet::new()));
         assert_eq!(hostile.no_action_time, 601);
         assert_eq!(hostile.rng.state48(), initial_rng);
 
         hostile.persistent_or_passenger = true;
-        assert!(!hostile.check_despawn(false, Some(129.0_f64.powi(2))));
+        assert!(!hostile.check_despawn(&mob, false, Some(129.0_f64.powi(2)), &HashSet::new()));
         assert_eq!(hostile.no_action_time, 0);
         assert_eq!(hostile.rng.state48(), initial_rng);
-        assert!(hostile.check_despawn(true, None));
+        assert!(hostile.check_despawn(&mob, true, None, &HashSet::new()));
     }
 
     #[test]
@@ -814,7 +905,7 @@ mod mob_despawn_tests {
         *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) = 19.0;
         hostile.observe_hurt(&mob, *mob.hp.lock().unwrap_or_else(|e| e.into_inner()));
         assert_eq!(hostile.no_action_time, 0);
-        assert!(!hostile.check_despawn(false, Some(64.0_f64.powi(2))));
+        assert!(!hostile.check_despawn(&mob, false, Some(64.0_f64.powi(2)), &HashSet::new()));
     }
 
     #[test]
@@ -1023,8 +1114,8 @@ mod mob_despawn_tests {
         assert!(flags.custom_named && flags.persistence_required);
         let mut hostile = NaturalHostile::new(&named, ZERO_ROLL_SEED);
         hostile.no_action_time = 2000;
-        assert!(!hostile.check_despawn(false, far));
-        assert!(!hostile.check_despawn(false, far));
+        assert!(!hostile.check_despawn(&named, false, far, &HashSet::new()));
+        assert!(!hostile.check_despawn(&named, false, far, &HashSet::new()));
 
         // A zombie holding a found item never despawns.
         let holder = zombie(77_002, (0.0, 70.0, 0.0));
@@ -1033,7 +1124,7 @@ mod mob_despawn_tests {
         assert!(live_despawn_exempt(&holder));
         let mut hostile = NaturalHostile::new(&holder, ZERO_ROLL_SEED);
         hostile.no_action_time = 2000;
-        assert!(!hostile.check_despawn(false, far));
+        assert!(!hostile.check_despawn(&holder, false, far, &HashSet::new()));
 
         // A live lead tether exempts with no stored flag at all.
         let leashed = zombie(77_003, (0.0, 70.0, 0.0));
@@ -1047,20 +1138,26 @@ mod mob_despawn_tests {
         assert!(live_despawn_exempt(&leashed));
         let mut hostile = NaturalHostile::new(&leashed, ZERO_ROLL_SEED);
         hostile.no_action_time = 2000;
-        assert!(!hostile.check_despawn(false, far));
+        assert!(!hostile.check_despawn(&leashed, false, far, &HashSet::new()));
 
         // A plain zombie at the same distance still discards instantly: the
         // exemptions did not weaken the gate.
         let plain = zombie(77_004, (0.0, 70.0, 0.0));
         let mut hostile = NaturalHostile::new(&plain, ZERO_ROLL_SEED);
         hostile.no_action_time = 2000;
-        assert!(hostile.check_despawn(false, far));
+        assert!(hostile.check_despawn(&plain, false, far, &HashSet::new()));
 
         // Peaceful still removes named/pickup/leashed hostiles, matching
         // vanilla Mob.checkDespawn's difficulty branch before persistence.
-        let named = NaturalHostile::new(&named, ZERO_ROLL_SEED).check_despawn(true, None);
-        let holder = NaturalHostile::new(&holder, ZERO_ROLL_SEED).check_despawn(true, None);
-        assert!(named && holder);
+        let peaceful_check = |mob: &Arc<Mob>| {
+            NaturalHostile::new(mob, ZERO_ROLL_SEED).check_despawn(
+                mob,
+                true,
+                None,
+                &HashSet::new(),
+            )
+        };
+        assert!(peaceful_check(&named) && peaceful_check(&holder));
 
         mob_custom_names()
             .lock()
@@ -1080,6 +1177,7 @@ mod mob_despawn_tests {
 
         let _guard = crate::world_guard();
 
+        // `always` sites plus the `spawn_roll` zombie/skeleton lines.
         for name in [
             "zombie",
             "zombie_villager",
@@ -1092,11 +1190,17 @@ mod mob_despawn_tests {
             "piglin",
             "zombified_piglin",
             "fox",
-            "allay",
+            "dolphin",
+            "panda",
+            "pillager",
+            "piglin_brute",
+            "villager",
         ] {
             assert!(mob_can_pick_up_dropped_item(name_to_etype(name).unwrap()), "{name}");
         }
-        for name in ["cow", "creeper", "piglin_brute", "villager", "item"] {
+        // `allay` only ever calls `setCanPickUpLoot(canPickUpLoot())`, so its
+        // own item handling is a goal, not the `Mob` pickup path.
+        for name in ["cow", "creeper", "allay", "sheep", "iron_golem", "item"] {
             assert!(!mob_can_pick_up_dropped_item(name_to_etype(name).unwrap()), "{name}");
         }
         assert!(!mob_can_pick_up_dropped_item(i64::MAX));
@@ -1247,7 +1351,7 @@ mod mob_despawn_tests {
         let holder = zombie(78_001, (0.0, 70.0, 0.0));
         let mut hostile = NaturalHostile::new(&holder, ZERO_ROLL_SEED);
         hostile.no_action_time = 2000;
-        assert!(!hostile.check_despawn(false, Some(200.0_f64.powi(2))));
+        assert!(!hostile.check_despawn(&holder, false, Some(200.0_f64.powi(2)), &HashSet::new()));
 
         clear_mob_persistence_state(78_001);
     }
@@ -1707,6 +1811,8 @@ mod mob_despawn_tests {
                 (90_033, "ghast"),
                 (90_034, "cod"),
                 (90_035, "villager"),
+                (90_036, "warden"),
+                (90_037, "wither"),
             ] {
                 register_live_mob_for_despawn(
                     &mut live,
@@ -1727,15 +1833,216 @@ mod mob_despawn_tests {
         });
         assert_eq!(
             tracked,
-            [90_031],
+            [90_031, 90_036, 90_037],
             "only `Monster` subclasses join the natural-hostile tracker"
         );
 
-        // Peaceful discards the zombie and keeps the ghast: `shouldDespawnInPeaceful`
-        // is a class check, not a spawn-table one.
+        // Peaceful discards every type whose `shouldDespawnInPeaceful` answers
+        // true — the zombie, and the warden and wither that inherit
+        // `Monster`'s `iconst_1` — while the ghast, a `FlyingMob` that declares
+        // the override itself, is discarded by the all-mob sweep it joined, and
+        // bats/fish/villagers stay.
         tick_natural_hostile_despawn();
         live_all_mob_despawn_tick();
-        assert_eq!(fixture_eids(), [90_032, 90_033, 90_034, 90_035]);
+        assert_eq!(fixture_eids(), [90_032, 90_034, 90_035]);
         clear_despawn_fixtures();
+    }
+    /// `Mob.removeWhenFarAway` for the passive classes answers `false`, so the
+    /// 128-block category distance never discards them: a cow, sheep, villager,
+    /// iron golem or allay 200 blocks from the only player survives any number
+    /// of idle ticks.
+    #[test]
+    fn passives_never_remove_themselves_from_the_only_player() {
+        let _guard = crate::world_guard();
+        let far = Some(200.0_f64.powi(2));
+        for (index, name) in ["cow", "sheep", "villager", "iron_golem", "allay"]
+            .iter()
+            .enumerate()
+        {
+            let mob = mob_named(
+                9_100 + index as i32,
+                (0.0, 70.0, 0.0),
+                DimId::Overworld,
+                name,
+            );
+            let policy = despawn_policy_1211(mob.etype).unwrap_or_else(|| panic!("{name}"));
+            assert_eq!(policy.removal(), RemoveWhenFarAway::Never, "{name}");
+            let mut rng = Lcg::new(ZERO_ROLL_SEED);
+            for idle in [0, 600, 601, 2_000] {
+                assert_eq!(
+                    check_despawn_decision(
+                        &mob,
+                        policy,
+                        false,
+                        far,
+                        idle,
+                        false,
+                        &HashSet::new(),
+                        &mut rng,
+                    ),
+                    DespawnDecision::Keep,
+                    "{name} must survive 200 blocks at {idle} idle ticks"
+                );
+            }
+            clear_mob_persistence_state(mob.eid);
+        }
+    }
+
+    /// Every type whose `shouldDespawnInPeaceful` answers true leaves on the
+    /// first difficulty check — ghast declares the override on a `FlyingMob`
+    /// base, and warden/wither inherit `Monster`'s `iconst_1` — while the
+    /// classes that override it to false stay.
+    #[test]
+    fn peaceful_discards_ghast_warden_and_wither_within_one_check() {
+        let _guard = crate::world_guard();
+        for (index, name) in ["ghast", "warden", "wither", "zombie", "phantom"]
+            .iter()
+            .enumerate()
+        {
+            let mob = mob_named(
+                9_200 + index as i32,
+                (0.0, 70.0, 0.0),
+                DimId::Overworld,
+                name,
+            );
+            let policy = despawn_policy_1211(mob.etype).unwrap_or_else(|| panic!("{name}"));
+            assert!(live_despawns_in_peaceful(&mob, policy), "{name}");
+            let mut rng = Lcg::new(ZERO_ROLL_SEED);
+            assert_eq!(
+                check_despawn_decision(
+                    &mob,
+                    policy,
+                    true,
+                    Some(64.0_f64.powi(2)),
+                    2_000,
+                    false,
+                    &HashSet::new(),
+                    &mut rng,
+                ),
+                DespawnDecision::DespawnNow,
+                "{name} must be discarded by its first Peaceful check"
+            );
+            clear_mob_persistence_state(mob.eid);
+        }
+        for (index, name) in ["ender_dragon", "hoglin", "shulker", "cow", "villager"]
+            .iter()
+            .enumerate()
+        {
+            let mob = mob_named(
+                9_250 + index as i32,
+                (0.0, 70.0, 0.0),
+                DimId::Overworld,
+                name,
+            );
+            let policy = despawn_policy_1211(mob.etype).unwrap_or_else(|| panic!("{name}"));
+            assert!(!live_despawns_in_peaceful(&mob, policy), "{name}");
+            let mut rng = Lcg::new(ZERO_ROLL_SEED);
+            assert_eq!(
+                check_despawn_decision(
+                    &mob,
+                    policy,
+                    true,
+                    Some(64.0_f64.powi(2)),
+                    // No idle ticks: the 600-tick random branch must not draw
+                    // here, so the only live gate left is the Peaceful rule.
+                    0,
+                    false,
+                    &HashSet::new(),
+                    &mut rng,
+                ),
+                DespawnDecision::Keep,
+                "{name} must survive Peaceful"
+            );
+            clear_mob_persistence_state(mob.eid);
+        }
+    }
+
+    /// `Mob.pickUpItem` ends with `setPersistenceRequired`, so a type whose
+    /// class arms `setCanPickUpLoot` takes one dropped item and then survives
+    /// the distance rules.
+    #[test]
+    fn vanilla_pickup_types_take_a_dropped_item_and_become_persistent() {
+        let _guard = crate::world_guard();
+        for (index, name) in ["dolphin", "panda", "pillager", "piglin_brute", "villager"]
+            .iter()
+            .enumerate()
+        {
+            let eid = 9_300 + index as i32;
+            let mut mob = mob_at(eid, (0.0, 70.0, 0.0), DimId::Overworld, name);
+            let dropped = DroppedItemCandidate {
+                item_eid: eid + 100,
+                item_id: 276,
+                dim: DimId::Overworld,
+                x: 0.5,
+                y: 70.0,
+                z: 0.5,
+            };
+            let accepted = evaluate_mob_item_pickups(
+                std::slice::from_mut(&mut mob),
+                &[dropped],
+                MOB_ITEM_PICKUP_RADIUS,
+            );
+            assert_eq!(accepted.len(), 1, "{name} must take the dropped item");
+            assert_eq!(accepted[0].item_id, 276, "{name}");
+            assert!(live_despawn_exempt(&mob), "{name} must be persistent");
+            let policy = despawn_policy_1211(mob.etype).unwrap_or_else(|| panic!("{name}"));
+            let mut rng = Lcg::new(ZERO_ROLL_SEED);
+            assert_eq!(
+                check_despawn_decision(
+                    &mob,
+                    policy,
+                    false,
+                    Some(200.0_f64.powi(2)),
+                    2_000,
+                    false,
+                    &HashSet::new(),
+                    &mut rng,
+                ),
+                DespawnDecision::ResetNoActionTime,
+                "{name} holding the item survives 200 blocks"
+            );
+            clear_mob_persistence_state(eid);
+        }
+        // A type whose class never arms `setCanPickUpLoot` ignores the drop.
+        let mut cow = mob_at(9_400, (0.0, 70.0, 0.0), DimId::Overworld, "cow");
+        let dropped = DroppedItemCandidate {
+            item_eid: 9_500,
+            item_id: 276,
+            dim: DimId::Overworld,
+            x: 0.0,
+            y: 70.0,
+            z: 0.0,
+        };
+        assert!(evaluate_mob_item_pickups(
+            std::slice::from_mut(&mut cow),
+            &[dropped],
+            MOB_ITEM_PICKUP_RADIUS,
+        )
+        .is_empty());
+        assert!(!live_despawn_exempt(&cow));
+    }
+
+    /// A `conditional` `removeWhenFarAway` override is answered from its own
+    /// extracted predicate list, not from the spawn-table category.
+    #[test]
+    fn conditional_removal_overrides_follow_their_extracted_predicates() {
+        let _guard = crate::world_guard();
+        // `Chicken.removeWhenFarAway` is `isChickenJockey()`: a plain chicken
+        // never removes itself at distance.
+        let chicken = mob_named(9_600, (0.0, 70.0, 0.0), DimId::Overworld, "chicken");
+        let policy = despawn_policy_1211(chicken.etype).unwrap_or_else(|| panic!("chicken"));
+        assert_eq!(policy.removal(), RemoveWhenFarAway::Conditional);
+        assert!(!live_removal_applies(&chicken, policy, &HashSet::new()));
+        clear_mob_persistence_state(chicken.eid);
+
+        // `Raider.removeWhenFarAway` is `getCurrentRaid() == null ?
+        // super.removeWhenFarAway(d) : false`.
+        let pillager = mob_named(9_601, (0.0, 70.0, 0.0), DimId::Overworld, "pillager");
+        let raider = despawn_policy_1211(pillager.etype).unwrap_or_else(|| panic!("pillager"));
+        assert_eq!(raider.removal(), RemoveWhenFarAway::Conditional);
+        assert!(live_removal_applies(&pillager, raider, &HashSet::new()));
+        let in_raid: HashSet<i32> = [9_601].into_iter().collect();
+        assert!(!live_removal_applies(&pillager, raider, &in_raid));
+        clear_mob_persistence_state(pillager.eid);
     }
 }

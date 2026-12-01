@@ -357,6 +357,7 @@ pub(crate) fn evaluate_despawn(
 /// Peaceful is checked before persistence in Mob.checkDespawn.
 pub(crate) fn evaluate_despawn_with_peaceful(
     peaceful: bool,
+    despawns_in_peaceful: bool,
     distance_sq: Option<f64>,
     no_action_time: i32,
     persistent_or_passenger: bool,
@@ -364,7 +365,7 @@ pub(crate) fn evaluate_despawn_with_peaceful(
     policy: DespawnPolicy,
     rng_next_800: i32,
 ) -> DespawnDecision {
-    if peaceful && policy.despawns_in_peaceful() {
+    if peaceful && despawns_in_peaceful {
         DespawnDecision::DespawnNow
     } else {
         evaluate_despawn(
@@ -377,6 +378,63 @@ pub(crate) fn evaluate_despawn_with_peaceful(
             rng_next_800,
         )
     }
+}
+
+/// `Mob.checkDespawn` for one live mob: the Peaceful discard, the persistence
+/// exemptions, the two distance rules and the pre-drawn random roll, in
+/// vanilla's order. Both despawn passes evaluate every mob through this one
+/// function so the natural-hostile tracker and the all-mob sweep can never
+/// disagree about a mob's own type.
+///
+/// `no_action_time` is read, not advanced: the caller owns the idle counter and
+/// applies [`DespawnDecision::ResetNoActionTime`].
+pub(crate) fn check_despawn_decision(
+    mob: &Mob,
+    policy: DespawnPolicy,
+    peaceful: bool,
+    distance_sq: Option<f64>,
+    no_action_time: i32,
+    persistent_or_passenger: bool,
+    raid_raiders: &HashSet<i32>,
+    rng: &mut Lcg,
+) -> DespawnDecision {
+    let despawns_in_peaceful = peaceful && live_despawns_in_peaceful(mob, policy);
+    // Persistence only matters once the mob is far enough for a discard
+    // decision; inside the 32-block reset radius every outcome is
+    // `ResetNoActionTime` either way.
+    let needs_exempt = !despawns_in_peaceful
+        && distance_sq.is_some_and(|dist| dist >= policy.no_despawn_distance().powi(2));
+    // A persistent mob skips `checkDespawn`'s whole distance branch, and the
+    // random draw behind it, so the exemption folded in here must gate the roll.
+    let persistent = persistent_or_passenger || (needs_exempt && live_despawn_exempt(mob));
+    // Mob.checkDespawn draws before testing the inner radius, even after a far discard.
+    let roll = if !peaceful && !persistent && distance_sq.is_some() && no_action_time > 600 {
+        rng.next_bound(800)
+    } else {
+        1
+    };
+    // `removeWhenFarAway(d)` is only reached from the two discard branches, so
+    // a decision that cannot discard never pays for the conditional overrides'
+    // live state (and never reports an unmodelled one).
+    let far = distance_sq.is_some_and(|dist| dist > policy.despawn_distance().powi(2));
+    let random = distance_sq.is_some_and(|dist| dist > policy.no_despawn_distance().powi(2))
+        && no_action_time > 600
+        && roll == 0;
+    let removal = if !persistent && (far || random) {
+        live_removal_applies(mob, policy, raid_raiders)
+    } else {
+        false
+    };
+    evaluate_despawn_with_peaceful(
+        peaceful,
+        despawns_in_peaceful,
+        distance_sq,
+        no_action_time,
+        persistent,
+        removal,
+        policy,
+        roll,
+    )
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -572,15 +630,6 @@ impl OverworldSpawnMob {
     }
 }
 
-/// BiomeTags.ALLOWS_SURFACE_SLIME_SPAWNS in the pinned tag file.
-const ALLOWS_SURFACE_SLIME_SPAWNS: [&str; 2] = ["minecraft:mangrove_swamp", "minecraft:swamp"];
-
-/// BiomeTags.ALLOWS_TROPICAL_FISH_SPAWNS_AT_ANY_HEIGHT in the pinned tag file.
-const ALLOWS_TROPICAL_FISH_SPAWNS_AT_ANY_HEIGHT: [&str; 1] = ["minecraft:lush_caves"];
-
-/// BiomeTags.MORE_FREQUENT_DROWNED_SPAWNS in the pinned tag file (is_river).
-const MORE_FREQUENT_DROWNED_SPAWNS: [&str; 2] = ["minecraft:frozen_river", "minecraft:river"];
-
 /// BlockTags.AXOLOTLS_SPAWNABLE_ON in the pinned tag file.
 const AXOLOTLS_SPAWNABLE_ON: &str = "minecraft:axolotls_spawnable_on";
 
@@ -612,6 +661,14 @@ pub(crate) trait OverworldSpawnQueries {
     fn is_world_gen(&self) -> bool;
     /// Holder<Biome> at pos, or None when the column has no generator.
     fn biome_id(&self, pos: NaturalSpawnPos) -> Option<String>;
+    /// `Holder<Biome>.is(BiomeTags.<tag>)`: the biome at `pos` is a member of
+    /// `#minecraft:<tag>`. The tag membership comes from the datapack tag
+    /// registry the running server loaded, so a pack that retags a biome wins;
+    /// see [`biome_tag_contains`] for the world that never loaded packs.
+    fn biome_in_tag(&self, pos: NaturalSpawnPos, tag: &str) -> bool {
+        self.biome_id(pos)
+            .is_some_and(|biome| biome_tag_contains(tag, &biome))
+    }
     fn block_id(&self, pos: NaturalSpawnPos) -> &str;
     /// BlockState.is(tag).
     fn block_in_tag(&self, pos: NaturalSpawnPos, tag: &str) -> bool;
@@ -633,6 +690,77 @@ pub(crate) trait OverworldSpawnQueries {
     fn is_halloween(&self) -> bool;
     /// WorldGenLevel.getSeed, for the seeded slime-chunk roll.
     fn world_seed(&self) -> u64;
+}
+
+/// One `worldgen/biome` tag membership query. The running server has the tag
+/// registry loaded, so a live spawn reads it and any pack that retags a biome
+/// wins. A world that never loaded packs — a unit-test world — is answered
+/// from the same tag file the enabled packs and their vanilla-jar fallback
+/// carry, so both paths read the pinned tag data instead of a transcribed
+/// member list.
+fn biome_tag_contains(tag: &str, biome: &str) -> bool {
+    let tag = dp_norm_id(tag);
+    let biome = dp_norm_id(biome);
+    if datapack_tag_known("worldgen/biome", &tag) || datapack_tag_known("biome", &tag) {
+        return datapack_tag_contains("worldgen/biome", &tag, &biome)
+            || datapack_tag_contains("biome", &tag, &biome);
+    }
+    pinned_tag_contains("tags/worldgen/biome", &tag, &biome)
+}
+
+/// `member` is listed by the tag at `dir`/`id`, reading the tag file itself
+/// when no registry holds it. `#` references are followed with the same cycle
+/// guard the registry expansion uses.
+fn pinned_tag_contains(dir: &str, id: &str, member: &str) -> bool {
+    fn walk(dir: &str, id: &str, member: &str, visiting: &mut HashSet<String>) -> bool {
+        if !visiting.insert(id.to_owned()) {
+            return false;
+        }
+        let found = pinned_tag_members(dir, id)
+            .iter()
+            .any(|entry| match entry.strip_prefix('#') {
+                Some(reference) => walk(dir, reference, member, visiting),
+                None => entry == member,
+            });
+        visiting.remove(id);
+        found
+    }
+    walk(dir, id, member, &mut HashSet::new())
+}
+
+/// Members of one `data/<namespace>/<dir>/<id>.json` tag, normalized to
+/// namespaced ids and cached once: the tag files never change inside a run.
+fn pinned_tag_members(dir: &str, id: &str) -> Vec<String> {
+    static CACHE: OnceLock<Mutex<HashMap<(String, String), Vec<String>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Mutex::default);
+    let key = (dir.to_owned(), id.to_owned());
+    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return hit.clone();
+    }
+    let body = worldgen::Gen::dp_resource(dir, id, "json").and_then(|bytes| jparse(&bytes));
+    let mut out = Vec::new();
+    if let Some(values) = body
+        .as_ref()
+        .and_then(|body| body.get("values"))
+        .and_then(J::as_arr)
+    {
+        for value in values {
+            let listed = match value {
+                J::Str(text) => text.clone(),
+                other => other.get("id").map(J::str).unwrap_or_default().to_owned(),
+            };
+            match listed.strip_prefix('#') {
+                Some(reference) => out.push(format!("#{}", dp_norm_id(reference.trim()))),
+                None if !listed.is_empty() => out.push(dp_norm_id(&listed)),
+                None => {}
+            }
+        }
+    }
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, out.clone());
+    out
 }
 
 /// The RandomSource draws the 1.21.1 spawn predicates consume.
@@ -756,9 +884,7 @@ impl OverworldSpawnRules {
                 if flag && world.spawn_is_spawner() {
                     return true;
                 }
-                if world.biome_id(pos).is_some_and(|biome| {
-                    MORE_FREQUENT_DROWNED_SPAWNS.contains(&biome.as_str())
-                }) {
+                if world.biome_in_tag(pos, "more_frequent_drowned_spawns") {
                     return draws.next_int(15) == 0 && flag;
                 }
                 // isDeepEnoughToSpawn: y < seaLevel - 5.
@@ -769,9 +895,8 @@ impl OverworldSpawnRules {
                 if world.spawn_is_spawner() || world.is_peaceful() {
                     return world.spawn_is_spawner() && mob_rules();
                 }
-                if world.biome_id(pos).is_some_and(|biome| {
-                    ALLOWS_SURFACE_SLIME_SPAWNS.contains(&biome.as_str())
-                }) && pos.y > 50
+                if world.biome_in_tag(pos, "allows_surface_slime_spawns")
+                    && pos.y > 50
                     && pos.y < 70
                     && draws.next_f32() < 0.5
                     && draws.next_f32() < world.moon_brightness()
@@ -838,9 +963,7 @@ impl OverworldSpawnRules {
                 {
                     return false;
                 }
-                if world.biome_id(pos).is_some_and(|biome| {
-                    ALLOWS_TROPICAL_FISH_SPAWNS_AT_ANY_HEIGHT.contains(&biome.as_str())
-                }) {
+                if world.biome_in_tag(pos, "allows_tropical_fish_spawns_at_any_height") {
                     return true;
                 }
                 let sea = world.sea_level();
@@ -2179,66 +2302,72 @@ struct AllMobDespawn {
     previous_hurt_tick: Option<u64>,
 }
 
-/// `Mob` subclasses that carry the MISC spawn category. Everything else in
-/// that bucket — armor stands, end crystals, vehicles, projectiles, display
-/// entities — is not a `Mob` subclass and never runs `checkDespawn`.
-fn misc_category_is_mob(spec_name: &str) -> bool {
-    matches!(
-        spec_name,
-        "minecraft:villager" | "minecraft:iron_golem" | "minecraft:snow_golem"
-    )
+/// `Mob.shouldDespawnInPeaceful()` for one type, as the pinned jar's class
+/// hierarchy answers it: `true` for every `Monster` descendant that does not
+/// override the method and for the classes that declare `true` themselves
+/// (ghast), `false` where a class overrides it to `false` (ender dragon,
+/// hoglin, shulker), and the extracted predicate where the answer depends on
+/// live state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PeacefulDespawn {
+    /// `shouldDespawnInPeaceful` answers `false`: Peaceful never discards.
+    Never,
+    /// `shouldDespawnInPeaceful` answers `true`: Peaceful always discards.
+    Always,
+    /// `Slime`/`MagmaCube`: `getSize() > 0`, so the answer is live state.
+    SizedSlime,
 }
 
-/// Monster-category registry rows whose vanilla class is not a `Monster`
-/// subclass: ghast (`FlyingMob`), shulker, warden, hoglin (`Animal`) and the
-/// two bosses. `Mob.shouldDespawnInPeaceful` stays false for them, so Peaceful
-/// never discards them even though their spawn table is `monster`.
-fn mob_despawns_in_peaceful(spec_name: &str, category: EntityMobCategory) -> bool {
-    category == EntityMobCategory::Monster
-        && !matches!(
-            spec_name,
-            "minecraft:ender_dragon"
-                | "minecraft:ghast"
-                | "minecraft:hoglin"
-                | "minecraft:shulker"
-                | "minecraft:warden"
-                | "minecraft:wither"
-        )
+/// `Monster` in the type's superclass chain — `Monster.updateNoActionTime`'s
+/// bright-light idle bonus and the natural-hostile tracker's ownership are
+/// class facts, not spawn-table ones (`ghast` is a `MONSTER` row and a
+/// `FlyingMob`, `slime` is a `MONSTER` row and a plain `Mob`).
+fn entity_is_monster_subclass(spec_name: &str) -> Option<bool> {
+    let flag = entity_type_fact_row(spec_name)?.get("is_monster_subclass")?;
+    match flag {
+        J::Num(value) => Some(*value != 0.0),
+        J::Str(text) => Some(text.as_str() == "true"),
+        _ => None,
+    }
 }
 
-/// `AbstractFish` — cod, salmon, tropical fish, pufferfish and tadpole — and
-/// `Axolotl` are the `Bucketable` classes whose
-/// `requiresCustomPersistence` answers `fromBucket()`, so a mob one of their
-/// buckets placed is persistent before any name tag or lead.
-fn mob_persists_from_bucket(spec_name: &str) -> bool {
-    matches!(
-        spec_name,
-        "minecraft:axolotl"
-            | "minecraft:cod"
-            | "minecraft:pufferfish"
-            | "minecraft:salmon"
-            | "minecraft:tadpole"
-            | "minecraft:tropical_fish"
-    )
+/// One-time notice for the only case where the despawn passes fall back to the
+/// spawn-table rules: the generated entity-facts artefact is not mounted.
+fn warn_absent_entity_facts() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        eprintln!(
+            "[mob-despawn] the extracted Mob behaviour facts are unavailable, so every \
+             despawn decision falls back to the spawn-table rules (the `Monster` category \
+             owns the Peaceful discard, the bright-light idle bonus and the 128/32 radii) \
+             and passives despawn at the category distance. Regenerate with \
+             `python3 tools/vanilla_world_facts.py --write`."
+        );
+    });
 }
 
 /// The `Mob.checkDespawn` inputs one entity type supplies. Vanilla reads them
 /// off the live entity's class and its `EntityType` category; a live [`Mob`]
-/// here carries only its type, so the pinned registry resolves them once per
-/// despawn decision.
+/// here carries only its type, so the pinned entity-facts row resolves them
+/// once per despawn decision.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct DespawnPolicy {
     /// The spawn-cap category both radii come from. `None` is a `Misc` mob —
     /// villagers, golems and wandering traders — whose vanilla category still
     /// carries the 128-block radius.
     category: Option<MobCategory>,
-    /// The vanilla class is a `Monster` subclass: the classes that answer
-    /// `Mob.shouldDespawnInPeaceful` true and take
-    /// `Monster.updateNoActionTime`'s bright-light idle bonus.
+    /// The vanilla class is a `Monster` subclass: the classes that take
+    /// `Monster.updateNoActionTime`'s bright-light idle bonus and own the
+    /// natural-hostile tracker.
     monster_subclass: bool,
     /// `Bucketable.requiresCustomPersistence` answers `fromBucket()` for the
     /// type, so a bucket spawn is persistent.
     from_bucket_persistent: bool,
+    /// `Mob.removeWhenFarAway(double)`: `Always`/`Never` are type facts, and
+    /// `Conditional` asks live entity state.
+    removal: RemoveWhenFarAway,
+    /// `Mob.shouldDespawnInPeaceful()`.
+    peaceful: PeacefulDespawn,
 }
 
 impl DespawnPolicy {
@@ -2250,6 +2379,8 @@ impl DespawnPolicy {
             category: Some(MobCategory::Monster),
             monster_subclass: true,
             from_bucket_persistent: false,
+            removal: RemoveWhenFarAway::Always,
+            peaceful: PeacefulDespawn::Always,
         }
     }
 
@@ -2264,9 +2395,16 @@ impl DespawnPolicy {
         NO_DESPAWN_DISTANCE
     }
 
-    /// `Mob.shouldDespawnInPeaceful` is a class check, not a spawn-table one.
-    pub(crate) const fn despawns_in_peaceful(self) -> bool {
-        self.monster_subclass
+    /// `Mob.shouldDespawnInPeaceful()`'s rule. The answer is live state for a
+    /// slime; [`live_despawns_in_peaceful`] resolves that from the mob.
+    pub(crate) const fn peaceful(self) -> PeacefulDespawn {
+        self.peaceful
+    }
+
+    /// `Mob.removeWhenFarAway(double)`. [`live_removal_applies`] resolves the
+    /// conditional case from the mob.
+    pub(crate) const fn removal(self) -> RemoveWhenFarAway {
+        self.removal
     }
 
     /// `Monster.updateNoActionTime` adds two idle ticks in bright light;
@@ -2287,23 +2425,90 @@ impl DespawnPolicy {
     }
 }
 
+/// `Mob.shouldDespawnInPeaceful()` for one live mob: the type fact, with the
+/// slime size read from the live behavior state instead of assumed.
+pub(crate) fn live_despawns_in_peaceful(mob: &Mob, policy: DespawnPolicy) -> bool {
+    match policy.peaceful() {
+        PeacefulDespawn::Never => false,
+        PeacefulDespawn::Always => true,
+        // `Slime`/`MagmaCube.shouldDespawnInPeaceful` is `getSize() > 0`. The
+        // smallest size this build represents is `Small` (1), so every live
+        // slime reads true; the live read keeps a size-0 slime (none can be
+        // spawned yet) from inheriting the type-level answer.
+        PeacefulDespawn::SizedSlime => {
+            let size = live_mob_states()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&mob.eid)
+                .and_then(|state| match state.behavior.as_ref() {
+                    Some(MobBehaviorState::Slime { behavior, .. }) => Some(behavior.size as i32),
+                    _ => None,
+                })
+                // `SlimeBehavior::new` is `Large`: a slime the state map does
+                // not know is still a spawned slime.
+                .unwrap_or(4);
+            size > 0
+        }
+    }
+}
+
 /// Resolve one entity type's [`DespawnPolicy`]. `None` means the vanilla class
 /// is not a `Mob` subclass — items, projectiles, vehicles, display and block
 /// entities, end crystals and area effect clouds never run `checkDespawn` and
 /// so never enter a despawn pass.
 pub(crate) fn despawn_policy_1211(etype: i64) -> Option<DespawnPolicy> {
     let spec = entity_spec_by_id(etype)?;
-    if spec.category == EntityMobCategory::Misc && !misc_category_is_mob(spec.name) {
-        return None;
+    if entity_type_fact_row(spec.name).is_none() {
+        return despawn_policy_without_facts(spec);
     }
+    // The jar's own `removeWhenFarAway` body decides `Mob` membership: every
+    // `Mob` answers always/never/conditional there, while every other
+    // registration (items, projectiles, vehicles, display entities, end
+    // crystals, area effect clouds, players) carries `null`.
+    let removal = entity_remove_when_far_away(spec.name)?;
     Some(DespawnPolicy {
         category: live_mob_category(etype),
-        // One predicate for both readings: the audited Peaceful matrix already
-        // encodes which `Monster`-category rows are not `Monster` subclasses,
-        // so routing and the Peaceful branch can never drift apart.
-        monster_subclass: mob_despawns_in_peaceful(spec.name, spec.category),
-        from_bucket_persistent: mob_persists_from_bucket(spec.name),
+        monster_subclass: entity_is_monster_subclass(spec.name).unwrap_or(false),
+        from_bucket_persistent: entity_persists_from_bucket(spec.name).unwrap_or(false),
+        removal,
+        // `None` here is `Slime`/`MagmaCube`, whose override asks
+        // `getSize() > 0`; the extraction records the predicate rather than a
+        // constant, so the live size resolves it.
+        peaceful: entity_should_despawn_in_peaceful(spec.name).map_or(
+            PeacefulDespawn::SizedSlime,
+            |answer| {
+                if answer {
+                    PeacefulDespawn::Always
+                } else {
+                    PeacefulDespawn::Never
+                }
+            },
+        ),
     })
+}
+
+/// The pre-extraction despawn rules for a build whose entity-facts artefact is
+/// not mounted: the spawn-table category answers every question. Behaviour is
+/// observable through [`warn_absent_entity_facts`] and never the normal path.
+fn despawn_policy_without_facts(spec: &EntitySpec) -> Option<DespawnPolicy> {
+    warn_absent_entity_facts();
+    let for_mob = |category: EntityMobCategory| {
+        Some(DespawnPolicy {
+            category: live_mob_category(spec.id),
+            monster_subclass: category == EntityMobCategory::Monster,
+            from_bucket_persistent: false,
+            removal: RemoveWhenFarAway::Always,
+            peaceful: if category == EntityMobCategory::Monster {
+                PeacefulDespawn::Always
+            } else {
+                PeacefulDespawn::Never
+            },
+        })
+    };
+    match spec.category {
+        EntityMobCategory::Misc => None,
+        category => for_mob(category),
+    }
 }
 
 /// Overworld passive categories routed through the shared per-chunk biome
@@ -2361,6 +2566,9 @@ pub(crate) fn live_all_mob_despawn_tick() {
     });
     let mut lighting: HashMap<(i32, i32), DespawnChunkLight> = HashMap::new();
     let mut discarded: HashMap<i32, Arc<Mob>> = HashMap::new();
+    // Sampled before the mob list lock: the raid step takes `live_raid_mobs()`
+    // before `mobs()`, and a despawn sweep must never invert that order.
+    let raid_raiders = live_raid_raider_eids();
     {
         let mobs_guard = mobs().lock().unwrap_or_else(|e| e.into_inner());
         ALL_MOB_DESPAWN.with(|cell| {
@@ -2418,35 +2626,16 @@ pub(crate) fn live_all_mob_despawn_tick() {
                 let distance = players
                     .get(&mob.dim)
                     .and_then(|players| nearest_player_distance_sq(players, [x, y, z]));
-                let despawn_peaceful = policy.despawns_in_peaceful();
-                // Persistence only matters once the mob is far enough for a
-                // discard decision; inside the 32-block reset radius every
-                // outcome is `ResetNoActionTime` either way.
-                let needs_exempt = !(peaceful && despawn_peaceful)
-                    && distance.is_some_and(|dist| dist >= 32.0 * 32.0);
-                let persistent = needs_exempt && live_despawn_exempt(mob);
-                let roll = if !peaceful
-                    && !persistent
-                    && distance.is_some()
-                    && entry.no_action_time > 600
-                {
-                    entry.rng.next_bound(800)
-                } else {
-                    1
-                };
-                let decision = if peaceful && despawn_peaceful {
-                    DespawnDecision::DespawnNow
-                } else {
-                    evaluate_despawn(
-                        distance,
-                        entry.no_action_time,
-                        persistent,
-                        true,
-                        policy.despawn_distance(),
-                        policy.no_despawn_distance(),
-                        roll,
-                    )
-                };
+                let decision = check_despawn_decision(
+                    mob,
+                    policy,
+                    peaceful,
+                    distance,
+                    entry.no_action_time,
+                    false,
+                    &raid_raiders,
+                    &mut entry.rng,
+                );
                 match decision {
                     DespawnDecision::DespawnNow | DespawnDecision::DespawnRandom => {
                         discarded.insert(mob.eid, mob.clone());
@@ -2589,47 +2778,49 @@ fn try_spawn_mob_group(
     }
 
     #[test]
-    fn peaceful_despawn_follows_the_monster_subclass_matrix() {
-        // `Mob.shouldDespawnInPeaceful` is a `Monster`-class check, not a
-        // spawn-table check: ghast, shulker, warden, hoglin and the bosses
-        // stay alive on Peaceful even though their table is `monster`.
+    fn peaceful_despawn_follows_the_jar_class_hierarchy() {
+        // `Mob.shouldDespawnInPeaceful` comes from the class hierarchy, not
+        // from the spawn table: `Monster` answers true, the classes that
+        // override it to false (ender dragon, hoglin, shulker) survive
+        // Peaceful, and ghast — a `FlyingMob`, not a `Monster` — declares
+        // `true` itself.
+        let peaceful = |name: &str| {
+            despawn_policy_1211(name_to_etype(name).unwrap())
+                .unwrap_or_else(|| panic!("{name} policy"))
+                .peaceful()
+        };
         for name in [
-            "minecraft:zombie",
-            "minecraft:skeleton",
-            "minecraft:creeper",
-            "minecraft:witch",
-            "minecraft:pillager",
-            "minecraft:zoglin",
+            "zombie",
+            "skeleton",
+            "creeper",
+            "witch",
+            "pillager",
+            "zoglin",
+            // Declared overrides that answer true without a `Monster` base.
+            "ghast",
+            "phantom",
+            // `Monster` descendants with no override at all.
+            "warden",
+            "wither",
         ] {
-            assert!(
-                mob_despawns_in_peaceful(name, EntityMobCategory::Monster),
-                "{name} should despawn on Peaceful"
-            );
+            assert_eq!(peaceful(name), PeacefulDespawn::Always, "{name}");
+        }
+        // `Slime`/`MagmaCube` ask `getSize() > 0`, so the type carries the
+        // predicate and the live size answers it.
+        for name in ["slime", "magma_cube"] {
+            assert_eq!(peaceful(name), PeacefulDespawn::SizedSlime, "{name}");
         }
         for name in [
-            "minecraft:ender_dragon",
-            "minecraft:ghast",
-            "minecraft:hoglin",
-            "minecraft:shulker",
-            "minecraft:warden",
-            "minecraft:wither",
+            "ender_dragon",
+            "hoglin",
+            "shulker",
+            "cow",
+            "villager",
+            "iron_golem",
+            "allay",
+            "bat",
         ] {
-            assert!(
-                !mob_despawns_in_peaceful(name, EntityMobCategory::Monster),
-                "{name} must survive Peaceful"
-            );
-        }
-        // Non-monster categories never despawn on Peaceful.
-        for category in [
-            EntityMobCategory::Creature,
-            EntityMobCategory::Ambient,
-            EntityMobCategory::Axolotls,
-            EntityMobCategory::UndergroundWaterCreature,
-            EntityMobCategory::WaterCreature,
-            EntityMobCategory::WaterAmbient,
-            EntityMobCategory::Misc,
-        ] {
-            assert!(!mob_despawns_in_peaceful("minecraft:zombie", category));
+            assert_eq!(peaceful(name), PeacefulDespawn::Never, "{name}");
         }
     }
 
@@ -2643,7 +2834,7 @@ fn try_spawn_mob_group(
         let bat = policy("bat");
         let bat_radii = (bat.despawn_distance(), bat.no_despawn_distance());
         assert_eq!(bat_radii, (128.0, 32.0));
-        assert!(!bat.is_monster_subclass() && !bat.despawns_in_peaceful());
+        assert!(!bat.is_monster_subclass() && bat.peaceful() == PeacefulDespawn::Never);
         assert!(!bat.bright_idle_bonus() && !bat.persists_from_bucket());
         // Schooling fish are `WaterAmbient`: 64 blocks, and their bucket class
         // answers `fromBucket()` for persistence.
@@ -2653,7 +2844,8 @@ fn try_spawn_mob_group(
             assert_eq!(radii, (64.0, 32.0), "{name}");
             assert!(fish.persists_from_bucket(), "{name}");
             assert!(!fish.is_monster_subclass(), "{name}");
-            assert!(!fish.despawns_in_peaceful() && !fish.bright_idle_bonus(), "{name}");
+            assert_eq!(fish.peaceful(), PeacefulDespawn::Never, "{name}");
+            assert!(!fish.bright_idle_bonus(), "{name}");
         }
         // Tadpoles are bucketable `AbstractFish` in the `Creature` category.
         assert!(policy("tadpole").persists_from_bucket());
@@ -2669,22 +2861,48 @@ fn try_spawn_mob_group(
         let axolotl = policy("axolotl");
         assert_eq!(axolotl.despawn_distance(), 128.0);
         assert!(axolotl.persists_from_bucket() && !axolotl.is_monster_subclass());
-        // `Monster` subclasses own the Peaceful discard and the bright bonus.
+        // `Monster` subclasses own the bright bonus and the tracker.
         for name in [
             "zombie", "skeleton", "creeper", "spider", "witch", "pillager", "zoglin", "blaze",
-            "slime",
+            "warden", "wither",
         ] {
             let monster = policy(name);
             assert!(monster.is_monster_subclass(), "{name}");
-            assert!(monster.despawns_in_peaceful() && monster.bright_idle_bonus(), "{name}");
+            assert!(monster.bright_idle_bonus(), "{name}");
+            assert_eq!(monster.peaceful(), PeacefulDespawn::Always, "{name}");
             assert_eq!(monster.despawn_distance(), 128.0, "{name}");
         }
         // The `Monster`-table classes that are not `Monster` subclasses keep
-        // their own category rules.
-        for name in ["ghast", "hoglin", "shulker", "warden", "ender_dragon", "wither"] {
+        // their own category rules and take the base idle rate. Slime is one:
+        // it extends `Mob`, not `Monster`, and overrides the Peaceful answer.
+        for name in ["ghast", "hoglin", "shulker", "ender_dragon", "slime", "magma_cube"] {
             let table = policy(name);
             assert!(!table.is_monster_subclass(), "{name}");
-            assert!(!table.despawns_in_peaceful() && !table.bright_idle_bonus(), "{name}");
+            assert!(!table.bright_idle_bonus(), "{name}");
+        }
+        for name in ["hoglin", "shulker", "ender_dragon"] {
+            assert_eq!(policy(name).peaceful(), PeacefulDespawn::Never, "{name}");
+        }
+        for name in ["ghast", "phantom"] {
+            assert_eq!(policy(name).peaceful(), PeacefulDespawn::Always, "{name}");
+            assert!(!policy(name).is_monster_subclass(), "{name}");
+        }
+        for name in ["slime", "magma_cube"] {
+            assert_eq!(policy(name).peaceful(), PeacefulDespawn::SizedSlime, "{name}");
+        }
+        // Passives never remove themselves at distance; the `Animal`,
+        // `AbstractGolem`, `Villager`, `WanderingTrader` and `Allay` overrides
+        // all answer `false`.
+        for name in ["cow", "sheep", "villager", "iron_golem", "snow_golem", "allay", "panda"] {
+            assert_eq!(policy(name).removal(), RemoveWhenFarAway::Never, "{name}");
+        }
+        // Monsters answer `true`; the overrides that ask live state stay
+        // `conditional` so the live resolver decides them.
+        for name in ["zombie", "creeper", "ghast", "squid", "bat"] {
+            assert_eq!(policy(name).removal(), RemoveWhenFarAway::Always, "{name}");
+        }
+        for name in ["pillager", "piglin", "cod", "cat", "ocelot", "chicken", "zombie_villager"] {
+            assert_eq!(policy(name).removal(), RemoveWhenFarAway::Conditional, "{name}");
         }
         // The three `Misc` mobs run `checkDespawn`; the rest of `Misc` does not.
         for name in ["villager", "iron_golem", "snow_golem"] {
@@ -2892,6 +3110,9 @@ fn try_spawn_mob_group(
         assert_eq!(
             evaluate_despawn_with_peaceful(
                 true,
+                // `Monster.shouldDespawnInPeaceful` is `true`; Peaceful wins
+                // over the persistence exemption.
+                true,
                 None,
                 0,
                 true,
@@ -2904,6 +3125,9 @@ fn try_spawn_mob_group(
         assert_eq!(
             evaluate_despawn_with_peaceful(
                 true,
+                // Fish answer `shouldDespawnInPeaceful` false: the 64-block
+                // category distance decides.
+                false,
                 Some(65.0 * 65.0),
                 0,
                 false,
@@ -2915,6 +3139,7 @@ fn try_spawn_mob_group(
         );
         assert_eq!(
             evaluate_despawn_with_peaceful(
+                false,
                 false,
                 None,
                 0,
