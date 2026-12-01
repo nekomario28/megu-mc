@@ -226,6 +226,24 @@ fn be_dim_tick_state(
     }
     lo ^= n.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     hi ^= n.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    // A trial spawner's wave counts its own mobs from the same snapshot
+    // (`TrialSpawnerData.currentMobs`), so a detected one needs the scan just
+    // like an armed spawner does.
+    if !needs_mobs && !players.is_empty() {
+        needs_mobs = live_trial_spawners()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .any(|&(spawner_dim, x, y, z)| {
+                spawner_dim == dim
+                    && players.iter().any(|player| {
+                        squared_distance(
+                            *player,
+                            [f64::from(x) + 0.5, f64::from(y) + 0.5, f64::from(z) + 0.5],
+                        ) <= TRIAL_SPAWNER_PLAYER_RANGE.powi(2)
+                    })
+            });
+    }
     ((u128::from(hi) << 64) | u128::from(lo), needs_mobs)
 }
 
@@ -4643,6 +4661,13 @@ impl WorldMechanismLcg {
 // The eleven P5e block-entity families use one dimension-scoped live store.
 // Events are returned to the caller so item/entity creation and status effects
 // can be applied after the registry mutex has been released.
+//
+// The trial-chamber pass reuses two of these channels instead of growing the
+// enum (`src/main.rs` matches it exhaustively without a wildcard): `Spawn` is a
+// trial spawner's wave mob, and `Cooked { item }` is one ejected reward stack —
+// the same "an item left this block and is now a live drop at `pos`" shape a
+// campfire uses. `Cooked` carries a single item, so a rolled stack with
+// `count > 1` ejects that many events.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum WorldBlockEntityEvent {
     Cooked {
@@ -4673,6 +4698,9 @@ pub(crate) enum WorldBlockEntityInteraction {
     Changed,
     ReturnedItem(String),
     CrafterPulse,
+    /// `VaultBlockEntity$Server.tryInsertKey` accepted the key: the stacks the
+    /// vault's reward table rolled, for the caller to drop at the vault.
+    VaultUnlocked(Vec<crate::chest_loot::LootItem>),
 }
 
 fn lock_world_block_entities(
@@ -4778,12 +4806,35 @@ pub(crate) fn comparator_signal_at_be(dim: DimId, pos: BlockPos) -> Option<u8> {
 /// inserts or extracts one item per call. A crafter with None + Some(slot)
 /// toggles that slot, while Some("powered")/Some("unpowered") updates its
 /// redstone state and reports the rising-edge pulse exactly once.
+///
+/// The trial-chamber pair answers here too, before the P5e store is consulted:
+/// a `minecraft:vault` insert and a `minecraft:trial_spawner` touch both live in
+/// [`interact_trial_chamber_block`]. The acting player's UUID is `None` on this
+/// entry point, which is why the per-UUID vault gate lives on
+/// [`interact_world_block_entity_for`].
 pub(crate) fn interact_world_block_entity(
     dim: DimId,
     pos: BlockPos,
     actor_item: Option<&str>,
     slot_hint: Option<usize>,
 ) -> Option<WorldBlockEntityInteraction> {
+    interact_world_block_entity_for(dim, pos, actor_item, slot_hint, None)
+}
+
+/// [`interact_world_block_entity`] with the acting player's UUID, which a
+/// `minecraft:vault` needs: `VaultServerData.hasRewardedPlayer` refuses a second
+/// reward to the same UUID, and an insert that cannot name its player is
+/// refused rather than granted (see [`note_trial_vault_needs_player_uuid`]).
+pub(crate) fn interact_world_block_entity_for(
+    dim: DimId,
+    pos: BlockPos,
+    actor_item: Option<&str>,
+    slot_hint: Option<usize>,
+    player_uuid: Option<[u8; 16]>,
+) -> Option<WorldBlockEntityInteraction> {
+    if let Some(result) = interact_trial_chamber_block(dim, pos, player_uuid, actor_item) {
+        return Some(result);
+    }
     let mut store = lock_world_block_entities();
     let be = store.get_mut(&(dim, pos.0, pos.1, pos.2))?;
     // Chiseled-bookshelf mutations rebuild every `slot_N_occupied` blockstate
@@ -4909,6 +4960,402 @@ pub(crate) fn interact_world_block_entity(
         update_neighbour_for_output_signal(dim, pos);
     }
     result
+}
+
+// ---------------------------------------------------------------------------
+// Trial chambers (1.21.1): live `minecraft:vault` and `minecraft:trial_spawner`
+// state.
+//
+// Neither family has a `VanillaBlockEntity` variant — that enum is owned by
+// `src/block_entity.rs` — so their runtime state lives in a dimension-scoped
+// registry here instead of the P5e store. It is created by
+// [`register_trial_chamber_block`] (the interaction path today; structure
+// placement and save restore next), advanced by [`tick_trial_chambers`] from
+// the same `tick_world_block_entities` pass as the P5e families, and every
+// reward stack is rolled by `chest_loot`'s loot engine.
+// ---------------------------------------------------------------------------
+
+/// `VaultBlock`'s registry name.
+const VAULT_BLOCK_ID: &str = "minecraft:vault";
+/// `TrialSpawnerBlock`'s registry name.
+const TRIAL_SPAWNER_BLOCK_ID: &str = "minecraft:trial_spawner";
+/// `TrialSpawner`'s default `requiredPlayerRange`: the radius a trial spawner
+/// detects players in.
+const TRIAL_SPAWNER_PLAYER_RANGE: f64 = 14.0;
+/// `TrialSpawnerConfig.DEFAULT` `spawnRange`: the horizontal radius a wave mob
+/// spawns in around its spawner.
+const TRIAL_SPAWNER_SPAWN_RANGE: f64 = 4.0;
+/// `TrialSpawner.MAX_MOB_TRACKING_DISTANCE`: a wave mob farther than this from
+/// its spawner is untracked (`shouldMobBeUntracked`).
+const TRIAL_SPAWNER_TRACK_DISTANCE: f64 = 47.0;
+/// `VaultConfig`'s default ranges: the vault activates for a player inside
+/// `activationRange` and deactivates once they pass `deactivationRange`.
+const VAULT_ACTIVATION_RANGE: f64 = 4.0;
+const VAULT_DEACTIVATION_RANGE: f64 = 4.5;
+
+/// One live trial spawner: the wave machine plus the entity its
+/// `normal_config.spawn_potentials` names. `spawn_potential` is `None` until a
+/// caller that parsed the block entity's config registers it; such a spawner
+/// detects players and starts its wave but spawns nothing, and says so once.
+struct LiveTrialSpawner {
+    state: TrialSpawnerState,
+    spawn_potential: Option<String>,
+}
+
+fn live_trial_vaults(
+) -> &'static Mutex<HashMap<DimBlockPos, crate::chest_loot::TrialVaultState>> {
+    static VAULTS: OnceLock<Mutex<HashMap<DimBlockPos, crate::chest_loot::TrialVaultState>>> =
+        OnceLock::new();
+    VAULTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn live_trial_spawners() -> &'static Mutex<HashMap<DimBlockPos, LiveTrialSpawner>> {
+    static SPAWNERS: OnceLock<Mutex<HashMap<DimBlockPos, LiveTrialSpawner>>> = OnceLock::new();
+    SPAWNERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn squared_distance(a: [f64; 3], b: [f64; 3]) -> f64 {
+    (0..3).map(|axis| (a[axis] - b[axis]).powi(2)).sum()
+}
+
+/// `VaultBlock.OMINOUS` / `TrialSpawnerBlock.OMINOUS`: the block state property
+/// that selects the ominous key and reward table, never a field this file owns.
+fn trial_chamber_ominous(reg: &crate::block_registry::BReg, state: u32) -> bool {
+    reg.get_prop(state, "ominous").as_deref() == Some("true")
+}
+
+/// Write a trial-chamber block state property (`vault_state` /
+/// `trial_spawner_state`) back to the world when it changes, exactly as
+/// `setVaultState`/`setState` do through `ServerLevel.setBlock`.
+fn set_trial_chamber_state_prop(
+    dim: DimId,
+    (x, y, z): BlockPos,
+    reg: &crate::block_registry::BReg,
+    state: u32,
+    prop: &str,
+    value: &str,
+) {
+    if reg.get_prop(state, prop).as_deref() == Some(value) {
+        return;
+    }
+    let next = reg.with_prop(state, prop, value);
+    if next == state {
+        return;
+    }
+    set_block_dim(dim, x, y, z, next);
+    note_block_update_dim(dim, x, y, z, next);
+}
+
+/// `ServerLevel.setBlock`'s block-entity creation for the trial-chamber pair: a
+/// live state for `pos` when the block there is a vault or a trial spawner.
+///
+/// `spawn_potential` is the `normal_config.spawn_potentials` entity a structure
+/// placement or a save restore parsed. `None` leaves a trial spawner's wave
+/// unable to spawn, which [`tick_trial_chambers`] reports instead of
+/// substituting a mob of its own.
+///
+/// Returns whether `pos` holds one of the two blocks.
+pub(crate) fn register_trial_chamber_block(
+    dim: DimId,
+    (x, y, z): BlockPos,
+    spawn_potential: Option<&str>,
+) -> bool {
+    let Some(reg) = breg() else {
+        return false;
+    };
+    let key = (dim, x, y, z);
+    let state = block_at_dim(dim, x, y, z);
+    let name = reg.name_of(state);
+    if name == VAULT_BLOCK_ID {
+        live_trial_vaults()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(key)
+            .or_insert_with(|| {
+                crate::chest_loot::TrialVaultState::new(trial_chamber_ominous(reg, state))
+            });
+        return true;
+    }
+    if name != TRIAL_SPAWNER_BLOCK_ID {
+        return false;
+    }
+    let mut spawners = live_trial_spawners()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let spawner = spawners.entry(key).or_insert_with(|| LiveTrialSpawner {
+        state: TrialSpawnerState::new(),
+        spawn_potential: None,
+    });
+    // A later registration may fill in the config a first one did not know.
+    if spawner.spawn_potential.is_none() {
+        spawner.spawn_potential = spawn_potential.map(str::to_owned);
+    }
+    true
+}
+
+/// Forget a trial-chamber block (broken, or replaced by another block).
+pub(crate) fn remove_trial_chamber_block(dim: DimId, (x, y, z): BlockPos) -> bool {
+    let key = (dim, x, y, z);
+    let vault = live_trial_vaults()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key)
+        .is_some();
+    let spawner = live_trial_spawners()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key)
+        .is_some();
+    vault || spawner
+}
+
+/// The eject roll's seed: the block-entity clock mixed with the position, so a
+/// vault's reward needs no caller-supplied randomness and stays reproducible
+/// per (tick, vault).
+fn trial_chamber_seed(dim: DimId, (x, y, z): BlockPos) -> i64 {
+    let mut hash = (u64::from(dim.raw()) << 48) ^ 0x9E37_79B9_7F4A_7C15;
+    hash = hash.wrapping_mul(31).wrapping_add(u64::from(x as u32));
+    hash = hash.wrapping_mul(31).wrapping_add(u64::from(y as u32));
+    hash = hash.wrapping_mul(31).wrapping_add(u64::from(z as u32));
+    hash = hash
+        .wrapping_mul(31)
+        .wrapping_add(live_block_entity_time() as u64);
+    hash as i64
+}
+
+/// One line the first time a vault insert arrives without the acting player's
+/// UUID. Vanilla's gate is per-UUID (`VaultServerData.rewardedPlayers`), so an
+/// insert that cannot name its player is refused instead of being granted to
+/// everybody who asks.
+fn note_trial_vault_needs_player_uuid() {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    if ONCE.set(()).is_ok() {
+        eprintln!(
+            "megu-server: vault insert without the acting player's UUID; the one-time \
+             per-player gate cannot be answered, so the key is not consumed"
+        );
+    }
+}
+
+/// One line the first time a trial spawner's wave finds no registered
+/// `spawn_potentials` entity, the structure-side fact a placement or save
+/// restore has to supply.
+fn note_trial_spawner_without_potential(pos: BlockPos) {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    if ONCE.set(()).is_ok() {
+        eprintln!(
+            "megu-server: trial spawner at {pos:?} has no registered `spawn_potentials` \
+             entity; its wave tracks players but spawns nothing — register the block entity \
+             config to spawn"
+        );
+    }
+}
+
+/// `VaultBlock`'s use handler: insert `actor_item` as the vault's key for
+/// `player_uuid`.
+///
+/// Returns `Some(VaultUnlocked(stacks))` when the key matched and the reward
+/// table rolled, `Some(Changed)` for a refused insert (wrong key, or this
+/// player already took this vault's reward) and for a right-clicked trial
+/// spawner, and `None` when `pos` holds neither block.
+fn interact_trial_chamber_block(
+    dim: DimId,
+    pos: BlockPos,
+    player_uuid: Option<[u8; 16]>,
+    actor_item: Option<&str>,
+) -> Option<WorldBlockEntityInteraction> {
+    let reg = breg()?;
+    let block_state = block_at_dim(dim, pos.0, pos.1, pos.2);
+    let name = reg.name_of(block_state);
+    if name == TRIAL_SPAWNER_BLOCK_ID {
+        return register_trial_chamber_block(dim, pos, None)
+            .then_some(WorldBlockEntityInteraction::Changed);
+    }
+    if name != VAULT_BLOCK_ID {
+        return None;
+    }
+    register_trial_chamber_block(dim, pos, None);
+    // `VaultBlockEntity$Server.tick` activates a vault for any player inside
+    // `activationRange`, and `canEjectReward` refuses while the state is
+    // `inactive`. The acting player reached the block, so they are in range: the
+    // activation that tick would have written is applied before the insert.
+    set_trial_chamber_state_prop(dim, pos, reg, block_state, "vault_state", "active");
+    let Some(key) = actor_item else {
+        return Some(WorldBlockEntityInteraction::Changed);
+    };
+    let Some(player_uuid) = player_uuid else {
+        note_trial_vault_needs_player_uuid();
+        return Some(WorldBlockEntityInteraction::Changed);
+    };
+    let seed = trial_chamber_seed(dim, pos);
+    let mut vaults = live_trial_vaults()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let vault = vaults.get_mut(&(dim, pos.0, pos.1, pos.2))?;
+    Some(match vault.unlock_and_roll(player_uuid, key, seed) {
+        Some(items) => WorldBlockEntityInteraction::VaultUnlocked(items),
+        None => WorldBlockEntityInteraction::Changed,
+    })
+}
+
+/// The trial-chamber half of the block-entity tick.
+///
+/// Vaults get the activation resync `VaultBlockEntity$Server.tick` performs
+/// (`vault_state` follows the nearest player between `activationRange` and
+/// `deactivationRange`). Trial spawners run the wave: detect players, spawn up
+/// to the simultaneous cap, untrack mobs that died, and eject the wave reward
+/// through `chest_loot` once every committed mob is gone.
+///
+/// A `Spawn` event does not hand the new entity's id back to this pass, so the
+/// wave re-counts live mobs of its own type inside
+/// `MAX_MOB_TRACKING_DISTANCE` instead of holding entity ids — the same
+/// "untracked once out of range" rule vanilla applies, without per-entity
+/// identity.
+fn tick_trial_chambers(
+    dim: DimId,
+    nearby_players: &[[f64; 3]],
+    live_mobs: &[LiveMobSnapshot],
+    reg: Option<&crate::block_registry::BReg>,
+    rng: &mut WorldMechanismLcg,
+    events: &mut Vec<WorldBlockEntityEvent>,
+) {
+    let Some(reg) = reg else {
+        return;
+    };
+    // Vaults: activation resync, then drop the ones whose block is gone.
+    {
+        let mut vaults = live_trial_vaults()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut stale: Vec<DimBlockPos> = Vec::new();
+        for (&(vault_dim, x, y, z), _) in vaults.iter() {
+            if vault_dim != dim {
+                continue;
+            }
+            let pos = (x, y, z);
+            let state = block_at_dim(dim, x, y, z);
+            if reg.name_of(state) != VAULT_BLOCK_ID {
+                stale.push((dim, x, y, z));
+                continue;
+            }
+            let center = [f64::from(x) + 0.5, f64::from(y) + 0.5, f64::from(z) + 0.5];
+            let nearest = nearby_players
+                .iter()
+                .map(|player| squared_distance(*player, center))
+                .fold(f64::INFINITY, f64::min);
+            let active = reg.get_prop(state, "vault_state").as_deref() != Some("inactive");
+            if !active && nearest <= VAULT_ACTIVATION_RANGE.powi(2) {
+                set_trial_chamber_state_prop(dim, pos, reg, state, "vault_state", "active");
+            } else if active && nearest > VAULT_DEACTIVATION_RANGE.powi(2) {
+                set_trial_chamber_state_prop(dim, pos, reg, state, "vault_state", "inactive");
+            }
+        }
+        drop(vaults);
+        for (stale_dim, x, y, z) in stale {
+            remove_trial_chamber_block(stale_dim, (x, y, z));
+        }
+    }
+
+    let keys: Vec<DimBlockPos> = {
+        let spawners = live_trial_spawners()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut keys: Vec<DimBlockPos> = spawners
+            .keys()
+            .copied()
+            .filter(|&(spawner_dim, ..)| spawner_dim == dim)
+            .collect();
+        // Deterministic order: the RNG draws must not follow `HashMap` order.
+        keys.sort_unstable();
+        keys
+    };
+    if keys.is_empty() {
+        return;
+    }
+    let mut spawners = live_trial_spawners()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for key in keys {
+        let (_, x, y, z) = key;
+        let pos = (x, y, z);
+        let state = block_at_dim(dim, x, y, z);
+        if reg.name_of(state) != TRIAL_SPAWNER_BLOCK_ID {
+            spawners.remove(&key);
+            continue;
+        }
+        let center = [f64::from(x) + 0.5, f64::from(y) + 0.5, f64::from(z) + 0.5];
+        let detected = nearby_players
+            .iter()
+            .filter(|player| squared_distance(**player, center) <= TRIAL_SPAWNER_PLAYER_RANGE.powi(2))
+            .count();
+        let Some(spawner) = spawners.get_mut(&key) else {
+            continue;
+        };
+        // `TrialSpawnerData.tryDetectPlayers`: the scan replaces the detected set
+        // and an omen carrier flips the trial ominous (the `ominous` block state).
+        spawner
+            .state
+            .observe_players(detected, trial_chamber_ominous(reg, state));
+        spawner.state.tick();
+        if detected == 0 {
+            continue;
+        }
+        let Some(potential) = spawner.spawn_potential.clone() else {
+            note_trial_spawner_without_potential(pos);
+            continue;
+        };
+        // Wave mobs still inside the tracking radius are alive; the rest of the
+        // committed wave counts as killed.
+        let alive = live_mobs
+            .iter()
+            .filter(|mob| mob.alive)
+            .filter(|mob| {
+                entity_spec_by_id(mob.etype).is_some_and(|spec| spec.name == potential.as_str())
+            })
+            .filter(|mob| squared_distance(mob.pos, center) <= TRIAL_SPAWNER_TRACK_DISTANCE.powi(2))
+            .count() as u32;
+        let spawned = spawner.state.spawned_count();
+        let killed = spawned.saturating_sub(alive);
+        if killed > spawner.state.killed_count() {
+            spawner
+                .state
+                .record_killed(killed - spawner.state.killed_count());
+        }
+        if spawner.state.wave_complete() {
+            let seed = trial_chamber_seed(dim, pos);
+            let ejected = spawner.state.finish_wave(seed);
+            for (index, item) in ejected.iter().enumerate() {
+                // `Cooked` carries one item, so a stack of `count` ejects that
+                // many events (`main.rs` materializes one entity each).
+                for _ in 0..item.count.max(1) {
+                    events.push(WorldBlockEntityEvent::Cooked {
+                        pos,
+                        slot: index,
+                        item: item.item.clone(),
+                    });
+                }
+            }
+            continue;
+        }
+        let to_spawn = spawner.state.mobs_to_spawn();
+        for _ in 0..to_spawn {
+            let offset = |rng: &mut WorldMechanismLcg| {
+                let a = f64::from(rng.next_bits(24)) / f64::from(1 << 24);
+                (a * 2.0 - 1.0) * TRIAL_SPAWNER_SPAWN_RANGE
+            };
+            let location = [
+                center[0] + offset(rng),
+                f64::from(y) + f64::from(rng.next_int(3)) - 1.0,
+                center[2] + offset(rng),
+            ];
+            events.push(WorldBlockEntityEvent::Spawn {
+                pos,
+                entity_id: potential.clone(),
+                location,
+            });
+        }
+        spawner.state.record_spawned(to_spawn);
+    }
 }
 
 /// Vanilla keeps `honey_level` on the beehive/bee-nest blockstate
@@ -5774,6 +6221,18 @@ pub(crate) fn tick_world_block_entities(
             interact_world_block_entity(dim, pos, Some(action), None);
         }
     }
+    // Trial chambers: their live registry is separate from the
+    // `VanillaBlockEntity` store, so the pass rides this tick instead of a
+    // second call site. It reads the same player and mob snapshots the P5e arms
+    // use and appends its own `Spawn`/`Cooked` events.
+    tick_trial_chambers(
+        dim,
+        nearby_players,
+        &scratch.live_mobs,
+        reg,
+        &mut rng,
+        &mut events,
+    );
     scratch.live_mobs.clear();
     scratch.crafter_power.clear();
     bound_vec_scratch(&mut scratch.live_mobs);
@@ -5781,6 +6240,297 @@ pub(crate) fn tick_world_block_entities(
     BE_TICK_SCRATCH.with(|cell| *cell.borrow_mut() = scratch);
     events
 }
+
+#[cfg(test)]
+mod trial_chamber_tests {
+    use super::*;
+
+    fn uuid(seed: u8) -> [u8; 16] {
+        let mut id = [0u8; 16];
+        id[15] = seed;
+        id
+    }
+
+    /// Place `name` at `pos` and return the block state that landed there.
+    fn place_block(
+        reg: &crate::block_registry::BReg,
+        dim: DimId,
+        (x, y, z): BlockPos,
+        name: &str,
+    ) -> u32 {
+        let state = reg.state_of(name, None);
+        assert!(state != 0, "`{name}` is a registered block state");
+        set_block_dim(dim, x, y, z, state);
+        state
+    }
+
+    fn clear(dim: DimId, (x, y, z): BlockPos) {
+        set_block_dim(dim, x, y, z, 0);
+        remove_trial_chamber_block(dim, (x, y, z));
+    }
+
+    /// A dormant P5e block entity so `tick_world_block_entities` reaches its
+    /// dispatch loop (the pass returns early on an empty store).
+    fn wake_tick_loop(dim: DimId, (x, y, z): BlockPos) {
+        assert!(register_world_block_entity(
+            dim,
+            (x, y, z),
+            VanillaBlockEntity::Jukebox(JukeboxBlockEntity::default()),
+        )
+        .is_none());
+    }
+
+    /// The vault unlock is the production path: `chest_loot` rolls
+    /// `minecraft:chests/trial_chambers/reward` for the acting UUID once, and a
+    /// second player still unlocks.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn trial_vault_unlock_is_once_per_player_and_rolls_the_datapack_table() {
+        let _guard = world_guard();
+        let dim = DimId::Overworld;
+        let pos = (23440, 220, 23440);
+        let reg = breg().expect("block registry");
+        place_block(reg, dim, pos, "minecraft:vault");
+        assert!(register_trial_chamber_block(dim, pos, None));
+
+        let first = interact_world_block_entity_for(
+            dim,
+            pos,
+            Some("minecraft:trial_key"),
+            None,
+            Some(uuid(1)),
+        );
+        let Some(WorldBlockEntityInteraction::VaultUnlocked(items)) = first else {
+            panic!("a matching key unlocks the vault: {first:?}");
+        };
+        let table = crate::chest_loot::loot_table_body_json("minecraft:chests/trial_chambers/reward");
+        assert_eq!(
+            items.is_empty(),
+            table.is_none(),
+            "the reward table rolls at least one pool when it is mounted"
+        );
+        if let Some(table) = table {
+            for item in &items {
+                assert!(
+                    table.contains(&format!("\"{}\"", item.item)),
+                    "`{}` is not in the reward table",
+                    item.item
+                );
+            }
+        }
+
+        // The same UUID cannot take this vault's reward twice, and the refusal
+        // neither rolls nor consumes the key.
+        assert_eq!(
+            interact_world_block_entity_for(
+                dim,
+                pos,
+                Some("minecraft:trial_key"),
+                None,
+                Some(uuid(1)),
+            ),
+            Some(WorldBlockEntityInteraction::Changed)
+        );
+        // A second player is still eligible.
+        assert!(matches!(
+            interact_world_block_entity_for(
+                dim,
+                pos,
+                Some("minecraft:trial_key"),
+                None,
+                Some(uuid(2)),
+            ),
+            Some(WorldBlockEntityInteraction::VaultUnlocked(_))
+        ));
+        // Without the acting UUID the gate cannot be answered: refuse.
+        assert_eq!(
+            interact_world_block_entity_for(dim, pos, Some("minecraft:trial_key"), None, None),
+            Some(WorldBlockEntityInteraction::Changed)
+        );
+        clear(dim, pos);
+    }
+
+    /// The vault's key type comes from the `ominous` block state
+    /// (`VaultBlock.OMINOUS`): an ominous vault refuses `trial_key` and takes
+    /// `ominous_trial_key`, which rolls `reward_ominous`.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn trial_vault_ominous_state_selects_the_ominous_key_and_table() {
+        let _guard = world_guard();
+        let dim = DimId::Overworld;
+        let pos = (23441, 220, 23441);
+        let reg = breg().expect("block registry");
+        let state = place_block(reg, dim, pos, "minecraft:vault");
+        let ominous = reg.with_prop(state, "ominous", "true");
+        assert!(ominous != state, "the vault exposes `ominous`");
+        set_block_dim(dim, pos.0, pos.1, pos.2, ominous);
+        assert!(register_trial_chamber_block(dim, pos, None));
+
+        assert_eq!(
+            interact_world_block_entity_for(
+                dim,
+                pos,
+                Some("minecraft:trial_key"),
+                None,
+                Some(uuid(3)),
+            ),
+            Some(WorldBlockEntityInteraction::Changed),
+            "an ominous vault refuses the plain key"
+        );
+        let Some(WorldBlockEntityInteraction::VaultUnlocked(items)) =
+            interact_world_block_entity_for(
+                dim,
+                pos,
+                Some("minecraft:ominous_trial_key"),
+                None,
+                Some(uuid(3)),
+            )
+        else {
+            panic!("the ominous key unlocks the ominous vault");
+        };
+        let table =
+            crate::chest_loot::loot_table_body_json("minecraft:chests/trial_chambers/reward_ominous");
+        assert_eq!(items.is_empty(), table.is_none());
+        if let Some(table) = table {
+            for item in &items {
+                assert!(
+                    table.contains(&format!("\"{}\"", item.item)),
+                    "`{}` is not in the ominous reward table",
+                    item.item
+                );
+            }
+        }
+        clear(dim, pos);
+    }
+
+    /// The vault's `vault_state` follows the nearest player between
+    /// `activationRange` and `deactivationRange`, the way
+    /// `VaultBlockEntity$Server.tick` writes it.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn trial_vault_vault_state_follows_the_nearest_player() {
+        let _guard = world_guard();
+        let dim = DimId::Overworld;
+        let pos = (23442, 220, 23442);
+        let far = (23443, 220, 23442);
+        let reg = breg().expect("block registry");
+        place_block(reg, dim, pos, "minecraft:vault");
+        assert!(register_trial_chamber_block(dim, pos, None));
+        wake_tick_loop(dim, far);
+        let vault_state = || {
+            reg.get_prop(block_at_dim(dim, pos.0, pos.1, pos.2), "vault_state")
+                .unwrap_or_default()
+        };
+        assert_eq!(vault_state(), "inactive");
+
+        let near = [[
+            f64::from(pos.0) + 2.0,
+            f64::from(pos.1),
+            f64::from(pos.2),
+        ]];
+        let _ = tick_world_block_entities(dim, 0, &near, 11);
+        assert_eq!(vault_state(), "active", "a player in range activates it");
+
+        let away = [[
+            f64::from(pos.0) + 6.0,
+            f64::from(pos.1),
+            f64::from(pos.2),
+        ]];
+        let _ = tick_world_block_entities(dim, 1, &away, 12);
+        assert_eq!(
+            vault_state(),
+            "inactive",
+            "past `deactivationRange` the vault deactivates"
+        );
+        remove_world_block_entity(dim, far);
+        clear(dim, pos);
+    }
+
+    /// A trial spawner detected by a player commits its wave from the
+    /// registered `spawn_potentials` entity and, once the wave is gone, ejects
+    /// the mounted `spawners/trial_chamber/*` loot.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn trial_spawner_wave_spawns_and_ejects_the_datapack_table() {
+        let _guard = world_guard();
+        let dim = DimId::Overworld;
+        let pos = (23444, 220, 23444);
+        let far = (23445, 220, 23444);
+        let reg = breg().expect("block registry");
+        place_block(reg, dim, pos, "minecraft:trial_spawner");
+        assert!(register_trial_chamber_block(
+            dim,
+            pos,
+            Some("minecraft:zombie")
+        ));
+        wake_tick_loop(dim, far);
+        let players = [[
+            f64::from(pos.0) + 5.0,
+            f64::from(pos.1),
+            f64::from(pos.2),
+        ]];
+
+        let mut events = Vec::new();
+        for tick in 0..8 {
+            events.extend(tick_world_block_entities(dim, tick, &players, 21));
+        }
+        let spawned = events
+            .iter()
+            .filter(|event| {
+                matches!(event, WorldBlockEntityEvent::Spawn { entity_id, .. }
+                    if entity_id == "minecraft:zombie")
+            })
+            .count();
+        assert!(spawned > 0, "the wave spawns its `spawn_potentials` entity");
+        let ejected: Vec<&String> = events
+            .iter()
+            .filter_map(|event| match event {
+                WorldBlockEntityEvent::Cooked { pos: at, item, .. } if *at == pos => Some(item),
+                _ => None,
+            })
+            .collect();
+        assert!(!ejected.is_empty(), "the finished wave ejects its reward");
+        let (Some(key_table), Some(consumables)) = (
+            crate::chest_loot::loot_table_body_json("minecraft:spawners/trial_chamber/key"),
+            crate::chest_loot::loot_table_body_json("minecraft:spawners/trial_chamber/consumables"),
+        ) else {
+            remove_world_block_entity(dim, far);
+            clear(dim, pos);
+            return;
+        };
+        for item in ejected {
+            let id = format!("\"{item}\"");
+            assert!(
+                key_table.contains(&id) || consumables.contains(&id),
+                "`{item}` is not in either spawner eject table"
+            );
+        }
+        remove_world_block_entity(dim, far);
+        clear(dim, pos);
+    }
+
+    /// A spawner whose block was replaced drops out of the registry instead of
+    /// reporting a wave from a block that no longer exists.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn trial_chamber_entries_are_dropped_when_their_block_is_gone() {
+        let _guard = world_guard();
+        let dim = DimId::Overworld;
+        let pos = (23446, 220, 23446);
+        let far = (23447, 220, 23446);
+        let reg = breg().expect("block registry");
+        place_block(reg, dim, pos, "minecraft:trial_spawner");
+        assert!(register_trial_chamber_block(dim, pos, None));
+        wake_tick_loop(dim, far);
+        set_block_dim(dim, pos.0, pos.1, pos.2, 0);
+        let players = [[f64::from(pos.0), f64::from(pos.1), f64::from(pos.2)]];
+        let _ = tick_world_block_entities(dim, 0, &players, 31);
+        assert!(!remove_trial_chamber_block(dim, pos), "already dropped");
+        remove_world_block_entity(dim, far);
+        clear(dim, pos);
+    }
+}
+
 
 #[cfg(test)]
 mod w_be_integration_tests {

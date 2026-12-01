@@ -3,7 +3,7 @@
 //! a 48-bit `Lcg` seed without depending on runtime inventory or network types.
 use crate::generation_math::Lcg;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Mutex, OnceLock};
 
 // Minimal JSON value + parser for the generic loot evaluator. The
@@ -2897,7 +2897,6 @@ pub(crate) fn vanilla_loot_roll_with_context(
 /// The block loot table a `minecraft:vault` block entity rolls on unlock:
 /// `minecraft:chests/trial_chambers/reward` normally and `reward_ominous`
 /// while the vault's `ominous` state is set (`VaultBlockEntity` config).
-#[cfg_attr(not(test), allow(dead_code))] // no consumer yet: the vault unlock path lands later.
 pub(crate) fn trial_vault_reward_table(ominous: bool) -> &'static str {
     if ominous {
         "minecraft:chests/trial_chambers/reward_ominous"
@@ -2910,7 +2909,6 @@ pub(crate) fn trial_vault_reward_table(ominous: bool) -> &'static str {
 /// when its config names none — `key` first, then `consumables`, each rolled
 /// once per detected player. Ominous trials eject from the `ominous/`
 /// namespace copies (`TrialSpawner` default config).
-#[cfg_attr(not(test), allow(dead_code))] // no consumer yet: the spawner eject path lands later.
 pub(crate) fn trial_spawner_eject_tables(ominous: bool) -> [&'static str; 2] {
     if ominous {
         [
@@ -2925,6 +2923,48 @@ pub(crate) fn trial_spawner_eject_tables(ominous: bool) -> [&'static str; 2] {
     }
 }
 
+/// One wave eject of a trial spawner: vanilla
+/// `TrialSpawnerState.EJECTING_REWARD` picks one table out of the config's
+/// `SimpleWeightedRandomList lootTablesToEject` — [`trial_spawner_eject_tables`]
+/// is that list, both entries at weight 1 — once per wave, and then
+/// `TrialSpawner.ejectReward` rolls that table once for every player still in
+/// the wave's detected set.
+///
+/// A checkout that mounts no vanilla pack has no eject table, so the wave ejects
+/// nothing and [`note_unmounted_loot_table`] makes the miss visible.
+pub(crate) fn trial_spawner_eject(ominous: bool, players: usize, seed: i64) -> Vec<LootItem> {
+    if players == 0 {
+        return Vec::new();
+    }
+    let mut rng = Lcg::new(catalogue_rng_seed(seed));
+    let tables = trial_spawner_eject_tables(ominous);
+    // `SimpleWeightedRandomList.getRandom` over two weight-1 entries.
+    let table_id = tables[rng.next_bound(tables.len() as i32) as usize];
+    let Some(body) = loot_table_body(table_id) else {
+        note_unmounted_loot_table("trial_spawner", table_id);
+        return Vec::new();
+    };
+    let Some(table) = jparse(body.as_bytes()) else {
+        return Vec::new();
+    };
+    let resolvers = builtin_loot_resolvers();
+    let mut out = Vec::with_capacity(players);
+    for _ in 0..players {
+        out.extend(evaluate_loot_table(
+            &table,
+            &LootContext::default(),
+            &mut rng,
+            &resolvers,
+        ));
+    }
+    out
+}
+
+/// `VaultServerData.addRewardedPlayer`'s bound: a vault remembers at most 128
+/// rewarded UUIDs and evicts the oldest inserted one (`ObjectLinkedOpenHashSet`
+/// iteration order) on overflow.
+pub(crate) const TRIAL_VAULT_REWARDED_CAP: usize = 128;
+
 /// Runtime state of one `minecraft:vault` block entity, mirroring 1.21.1
 /// `VaultBlockEntity`: `ominous` selects the required key
 /// (`minecraft:ominous_trial_key` vs `minecraft:trial_key`) and the reward
@@ -2933,18 +2973,20 @@ pub(crate) fn trial_spawner_eject_tables(ominous: bool) -> [&'static str; 2] {
 ///
 /// Key ids are accepted with or without the `minecraft:` prefix; other
 /// namespaces never match.
-#[cfg_attr(not(test), allow(dead_code))] // no consumer yet: the vault unlock path lands later.
 #[derive(Debug)]
 pub(crate) struct TrialVaultState {
     rewarded_players: HashSet<[u8; 16]>,
+    /// Insertion order of `rewarded_players`, so the 128-entry overflow drops
+    /// the UUID vanilla's `LinkedOpenHashSet` would drop.
+    reward_order: VecDeque<[u8; 16]>,
     ominous: bool,
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // no consumer yet: the vault unlock path lands later.
 impl TrialVaultState {
     pub(crate) fn new(ominous: bool) -> Self {
         Self {
             rewarded_players: HashSet::new(),
+            reward_order: VecDeque::new(),
             ominous,
         }
     }
@@ -2971,6 +3013,14 @@ impl TrialVaultState {
         self.rewarded_players.contains(&player_uuid)
     }
 
+    /// How many UUIDs this vault currently remembers as rewarded, capped at
+    /// [`TRIAL_VAULT_REWARDED_CAP`]. The cap itself is enforced on every unlock;
+    /// this accessor exists for the registry tests.
+    #[cfg(test)]
+    pub(crate) fn rewarded_count(&self) -> usize {
+        self.rewarded_players.len()
+    }
+
     /// Whether `player_uuid` could unlock right now: not yet rewarded and
     /// holding the key this vault type demands.
     pub(crate) fn can_unlock_for(&self, player_uuid: [u8; 16], key_item: &str) -> bool {
@@ -2991,11 +3041,18 @@ impl TrialVaultState {
             return None;
         }
         self.rewarded_players.insert(player_uuid);
+        self.reward_order.push_back(player_uuid);
+        while self.reward_order.len() > TRIAL_VAULT_REWARDED_CAP {
+            if let Some(oldest) = self.reward_order.pop_front() {
+                self.rewarded_players.remove(&oldest);
+            }
+        }
         let table_id = trial_vault_reward_table(self.ominous);
         // The reward is consumed even when this install mounts no vanilla
         // table: `Some(empty)` is "unlocked, nothing rolled", distinct from
         // the `None` refusal above.
         let Some(body) = loot_table_body(table_id) else {
+            note_unmounted_loot_table("vault", table_id);
             return Some(Vec::new());
         };
         let Some(table) = jparse(body.as_bytes()) else {
@@ -3502,6 +3559,94 @@ mod w9_vanilla_loot_tests {
                 "minecraft:spawners/ominous/trial_chamber/consumables",
             ]
         );
+    }
+
+    /// `VaultServerData.addRewardedPlayer` keeps a 128-entry insertion-ordered
+    /// set: a 129th UUID evicts the oldest, which may then unlock again.
+    #[test]
+    fn trial_vault_rewarded_set_evicts_the_oldest_past_128_players() {
+        let mut vault = TrialVaultState::new(false);
+        for seed in 0..TRIAL_VAULT_REWARDED_CAP as u8 {
+            assert!(vault
+                .unlock_and_roll(uuid(seed), "minecraft:trial_key", i64::from(seed))
+                .is_some());
+        }
+        assert_eq!(vault.rewarded_count(), TRIAL_VAULT_REWARDED_CAP);
+        assert!(vault.is_rewarded(uuid(0)));
+        // The 129th player pushes the first UUID out of the window.
+        assert!(vault
+            .unlock_and_roll(uuid(200), "minecraft:trial_key", 200)
+            .is_some());
+        assert_eq!(vault.rewarded_count(), TRIAL_VAULT_REWARDED_CAP);
+        assert!(!vault.is_rewarded(uuid(0)), "the oldest UUID is evicted");
+        assert!(vault.is_rewarded(uuid(1)));
+        assert!(vault.is_rewarded(uuid(200)));
+        // The evicted player is eligible again; nobody else is.
+        assert!(vault.can_unlock_for(uuid(0), "minecraft:trial_key"));
+        assert!(!vault.can_unlock_for(uuid(1), "minecraft:trial_key"));
+    }
+
+    /// The unlock rolls the mounted pack's own reward table rather than a
+    /// hand-written list: every stack is a `minecraft:` item id and the count
+    /// comes from the table's `set_count`/pool rolls.
+    #[test]
+    fn trial_vault_unlock_rolls_the_mounted_reward_table() {
+        let Some(_) = vanilla_loot_table_json(trial_vault_reward_table(false)) else {
+            // No mounted 1.21.1 pack: the unlock is still consumed, which the
+            // sibling tests pin, and the missing table is counted.
+            return;
+        };
+        let mut vault = TrialVaultState::new(false);
+        let items = vault
+            .unlock_and_roll(uuid(4), "minecraft:trial_key", 1_234)
+            .expect("matching key unlocks");
+        assert!(!items.is_empty(), "the reward table rolls at least one pool");
+        assert!(items
+            .iter()
+            .all(|item| item.item.starts_with("minecraft:") && item.count >= 1));
+    }
+
+    /// A wave eject rolls the real `spawners/trial_chamber/*` tables: the
+    /// 50/50 `loot_tables_to_eject` pick names the key table or the consumables
+    /// table, and the ominous namespace swaps in the ominous copies.
+    #[test]
+    fn trial_spawner_eject_rolls_the_mounted_spawner_tables() {
+        // The two tables cannot be told apart by item id alone, so the pick is
+        // pinned through the table bodies the resident pack ships.
+        let (Some(key_body), Some(consumables)) = (
+            vanilla_loot_table_json("minecraft:spawners/trial_chamber/key"),
+            vanilla_loot_table_json("minecraft:spawners/trial_chamber/consumables"),
+        ) else {
+            return;
+        };
+        assert!(key_body.contains("minecraft:trial_key"));
+        assert!(consumables.contains("minecraft:cooked_chicken"));
+        for seed in 0..8 {
+            let ejected = trial_spawner_eject(false, 2, seed);
+            assert_eq!(ejected.len(), 2, "one roll per detected player");
+            assert!(ejected.iter().all(|item| {
+                key_body.contains(&format!("\"{}\"", item.item))
+                    || consumables.contains(&format!("\"{}\"", item.item))
+            }));
+        }
+        // Ominous waves eject from the `ominous/` copies; the ominous key table
+        // is the only place `ominous_trial_key` can come from.
+        let mut ominous_keys = 0;
+        for seed in 0..16 {
+            for item in trial_spawner_eject(true, 1, seed) {
+                if item.item == "minecraft:ominous_trial_key" {
+                    ominous_keys += 1;
+                }
+            }
+        }
+        assert!(ominous_keys > 0, "the ominous key table is reachable");
+        assert!(
+            trial_spawner_eject(false, 1, 0)
+                .iter()
+                .all(|item| item.item != "minecraft:ominous_trial_key"),
+            "a normal wave can never eject the ominous key"
+        );
+        assert!(trial_spawner_eject(true, 0, 7).is_empty());
     }
 }
 

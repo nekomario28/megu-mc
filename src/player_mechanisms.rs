@@ -457,21 +457,40 @@ const ENCHANT_EFFECT_ATTRIBUTES: &str = "minecraft:attributes";
 /// Vanilla `LevelBasedValue` formulas an attribute effect can carry, kept as
 /// the formula so a level is an input instead of a parsed value: a bare number
 /// is a constant, `minecraft:linear` is
-/// `base + per_level_above_first * (level - 1)` and `minecraft:constant`
-/// carries `value`. A variant this reader has no formula for drops its effect
-/// instead of guessing a value.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// `base + per_level_above_first * (level - 1)`, `minecraft:constant` carries
+/// `value` and `minecraft:fraction` divides its two nested formulas — which is
+/// how `sweeping_edge.json` spells `(level + 1) / (level + 2)`. A variant this
+/// reader has no formula for drops its effect instead of guessing a value.
+#[derive(Clone, Debug, PartialEq)]
 enum LevelBasedAmount {
     Constant(f64),
-    Linear { base: f64, step: f64 },
+    Linear {
+        base: f64,
+        step: f64,
+    },
+    Fraction {
+        numerator: Box<LevelBasedAmount>,
+        denominator: Box<LevelBasedAmount>,
+    },
 }
 
 impl LevelBasedAmount {
     /// `LevelBasedValue.calculate(level)`.
-    fn at(self, level: i64) -> f64 {
+    fn at(&self, level: i64) -> f64 {
         match self {
-            Self::Constant(value) => value,
+            Self::Constant(value) => *value,
             Self::Linear { base, step } => base + step * level.saturating_sub(1).max(0) as f64,
+            Self::Fraction {
+                numerator,
+                denominator,
+            } => {
+                let denominator = denominator.at(level);
+                if denominator == 0.0 {
+                    0.0
+                } else {
+                    numerator.at(level) / denominator
+                }
+            }
         }
     }
 
@@ -484,6 +503,10 @@ impl LevelBasedAmount {
                     step: j.get("per_level_above_first").map_or(0.0, J::num),
                 }),
                 Some("minecraft:constant") => j.get("value").map(|v| Self::Constant(v.num())),
+                Some("minecraft:fraction") => Some(Self::Fraction {
+                    numerator: Box::new(Self::parse(j.get("numerator")?)?),
+                    denominator: Box::new(Self::parse(j.get("denominator")?)?),
+                }),
                 _ => None,
             },
             _ => None,
@@ -501,20 +524,116 @@ struct EnchantmentAttributeEffectDef {
     amount: LevelBasedAmount,
 }
 
-/// A loaded enchantment's parsed attribute effects plus the body they were
-/// parsed from. The equipment attribute layer is rebuilt every tick, so a
-/// definition is parsed once and re-parsed exactly when the registry's body
-/// differs from the one recorded here — a `/datapack reload` therefore cannot
-/// be answered by a stale memo, and no reload hook is needed.
-struct EnchantmentAttributeMemo {
-    body: String,
-    slots: Vec<String>,
-    effects: Vec<EnchantmentAttributeEffectDef>,
+/// The parsed `effects` block of one loaded enchantment body, which is what
+/// vanilla's `EnchantmentEffectComponents` hangs every gameplay effect off.
+///
+/// `values` is keyed by the component id the pack itself spells — the map is
+/// generic because `EnchantmentHelper` reads one component at a time
+/// (`minecraft:damage` via `modifyDamage`, `minecraft:damage_protection` via
+/// `getDamageProtection`, `minecraft:armor_effectiveness` via
+/// `modifyArmorEffectiveness`,
+/// `minecraft:smash_damage_per_fallen_block` via `modifyFallBasedDamage`, …),
+/// so a datapack edit to any of them moves every reader instead of only the
+/// ones this struct happens to name.
+#[derive(Clone, Debug, Default)]
+struct EnchantmentEffects {
+    values: HashMap<String, Vec<LevelBasedAmount>>,
+    /// `effects.minecraft:attributes`: the typed attribute entries whose
+    /// `amount` may be a `minecraft:fraction` (`sweeping_edge.json`).
+    attributes: Vec<EnchantmentAttributeEffectDef>,
+    /// `effects.minecraft:post_attack` wind burst: the explosion payload the
+    /// mace readers consume.
+    wind_burst: Option<WindBurstEffect>,
 }
 
-fn enchantment_attribute_memos() -> &'static Mutex<HashMap<i64, EnchantmentAttributeMemo>> {
-    static MEMOS: OnceLock<Mutex<HashMap<i64, EnchantmentAttributeMemo>>> = OnceLock::new();
+/// One `minecraft:explode` `post_attack` entry of `wind_burst.json`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WindBurstEffect {
+    /// `radius` — the explosion strength vanilla applies.
+    radius: f64,
+    /// `requirements.predicate.movement.fall_distance.min`, the fall distance
+    /// the entry requires before it can fire.
+    fall_distance_min: f64,
+}
+
+/// The `post_attack` component key. Only the wind-burst payload is read here;
+/// the component's `enchanted`/`affected` sides are the attack predicate.
+const ENCHANT_EFFECT_POST_ATTACK: &str = "minecraft:post_attack";
+
+/// A loaded enchantment's parsed effects plus the body they were parsed from.
+/// The equipment attribute layer is rebuilt every tick, so a definition is
+/// parsed once and re-parsed exactly when the registry's body differs from the
+/// one recorded here — a `/datapack reload` therefore cannot be answered by a
+/// stale memo, and no reload hook is needed.
+struct EnchantmentEffectMemo {
+    body: String,
+    slots: Vec<String>,
+    effects: EnchantmentEffects,
+}
+
+fn enchantment_effect_memos() -> &'static Mutex<HashMap<i64, EnchantmentEffectMemo>> {
+    static MEMOS: OnceLock<Mutex<HashMap<i64, EnchantmentEffectMemo>>> = OnceLock::new();
     MEMOS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The memoized parse of the loaded enchantment `enchantment`'s `effects`
+/// block; `None` when no enabled pack defines that enchantment, which is the
+/// only case a reader falls back.
+fn loaded_enchantment_effects(enchantment: i64) -> Option<EnchantmentEffects> {
+    let name = enchant_name(enchantment)?;
+    let mut memos = enchantment_effect_memos()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let registry = dynamic_registries()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let entry = registry.enchantment.get(name)?;
+    if !memos
+        .get(&enchantment)
+        .is_some_and(|memo| memo.body == entry.raw)
+    {
+        memos.insert(
+            enchantment,
+            EnchantmentEffectMemo {
+                body: entry.raw.clone(),
+                slots: entry.slots.clone(),
+                effects: parse_enchantment_effects(&entry.raw),
+            },
+        );
+    }
+    memos.get(&enchantment).map(|memo| memo.effects.clone())
+}
+
+/// Evaluate one `effects.<component>` of loaded enchantment `name` at `level`,
+/// accumulating vanilla's `EnchantmentValueEffect` chain over `base`. `None`
+/// means the enabled packs do not define the enchantment or that component, so
+/// the caller decides what the missing fact means instead of reading a guess.
+fn enchantment_effect_value(name: &str, component: &str, level: i64, base: f32) -> Option<f32> {
+    let id = enchant_id(name)?;
+    let effects = loaded_enchantment_effects(id)?;
+    let entries = effects.values.get(component)?;
+    let mut value = f64::from(base);
+    for amount in entries {
+        value += amount.at(level);
+    }
+    Some(value as f32)
+}
+
+/// One line the first time a live combat reader has to answer without a
+/// mounted enchantment definition. The value it returns is the documented
+/// 1.21.1 formula the pack spells, so a data-less install keeps working — but
+/// the fallback is counted and printed instead of passing for datapack content.
+fn note_enchantment_effect_fallback(name: &str, component: &str) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static FALLBACKS: AtomicU64 = AtomicU64::new(0);
+    let count = FALLBACKS.fetch_add(1, Ordering::Relaxed) + 1;
+    if count == 1 || crate::trace_env::env_flag!("ENCHANT_TRACE") {
+        eprintln!(
+            "megu-server: enchantment `{name}` has no mounted `{component}` effect; \
+             using the pinned 1.21.1 formula — mount `datapacks/vanilla` for the \
+             authoritative definition"
+        );
+    }
 }
 
 /// Vanilla `EnchantmentHelper.updateEnchantments` attribute half: every
@@ -532,34 +651,38 @@ fn enchantment_attribute_effects(
     if level <= 0 {
         return Vec::new();
     }
-    let Some(name) = enchant_name(enchantment) else {
-        return Vec::new();
-    };
-    let mut memos = enchantment_attribute_memos()
+    let mut memos = enchantment_effect_memos()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let registry = dynamic_registries()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let Some(entry) = registry.enchantment.get(name) else {
-        return Vec::new();
-    };
-    if !memos
-        .get(&enchantment)
-        .is_some_and(|memo| memo.body == entry.raw)
-    {
-        let memo = EnchantmentAttributeMemo {
-            body: entry.raw.clone(),
-            slots: entry.slots.clone(),
-            effects: parse_enchantment_attribute_effects(&entry.raw),
+    let slots = {
+        let registry = dynamic_registries()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(name) = enchant_name(enchantment) else {
+            return Vec::new();
         };
-        memos.insert(enchantment, memo);
-    }
+        let Some(entry) = registry.enchantment.get(name) else {
+            return Vec::new();
+        };
+        if !memos
+            .get(&enchantment)
+            .is_some_and(|memo| memo.body == entry.raw)
+        {
+            memos.insert(
+                enchantment,
+                EnchantmentEffectMemo {
+                    body: entry.raw.clone(),
+                    slots: entry.slots.clone(),
+                    effects: parse_enchantment_effects(&entry.raw),
+                },
+            );
+        }
+        entry.slots.clone()
+    };
     let Some(memo) = memos.get(&enchantment) else {
         return Vec::new();
     };
-    if !memo
-        .slots
+    if !slots
         .iter()
         .filter_map(|group| ItemAttrSlotGroup::from_snbt(group))
         .any(|group| group.applies_to(slot))
@@ -567,6 +690,7 @@ fn enchantment_attribute_effects(
         return Vec::new();
     }
     memo.effects
+        .attributes
         .iter()
         .map(|effect| EnchantmentAttributeEffect {
             attribute: effect.attribute.clone(),
@@ -575,6 +699,110 @@ fn enchantment_attribute_effects(
             operation: effect.operation,
         })
         .collect()
+}
+
+/// Read one enchantment body's whole `effects` block: every value-effect
+/// component (`minecraft:damage`, `minecraft:damage_protection`,
+/// `minecraft:armor_effectiveness`,
+/// `minecraft:smash_damage_per_fallen_block`, …), the typed attribute list and
+/// the wind-burst payload `post_attack` carries.
+fn parse_enchantment_effects(body: &str) -> EnchantmentEffects {
+    let mut out = EnchantmentEffects {
+        attributes: parse_enchantment_attribute_effects(body),
+        ..EnchantmentEffects::default()
+    };
+    let Some(j) = jparse(body.as_bytes()) else {
+        return out;
+    };
+    let Some(J::Obj(components)) = j.get("effects") else {
+        return out;
+    };
+    for (component, list) in components {
+        if component.as_str() == ENCHANT_EFFECT_ATTRIBUTES {
+            continue;
+        }
+        if component.as_str() == ENCHANT_EFFECT_POST_ATTACK {
+            out.wind_burst = parse_wind_burst_effect(list);
+            continue;
+        }
+        let Some(entries) = list.as_arr() else {
+            continue;
+        };
+        let mut amounts = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let Some(effect) = entry.get("effect") else {
+                continue;
+            };
+            // Vanilla `EnchantmentValueEffect` types are `add`, `multiply`,
+            // `remove` and `all_of`. Only `add` occurs in the 1.21.1 pack, and
+            // it is the only one whose accumulate rule this reader carries: the
+            // others drop their entry and say so rather than guess a rule.
+            if effect.get("type").map(|t| t.str()) != Some("minecraft:add") {
+                note_unsupported_enchant_value_effect(effect.get("type").map(J::str).unwrap_or(""));
+                continue;
+            }
+            let Some(amount) = effect.get("value").and_then(LevelBasedAmount::parse) else {
+                continue;
+            };
+            amounts.push(amount);
+        }
+        if !amounts.is_empty() {
+            out.values.insert(component.clone(), amounts);
+        }
+    }
+    out
+}
+
+/// The `minecraft:explode` payload of `effects.minecraft:post_attack`
+/// (`wind_burst.json`): the explosion radius and the fall-distance the entry
+/// requires. Entries whose `enchanted`/`affected` sides are not an attacker
+/// explosion are not the wind burst and are skipped.
+fn parse_wind_burst_effect(list: &J) -> Option<WindBurstEffect> {
+    let entries = list.as_arr()?;
+    for entry in entries {
+        if entry.get("enchanted").map(|v| v.str()) != Some("attacker") {
+            continue;
+        }
+        let Some(effect) = entry.get("effect") else {
+            continue;
+        };
+        if effect.get("type").map(|v| v.str()) != Some("minecraft:explode") {
+            continue;
+        }
+        let Some(radius) = effect.get("radius").map(J::num) else {
+            continue;
+        };
+        let fall_distance_min = entry
+            .get("requirements")
+            .and_then(|requirements| requirements.get("predicate"))
+            .and_then(|predicate| predicate.get("movement"))
+            .and_then(|movement| movement.get("fall_distance"))
+            .and_then(|distance| distance.get("min"))
+            .map_or(0.0, J::num);
+        return Some(WindBurstEffect {
+            radius,
+            fall_distance_min,
+        });
+    }
+    None
+}
+
+/// One line the first time an `effects` value effect uses a type this reader
+/// has no accumulate rule for.
+fn note_unsupported_enchant_value_effect(effect_type: &str) {
+    static SEEN: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+    let mut seen = SEEN
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if seen.iter().any(|seen| seen == effect_type) {
+        return;
+    }
+    eprintln!(
+        "megu-server: enchantment effect type `{effect_type}` has no accumulate rule here; \
+         its entry contributes nothing"
+    );
+    seen.push(effect_type.to_owned());
 }
 
 /// Read the `effects.minecraft:attributes` list of one enchantment body.
@@ -1059,9 +1287,53 @@ struct SweepAttack {
     search_box: PlayerAabb,
 }
 
+/// The entity position a candidate AABB stands for. Vanilla builds a mob/player
+/// box around `Entity.position()` as `(center x, min y, center z)`, which is
+/// exactly how the sweep callers in `play_protocol_combat.rs` construct the box
+/// they hand over, so the per-candidate distance is recoverable from the box
+/// without a second parallel position argument.
+fn aabb_entity_position(b: PlayerAabb) -> [f64; 3] {
+    [
+        (b.min[0] + b.max[0]) * 0.5,
+        b.min[1],
+        (b.min[2] + b.max[2]) * 0.5,
+    ]
+}
+
+/// `Entity.distanceToSqr(Entity)`.
+fn entity_distance_to_sqr(a: [f64; 3], b: [f64; 3]) -> f64 {
+    (0..3).map(|axis| (a[axis] - b[axis]).powi(2)).sum()
+}
+
+/// `Attributes.SWEEPING_DAMAGE_RATIO`, which `sweeping_edge.json` installs as a
+/// `minecraft:fraction` attribute effect (`(level + 1) / (level + 2)`). The
+/// loaded pack's own formula answers; the pinned formula is only the fallback
+/// for a checkout that mounts no vanilla pack.
+fn sweeping_damage_ratio(level: i32) -> f32 {
+    if level <= 0 {
+        return 0.0;
+    }
+    let parsed = enchant_id("sweeping_edge")
+        .and_then(loaded_enchantment_effects)
+        .and_then(|effects| {
+            effects
+                .attributes
+                .iter()
+                .find(|effect| effect.attribute == "minecraft:player.sweeping_damage_ratio")
+                .map(|effect| effect.amount.at(i64::from(level)))
+        });
+    match parsed {
+        Some(ratio) => ratio as f32,
+        None => {
+            note_enchantment_effect_fallback("sweeping_edge", ENCHANT_EFFECT_ATTRIBUTES);
+            let level = level as f32;
+            level / (level + 1.0)
+        }
+    }
+}
+
 fn sweeping_edge_damage(level: i32, base_attack_damage: f32) -> f32 {
-    let level = level.max(0) as f32;
-    1.0 + (level / (level + 1.0)) * base_attack_damage
+    1.0 + sweeping_damage_ratio(level) * base_attack_damage
 }
 
 // Combat predicate keeps its individual native attack-state inputs.
@@ -1077,19 +1349,16 @@ fn sweeping_attack(
     base_attack_damage: f32,
     sweeping_edge_level: i32,
 ) -> SweepAttack {
-    let target_center = [
-        (target_box.min[0] + target_box.max[0]) * 0.5,
-        (target_box.min[1] + target_box.max[1]) * 0.5,
-        (target_box.min[2] + target_box.max[2]) * 0.5,
-    ];
-    let dx = attacker_position[0] - target_center[0];
-    let dz = attacker_position[2] - target_center[2];
     let search_box = target_box.inflate(1.0, 0.25);
+    // `Player.attack` tests `this.distanceToSqr(livingEntity) < 9.0` per
+    // candidate: the 3.0-block reach is measured from the attacker to *that*
+    // entity, not to the primary target, and the bound is strict.
+    let candidate_position = aabb_entity_position(candidate_box);
     let eligible = attack_strength > 0.9
         && on_ground
         && !sprinting
         && !critical
-        && dx * dx + dz * dz <= 9.0
+        && entity_distance_to_sqr(attacker_position, candidate_position) < 9.0
         && sweeping_target_in_range(search_box, candidate_box);
     SweepAttack {
         eligible,
@@ -1238,23 +1507,67 @@ fn piercing_max_entities(level: i32) -> i32 {
     level.max(0).saturating_add(1)
 }
 
+/// Vanilla `EnchantmentHelper.modifyFallBasedDamage`'s mace half:
+/// `minecraft:smash_damage_per_fallen_block` per fallen block. The per-block
+/// amount is the loaded pack's own `LevelBasedValue`
+/// (`density.json`: `linear 0.5 / +0.5`), read here instead of re-deriving the
+/// slope from the level.
 fn density_smash_bonus_damage(level: i32, fall_blocks: f32) -> f32 {
-    level.max(0) as f32 * 0.5 * fall_blocks.max(0.0)
+    if level <= 0 || fall_blocks <= 0.0 {
+        return 0.0;
+    }
+    let component = "minecraft:smash_damage_per_fallen_block";
+    let per_block = enchantment_effect_value("density", component, i64::from(level), 0.0)
+        .unwrap_or_else(|| {
+            note_enchantment_effect_fallback("density", component);
+            0.5 * level as f32
+        });
+    per_block * fall_blocks
 }
 
+/// Vanilla `EnchantmentHelper.modifyArmorEffectiveness`'s breach half: the
+/// effectiveness fraction starts at `1.0` and
+/// `minecraft:armor_effectiveness` accumulates onto it (`breach.json`:
+/// `linear -0.15 / -0.15`) so the fraction stays floored at zero.
 #[cfg(all(test, megu_vanilla_data))]
 fn breach_effective_armor_fraction(level: i32) -> f32 {
-    (1.0 - 0.15 * level.max(0) as f32).max(0.0)
+    if level <= 0 {
+        return 1.0;
+    }
+    let component = "minecraft:armor_effectiveness";
+    enchantment_effect_value("breach", component, i64::from(level), 1.0)
+        .unwrap_or_else(|| {
+            note_enchantment_effect_fallback("breach", component);
+            1.0 - 0.15 * level as f32
+        })
+        .max(0.0)
 }
 
+/// The wind burst explosion strength: `wind_burst.json`'s
+/// `post_attack -> minecraft:explode` radius, gated on the same
+/// `fall_distance.min` the entry's requirement carries.
 fn wind_burst_bounce_strength(level: i32, smash_fall_blocks: f32, fall_flying: bool) -> f32 {
-    // The wind explosion uses strength 3.5; the resulting upward velocity
-    // also depends on the explosion geometry and affected entity position.
-    if level <= 0 || smash_fall_blocks <= 1.5 || fall_flying {
-        0.0
-    } else {
-        3.5 * level as f32
+    if level <= 0 || fall_flying {
+        return 0.0;
     }
+    let burst = enchant_id("wind_burst")
+        .and_then(loaded_enchantment_effects)
+        .and_then(|effects| effects.wind_burst);
+    let Some(burst) = burst else {
+        note_enchantment_effect_fallback("wind_burst", ENCHANT_EFFECT_POST_ATTACK);
+        // The 1.21.1 `wind_burst.json` payload: radius 3.5, fall distance 1.5.
+        return if smash_fall_blocks > 1.5 {
+            3.5 * level as f32
+        } else {
+            0.0
+        };
+    };
+    if smash_fall_blocks <= burst.fall_distance_min as f32 {
+        return 0.0;
+    }
+    // The resulting upward velocity also depends on the explosion geometry and
+    // the affected entity's position; this is the strength vanilla applies.
+    burst.radius as f32 * level as f32
 }
 
 #[cfg(all(test, megu_vanilla_data))]
@@ -5552,6 +5865,170 @@ mod p5e_parity_mining_tests {
             6.0 * 0.00081
         );
     }
+    /// P1-3 — the shipped `effects` blocks are the source of truth: each
+    /// enchantment's `effects` component values are parsed out of
+    /// `datapacks/vanilla/data/minecraft/enchantment/*.json`, and the live
+    /// readers answer from that parse instead of from a formula in this file.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn p5e_parity_datapack_enchantment_effects_carry_the_pack_values() {
+        let pack = std::path::Path::new(DATAPACK_DIRECTORY)
+            .join("vanilla/data/minecraft/enchantment");
+        if !pack.is_dir() {
+            // No extracted 1.21.1 pack on disk: every reader keeps its pinned
+            // fallback, which the sibling parity tests pin.
+            return;
+        }
+        let parsed = |name: &str| {
+            let body = std::fs::read_to_string(pack.join(format!("{name}.json")))
+                .unwrap_or_else(|error| panic!("`{name}.json` reads: {error}"));
+            parse_enchantment_effects(&body)
+        };
+
+        // sharpness.json: `minecraft:damage` -> add linear(1.0, +0.5).
+        let sharpness = parsed("sharpness");
+        let damage = sharpness
+            .values
+            .get("minecraft:damage")
+            .expect("sharpness carries minecraft:damage");
+        assert_eq!(damage.len(), 1, "one add effect");
+        assert_eq!(damage[0].at(1), 1.0);
+        assert_eq!(damage[0].at(5), 3.0);
+
+        // density.json: `minecraft:smash_damage_per_fallen_block`
+        // -> add linear(0.5, +0.5), i.e. half a point per level.
+        let density = parsed("density");
+        let per_block = density
+            .values
+            .get("minecraft:smash_damage_per_fallen_block")
+            .expect("density carries the smash component");
+        assert_eq!(per_block[0].at(1), 0.5);
+        assert_eq!(per_block[0].at(3), 1.5);
+
+        // breach.json: `minecraft:armor_effectiveness` -> add linear(-0.15,
+        // -0.15) onto the 1.0 effectiveness fraction.
+        let breach = parsed("breach");
+        let effectiveness = breach
+            .values
+            .get("minecraft:armor_effectiveness")
+            .expect("breach carries armor_effectiveness");
+        assert_eq!(effectiveness[0].at(1), -0.15);
+        assert!((effectiveness[0].at(4) + 0.6).abs() < 1e-9);
+
+        // sweeping_edge.json: `minecraft:attributes` ->
+        // `player.sweeping_damage_ratio` `add_value` of the fraction
+        // (level + 1) / (level + 2), which needs `minecraft:fraction` support.
+        let sweeping = parsed("sweeping_edge");
+        let ratio = sweeping
+            .attributes
+            .iter()
+            .find(|effect| effect.attribute == "minecraft:player.sweeping_damage_ratio")
+            .expect("sweeping_edge carries the ratio attribute");
+        assert_eq!(ratio.operation, ItemAttrOp::AddValue);
+        assert!((ratio.amount.at(1) - 0.5).abs() < 1e-9);
+        assert!((ratio.amount.at(2) - 2.0 / 3.0).abs() < 1e-9);
+        assert!((ratio.amount.at(3) - 0.75).abs() < 1e-9);
+
+        // wind_burst.json: `minecraft:post_attack` -> explode radius 3.5 with
+        // the fall-distance 1.5 requirement.
+        let wind = parsed("wind_burst");
+        assert_eq!(
+            wind.wind_burst,
+            Some(WindBurstEffect {
+                radius: 3.5,
+                fall_distance_min: 1.5,
+            })
+        );
+
+        // protection.json: `minecraft:damage_protection` -> add linear(1.0,
+        // +1.0), one protection point per level.
+        let protection = parsed("protection");
+        let points = protection
+            .values
+            .get("minecraft:damage_protection")
+            .expect("protection carries damage_protection");
+        assert_eq!(points[0].at(1), 1.0);
+        assert_eq!(points[0].at(4), 4.0);
+    }
+
+    /// P1-3 — the live readers are wired to the parsed effects: with the vanilla
+    /// pack enabled they answer from the JSON, and a checkout without it falls
+    /// back to the same documented formula (logged once).
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn p5e_parity_effect_readers_answer_from_the_enabled_pack() {
+        let pack = std::path::Path::new(DATAPACK_DIRECTORY)
+            .join("vanilla/data/minecraft/enchantment");
+        if !pack.is_dir() {
+            return;
+        }
+        let _guard = crate::world_guard();
+        crate::reload_datapacks(std::path::Path::new(DATAPACK_DIRECTORY), None, false)
+            .expect("the checked-out vanilla pack loads");
+        assert!(vanilla_datapack_loaded(), "the vanilla pack is enabled");
+        let density = enchant_id("density").expect("density id");
+        assert!(
+            loaded_enchantment_effects(density).is_some(),
+            "the pack's density definition is loaded"
+        );
+        // `smash_damage_per_fallen_block` 0.5 + 0.5/level over the fallen blocks.
+        assert_eq!(density_smash_bonus_damage(3, 4.0), 6.0);
+        assert_eq!(density_smash_bonus_damage(0, 4.0), 0.0);
+        // `armor_effectiveness` -0.15/level off the 1.0 fraction.
+        assert!((breach_effective_armor_fraction(4) - 0.4).abs() < 1e-6);
+        assert_eq!(breach_effective_armor_fraction(0), 1.0);
+        // `player.sweeping_damage_ratio` `(level + 1) / (level + 2)`.
+        assert!((sweeping_damage_ratio(1) - 0.5).abs() < 1e-6);
+        assert!((sweeping_damage_ratio(3) - 0.75).abs() < 1e-6);
+        assert!((sweeping_edge_damage(3, 10.0) - 8.5).abs() < 1e-5);
+        // `post_attack` explode radius 3.5 and its 1.5 fall-distance gate.
+        assert_eq!(wind_burst_bounce_strength(3, 4.0, false), 10.5);
+        assert_eq!(wind_burst_bounce_strength(3, 1.5, false), 0.0);
+        // `minecraft:damage` add linear(1.0, +0.5).
+        assert_eq!(
+            enchantment_effect_value("sharpness", "minecraft:damage", 5, 0.0),
+            Some(3.0)
+        );
+    }
+
+    /// P1-9 — `Player.attack` tests `this.distanceToSqr(livingEntity) < 9.0`
+    /// against each candidate, so a neighbour that sits inside the primary
+    /// target's inflated box but more than three blocks from the attacker is
+    /// never swept, and the bound is strict.
+    #[test]
+    fn p5e_parity_sweep_radius_is_measured_per_candidate() {
+        let attacker = [0.0, 64.0, 0.0];
+        // Primary target 2.5 blocks away: the old single-distance check
+        // (distSq 6.25 <= 9.0) said every candidate in the box was swept.
+        let target = PlayerAabb {
+            min: [2.2, 64.0, -0.3],
+            max: [2.8, 65.8, 0.3],
+        };
+        let player_box = |x: f64, z: f64| PlayerAabb {
+            min: [x - 0.3, 64.0, z - 0.3],
+            max: [x + 0.3, 65.8, z + 0.3],
+        };
+        let sweep = |candidate: PlayerAabb| {
+            sweeping_attack(1.0, true, false, false, attacker, target, candidate, 8.0, 0).eligible
+        };
+
+        // Inside `target.inflate(1.0, 0.25)` but 3.1 blocks from the attacker:
+        // vanilla excludes it, the old target-center check swept it.
+        assert!(
+            target.inflate(1.0, 0.25).intersects(player_box(3.1, 0.0)),
+            "the candidate is inside the inflated search box"
+        );
+        assert!(!sweep(player_box(3.1, 0.0)), "3.1 blocks is out of reach");
+
+        // 2.9 blocks away, still inside the inflated box: swept.
+        assert!(sweep(player_box(2.9, 0.0)));
+
+        // Exactly 3.0 blocks: distSq == 9.0 and the bound is strict.
+        assert!(!sweep(player_box(3.0, 0.0)), "`< 9.0` is strict");
+
+        // A candidate outside the inflated box is never swept, however close.
+        assert!(!sweep(player_box(2.9, 2.0)));
+    }
 }
 
 #[cfg(all(test, megu_vanilla_data))]
@@ -5794,54 +6271,40 @@ mod p8b2_parity_enchantment_and_stats_tests {
 // ============================================================================
 
 /// Ticks a finished trial spawner stays dormant before it can detect players
-/// again: 30 real-time minutes at 20 ticks per second.
-#[cfg(test)]
+/// again: 30 real-time minutes at 20 ticks per second (`TrialSpawner`
+/// `DEFAULT_TARGET_COOLDOWN_LENGTH`).
 const TRIAL_SPAWNER_COOLDOWN_TICKS: u32 = 36_000;
-/// Wave mobs committed before per-player scaling and the ominous bonus.
-#[cfg(test)]
-const TRIAL_SPAWNER_BASE_MOBS: u32 = 4;
+/// `TrialSpawnerConfig.DEFAULT` (`TrialSpawnerConfig.<clinit>`:
+/// `totalMobs 6.0`, `simultaneousMobs 2.0`, `totalMobsAddedPerPlayer 2.0`,
+/// `simultaneousMobsAddedPerPlayer 1.0`, `spawnRange 4`,
+/// `ticksBetweenSpawn 40`).
+const TRIAL_SPAWNER_BASE_MOBS: u32 = 6;
 /// Extra wave mobs per additional detected player (the first player is the
-/// base).
-#[cfg(test)]
+/// base), the simultaneous-slot base and its per-player step.
 const TRIAL_SPAWNER_MOBS_PER_EXTRA_PLAYER: u32 = 2;
-/// Extra wave mobs and one extra simultaneous slot while an ominous trial
-/// (a detected player carrying a Trial Omen) is running.
-#[cfg(test)]
-const TRIAL_SPAWNER_OMINOUS_EXTRA_MOBS: u32 = 2;
-#[cfg(test)]
 const TRIAL_SPAWNER_BASE_SIMULTANEOUS: u32 = 2;
-#[cfg(test)]
 const TRIAL_SPAWNER_SIMULTANEOUS_PER_EXTRA_PLAYER: u32 = 1;
-/// Per-player reward roll: below this the eject is the wave's key, otherwise a
-/// loot-table item.
-#[cfg(test)]
-const TRIAL_SPAWNER_KEY_CHANCE: f32 = 0.5;
-#[cfg(test)]
-const TRIAL_SPAWNER_LOOT: &[&str] = &[
-    "wind_charge",
-    "arrow",
-    "emerald",
-    "iron_ingot",
-    "experience_bottle",
-];
 
-/// One trial spawner's runtime state. `detected_players` holds the UUIDs of
-/// players currently inside detection range; the wave size is derived from
-/// how many were detected.
-#[cfg(test)]
+/// One trial spawner's live wave state, mirroring `TrialSpawnerData` plus the
+/// `TrialSpawnerState` transitions that matter to a server tick.
+///
+/// Vanilla keys the detected set by player UUID; the live detection signal is a
+/// position snapshot, and every derived quantity
+/// (`calculateTargetTotalMobs`, `calculateTargetSimultaneousMobs`, the eject
+/// loop) is a function of the detected *count* alone — so the count is the fact
+/// carried here.
 struct TrialSpawnerState {
-    detected_players: std::collections::BTreeSet<[u8; 16]>,
+    detected_players: usize,
     ominous: bool,
     spawned_count: u32,
     killed_count: u32,
     cooldown_remaining: u32,
 }
 
-#[cfg(test)]
 impl TrialSpawnerState {
     fn new() -> Self {
         Self {
-            detected_players: std::collections::BTreeSet::new(),
+            detected_players: 0,
             ominous: false,
             spawned_count: 0,
             killed_count: 0,
@@ -5852,42 +6315,45 @@ impl TrialSpawnerState {
     /// A player entered detection range. `carrying_omen` is the vanilla Trial
     /// Omen check: any detected player with the omen flips the whole trial
     /// ominous, which strengthens the wave and upgrades the reward key.
-    fn detect_player(&mut self, player: [u8; 16], carrying_omen: bool) {
-        self.detected_players.insert(player);
-        if carrying_omen {
-            self.ominous = true;
+    fn detect_player(&mut self, carrying_omen: bool) {
+        self.observe_players(self.detected_players + 1, carrying_omen);
+    }
+
+    /// Adopt the live detection count for this tick. The scan replaces the set
+    /// (`TrialSpawnerData.reset` clears it when nobody is in range) and an
+    /// omen-carrier who is still in range keeps the trial ominous.
+    fn observe_players(&mut self, detected: usize, carrying_omen: bool) {
+        self.detected_players = 0;
+        for _ in 0..detected {
+            self.detect_player(carrying_omen);
         }
     }
 
     fn player_count(&self) -> usize {
-        self.detected_players.len()
+        self.detected_players
     }
 
-    /// Total mobs the wave commits to for `n` detected players, including the
-    /// ominous bonus when the trial flipped.
+    /// Total mobs the wave commits to for `n` detected players:
+    /// `TrialSpawnerConfig.calculateTargetTotalMobs(additionalPlayers)`.
+    ///
+    /// The wave shape is the *config's*, and a trial chamber's `ominous_config`
+    /// is a structure block-entity fact this port cannot read yet, so an ominous
+    /// trial changes the reward table ([`Self::finish_wave`]) but not the wave
+    /// here — substituting a made-up bonus would be a fabricated config.
     fn total_mobs_for_players(&self, n: usize) -> u32 {
         let players = n.max(1) as u32;
-        let mut total = TRIAL_SPAWNER_BASE_MOBS
-            + TRIAL_SPAWNER_MOBS_PER_EXTRA_PLAYER * (players - 1);
-        if self.ominous {
-            total += TRIAL_SPAWNER_OMINOUS_EXTRA_MOBS;
-        }
-        total
+        TRIAL_SPAWNER_BASE_MOBS + TRIAL_SPAWNER_MOBS_PER_EXTRA_PLAYER * (players - 1)
     }
 
     fn total_mobs(&self) -> u32 {
         self.total_mobs_for_players(self.player_count())
     }
 
-    /// How many wave mobs may be alive at once for `n` detected players.
+    /// How many wave mobs may be alive at once for `n` detected players:
+    /// `TrialSpawnerConfig.calculateTargetSimultaneousMobs(additionalPlayers)`.
     fn simultaneous_mobs_for_players(&self, n: usize) -> u32 {
         let players = n.max(1) as u32;
-        let mut simultaneous =
-            TRIAL_SPAWNER_BASE_SIMULTANEOUS + TRIAL_SPAWNER_SIMULTANEOUS_PER_EXTRA_PLAYER * (players - 1);
-        if self.ominous {
-            simultaneous += 1;
-        }
-        simultaneous
+        TRIAL_SPAWNER_BASE_SIMULTANEOUS + TRIAL_SPAWNER_SIMULTANEOUS_PER_EXTRA_PLAYER * (players - 1)
     }
 
     fn simultaneous_mobs(&self) -> u32 {
@@ -5917,6 +6383,17 @@ impl TrialSpawnerState {
         slots.min(remaining)
     }
 
+    /// Wave mobs committed so far (`TrialSpawnerData.totalMobsSpawned`).
+    fn spawned_count(&self) -> u32 {
+        self.spawned_count
+    }
+
+    /// Wave mobs already gone (`TrialSpawnerData.currentMobs` minus the tracked
+    /// entities).
+    fn killed_count(&self) -> u32 {
+        self.killed_count
+    }
+
     fn record_spawned(&mut self, count: u32) {
         self.spawned_count += count;
     }
@@ -5932,164 +6409,18 @@ impl TrialSpawnerState {
             && self.killed_count >= self.spawned_count
     }
 
-    /// Eject one reward per detected player and start the 30-minute cooldown.
-    /// `rolls` supplies deterministic randomness (two rolls per player: key
-    /// chance, then loot-table pick).
-    fn finish_wave(&mut self, rolls: &mut impl FnMut() -> f32) -> Vec<&'static str> {
-        let rewards = trial_spawner_reward_items(self.ominous, self.player_count(), rolls);
+    /// `TrialSpawnerState.EJECTING_REWARD` then `COOLDOWN`: one eject per
+    /// detected player out of the config's `loot_tables_to_eject`, rolled by the
+    /// shared loot engine (`spawners/trial_chamber/*`), followed by the
+    /// 30-minute cooldown. `seed` is the eject roll's only input, so the same
+    /// wave and seed re-eject the same stacks.
+    fn finish_wave(&mut self, seed: i64) -> Vec<crate::chest_loot::LootItem> {
+        let rewards = crate::chest_loot::trial_spawner_eject(self.ominous, self.player_count(), seed);
         self.cooldown_remaining = TRIAL_SPAWNER_COOLDOWN_TICKS;
         self.spawned_count = 0;
         self.killed_count = 0;
         rewards
     }
-}
-
-/// One detected player's eject: 50% the wave key (Ominous Trial Key when the
-/// trial flipped), otherwise a loot-table item picked by `loot_roll`.
-#[cfg(test)]
-fn trial_spawner_reward_item(ominous: bool, key_roll: f32, loot_roll: f32) -> &'static str {
-    if key_roll < TRIAL_SPAWNER_KEY_CHANCE {
-        if ominous {
-            "ominous_trial_key"
-        } else {
-            "trial_key"
-        }
-    } else {
-        let index = (loot_roll.clamp(0.0, 1.0 - f32::EPSILON) * TRIAL_SPAWNER_LOOT.len() as f32)
-            as usize;
-        TRIAL_SPAWNER_LOOT[index.min(TRIAL_SPAWNER_LOOT.len() - 1)]
-    }
-}
-
-#[cfg(test)]
-fn trial_spawner_reward_items(
-    ominous: bool,
-    players: usize,
-    rolls: &mut impl FnMut() -> f32,
-) -> Vec<&'static str> {
-    (0..players)
-        .map(|_| trial_spawner_reward_item(ominous, rolls(), rolls()))
-        .collect()
-}
-
-/// Players a vault remembers as already rewarded. Vanilla caps this at 128
-/// and evicts the oldest entry FIFO when a 129th player unlocks.
-#[cfg(test)]
-const VAULT_REWARDED_CAP: usize = 128;
-/// Loot-table picks for a vault eject: three deterministic slots.
-#[cfg(test)]
-const VAULT_REWARD_SLOTS: usize = 3;
-#[cfg(test)]
-const VAULT_LOOT: &[&str] = &[
-    "diamond",
-    "emerald",
-    "enchanted_golden_apple",
-    "golden_apple",
-    "wind_charge",
-    "arrow",
-    "experience_bottle",
-];
-#[cfg(test)]
-const VAULT_OMINOUS_LOOT: &[&str] = &[
-    "diamond",
-    "heavy_core",
-    "enchanted_golden_apple",
-    "wind_charge",
-    "ominous_trial_key",
-    "experience_bottle",
-];
-
-/// Runtime state of one vault block. `ominous` selects both the required key
-/// and the (better) loot table.
-#[cfg(test)]
-struct VaultState {
-    rewarded_players: std::collections::BTreeSet<[u8; 16]>,
-    reward_order: std::collections::VecDeque<[u8; 16]>,
-    ominous: bool,
-}
-
-#[cfg(test)]
-#[derive(Debug)]
-enum VaultRefusal {
-    /// This player already took this vault's reward.
-    AlreadyRewarded,
-    /// The held key does not match the vault type (trial_key vs
-    /// ominous_trial_key).
-    WrongKey,
-}
-
-#[cfg(test)]
-struct VaultReward {
-    items: Vec<&'static str>,
-    /// Registry name of the single key the unlock consumed.
-    key_consumed: &'static str,
-}
-
-#[cfg(test)]
-impl VaultState {
-    fn new(ominous: bool) -> Self {
-        Self {
-            rewarded_players: std::collections::BTreeSet::new(),
-            reward_order: std::collections::VecDeque::new(),
-            ominous,
-        }
-    }
-
-    fn is_rewarded(&self, player: [u8; 16]) -> bool {
-        self.rewarded_players.contains(&player)
-    }
-
-    fn rewarded_count(&self) -> usize {
-        self.rewarded_players.len()
-    }
-
-    fn expected_key(&self) -> &'static str {
-        if self.ominous {
-            "ominous_trial_key"
-        } else {
-            "trial_key"
-        }
-    }
-
-    /// Attempt to unlock with `key`. On success the caller consumes one of
-    /// `key_consumed`, the player is recorded (FIFO-evicted past the 128 cap),
-    /// and the deterministic loot ejects.
-    fn try_unlock(
-        &mut self,
-        player: [u8; 16],
-        key: &str,
-        rolls: &mut impl FnMut() -> f32,
-    ) -> Result<VaultReward, VaultRefusal> {
-        if self.is_rewarded(player) {
-            return Err(VaultRefusal::AlreadyRewarded);
-        }
-        let expected = self.expected_key();
-        if key != expected {
-            return Err(VaultRefusal::WrongKey);
-        }
-        self.rewarded_players.insert(player);
-        self.reward_order.push_back(player);
-        while self.reward_order.len() > VAULT_REWARDED_CAP {
-            if let Some(oldest) = self.reward_order.pop_front() {
-                self.rewarded_players.remove(&oldest);
-            }
-        }
-        Ok(VaultReward {
-            items: vault_reward_items(self.ominous, rolls),
-            key_consumed: expected,
-        })
-    }
-}
-
-#[cfg(test)]
-fn vault_reward_items(ominous: bool, rolls: &mut impl FnMut() -> f32) -> Vec<&'static str> {
-    let table = if ominous { VAULT_OMINOUS_LOOT } else { VAULT_LOOT };
-    (0..VAULT_REWARD_SLOTS)
-        .map(|_| {
-            let roll = rolls().clamp(0.0, 1.0 - f32::EPSILON);
-            table[((roll * table.len() as f32) as usize).min(table.len() - 1)]
-        })
-        .collect()
 }
 
 /// Suspicious sand/gravel produced by brush archaeology. `brush_progress`
@@ -6566,42 +6897,56 @@ mod vanilla_trials_tests {
     fn vanilla_trials_spawner_scales_with_detected_players_and_ominous() {
         let mut spawner = TrialSpawnerState::new();
         assert_eq!(spawner.total_mobs_for_players(1), TRIAL_SPAWNER_BASE_MOBS);
-        assert_eq!(spawner.total_mobs_for_players(3), TRIAL_SPAWNER_BASE_MOBS + 2 * TRIAL_SPAWNER_MOBS_PER_EXTRA_PLAYER);
-        assert_eq!(spawner.simultaneous_mobs_for_players(1), TRIAL_SPAWNER_BASE_SIMULTANEOUS);
-        assert_eq!(spawner.simultaneous_mobs_for_players(3), TRIAL_SPAWNER_BASE_SIMULTANEOUS + 2 * TRIAL_SPAWNER_SIMULTANEOUS_PER_EXTRA_PLAYER);
+        assert_eq!(
+            spawner.total_mobs_for_players(3),
+            TRIAL_SPAWNER_BASE_MOBS + 2 * TRIAL_SPAWNER_MOBS_PER_EXTRA_PLAYER
+        );
+        assert_eq!(
+            spawner.simultaneous_mobs_for_players(1),
+            TRIAL_SPAWNER_BASE_SIMULTANEOUS
+        );
+        assert_eq!(
+            spawner.simultaneous_mobs_for_players(3),
+            TRIAL_SPAWNER_BASE_SIMULTANEOUS + 2 * TRIAL_SPAWNER_SIMULTANEOUS_PER_EXTRA_PLAYER
+        );
 
-        spawner.detect_player(uuid(1), false);
+        spawner.detect_player(false);
         assert_eq!(spawner.player_count(), 1);
         assert_eq!(spawner.total_mobs(), TRIAL_SPAWNER_BASE_MOBS);
-        assert!(!spawner.ominous);
 
-        spawner.detect_player(uuid(2), false);
-        spawner.detect_player(uuid(3), false);
+        spawner.detect_player(false);
+        spawner.detect_player(false);
         assert_eq!(spawner.player_count(), 3);
-        assert_eq!(spawner.total_mobs(), spawner.total_mobs_for_players(3));
-        // Re-detecting the same player does not double count.
-        spawner.detect_player(uuid(3), false);
-        assert_eq!(spawner.player_count(), 3);
-
-        // A Trial Omen carrier flips the trial ominous: stronger wave.
-        spawner.detect_player(uuid(4), true);
-        assert!(spawner.ominous);
         assert_eq!(
             spawner.total_mobs(),
-            spawner.total_mobs_for_players(4) - TRIAL_SPAWNER_OMINOUS_EXTRA_MOBS + TRIAL_SPAWNER_OMINOUS_EXTRA_MOBS
+            TRIAL_SPAWNER_BASE_MOBS + 2 * TRIAL_SPAWNER_MOBS_PER_EXTRA_PLAYER
         );
-        let ominous_total = TRIAL_SPAWNER_BASE_MOBS
-            + TRIAL_SPAWNER_MOBS_PER_EXTRA_PLAYER * 3
-            + TRIAL_SPAWNER_OMINOUS_EXTRA_MOBS;
-        assert_eq!(spawner.total_mobs(), ominous_total);
-        assert_eq!(spawner.simultaneous_mobs(), TRIAL_SPAWNER_BASE_SIMULTANEOUS + 3 + 1);
+
+        // A Trial Omen carrier flips the trial ominous, which the eject path
+        // reads (`finish_wave` rolls the ominous tables) without reshaping the
+        // wave: the wave shape is the structure's `ominous_config`, not a
+        // constant this file may invent.
+        spawner.detect_player(true);
+        assert_eq!(
+            spawner.total_mobs(),
+            TRIAL_SPAWNER_BASE_MOBS + 3 * TRIAL_SPAWNER_MOBS_PER_EXTRA_PLAYER
+        );
+        assert_eq!(
+            spawner.simultaneous_mobs(),
+            TRIAL_SPAWNER_BASE_SIMULTANEOUS + 3 * TRIAL_SPAWNER_SIMULTANEOUS_PER_EXTRA_PLAYER
+        );
+
+        // The live detection snapshot replaces the count, so a scan that sees
+        // nobody clears the wave the way `TrialSpawnerData.reset` does.
+        spawner.observe_players(0, false);
+        assert_eq!(spawner.player_count(), 0);
     }
 
     #[test]
     fn vanilla_trials_spawner_wave_lifecycle_and_cooldown() {
         let mut spawner = TrialSpawnerState::new();
-        spawner.detect_player(uuid(1), false);
-        spawner.detect_player(uuid(2), false);
+        spawner.detect_player(false);
+        spawner.detect_player(false);
         let total = spawner.total_mobs();
         let simultaneous = spawner.simultaneous_mobs();
 
@@ -6617,7 +6962,7 @@ mod vanilla_trials_tests {
         assert_eq!(spawner.mobs_to_spawn(), simultaneous.min(total - first));
         spawner.record_spawned(spawner.mobs_to_spawn());
         spawner.record_killed(spawner.spawned_count);
-        // Drain remaining waves until the whole wave is dead.
+        // Drain the remaining waves until the whole wave is dead.
         while spawner.spawned_count < total {
             let n = spawner.mobs_to_spawn();
             assert!(n > 0);
@@ -6626,16 +6971,16 @@ mod vanilla_trials_tests {
         }
         assert!(spawner.wave_complete());
 
-        // Rewards: one per detected player, deterministic rolls.
-        let mut rolls = [0.9f32, 0.1, 0.9, 0.1].into_iter();
-        let rewards = spawner.finish_wave(&mut || rolls.next().unwrap());
-        assert_eq!(rewards.len(), 2);
-        // Player 1: key_roll 0.9 -> loot (roll 0.1 -> "arrow"); player 2:
-        // key_roll 0.9? see sequence below - assert shape instead.
-        assert!(rewards.iter().all(|item| !item.is_empty()));
+        // The eject hands the wave to the loot engine and starts the cooldown.
+        let rewards = spawner.finish_wave(17);
         assert_eq!(spawner.cooldown_remaining(), TRIAL_SPAWNER_COOLDOWN_TICKS);
         assert_eq!(spawner.cooldown_remaining(), 36_000);
         assert_eq!(spawner.mobs_to_spawn(), 0);
+        assert_eq!(
+            rewards.len(),
+            2,
+            "one eject per detected player out of `loot_tables_to_eject`"
+        );
 
         // Cooldown ticks down one per tick and re-arms spawning.
         for _ in 1..TRIAL_SPAWNER_COOLDOWN_TICKS {
@@ -6647,76 +6992,74 @@ mod vanilla_trials_tests {
         assert!(spawner.mobs_to_spawn() > 0);
     }
 
+    /// The wave eject is the mounted spawner table, not a list in this file:
+    /// every ejected stack is an item the pack's own
+    /// `spawners/trial_chamber/{key,consumables}` pools name.
     #[test]
-    fn vanilla_trials_spawner_rewards_pick_key_or_loot_per_player() {
-        // key_roll < 0.5 -> key; ominous upgrades to ominous_trial_key.
-        assert_eq!(trial_spawner_reward_item(false, 0.1, 0.9), "trial_key");
-        assert_eq!(trial_spawner_reward_item(true, 0.4, 0.9), "ominous_trial_key");
-        assert_eq!(trial_spawner_reward_item(false, 0.9, 0.0), "wind_charge");
-        assert_eq!(trial_spawner_reward_item(true, 0.9, 0.99), "experience_bottle");
-
-        let mut rolls = [0.1f32, 0.0, 0.9, 0.5].into_iter();
-        let rewards = trial_spawner_reward_items(true, 2, &mut || rolls.next().unwrap());
-        assert_eq!(rewards, vec!["ominous_trial_key", TRIAL_SPAWNER_LOOT[2]]);
+    fn vanilla_trials_spawner_wave_ejects_the_mounted_spawner_tables() {
+        let _guard = crate::world_guard();
+        let (Some(key_table), Some(consumables)) = (
+            crate::chest_loot::loot_table_body_json("minecraft:spawners/trial_chamber/key"),
+            crate::chest_loot::loot_table_body_json("minecraft:spawners/trial_chamber/consumables"),
+        ) else {
+            // No mounted 1.21.1 pack: `trial_spawner_eject` fails closed and the
+            // sibling chest_loot test pins the same contract.
+            return;
+        };
+        let mut spawner = TrialSpawnerState::new();
+        spawner.detect_player(false);
+        spawner.detect_player(false);
+        let rewards = spawner.finish_wave(424_242);
+        assert_eq!(rewards.len(), 2);
+        for item in &rewards {
+            let id = format!("\"{}\"", item.item);
+            assert!(
+                key_table.contains(&id) || consumables.contains(&id),
+                "`{}` is not in either eject table",
+                item.item
+            );
+        }
     }
 
     #[test]
     fn vanilla_trials_vault_one_time_unlock_and_key_matching() {
-        let mut vault = VaultState::new(false);
-        let mut rolls = [0.0f32, 0.5, 0.99].into_iter();
+        let _guard = crate::world_guard();
+        let mut vault = crate::chest_loot::TrialVaultState::new(false);
         let reward = vault
-            .try_unlock(uuid(1), "trial_key", &mut || rolls.next().unwrap())
-            .unwrap();
-        assert_eq!(reward.key_consumed, "trial_key");
-        assert_eq!(reward.items.len(), VAULT_REWARD_SLOTS);
+            .unlock_and_roll(uuid(1), "trial_key", 3)
+            .expect("a matching key unlocks");
+        // A checkout with no mounted 1.21.1 pack unlocks and rolls nothing;
+        // the stack list is the mounted table's own content.
+        let mounted = crate::chest_loot::loot_table_body_json(
+            crate::chest_loot::trial_vault_reward_table(false),
+        )
+        .is_some();
+        assert_eq!(reward.is_empty(), !mounted, "the reward table rolls a pool");
         assert!(vault.is_rewarded(uuid(1)));
 
-        // Same player cannot unlock twice, even holding another key.
-        let mut rolls = [0.0f32].into_iter();
-        assert!(matches!(
-            vault.try_unlock(uuid(1), "trial_key", &mut || rolls.next().unwrap()),
-            Err(VaultRefusal::AlreadyRewarded)
-        ));
+        // Same player cannot unlock twice, and the refusal does not roll.
+        assert!(vault.unlock_and_roll(uuid(1), "trial_key", 4).is_none());
+        assert!(!vault.can_unlock_for(uuid(1), "trial_key"));
 
         // Wrong key is refused and does not consume or record.
-        let mut rolls = [0.0f32].into_iter();
-        assert!(matches!(
-            vault.try_unlock(uuid(2), "ominous_trial_key", &mut || rolls.next().unwrap()),
-            Err(VaultRefusal::WrongKey)
-        ));
+        assert!(vault.unlock_and_roll(uuid(2), "ominous_trial_key", 5).is_none());
         assert!(!vault.is_rewarded(uuid(2)));
 
-        // Ominous vault demands the ominous key and refuses the plain one.
-        let mut ominous = VaultState::new(true);
-        let mut rolls = [0.2f32, 0.4, 0.6].into_iter();
-        assert!(matches!(
-            ominous.try_unlock(uuid(3), "trial_key", &mut || rolls.next().unwrap()),
-            Err(VaultRefusal::WrongKey)
-        ));
-        let reward = ominous
-            .try_unlock(uuid(3), "ominous_trial_key", &mut || rolls.next().unwrap())
-            .unwrap();
-        assert_eq!(reward.key_consumed, "ominous_trial_key");
-        assert!(reward.items.iter().all(|item| VAULT_OMINOUS_LOOT.contains(item)));
-    }
+        // A second player is still eligible.
+        assert!(vault.unlock_and_roll(uuid(2), "minecraft:trial_key", 6).is_some());
+        assert!(vault.is_rewarded(uuid(2)));
 
-    #[test]
-    fn vanilla_trials_vault_rewarded_cap_evicts_fifo() {
-        let mut vault = VaultState::new(false);
-        let mut roll = || 0.0f32;
-        for i in 0..VAULT_REWARDED_CAP {
-            let player = uuid(i as u8);
-            assert!(vault.try_unlock(player, "trial_key", &mut roll).is_ok());
-        }
-        assert_eq!(vault.rewarded_count(), VAULT_REWARDED_CAP);
-        // The 129th player evicts the oldest (uuid(0)).
-        assert!(vault.try_unlock(uuid(200), "trial_key", &mut roll).is_ok());
-        assert_eq!(vault.rewarded_count(), VAULT_REWARDED_CAP);
-        assert!(!vault.is_rewarded(uuid(0)));
-        assert!(vault.is_rewarded(uuid(1)));
-        assert!(vault.is_rewarded(uuid(200)));
-        // The evicted player may unlock again.
-        assert!(vault.try_unlock(uuid(0), "trial_key", &mut roll).is_ok());
+        // Ominous vaults demand the ominous key and roll `reward_ominous`.
+        let mut ominous = crate::chest_loot::TrialVaultState::new(true);
+        assert!(ominous.unlock_and_roll(uuid(3), "trial_key", 7).is_none());
+        assert!(ominous
+            .unlock_and_roll(uuid(3), "ominous_trial_key", 8)
+            .is_some());
+        assert_eq!(
+            crate::chest_loot::trial_vault_reward_table(true),
+            "minecraft:chests/trial_chambers/reward_ominous"
+        );
+        assert!(ominous.is_rewarded(uuid(3)));
     }
 
     #[test]
