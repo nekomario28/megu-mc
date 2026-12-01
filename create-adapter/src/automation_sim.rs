@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
-//! Factorio-style data-oriented kernels wired directly onto Create factory
-//! mechanics, keeping 1,000+ machine factories at a stable 20 TPS:
+//! Data-oriented factory-automation kernels wired directly onto Create's
+//! in-world mechanics, keeping 1,000+ machine factories at a stable 20 TPS:
 //!
 //! * [`CreateBeltLine`] — a gap-encoded `O(1)` mechanical belt transport
 //!   line. Each stack stores only the distance to the stack ahead of it, so

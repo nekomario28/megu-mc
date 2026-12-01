@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-//! Measured proof for `create_adapter::factorio_sim`:
+//! Measured proof for `create_adapter::automation_sim`:
 //!
 //! * a 100-block Create belt carrying 64 item stacks conserves every item,
 //!   advances in O(1) while free-flowing, jams and unjams through
@@ -15,7 +15,7 @@
 //! * shuffled block placement yields bit-identical steady-state RPMs and
 //!   stress totals.
 
-use create_adapter::factorio_sim::{
+use create_adapter::automation_sim::{
     ratio_fp, rpm_fp, rpm_to_belt_step, ActiveFactoryScheduler, ComponentStats, CreateBeltLine,
     KineticKind, KineticNetworkPool, KineticStatus, MachineKind, SUB_UNITS_PER_BLOCK,
 };
@@ -154,9 +154,9 @@ fn kinetic_pool_1000_nodes_propagates_rpm_and_sleeps_at_zero_visits() {
         let shaft = pool.add_node(KineticKind::Shaft);
         let gear = pool.add_node(KineticKind::Gearbox);
         let crusher = pool.add_node(KineticKind::CrushingWheel);
-        pool.connect(engine, shaft, create_adapter::factorio_sim::RPM_FP_ONE)
+        pool.connect(engine, shaft, create_adapter::automation_sim::RPM_FP_ONE)
             .unwrap();
-        pool.connect(shaft, gear, -create_adapter::factorio_sim::RPM_FP_ONE)
+        pool.connect(shaft, gear, -create_adapter::automation_sim::RPM_FP_ONE)
             .unwrap();
         pool.connect(gear, crusher, ratio_fp(2, 1)).unwrap();
     }
@@ -215,9 +215,9 @@ fn kinetic_pool_1000_nodes_propagates_rpm_and_sleeps_at_zero_visits() {
     let engine = pool.add_node(KineticKind::SteamEngine);
     let clutch = pool.add_node(KineticKind::Clutch);
     let shaft = pool.add_node(KineticKind::Shaft);
-    pool.connect(engine, clutch, create_adapter::factorio_sim::RPM_FP_ONE)
+    pool.connect(engine, clutch, create_adapter::automation_sim::RPM_FP_ONE)
         .unwrap();
-    pool.connect(clutch, shaft, create_adapter::factorio_sim::RPM_FP_ONE)
+    pool.connect(clutch, shaft, create_adapter::automation_sim::RPM_FP_ONE)
         .unwrap();
     assert_eq!(pool.rpm(shaft), rpm_fp(64));
     pool.set_clutch(clutch, false);
@@ -333,12 +333,12 @@ fn kinetic_pool_shuffled_placement_yields_identical_steady_state() {
         }
         for &c in order {
             let base = (c * 4) as u32;
-            pool.connect(base, base + 1, create_adapter::factorio_sim::RPM_FP_ONE)
+            pool.connect(base, base + 1, create_adapter::automation_sim::RPM_FP_ONE)
                 .unwrap();
             pool.connect(
                 base + 1,
                 base + 2,
-                -create_adapter::factorio_sim::RPM_FP_ONE,
+                -create_adapter::automation_sim::RPM_FP_ONE,
             )
             .unwrap();
             pool.connect(base + 2, base + 3, ratio_fp(2, 1)).unwrap();

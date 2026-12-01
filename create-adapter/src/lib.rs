@@ -19,18 +19,37 @@
 
 pub mod addon_profile;
 pub mod aeronautics;
+pub mod automation_sim;
 pub mod blockstates;
 pub mod contraption_adapter;
 pub mod create_compat;
 pub mod data_loader;
 pub mod factory;
-pub mod factorio_sim;
 pub mod neoforge_wire;
 pub mod offload_bridge;
 pub mod orbital;
 pub mod rail_network;
 pub mod schematic;
 pub mod subworld_physics_data;
+
+/// Transitional alias for the module now named [`automation_sim`].
+///
+/// The factory-automation kernels were renamed so the public API carries no
+/// third-party game name. Five call sites still import the old path —
+/// `create-adapter/tests/create_6_0_10_compat_tests.rs`,
+/// `create-adapter/tests/create_6_blockstate_parity.rs`,
+/// `create-adapter/tests/generic_kernel_equivalence_tests.rs`,
+/// `src/live_mod_bridge.rs` and `tests/compat_differential_matrix.rs` — so this
+/// alias keeps them compiling until each one moves to `automation_sim`.
+///
+/// Deliberately **not** `#[deprecated]`: `create-adapter` is built with
+/// `cargo clippy --all-targets -- -D warnings`, and the three in-crate test
+/// files above still import this path, so a deprecation attribute would turn
+/// their imports into hard build errors before the follow-up migration lands.
+/// Delete this module once those five call sites name `automation_sim`.
+pub mod factorio_sim {
+    pub use crate::automation_sim::*;
+}
 
 use std::collections::BTreeSet;
 

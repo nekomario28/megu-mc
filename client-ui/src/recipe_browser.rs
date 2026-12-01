@@ -7,8 +7,14 @@
 //!   [`ItemEntry`]s and [`Recipe`]s whose [`RecipeCategory`] covers every
 //!   vanilla crafting type, the whole Create machine family (including
 //!   [`RecipeCategory::CreateSequencedAssembly`] with looped
-//!   [`SequenceStep`]s), plus [`RecipeCategory::CustomModCategory`] so any
-//!   mod or Create addon registers its own categories declaratively.
+//!   [`SequenceStep`]s), and — for **every other mod or addon** —
+//!   [`RecipeCategory::Modded`], which accepts any `<ns>:<type>` serializer
+//!   with no registration and no per-mod enum arm: its label is resolved from
+//!   the loaded `assets/<ns>/lang/<locale>.json` category keys
+//!   (`recipe_type.<ns>.<path>`, `emi.category.<ns>.<path>`,
+//!   `gui.jei.category.<path>`) and otherwise humanized to
+//!   `<Mod Name>: <Type Name>`. [`RecipeCategory::CustomModCategory`] keeps the
+//!   explicitly declared form for hosts that carry their own titles.
 //!   [`RecipeIndex::load_recipe_json`] ingests standard datapack/mod recipe
 //!   JSON fail-closed (malformed input is rejected, never panics).
 //! * **Instant multi-filter search** — `plain text`, `@mod`, `#tag` and
@@ -37,7 +43,7 @@
 //! `std` — no GPU resources, no I/O, no external crates.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use megu_core::json::{parse_json_with_limits, JsonLimits, JsonValue};
 use megu_core::math::Mth;
@@ -237,9 +243,12 @@ impl HeatRequirement {
 
 /// Every recipe category the browser understands.  Vanilla covers the full
 /// crafting/cooking/smithing set; the `Create*` family covers the kinetic machine ecosystem; and
-/// [`CustomModCategory`](Self::CustomModCategory) lets **any** mod or Create addon register its own
-/// categories declaratively — see [`RecipeIndex::register_custom_category`] and
-/// [`RecipeIndex::register_mod_namespace`].
+/// [`Modded`](Self::Modded) accepts **any** other namespaced recipe serializer
+/// (`<ns>:<type>`) with no registration and no per-mod arm — its label is derived
+/// from the loaded translation table or humanized from the id. The older
+/// [`CustomModCategory`](Self::CustomModCategory) keeps the explicitly declared
+/// form (`register_custom_category` / `register_mod_namespace`) working for hosts
+/// that still pass hand-written titles.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum RecipeCategory {
     #[default]
@@ -271,6 +280,88 @@ pub enum RecipeCategory {
         title_en: String,
         title_ja: String,
     },
+    /// **Any** namespaced recipe serializer (`<ns>:<path>`) — a Create addon, a
+    /// tech mod, a datapack-only type, a brand-new `<ns>:<path>` that did not exist
+    /// when this file was written. No registration, no per-mod enum arm, no
+    /// hand-maintained title: [`RecipeIndex`] fills `title_en` / `title_ja` from the
+    /// loaded `assets/<ns>/lang/<locale>.json` category keys
+    /// (`recipe_type.<ns>.<path>`, `emi.category.<ns>.<path>`,
+    /// `gui.jei.category.<ns>.<path>`, `gui.jei.category.<path>`) and otherwise
+    /// humanizes the id into `<Mod Name>: <Type Name>`.
+    Modded {
+        id: String,
+        title_en: String,
+        title_ja: String,
+    },
+}
+
+/// Translation-key prefixes that name a recipe type's display name, in
+/// resolution order. These are lang-file protocol keys (the same for every mod),
+/// not mod content: [`category_lang_keys`] appends `<ns>.<path>` to each, so a
+/// new addon's label is data, never an arm in this file.
+const CATEGORY_LANG_KEY_PREFIXES: [&str; 3] =
+    ["recipe_type.", "emi.category.", "gui.jei.category."];
+
+/// The lang keys that may name recipe type `ns:path`, in resolution order.
+/// The last entry is JEI's flat, namespace-less form
+/// (`gui.jei.category.<path>`) because JEI category ids are
+/// `<modid>.<name>`, not `namespace:path`.
+pub fn category_lang_keys(ns: &str, path: &str) -> [String; 4] {
+    let namespaced = CATEGORY_LANG_KEY_PREFIXES.map(|prefix| format!("{prefix}{ns}.{path}"));
+    [
+        namespaced[0].clone(),
+        namespaced[1].clone(),
+        namespaced[2].clone(),
+        format!("{}{path}", CATEGORY_LANG_KEY_PREFIXES[2]),
+    ]
+}
+
+/// `true` when `key` is a category display-name key (see
+/// [`CATEGORY_LANG_KEY_PREFIXES`]).
+fn is_category_lang_key(key: &str) -> bool {
+    CATEGORY_LANG_KEY_PREFIXES
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+}
+
+/// `<Mod Name>: <Type Name>` for a namespaced recipe type — the label an addon
+/// gets when no loaded translation names it. Both halves are humanized from the
+/// id alone, so an unknown mod needs zero table entries.
+fn humanize_type_label(type_id: &str) -> String {
+    match type_id.split_once(':') {
+        Some((ns, path)) if !ns.is_empty() && !path.is_empty() => {
+            format!("{}: {}", humanize_item_id(ns), humanize_item_id(path))
+        }
+        _ => humanize_item_id(type_id),
+    }
+}
+
+/// `assets/<ns>/lang/<locale>.json` locale key for a UI language — the same
+/// stems [`RecipeIndex::display_name_for_locale`] and the host lang ingestion
+/// use, so a category label and an item name resolve from the same file.
+const fn locale_of(lang: UiLang) -> &'static str {
+    match lang {
+        UiLang::En => "en_us",
+        UiLang::Ja => "ja_jp",
+    }
+}
+
+/// Stamp a derived label onto one [`RecipeCategory::Modded`] entry. Anything
+/// else — a vanilla category, an explicitly declared custom category — keeps the
+/// label it already carries.
+fn relabel_modded(category: &mut RecipeCategory, labels: &BTreeMap<String, (String, String)>) {
+    let RecipeCategory::Modded {
+        id,
+        title_en,
+        title_ja,
+    } = category
+    else {
+        return;
+    };
+    if let Some((en, ja)) = labels.get(id.as_str()) {
+        title_en.clone_from(en);
+        title_ja.clone_from(ja);
+    }
 }
 
 impl RecipeCategory {
@@ -299,14 +390,15 @@ impl RecipeCategory {
             Self::CreateHaunting => "create:haunting",
             Self::CreateSandpaperPolishing => "create:sandpaper_polishing",
             Self::CreateItemApplication => "create:item_application",
-            Self::CustomModCategory { id, .. } => return id.clone(),
+            Self::CustomModCategory { id, .. } | Self::Modded { id, .. } => return id.clone(),
         }
         .to_owned()
     }
 
     /// Short lowercase token matched by the `$category` search filter:
     /// `$crushing` hits [`Self::CreateCrushing`], `$sequenced` hits
-    /// [`Self::CreateSequencedAssembly`].
+    /// [`Self::CreateSequencedAssembly`], and any modded serializer is matched by
+    /// its own path (`$distilling` for `any_mod:distilling`).
     pub fn search_id(&self) -> &str {
         match self {
             Self::CraftingShaped => "crafting",
@@ -332,6 +424,9 @@ impl RecipeCategory {
             Self::CreateSandpaperPolishing => "polishing",
             Self::CreateItemApplication => "application",
             Self::CustomModCategory { id, .. } => id.as_str(),
+            // The path half of `<ns>:<path>` — no per-mod arm, so `$distilling`
+            // works for every mod that ships a `:distilling` serializer.
+            Self::Modded { id, .. } => id.rsplit(':').next().unwrap_or(id.as_str()),
         }
     }
 
@@ -345,7 +440,9 @@ impl RecipeCategory {
                 || self.type_id().to_ascii_lowercase().contains(&token))
     }
 
-    /// Whether this is a Create-family (or declared addon) machine recipe.
+    /// Whether this is a machine recipe (the Create kinetic family, a declared
+    /// addon category, or any [`Self::Modded`] serializer) rather than a vanilla
+    /// crafting/cooking type.
     pub fn is_machine(&self) -> bool {
         !matches!(
             self,
@@ -363,43 +460,69 @@ impl RecipeCategory {
     }
 
     /// Human title for recipe-row headers.
+    ///
+    /// The Create machine family's English label *is* the generic
+    /// `<Mod Name>: <Type Name>` derivation of its serializer id
+    /// (`create:mixing` → `Create: Mixing`), so it is derived here instead of
+    /// written out; only the Japanese wording stays literal, because Japanese has
+    /// no generic derivation (a `ja_jp` lang file naming the type through
+    /// [`RecipeIndex::set_category_lang_name`] supersedes it for
+    /// [`Self::Modded`]). The `Create*` variants themselves remain while
+    /// `client-gpu/src/recipe_ingest.rs` and
+    /// `client-ui/tests/recipe_browser_tests.rs` compare against them; they can
+    /// collapse into [`Self::Modded`] once those migrate.
     pub fn title(&self, lang: UiLang) -> String {
         match self {
-            Self::CraftingShaped => tr(lang, "Crafting (Shaped)", "クラフト (定型)"),
-            Self::CraftingShapeless => tr(lang, "Crafting (Shapeless)", "クラフト (不定形)"),
-            Self::Smelting => tr(lang, "Smelting", "精錬"),
-            Self::Blasting => tr(lang, "Blasting", "高炉"),
-            Self::Smoking => tr(lang, "Smoking", "燻製"),
-            Self::Campfire => tr(lang, "Campfire", "焚き火"),
-            Self::Stonecutting => tr(lang, "Stonecutting", "石切台"),
-            Self::Smithing => tr(lang, "Smithing", "鍛造"),
-            Self::Brewing => tr(lang, "Brewing", "醸造"),
-            Self::Anvil => tr(lang, "Anvil", "金床"),
-            Self::CreateMixing => tr(lang, "Create: Mixing", "Create: 混合"),
-            Self::CreateCompacting => tr(lang, "Create: Compacting", "Create: 圧縮"),
-            Self::CreateCrushing => tr(lang, "Create: Crushing", "Create: 粉砕"),
-            Self::CreateMilling => tr(lang, "Create: Milling", "Create: 製粉"),
-            Self::CreatePressing => tr(lang, "Create: Pressing", "Create: プレス"),
-            Self::CreateDeploying => tr(lang, "Create: Deploying", "Create: デプロイ"),
+            Self::CraftingShaped => tr(lang, "Crafting (Shaped)", "クラフト (定型)").to_owned(),
+            Self::CraftingShapeless => {
+                tr(lang, "Crafting (Shapeless)", "クラフト (不定形)").to_owned()
+            }
+            Self::Smelting => tr(lang, "Smelting", "精錬").to_owned(),
+            Self::Blasting => tr(lang, "Blasting", "高炉").to_owned(),
+            Self::Smoking => tr(lang, "Smoking", "燻製").to_owned(),
+            Self::Campfire => tr(lang, "Campfire", "焚き火").to_owned(),
+            Self::Stonecutting => tr(lang, "Stonecutting", "石切台").to_owned(),
+            Self::Smithing => tr(lang, "Smithing", "鍛造").to_owned(),
+            Self::Brewing => tr(lang, "Brewing", "醸造").to_owned(),
+            Self::Anvil => tr(lang, "Anvil", "金床").to_owned(),
+            Self::CreateMixing => create_family_title(lang, "create:mixing", "混合"),
+            Self::CreateCompacting => create_family_title(lang, "create:compacting", "圧縮"),
+            Self::CreateCrushing => create_family_title(lang, "create:crushing", "粉砕"),
+            Self::CreateMilling => create_family_title(lang, "create:milling", "製粉"),
+            Self::CreatePressing => create_family_title(lang, "create:pressing", "プレス"),
+            Self::CreateDeploying => create_family_title(lang, "create:deploying", "デプロイ"),
             Self::CreateSequencedAssembly => {
-                tr(lang, "Create: Sequenced Assembly", "Create: 順次組立")
+                create_family_title(lang, "create:sequenced_assembly", "順次組立")
             }
             Self::CreateMechanicalCrafting => {
-                tr(lang, "Create: Mechanical Crafting", "Create: 機械クラフト")
+                create_family_title(lang, "create:mechanical_crafting", "機械クラフト")
             }
-            Self::CreateSplashing => tr(lang, "Create: Splashing", "Create: 水洗"),
-            Self::CreateHaunting => tr(lang, "Create: Haunting", "Create: 魂変換"),
+            Self::CreateSplashing => create_family_title(lang, "create:splashing", "水洗"),
+            Self::CreateHaunting => create_family_title(lang, "create:haunting", "魂変換"),
             Self::CreateSandpaperPolishing => {
-                tr(lang, "Create: Sandpaper Polishing", "Create: 研磨")
+                create_family_title(lang, "create:sandpaper_polishing", "研磨")
             }
             Self::CreateItemApplication => {
-                tr(lang, "Create: Item Application", "Create: アイテム適用")
+                create_family_title(lang, "create:item_application", "アイテム適用")
             }
             Self::CustomModCategory {
                 title_en, title_ja, ..
-            } => tr(lang, title_en, title_ja),
+            }
+            | Self::Modded {
+                title_en, title_ja, ..
+            } => tr(lang, title_en, title_ja).to_owned(),
         }
-        .to_owned()
+    }
+}
+
+/// Title of one Create machine-family case: the English label is the generic
+/// derivation of the serializer id, the Japanese label is the derived mod name
+/// plus that case's own wording — the only per-case literal left in this file.
+fn create_family_title(lang: UiLang, type_id: &str, ja: &str) -> String {
+    let (ns, _path) = type_id.split_once(':').unwrap_or(("", type_id));
+    match lang {
+        UiLang::En => humanize_type_label(type_id),
+        UiLang::Ja => format!("{}: {ja}", humanize_item_id(ns)),
     }
 }
 
@@ -442,7 +565,8 @@ pub struct Recipe {
     pub su_cost: Option<u64>,
     /// Basin heat requirement (Create mixing/compacting).
     pub heat: HeatRequirement,
-    /// Ordered operations for [`RecipeCategory::CreateSequencedAssembly`].
+    /// Ordered operations for a sequenced-assembly recipe (Create's or any mod's
+    /// `<ns>:sequenced_assembly`-style serializer).
     pub sequence_steps: Vec<SequenceStep>,
     /// The in-progress item carried between sequence steps.
     pub transitional_item: String,
@@ -506,7 +630,7 @@ impl Recipe {
             let id = index.resolve_ingredient(ing);
             push(&mut out, id, u64::from(ing.count()));
         }
-        if self.category == RecipeCategory::CreateSequencedAssembly {
+        if !self.sequence_steps.is_empty() {
             let loops = self.loops.max(1) as u64;
             for step in &self.sequence_steps {
                 for ing in &step.inputs {
@@ -796,6 +920,13 @@ pub struct RecipeIndex {
     /// registered namespace becomes a declared
     /// [`RecipeCategory::CustomModCategory`] on load.
     custom_namespaces: Vec<(String, String, String)>,
+    /// `locale → translation key → name` for the category display keys every
+    /// `assets/<ns>/lang/<locale>.json` may carry
+    /// ([`CATEGORY_LANG_KEY_PREFIXES`]). [`RecipeCategory::Modded`] labels are
+    /// derived from this table, so they follow the loaded translations and are
+    /// re-derived when a lang map arrives after the recipes (the production
+    /// order: jar scan first, `ingest_lang_into_ui` second).
+    category_names: BTreeMap<String, BTreeMap<String, String>>,
     /// Character-trigram shortlist over every field
     /// `item_text_score` can match: English + every localized name
     /// (raw, kana-folded and romaji-folded), id, mod, tags and
@@ -829,6 +960,7 @@ impl Clone for RecipeIndex {
             fuels: self.fuels.clone(),
             custom_categories: self.custom_categories.clone(),
             custom_namespaces: self.custom_namespaces.clone(),
+            category_names: self.category_names.clone(),
             text_trigram: RefCell::new(TrigramIndex::new()),
             text_trigram_fp: Cell::new(None),
         }
@@ -959,12 +1091,94 @@ impl RecipeIndex {
 
     /// Declare a whole mod namespace: every `ns:whatever` recipe type loads as a declared custom
     /// category named after the mod.
+    ///
+    /// No longer required for an addon to be browsable — an unregistered namespaced type lands in
+    /// [`RecipeCategory::Modded`] with a derived label. Kept for hosts that carry their own
+    /// `(en, ja)` mod display names.
     pub fn register_mod_namespace(&mut self, namespace: &str, title_en: &str, title_ja: &str) {
         self.custom_namespaces.push((
             namespace.to_owned(),
             title_en.to_owned(),
             title_ja.to_owned(),
         ));
+    }
+
+    /// Register one loaded category label (`recipe_type.<ns>.<path>`,
+    /// `emi.category.<ns>.<path>`, `gui.jei.category.<ns>.<path>` or
+    /// `gui.jei.category.<path>`) for `locale` and re-derive every
+    /// [`RecipeCategory::Modded`] label that it affects.
+    pub fn set_category_lang_name(&mut self, locale: &str, key: &str, name: &str) {
+        self.category_names
+            .entry(locale.to_owned())
+            .or_default()
+            .insert(key.to_owned(), name.to_owned());
+        self.relabel_modded_categories();
+    }
+
+    /// Display name a loaded lang map gave recipe type `ns:path` for `lang`, in
+    /// [`category_lang_keys`] resolution order. `None` when no translation names it.
+    pub fn category_lang_name(&self, type_id: &str, lang: UiLang) -> Option<String> {
+        let (ns, path) = type_id.split_once(':')?;
+        let table = self.category_names.get(locale_of(lang))?;
+        category_lang_keys(ns, path)
+            .into_iter()
+            .find_map(|key| table.get(&key).filter(|name| !name.is_empty()).cloned())
+    }
+
+    /// The label a namespaced recipe type shows: the loaded translation when one
+    /// exists, else the humanized `<Mod Name>: <Type Name>` form of the id.
+    pub fn modded_title(&self, type_id: &str, lang: UiLang) -> String {
+        self.category_lang_name(type_id, lang)
+            .unwrap_or_else(|| humanize_type_label(type_id))
+    }
+
+    /// [`RecipeCategory::Modded`] for a namespaced recipe type, labelled from the
+    /// loaded translation table (or the id). No per-mod data is involved.
+    pub fn modded_category(&self, type_id: &str) -> RecipeCategory {
+        RecipeCategory::Modded {
+            id: type_id.to_owned(),
+            title_en: self.modded_title(type_id, UiLang::En),
+            title_ja: self.modded_title(type_id, UiLang::Ja),
+        }
+    }
+
+    /// Re-derive every [`RecipeCategory::Modded`] label from the category lang
+    /// table. `assets/<ns>/lang/<locale>.json` usually lands after the recipe
+    /// scan, so a recipe labelled from its id alone must not keep that label once
+    /// the translation arrives.
+    fn relabel_modded_categories(&mut self) {
+        let mut ids: BTreeSet<&str> = BTreeSet::new();
+        for recipe in &self.recipes {
+            if let RecipeCategory::Modded { id, .. } = &recipe.category {
+                ids.insert(id.as_str());
+            }
+            for step in &recipe.sequence_steps {
+                if let RecipeCategory::Modded { id, .. } = &step.category {
+                    ids.insert(id.as_str());
+                }
+            }
+        }
+        if ids.is_empty() {
+            return;
+        }
+        let labels: BTreeMap<String, (String, String)> = ids
+            .into_iter()
+            .map(|id| {
+                (
+                    id.to_owned(),
+                    (
+                        self.modded_title(id, UiLang::En),
+                        self.modded_title(id, UiLang::Ja),
+                    ),
+                )
+            })
+            .collect();
+        for recipe in &mut self.recipes {
+            relabel_modded(&mut recipe.category, &labels);
+            for step in &mut recipe.sequence_steps {
+                relabel_modded(&mut step.category, &labels);
+            }
+        }
     }
 
     /// Catalog entry for `id`, if present.
@@ -990,9 +1204,21 @@ impl RecipeIndex {
     /// Merge a `assets/<ns>/lang/<locale>.json` map into the catalog:
     /// `item.<ns>.<path>` / `block.<ns>.<path>` keys stamp
     /// `localized_names[locale]` on existing entries (unknown ids create
-    /// a catalog row so lang-only items still surface in search).
+    /// a catalog row so lang-only items still surface in search), and the
+    /// category keys ([`CATEGORY_LANG_KEY_PREFIXES`]) feed
+    /// [`RecipeCategory::Modded`] labels — every mod's recipe types without a
+    /// per-mod table.
     pub fn apply_lang_map(&mut self, locale: &str, map: &BTreeMap<String, String>) {
+        let mut categories_changed = false;
         for (key, name) in map {
+            if is_category_lang_key(key) {
+                self.category_names
+                    .entry(locale.to_owned())
+                    .or_default()
+                    .insert(key.clone(), name.clone());
+                categories_changed = true;
+                continue;
+            }
             let Some((kind, rest)) = key.split_once('.') else {
                 continue;
             };
@@ -1020,6 +1246,9 @@ impl RecipeIndex {
                 }
                 self.items.push(entry);
             }
+        }
+        if categories_changed {
+            self.relabel_modded_categories();
         }
     }
 
@@ -1171,6 +1400,9 @@ impl RecipeIndex {
             }
         }
         let (ns, path) = ty.split_once(':')?;
+        if ns.is_empty() || path.is_empty() {
+            return None; // a bare `"type"` with no namespace is not a serializer id
+        }
         for (ans, en, ja) in &self.custom_namespaces {
             if ns == ans {
                 return Some(RecipeCategory::CustomModCategory {
@@ -1180,15 +1412,19 @@ impl RecipeIndex {
                 });
             }
         }
-        None
+        // Any other namespaced serializer — a new addon, an unregistered mod, a
+        // brand-new `<ns>:<path>` — lands in `Modded` with a label derived from the
+        // loaded lang table or the id. No `register_*` call and no arm here.
+        Some(self.modded_category(ty))
     }
 
     /// Parse one datapack/mod recipe JSON and append it to the index.
     ///
-    /// Fail-closed: malformed JSON, a non-object root, an unknown or
-    /// unregistered `"type"`, and missing required fields all return
-    /// `None` with the index untouched. On success the parsed [`Recipe`]
-    /// is appended and a clone returned.
+    /// Fail-closed: malformed JSON, a non-object root, a non-namespaced or
+    /// unparseable `"type"`, and missing required fields all return
+    /// `None` with the index untouched. A namespaced type no earlier rule named
+    /// is **not** a failure: it loads as [`RecipeCategory::Modded`]. On success the
+    /// parsed [`Recipe`] is appended and a clone returned.
     pub fn load_recipe_json(&mut self, recipe_id: &str, json_str: &str) -> Option<Recipe> {
         let recipe = self.parse_recipe_json(recipe_id, json_str)?;
         self.recipes.push(recipe.clone());
@@ -1232,6 +1468,15 @@ impl RecipeIndex {
             RecipeCategory::CreateSequencedAssembly => {
                 self.parse_sequenced(obj, &mut r)?;
             }
+            // Any mod's shaped serializer: `pattern` + `key` is the data.
+            _ if obj.contains_key("pattern") && obj.contains_key("key") => {
+                self.parse_shaped(obj, &mut r)?;
+            }
+            // Any mod may ship a sequenced-assembly serializer of its own: the
+            // nested `sequence` array is the data, not the namespace.
+            _ if obj.contains_key("sequence") => {
+                self.parse_sequenced(obj, &mut r)?;
+            }
             _ => {
                 if let Some(f) = obj.get("ingredient").or_else(|| obj.get("ingredients")) {
                     self.parse_ingredients_field(Some(f), &mut r)?;
@@ -1251,7 +1496,7 @@ impl RecipeIndex {
         if r.outputs.is_empty()
             && r.chanced_outputs.is_empty()
             && r.fluid_outputs.is_empty()
-            && !matches!(category, RecipeCategory::CreateSequencedAssembly)
+            && r.sequence_steps.is_empty()
         {
             return None; // a recipe with no products is malformed
         }
@@ -1318,15 +1563,9 @@ impl RecipeIndex {
         for step_json in seq {
             let step_obj = step_json.as_object()?;
             let ty = step_obj.get("type").and_then(Json::as_str)?;
-            let cat = self.category_for_type(ty).unwrap_or_else(|| {
-                // Unknown addon op types stay data-driven rather than
-                // killing the whole recipe load.
-                RecipeCategory::CustomModCategory {
-                    id: ty.to_owned(),
-                    title_en: ty.to_owned(),
-                    title_ja: ty.to_owned(),
-                }
-            });
+            let cat = self
+                .category_for_type(ty)
+                .unwrap_or_else(|| self.modded_category(ty));
             let mut step = SequenceStep {
                 category: cat,
                 inputs: Vec::new(),
@@ -4459,6 +4698,14 @@ impl RecipeBrowserState {
             RecipeCategory::CreateSequencedAssembly => {
                 self.diagram_sequenced(lay, hits, recipe, area)
             }
+            // Any mod's shaped serializer draws the crafting grid: `grid` is the
+            // parsed data, the namespace is not.
+            _ if recipe.grid.is_some() => self.diagram_crafting(lay, hits, recipe, area),
+            // Any mod's sequenced serializer draws the same step strip: the nested
+            // steps are the data, the namespace is not.
+            _ if !recipe.sequence_steps.is_empty() => {
+                self.diagram_sequenced(lay, hits, recipe, area)
+            }
             _ => self.diagram_machine(lay, hits, recipe, area),
         }
     }
@@ -5803,5 +6050,344 @@ mod recipe_browser_loot_chance_tests {
         let tree = index.recipe_tree("test:target", 1, &BTreeMap::new());
         assert_eq!(tree.byproducts.get("test:finite"), Some(&2));
         assert!(!tree.byproducts.contains_key("test:unknown"));
+    }
+}
+
+#[cfg(test)]
+mod recipe_browser_generic_category_tests {
+    use super::*;
+
+    /// A recipe body that is valid for any generic (non-shaped) serializer.
+    fn generic_recipe_json(type_id: &str) -> String {
+        format!(
+            r#"{{"type": "{type_id}",
+                "ingredients": [{{"item": "any_mod:wort"}}],
+                "results": [{{"item": "any_mod:ethanol", "count": 2}}]}}"#
+        )
+    }
+
+    fn index_with_item_catalog() -> RecipeIndex {
+        let mut index = RecipeIndex::new();
+        index.items.push(ItemEntry::new("any_mod:wort", "Wort"));
+        index
+            .items
+            .push(ItemEntry::new("any_mod:ethanol", "Ethanol"));
+        index
+            .items
+            .push(ItemEntry::new("any_mod:unrelated", "Unrelated"));
+        index
+    }
+
+    #[test]
+    fn arbitrary_mod_recipe_type_registers_with_derived_label() {
+        let mut index = RecipeIndex::new();
+        // No `register_custom_category`, no `register_mod_namespace` — the type
+        // namespace and the label are both derived.
+        let recipe = index
+            .load_recipe_json(
+                "any_mod:distilling/ethanol",
+                &generic_recipe_json("any_mod:distilling"),
+            )
+            .expect("an unregistered namespaced type must load");
+        assert_eq!(
+            recipe.category,
+            RecipeCategory::Modded {
+                id: "any_mod:distilling".to_owned(),
+                title_en: "Any Mod: Distilling".to_owned(),
+                title_ja: "Any Mod: Distilling".to_owned(),
+            }
+        );
+        assert_eq!(recipe.category.title(UiLang::En), "Any Mod: Distilling");
+        assert_eq!(recipe.category.type_id(), "any_mod:distilling");
+        assert_eq!(recipe.outputs.len(), 1);
+        assert_eq!(recipe.outputs[0].item, "any_mod:ethanol");
+    }
+
+    #[test]
+    fn future_serializers_of_a_known_mod_load_without_a_new_enum_arm() {
+        let mut index = RecipeIndex::new();
+        // `create:mixing` keeps its built-in category...
+        let known = index
+            .load_recipe_json(
+                "create:mixing/andesite",
+                r#"{"type": "create:mixing",
+                "ingredients": [{"item": "minecraft:cobblestone"}],
+                "results": [{"item": "minecraft:andesite"}]}"#,
+            )
+            .expect("create:mixing loads");
+        assert_eq!(known.category, RecipeCategory::CreateMixing);
+        // ...while a serializer this file never heard of is a first-class row.
+        let unseen = index
+            .load_recipe_json(
+                "create:new_6_1_process/thing",
+                &generic_recipe_json("create:new_6_1_process"),
+            )
+            .expect("an unseen Create serializer must load");
+        assert_eq!(
+            unseen.category,
+            RecipeCategory::Modded {
+                id: "create:new_6_1_process".to_owned(),
+                title_en: "Create: New 6 1 Process".to_owned(),
+                title_ja: "Create: New 6 1 Process".to_owned(),
+            }
+        );
+        assert!(unseen.category.is_machine());
+    }
+
+    #[test]
+    fn category_search_token_matches_arbitrary_mod_types() {
+        let mut index = index_with_item_catalog();
+        index
+            .load_recipe_json(
+                "any_mod:distilling/ethanol",
+                &generic_recipe_json("any_mod:distilling"),
+            )
+            .expect("generic type loads");
+        let category = index.recipes[0].category.clone();
+        // Full `<ns>:<type>` token, the bare type path, and a substring all work.
+        for token in ["any_mod:distilling", "distilling", "still"] {
+            assert!(category.matches_query(token), "$token: {token}");
+        }
+        assert!(!category.matches_query("smelting"));
+
+        // The `$category` token filters the searchable grid end to end: the
+        // product and the accepted input are both hits, an unrelated catalog row
+        // is not.
+        let mut state = RecipeBrowserState::new(index);
+        state.search = "$any_mod:distilling".to_owned();
+        let mut visible: Vec<String> = state
+            .visible_items()
+            .iter()
+            .map(|&i| state.index.items[i].id.clone())
+            .collect();
+        visible.sort();
+        assert_eq!(
+            visible,
+            vec!["any_mod:ethanol".to_owned(), "any_mod:wort".to_owned()]
+        );
+        state.search = "$distilling".to_owned();
+        assert_eq!(state.visible_items().len(), 2);
+        state.search = "$smelting".to_owned();
+        assert!(state.visible_items().is_empty());
+    }
+
+    #[test]
+    fn loaded_lang_keys_supersede_the_humanized_label() {
+        let mut index = RecipeIndex::new();
+        index
+            .load_recipe_json(
+                "any_mod:distilling/ethanol",
+                &generic_recipe_json("any_mod:distilling"),
+            )
+            .expect("generic type loads");
+        // Mod-declared key wins over EMI, EMI over the JEI forms.
+        let mut en = BTreeMap::new();
+        en.insert(
+            "gui.jei.category.distilling".to_owned(),
+            "JEI Flat".to_owned(),
+        );
+        en.insert(
+            "emi.category.any_mod.distilling".to_owned(),
+            "Distillation".to_owned(),
+        );
+        index.apply_lang_map("en_us", &en);
+        assert_eq!(
+            index.recipes[0].category.title(UiLang::En),
+            "Distillation",
+            "emi.category.<ns>.<path> must beat the flat JEI key"
+        );
+        let mut en_declared = BTreeMap::new();
+        en_declared.insert(
+            "recipe_type.any_mod.distilling".to_owned(),
+            "Distilling (Mod Declared)".to_owned(),
+        );
+        index.apply_lang_map("en_us", &en_declared);
+        assert_eq!(
+            index.recipes[0].category.title(UiLang::En),
+            "Distilling (Mod Declared)"
+        );
+
+        // A `ja_jp` map labels the Japanese column; English is untouched.
+        let mut ja = BTreeMap::new();
+        ja.insert(
+            "emi.category.any_mod.distilling".to_owned(),
+            "蒸留".to_owned(),
+        );
+        index.apply_lang_map("ja_jp", &ja);
+        assert_eq!(index.recipes[0].category.title(UiLang::Ja), "蒸留");
+        assert_eq!(
+            index.recipes[0].category.title(UiLang::En),
+            "Distilling (Mod Declared)"
+        );
+
+        // A translation that never arrived keeps the derived label.
+        let mut other = RecipeIndex::new();
+        other
+            .load_recipe_json(
+                "any_mod:fermenting/x",
+                &generic_recipe_json("any_mod:fermenting"),
+            )
+            .expect("generic type loads");
+        other.apply_lang_map("en_us", &en);
+        assert_eq!(
+            other.recipes[0].category.title(UiLang::En),
+            "Any Mod: Fermenting"
+        );
+        assert_eq!(
+            other.category_lang_name("any_mod:fermenting", UiLang::En),
+            None
+        );
+    }
+
+    #[test]
+    fn lang_map_arriving_after_the_recipes_relabels_loaded_rows() {
+        // Production order: `ingest_mod_jars_into_ui` scans recipes first,
+        // `ingest_lang_into_ui` merges the lang files afterwards. The row must not
+        // stay stuck on its pre-translation label.
+        let mut index = RecipeIndex::new();
+        index
+            .load_recipe_json(
+                "any_mod:distilling/ethanol",
+                &generic_recipe_json("any_mod:distilling"),
+            )
+            .expect("generic type loads");
+        assert_eq!(
+            index.recipes[0].category.title(UiLang::En),
+            "Any Mod: Distilling"
+        );
+        let mut en = BTreeMap::new();
+        en.insert(
+            "gui.jei.category.any_mod.distilling".to_owned(),
+            "Distilling".to_owned(),
+        );
+        index.apply_lang_map("en_us", &en);
+        assert_eq!(index.recipes[0].category.title(UiLang::En), "Distilling");
+        // The namespaced JEI key outranks the flat, namespace-less form.
+        index.set_category_lang_name("en_us", "gui.jei.category.distilling", "Still");
+        assert_eq!(index.recipes[0].category.title(UiLang::En), "Distilling");
+        // A type with no namespaced key resolves through the flat JEI form.
+        index.set_category_lang_name("en_us", "gui.jei.category.honing", "Honing");
+        assert_eq!(
+            index.modded_category("any_mod:honing").title(UiLang::En),
+            "Honing"
+        );
+        // A type no key names keeps the derived label.
+        assert_eq!(
+            index.modded_category("any_mod:still").title(UiLang::En),
+            "Any Mod: Still"
+        );
+    }
+
+    #[test]
+    fn sequenced_assembly_addon_steps_use_the_generic_label() {
+        let mut index = RecipeIndex::new();
+        index
+            .load_recipe_json(
+                "any_mod:sequenced_assembly/gear",
+                r#"{"type": "any_mod:sequenced_assembly",
+                    "ingredient": {"item": "any_mod:blank"},
+                    "transitionalItem": {"item": "any_mod:incomplete"},
+                    "sequence": [
+                        {"type": "any_mod:honing",
+                         "ingredients": [{"item": "any_mod:incomplete"}],
+                         "results": [{"item": "any_mod:incomplete"}]}
+                    ],
+                    "loops": 2,
+                    "results": [{"item": "any_mod:gear"}]}"#,
+            )
+            .expect("generic sequenced assembly loads");
+        let step = &index.recipes[0].sequence_steps[0];
+        assert_eq!(
+            step.category,
+            RecipeCategory::Modded {
+                id: "any_mod:honing".to_owned(),
+                title_en: "Any Mod: Honing".to_owned(),
+                title_ja: "Any Mod: Honing".to_owned(),
+            }
+        );
+        assert_eq!(step.category.title(UiLang::En), "Any Mod: Honing");
+    }
+
+    #[test]
+    fn non_namespaced_and_productless_types_still_fail_closed() {
+        let mut index = RecipeIndex::new();
+        let before = index.recipes.len();
+        for bad in [
+            // A bare type with no namespace is not a serializer id.
+            r#"{"type": "distilling", "ingredients": [{"item": "a:b"}], "results": [{"item": "a:c"}]}"#,
+            // A namespaced type still has to carry a product.
+            r#"{"type": "any_mod:distilling", "ingredients": [{"item": "a:b"}]}"#,
+            // ...and an input.
+            r#"{"type": "any_mod:distilling", "results": [{"item": "a:c"}]}"#,
+        ] {
+            assert_eq!(index.load_recipe_json("bad:one", bad), None, "input: {bad}");
+        }
+        assert_eq!(index.recipes.len(), before);
+    }
+
+    #[test]
+    fn create_family_english_titles_are_derived_not_tabulated() {
+        // Identical output to the previous literal table, produced from the id.
+        let expected = [
+            (
+                RecipeCategory::CreateMixing,
+                "Create: Mixing",
+                "Create: 混合",
+            ),
+            (
+                RecipeCategory::CreateCompacting,
+                "Create: Compacting",
+                "Create: 圧縮",
+            ),
+            (
+                RecipeCategory::CreateSequencedAssembly,
+                "Create: Sequenced Assembly",
+                "Create: 順次組立",
+            ),
+            (
+                RecipeCategory::CreateMechanicalCrafting,
+                "Create: Mechanical Crafting",
+                "Create: 機械クラフト",
+            ),
+            (
+                RecipeCategory::CreateSandpaperPolishing,
+                "Create: Sandpaper Polishing",
+                "Create: 研磨",
+            ),
+            (
+                RecipeCategory::CreateItemApplication,
+                "Create: Item Application",
+                "Create: アイテム適用",
+            ),
+        ];
+        for (category, en, ja) in expected {
+            assert_eq!(category.title(UiLang::En), en);
+            assert_eq!(category.title(UiLang::Ja), ja);
+            // The English label is exactly the generic derivation of the
+            // serializer id it reports — no separate wording anywhere.
+            assert_eq!(
+                humanize_type_label(&category.type_id()),
+                category.title(UiLang::En)
+            );
+        }
+    }
+
+    #[test]
+    fn category_lang_keys_cover_every_documented_key_form() {
+        let keys = category_lang_keys("any_mod", "distilling");
+        assert_eq!(
+            keys,
+            [
+                "recipe_type.any_mod.distilling".to_owned(),
+                "emi.category.any_mod.distilling".to_owned(),
+                "gui.jei.category.any_mod.distilling".to_owned(),
+                "gui.jei.category.distilling".to_owned(),
+            ]
+        );
+        assert!(is_category_lang_key("recipe_type.any_mod.distilling"));
+        assert!(is_category_lang_key("emi.category.any_mod.distilling"));
+        assert!(is_category_lang_key("gui.jei.category.distilling"));
+        assert!(!is_category_lang_key("item.any_mod.distilling"));
+        assert!(!is_category_lang_key("emi.category"));
     }
 }
