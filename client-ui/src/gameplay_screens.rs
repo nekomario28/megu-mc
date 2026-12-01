@@ -516,17 +516,21 @@ impl Default for EndCreditsState {
     }
 }
 impl EndCreditsState {
+    /// Neutral placeholder shown only until the player's own credits arrive.
+    ///
+    /// Vanilla owner: `EndCreditsScreen` renders the jar's `texts/end.txt`
+    /// poem followed by `texts/postcredits.txt`; Megu owner:
+    /// [`Self::load_text`], which the asset loader feeds from that same pair.
+    /// This fallback therefore carries no vanilla poem text and no authorship
+    /// line — inventing an attribution for credits that simply have not loaded
+    /// is worse than naming the missing asset.
     pub fn fallback_lines() -> Vec<String> {
         [
-            "Thank you for playing Minecraft!",
-            "",
-            "Waking up...",
-            "",
             "The End",
             "",
             "Credits",
             "",
-            "Written by Mojang Studios",
+            "(waiting for the credits text from the game assets)",
         ]
         .into_iter()
         .map(str::to_owned)
@@ -577,5 +581,38 @@ impl EndCreditsState {
         let (w, h) = space.logical_size();
         self.render(w, h, &mut gui);
         space.project(gui, out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The asset-less fallback must stay attribution-free: the real credits
+    /// roll is the player's own `end.txt`/`postcredits.txt`, and no poem or
+    /// authorship line may be invented while those are missing.
+    #[test]
+    fn fallback_credits_carry_no_invented_content_or_authorship() {
+        let lines = EndCreditsState::fallback_lines();
+        assert!(!lines.is_empty(), "the credit roll must render something");
+        let joined = lines.join("\n").to_ascii_lowercase();
+        for forbidden in ["minecraft", "mojang", "microsoft", "written by"] {
+            assert!(
+                !joined.contains(forbidden),
+                "fallback credits must not embed `{forbidden}`: {joined}"
+            );
+        }
+    }
+
+    /// `load_text` owns the real content: once the asset text lands, the
+    /// fallback is replaced wholesale and never merged into it.
+    #[test]
+    fn loaded_credits_replace_the_fallback() {
+        let mut credits = EndCreditsState::default();
+        credits.load_text("poem line\npoem tail\n", "post credits\n");
+        assert_eq!(
+            credits.lines,
+            vec!["poem line", "poem tail", "post credits"]
+        );
     }
 }

@@ -744,7 +744,8 @@ impl ChatInputOverlay {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct F3DebugOverlay {
     pub enabled: bool,
-    /// e.g. `"1.21.1"` → renders `Minecraft 1.21.1 (Megu)`.
+    /// e.g. `"1.21.1"` → renders `Minecraft 1.21.1` (vanilla F3); the
+    /// `(Megu)` edition slot is opt-in via `MEGU_CUSTOM_BRANDING=1`.
     pub client_version: Option<String>,
     pub fps: Option<f32>,
     pub frame_ms: Option<f32>,
@@ -1489,11 +1490,36 @@ impl Ctx<'_> {
     }
 }
 
+/// Custom Megu branding is opt-in, matching the title-screen contract
+/// (`MEGU_CUSTOM_BRANDING=1` in `client-gpu::title_branding`): by default the
+/// debug overlay shows the player's own edition, never Megu's.
+fn custom_branding_enabled() -> bool {
+    std::env::var("MEGU_CUSTOM_BRANDING").is_ok_and(|value| value == "1")
+}
+
+/// First line of the left debug column.
+///
+/// Vanilla owner: `DebugScreenOverlay` renders
+/// `"Minecraft " + version + " (" + versionType + ")"` — the parenthesised
+/// slot is the *game version type* (`release`/`snapshot`), never a product
+/// name. Megu owner: this function. Until the jar's `version.json` type is
+/// ingested, an unbranded client renders the version alone rather than
+/// borrowing vanilla's edition slot for Megu; `MEGU_CUSTOM_BRANDING=1` puts
+/// Megu in that slot explicitly.
+fn version_line(version: &str, branded: bool) -> String {
+    let version = clip_cells(version, 16);
+    if branded {
+        format!("Minecraft {version} (Megu)")
+    } else {
+        format!("Minecraft {version}")
+    }
+}
+
 /// Left debug column lines (vanilla 1.21.1 order).
 fn debug_left_lines(d: &F3DebugOverlay) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(v) = &d.client_version {
-        lines.push(format!("Minecraft {} (Megu)", clip_cells(v, 16)));
+        lines.push(version_line(v, custom_branding_enabled()));
     }
     if let Some(fps) = d.fps.filter(|v| v.is_finite() && *v >= 0.0) {
         let mut line = format!("{fps:.0} fps");
@@ -2362,5 +2388,46 @@ impl Ctx<'_> {
             self.emit(EDGE, y, 1, palette::TEXT, text);
             self.claim("chat.line", EDGE - 2, y - 1, tw + 6, ROW_H);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The default debug header is the vanilla one: the parenthesised slot in
+    /// `DebugScreenOverlay` belongs to the game version type, so an unbranded
+    /// client must not print `(Megu)` there.
+    #[test]
+    fn default_debug_header_is_unbranded() {
+        assert_eq!(version_line("1.21.1", false), "Minecraft 1.21.1");
+        let overlay = F3DebugOverlay {
+            client_version: Some("1.21.1".into()),
+            ..Default::default()
+        };
+        let left = debug_left_lines(&overlay);
+        // The production line follows the same opt-in switch, so compare
+        // against it rather than assuming the ambient environment.
+        assert_eq!(
+            left.first(),
+            Some(&version_line("1.21.1", custom_branding_enabled()))
+        );
+        assert!(
+            left[0].ends_with('1'),
+            "unbranded header keeps the version tail: {}",
+            left[0]
+        );
+    }
+
+    /// `MEGU_CUSTOM_BRANDING=1` is what fills the edition slot with Megu, and
+    /// the version string stays cell-clipped either way.
+    #[test]
+    fn branded_debug_header_names_megu_in_the_edition_slot() {
+        assert_eq!(version_line("1.21.1", true), "Minecraft 1.21.1 (Megu)");
+        let long = version_line(&"9".repeat(40), true);
+        assert!(long.starts_with("Minecraft 9999"));
+        assert!(long.ends_with(" (Megu)"), "{long}");
+        // `Minecraft ` (10 cells) + a 16-cell clipped version + ` (Megu)`.
+        assert!(crate::draw::text_cells(&long) <= 10 + 16 + 7);
     }
 }

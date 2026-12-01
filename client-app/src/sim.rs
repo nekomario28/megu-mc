@@ -74,54 +74,79 @@ fn surface_kind(world: &WorldState, pos: [i32; 3]) -> SurfaceKind {
         .as_ref()
         .and_then(|registry| registry.state_name(state_id).ok());
     match name {
-        Some("minecraft:ice") => SurfaceKind::Ice,
-        Some("minecraft:packed_ice") => SurfaceKind::PackedIce,
-        Some("minecraft:blue_ice") => SurfaceKind::BlueIce,
-        Some("minecraft:slime_block") => SurfaceKind::Slime,
-        Some("minecraft:honey_block") => SurfaceKind::Honey,
-        Some("minecraft:soul_sand") => SurfaceKind::SoulSand,
-        Some("minecraft:cobweb") => SurfaceKind::Cobweb,
-        Some("minecraft:ladder") => SurfaceKind::Ladder,
-        Some("minecraft:vine")
-        | Some("minecraft:weeping_vines")
-        | Some("minecraft:weeping_vines_plant")
-        | Some("minecraft:twisting_vines")
-        | Some("minecraft:twisting_vines_plant")
-        | Some("minecraft:cave_vines")
-        | Some("minecraft:cave_vines_plant") => SurfaceKind::Vine,
-        Some("minecraft:scaffolding") => SurfaceKind::Scaffolding,
-        Some("minecraft:powder_snow") => SurfaceKind::PowderSnow,
-        _ => match state_id {
-            // Vanilla 1.21.1 state ids used by BlockTable::builtin() when the
-            // version-pack registry is unavailable.
-            5780 => SurfaceKind::Ice,
-            10746 => SurfaceKind::PackedIce,
-            12941 => SurfaceKind::BlueIce,
-            10364 => SurfaceKind::Slime,
-            19445 => SurfaceKind::Honey,
-            5850 => SurfaceKind::SoulSand,
-            2004 => SurfaceKind::Cobweb,
-            4654..=4661 => SurfaceKind::Ladder,
-            6837..=6868 => SurfaceKind::Vine,
-            // weeping_vines(18611..=18636) + plant(18637),
-            // twisting_vines(18638..=18663) + plant(18664).
-            18611..=18664 => SurfaceKind::Vine,
-            // cave_vines(24769..=24820) + plant(24821..=24822).
-            24769..=24822 => SurfaceKind::Vine,
-            18372..=18403 => SurfaceKind::Scaffolding,
-            22318 => SurfaceKind::PowderSnow,
-            _ => name.map(modded_surface_kind).unwrap_or(SurfaceKind::Normal),
-        },
+        Some(name) => {
+            // Vanilla exact names whose physics is per-block rather than a
+            // name family (`minecraft:ice` is not `*_ice`; `minecraft:powder_snow`
+            // has no modded naming convention). Everything else — the whole
+            // `#minecraft:climbable` tag and its modded analogues — resolves
+            // through one namespace-agnostic family rule.
+            let exact = match name {
+                "minecraft:ice" => SurfaceKind::Ice,
+                "minecraft:packed_ice" => SurfaceKind::PackedIce,
+                "minecraft:blue_ice" => SurfaceKind::BlueIce,
+                "minecraft:slime_block" => SurfaceKind::Slime,
+                "minecraft:honey_block" => SurfaceKind::Honey,
+                "minecraft:soul_sand" => SurfaceKind::SoulSand,
+                "minecraft:powder_snow" => SurfaceKind::PowderSnow,
+                _ => SurfaceKind::Normal,
+            };
+            if exact != SurfaceKind::Normal {
+                exact
+            } else {
+                let family = family_surface_kind(name);
+                if family != SurfaceKind::Normal {
+                    family
+                } else {
+                    surface_kind_by_state_id(state_id)
+                }
+            }
+        }
+        None => surface_kind_by_state_id(state_id),
     }
 }
 
-/// Namespace-agnostic surface classification for modded block names: any
-/// namespace's `*_ice`, `*packed_ice`, `*blue_ice`, `*slime_block`,
-/// `*honey_block`, `*soul_sand`, `*ladder*`, `*scaffold*`, `*cobweb*`, or
-/// `*_web` behaves physically like its vanilla counterpart. Exact vanilla
-/// names are matched upstream in [`surface_kind`]; this only sees registry
-/// names the exact list missed.
-fn modded_surface_kind(name: &str) -> SurfaceKind {
+/// Pre-registry fallback: the vanilla 1.21.1 state-id ranges of the surface
+/// families, used by `BlockTable::builtin()` when no version-pack registry is
+/// open and therefore no name exists to classify.
+fn surface_kind_by_state_id(state_id: u32) -> SurfaceKind {
+    match state_id {
+        5780 => SurfaceKind::Ice,
+        10746 => SurfaceKind::PackedIce,
+        12941 => SurfaceKind::BlueIce,
+        10364 => SurfaceKind::Slime,
+        19445 => SurfaceKind::Honey,
+        5850 => SurfaceKind::SoulSand,
+        2004 => SurfaceKind::Cobweb,
+        4654..=4661 => SurfaceKind::Ladder,
+        6837..=6868 => SurfaceKind::Vine,
+        // weeping_vines(18611..=18636) + plant(18637),
+        // twisting_vines(18638..=18663) + plant(18664).
+        18611..=18664 => SurfaceKind::Vine,
+        // cave_vines(24769..=24820) + plant(24821..=24822).
+        24769..=24822 => SurfaceKind::Vine,
+        18372..=18403 => SurfaceKind::Scaffolding,
+        22318 => SurfaceKind::PowderSnow,
+        _ => SurfaceKind::Normal,
+    }
+}
+
+/// Namespace-agnostic surface classification for a registry name.
+///
+/// Vanilla owner: the `#minecraft:climbable` tag (ladder, scaffolding and the
+/// vine family: `vine`, `weeping_vines`, `weeping_vines_plant`,
+/// `twisting_vines`, `twisting_vines_plant`, `cave_vines`,
+/// `cave_vines_plant`) plus the per-block classes `SurfaceKind` already models
+/// (ice family, slime, honey, soul sand, cobweb, powder snow). Megu owner: this
+/// classifier — one path-segment rule per physical family, applied to *any*
+/// namespace, so `create:andesite_ladder`, `foo:brass_ladder` and
+/// `bar:rope_ladder_top` climb identically and no mod id is spelled in code.
+///
+/// Tag-omission note: the client has no `update_tags` ingestion yet (`proto`
+/// knows the packet id; nothing feeds block tags into `WorldState`), so
+/// membership is derived from the path segments the vanilla tag enumerates.
+/// When tag data reaches the client this is the single place to consult it,
+/// with the segment rule kept as the modded fallback.
+fn family_surface_kind(name: &str) -> SurfaceKind {
     let path = name.rsplit(':').next().unwrap_or(name);
     if path.ends_with("blue_ice") {
         SurfaceKind::BlueIce
@@ -135,20 +160,35 @@ fn modded_surface_kind(name: &str) -> SurfaceKind {
         SurfaceKind::Honey
     } else if path.ends_with("soul_sand") {
         SurfaceKind::SoulSand
-    } else if path.contains("ladder") {
+    } else if any_segment_starts_with(path, "ladder") {
         SurfaceKind::Ladder
-    } else if path.split(['_', ':']).any(|seg| seg == "vine" || seg == "vines") {
-        // Every vanilla `minecraft:climbable` vine family (vine,
-        // weeping/twisting/cave vines and their plant tips) climbs the
-        // same way; segment matching keeps `divine_*`-style names out.
-        SurfaceKind::Vine
-    } else if path.contains("scaffold") {
+    } else if any_segment_starts_with(path, "scaffold") {
         SurfaceKind::Scaffolding
-    } else if path.contains("cobweb") || path.ends_with("_web") {
+    } else if has_vine_segment(path) {
+        // Every vanilla `#minecraft:climbable` vine family member climbs the
+        // same way; whole-segment matching keeps `divine`-style names out.
+        SurfaceKind::Vine
+    } else if any_segment_starts_with(path, "cobweb")
+        || path.ends_with("_web")
+        || path.ends_with("-web")
+    {
         SurfaceKind::Cobweb
     } else {
         SurfaceKind::Normal
     }
+}
+
+/// Block-name path split the way mods spell families: `rope_ladder_top` and
+/// `rope-ladder-top` are the same three segments.
+fn any_segment_starts_with(path: &str, prefix: &str) -> bool {
+    path.split(['_', '-'])
+        .any(|segment| segment.starts_with(prefix))
+}
+
+/// A whole `vine`/`vines` segment, so `divine` and `vined_wood` stay Normal.
+fn has_vine_segment(path: &str) -> bool {
+    path.split(['_', '-'])
+        .any(|segment| segment == "vine" || segment == "vines")
 }
 
 impl PlayerPhysics {
@@ -1199,7 +1239,6 @@ mod tests {
             ("mymod:honey_block", SurfaceKind::Honey),
             ("mymod:soul_sand", SurfaceKind::SoulSand),
             ("mymod:scorched_soul_sand", SurfaceKind::SoulSand),
-            ("create:andesite_ladder", SurfaceKind::Ladder),
             ("mymod:rope_ladder_top", SurfaceKind::Ladder),
             ("mymod:bamboo_scaffolding", SurfaceKind::Scaffolding),
             ("mymod:scaffold_bridge", SurfaceKind::Scaffolding),
@@ -1207,7 +1246,7 @@ mod tests {
             ("mymod:cobweb_corner", SurfaceKind::Cobweb),
         ];
         for (name, expected) in cases {
-            assert_eq!(modded_surface_kind(name), expected, "{name}");
+            assert_eq!(family_surface_kind(name), expected, "{name}");
         }
         // Names with no surface suffix stay Normal — including bare `ice`,
         // which the vanilla exact-match arm owns upstream.
@@ -1218,7 +1257,32 @@ mod tests {
             "mymod:webbed",
             "mymod:lattice",
         ] {
-            assert_eq!(modded_surface_kind(name), SurfaceKind::Normal, "{name}");
+            assert_eq!(family_surface_kind(name), SurfaceKind::Normal, "{name}");
+        }
+    }
+
+    /// `#minecraft:climbable` membership is resolved by name family, not by a
+    /// mod id: every namespace's ladder/scaffolding/vine block climbs, and
+    /// Megu spells no mod's block id anywhere in code.
+    #[test]
+    fn any_namespace_climbable_resolves_without_a_hardcoded_mod_id() {
+        for name in [
+            "foo:brass_ladder",
+            "acme:steel_ladders",
+            "other_lib:rope_ladder_top",
+            "minecraft:ladder",
+        ] {
+            assert_eq!(family_surface_kind(name), SurfaceKind::Ladder, "{name}");
+        }
+        for name in ["foo:bamboo_scaffolding", "bar:scaffolds"] {
+            assert_eq!(
+                family_surface_kind(name),
+                SurfaceKind::Scaffolding,
+                "{name}"
+            );
+        }
+        for name in ["foo:climbing_vine", "bar:cave_vines_plant"] {
+            assert_eq!(family_surface_kind(name), SurfaceKind::Vine, "{name}");
         }
     }
 
@@ -1231,11 +1295,11 @@ mod tests {
             "mymod:cave_vines",
             "other:glow_vine",
         ] {
-            assert_eq!(modded_surface_kind(name), SurfaceKind::Vine, "{name}");
+            assert_eq!(family_surface_kind(name), SurfaceKind::Vine, "{name}");
         }
         // Segment matching must not mistake `divine`-style names for vines.
         for name in ["mymod:divine", "mymod:divine_block", "mymod:vined_wood"] {
-            assert_eq!(modded_surface_kind(name), SurfaceKind::Normal, "{name}");
+            assert_eq!(family_surface_kind(name), SurfaceKind::Normal, "{name}");
         }
     }
 
