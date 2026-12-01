@@ -322,10 +322,23 @@ const _: () = assert!(
 #[cfg(feature = "mod-suite")]
 const LIVE_MOD_MC_TARGET: McVersion = McVersion::V1_21_1;
 
-/// Mod ids the flagship `create-adapter` handles natively for this feature.
+/// Mod ids a native adapter installed beside this bridge owns, read from the
+/// adapter's own declared block catalog rather than a privileged id list here.
+///
+/// The adapter owns which blocks it simulates; the bridge only needs the
+/// namespaces that catalog covers so `auto_adapt` can tell a JAR with a native
+/// surface from a purely generic one. An adapter that ships no block
+/// declarations contributes nothing, so this can never name a mod the installed
+/// adapters do not handle.
 #[cfg(feature = "mod-suite")]
 fn live_mod_flagship_ids() -> BTreeSet<String> {
-    BTreeSet::from(["create".to_string()])
+    let mut namespaces = BTreeSet::new();
+    for def in create_adapter::blockstates::core_create_block_defs() {
+        if let Some((namespace, _)) = def.id.split_once(':') {
+            namespaces.insert(namespace.to_string());
+        }
+    }
+    namespaces
 }
 
 /// `MRS1` item-id base for generic `MEGU_MODS_DIR` mod entries, above every
@@ -1881,14 +1894,18 @@ impl LiveModSuite {
         let _ = (bounded_jars, adapted);
         self.addon_unsupported_serializers.clear();
         #[cfg(feature = "create-offload")]
+        let flagship = live_mod_flagship_ids();
+        #[cfg(feature = "create-offload")]
         for planned in &self.dual_loader.unified_mods {
-            if planned.mod_id == "create" || !self.admitted_jars.contains(&planned.jar_name) {
+            if flagship.contains(&planned.mod_id)
+                || !self.admitted_jars.contains(&planned.jar_name)
+            {
                 continue;
             }
             let depends_create = planned
                 .dependencies
                 .iter()
-                .any(|dep| dep.mod_id == "create");
+                .any(|dep| flagship.contains(&dep.mod_id));
             let has_create_recipes = adapted.iter().any(|(name, result)| {
                 name == &planned.jar_name
                     && result.as_ref().ok().is_some_and(|result| {
@@ -1897,7 +1914,12 @@ impl LiveModSuite {
                                 .data_bundle
                                 .recipes
                                 .iter()
-                                .any(|recipe| recipe.recipe_type.starts_with("create:"))
+                                .any(|recipe| {
+                                    recipe
+                                        .recipe_type
+                                        .split_once(':')
+                                        .is_some_and(|(namespace, _)| flagship.contains(namespace))
+                                })
                     })
             });
             if !depends_create && !has_create_recipes {
@@ -2237,6 +2259,12 @@ impl LiveModSuite {
         adapted: &[LiveAdaptedJar],
         plan: &DualLoaderPlan,
     ) {
+        // A fresh scan owns a fresh machine catalog: the rows and the machine
+        // bindings are exactly this pass's admitted JAR set, never a merge over
+        // a previous scan's content.
+        *live_machine_catalog()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = LiveMachineCatalog::default();
         let culinary_live: BTreeSet<_> = adapted
             .iter()
             .filter_map(|(name, result)| {
@@ -2265,6 +2293,37 @@ impl LiveModSuite {
                 .any(|entry| entry.jar_name == *file_name)
             {
                 self.load_damage_hooks(file_name, bytes);
+            }
+            // MJC1: the JAR's `data/` recipes plus its `.class` registration and
+            // recipe-type facts become the machine catalog every live machine
+            // reads — rows from the datapack, `block -> recipe type` bindings
+            // from the bytecode. A class scan the extractor rejects is reported
+            // and the JAR keeps its datapack-only facts.
+            if let Some(result) = adapted.iter().find_map(|(name, result)| {
+                (name == file_name)
+                    .then_some(result)
+                    .and_then(|result| result.as_ref().ok())
+            }) {
+                let namespace = result
+                    .mod_id()
+                    .map_or_else(|| live_mod_file_stem(file_name), str::to_string);
+                let facts = mod_adapter_core::auto_adapter::extract_jar_registration_facts(
+                    bytes, file_name, &namespace,
+                )
+                .unwrap_or_else(|error| {
+                    eprintln!(
+                        "[live-mods] {file_name}: class fact scan unavailable ({error}) — \
+                         machine bindings fall back to the JAR's datapack facts"
+                    );
+                    mod_adapter_core::block_behavior::JarBehaviorFacts {
+                        namespace: namespace.clone(),
+                        ..Default::default()
+                    }
+                });
+                live_machine_catalog()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .fold(&result.data_bundle, &namespace, file_name, &facts);
             }
         }
         eprintln!(
@@ -5809,15 +5868,6 @@ fn live_mod_tick_has_work() -> bool {
         return true;
     }
     if {
-        let coalescer = live_tier25_batch_coalescer()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        coalescer.pending_count(megu_core::tier25_guard_batch::LoaderLane::NeoForge) != 0
-            || coalescer.pending_count(megu_core::tier25_guard_batch::LoaderLane::Fabric) != 0
-    } {
-        return true;
-    }
-    if {
         let lazy = live_lazy_catchup_state()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -5879,20 +5929,6 @@ fn live_mod_tick() {
     // blocks equalize cargo with each other and generators feed their own
     // buffers — bounded scan, empty table costs one lock + is_empty.
     live_cap_generic_step();
-    // Tier-25 guarded batches drain once per tick so submitted records
-    // never accumulate while no loader host consumes the frames.
-    for lane in [
-        megu_core::tier25_guard_batch::LoaderLane::NeoForge,
-        megu_core::tier25_guard_batch::LoaderLane::Fabric,
-    ] {
-        if let Some(frame) = live_tier25_flush_tick(TICK_IDX.load(Ordering::Relaxed), lane) {
-            eprintln!(
-                "[live-mods] tier25 batch flushed: {} byte(s) lane {:?}",
-                frame.len(),
-                lane
-            );
-        }
-    }
     // AUTO-OPT: headless factory nodes advance one tick — empty registry
     // and disabled limits both cost a single map-length probe.
     let _ = live_mod_headless_factory_step(1);
@@ -6353,12 +6389,6 @@ use crate::block_registry::LIVE_CREATE_TEST_GATE;
 #[cfg(feature = "mod-suite")]
 use crate::block_registry::{live_create_enabled, live_create_item_table, LIVE_CREATE_ITEM_BASE};
 
-/// The 1.21.1 `water`/`flowing_water` state-id window the fluid scheduler
-/// already relies on (`register_overworld_scheduled` uses the same range).
-/// Used when `breg()` is unavailable so the wheel check stays zero-cost.
-#[cfg(feature = "mod-suite")]
-const LIVE_CREATE_WATER_STATES: std::ops::RangeInclusive<u32> = 80..=95;
-
 /// `/give` resolution: `"create:shaft"` -> a stable `1_000_000+` item id.
 /// Returns `None` for every non-Create name so the vanilla tables below it
 /// still answer first.
@@ -6522,60 +6552,38 @@ fn live_mod_state_for_arg(_arg: &str) -> Option<u32> {
     None
 }
 
-/// Water check used by the wheel rule. Prefers the live registry name so
-/// waterlogged/fluid renames keep working, with the hardcoded 1.21.1 window
-/// (see [`LIVE_CREATE_WATER_STATES`]) as the no-assets fallback.
+/// Water check used by the wheel rule: the block registry's own name for the
+/// state, so `water`/`flowing_water` (and any fluid rename) answers from the
+/// vanilla table instead of a numeric state window.
+///
+/// A process with no mounted vanilla block table has no water identity to
+/// read at all; that is reported once rather than answered from a guessed
+/// state range, because a wrong guess would arm or idle a wheel off a
+/// hardcoded numeric fact.
 #[cfg(feature = "mod-suite")]
 fn live_create_is_water(st: u32) -> bool {
-    if LIVE_CREATE_WATER_STATES.contains(&st) {
-        return true;
-    }
-    breg().is_some_and(|reg| {
-        matches!(
+    match breg() {
+        Some(reg) => matches!(
             reg.name_of(st),
             "minecraft:water" | "minecraft:flowing_water"
-        )
-    })
+        ),
+        None => {
+            static LOGGED: OnceLock<()> = OnceLock::new();
+            LOGGED.get_or_init(|| {
+                eprintln!(
+                    "[live-mods] water wheel rule: no vanilla block registry mounted — \
+                     water cells cannot be identified (water wheels stay dormant)"
+                );
+            });
+            false
+        }
+    }
 }
 
-/// `create:pressing` — a powered `create:mechanical_press` two blocks above
-/// a depot or basin. `(&inputs, output)` accepts `#tag` spellings resolved
-/// against the shared cross-mod tag index: exact ids keep stock behavior
-/// with no mods loaded, while the conventional `c:`/`forge:` subtag lines
-/// let any mod ingot filed under `ingots/*` press like its vanilla
-/// counterpart.
-#[cfg(feature = "mod-suite")]
-const LIVE_CREATE_PRESSING: &[(&[&str], &str)] = &[
-    (&["minecraft:iron_ingot"], "create:iron_sheet"),
-    (&["minecraft:gold_ingot"], "create:gold_sheet"),
-    (&["minecraft:copper_ingot"], "create:copper_sheet"),
-    (&["create:brass_ingot"], "create:brass_sheet"),
-    (&["#c:ingots/iron"], "create:iron_sheet"),
-    (&["#c:ingots/gold"], "create:gold_sheet"),
-    (&["#c:ingots/copper"], "create:copper_sheet"),
-    (&["#c:ingots/brass"], "create:brass_sheet"),
-];
-
-/// `create:mixing` — a powered `create:mechanical_mixer` two blocks above a
-/// basin. Same exact-id + `#tag` contract as [`LIVE_CREATE_PRESSING`].
-#[cfg(feature = "mod-suite")]
-const LIVE_CREATE_MIXING: &[(&[&str], &str)] = &[
-    (
-        &["minecraft:copper_ingot", "create:zinc_ingot"],
-        "create:brass_ingot",
-    ),
-    (
-        &["minecraft:andesite", "minecraft:iron_nugget"],
-        "create:andesite_alloy",
-    ),
-    (
-        &["minecraft:andesite", "#c:nuggets/iron"],
-        "create:andesite_alloy",
-    ),
-];
-
 /// Processing duration in ticks at `REFERENCE_RPM` — progress accrues in
-/// rpm·tick units so a faster shaft finishes proportionally sooner.
+/// rpm·tick units so a faster shaft finishes proportionally sooner. Used for a
+/// machine recipe that declares no `processing_time` of its own; a declared
+/// duration always wins.
 #[cfg(feature = "mod-suite")]
 const LIVE_CREATE_PROCESS_TICKS: u32 = 40;
 
@@ -6590,8 +6598,10 @@ enum LiveCreateIngredient {
     Tag(String),
 }
 
-/// One resolved live processing recipe. `id` keeps pressing and mixing
-/// key spaces disjoint for the `active` recipe pin on [`LiveCreateHeld`].
+/// One resolved live machine recipe, in the runtime's ingredient vocabulary.
+/// `id` is assigned once over the whole catalog, so the `active` pin on
+/// [`LiveCreateHeld`] identifies a row unambiguously across every recipe type
+/// one machine can process.
 #[cfg(feature = "mod-suite")]
 #[derive(Clone, Debug)]
 struct LiveCreateRecipe {
@@ -6601,38 +6611,375 @@ struct LiveCreateRecipe {
     outputs: Vec<(u32, u32)>,
 }
 
-/// Resolve the shared `(&inputs, output)` table form into
-/// [`LiveCreateRecipe`]s: `#`-prefixed inputs become tag probes (they
-/// never fail resolution — an absent tag simply matches nothing), plain
-/// names resolve through the live item tables exactly like before.
+/// Every machine recipe and machine binding the mounted mod datapacks declared,
+/// plus the extracted per-block behaviour profiles they came from.
+///
+/// This is the only owner of "which items a machine turns into what". Nothing
+/// here is written by hand: `data/<ns>/recipe/*.json` supplies the rows, and the
+/// JAR's own facts (blockstate property tables, tags, recipe JSON and the
+/// `.class` registration/recipe-type facts) supply the block-to-recipe-type
+/// bindings through
+/// [`mod_adapter_core::auto_adapter::block_behavior_profiles_from_bundle`].
+/// With no datapack mounted the catalog stays empty and
+/// [`LiveMachineCatalog::report_if_empty`] says so once instead of substituting
+/// a table of its own.
 #[cfg(feature = "mod-suite")]
-fn live_create_recipes(table: &[(&[&str], &str)], id_base: u32) -> Vec<LiveCreateRecipe> {
-    table
+#[derive(Default)]
+struct LiveMachineCatalog {
+    /// Extracted facts over every admitted JAR, with per-fact provenance.
+    behavior: mod_adapter_core::block_behavior::BlockBehaviorProfileSet,
+    /// `block id -> recipe types its facts bind`, rebuilt on every fold.
+    bindings: BTreeMap<String, Vec<String>>,
+    /// `recipe type -> rows`, in the datapack's own declaration order.
+    recipes: BTreeMap<String, Vec<LiveCreateRecipe>>,
+    /// JARs folded in, and rows the runtime could not represent (counted, never
+    /// silently dropped).
+    jars: usize,
+    skipped_rows: usize,
+    /// Bumped on every fold so a live runtime refreshes its snapshot.
+    revision: u64,
+    /// `true` once the empty-catalog report has been emitted.
+    reported_empty: bool,
+}
+
+#[cfg(feature = "mod-suite")]
+fn live_machine_catalog() -> &'static Mutex<LiveMachineCatalog> {
+    static CATALOG: OnceLock<Mutex<LiveMachineCatalog>> = OnceLock::new();
+    CATALOG.get_or_init(|| Mutex::new(LiveMachineCatalog::default()))
+}
+
+#[cfg(feature = "mod-suite")]
+impl LiveMachineCatalog {
+    /// Fold one admitted JAR's parsed `data/` bundle plus its extracted
+    /// registration facts into the catalog: the facts become the profile set
+    /// (bytecode over datastate over tag over recipe, each with provenance),
+    /// and the recipe JSON becomes the rows a machine can run.
+    fn fold(
+        &mut self,
+        bundle: &mod_adapter_core::auto_adapter::ModDataBundle,
+        namespace: &str,
+        jar: &str,
+        facts: &mod_adapter_core::block_behavior::JarBehaviorFacts,
+    ) {
+        let profiles = mod_adapter_core::auto_adapter::block_behavior_profiles_from_bundle(
+            bundle, namespace, facts,
+        );
+        for profile in profiles.profiles() {
+            self.behavior.insert(profile.clone());
+        }
+        for binding in profiles.bindings() {
+            self.behavior.bind(binding.clone(), true);
+        }
+        for block_id in profiles.name_fallback_blocks() {
+            self.behavior.note_name_fallback(block_id.clone());
+        }
+        let (rows, skipped) = live_create_recipe_rows(bundle);
+        self.skipped_rows += skipped;
+        for (recipe_type, mut type_rows) in rows {
+            self.recipes
+                .entry(recipe_type)
+                .or_default()
+                .append(&mut type_rows);
+        }
+        self.jars += 1;
+        self.rebuild_bindings();
+        self.reindex_recipes();
+        self.revision = self.revision.wrapping_add(1);
+        let rows = self.recipe_count();
+        eprintln!(
+            "[live-mods] machine catalog: {jar} ({namespace}) -> {rows} recipe row(s) over \
+             {} recipe type(s), {} machine binding(s), {} row(s) with no resolvable item id \
+             ({} JAR(s) folded)",
+            self.recipes.len(),
+            self.binding_count(),
+            self.skipped_rows,
+            self.jars,
+        );
+    }
+
+    fn recipe_count(&self) -> usize {
+        self.recipes.values().map(Vec::len).sum()
+    }
+
+    fn binding_count(&self) -> usize {
+        self.bindings.values().map(Vec::len).sum()
+    }
+
+    /// Rebuild `block id -> recipe types` from the profile set's
+    /// [`MachineRecipeBinding`](mod_adapter_core::MachineRecipeBinding)s.
+    ///
+    /// A recipe type no extracted fact bound gets the compatibility convention
+    /// ([`live_machine_convention_matches`]) applied against adapter-classified
+    /// processors in the same namespace — the convention every block it
+    /// classified is written into the set's name-fallback list, so a
+    /// convention-derived machine is always visible as such.
+    fn rebuild_bindings(&mut self) {
+        let mut bindings: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut bound_types: BTreeSet<String> = BTreeSet::new();
+        for binding in self.behavior.bindings() {
+            bindings
+                .entry(binding.block_id.clone())
+                .or_default()
+                .push(binding.recipe_type.clone());
+            bound_types.insert(binding.recipe_type.clone());
+        }
+        let unmatched: Vec<String> = self
+            .recipes
+            .keys()
+            .filter(|recipe_type| !bound_types.contains(*recipe_type))
+            .cloned()
+            .collect();
+        if !unmatched.is_empty() {
+            let processors = live_machine_processor_blocks();
+            for recipe_type in unmatched {
+                for block_id in &processors {
+                    if !live_machine_convention_matches(&recipe_type, block_id) {
+                        continue;
+                    }
+                    bindings
+                        .entry(block_id.clone())
+                        .or_default()
+                        .push(recipe_type.clone());
+                    self.behavior.note_name_fallback(block_id.clone());
+                }
+            }
+        }
+        for types in bindings.values_mut() {
+            types.sort();
+            types.dedup();
+        }
+        self.bindings = bindings;
+    }
+
+    /// Assign every row its catalog-wide id, in `(recipe type, declaration
+    /// order)` order, so a rescan of the same content keeps every `active` pin.
+    fn reindex_recipes(&mut self) {
+        let mut next = 1u32;
+        for rows in self.recipes.values_mut() {
+            for row in rows {
+                row.id = next;
+                next = next.wrapping_add(1).max(1);
+            }
+        }
+    }
+
+    /// Say once, per catalog lifetime, that no recipe datapack is mounted —
+    /// machines then run nothing rather than falling back to a table of
+    /// hardcoded recipes.
+    fn report_if_empty(&mut self) {
+        if !self.recipes.is_empty() || self.reported_empty {
+            return;
+        }
+        self.reported_empty = true;
+        eprintln!(
+            "[live-mods] machine recipes: no mod recipe datapack is mounted — \
+             machine processing stays idle (mount the mod JAR or a data/ datapack \
+             under MEGU_MODS_DIR to arm it)"
+        );
+    }
+}
+
+/// `true` when `recipe_type` and `block_id` share a namespace and the recipe
+/// type's stem names the block (`create:pressing` -> `press`,
+/// `zzzmod:compacting` -> `compact`).
+///
+/// This is the compatibility convention Create-family mods follow, and it is
+/// only ever consulted for a recipe type no extracted fact bound; every block
+/// it classifies is recorded as a `NameFallback` block in the catalog's profile
+/// set.
+#[cfg(feature = "mod-suite")]
+fn live_machine_convention_matches(recipe_type: &str, block_id: &str) -> bool {
+    let (Some((recipe_ns, recipe_path)), Some((block_ns, block_path))) =
+        (recipe_type.split_once(':'), block_id.split_once(':'))
+    else {
+        return false;
+    };
+    if recipe_ns != block_ns {
+        return false;
+    }
+    let stem = recipe_path.strip_suffix("ing").unwrap_or(recipe_path);
+    stem.len() >= 3 && (block_path.contains(stem) || stem.contains(block_path))
+}
+
+/// Block ids the adapter classifies as processors — the only blocks the
+/// compatibility convention may bind a recipe type to. Read from the one
+/// authoritative modded table, so an addon processor is included and a casing,
+/// shaft or belt never is.
+#[cfg(feature = "mod-suite")]
+fn live_machine_processor_blocks() -> Vec<String> {
+    let Some(registry) = live_create_block_registry() else {
+        return Vec::new();
+    };
+    registry
+        .blocks()
         .iter()
-        .enumerate()
-        .filter_map(|(idx, &(inputs, output))| {
-            let inputs = inputs
-                .iter()
-                .map(|&name| {
-                    let ingredient = match name.strip_prefix('#') {
-                        Some(tag) => LiveCreateIngredient::Tag(tag.to_string()),
-                        None => {
-                            LiveCreateIngredient::Item(u32::try_from(name_to_item(name)?).ok()?)
-                        }
-                    };
-                    Some((ingredient, 1u32))
-                })
-                .collect::<Option<Vec<_>>>()?;
-            let out = u32::try_from(name_to_item(output)?).ok()?;
-            Some(LiveCreateRecipe {
-                id: id_base + idx as u32,
-                base_ticks: LIVE_CREATE_PROCESS_TICKS,
-                inputs,
-                outputs: vec![(out, 1)],
-            })
-        })
+        .filter(|def| def.role == create_adapter::blockstates::CreateBlockRole::Processor)
+        .map(|def| def.id.clone())
         .collect()
 }
+
+/// Turn one JAR's parsed recipes into runtime rows, one row per declared recipe
+/// file. Rows whose operands the live item tables cannot name are counted (the
+/// caller logs the running total) rather than dropped silently.
+#[cfg(feature = "mod-suite")]
+fn live_create_recipe_rows(
+    bundle: &mod_adapter_core::auto_adapter::ModDataBundle,
+) -> (BTreeMap<String, Vec<LiveCreateRecipe>>, usize) {
+    let mut rows: BTreeMap<String, Vec<LiveCreateRecipe>> = BTreeMap::new();
+    let mut skipped = 0usize;
+    for (idx, recipe) in bundle.recipes.iter().enumerate() {
+        let metadata = bundle.recipe_metadata.get(idx);
+        let mut inputs: Vec<(LiveCreateIngredient, u32)> = Vec::new();
+        let mut outputs: Vec<(u32, u32)> = Vec::new();
+        if let Some(metadata) = metadata {
+            for operand in &metadata.ingredients {
+                if let Some((ingredient, count)) = live_recipe_operand_ingredient(operand) {
+                    inputs.push((ingredient, count));
+                }
+            }
+            for operand in &metadata.outputs {
+                let Some((name, count)) = live_recipe_operand_item(&operand.value) else {
+                    continue;
+                };
+                let Some(item) = name_to_item(&name).and_then(|item| u32::try_from(item).ok())
+                else {
+                    continue;
+                };
+                outputs.push((item, count));
+            }
+        }
+        if inputs.is_empty() || outputs.is_empty() {
+            skipped += 1;
+            continue;
+        }
+        let base_ticks = metadata
+            .and_then(|metadata| metadata.processing_time)
+            .filter(|&ticks| ticks > 0)
+            .unwrap_or(LIVE_CREATE_PROCESS_TICKS);
+        rows.entry(recipe.recipe_type.clone())
+            .or_default()
+            .push(LiveCreateRecipe {
+                id: 0,
+                base_ticks,
+                inputs,
+                outputs,
+            });
+    }
+    (rows, skipped)
+}
+
+/// The item id or `#tag` one recipe operand names, plus the amount it declares.
+///
+/// Handles the loader's scalar spelling, the `item`/`tag`/`id` object spellings
+/// and the `difference`/`intersection` wrappers (whose first named alternative is
+/// what the runtime can match). `None` for operands no live item table can name,
+/// which the caller counts.
+#[cfg(feature = "mod-suite")]
+fn live_recipe_operand_ingredient(
+    operand: &mod_adapter_core::data_loader::JsonValue,
+) -> Option<(LiveCreateIngredient, u32)> {
+    use mod_adapter_core::data_loader::JsonValue;
+    let count = live_recipe_operand_count(operand);
+    match operand {
+        JsonValue::String(name) => Some((live_recipe_ingredient_named(name)?, count)),
+        JsonValue::Object(fields) => {
+            if let Some(JsonValue::String(tag)) = fields.get("tag") {
+                return Some((LiveCreateIngredient::Tag(tag.clone()), count));
+            }
+            for key in ["item", "id", "base", "items", "ingredient", "name"] {
+                if let Some(nested) = fields.get(key) {
+                    if let Some((ingredient, _)) = live_recipe_operand_ingredient(nested) {
+                        return Some((ingredient, count));
+                    }
+                }
+            }
+            None
+        }
+        JsonValue::Array(items) => items
+            .iter()
+            .find_map(|item| live_recipe_operand_ingredient(item)),
+        _ => None,
+    }
+}
+
+/// The item id one recipe output operand names, plus its amount.
+#[cfg(feature = "mod-suite")]
+fn live_recipe_operand_item(
+    operand: &mod_adapter_core::data_loader::JsonValue,
+) -> Option<(String, u32)> {
+    use mod_adapter_core::data_loader::JsonValue;
+    let count = live_recipe_operand_count(operand);
+    match operand {
+        JsonValue::String(name) => Some((name.clone(), count)),
+        JsonValue::Object(fields) => {
+            for key in ["item", "id", "result", "output", "name"] {
+                if let Some(JsonValue::String(name)) = fields.get(key) {
+                    return Some((name.clone(), count));
+                }
+            }
+            for key in ["items", "results", "outputs", "value"] {
+                if let Some(nested) = fields.get(key) {
+                    if let Some(found) = live_recipe_operand_item(nested) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        JsonValue::Array(items) => items.iter().find_map(live_recipe_operand_item),
+        _ => None,
+    }
+}
+
+/// The `count`/`amount` one recipe operand declares, defaulting to one item.
+#[cfg(feature = "mod-suite")]
+fn live_recipe_operand_count(operand: &mod_adapter_core::data_loader::JsonValue) -> u32 {
+    if let Some(fields) = operand.as_object() {
+        for key in ["count", "amount"] {
+            if let Some(count) = fields
+                .get(key)
+                .and_then(|value| value.as_u64())
+                .filter(|&count| count > 0)
+            {
+                return u32::try_from(count).unwrap_or(u32::MAX);
+            }
+        }
+    }
+    1
+}
+
+/// An operand name resolved into an exact item id or a `#tag` probe.
+#[cfg(feature = "mod-suite")]
+fn live_recipe_ingredient_named(name: &str) -> Option<LiveCreateIngredient> {
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    match name.strip_prefix('#') {
+        Some(tag) => Some(LiveCreateIngredient::Tag(tag.to_string())),
+        None => name_to_item(name)
+            .and_then(|item| u32::try_from(item).ok())
+            .map(LiveCreateIngredient::Item),
+    }
+}
+
+/// Memoizer key for one machine: the recipe types it processes, hashed so two
+/// machines with the same binding set share a memo space and two with different
+/// bindings never cross-hit.
+#[cfg(feature = "mod-suite")]
+fn live_machine_kind_key(recipe_types: &[String]) -> u32 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for recipe_type in recipe_types {
+        for byte in recipe_type.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash ^= u64::from(b':');
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (hash ^ (hash >> 32)) as u32
+}
+
 
 /// `true` when the tracked item satisfies `ingredient`: exact ids compare
 /// numerically; `#tag` inputs probe the shared unified index through the
@@ -6646,22 +6993,22 @@ fn live_create_ingredient_matches(ingredient: &LiveCreateIngredient, item: i64) 
     }
 }
 
-/// Items resting on a depot or inside a basin. `progress` accrues
-/// rpm·ticks while a powered press/mixer two blocks above can match a
-/// recipe against `items`; `active` pins the accruing recipe (`0..` =
-/// `pressing`, `0x100..` = `mixing`) so a changed match restarts cleanly.
+/// Items resting in a held-slot terminal. `progress` accrues rpm·ticks while a
+/// powered machine two blocks above has a recipe type bound to it that matches
+/// `items`; `active` pins the accruing row's catalog id so a changed match
+/// restarts cleanly.
 #[cfg(feature = "mod-suite")]
 #[derive(Default)]
 struct LiveCreateHeld {
     items: Vec<i64>,
     progress: f64,
-    active: Option<u16>,
+    active: Option<u32>,
 }
 
-/// The item-transport contract one tracked Create block carries through
-/// the live `SleepingTransport` layer. Belts, chutes and funnels move
-/// items between cells; depots and basins are the terminal slots the rest
-/// of the runtime (`held`, pressing/mixing) already understands.
+/// The item-transport contract one tracked block carries through the live
+/// `SleepingTransport` layer. Moving ducts (belts, chutes, funnels) shift items
+/// between cells; held-slot terminals (depot, basin) own the slots the rest of
+/// the runtime (`held`, machine processing) understands.
 #[cfg(feature = "mod-suite")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LiveDuctKind {
@@ -6676,8 +7023,8 @@ enum LiveDuctKind {
 #[cfg(feature = "mod-suite")]
 impl LiveDuctKind {
     /// `SleepingTransport` machine capacity for this duct — input and
-    /// output FIFOs each hold at most this many item ids. Depot mirrors
-    /// its single display slot; basin its nine.
+    /// output FIFOs each hold at most this many item ids. A held terminal
+    /// mirrors its slot count.
     fn capacity(self) -> u32 {
         match self {
             Self::Belt => 1,
@@ -6691,7 +7038,7 @@ impl LiveDuctKind {
         matches!(self, Self::Depot | Self::Basin)
     }
 
-    /// Capacity of the `held` slot overlay — only depot/basin own one.
+    /// Capacity of the `held` slot overlay — only a terminal owns one.
     fn held_capacity(self) -> usize {
         match self {
             Self::Basin => 9,
@@ -6700,19 +7047,66 @@ impl LiveDuctKind {
     }
 }
 
-/// Map a Create block id onto its [`LiveDuctKind`], or `None` for blocks
-/// that carry no item transport (kinetics, casings, processors).
+/// The item-transport role one block carries, derived from the facts the one
+/// authoritative modded table transports for it rather than from its id.
+///
+/// Two independent fact sources decide it, both carried in the [`BlockDef`]:
+/// the adapter's structural role (itself inferred from the JAR's blockstate
+/// table, never from a name table here) and the property vocabulary the block's
+/// own blockstate declares. A block the table does not hold — a kinetic part, a
+/// casing, a processor — answers `None` and never becomes a duct.
+///
+/// The property reads are the transport vocabulary itself, not a block list:
+/// `extracting` is the insert/extract mode a funnel state machine declares,
+/// `shape` distinguishes a belt funnel's belt-side state machine
+/// (`pulling`/`pushing`) from a chute's casing shape, `facing` is the mouth a
+/// chute or funnel pushes through, and a held terminal is the processor whose
+/// own `facing` can point down (it is the container, not the machine above it).
+///
+/// DEBT (AGENTS.md exception): the terminal's exact slot count belongs to its
+/// block entity (`ContainerFacts.slot_count`), which the bytecode extractor
+/// reports as `None` today, so [`LiveDuctKind::held_capacity`] keeps the
+/// transport contract's slot count. The missing piece is a `container_slots`
+/// column in `assets/block_behaviour_facts_*.json`'s block-entity rows.
+#[cfg(feature = "mod-suite")]
+fn live_duct_kind_for_def(
+    def: &create_adapter::blockstates::BlockDef<create_adapter::blockstates::CreateBlockRole>,
+) -> Option<LiveDuctKind> {
+    use create_adapter::blockstates::CreateBlockRole as Role;
+    let property = |name: &str| def.properties.iter().find(|prop| prop.name == name);
+    match def.role {
+        Role::Belt => Some(LiveDuctKind::Belt),
+        Role::Transport => {
+            if property("extracting").is_some() {
+                return Some(LiveDuctKind::Funnel);
+            }
+            let belt_side_state_machine = property("shape").is_some_and(|shape| {
+                shape
+                    .values
+                    .iter()
+                    .any(|value| value.starts_with("pulling") || value.starts_with("pushing"))
+            });
+            if belt_side_state_machine {
+                return Some(LiveDuctKind::BeltFunnel);
+            }
+            if property("facing").is_some() {
+                return Some(LiveDuctKind::Chute);
+            }
+            Some(LiveDuctKind::Depot)
+        }
+        Role::Processor => property("facing")
+            .filter(|facing| facing.values.iter().any(|value| value == "down"))
+            .map(|_| LiveDuctKind::Basin),
+        _ => None,
+    }
+}
+
+/// [`live_duct_kind_for_def`] for a block id, resolved against the one
+/// authoritative modded table.
 #[cfg(feature = "mod-suite")]
 fn live_duct_kind(block_id: &str) -> Option<LiveDuctKind> {
-    Some(match block_id {
-        "create:belt" => LiveDuctKind::Belt,
-        "create:chute" => LiveDuctKind::Chute,
-        "create:andesite_funnel" | "create:brass_funnel" => LiveDuctKind::Funnel,
-        "create:andesite_belt_funnel" | "create:brass_belt_funnel" => LiveDuctKind::BeltFunnel,
-        "create:depot" => LiveDuctKind::Depot,
-        "create:basin" => LiveDuctKind::Basin,
-        _ => return None,
-    })
+    let registry = live_create_block_registry()?;
+    live_duct_kind_for_def(registry.block_def(block_id)?)
 }
 
 /// `(dx, dy, dz)` for a `facing` property value — all six directions so
@@ -6723,13 +7117,14 @@ fn live_facing_offset(facing: &str) -> Option<(i32, i32, i32)> {
 }
 
 /// Live `CreateFactory` bound to the server world. `placed` mirrors every
-/// Create block currently in the world (the authoritative set for
+/// modded block currently in the world (the authoritative set for
 /// persistence); `dormant` marks the subset — water wheels with no adjacent
 /// water — that are placed but intentionally NOT registered in the kinetic
 /// graph so they contribute no RPM until flow arrives. `held` is the
-/// depot/basin item slot state persisted beside `placed`; `duct_machines`
-/// maps every item-transport cell (belt, chute, funnels, depot, basin) onto
-/// its lazily-registered `SleepingTransport` machine id.
+/// terminal item slot state persisted beside `placed`; `duct_machines`
+/// maps every item-transport cell onto its lazily-registered
+/// `SleepingTransport` machine id. `machines`/`machine_recipes` are the
+/// catalog snapshot (`machine_catalog_revision`) a machine poll reads.
 #[cfg(feature = "mod-suite")]
 struct LiveCreateRuntime {
     factory: create_adapter::factory::CreateFactory,
@@ -6738,8 +7133,13 @@ struct LiveCreateRuntime {
     held: std::collections::BTreeMap<create_adapter::factory::DimBlockPos, LiveCreateHeld>,
     duct_machines: std::collections::BTreeMap<create_adapter::factory::DimBlockPos, u32>,
     next_machine_id: u32,
-    pressing: Vec<LiveCreateRecipe>,
-    mixing: Vec<LiveCreateRecipe>,
+    /// `block id -> recipe types its own facts bind` — the machines the mounted
+    /// datapacks declared, never a table here.
+    machines: BTreeMap<String, Vec<String>>,
+    /// `recipe type -> rows` those machines run.
+    machine_recipes: BTreeMap<String, Vec<LiveCreateRecipe>>,
+    /// Catalog revision this runtime's snapshot was taken at.
+    machine_catalog_revision: u64,
     /// Number of non-empty kinetic batches drained since boot (test hook).
     kinetic_batches_emitted: u64,
 }
@@ -6769,10 +7169,45 @@ fn live_create_runtime_init() -> Option<LiveCreateRuntime> {
         held: std::collections::BTreeMap::new(),
         duct_machines: std::collections::BTreeMap::new(),
         next_machine_id: 1,
-        pressing: live_create_recipes(LIVE_CREATE_PRESSING, 0),
-        mixing: live_create_recipes(LIVE_CREATE_MIXING, 0x100),
+        machines: BTreeMap::new(),
+        machine_recipes: BTreeMap::new(),
+        machine_catalog_revision: u64::MAX,
         kinetic_batches_emitted: 0,
     })
+}
+
+/// Replace the runtime's machine snapshot with the catalog's current one when a
+/// datapack fold moved the catalog on. Called once per processing pass (never
+/// per machine), so a rescan after the runtime armed still reaches the world.
+#[cfg(feature = "mod-suite")]
+fn live_create_refresh_machines(rt: &mut LiveCreateRuntime) {
+    let mut catalog = live_machine_catalog()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    catalog.report_if_empty();
+    if rt.machine_catalog_revision == catalog.revision {
+        return;
+    }
+    rt.machines = catalog.bindings.clone();
+    rt.machine_recipes = catalog.recipes.clone();
+    rt.machine_catalog_revision = catalog.revision;
+    let mut bound: Vec<String> = rt
+        .machines
+        .iter()
+        .filter(|(_, types)| !types.is_empty())
+        .map(|(block_id, types)| format!("{block_id} -> {}", types.join("+")))
+        .collect();
+    bound.sort();
+    let listed = bound.len().min(12);
+    eprintln!(
+        "[live-mods] machine catalog revision {}: {} machine(s) [{}{}], \
+         {} recipe row(s) live",
+        rt.machine_catalog_revision,
+        bound.len(),
+        bound[..listed].join(", "),
+        if bound.len() > listed { ", ..." } else { "" },
+        rt.machine_recipes.values().map(Vec::len).sum::<usize>(),
+    );
 }
 
 /// Borrow the armed runtime, lazily arming it on first use. `None` when
@@ -6850,20 +7285,20 @@ impl LiveCreateRuntime {
             return;
         }
         // The block keeps its cell: drop slot/machine state the new state
-        // can no longer own (e.g. a depot swapped for a shaft). Every duct
-        // keeps its lazily-registered machine; only depot/basin own `held`
-        // slots.
+        // can no longer own (e.g. a terminal swapped for a shaft). Every duct
+        // keeps its lazily-registered machine; only a held-slot terminal owns
+        // `held` slots, and its role comes from the block's own facts.
         match self
             .factory
             .registry()
             .block_def_for_state(st)
-            .map(|def| def.id.as_str())
+            .and_then(live_duct_kind_for_def)
         {
-            Some("create:depot" | "create:basin") => {}
-            Some(id) if live_duct_kind(id).is_some() => {
+            Some(kind) if kind.uses_held_slots() => {}
+            Some(_) => {
                 self.held.remove(&pos);
             }
-            _ => {
+            None => {
                 self.held.remove(&pos);
                 if let Some(&id) = self.duct_machines.get(&pos) {
                     let _ = self.factory.link_belt(pos, id, None);
@@ -6930,8 +7365,8 @@ impl LiveCreateRuntime {
     /// reached after the world overlay is applied, so `adjacent_water`
     /// already sees the restored fluids). Each entry carries the items
     /// resting on the cell at save time; they are re-seated only when the
-    /// restored block is still a depot/basin, otherwise dropped — in-flight
-    /// progress is intentionally not saved.
+    /// restored block still reads as a held-slot terminal, otherwise dropped —
+    /// in-flight progress is intentionally not saved.
     fn load_entries(&mut self, entries: Vec<(FactoryPos, u32, Vec<i64>)>) {
         self.factory = create_adapter::factory::CreateFactory::new(live_create_state_registry());
         self.placed.clear();
@@ -6958,15 +7393,8 @@ impl LiveCreateRuntime {
             if items.is_empty() {
                 continue;
             }
-            let cap = match self
-                .factory
-                .registry()
-                .block_def_for_state(st)
-                .map(|def| def.id.as_str())
-            {
-                Some("create:depot") => 1,
-                Some("create:basin") => 9,
-                _ => continue,
+            let Some(cap) = self.terminal_kind_at(st).map(LiveDuctKind::held_capacity) else {
+                continue;
             };
             let held = LiveCreateHeld {
                 items: items.into_iter().take(cap).collect(),
@@ -6984,7 +7412,7 @@ impl LiveCreateRuntime {
     fn duct_kind_at(&self, pos: FactoryPos) -> Option<LiveDuctKind> {
         let st = *self.placed.get(&pos)?;
         let def = self.factory.registry().block_def_for_state(st)?;
-        live_duct_kind(def.id.as_str())
+        live_duct_kind_for_def(def)
     }
 
     fn insert_duct_item(&mut self, pos: FactoryPos, kind: LiveDuctKind, item: i64) -> Option<()> {
@@ -7066,7 +7494,7 @@ impl LiveCreateRuntime {
     /// foreign mod's storage block.
     fn cap_push_target(&self, pos: FactoryPos, st: u32) -> Option<(FactoryPos, (i32, i32, i32))> {
         let def = self.factory.registry().block_def_for_state(st)?;
-        let kind = live_duct_kind(def.id.as_str())?;
+        let kind = live_duct_kind_for_def(def)?;
         let entry = self.factory.registry().state(st)?;
         if entry.property("powered") == Some("true") {
             return None;
@@ -7247,8 +7675,9 @@ impl LiveCreateRuntime {
                 .block_def_for_state(st)
                 .is_some_and(|def| {
                     matches!(
-                        def.id.as_str(),
-                        "create:fluid_pipe" | "create:mechanical_pump"
+                        def.role,
+                        create_adapter::blockstates::CreateBlockRole::FluidPipe
+                            | create_adapter::blockstates::CreateBlockRole::FluidPump
                     )
                 });
             if fluid_pusher && bus.fluid_endpoint(&from).is_some() {
@@ -7464,15 +7893,24 @@ impl LiveCreateRuntime {
         }
     }
 
-    /// Active processing pass, run once per `live_create_tick` before the
-    /// factory steps: every depot/basin holding items looks for a powered
-    /// `create:mechanical_press` (depot or basin) or `create:mechanical_mixer`
-    /// (basin only) two blocks above and accrues `rpm` progress. Reaching
-    /// `base_ticks * REFERENCE_RPM` consumes the recipe inputs and leaves
-    /// the product in the same slot — deterministic and proportional to
-    /// the solved speed.
+    /// Active machine pass, run once per `live_create_tick` before the
+    /// factory steps: every held-slot terminal holding items looks for a
+    /// powered machine two blocks above whose own facts bind a recipe type, and
+    /// accrues `rpm` progress on the first row of those types that its items
+    /// satisfy. Reaching `base_ticks * REFERENCE_RPM` consumes the recipe inputs
+    /// and leaves the product in the same slot — deterministic and proportional
+    /// to the solved speed.
+    ///
+    /// The machine set, the recipe types each machine processes and the rows
+    /// themselves all come from the mounted mod datapacks (see
+    /// [`LiveMachineCatalog`]); with no datapack mounted nothing binds and no
+    /// terminal runs a recipe.
     fn tick_processing(&mut self) {
         if self.held.is_empty() {
+            return;
+        }
+        live_create_refresh_machines(self);
+        if self.machines.is_empty() || self.machine_recipes.is_empty() {
             return;
         }
         let tick = TICK_IDX.load(Ordering::Relaxed);
@@ -7494,6 +7932,15 @@ impl LiveCreateRuntime {
         }
     }
 
+    /// The held-slot terminal at `pos` — `None` for any cell that is not one.
+    fn terminal_kind_at(&self, st: u32) -> Option<LiveDuctKind> {
+        self.factory
+            .registry()
+            .block_def_for_state(st)
+            .and_then(live_duct_kind_for_def)
+            .filter(|kind| kind.uses_held_slots())
+    }
+
     /// One granted processing poll at `pos`, reporting whether observable
     /// machine state changed (progress accrued, items consumed/produced,
     /// a match lost or gained). `false` lets the backoff ladder stretch
@@ -7503,21 +7950,10 @@ impl LiveCreateRuntime {
             self.held.remove(&pos);
             return false;
         };
-        let basin = self
-            .factory
-            .registry()
-            .block_def_for_state(st)
-            .is_some_and(|def| def.id == "create:basin");
-        let depot = !basin
-            && self
-                .factory
-                .registry()
-                .block_def_for_state(st)
-                .is_some_and(|def| def.id == "create:depot");
-        if !basin && !depot {
+        let Some(terminal) = self.terminal_kind_at(st) else {
             self.held.remove(&pos);
             return false;
-        }
+        };
         let proc_pos = pos.offset(0, 2, 0);
         let Some(&pst) = self.placed.get(&proc_pos) else {
             return false;
@@ -7525,10 +7961,14 @@ impl LiveCreateRuntime {
         let Some(pdef) = self.factory.registry().block_def_for_state(pst) else {
             return false;
         };
-        let mixer = basin && pdef.id == "create:mechanical_mixer";
-        if pdef.id != "create:mechanical_press" && !mixer {
+        let Some(recipe_types) = self
+            .machines
+            .get(pdef.id.as_str())
+            .filter(|types| !types.is_empty())
+            .cloned()
+        else {
             return false;
-        }
+        };
         let Some(sol) = self.factory.kinetic_solution(proc_pos) else {
             return false;
         };
@@ -7540,16 +7980,24 @@ impl LiveCreateRuntime {
             return false;
         }
         let rpm = sol.speed.abs();
-        let kind = if mixer {
-            LIVE_OPT_MACHINE_MIXER
-        } else {
-            LIVE_OPT_MACHINE_PRESS
-        };
-        let recipes = if mixer { &self.mixing } else { &self.pressing };
+        // A row needing more ingredient slots than this terminal owns can never
+        // match its own container: a single-slot terminal never runs a
+        // two-ingredient recipe, whatever machine is above it.
+        let slots = terminal.held_capacity();
+        let recipes: Vec<&LiveCreateRecipe> = recipe_types
+            .iter()
+            .filter_map(|recipe_type| self.machine_recipes.get(recipe_type))
+            .flatten()
+            .filter(|row| row.inputs.len() <= slots)
+            .collect();
+        if recipes.is_empty() {
+            return false;
+        }
+        let kind = live_machine_kind_key(&recipe_types);
         let Some(slot) = self.held.get_mut(&pos) else {
             return false;
         };
-        // AUTO-OPT: the recipe scan is memoized per `(kind, items
+        // AUTO-OPT: the recipe scan is memoized per `(machine kind, items
         // fingerprint)` — an idle machine holding unmatched items runs
         // its matcher once, not once per granted poll.
         let fingerprint = live_fingerprint_held_items(&slot.items);
@@ -7577,10 +8025,9 @@ impl LiveCreateRuntime {
             }
             return false;
         };
-        let recipe = &recipes[recipe_idx as usize];
-        let key = recipe.id as u16;
-        if slot.active != Some(key) {
-            slot.active = Some(key);
+        let recipe = recipes[recipe_idx as usize];
+        if slot.active != Some(recipe.id) {
+            slot.active = Some(recipe.id);
             slot.progress = 0.0;
         }
         slot.progress += rpm;
@@ -8414,13 +8861,9 @@ fn live_create_load_sidecar(dir: &std::path::Path) -> Result<(), &'static str> {
 // AUTO-OPT: generic mod auto-optimizer + lazy catch-up + colossal/forge
 // ===========================================================================
 
-/// Memoizer machine kinds — keep the press and mixer recipe tables in
-/// disjoint `(kind, fingerprint)` key spaces so an identical item layout
-/// can't cross-hit between the two processors.
-#[cfg(feature = "mod-suite")]
-const LIVE_OPT_MACHINE_PRESS: u32 = 0;
-#[cfg(feature = "mod-suite")]
-const LIVE_OPT_MACHINE_MIXER: u32 = 1;
+/// Memoizer machine kinds are derived from the machine's own recipe-type set
+/// ([`live_machine_kind_key`]), so two machines with different bindings never
+/// share a `(kind, fingerprint)` cache entry.
 
 /// Process-wide auto-optimizer state backing live mod machine work:
 /// recipe lookups memoized per `(kind, input-fingerprint)`, per-machine
@@ -10231,42 +10674,6 @@ pub fn live_format_romaji_chat(raw: &str, mode: megu_core::romaji_ime::RomajiCha
         ..megu_core::romaji_ime::RomajiChatConfig::default()
     };
     megu_core::romaji_ime::format_romaji_chat(raw, &cfg)
-}
-
-#[cfg(feature = "mod-suite")]
-fn live_tier25_batch_coalescer() -> &'static Mutex<megu_core::tier25_guard_batch::TickBatchCoalescer>
-{
-    static COALESCER: OnceLock<Mutex<megu_core::tier25_guard_batch::TickBatchCoalescer>> =
-        OnceLock::new();
-    COALESCER.get_or_init(|| Mutex::new(megu_core::tier25_guard_batch::TickBatchCoalescer::new()))
-}
-
-#[cfg(feature = "mod-suite")]
-pub fn live_tier25_submit_guarded(
-    loader: megu_core::tier25_guard_batch::LoaderLane,
-    guard: &megu_core::tier25_guard_batch::GuardPredicate,
-    ctx: &megu_core::tier25_guard_batch::GuardEvalContext,
-    record: megu_core::tier25_guard_batch::BatchEventRecord,
-) -> Result<bool, megu_core::tier25_guard_batch::Tier25Error> {
-    let accepted = live_tier25_batch_coalescer()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .submit_guarded(loader, guard, ctx, record);
-    if matches!(accepted, Ok(true)) {
-        live_mod_tick_arm();
-    }
-    accepted
-}
-
-#[cfg(feature = "mod-suite")]
-fn live_tier25_flush_tick(
-    tick: u64,
-    loader: megu_core::tier25_guard_batch::LoaderLane,
-) -> Option<Vec<u8>> {
-    live_tier25_batch_coalescer()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .flush_tick(tick, loader)
 }
 
 #[cfg(feature = "mod-suite")]
@@ -16419,6 +16826,87 @@ mod live_create_tests {
         // a stale backoff entry at a reused cell could suppress this
         // test's first polls.
         live_auto_optimizer_reset();
+        // No mods/ scan runs in these tests, so mount the one datapack the
+        // suite's machines need through the production ingest path. Nothing in
+        // `src/live_mod_bridge.rs` supplies machine recipes by hand: the rows
+        // below are recipe JSON parsed by the loader's own parser and folded by
+        // `LiveMachineCatalog::fold`, exactly as a JAR's `data/` folder is.
+        *live_machine_catalog().lock().unwrap_or_else(|e| e.into_inner()) =
+            LiveMachineCatalog::default();
+        install_create_machine_fixture();
+    }
+
+    /// The Create pressing/mixing datapack these tests mount: recipe JSON in the
+    /// loader's schema plus the `.class` facts that bind each machine to its
+    /// recipe type (a press references `PressingRecipe`, a mixer `MixingRecipe`).
+    fn install_create_machine_fixture() {
+        use mod_adapter_core::auto_adapter::ModDataBundle;
+        use mod_adapter_core::data_loader::{parse_mod_recipe_json_rich, ItemFluidIdTable};
+        use mod_adapter_core::{
+            JarBlockFacts, JarBehaviorFacts, JarRecipeTypeFact,
+        };
+
+        let mut bundle = ModDataBundle::default();
+        let mut ids = ItemFluidIdTable::new();
+        let mut mount = |json: &str| {
+            let parsed = parse_mod_recipe_json_rich("create:fixture", 0, json.as_bytes(), &mut ids)
+                .expect("fixture recipe JSON must parse")
+                .expect("fixture recipe must match the generic processing schema");
+            bundle.recipe_metadata.push(parsed.metadata);
+            bundle.recipes.push(parsed.recipe);
+        };
+        for (input, output) in [
+            ("minecraft:iron_ingot", "create:iron_sheet"),
+            ("minecraft:gold_ingot", "create:gold_sheet"),
+            ("minecraft:copper_ingot", "create:copper_sheet"),
+            ("create:brass_ingot", "create:brass_sheet"),
+        ] {
+            mount(&format!(
+                r#"{{"type":"create:pressing","ingredients":[{{"item":"{input}"}}],"results":[{{"item":"{output}"}}]}}"#
+            ));
+        }
+        mount(
+            r#"{"type":"create:mixing","ingredients":[{"item":"minecraft:copper_ingot"},{"item":"create:zinc_ingot"}],"results":[{"item":"create:brass_ingot"}]}"#,
+        );
+        mount(
+            r#"{"type":"create:mixing","ingredients":[{"item":"minecraft:andesite"},{"item":"minecraft:iron_nugget"}],"results":[{"item":"create:andesite_alloy"}]}"#,
+        );
+        mount(
+            r#"{"type":"create:mixing","ingredients":[{"item":"minecraft:andesite"},{"tag":"c:nuggets/iron"}],"results":[{"item":"create:andesite_alloy"}]}"#,
+        );
+
+        let facts = JarBehaviorFacts {
+            namespace: "create".to_string(),
+            blocks: vec![
+                JarBlockFacts {
+                    block_id: "create:mechanical_press".to_string(),
+                    recipe_classes: vec!["PressingRecipe".to_string()],
+                    ..Default::default()
+                },
+                JarBlockFacts {
+                    block_id: "create:mechanical_mixer".to_string(),
+                    recipe_classes: vec!["MixingRecipe".to_string()],
+                    ..Default::default()
+                },
+            ],
+            recipe_types: vec![
+                JarRecipeTypeFact {
+                    recipe_type: "create:pressing".to_string(),
+                    class_name: "com/simibubi/create/content/processing/pressing/PressingRecipe"
+                        .to_string(),
+                },
+                JarRecipeTypeFact {
+                    recipe_type: "create:mixing".to_string(),
+                    class_name: "com/simibubi/create/content/processing/mixing/MixingRecipe"
+                        .to_string(),
+                },
+            ],
+            rejected_classes: 0,
+        };
+        live_machine_catalog()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fold(&bundle, "create", "create-fixture.jar", &facts);
     }
 
     fn registry() -> create_adapter::blockstates::CreateBlockRegistry {
@@ -16456,9 +16944,13 @@ mod live_create_tests {
         put(DimId::Overworld, x, y, z, 0);
     }
 
-    /// A water state id inside the pinned 1.21.1 `water`/`flowing_water`
-    /// window the fluid scheduler uses — resolved without `breg()`.
-    const TEST_WATER: u32 = 90;
+    /// A water state id resolved from the vanilla registry's own name for
+    /// `minecraft:water`, so no test depends on a numeric state window.
+    fn test_water() -> u32 {
+        breg()
+            .expect("vanilla block registry")
+            .state_of("minecraft:water", None)
+    }
 
     // Unique far-away coordinates per test so parallel world writes never
     // meet a foreign cell. W1 sits mid-region: negative offsets stay inside
@@ -16618,7 +17110,7 @@ mod live_create_tests {
         clear(wx, wy, wz);
 
         // Water, then the wheel: adjacency is checked on the wheel write.
-        put(DimId::Overworld, water.0, water.1, water.2, TEST_WATER);
+        put(DimId::Overworld, water.0, water.1, water.2, test_water());
         let wheel = state_of("create:water_wheel", &[("facing", "east")]);
         put(DimId::Overworld, wx, wy, wz, wheel);
         let shaft_st = state_of("create:shaft", &[("axis", "x")]);
@@ -16755,7 +17247,7 @@ mod live_create_tests {
         });
         // Water arriving beside it flips the wheel live through the same
         // water-edge hook a real fluid write fires.
-        put(DimId::Overworld, wx + 1, wy, wz, TEST_WATER);
+        put(DimId::Overworld, wx + 1, wy, wz, test_water());
         assert!(
             live_mod_gate_active(&LIVE_CREATE_TICK_ACTIVE),
             "the water-edge event must re-wake the dormant wheel"
@@ -16790,7 +17282,7 @@ mod live_create_tests {
         let (sx, sy, sz) = W3;
         clear(sx, sy, sz);
         clear(sx + 1, sy, sz);
-        put(DimId::Overworld, sx + 1, sy, sz, TEST_WATER);
+        put(DimId::Overworld, sx + 1, sy, sz, test_water());
         let wheel = state_of("create:water_wheel", &[("facing", "east")]);
         put(DimId::Overworld, sx, sy, sz, wheel);
 
@@ -16884,7 +17376,7 @@ mod live_create_tests {
             clear(c.0, c.1, c.2);
         }
         clear(wx, wy, wz);
-        put(DimId::Overworld, water.0, water.1, water.2, TEST_WATER);
+        put(DimId::Overworld, water.0, water.1, water.2, test_water());
         put(
             DimId::Overworld,
             wx,
@@ -17114,7 +17606,7 @@ mod live_create_tests {
         clear(wx, wy, wz);
         clear(wx + 1, wy, wz);
         clear(wx + 2, wy, wz);
-        put(DimId::Overworld, wx + 1, wy, wz, TEST_WATER);
+        put(DimId::Overworld, wx + 1, wy, wz, test_water());
         let wheel = state_of("create:water_wheel", &[("facing", "east")]);
         put(DimId::Overworld, wx, wy, wz, wheel);
         let shaft = state_of("create:shaft", &[("axis", "x")]);
@@ -17218,7 +17710,7 @@ mod live_create_tests {
             clear(c.0, c.1, c.2);
         }
         clear(wx, wy, wz);
-        put(DimId::Overworld, water.0, water.1, water.2, TEST_WATER);
+        put(DimId::Overworld, water.0, water.1, water.2, test_water());
         put(
             DimId::Overworld,
             wx,
@@ -17414,6 +17906,10 @@ mod live_create_tests {
 
     const W9: (i32, i32, i32) = (9_000_000, 80, 1_100);
     const W10: (i32, i32, i32) = (9_000_000, 80, 1_200);
+    /// Cells the synthetic-mod machine/transport tests own: no other test writes
+    /// here, so their kinetic neighbourhood is exactly what they place.
+    const W11: (i32, i32, i32) = (9_000_000, 80, 1_300);
+    const W12: (i32, i32, i32) = (9_000_000, 80, 1_400);
 
     /// End-to-end: a gzipped `.nbt` Create factory — creative motor ->
     /// shaft -> mechanical press over a depot fed by chute -> andesite
@@ -17617,18 +18113,23 @@ mod live_create_tests {
     fn live_mod_opt_memoizer_hits_misses_and_invalidates() {
         let _g = world_guard();
         opt_reset();
+        // Production machine kinds come from `live_machine_kind_key`; the
+        // memoizer contract is kind-agnostic, so this test pins two arbitrary
+        // disjoint kinds.
+        const KIND_A: u32 = 0;
+        const KIND_B: u32 = 1;
         let calls = std::sync::atomic::AtomicU64::new(0);
         let fp = live_fingerprint_held_items(&[5, 7]);
 
         // Miss: compute runs exactly once, its result is returned...
-        let first = live_auto_recipe_lookup(LIVE_OPT_MACHINE_PRESS, fp, |_| {
+        let first = live_auto_recipe_lookup(KIND_A, fp, |_| {
             calls.fetch_add(1, Ordering::Relaxed);
             Some(3)
         });
         assert_eq!(first, Some(3));
         // ...and the identical fingerprint hits the cache without
         // re-running compute — even a different result never lands.
-        let second = live_auto_recipe_lookup(LIVE_OPT_MACHINE_PRESS, fp, |_| {
+        let second = live_auto_recipe_lookup(KIND_A, fp, |_| {
             calls.fetch_add(1, Ordering::Relaxed);
             Some(9)
         });
@@ -17638,11 +18139,11 @@ mod live_create_tests {
         // Negative results cache on equal footing: a `None` compute runs
         // once and then answers every subsequent lookup for free.
         let miss_fp = fp.wrapping_add(1);
-        let third = live_auto_recipe_lookup(LIVE_OPT_MACHINE_PRESS, miss_fp, |_| {
+        let third = live_auto_recipe_lookup(KIND_A, miss_fp, |_| {
             calls.fetch_add(1, Ordering::Relaxed);
             None
         });
-        let fourth = live_auto_recipe_lookup(LIVE_OPT_MACHINE_PRESS, miss_fp, |_| {
+        let fourth = live_auto_recipe_lookup(KIND_A, miss_fp, |_| {
             calls.fetch_add(1, Ordering::Relaxed);
             Some(1)
         });
@@ -17652,7 +18153,7 @@ mod live_create_tests {
 
         // Kind is part of the key: the same fingerprint under the mixer
         // table misses again instead of cross-hitting the press verdict.
-        let fifth = live_auto_recipe_lookup(LIVE_OPT_MACHINE_MIXER, fp, |_| {
+        let fifth = live_auto_recipe_lookup(KIND_B, fp, |_| {
             calls.fetch_add(1, Ordering::Relaxed);
             Some(2)
         });
@@ -17666,7 +18167,7 @@ mod live_create_tests {
             let mut suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
             suite.registry_revision = suite.registry_revision.wrapping_add(1);
         }
-        let sixth = live_auto_recipe_lookup(LIVE_OPT_MACHINE_PRESS, fp, |_| {
+        let sixth = live_auto_recipe_lookup(KIND_A, fp, |_| {
             calls.fetch_add(1, Ordering::Relaxed);
             Some(7)
         });
@@ -17733,7 +18234,7 @@ mod live_create_tests {
         for c in [water, shaft, press, depot] {
             clear(c.0, c.1, c.2);
         }
-        put(DimId::Overworld, water.0, water.1, water.2, TEST_WATER);
+        put(DimId::Overworld, water.0, water.1, water.2, test_water());
         put(
             DimId::Overworld,
             wx,
@@ -18248,10 +18749,6 @@ mod live_create_tests {
         opt_reset();
         crate::wire_mods_tests::fresh_suite();
         *live_magic_state().lock().unwrap_or_else(|e| e.into_inner()) = LiveMagicState::default();
-        *live_tier25_batch_coalescer()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) =
-            megu_core::tier25_guard_batch::TickBatchCoalescer::new();
         *live_create_state()
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
@@ -18416,6 +18913,292 @@ mod live_create_tests {
 
         crate::wire_mods_tests::fresh_suite();
         LIVE_CREATE_TEST_GATE.store(0, Ordering::Relaxed);
+    }
+
+    /// Publish a block table that carries this test's synthetic `zzzmod` blocks
+    /// beside the adapter's own catalog, through the one production publication
+    /// point. Roles and property tables are the facts the bridge classifies on;
+    /// the ids below only name the blocks, they never decide behaviour.
+    fn publish_synthetic_mod_registry() {
+        use create_adapter::blockstates::{
+            create_jar_first_registry, core_create_block_defs, BlockDef, CreateBlockRole,
+            PropertyDef, DEFAULT_BASE_STATE_ID,
+        };
+        let facing = || PropertyDef::new("facing", &["down", "east", "north", "south", "west"]);
+        // The machine declares a horizontal `facing` so its rotation axis follows
+        // the shaft beside it (exactly like a press); a processor whose facing
+        // cannot point down is never a held terminal.
+        let facing_horizontal =
+            || PropertyDef::new("facing", &["east", "north", "south", "west"]);
+        let mut seed = core_create_block_defs();
+        seed.push(BlockDef {
+            id: "zzzmod:compactor".to_string(),
+            properties: vec![facing_horizontal()],
+            load_factor: 4.0,
+            capacity_factor: 0.0,
+            role: CreateBlockRole::Processor,
+        });
+        seed.push(BlockDef {
+            id: "zzzmod:landing_hatch".to_string(),
+            properties: Vec::new(),
+            load_factor: 0.0,
+            capacity_factor: 0.0,
+            role: CreateBlockRole::Transport,
+        });
+        seed.push(BlockDef {
+            id: "zzzmod:item_chute".to_string(),
+            properties: vec![facing()],
+            load_factor: 0.0,
+            capacity_factor: 0.0,
+            role: CreateBlockRole::Transport,
+        });
+        let mut declared = std::collections::BTreeMap::new();
+        declared.insert("zzzmod:compactor".to_string(), vec![facing_horizontal()]);
+        declared.insert("zzzmod:landing_hatch".to_string(), Vec::new());
+        declared.insert("zzzmod:item_chute".to_string(), vec![facing()]);
+        let built = create_jar_first_registry(DEFAULT_BASE_STATE_ID, &seed, &declared)
+            .expect("synthetic mod table must build");
+        live_mod_publish_block_registry(Some(built));
+    }
+
+    /// Fold this test's synthetic mod through the production machine-catalog
+    /// ingest: one `data/zzzmod/recipe/compacting.json`-shaped recipe plus the
+    /// `.class` facts that bind `zzzmod:compactor` to `zzzmod:compacting`.
+    fn fold_synthetic_mod_machine_datapack() {
+        use mod_adapter_core::auto_adapter::ModDataBundle;
+        use mod_adapter_core::data_loader::{parse_mod_recipe_json_rich, ItemFluidIdTable};
+        use mod_adapter_core::{JarBehaviorFacts, JarBlockFacts, JarRecipeTypeFact};
+        let mut bundle = ModDataBundle::default();
+        let mut ids = ItemFluidIdTable::new();
+        let parsed = parse_mod_recipe_json_rich(
+            "zzzmod:compacting/cobble_to_stone",
+            0,
+            br#"{"type":"zzzmod:compacting","ingredients":[{"item":"minecraft:cobblestone"}],"results":[{"item":"minecraft:stone"}]}"#,
+            &mut ids,
+        )
+        .expect("synthetic recipe JSON must parse")
+        .expect("synthetic recipe must match the generic processing schema");
+        bundle.recipe_metadata.push(parsed.metadata);
+        bundle.recipes.push(parsed.recipe);
+        let facts = JarBehaviorFacts {
+            namespace: "zzzmod".to_string(),
+            blocks: vec![JarBlockFacts {
+                block_id: "zzzmod:compactor".to_string(),
+                recipe_classes: vec!["CompactingRecipe".to_string()],
+                ..Default::default()
+            }],
+            recipe_types: vec![JarRecipeTypeFact {
+                recipe_type: "zzzmod:compacting".to_string(),
+                class_name: "zzz/mod/content/compacting/CompactingRecipe".to_string(),
+            }],
+            rejected_classes: 0,
+        };
+        live_machine_catalog()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fold(&bundle, "zzzmod", "zzzmod.jar", &facts);
+    }
+
+    /// Duct roles are read from each block's own transported facts, so the
+    /// adapter catalog's transport/property tables decide them — not an id list.
+    #[test]
+    fn duct_roles_come_from_block_facts() {
+        let reg = registry();
+        let kind = |id: &str| reg.block_def(id).and_then(live_duct_kind_for_def);
+        assert_eq!(kind("create:belt"), Some(LiveDuctKind::Belt));
+        assert_eq!(kind("create:chute"), Some(LiveDuctKind::Chute));
+        assert_eq!(kind("create:andesite_funnel"), Some(LiveDuctKind::Funnel));
+        assert_eq!(kind("create:brass_funnel"), Some(LiveDuctKind::Funnel));
+        assert_eq!(
+            kind("create:andesite_belt_funnel"),
+            Some(LiveDuctKind::BeltFunnel)
+        );
+        assert_eq!(kind("create:depot"), Some(LiveDuctKind::Depot));
+        assert_eq!(kind("create:basin"), Some(LiveDuctKind::Basin));
+        // Kinetics, casings and the machines above a terminal own no item slot.
+        assert_eq!(kind("create:shaft"), None);
+        assert_eq!(kind("create:mechanical_press"), None);
+        assert_eq!(kind("create:brass_casing"), None);
+    }
+
+    /// The compatibility convention only ever joins a recipe type to a
+    /// processor in its own namespace.
+    #[test]
+    fn machine_convention_matches_only_same_namespace_stems() {
+        assert!(live_machine_convention_matches(
+            "zzzmod:compacting",
+            "zzzmod:compactor"
+        ));
+        assert!(live_machine_convention_matches(
+            "create:pressing",
+            "create:mechanical_press"
+        ));
+        assert!(!live_machine_convention_matches(
+            "zzzmod:compacting",
+            "othermod:compactor"
+        ));
+        assert!(!live_machine_convention_matches(
+            "zzzmod:compacting",
+            "zzzmod:bellows"
+        ));
+    }
+
+    /// The memoizer kind follows the machine's bound recipe types, so two
+    /// machines with different bindings can never share a cached verdict.
+    #[test]
+    fn machine_kind_keys_follow_the_bound_recipe_types() {
+        let pressing = vec!["create:pressing".to_string()];
+        let mixing = vec!["create:mixing".to_string()];
+        assert_eq!(live_machine_kind_key(&pressing), live_machine_kind_key(&pressing));
+        assert_ne!(live_machine_kind_key(&pressing), live_machine_kind_key(&mixing));
+    }
+
+    /// A synthetic non-Create mod runs a machine end to end: `zzzmod:compactor`
+    /// is bound to `zzzmod:compacting` by its own class facts, sits above the
+    /// `zzzmod:landing_hatch` transport terminal, and turns cobblestone into
+    /// stone. No `create:` block id takes part in the classification.
+    #[test]
+    fn zzzmod_compactor_processes_its_own_recipe_binding() {
+        let _g = world_guard();
+        publish_synthetic_mod_registry();
+        arm();
+        fold_synthetic_mod_machine_datapack();
+        let (wx, wy, wz) = W11;
+        let water = (wx + 1, wy, wz);
+        let wheel = (wx, wy, wz);
+        let shaft = (wx - 1, wy, wz);
+        let compactor = (wx - 2, wy, wz);
+        let hatch = (wx - 2, wy - 2, wz);
+        for c in [water, wheel, shaft, compactor, hatch] {
+            clear(c.0, c.1, c.2);
+        }
+        put(DimId::Overworld, water.0, water.1, water.2, test_water());
+        put(
+            DimId::Overworld,
+            wheel.0,
+            wheel.1,
+            wheel.2,
+            state_of("create:water_wheel", &[("facing", "east")]),
+        );
+        put(
+            DimId::Overworld,
+            shaft.0,
+            shaft.1,
+            shaft.2,
+            state_of("create:shaft", &[("axis", "x")]),
+        );
+        let compactor_st = live_mod_state_for_name(
+            "zzzmod:compactor",
+            &[("facing".to_string(), "east".to_string())],
+        )
+        .expect("synthetic machine state");
+        let hatch_st =
+            live_mod_state_for_name("zzzmod:landing_hatch", &[]).expect("synthetic hatch state");
+        put(
+            DimId::Overworld,
+            compactor.0,
+            compactor.1,
+            compactor.2,
+            compactor_st,
+        );
+        put(DimId::Overworld, hatch.0, hatch.1, hatch.2, hatch_st);
+        let hatch_pos = pos_of(hatch);
+        // The published table is the one live state id space: the synthetic
+        // terminal is a held-slot depot purely from its declared (empty)
+        // property table, and the machine above is a running kinetic node.
+        live_create_with(|rt| {
+            assert_eq!(rt.duct_kind_at(pos_of(hatch)), Some(LiveDuctKind::Depot));
+            assert_eq!(rt.duct_kind_at(pos_of(compactor)), None);
+            let sol = rt
+                .factory
+                .kinetic_solution(pos_of(compactor))
+                .expect("synthetic machine registers in the kinetic graph");
+            assert!(
+                matches!(
+                    sol.status,
+                    mod_offload::kinetic_graph::NetworkStatus::Running
+                ),
+                "synthetic machine must be powered, got {:?}",
+                sol.status
+            );
+        });
+
+        let cobble = name_to_item("minecraft:cobblestone").expect("cobblestone item");
+        assert!(live_create_duct_insert(
+            DimId::Overworld,
+            hatch.0,
+            hatch.1,
+            hatch.2,
+            cobble
+        ));
+        let stone = name_to_item("minecraft:stone").expect("stone item");
+        assert!(
+            step_until(2_000, |rt| rt
+                .held
+                .get(&hatch_pos)
+                .is_some_and(|h| h.items.as_slice() == [stone])),
+            "zzzmod:compactor never compacted cobblestone into stone"
+        );
+
+        for c in [water, wheel, shaft, compactor, hatch] {
+            clear(c.0, c.1, c.2);
+        }
+        live_mod_publish_block_registry(None);
+        *live_create_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        live_cap_reset();
+    }
+
+    /// Synthetic mod transport: a `zzzmod:item_chute` classified as a gravity
+    /// duct from its declared `facing` pushes its cargo down into the
+    /// `zzzmod:landing_hatch` terminal below it. No `create:` id decides either
+    /// role or either hop.
+    #[test]
+    fn zzzmod_item_chute_transports_into_its_terminal() {
+        let _g = world_guard();
+        publish_synthetic_mod_registry();
+        arm();
+        let (wx, wy, wz) = W12;
+        let chute = (wx, wy, wz);
+        let hatch = (wx, wy - 1, wz);
+        for c in [chute, hatch] {
+            clear(c.0, c.1, c.2);
+        }
+        let chute_st = live_mod_state_for_name("zzzmod:item_chute", &[]).expect("chute state");
+        let hatch_st =
+            live_mod_state_for_name("zzzmod:landing_hatch", &[]).expect("synthetic hatch state");
+        put(DimId::Overworld, chute.0, chute.1, chute.2, chute_st);
+        put(DimId::Overworld, hatch.0, hatch.1, hatch.2, hatch_st);
+        live_create_with(|rt| {
+            assert_eq!(rt.duct_kind_at(pos_of(chute)), Some(LiveDuctKind::Chute));
+            assert_eq!(rt.duct_kind_at(pos_of(hatch)), Some(LiveDuctKind::Depot));
+        });
+
+        let cobble = name_to_item("minecraft:cobblestone").expect("cobblestone item");
+        assert!(live_create_duct_insert(
+            DimId::Overworld,
+            chute.0,
+            chute.1,
+            chute.2,
+            cobble
+        ));
+        assert!(
+            step_until(600, |rt| rt
+                .held
+                .get(&pos_of(hatch))
+                .is_some_and(|h| h.items.as_slice() == [cobble])),
+            "zzzmod:item_chute never delivered its cargo into the terminal below"
+        );
+
+        for c in [chute, hatch] {
+            clear(c.0, c.1, c.2);
+        }
+        live_mod_publish_block_registry(None);
+        *live_create_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        live_cap_reset();
     }
 }
 

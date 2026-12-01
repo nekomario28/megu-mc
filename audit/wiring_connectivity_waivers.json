@@ -282,15 +282,6 @@
       "date": "2026-11-24"
     },
     {
-      "check": "dead_tick_or_bridge",
-      "symbol": "live_tier25_submit_guarded",
-      "file": "src/live_mod_bridge.rs",
-      "line": 3987,
-      "reason": "Tier2.5 guarded submission staged for the mod-suite auth lane; never invoked.",
-      "lane": "MOD-SUITE-WIRE",
-      "date": "2026-11-24"
-    },
-    {
       "check": "one_sided_channel",
       "symbol": "create:kinetic_update_v1",
       "sites": [
