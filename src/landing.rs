@@ -839,6 +839,8 @@ mod tests {
     /// entity keys that hold no row (the provider's own default is 0.0).
     #[test]
     fn fall_attributes_follow_the_shared_attribute_table() {
+        // Mutates the shared per-name attribute table; serialized on the world guard.
+        let _guard = crate::world_guard();
         let key = "e:990311";
         lk(attrs()).remove(key);
         assert_eq!(

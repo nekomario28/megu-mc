@@ -3340,6 +3340,8 @@ pub(crate) mod jigsaw_structures {
 
     #[test]
     fn jigsaw_append_loot_suspicious_gravel_stages_brushable_payload() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         use crate::generation_payload::GenerationPayload;
         let reg = breg().expect("block registry");
         let mut g = crate::worldgen::Gen::load(0, crate::name_to_state).expect("gen");
@@ -3411,6 +3413,8 @@ pub(crate) mod jigsaw_structures {
 
     #[test]
     fn jigsaw_template_entity_payload_preserves_nbt_yaw_and_piece_rotation() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         use crate::generation_payload::GenerationPayload;
         let reg = breg().expect("block registry");
         let mut g = crate::worldgen::Gen::load(0, crate::name_to_state).expect("gen");
@@ -3485,6 +3489,8 @@ pub(crate) mod jigsaw_structures {
     /// match used to exclude, leaving its arm unreachable) is admitted before any refusal.
     #[test]
     fn jigsaw_container_states_reach_the_store_that_owns_them() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         use crate::generation_context::{ContainerKind, GenerationPayload};
         let reg = breg().expect("block registry");
         let mut g = crate::worldgen::Gen::load(0, crate::name_to_state).expect("gen");
@@ -3551,6 +3557,8 @@ pub(crate) mod jigsaw_structures {
     /// fence's connection bit unset, because this path wrote blocks and stopped there.
     #[test]
     fn jigsaw_piece_shape_pass_connects_an_earlier_fence_to_its_wall() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let reg = breg().expect("block registry");
         let mut g = crate::worldgen::Gen::load(0, crate::name_to_state).expect("gen");
         let mut repo = empty_repo();
@@ -3594,6 +3602,8 @@ pub(crate) mod jigsaw_structures {
     /// The jigsaw path used to read only `LootTable`, so those contents were dropped.
     #[test]
     fn jigsaw_furnace_contents_reach_the_furnace_store() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         use crate::generation_context::{ContainerKind, GenerationPayload};
         let reg = breg().expect("block registry");
         let mut g = crate::worldgen::Gen::load(0, crate::name_to_state).expect("gen");
@@ -3683,6 +3693,8 @@ pub(crate) mod jigsaw_structures {
 
     #[test]
     fn jigsaw_structures_match_1211_native_fixture() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let reg = breg().expect("block registry");
         let mut repo = DatapackRepo::load(reg).expect("load datapacks");
         let mut gen = crate::worldgen::Gen::load(0, crate::name_to_state).expect("gen load");
@@ -3801,6 +3813,8 @@ pub(crate) mod jigsaw_structures {
     /// cell if an adjacent carver/lake removes its neighbour.
     #[test]
     fn jigsaw_piece_marks_shape_check_block_and_promotion_disconnects_it() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let reg = breg().expect("block registry");
         let mut g = crate::worldgen::Gen::load(0, crate::name_to_state).expect("gen");
         let mut repo = empty_repo();

@@ -3297,6 +3297,8 @@ mod tests {
 
     #[test]
     fn leaf_updates_match_native_buckets_before_runtime_ticks() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         fn point(s: &str) -> P3 {
             let a: Vec<i32> = s.split(',').map(|s| s.parse().unwrap()).collect();
             assert_eq!(a.len(), 3);
@@ -3413,6 +3415,8 @@ mod tests {
 
     #[test]
     fn leaf_edge_schedules_match_native_order() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         fn point(s: &str) -> P3 {
             let a: Vec<i32> = s.split(',').map(|v| v.parse().unwrap()).collect();
             assert_eq!(a.len(), 3);
@@ -3493,6 +3497,8 @@ mod tests {
     /// pins; the first four are the ones the absent half got wrong.
     #[test]
     fn the_tree_edge_pass_applies_vine_update_shape() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let reg = breg().expect("the block registry must load from assets/");
         let log = reg.state_of("minecraft:oak_log", None);
         let stone = reg.state_of("minecraft:stone", None);
@@ -3989,6 +3995,8 @@ mod tests {
     /// twice would duplicate every lower-blob leaf in the tree's leaf list.
     #[test]
     fn dark_oak_branch_attachment_places_two_distinct_blobs() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let reg = breg().expect("the block registry must load from assets/");
         let fst = reg.state_of("minecraft:dark_oak_leaves", None);
         let mut g = crate::worldgen::Gen::load(0, crate::name_to_state).unwrap();
@@ -4034,6 +4042,8 @@ mod tests {
     /// must not overwrite an earlier tree's log.
     #[test]
     fn dark_oak_trunk_does_not_overwrite_existing_logs() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let reg = breg().expect("the block registry must load from assets/");
         let oak_log = reg.state_of("minecraft:oak_log", None);
         let tree = pinned_tree("dark_oak");
@@ -4075,6 +4085,8 @@ mod tests {
     /// still hang off the unleaned start. Pin both halves of that asymmetry.
     #[test]
     fn dark_oak_branch_nodes_anchor_at_the_leaned_trunk_top() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let tree = pinned_tree("dark_oak");
         let mut leaned = 0usize;
         for seed in 0..64u64 {
@@ -4129,6 +4141,8 @@ mod tests {
     /// `getState` draw happens only on the write path.
     #[test]
     fn set_dirt_skips_only_non_grass_dirt_members() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let reg = breg().expect("the block registry must load from assets/");
         let provider = || Some(Box::new(Bsp::Simple(reg.state_of("minecraft:dirt", None))));
         let cases: [(&str, bool); 5] = [

@@ -372,6 +372,8 @@ fn fossil_required_resources_and_children_fail_closed() {
 
 #[test]
 fn fossil_scripted_inputs_are_fail_closed_and_write_through() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     use crate::block_registry::HeightmapKind;
     let mut g = Gen::load(0, crate::name_to_state).unwrap();
     let mut ctx = context(&mut g);
@@ -544,6 +546,8 @@ fn required_feature_children_cannot_silently_disappear() {
 #[cfg(megu_vanilla_data)]
 #[test]
 fn glowstone_matches_native_cells_and_rng() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let cf = super::p_cf(&jparse(br#"{"type":"minecraft:glowstone_blob","config":{}}"#).unwrap())
         .unwrap();
@@ -599,6 +603,8 @@ fn glowstone_matches_native_cells_and_rng() {
 
 #[test]
 fn lake_grid_anchor_is_down_only() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     // `LakeFeature.place` anchors its 16x8x16 grid with `pos.relative(Direction.DOWN, 4)`
     // (`jd.c(4)`, verified against the pinned bytecode: `relative(ji.a, 4)` and `LakeFeature`'s
     // `jd.e()` is `below()`), so grid cell (x, y, z) is the world position
@@ -755,6 +761,8 @@ fn java_hashset_order_matches_java_util_hashset_iteration() {
 
 #[test]
 fn lake_above_the_bottom_guard() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     // `LakeFeature.place` returns false when `pos.getY() <= level.getMinBuildHeight() + 4`.
     let cf = super::p_cf(
         &jparse(
@@ -814,6 +822,8 @@ fn within_manhattan_keeps_the_native_order() {
 #[cfg(megu_vanilla_data)]
 #[test]
 fn netherrack_replace_blobs_matches_native_cells_and_rng() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let basalt = reg.state_of("minecraft:basalt", None);
     let netherrack = reg.state_of("minecraft:netherrack", None);
@@ -945,6 +955,8 @@ let reg = breg().unwrap();
 #[cfg(megu_vanilla_data)]
 #[test]
 fn huge_brown_mushroom_matches_native_cells_and_height() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let dirt = reg.state_of("minecraft:dirt", None);
     let mycelium = reg.state_of("minecraft:mycelium", None);
@@ -1021,6 +1033,8 @@ fn huge_brown_mushroom_matches_native_cells_and_height() {
 #[cfg(megu_vanilla_data)]
 #[test]
 fn huge_red_mushroom_matches_native_cells_and_layers() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let dirt = reg.state_of("minecraft:dirt", None);
     let mycelium = reg.state_of("minecraft:mycelium", None);
@@ -1313,6 +1327,8 @@ fn basalt_columns_matches_native_cells_and_rng() {
 /// full-cell or whole-patch parity claim.
 #[test]
 fn sculk_catalyst_requires_a_full_collision_block_below() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     // Keep collision fullness distinct from render solidity and one sturdy face.
     let air = reg.state_of("minecraft:air", None);
@@ -1354,6 +1370,8 @@ fn sculk_catalyst_requires_a_full_collision_block_below() {
 #[cfg(megu_vanilla_data)]
 #[test]
 fn sculk_cursor_matches_the_native_trace() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     // The sink is thread-local and the generator lock keeps the other generator tests out, so
     // this trace is this test's alone (a process-wide sink interleaved a concurrent sculk test's
     // cursors: 5310 lines, no match).
@@ -1471,6 +1489,8 @@ fn sculk_decay_delay_follows_the_behaviour() {
 /// Blocks.qQ is the sensor, not sculk: pin both growth outcomes and their draw count.
 #[test]
 fn sculk_growth_is_sensor_or_shrieker_not_sculk() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let mut g = Gen::load(0, crate::name_to_state).unwrap();
     g.feat_write(0, 80, 0, 0);
@@ -1494,6 +1514,8 @@ fn sculk_growth_is_sensor_or_shrieker_not_sculk() {
 
 #[test]
 fn sculk_growth_density_counts_sensors_not_sculk_floor() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let mut g = Gen::load(0, crate::name_to_state).unwrap();
     for x in -4..=4 {
@@ -1524,6 +1546,8 @@ fn sculk_growth_density_counts_sensors_not_sculk_floor() {
 
 #[test]
 fn sculk_growth_accepts_only_a_water_source_target() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let mut g = Gen::load(0, crate::name_to_state).unwrap();
     for x in -1..=1 {
@@ -1554,6 +1578,8 @@ fn sculk_growth_accepts_only_a_water_source_target() {
 
 #[test]
 fn sculk_regrow_restores_supported_remembered_faces() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     for waterlogged in [false, true] {
         let mut g = Gen::load(0, crate::name_to_state).unwrap();
@@ -1593,6 +1619,8 @@ fn sculk_regrow_restores_supported_remembered_faces() {
 /// MultifaceSpreader spreads FROM an existing face TOWARD an absent face.
 #[test]
 fn sculk_vein_spreads_from_its_existing_face() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let mut g = Gen::load(0, crate::name_to_state).unwrap();
     let stone = reg.state_of("minecraft:deepslate", None);
@@ -1626,6 +1654,8 @@ fn sculk_vein_spreads_from_its_existing_face() {
 /// Vein inherits SculkBehaviour.canChangeBlockStateOnSpread=true; sculk alone overrides it.
 #[test]
 fn sculk_vein_cursor_remembers_faces_added_by_spread() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let mut g = Gen::load(0, crate::name_to_state).unwrap();
     // Bedrock supports faces but is not sculk-replaceable. The sealed cage also
@@ -1659,6 +1689,8 @@ fn sculk_vein_cursor_remembers_faces_added_by_spread() {
 /// must not retain just because it appeared in the live world in the meantime.
 #[test]
 fn sculk_cursor_discharges_the_captured_state_after_conversion() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     for initial_charge in [1, 2] {
         let mut g = Gen::load(0, crate::name_to_state).unwrap();
@@ -1699,6 +1731,8 @@ fn sculk_cursor_discharges_the_captured_state_after_conversion() {
 #[cfg(megu_vanilla_data)]
 #[test]
 fn sculk_discharge_matches_native_state_snapshots() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let vein = |mask: u8| {
         let mut st = reg.state_of("minecraft:sculk_vein", None);
@@ -1760,6 +1794,8 @@ fn sculk_discharge_matches_native_state_snapshots() {
 /// availableFaces(sculk) is an empty set, distinct from an uninitialized cursor's null.
 #[test]
 fn sculk_cursor_keeps_empty_faces_distinct_from_unknown() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let mut g = Gen::load(0, crate::name_to_state).unwrap();
     let bedrock = reg.state_of("minecraft:bedrock", None);
@@ -1784,6 +1820,8 @@ fn sculk_cursor_keeps_empty_faces_distinct_from_unknown() {
 /// A wrap-around candidate's blocking corner is relative to its source, not its target.
 #[test]
 fn sculk_vein_wrap_checks_the_source_corner() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let stone = reg.state_of("minecraft:deepslate", None);
     for source_corner in [false, true] {
@@ -1833,6 +1871,8 @@ fn sculk_charge_decay_matches_native() {
 /// trace work showed can be wrong in ways no cell total notices.
 #[test]
 fn sculk_patch_converts_a_deepslate_floor() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     use crate::generation_providers::IP;
     let reg = breg().unwrap();
     let deepslate = reg.state_of("minecraft:deepslate", None);
@@ -1876,6 +1916,8 @@ fn sculk_patch_converts_a_deepslate_floor() {
 #[cfg(megu_vanilla_data)]
 #[test]
 fn twisting_vines_matches_native_cells_and_rng() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let netherrack = reg.state_of("minecraft:netherrack", None);
     let warped_nylium = reg.state_of("minecraft:warped_nylium", None);
@@ -1955,6 +1997,8 @@ fn twisting_vines_matches_native_cells_and_rng() {
 #[cfg(megu_vanilla_data)]
 #[test]
 fn weeping_vines_matches_native_cells_and_rng() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let netherrack = reg.state_of("minecraft:netherrack", None);
     let wart = reg.state_of("minecraft:nether_wart_block", None);
@@ -2023,6 +2067,8 @@ fn weeping_vines_matches_native_cells_and_rng() {
 #[cfg(megu_vanilla_data)]
 #[test]
 fn delta_feature_matches_native_cells_and_rng() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let netherrack = reg.state_of("minecraft:netherrack", None);
     let lava = reg.state_of("minecraft:lava", None);
@@ -2105,6 +2151,8 @@ fn delta_feature_matches_native_cells_and_rng() {
 #[cfg(megu_vanilla_data)]
 #[test]
 fn nether_forest_vegetation_matches_native_cells_and_rng() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let weighted = r#"{"state_provider":{"type":"minecraft:weighted_state_provider","entries":[{"data":{"Name":"minecraft:crimson_roots"},"weight":87},{"data":{"Name":"minecraft:crimson_fungus"},"weight":11},{"data":{"Name":"minecraft:warped_fungus"},"weight":1}]},"spread_width":8,"spread_height":4}"#;
     for row in include_str!("../tests/data/nether_forest_vegetation_1211.tsv").lines() {
@@ -2240,6 +2288,8 @@ fn block_state_cells_digest(
 #[cfg(megu_vanilla_data)]
 #[test]
 fn void_start_platform_matches_native_cells() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let cf =
         super::p_cf(&jparse(br#"{"type":"minecraft:void_start_platform","config":{}}"#).unwrap())
@@ -2264,6 +2314,8 @@ fn void_start_platform_matches_native_cells() {
 #[cfg(megu_vanilla_data)]
 #[test]
 fn end_platform_matches_native_cells() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let cf =
         super::p_cf(&jparse(br#"{"type":"minecraft:end_platform","config":{}}"#).unwrap()).unwrap();
@@ -2332,6 +2384,8 @@ fn end_platform_matches_native_cells() {
 #[cfg(megu_vanilla_data)]
 #[test]
 fn basalt_pillar_matches_native_cells_and_rng() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let cf = super::p_cf(&jparse(br#"{"type":"minecraft:basalt_pillar","config":{}}"#).unwrap())
         .unwrap();
@@ -2391,6 +2445,8 @@ fn basalt_pillar_matches_native_cells_and_rng() {
 #[cfg(megu_vanilla_data)]
 #[test]
 fn chorus_plant_matches_native_cells_states_and_rng() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let cf =
         super::p_cf(&jparse(br#"{"type":"minecraft:chorus_plant","config":{}}"#).unwrap()).unwrap();
@@ -2492,6 +2548,8 @@ fn each_dimension_feature_order_matches_native_sorter_indices() {
 #[cfg(megu_vanilla_data)]
 #[test]
 fn end_island_feature_matches_native_writes_and_rng() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let cf =
         super::p_cf(&jparse(br#"{"type":"minecraft:end_island","config":{}}"#).unwrap()).unwrap();
@@ -2528,6 +2586,8 @@ fn carver_below_top_anchor_is_relative_to_the_last_block() {
 
 #[test]
 fn a_chunk_claims_its_carver_pass_once() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let mut g = Gen::load(0, crate::name_to_state).expect("datapack");
     assert!(g.begin_carve(1, 2), "the first pass is claimed");
     assert!(!g.begin_carve(1, 2), "the second pass is a no-op");
@@ -2545,6 +2605,8 @@ fn a_chunk_claims_its_carver_pass_once() {
 /// the weighted placement stream and 124 portal cells.
 #[test]
 fn wg_heightmap_keeps_the_carved_top_and_ignores_the_feature_layer() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     use crate::block_registry::HeightmapKind;
     let reg = breg().unwrap();
     let mut g = Gen::load(0, crate::name_to_state).expect("datapack");
@@ -2602,6 +2664,8 @@ fn wg_heightmap_keeps_the_carved_top_and_ignores_the_feature_layer() {
 /// writes, not the uncarved terrain. This is the lapis-in-a-cave regression.
 #[test]
 fn feature_context_sees_carver_writes() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let mut g = Gen::load(0, crate::name_to_state).expect("datapack");
     let cave_air = crate::name_to_state("minecraft:cave_air").expect("cave air");
     let (x, y, z) = (0, -60, 0);
@@ -2791,6 +2855,8 @@ fn monster_room_preserves_protected_floor_and_centre() {
 
 #[test]
 fn simple_block_places_both_halves_or_neither() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     for blocked in [false, true] {
         let mut g = Gen::load(0, crate::name_to_state).unwrap();
@@ -2858,6 +2924,8 @@ fn simple_block_places_both_halves_or_neither() {
 
 #[test]
 fn mushroom_survival_uses_feature_time_light_and_support() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let mut g = Gen::load(0, crate::name_to_state).unwrap();
     let mut ctx = context(&mut g);
@@ -2891,6 +2959,8 @@ fn mushroom_survival_uses_feature_time_light_and_support() {
 
 #[test]
 fn lily_pads_require_source_water_or_ice_below_empty_fluid() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let mut g = Gen::load(0, crate::name_to_state).unwrap();
     let mut ctx = context(&mut g);
@@ -2943,6 +3013,8 @@ fn lily_pads_require_source_water_or_ice_below_empty_fluid() {
 /// predicate alone decides these placements.
 #[test]
 fn nether_mushrooms_survive_a_solid_render_support() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let mut g = Gen::load_preset(0, crate::name_to_state, crate::worldgen::NoisePreset::Nether)
         .expect("nether preset");
@@ -2993,6 +3065,8 @@ fn nether_mushrooms_survive_a_solid_render_support() {
 /// outcomes of later candidates and 2,543 `trees_taiga` cells.
 #[test]
 fn bush_block_family_support_is_the_dirt_tag_or_farmland() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let mut g = Gen::load(0, crate::name_to_state).unwrap();
     let mut ctx = context(&mut g);
@@ -3056,6 +3130,8 @@ fn bush_block_family_support_is_the_dirt_tag_or_farmland() {
 /// one also changed the ceiling walk of the `moss_patch_ceiling` above it.
 #[test]
 fn spore_blossom_needs_a_sturdy_ceiling_and_a_dry_cell() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let mut g = Gen::load(0, crate::name_to_state).unwrap();
     let mut ctx = context(&mut g);
@@ -3087,6 +3163,8 @@ fn spore_blossom_needs_a_sturdy_ceiling_and_a_dry_cell() {
 /// dripleaf on dry clay was refused (measured: (69,-7,-493) and (69,-6,-493) in the taiga 3x3).
 #[test]
 fn small_dripleaf_supports_are_the_placeable_tag_or_dirt_under_water() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let mut g = Gen::load(0, crate::name_to_state).unwrap();
     let mut ctx = context(&mut g);
@@ -3128,6 +3206,8 @@ fn small_dripleaf_supports_are_the_placeable_tag_or_dirt_under_water() {
 /// `moss_patch_ceiling` column pass its `isAir` test that vanilla refuses.
 #[test]
 fn vines_attach_to_the_first_support_in_direction_values_order() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let stone = reg.state_of("minecraft:stone", None);
     let vine = reg.state_of("minecraft:vine", None);
@@ -3170,6 +3250,8 @@ fn vines_attach_to_the_first_support_in_direction_values_order() {
 /// that pass shifted with it.
 #[test]
 fn vegetation_patch_keeps_a_column_whose_ground_is_already_the_patch_block() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let dirt = reg.state_of("minecraft:dirt", None);
     let grass = reg.state_of("minecraft:short_grass", None);
@@ -3214,6 +3296,8 @@ fn vegetation_patch_keeps_a_column_whose_ground_is_already_the_patch_block() {
 /// the cell below and the four horizontal neighbours - never the cell above.
 #[test]
 fn underwater_magma_scans_five_positions_and_ignores_the_cell_above() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let stone = reg.state_of("minecraft:stone", None);
     let water = reg.state_of("minecraft:water", None);
@@ -3258,6 +3342,8 @@ fn underwater_magma_scans_five_positions_and_ignores_the_cell_above() {
 /// taiga 3x3 had magma at (69..70,19,-501) where the reference has it at (71,19,-502..-503)).
 #[test]
 fn underwater_magma_binds_its_probability_draws_in_betweenclosed_order() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     use std::collections::HashMap;
     let reg = breg().unwrap();
     let stone = reg.state_of("minecraft:stone", None);
@@ -3483,6 +3569,8 @@ fn ore_vein_writes_bypass_live_heightmap_update() {
 #[cfg(megu_vanilla_data)]
 #[test]
 fn grass_patch_keeps_worldgen_heightmap_through_the_modifier() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let mut g = Gen::load(0, crate::name_to_state).expect("data pack");
     let reg = breg().unwrap();
     let mut ctx = context(&mut g);
@@ -3524,6 +3612,8 @@ fn grass_patch_keeps_worldgen_heightmap_through_the_modifier() {
 #[cfg(megu_vanilla_data)]
 #[test]
 fn multiface_cells_and_following_rng_match_native() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let air = reg.state_of("minecraft:air", None);
     let stone = reg.state_of("minecraft:stone", None);
@@ -3649,6 +3739,8 @@ fn multiface_cells_and_following_rng_match_native() {
 
 #[test]
 fn matching_fluids_reads_the_fluid_state_not_the_block_name() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let mut g = Gen::load(0, crate::name_to_state).unwrap();
     let reg = breg().unwrap();
     let water = reg.state_of("minecraft:water", None);
@@ -3701,6 +3793,8 @@ fn matching_fluids_reads_the_fluid_state_not_the_block_name() {
 
 #[test]
 fn surface_relative_filter_keeps_its_heightmap_and_long_bounds() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let mut g = Gen::load(0, crate::name_to_state).unwrap();
     let reg = breg().unwrap();
     let mut ctx = context(&mut g);
@@ -3739,6 +3833,8 @@ fn surface_relative_filter_keeps_its_heightmap_and_long_bounds() {
 
 #[test]
 fn wg_heightmaps_stay_frozen_while_live_heightmaps_follow_writes() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     use crate::block_registry::HeightmapKind as H;
     let reg = breg().unwrap();
     for warm in [false, true] {
@@ -3769,6 +3865,8 @@ fn wg_heightmaps_stay_frozen_while_live_heightmaps_follow_writes() {
 
 #[test]
 fn heightmap_types_keep_their_predicates_and_removed_tops() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     use crate::block_registry::HeightmapKind as H;
     let reg = breg().unwrap();
     for (name, expected) in [
@@ -3851,6 +3949,8 @@ fn follow(trace: &mut Vec<u8>, r: &mut Xor) {
 
 #[test]
 fn kelp_feature_grows_up_from_the_ocean_floor_and_places_one_head() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let mut g = Gen::load(0, crate::name_to_state).expect("datapack");
     let mut ctx = context(&mut g);
@@ -3905,6 +4005,8 @@ fn kelp_feature_grows_up_from_the_ocean_floor_and_places_one_head() {
 
 #[test]
 fn kelp_stops_at_the_water_surface_and_replaces_the_last_plant_with_a_head() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let mut g = Gen::load(0, crate::name_to_state).expect("datapack");
     let mut ctx = context(&mut g);
@@ -3931,6 +4033,8 @@ fn kelp_stops_at_the_water_surface_and_replaces_the_last_plant_with_a_head() {
 
 #[test]
 fn kelp_places_its_head_when_the_column_is_one_water_cell_deep() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     // `KelpFeature.place` moves the position up on *every* iteration - `pos.move(UP)`
     // sits outside its if/else - so a base cell that is water with air above it
     // rejects at i=0, then rejects again at i=1 as the head branch, and the head
@@ -4329,6 +4433,8 @@ fn provider_values_and_following_rng_match_pre_extraction() {
 /// deletes real content: measured, 273 cells at y 128..143 in chunk (65,45).
 #[test]
 fn out_of_h_follows_the_world_window_not_the_generator() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let mut g = Gen::load_preset(0, crate::name_to_state, crate::worldgen::NoisePreset::End)
         .expect("datapack");
     assert_eq!((g.min_y, g.height), (0, 128), "the generator window");
@@ -4347,6 +4453,8 @@ fn out_of_h_follows_the_world_window_not_the_generator() {
 
 #[test]
 fn context_overrides_heights_bounds_and_biomes_track_live_state() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let mut g = Gen::load(0, crate::name_to_state).unwrap();
     let reg = breg().unwrap();
     let stone = reg.state_of("stone", None);
@@ -4611,6 +4719,8 @@ const GEODE_TEST_JSON: &str = r##"{
 /// skips `pointOffset` all fail.
 #[test]
 fn geode_layers_are_concentric_bands_around_its_points() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let cf = super::p_cf(&jparse(GEODE_TEST_JSON.as_bytes()).expect("json"))
         .expect("the geode config must parse");
@@ -4713,6 +4823,8 @@ fn geode_test_json(crack: (f64, f64), placements: Option<f64>) -> String {
 /// (6,7) and (-96,35) of seed 4242.
 #[test]
 fn geode_walks_the_generation_box_in_between_closed_order() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let cf = super::p_cf(&jparse(GEODE_TEST_JSON.as_bytes()).expect("json"))
         .expect("the geode config must parse");
     let mut g = Gen::load(0, crate::name_to_state).expect("datapack");
@@ -4751,6 +4863,8 @@ fn geode_walks_the_generation_box_in_between_closed_order() {
 /// write and change nothing else.
 #[test]
 fn geode_crack_resets_only_neighbours_that_hold_a_fluid() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let json = geode_test_json((1.0, 2.0), None);
     let (ox, oy, oz) = (8, 8, 8);
@@ -4851,6 +4965,8 @@ fn geode_crack_resets_only_neighbours_that_hold_a_fluid() {
 /// it; a lava cell is never a target even though it is a "liquid" with level 0.
 #[test]
 fn geode_hangs_crystals_only_in_air_or_a_water_source() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let json = geode_test_json((0.0, 2.0), Some(1.0));
     let cf =
@@ -4916,6 +5032,8 @@ fn geode_hangs_crystals_only_in_air_or_a_water_source() {
 /// leaves no trace at all.
 #[test]
 fn geode_abandons_itself_when_a_point_lands_in_air() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let cf = super::p_cf(&jparse(GEODE_TEST_JSON.as_bytes()).expect("json"))
         .expect("the geode config must parse");
@@ -4958,6 +5076,8 @@ fn geode_abandons_itself_when_a_point_lands_in_air() {
 /// on 329 of 9216 columns and agreed on none of them; with the walk it is 0 of 9216.
 #[test]
 fn heightmap_reads_the_floor_the_blocks_are_at_not_the_noise_surface() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let mut g = Gen::load(0, crate::name_to_state).expect("datapack");
     let mut ctx = context(&mut g);
@@ -5005,6 +5125,8 @@ fn sea_pickle_cf() -> Cf {
 /// both attempts land, and the generated terrain around it where neither does.
 #[test]
 fn sea_pickle_places_on_water_over_a_solid_top_face_and_draws_first() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let water = reg.state_of("minecraft:water", None);
     let sand = reg.state_of("minecraft:sand", None);
@@ -5078,6 +5200,8 @@ fn sea_pickle_places_on_water_over_a_solid_top_face_and_draws_first() {
 /// water and the attempt would legitimately succeed.
 #[test]
 fn sea_pickle_skips_cells_that_are_not_water() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let air = reg.state_of("minecraft:air", None);
     let mut g = Gen::load(0, crate::name_to_state).expect("datapack");
@@ -5124,6 +5248,8 @@ fn sea_pickle_skips_cells_that_are_not_water() {
 /// a fresh stream, so the draw order is pinned as well as the shape.
 #[test]
 fn ice_spike_builds_a_tapering_spike_on_snow() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let snow = reg.state_of("minecraft:snow_block", None);
     let packed = reg.state_of("minecraft:packed_ice", None);
@@ -5198,6 +5324,8 @@ fn ice_spike_builds_a_tapering_spike_on_snow() {
 /// places nothing and leaves the stream untouched.
 #[test]
 fn ice_spike_does_nothing_without_snow() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let stone = reg.state_of("minecraft:stone", None);
     let mut g = Gen::load(0, crate::name_to_state).expect("datapack");
@@ -5265,6 +5393,8 @@ fn root_system_vertical_water_allowance_follows_the_config() {
 /// before a single draw (the check is the first statement in vanilla's `place`).
 #[test]
 fn root_system_does_nothing_when_its_origin_is_not_air() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let stone = reg.state_of("minecraft:stone", None);
     let cf = pack_cf("rooted_azalea_tree");
@@ -5295,6 +5425,8 @@ fn root_system_does_nothing_when_its_origin_is_not_air() {
 /// blocks (`nextInt(5)` twice), and that is replayed from the same seed.
 #[test]
 fn desert_well_builds_its_shape_on_sand() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let states = |n: &str| reg.state_of(n, None);
     let (sand, slab, sandstone, water, suspicious) = (
@@ -5391,6 +5523,8 @@ fn desert_well_builds_its_shape_on_sand() {
 /// only two draws, so a stone surface places nothing and spends nothing.
 #[test]
 fn desert_well_needs_sand_and_draws_nothing_otherwise() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let stone = reg.state_of("minecraft:stone", None);
     let mut g = Gen::load(0, crate::name_to_state).expect("datapack");
@@ -5422,6 +5556,8 @@ fn desert_well_needs_sand_and_draws_nothing_otherwise() {
 /// cells must satisfy - which ties the replay to what the placement actually used.
 #[test]
 fn iceberg_builds_a_shape_around_sea_level() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let packed = reg.state_of("minecraft:packed_ice", None);
     let snow = reg.state_of("minecraft:snow_block", None);
@@ -5572,6 +5708,8 @@ fn changed(
 /// seeded stream produces.
 #[test]
 fn dripstone_cluster_hangs_stalactites_below_and_stands_stalagmites_above() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let cf = pack_cf("dripstone_cluster");
     let Cf::DripstoneCluster(dcfg) = &cf else {
@@ -5691,6 +5829,8 @@ fn dripstone_cluster_hangs_stalactites_below_and_stands_stalagmites_above() {
 /// pool's own water, and is waterlogged. That lowered tip is what this pins.
 #[test]
 fn dripstone_cluster_pools_lower_the_stalagmite_into_the_water() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let cf = pack_cf("dripstone_cluster");
     let mut g = Gen::load(0, crate::name_to_state).expect("datapack");
@@ -5801,6 +5941,8 @@ fn float_providers_draw_and_clamp_like_the_vanilla_types() {
 /// it walks into base stone, so every placed cell is inside the span.
 #[test]
 fn large_dripstone_hangs_and_stands_a_tapered_spike() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let cf = pack_cf("large_dripstone");
     let Cf::LargeDripstone(dcfg) = &cf else {
@@ -5906,6 +6048,8 @@ fn large_dripstone_hangs_and_stands_a_tapered_spike() {
 /// the same cells moved by exactly that vector.
 #[test]
 fn large_dripstone_sways_when_both_spikes_clear_the_wind_gate() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let cf = pack_cf("large_dripstone");
     let Cf::LargeDripstone(dcfg) = &cf else {
@@ -6012,6 +6156,8 @@ fn large_dripstone_sways_when_both_spikes_clear_the_wind_gate() {
 #[cfg(megu_vanilla_data)]
 #[test]
 fn freeze_top_layer_matches_native_oracle() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().expect("registry");
     let grass = reg.state_of("minecraft:grass_block", None);
     let grass_snowy = reg.with_prop(grass, "snowy", "true");
@@ -6185,6 +6331,8 @@ fn end_spike_config_parses_explicit_fields_and_rejects_malformed() {
 #[cfg(megu_vanilla_data)]
 #[test]
 fn end_spike_matches_native_oracle() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().expect("registry");
     let fixture = include_str!("../tests/data/end_spike_1211.tsv");
     let sha = |s: &str| -> String {
@@ -6308,6 +6456,8 @@ fn bonus_chest_floor(ctx: &mut FC) {
 /// torch's own cell is empty.
 #[test]
 fn bonus_chest_places_chest_loot_seed_and_supported_torches() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let air = reg.state_of("minecraft:air", None);
     let chest = reg.state_of("minecraft:chest", None);
@@ -6404,6 +6554,8 @@ fn bonus_chest_places_chest_loot_seed_and_supported_torches() {
 /// `isEmptyBlock` would place it in the leaves.
 #[test]
 fn bonus_chest_skips_a_collision_shape_and_accepts_a_plant() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let leaves = reg.state_of("minecraft:oak_leaves", None);
     let grass = reg.state_of("minecraft:short_grass", None);
@@ -6472,6 +6624,8 @@ fn bonus_chest_skips_a_collision_shape_and_accepts_a_plant() {
 /// the seed, which is visible here as writes and as a shifted stream.
 #[test]
 fn bonus_chest_writes_nothing_when_the_heightmap_is_outside_the_world() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     const SEED_MAX: u64 = 4096;
     let full = (0, 0);
     let seed = (0u64..SEED_MAX)
@@ -6531,6 +6685,8 @@ fn bonus_chest_writes_nothing_when_the_heightmap_is_outside_the_world() {
 ///   block only gates bonemeal (`isValidBonemealTarget`), not placement.
 #[test]
 fn nether_roots_sprouts_and_fungi_keep_their_own_may_place_on() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let mut g = Gen::load(0, crate::name_to_state).expect("data pack");
     let mut ctx = context(&mut g);
@@ -6585,6 +6741,8 @@ fn nether_roots_sprouts_and_fungi_keep_their_own_may_place_on() {
 /// `minecraft:air` accepted both.
 #[test]
 fn basalt_columns_need_a_non_air_support() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let mut g = Gen::load(0, crate::name_to_state).expect("data pack");
     let sea = crate::worldgen::sea_level();
@@ -6616,6 +6774,8 @@ fn basalt_columns_need_a_non_air_support() {
 /// support, and re-samples the count inside **every** layer pass.
 #[test]
 fn count_on_every_layer_walks_motion_blocking_layers() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     use crate::generation_providers::{IP, PM};
     let reg = breg().unwrap();
     let mut g = Gen::load(0, crate::name_to_state).expect("data pack");
@@ -6788,6 +6948,8 @@ fn count_on_every_layer_walks_motion_blocking_layers() {
 /// `large_basalt_columns` placement sampled a fifth layer that the reference did not.
 #[test]
 fn cel_layer_trace_lists_exactly_the_layers_cel_find_y_walks() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     use crate::block_registry::HeightmapKind;
     let reg = breg().unwrap();
     let mut g = Gen::load(0, crate::name_to_state).expect("data pack");
@@ -6832,6 +6994,8 @@ fn cel_layer_trace_lists_exactly_the_layers_cel_find_y_walks() {
 /// fresh `terrain_cell` is `terrain`.
 #[test]
 fn cel_column_trace_tags_the_layer_that_answered() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let mut g = Gen::load(0, crate::name_to_state).expect("data pack");
     let mut ctx = context(&mut g);
@@ -6856,6 +7020,8 @@ fn cel_column_trace_tags_the_layer_that_answered() {
 /// `feature::populate` / `Gen::feat_write` caller (and unit test) relies on that.
 #[test]
 fn feature_writes_outside_the_population_window_are_dropped() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let stone = reg.state_of("minecraft:stone", None);
     let mut g = Gen::load(0, crate::name_to_state).expect("data pack");
@@ -6935,6 +7101,8 @@ fn tree_decorator_lists_use_hash_bucket_order_then_y() {
 /// protected and is overwritten, while an existing dirt/podzol cell is kept.
 #[test]
 fn trunk_dirt_joins_the_log_list_and_only_dirt_members_are_kept() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let grass = reg.state_of("minecraft:grass_block", None);
     let log = reg.state_of("minecraft:jungle_log", None);
@@ -7016,6 +7184,8 @@ fn trunk_dirt_joins_the_log_list_and_only_dirt_members_are_kept() {
 /// `oak_leaves` at 69 - so leaves count for the first three and not for the last.
 #[test]
 fn live_heightmap_types_differ_on_leaves() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     use crate::block_registry::HeightmapKind;
     let reg = breg().unwrap();
     let stone = reg.state_of("minecraft:stone", None);
@@ -7271,6 +7441,8 @@ fn face_support_answers_the_support_type_the_caller_asks_for() {
 /// different column's draw.
 #[test]
 fn disk_walks_the_radius_box_in_between_closed_order() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     use std::collections::HashMap;
     let reg = breg().unwrap();
     let stone = reg.state_of("minecraft:stone", None);
@@ -7360,6 +7532,8 @@ fn disk_walks_the_radius_box_in_between_closed_order() {
 /// leaf's (and every later decorator's) stream.
 #[test]
 fn attached_to_leaves_draws_its_probability_before_the_required_empty_check() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let stone = reg.state_of("minecraft:stone", None);
     let leaf = (0, 70, 0);
@@ -7430,6 +7604,8 @@ fn attached_to_leaves_draws_its_probability_before_the_required_empty_check() {
 /// gate: the port's previous body consumed `nextInt(6)` per cell of a 7x5x7 cube.
 #[test]
 fn blue_ice_spends_the_native_two_ints_per_attempt_stream() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let water = reg.state_of("minecraft:water", None);
     let packed = reg.state_of("minecraft:packed_ice", None);
@@ -7536,6 +7712,8 @@ fn horizontal_plane_order_is_north_east_south_west() {
 /// cocoa lands at `log.relative(dir.getOpposite())` with `FACING = dir`.
 #[test]
 fn cocoa_binds_its_four_probability_draws_to_north_east_south_west() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let log = (0, 70, 0);
     let seed = 20261116u64;
@@ -7660,6 +7838,8 @@ fn has_post_process_is_the_native_three_states_and_no_others() {
 /// only ever carried `StructurePiece.placeBlock` positions, so the assertion sees an empty list.
 #[test]
 fn a_written_post_process_state_files_a_mark_on_the_owning_chunk() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().expect("block registry");
     let mut g = Gen::load_preset(0, crate::name_to_state, crate::worldgen::NoisePreset::Nether)
         .expect("nether preset");
@@ -7711,6 +7891,8 @@ fn a_written_post_process_state_files_a_mark_on_the_owning_chunk() {
 /// same write in both arms - only the light differs - which is the point of the contract.
 #[test]
 fn promotion_removes_a_mushroom_the_lit_engine_reaches() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     for (fire_distance, expected_air) in [(2i32, true), (3, false)] {
         let reg = breg().expect("block registry");
         let mut g = Gen::load_preset(0, crate::name_to_state, crate::worldgen::NoisePreset::Nether)
@@ -7760,6 +7942,8 @@ fn promotion_removes_a_mushroom_the_lit_engine_reaches() {
 /// turned the light read into a `canSurvive` for every marked state.
 #[test]
 fn promotion_consumes_a_magma_mark_without_moving_it() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().expect("block registry");
     let mut g = Gen::load_preset(0, crate::name_to_state, crate::worldgen::NoisePreset::Nether)
         .expect("nether preset");
@@ -7787,6 +7971,8 @@ fn promotion_consumes_a_magma_mark_without_moving_it() {
 /// mark of the same chunk reads. Without that, the answer for a cell would depend on mark order.
 #[test]
 fn the_promotion_light_sample_is_taken_once_and_only_inside_the_pass() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().expect("block registry");
     let mut g = Gen::load_preset(0, crate::name_to_state, crate::worldgen::NoisePreset::Nether)
         .expect("nether preset");
@@ -7831,6 +8017,8 @@ fn the_promotion_light_sample_is_taken_once_and_only_inside_the_pass() {
 /// `promote_full_chunks` buys - a write from the pass is a `LevelChunk` write.
 #[test]
 fn the_promotion_boundary_files_no_mark_and_consumes_its_marks_once() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().expect("block registry");
     let mut g = Gen::load_preset(0, crate::name_to_state, crate::worldgen::NoisePreset::Nether)
         .expect("nether preset");

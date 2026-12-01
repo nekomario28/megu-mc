@@ -123,6 +123,8 @@ fn weird_sampler_rarity_thresholds_are_strict_across_adjacent_bits() {
 
 #[test]
 fn weird_sampler_requires_known_mapper_input_and_noise() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let mut g = Gen::load(0, crate::name_to_state).expect("pinned pack must load");
     let empty = HashMap::new();
     let noise = "minecraft:spaghetti_2d";
@@ -163,6 +165,8 @@ fn weird_sampler_requires_known_mapper_input_and_noise() {
 
 #[test]
 fn weird_sampler_failed_named_reference_is_retried_not_cached_as_zero() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let mut g = Gen::load(0, crate::name_to_state).expect("pinned pack must load");
     let name = "test:weird_sampler_retry";
     let mut files = HashMap::new();
@@ -195,6 +199,8 @@ fn weird_sampler_failed_named_reference_is_retried_not_cached_as_zero() {
 
 #[test]
 fn weird_sampler_production_evaluation_scales_all_axes_with_real_normal() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let g = Gen::load(0, crate::name_to_state).expect("pinned pack must load");
     let (nodes, _) = weird_reachable(&g);
     assert!(!nodes.is_empty(), "no reachable weird_scaled_sampler nodes");
@@ -271,6 +277,8 @@ fn weird_sampler_input_is_reachable_through_the_interpolated_node() {
 
 #[test]
 fn weird_sampler_installed_pack_has_three_reachable_typed_nodes() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let g = Gen::load(0, crate::name_to_state).expect("pinned pack must load");
     let (nodes, seen) = weird_reachable(&g);
     let mut type1 = Vec::new();
@@ -335,6 +343,8 @@ fn weird_nodes<'a>(j: &'a J, out: &mut Vec<&'a J>) {
 
 #[test]
 fn weird_sampler_installed_nodes_are_nonzero() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let mut g = Gen::load(0, crate::name_to_state).expect("pinned pack");
     let files = Gen::df_files();
     let mut count = 0;
@@ -367,6 +377,8 @@ fn weird_bits(j: &J) -> u64 {
 #[cfg(megu_vanilla_data)]
 #[test]
 fn weird_sampler_matches_native_mapper_and_samples() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let fixture = jparse(include_bytes!(
         "../evidence/foundation/weird-sampler/vanilla.json"
     ))

@@ -3152,6 +3152,8 @@ mod basalt_sea_tests {
     #[test]
     #[cfg(megu_vanilla_data)]
     fn basalt_columns_use_the_generators_sea_level() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let reg = breg().expect("block registry");
         let lava = reg.state_of("minecraft:lava", None);
         let stone = reg.state_of("minecraft:stone", None);
@@ -4076,6 +4078,8 @@ mod sculk_patch_entry_tests {
     #[test]
     #[cfg(megu_vanilla_data)]
     fn sculk_patch_entry_requires_full_collision_shape() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let reg = breg().expect("block registry");
         let path = reg.state_of("minecraft:dirt_path", None);
         assert!(reg.is_face_sturdy(path, 0, Support::Full));
@@ -4099,6 +4103,8 @@ mod sculk_patch_entry_tests {
     #[test]
     #[cfg(megu_vanilla_data)]
     fn sculk_patch_entry_rejects_flowing_water() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let reg = breg().expect("block registry");
         let source = reg.with_prop(reg.state_of("minecraft:water", None), "level", "0");
         let flowing = reg.with_prop(source, "level", "4");
@@ -12910,6 +12916,8 @@ mod carver_parity_tests {
     /// base rows a terrain worker would have built for the same chunk.
     #[test]
     fn m3_p3a_dense_out_matches_sparse_writes() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         crate::test_support::require_vanilla_data();
         let _gen = lock_gen_for_tests();
         let (cx, cz) = (0, 0);
@@ -13038,6 +13046,8 @@ mod carver_parity_tests {
 
     #[test]
     fn origin_grid_empty_and_distant_claims_are_bounded() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let empty = OriginGrid::new(&[]);
         assert_eq!((empty.w, empty.h), (0, 0));
         assert!(empty.cells.is_empty());
@@ -13179,6 +13189,8 @@ mod a3b_tests {
     /// bit as `FC::biome` for sample coordinates in every dimension.
     #[test]
     fn a3b_leaf_bit_cache_matches_biome_name_for_all_presets() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         crate::test_support::require_vanilla_data();
         let _gen = crate::worldgen::lock_gen_for_tests();
         let fr = freg();
@@ -13356,6 +13368,8 @@ mod a3a_tests {
     /// process-wide `MEGU_GEN_JOBS` env cannot be changed mid-test).
     #[test]
     fn populate_order_parallel_matches_serial_bit_for_bit() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         crate::test_support::require_vanilla_data();
         let _guard = lock_gen_for_tests();
         for preset in [
@@ -13384,6 +13398,8 @@ mod a3a_tests {
     /// no-op on the bytes: it only moves carver work ahead of the first feature pass.
     #[test]
     fn precarve_only_matches_serial_bit_for_bit() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         crate::test_support::require_vanilla_data();
         let _guard = lock_gen_for_tests();
         let order = vec![(3, 1), (4, 1), (3, 2)];

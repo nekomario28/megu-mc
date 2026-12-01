@@ -2120,6 +2120,8 @@ mod stronghold_tests {
     /// RNG positions must match the native oracle exactly.
     #[test]
     fn stronghold_layouts_and_writes_match_all_1211_native_oracle_vectors() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let reg = breg().expect("block registry initialized");
         let stone = reg.state_of("minecraft:stone", None);
         let cave_air = reg.state_of("minecraft:cave_air", None);
@@ -2267,6 +2269,8 @@ mod stronghold_tests {
     /// relocates every candidate through the quart spiral and the noise biome source.
     #[test]
     fn concentric_rings_biome_relocation_matches_all_1211_native_vectors() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let names = preferred_biome_names();
         let mut cases = 0usize;
         let mut failures = 0usize;
@@ -2528,6 +2532,8 @@ mod stronghold_tests {
     /// would rotate a mirrored state to east instead.
     #[test]
     fn chest_state_is_world_facing_not_piece_rotated() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let reg = breg().expect("block registry initialized");
         let stone = reg.state_of("minecraft:stone", None);
         // A straight corridor facing west: an east-facing chest would be mirrored to
@@ -2592,6 +2598,8 @@ mod stronghold_tests {
     /// to end up backwards, which is why every orientation is checked here.
     #[test]
     fn portal_room_frames_face_the_ring_centre_in_every_orientation() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let reg = breg().expect("block registry initialized");
         let mut gen = crate::worldgen::Gen::load(1, crate::name_to_state).unwrap();
         let mut ctx = FC::new(&mut gen);

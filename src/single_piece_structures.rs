@@ -2248,6 +2248,8 @@ mod single_piece_tests {
 
     #[test]
     fn post_process_wrappers_use_live_context_heightmaps() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let reg = breg().expect("block registry initialized");
         let stone = reg.state_of("minecraft:stone", None);
         let sand = reg.state_of("minecraft:sand", None);
@@ -2344,6 +2346,8 @@ mod single_piece_tests {
     /// Container contents and archaeology tables are staged to their respective stores.
     #[test]
     fn single_piece_container_loot_and_archaeology_are_staged_separately() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let reg = breg().expect("block registry initialized");
         let dirt = reg.state_of("minecraft:dirt", None);
         let sand = reg.state_of("minecraft:sand", None);
@@ -2443,6 +2447,8 @@ mod single_piece_tests {
 
     #[test]
     fn swamp_hut_pushes_witch_and_cat_payloads_once() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let reg = breg().expect("block registry initialized");
         let dirt = reg.state_of("minecraft:dirt", None);
         let mut gen = crate::worldgen::Gen::load(202, crate::name_to_state).unwrap();

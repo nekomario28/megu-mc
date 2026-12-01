@@ -18781,6 +18781,8 @@ mod wg_tests {
 
     #[test]
     fn rule_seq_preserves_order_fallback_and_nested_conditions() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let mut g = Gen::load(0, crate::name_to_state).expect("datapack");
         let false_cond = g.conds.len();
         g.conds.push(Cond::False);
@@ -18892,6 +18894,8 @@ mod wg_tests {
 
     #[test]
     fn generated_ticks_belong_to_their_generator() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let mut first = Gen::load(0, crate::name_to_state).unwrap();
         let mut second = Gen::load(1, crate::name_to_state).unwrap();
         let leaf = ((1, 80, 2), 264);
@@ -20423,6 +20427,8 @@ mod wg_tests {
     }
     #[test]
     fn pinned_biome_tree_uses_only_biomes_from_its_jar() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let g = Gen::load(0, crate::name_to_state).expect("pinned pack must load");
         let biomes = Gen::dp_files("biome");
         assert!(!g.biome_names.is_empty(), "empty biome tree");
@@ -20446,6 +20452,8 @@ mod wg_tests {
     /// because `dripstone_caves` also occurs above y = 0.
     #[test]
     fn chunk_biome_set_covers_the_negative_y_range() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let mut g = Gen::load(0, crate::name_to_state).expect("pinned pack must load");
         let (cx, cz) = (-16, 112);
         let set = g.chunk_biome_set(cx, cz);
@@ -20479,6 +20487,8 @@ mod wg_tests {
     /// column states through the production `scan_surface_column` path.
     #[test]
     fn surface_build_scan_matches_the_pinned_classes_on_synthetic_columns() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let fixture = jparse(include_bytes!(
             "../evidence/foundation/surface-context/buildsurface.json"
         ))
@@ -20583,6 +20593,8 @@ mod wg_tests {
     /// column it owns and records every write.
     #[test]
     fn surface_extensions_match_the_pinned_classes_on_synthetic_columns() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let fixture = jparse(include_bytes!(
             "../evidence/foundation/surface-context/extensions.json"
         ))
@@ -20704,6 +20716,8 @@ mod wg_tests {
     /// `tools/surface_condition_oracle.py` from the pinned classes.
     #[test]
     fn surface_conditions_match_the_pinned_context_formulas() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let fixture = jparse(include_bytes!(
             "../evidence/foundation/surface-context/conditions.json"
         ))
@@ -20763,6 +20777,8 @@ mod wg_tests {
     /// surface/fluid heightmap, not the stone-only density top.
     #[test]
     fn surface_steep_reads_the_world_surface_heightmap() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let mut g = Gen::load(0, crate::name_to_state).expect("datapack");
         g.conds.push(Cond::Steep);
         let cid = g.conds.len() - 1;
@@ -20795,6 +20811,8 @@ mod wg_tests {
 
     #[test]
     fn pinned_surface_rule_places_bedrock_and_deepslate() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let mut g = Gen::load(0, crate::name_to_state).expect("pinned pack must load");
         let root = g.surface_rule.expect("inline surface_rule did not resolve");
         let surface = [64; 256];
@@ -20814,6 +20832,8 @@ mod wg_tests {
 
     #[test]
     fn pinned_surface_block_states_match_the_native_codec() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let fixture = jparse(include_bytes!(
             "../evidence/foundation/surface-loader/vanilla.json"
         ))
@@ -20864,6 +20884,8 @@ mod wg_tests {
 
     #[test]
     fn pinned_surface_temperature_matches_the_native_biome() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let fixture = jparse(include_bytes!(
             "../evidence/foundation/surface-loader/vanilla.json"
         ))
@@ -20936,6 +20958,8 @@ mod wg_tests {
 
     #[test]
     fn surface_sequence_rejects_a_child_that_did_not_parse() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let mut g = Gen::load(0, crate::name_to_state).expect("pinned pack");
         let empty = HashMap::default();
         for child in [
@@ -20969,6 +20993,8 @@ mod wg_tests {
 
     #[test]
     fn pinned_climate_router_resolves_inline_fields() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let mut g = Gen::load(0, crate::name_to_state).expect("pinned pack must load");
         // The tree existed, but temperature/vegetation are inline objects in 1.21.1.
         // Treating them as reference strings silently disabled every biome query.
@@ -24647,6 +24673,8 @@ mod wg_tests {
 
     #[test]
     fn surface_biomes_follow_fuzzy_palettes_and_preserve_climate_ties() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let mut g = Gen::load(4242, crate::name_to_state).expect("datapack");
         let mut c = SC::new();
         // Native SurfaceRules.Context samples two biomes inside one raw quart.
@@ -24819,6 +24847,8 @@ mod wg_tests {
     /// a dropped bucket), but it must drop the claim that stood for those blocks.
     #[test]
     fn post_carve_wg_outlives_the_feature_cache_but_not_its_claim() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let mut g = Gen::load(4242, crate::name_to_state).expect("datapack");
         assert!(g.begin_carve(0, 0), "the real order: claim, then record");
         let mut tops = Box::new([0i32; 512]);
@@ -24851,6 +24881,8 @@ mod wg_tests {
     /// claim behind that could not re-derive it, and the stage can be established again.
     #[test]
     fn the_wg_retention_bound_drops_the_value_and_the_claim_together() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let mut g = Gen::load(4242, crate::name_to_state).expect("datapack");
         assert!(g.begin_carve(0, 0));
         let mut tops = Box::new([0i32; 512]);
@@ -24889,6 +24921,8 @@ mod wg_tests {
     /// queue, duplicate a slot or let the queue and the map disagree.
     #[test]
     fn repeated_stage_updates_keep_one_slot_per_chunk() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let mut g = Gen::load(4242, crate::name_to_state).expect("datapack");
         for round in 0..600i32 {
             let (cx, cz) = (round % 7, round % 5);
@@ -24940,6 +24974,8 @@ mod wg_tests {
     /// payload belongs to the runtime store, not to the cache that is being dropped.
     #[test]
     fn evicting_block_output_keeps_the_staged_payload() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let mut g = Gen::load(4242, crate::name_to_state).expect("datapack");
         let mut items = vec![(
             (0, 60, 0),
@@ -25937,6 +25973,8 @@ mod wg_tests {
     /// old eager in-pipeline scan produced.
     #[test]
     fn a2b_lazy_surface_mats_stays_uncomputed_on_height_queries_and_matches_eager() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         // An uncached generator: `load_preset`'s test cache shares `GenData` — and
         // therefore the fallback share's columns — between tests, and a populate on
         // another thread can publish the material cell on a column this test has not
@@ -25999,6 +26037,8 @@ mod bedrock_bench {
     /// the debt ratchet, and this is a benchmark rather than a skipped assertion.
     #[test]
     fn time_deep_state_band() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         if std::env::var("WGBEDROCK").is_err() {
             return;
         }
@@ -26459,8 +26499,11 @@ mod w7_worldgen_overlay_tests {
     #[test]
     fn w7_overlay_empty_regions_leave_seed0_biomes_bit_identical() {
         crate::test_support::require_vanilla_data();
-        let _gen_lock = lock_gen_for_tests();
+        // Lock order is world guard first, then the generation lock: the
+        // reverse order deadlock-cycles against tests that hold the world
+        // guard and then generate.
         let _guard = crate::test_support::global_world_test_guard();
+        let _gen_lock = lock_gen_for_tests();
         // The datapacks tree exactly as the checkout ships it — whatever packs
         // it carries are identical for both generators below.
         let mut vanilla = Gen::load(0, crate::name_to_state).expect("vanilla gen");
@@ -26505,8 +26548,11 @@ mod w7_worldgen_overlay_tests {
     #[test]
     fn w7_overlay_weighted_region_routes_cells_deterministically() {
         crate::test_support::require_vanilla_data();
-        let _gen_lock = lock_gen_for_tests();
+        // Lock order is world guard first, then the generation lock: the
+        // reverse order deadlock-cycles against tests that hold the world
+        // guard and then generate.
         let _guard = crate::test_support::global_world_test_guard();
+        let _gen_lock = lock_gen_for_tests();
 
         // Phase 1 — the datapack file path. The pack's `biome_region` file is
         // parsed into the overlay at load; its override deliberately targets
@@ -26926,8 +26972,11 @@ mod world_preset_tests {
 
     #[test]
     fn flat_overworld_answers_cells_sections_surface_and_flags() {
-        let _gen_lock = lock_gen_for_tests();
+        // Lock order is world guard first, then the generation lock: the
+        // reverse order deadlock-cycles against tests that hold the world
+        // guard and then generate.
         let _guard = crate::test_support::global_world_test_guard();
+        let _gen_lock = lock_gen_for_tests();
         with_overworld_gen(flat_gen(), || {
             assert!(init_overworld(7, stub_res, flat_gen()));
             // `FlatLevelSource.fillFromNoise`: bedrock -64, dirt -63/-62,
@@ -26958,8 +27007,11 @@ mod world_preset_tests {
 
     #[test]
     fn debug_overworld_sets_debug_flag_and_barrier_floor() {
-        let _gen_lock = lock_gen_for_tests();
+        // Lock order is world guard first, then the generation lock: the
+        // reverse order deadlock-cycles against tests that hold the world
+        // guard and then generate.
         let _guard = crate::test_support::global_world_test_guard();
+        let _gen_lock = lock_gen_for_tests();
         with_overworld_gen(
             OverworldGenerator::Debug {
                 biome: "minecraft:plains".into(),
@@ -26985,8 +27037,11 @@ mod world_preset_tests {
 
     #[test]
     fn resolve_overworld_generator_falls_back_to_normal() {
-        let _gen_lock = lock_gen_for_tests();
+        // Lock order is world guard first, then the generation lock: the
+        // reverse order deadlock-cycles against tests that hold the world
+        // guard and then generate.
         let _guard = crate::test_support::global_world_test_guard();
+        let _gen_lock = lock_gen_for_tests();
         // Unknown preset key, unparseable key and the empty default all answer
         // the normal noise generator — file presence cannot change that.
         for level_type in ["", "bogus:missing", "not a preset!!"] {
@@ -27029,8 +27084,11 @@ mod world_preset_tests {
     /// like `DedicatedServerProperties.worldDimensionData`.
     #[test]
     fn resolve_overworld_generator_reads_datapack_preset() {
-        let _gen_lock = lock_gen_for_tests();
+        // Lock order is world guard first, then the generation lock: the
+        // reverse order deadlock-cycles against tests that hold the world
+        // guard and then generate.
         let _guard = crate::test_support::global_world_test_guard();
+        let _gen_lock = lock_gen_for_tests();
         let pack = PresetPack::create("w12_preset_probe");
         pack.write(
             "data/w12test/worldgen/world_preset/myflat.json",

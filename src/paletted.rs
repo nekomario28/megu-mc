@@ -1079,6 +1079,8 @@ mod paletted_tests {
 
     #[test]
     fn paletted_real_worldgen_sections_differential() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         crate::test_support::require_vanilla_data();
         let reg = crate::block_registry::breg().expect("block registry");
         let hidden = hidden_states();
@@ -1214,6 +1216,8 @@ mod paletted_tests {
     /// lines; identical output under baseline and the lane gives before/after.
     #[test]
     fn perf_mem_chunk_encode_bench() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         crate::test_support::require_vanilla_data();
         let reg = crate::block_registry::breg().expect("block registry");
         let hidden = hidden_states();

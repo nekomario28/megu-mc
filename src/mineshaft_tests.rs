@@ -25,6 +25,8 @@ fn state128(v: &J, key: &str) -> (u64, u64) {
 
 #[test]
 fn native_admission_retries_with_fresh_layout_and_noise_biomes() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let f = fixture();
     let cfg = config().unwrap();
     for e in &cfg.entries {
@@ -108,6 +110,8 @@ fn native_admission_retries_with_fresh_layout_and_noise_biomes() {
 
 #[test]
 fn native_mesa_adjustment_uses_generator_height_and_preserves_rng() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     for case in array(&fixture(), "mesa") {
         let mut queried = Vec::new();
         let l = mineshaft_layout::mesa_layout(
@@ -215,6 +219,8 @@ fn expected_events(case: &J) -> Vec<((i32, i32, i32), String)> {
 
 #[test]
 fn native_dispatcher_preserves_registry_slot_and_shared_piece_rng() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let f = fixture();
     let mut cases = 0;
     for case in array(&f, "writers")
@@ -267,6 +273,8 @@ fn native_registry_dispatch_order_is_independent_of_selector_order() {
 
 #[test]
 fn native_writer_order_clipping_and_rng_on_authored_scenes() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let f = fixture();
     let mut counts = HashMap::new();
     for case in array(&f, "writers") {
@@ -401,6 +409,8 @@ fn native_writer_order_clipping_and_rng_on_authored_scenes() {
 
 #[test]
 fn production_populate_reaches_admission_dispatch_and_out_of_bounds_floor() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let mut g = Gen::load(4242, crate::name_to_state).unwrap();
     crate::feature::populate(&mut g, 3, -2);
@@ -471,6 +481,8 @@ fn native_reference_containers_do_not_share_capacity_between_types() {
 
 #[test]
 fn natural_overworld_mesa_admissions_match_native_without_fixed_biomes() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let f = fixture();
     assert_eq!(
         field(&f, "natural_mesa_biome_source").str(),
@@ -512,6 +524,8 @@ fn natural_overworld_mesa_admissions_match_native_without_fixed_biomes() {
 
 #[test]
 fn native_create_references_and_manager_order_drive_multiple_start_writes() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let f = fixture();
     let case = field(&f, "multi_start");
     let mut g = Gen::load(seed(case), crate::name_to_state).unwrap();

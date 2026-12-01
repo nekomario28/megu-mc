@@ -16,6 +16,8 @@ fn aq_state_name(raw: &str) -> Option<u32> {
 #[cfg(megu_vanilla_data)]
 #[test]
 fn aquifer_matches_the_pinned_chunk_through_its_public_api() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
     let fixture = jparse(include_bytes!(
         "../evidence/foundation/aquifer/vanilla.json"
     ))

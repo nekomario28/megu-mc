@@ -7916,6 +7916,8 @@ mod template_structures_tests {
     /// did while the payload had nowhere to go).
     #[test]
     fn a_hanging_spawn_stages_an_item_frame_payload() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         use crate::generation_payload::GenerationPayload;
         let mut g = crate::worldgen::Gen::load(0, crate::name_to_state).unwrap();
         let mut ctx = crate::generation_context::FC::new(&mut g);

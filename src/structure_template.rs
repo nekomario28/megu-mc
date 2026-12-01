@@ -2018,6 +2018,8 @@ mod tests {
     /// is the point: drift fails against what the game actually did.
     #[test]
     fn template_container_items_match_native_placement() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let reg = crate::block_registry::breg().unwrap();
         let chest = reg.state_of("minecraft:chest", None);
         let stone = reg.state_of("minecraft:stone", None);
@@ -2391,6 +2393,8 @@ mod tests {
     /// that store, so a misplaced staging would look like an empty furnace forever.
     #[test]
     fn template_furnace_contents_reach_the_furnace_store() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         use crate::generation_payload::{ContainerKind, GenerationPayload};
         let reg = crate::block_registry::breg().unwrap();
         let furnace = reg.state_of("minecraft:furnace", None);
@@ -2717,6 +2721,8 @@ mod tests {
 
     #[test]
     fn solid_template_edges_update_fences_and_reserve_native_leaf_ticks() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         use crate::generation_context::FC;
         use crate::generation_math::Xor;
         use crate::structure_transform::{Mirror, Rotation};
@@ -2791,6 +2797,8 @@ mod tests {
 
     #[test]
     fn pane_wall_and_waterlogged_connections_preserve_unrelated_properties() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         use crate::generation_context::FC;
         use crate::generation_math::Xor;
         use crate::structure_transform::{Mirror, Rotation};
@@ -2857,6 +2865,8 @@ mod tests {
 
     #[test]
     fn template_air_and_water_edges_detach_connectors_and_break_fragile_supports() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         use crate::generation_context::FC;
         use crate::generation_math::Xor;
         use crate::structure_transform::{Mirror, Rotation};
@@ -2937,6 +2947,8 @@ mod tests {
 
     #[test]
     fn template_slab_edges_follow_native_center_support_and_connection_faces() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         use crate::generation_context::FC;
         use crate::generation_math::Xor;
         use crate::structure_transform::{Mirror, Rotation};
@@ -3023,6 +3035,8 @@ mod tests {
 
     #[test]
     fn template_double_slab_connects_disconnected_neighbors() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         use crate::generation_context::FC;
         use crate::generation_math::Xor;
         use crate::structure_transform::{Mirror, Rotation};
@@ -3691,6 +3705,8 @@ mod tests {
 
     #[test]
     fn loot_table_chest_and_decorative_block_entities_place_and_materialize() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         use crate::generation_context::FC;
         use crate::generation_math::Xor;
         use crate::generation_payload::{ContainerKind, GenerationPayload};
@@ -3820,6 +3836,8 @@ mod tests {
 
     #[test]
     fn place_blocks_updates_inside_boundary_shapes_and_schedules_inside_fluids() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         use crate::generation_context::FC;
         use crate::generation_math::Xor;
         use crate::structure_transform::{Mirror, Rotation};
@@ -3880,6 +3898,8 @@ mod tests {
     /// too has no exposed face, so only the per-cell pass can connect it.
     #[test]
     fn neighbour_shapes_pass_connects_a_fully_surrounded_written_fence() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         use crate::generation_context::FC;
         use crate::generation_math::Xor;
         use crate::structure_transform::{Mirror, Rotation};
@@ -3932,6 +3952,8 @@ mod tests {
     /// puts on a single slab must break the way `canSupportCenter` breaks it.
     #[test]
     fn neighbour_shapes_pass_breaks_fragile_block_on_written_partial_support() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         use crate::generation_context::FC;
         use crate::generation_math::Xor;
         use crate::structure_transform::{Mirror, Rotation};
@@ -3979,6 +4001,8 @@ mod tests {
     /// a banner whose written support leaves (the end city's tower edge case).
     #[test]
     fn shared_update_families_finalize_at_template_edges() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         use crate::generation_context::FC;
         use crate::generation_math::Xor;
         use crate::structure_transform::{Mirror, Rotation};
@@ -4396,6 +4420,8 @@ mod tests {
     /// `SpawnData` on a placed spawner block reaches the payload seam end to end.
     #[test]
     fn place_blocks_stages_the_spawner_entity() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         use crate::generation_context::FC;
         use crate::generation_math::Xor;
         use crate::generation_payload::GenerationPayload;
@@ -4503,6 +4529,8 @@ mod tests {
     /// is populated is refused rather than silently dropping the spawns.
     #[test]
     fn place_blocks_refuses_a_template_carrying_entities() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let reg = crate::block_registry::breg().unwrap();
         let template = Template {
             size: (1, 1, 1),
@@ -4554,6 +4582,8 @@ mod tests {
     /// touch leaves the wire's side graph to the placed state.
     #[test]
     fn place_blocks_breaks_carpets_and_redstone_wire_on_lost_support() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         use crate::generation_context::FC;
         use crate::generation_math::Xor;
         use crate::structure_transform::{Mirror, Rotation};
@@ -4668,6 +4698,8 @@ mod tests {
     /// edge; the waterlogged rail's fluid reservation still files.
     #[test]
     fn place_blocks_keeps_rails_and_falling_blocks_but_reserves_rail_water_tick() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         use crate::generation_context::FC;
         use crate::generation_math::Xor;
         use crate::structure_transform::{Mirror, Rotation};
@@ -4724,6 +4756,8 @@ mod tests {
     /// for its writes, and only for them.
     #[test]
     fn place_blocks_files_shape_check_marks_only_for_marked_states() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         use crate::generation_context::FC;
         use crate::generation_math::Xor;
         use crate::structure_transform::{Mirror, Rotation};
@@ -4938,6 +4972,8 @@ mod tests {
     /// cannot carry (a jukebox record) still fails closed.
     #[test]
     fn place_blocks_transforms_directional_block_entities_and_stages_them() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         use crate::generation_context::FC;
         use crate::generation_math::Xor;
         use crate::generation_payload::GenerationPayload;
@@ -5066,6 +5102,8 @@ mod tests {
     /// while an outside flowing-water neighbour reserves nothing.
     #[test]
     fn place_blocks_reserves_source_fluids_and_ignores_flowing_neighbours() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         use crate::generation_context::FC;
         use crate::generation_math::Xor;
         use crate::structure_transform::{Mirror, Rotation};

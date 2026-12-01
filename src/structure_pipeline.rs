@@ -2543,6 +2543,8 @@ mod pipeline_tests {
 
     #[test]
     fn valid_biome_samples_noise_quarts_without_voronoi_zoom() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let mut g = Gen::load_preset(4242, crate::name_to_state, worldgen::NoisePreset::Nether)
             .expect("nether gen");
         // A biome boundary distinguishes the structure's quart lookup from the
@@ -2655,6 +2657,8 @@ mod pipeline_tests {
     /// coordinates and a real stronghold chunk (which exercises the Rings branch).
     #[test]
     fn window_admitted_chunks_matches_full_window_scan() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let d = defs().expect("structure definitions load");
         let mut g = Gen::load(0, crate::name_to_state).expect("overworld gen");
         let seed = g.wseed();
@@ -3217,6 +3221,8 @@ mod pipeline_tests {
     /// the edge until the stack runs out.
     #[test]
     fn exclusion_cycle_fails_closed_like_feature_sorter() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let structures: Vec<(String, Vec<u8>)> = ["cycle_a", "cycle_b"]
             .iter()
             .map(|id| {
@@ -4276,6 +4282,8 @@ mod window_tests {
     #[test]
     #[cfg(megu_vanilla_data)]
     fn height_range_positions_sample_the_generator_window() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
         let mut g = crate::worldgen::Gen::load_preset(
             4242,
             crate::name_to_state,
