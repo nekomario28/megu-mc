@@ -22,7 +22,7 @@
 //     for placed Create blocks and live contraptions, encoded in create-adapter's
 //     deterministic binary wire style (BE scalars + VarInt counts + MC strings).
 
-use create_adapter::blockstates::{core_create_registry, CreateBlockRegistry};
+use create_adapter::blockstates::{core_create_registry, CreateBlockRegistry, CreateBlockRole};
 use create_adapter::contraption_adapter::{
     is_immovable_block_id, ActorCell, ActorWorldEdit, ContraptionActor, ContraptionActorKind,
     ContraptionKind, ContraptionSnapshot, ContraptionStorage, ContraptionWorldQuery, CropCell,
@@ -43,10 +43,21 @@ use create_adapter::rail_network::{
 };
 #[cfg(test)]
 use create_adapter::neoforge_wire as create_wire;
-use mod_adapter_core::blockstates::DEFAULT_BASE_STATE_ID;
+use mod_adapter_core::block_behavior::{
+    kinetic_from_properties, BehaviorProvenance, BlockBehaviorProfile, BlockBehaviorProfileSet,
+};
+use mod_adapter_core::blockstates::{PropertyDef, UniversalBlockRole, DEFAULT_BASE_STATE_ID};
 use mod_adapter_core::neoforge_wire as mod_wire;
 use mod_adapter_core::profile as mod_profile;
 use mod_adapter_core::profile::{ModOffloadProfile, UniversalModRuntime};
+// `mod-offload` is a dependency of this crate only under `mod-suite`
+// (`create-offload` enables the two adapter crates alone), so the projection of
+// the bridge's domain vocabulary onto the kernel router lives behind that cfg.
+#[cfg(feature = "mod-suite")]
+use mod_offload::kernel_router::{
+    CapabilityFeature, GraphCapability, ModKernelRouter, RoutedBinding, RoutingBudget,
+    UnroutedFeature,
+};
 
 /// Protocol 767 Configuration clientbound Custom Payload packet id.
 #[cfg(test)]
@@ -87,6 +98,267 @@ struct PendingActorBatch {
     batch: StagedActorEditBatch,
 }
 
+// ---------- data-driven block behaviour classification ----------
+
+/// The simulation graph one loaded block participates in.
+///
+/// The verdict comes from the block's own extracted facts — its blockstate
+/// property table ([`kinetic_from_properties`]) and the role its mod's registry
+/// or `ModOffloadProfile` declares — never from its namespace or its name, so a
+/// `create:*` compressor and a `zzzmod:*` one classify identically.
+///
+/// This is the bridge's vocabulary. `MobGraphDomain::capability` projects it
+/// onto `mod_offload::kernel_router::GraphDomain`, which is coarser: item
+/// movement and address/stock routing are separate bridge domains but one
+/// router domain (`Logistics`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum MobGraphDomain {
+    /// Applies or accepts rotational stress on a kinetic network.
+    Kinetic,
+    /// Moves or stores fluid.
+    Fluid,
+    /// Carries items between endpoints.
+    Item,
+    /// Loads or supplies FE-style energy.
+    Energy,
+    /// Routes items by address or stock request instead of carrying them.
+    Logistics,
+}
+
+/// Every fact this bridge has for one loaded block, merged from the tiers that
+/// declare it: the Create registry (role plus harvested blockstate properties),
+/// the universal runtime registry, and the loaded `ModOffloadProfile` manifests.
+#[derive(Clone, Debug, Default)]
+struct MobBlockFacts {
+    /// Blockstate property table the block's own data declares.
+    properties: Vec<PropertyDef>,
+    /// Create-tier role, when the Create registry declares this block.
+    create_role: Option<CreateBlockRole>,
+    /// Universal-tier role, when a profile or the universal runtime does.
+    universal_role: Option<UniversalBlockRole>,
+}
+
+impl MobBlockFacts {
+    /// Domains the block's own facts select, ascending. Both role matches are
+    /// exhaustive on purpose: a new role variant has to state its domains
+    /// instead of silently inheriting `Decorative`'s empty set.
+    fn domains(&self) -> BTreeSet<MobGraphDomain> {
+        let mut domains = BTreeSet::new();
+        match self.create_role {
+            Some(
+                CreateBlockRole::Shaft
+                | CreateBlockRole::Cogwheel
+                | CreateBlockRole::LargeCogwheel
+                | CreateBlockRole::Gearbox
+                | CreateBlockRole::Clutch
+                | CreateBlockRole::Gearshift
+                | CreateBlockRole::Generator { .. }
+                | CreateBlockRole::StressConsumer,
+            ) => {
+                domains.insert(MobGraphDomain::Kinetic);
+            }
+            Some(CreateBlockRole::Belt | CreateBlockRole::Transport) => {
+                domains.insert(MobGraphDomain::Item);
+                domains.insert(MobGraphDomain::Logistics);
+            }
+            Some(CreateBlockRole::Processor) => {
+                domains.insert(MobGraphDomain::Item);
+            }
+            Some(
+                CreateBlockRole::FluidPipe
+                | CreateBlockRole::FluidPump
+                | CreateBlockRole::FluidTank,
+            ) => {
+                domains.insert(MobGraphDomain::Fluid);
+            }
+            // A contraption anchor glues blocks into a moving frame but hosts
+            // no graph of its own; a sensor publishes readings into its owner.
+            Some(
+                CreateBlockRole::ContraptionAnchor
+                | CreateBlockRole::Sensor
+                | CreateBlockRole::Decorative,
+            )
+            | None => {}
+        }
+        match self.universal_role {
+            Some(UniversalBlockRole::TransportPipe) => {
+                domains.insert(MobGraphDomain::Item);
+                domains.insert(MobGraphDomain::Logistics);
+            }
+            Some(UniversalBlockRole::Processor) => {
+                domains.insert(MobGraphDomain::Item);
+            }
+            Some(
+                UniversalBlockRole::FluidPipe
+                | UniversalBlockRole::FluidTank
+                | UniversalBlockRole::FluidPump,
+            ) => {
+                domains.insert(MobGraphDomain::Fluid);
+            }
+            Some(
+                UniversalBlockRole::NetworkCable
+                | UniversalBlockRole::NetworkGenerator
+                | UniversalBlockRole::NetworkConsumer,
+            ) => {
+                domains.insert(MobGraphDomain::Energy);
+            }
+            Some(UniversalBlockRole::ContraptionAnchor | UniversalBlockRole::Decorative) | None => {
+            }
+        }
+        // A block that declares kinetic coefficients in its own blockstate table
+        // is on a kinetic graph whatever its tier calls it.
+        if kinetic_from_properties(&self.properties).is_some() {
+            domains.insert(MobGraphDomain::Kinetic);
+        }
+        domains
+    }
+
+    /// `true` when the block's own role makes it glue every face-adjacent
+    /// neighbour into a contraption with no Super Glue.
+    fn glues_neighbors(&self) -> bool {
+        matches!(self.create_role, Some(CreateBlockRole::ContraptionAnchor))
+            || matches!(
+                self.universal_role,
+                Some(UniversalBlockRole::ContraptionAnchor)
+            )
+    }
+
+    /// The extracted behaviour profile these facts produce for `block_id`.
+    fn profile(&self, block_id: &str) -> BlockBehaviorProfile {
+        let mut profile = BlockBehaviorProfile::new(block_id);
+        if let Some(kinetic) = kinetic_from_properties(&self.properties) {
+            profile.kinetic = Some(kinetic);
+            profile
+                .provenance
+                .insert("kinetic", BehaviorProvenance::Datastate);
+        }
+        profile
+    }
+}
+
+/// Kernel-router state for the classified domains: the routes this bridge
+/// registered and the nodes the router advanced. Present only where
+/// `mod-offload` is a dependency of this crate (feature `mod-suite`).
+#[cfg(feature = "mod-suite")]
+#[derive(Default)]
+struct MobKernelRouting {
+    router: ModKernelRouter,
+    /// Routes registered by the last classification, canonical order.
+    routed: Vec<RoutedBinding>,
+    /// Features the router refused, with the reason it gave.
+    unrouted: Vec<UnroutedFeature>,
+    /// Routed kernel nodes advanced since boot.
+    nodes_ticked: u64,
+}
+
+#[cfg(feature = "mod-suite")]
+impl MobGraphDomain {
+    /// The capability flags this domain sets on the router's own capability
+    /// record. The router derives the kernel target from them
+    /// ([`GraphCapability::kernels`]), so this is a projection of the bridge's
+    /// vocabulary and never a second classification.
+    fn capability(self) -> GraphCapability {
+        match self {
+            Self::Kinetic => GraphCapability {
+                kinetic_stress: true,
+                ..GraphCapability::default()
+            },
+            Self::Fluid => GraphCapability {
+                fluid_pressure: true,
+                ..GraphCapability::default()
+            },
+            Self::Item => GraphCapability {
+                item_transport: true,
+                ..GraphCapability::default()
+            },
+            Self::Energy => GraphCapability {
+                energy_fe: true,
+                ..GraphCapability::default()
+            },
+            Self::Logistics => GraphCapability {
+                address_routing: true,
+                stock_requests: true,
+                ..GraphCapability::default()
+            },
+        }
+    }
+}
+
+#[cfg(feature = "mod-suite")]
+impl MobKernelRouting {
+    /// Register one `CapabilityFeature` per (block, domain) and keep the
+    /// report. The budget scales with the feature count, so a large mod pack
+    /// routes every block it declares instead of tripping a fixed ceiling.
+    fn register(&mut self, groups: Vec<(String, Vec<CapabilityFeature>)>) {
+        let total: usize = groups.iter().map(|(_, features)| features.len()).sum();
+        let budget = RoutingBudget {
+            max_features_per_mod: total.max(1),
+            max_total_routes: total.saturating_mul(8).max(1),
+            max_nodes_per_tick: MOD_OFFLOAD_MAX_WORK_UNITS,
+        };
+        for (mod_id, features) in groups {
+            match self.router.register_capabilities(&mod_id, features, budget) {
+                Ok(report) => {
+                    self.routed.extend(report.routed);
+                    self.unrouted.extend(report.unrouted_features);
+                }
+                Err(error) => {
+                    eprintln!("[mod-offload] kernel routing for {mod_id:?} refused: {error:?}")
+                }
+            }
+        }
+        self.routed.sort_by(|a, b| {
+            (&a.mod_id, &a.feature_id, a.target).cmp(&(&b.mod_id, &b.feature_id, b.target))
+        });
+    }
+
+    /// Per-tick budget for the routed kernels: the same block-visit allowance
+    /// the factory and contraption passes share.
+    fn tick_budget() -> RoutingBudget {
+        RoutingBudget {
+            max_features_per_mod: 0,
+            max_total_routes: 0,
+            max_nodes_per_tick: MOD_OFFLOAD_MAX_WORK_UNITS,
+        }
+    }
+}
+
+/// The published JAR-first modded block table, when a `MEGU_MODS_DIR` scan
+/// produced one (feature `mod-suite`). Under `create-offload` alone nothing
+/// publishes that table, so the bridge anchors on the Create catalog it owns.
+fn mob_jar_first_block_registry() -> Option<Arc<CreateBlockRegistry>> {
+    #[cfg(feature = "mod-suite")]
+    {
+        live_mod_block_registry()
+    }
+    #[cfg(not(feature = "mod-suite"))]
+    {
+        None
+    }
+}
+
+/// Namespace half of a block id, used only to group routes per mod — never as a
+/// classification input.
+fn mob_namespace(block_id: &str) -> &str {
+    block_id
+        .split_once(':')
+        .map(|(ns, _)| ns)
+        .unwrap_or(block_id)
+}
+
+/// The vanilla `StickyBlock` family, which glues neighbours into a contraption.
+///
+/// Debt, not parity: vanilla owns this in code (`SlimeBlock`/`HoneyBlock`
+/// implement `StickyBlock`), and `assets/block_behaviour_facts_1211.json` — the
+/// pinned extractor's block column — carries `pushReaction`, `instrument`,
+/// block-entity type and container slots only, with no adhesion column to read.
+/// The same two rows are what `src/redstone.rs`'s `RsSticky` owner carries. It
+/// stays vanilla-only on purpose: a mod's glue block declares
+/// `contraption_anchor` in its own profile, so no mod id is ever named here.
+fn mob_vanilla_glue_block(block_id: &str) -> bool {
+    matches!(block_id, "minecraft:slime_block" | "minecraft:honey_block")
+}
+
 /// Everything the feature-gated mod offload owns at runtime. Constructed empty;
 /// `has_work`/`mod_blocks_active` stay false until `MEGU_MOD_OFFLOAD` (or a
 /// test) opts pieces in, keeping untouched vanilla connections and worlds at
@@ -100,6 +372,18 @@ struct ModOffloadBridge {
     universal: Option<UniversalModRuntime>,
     /// Profiles `load_profiles` accepted (kept for config payload parity).
     profiles: Vec<ModOffloadProfile>,
+    /// Extracted per-block behaviour facts for every loaded block, derived from
+    /// the registries' own property tables when this bridge classifies them.
+    behavior: BlockBehaviorProfileSet,
+    /// `block id -> the domains its own facts select`, in block id order. Only
+    /// blocks whose facts selected at least one domain appear; a decorative
+    /// block is absent rather than mapped to an invented one.
+    block_domains: BTreeMap<String, BTreeSet<MobGraphDomain>>,
+    /// Blocks that glue every face-adjacent neighbour into a contraption.
+    glue_blocks: BTreeSet<String>,
+    /// Kernel routes for the classified domains (feature `mod-suite`).
+    #[cfg(feature = "mod-suite")]
+    routing: MobKernelRouting,
     /// Cached `state_count` of the Create registry so `universal` state IDs can
     /// reserve space deterministically even before `create` exists.
     create_state_count: Option<u32>,
@@ -218,6 +502,11 @@ impl ModOffloadBridge {
             offload: OffloadBridge::new(),
             universal: None,
             profiles: Vec::new(),
+            behavior: BlockBehaviorProfileSet::new(),
+            block_domains: BTreeMap::new(),
+            glue_blocks: BTreeSet::new(),
+            #[cfg(feature = "mod-suite")]
+            routing: MobKernelRouting::default(),
             create_state_count: None,
             placed_create: BTreeMap::new(),
             assembly_stress: BTreeMap::new(),
@@ -283,6 +572,9 @@ impl ModOffloadBridge {
             // there is still exactly one positional Create factory owner.
             self.offload
                 .replace_factory(CreateFactory::new(core_create_registry(DEFAULT_BASE_STATE_ID)));
+            // The shell still carries the registry the contraption codecs and the
+            // block classification read, so classify against it.
+            self.classify_loaded_blocks();
             return;
         }
         let parked: Vec<LiveContraption> = self
@@ -303,6 +595,9 @@ impl ModOffloadBridge {
                 .unwrap_or_else(mob_zero_stress);
             let _ = self.offload.register_contraption(contraption, stress);
         }
+        // Freshly armed mod block space declares its own roles and blockstate
+        // facts: classify and route it before the anti-xray fold reads it.
+        self.classify_loaded_blocks();
         // Freshly armed mod block space may already match the anti-xray
         // tag/name rules declared so far — fold it in immediately.
         self.sync_antixray_tags();
@@ -327,15 +622,33 @@ impl ModOffloadBridge {
         Some(out)
     }
 
-    /// State ID space after the (always reserved) Create block states, so the
-    /// universal runtime's IDs are deterministic regardless of enable order.
+    /// State ID space after the (always reserved) modded block states, so the
+    /// universal runtime's IDs are deterministic and never collide with a block
+    /// state the server already handed out.
+    ///
+    /// The authoritative table is the JAR-first registry a `MEGU_MODS_DIR` scan
+    /// published (`live_mod_block_registry`) — it holds every block a loaded
+    /// jar declared, not the 31-block built-in Create catalog. Anchoring on the
+    /// catalog alone handed universal state IDs that the JAR table had already
+    /// assigned, so the catalog is only the fallback for a bridge with no jar
+    /// authority at all. Which table answered is logged, never silent.
     fn universal_base(&mut self) -> u32 {
+        if let Some(jar) = mob_jar_first_block_registry() {
+            let count = jar.state_count() as u32;
+            eprintln!(
+                "[mod-offload] universal base: JAR-first modded table, {count} states after {DEFAULT_BASE_STATE_ID}"
+            );
+            return DEFAULT_BASE_STATE_ID + count;
+        }
         let count = match self.create_registry() {
             Some(reg) => reg.state_count() as u32,
-            None => *self
-                .create_state_count
-                .get_or_insert_with(|| core_create_registry(DEFAULT_BASE_STATE_ID).state_count() as u32),
+            None => *self.create_state_count.get_or_insert_with(|| {
+                core_create_registry(DEFAULT_BASE_STATE_ID).state_count() as u32
+            }),
         };
+        eprintln!(
+            "[mod-offload] universal base: no published JAR table, {count} catalog states after {DEFAULT_BASE_STATE_ID}"
+        );
         DEFAULT_BASE_STATE_ID + count
     }
 
@@ -350,12 +663,153 @@ impl ModOffloadBridge {
         let runtime = UniversalModRuntime::from_profiles(base, &profiles)?;
         self.universal = Some(runtime);
         self.profiles = profiles;
+        // The freshly declared block space selects its own graph domains; route
+        // them now so the kernels are live on the first tick after a load.
+        self.classify_loaded_blocks();
         // Loaded mod blocks may sit under already-declared `#c:ores`/
         // `#forge:chests` tags or match the ore/chest/barrel name heuristic:
         // hide them against x-ray now, not on some later manual sync.
         self.sync_antixray_tags();
         Ok(())
     }
+
+    /// Every fact this bridge holds per loaded block, keyed by block id and
+    /// merged from the tiers that declare the block: the Create registry (role
+    /// plus harvested blockstate properties), the universal runtime registry,
+    /// and the loaded `ModOffloadProfile` manifests.
+    fn block_facts(&self) -> BTreeMap<String, MobBlockFacts> {
+        let mut facts: BTreeMap<String, MobBlockFacts> = BTreeMap::new();
+        if let Some(reg) = self.create_registry() {
+            for def in reg.blocks() {
+                let entry = facts.entry(def.id.clone()).or_default();
+                entry.create_role = Some(def.role);
+                if !def.properties.is_empty() {
+                    entry.properties = def.properties.clone();
+                }
+            }
+        }
+        for profile in &self.profiles {
+            for def in &profile.blocks {
+                let entry = facts.entry(def.id.clone()).or_default();
+                entry.universal_role = Some(def.role);
+                if entry.properties.is_empty() && !def.properties.is_empty() {
+                    entry.properties = def.properties.clone();
+                }
+            }
+        }
+        if let Some(universal) = &self.universal {
+            for def in universal.registry().blocks() {
+                let entry = facts.entry(def.id.clone()).or_default();
+                entry.universal_role = Some(def.role);
+                if entry.properties.is_empty() && !def.properties.is_empty() {
+                    entry.properties = def.properties.clone();
+                }
+            }
+        }
+        facts
+    }
+
+    /// Re-derive the per-block domain map, the extracted behaviour profile set
+    /// and the contraption-glue set from the currently loaded block tables, then
+    /// route the domains into universal kernels.
+    ///
+    /// This is the only place a block's domains are decided, so a registry swap
+    /// (JAR publish, profile load, catalog arm) can never leave a stale
+    /// classification behind. Returns the number of blocks that selected at
+    /// least one domain.
+    fn classify_loaded_blocks(&mut self) -> usize {
+        // A JAR table published *after* the profiles loaded leaves the universal
+        // runtime anchored below it, so its state IDs would overlap the JAR's own
+        // block states. Re-anchoring is the loader's call (it owns the scan and the
+        // profile load), so surface the overlap instead of letting it stay silent.
+        if let (Some(jar), Some(universal)) = (mob_jar_first_block_registry(), &self.universal) {
+            let anchor = DEFAULT_BASE_STATE_ID + jar.state_count() as u32;
+            let anchored_at = universal.registry().base_state_id();
+            if anchored_at < anchor {
+                eprintln!(
+                    "[mod-offload] universal runtime anchored at {anchored_at}, below the \
+                     published JAR table's {anchor}: reload profiles after the mod scan"
+                );
+            }
+        }
+        let facts = self.block_facts();
+        let mut behavior = BlockBehaviorProfileSet::new();
+        let mut block_domains: BTreeMap<String, BTreeSet<MobGraphDomain>> = BTreeMap::new();
+        let mut glue_blocks: BTreeSet<String> = BTreeSet::new();
+        for (block_id, block) in &facts {
+            if block.glues_neighbors() || mob_vanilla_glue_block(block_id) {
+                glue_blocks.insert(block_id.clone());
+            }
+            let domains = block.domains();
+            if !domains.is_empty() {
+                block_domains.insert(block_id.clone(), domains);
+            }
+            behavior.insert(block.profile(block_id));
+        }
+        let routed = block_domains.len();
+        self.behavior = behavior;
+        self.block_domains = block_domains;
+        self.glue_blocks = glue_blocks;
+        self.route_block_domains();
+        let mut per_domain = [0usize; 5];
+        for domains in self.block_domains.values() {
+            for domain in domains {
+                per_domain[*domain as usize] += 1;
+            }
+        }
+        if routed > 0 || !self.glue_blocks.is_empty() {
+            let provenance = self.behavior.provenance_summary();
+            eprintln!(
+                "[mod-offload] block behaviour: {routed} routed blocks \
+                 (kinetic {}, fluid {}, item {}, energy {}, logistics {}), \
+                 {} glue blocks, {} profiles by provenance {:?}",
+                per_domain[MobGraphDomain::Kinetic as usize],
+                per_domain[MobGraphDomain::Fluid as usize],
+                per_domain[MobGraphDomain::Item as usize],
+                per_domain[MobGraphDomain::Energy as usize],
+                per_domain[MobGraphDomain::Logistics as usize],
+                self.glue_blocks.len(),
+                self.behavior.len(),
+                provenance,
+            );
+        }
+        routed
+    }
+
+    /// Route the classified domains into universal kernels, one
+    /// `CapabilityFeature` per (block, domain), grouped by the block's namespace
+    /// only so the router can budget per mod. The routing verdict itself reads
+    /// the capability flags alone, so two mods declaring identical facts get
+    /// identical kernels whatever they are called.
+    #[cfg(feature = "mod-suite")]
+    fn route_block_domains(&mut self) {
+        let mut groups: BTreeMap<String, Vec<CapabilityFeature>> = BTreeMap::new();
+        for (block_id, domains) in &self.block_domains {
+            for domain in domains {
+                groups
+                    .entry(mob_namespace(block_id).to_string())
+                    .or_default()
+                    .push(CapabilityFeature {
+                        feature_id: block_id.clone(),
+                        capability: domain.capability(),
+                    });
+            }
+        }
+        self.routing = MobKernelRouting::default();
+        self.routing.register(groups.into_iter().collect());
+        if !self.routing.unrouted.is_empty() {
+            eprintln!(
+                "[mod-offload] kernel routing left {} features unrouted: {:?}",
+                self.routing.unrouted.len(),
+                self.routing.unrouted
+            );
+        }
+    }
+
+    /// Without `mod-offload` there is no kernel router to project onto; the
+    /// domain map above is still the classification of record.
+    #[cfg(not(feature = "mod-suite"))]
+    fn route_block_domains(&mut self) {}
 
     /// Anything worth ticking or syncing. The empty bridge is a zero-cost no-op.
     fn has_work(&self) -> bool {
@@ -460,8 +914,13 @@ impl ModOffloadBridge {
         Ok((id, edits))
     }
 
-    /// Assemble only blocks joined through Super Glue or a radial sticky
-    /// block. The input's canonical names provide the adapter predicates.
+    /// Assemble only blocks joined through Super Glue or a radial glue block.
+    ///
+    /// Both predicates come from the loaded data: adhesion from the block's own
+    /// declared `contraption_anchor` role (`Self::classify_loaded_blocks`), and
+    /// immovability from the block's extracted `strength(-1)`/`PushReaction.IGNORE` facts
+    /// (`BlockBehaviorProfile::is_immovable`) with the pinned policy rows as the
+    /// fallback. No block name — and no mod namespace — decides either.
     #[allow(clippy::too_many_arguments)]
 #[cfg(test)]
     fn assemble_contraption_with_glue(
@@ -473,19 +932,15 @@ impl ModOffloadBridge {
         glue: &SuperGlueVolume,
         kind: ContraptionKind,
     ) -> Result<(u32, Vec<WorldBlockEdit>), ContraptionError> {
+        // Roles and blockstate facts are only known once a tier declares them;
+        // classify the currently loaded tables before reading the verdicts.
+        self.classify_loaded_blocks();
         let mut classes = BTreeMap::<u32, (bool, bool)>::new();
         let mut states = BTreeMap::new();
         for (pos, (state_id, block_id)) in world_blocks {
             states.insert(*pos, *state_id);
-            let sticky = matches!(
-                block_id.as_str(),
-                "create:linear_chassis"
-                    | "create:secondary_linear_chassis"
-                    | "create:radial_chassis"
-                    | "minecraft:slime_block"
-                    | "minecraft:honey_block"
-            );
-            let immovable = is_immovable_block_id(block_id);
+            let sticky = self.glue_blocks.contains(block_id);
+            let immovable = self.behavior.is_immovable(block_id) || is_immovable_block_id(block_id);
             let class = classes.entry(*state_id).or_default();
             class.0 |= sticky;
             class.1 |= immovable;
@@ -606,9 +1061,13 @@ impl ModOffloadBridge {
         self.sync_antixray_tags();
     }
 
-    /// Every loaded custom mod block id across both adapter tiers.
+    /// Every loaded custom mod block id across every tier that declares one: the
+    /// published JAR-first table, the Create registry, and the universal runtime.
     fn mod_block_ids(&self) -> Vec<String> {
         let mut ids = Vec::new();
+        if let Some(jar) = mob_jar_first_block_registry() {
+            ids.extend(jar.blocks().iter().map(|b| b.id.clone()));
+        }
         if let Some(reg) = self.create_registry() {
             ids.extend(reg.blocks().iter().map(|b| b.id.clone()));
         }
@@ -621,6 +1080,14 @@ impl ModOffloadBridge {
     /// All expanded runtime state IDs of loaded mod block `name`.
     fn mod_state_ids_for_block(&self, name: &str) -> Vec<u32> {
         let mut out = Vec::new();
+        if let Some(jar) = mob_jar_first_block_registry() {
+            out.extend(
+                jar.states()
+                    .iter()
+                    .filter(|e| e.block_id == name)
+                    .map(|e| e.state_id),
+            );
+        }
         if let Some(reg) = self.create_registry() {
             out.extend(
                 reg.states()
@@ -849,6 +1316,20 @@ impl ModOffloadBridge {
             out.universal_regions = universal
                 .step_tick(tick, MOD_OFFLOAD_REGION_STEPS, Some(MOD_OFFLOAD_REGION_US))
                 .len();
+        }
+        // Kernels the classification routed for arbitrary mod namespaces advance
+        // inside the same per-tick allowance. A router with no runtime attached
+        // returns immediately, so an unclassified bridge pays nothing.
+        #[cfg(feature = "mod-suite")]
+        {
+            let stats = self
+                .routing
+                .router
+                .tick_routed_kernels(tick, MobKernelRouting::tick_budget());
+            self.routing.nodes_ticked = self
+                .routing
+                .nodes_ticked
+                .saturating_add(stats.routed_nodes_ticked as u64);
         }
         // Kinetic deltas are real output, not noise: drain the coalesced
         // UpdateTag batch so RPM/stress changes reach the wire.
@@ -2507,4 +2988,244 @@ mod mod_offload_bridge_tests {
         assert!(bridge.drain_committed_actor_drops().is_empty());
     }
 
+    /// Domains, in classification order.
+    fn domains_of(bridge: &ModOffloadBridge, block_id: &str) -> Vec<MobGraphDomain> {
+        bridge
+            .block_domains
+            .get(block_id)
+            .map(|set| set.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// Third-party blocks classify from what they *declare*: a blockstate `rpm`
+    /// property, a universal role, an anchor role. The flagship Create catalog is
+    /// not even armed here, and no `create:` id takes part.
+    #[test]
+    fn mod_offload_arbitrary_namespace_domains_come_from_declared_facts() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
+        let _serial = MOB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let profile = ModOffloadProfile::from_json(
+            br#"{
+                "mod_id": "zzzmod",
+                "blocks": [
+                    {"id": "zzzmod:rotary_shaft", "role": "decorative", "capacity": 8.0,
+                     "properties": {"rpm": ["32"]}},
+                    {"id": "zzzmod:pipe", "role": "fluid_pipe", "tank_capacity_mb": 2000},
+                    {"id": "zzzmod:item_duct", "role": "transport_pipe",
+                     "transport_delay_ticks": 2},
+                    {"id": "zzzmod:power_bus", "role": "network_cable", "load": 0.5},
+                    {"id": "zzzmod:packager", "role": "contraption_anchor"},
+                    {"id": "zzzmod:packing_press", "role": "processor",
+                     "recipe_types": ["zzzmod:packing"]}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let mut bridge = ModOffloadBridge::new();
+        bridge.load_profiles(vec![profile]).unwrap();
+
+        // Every classified id is the third-party one: none was invented from
+        // the built-in catalog.
+        assert!(!bridge.block_domains.is_empty());
+        assert!(!bridge
+            .block_domains
+            .keys()
+            .any(|id| id.starts_with("create:")));
+
+        // A blockstate `rpm` property is the kinetic fact — not the name.
+        assert_eq!(
+            domains_of(&bridge, "zzzmod:rotary_shaft"),
+            vec![MobGraphDomain::Kinetic]
+        );
+        let shaft = bridge.behavior.profile("zzzmod:rotary_shaft").unwrap();
+        assert_eq!(shaft.kinetic.as_ref().unwrap().base_rpm, Some(32));
+        assert_eq!(
+            shaft.provenance_of("kinetic"),
+            Some(BehaviorProvenance::Datastate)
+        );
+
+        assert_eq!(
+            domains_of(&bridge, "zzzmod:pipe"),
+            vec![MobGraphDomain::Fluid]
+        );
+        // Carrying items and routing them by address are separate bridge
+        // domains, both selected by the one declared role.
+        assert_eq!(
+            domains_of(&bridge, "zzzmod:item_duct"),
+            vec![MobGraphDomain::Item, MobGraphDomain::Logistics]
+        );
+        assert_eq!(
+            domains_of(&bridge, "zzzmod:power_bus"),
+            vec![MobGraphDomain::Energy]
+        );
+        assert_eq!(
+            domains_of(&bridge, "zzzmod:packing_press"),
+            vec![MobGraphDomain::Item]
+        );
+        // An anchor hosts no graph of its own but glues its neighbours.
+        assert!(domains_of(&bridge, "zzzmod:packager").is_empty());
+        assert!(bridge.glue_blocks.contains("zzzmod:packager"));
+        assert!(!bridge.glue_blocks.contains("zzzmod:pipe"));
+    }
+
+    /// Route lookups, in canonical order.
+    #[cfg(feature = "mod-suite")]
+    fn routed_targets(
+        bridge: &ModOffloadBridge,
+        feature_id: &str,
+    ) -> Vec<mod_offload::kernel_router::UniversalKernelKind> {
+        bridge
+            .routing
+            .routed
+            .iter()
+            .filter(|binding| binding.feature_id == feature_id)
+            .map(|binding| binding.target)
+            .collect()
+    }
+
+    /// The same declared capabilities reach the same kernels under two unrelated
+    /// namespaces, and a tick with no attached runtime leaves the deterministic
+    /// save bytes untouched.
+    #[cfg(feature = "mod-suite")]
+    #[test]
+    fn mod_offload_arbitrary_namespace_routes_through_kernel_router() {
+        use mod_offload::kernel_router::{GraphDomain, UniversalKernelKind};
+
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
+        let _serial = MOB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let declared = |namespace: &str| {
+            ModOffloadProfile::from_json(
+                format!(
+                    r#"{{"mod_id": "{namespace}", "blocks": [
+                        {{"id": "{namespace}:pipe", "role": "fluid_pipe"}},
+                        {{"id": "{namespace}:item_duct", "role": "transport_pipe"}},
+                        {{"id": "{namespace}:power_bus", "role": "network_cable"}}
+                    ]}}"#
+                )
+                .as_bytes(),
+            )
+            .unwrap()
+        };
+        let mut bridge = ModOffloadBridge::new();
+        bridge
+            .load_profiles(vec![declared("zzzmod"), declared("yyyymod")])
+            .unwrap();
+
+        let fluid = UniversalKernelKind::GraphNetwork(GraphDomain::Fluid);
+        let logistics = UniversalKernelKind::GraphNetwork(GraphDomain::Logistics);
+        let energy = UniversalKernelKind::GraphNetwork(GraphDomain::Energy);
+        assert_eq!(routed_targets(&bridge, "zzzmod:pipe"), vec![fluid]);
+        assert_eq!(
+            routed_targets(&bridge, "zzzmod:item_duct"),
+            vec![logistics, logistics],
+            "item movement and address routing are two capabilities, one kernel"
+        );
+        assert_eq!(routed_targets(&bridge, "zzzmod:power_bus"), vec![energy]);
+
+        // Namespace independence: identical facts, identical kernels.
+        for name in ["pipe", "item_duct", "power_bus"] {
+            assert_eq!(
+                routed_targets(&bridge, &format!("zzzmod:{name}")),
+                routed_targets(&bridge, &format!("yyyymod:{name}")),
+                "{name} must route by facts, not by namespace"
+            );
+        }
+        assert!(bridge.routing.unrouted.is_empty());
+        // Every route is filed under the namespace its block declares.
+        assert!(bridge
+            .routing
+            .routed
+            .iter()
+            .all(|binding| binding.mod_id == mob_namespace(&binding.feature_id)));
+
+        // The router is wired into the tick seam but attaches no runtime yet, so
+        // it advances nothing and cannot perturb the deterministic tick.
+        let before = bridge.save_bytes();
+        bridge.step_tick(3);
+        assert_eq!(bridge.routing.nodes_ticked, 0);
+        assert_eq!(bridge.save_bytes(), before);
+    }
+
+    /// Restores the published-table slot even when the assertion below panics.
+    #[cfg(feature = "mod-suite")]
+    struct RestoreJarTable;
+
+    #[cfg(feature = "mod-suite")]
+    impl Drop for RestoreJarTable {
+        fn drop(&mut self) {
+            live_mod_publish_block_registry(None);
+        }
+    }
+
+    /// `universal_base()` follows the published JAR-first table, not the
+    /// 31-block built-in catalog: a JAR-declared block keeps its state ids and
+    /// the universal runtime starts strictly after them.
+    #[cfg(feature = "mod-suite")]
+    #[test]
+    fn mod_offload_universal_base_follows_published_jar_first_registry() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
+        let _serial = MOB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let catalog = core_create_registry(DEFAULT_BASE_STATE_ID);
+        let mut defs = create_adapter::blockstates::core_create_block_defs();
+        defs.push(create_adapter::blockstates::BlockDef {
+            id: "zzzmod:rotary_shaft".to_string(),
+            properties: vec![PropertyDef::new("axis", &["x", "y", "z"])],
+            load_factor: 0.0,
+            capacity_factor: 8.0,
+            role: CreateBlockRole::Shaft,
+        });
+        let published = create_adapter::blockstates::create_jar_first_registry(
+            DEFAULT_BASE_STATE_ID,
+            &defs,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let published_states = published.registry().state_count() as u32;
+        assert!(
+            published_states > catalog.state_count() as u32,
+            "the JAR table must carry a block the catalog does not"
+        );
+        live_mod_publish_block_registry(Some(published));
+        let _restore = RestoreJarTable;
+
+        let mut bridge = ModOffloadBridge::new();
+        assert_eq!(
+            bridge.universal_base(),
+            DEFAULT_BASE_STATE_ID + published_states,
+            "the anchor is the published table, not the catalog"
+        );
+        // The universal runtime lands strictly after every published block
+        // state, so no profile block can shadow a JAR block's ids.
+        bridge
+            .load_profiles(vec![mod_profile::pipez_class_profile()])
+            .unwrap();
+        assert_eq!(
+            bridge
+                .universal
+                .as_ref()
+                .unwrap()
+                .registry()
+                .base_state_id(),
+            DEFAULT_BASE_STATE_ID + published_states
+        );
+        // The published block is part of the bridge's modded id space even
+        // though no factory is armed and no profile declares it.
+        assert_eq!(
+            bridge.mod_state_ids_for_block("zzzmod:rotary_shaft").len(),
+            3
+        );
+        assert!(!bridge
+            .block_domains
+            .keys()
+            .any(|id| id.starts_with("create:")));
+    }
 }
