@@ -18288,55 +18288,395 @@ fn live_menu_tick() {
 
 const COMP_POTION_CONTENTS: i64 = 31;
 
-// The built-in potion registry follows Potions.<clinit> in the 1.21.1 server.
-const LIVE_POTIONS: &[(&str, PotionKind)] = &[
-    ("water", PotionKind::Water),
-    ("mundane", PotionKind::Mundane),
-    ("thick", PotionKind::Thick),
-    ("awkward", PotionKind::Awkward),
-    ("night_vision", PotionKind::NightVision),
-    ("long_night_vision", PotionKind::LongNightVision),
-    ("invisibility", PotionKind::Invisibility),
-    ("long_invisibility", PotionKind::LongInvisibility),
-    ("leaping", PotionKind::Leaping),
-    ("long_leaping", PotionKind::LongLeaping),
-    ("strong_leaping", PotionKind::StrongLeaping),
-    ("fire_resistance", PotionKind::FireResistance),
-    ("long_fire_resistance", PotionKind::LongFireResistance),
-    ("swiftness", PotionKind::Swiftness),
-    ("long_swiftness", PotionKind::LongSwiftness),
-    ("strong_swiftness", PotionKind::StrongSwiftness),
-    ("slowness", PotionKind::Slowness),
-    ("long_slowness", PotionKind::LongSlowness),
-    ("strong_slowness", PotionKind::StrongSlowness),
-    ("turtle_master", PotionKind::TurtleMaster),
-    ("long_turtle_master", PotionKind::LongTurtleMaster),
-    ("strong_turtle_master", PotionKind::StrongTurtleMaster),
-    ("water_breathing", PotionKind::WaterBreathing),
-    ("long_water_breathing", PotionKind::LongWaterBreathing),
-    ("healing", PotionKind::Healing),
-    ("strong_healing", PotionKind::StrongHealing),
-    ("harming", PotionKind::Harming),
-    ("strong_harming", PotionKind::StrongHarming),
-    ("poison", PotionKind::Poison),
-    ("long_poison", PotionKind::LongPoison),
-    ("strong_poison", PotionKind::StrongPoison),
-    ("regeneration", PotionKind::Regeneration),
-    ("long_regeneration", PotionKind::LongRegeneration),
-    ("strong_regeneration", PotionKind::StrongRegeneration),
-    ("strength", PotionKind::Strength),
-    ("long_strength", PotionKind::LongStrength),
-    ("strong_strength", PotionKind::StrongStrength),
-    ("weakness", PotionKind::Weakness),
-    ("long_weakness", PotionKind::LongWeakness),
-    ("luck", PotionKind::Luck),
-    ("slow_falling", PotionKind::SlowFalling),
-    ("long_slow_falling", PotionKind::LongSlowFalling),
-    ("wind_charged", PotionKind::WindCharged),
-    ("weaving", PotionKind::Weaving),
-    ("oozing", PotionKind::Oozing),
-    ("infested", PotionKind::Infested),
-];
+// `assets/potion_facts_1211.json`, written from the pinned 1.21.1 server jar by
+// `tools/vanilla_data/Extract.java` through `gen_vanilla_data.sh` +
+// `build_vanilla_data.py`. The artifact is the only source of the potion and
+// mob-effect registries, each potion's `Potion.getEffects()` rows and each
+// effect's `StatusEffect.isInstant()` flag; nothing below lists a potion, an
+// effect or an effect value by hand. A checkout without the artifact (or with
+// one from another jar) logs one line naming the generator and reads an empty
+// registry instead of keeping a stale table.
+const POTION_FACTS_ASSET: &str = "assets/potion_facts_1211.json";
+const POTION_FACTS_SCHEMA: &str = "megu.potion_facts.v1";
+const POTION_FACTS_FORMAT: f64 = 1.0;
+const POTION_FACTS_MINECRAFT: &str = "1.21.1";
+const POTION_FACTS_JAR_SHA1: &str = "59353fb40c36d304f2035d51e7d6e6baa98dc05c";
+const POTION_FACTS_GENERATOR: &str = "tools/vanilla_data/gen_vanilla_data.sh";
+const POTION_FACTS_EXTRACTOR: &str = "tools/vanilla_data/Extract.java";
+
+/// One `BuiltInRegistries.MOB_EFFECT` row: the bare registry path and
+/// `StatusEffect.isInstant()` (the `MobEffect.isInstantenous()` the potion codec
+/// and `/effect` speak of), which decides whether an effect applies once on
+/// grant or becomes a timed instance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MobEffectFact {
+    name: &'static str,
+    is_instantenous: bool,
+}
+
+/// One `BuiltInRegistries.POTION` row. `effects` is `Potion.getEffects()` in
+/// list order, and every entry is a `MobEffectInstance` — the record a
+/// `potion_contents` `custom_effects` entry already carries, so a base potion
+/// and a datapack brew take one apply path. `kind` is the brewing / save enum
+/// for the registry path (see [`potion_kind_of_registry_path`]).
+#[derive(Clone, Debug, PartialEq)]
+struct PotionFact {
+    name: &'static str,
+    kind: Option<PotionKind>,
+    effects: Vec<CustomPotionEffect>,
+}
+
+/// The two registries `minecraft:potion_contents` reads, in raw-id order:
+/// `potions[i]` / `mob_effects[i]` are the ids the wire writes.
+struct PotionFactsTable {
+    potions: Vec<PotionFact>,
+    mob_effects: Vec<MobEffectFact>,
+}
+
+static POTION_FACTS: OnceLock<PotionFactsTable> = OnceLock::new();
+
+fn potion_facts() -> &'static PotionFactsTable {
+    POTION_FACTS.get_or_init(load_potion_facts)
+}
+
+/// Test hook: `true` when the pinned artifact loaded through the production
+/// loader. A test that asserts 1.21.1 registry answers skips (naming the
+/// generator) in a checkout that carries no generated data, the same contract
+/// `datapack::block_behaviour_facts_test_ready` has for its artifact.
+#[cfg(test)]
+fn potion_facts_test_ready() -> bool {
+    if !potion_facts().potions.is_empty() {
+        return true;
+    }
+    eprintln!(
+        "skipping a potion-facts assertion: run `{POTION_FACTS_GENERATOR}` to generate {POTION_FACTS_ASSET}"
+    );
+    false
+}
+
+fn empty_potion_facts() -> PotionFactsTable {
+    PotionFactsTable {
+        potions: Vec::new(),
+        mob_effects: Vec::new(),
+    }
+}
+
+fn load_potion_facts() -> PotionFactsTable {
+    let Some(bytes) = crate::structure_transform::pinned_data_bytes(POTION_FACTS_ASSET) else {
+        eprintln!(
+            "megu-server: potion facts: {POTION_FACTS_ASSET} is missing; run `{POTION_FACTS_GENERATOR}` \
+             (`{POTION_FACTS_EXTRACTOR}`) to generate the pinned potion and mob-effect registries. \
+             Until then no potion holder, potion effect or instantaneous effect resolves"
+        );
+        return empty_potion_facts();
+    };
+    match parse_potion_facts(&bytes) {
+        Ok(facts) => facts,
+        Err(error) => {
+            eprintln!(
+                "megu-server: potion facts: {POTION_FACTS_ASSET}: {error}; regenerate it with \
+                 `{POTION_FACTS_GENERATOR}`"
+            );
+            empty_potion_facts()
+        }
+    }
+}
+
+/// `minecraft:speed` -> `speed`. Both registries name the vanilla namespace only:
+/// a row from another namespace is not this pinned registry.
+fn potion_fact_path(name: &str) -> Option<&str> {
+    name.strip_prefix("minecraft:")
+}
+
+fn leak_potion_name(name: &str) -> &'static str {
+    Box::leak(name.to_string().into_boxed_str())
+}
+
+/// Header checks keep a table from another jar or generator from being read as
+/// this build's registries; the raw ids are checked to be the contiguous
+/// `0..n-1` registry so a shifted registry fails instead of mislabelling a row.
+fn parse_potion_facts(bytes: &[u8]) -> Result<PotionFactsTable, String> {
+    use crate::json::{jarr, jbool, jint, js, jnum, jstr};
+    let doc = crate::json::jparse(bytes).ok_or("not a JSON document")?;
+    if jstr(&doc, "schema").as_deref() != Some(POTION_FACTS_SCHEMA) {
+        return Err(format!(
+            "schema {:?} != {POTION_FACTS_SCHEMA}",
+            jstr(&doc, "schema")
+        ));
+    }
+    if jnum(&doc, "format") != Some(POTION_FACTS_FORMAT) {
+        return Err(format!(
+            "format {:?} != {POTION_FACTS_FORMAT}",
+            jnum(&doc, "format")
+        ));
+    }
+    if jstr(&doc, "minecraft_version").as_deref() != Some(POTION_FACTS_MINECRAFT) {
+        return Err(format!(
+            "minecraft_version {:?} != {POTION_FACTS_MINECRAFT}",
+            jstr(&doc, "minecraft_version")
+        ));
+    }
+    let provenance = js(&doc, "provenance").ok_or("no provenance object")?;
+    if jstr(provenance, "jar_sha1").as_deref() != Some(POTION_FACTS_JAR_SHA1) {
+        return Err("provenance.jar_sha1 is not the pinned 1.21.1 server jar".to_string());
+    }
+    if jstr(provenance, "extractor").as_deref() != Some(POTION_FACTS_EXTRACTOR) {
+        return Err(format!(
+            "provenance.extractor {:?} != {POTION_FACTS_EXTRACTOR}",
+            jstr(provenance, "extractor")
+        ));
+    }
+
+    let mut mob_effects: Vec<MobEffectFact> = Vec::new();
+    for row in jarr(&doc, "mob_effects").ok_or("no mob_effects array")? {
+        let id = jint(row, "registry_id", -1);
+        if id != mob_effects.len() as i32 {
+            return Err(format!(
+                "mob effect raw id {id} is out of order at {}",
+                mob_effects.len()
+            ));
+        }
+        let name = jstr(row, "id").ok_or("a mob effect row has no id")?;
+        let path = potion_fact_path(&name)
+            .ok_or_else(|| format!("mob effect {name} is not in the minecraft namespace"))?;
+        // `StatusEffect.isInstant()` is a class fact, not a default: a row
+        // without it would silently become a timed effect.
+        if js(row, "is_instantenous").is_none() {
+            return Err(format!("mob effect {name} has no is_instantenous column"));
+        }
+        mob_effects.push(MobEffectFact {
+            name: leak_potion_name(path),
+            is_instantenous: jbool(row, "is_instantenous", false),
+        });
+    }
+
+    let mut potions: Vec<PotionFact> = Vec::new();
+    for row in jarr(&doc, "potions").ok_or("no potions array")? {
+        let id = jint(row, "registry_id", -1);
+        if id != potions.len() as i32 {
+            return Err(format!(
+                "potion raw id {id} is out of order at {}",
+                potions.len()
+            ));
+        }
+        let name = jstr(row, "id").ok_or("a potion row has no id")?;
+        let path = potion_fact_path(&name)
+            .ok_or_else(|| format!("potion {name} is not in the minecraft namespace"))?;
+        // `Potion.baseName` is the potion's shared-name field: the base row a
+        // modified potion derives from (`strong_healing` carries `healing`), or
+        // the potion's own path when vanilla registers it with a name
+        // (`turtle_master`). Any other prefix is a naming scheme this tree cannot
+        // spell, so the table fails closed instead of guessing.
+        if let Some(base) = jstr(row, "base_name") {
+            let modifier = path
+                .strip_suffix(base.as_str())
+                .ok_or_else(|| format!("potion {name} does not end with its base name {base}"))?;
+            if !modifier.is_empty() && !matches!(modifier, "long_" | "strong_") {
+                return Err(format!(
+                    "potion {name} carries base name {base} without a potion modifier"
+                ));
+            }
+        }
+        let mut effects = Vec::new();
+        for effect in
+            jarr(row, "effects").ok_or_else(|| format!("potion {name} has no effects array"))?
+        {
+            effects.push(parse_potion_effect_row(effect, &mob_effects)?);
+        }
+        let kind = potion_kind_of_registry_path(path);
+        if kind.is_none() {
+            return Err(format!(
+                "potion {name} has no PotionKind: the brewing enum cannot name the registry path"
+            ));
+        }
+        potions.push(PotionFact {
+            name: leak_potion_name(path),
+            kind,
+            effects,
+        });
+    }
+
+    if mob_effects.is_empty() {
+        return Err("the mob effect registry is empty".to_string());
+    }
+    if potions.is_empty() {
+        return Err("the potion registry is empty".to_string());
+    }
+    Ok(PotionFactsTable {
+        potions,
+        mob_effects,
+    })
+}
+
+/// One `Potion.getEffects()` row: the `MobEffectInstance` fields the artifact
+/// records (`getEffectType`/`getDuration`/`getAmplifier`/`isAmbient`/
+/// `shouldShowParticles`/`shouldShowIcon`). The effect name is checked against
+/// the mob-effect registry, so a row whose id and name disagree is refused
+/// rather than applied as the wrong effect.
+fn parse_potion_effect_row(
+    row: &crate::json::J,
+    mob_effects: &[MobEffectFact],
+) -> Result<CustomPotionEffect, String> {
+    use crate::json::{jbool, jint, js, jstr};
+    let name = jstr(row, "effect_id").ok_or("a potion effect row has no effect_id")?;
+    let path = potion_fact_path(&name)
+        .ok_or_else(|| format!("potion effect {name} is not in the minecraft namespace"))?;
+    let registry_id = jint(row, "effect_registry_id", -1);
+    let id = usize::try_from(registry_id)
+        .ok()
+        .filter(|id| *id < mob_effects.len())
+        .ok_or_else(|| {
+            format!(
+                "potion effect {name} names registry id {registry_id} outside the mob effect registry"
+            )
+        })?;
+    if mob_effects[id].name != path {
+        return Err(format!(
+            "potion effect {name} names registry id {registry_id}, which is {}",
+            mob_effects[id].name
+        ));
+    }
+    for column in [
+        "duration_ticks",
+        "amplifier",
+        "ambient",
+        "visible",
+        "show_icon",
+    ] {
+        if js(row, column).is_none() {
+            return Err(format!("potion effect {name} has no {column} column"));
+        }
+    }
+    let duration = jint(row, "duration_ticks", -1);
+    if duration < 0 {
+        return Err(format!("potion effect {name} has a negative duration"));
+    }
+    let amplifier = jint(row, "amplifier", -1);
+    if amplifier < 0 {
+        return Err(format!("potion effect {name} has a negative amplifier"));
+    }
+    Ok(CustomPotionEffect {
+        effect: registry_id,
+        amplifier,
+        duration,
+        ambient: jbool(row, "ambient", false),
+        visible: jbool(row, "visible", true),
+        show_icon: jbool(row, "show_icon", true),
+        hidden: None,
+    })
+}
+
+/// Every `PotionKind` with the registry path vanilla spells it as. The enum
+/// lives in `player_mechanisms.rs` (brewing and the world-block-entity save
+/// codec own it), so its variants are enumerated once here — as identifiers,
+/// never as a table of potion names: [`potion_registry_path`] derives each path
+/// from the identifier itself, which is exactly the vanilla scheme, and a test
+/// pins that derivation against all 46 artifact rows.
+macro_rules! potion_kind_registry_names {
+    ($($kind:ident),* $(,)?) => {
+        fn potion_kind_registry_names() -> Vec<(PotionKind, String)> {
+            vec![$( (PotionKind::$kind, potion_registry_path(stringify!($kind))), )*]
+        }
+    };
+}
+
+potion_kind_registry_names!(
+    Water,
+    Mundane,
+    Thick,
+    Awkward,
+    NightVision,
+    LongNightVision,
+    Invisibility,
+    LongInvisibility,
+    Leaping,
+    LongLeaping,
+    StrongLeaping,
+    FireResistance,
+    LongFireResistance,
+    Swiftness,
+    LongSwiftness,
+    StrongSwiftness,
+    Slowness,
+    LongSlowness,
+    StrongSlowness,
+    TurtleMaster,
+    LongTurtleMaster,
+    StrongTurtleMaster,
+    WaterBreathing,
+    LongWaterBreathing,
+    Healing,
+    StrongHealing,
+    Harming,
+    StrongHarming,
+    Poison,
+    LongPoison,
+    StrongPoison,
+    Regeneration,
+    LongRegeneration,
+    StrongRegeneration,
+    Strength,
+    LongStrength,
+    StrongStrength,
+    Weakness,
+    LongWeakness,
+    Luck,
+    SlowFalling,
+    LongSlowFalling,
+    WindCharged,
+    Oozing,
+    Infested,
+    Weaving,
+);
+
+/// `LongNightVision` -> `long_night_vision`: a variant identifier is the
+/// registry path in PascalCase, the way `Registries.POTION` spells it.
+fn potion_registry_path(ident: &str) -> String {
+    let mut path = String::with_capacity(ident.len() + 3);
+    for (index, ch) in ident.char_indices() {
+        if ch.is_ascii_uppercase() {
+            if index != 0 {
+                path.push('_');
+            }
+            path.push(ch.to_ascii_lowercase());
+        } else {
+            path.push(ch);
+        }
+    }
+    path
+}
+
+fn potion_kind_of_registry_path(path: &str) -> Option<PotionKind> {
+    potion_kind_registry_names()
+        .into_iter()
+        .find(|(_, candidate)| candidate == path)
+        .map(|(kind, _)| kind)
+}
+
+/// `BuiltInRegistries.POTION` in raw-id order: `LIVE_POTIONS[id]` is the row a
+/// `minecraft:potion_contents` holder VarInt names, and `.1` is the brewing /
+/// save enum this tree keys potions on (`update_live_potion`, the tipped-arrow
+/// trade payload, `/set_potion`). Empty when the artifact is absent or refused,
+/// which makes every potion holder unreadable instead of reading a stale table.
+static LIVE_POTIONS: std::sync::LazyLock<Vec<(&'static str, PotionKind)>> =
+    std::sync::LazyLock::new(|| {
+        let potions = &potion_facts().potions;
+        let mut registry = Vec::with_capacity(potions.len());
+        for row in potions {
+            let Some(kind) = row.kind else {
+                // The loader refuses a registry it cannot name in full, so this
+                // is only reachable if that invariant broke; an empty registry
+                // then fails closed exactly like the artifact-absent state.
+                eprintln!(
+                    "megu-server: potion facts: {} has no PotionKind; the potion registry is unavailable",
+                    row.name
+                );
+                return Vec::new();
+            };
+            registry.push((row.name, kind));
+        }
+        registry
+    });
 
 /// A live stack's `minecraft:potion_contents` decoded through
 /// `PotionContents.STREAM_CODEC`: the optional base potion holder (1.21.1's
@@ -18446,93 +18786,22 @@ fn update_live_potion(stack: &mut Stack, potion: BrewingPotion) {
     comp_set(&mut stack.2, COMP_POTION_CONTENTS, contents);
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct PotionEffectSpec {
-    effect: &'static str,
-    amplifier: i32,
-    game_ticks: u32,
+/// `Potion.getEffects()` for a brewing kind, in the artifact's list order (the
+/// order `PotionContents.forEachEffect` applies them in). Empty when the
+/// registry facts are absent or the kind has no registry row.
+fn potion_effect_specs(kind: PotionKind) -> &'static [CustomPotionEffect] {
+    potion_id_of_kind(kind)
+        .and_then(|id| potion_facts().potions.get(id))
+        .map(|row| row.effects.as_slice())
+        .unwrap_or(&[])
 }
 
-fn potion_effect_specs(kind: PotionKind) -> Vec<PotionEffectSpec> {
-    use PotionKind::*;
-    const fn spec(effect: &'static str, amplifier: i32, game_ticks: u32) -> PotionEffectSpec {
-        PotionEffectSpec { effect, amplifier, game_ticks }
-    }
-    match kind {
-        NightVision => vec![spec("night_vision", 0, 3600)],
-        LongNightVision => vec![spec("night_vision", 0, 9600)],
-        Invisibility => vec![spec("invisibility", 0, 3600)],
-        LongInvisibility => vec![spec("invisibility", 0, 9600)],
-        Leaping => vec![spec("jump_boost", 0, 3600)],
-        LongLeaping => vec![spec("jump_boost", 0, 9600)],
-        StrongLeaping => vec![spec("jump_boost", 1, 1800)],
-        FireResistance => vec![spec("fire_resistance", 0, 3600)],
-        LongFireResistance => vec![spec("fire_resistance", 0, 9600)],
-        Swiftness => vec![spec("speed", 0, 3600)],
-        LongSwiftness => vec![spec("speed", 0, 9600)],
-        StrongSwiftness => vec![spec("speed", 1, 1800)],
-        Slowness => vec![spec("slowness", 0, 1800)],
-        LongSlowness => vec![spec("slowness", 0, 4800)],
-        StrongSlowness => vec![spec("slowness", 3, 400)],
-        TurtleMaster => vec![
-            spec("slowness", 3, 400),
-            spec("resistance", 2, 400),
-        ],
-        LongTurtleMaster => vec![
-            spec("slowness", 3, 800),
-            spec("resistance", 2, 800),
-        ],
-        StrongTurtleMaster => vec![
-            spec("slowness", 5, 400),
-            spec("resistance", 3, 400),
-        ],
-        WaterBreathing => vec![spec("water_breathing", 0, 3600)],
-        LongWaterBreathing => vec![spec("water_breathing", 0, 9600)],
-        Poison => vec![spec("poison", 0, 900)],
-        LongPoison => vec![spec("poison", 0, 1800)],
-        StrongPoison => vec![spec("poison", 1, 432)],
-        Regeneration => vec![spec("regeneration", 0, 900)],
-        LongRegeneration => vec![spec("regeneration", 0, 1800)],
-        StrongRegeneration => vec![spec("regeneration", 1, 450)],
-        Strength => vec![spec("strength", 0, 3600)],
-        LongStrength => vec![spec("strength", 0, 9600)],
-        StrongStrength => vec![spec("strength", 1, 1800)],
-        Weakness => vec![spec("weakness", 0, 1800)],
-        LongWeakness => vec![spec("weakness", 0, 4800)],
-        Luck => vec![spec("luck", 0, 6000)],
-        SlowFalling => vec![spec("slow_falling", 0, 1800)],
-        LongSlowFalling => vec![spec("slow_falling", 0, 4800)],
-        WindCharged => vec![spec("wind_charged", 0, 3600)],
-        Weaving => vec![spec("weaving", 0, 3600)],
-        Oozing => vec![spec("oozing", 0, 3600)],
-        Infested => vec![spec("infested", 0, 3600)],
-        Water | Mundane | Thick | Awkward | Healing | StrongHealing | Harming | StrongHarming => Vec::new(),
-    }
-}
-
-/// The instant Health/Damage pair of a potion, delegating to the canonical
-/// `HealOrHarmMobEffect` amount in [`effects::instant_effect_health_delta`]:
-/// Instant Health restores `4 << amplifier`, Instant Damage deals
-/// `6 << amplifier`, the pair inverts on an undead target, and `scale` is the
-/// splash/lingering distance factor. `None` for every non-instant potion.
-fn potion_instant_health(
-    kind: PotionKind,
-    inverted_heal_and_harm: bool,
-    scale: f32,
-) -> Option<f32> {
-    let (harm, amplifier) = match kind {
-        PotionKind::Healing => (false, 0),
-        PotionKind::StrongHealing => (false, 1),
-        PotionKind::Harming => (true, 0),
-        PotionKind::StrongHarming => (true, 1),
-        _ => return None,
-    };
-    Some(effects::instant_effect_health_delta(
-        harm,
-        amplifier,
-        inverted_heal_and_harm,
-        scale,
-    ))
+/// The registry id a brewing kind is written with: the position of the row whose
+/// `PotionKind` matches, i.e. what [`LIVE_POTIONS`] was built for.
+fn potion_id_of_kind(kind: PotionKind) -> Option<usize> {
+    LIVE_POTIONS
+        .iter()
+        .position(|&(_, candidate)| candidate == kind)
 }
 
 /// The Absorption effect's heart grant (`4.0 * (amplifier + 1)`) is a floor,
@@ -18544,12 +18813,95 @@ fn grant_absorption_floor(c: &Client, amp: i32) {
     *absorb = (*absorb).max(grant);
 }
 
-fn potion_apply_instant(c: &Client, kind: PotionKind, scale: f32) {
-    // A player is never in `#minecraft:undead`, so the pair never inverts here.
-    let Some(amount) = potion_instant_health(kind, false, scale) else {
-        return;
-    };
-    apply_instant_health_delta(c, amount);
+/// The instantaneous effects of 1.21.1: `StatusEffect.isInstant()` is true for
+/// exactly `instant_health`, `instant_damage` and `saturation`. Returns `false`
+/// when the registry names an instant effect this tree has no behaviour for, so
+/// the caller reports it instead of granting a timed instance.
+fn apply_instant_potion_effect(
+    c: &Client,
+    effect: &str,
+    amplifier: i32,
+    instant_scale: f32,
+) -> bool {
+    match effect {
+        // `HealOrHarmMobEffect.applyInstantEffect`: the splash proximity scales
+        // the amount, `(int)(proximity * (magnitude << amplifier) + 0.5)`; a
+        // player is never in `#minecraft:undead`, so the pair never inverts here.
+        "instant_health" => {
+            apply_instant_health_delta(
+                c,
+                effects::instant_effect_health_delta(false, amplifier, false, instant_scale),
+            );
+            true
+        }
+        "instant_damage" => {
+            apply_instant_health_delta(
+                c,
+                effects::instant_effect_health_delta(true, amplifier, false, instant_scale),
+            );
+            true
+        }
+        // `SaturationMobEffect.applyEffectTick` ->
+        // `player.getFoodData().eat(amplifier + 1, 1.0F)`, reached through the
+        // inherited `StatusEffect.applyInstantEffect`; the class overrides only
+        // `applyEffectTick`, so the splash proximity never reaches it.
+        "saturation" => {
+            apply_instant_saturation(c, amplifier);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// `HungerManager.eat(amplifier + 1, 1.0F)`: `amplifier + 1` food, then
+/// `food * 1.0 * 2.0` saturation capped at the resulting food level — the shared
+/// `FoodData.values_after_eating` model every eat path uses.
+fn apply_instant_saturation(c: &Client, amplifier: i32) {
+    let food_gain = amplifier.saturating_add(1).max(0);
+    let mut food = c.food.lock().unwrap_or_else(|e| e.into_inner());
+    let mut sat = c.sat.lock().unwrap_or_else(|e| e.into_inner());
+    let (next_food, next_sat) =
+        FoodData::values_after_eating(*food, *sat, food_gain, food_gain as f32 * 2.0);
+    let changed = (next_food, next_sat) != (*food, *sat);
+    *food = next_food;
+    *sat = next_sat;
+    drop(sat);
+    drop(food);
+    if changed {
+        // `ServerPlayer` syncs food and saturation through the health packet, the
+        // same one the eat path in this file sends after a `values_after_eating`.
+        // The payload is built before the socket lock, as in that path.
+        let hp = *c.hp.lock().unwrap_or_else(|e| e.into_inner());
+        let packet = health_pkt_c(hp, c);
+        let _ = send_packet(
+            &mut c.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            0x5d,
+            packet,
+        );
+    }
+}
+
+/// One line per shape, never a silent drop: the artifact is the authority, so an
+/// effect the registry cannot name (or an instantaneous effect with no ported
+/// behaviour) is reported once instead of being applied as the wrong class.
+static POTION_EFFECT_UNRESOLVED_LOGGED: OnceLock<()> = OnceLock::new();
+static POTION_INSTANT_UNPORTED_LOGGED: OnceLock<()> = OnceLock::new();
+
+fn note_unresolved_potion_effect(id: i32, loaded: usize) {
+    if POTION_EFFECT_UNRESOLVED_LOGGED.set(()).is_ok() {
+        eprintln!(
+            "megu-server: potion effect registry id {id} has no row in {POTION_FACTS_ASSET} \
+             ({loaded} effects loaded); the effect is skipped"
+        );
+    }
+}
+
+fn note_unported_instant_effect(name: &str) {
+    if POTION_INSTANT_UNPORTED_LOGGED.set(()).is_ok() {
+        eprintln!(
+            "megu-server: instantaneous mob effect {name} has no ported behaviour; the effect is skipped"
+        );
+    }
 }
 
 /// The shared `LivingEntity.heal`/hurt tail of every instant effect: vanilla
@@ -18567,40 +18919,36 @@ fn apply_instant_health_delta(c: &Client, amount: f32) {
     apply_signed_health_delta(c, scaled);
 }
 
-/// One `PotionContents.forEachEffect` entry. `forEachEffect` yields the base
-/// potion's effects and then the component's `custom_effects`; an
-/// instantaneous effect (`MobEffect.isInstantenous()`, the
-/// `HealOrHarmMobEffect` pair [`potion_instant_health`] models) applies its
-/// amount immediately, every other effect enters the live effect store scaled
-/// by the splash/lingering distance factor (`MobEffectInstance.mapDuration`).
-fn potion_apply_custom_effect(
+/// One `PotionContents.forEachEffect` entry. The mob-effect registry says whether
+/// the effect is instantaneous (`StatusEffect.isInstant()`): an instantaneous
+/// effect applies once on grant and never enters the effect store, every other
+/// effect is scaled by the splash/lingering distance
+/// (`MobEffectInstance.mapDuration`) and stored.
+fn potion_apply_effect(
     c: &Client,
     effect: &CustomPotionEffect,
     duration_scale: f32,
     instant_scale: f32,
 ) {
-    // `InstantaneousMobEffect` membership is a class fact (`HealOrHarmMobEffect`
-    // is the only instantenous class pair in 1.21.1); the effect-facts artifact
-    // has no instant column yet, so the pair is read from the registry name the
-    // same way `potion_instant_health` keys its two kinds.
-    let registry_id = effect.effect + 1;
-    let instant = match effects::effect_registry_name(registry_id) {
-        Some("instant_health") => Some(false),
-        Some("instant_damage") => Some(true),
-        _ => None,
+    let facts = potion_facts();
+    let row = usize::try_from(effect.effect)
+        .ok()
+        .and_then(|id| facts.mob_effects.get(id));
+    let Some(row) = row else {
+        note_unresolved_potion_effect(effect.effect, facts.mob_effects.len());
+        return;
     };
-    if let Some(harm) = instant {
-        // A player is never in `#minecraft:undead`.
-        let amount =
-            effects::instant_effect_health_delta(harm, effect.amplifier, false, instant_scale);
-        apply_instant_health_delta(c, amount);
+    if row.is_instantenous {
+        if !apply_instant_potion_effect(c, row.name, effect.amplifier, instant_scale) {
+            note_unported_instant_effect(row.name);
+        }
         return;
     }
     let scaled = (f64::from(effect.duration.max(0)) * f64::from(duration_scale.max(0.0))).floor();
     if scaled < 1.0 {
         return;
     }
-    if let Some(id) = effects::effect_internal_id(registry_id) {
+    if let Some(id) = live_effect_id(row.name) {
         live_grant_effect(c, id, effect.amplifier, server_ticks(scaled as u64) as i32);
     }
 }
@@ -18611,20 +18959,16 @@ fn potion_apply_to_player(
     duration_scale: f32,
     instant_scale: f32,
 ) {
+    // `PotionContents.forEachEffect` yields the base potion's
+    // `Potion.getEffects()` rows and then the component's `custom_effects`; both
+    // are `MobEffectInstance`s, so both take the same apply path.
     if let Some(kind) = contents.kind {
-        for spec in potion_effect_specs(kind) {
-            let scaled = (f64::from(spec.game_ticks) * f64::from(duration_scale.max(0.0))).floor();
-            if scaled < 1.0 {
-                continue;
-            }
-            if let Some(id) = live_effect_id(spec.effect) {
-                live_grant_effect(c, id, spec.amplifier, server_ticks(scaled as u64) as i32);
-            }
+        for effect in potion_effect_specs(kind) {
+            potion_apply_effect(c, effect, duration_scale, instant_scale);
         }
-        potion_apply_instant(c, kind, instant_scale);
     }
     for effect in &contents.custom_effects {
-        potion_apply_custom_effect(c, effect, duration_scale, instant_scale);
+        potion_apply_effect(c, effect, duration_scale, instant_scale);
     }
 }
 
@@ -27835,17 +28179,30 @@ mod surv2_trials_furnaces_potions_tests {
 
         let _guard = crate::world_guard();
 
-        assert!(potion_effect_specs(PotionKind::Swiftness)
-            .iter()
-            .any(|spec| spec.effect == "speed" && spec.game_ticks == 3600));
-        assert_eq!(
-            potion_instant_health(PotionKind::Healing, false, 1.0),
-            Some(4.0)
-        );
-        assert_eq!(
-            potion_instant_health(PotionKind::StrongHarming, false, 1.0),
-            Some(-12.0)
-        );
+        // `Potion.getEffects()` is the pinned potion registry: swiftness is
+        // `speed` at amplifier 0 for 3600 ticks, healed and harmed instant
+        // potions are the instantaneous pair.
+        if potion_facts_test_ready() {
+            let speed = effects::effect_registry_id("speed").expect("speed effect") - 1;
+            assert!(potion_effect_specs(PotionKind::Swiftness)
+                .iter()
+                .any(|effect| effect.effect == speed && effect.duration == 3600));
+            let healing = potion_effect_specs(PotionKind::Healing);
+            assert_eq!(healing.len(), 1, "healing carries one instant row");
+            assert_eq!(
+                healing[0].effect,
+                effects::effect_registry_id("instant_health").expect("instant health") - 1
+            );
+            assert_eq!(
+                effects::instant_effect_health_delta(false, healing[0].amplifier, false, 1.0),
+                4.0
+            );
+            let strong_harming = potion_effect_specs(PotionKind::StrongHarming);
+            assert_eq!(
+                effects::instant_effect_health_delta(true, strong_harming[0].amplifier, false, 1.0),
+                -12.0
+            );
+        }
         let boosted = elytra_firework_boost_step([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
         assert!(boosted[2] > 0.8, "the vanilla elytra rocket accelerates along look");
         assert_eq!(firework_lifetime_game_ticks(1, 0, 0), 20);
@@ -27887,6 +28244,12 @@ mod surv2_trials_furnaces_potions_tests {
         );
         assert_eq!(*client.food.lock().unwrap_or_else(|e| e.into_inner()), 10);
 
+        // The drink/splash/lingering uses below need the pinned potion registry
+        // (a holder id has no meaning without it), so a checkout that carries no
+        // generated artifact skips them instead of asserting an empty registry.
+        if !potion_facts_test_ready() {
+            return;
+        }
         let potion_item = name_to_item("potion").unwrap();
         let swiftness = LIVE_POTIONS
             .iter()
@@ -28183,61 +28546,68 @@ mod jukebox_song_table_and_potion_anvil_wiring_tests {
         assert_eq!(songs[&"minecraft:cat".to_string()].1.comparator_output, 2);
     }
 
-    /// The four instant potions read their amount from the canonical
-    /// `HealOrHarmMobEffect` table, so undead inversion and splash scaling come
-    /// from the same source as a stored instant effect.
+    /// The four instant potions are the registry's instantaneous
+    /// `instant_health` / `instant_damage` rows: the potion path therefore runs
+    /// the canonical `HealOrHarmMobEffect` amount (undead inversion and the
+    /// splash proximity scale live in `effects::instant_effect_health_delta`,
+    /// not in a second table here).
     #[test]
-    fn instant_potion_amounts_invert_on_undead_and_scale_by_proximity() {
-        for (kind, harm, amplifier) in [
-            (PotionKind::Healing, false, 0),
-            (PotionKind::StrongHealing, false, 1),
-            (PotionKind::Harming, true, 0),
-            (PotionKind::StrongHarming, true, 1),
-        ] {
-            assert_eq!(
-                potion_instant_health(kind, false, 1.0),
-                Some(effects::instant_effect_health_delta(
-                    harm, amplifier, false, 1.0
-                ))
-            );
+    fn instant_potion_amounts_come_from_the_instantaneous_registry_rows() {
+        if !potion_facts_test_ready() {
+            return;
         }
-        assert_eq!(
-            potion_instant_health(PotionKind::Healing, true, 1.0),
-            Some(-6.0),
-            "instant health hurts an undead target"
-        );
-        assert_eq!(
-            potion_instant_health(PotionKind::StrongHealing, true, 1.0),
-            Some(-12.0)
-        );
-        assert_eq!(
-            potion_instant_health(PotionKind::Harming, true, 1.0),
-            Some(4.0),
-            "instant damage heals an undead target"
-        );
-        assert_eq!(
-            potion_instant_health(PotionKind::StrongHarming, true, 1.0),
-            Some(8.0)
-        );
-        // Splash and lingering proximity scales multiply the amount.
-        assert_eq!(
-            potion_instant_health(PotionKind::StrongHarming, false, 0.25),
-            Some(-3.0)
-        );
-        assert_eq!(
-            potion_instant_health(PotionKind::StrongHarming, false, 0.5),
-            Some(-6.0)
-        );
-        assert_eq!(potion_instant_health(PotionKind::Water, false, 1.0), None);
-        assert_eq!(
-            potion_instant_health(PotionKind::Swiftness, false, 1.0),
-            None
-        );
+        for (kind, effect, amplifier) in [
+            (PotionKind::Healing, "instant_health", 0),
+            (PotionKind::StrongHealing, "instant_health", 1),
+            (PotionKind::Harming, "instant_damage", 0),
+            (PotionKind::StrongHarming, "instant_damage", 1),
+        ] {
+            let rows = potion_effect_specs(kind);
+            assert_eq!(rows.len(), 1, "{kind:?} carries exactly one instant row");
+            assert_eq!(
+                rows[0].effect,
+                effects::effect_registry_id(effect).expect("effect id") - 1
+            );
+            assert_eq!(rows[0].amplifier, amplifier);
+            assert_eq!(rows[0].duration, 1, "an instant potion carries a 1-tick instance");
+            let fact = &potion_facts().mob_effects[usize::try_from(rows[0].effect).expect("id")];
+            assert_eq!(fact.name, effect);
+            assert!(fact.is_instantenous, "the registry marks {effect} instantaneous");
+        }
+        // Every effect of a timed potion is a timed effect.
+        let facts = potion_facts();
+        for effect in potion_effect_specs(PotionKind::Swiftness) {
+            let row = &facts.mob_effects[usize::try_from(effect.effect).expect("id")];
+            assert!(!row.is_instantenous, "{} is a timed effect", row.name);
+        }
     }
 
+    /// The instant potions apply through the production
+    /// `potion_apply_to_player`: the amount is the shared
+    /// `HealOrHarmMobEffect` delta scaled by the splash proximity, and a dead
+    /// player still cannot be healed back.
     #[test]
     fn instant_potion_application_matches_the_delegated_amounts() {
+        if !potion_facts_test_ready() {
+            return;
+        }
         let (client, _receiver) = crate::effect_tests::client_pair();
+        let client = Arc::new(client);
+        // The drink/splash arm hands `potion_apply_to_player` the contents it
+        // decoded, so the fixture builds the same component through the
+        // production encoder.
+        let contents = |kind: PotionKind| {
+            let id = potion_id_of_kind(kind).expect("registry row");
+            let stack = (
+                name_to_item("potion").expect("potion item"),
+                1,
+                vec![(
+                    COMP_POTION_CONTENTS,
+                    encode_potion_contents_payload(Some(id as i64), None, &[]),
+                )],
+            );
+            live_potion_contents(&stack).expect("the component decodes")
+        };
         let hp = || *client.hp.lock().unwrap_or_else(|e| e.into_inner());
         // Instant damage goes through `hurt`, so each application must clear
         // the invulnerability window the previous one opened — the same
@@ -28249,24 +28619,24 @@ mod jukebox_song_table_and_potion_anvil_wiring_tests {
                 .unwrap_or_else(|e| e.into_inner()) = 0;
             *client.last_hurt.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
         };
-        potion_apply_instant(&client, PotionKind::Healing, 1.0);
+        potion_apply_to_player(&client, &contents(PotionKind::Healing), 1.0, 1.0);
         assert_eq!(hp(), 20.0, "a full bar clamps instant health");
         *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 10.0;
-        potion_apply_instant(&client, PotionKind::Healing, 1.0);
+        potion_apply_to_player(&client, &contents(PotionKind::Healing), 1.0, 1.0);
         assert_eq!(hp(), 14.0);
         fresh_window();
-        potion_apply_instant(&client, PotionKind::StrongHarming, 0.5);
+        potion_apply_to_player(&client, &contents(PotionKind::StrongHarming), 1.0, 0.5);
         assert_eq!(hp(), 8.0, "half proximity lands half of the 12 damage");
         fresh_window();
-        potion_apply_instant(&client, PotionKind::StrongHarming, 1.0);
+        potion_apply_to_player(&client, &contents(PotionKind::StrongHarming), 1.0, 1.0);
         assert_eq!(hp(), 0.0, "instant damage clamps at zero");
         // `LivingEntity.heal` is gated on `isAlive`: a dead player does not
         // come back from a splash of healing.
-        potion_apply_instant(&client, PotionKind::StrongHealing, 1.0);
+        potion_apply_to_player(&client, &contents(PotionKind::StrongHealing), 1.0, 1.0);
         assert_eq!(hp(), 0.0, "a dead player cannot be healed back");
         *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 4.0;
         fresh_window();
-        potion_apply_instant(&client, PotionKind::StrongHealing, 1.0);
+        potion_apply_to_player(&client, &contents(PotionKind::StrongHealing), 1.0, 1.0);
         assert_eq!(hp(), 12.0, "strong healing restores 4 << 1 = 8");
     }
 
@@ -28275,11 +28645,24 @@ mod jukebox_song_table_and_potion_anvil_wiring_tests {
     /// boosted player back to the base bar.
     #[test]
     fn instant_health_potion_heals_past_twenty_with_health_boost() {
+        if !potion_facts_test_ready() {
+            return;
+        }
         let _guard = crate::world_guard();
         let (client, _receiver) = crate::effect_tests::client_pair();
         set_effect_max_health_bonus(&client.name, 8.0);
         *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 18.0;
-        potion_apply_instant(&client, PotionKind::Healing, 1.0);
+        let id = potion_id_of_kind(PotionKind::Healing).expect("healing registry row");
+        let stack = (
+            name_to_item("potion").expect("potion item"),
+            1,
+            vec![(
+                COMP_POTION_CONTENTS,
+                encode_potion_contents_payload(Some(id as i64), None, &[]),
+            )],
+        );
+        let contents = live_potion_contents(&stack).expect("the component decodes");
+        potion_apply_to_player(&client, &contents, 1.0, 1.0);
         assert_eq!(
             *client.hp.lock().unwrap_or_else(|e| e.into_inner()),
             22.0,
@@ -31178,6 +31561,10 @@ mod vp2_potion_and_entity_item_tests {
             "the truncated [1, 0] shape must not validate"
         );
 
+        // The holder id only resolves to a potion through the pinned registry.
+        if !potion_facts_test_ready() {
+            return;
+        }
         let contents = live_potion_contents(&potion_stack(payload)).expect("water bottle decodes");
         assert_eq!(contents.form, PotionForm::Drinkable);
         assert_eq!(contents.kind, Some(PotionKind::Water));
@@ -31210,6 +31597,10 @@ mod vp2_potion_and_entity_item_tests {
         assert!(slot_read_component(payload, &mut p, COMP_POTION_CONTENTS, 0).is_some());
         assert_eq!(p, payload.len());
 
+        // The holder id only resolves to a potion through the pinned registry.
+        if !potion_facts_test_ready() {
+            return;
+        }
         let contents = live_potion_contents(&(item_id, 1, comps)).expect("encoded contents decode");
         assert_eq!(contents.kind, Some(PotionKind::Swiftness));
         assert_eq!(contents.custom_color, Some(-13_083_194));
@@ -31273,6 +31664,9 @@ mod vp2_potion_and_entity_item_tests {
     /// custom brew grants them for a drinking player.
     #[test]
     fn drinking_a_custom_potion_grants_its_custom_effect() {
+        if !potion_facts_test_ready() {
+            return;
+        }
         let _guard = crate::world_guard();
         let (client, _peer) = crate::effect_tests::client_pair_with_eid(42_902);
         let item = with_component(
@@ -31305,6 +31699,9 @@ mod vp2_potion_and_entity_item_tests {
     /// amount as the base instant pair (`4 << amplifier` for instant health).
     #[test]
     fn custom_instant_effect_applies_the_vanilla_amount() {
+        if !potion_facts_test_ready() {
+            return;
+        }
         let _guard = crate::world_guard();
         let (client, _peer) = crate::effect_tests::client_pair_with_eid(42_903);
         *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 4.0;
@@ -31320,6 +31717,49 @@ mod vp2_potion_and_entity_item_tests {
             *client.hp.lock().unwrap_or_else(|e| e.into_inner()),
             12.0,
             "instant health amplifier 1 restores 4 << 1 = 8 of the missing 16"
+        );
+    }
+
+    /// `minecraft:saturation` is instantaneous in 1.21.1 (`StatusEffect.isInstant()`
+    /// is `true` for `MobEffects.SATURATION`: `SaturationMobEffect` extends
+    /// `InstantStatusEffect` and reaches `FoodData.eat(amplifier + 1, 1.0F)`
+    /// through the inherited `applyInstantEffect`), so a custom effect restores
+    /// food and saturation when it is granted instead of becoming a 1-tick timed
+    /// instance that a splash's distance scaling can drop entirely.
+    #[test]
+    fn custom_saturation_effect_restores_food_immediately() {
+        if !potion_facts_test_ready() {
+            return;
+        }
+        let _guard = crate::world_guard();
+        let (client, _peer) = crate::effect_tests::client_pair_with_eid(42_905);
+        *client.food.lock().unwrap_or_else(|e| e.into_inner()) = 10;
+        *client.sat.lock().unwrap_or_else(|e| e.into_inner()) = 2.0;
+        let item = with_component(
+            loot_item("minecraft:potion", 1),
+            "minecraft:potion_contents",
+            r#"{"custom_effects":[{"id":"minecraft:saturation","amplifier":1,"duration":1}]}"#,
+        );
+        let (item_id, _, comps) = loot_item_to_stack(&item, None).expect("component encodes");
+        let contents = live_potion_contents(&(item_id, 1, comps)).expect("decodes");
+        // Splash proximity scales timed effects; an instantaneous effect ignores
+        // it (`SaturationMobEffect` overrides `applyEffectTick` only), so the
+        // distance scaling that used to drop the 1-tick row applies nothing here.
+        potion_apply_to_player(&client, &contents, 0.0, 0.0);
+        assert_eq!(
+            *client.food.lock().unwrap_or_else(|e| e.into_inner()),
+            12,
+            "FoodData.eat(amplifier + 1 = 2, 1.0) on 10 food"
+        );
+        let sat = *client.sat.lock().unwrap_or_else(|e| e.into_inner());
+        assert!((sat - 6.0).abs() < 1e-6, "2.0 + 2 * 2.0 saturation, got {sat}");
+        assert!(
+            client
+                .effs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty(),
+            "an instantaneous effect never enters the live effect store"
         );
     }
 
@@ -31475,5 +31915,467 @@ mod vp2_potion_and_entity_item_tests {
         for eid in [mob.eid, released.eid] {
             remove_live_mob(eid);
         }
+    }
+}
+
+/// The 1.21.1 potion and mob-effect registries read through the production
+/// loader: dense raw ids, `Potion.getEffects()` rows in vanilla order, and the
+/// `StatusEffect.isInstant()` set. The brewing/save `PotionKind` enum is proven
+/// to spell every registry path, so a hand-written potion table has no home
+/// left here.
+#[cfg(test)]
+mod vp5b_potion_registry_tests {
+    use super::*;
+
+    /// `potion_kind_registry_names` spells each `PotionKind` the way the registry
+    /// does, and the artifact is exactly that set: 46 names, no gap, no extra.
+    #[test]
+    fn brewing_kinds_and_registry_paths_are_one_set() {
+        if !potion_facts_test_ready() {
+            return;
+        }
+        let mut derived: Vec<String> = potion_kind_registry_names()
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect();
+        derived.sort();
+        let mut registry: Vec<String> = potion_facts()
+            .potions
+            .iter()
+            .map(|row| row.name.to_string())
+            .collect();
+        registry.sort();
+        assert_eq!(
+            derived, registry,
+            "every PotionKind spells one registry path and the artifact covers them exactly"
+        );
+    }
+
+    /// The whole pinned registry: 46 potions (`BuiltInRegistries.POTION`) and 39
+    /// mob effects in raw-id order, with the effect values the jar holds.
+    #[test]
+    fn potion_facts_load_the_whole_1_21_1_registry() {
+        if !potion_facts_test_ready() {
+            return;
+        }
+        let facts = potion_facts();
+        assert_eq!(facts.potions.len(), 46, "1.21.1 ships 46 potions");
+        assert_eq!(facts.mob_effects.len(), 39, "and 39 mob effects");
+        assert_eq!(facts.potions[0].name, "water", "raw id 0 is the water potion");
+        assert_eq!(facts.mob_effects[0].name, "speed", "raw id 0 is speed");
+        for (id, row) in facts.mob_effects.iter().enumerate() {
+            assert!(
+                !row.name.is_empty() && !row.name.contains(':'),
+                "mob effect {id} carries a bare registry path, got {:?}",
+                row.name
+            );
+            // The crate's dense `effects::EFFECT_REGISTRY` is the same registry in
+            // the same order, so the artifact becomes an oracle for it: a name or
+            // an id that drifts out of step fails here instead of applying the
+            // wrong effect.
+            assert_eq!(
+                effects::effect_registry_id(row.name),
+                Some(id as i32 + 1),
+                "mob effect {id} is {}",
+                row.name
+            );
+            assert_eq!(effects::effect_registry_name(id as i32 + 1), Some(row.name));
+        }
+        for (id, row) in facts.potions.iter().enumerate() {
+            assert!(
+                !row.name.is_empty() && !row.name.contains(':'),
+                "potion {id} carries a bare registry path, got {:?}",
+                row.name
+            );
+            assert!(row.kind.is_some(), "potion {id} is nameable by PotionKind");
+            // The live table is the artifact in raw-id order, which is what a
+            // `minecraft:potion_contents` holder VarInt indexes.
+            assert_eq!(LIVE_POTIONS[id], (row.name, row.kind.expect("kind")));
+            assert_eq!(potion_id_of_kind(row.kind.expect("kind")), Some(id));
+            for effect in &row.effects {
+                let fact = &facts.mob_effects[usize::try_from(effect.effect).expect("zero-based")];
+                assert_eq!(
+                    Some(fact.name),
+                    effects::effect_registry_name(effect.effect + 1),
+                    "potion {} effect id {}",
+                    row.name,
+                    effect.effect
+                );
+            }
+        }
+        // `turtle_master` is the two-effect family, in `getEffects()` order.
+        let turtle = potion_effect_specs(PotionKind::TurtleMaster);
+        assert_eq!(turtle.len(), 2, "turtle master carries slowness then resistance");
+        assert_eq!(
+            effects::effect_registry_name(turtle[0].effect + 1),
+            Some("slowness")
+        );
+        assert_eq!((turtle[0].amplifier, turtle[0].duration), (3, 400));
+        assert_eq!(
+            effects::effect_registry_name(turtle[1].effect + 1),
+            Some("resistance")
+        );
+        assert_eq!((turtle[1].amplifier, turtle[1].duration), (2, 400));
+        let long_turtle = potion_effect_specs(PotionKind::LongTurtleMaster);
+        assert_eq!((long_turtle[0].amplifier, long_turtle[0].duration), (3, 800));
+        // The four effect-less base potions and the four 1.21.1 trial-chamber
+        // potions resolve through the same table.
+        for kind in [
+            PotionKind::Water,
+            PotionKind::Mundane,
+            PotionKind::Thick,
+            PotionKind::Awkward,
+        ] {
+            assert!(potion_effect_specs(kind).is_empty(), "{kind:?} has no effects");
+        }
+        for (kind, effect, ticks) in [
+            (PotionKind::WindCharged, "wind_charged", 3600),
+            (PotionKind::Weaving, "weaving", 3600),
+            (PotionKind::Oozing, "oozing", 3600),
+            (PotionKind::Infested, "infested", 3600),
+            (PotionKind::Luck, "luck", 6000),
+        ] {
+            let rows = potion_effect_specs(kind);
+            assert_eq!(rows.len(), 1, "{kind:?} carries one effect");
+            assert_eq!(effects::effect_registry_name(rows[0].effect + 1), Some(effect));
+            assert_eq!(rows[0].amplifier, 0);
+            assert_eq!(rows[0].duration, ticks);
+            let fact = &facts.mob_effects[usize::try_from(rows[0].effect).expect("id")];
+            assert!(!fact.is_instantenous, "{effect} is a timed effect");
+        }
+        // `StatusEffect.isInstant()` is true for exactly three effects, and
+        // `saturation` is one of them even though no base potion carries it.
+        let instant: Vec<&str> = facts
+            .mob_effects
+            .iter()
+            .filter(|row| row.is_instantenous)
+            .map(|row| row.name)
+            .collect();
+        assert_eq!(instant, vec!["instant_health", "instant_damage", "saturation"]);
+        assert!(
+            facts
+                .potions
+                .iter()
+                .flat_map(|row| row.effects.iter())
+                .all(|effect| {
+                    facts.mob_effects[usize::try_from(effect.effect).expect("id")].name
+                        != "saturation"
+                }),
+            "the saturation effect is only reachable through custom effects"
+        );
+    }
+}
+
+/// Item-component transport across real loopback socket frames: the production
+/// packet emitters write frames, and the spec-shaped reader (`slot_read_stack`,
+/// the same one the client's decode uses) reads them back. Helpers alone can
+/// stay green while the framing, a VarInt boundary or a patch count is wrong,
+/// so each of these pins the whole path `emitter -> TCP -> reader`.
+#[cfg(all(test, megu_vanilla_data))]
+mod vp5b_component_wire_tests {
+    use super::*;
+    use crate::effect_tests::client_pair_with_eid;
+    use std::collections::HashMap;
+    use std::net::TcpStream;
+    use std::time::{Duration, Instant};
+
+    /// The next framed packet on the socket, through the production reader.
+    fn next_frame(rx: &mut TcpStream) -> (i64, Vec<u8>) {
+        read_packet(rx, Instant::now() + Duration::from_secs(1)).expect("a frame arrives")
+    }
+
+    /// A stack carrying nine components across every payload family the
+    /// component patch has: a list of entries (`enchantments`), text
+    /// (`custom_name`, `lore`), the potion codec (`potion_contents`), a marker
+    /// (`intangible_projectile`, `0a 00` = empty compound), a map
+    /// (`map_decorations`) and the three network-NBT components
+    /// (`entity_data`, `bucket_entity_data`, `block_entity_data`). The payloads
+    /// come from the production encoders — the loot materializer, the
+    /// exploration-map decoration writer and `nbt::write_network_nbt` — never
+    /// from a second hand encoder.
+    fn component_bearing_stack() -> Stack {
+        use crate::nbt::{write_network_nbt, NbtString, Tag};
+        let mut item = crate::chest_loot::LootItem {
+            item: "minecraft:diamond_sword".to_string(),
+            count: 1,
+            enchantment: None,
+            damage: 0,
+            potion: None,
+            stew_effects: Vec::new(),
+            exploration_map: None,
+            components: std::collections::BTreeMap::new(),
+        };
+        item.components.insert(
+            "minecraft:enchantments".to_string(),
+            r#"{"minecraft:sharpness":3,"minecraft:unbreaking":2}"#.to_string(),
+        );
+        item.components
+            .insert("minecraft:custom_name".to_string(), r#""Treasure""#.to_string());
+        item.components.insert(
+            "minecraft:lore".to_string(),
+            r#"["first line","second line"]"#.to_string(),
+        );
+        item.components.insert(
+            "minecraft:potion_contents".to_string(),
+            r#"{"custom_color":-13083194,"custom_effects":[{"id":"minecraft:saturation","amplifier":1,"duration":1}]}"#
+                .to_string(),
+        );
+        // The runtime-resolved payloads the loot evaluator cannot know: the same
+        // `extra_components` seam the production exploration-map fill uses.
+        let mut extra: Comps = Vec::new();
+        comp_set(&mut extra, COMP_INTANGIBLE_PROJECTILE, vec![0x0a, 0x00]);
+        comp_set(
+            &mut extra,
+            COMP_MAP_DECORATIONS,
+            exploration_map_decoration_data("mansion", 96, -96),
+        );
+        let mut entity = std::collections::BTreeMap::new();
+        entity.insert(
+            NbtString::text("CustomName"),
+            Tag::String(NbtString::text("Bucket")),
+        );
+        comp_set(
+            &mut extra,
+            COMP_ENTITY_DATA,
+            write_network_nbt(&Tag::Compound(entity)).expect("network NBT"),
+        );
+        let mut bucket = std::collections::BTreeMap::new();
+        bucket.insert(NbtString::text("Health"), Tag::Float(4.0f32.to_bits()));
+        comp_set(
+            &mut extra,
+            COMP_BUCKET_ENTITY_DATA,
+            write_network_nbt(&Tag::Compound(bucket)).expect("network NBT"),
+        );
+        let mut block_entity = std::collections::BTreeMap::new();
+        block_entity.insert(
+            NbtString::text("id"),
+            Tag::String(NbtString::text("minecraft:chest")),
+        );
+        comp_set(
+            &mut extra,
+            COMP_BLOCK_ENTITY_DATA,
+            write_network_nbt(&Tag::Compound(block_entity)).expect("network NBT"),
+        );
+        let stack =
+            loot_item_to_stack(&item, Some(&extra)).expect("the component encoders accept it");
+        assert_eq!(stack.2.len(), 9, "nine components, nine patch entries");
+        assert_eq!(
+            enchantments_get(&stack.2).len(),
+            2,
+            "the enchantments component carries two entries"
+        );
+        stack
+    }
+
+    /// `ClientboundContainerSetSlot` (0x15): every component of the stack the
+    /// production `set_slot` path writes reads back byte for byte, with the
+    /// codec's own counts and no removed-component marker.
+    #[test]
+    fn set_slot_frame_carries_every_component_verbatim() {
+        let _guard = crate::world_guard();
+        let (client, mut rx) = client_pair_with_eid(42_951);
+        let stack = component_bearing_stack();
+        client
+            .inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(9, stack.clone());
+        inventory_slot_resync(&client, 9);
+
+        let (id, body) = next_frame(&mut rx);
+        assert_eq!(id, 0x15, "container_set_slot");
+        let mut p = 0;
+        slot_read_varint(&body, &mut p).expect("window state id");
+        let slot = body.get(p..p + 2).expect("the slot index is a short");
+        assert_eq!(i16::from_be_bytes([slot[0], slot[1]]), 9);
+        p += 2;
+        let body_start = p;
+        let decoded = slot_read_stack(&body, &mut p, 0).expect("the client codec reads the slot");
+        assert_eq!(p, body.len(), "the frame carries exactly one slot");
+        assert_eq!(decoded, stack, "every component payload round-trips");
+
+        // And the wire shape itself: count, item, added/removed counts, then the
+        // payloads in order, so a dropped entry cannot hide behind equality.
+        let mut q = body_start;
+        assert_eq!(slot_read_varint(&body, &mut q), Some(i64::from(stack.1)));
+        assert_eq!(slot_read_varint(&body, &mut q), Some(stack.0));
+        assert_eq!(
+            slot_read_varint(&body, &mut q),
+            Some(stack.2.len() as i64),
+            "added components"
+        );
+        assert_eq!(slot_read_varint(&body, &mut q), Some(0), "removed components");
+        for (ty, payload) in &stack.2 {
+            let wire = slot_read_varint(&body, &mut q).expect("component type id");
+            assert_eq!(wire, *ty);
+            assert!(
+                (0..SLOT_COMPONENT_TYPE_COUNT).contains(&wire),
+                "component type id {wire} is not a real id"
+            );
+            assert_eq!(
+                body.get(q..q + payload.len()),
+                Some(payload.as_slice()),
+                "component {ty} payload is verbatim"
+            );
+            q += payload.len();
+        }
+        assert_eq!(q, body.len(), "no trailing bytes after the patch");
+    }
+
+    /// `ClientboundContainerSetContent` (0x13) for a multi-slot menu: menu slot 0
+    /// is empty, slot 1 carries the component stack, the player inventory
+    /// section follows, and the carried stack is last — the client renders items
+    /// by position, so a shifted encoding is invisible to a helper round trip.
+    #[test]
+    fn container_contents_frame_keeps_empty_slots_before_occupied_ones() {
+        let _guard = crate::world_guard();
+        let (client, mut rx) = client_pair_with_eid(42_952);
+        let empty = Stack::default();
+        let stack = component_bearing_stack();
+        let slots = vec![empty.clone(), stack.clone(), empty.clone()];
+        let stone = (name_to_item("stone").expect("stone"), 3, Vec::new());
+        // A water bottle is the `[1][holder 0][0][0]` payload: the same component
+        // with a base-potion holder, and a byte layout the client reads exactly.
+        let water = (
+            name_to_item("potion").expect("potion item"),
+            1,
+            vec![(COMP_POTION_CONTENTS, water_bottle_contents())],
+        );
+        assert_eq!(
+            comp_get(&water.2, COMP_POTION_CONTENTS).map(|payload| payload.as_slice()),
+            Some(&[1u8, 0, 0, 0][..])
+        );
+        let inv = HashMap::from([(9i16, stone.clone()), (10i16, water.clone())]);
+        let trailing: &[Stack] = &[];
+        send_live_contents(
+            &mut client.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            3,
+            7,
+            (&slots, trailing),
+            &inv,
+            9..45,
+            &empty,
+        );
+
+        let (id, body) = next_frame(&mut rx);
+        assert_eq!(id, 0x13, "container_set_content");
+        let mut p = 0;
+        assert_eq!(slot_read_varint(&body, &mut p), Some(3), "window id");
+        assert_eq!(slot_read_varint(&body, &mut p), Some(7), "state id");
+        let count = slot_read_varint(&body, &mut p).expect("slot count");
+        assert_eq!(
+            count,
+            (slots.len() + 36) as i64,
+            "the count covers the menu slots plus the player window slots"
+        );
+        let decoded: Vec<Stack> = (0..count)
+            .map(|_| slot_read_stack(&body, &mut p, 0).expect("slot"))
+            .collect();
+        let carried = slot_read_stack(&body, &mut p, 0).expect("carried stack");
+        assert_eq!(p, body.len(), "the frame ends with the carried stack");
+        assert_eq!(decoded[0], empty, "the empty slot before the item stays empty");
+        assert_eq!(decoded[1], stack, "and the components travel in slot 1");
+        assert_eq!(decoded[2], empty);
+        assert_eq!(
+            decoded[3], stone,
+            "the player inventory section starts right after the menu slots"
+        );
+        assert_eq!(
+            decoded[4],
+            water,
+            "a water bottle's `[1, 0, 0, 0]` potion_contents travels unchanged"
+        );
+        assert_eq!(carried, empty, "the carried stack is last and empty");
+    }
+
+    /// `ClientboundSetEntityData` (0x58) for a dropped stack: the item metadata
+    /// body is the production slot codec, the added section carries no negative
+    /// type id (the internal removed-list marker never reaches the wire), and the
+    /// removed list round-trips in order.
+    #[test]
+    fn drop_metadata_frame_has_no_negative_component_type_id() {
+        let _guard = crate::world_guard();
+        let (client, mut rx) = client_pair_with_eid(42_953);
+        fn varint_bytes(n: i64) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            write_varint(&mut bytes, n);
+            bytes
+        }
+        let removed = [
+            varint_bytes(COMP_DAMAGE),
+            varint_bytes(COMP_ATTRIBUTE_MODIFIERS),
+            varint_bytes(COMP_POTION_CONTENTS),
+        ]
+        .concat();
+        let mut comps = component_bearing_stack().2;
+        let added = comps.len();
+        comps.push((SLOT_REMOVED_COMPONENTS, removed.clone()));
+        let drop = Drop {
+            eid: 9_951,
+            x: 0.5,
+            y: 64.0,
+            z: 0.5,
+            item: name_to_item("diamond_sword").expect("sword"),
+            cnt: 1,
+            comps: comps.clone(),
+            age: 0,
+            target: None,
+            thrower: None,
+        };
+        let packet = drop_meta_pkt(&drop);
+        let _ = send_packet(
+            &mut client.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            0x58,
+            packet.clone(),
+        );
+        let (id, body) = next_frame(&mut rx);
+        assert_eq!(id, 0x58, "set_entity_data");
+        assert_eq!(body, packet, "the frame body is the production metadata payload");
+        let mut p = 0;
+        assert_eq!(slot_read_varint(&body, &mut p), Some(9_951), "entity id");
+        assert_eq!(body.get(p), Some(&8), "metadata key 8 is the item");
+        p += 1;
+        assert_eq!(slot_read_varint(&body, &mut p), Some(7), "type 7 is item_stack");
+        let body_end = body.len() - 1;
+        assert_eq!(body.get(body_end), Some(&0xff), "metadata terminator");
+        let body_start = p;
+        assert_eq!(slot_read_varint(&body, &mut p), Some(1), "count");
+        assert_eq!(slot_read_varint(&body, &mut p), Some(drop.item));
+        assert_eq!(
+            slot_read_varint(&body, &mut p),
+            Some(added as i64),
+            "added components"
+        );
+        assert_eq!(
+            slot_read_varint(&body, &mut p),
+            Some(3),
+            "removed components, count only"
+        );
+        for _ in 0..added {
+            let ty = slot_read_varint(&body, &mut p).expect("component type id");
+            assert!(
+                (0..SLOT_COMPONENT_TYPE_COUNT).contains(&ty),
+                "the added section carries type id {ty}"
+            );
+            slot_read_component(&body, &mut p, ty, 0).expect("the payload decodes");
+        }
+        assert_eq!(
+            body.get(p..body_end),
+            Some(removed.as_slice()),
+            "the removed ids round-trip in order"
+        );
+        assert_eq!(body_end, p + removed.len());
+        let mut r = body_start;
+        let decoded = slot_read_stack(&body, &mut r, 0).expect("the slot body decodes");
+        assert_eq!(r, body_end, "the body is exactly one stack");
+        assert_eq!(
+            comp_get(&decoded.2, SLOT_REMOVED_COMPONENTS),
+            Some(removed.as_slice())
+        );
+        assert_eq!(
+            decoded.2.iter().filter(|(ty, _)| *ty >= 0).count(),
+            added,
+            "the decoded patch keeps the added components apart from the marker"
+        );
     }
 }
