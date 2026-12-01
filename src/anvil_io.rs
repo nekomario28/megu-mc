@@ -1140,6 +1140,10 @@ const ANVIL_PLAYER_EMITTED_KEYS: &[&str] = &[
     "SpawnZ",
     "SpawnAngle",
     "SpawnForced",
+    // Read on the way in (that is how a file this build wrote before 1.21.1's
+    // block position is stepped back onto the block), never written: vanilla has
+    // no such key, so listing it here is also what drops a legacy byte from a
+    // file instead of carrying it forward as a preserved extra.
     "SpawnKind",
     "UUID",
 ];
@@ -2478,6 +2482,17 @@ struct AnvilImportReport {
     /// every other `data/` file, because the live scoreboard and team registries
     /// are what a save re-encodes.
     scoreboard: Option<ScoreboardDatSnapshot>,
+    /// Every decoded `poi/r.<rx>.<rz>.mca` slot: the dimension it belongs to, its
+    /// chunk column, and the `Sections`/`Records` tree the village registry is
+    /// installed from.
+    poi: Vec<(DimId, i32, i32, AnvilPoiChunk)>,
+    /// `(dimension, cx, cz)` of every `poi` slot the import read, so the export
+    /// pass can clear a slot whose records have all gone.
+    poi_chunks: Vec<(DimId, i32, i32)>,
+    /// `poi/r.<rx>.<rz>.mca` files read, and the records they carried: the
+    /// intake diagnostic for the POI store, mirroring `region_files`.
+    poi_files: usize,
+    poi_records: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2489,6 +2504,9 @@ struct AnvilExportReport {
     /// `--export-anvil`'s summary line reports how many live player records
     /// reached `playerdata/`.
     players_written: usize,
+    /// `poi/r.<rx>.<rz>.mca` files written and POI records they carried.
+    poi_files: usize,
+    poi_records: usize,
 }
 
 /// Every `.mca` in `dir`, parsed and decoded. Region files are read in sorted
@@ -2628,6 +2646,518 @@ fn anvil_import_entity_dir(
         }
     }
     Ok(())
+}
+
+// ---------- `poi/r.<rx>.<rz>.mca`: vanilla's point-of-interest store ----------
+//
+// Vanilla owner: `net.minecraft.world.entity.ai.village.poi.PoiManager`, a
+// `SectionStorage<PoiSection>` subclass. `SectionStorage.readChunk`/`writeChunk`
+// (javap of the mapped class, obf `dwt`) build the chunk payload as
+// `{Sections: {"<sectionY>": <PoiSection>}, DataVersion: <int>}`, where the
+// section key is `Integer.toString(sectionY)` over the level's absolute section
+// range and the `Sections` map is written through `DynamicOps.createMap`.
+// `PoiSection`'s own codec (`PoiSection.a(Runnable)`, obf `ceu`) is
+// `{Valid: Codec.BOOL.lenientOptionalFieldOf("Valid", false),
+//   Records: PoiRecord.CODEC.listOf().fieldOf("Records")}`,
+// and `PoiRecord`'s codec (`ceu`'s `cet`) is
+// `{pos: BlockPos.CODEC.fieldOf("pos"),
+//   type: RegistryFixedCodec.create(Registries.POINT_OF_INTEREST_TYPE).fieldOf("type"),
+//   free_tickets: Codec.INT.fieldOf("free_tickets").orElse(0)}`.
+// `BlockPos.CODEC` is an int stream, so `pos` is an `[I; x, y, z]`; `type` is a
+// resource-location string (a *fixed* codec, not a registry id).
+//
+// Megu owner: this section. The region envelope itself is the shared one —
+// `region/` and `entities/` use the same location/timestamp tables and 4 KiB
+// sectors — so the reader, the merge writer and the atomic staging are reused
+// verbatim; only the payload is modeled here.
+
+/// One `Records` entry: vanilla's `PoiRecord`.
+#[derive(Clone, Debug, PartialEq)]
+struct AnvilPoiRecord {
+    pos: (i32, i32, i32),
+    /// The `type` resource location, kept verbatim: a modded POI type has no
+    /// entry in this build's registry and must round-trip unchanged.
+    poi_type: String,
+    /// `free_tickets`: the tickets nobody holds. Vanilla defaults a missing
+    /// field to 0, so a record without it decodes as fully claimed.
+    free_tickets: i32,
+    /// `Records` keys this codec does not model, written back beside the rest.
+    extra: Vec<(String, AnvilNbt)>,
+}
+
+/// One `Sections["<sectionY>"]` entry: vanilla's `PoiSection`.
+#[derive(Clone, Debug, PartialEq)]
+struct AnvilPoiSection {
+    /// `Valid`: whether this section holds the complete POI set for its chunk.
+    valid: bool,
+    records: Vec<AnvilPoiRecord>,
+    /// The section tag as it read when any field of it did not decode. A
+    /// partially decoded section would re-encode as the surviving subset —
+    /// silently dropping records — so it is written back verbatim instead and
+    /// never offered to the village registry.
+    raw: Option<AnvilNbt>,
+}
+
+/// One `poi` region chunk slot.
+#[derive(Clone, Debug, PartialEq)]
+struct AnvilPoiChunk {
+    data_version: i32,
+    /// `Sections`, keyed exactly as the file keys it (`"<sectionY>"`, or a key
+    /// that does not parse as an integer, preserved as written).
+    sections: std::collections::BTreeMap<String, AnvilPoiSection>,
+    /// Root keys beyond `DataVersion`/`Sections`, preserved verbatim.
+    extra: Vec<(String, AnvilNbt)>,
+    /// Whether any part of the slot failed to decode. A degraded slot is copied
+    /// through on the next save instead of being rewritten from a partial read.
+    degraded: bool,
+}
+
+impl AnvilPoiChunk {
+    /// Every `(sectionY, record)` the village registry should be given.
+    fn records(&self) -> Vec<(i32, AnvilPoiRecord)> {
+        let mut out = Vec::new();
+        for (key, section) in &self.sections {
+            let Some(section_y) = key.parse::<i32>().ok() else {
+                continue;
+            };
+            for record in &section.records {
+                out.push((section_y, record.clone()));
+            }
+        }
+        out
+    }
+
+    /// `Sections` entries whose key is not a section index. Vanilla parses the
+    /// key with `Integer.toString(y)` in reverse (`Integer.parseInt`), so a
+    /// non-numeric key is a section no chunk section owns; it stays verbatim.
+    fn unparsed_section_keys(&self) -> Vec<&str> {
+        self.sections
+            .keys()
+            .filter(|key| key.parse::<i32>().is_err())
+            .map(String::as_str)
+            .collect()
+    }
+}
+
+/// `BlockPos.CODEC`: an int stream, which `NbtOps` writes as an `IntArray` and
+/// accepts from a `ByteArray`/`LongArray` too (its int-stream cast). Extra
+/// entries past the third are ignored, as the codec's consumer only reads x/y/z.
+fn anvil_poi_pos(tag: &AnvilNbt) -> Option<(i32, i32, i32)> {
+    match tag {
+        AnvilNbt::IntArray(values) if values.len() >= 3 => {
+            Some((values[0], values[1], values[2]))
+        }
+        AnvilNbt::ByteArray(values) if values.len() >= 3 => Some((
+            i32::from(values[0]),
+            i32::from(values[1]),
+            i32::from(values[2]),
+        )),
+        AnvilNbt::LongArray(values) if values.len() >= 3 => {
+            let at = |index: usize| i32::try_from(values[index]).ok();
+            Some((at(0)?, at(1)?, at(2)?))
+        }
+        _ => None,
+    }
+}
+
+/// Decode one `PoiRecord` compound. `Ok` keeps the keys this codec does not
+/// model so a re-encode is lossless for them.
+fn anvil_poi_record_from_nbt(tag: &AnvilNbt) -> Result<AnvilPoiRecord, String> {
+    let AnvilNbt::Compound(fields) = tag else {
+        return Err("record is not a compound".to_owned());
+    };
+    let pos = tag
+        .get("pos")
+        .and_then(anvil_poi_pos)
+        .ok_or_else(|| "record carries no usable `pos` int array".to_owned())?;
+    let poi_type = tag
+        .get("type")
+        .and_then(anvil_str_of)
+        .ok_or_else(|| "record carries no `type` string".to_owned())?;
+    // `PoiRecord.CODEC` defaults a missing `free_tickets` to 0.
+    let free_tickets = match tag.get("free_tickets") {
+        Some(AnvilNbt::Int(value)) => *value,
+        Some(other) => return Err(format!("`free_tickets` is not an Int: {other:?}")),
+        None => 0,
+    };
+    let mut extra = Vec::new();
+    for (key, value) in fields {
+        let key = key.to_utf8().unwrap_or_default();
+        if matches!(key.as_str(), "pos" | "type" | "free_tickets") {
+            continue;
+        }
+        extra.push((key, value.clone()));
+    }
+    Ok(AnvilPoiRecord {
+        pos,
+        poi_type,
+        free_tickets,
+        extra,
+    })
+}
+
+/// Decode one `PoiSection` compound. Any unreadable field turns the whole
+/// section into its verbatim tag: a section is one unit, and half of one is not
+/// a section.
+fn anvil_poi_section_from_nbt(tag: &AnvilNbt) -> AnvilPoiSection {
+    let torn = || AnvilPoiSection {
+        valid: false,
+        records: Vec::new(),
+        raw: Some(tag.clone()),
+    };
+    let AnvilNbt::Compound(_) = tag else {
+        return torn();
+    };
+    // `lenientOptionalFieldOf("Valid", false)`: absent means invalid.
+    let valid = match tag.get("Valid") {
+        None => false,
+        Some(AnvilNbt::Byte(value)) => *value != 0,
+        Some(AnvilNbt::Int(value)) => *value != 0,
+        Some(_) => return torn(),
+    };
+    let Some(records_tag) = tag.get("Records") else {
+        // `Records` is a required `fieldOf`, so a section without it is not a
+        // section vanilla could have written.
+        return torn();
+    };
+    let AnvilNbt::List(_, entries) = records_tag else {
+        return torn();
+    };
+    let mut records = Vec::with_capacity(entries.len());
+    for entry in entries {
+        match anvil_poi_record_from_nbt(entry) {
+            Ok(record) => records.push(record),
+            Err(_) => return torn(),
+        }
+    }
+    AnvilPoiSection {
+        valid,
+        records,
+        raw: None,
+    }
+}
+
+/// Decode one `poi` chunk slot. Problems are collected rather than returned:
+/// a world import keeps every record it can read and reports the rest, and the
+/// `degraded` flag keeps a partially read slot from being rewritten.
+fn anvil_poi_chunk_from_nbt(nbt: &AnvilNbt, errors: &mut Vec<String>) -> AnvilPoiChunk {
+    let mut chunk = AnvilPoiChunk {
+        data_version: anvil_i32(nbt, "DataVersion").unwrap_or(0),
+        sections: std::collections::BTreeMap::new(),
+        extra: Vec::new(),
+        degraded: false,
+    };
+    if anvil_i32(nbt, "DataVersion").is_none() {
+        chunk.degraded = true;
+        errors.push("poi chunk carries no `DataVersion` int".to_owned());
+    }
+    if let AnvilNbt::Compound(root) = nbt {
+        for (key, value) in root {
+            let key = key.to_utf8().unwrap_or_default();
+            if matches!(key.as_str(), "DataVersion" | "Sections") {
+                continue;
+            }
+            chunk.extra.push((key, value.clone()));
+        }
+    }
+    let Some(AnvilNbt::Compound(fields)) = nbt.get("Sections") else {
+        chunk.degraded = true;
+        errors.push("poi chunk carries no `Sections` compound".to_owned());
+        return chunk;
+    };
+    for (key, value) in fields {
+        let key = key.to_utf8().unwrap_or_default();
+        let section = anvil_poi_section_from_nbt(value);
+        if section.raw.is_some() {
+            chunk.degraded = true;
+            errors.push(format!("poi section {key:?} did not decode; kept verbatim"));
+        }
+        chunk.sections.insert(key, section);
+    }
+    chunk
+}
+
+/// Encode one `PoiRecord`, the exact key set the codec writes.
+fn anvil_poi_record_nbt(record: &AnvilPoiRecord) -> AnvilNbt {
+    let mut pairs: Vec<(&str, AnvilNbt)> = vec![
+        (
+            "pos",
+            AnvilNbt::IntArray(vec![record.pos.0, record.pos.1, record.pos.2]),
+        ),
+        ("type", anvil_s(&record.poi_type)),
+        ("free_tickets", AnvilNbt::Int(record.free_tickets)),
+    ];
+    for (key, value) in &record.extra {
+        pairs.push((key.as_str(), value.clone()));
+    }
+    anvil_obj(&pairs)
+}
+
+/// Encode one `PoiSection`: `{Valid: 1b, Records: [...]}` with any unmodeled
+/// section keys beside them.
+fn anvil_poi_section_nbt(section: &AnvilPoiSection) -> AnvilNbt {
+    if let Some(raw) = &section.raw {
+        return raw.clone();
+    }
+    let records = section
+        .records
+        .iter()
+        .map(anvil_poi_record_nbt)
+        .collect::<Vec<_>>();
+    anvil_obj(&[
+        ("Valid", AnvilNbt::Byte(i8::from(section.valid))),
+        ("Records", anvil_list(records)),
+    ])
+}
+
+/// Encode one `poi` chunk slot: `{DataVersion: Int, Sections: {...}}` plus any
+/// root keys this codec does not model.
+fn anvil_poi_chunk_nbt(chunk: &AnvilPoiChunk) -> AnvilNbt {
+    let sections = chunk
+        .sections
+        .iter()
+        .map(|(key, section)| (key.as_str(), anvil_poi_section_nbt(section)))
+        .collect::<Vec<_>>();
+    let mut pairs: Vec<(&str, AnvilNbt)> = vec![
+        ("DataVersion", AnvilNbt::Int(chunk.data_version)),
+        ("Sections", anvil_obj(&sections)),
+    ];
+    for (key, value) in &chunk.extra {
+        pairs.push((key.as_str(), value.clone()));
+    }
+    anvil_obj(&pairs)
+}
+
+/// `<dim>/poi` for one dimension: the region path with its trailing `region`
+/// segment swapped, exactly like `anvil_dim_entity_dir`.
+fn anvil_dim_poi_dir(dim: DimId) -> Option<String> {
+    let region = anvil_dim_region_dir(dim)?;
+    let stem = region.strip_suffix("region")?;
+    Some(format!("{stem}poi"))
+}
+
+/// Every `(dim, cx, cz)` `poi` slot this process has read or written, so the
+/// export pass can clear a slot whose sections have all emptied and never touch
+/// a slot no pass of ours ever opened.
+fn anvil_poi_chunks() -> &'static Mutex<HashSet<(DimId, i32, i32)>> {
+    static ANVIL_POI_CHUNKS: OnceLock<Mutex<HashSet<(DimId, i32, i32)>>> = OnceLock::new();
+    ANVIL_POI_CHUNKS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Bound on remembered `poi` chunks, for the same reason as the entity cap: a
+/// long-lived process must not grow a per-chunk set without a ceiling.
+const ANVIL_MAX_POI_CHUNKS: usize = 1 << 16;
+
+/// Import every chunk of one vanilla `poi` region directory. Records reach the
+/// report with their `free_tickets` and their `type` intact; a section this
+/// codec could not decode is reported and never reaches the registry, so the
+/// export pass writes it back verbatim instead of a subset.
+fn anvil_import_poi_dir(
+    dir: &std::path::Path,
+    dim: DimId,
+    report: &mut AnvilImportReport,
+) -> Result<(), String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Ok(());
+    };
+    let mut files: Vec<std::path::PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "mca"))
+        .collect();
+    files.sort();
+    for file in files {
+        let (region, slot_errors) =
+            read_region_file_tolerant(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        report.chunk_errors.extend(
+            slot_errors
+                .iter()
+                .map(|e| format!("{}: {e}", file.display())),
+        );
+        report.poi_files += 1;
+        for (&slot, record) in &region.chunks {
+            let mut errors = Vec::new();
+            let chunk = anvil_poi_chunk_from_nbt(&record.nbt, &mut errors);
+            // A `Sections` key that is not a section index is a section no chunk
+            // section owns; it stays in the tree verbatim, and the diagnostic
+            // says why nothing was registered from it.
+            for key in chunk.unparsed_section_keys() {
+                errors.push(format!(
+                    "poi section key {key:?} is not a section index; kept verbatim"
+                ));
+            }
+            report.chunk_errors.extend(
+                errors
+                    .into_iter()
+                    .map(|e| format!("{} ({},{}): {e}", file.display(), slot.0, slot.1)),
+            );
+            report.poi_chunks.push((dim, slot.0, slot.1));
+            report.poi_records += chunk
+                .sections
+                .values()
+                .map(|section| section.records.len())
+                .sum::<usize>();
+            report.poi.push((dim, slot.0, slot.1, chunk));
+        }
+    }
+    Ok(())
+}
+
+/// Write `poi/r.<rx>.<rz>.mca` for every section the live village registry
+/// holds, merging into whatever the target directory already has: a slot this
+/// save has no record for is copied through as its original sector run, and a
+/// slot whose records have all gone is cleared (`RegionFile.clear`).
+///
+/// A slot that did not decode is never rewritten from a partial read — its
+/// original NBT is re-encoded as-is, or when even that is unsafe (a degraded
+/// section) the slot is skipped with a diagnostic.
+fn anvil_write_poi_regions(
+    out_dir: &std::path::Path,
+    data_version: i32,
+) -> Result<(usize, usize), String> {
+    let timestamp = anvil_region_timestamp();
+    // (dim, cx, cz) -> section Y -> records
+    let mut by_region: std::collections::BTreeMap<
+        (DimId, i32, i32),
+        std::collections::BTreeMap<(i32, i32), std::collections::BTreeMap<i32, Vec<AnvilPoiRecord>>>,
+    > = Default::default();
+    let mut records = 0usize;
+    // The export key is `(dimension, chunk x, chunk z, section Y)`: a vanilla
+    // `Sections` map belongs to one chunk column, so the writer files the section
+    // under exactly the slot and band the registry named.
+    for (dim, cx, cz, section_y, section) in village_poi_export() {
+        if anvil_dim_poi_dir(dim).is_none() || section.is_empty() {
+            continue;
+        }
+        let mut entries = Vec::with_capacity(section.len());
+        for record in section {
+            if record.pos.0 >> 4 != cx || record.pos.2 >> 4 != cz {
+                // The key and the position disagree, which the export grouping
+                // cannot produce: report it instead of filing the record under a
+                // chunk it is not in.
+                eprintln!(
+                    "anvil: poi record ({}, {}, {}) is not in chunk ({cx}, _, {cz}); skipped",
+                    record.pos.0, record.pos.1, record.pos.2
+                );
+                continue;
+            }
+            records += 1;
+            entries.push(AnvilPoiRecord {
+                pos: record.pos,
+                poi_type: record.poi_type,
+                free_tickets: record.free_tickets,
+                extra: Vec::new(),
+            });
+        }
+        if entries.is_empty() {
+            continue;
+        }
+        by_region
+            .entry((dim, cx.div_euclid(32), cz.div_euclid(32)))
+            .or_default()
+            .entry((cx, cz))
+            .or_default()
+            .insert(section_y, entries);
+    }
+    // Every chunk this process has seen is a candidate for the clear half.
+    let known: Vec<(DimId, i32, i32)> = anvil_lock(anvil_poi_chunks()).iter().copied().collect();
+    let mut known_by_region: std::collections::BTreeMap<(DimId, i32, i32), HashSet<(i32, i32)>> =
+        Default::default();
+    for (dim, cx, cz) in known {
+        if anvil_dim_poi_dir(dim).is_none() {
+            continue;
+        }
+        by_region
+            .entry((dim, cx.div_euclid(32), cz.div_euclid(32)))
+            .or_default();
+        known_by_region
+            .entry((dim, cx.div_euclid(32), cz.div_euclid(32)))
+            .or_default()
+            .insert((cx, cz));
+    }
+    let mut files = 0usize;
+    let mut stored: HashSet<(DimId, i32, i32)> = HashSet::new();
+    for ((dim, rx, rz), chunks) in by_region {
+        let Some(rel) = anvil_dim_poi_dir(dim) else {
+            continue;
+        };
+        let dir = out_dir.join(rel);
+        let path = dir.join(format!("r.{rx}.{rz}.mca"));
+        // Decode the slots this save rewrites so their sections, root keys and
+        // timestamps survive: a chunk of a `poi` file carries sections this
+        // registry may know nothing about (a dimension-wide store, a mod's own
+        // type) and rewriting it from scratch would erase them.
+        let wanted: HashSet<(i32, i32)> = chunks.keys().copied().collect();
+        let (existing, decoded) = read_region_file_selected(&path, &wanted)?;
+        let mut updates: HashMap<(i32, i32), AnvilChunkRecord> = HashMap::new();
+        let mut present: HashSet<(i32, i32)> = HashSet::new();
+        for ((cx, cz), sections) in chunks {
+            present.insert((cx, cz));
+            stored.insert((dim, cx, cz));
+            // Start from what the directory already holds so sections and keys
+            // this save has no live data for are preserved, not erased.
+            let mut chunk = decoded
+                .get(&(cx, cz))
+                .map(|record| anvil_poi_chunk_from_nbt(&record.nbt, &mut Vec::new()))
+                .unwrap_or(AnvilPoiChunk {
+                    data_version,
+                    sections: std::collections::BTreeMap::new(),
+                    extra: Vec::new(),
+                    degraded: false,
+                });
+            if chunk.degraded {
+                eprintln!(
+                    "anvil: poi chunk ({}, {}) did not decode; leaving its slot untouched",
+                    cx, cz
+                );
+                continue;
+            }
+            chunk.data_version = data_version;
+            for (section_y, section_records) in sections {
+                // `PoiTypes` writes `Valid: 1b` for a section a server fully
+                // enumerated; the registry this save reads is the whole POI set
+                // this build knows for the position, so the section is complete.
+                chunk.sections.insert(
+                    section_y.to_string(),
+                    AnvilPoiSection {
+                        valid: true,
+                        records: section_records,
+                        raw: None,
+                    },
+                );
+            }
+            updates.insert(
+                (cx, cz),
+                AnvilChunkRecord {
+                    timestamp,
+                    compression: 2,
+                    nbt: anvil_poi_chunk_nbt(&chunk),
+                },
+            );
+        }
+        let cleared: HashSet<(i32, i32)> = known_by_region
+            .get(&(dim, rx, rz))
+            .map(|known| known.difference(&present).copied().collect())
+            .unwrap_or_default();
+        if updates.is_empty()
+            && !anvil_region_clears_disk_slot(existing.as_deref(), &cleared, &path)?
+        {
+            continue;
+        }
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        anvil_merge_region(&path, &updates, &cleared, timestamp, existing.as_deref())?;
+        files += 1;
+    }
+    {
+        let mut chunks = anvil_lock(anvil_poi_chunks());
+        for key in stored {
+            if chunks.len() >= ANVIL_MAX_POI_CHUNKS {
+                break;
+            }
+            chunks.insert(key);
+        }
+    }
+    Ok((files, records))
 }
 
 // ---------- `data/*.dat` (`SavedData`): one `DimensionDataStorage` per dimension ----------
@@ -3635,6 +4165,35 @@ fn import_anvil_world_with_limits(
         DimId::End,
         &mut report,
     )?;
+    // `poi/` beside each dimension's region tree: vanilla's point-of-interest
+    // store. Reading it is what keeps a world's beds, job sites and their
+    // `free_tickets` instead of re-deriving a village from block names on every
+    // restart.
+    anvil_import_poi_dir(&vanilla_world_dir.join("poi"), DimId::Overworld, &mut report)?;
+    anvil_import_poi_dir(
+        &vanilla_world_dir.join("DIM-1").join("poi"),
+        DimId::Nether,
+        &mut report,
+    )?;
+    anvil_import_poi_dir(
+        &vanilla_world_dir.join("DIM1").join("poi"),
+        DimId::End,
+        &mut report,
+    )?;
+    // Custom dimensions keep their POI store in the same tree as their region
+    // files (`dimensions/<ns>/<path>/poi`). A key that can never register skips
+    // its directory with the diagnostic the region walk already emitted.
+    for (key, poi_dir) in
+        anvil_custom_dim_leaf_dirs(vanilla_world_dir, "poi", &mut Vec::new())
+    {
+        match anvil_register_dimension_for_import(&key, report.level.as_ref()) {
+            Some(dim) => anvil_import_poi_dir(&poi_dir, dim, &mut report)?,
+            None => report.chunk_errors.push(format!(
+                "{}: dimension '{key}' is not registered and level.dat cannot supply it",
+                poi_dir.display()
+            )),
+        }
+    }
     // Custom dimensions: `dimensions/<ns>/<path>/region/*.mca`, each importing
     // under the `DimId` its key registers (level.dat supplies the real
     // dimension_type when it carries one). A key that can never register
@@ -3982,6 +4541,35 @@ fn apply_anvil_import(report: &AnvilImportReport) {
     // ledger both start empty and only gameplay against *this* world fills them.
     anvil_lock(anvil_entity_tombstones()).clear();
     anvil_lock(anvil_entity_spawns()).clear();
+    // `poi/r.<rx>.<rz>.mca`: vanilla's point-of-interest store, installed into the
+    // village registry with every record's `free_tickets` and `type` intact. The
+    // registry is reset first, so a session's scans cannot outlive the world they
+    // were taken in. A record whose type this build does not register is carried
+    // as `Unregistered` and written back unchanged.
+    village_poi_reset();
+    for (dim, _, _, chunk) in &report.poi {
+        let mut by_section: std::collections::BTreeMap<i32, Vec<PoiStoredRecord>> = Default::default();
+        for (section_y, record) in chunk.records() {
+            by_section.entry(section_y).or_default().push(PoiStoredRecord {
+                pos: record.pos,
+                poi_type: record.poi_type,
+                free_tickets: record.free_tickets,
+            });
+        }
+        for records in by_section.into_values() {
+            village_poi_import(*dim, &records);
+        }
+    }
+    {
+        let mut chunks = anvil_lock(anvil_poi_chunks());
+        chunks.clear();
+        for &key in &report.poi_chunks {
+            if chunks.len() >= ANVIL_MAX_POI_CHUNKS {
+                break;
+            }
+            chunks.insert(key);
+        }
+    }
     // `data/scoreboard.dat`: installed rather than kept as a passthrough lane,
     // because the live scoreboard and team registries are the canonical form. A
     // world that carried no such document leaves the live board alone — an import
@@ -4823,13 +5411,13 @@ fn anvil_write_entity_regions(
         // untouched, so a save never materializes an `entities/` file for a
         // region whose chunks are all already absent.
         if updates.is_empty()
-            && !anvil_entity_region_clears_disk_slot(existing.as_deref(), &cleared, &path)?
+            && !anvil_region_clears_disk_slot(existing.as_deref(), &cleared, &path)?
         {
             continue;
         }
         std::fs::create_dir_all(&dir)
             .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-        anvil_merge_entity_region(&path, &updates, &cleared, timestamp, existing.as_deref())?;
+        anvil_merge_region(&path, &updates, &cleared, timestamp, existing.as_deref())?;
         files += 1;
     }
     // A chunk that was written with entities is worth clearing once its last one
@@ -4849,9 +5437,9 @@ fn anvil_write_entity_regions(
 
 /// Whether any chunk in `clear` still holds a populated slot on disk. The slot
 /// index is `(cx & 31) + (cz & 31) * 32`, the same `ChunkPos` packing
-/// `anvil_merge_entity_region` walks, and the bitmask is the euclidean modulo
+/// `anvil_merge_region` walks, and the bitmask is the euclidean modulo
 /// for a negative coordinate too.
-fn anvil_entity_region_clears_disk_slot(
+fn anvil_region_clears_disk_slot(
     existing: Option<&[u8]>,
     clear: &HashSet<(i32, i32)>,
     path: &std::path::Path,
@@ -4868,16 +5456,16 @@ fn anvil_entity_region_clears_disk_slot(
     Ok(false)
 }
 
-/// Merge one entity region file: `updates` are re-encoded records, `clear` are
-/// the chunks that hold no entity any more, and every other populated slot is
-/// copied through as its original sector run.
+/// Merge one region file (`entities/` or `poi/`): `updates` are re-encoded
+/// records, `clear` are the chunks that hold no record any more, and every other
+/// populated slot is copied through as its original sector run.
 ///
 /// The clear half is `RegionFile.clear` in file form — the location entry goes
 /// back to zero so nothing can read the old payload again, the timestamp entry
 /// is stamped exactly as `clear` stamps it, and the payload's sectors are simply
 /// not copied. A slot that is already empty keeps its timestamp: `clear` returns
 /// before it writes anything when the offset is zero.
-fn anvil_merge_entity_region(
+fn anvil_merge_region(
     path: &std::path::Path,
     updates: &HashMap<(i32, i32), AnvilChunkRecord>,
     clear: &HashSet<(i32, i32)>,
@@ -5045,6 +5633,13 @@ fn export_anvil_world_with_options(
     // current and whose `entities/` tree is missing hands the next load no mobs at
     // all. The writer merges into whatever the target directory already holds.
     anvil_write_entity_regions(out_dir, options.target_data_version)?;
+    // `poi/r.<rx>.<rz>.mca` after the entity tree, under the same transaction:
+    // the village registry's beds, job sites and their remaining tickets are
+    // what a vanilla server reads back instead of re-deriving them.
+    let (poi_files, poi_records) =
+        anvil_write_poi_regions(out_dir, options.target_data_version)?;
+    report.poi_files = poi_files;
+    report.poi_records = poi_records;
     drop(_transaction);
     // `data/scoreboard.dat` after the generic `SavedData` pass, which is told to
     // leave that document alone: the live board is the canonical form, so this is
@@ -5115,6 +5710,8 @@ struct AnvilLoadSummary {
     dropped_sections: usize,
     /// `playerdata/*.dat` records restored into `saved_players`.
     players_loaded: usize,
+    /// POI records `poi/r.<rx>.<rz>.mca` handed to the village registry.
+    poi_records: usize,
 }
 
 /// What `live_anvil_save_dir` wrote.
@@ -5135,6 +5732,9 @@ struct AnvilSaveSummary {
     region_bytes_written: u64,
     /// `playerdata/<uuid>.dat` files written under the world directory.
     players_written: usize,
+    /// `poi/r.<rx>.<rz>.mca` files written and the POI records they carried.
+    poi_files: usize,
+    poi_records: usize,
 }
 
 /// Does `dir` hold anything shaped like an Anvil world — a `level.dat` or at
@@ -5603,13 +6203,19 @@ fn playerdata_f64(t: &AnvilNbt) -> Option<f64> {
     }
 }
 
-/// Megu's private `SpawnKind` byte beside vanilla's `Spawn*` record. Vanilla
-/// writes no such key — it resolves the role from the block under the position —
-/// so the byte only records which respawn block this codec saw. Codes 1/2 are the
-/// older form this codec wrote: those files put the *stand* y into `SpawnY`, one
-/// block above the bed head or anchor, which the reader steps back down. Codes 3/4
-/// write the block y a vanilla 1.21.1 file carries.
-const ANVIL_SPAWN_KIND_PLAIN: i8 = 0;
+/// The private `SpawnKind` byte this codec's *earlier* files carried beside
+/// vanilla's `Spawn*` record. It is read, never written.
+///
+/// Vanilla has no such key: `PlayerList.save`/`ServerPlayer.addAdditionalSaveData`
+/// write `SpawnX`/`SpawnY`/`SpawnZ`/`SpawnDimension`/`SpawnAngle`/`SpawnForced`
+/// and nothing else, and `ServerPlayer.findRespawnAndUseSpawnBlock` resolves the
+/// bed/anchor role from the block under those coordinates at respawn time. This
+/// codec decides the role the same way (`playerdata_respawn` asks the block
+/// layer), so the byte is only needed to read files the older writer produced:
+/// codes 1/2 put the *stand* y into `SpawnY`, one block above the bed head or
+/// anchor, and the reader steps it back down. Codes 3/4 are this codec's own
+/// block-position form. A save now writes the canonical record alone, and the
+/// byte is dropped on the next write — see `ANVIL_PLAYER_EMITTED_KEYS`.
 const ANVIL_SPAWN_KIND_LEGACY_BED: i8 = 1;
 const ANVIL_SPAWN_KIND_LEGACY_ANCHOR: i8 = 2;
 const ANVIL_SPAWN_KIND_BED: i8 = 3;
@@ -5703,15 +6309,6 @@ fn playerdata_nbt_of(save: &PlayerSave) -> AnvilNbt {
             anvil_put(map, "SpawnZ", AnvilNbt::Int(bz));
             anvil_put(map, "SpawnAngle", AnvilNbt::Float(point.angle.to_bits()));
             anvil_put(map, "SpawnForced", AnvilNbt::Byte(i8::from(point.forced)));
-            anvil_put(
-                map,
-                "SpawnKind",
-                AnvilNbt::Byte(match point.kind.role() {
-                    Some(SpawnBlockRole::Bed) => ANVIL_SPAWN_KIND_BED,
-                    Some(SpawnBlockRole::Anchor) => ANVIL_SPAWN_KIND_ANCHOR,
-                    None => ANVIL_SPAWN_KIND_PLAIN,
-                }),
-            );
         }
     }
     root
@@ -5891,15 +6488,32 @@ fn anvil_spawn_coord(tag: &AnvilNbt, key: &str) -> Option<i32> {
         .map(|v| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
 }
 
+/// The respawn role the block under a `Spawn*` record holds, resolved the way
+/// `ServerPlayer.findRespawnAndUseSpawnBlock` resolves it: the block at the
+/// coordinates itself, and — for a stand position the older writer stored — the
+/// block below. `None` is "no role recorded, and nothing in the world says
+/// otherwise", which is exactly what a vanilla file carries.
+fn anvil_respawn_role_at(dim: DimId, pos: (i32, i32, i32)) -> Option<SpawnBlockRole> {
+    if is_respawn_anchor_state(block_at_dim(dim, pos.0, pos.1, pos.2)) {
+        return Some(SpawnBlockRole::Anchor);
+    }
+    if is_bed_state(block_at_dim(dim, pos.0, pos.1, pos.2)) {
+        return Some(SpawnBlockRole::Bed);
+    }
+    None
+}
+
 /// The optional respawn target. `SpawnX`/`SpawnY`/`SpawnZ` are vanilla's *block*
 /// position, `SpawnDimension` defaults to the Overworld exactly as vanilla's
 /// reader does, and a set naming an unregistered dimension aborts the file.
 ///
 /// The block position is what goes on disk; the returned target carries both that
-/// position and the stand position the live server teleports to. The record's
-/// private `SpawnKind` byte distinguishes the two encodings this server has
-/// written — see `ANVIL_SPAWN_KIND_*` — so a player file saved before the block
-/// position was tracked keeps its bed instead of drifting a block per save.
+/// position and the stand position the live server teleports to. Vanilla records
+/// no bed/anchor role: it reads the block under the coordinates when the player
+/// respawns, and so does this reader (`anvil_respawn_role_at`). The private
+/// `SpawnKind` byte of an older Megu file is still honoured — see
+/// `ANVIL_SPAWN_KIND_*` — so a file written before the block position was tracked
+/// keeps its bed instead of drifting a block per save, but it is never written.
 fn playerdata_respawn(tag: &AnvilNbt) -> Result<Option<SpawnTarget>, String> {
     let (Some(x), Some(y), Some(z)) = (
         anvil_spawn_coord(tag, "SpawnX"),
@@ -5915,16 +6529,17 @@ fn playerdata_respawn(tag: &AnvilNbt) -> Result<Option<SpawnTarget>, String> {
             .ok_or_else(|| format!("playerdata respawn dimension {key} is unregistered"))?,
         None => DimId::Overworld,
     };
-    // Megu's private byte is what says whether `SpawnY` is already the block y.
+    // A legacy file's byte says whether `SpawnY` is already the block y; when it
+    // does not, the role comes from the block itself.
     let (role, y) = match anvil_i8(tag, "SpawnKind") {
         // The stand y of the older form sits one block above the block.
         Some(ANVIL_SPAWN_KIND_LEGACY_BED) => (Some(SpawnBlockRole::Bed), y.saturating_sub(1)),
         Some(ANVIL_SPAWN_KIND_LEGACY_ANCHOR) => (Some(SpawnBlockRole::Anchor), y.saturating_sub(1)),
-        // This build's own form, or a file vanilla/modded wrote: `SpawnY` is
-        // already the block y, and nothing records which block holds the role.
         Some(ANVIL_SPAWN_KIND_BED) => (Some(SpawnBlockRole::Bed), y),
         Some(ANVIL_SPAWN_KIND_ANCHOR) => (Some(SpawnBlockRole::Anchor), y),
-        _ => (None, y),
+        // A vanilla or modded file, or this codec's canonical write: the role is
+        // whatever block is actually there.
+        _ => (anvil_respawn_role_at(dim, (x, y, z)), y),
     };
     Ok(Some(SpawnTarget::from_block(
         role,
@@ -6350,6 +6965,7 @@ fn live_anvil_load_dir(dir: &std::path::Path) -> Result<AnvilLoadSummary, String
         unsupported_chunks: report.unsupported_chunks,
         dropped_sections: report.dropped_sections,
         players_loaded: 0,
+        poi_records: report.poi_records,
     };
     apply_anvil_import(&report);
     summary.players_loaded = load_all_playerdata_dat(dir)?;
@@ -6395,6 +7011,12 @@ fn live_anvil_save_dir(dir: &std::path::Path) -> Result<AnvilSaveSummary, String
     // merge discipline (a slot this save holds no record for is copied through)
     // and the same staging names, so the two writes cannot interleave.
     anvil_write_entity_regions(dir, ANVIL_DATA_VERSION)?;
+    // The POI store under the same transaction, with the same merge discipline:
+    // a `poi` slot this save has no record for is copied through, and every
+    // `free_tickets` value written is the registry's own counter.
+    let (poi_files, poi_records) = anvil_write_poi_regions(dir, ANVIL_DATA_VERSION)?;
+    summary.poi_files = poi_files;
+    summary.poi_records = poi_records;
     drop(hashes);
     drop(_transaction);
     let (players_written, players_skipped) = write_all_playerdata_dat(dir)?;
@@ -8795,7 +9417,13 @@ let mut rules = Vec::new();
             "the bed block's own y"
         );
         assert_eq!(anvil_i32(&root, "SpawnZ"), Some(13));
-        assert_eq!(anvil_i8(&root, "SpawnKind"), Some(ANVIL_SPAWN_KIND_BED));
+        // Vanilla writes no role key: `SpawnKind` belongs to this codec's older
+        // files only, and a save never emits it.
+        assert_eq!(
+            anvil_i8(&root, "SpawnKind"),
+            None,
+            "a saved player file is canonical: no private SpawnKind"
+        );
         assert_eq!(
             anvil_str(&root, "SpawnDimension").as_deref(),
             Some("minecraft:overworld")
@@ -8804,9 +9432,17 @@ let mut rules = Vec::new();
         assert_eq!(anvil_i8(&root, "SpawnForced"), Some(1));
 
         let restored = playerdata_from_nbt(&root).unwrap().respawn.unwrap();
-        assert_eq!(restored, target, "the vanilla record round-trips");
         assert_eq!(restored.block_pos(), (-42, 70, 13));
         assert_eq!(restored.position, (-41.5, 71.0, 13.5));
+        assert_eq!(restored.angle, -90.0);
+        assert!(restored.forced);
+        // Nothing records the role any more, so it comes from the block under the
+        // position — and a test world with no bed there has no role to report.
+        assert_eq!(
+            restored.kind.role(),
+            None,
+            "the role is the block's, not a saved field"
+        );
     }
 
     /// Before the block position was tracked, `SpawnY` held the *stand* y — one
@@ -8841,13 +9477,16 @@ let mut rules = Vec::new();
         assert_eq!(anvil_i32(&rewritten, "SpawnY"), Some(70));
         assert_eq!(
             anvil_i8(&rewritten, "SpawnKind"),
-            Some(ANVIL_SPAWN_KIND_BED)
+            None,
+            "the legacy byte is dropped, not carried forward"
         );
+        let reread = playerdata_respawn(&rewritten).unwrap().unwrap();
         assert_eq!(
-            playerdata_respawn(&rewritten).unwrap(),
-            Some(decoded),
+            reread.block_pos(),
+            (-42, 70, 13),
             "a second save must not step the y down again"
         );
+        assert_eq!(reread.position, (-41.5, 71.0, 13.5));
 
         // The anchor form migrates the same way.
         let legacy_anchor = anvil_obj(&[
@@ -12370,5 +13009,350 @@ mod anvil_persistence_followup_tests {
             165,
             "the emitted array is the recomputed one, not the preserved all-ones copy"
         );
+    }
+}
+
+/// The `poi/r.<rx>.<rz>.mca` codec and its region plumbing: the vanilla
+/// `PoiSection`/`PoiRecord` schema, the merge writer, and the bridge into the
+/// village registry.
+#[cfg(test)]
+mod anvil_poi_region_tests {
+    use super::*;
+
+    fn poi_tmp_dir(tag: &str) -> std::path::PathBuf {
+        static NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nonce = NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("megu-poi-{tag}-{}-{nonce}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn record(pos: (i32, i32, i32), poi_type: &str, free_tickets: i32) -> AnvilPoiRecord {
+        AnvilPoiRecord {
+            pos,
+            poi_type: poi_type.to_owned(),
+            free_tickets,
+            extra: Vec::new(),
+        }
+    }
+
+    fn section(valid: bool, records: Vec<AnvilPoiRecord>) -> AnvilPoiSection {
+        AnvilPoiSection {
+            valid,
+            records,
+            raw: None,
+        }
+    }
+
+    /// The village registry and the remembered `poi` slots are process
+    /// globals: snapshot them so a parallel suite never sees this test's
+    /// records, and hand them back on drop.
+    struct PoiStoreFixture {
+        registries: HashMap<DimId, PoiRegistry>,
+        chunks: HashSet<(DimId, i32, i32)>,
+    }
+
+    impl PoiStoreFixture {
+        fn new() -> Self {
+            let registries = std::mem::take(&mut *village_lock(live_pois()));
+            let chunks = std::mem::take(&mut *anvil_lock(anvil_poi_chunks()));
+            Self { registries, chunks }
+        }
+    }
+
+    impl Drop for PoiStoreFixture {
+        fn drop(&mut self) {
+            *village_lock(live_pois()) = std::mem::take(&mut self.registries);
+            *anvil_lock(anvil_poi_chunks()) = std::mem::take(&mut self.chunks);
+        }
+    }
+
+    fn chunk_of(sections: Vec<(&str, AnvilPoiSection)>) -> AnvilPoiChunk {
+        AnvilPoiChunk {
+            data_version: ANVIL_DATA_VERSION,
+            sections: sections
+                .into_iter()
+                .map(|(key, section)| (key.to_owned(), section))
+                .collect(),
+            extra: Vec::new(),
+            degraded: false,
+        }
+    }
+
+    /// The encoded tree is the vanilla one, key for key: `DataVersion` int,
+    /// `Sections` keyed by the section index, `Valid` as a byte and `Records`
+    /// entries of `{pos IntArray, type String, free_tickets Int}`. The shape is
+    /// the contract — a reader that accepts anything is how a save silently
+    /// rewrites itself into something vanilla cannot load.
+    #[test]
+    fn poi_chunk_encodes_the_vanilla_schema() {
+        let chunk = chunk_of(vec![(
+            "4",
+            section(
+                true,
+                vec![
+                    record((10, 70, -3), "minecraft:home", 0),
+                    record((11, 70, -3), "minecraft:farmer", 1),
+                ],
+            ),
+        )]);
+        let nbt = anvil_poi_chunk_nbt(&chunk);
+        assert_eq!(anvil_i32(&nbt, "DataVersion"), Some(ANVIL_DATA_VERSION));
+        let sections = nbt.get("Sections").expect("Sections compound");
+        let entry = sections.get("4").expect("section 4");
+        assert_eq!(
+            entry.get("Valid"),
+            Some(&AnvilNbt::Byte(1)),
+            "Valid is a byte, not a bool tag"
+        );
+        let records = entry.get("Records").and_then(AnvilNbt::list).expect("Records list");
+        assert_eq!(records.len(), 2);
+        assert_eq!(
+            records[0].get("pos"),
+            Some(&AnvilNbt::IntArray(vec![10, 70, -3])),
+            "BlockPos.CODEC writes an int array"
+        );
+        assert_eq!(anvil_str(&records[0], "type").as_deref(), Some("minecraft:home"));
+        assert_eq!(anvil_i32(&records[0], "free_tickets"), Some(0));
+        assert_eq!(anvil_i32(&records[1], "free_tickets"), Some(1));
+
+        let mut errors = Vec::new();
+        let decoded = anvil_poi_chunk_from_nbt(&nbt, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(decoded, chunk, "the vanilla tree round-trips");
+    }
+
+    /// A whole `poi/r.0.0.mca` through the shared region writer and reader: the
+    /// envelope is `region/`'s and `entities/`'s, so only the payload differs.
+    #[test]
+    fn poi_region_file_round_trips() {
+        let dir = poi_tmp_dir("roundtrip");
+        let path = dir.join("r.0.0.mca");
+        let chunk = chunk_of(vec![(
+            "4",
+            section(false, vec![record((0, 64, 0), "minecraft:meeting", 30)]),
+        )]);
+        let mut region = AnvilRegion::default();
+        region.chunks.insert(
+            (0, 0),
+            AnvilChunkRecord {
+                timestamp: 1_700_000_000,
+                compression: 2,
+                nbt: anvil_poi_chunk_nbt(&chunk),
+            },
+        );
+        write_region_file(&path, &region).expect("poi region write");
+
+        let (back, slot_errors) = read_region_file_tolerant(&path).expect("poi region read");
+        assert!(slot_errors.is_empty(), "{slot_errors:?}");
+        let stored_chunk = back.chunks.get(&(0, 0)).expect("slot (0,0)");
+        assert_eq!(
+            stored_chunk.timestamp, 1_700_000_000,
+            "the timestamp table is the shared one"
+        );
+        let mut errors = Vec::new();
+        let decoded = anvil_poi_chunk_from_nbt(&stored_chunk.nbt, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        let section = decoded.sections.get("4").expect("section 4");
+        assert!(!section.valid, "Valid: 0b survives the round trip");
+        assert_eq!(section.records.len(), 1);
+        assert_eq!(section.records[0].free_tickets, 30);
+        assert_eq!(section.records[0].poi_type, "minecraft:meeting");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A world's own modded POI type is not this build's to interpret, but it is
+    /// this build's to preserve: the id and the count come back byte-identical.
+    #[test]
+    fn poi_unknown_type_and_tickets_round_trip() {
+        let chunk = chunk_of(vec![(
+            "-1",
+            section(true, vec![record((7, 40, 7), "mymod:altar", 3)]),
+        )]);
+        let nbt = anvil_poi_chunk_nbt(&chunk);
+        let mut errors = Vec::new();
+        let decoded = anvil_poi_chunk_from_nbt(&nbt, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(decoded, chunk);
+        let entry = &decoded.sections["-1"].records[0];
+        assert_eq!(entry.poi_type, "mymod:altar");
+        assert_eq!(entry.free_tickets, 3);
+    }
+
+    /// A `Records` entry the codec cannot read takes its whole section with it:
+    /// the section is kept verbatim and flagged, so the writer neither drops the
+    /// records it failed to parse nor mixes them into a decoded subset.
+    #[test]
+    fn poi_torn_section_is_kept_verbatim() {
+        let torn = anvil_obj(&[
+            ("Valid", AnvilNbt::Byte(1)),
+            (
+                "Records",
+                anvil_list(vec![
+                    anvil_obj(&[("type", anvil_s("minecraft:home"))]),
+                ]),
+            ),
+        ]);
+        let nbt = anvil_obj(&[
+            ("DataVersion", AnvilNbt::Int(ANVIL_DATA_VERSION)),
+            ("Sections", anvil_obj(&[("4", torn.clone())])),
+        ]);
+        let mut errors = Vec::new();
+        let decoded = anvil_poi_chunk_from_nbt(&nbt, &mut errors);
+        assert!(decoded.degraded, "a torn record degrades the slot");
+        assert!(!errors.is_empty());
+        let section = decoded.sections.get("4").expect("section kept");
+        assert_eq!(section.raw.as_ref(), Some(&torn), "kept verbatim");
+        assert!(section.records.is_empty());
+        assert_eq!(
+            anvil_poi_chunk_nbt(&decoded),
+            nbt,
+            "the original tree is written back, not a subset"
+        );
+
+        // `free_tickets` absent is the codec's `orElse(0)`, and `pos` absent is
+        // an error rather than a guessed coordinate.
+        assert_eq!(
+            anvil_poi_record_from_nbt(&anvil_obj(&[
+                ("pos", AnvilNbt::IntArray(vec![1, 2, 3])),
+                ("type", anvil_s("minecraft:home")),
+            ]))
+            .expect("record without free_tickets")
+            .free_tickets,
+            0
+        );
+        assert!(anvil_poi_record_from_nbt(&anvil_obj(&[
+            ("type", anvil_s("minecraft:home")),
+            ("free_tickets", AnvilNbt::Int(2)),
+        ]))
+        .is_err());
+    }
+
+    /// `anvil_import_poi_dir` reads a real `poi/` tree into the report and hands
+    /// every record to the village registry with its file tickets.
+    #[test]
+    fn poi_import_reads_a_vanilla_poi_dir() {
+        let dir = poi_tmp_dir("import");
+        let poi_dir = dir.join("poi");
+        std::fs::create_dir_all(&poi_dir).unwrap();
+        let chunk = chunk_of(vec![(
+            "4",
+            section(
+                true,
+                vec![
+                    record((0, 64, 0), "minecraft:home", 0),
+                    record((3, 64, 1), "minecraft:farmer", 1),
+                ],
+            ),
+        )]);
+        let mut region = AnvilRegion::default();
+        region.chunks.insert(
+            (0, 0),
+            AnvilChunkRecord {
+                timestamp: 7,
+                compression: 2,
+                nbt: anvil_poi_chunk_nbt(&chunk),
+            },
+        );
+        write_region_file(&poi_dir.join("r.0.0.mca"), &region).expect("poi write");
+
+        let mut report = AnvilImportReport::default();
+        anvil_import_poi_dir(&poi_dir, DimId::Overworld, &mut report).expect("poi import");
+        assert_eq!(report.poi_files, 1);
+        assert_eq!(report.poi_records, 2);
+        assert_eq!(report.poi_chunks, vec![(DimId::Overworld, 0, 0)]);
+        assert_eq!(report.poi.len(), 1);
+        assert!(
+            report.chunk_errors.is_empty(),
+            "{:?}",
+            report.chunk_errors
+        );
+
+        // A directory that carries no `poi` tree is not an error.
+        let mut empty = AnvilImportReport::default();
+        anvil_import_poi_dir(&dir.join("missing"), DimId::Overworld, &mut empty).unwrap();
+        assert_eq!(empty.poi_files, 0);
+        assert!(empty.poi.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The writer is a merge, not a replacement: a slot the registry knows
+    /// nothing about keeps its original sector run, and a slot whose records all
+    /// went is cleared the way `RegionFile.clear` clears it.
+    #[test]
+    fn poi_export_merges_and_clears_slots() {
+        let _fixture = PoiStoreFixture::new();
+        let dir = poi_tmp_dir("export");
+        let poi_dir = dir.join("poi");
+        std::fs::create_dir_all(&poi_dir).unwrap();
+        // A foreign slot in the same region file: chunk (5,5) holds a modded POI
+        // this registry never saw.
+        let foreign = chunk_of(vec![(
+            "4",
+            section(true, vec![record((80, 64, 80), "mymod:altar", 2)]),
+        )]);
+        let mut region = AnvilRegion::default();
+        region.chunks.insert(
+            (5, 5),
+            AnvilChunkRecord {
+                timestamp: 11,
+                compression: 2,
+                nbt: anvil_poi_chunk_nbt(&foreign),
+            },
+        );
+        write_region_file(&poi_dir.join("r.0.0.mca"), &region).expect("foreign slot");
+
+        // A claimed bed in chunk (0,0), and a farmer's site the villager claims.
+        village_poi_import(
+            DimId::Overworld,
+            &[PoiStoredRecord {
+                pos: (0, 64, 0),
+                poi_type: "minecraft:home".to_owned(),
+                free_tickets: 1,
+            }],
+        );
+        {
+            let mut registries = village_lock(live_pois());
+            let pois = registries.entry(DimId::Overworld).or_default();
+            assert!(pois.claim((0, 64, 0), [0x44; 16]));
+        }
+        let (files, records) =
+            anvil_write_poi_regions(&dir, ANVIL_DATA_VERSION).expect("poi export");
+        assert_eq!(files, 1, "one region file written");
+        assert_eq!(records, 1);
+
+        let (written, _) = read_region_file_tolerant(&poi_dir.join("r.0.0.mca")).unwrap();
+        // The foreign slot is bit-for-bit what it was.
+        let foreign_back = written.chunks.get(&(5, 5)).expect("foreign slot kept");
+        assert_eq!(foreign_back.timestamp, 11);
+        let mut errors = Vec::new();
+        assert_eq!(
+            anvil_poi_chunk_from_nbt(&foreign_back.nbt, &mut errors),
+            foreign,
+            "a slot the registry does not own is copied through"
+        );
+        // The claimed bed is on disk with `free_tickets` 0 and `Valid: 1b`.
+        let home_back = written.chunks.get(&(0, 0)).expect("home slot written");
+        let mut errors = Vec::new();
+        let home = anvil_poi_chunk_from_nbt(&home_back.nbt, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        let section = home.sections.get("4").expect("section 4");
+        assert!(section.valid);
+        assert_eq!(section.records.len(), 1);
+        assert_eq!(section.records[0].free_tickets, 0, "the claim is persisted");
+
+        // Drop the record: the slot it lived in is cleared, and the foreign slot
+        // still survives.
+        village_poi_reset();
+        let (files, records) =
+            anvil_write_poi_regions(&dir, ANVIL_DATA_VERSION).expect("poi clear");
+        assert_eq!(files, 1);
+        assert_eq!(records, 0);
+        let (cleared, _) = read_region_file_tolerant(&poi_dir.join("r.0.0.mca")).unwrap();
+        assert!(!cleared.chunks.contains_key(&(0, 0)), "emptied slot cleared");
+        assert!(cleared.chunks.contains_key(&(5, 5)), "foreign slot kept");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

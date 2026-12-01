@@ -133,24 +133,222 @@ enum PoiKind {
     JobSite(VillagerProfession),
     ModJobSite(String),
     Bell,
+    /// A `type` this build does not register: a mod's own POI type, or a
+    /// vanilla type added after 1.21.1. The record is carried so
+    /// `poi/r.<rx>.<rz>.mca` round-trips verbatim, and no villager ever binds
+    /// to it (vanilla's own `PoiType` for it is a mod's ticket budget, not
+    /// this build's).
+    Unregistered,
 }
 
-fn poi_kind_from_block_name(block_name: &str) -> Option<PoiKind> {
-    let name = villager_raid_vanilla_name(block_name);
-    match name {
-        "bell" => Some(PoiKind::Bell),
-        name if name.ends_with("_bed") && BED_COLORS.contains(&name) => Some(PoiKind::Bed),
-        _ => VillagerProfession::from_job_site(block_name)
-            .map(PoiKind::JobSite)
-            .or_else(|| {
-                mod_villager_profession_for_workstation(block_name).map(PoiKind::ModJobSite)
-            }),
+/// The three villager memories a POI ticket backs. Vanilla keeps the holder of
+/// a ticket in the *villager's* brain memory (`minecraft:home`,
+/// `minecraft:job_site`, `minecraft:meeting_point`) and only the free count in
+/// the POI record, so a restore has to re-attach the holder rather than hand out
+/// a second ticket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PoiBinding {
+    Home,
+    Work,
+    Meeting,
+}
+
+impl PoiKind {
+    /// The binding this kind offers a villager, if any.
+    fn binding(&self) -> Option<PoiBinding> {
+        match self {
+            Self::Bed => Some(PoiBinding::Home),
+            Self::Bell => Some(PoiBinding::Meeting),
+            Self::JobSite(_) | Self::ModJobSite(_) => Some(PoiBinding::Work),
+            Self::Unregistered => None,
+        }
     }
 }
 
+/// Which block states provide one vanilla POI type.
+enum PoiSource {
+    /// A vanilla block tag: membership is the loaded datapack's, so a datapack
+    /// that adds a bed or a cauldron adds a POI with it.
+    Tag(&'static str),
+    /// One vanilla block id.
+    Block(&'static str),
+}
+
+/// One row of vanilla's point-of-interest type registry,
+/// `net.minecraft.world.entity.ai.village.poi.PoiTypes`.
+///
+/// VANILLA OWNER: `PoiTypes.<clinit>` (obf `cew`) and `PoiTypes.bootstrap`
+/// (`cew.a(Ljz;)Lcev;`). Each row is one `new PoiType(Set<BlockState>,
+/// maxTickets, validRange)` registration site in that method: the registry id,
+/// the block set it matches, and `maxTickets` — 1 for a home or job site, 32
+/// for `meeting`, 0 for the types that take no villager ticket at all.
+/// MEGU OWNER: this table, `PoiRegistry`, and the `poi/r.x.z.mca` reader and
+/// writer in `src/anvil_io.rs`, which persists `type` = `id` verbatim.
+///
+/// WHY THIS IS A CODE TABLE AND NOT A DATA READ: 1.21.1 ships no
+/// `data/<ns>/poi_type/` datapack directory — the pinned jar's `data/minecraft/`
+/// carries advancement, banner_pattern, chat_type, damage_type, dimension_type,
+/// enchantment, enchantment_provider, jukebox_song, loot_table,
+/// painting_variant, recipe, structure, tags, trim_material, trim_pattern,
+/// wolf_variant and worldgen, and no poi_type — so the registry is only ever
+/// registered in code. The two multi-block memberships are still read from data:
+/// `home` is the `minecraft:beds` block tag (filtered to the head half, exactly
+/// `PoiTypes`' `BedPart.HEAD` test) and `leatherworker` is
+/// `minecraft:cauldrons` (four blocks, the four `Blocks.CAULDRON`-family fields
+/// `bootstrap` names). The other twelve job-site rows are single untagged
+/// blocks, so their binding is carried here as registry metadata.
+///
+/// DEBT, per AGENTS.md: this belongs in a generated `assets/poi_type_facts_1211.json`
+/// produced by a `tools/poi_type_facts.py` oracle shaped like
+/// `tools/villager_type_facts.py`, which already reflects over
+/// `BuiltInRegistries.VILLAGER_PROFESSION` in this same jar. Until that
+/// extractor exists this table is the hand-carried copy, and it is the *only*
+/// one: `PoiKind` resolution, ticket budgets and `type` ids all read it.
+struct PoiTypeFacts {
+    /// The registry id, verbatim: this is the `type` string a POI record
+    /// carries in `poi/r.<rx>.<rz>.mca`.
+    id: &'static str,
+    /// `PoiType` maxTickets: the ticket budget a villager claim draws from.
+    max_tickets: i32,
+    source: PoiSource,
+    kind: PoiKind,
+}
+
+static POI_TYPES: [PoiTypeFacts; 20] = [
+    PoiTypeFacts { id: "minecraft:armorer", max_tickets: 1, source: PoiSource::Block("minecraft:blast_furnace"), kind: PoiKind::JobSite(VillagerProfession::Armorer) },
+    PoiTypeFacts { id: "minecraft:butcher", max_tickets: 1, source: PoiSource::Block("minecraft:smoker"), kind: PoiKind::JobSite(VillagerProfession::Butcher) },
+    PoiTypeFacts { id: "minecraft:cartographer", max_tickets: 1, source: PoiSource::Block("minecraft:cartography_table"), kind: PoiKind::JobSite(VillagerProfession::Cartographer) },
+    PoiTypeFacts { id: "minecraft:cleric", max_tickets: 1, source: PoiSource::Block("minecraft:brewing_stand"), kind: PoiKind::JobSite(VillagerProfession::Cleric) },
+    PoiTypeFacts { id: "minecraft:farmer", max_tickets: 1, source: PoiSource::Block("minecraft:composter"), kind: PoiKind::JobSite(VillagerProfession::Farmer) },
+    PoiTypeFacts { id: "minecraft:fisherman", max_tickets: 1, source: PoiSource::Block("minecraft:barrel"), kind: PoiKind::JobSite(VillagerProfession::Fisherman) },
+    PoiTypeFacts { id: "minecraft:fletcher", max_tickets: 1, source: PoiSource::Block("minecraft:fletching_table"), kind: PoiKind::JobSite(VillagerProfession::Fletcher) },
+    PoiTypeFacts { id: "minecraft:leatherworker", max_tickets: 1, source: PoiSource::Tag("minecraft:cauldrons"), kind: PoiKind::JobSite(VillagerProfession::Leatherworker) },
+    PoiTypeFacts { id: "minecraft:librarian", max_tickets: 1, source: PoiSource::Block("minecraft:lectern"), kind: PoiKind::JobSite(VillagerProfession::Librarian) },
+    PoiTypeFacts { id: "minecraft:mason", max_tickets: 1, source: PoiSource::Block("minecraft:stonecutter"), kind: PoiKind::JobSite(VillagerProfession::Mason) },
+    PoiTypeFacts { id: "minecraft:shepherd", max_tickets: 1, source: PoiSource::Block("minecraft:loom"), kind: PoiKind::JobSite(VillagerProfession::Shepherd) },
+    PoiTypeFacts { id: "minecraft:toolsmith", max_tickets: 1, source: PoiSource::Block("minecraft:smithing_table"), kind: PoiKind::JobSite(VillagerProfession::Toolsmith) },
+    PoiTypeFacts { id: "minecraft:weaponsmith", max_tickets: 1, source: PoiSource::Block("minecraft:grindstone"), kind: PoiKind::JobSite(VillagerProfession::Weaponsmith) },
+    PoiTypeFacts { id: "minecraft:home", max_tickets: 1, source: PoiSource::Tag("minecraft:beds"), kind: PoiKind::Bed },
+    PoiTypeFacts { id: "minecraft:meeting", max_tickets: 32, source: PoiSource::Block("minecraft:bell"), kind: PoiKind::Bell },
+    PoiTypeFacts { id: "minecraft:beehive", max_tickets: 0, source: PoiSource::Block("minecraft:beehive"), kind: PoiKind::Unregistered },
+    PoiTypeFacts { id: "minecraft:bee_nest", max_tickets: 0, source: PoiSource::Block("minecraft:bee_nest"), kind: PoiKind::Unregistered },
+    PoiTypeFacts { id: "minecraft:nether_portal", max_tickets: 0, source: PoiSource::Block("minecraft:nether_portal"), kind: PoiKind::Unregistered },
+    PoiTypeFacts { id: "minecraft:lodestone", max_tickets: 0, source: PoiSource::Block("minecraft:lodestone"), kind: PoiKind::Unregistered },
+    PoiTypeFacts { id: "minecraft:lightning_rod", max_tickets: 0, source: PoiSource::Block("minecraft:lightning_rod"), kind: PoiKind::Unregistered },
+];
+
+/// [`POI_TYPES`] split by resolution cost: a scan cell tests the tag rows with
+/// one `BReg::in_tag` bit test each and looks the rest up by block id, instead
+/// of walking twenty rows per cell.
+struct PoiTypeIndex {
+    tags: Vec<(&'static str, &'static PoiTypeFacts)>,
+    blocks: HashMap<&'static str, &'static PoiTypeFacts>,
+}
+
+fn poi_type_index() -> &'static PoiTypeIndex {
+    static INDEX: OnceLock<PoiTypeIndex> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut tags = Vec::new();
+        let mut blocks = HashMap::new();
+        for facts in POI_TYPES.iter() {
+            match facts.source {
+                PoiSource::Tag(tag) => tags.push((tag, facts)),
+                PoiSource::Block(block) => {
+                    blocks.insert(block, facts);
+                }
+            }
+        }
+        PoiTypeIndex { tags, blocks }
+    })
+}
+
+/// Whether `state` is a bed's head half. `PoiTypes.<clinit>` registers the
+/// `minecraft:beds` tag filtered through `BedPart.HEAD`, so the foot half of a
+/// bed is not a POI at all — not a second one, and not a `home` ticket.
+fn poi_bed_head(reg: &crate::block_registry::BReg, state: u32) -> bool {
+    reg.properties_of(state).is_some_and(|properties| {
+        properties
+            .iter()
+            .any(|(key, value)| key == "part" && value == "head")
+    })
+}
+
+/// The vanilla POI type a block state registers, if any.
+fn poi_type_for_state(
+    reg: &crate::block_registry::BReg,
+    state: u32,
+) -> Option<&'static PoiTypeFacts> {
+    let index = poi_type_index();
+    for &(tag, facts) in &index.tags {
+        if !reg.in_tag(state, tag) {
+            continue;
+        }
+        if facts.kind == PoiKind::Bed && !poi_bed_head(reg, state) {
+            return None;
+        }
+        return Some(facts);
+    }
+    index.blocks.get(reg.name_of(state)).copied()
+}
+
+/// The registered POI type a persisted `type` id names, or [`PoiKind::Unregistered`]
+/// for a type only the world that wrote the file knows.
+fn poi_kind_for_type(poi_type: &str) -> PoiKind {
+    if let Some(facts) = POI_TYPES.iter().find(|facts| facts.id == poi_type) {
+        return facts.kind.clone();
+    }
+    // A mod villager profession registers its workstation as a POI under its
+    // own id, so a type the mod registry claims is a job site this build serves.
+    if MOD_VILLAGER_GATE.is_armed()
+        && village_lock(mod_villager_registry())
+            .professions
+            .contains_key(poi_type)
+    {
+        return PoiKind::ModJobSite(poi_type.to_owned());
+    }
+    PoiKind::Unregistered
+}
+
+/// The `(type id, ticket budget)` a kind is registered with, for the callers
+/// that only know the kind (`PoiRegistry::register`). `None` means the kind is
+/// not a vanilla POI type at all.
+fn poi_kind_registration(kind: &PoiKind) -> Option<(String, i32)> {
+    if let PoiKind::ModJobSite(id) = kind {
+        return Some((id.clone(), 1));
+    }
+    POI_TYPES
+        .iter()
+        .find(|facts| &facts.kind == kind)
+        .map(|facts| (facts.id.to_owned(), facts.max_tickets))
+}
+
+/// One POI as vanilla's `PoiSection` holds it, plus the claimant list vanilla
+/// keeps in the villagers instead.
 struct PoiRecord {
     kind: PoiKind,
+    /// The `type` id this POI is persisted under, verbatim.
+    poi_type: Box<str>,
+    /// `PoiRecord.free_tickets` as the record was created or loaded — the ticket
+    /// budget a claim draws from. The value written back is this minus the live
+    /// claims, which is the same counter vanilla keeps: its `free_tickets`
+    /// already excludes the villagers whose brain memory names this position.
+    free_tickets: i32,
     claimants: Vec<VillageUuid>,
+}
+
+impl PoiRecord {
+    /// `free_tickets` as `poi/r.<rx>.<rz>.mca` should carry it.
+    fn persisted_free_tickets(&self) -> i32 {
+        (self.free_tickets - self.claimants.len() as i32).max(0)
+    }
+}
+
+/// One record on its way to or from `poi/r.<rx>.<rz>.mca`: vanilla's
+/// `PoiRecord` codec, `{pos, type, free_tickets}`.
+struct PoiStoredRecord {
+    pos: BlockPos,
+    poi_type: String,
+    free_tickets: i32,
 }
 
 #[derive(Default)]
@@ -161,31 +359,82 @@ struct PoiRegistry {
 
 impl PoiRegistry {
     fn register(&mut self, pos: BlockPos, kind: PoiKind) {
-        if !self.records.get(&pos).is_some_and(|poi| poi.kind == kind) {
-            self.records.insert(
-                pos,
-                PoiRecord {
-                    kind,
-                    claimants: Vec::new(),
-                },
-            );
+        match poi_kind_registration(&kind) {
+            Some((poi_type, tickets)) => self.register_typed(pos, kind, &poi_type, tickets),
+            None => eprintln!(
+                "villager: {kind:?} is not a vanilla POI type; no record registered at {pos:?}"
+            ),
         }
+    }
+
+    /// Register `pos` as a POI of `kind` under the type id `poi_type`.
+    /// A record already at `pos` with the same kind keeps its tickets and its
+    /// claims: the save owns those, a scan only re-discovers the block.
+    fn register_typed(&mut self, pos: BlockPos, kind: PoiKind, poi_type: &str, free_tickets: i32) {
+        if self.records.get(&pos).is_some_and(|poi| poi.kind == kind) {
+            return;
+        }
+        self.records.insert(
+            pos,
+            PoiRecord {
+                kind,
+                poi_type: poi_type.into(),
+                free_tickets,
+                claimants: Vec::new(),
+            },
+        );
+    }
+
+    /// Install one record read from `poi/r.<rx>.<rz>.mca`, keeping the file's
+    /// `free_tickets`. The type id is resolved to a kind, and a type this build
+    /// does not register stays `Unregistered` with its id intact rather than
+    /// being dropped.
+    fn insert_persisted(&mut self, record: &PoiStoredRecord) {
+        let kind = poi_kind_for_type(&record.poi_type);
+        self.records.insert(
+            record.pos,
+            PoiRecord {
+                kind,
+                poi_type: record.poi_type.as_str().into(),
+                free_tickets: record.free_tickets,
+                claimants: Vec::new(),
+            },
+        );
     }
 
     fn remove(&mut self, pos: BlockPos) {
         self.records.remove(&pos);
     }
 
+    /// Draw a ticket for `villager`. A type this build does not register has no
+    /// villager role, and a record whose tickets are all held refuses — that is
+    /// `PoiRecord.claimTicket()`'s answer, not a heuristic.
     fn claim(&mut self, pos: BlockPos, villager: VillageUuid) -> bool {
         let Some(poi) = self.records.get_mut(&pos) else {
             return false;
         };
-        // PoiTypes: a home or job site has one ticket, a meeting point has 32.
-        let capacity = if poi.kind == PoiKind::Bell { 32 } else { 1 };
+        if poi.kind.binding().is_none() {
+            return false;
+        }
         if poi.claimants.contains(&villager) {
             return true;
         }
-        if poi.claimants.len() >= capacity {
+        if poi.persisted_free_tickets() <= 0 {
+            return false;
+        }
+        poi.claimants.push(villager);
+        true
+    }
+
+    /// Re-attach a claim the save already records. A restored villager's
+    /// `home`/`job_site`/`meeting_point` names the holder side of a ticket the
+    /// file's `free_tickets` already excludes, so this must not draw a second
+    /// one — it only re-fills the claimant list vanilla keeps in the villager.
+    fn adopt(&mut self, pos: BlockPos, villager: VillageUuid, binding: PoiBinding) -> bool {
+        let Some(poi) = self.records.get_mut(&pos) else {
+            return false;
+        };
+        if poi.kind.binding() != Some(binding) || poi.claimants.contains(&villager) {
             return false;
         }
         poi.claimants.push(villager);
@@ -215,7 +464,9 @@ impl PoiRegistry {
 
 /// Reconcile an inclusive world-space box against BReg block states.
 /// Only a bed's head is a vanilla home POI. The caller supplies loaded states
-/// from one dimension; removed or changed sites invalidate their old claims.
+/// from one dimension; removed or changed sites invalidate their old claims,
+/// while a record of a type this build cannot resolve is left alone — the block
+/// may be a modded one whose state the registry does not name.
 fn scan_poi_box(
     pois: &mut PoiRegistry,
     reg: &crate::block_registry::BReg,
@@ -229,21 +480,29 @@ fn scan_poi_box(
             for z in min.2..=max.2 {
                 let pos = (x, y, z);
                 let state = state_at(pos);
-                let mut kind = poi_kind_from_block_name(reg.name_of(state));
-                if kind == Some(PoiKind::Bed)
-                    && !reg.properties_of(state).is_some_and(|properties| {
-                        properties
-                            .iter()
-                            .any(|(key, value)| key == "part" && value == "head")
-                    })
-                {
-                    kind = None;
-                }
-                if let Some(kind) = kind {
-                    pois.register(pos, kind);
-                    found += 1;
-                } else {
-                    pois.remove(pos);
+                let resolved = match poi_type_for_state(reg, state) {
+                    Some(facts) => {
+                        Some((facts.kind.clone(), facts.id.to_owned(), facts.max_tickets))
+                    }
+                    // A mod workstation's POI type is the mod profession's id,
+                    // with the one ticket a vanilla job site has.
+                    None => mod_villager_profession_for_workstation(reg.name_of(state))
+                        .map(|id| (PoiKind::ModJobSite(id.clone()), id, 1)),
+                };
+                match resolved {
+                    Some((kind, poi_type, tickets)) => {
+                        pois.register_typed(pos, kind, &poi_type, tickets);
+                        found += 1;
+                    }
+                    None => {
+                        if pois
+                            .records
+                            .get(&pos)
+                            .is_some_and(|poi| poi.kind != PoiKind::Unregistered)
+                        {
+                            pois.remove(pos);
+                        }
+                    }
                 }
             }
         }
@@ -1123,6 +1382,8 @@ impl Villager {
                 }
                 &mut self.job_site
             }
+            // A type this build does not register has no villager role.
+            PoiKind::Unregistered => return false,
         };
         if binding.is_some_and(|bound| bound != pos) || !pois.claim(pos, self.id) {
             return false;
@@ -1138,8 +1399,23 @@ impl Villager {
                 set_mod_villager_profession(self.id, Some(id));
             }
             PoiKind::Bed | PoiKind::Bell => {}
+            PoiKind::Unregistered => {}
         }
         true
+    }
+
+    /// The bindings this villager's own save restored, as `(binding, position)`:
+    /// the holder side of a POI ticket that `poi/r.<rx>.<rz>.mca` counts only
+    /// through its `free_tickets`.
+    fn persisted_bindings(&self) -> Vec<(PoiBinding, BlockPos)> {
+        [
+            (PoiBinding::Home, self.home),
+            (PoiBinding::Work, self.job_site),
+            (PoiBinding::Meeting, self.meeting_point),
+        ]
+        .into_iter()
+        .filter_map(|(binding, pos)| pos.map(|pos| (binding, pos)))
+        .collect()
     }
 
     fn refresh_pois(&mut self, pois: &PoiRegistry) {
@@ -1563,11 +1839,17 @@ fn villager_share_food(donor_points: i32, recipient_points: i32) -> (i32, i32, b
 }
 
 /// Vanilla breeding requires a bed in the village that no villager has claimed.
+///
+/// "Unclaimed" is the *ticket* view, not the claimant list: a bed a vanilla save
+/// marks `free_tickets: 0` is held by a villager whose brain memory this build may
+/// not have restored, and offering it here would only make `claim` refuse it.
 fn villager_unclaimed_bed_near(pois: &PoiRegistry, center: BlockPos, radius: u16) -> Option<BlockPos> {
     pois.records
         .iter()
         .filter(|(&pos, poi)| {
-            poi.kind == PoiKind::Bed && poi.claimants.is_empty() && villager_within(pos, center, radius)
+            poi.kind == PoiKind::Bed
+                && poi.persisted_free_tickets() > 0
+                && villager_within(pos, center, radius)
         })
         .map(|(&pos, _)| pos)
         .min_by_key(|&(x, y, z)| {
@@ -4112,9 +4394,11 @@ fn live_utility_mob_tick(tick: u64) {
 // `saved_raids()` raid list. Lock order wherever two of these are held at once
 // is `live_villagers`/`saved_raids` before `live_pois` before `world`.
 
-/// One POI registry per dimension, populated by scanning the loaded surface
-/// around villagers and omen carriers. Scans are the only writer, so a broken
-/// workstation or bed drops its record — and its claims — on the next pass.
+/// One POI registry per dimension, restored from `poi/r.<rx>.<rz>.mca` on a
+/// world load and reconciled by scanning the loaded surface around villagers and
+/// omen carriers. A scan is the writer that drops a broken workstation or bed
+/// (and its claims) — an imported record of a type this build cannot resolve is
+/// never dropped by one.
 fn live_pois() -> &'static LockedMap<DimId, PoiRegistry> {
     static POIS: Registry<DimId, PoiRegistry> = OnceLock::new();
     POIS.get_or_init(Mutex::default)
@@ -4207,6 +4491,72 @@ fn live_poi_scan(dim: DimId, center: BlockPos) -> usize {
         ),
         |pos| block_at_dim(dim, pos.0, pos.1, pos.2),
     )
+}
+
+// ---------- `poi/r.<rx>.<rz>.mca` bridge ----------
+//
+// Vanilla owns the store: `PoiManager` is a `SectionStorage<PoiSection>` whose
+// chunk payload is `{DataVersion, Sections: {"<sectionY>": {Valid, Records}}}`,
+// and one `PoiRecord` is `{pos, type, free_tickets}` (bytecode-verified in
+// `src/anvil_io.rs`). Megu owns the registry above; these two functions are the
+// seam, so a world load installs the file's records instead of re-deriving them
+// from block names, and a save writes the registry back with the tickets it
+// still has.
+
+/// Install the records of one `poi/r.<rx>.<rz>.mca` section. A record whose
+/// `type` this build does not register keeps its id and its tickets as
+/// [`PoiKind::Unregistered`], so the next save writes it back unchanged.
+fn village_poi_import(dim: DimId, records: &[PoiStoredRecord]) -> usize {
+    if records.is_empty() {
+        return 0;
+    }
+    let mut registries = village_lock(live_pois());
+    let pois = registries.entry(dim).or_default();
+    for record in records {
+        pois.insert_persisted(record);
+    }
+    records.len()
+}
+
+/// Every section the live registry would write to `poi/r.<rx>.<rz>.mca`, as
+/// `(dimension, chunk x, chunk z, section Y, records)`.
+///
+/// A vanilla `Sections` map belongs to *one chunk column*: `SectionStorage`
+/// keys a section by `SectionPos`, so the store entry is the pair "chunk slot,
+/// section band". Grouping by the band alone would file two beds at the same y
+/// in neighbouring chunks into one section, so the chunk column is part of the
+/// key here and the writer never has to re-derive it. Records are ordered by
+/// position, which makes the encoded section byte-stable across saves.
+fn village_poi_export() -> Vec<(DimId, i32, i32, i32, Vec<PoiStoredRecord>)> {
+    let registries = village_lock(live_pois());
+    let mut out: Vec<(DimId, i32, i32, i32, Vec<PoiStoredRecord>)> = Vec::new();
+    for (&dim, registry) in registries.iter() {
+        let mut sections: std::collections::BTreeMap<(i32, i32, i32), Vec<PoiStoredRecord>> =
+            std::collections::BTreeMap::new();
+        for (&pos, poi) in registry.records.iter() {
+            sections
+                .entry((pos.0 >> 4, pos.2 >> 4, pos.1.div_euclid(16)))
+                .or_default()
+                .push(PoiStoredRecord {
+                    pos,
+                    poi_type: poi.poi_type.to_string(),
+                    free_tickets: poi.persisted_free_tickets(),
+                });
+        }
+        for ((cx, cz, section_y), mut records) in sections {
+            records.sort_by_key(|record| record.pos);
+            out.push((dim, cx, cz, section_y, records));
+        }
+    }
+    out.sort_by_key(|(dim, cx, cz, section_y, _)| (*dim, *cx, *cz, *section_y));
+    out
+}
+
+/// Drop every dimension's registry: a world import rebuilds the store from the
+/// imported `poi/r.<rx>.<rz>.mca` sections alone, so no scan taken against the
+/// previous world survives into the new one.
+fn village_poi_reset() {
+    village_lock(live_pois()).clear();
 }
 
 // ---------- Vanilla 1.21.1 trade pools ----------
@@ -5194,6 +5544,14 @@ fn live_villager_bind_pois(dim: DimId, position: BlockPos, villager: &mut Villag
     live_poi_scan(dim, position);
     let mut registries = village_lock(live_pois());
     let pois = registries.entry(dim).or_default();
+    // Re-attach the bindings this villager's save restored before the scan's
+    // records are consulted: the position is the holder side of a ticket the
+    // saved `free_tickets` already excludes, so it is adopted rather than
+    // claimed. Without this a restart (or a vanilla import) hands the villager
+    // no ticket for the bed it slept in and then clears the binding.
+    for (binding, pos) in villager.persisted_bindings() {
+        pois.adopt(pos, villager.id, binding);
+    }
     let mut nearby: Vec<(BlockPos, PoiKind)> = pois
         .records
         .iter()
@@ -5205,10 +5563,12 @@ fn live_villager_bind_pois(dim: DimId, position: BlockPos, villager: &mut Villag
         dx * dx + dy * dy + dz * dz
     });
     for (pos, kind) in nearby {
-        let claimed = match kind {
-            PoiKind::JobSite(_) | PoiKind::ModJobSite(_) => villager.job_site,
-            PoiKind::Bed => villager.home,
-            PoiKind::Bell => villager.meeting_point,
+        let claimed = match kind.binding() {
+            Some(PoiBinding::Work) => villager.job_site,
+            Some(PoiBinding::Home) => villager.home,
+            Some(PoiBinding::Meeting) => villager.meeting_point,
+            // A type this build does not register binds no villager memory.
+            None => continue,
         };
         if claimed.is_none() {
             villager.claim_poi(pois, pos);
@@ -7530,64 +7890,72 @@ mod villager_raid_tests {
     #[test]
     fn poi_classifier_covers_every_job_bed_color_and_cauldron() {
         use VillagerProfession::*;
-        for (name, profession) in [
-            ("blast_furnace", Armorer),
-            ("smoker", Butcher),
-            ("cartography_table", Cartographer),
-            ("brewing_stand", Cleric),
-            ("composter", Farmer),
-            ("barrel", Fisherman),
-            ("fletching_table", Fletcher),
-            ("cauldron", Leatherworker),
-            ("water_cauldron", Leatherworker),
-            ("lava_cauldron", Leatherworker),
-            ("powder_snow_cauldron", Leatherworker),
-            ("lectern", Librarian),
-            ("stonecutter", Mason),
-            ("loom", Shepherd),
-            ("smithing_table", Toolsmith),
-            ("grindstone", Weaponsmith),
+        // The twelve single-block job sites: the registry's own `Block` source is
+        // the binding, so a drift in either half fails here.
+        for (block, profession) in [
+            ("minecraft:blast_furnace", Armorer),
+            ("minecraft:smoker", Butcher),
+            ("minecraft:cartography_table", Cartographer),
+            ("minecraft:brewing_stand", Cleric),
+            ("minecraft:composter", Farmer),
+            ("minecraft:barrel", Fisherman),
+            ("minecraft:fletching_table", Fletcher),
+            ("minecraft:lectern", Librarian),
+            ("minecraft:stonecutter", Mason),
+            ("minecraft:loom", Shepherd),
+            ("minecraft:smithing_table", Toolsmith),
+            ("minecraft:grindstone", Weaponsmith),
         ] {
-            assert_eq!(
-                poi_kind_from_block_name(&format!("minecraft:{name}")),
-                Some(PoiKind::JobSite(profession))
-            );
+            let facts = POI_TYPES
+                .iter()
+                .find(|facts| matches!(facts.source, PoiSource::Block(id) if id == block))
+                .unwrap_or_else(|| panic!("{block} is bound by no POI type"));
+            assert_eq!(facts.kind, PoiKind::JobSite(profession), "{block}");
+            assert_eq!(facts.max_tickets, 1, "{block}");
         }
-        for color in [
-            "white",
-            "orange",
-            "magenta",
-            "light_blue",
-            "yellow",
-            "lime",
-            "pink",
-            "gray",
-            "light_gray",
-            "cyan",
-            "purple",
-            "blue",
-            "brown",
-            "green",
-            "red",
-            "black",
+        // The cauldron family is one tag-sourced row, and the bed family is the
+        // other: both memberships come from the vanilla block tags, not a list.
+        let tag_row = |tag: &str| {
+            POI_TYPES
+                .iter()
+                .find(|facts| matches!(facts.source, PoiSource::Tag(name) if name == tag))
+                .unwrap_or_else(|| panic!("no POI type bound to #{tag}"))
+        };
+        assert_eq!(tag_row("minecraft:cauldrons").kind, PoiKind::JobSite(Leatherworker));
+        let beds = tag_row("minecraft:beds");
+        assert_eq!(beds.kind, PoiKind::Bed);
+        assert_eq!(beds.id, "minecraft:home");
+        assert_eq!(beds.max_tickets, 1);
+        assert_eq!(poi_kind_for_type("minecraft:meeting"), PoiKind::Bell);
+        // The role-less vanilla types never bind a villager, and neither does a
+        // type only a mod knows.
+        for id in [
+            "minecraft:beehive",
+            "minecraft:bee_nest",
+            "minecraft:nether_portal",
+            "minecraft:lodestone",
+            "minecraft:lightning_rod",
+            "mymod:apiary",
         ] {
-            assert_eq!(
-                poi_kind_from_block_name(&format!("minecraft:{color}_bed")),
-                Some(PoiKind::Bed)
-            );
+            assert!(poi_kind_for_type(id).binding().is_none(), "{id}");
         }
-        assert_eq!(
-            poi_kind_from_block_name("minecraft:bell"),
-            Some(PoiKind::Bell)
-        );
-        for name in [
-            "minecraft:air",
-            "minecraft:furnace",
-            "minecraft:fake_bed",
-            "other:bell",
-            "other:blue_bed",
-        ] {
-            assert_eq!(poi_kind_from_block_name(name), Option::None, "{name}");
+        assert_eq!(poi_kind_for_type("mymod:apiary"), PoiKind::Unregistered);
+
+        // With the block registry loaded, every bed colour resolves through the
+        // tag to `minecraft:home` at its head half.
+        let Some(reg) = crate::block_registry::breg() else {
+            return; // no vanilla block data in this checkout
+        };
+        for color in BED_COLORS {
+            let block = format!("minecraft:{color}");
+            let head = reg
+                .checked_state(&block, &[("part".to_owned(), "head".to_owned())])
+                .unwrap_or_else(|| panic!("{block} head state"));
+            assert_eq!(
+                poi_type_for_state(reg, head).map(|facts| facts.id),
+                Some("minecraft:home"),
+                "{color}"
+            );
         }
     }
 
@@ -9339,7 +9707,7 @@ mod villager_raid_tests {
             Some("minecraft:librarian")
         );
         assert_eq!(profession_id_for_workstation("mymod:apiary"), None);
-        assert_eq!(poi_kind_from_block_name("mymod:apiary"), None);
+        assert_eq!(poi_kind_for_type("mymod:apiary"), PoiKind::Unregistered);
         assert_eq!(villager_hostile_detection_radius("mymod:goblin"), None);
         let offers = sample_trade_pool(VillagerProfession::Farmer, VillagerLevel::Novice, 2, |_| 0, || 0);
         assert_eq!(offers.len(), 2);
@@ -9381,9 +9749,11 @@ mod villager_raid_tests {
             mod_villager_profession_work_sound("mymod:beekeeper").as_deref(),
             Some("mymod:block.beehive")
         );
+        // The persisted `type` of a mod workstation is the mod profession id,
+        // so the reload path resolves it back to the mod job site.
         assert_eq!(
-            poi_kind_from_block_name("mymod:apiary"),
-            Some(PoiKind::ModJobSite("mymod:beekeeper".to_owned()))
+            poi_kind_for_type("mymod:beekeeper"),
+            PoiKind::ModJobSite("mymod:beekeeper".to_owned())
         );
         // Registration is idempotent-safe: duplicates and bad ids are refused.
         assert!(register_mod_villager_profession(
@@ -9684,6 +10054,314 @@ mod villager_raid_tests {
         assert!(
             !second_wave.is_empty() && second_wave.iter().all(|eid| !first_wave.contains(eid)),
             "wave two should spawn a fresh set of live raider mobs"
+        );
+    }
+}
+
+/// The POI store: vanilla's `PoiTypes` registry metadata, the ticket counter a
+/// `poi/r.<rx>.<rz>.mca` record carries, and the claim/adopt split a restart
+/// depends on.
+#[cfg(test)]
+mod poi_store_tests {
+    use super::*;
+
+    const VILLAGER: VillageUuid = [0x11; 16];
+    const OTHER: VillageUuid = [0x22; 16];
+
+    fn stored(pos: BlockPos, poi_type: &str, free_tickets: i32) -> PoiStoredRecord {
+        PoiStoredRecord {
+            pos,
+            poi_type: poi_type.to_owned(),
+            free_tickets,
+        }
+    }
+
+    /// The registry is a process global: snapshot and restore it around a test
+    /// so a parallel suite that also reads `live_pois` never sees this one's
+    /// records.
+    struct PoiRegistryFixture(HashMap<DimId, PoiRegistry>);
+
+    impl PoiRegistryFixture {
+        fn new() -> Self {
+            let mut registries = village_lock(live_pois());
+            let saved = std::mem::take(&mut *registries);
+            Self(saved)
+        }
+    }
+
+    impl Drop for PoiRegistryFixture {
+        fn drop(&mut self) {
+            *village_lock(live_pois()) = std::mem::take(&mut self.0);
+        }
+    }
+
+    /// The registry's content is the vanilla one: the twenty types
+    /// `PoiTypes.bootstrap` registers, in that order, with the ticket budgets its
+    /// `new PoiType(set, maxTickets, validRange)` calls pass. A drift here is a
+    /// drift in every persisted `type` string, so it is pinned explicitly.
+    #[test]
+    fn poi_types_pin_the_vanilla_registry() {
+        let ids: Vec<&str> = POI_TYPES.iter().map(|facts| facts.id).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "minecraft:armorer",
+                "minecraft:butcher",
+                "minecraft:cartographer",
+                "minecraft:cleric",
+                "minecraft:farmer",
+                "minecraft:fisherman",
+                "minecraft:fletcher",
+                "minecraft:leatherworker",
+                "minecraft:librarian",
+                "minecraft:mason",
+                "minecraft:shepherd",
+                "minecraft:toolsmith",
+                "minecraft:weaponsmith",
+                "minecraft:home",
+                "minecraft:meeting",
+                "minecraft:beehive",
+                "minecraft:bee_nest",
+                "minecraft:nether_portal",
+                "minecraft:lodestone",
+                "minecraft:lightning_rod",
+            ]
+        );
+        let tickets = |id: &str| {
+            POI_TYPES
+                .iter()
+                .find(|facts| facts.id == id)
+                .map(|facts| facts.max_tickets)
+                .expect("registered type")
+        };
+        // `PoiTypes.bootstrap`: every job site and `home` take one ticket,
+        // `meeting` takes 32, and the five role-less types take none.
+        assert_eq!(tickets("minecraft:home"), 1);
+        assert_eq!(tickets("minecraft:meeting"), 32);
+        assert_eq!(tickets("minecraft:armorer"), 1);
+        for id in [
+            "minecraft:beehive",
+            "minecraft:bee_nest",
+            "minecraft:nether_portal",
+            "minecraft:lodestone",
+            "minecraft:lightning_rod",
+        ] {
+            assert_eq!(tickets(id), 0, "{id} takes no villager ticket");
+        }
+        // The two memberships that come from vanilla block tags, not from code.
+        let tag_ids: Vec<&str> = POI_TYPES
+            .iter()
+            .filter(|facts| matches!(facts.source, PoiSource::Tag(_)))
+            .map(|facts| facts.id)
+            .collect();
+        assert_eq!(tag_ids, vec!["minecraft:leatherworker", "minecraft:home"]);
+        // And every row resolves to exactly one kind, so a persisted `type`
+        // round-trips to the role it backs.
+        for facts in POI_TYPES.iter() {
+            assert_eq!(poi_kind_for_type(facts.id), facts.kind);
+            let (poi_type, grants) =
+                poi_kind_registration(&facts.kind).expect("a registered kind has a type");
+            if !matches!(facts.kind, PoiKind::Unregistered) {
+                assert_eq!(poi_type, facts.id);
+                assert_eq!(grants, facts.max_tickets);
+            }
+        }
+    }
+
+    /// The `minecraft:beds` tag is filtered through `BedPart.HEAD`, so a bed is
+    /// one POI at its head and no POI at its foot — the vanilla rule this file
+    /// used to apply by name.
+    #[test]
+    fn poi_bed_head_is_the_only_home_poi() {
+        let Some(reg) = crate::block_registry::breg() else {
+            return; // no vanilla block data in this checkout
+        };
+        let head = reg
+            .checked_state("minecraft:red_bed", &[("part".to_owned(), "head".to_owned())])
+            .expect("red_bed head state");
+        let foot = reg
+            .checked_state("minecraft:red_bed", &[("part".to_owned(), "foot".to_owned())])
+            .expect("red_bed foot state");
+        assert_eq!(
+            poi_type_for_state(reg, head).map(|facts| facts.id),
+            Some("minecraft:home")
+        );
+        assert_eq!(
+            poi_type_for_state(reg, foot),
+            None,
+            "a bed's foot half is not a home POI"
+        );
+        // The tag-sourced job site resolves through the cauldron tag, so a
+        // water cauldron is a leatherworker's site without a name table.
+        for cauldron in [
+            "minecraft:cauldron",
+            "minecraft:water_cauldron",
+            "minecraft:lava_cauldron",
+            "minecraft:powder_snow_cauldron",
+        ] {
+            let state = reg.checked_state(cauldron, &[]).expect("cauldron state");
+            assert_eq!(
+                poi_type_for_state(reg, state).map(|facts| facts.id),
+                Some("minecraft:leatherworker"),
+                "{cauldron}"
+            );
+        }
+        // A single-block job site, the bell, and a role-less type.
+        let expectations = [
+            ("minecraft:composter", "minecraft:farmer"),
+            ("minecraft:blast_furnace", "minecraft:armorer"),
+            ("minecraft:grindstone", "minecraft:weaponsmith"),
+            ("minecraft:bell", "minecraft:meeting"),
+            ("minecraft:beehive", "minecraft:beehive"),
+            ("minecraft:lodestone", "minecraft:lodestone"),
+        ];
+        for (block, expected) in expectations {
+            let state = reg.checked_state(block, &[]).expect("block state");
+            assert_eq!(
+                poi_type_for_state(reg, state).map(|facts| facts.id),
+                Some(expected),
+                "{block}"
+            );
+        }
+        // A block that is no POI at all stays none.
+        let stone = reg.checked_state("minecraft:stone", &[]).expect("stone");
+        assert_eq!(poi_type_for_state(reg, stone), None);
+    }
+
+    /// The ticket counter is the persisted quantity: a claim draws from
+    /// `free_tickets`, and the value written back is what nobody holds.
+    #[test]
+    fn poi_claims_draw_down_the_persisted_ticket_count() {
+        let mut pois = PoiRegistry::default();
+        pois.register((0, 64, 0), PoiKind::Bed);
+        assert_eq!(pois.records[&(0, 64, 0)].free_tickets, 1, "home's one ticket");
+        assert!(pois.claim((0, 64, 0), VILLAGER));
+        assert!(pois.claim((0, 64, 0), VILLAGER), "re-claiming is idempotent");
+        assert_eq!(pois.records[&(0, 64, 0)].persisted_free_tickets(), 0);
+        assert!(
+            !pois.claim((0, 64, 0), OTHER),
+            "a one-ticket home cannot be handed out twice"
+        );
+        pois.release((0, 64, 0), VILLAGER);
+        assert_eq!(
+            pois.records[&(0, 64, 0)].persisted_free_tickets(),
+            1,
+            "a released ticket is free again"
+        );
+
+        // A meeting point carries `PoiType.maxTickets` = 32.
+        let mut pois = PoiRegistry::default();
+        pois.register((5, 64, 0), PoiKind::Bell);
+        for index in 0..32u8 {
+            assert!(pois.claim((5, 64, 0), [index; 16]), "ticket {index}");
+        }
+        assert!(!pois.claim((5, 64, 0), [0x33; 16]), "the 33rd villager");
+        assert_eq!(pois.records[&(5, 64, 0)].persisted_free_tickets(), 0);
+    }
+
+    /// A restart: the file's `free_tickets` says the bed is taken, the villager's
+    /// own record names who took it. Adoption re-attaches that claim without
+    /// drawing a second ticket, which is what vanilla's split (count in the POI
+    /// record, holder in the brain memory) requires.
+    #[test]
+    fn poi_claims_survive_a_reload_through_free_tickets() {
+        let mut before = PoiRegistry::default();
+        before.register((0, 64, 0), PoiKind::Bed);
+        assert!(before.claim((0, 64, 0), VILLAGER));
+        let exported: Vec<PoiStoredRecord> = before
+            .records
+            .iter()
+            .map(|(&pos, poi)| stored(pos, &poi.poi_type, poi.persisted_free_tickets()))
+            .collect();
+        assert_eq!(exported.len(), 1);
+        assert_eq!(exported[0].free_tickets, 0, "the claim is on disk");
+
+        // Reload: no claimant list exists in the file, only the count.
+        let mut after = PoiRegistry::default();
+        for record in &exported {
+            after.insert_persisted(record);
+        }
+        assert_eq!(after.records[&(0, 64, 0)].kind, PoiKind::Bed);
+        assert!(!after.claim((0, 64, 0), OTHER), "the ticket is still taken");
+        assert!(after.adopt((0, 64, 0), VILLAGER, PoiBinding::Home));
+        assert!(after.has_claim((0, 64, 0), PoiKind::Bed, VILLAGER));
+        assert_eq!(
+            after.records[&(0, 64, 0)].persisted_free_tickets(),
+            0,
+            "adopting the holder does not invent a free ticket"
+        );
+        // Adopting the wrong binding is not a claim: a bed is not a workplace.
+        assert!(!after.adopt((0, 64, 0), OTHER, PoiBinding::Work));
+    }
+
+    /// A `type` this build does not register is carried, not dropped: the id and
+    /// the ticket count round-trip, and no villager can bind to it.
+    #[test]
+    fn poi_unknown_types_are_kept_and_never_claimed() {
+        let mut pois = PoiRegistry::default();
+        pois.insert_persisted(&stored((2, 70, 2), "mymod:altar", 3));
+        let record = &pois.records[&(2, 70, 2)];
+        assert_eq!(record.kind, PoiKind::Unregistered);
+        assert_eq!(&*record.poi_type, "mymod:altar");
+        assert_eq!(record.persisted_free_tickets(), 3);
+        assert!(!pois.claim((2, 70, 2), VILLAGER));
+        assert!(!pois.adopt((2, 70, 2), VILLAGER, PoiBinding::Work));
+        assert_eq!(pois.records[&(2, 70, 2)].persisted_free_tickets(), 3);
+
+        // A vanilla type with no villager role keeps its count too, and takes no
+        // claim (`maxTickets` 0).
+        let mut pois = PoiRegistry::default();
+        pois.insert_persisted(&stored((1, 65, 1), "minecraft:beehive", 0));
+        assert_eq!(pois.records[&(1, 65, 1)].kind, PoiKind::Unregistered);
+        assert!(!pois.claim((1, 65, 1), VILLAGER));
+    }
+
+    /// The bridge groups the store the way vanilla keys it: one section per
+    /// `sectionY` of a chunk column, and an import installs each record with its
+    /// file's tickets.
+    #[test]
+    fn poi_bridge_groups_records_into_sections() {
+        let _fixture = PoiRegistryFixture::new();
+        assert_eq!(
+            village_poi_import(
+                DimId::Overworld,
+                &[
+                    stored((0, 64, 0), "minecraft:home", 0),
+                    stored((1, 80, 0), "minecraft:farmer", 1),
+                ],
+            ),
+            2
+        );
+        let exported = village_poi_export();
+        let sections: Vec<(DimId, i32, i32, i32, usize)> = exported
+            .iter()
+            .map(|(dim, cx, cz, section_y, records)| (*dim, *cx, *cz, *section_y, records.len()))
+            .collect();
+        assert_eq!(
+            sections,
+            vec![(DimId::Overworld, 0, 0, 4, 1), (DimId::Overworld, 0, 0, 5, 1)],
+            "y 64 is section 4 and y 80 is section 5 of the same chunk column"
+        );
+        let home = &exported[0].4[0];
+        assert_eq!(home.pos, (0, 64, 0));
+        assert_eq!(home.poi_type, "minecraft:home");
+        assert_eq!(home.free_tickets, 0, "the file's count is kept");
+
+        // A bed one chunk east is a *different* section, even at the same y: the
+        // store entry is (chunk slot, section band), not the band alone.
+        village_poi_import(
+            DimId::Overworld,
+            &[stored((16, 64, 0), "minecraft:home", 1)],
+        );
+        let split: Vec<(i32, i32, i32)> = village_poi_export()
+            .iter()
+            .map(|(_, cx, cz, section_y, _)| (*cx, *cz, *section_y))
+            .collect();
+        assert_eq!(
+            split,
+            vec![(0, 0, 4), (0, 0, 5), (1, 0, 4)],
+            "one section per chunk column and band: y 80 stays in chunk (0,0), \
+             the bed at x 16 is its own section"
         );
     }
 }
