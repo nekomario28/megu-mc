@@ -2286,6 +2286,14 @@ pub struct HudState {
     /// Convenience hardcore flag kept separate from `heart_style` so a
     /// host can mark hardcore without understanding sprite selection.
     pub hardcore: bool,
+    /// Vanilla `Entity.isFullyFrozen()` (`getTicksFrozen() >=
+    /// getTicksRequiredToFreeze()`, i.e. 140 ticks): the gate
+    /// `Gui$HeartType.a(cmx)` uses for the frozen heart family.
+    ///
+    /// Distinct from [`HudScreenOverlay::freezing_alpha`], which is the
+    /// *partial* frost camera strength (`getPercentFrozen()`); a player can be
+    /// visibly frosty long before `isFullyFrozen()` is true.
+    pub fully_frozen: bool,
     pub absorption: f32,
     pub armor: u8,
     pub hunger: u8,
@@ -2427,6 +2435,10 @@ pub struct HudScreenOverlay {
     /// `Gui.renderPortalOverlay`'s post-curve alpha. Fed by the Nether
     /// portal transition intensity, never by a confusion or weather state.
     pub portal_alpha: f32,
+    /// `Gui.renderCameraOverlays`' powder-snow outline strength, i.e. vanilla
+    /// `Entity.getPercentFrozen()` = `min(ticksFrozen, ticksRequired) /
+    /// ticksRequired`. It is the *partial* frost camera value, not
+    /// [`HudState::fully_frozen`] (`isFullyFrozen()` is `>= 1.0` here).
     pub freezing_alpha: f32,
     pub pumpkin_blur: bool,
     /// `Gui.vignetteBrightness`: the darkening strength the vignette texture
@@ -2663,6 +2675,7 @@ impl Default for HudState {
             max_health: 20.0,
             heart_style: HeartStyle::Normal,
             hardcore: false,
+            fully_frozen: false,
             absorption: 0.0,
             armor: 0,
             hunger: 20,
@@ -2733,6 +2746,7 @@ impl HudState {
             max_health: 20.0,
             heart_style: HeartStyle::Normal,
             hardcore: false,
+            fully_frozen: false,
             absorption: 4.0,
             armor: 15,
             hunger: 19,

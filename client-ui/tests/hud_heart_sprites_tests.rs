@@ -164,9 +164,18 @@ fn poison_wither_and_frozen_swap_only_the_fill() {
         assert_eq!(count(&quads, "hud/heart/full"), 0, "{effect_name} leak");
     }
 
+    // `Gui$HeartType.a(cmx)` gates the frozen family on
+    // `player.isFullyFrozen()`, not the partial frost overlay.
     let atlas = heart_atlas(true);
     let mut ui = hud_ui();
     ui.hud.screen_overlay.freezing_alpha = 0.5;
+    let quads = heart_quads(&render(&mut ui, &atlas));
+    assert_eq!(count(&quads, "hud/heart/frozen_full"), 0);
+    assert_eq!(count(&quads, "hud/heart/full"), 10);
+    assert_eq!(count(&quads, "hud/heart/container"), 10);
+
+    let mut ui = hud_ui();
+    ui.hud.fully_frozen = true;
     let quads = heart_quads(&render(&mut ui, &atlas));
     assert_eq!(count(&quads, "hud/heart/frozen_full"), 10);
     assert_eq!(count(&quads, "hud/heart/container"), 10);

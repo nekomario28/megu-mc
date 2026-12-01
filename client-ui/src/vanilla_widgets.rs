@@ -207,18 +207,19 @@ pub const ITEM_COOLDOWN_TINT: UiColor = UiColor::rgba(255, 255, 255, 0x7F);
 ///
 /// `fraction` is `ItemCooldowns.getCooldownPercent` — the *remaining*
 /// share, `1.0` at the moment of use. Vanilla anchors it to the bottom of the
-/// icon: `top = y + (int)(16 * (1 - fraction))`, `bottom = top + (int)(16 *
-/// fraction)`, so the curtain shrinks downward-to-upward as the cooldown
-/// runs out. Both truncations are separate, which is why `0.3` covers four
-/// rows and not five.
+/// icon (`GuiGraphics.renderItemDecorations` 171–272):
+/// `top = y + Mth.floor(16 * (1 - fraction))`,
+/// `height = Mth.ceil(16 * fraction)`, so the curtain shrinks
+/// downward-to-upward as the cooldown runs out. Both roundings are separate,
+/// which is why `0.3` covers five rows and `0.05` still paints one.
+///
+/// The geometry itself lives in
+/// [`crate::container_screen::vanilla_item_cooldown_curtain`], the single
+/// bytecode-exact owner, so the container painter and the hotbar wipe cannot
+/// sweep in opposite directions.
 pub fn item_cooldown_curtain(icon: UiRect, fraction: f32) -> Option<UiRect> {
-    if fraction.is_nan() || fraction <= 0.0 {
-        return None;
-    }
-    let fraction = fraction.min(1.0);
-    let top = icon.y + (16.0 * (1.0 - fraction)) as i32;
-    let bottom = top + (16.0 * fraction) as i32;
-    (bottom > top).then(|| UiRect::new(icon.x, top, 16, (bottom - top) as u32))
+    // HUD rects are GUI/logical pixels, so one GUI pixel is one unit here.
+    crate::container_screen::vanilla_item_cooldown_curtain(icon, 1, fraction)
 }
 
 // ---------------------------------------------------------------------------

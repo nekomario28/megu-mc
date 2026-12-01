@@ -208,6 +208,11 @@ def parse_candidates(text):
       <set>\t<cx,cz>\tfrequency=<bool>\texclusion_unchecked=<bool>\tbiome_and_pieces_unchecked=true
       <set>\t[(cx, cz), ...]\tpreferred_biome_relocation_unchecked=true\tbiome_and_pieces_unchecked=true
     The ring form has no cell candidate and no frequency: its points *are* the placement.
+
+    `exclusion_unchecked` is a *capability* flag, not a verdict: `src/main.rs` prints
+    `p.get("exclusion_zone").is_some()`, i.e. "this set declares an exclusion zone and the
+    probe did not evaluate it". The `exclusion` field carries exactly that meaning and must
+    never be read as "this candidate failed an exclusion check".
     """
     rows = {}
     for line in text.splitlines():
@@ -296,6 +301,7 @@ def admitted_candidates(binary, seed, structure_id, sets, origin, radius):
                 "chunk": chunk,
                 "cell": (u, v),
                 "frequency": entry["frequency"],
+                # The set declares an exclusion zone; the probe did not evaluate it.
                 "exclusion": entry["exclusion"],
             })
     # Ring sets (strongholds) answer with their whole point list, which is not a cell
@@ -321,6 +327,7 @@ def verify_chunk_is_candidate(binary, seed, structure_id, sets, cx, cz):
             "rings": entry["rings"],
             "is_own_candidate": ok,
             "frequency": entry["frequency"],
+            # Set declares an exclusion zone; the probe did not evaluate it.
             "exclusion": entry["exclusion"],
         })
     return verdict
@@ -364,14 +371,46 @@ def port_biomes(binary, seed, preset, positions):
     return out
 
 
-def biome_hint(binary, seed, preset, candidates, allowed):
+def structure_start_y(structure_doc):
+    """The Y a structure's biome gate samples, when the JSON alone determines it.
+
+    `JigsawStructure.findGenerationPoint` (`els`) hands the start height to
+    `JigsawPlacement.addPieces` (`ekv.a` 270–324), which adds
+    `chunkGenerator.getFirstFreeHeight(...)` only when `project_start_to_heightmap` is
+    present; that is a live world height the hint cannot evaluate. Without it the start Y
+    is exactly `start_height.sample(...)`, and an `absolute` VerticalAnchor (`dzs$b.a`)
+    returns its stored int regardless of the world.
+
+    `ancient_city` is the row this fixes: `start_height {"absolute": -27}`, no projection,
+    `#minecraft:has_structure/ancient_city` = `deep_dark` only. The pre-fix hint asked the
+    surface biome at y=64, where `deep_dark` never appears, so no candidate could ever
+    pass and the capture fell back to raw admission order.
+
+    Returns `None` (caller keeps its documented surface guess) for a projected start, a
+    missing `start_height`, or a non-constant height provider.
+    """
+    if "project_start_to_heightmap" in structure_doc:
+        return None
+    start_height = structure_doc.get("start_height")
+    if not isinstance(start_height, dict):
+        return None
+    absolute = start_height.get("absolute")
+    if isinstance(absolute, int) and not isinstance(absolute, bool):
+        return absolute
+    return None
+
+
+def biome_hint(binary, seed, preset, candidates, allowed, sample_y):
     """Annotate candidates with the port's quart-container biome at the chunk's centre.
 
     A hint, not a verdict: the structure's own piece finder decides whether a start exists
     (`biome_and_pieces_unchecked=true` in the probe), and stage 3 measures that. The hint
-    only orders the attempts so a capture is not spent on a deep-ocean-free candidate.
+    only orders the attempts so a capture is not spent on a biome-free candidate.
+
+    `sample_y` is the Y the structure's own biome gate samples (see
+    [`structure_start_y`]); the container biome is what the port's `biome_quart` gate reads.
     """
-    positions = [(cx * 16 + 8, 64, cz * 16 + 8) for cx, cz in candidates]
+    positions = [(cx * 16 + 8, sample_y, cz * 16 + 8) for cx, cz in candidates]
     answer = port_biomes(binary, seed, preset, positions)
     hinted = []
     for (cx, cz), pos in zip(candidates, positions):
@@ -654,7 +693,19 @@ def main(argv=None):
     else:
         admitted = admitted_candidates(binary, args.seed, args.structure, sets,
                                        tuple(args.scan_origin), args.scan_radius)
-        admitted = [c for c in admitted if c["frequency"] and not c["exclusion"]]
+        # `frequency` is the only verdict the probe evaluates. `exclusion_unchecked` in the
+        # probe line means "this set declares an exclusion zone" (`p.get("exclusion_zone")
+        # .is_some()`), not "this candidate failed one"; filtering on it dropped every
+        # `pillager_outpost` candidate (its set declares `other_set: villages, chunk_count:
+        # 10`) and reported "no admitted candidate" for a structure the generator never
+        # refused. Vanilla evaluates the zone at placement time, so stage 3's verified
+        # capture is what refutes a candidate the zone actually removes.
+        admitted = [c for c in admitted if c["frequency"]]
+        with_exclusion = sum(1 for c in admitted if c["exclusion"])
+        if with_exclusion:
+            log(f"admission: {with_exclusion}/{len(admitted)} candidates belong to a set that "
+                "declares an exclusion zone; the probe does not evaluate it, so the capture "
+                "refutes any candidate the zone actually removes")
         candidates = [tuple(c["chunk"]) for c in admitted]
         report["admission"] = {
             "mode": "scan",
@@ -671,7 +722,17 @@ def main(argv=None):
     log(f"admitted candidates: {len(candidates)} (first: {candidates[:6]})")
 
     if not args.no_biome_gate and not args.capture_dir:
-        hinted = biome_hint(binary, args.seed, preset, candidates, allowed_biomes)
+        # `ancient_city`/`bastion_remnant` sample their start Y directly. A projected or
+        # random start has no JSON-determined Y, so the hint keeps the surface guess.
+        sample_y = structure_start_y(structure_doc)
+        if sample_y is None:
+            sample_y = 64
+            log(f"biome hint: sampling y={sample_y} (surface guess: the start projects to a "
+                "heightmap or has no constant start_height)")
+        else:
+            log(f"biome hint: sampling y={sample_y} (structure start_height)")
+        hinted = biome_hint(binary, args.seed, preset, candidates, allowed_biomes, sample_y)
+        report["biome_hint_sample_y"] = sample_y
         report["biome_hint"] = [{**h, "chunk": list(h["chunk"])} for h in hinted]
         ordered = [h["chunk"] for h in hinted if h["passes"]]
         ordered += [h["chunk"] for h in hinted if not h["passes"]]

@@ -45,16 +45,6 @@ use crate::vanilla_widgets::{item_cooldown_curtain, ITEM_COOLDOWN_TINT};
 
 const HUD_HOTBAR_MIN_WIDTH: u32 = HotbarLayout::TOTAL_WIDTH as u32;
 
-/// Distance from the viewport bottom to the top of the experience level
-/// number. Vanilla `Gui.renderExperienceLevel` computes `y = h - 31 - 4`, i.e.
-/// four pixels below the hearts row — not on it.
-///
-/// [`vm::XP_LEVEL_Y_OFFSET`] still pins the old `h - 39`; it lives in the
-/// metrics ratchet file, so the HUD carries the bytecode value here until
-/// that constant is corrected. Both the painter and the occupancy mirror
-/// read this one constant.
-const XP_LEVEL_Y_FROM_BOTTOM: i32 = 35;
-
 /// Distance from the viewport bottom to the actionbar line's top edge.
 /// Vanilla `Gui.renderOverlayMessage` computes `screenHeight - 68`.
 const ACTIONBAR_Y_FROM_BOTTOM: i32 = 68;
@@ -146,6 +136,35 @@ impl HotbarLayout {
         Self::offhand_frame(vm::offhand_right_x(self.w), self.h)
     }
 
+    /// Inset of the `16×16` offhand item cell inside the *mirrored* right-hand
+    /// frame.
+    ///
+    /// Vanilla `Gui.renderItemHotbar` (`fhy.m` 280–355) draws the offhand item
+    /// at `guiWidth/2 - 91 - 26` on the left frame (3 px in, the same
+    /// [`vm::HOTBAR_ITEM_INSET`] the hotbar cells use) and at
+    /// `guiWidth/2 + 91 + 10` on the mirrored frame, whose border column moves
+    /// to the frame's left edge — hence the two different insets.
+    pub const OFFHAND_ITEM_INSET_RIGHT: i32 = 10;
+
+    /// Rectangle of the `16×16` offhand item cell for the player's hand.
+    ///
+    /// `main_hand_right` is `Options.mainHand == RIGHT`; the offhand docks on
+    /// the opposite side (`humanoidarm = getMainArm().getOpposite()`), and both
+    /// branches share the hotbar's `h - 19` item row.
+    pub const fn offhand_item_rect(self, main_hand_right: bool) -> UiRect {
+        let (frame, inset) = if main_hand_right {
+            (self.offhand_rect(), vm::HOTBAR_ITEM_INSET)
+        } else {
+            (self.offhand_rect_right(), Self::OFFHAND_ITEM_INSET_RIGHT)
+        };
+        UiRect::new(
+            frame.x + inset,
+            vm::hotbar_item_y(self.h),
+            vm::HOTBAR_ITEM_SIZE as u32,
+            vm::HOTBAR_ITEM_SIZE as u32,
+        )
+    }
+
     const fn offhand_frame(x: i32, h: i32) -> UiRect {
         UiRect::new(
             x,
@@ -193,6 +212,23 @@ impl HotbarLayout {
     /// clipped there; the reservation reports the visible height so overlay
     /// placement never claims a rectangle no draw command can reach.
     pub const fn occupied_rect(self) -> UiRect {
+        self.occupied_rect_for(true)
+    }
+
+    /// Complete reserved block for the player's main-hand side.
+    ///
+    /// The painter docks the offhand frame opposite the main hand, so the
+    /// occupancy mirror must start at that side too; a left-handed reservation
+    /// that stayed on the left would lift chat/subtitles above empty pixels
+    /// while the painted frame sat on the right.
+    pub const fn occupied_rect_for(self, main_hand_right: bool) -> UiRect {
+        let x = if main_hand_right {
+            vm::offhand_left_x(self.w)
+        } else {
+            // Same 211 px block, measured from the hotbar's left edge so it
+            // reaches the mirrored offhand's right edge.
+            vm::hotbar_x(self.w)
+        };
         let y = vm::offhand_y(self.h);
         // `Ord::clamp`/`min`/`max` are not const, so clamp by hand.
         let room = self.h - y;
@@ -203,12 +239,7 @@ impl HotbarLayout {
         } else {
             room
         };
-        UiRect::new(
-            vm::offhand_left_x(self.w),
-            y,
-            Self::TOTAL_WIDTH as u32,
-            visible as u32,
-        )
+        UiRect::new(x, y, Self::TOTAL_WIDTH as u32, visible as u32)
     }
 }
 
@@ -5578,7 +5609,7 @@ impl HudStackGeom {
             cx,
             hy,
             hotbar_top,
-            hotbar_block: hotbar.occupied_rect(),
+            hotbar_block: hotbar.occupied_rect_for(state.settings.vanilla.main_hand_right),
             vl,
             vr,
             vtop_l,
@@ -6289,30 +6320,41 @@ fn hud_hotbar(ctx: &mut Ctx, hud: &HudState, hotbar: HotbarLayout) {
         panel.w as i32,
         panel.h as i32,
     );
-    let offhand = hotbar.offhand_rect();
+    // `Gui.renderItemHotbar` (`fhy.m` 16–23) docks the offhand frame opposite
+    // the main hand (`humanoidarm = getMainArm().getOpposite()`): a
+    // right-handed player's frame sits on the hotbar's left edge, a
+    // left-handed player's on its right edge. The mirrored 29×24 sprite is why
+    // the item cell is inset 3 px on the left frame and 10 px (the sprite's
+    // border column moved to its left edge) on the right one.
+    let main_hand_right = ctx.state.settings.vanilla.main_hand_right;
+    let offhand = if main_hand_right {
+        hotbar.offhand_rect()
+    } else {
+        hotbar.offhand_rect_right()
+    };
+    let offhand_item = hotbar.offhand_item_rect(main_hand_right);
     if let Some(item) = &hud.offhand {
-        slot_cell(ctx, offhand, Some(item), None);
+        slot_cell(ctx, offhand, offhand_item, Some(item), None);
         if let Some(frac) = hud.item_cooldowns.get(item) {
-            slot_cooldown_wipe(
-                ctx,
-                offhand.x + vm::HOTBAR_ITEM_INSET,
-                offhand.y + vm::HOTBAR_ITEM_INSET,
-                *frac,
-            );
+            // Both branches draw the offhand item on the shared `h - 19` row,
+            // exactly like the hotbar cells — never from the frame's own top
+            // edge.
+            slot_cooldown_wipe(ctx, offhand_item.x, offhand_item.y, *frac);
         }
     }
     for (i, item) in hud.hotbar.iter().enumerate() {
         let cell = hotbar.slot_rect(i);
         let selected = i == hud.selected_slot;
+        // The hotbar's own 16x16 icon rect, not a re-derived inset.
+        let icon = hotbar.item_rect(i);
         slot_cell(
             ctx,
             cell,
+            icon,
             item.as_ref(),
             selected.then(|| hotbar.selection_rect(i)),
         );
         if let Some(frac) = item.as_ref().and_then(|n| hud.item_cooldowns.get(n)) {
-            // The hotbar's own 16x16 icon rect, not a re-derived inset.
-            let icon = hotbar.item_rect(i);
             slot_cooldown_wipe(ctx, icon.x, icon.y, *frac);
         }
     }
@@ -6434,10 +6476,11 @@ fn hud_vitals(ctx: &mut Ctx, hud: &HudState, vitals: HudVitalsGeometry) {
 
 /// Fill family for this frame.
 ///
-/// Vanilla `Gui$HeartType.a(cmx)` answers `WITHERED` for the Wither effect,
-/// `POISIONED` for Poison and `FROZEN` for a fully frozen player, in that
-/// order. Hardcore is deliberately *not* part of this answer — it is a
-/// draw-time boolean ([`hud_hardcore`]) that tints whichever family wins.
+/// Vanilla `Gui$HeartType.a(cmx)` (`fhy$b.a`) tests
+/// `player.hasEffect(MobEffects.WITHER)`, then `hasEffect(MobEffects.POISON)`,
+/// then `player.isFullyFrozen()`, in that order. Hardcore is deliberately
+/// *not* part of this answer — it is a draw-time boolean ([`hud_hardcore`])
+/// that tints whichever family wins.
 fn hud_heart_family(hud: &HudState) -> HeartFamily {
     match hud.heart_style {
         HeartStyle::Poisoned => return HeartFamily::Poisoned,
@@ -6451,11 +6494,23 @@ fn hud_heart_family(hud: &HudState) -> HeartFamily {
         HeartFamily::Withered
     } else if hud_effect_active(hud, "poison") {
         HeartFamily::Poisoned
-    } else if hud.screen_overlay.freezing_alpha > 0.0 {
+    } else if hud_fully_frozen(hud) {
         HeartFamily::Frozen
     } else {
         HeartFamily::Normal
     }
+}
+
+/// Vanilla `Entity.isFullyFrozen()` (`bsr.cp`:
+/// `getTicksFrozen() >= getTicksRequiredToFreeze()`, i.e. 140 ticks).
+///
+/// [`HudState::fully_frozen`] is the resolved fact. A host that mirrors only the
+/// camera's powder-snow strength keeps that projection on
+/// [`crate::state::HudScreenOverlay::freezing_alpha`] — vanilla
+/// `getPercentFrozen()`, `min(ticksFrozen, 140) / 140` — where full frost is
+/// exactly `>= 1.0`; the first frost pixel must not darken the hearts.
+fn hud_fully_frozen(hud: &HudState) -> bool {
+    hud.fully_frozen || hud.screen_overlay.freezing_alpha >= 1.0
 }
 
 /// Vanilla's orthogonal hardcore flag (`level.getLevelData().isHardcore()`).
@@ -6466,15 +6521,28 @@ fn hud_hardcore(hud: &HudState) -> bool {
     hud.hardcore || hud.heart_style == HeartStyle::Hardcore
 }
 
-/// Whether one of the active status effects is `effect`.
+/// Whether an active status effect is the vanilla effect with registry path
+/// `effect` (`"wither"`, `"poison"`, `"hunger"`).
 ///
-/// Vanilla tests `player.hasEffect(MobEffects.<X>)` by effect id; the live
-/// snapshot carries the registry name, which is the same fact without a
-/// second effect registry in this crate.
+/// Vanilla tests `player.hasEffect(MobEffects.<X>)` by effect id;
+/// [`LiveStatusEffect::name`] is the registry path the host fills from that id
+/// (`minecraft:poison`, or the bare `poison` older snapshots use), so the
+/// match is on the id — never a substring of the localized `display_name`,
+/// where an unrelated effect's text could contain the English word.
 fn hud_effect_active(hud: &HudState, effect: &str) -> bool {
-    hud.status_effects
-        .iter()
-        .any(|active| contains_ignore_ascii_case(&active.name, effect))
+    /// The only namespace this crate can name without an effect registry: the
+    /// id the live snapshot always reports is a `minecraft:` path.
+    const VANILLA_NAMESPACE: &str = "minecraft:";
+    hud.status_effects.iter().any(|active| {
+        let id = active.name.trim();
+        if id.is_empty() {
+            // Legacy fixtures predate the registry id and carry only the
+            // display name; accept that shape, but only when there is no id.
+            return contains_ignore_ascii_case(&active.display_name, effect);
+        }
+        let path = id.strip_prefix(VANILLA_NAMESPACE).unwrap_or(id);
+        path.eq_ignore_ascii_case(effect)
+    })
 }
 
 /// Heart tint per family: the colour the procedural fallback paints and the
@@ -6587,7 +6655,7 @@ fn hud_experience(ctx: &mut Ctx, hud: &HudState) {
         // at `(x±1, y)` / `(x, y±1)` and then `0xFF80FF20` at `(x, y)` —
         // all five with `shadow = false`. See GUI-XP-1.
         let level = hud.xp_level.to_string();
-        let y = h - XP_LEVEL_Y_FROM_BOTTOM;
+        let y = h - vm::XP_LEVEL_Y_OFFSET;
         let outline = UiColor::rgb(0, 0, 0);
         ctx.ctext_flat(cx + 1, y, 1, outline, &level);
         ctx.ctext_flat(cx - 1, y, 1, outline, &level);
@@ -7546,7 +7614,7 @@ pub fn hud_occupied_rects_into(state: &UiState, width: u32, height: u32, rects: 
             if hud.xp_level > 0 {
                 add(
                     cx - 24,
-                    h - XP_LEVEL_Y_FROM_BOTTOM,
+                    h - vm::XP_LEVEL_Y_OFFSET,
                     48,
                     vm::FONT_LINE_HEIGHT as i32,
                 );
@@ -7624,7 +7692,17 @@ pub fn hud_occupied_rects_into(state: &UiState, width: u32, height: u32, rects: 
 /// Paint one hotbar cell: the procedural slot fill/border when the host
 /// has not bound the vanilla hotbar sprite, the `24×23` moving selection
 /// frame when this cell is the selected one, and the two-cell item label.
-fn slot_cell(ctx: &mut Ctx, frame: UiRect, item: Option<&String>, selection: Option<UiRect>) {
+///
+/// `item_origin` is the cell's 16×16 item cell — `HotbarLayout::item_rect` for
+/// a hotbar slot, `HotbarLayout::offhand_item_rect` for the offhand frame — so
+/// the fallback label sits on the icon column for either hand.
+fn slot_cell(
+    ctx: &mut Ctx,
+    frame: UiRect,
+    item_origin: UiRect,
+    item: Option<&String>,
+    selection: Option<UiRect>,
+) {
     let (x, y, w, h) = (frame.x, frame.y, frame.w as i32, frame.h as i32);
     let hotbar_frame = ctx
         .gui_atlas
@@ -7655,14 +7733,7 @@ fn slot_cell(ctx: &mut Ctx, frame: UiRect, item: Option<&String>, selection: Opt
     }
     if let Some(name) = item {
         // Two cells max: three glyphs would spill into the next slot.
-        ctx.hud_text(
-            x + vm::HOTBAR_ITEM_INSET,
-            y + 7,
-            1,
-            pal::TEXT_DIM,
-            name,
-            2,
-        );
+        ctx.hud_text(item_origin.x, y + 7, 1, pal::TEXT_DIM, name, 2);
     }
 }
 
@@ -8874,6 +8945,161 @@ mod tests {
         }
         assert_eq!(HotbarLayout::TOTAL_WIDTH, 211);
         assert_eq!(HotbarLayout::RESERVE, 22);
+    }
+
+    #[test]
+    fn offhand_chrome_and_decorations_follow_the_main_hand_side() {
+        // `Gui.renderItemHotbar` (`fhy.m` 16–23, 280–355): the offhand frame
+        // docks opposite the main hand, and the mirrored right sprite's border
+        // column moves the 16×16 item cell from a 3 px to a 10 px inset.
+        let (width, height) = (800u32, 600u32);
+        for main_hand_right in [true, false] {
+            let mut state = hotbar_geometry_state(2);
+            state.settings.vanilla.main_hand_right = main_hand_right;
+            state
+                .hud
+                .item_cooldowns
+                .insert("Shield".to_string(), 0.5);
+            let scale = layout_scale(&state, width, height);
+            let logical_w = (width as i32 + scale - 1) / scale;
+            let logical_h = (height as i32 + scale - 1) / scale;
+            let layout = HotbarLayout::new(logical_w, logical_h);
+            // The vanilla offhand frame is 24 px tall from `h - 23`; its last
+            // row is clipped by the viewport exactly like the shipped sprite
+            // blit, so the expected fill is clipped too.
+            let clip = |rect: UiRect| {
+                UiRect::new(
+                    rect.x,
+                    rect.y,
+                    (rect.right().min(logical_w) - rect.x).max(0) as u32,
+                    (rect.bottom().min(logical_h) - rect.y).max(0) as u32,
+                )
+            };
+            let frame = if main_hand_right {
+                layout.offhand_rect()
+            } else {
+                layout.offhand_rect_right()
+            };
+            let item = layout.offhand_item_rect(main_hand_right);
+            // Both branches share the hotbar's `h - 19` item row; only the
+            // inset differs.
+            assert_eq!(item.y, layout.item_rect(0).y);
+            assert_eq!(
+                item.x,
+                frame.x
+                    + if main_hand_right {
+                        vm::HOTBAR_ITEM_INSET
+                    } else {
+                        HotbarLayout::OFFHAND_ITEM_INSET_RIGHT
+                    }
+            );
+
+            let (draw, _) = layout_screen(&state, width, height);
+            // No atlas bound, so the frame is the procedural `pal::SLOT` cell.
+            let slot = logical_rect_to_physical(clip(frame), scale);
+            assert!(
+                draw.commands.iter().any(|cmd| matches!(
+                    cmd,
+                    UiCommand::FillRect { rect, color } if *rect == slot && *color == pal::SLOT
+                )),
+                "main_hand_right={main_hand_right}: no offhand frame at {slot:?}"
+            );
+            let other = if main_hand_right {
+                layout.offhand_rect_right()
+            } else {
+                layout.offhand_rect()
+            };
+            let other = logical_rect_to_physical(clip(other), scale);
+            assert!(
+                !draw.commands.iter().any(|cmd| matches!(
+                    cmd,
+                    UiCommand::FillRect { rect, color } if *rect == other && *color == pal::SLOT
+                )),
+                "main_hand_right={main_hand_right}: frame also painted at {other:?}"
+            );
+            // The fallback item label starts on the icon column, not the frame.
+            let label = logical_rect_to_physical(item, scale);
+            assert!(
+                draw.commands.iter().any(|cmd| matches!(
+                    cmd,
+                    UiCommand::Text { x, y, text, .. }
+                        if *x == label.x
+                            && *y == (frame.y + 7) * scale
+                            && text.as_str() == "Sh"
+                )),
+                "main_hand_right={main_hand_right}: offhand label off the item column"
+            );
+            // The cooldown wipe covers the item cell's bottom half (at `h - 19`),
+            // not the frame's own top edge one pixel higher.
+            let curtain = logical_rect_to_physical(UiRect::new(item.x, item.y + 8, 16, 8), scale);
+            assert!(
+                draw.commands.iter().any(|cmd| matches!(
+                    cmd,
+                    UiCommand::FillRect { rect, color }
+                        if *rect == curtain && *color == ITEM_COOLDOWN_TINT
+                )),
+                "main_hand_right={main_hand_right}: cooldown wipe off the item cell"
+            );
+            // The occupancy mirror follows the painted side.
+            let occupied = hud_occupied_rects(&state, width, height);
+            assert!(
+                occupied.contains(&logical_rect_to_physical(
+                    layout.occupied_rect_for(main_hand_right),
+                    scale
+                )),
+                "main_hand_right={main_hand_right}: reservation on the wrong side: {occupied:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn heart_family_matches_effect_ids_and_full_frost_only() {
+        fn effect(name: &str, display_name: &str) -> LiveStatusEffect {
+            LiveStatusEffect {
+                effect_id: 0,
+                name: name.to_string(),
+                display_name: display_name.to_string(),
+                amplifier: 0,
+                duration_ticks: 400,
+                ambient: false,
+                beneficial: false,
+            }
+        }
+        let mut hud = HudState::default();
+        assert_eq!(hud_heart_family(&hud), HeartFamily::Normal);
+
+        // Namespaced registry id, then the bare path older snapshots carry.
+        hud.status_effects = vec![effect("minecraft:poison", "Poison II")];
+        assert_eq!(hud_heart_family(&hud), HeartFamily::Poisoned);
+        hud.status_effects = vec![effect("poison", "Something Else")];
+        assert_eq!(hud_heart_family(&hud), HeartFamily::Poisoned);
+        // Vanilla tests the id: a different effect whose English name merely
+        // contains "poison" must not tint the hearts.
+        hud.status_effects = vec![effect("mycustompoison", "Poison")];
+        assert_eq!(hud_heart_family(&hud), HeartFamily::Normal);
+        // Wither wins over poison (`Gui$HeartType.a(cmx)` order).
+        hud.status_effects = vec![
+            effect("minecraft:wither", "Wither"),
+            effect("poison", "Poison"),
+        ];
+        assert_eq!(hud_heart_family(&hud), HeartFamily::Withered);
+        // Display-name fallback exists only for the legacy no-id shape.
+        hud.status_effects = vec![effect("", "Poison")];
+        assert_eq!(hud_heart_family(&hud), HeartFamily::Poisoned);
+        // `Gui.renderFood`'s hunger sprite swap reads the same id path.
+        hud.status_effects = vec![effect("minecraft:hunger", "Hunger")];
+        assert!(hud_effect_active(&hud, "hunger"));
+        assert!(!hud_effect_active(&hud, "poison"));
+
+        // Frozen hearts need `isFullyFrozen()`, not the first frost pixel.
+        hud.status_effects.clear();
+        hud.screen_overlay.freezing_alpha = 0.5;
+        assert_eq!(hud_heart_family(&hud), HeartFamily::Normal);
+        hud.screen_overlay.freezing_alpha = 1.0;
+        assert_eq!(hud_heart_family(&hud), HeartFamily::Frozen);
+        hud.screen_overlay.freezing_alpha = 0.0;
+        hud.fully_frozen = true;
+        assert_eq!(hud_heart_family(&hud), HeartFamily::Frozen);
     }
 
     #[test]

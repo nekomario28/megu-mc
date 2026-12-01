@@ -457,18 +457,24 @@ fn default_tooltip_origin_matches_the_bytecode_formula() {
 #[test]
 fn item_cooldown_curtain_tracks_the_remaining_fraction() {
     let icon = UiRect::new(100, 50, 16, 16);
-    // Bottom-anchored, both terms truncated separately like vanilla.
+    // Bottom-anchored; `Mth.floor` on the top and `Mth.ceil` on the height are
+    // separate, so a small remaining fraction still paints one row.
     assert_eq!(item_cooldown_curtain(icon, 1.0), Some(icon));
     assert_eq!(
         item_cooldown_curtain(icon, 0.5),
         Some(UiRect::new(100, 58, 16, 8))
     );
+    // `Mth.ceil(16 · 0.3)` = 5 rows, where a truncating port answers 4.
     assert_eq!(
         item_cooldown_curtain(icon, 0.3),
-        Some(UiRect::new(100, 61, 16, 4))
+        Some(UiRect::new(100, 61, 16, 5))
     );
     assert_eq!(item_cooldown_curtain(icon, 0.0), None);
-    assert_eq!(item_cooldown_curtain(icon, 0.05), None);
+    // `Mth.ceil(16 · 0.05)` = 1 row; a truncating port drops the curtain.
+    assert_eq!(
+        item_cooldown_curtain(icon, 0.05),
+        Some(UiRect::new(100, 65, 16, 1))
+    );
     assert_eq!(item_cooldown_curtain(icon, -1.0), None);
     assert_eq!(item_cooldown_curtain(icon, 4.0), Some(icon));
 
