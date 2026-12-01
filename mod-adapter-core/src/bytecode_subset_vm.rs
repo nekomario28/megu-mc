@@ -71,8 +71,125 @@
 //! ([`WasmEmitOptions::event_entry_trampoline`]), which is what makes a lifted
 //! NeoForge `@SubscribeEvent` handler dispatchable with no JVM.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::sync::OnceLock;
+
+// ---------------------------------------------------------------------------
+// The Tier-2 opcode contract (one source of truth)
+// ---------------------------------------------------------------------------
+//
+// [`decode_insn`] is the single place an opcode becomes part of the zero-JVM
+// subset, and [`TIER2_SUPPORTED_OPCODES`] is the same set as data: `decode_insn`
+// rejects anything outside it before decoding an operand, and
+// `tests::tier2_supported_opcodes_match_every_decode_arm` proves the two agree
+// with each other (it re-reads this file and diffs the table against the
+// `match opcode` arms). `tools/mod_tier_classifier.py` reads the same arms, so
+// the Python pre-flight classifier and this VM cannot diverge in the
+// over-promising direction again (audit P0-6).
+//
+// Before this table the Python classifier blessed 15 opcodes the VM rejected,
+// including `new`/`invokespecial`: a mod was classified Tier 2 and then failed
+// at run time instead of escalating to Tier 3.
+
+/// Every JVM opcode the widened Tier-2 profile decodes, ascending.
+///
+/// `0x2E..=0x35` (`*aload`), `0x4F..=0x56` (`*astore`), `0x5A`/`0x5B`/`0x5D`/
+/// `0x5E` (the `dup*_x*` shuffles), `0x72` (`frem`), `0x78`/`0x7A`/`0x7C`/
+/// `0x7E`/`0x80`/`0x82` (`int` bitwise/shift), `0x91..=0x93` (`i2b`/`i2c`/
+/// `i2s`), `0xB7` (`invokespecial <init>`), `0xBB..=0xBE` (`new`, `newarray`,
+/// `anewarray`, `arraylength`), and `0xC8` (`goto_w`) are the widening this
+/// table records. Still absent, deliberately: `jsr`/`ret` (`0xA8`/`0xA9`),
+/// `invokedynamic` (`0xBA`), `athrow` (`0xBF`), `checkcast`/`instanceof`
+/// (`0xC0`/`0xC1`), `monitorenter`/`monitorexit` (`0xC2`/`0xC3`), `wide`
+/// (`0xC4`), `multianewarray` (`0xC5`), `jsr_w` (`0xC9`), and `breakpoint`
+/// (`0xCA`).
+pub const TIER2_SUPPORTED_OPCODES: &[u8] = &[
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D,
+    0x0E, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B,
+    0x1C, 0x1D, 0x1E, 0x1F, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29,
+    0x2A, 0x2B, 0x2C, 0x2D, 0x2E, 0x2F, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37,
+    0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45,
+    0x46, 0x47, 0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x4D, 0x4E, 0x4F, 0x50, 0x51, 0x52, 0x53,
+    0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x5B, 0x5C, 0x5D, 0x5E, 0x5F, 0x60, 0x61,
+    0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x6B, 0x6C, 0x6D, 0x6E, 0x6F,
+    0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x7B, 0x7C, 0x7D,
+    0x7E, 0x7F, 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8A, 0x8B,
+    0x8C, 0x8D, 0x8E, 0x8F, 0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99,
+    0x9A, 0x9B, 0x9C, 0x9D, 0x9E, 0x9F, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7,
+    0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF, 0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7,
+    0xB8, 0xB9, 0xBB, 0xBC, 0xBD, 0xBE, 0xC6, 0xC7, 0xC8,
+];
+
+/// Opcodes this subset decodes, but which [`emit_wasm_from_verified`] cannot
+/// express yet: the hook-local arena forms (`new` + `invokespecial <init>`,
+/// `newarray`/`anewarray`, `*aload`/`*astore`, `arraylength`), the
+/// form-dependent shuffles (`dup_x2`, `dup2_x1`, `dup2_x2`), and `frem`.
+///
+/// They run on the interpreter ([`execute_verified_wide_method`]); the AOT
+/// pipeline escalates the hook to Tier 3 instead of emitting a module that
+/// would be wrong. The pre-existing emitter limitations (`pop2`/`dup2`, string
+/// constants, mod-owned fields, `drem`) stay out of this list because the
+/// emitter reports those per instruction with its own message.
+pub const TIER2_NO_WASM_LOWERING_OPCODES: &[u8] = &[
+    0x2E, 0x2F, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, // *aload
+    0x4F, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, // *astore
+    0x5B, 0x5D, 0x5E, // dup_x2 / dup2_x1 / dup2_x2
+    0x72, // frem
+    0xB7, // invokespecial <init>
+    0xBB, 0xBC, 0xBD, 0xBE, // new / newarray / anewarray / arraylength
+];
+
+/// `true` when `opcode` is inside the zero-JVM Tier-2 subset, i.e. when
+/// [`decode_insn`] has an arm for it in the widened profile.
+pub fn tier2_supported_opcode(opcode: u8) -> bool {
+    TIER2_SUPPORTED_OPCODES.binary_search(&opcode).is_ok()
+}
+
+/// `true` when `opcode` is decoded *and* the WebAssembly lowering can express
+/// it. This is the gate the Tier-2 pipeline applies before promising a hook is
+/// zero-JVM ready; [`tier2_supported_opcode`] minus this is exactly
+/// [`TIER2_NO_WASM_LOWERING_OPCODES`].
+pub fn tier2_lowerable_opcode(opcode: u8) -> bool {
+    tier2_supported_opcode(opcode) && TIER2_NO_WASM_LOWERING_OPCODES.binary_search(&opcode).is_err()
+}
+
+/// Scan one method's `(byte offset, opcode)` stream against
+/// [`tier2_supported_opcode`] without verifying it.
+///
+/// The pipeline uses this as a pre-flight Tier-3 escalation: a hook whose
+/// bytecode contains an opcode outside the shared table is escalated *by
+/// opcode*, so the classifier and the compiler report the same reason instead
+/// of one blessing a hook the other cannot decode.
+pub fn scan_method_opcodes(
+    class: &ParsedClassMethods,
+    name: &str,
+    descriptor: &str,
+) -> Result<Vec<(usize, u8)>, VmError> {
+    let method = class
+        .methods
+        .iter()
+        .find(|method| method.name == name && method.descriptor == descriptor)
+        .ok_or_else(|| VmError::MethodNotFound(format!("{name}{descriptor}")))?;
+    if method.code.is_empty() {
+        return Err(VmError::MethodHasNoCode(format!("{name}{descriptor}")));
+    }
+    let mut ctx = DecodeCtx {
+        code: &method.code,
+        cp: &class.cp,
+        own_class: &class.class_name,
+        profile: WidenProfile::Wide,
+        branches: Vec::new(),
+    };
+    let mut opcodes = Vec::new();
+    let mut pos = 0usize;
+    while pos < method.code.len() {
+        let decoded = decode_insn(&mut ctx, pos).map_err(VmError::from)?;
+        opcodes.push((pos, method.code[pos]));
+        pos += decoded.width;
+    }
+    Ok(opcodes)
+}
 
 // ---------------------------------------------------------------------------
 // Bounds & limits
@@ -220,6 +337,20 @@ pub enum VmError {
     /// The WebAssembly lowering cannot represent a verified construct
     /// exactly. Fail-closed: no approximate `.wasm` is ever emitted.
     UnsupportedWasmLowering(&'static str),
+    /// A `new` (or `newarray`/`anewarray`) named a class the loaded shim
+    /// surface does not carry an `<init>` for, so the arena record cannot
+    /// be described authoritatively. JVMS `new` on an arbitrary
+    /// JDK/reflection target stays forbidden outright.
+    UnsupportedAllocation { offset: usize, class: String },
+    /// The hook-local arena is full: too many live objects or too many
+    /// elements in one array. Never grows past the documented cap.
+    ArenaExhausted(&'static str),
+    /// A tagged hook-local arena handle (an array or an arena value
+    /// object) would have escaped into a host call. The VM keeps those
+    /// values private to the hook, so a host never sees a forged engine
+    /// object; a host that wants to resolve them opts in with
+    /// [`WideSubsetVmHost::accepts_arena_handles`].
+    ArenaHandleEscaped(String),
 }
 
 impl fmt::Display for VmError {
@@ -330,6 +461,14 @@ impl fmt::Display for VmError {
             }
             Self::UnsupportedWasmLowering(what) => {
                 write!(f, "method cannot be lowered to WebAssembly: {what}")
+            }
+            Self::UnsupportedAllocation { offset, class } => write!(
+                f,
+                "allocation of {class} at offset {offset} has no shim-surface <init> record"
+            ),
+            Self::ArenaExhausted(what) => write!(f, "hook-local arena exhausted: {what}"),
+            Self::ArenaHandleEscaped(what) => {
+                write!(f, "hook-local arena handle escaped into a host call: {what}")
             }
         }
     }
@@ -515,6 +654,261 @@ impl WideValue {
                 "category-2 value has no narrow (VmValue) representation",
             )),
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hook-local arena: primitive arrays and arena value objects
+// ---------------------------------------------------------------------------
+
+/// Element kind of one primitive or reference array.
+///
+/// The `boolean`/`byte`/`char`/`short` kinds exist because JVMS §6.5
+/// `newarray` carries an `atype` byte for each of them and `baload`/`caload`/
+/// `saload` widen their elements to `int`; storing through `bastore`/
+/// `castore`/`sastore` narrows again exactly as the JVMS specifies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArrayKind {
+    /// `newarray` atype 4.
+    Boolean,
+    /// `newarray` atype 8.
+    Byte,
+    /// `newarray` atype 5.
+    Char,
+    /// `newarray` atype 9.
+    Short,
+    /// `newarray` atype 10.
+    Int,
+    /// `newarray` atype 6.
+    Float,
+    /// `newarray` atype 11.
+    Long,
+    /// `newarray` atype 7.
+    Double,
+    /// `anewarray` (element handles and string constants).
+    Ref,
+}
+
+impl ArrayKind {
+    /// The JVMS §6.5 `newarray` `atype` table, or `None` for a value the
+    /// JVMS does not define (the instruction is then malformed).
+    pub fn from_atype(atype: u8) -> Option<Self> {
+        Some(match atype {
+            4 => Self::Boolean,
+            5 => Self::Char,
+            6 => Self::Float,
+            7 => Self::Double,
+            8 => Self::Byte,
+            9 => Self::Short,
+            10 => Self::Int,
+            11 => Self::Long,
+            _ => return None,
+        })
+    }
+
+    /// JVMS array element width in operand-stack slots (the value an
+    /// `*aload` pushes and a `*astore` pops).
+    pub fn value_width(self) -> usize {
+        match self {
+            Self::Long | Self::Double => 2,
+            _ => 1,
+        }
+    }
+
+    /// The element a freshly allocated array is filled with (JVMS §2.4).
+    pub fn zero(self) -> WideValue {
+        match self {
+            Self::Boolean | Self::Byte | Self::Char | Self::Short | Self::Int => WideValue::Int(0),
+            Self::Float => WideValue::Float(0.0),
+            Self::Long => WideValue::Long(0),
+            Self::Double => WideValue::Double(0.0),
+            Self::Ref => WideValue::Ref(0),
+        }
+    }
+
+    /// Narrow `value` to this element kind, exactly as the JVMS store
+    /// instruction does (`bastore` truncates to `byte`, `castore` to
+    /// `char`, `sastore` to `short`, and `bastore` on a `boolean[]` keeps
+    /// the low bit). A value of the wrong operand kind is a type error,
+    /// never a reinterpretation.
+    pub fn coerce(self, value: &WideValue) -> Result<WideValue, VmError> {
+        Ok(match (self, value) {
+            (Self::Boolean, WideValue::Int(v)) => WideValue::Int(v & 1),
+            (Self::Byte, WideValue::Int(v)) => WideValue::Int(i32::from(*v as i8)),
+            (Self::Char, WideValue::Int(v)) => WideValue::Int(i32::from(*v as u16)),
+            (Self::Short, WideValue::Int(v)) => WideValue::Int(i32::from(*v as i16)),
+            (Self::Int, WideValue::Int(v)) => WideValue::Int(*v),
+            (Self::Float, WideValue::Float(v)) => WideValue::Float(*v),
+            (Self::Long, WideValue::Long(v)) => WideValue::Long(*v),
+            (Self::Double, WideValue::Double(v)) => WideValue::Double(*v),
+            (Self::Ref, value) if value.is_ref_kind() => value.clone(),
+            _ => return Err(VmError::TypeMismatch("array element kind")),
+        })
+    }
+
+    /// Operator-facing name, used in diagnostics only.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Boolean => "boolean[]",
+            Self::Byte => "byte[]",
+            Self::Char => "char[]",
+            Self::Short => "short[]",
+            Self::Int => "int[]",
+            Self::Float => "float[]",
+            Self::Long => "long[]",
+            Self::Double => "double[]",
+            Self::Ref => "Object[]",
+        }
+    }
+}
+
+/// One live value in a [`HookArena`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum ArenaPayload {
+    /// An allocation: `new <class>` reserves the slot and
+    /// `invokespecial <init>` fills in the constructor record. The record
+    /// carries the exact `(class, descriptor, arguments)` the bytecode
+    /// passed, so nothing downstream has to guess a vanilla field layout.
+    Object {
+        /// Internal name of the class the bytecode allocated.
+        class: String,
+        /// The `<init>` descriptor once the constructor ran; `None` while
+        /// the slot is still uninitialized.
+        descriptor: Option<String>,
+        /// Constructor arguments, in declaration order.
+        args: Vec<WideValue>,
+    },
+    /// A primitive or reference array.
+    Array {
+        /// Element kind.
+        kind: ArrayKind,
+        /// Elements, exactly `length` of them after allocation.
+        elements: Vec<WideValue>,
+    },
+}
+
+impl ArenaPayload {
+    /// Class name for an object, `None` for an array.
+    pub fn class(&self) -> Option<&str> {
+        match self {
+            Self::Object { class, .. } => Some(class.as_str()),
+            Self::Array { .. } => None,
+        }
+    }
+
+    /// Declared `<init>` descriptor, `None` before the constructor ran (or
+    /// for an array).
+    pub fn ctor_descriptor(&self) -> Option<&str> {
+        match self {
+            Self::Object { descriptor, .. } => descriptor.as_deref(),
+            Self::Array { .. } => None,
+        }
+    }
+}
+
+/// High bit of a [`HookArena`] handle. Host handles never set it (the VM
+/// rejects a host handle that does), so an arena value stays distinguishable
+/// from a live engine object at every seam.
+pub const ARENA_HANDLE_TAG: u32 = 0x8000_0000;
+
+/// Largest number of live arena values in one hook execution.
+pub const MAX_ARENA_OBJECTS: usize = 64;
+
+/// Largest element count of one arena array.
+pub const MAX_ARENA_ARRAY_LEN: usize = 256;
+
+/// `true` when `handle` names a hook-local arena value rather than a host
+/// handle (`0` is `null` and is neither).
+pub fn is_arena_handle(handle: u32) -> bool {
+    handle != 0 && handle & ARENA_HANDLE_TAG != 0
+}
+
+/// The bounded hook-local arena an execution allocates from.
+///
+/// Every value is reachable only through a tagged [`ARENA_HANDLE_TAG`]
+/// handle: the array/object state lives here, never in the operand stack and
+/// never in host state, so an allocation cannot forge an engine object. The
+/// arena is bounded by [`MAX_ARENA_OBJECTS`]/[`MAX_ARENA_ARRAY_LEN`] and
+/// never reuses a slot, so a stale handle can never alias a fresh value.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HookArena {
+    slots: Vec<Option<ArenaPayload>>,
+}
+
+impl HookArena {
+    /// A new, empty arena.
+    pub fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+        }
+    }
+
+    /// Reserve one slot for `payload`, returning its tagged handle.
+    fn alloc(&mut self, payload: ArenaPayload) -> Result<u32, VmError> {
+        if self.live() >= MAX_ARENA_OBJECTS {
+            return Err(VmError::ArenaExhausted("arena object cap"));
+        }
+        self.slots.push(Some(payload));
+        // `slots.len() >= 1`, and the index is < MAX_ARENA_OBJECTS, so the
+        // tagged handle never overflows.
+        Ok(ARENA_HANDLE_TAG | self.slots.len() as u32)
+    }
+
+    /// Allocate a not-yet-constructed object slot for `class`.
+    fn alloc_object(&mut self, class: &str) -> Result<u32, VmError> {
+        self.alloc(ArenaPayload::Object {
+            class: class.to_string(),
+            descriptor: None,
+            args: Vec::new(),
+        })
+    }
+
+    /// Allocate a new array of `kind` with `count` zeroed elements.
+    fn alloc_array(&mut self, kind: ArrayKind, count: usize) -> Result<u32, VmError> {
+        if count > MAX_ARENA_ARRAY_LEN {
+            return Err(VmError::ArenaExhausted("arena array element cap"));
+        }
+        let elements = vec![kind.zero(); count];
+        self.alloc(ArenaPayload::Array { kind, elements })
+    }
+
+    /// Resolve one handle allocated by this arena.
+    pub fn get(&self, handle: u32) -> Option<&ArenaPayload> {
+        if !is_arena_handle(handle) {
+            return None;
+        }
+        let index = (handle & !ARENA_HANDLE_TAG) as usize;
+        self.slots.get(index.checked_sub(1)?)?.as_ref()
+    }
+
+    /// Resolve one handle mutably.
+    pub fn get_mut(&mut self, handle: u32) -> Option<&mut ArenaPayload> {
+        if !is_arena_handle(handle) {
+            return None;
+        }
+        let index = (handle & !ARENA_HANDLE_TAG) as usize;
+        self.slots.get_mut(index.checked_sub(1)?)?.as_mut()
+    }
+
+    /// Number of live values.
+    pub fn live(&self) -> usize {
+        self.slots.iter().filter(|slot| slot.is_some()).count()
+    }
+
+    /// `true` when nothing was allocated.
+    pub fn is_empty(&self) -> bool {
+        self.live() == 0
+    }
+
+    /// Every live `(handle, payload)` pair, in allocation order.
+    pub fn entries(&self) -> impl Iterator<Item = (u32, &ArenaPayload)> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(index, slot)| {
+                slot.as_ref()
+                    .map(|payload| (ARENA_HANDLE_TAG | (index as u32 + 1), payload))
+            })
     }
 }
 
@@ -720,6 +1114,831 @@ pub fn is_forbidden_host_class(internal: &str) -> bool {
     is_forbidden_class(internal)
 }
 
+// ---------------------------------------------------------------------------
+// Extracted shim surfaces — the event & cancellability data path
+// ---------------------------------------------------------------------------
+//
+// Owner of the *fact*: `compat/neoforge-events/shim-surface.json` and
+// `compat/fabric-probe/shim-surface.json`, both produced by the loader probes
+// and both already consumed by `tools/mod_tier_classifier.py`,
+// `tools/shimcheck.py` and `compat/*/fabric_shimcheck.py`.
+// Owner of the *use*: this module's event accessor / cancellability
+// resolution.
+//
+// Before this data path the same facts were eight hand-written `const` arrays
+// here (~40 class names), and the cancellability array had drifted: it
+// declared `ServerTickEvent$Pre/$Post`, `RegisterCommandsEvent` and both
+// `LivingDamageEvent` subclasses as `ICancellableEvent` implementors, so
+// `event.setCanceled(true)` on a tick event verified and was then silently
+// dropped at run time. The surface carries the truth per class (a class is
+// cancellable exactly when javap shows `setCanceled(Z)V` + `isCanceled()Z`),
+// so the loader is now the only source.
+//
+// The embedded copies are the compile-time `include_str!` bytes, used only
+// when the checked-in files cannot be read (an isolated test checkout), and
+// that fallback is logged — never silent.
+
+/// The NeoForge 1.21.1 shim surface, compiled in so a binary built from this
+/// tree always carries the exact checked-in facts.
+pub const EMBEDDED_NEOFORGE_SHIM_SURFACE: &str =
+    include_str!("../../compat/neoforge-events/shim-surface.json");
+
+/// The Fabric shim surface, compiled in for the same reason.
+pub const EMBEDDED_FABRIC_SHIM_SURFACE: &str =
+    include_str!("../../compat/fabric-probe/shim-surface.json");
+
+/// One class row of a loaded shim surface.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShimClassSurface {
+    /// `name(descriptor)` entries, exactly as the probe recorded them.
+    pub methods: Vec<String>,
+    /// `name:descriptor` field entries.
+    pub fields: Vec<String>,
+}
+
+impl ShimClassSurface {
+    /// `true` when the surface declares `name` with `descriptor`.
+    pub fn declares_method(&self, name: &str, descriptor: &str) -> bool {
+        self.methods
+            .iter()
+            .any(|entry| entry == &format!("{name}{descriptor}"))
+    }
+
+    /// Every `<init>` descriptor the surface declares for this class.
+    pub fn ctor_descriptors(&self) -> impl Iterator<Item = &str> {
+        self.methods
+            .iter()
+            .filter_map(|entry| entry.strip_prefix("<init>"))
+    }
+}
+
+/// The merged `compat/*/shim-surface.json` class tables.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShimSurface {
+    classes: BTreeMap<String, ShimClassSurface>,
+}
+
+impl ShimSurface {
+    /// The class row for `class`, if the surface declares it.
+    pub fn class(&self, class: &str) -> Option<&ShimClassSurface> {
+        self.classes.get(class)
+    }
+
+    /// Every declared class name.
+    pub fn class_names(&self) -> impl Iterator<Item = &str> {
+        self.classes.keys().map(String::as_str)
+    }
+
+    /// Number of declared classes.
+    pub fn len(&self) -> usize {
+        self.classes.len()
+    }
+
+    /// `true` when no class was loaded at all.
+    pub fn is_empty(&self) -> bool {
+        self.classes.is_empty()
+    }
+
+    /// `true` when the surface proves `class` implements
+    /// `net/neoforged/bus/api/ICancellableEvent`, i.e. javap shows both
+    /// `setCanceled(Z)V` and `isCanceled()Z` on it. Every other class —
+    /// including the tick, command-registration and living-damage events —
+    /// is *not* cancellable, so `setCanceled` on it is rejected at verify
+    /// time instead of being accepted and dropped at run time.
+    pub fn is_cancellable_event(&self, class: &str) -> bool {
+        match self.class(class) {
+            Some(row) => {
+                row.declares_method("setCanceled", "(Z)V")
+                    && row.declares_method("isCanceled", "()Z")
+            }
+            None => false,
+        }
+    }
+
+    /// `true` when the surface declares an `<init>` for `class` that can
+    /// back a hook-local arena value object. `descriptor` narrows the check
+    /// to one constructor; `None` accepts any declared `<init>`.
+    pub fn arena_constructible(&self, class: &str, descriptor: Option<&str>) -> bool {
+        let Some(row) = self.class(class) else {
+            return false;
+        };
+        match descriptor {
+            Some(descriptor) => row.methods.iter().any(|entry| entry == &format!("<init>{descriptor}")),
+            None => row.ctor_descriptors().next().is_some(),
+        }
+    }
+
+    /// Accessor grants this surface proves: every `(class, name, descriptor)`
+    /// whose declaration maps onto a [`HostCallKind`] event accessor, scoped
+    /// to the classes the loaders place in their event packages.
+    pub fn event_accessor_grants(&self) -> Vec<(String, String, String, HostCallKind)> {
+        let mut grants = Vec::new();
+        for (class, row) in &self.classes {
+            if !is_loader_event_class(class) {
+                continue;
+            }
+            for entry in &row.methods {
+                let Some((name, descriptor)) = split_method_entry(entry) else {
+                    continue;
+                };
+                if let Some(kind) = event_accessor_kind(name, descriptor) {
+                    grants.push((class.clone(), name.to_string(), descriptor.to_string(), kind));
+                }
+            }
+        }
+        grants
+    }
+}
+
+/// Where the loaded [`ShimSurface`] came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShimSurfaceProvenance {
+    /// Read from the checked-in files at run time, so editing the JSON changes
+    /// the VM's behaviour without a rebuild.
+    Files {
+        /// The exact paths that were read.
+        paths: Vec<String>,
+    },
+    /// The checked-in files were unreadable; the compile-time embedded copies
+    /// are in use. Logged when it happens.
+    EmbeddedFallback {
+        /// One message per path that could not be read.
+        errors: Vec<String>,
+    },
+}
+
+impl ShimSurfaceProvenance {
+    /// `true` when the surface is the embedded one (degraded, logged).
+    pub fn is_embedded_fallback(&self) -> bool {
+        matches!(self, Self::EmbeddedFallback { .. })
+    }
+}
+
+/// A class counts as a loader event when the surface places it in either
+/// loader's event package. That is the loaders' own structural convention
+/// (`net/neoforged/neoforge/event/**`, `net/fabricmc/fabric/api/event/**`),
+/// so no per-class membership list is needed — and it is what keeps
+/// `BlockEntity.getLevel()` or `DamageContainer.getNewDamage()` from being
+/// blessed as *event* accessors.
+pub fn is_loader_event_class(class: &str) -> bool {
+    class.contains("/event/")
+}
+
+/// Accessor kinds the VM can lower, keyed by the exact
+/// `(method name, descriptor)` a loader event declares.
+///
+/// This is the *algorithmic* half of the mapping (the JVM name/descriptor a
+/// host accessor is spelled with); which classes carry each accessor is the
+/// surface's data, never a table here.
+fn event_accessor_kind(name: &str, descriptor: &str) -> Option<HostCallKind> {
+    Some(match (name, descriptor) {
+        ("getPlayer", "()Lnet/minecraft/world/entity/player/Player;")
+        | ("getPlayer", "()Lnet/minecraft/server/level/ServerPlayer;")
+        // `PlayerEvent.getEntity()` returns the player: the player-causal
+        // events (`PlayerLoggedInEvent`, `PlayerLoggedOutEvent`, ...) declare
+        // exactly this descriptor, so it is the same host fact as `getPlayer`.
+        | ("getEntity", "()Lnet/minecraft/world/entity/player/Player;") => {
+            HostCallKind::EventGetPlayer
+        }
+        ("getEntity", "()Lnet/minecraft/world/entity/Entity;")
+        | ("getEntity", "()Lnet/minecraft/world/entity/LivingEntity;")
+        | ("getLivingEntity", "()Lnet/minecraft/world/entity/LivingEntity;") => {
+            HostCallKind::EventGetEntity
+        }
+        ("getLevel", "()Lnet/minecraft/world/level/Level;")
+        | ("getLevel", "()Lnet/minecraft/world/level/LevelAccessor;")
+        | ("getLevel", "()Lnet/minecraft/server/level/ServerLevel;")
+        | ("getWorld", "()Lnet/minecraft/world/level/Level;") => HostCallKind::EventGetLevel,
+        ("getPos", "()Lnet/minecraft/core/BlockPos;")
+        | ("getBlockPos", "()Lnet/minecraft/core/BlockPos;") => HostCallKind::EventGetPos,
+        ("getState", "()Lnet/minecraft/world/level/block/state/BlockState;")
+        | ("getBlockState", "()Lnet/minecraft/world/level/block/state/BlockState;") => {
+            HostCallKind::EventGetBlockState
+        }
+        ("getServer", "()Lnet/minecraft/server/MinecraftServer;") => HostCallKind::EventGetServer,
+        ("getDispatcher", "()Lcom/mojang/brigadier/CommandDispatcher;") => {
+            HostCallKind::EventGetDispatcher
+        }
+        ("isCanceled", "()Z") | ("isCancelled", "()Z") => HostCallKind::EventIsCanceled,
+        ("setCanceled", "(Z)V") | ("setCancelled", "(Z)V") => HostCallKind::EventSetCanceled,
+        ("getDamage", "()F") | ("getOriginalDamage", "()F") | ("getNewDamage", "()F") => {
+            HostCallKind::EventGetDamage
+        }
+        ("setDamage", "(F)V") | ("setNewDamage", "(F)V") => HostCallKind::EventSetDamage,
+        _ => return None,
+    })
+}
+
+/// Split one surface method entry (`getPos()Lnet/minecraft/core/BlockPos;`)
+/// into its name and descriptor.
+fn split_method_entry(entry: &str) -> Option<(&str, &str)> {
+    let open = entry.find('(')?;
+    Some((&entry[..open], &entry[open..]))
+}
+
+/// Accessor rows for loader events the checked-in surfaces do **not** carry.
+///
+/// Debt, named: the NeoForge probe class set
+/// (`compat/neoforge-events/java/**` + `dependencies.json`) does not include
+/// `PlayerInteractEvent*`, `EntityMultiPlaceEvent`, `LivingDeathEvent`,
+/// `EntityJoinLevelEvent`, `LivingDamageEvent$Post`, and it does not model
+/// `net/minecraft/server/MinecraftServer` (so `ServerTickEvent.getServer()`
+/// has no row). Extending the probe is the fix; until then these rows are the
+/// declared, counted exception rather than a silent second table. Every row
+/// below is `javap`-verified against `neoforge-21.1.172-universal.jar`; a row
+/// whose method the class does not declare would show up as a
+/// `SignatureMismatch` in `tests/` (the `shim_surface_gap_rows_are_declared`
+/// test pins the count so an addition is a review event).
+const SURFACE_GAP_EVENT_ROWS: &[(&str, &str, &str, HostCallKind)] = &[
+    // ServerTickEvent declares getServer()Lnet/minecraft/server/MinecraftServer;
+    // the surface has no MinecraftServer row.
+    (
+        "net/neoforged/neoforge/event/tick/ServerTickEvent$Pre",
+        "getServer",
+        "()Lnet/minecraft/server/MinecraftServer;",
+        HostCallKind::EventGetServer,
+    ),
+    (
+        "net/neoforged/neoforge/event/tick/ServerTickEvent$Post",
+        "getServer",
+        "()Lnet/minecraft/server/MinecraftServer;",
+        HostCallKind::EventGetServer,
+    ),
+    // PlayerInteractEvent inherits pos/level/player accessors and implements
+    // ICancellableEvent.
+    (
+        "net/neoforged/neoforge/event/entity/player/PlayerInteractEvent$RightClickBlock",
+        "getPlayer",
+        "()Lnet/minecraft/world/entity/player/Player;",
+        HostCallKind::EventGetPlayer,
+    ),
+    (
+        "net/neoforged/neoforge/event/entity/player/PlayerInteractEvent$RightClickBlock",
+        "getPos",
+        "()Lnet/minecraft/core/BlockPos;",
+        HostCallKind::EventGetPos,
+    ),
+    (
+        "net/neoforged/neoforge/event/entity/player/PlayerInteractEvent$RightClickBlock",
+        "getLevel",
+        "()Lnet/minecraft/world/level/Level;",
+        HostCallKind::EventGetLevel,
+    ),
+    (
+        "net/neoforged/neoforge/event/entity/player/PlayerInteractEvent$RightClickBlock",
+        "setCanceled",
+        "(Z)V",
+        HostCallKind::EventSetCanceled,
+    ),
+    (
+        "net/neoforged/neoforge/event/entity/player/PlayerInteractEvent$RightClickBlock",
+        "isCanceled",
+        "()Z",
+        HostCallKind::EventIsCanceled,
+    ),
+    (
+        "net/neoforged/neoforge/event/entity/player/PlayerInteractEvent$RightClickItem",
+        "getPlayer",
+        "()Lnet/minecraft/world/entity/player/Player;",
+        HostCallKind::EventGetPlayer,
+    ),
+    (
+        "net/neoforged/neoforge/event/entity/player/PlayerInteractEvent$RightClickItem",
+        "getLevel",
+        "()Lnet/minecraft/world/level/Level;",
+        HostCallKind::EventGetLevel,
+    ),
+    (
+        "net/neoforged/neoforge/event/entity/player/PlayerInteractEvent$RightClickItem",
+        "setCanceled",
+        "(Z)V",
+        HostCallKind::EventSetCanceled,
+    ),
+    (
+        "net/neoforged/neoforge/event/entity/player/PlayerInteractEvent$RightClickItem",
+        "isCanceled",
+        "()Z",
+        HostCallKind::EventIsCanceled,
+    ),
+    // BlockEvent.EntityMultiPlaceEvent inherits BreakEvent-shaped accessors
+    // and stays cancellable through EntityPlaceEvent.
+    (
+        "net/neoforged/neoforge/event/level/BlockEvent$EntityMultiPlaceEvent",
+        "getEntity",
+        "()Lnet/minecraft/world/entity/Entity;",
+        HostCallKind::EventGetEntity,
+    ),
+    (
+        "net/neoforged/neoforge/event/level/BlockEvent$EntityMultiPlaceEvent",
+        "getPos",
+        "()Lnet/minecraft/core/BlockPos;",
+        HostCallKind::EventGetPos,
+    ),
+    (
+        "net/neoforged/neoforge/event/level/BlockEvent$EntityMultiPlaceEvent",
+        "getState",
+        "()Lnet/minecraft/world/level/block/state/BlockState;",
+        HostCallKind::EventGetBlockState,
+    ),
+    (
+        "net/neoforged/neoforge/event/level/BlockEvent$EntityMultiPlaceEvent",
+        "getLevel",
+        "()Lnet/minecraft/world/level/LevelAccessor;",
+        HostCallKind::EventGetLevel,
+    ),
+    (
+        "net/neoforged/neoforge/event/level/BlockEvent$EntityMultiPlaceEvent",
+        "setCanceled",
+        "(Z)V",
+        HostCallKind::EventSetCanceled,
+    ),
+    (
+        "net/neoforged/neoforge/event/level/BlockEvent$EntityMultiPlaceEvent",
+        "isCanceled",
+        "()Z",
+        HostCallKind::EventIsCanceled,
+    ),
+    // LivingDeathEvent: `getEntity()` only; not cancellable in 1.21.1.
+    (
+        "net/neoforged/neoforge/event/entity/living/LivingDeathEvent",
+        "getEntity",
+        "()Lnet/minecraft/world/entity/LivingEntity;",
+        HostCallKind::EventGetEntity,
+    ),
+    // EntityJoinLevelEvent: entity + level, and it does implement
+    // ICancellableEvent.
+    (
+        "net/neoforged/neoforge/event/entity/EntityJoinLevelEvent",
+        "getEntity",
+        "()Lnet/minecraft/world/entity/Entity;",
+        HostCallKind::EventGetEntity,
+    ),
+    (
+        "net/neoforged/neoforge/event/entity/EntityJoinLevelEvent",
+        "getLevel",
+        "()Lnet/minecraft/world/level/Level;",
+        HostCallKind::EventGetLevel,
+    ),
+    (
+        "net/neoforged/neoforge/event/entity/EntityJoinLevelEvent",
+        "setCanceled",
+        "(Z)V",
+        HostCallKind::EventSetCanceled,
+    ),
+    (
+        "net/neoforged/neoforge/event/entity/EntityJoinLevelEvent",
+        "isCanceled",
+        "()Z",
+        HostCallKind::EventIsCanceled,
+    ),
+    // LivingDamageEvent$Post carries the damage accessors; not cancellable.
+    (
+        "net/neoforged/neoforge/event/entity/living/LivingDamageEvent$Post",
+        "getEntity",
+        "()Lnet/minecraft/world/entity/LivingEntity;",
+        HostCallKind::EventGetEntity,
+    ),
+    (
+        "net/neoforged/neoforge/event/entity/living/LivingDamageEvent$Post",
+        "getNewDamage",
+        "()F",
+        HostCallKind::EventGetDamage,
+    ),
+];
+
+/// Locations the loader tries, in order: `MEGU_SHIM_SURFACE_DIR` when set
+/// (one directory holding `neoforge-events/` and `fabric-probe/`), then
+/// `<crate>/../compat`, then `./compat`.
+fn loader_surface_search_paths() -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    if let Ok(dir) = std::env::var("MEGU_SHIM_SURFACE_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        paths.push(dir.join("neoforge-events").join("shim-surface.json"));
+        paths.push(dir.join("fabric-probe").join("shim-surface.json"));
+        return paths;
+    }
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(manifest) = std::env::var("CARGO_MANIFEST_DIR") {
+        // `mod-adapter-core/` → repository root.
+        roots.push(std::path::PathBuf::from(manifest).join(".."));
+    }
+    roots.push(std::path::PathBuf::from("."));
+    for root in roots {
+        let compat = root.join("compat");
+        paths.push(compat.join("neoforge-events").join("shim-surface.json"));
+        paths.push(compat.join("fabric-probe").join("shim-surface.json"));
+    }
+    paths
+}
+
+/// Minimal JSON reader for the surface files.
+///
+/// The crate has no `serde` dependency (path-local only), and the surface
+/// schema is a two-level object of string arrays, so a bounded recursive
+/// descent parser is the smallest exact reader. Errors are strings because a
+/// malformed surface is an operator error, not a VM failure.
+mod shim_json {
+    use std::collections::BTreeMap;
+
+    /// One JSON value.
+    #[derive(Clone, Debug, PartialEq)]
+    pub enum Json {
+        /// `null`.
+        Null,
+        /// `true` / `false`.
+        Bool(bool),
+        /// A number (only object keys and string arrays matter here).
+        Number(f64),
+        /// A string, with escapes already resolved.
+        String(String),
+        /// An array.
+        Array(Vec<Json>),
+        /// An object, key-sorted so parsing is deterministic.
+        Object(BTreeMap<String, Json>),
+    }
+
+    impl Json {
+        /// The value as an object.
+        pub fn as_object(&self) -> Option<&BTreeMap<String, Json>> {
+            match self {
+                Self::Object(map) => Some(map),
+                _ => None,
+            }
+        }
+
+        /// The value as an array.
+        pub fn as_array(&self) -> Option<&[Json]> {
+            match self {
+                Self::Array(items) => Some(items),
+                _ => None,
+            }
+        }
+
+        /// The value as a string.
+        pub fn as_str(&self) -> Option<&str> {
+            match self {
+                Self::String(text) => Some(text),
+                _ => None,
+            }
+        }
+    }
+
+    /// Parse one complete JSON document.
+    pub fn parse(text: &str) -> Result<Json, String> {
+        let bytes = text.as_bytes();
+        let mut pos = 0usize;
+        let value = parse_value(bytes, &mut pos)?;
+        skip_ws(bytes, &mut pos);
+        if pos != bytes.len() {
+            return Err(format!("trailing bytes at {pos}"));
+        }
+        Ok(value)
+    }
+
+    fn skip_ws(bytes: &[u8], pos: &mut usize) {
+        while *pos < bytes.len() && matches!(bytes[*pos], b' ' | b'\t' | b'\n' | b'\r') {
+            *pos += 1;
+        }
+    }
+
+    fn parse_value(bytes: &[u8], pos: &mut usize) -> Result<Json, String> {
+        skip_ws(bytes, pos);
+        let Some(byte) = bytes.get(*pos).copied() else {
+            return Err("unexpected end of input".to_string());
+        };
+        match byte {
+            b'{' => parse_object(bytes, pos),
+            b'[' => parse_array(bytes, pos),
+            b'"' => Ok(Json::String(parse_string(bytes, pos)?)),
+            b't' => {
+                expect_literal(bytes, pos, "true")?;
+                Ok(Json::Bool(true))
+            }
+            b'f' => {
+                expect_literal(bytes, pos, "false")?;
+                Ok(Json::Bool(false))
+            }
+            b'n' => {
+                expect_literal(bytes, pos, "null")?;
+                Ok(Json::Null)
+            }
+            b'-' | b'0'..=b'9' => parse_number(bytes, pos),
+            other => Err(format!("unexpected byte 0x{other:02x} at {pos}")),
+        }
+    }
+
+    fn expect_literal(bytes: &[u8], pos: &mut usize, literal: &str) -> Result<(), String> {
+        if bytes[*pos..].starts_with(literal.as_bytes()) {
+            *pos += literal.len();
+            Ok(())
+        } else {
+            Err(format!("expected {literal} at {pos}"))
+        }
+    }
+
+    fn parse_object(bytes: &[u8], pos: &mut usize) -> Result<Json, String> {
+        *pos += 1; // '{'
+        let mut map = BTreeMap::new();
+        skip_ws(bytes, pos);
+        if bytes.get(*pos) == Some(&b'}') {
+            *pos += 1;
+            return Ok(Json::Object(map));
+        }
+        loop {
+            skip_ws(bytes, pos);
+            let key = parse_string(bytes, pos)?;
+            skip_ws(bytes, pos);
+            if bytes.get(*pos) != Some(&b':') {
+                return Err(format!("expected ':' at {pos}"));
+            }
+            *pos += 1;
+            let value = parse_value(bytes, pos)?;
+            map.insert(key, value);
+            skip_ws(bytes, pos);
+            match bytes.get(*pos) {
+                Some(b',') => {
+                    *pos += 1;
+                }
+                Some(b'}') => {
+                    *pos += 1;
+                    return Ok(Json::Object(map));
+                }
+                _ => return Err(format!("expected ',' or '}}' at {pos}")),
+            }
+        }
+    }
+
+    fn parse_array(bytes: &[u8], pos: &mut usize) -> Result<Json, String> {
+        *pos += 1; // '['
+        let mut items = Vec::new();
+        skip_ws(bytes, pos);
+        if bytes.get(*pos) == Some(&b']') {
+            *pos += 1;
+            return Ok(Json::Array(items));
+        }
+        loop {
+            items.push(parse_value(bytes, pos)?);
+            skip_ws(bytes, pos);
+            match bytes.get(*pos) {
+                Some(b',') => {
+                    *pos += 1;
+                }
+                Some(b']') => {
+                    *pos += 1;
+                    return Ok(Json::Array(items));
+                }
+                _ => return Err(format!("expected ',' or ']' at {pos}")),
+            }
+        }
+    }
+
+    fn parse_string(bytes: &[u8], pos: &mut usize) -> Result<String, String> {
+        if bytes.get(*pos) != Some(&b'"') {
+            return Err(format!("expected string at {pos}"));
+        }
+        *pos += 1;
+        let mut out = String::new();
+        loop {
+            let byte = *bytes.get(*pos).ok_or("unterminated string")?;
+            *pos += 1;
+            match byte {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    let escape = *bytes.get(*pos).ok_or("unterminated escape")?;
+                    *pos += 1;
+                    match escape {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{8}'),
+                        b'f' => out.push('\u{c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let hex = bytes
+                                .get(*pos..*pos + 4)
+                                .ok_or("truncated \\u escape")?;
+                            let text = std::str::from_utf8(hex).map_err(|e| e.to_string())?;
+                            let code = u32::from_str_radix(text, 16).map_err(|e| e.to_string())?;
+                            *pos += 4;
+                            out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+                        }
+                        other => return Err(format!("unknown escape \\{}", other as char)),
+                    }
+                }
+                other => out.push(other as char),
+            }
+        }
+    }
+
+    fn parse_number(bytes: &[u8], pos: &mut usize) -> Result<Json, String> {
+        let start = *pos;
+        while *pos < bytes.len()
+            && matches!(bytes[*pos], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+        {
+            *pos += 1;
+        }
+        let text = std::str::from_utf8(&bytes[start..*pos]).map_err(|e| e.to_string())?;
+        text.parse::<f64>()
+            .map(Json::Number)
+            .map_err(|e| format!("bad number {text}: {e}"))
+    }
+}
+
+/// Parse one surface document into `surface`.
+fn absorb_surface_json(surface: &mut ShimSurface, text: &str) -> Result<(), String> {
+    let root = shim_json::parse(text)?;
+    let Some(root) = root.as_object() else {
+        return Err("surface root is not an object".to_string());
+    };
+    // `classes` is the NeoForge shape; the Fabric probe additionally splits
+    // the same facts into `runtime.named` / `runtime.intermediary`.
+    let mut pools: Vec<&shim_json::Json> = Vec::new();
+    if let Some(classes) = root.get("classes") {
+        pools.push(classes);
+    }
+    if let Some(runtime) = root.get("runtime") {
+        if let Some(runtime) = runtime.as_object() {
+            for (_, pool) in runtime {
+                pools.push(pool);
+            }
+        }
+    }
+    for pool in pools {
+        let Some(pool) = pool.as_object() else {
+            return Err("surface class map is not an object".to_string());
+        };
+        for (class, spec) in pool {
+            let Some(spec) = spec.as_object() else {
+                return Err(format!("class {class} is not an object"));
+            };
+            let row = surface.classes.entry(class.clone()).or_default();
+            for key in ["methods", "fields"] {
+                let Some(items) = spec.get(key) else {
+                    continue;
+                };
+                let Some(items) = items.as_array() else {
+                    return Err(format!("class {class} {key} is not an array"));
+                };
+                for item in items {
+                    let Some(text) = item.as_str() else {
+                        return Err(format!("class {class} {key} entry is not a string"));
+                    };
+                    let target = if key == "methods" {
+                        &mut row.methods
+                    } else {
+                        &mut row.fields
+                    };
+                    if !target.iter().any(|existing| existing == text) {
+                        target.push(text.to_string());
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn load_shim_surface() -> (ShimSurface, ShimSurfaceProvenance) {
+    let mut surface = ShimSurface::default();
+    let mut paths = Vec::new();
+    let mut errors = Vec::new();
+    for path in loader_surface_search_paths() {
+        if paths.iter().any(|existing| existing == &path) {
+            continue;
+        }
+        match std::fs::read_to_string(&path) {
+            Ok(text) => match absorb_surface_json(&mut surface, &text) {
+                Ok(()) => paths.push(path.display().to_string()),
+                Err(error) => errors.push(format!("{}: {error}", path.display())),
+            },
+            Err(error) => errors.push(format!("{}: {error}", path.display())),
+        }
+    }
+    if paths.is_empty() {
+        // Degraded but explicit: the compile-time copies are the same bytes the
+        // checked-in files carry, and this is logged, never silent.
+        for (name, text) in [
+            (
+                "compat/neoforge-events/shim-surface.json",
+                EMBEDDED_NEOFORGE_SHIM_SURFACE,
+            ),
+            (
+                "compat/fabric-probe/shim-surface.json",
+                EMBEDDED_FABRIC_SHIM_SURFACE,
+            ),
+        ] {
+            if let Err(error) = absorb_surface_json(&mut surface, text) {
+                errors.push(format!("embedded {name}: {error}"));
+            }
+        }
+        eprintln!(
+            "[megu-vm] shim surface files unreadable; using embedded copies: {}",
+            errors.join("; ")
+        );
+        return (surface, ShimSurfaceProvenance::EmbeddedFallback { errors });
+    }
+    for error in &errors {
+        eprintln!("[megu-vm] shim surface ignored {error}");
+    }
+    (
+        surface,
+        ShimSurfaceProvenance::Files {
+            paths: paths.iter().map(|path| path.to_string()).collect(),
+        },
+    )
+}
+
+fn shim_surface_cell() -> &'static (ShimSurface, ShimSurfaceProvenance) {
+    static CELL: OnceLock<(ShimSurface, ShimSurfaceProvenance)> = OnceLock::new();
+    CELL.get_or_init(load_shim_surface)
+}
+
+/// The merged loader shim surfaces, loaded from
+/// `compat/{neoforge-events,fabric-probe}/shim-surface.json` on first use.
+pub fn shim_surface() -> &'static ShimSurface {
+    &shim_surface_cell().0
+}
+
+/// Where [`shim_surface`] came from (files, or the logged embedded fallback).
+pub fn shim_surface_provenance() -> &'static ShimSurfaceProvenance {
+    &shim_surface_cell().1
+}
+
+/// `true` when the loaded surface proves `class` implements NeoForge's
+/// `ICancellableEvent`. Rows from [`SURFACE_GAP_EVENT_ROWS`] are honoured too,
+/// because they carry the same javap evidence for classes the probe does not
+/// extract yet.
+pub fn event_is_cancellable(class: &str) -> bool {
+    if shim_surface().is_cancellable_event(class) {
+        return true;
+    }
+    SURFACE_GAP_EVENT_ROWS.iter().any(|(gap_class, name, _, _)| {
+        *gap_class == class && *name == "setCanceled"
+    })
+}
+
+/// `true` when `class` may be allocated into a hook-local arena value object,
+/// i.e. the loaded surface (or a declared gap row) carries an `<init>` for it.
+/// This is the data half of the `new` gate; the class must additionally not be
+/// a forbidden family.
+pub fn arena_constructible(class: &str, descriptor: Option<&str>) -> bool {
+    shim_surface().arena_constructible(class, descriptor)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SurfaceResolution {
+    Kind(HostCallKind),
+    SignatureMismatch,
+    Unknown,
+}
+
+/// Resolve one event accessor against the loaded surface plus the declared
+/// gap rows.
+fn resolve_surface_event_accessor(class: &str, name: &str, descriptor: &str) -> SurfaceResolution {
+    let mut name_matched = false;
+    for (gap_class, gap_name, gap_descriptor, kind) in SURFACE_GAP_EVENT_ROWS {
+        if *gap_class != class || *gap_name != name {
+            continue;
+        }
+        name_matched = true;
+        if *gap_descriptor == descriptor {
+            return SurfaceResolution::Kind(*kind);
+        }
+    }
+    let surface = shim_surface();
+    if let Some(row) = surface.class(class) {
+        if !is_loader_event_class(class) {
+            return if name_matched {
+                SurfaceResolution::SignatureMismatch
+            } else {
+                SurfaceResolution::Unknown
+            };
+        }
+        for entry in &row.methods {
+            let Some((entry_name, entry_descriptor)) = split_method_entry(entry) else {
+                continue;
+            };
+            if entry_name != name {
+                continue;
+            }
+            name_matched = true;
+            if entry_descriptor != descriptor {
+                continue;
+            }
+            if let Some(kind) = event_accessor_kind(name, descriptor) {
+                return SurfaceResolution::Kind(kind);
+            }
+        }
+    }
+    if name_matched {
+        SurfaceResolution::SignatureMismatch
+    } else {
+        SurfaceResolution::Unknown
+    }
+}
+
 /// One allowlist row: any `class` in `classes` × any `name` in `names`
 /// × any `descriptor` in `descriptors` resolves to `kind`. Descriptors
 /// are enforced so e.g. `Math.max(II)I` (int overload) cannot smuggle a
@@ -760,97 +1979,11 @@ const EVENT_CLASSES: &[&str] = &[
 ];
 
 // ---------------------------------------------------------------------------
-// Real NeoForge 1.21.1 `net.neoforged.neoforge.event.*` event classes —
-// factual class-name data only (public API names). Each list scopes one
-// accessor family to the events that actually declare it.
+// Real NeoForge 1.21.1 `net.neoforged.neoforge.event.*` event accessors are
+// *not* listed here: the class/method/cancellability facts come from
+// `compat/neoforge-events/shim-surface.json` through [`shim_surface`], and the
+// rows the probe does not extract yet live in [`SURFACE_GAP_EVENT_ROWS`].
 // ---------------------------------------------------------------------------
-
-/// `getPlayer()` — player-causal events (`BreakEvent`, interact events).
-const NEOFORGE_PLAYER_EVENTS: &[&str] = &[
-    "net/neoforged/neoforge/event/level/BlockEvent$BreakEvent",
-    "net/neoforged/neoforge/event/entity/player/PlayerInteractEvent$RightClickBlock",
-    "net/neoforged/neoforge/event/entity/player/PlayerInteractEvent$RightClickItem",
-];
-
-/// `getEntity()` — entity-bearing events.
-const NEOFORGE_ENTITY_EVENTS: &[&str] = &[
-    "net/neoforged/neoforge/event/level/BlockEvent$EntityPlaceEvent",
-    "net/neoforged/neoforge/event/level/BlockEvent$EntityMultiPlaceEvent",
-    // `FarmlandTrampleEvent.getEntity()Lnet/minecraft/world/entity/Entity;`
-    // (cannot be confused with `BreakEvent.getPlayer()`: trample declares no
-    // player accessor).
-    "net/neoforged/neoforge/event/level/BlockEvent$FarmlandTrampleEvent",
-    "net/neoforged/neoforge/event/entity/living/LivingDamageEvent",
-    "net/neoforged/neoforge/event/entity/living/LivingDamageEvent$Pre",
-    "net/neoforged/neoforge/event/entity/living/LivingDamageEvent$Post",
-    "net/neoforged/neoforge/event/entity/living/LivingDeathEvent",
-    "net/neoforged/neoforge/event/entity/EntityJoinLevelEvent",
-];
-
-/// `getLevel()`/`getWorld()` — world-scoped events.
-const NEOFORGE_LEVEL_EVENTS: &[&str] = &[
-    "net/neoforged/neoforge/event/level/BlockEvent$BreakEvent",
-    "net/neoforged/neoforge/event/level/BlockEvent$EntityPlaceEvent",
-    "net/neoforged/neoforge/event/level/BlockEvent$EntityMultiPlaceEvent",
-    // `BlockEvent.getLevel()Lnet/minecraft/world/level/LevelAccessor;` is
-    // inherited by every `BlockEvent`, trample included.
-    "net/neoforged/neoforge/event/level/BlockEvent$FarmlandTrampleEvent",
-    "net/neoforged/neoforge/event/entity/player/PlayerInteractEvent$RightClickBlock",
-    "net/neoforged/neoforge/event/entity/player/PlayerInteractEvent$RightClickItem",
-    "net/neoforged/neoforge/event/entity/EntityJoinLevelEvent",
-];
-
-/// `getPos()`/`getBlockPos()` and `getState()`/`getBlockState()` —
-/// block-positioned events.
-const NEOFORGE_BLOCK_EVENTS: &[&str] = &[
-    "net/neoforged/neoforge/event/level/BlockEvent$BreakEvent",
-    "net/neoforged/neoforge/event/level/BlockEvent$EntityPlaceEvent",
-    "net/neoforged/neoforge/event/level/BlockEvent$EntityMultiPlaceEvent",
-    // `BlockEvent.getPos()Lnet/minecraft/core/BlockPos;` and
-    // `BlockEvent.getState()L.../state/BlockState;` (inherited).
-    "net/neoforged/neoforge/event/level/BlockEvent$FarmlandTrampleEvent",
-    "net/neoforged/neoforge/event/entity/player/PlayerInteractEvent$RightClickBlock",
-];
-
-/// `getServer()` — server tick events.
-const NEOFORGE_SERVER_EVENTS: &[&str] = &[
-    "net/neoforged/neoforge/event/tick/ServerTickEvent$Pre",
-    "net/neoforged/neoforge/event/tick/ServerTickEvent$Post",
-];
-
-/// `getDamage()`/`setDamage()`/`getNewDamage()`/`setNewDamage()` —
-/// NeoForge 1.21.1 living-damage events.
-const NEOFORGE_DAMAGE_EVENTS: &[&str] = &[
-    "net/neoforged/neoforge/event/entity/living/LivingDamageEvent",
-    "net/neoforged/neoforge/event/entity/living/LivingDamageEvent$Pre",
-    "net/neoforged/neoforge/event/entity/living/LivingDamageEvent$Post",
-];
-
-/// `getDispatcher()` — command registration.
-const NEOFORGE_COMMAND_EVENTS: &[&str] =
-    &["net/neoforged/neoforge/event/RegisterCommandsEvent"];
-
-/// `isCanceled()`/`setCanceled(Z)V` — every recognized NeoForge 1.21.1
-/// event implements `ICancellableEvent`.
-const NEOFORGE_1211_EVENTS: &[&str] = &[
-    "net/neoforged/neoforge/event/level/BlockEvent$BreakEvent",
-    "net/neoforged/neoforge/event/level/BlockEvent$EntityPlaceEvent",
-    "net/neoforged/neoforge/event/level/BlockEvent$EntityMultiPlaceEvent",
-    // `implements net.neoforged.bus.api.ICancellableEvent` (verified against
-    // `neoforge-21.1.172-universal.jar`); this is the row the real
-    // `seedprotect-1.0.0.jar` handler needs for `event.setCanceled(true)`.
-    "net/neoforged/neoforge/event/level/BlockEvent$FarmlandTrampleEvent",
-    "net/neoforged/neoforge/event/entity/player/PlayerInteractEvent$RightClickBlock",
-    "net/neoforged/neoforge/event/entity/player/PlayerInteractEvent$RightClickItem",
-    "net/neoforged/neoforge/event/entity/living/LivingDamageEvent",
-    "net/neoforged/neoforge/event/entity/living/LivingDamageEvent$Pre",
-    "net/neoforged/neoforge/event/entity/living/LivingDamageEvent$Post",
-    "net/neoforged/neoforge/event/entity/living/LivingDeathEvent",
-    "net/neoforged/neoforge/event/tick/ServerTickEvent$Pre",
-    "net/neoforged/neoforge/event/tick/ServerTickEvent$Post",
-    "net/neoforged/neoforge/event/entity/EntityJoinLevelEvent",
-    "net/neoforged/neoforge/event/RegisterCommandsEvent",
-];
 
 const MATH_CLASSES: &[&str] = &[
     "java/lang/Math",
@@ -926,85 +2059,9 @@ const HOST_ALLOWLIST: &[HostAllow] = &[
         names: &["cancel", "setCancelled"],
         descriptors: &["()V"],
     },
-    // Real NeoForge 1.21.1 event accessors — every row is scoped to the
-    // events that actually declare the method, so a call to e.g.
-    // `getPos` on a tick event stays `UnknownHostCall`.
-    HostAllow {
-        kind: HostCallKind::EventGetPlayer,
-        classes: NEOFORGE_PLAYER_EVENTS,
-        names: &["getPlayer"],
-        descriptors: &[
-            "()Lnet/minecraft/world/entity/player/Player;",
-            "()Lnet/minecraft/server/level/ServerPlayer;",
-        ],
-    },
-    HostAllow {
-        kind: HostCallKind::EventGetEntity,
-        classes: NEOFORGE_ENTITY_EVENTS,
-        names: &["getEntity", "getLivingEntity"],
-        descriptors: &[
-            "()Lnet/minecraft/world/entity/Entity;",
-            "()Lnet/minecraft/world/entity/LivingEntity;",
-        ],
-    },
-    HostAllow {
-        kind: HostCallKind::EventGetLevel,
-        classes: NEOFORGE_LEVEL_EVENTS,
-        names: &["getLevel", "getWorld"],
-        descriptors: &[
-            "()Lnet/minecraft/world/level/Level;",
-            "()Lnet/minecraft/world/level/LevelAccessor;",
-            "()Lnet/minecraft/server/level/ServerLevel;",
-        ],
-    },
-    HostAllow {
-        kind: HostCallKind::EventGetPos,
-        classes: NEOFORGE_BLOCK_EVENTS,
-        names: &["getPos", "getBlockPos"],
-        descriptors: &["()Lnet/minecraft/core/BlockPos;"],
-    },
-    HostAllow {
-        kind: HostCallKind::EventGetBlockState,
-        classes: NEOFORGE_BLOCK_EVENTS,
-        names: &["getState", "getBlockState"],
-        descriptors: &["()Lnet/minecraft/world/level/block/state/BlockState;"],
-    },
-    HostAllow {
-        kind: HostCallKind::EventGetServer,
-        classes: NEOFORGE_SERVER_EVENTS,
-        names: &["getServer"],
-        descriptors: &["()Lnet/minecraft/server/MinecraftServer;"],
-    },
-    HostAllow {
-        kind: HostCallKind::EventGetDispatcher,
-        classes: NEOFORGE_COMMAND_EVENTS,
-        names: &["getDispatcher"],
-        descriptors: &["()Lcom/mojang/brigadier/CommandDispatcher;"],
-    },
-    HostAllow {
-        kind: HostCallKind::EventIsCanceled,
-        classes: NEOFORGE_1211_EVENTS,
-        names: &["isCanceled", "isCancelled"],
-        descriptors: &["()Z"],
-    },
-    HostAllow {
-        kind: HostCallKind::EventSetCanceled,
-        classes: NEOFORGE_1211_EVENTS,
-        names: &["setCanceled", "setCancelled"],
-        descriptors: &["(Z)V"],
-    },
-    HostAllow {
-        kind: HostCallKind::EventGetDamage,
-        classes: NEOFORGE_DAMAGE_EVENTS,
-        names: &["getDamage", "getOriginalDamage", "getNewDamage"],
-        descriptors: &["()F"],
-    },
-    HostAllow {
-        kind: HostCallKind::EventSetDamage,
-        classes: NEOFORGE_DAMAGE_EVENTS,
-        names: &["setDamage", "setNewDamage"],
-        descriptors: &["(F)V"],
-    },
+    // NeoForge 1.21.1 event accessors are resolved by
+    // `resolve_surface_event_accessor` from the loaded shim surface, so the
+    // per-accessor class scoping is data instead of rows here.
     HostAllow {
         kind: HostCallKind::MathMaxFloat,
         classes: MATH_CLASSES,
@@ -1026,6 +2083,7 @@ const HOST_ALLOWLIST: &[HostAllow] = &[
 ];
 
 /// Classify one `(class, name, descriptor)` invocation target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HostResolution {
     /// Fully allowlisted.
     Kind(HostCallKind),
@@ -1050,6 +2108,16 @@ fn resolve_host_call(class: &str, name: &str, descriptor: &str) -> HostResolutio
         if entry.descriptors.contains(&descriptor) {
             return HostResolution::Kind(entry.kind);
         }
+    }
+    // Event accessors come from the extracted shim surfaces: a call resolves
+    // only for the classes that actually declare the method there (so
+    // `getPos` on a tick event stays `UnknownHostCall`), and
+    // `setCanceled`/`isCanceled` only for the classes the surface proves
+    // implement `ICancellableEvent`.
+    match resolve_surface_event_accessor(class, name, descriptor) {
+        SurfaceResolution::Kind(kind) => return HostResolution::Kind(kind),
+        SurfaceResolution::SignatureMismatch => name_matched = true,
+        SurfaceResolution::Unknown => {}
     }
     if name_matched {
         HostResolution::SignatureMismatch
@@ -2053,6 +3121,18 @@ pub trait WideSubsetVmHost: SubsetVmHost {
         args: &[WideValue],
     ) -> Result<Option<WideValue>, VmError>;
 
+    /// `true` when this host resolves hook-local arena handles — arrays and
+    /// `new` value-object records — itself (for example by projecting a
+    /// constructor record onto [`crate::tier2_arena_cache::ArenaValue`]).
+    ///
+    /// The default is `false`, and while it is `false` the VM refuses to hand
+    /// an arena handle to a host call at all
+    /// ([`VmError::ArenaHandleEscaped`]). That is what keeps an arena
+    /// allocation from ever being mistaken for a live engine object.
+    fn accepts_arena_handles(&self) -> bool {
+        false
+    }
+
     /// Read one mod-owned field in the widened value universe. Defaults
     /// to the narrow bridge, which is exact for every category-1 type.
     fn get_mod_field_wide(&mut self, field: &ModFieldRef) -> Result<WideValue, VmError> {
@@ -2946,6 +4026,45 @@ enum Insn {
     LAnd,
     LOr,
     LXor,
+    IShl,
+    IShr,
+    IUShr,
+    IAnd,
+    IOr,
+    IXor,
+    FRem,
+    I2B,
+    I2C,
+    I2S,
+    DupX1,
+    DupX2,
+    Dup2X1,
+    Dup2X2,
+    /// `new` — allocate one hook-local arena value object. The class must be
+    /// constructible on the loaded shim surface; `invokespecial <init>` then
+    /// fills in the constructor record.
+    NewObject {
+        /// Internal name of the allocated class.
+        class: String,
+    },
+    /// `invokespecial <init>` on an arena value object: records the exact
+    /// `(class, descriptor, arguments)` into the arena slot `new` reserved.
+    InvokeInit {
+        /// Internal name of the constructed class.
+        class: String,
+        /// The `<init>` descriptor, already parsed for argument kinds.
+        descriptor: String,
+        /// Declared parameter kinds, in push order.
+        params: Vec<WideType>,
+    },
+    /// `newarray`/`anewarray` — allocate one arena array.
+    NewArray(ArrayKind),
+    /// `arraylength`.
+    ArrayLength,
+    /// `*aload`.
+    ArrayLoad(ArrayKind),
+    /// `*astore`.
+    ArrayStore(ArrayKind),
     DAdd,
     DSub,
     DMul,
@@ -3084,6 +4203,29 @@ impl Insn {
                 | Self::LReturn
                 | Self::DReturn
                 | Self::AReturn
+                // Bitwise/shift/narrowing and the arena forms all need the
+                // widened value universe or the hook-local arena, so the
+                // narrow profile keeps rejecting them exactly as before.
+                | Self::IShl
+                | Self::IShr
+                | Self::IUShr
+                | Self::IAnd
+                | Self::IOr
+                | Self::IXor
+                | Self::FRem
+                | Self::I2B
+                | Self::I2C
+                | Self::I2S
+                | Self::DupX1
+                | Self::DupX2
+                | Self::Dup2X1
+                | Self::Dup2X2
+                | Self::NewObject { .. }
+                | Self::InvokeInit { .. }
+                | Self::NewArray(_)
+                | Self::ArrayLength
+                | Self::ArrayLoad(_)
+                | Self::ArrayStore(_)
         )
     }
 
@@ -3102,16 +4244,33 @@ impl Insn {
             Self::Pop2 => (2, -2),
             Self::Dup => (1, 1),
             Self::Dup2 => (2, 2),
+            // `dup_x1` is defined only for two category-1 values.
+            Self::DupX1 => (2, 1),
+            // `dup_x2`/`dup2_x1`/`dup2_x2` each have a category-1 and a
+            // category-2 form. The depth-only verifier cannot tell them apart,
+            // so the minimum is the *smaller* form's requirement and the delta
+            // is identical for both forms; the interpreter re-checks at run
+            // time and a lowering fails closed (see `element_effect`).
+            Self::DupX2 => (3, 1),
+            Self::Dup2X1 => (3, 2),
+            Self::Dup2X2 => (4, 2),
             Self::Swap => (2, 0),
             Self::IAdd
             | Self::ISub
             | Self::IMul
             | Self::IDiv
             | Self::IRem
+            | Self::IShl
+            | Self::IShr
+            | Self::IUShr
+            | Self::IAnd
+            | Self::IOr
+            | Self::IXor
             | Self::FAdd
             | Self::FSub
             | Self::FMul
             | Self::FDiv
+            | Self::FRem
             | Self::FCmpL
             | Self::FCmpG => (2, -1),
             Self::LAdd
@@ -3132,6 +4291,21 @@ impl Insn {
             Self::LCmp | Self::DCmpL | Self::DCmpG => (4, -3),
             Self::LShl | Self::LShr | Self::LUShr => (3, -1),
             Self::INeg | Self::FNeg | Self::I2F | Self::F2I => (1, 0),
+            // Narrowing conversions keep the slot count: `int` → `byte`/
+            // `char`/`short` is still one `int` slot (JVMS §6.5 i2b/i2c/i2s).
+            Self::I2B | Self::I2C | Self::I2S => (1, 0),
+            Self::NewObject { .. } => (0, 1),
+            Self::NewArray(_) => (1, 0),
+            Self::ArrayLength => (1, 0),
+            Self::ArrayLoad(kind) => (2, kind.value_width() as i32 - 2),
+            Self::ArrayStore(kind) => {
+                let width = kind.value_width() as i32;
+                ((2 + width) as usize, -(2 + width))
+            }
+            Self::InvokeInit { params, .. } => {
+                let pops = 1 + params.iter().map(|param| param.slot_width()).sum::<usize>();
+                (pops, -(pops as i32))
+            }
             Self::LNeg | Self::DNeg => (2, 0),
             Self::I2L | Self::I2D => (1, 1),
             Self::L2I | Self::L2F | Self::D2I | Self::D2F => (2, -1),
@@ -3182,8 +4356,10 @@ impl Insn {
     fn element_effect(&self) -> Option<(usize, i32)> {
         Some(match self {
             // JVMS §6.5 `pop2`/`dup2` have two forms each; the depth-only
-            // verifier cannot distinguish them.
-            Self::Pop2 | Self::Dup2 => return None,
+            // verifier cannot distinguish them. `dup_x2`/`dup2_x1`/`dup2_x2`
+            // are the same defect in the shuffles: their category-1 and
+            // category-2 forms move a different number of elements.
+            Self::Pop2 | Self::Dup2 | Self::DupX2 | Self::Dup2X1 | Self::Dup2X2 => return None,
             Self::LAdd
             | Self::LSub
             | Self::LMul
@@ -3223,8 +4399,9 @@ impl Insn {
 }
 
 // The opcode table lives inside `decode_insn` (further below) as one big
-// `match` plus the [`WidenProfile`] gate. Anything absent from both
-// profiles is `VmError::DisallowedOpcode`.
+// `match` plus the [`WidenProfile`] gate. Anything absent from
+// [`TIER2_SUPPORTED_OPCODES`] is `VmError::DisallowedOpcode`, and the table is
+// exactly the arm set (`tier2_supported_opcodes_match_every_decode_arm`).
 //
 // The narrow profile ([`verify_subset_method`]) deliberately excludes even
 // JVMS-valid opcodes: `aconst_null`, `ldc_w`/`ldc2_w`, `l*`/`d*`
@@ -3235,10 +4412,13 @@ impl Insn {
 // `multianewarray`, `checkcast`/`instanceof`, `monitorenter`/
 // `monitorexit`, and `wide`.
 //
-// The widened profile ([`verify_wide_method`]) adds the category-2,
-// switch, mod-field, and branch/return forms listed on that function; it
-// still rejects every allocation, exception, monitor, lock, dynamic-call,
-// array, and type-check opcode.
+// The widened profile ([`verify_wide_method`]) adds the category-2, switch,
+// mod-field, and branch/return forms listed on that function, the int
+// bitwise/shift/narrowing forms, the `dup*_x*` shuffles, `frem`, and the
+// hook-local arena forms (`new` + `invokespecial <init>` against a class the
+// loaded shim surface declares an `<init>` for, `newarray`/`anewarray`,
+// `arraylength`, and the `*aload`/`*astore` array element accesses). It still
+// rejects every exception, monitor, lock, dynamic-call, and type-check opcode.
 enum DecodeError {
     Vm(VmError),
 }
@@ -3391,12 +4571,19 @@ fn is_wide_opcode(opcode: u8) -> bool {
             | 0x18
             | 0x1E..=0x21
             | 0x26..=0x29
+            // primitive/reference array loads and stores
+            | 0x2E..=0x35
             | 0x37
             | 0x39
             | 0x3F..=0x42
             | 0x47..=0x4A
+            | 0x4F..=0x56
             | 0x58
+            | 0x5A
+            | 0x5B
             | 0x5C
+            | 0x5D
+            | 0x5E
             | 0x61
             | 0x63
             | 0x65
@@ -3406,16 +4593,24 @@ fn is_wide_opcode(opcode: u8) -> bool {
             | 0x6D
             | 0x6F
             | 0x71
+            | 0x72
             | 0x73
             | 0x75
             | 0x77
+            | 0x78
             | 0x79
+            | 0x7A
             | 0x7B
+            | 0x7C
             | 0x7D
+            | 0x7E
             | 0x7F
+            | 0x80
             | 0x81
+            | 0x82
             | 0x83
             | 0x87..=0x90
+            | 0x91..=0x93
             | 0x96..=0x98
             | 0xA5
             | 0xA6
@@ -3425,8 +4620,14 @@ fn is_wide_opcode(opcode: u8) -> bool {
             | 0xAF
             | 0xB0
             | 0xB2..=0xB5
+            | 0xB7
+            | 0xBB
+            | 0xBC
+            | 0xBD
+            | 0xBE
             | 0xC6
             | 0xC7
+            | 0xC8
     )
 }
 
@@ -3734,6 +4935,108 @@ fn skip_switch_padding(code: &[u8], at: usize) -> DResult<usize> {
     Ok(pos)
 }
 
+/// Element kind of one `*aload` (JVMS §6.5 opcode numbers: `iaload` … `saload`).
+fn array_kind_of_load(opcode: u8) -> ArrayKind {
+    match opcode {
+        0x2E => ArrayKind::Int,
+        0x2F => ArrayKind::Long,
+        0x30 => ArrayKind::Float,
+        0x31 => ArrayKind::Double,
+        0x32 => ArrayKind::Ref,
+        0x33 => ArrayKind::Byte,
+        0x34 => ArrayKind::Char,
+        _ => ArrayKind::Short,
+    }
+}
+
+/// Element kind of one `*astore` (JVMS §6.5 opcode numbers).
+fn array_kind_of_store(opcode: u8) -> ArrayKind {
+    match opcode {
+        0x4F => ArrayKind::Int,
+        0x50 => ArrayKind::Long,
+        0x51 => ArrayKind::Float,
+        0x52 => ArrayKind::Double,
+        0x53 => ArrayKind::Ref,
+        0x54 => ArrayKind::Byte,
+        0x55 => ArrayKind::Char,
+        _ => ArrayKind::Short,
+    }
+}
+
+/// Decode `new`: the class must be a hook-local arena value object, which the
+/// loaded shim surface proves by carrying an `<init>` for it.
+///
+/// This is the whole allocation boundary. `java/lang/Object`,
+/// `java/lang/StringBuilder`, reflection targets, IO/network/process classes,
+/// and any class the extracted surface does not describe are rejected here —
+/// before execution — so the "no arbitrary allocation" property of the VM is
+/// unchanged, and only value objects the shim itself constructs become
+/// expressible.
+fn decode_new(ctx: &DecodeCtx<'_>, at: usize, index: u16) -> DResult<Decoded> {
+    let class = ctx.cp.class_name(index, "new class")?;
+    if is_forbidden_class(class) {
+        return Err(verr(VmError::ForbiddenHostClass {
+            offset: at,
+            class: class.to_string(),
+        }));
+    }
+    if !arena_constructible(class, None) {
+        return Err(verr(VmError::UnsupportedAllocation {
+            offset: at,
+            class: class.to_string(),
+        }));
+    }
+    Ok(Decoded {
+        insn: Insn::NewObject {
+            class: class.to_string(),
+        },
+        width: 3,
+    })
+}
+
+/// Decode `invokespecial`. The only accepted form is `<init>` on an arena
+/// value object whose exact constructor the shim surface declares: private,
+/// `super`, and interface `invokespecial` calls stay unreachable, because
+/// neither the superclass chain nor private bodies are available to a
+/// zero-JVM hook.
+fn decode_invoke_special(ctx: &DecodeCtx<'_>, at: usize, index: u16) -> DResult<Decoded> {
+    let (class, name, descriptor) = ctx.cp.method_ref(index)?;
+    if name != "<init>" {
+        return Err(verr(VmError::UnknownHostCall {
+            offset: at,
+            class: class.to_string(),
+            method: name.to_string(),
+            descriptor: descriptor.to_string(),
+        }));
+    }
+    if is_forbidden_class(class) {
+        return Err(verr(VmError::ForbiddenHostClass {
+            offset: at,
+            class: class.to_string(),
+        }));
+    }
+    if !arena_constructible(class, Some(descriptor)) {
+        return Err(verr(VmError::UnsupportedAllocation {
+            offset: at,
+            class: class.to_string(),
+        }));
+    }
+    let parsed = parse_method_descriptor(descriptor).ok_or_else(|| {
+        verr(VmError::BadConstantKind {
+            offset: at,
+            ctx: "constructor descriptor",
+        })
+    })?;
+    Ok(Decoded {
+        insn: Insn::InvokeInit {
+            class: class.to_string(),
+            descriptor: descriptor.to_string(),
+            params: parsed.params,
+        },
+        width: 3,
+    })
+}
+
 /// Resolve one `invoke*` instruction: the historical allowlist first,
 /// then (widened profile only) the multi-subsystem allowlist.
 fn decode_invoke(ctx: &DecodeCtx<'_>, at: usize, opcode: u8, index: u16) -> DResult<Decoded> {
@@ -3884,6 +5187,12 @@ fn decode_insn(ctx: &mut DecodeCtx<'_>, offset: usize) -> DResult<Decoded> {
     let wide = profile == WidenProfile::Wide;
     let opcode = code[offset];
     let at = offset;
+    // The Tier-2 contract gate: an opcode outside
+    // [`TIER2_SUPPORTED_OPCODES`] never decodes, so the table below and the
+    // `match opcode` arms cannot drift apart in the accepting direction.
+    if !tier2_supported_opcode(opcode) {
+        return Err(verr(VmError::DisallowedOpcode { offset: at, opcode }));
+    }
     if !wide && is_wide_opcode(opcode) {
         return Err(verr(VmError::DisallowedOpcode { offset: at, opcode }));
     }
@@ -3997,6 +5306,12 @@ fn decode_insn(ctx: &mut DecodeCtx<'_>, offset: usize) -> DResult<Decoded> {
             insn: Insn::ALoad(usize::from(opcode) - 0x2A),
             width: 1,
         },
+        0x2E..=0x35 => Decoded {
+            // iaload/laload/faload/daload/aaload/baload/caload/saload — the
+            // element kind comes from the opcode itself (JVMS §6.5).
+            insn: Insn::ArrayLoad(array_kind_of_load(opcode)),
+            width: 1,
+        },
         0x36 => Decoded {
             insn: Insn::IStore(usize::from(operand_u1(0)?)),
             width: 2,
@@ -4037,6 +5352,12 @@ fn decode_insn(ctx: &mut DecodeCtx<'_>, offset: usize) -> DResult<Decoded> {
             insn: Insn::AStore(usize::from(opcode) - 0x4B),
             width: 1,
         },
+        0x4F..=0x56 => Decoded {
+            // iastore/lastore/fastore/dastore/aastore/bastore/castore/
+            // sastore.
+            insn: Insn::ArrayStore(array_kind_of_store(opcode)),
+            width: 1,
+        },
         0x57 => Decoded {
             insn: Insn::Pop,
             width: 1,
@@ -4049,8 +5370,24 @@ fn decode_insn(ctx: &mut DecodeCtx<'_>, offset: usize) -> DResult<Decoded> {
             insn: Insn::Dup,
             width: 1,
         },
+        0x5A => Decoded {
+            insn: Insn::DupX1,
+            width: 1,
+        },
+        0x5B => Decoded {
+            insn: Insn::DupX2,
+            width: 1,
+        },
         0x5C => Decoded {
             insn: Insn::Dup2,
+            width: 1,
+        },
+        0x5D => Decoded {
+            insn: Insn::Dup2X1,
+            width: 1,
+        },
+        0x5E => Decoded {
+            insn: Insn::Dup2X2,
             width: 1,
         },
         0x5F => Decoded {
@@ -4129,6 +5466,10 @@ fn decode_insn(ctx: &mut DecodeCtx<'_>, offset: usize) -> DResult<Decoded> {
             insn: Insn::LRem,
             width: 1,
         },
+        0x72 => Decoded {
+            insn: Insn::FRem,
+            width: 1,
+        },
         0x73 => Decoded {
             insn: Insn::DRem,
             width: 1,
@@ -4147,6 +5488,30 @@ fn decode_insn(ctx: &mut DecodeCtx<'_>, offset: usize) -> DResult<Decoded> {
         },
         0x77 => Decoded {
             insn: Insn::DNeg,
+            width: 1,
+        },
+        0x78 => Decoded {
+            insn: Insn::IShl,
+            width: 1,
+        },
+        0x7A => Decoded {
+            insn: Insn::IShr,
+            width: 1,
+        },
+        0x7C => Decoded {
+            insn: Insn::IUShr,
+            width: 1,
+        },
+        0x7E => Decoded {
+            insn: Insn::IAnd,
+            width: 1,
+        },
+        0x80 => Decoded {
+            insn: Insn::IOr,
+            width: 1,
+        },
+        0x82 => Decoded {
+            insn: Insn::IXor,
             width: 1,
         },
         0x79 => Decoded {
@@ -4231,6 +5596,18 @@ fn decode_insn(ctx: &mut DecodeCtx<'_>, offset: usize) -> DResult<Decoded> {
             insn: Insn::D2F,
             width: 1,
         },
+        0x91 => Decoded {
+            insn: Insn::I2B,
+            width: 1,
+        },
+        0x92 => Decoded {
+            insn: Insn::I2C,
+            width: 1,
+        },
+        0x93 => Decoded {
+            insn: Insn::I2S,
+            width: 1,
+        },
         // 0x94/0x95: historical narrow reading is `fcmpl`/`fcmpg`; the
         // JVMS reading is `lcmp`/`fcmpl`. See the decoder doc comment.
         0x94 => Decoded {
@@ -4306,6 +5683,23 @@ fn decode_insn(ctx: &mut DecodeCtx<'_>, offset: usize) -> DResult<Decoded> {
                     non_null: opcode == 0xC7,
                 },
                 width: 3,
+            }
+        }
+        0xC8 => {
+            // `goto_w`: a four-byte relative target, same semantics as `goto`.
+            let delta = read_s4(code, at, at + 1)?;
+            let target = at as i64 + i64::from(delta);
+            if !(0..code.len() as i64).contains(&target) {
+                return Err(verr(VmError::BadBranchTarget { offset: at, target }));
+            }
+            ctx.branches.push(BranchRef {
+                at,
+                target: target as usize,
+                slot: BranchSlot::Only,
+            });
+            Decoded {
+                insn: Insn::Goto { target: usize::MAX },
+                width: 5,
             }
         }
         0xAA => {
@@ -4442,6 +5836,39 @@ fn decode_insn(ctx: &mut DecodeCtx<'_>, offset: usize) -> DResult<Decoded> {
             let index = operand_u2()?;
             decode_invoke(ctx, at, opcode, index)?
         }
+        0xB7 => {
+            let index = operand_u2()?;
+            decode_invoke_special(ctx, at, index)?
+        },
+        0xBB => {
+            let index = operand_u2()?;
+            decode_new(ctx, at, index)?
+        },
+        0xBC => {
+            let atype = operand_u1(0)?;
+            let Some(kind) = ArrayKind::from_atype(atype) else {
+                return Err(verr(VmError::Malformed("newarray atype")));
+            };
+            Decoded {
+                insn: Insn::NewArray(kind),
+                width: 2,
+            }
+        },
+        0xBD => {
+            // `anewarray` names its element class, so the constant-pool
+            // entry is resolved (and validated) even though the arena only
+            // tracks opaque reference handles.
+            let index = operand_u2()?;
+            let _element_class = cp.class_name(index, "anewarray class")?.to_string();
+            Decoded {
+                insn: Insn::NewArray(ArrayKind::Ref),
+                width: 3,
+            }
+        },
+        0xBE => Decoded {
+            insn: Insn::ArrayLength,
+            width: 1,
+        },
         other => {
             return Err(verr(VmError::DisallowedOpcode {
                 offset: at,
@@ -4892,7 +6319,29 @@ pub fn execute_verified_method(
             | Insn::InvokeMod(_)
             | Insn::LReturn
             | Insn::DReturn
-            | Insn::AReturn => {
+            | Insn::AReturn
+            // Bitwise/shift/narrowing, `frem`, the `dup*_x*` shuffles, and
+            // every arena form (allocation, constructor records, arrays).
+            | Insn::IShl
+            | Insn::IShr
+            | Insn::IUShr
+            | Insn::IAnd
+            | Insn::IOr
+            | Insn::IXor
+            | Insn::FRem
+            | Insn::I2B
+            | Insn::I2C
+            | Insn::I2S
+            | Insn::DupX1
+            | Insn::DupX2
+            | Insn::Dup2X1
+            | Insn::Dup2X2
+            | Insn::NewObject { .. }
+            | Insn::InvokeInit { .. }
+            | Insn::NewArray(_)
+            | Insn::ArrayLength
+            | Insn::ArrayLoad(_)
+            | Insn::ArrayStore(_) => {
                 return Err(VmError::TypeMismatch(
                     "widened-only instruction requires execute_verified_wide_method",
                 ))
@@ -4914,6 +6363,15 @@ pub struct WideVmResult {
     /// Instructions executed before the method returned (or the fuel
     /// counter reached when [`VmError::OutOfFuel`] was raised).
     pub instructions_executed: u32,
+    /// The hook-local arena this execution allocated from.
+    ///
+    /// Every `new`/`newarray`/`anewarray` this execution performed is here as
+    /// an authoritative record — the class plus the exact `<init>` arguments
+    /// for an object, the element kind and contents for an array. Handles stay
+    /// valid for the lifetime of this result and nowhere else, so a host can
+    /// project a value object onto its own representation without the VM ever
+    /// guessing a vanilla field layout.
+    pub arena: HookArena,
 }
 
 /// Run a [`VerifiedMethod`] produced by [`verify_wide_method`] on the
@@ -4961,6 +6419,9 @@ pub fn execute_verified_wide_method(
     let mut slots = 0usize;
     let mut pc = 0usize;
     let mut executed = 0u32;
+    // Hook-local arena: every `new`/`newarray`/`anewarray` this execution
+    // performs lives here and nowhere else (see [`HookArena`]).
+    let mut arena = HookArena::new();
 
     macro_rules! pop {
         () => {
@@ -5002,6 +6463,19 @@ pub fn execute_verified_wide_method(
             match pop!() {
                 WideValue::Double(v) => v,
                 _ => return Err(VmError::TypeMismatch("expected Double operand")),
+            }
+        };
+    }
+    macro_rules! pop_array_handle {
+        () => {
+            match pop!() {
+                WideValue::Ref(handle) if is_arena_handle(handle) => handle,
+                WideValue::Ref(0) => return Err(VmError::TypeMismatch("null array reference")),
+                _ => {
+                    return Err(VmError::TypeMismatch(
+                        "array operand is not a hook-local arena handle",
+                    ))
+                }
             }
         };
     }
@@ -5582,7 +7056,19 @@ pub fn execute_verified_wide_method(
                     slots = slots.saturating_sub(value.ty().slot_width());
                     narrow_args.push(value.to_narrow()?);
                 }
+                reject_arena_escape(
+                    host.accepts_arena_handles(),
+                    &popped,
+                    &format!("{kind:?}"),
+                )?;
                 let result = host.call(*kind, &narrow_args)?;
+                if let Some(WideValue::Ref(handle)) = result.as_ref().map(VmValue::to_wide) {
+                    if is_arena_handle(handle) {
+                        return Err(VmError::HostError(
+                            "host returned a forged arena handle".into(),
+                        ));
+                    }
+                }
                 match (sig.result, result) {
                     (Some(expected), Some(v)) if v.ty() == expected => push!(v.to_wide()),
                     (Some(_), Some(_)) => {
@@ -5617,7 +7103,19 @@ pub fn execute_verified_wide_method(
                         return Err(VmError::TypeMismatch("host call argument kind"));
                     }
                 }
+                reject_arena_escape(
+                    host.accepts_arena_handles(),
+                    &call_args,
+                    &format!("{kind:?}"),
+                )?;
                 let result = host.call_wide(*kind, &call_args)?;
+                if let Some(WideValue::Ref(handle)) = result.as_ref() {
+                    if is_arena_handle(*handle) {
+                        return Err(VmError::HostError(
+                            "host returned a forged arena handle".into(),
+                        ));
+                    }
+                }
                 match (sig.result, result) {
                     (Some(expected), Some(v)) if v.ty() == expected => push!(v),
                     (Some(_), Some(_)) => {
@@ -5638,10 +7136,176 @@ pub fn execute_verified_wide_method(
                     (None, None) => {}
                 }
             }
+            Insn::IShl => {
+                let distance = pop_int!();
+                let value = pop_int!();
+                push!(WideValue::Int(value.wrapping_shl((distance & 0x1F) as u32)));
+            }
+            Insn::IShr => {
+                let distance = pop_int!();
+                let value = pop_int!();
+                push!(WideValue::Int(
+                    value.wrapping_shr((distance & 0x1F) as u32)
+                ));
+            }
+            Insn::IUShr => {
+                let distance = pop_int!();
+                let value = pop_int!();
+                push!(WideValue::Int(
+                    ((value as u32) >> ((distance & 0x1F) as u32)) as i32
+                ));
+            }
+            Insn::IAnd => {
+                let right = pop_int!();
+                let left = pop_int!();
+                push!(WideValue::Int(left & right));
+            }
+            Insn::IOr => {
+                let right = pop_int!();
+                let left = pop_int!();
+                push!(WideValue::Int(left | right));
+            }
+            Insn::IXor => {
+                let right = pop_int!();
+                let left = pop_int!();
+                push!(WideValue::Int(left ^ right));
+            }
+            Insn::FRem => {
+                let divisor = pop_float!();
+                let value = pop_float!();
+                // JVMS `frem` is the IEEE remainder (`fmod`), which is what
+                // Rust's `%` on `f32` computes.
+                push!(WideValue::Float(value % divisor));
+            }
+            Insn::I2B => {
+                let value = pop_int!();
+                push!(WideValue::Int(i32::from(value as i8)));
+            }
+            Insn::I2C => {
+                let value = pop_int!();
+                push!(WideValue::Int(i32::from(value as u16)));
+            }
+            Insn::I2S => {
+                let value = pop_int!();
+                push!(WideValue::Int(i32::from(value as i16)));
+            }
+            Insn::DupX1 => {
+                dup_x(&mut stack, DupX::X1)?;
+                slots = wide_value_slots(&stack);
+            }
+            Insn::DupX2 => {
+                dup_x(&mut stack, DupX::X2)?;
+                slots = wide_value_slots(&stack);
+            }
+            Insn::Dup2X1 => {
+                dup_x(&mut stack, DupX::Dup2X1)?;
+                slots = wide_value_slots(&stack);
+            }
+            Insn::Dup2X2 => {
+                dup_x(&mut stack, DupX::Dup2X2)?;
+                slots = wide_value_slots(&stack);
+            }
+            Insn::NewObject { class } => {
+                let handle = arena.alloc_object(class)?;
+                push!(WideValue::Ref(handle));
+            }
+            Insn::InvokeInit {
+                class,
+                descriptor,
+                params,
+            } => {
+                let mut call_args: Vec<WideValue> = Vec::with_capacity(params.len());
+                for want in params.iter().rev() {
+                    let value = pop!();
+                    if value.ty() != *want {
+                        return Err(VmError::TypeMismatch("constructor argument kind"));
+                    }
+                    call_args.push(value);
+                }
+                call_args.reverse();
+                let receiver = pop!();
+                let WideValue::Ref(handle) = receiver else {
+                    return Err(VmError::TypeMismatch(
+                        "invokespecial <init> receiver is not an arena object",
+                    ));
+                };
+                match arena.get_mut(handle) {
+                    Some(ArenaPayload::Object {
+                        class: allocated,
+                        descriptor: slot_descriptor,
+                        args,
+                    }) => {
+                        if allocated.as_str() != class.as_str() {
+                            return Err(VmError::TypeMismatch(
+                                "constructor class does not match the allocation",
+                            ));
+                        }
+                        *slot_descriptor = Some(descriptor.clone());
+                        *args = call_args;
+                    }
+                    _ => {
+                        return Err(VmError::TypeMismatch(
+                            "invokespecial <init> receiver is not an arena object",
+                        ))
+                    }
+                }
+            }
+            Insn::NewArray(kind) => {
+                let count = pop_int!();
+                if count < 0 {
+                    return Err(VmError::TypeMismatch("negative array length"));
+                }
+                let handle = arena.alloc_array(*kind, count as usize)?;
+                push!(WideValue::Ref(handle));
+            }
+            Insn::ArrayLength => {
+                let handle = pop_array_handle!();
+                match arena.get(handle) {
+                    Some(ArenaPayload::Array { elements, .. }) => {
+                        push!(WideValue::Int(elements.len() as i32))
+                    }
+                    _ => return Err(VmError::TypeMismatch("arraylength on a non-array")),
+                }
+            }
+            Insn::ArrayLoad(kind) => {
+                let index = pop_int!();
+                let handle = pop_array_handle!();
+                let elements = match arena.get(handle) {
+                    Some(ArenaPayload::Array {
+                        kind: allocated,
+                        elements,
+                    }) if allocated == kind => elements,
+                    Some(ArenaPayload::Array { .. }) => {
+                        return Err(VmError::TypeMismatch("array element kind"))
+                    }
+                    _ => return Err(VmError::TypeMismatch("*aload on a non-array")),
+                };
+                let element = array_element(elements, index)?;
+                push!(element);
+            }
+            Insn::ArrayStore(kind) => {
+                let value = pop!();
+                let index = pop_int!();
+                let handle = pop_array_handle!();
+                let coerced = kind.coerce(&value)?;
+                let elements = match arena.get_mut(handle) {
+                    Some(ArenaPayload::Array {
+                        kind: allocated,
+                        elements,
+                    }) if *allocated == *kind => elements,
+                    Some(ArenaPayload::Array { .. }) => {
+                        return Err(VmError::TypeMismatch("array element kind"))
+                    }
+                    _ => return Err(VmError::TypeMismatch("*astore on a non-array")),
+                };
+                let slot = array_index(elements.len(), index)?;
+                elements[slot] = coerced;
+            }
             Insn::Return => {
                 return Ok(WideVmResult {
                     return_value: None,
                     instructions_executed: executed,
+                    arena,
                 });
             }
             Insn::IReturn => {
@@ -5652,6 +7316,7 @@ pub fn execute_verified_wide_method(
                 return Ok(WideVmResult {
                     return_value: Some(v),
                     instructions_executed: executed,
+                    arena,
                 });
             }
             Insn::FReturn => {
@@ -5662,6 +7327,7 @@ pub fn execute_verified_wide_method(
                 return Ok(WideVmResult {
                     return_value: Some(v),
                     instructions_executed: executed,
+                    arena,
                 });
             }
             Insn::LReturn => {
@@ -5672,6 +7338,7 @@ pub fn execute_verified_wide_method(
                 return Ok(WideVmResult {
                     return_value: Some(v),
                     instructions_executed: executed,
+                    arena,
                 });
             }
             Insn::DReturn => {
@@ -5682,6 +7349,7 @@ pub fn execute_verified_wide_method(
                 return Ok(WideVmResult {
                     return_value: Some(v),
                     instructions_executed: executed,
+                    arena,
                 });
             }
             Insn::AReturn => {
@@ -5692,6 +7360,7 @@ pub fn execute_verified_wide_method(
                 return Ok(WideVmResult {
                     return_value: Some(v),
                     instructions_executed: executed,
+                    arena,
                 });
             }
             Insn::Goto { target } => {
@@ -5700,6 +7369,125 @@ pub fn execute_verified_wide_method(
         }
         pc = next;
     }
+}
+
+/// Total JVMS slot width of one operand-stack slice.
+fn wide_value_slots(values: &[WideValue]) -> usize {
+    values.iter().map(|value| value.ty().slot_width()).sum()
+}
+
+/// Start index of the topmost `slots` slots, or `None` when the stack does not
+/// hold exactly that many slots at the top (which is what makes a
+/// `dup*_x*` form selection sound without a full type inference).
+fn slot_group_start(stack: &[WideValue], slots: usize) -> Option<usize> {
+    let mut total = 0usize;
+    for (index, value) in stack.iter().enumerate().rev() {
+        total += value.ty().slot_width();
+        if total == slots {
+            return Some(index);
+        }
+        if total > slots {
+            return None;
+        }
+    }
+    None
+}
+
+/// One `dup*_x*` shuffle (JVMS §6.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DupX {
+    /// `dup_x1`: 1 duplicated slot, 1 slot beneath.
+    X1,
+    /// `dup_x2`: 1 duplicated slot, 1 category-2 or 2 category-1 beneath.
+    X2,
+    /// `dup2_x1`: 2 duplicated slots, 1 category-1 slot beneath.
+    Dup2X1,
+    /// `dup2_x2`: 2 duplicated slots, 1 category-2 or 2 category-1 beneath.
+    Dup2X2,
+}
+
+/// Apply one shuffle to `stack`, selecting the JVMS form from slot widths.
+///
+/// `dup*_x*` are defined as "insert a copy of the top block B below the block
+/// C directly beneath it", so the result is always `B, C, B`. Selecting B by
+/// slot count (1 or 2) and C by kind (exactly one category-1 slot for the
+/// `*_x1` forms, one category-2 *or* two category-1 slots for the `*_x2`
+/// forms) reproduces all eleven JVMS forms without a type inference.
+fn dup_x(stack: &mut Vec<WideValue>, op: DupX) -> Result<(), VmError> {
+    let dup_slots = match op {
+        DupX::X1 | DupX::X2 => 1,
+        DupX::Dup2X1 | DupX::Dup2X2 => 2,
+    };
+    let group = slot_group_start(stack, dup_slots).ok_or(VmError::StackUnderflow)?;
+    if group == 0 {
+        return Err(VmError::StackUnderflow);
+    }
+    let top: Vec<WideValue> = stack.split_off(group);
+    let below = match op {
+        DupX::X1 | DupX::Dup2X1 => {
+            let last = stack.last().ok_or(VmError::StackUnderflow)?;
+            if last.ty().slot_width() != 1 {
+                return Err(VmError::TypeMismatch(
+                    "dup_x1 below-value must be category 1",
+                ));
+            }
+            let value = stack.pop().expect("checked non-empty");
+            vec![value]
+        }
+        DupX::X2 | DupX::Dup2X2 => {
+            let last = stack.last().ok_or(VmError::StackUnderflow)?;
+            if last.ty().slot_width() == 2 {
+                let value = stack.pop().expect("checked non-empty");
+                vec![value]
+            } else {
+                if stack.len() < 2 {
+                    return Err(VmError::StackUnderflow);
+                }
+                if stack[stack.len() - 2].ty().slot_width() != 1 {
+                    return Err(VmError::TypeMismatch(
+                        "dup_x2 below-values must be one category-2 or two category-1 values",
+                    ));
+                }
+                vec![
+                    stack.remove(stack.len() - 2),
+                    stack.pop().expect("checked non-empty"),
+                ]
+            }
+        }
+    };
+    stack.extend(top.iter().cloned());
+    stack.extend(below);
+    stack.extend(top);
+    Ok(())
+}
+
+/// Refuse to hand a hook-local arena handle to a host call.
+fn reject_arena_escape(accepts: bool, args: &[WideValue], call: &str) -> Result<(), VmError> {
+    if accepts {
+        return Ok(());
+    }
+    if args
+        .iter()
+        .any(|value| matches!(value, WideValue::Ref(handle) if is_arena_handle(*handle)))
+    {
+        return Err(VmError::ArenaHandleEscaped(call.to_string()));
+    }
+    Ok(())
+}
+
+/// Read one array element, bounds-checked exactly as the JVMS requires
+/// (`ArrayIndexOutOfBoundsException` becomes a hard VM error here).
+fn array_element(elements: &[WideValue], index: i32) -> Result<WideValue, VmError> {
+    let slot = array_index(elements.len(), index)?;
+    Ok(elements[slot].clone())
+}
+
+/// Bounds-check one array index against `length`.
+fn array_index(length: usize, index: i32) -> Result<usize, VmError> {
+    if index < 0 || index as usize >= length {
+        return Err(VmError::TypeMismatch("array index out of bounds"));
+    }
+    Ok(index as usize)
 }
 
 /// The opaque handle of a reference-shaped value: `0` is `null`.
@@ -7651,6 +9439,91 @@ fn lower_wasm_insn(
             emitter.emit_u32(blocks as u32 - pc as u32);
             return Ok(true);
         }
+        Insn::IShl | Insn::IShr | Insn::IUShr | Insn::IAnd | Insn::IOr | Insn::IXor => {
+            let opcode = match insn {
+                Insn::IShl => 0x74,  // i32.shl
+                Insn::IShr => 0x75,  // i32.shr_s
+                Insn::IUShr => 0x76, // i32.shr_u
+                Insn::IAnd => 0x71,
+                Insn::IOr => 0x72,
+                _ => 0x73, // i32.xor
+            };
+            emitter.begin_result(elem - 2);
+            emitter.load(elem - 2, WasmKind::I32);
+            emitter.load(elem - 1, WasmKind::I32);
+            emitter.code.push(opcode);
+            emitter.end_result(elem - 2, WasmKind::I32);
+        }
+        Insn::I2B | Insn::I2C | Insn::I2S => {
+            // The MVP has no sign-extension instruction, so each narrowing is
+            // the JVMS arithmetic shift/mask sequence.
+            emitter.begin_result(elem - 1);
+            emitter.load(elem - 1, WasmKind::I32);
+            match insn {
+                Insn::I2B | Insn::I2S => {
+                    let shift = if matches!(insn, Insn::I2B) { 24 } else { 16 };
+                    emitter.code.push(0x41); // i32.const
+                    emitter.emit_i32(shift);
+                    emitter.code.push(0x74); // i32.shl
+                    emitter.code.push(0x41);
+                    emitter.emit_i32(shift);
+                    emitter.code.push(0x75); // i32.shr_s
+                }
+                _ => {
+                    emitter.code.push(0x41);
+                    emitter.emit_i32(0xFFFF);
+                    emitter.code.push(0x71); // i32.and
+                }
+            }
+            emitter.end_result(elem - 1, WasmKind::I32);
+        }
+        Insn::FRem => {
+            return unsupported(
+                "frem has no WebAssembly MVP opcode (only integer div/rem exist)",
+            )
+        }
+        Insn::DupX1 => {
+            // `..., a, b` → `..., b, a, b`: three 64-bit cell moves.
+            if elem < 2 {
+                return Err(VmError::VerifyStackUnderflow {
+                    offset: method.offsets[pc],
+                });
+            }
+            emitter.load_bits(elem - 2);
+            emitter.code.push(0x21); // local.set
+            emitter.emit_u32(emitter.scratch_i64[0]);
+            emitter.load_bits(elem - 1);
+            emitter.code.push(0x21);
+            emitter.emit_u32(emitter.scratch_i64[1]);
+            emitter.begin_result(elem - 2);
+            emitter.code.push(0x20);
+            emitter.emit_u32(emitter.scratch_i64[1]);
+            emitter.end_result(elem - 2, WasmKind::I64);
+            emitter.begin_result(elem - 1);
+            emitter.code.push(0x20);
+            emitter.emit_u32(emitter.scratch_i64[0]);
+            emitter.end_result(elem - 1, WasmKind::I64);
+            emitter.begin_result(elem);
+            emitter.code.push(0x20);
+            emitter.emit_u32(emitter.scratch_i64[1]);
+            emitter.end_result(elem, WasmKind::I64);
+        }
+        Insn::DupX2 | Insn::Dup2X1 | Insn::Dup2X2 => {
+            return unsupported("dup_x2/dup2_x1/dup2_x2 stack form is not statically known")
+        }
+        Insn::NewObject { .. } | Insn::InvokeInit { .. } => {
+            return unsupported(
+                "`new`/`invokespecial <init>` value objects need a host construct import, \
+                 which the rev-3 import contract does not carry; they run on the \
+                 interpreter and escalate to Tier 3 for the WASM path",
+            )
+        }
+        Insn::NewArray(_) | Insn::ArrayLength | Insn::ArrayLoad(_) | Insn::ArrayStore(_) => {
+            return unsupported(
+                "arena arrays have no WebAssembly lowering yet (the module has no \
+                 hook-local arena segment)",
+            )
+        }
         Insn::GetField(_) | Insn::PutField(_) | Insn::GetStatic(_) | Insn::PutStatic(_) => {
             return unsupported("mod-owned field access has no WebAssembly lowering yet")
         }
@@ -8980,16 +10853,32 @@ mod tests {
         }
     }
 
+    /// The widened profile still rejects every exception, monitor, dynamic-call
+    /// and type-check opcode.
+    ///
+    /// `new` (0xBB), `invokespecial <init>` (0xB7), `newarray` (0xBC),
+    /// `anewarray` (0xBD) and `arraylength` (0xBE) are *not* in this list any
+    /// more: they decode, but only against the loaded shim surface, so their
+    /// rejection path is `allocation_outside_the_shim_surface_fails_closed`
+    /// (`VmError::UnsupportedAllocation`) rather than an opcode-level refusal.
+    /// A bare opcode byte is also no longer a valid fixture for them, because
+    /// they carry a constant-pool operand: the decoder's first answer is
+    /// [`VmError::TruncatedInstruction`], which the verifier reports for a
+    /// truncated body.
     #[test]
-    fn allocation_exception_and_lock_opcodes_stay_rejected_in_the_widened_profile() {
+    fn exception_lock_dynamic_and_type_check_opcodes_stay_rejected_in_the_widened_profile() {
         for (opcode, label) in [
-            (0xBBu8, "new"),
-            (0xBD, "anewarray"),
-            (0xBF, "athrow"),
+            (0xBFu8, "athrow"),
+            (0xC0, "checkcast"),
+            (0xC1, "instanceof"),
             (0xC2, "monitorenter"),
+            (0xC3, "monitorexit"),
             (0xBA, "invokedynamic"),
-            (0xB7, "invokespecial"),
             (0xC5, "multianewarray"),
+            (0xA8, "jsr"),
+            (0xA9, "ret"),
+            (0xC4, "wide"),
+            (0xC9, "jsr_w"),
         ] {
             let a = ClassAssembler::new("com/evil/WideOpcode");
             let bytes = a.finish(&[MethodSpec::static_method("run", "()V", 8, 1, vec![opcode])]);
@@ -9940,5 +11829,852 @@ mod tests {
         assert_valid_section_layout(&module);
         let sections = wasm_sections(&module.wasm_bytes);
         assert!(sections.iter().all(|(id, _)| *id != 2), "no imports emitted");
+    }
+
+    // -------------------------------------------------------------------
+    // Tier-2 opcode contract (audit P0-6)
+    // -------------------------------------------------------------------
+
+    /// The opcode table must be exactly the set `decode_insn` decodes.
+    ///
+    /// The classifier (`tools/mod_tier_classifier.py`) reads the same
+    /// `match opcode` arms, so this test is what keeps the Rust table, the
+    /// decoder, and the Python pre-flight in one agreement instead of the
+    /// 15-opcode over-promise the audit found.
+    #[test]
+    fn tier2_supported_opcodes_match_every_decode_arm() {
+        let source = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/bytecode_subset_vm.rs"
+        ))
+        .expect("VM source must be readable from the crate root");
+        let start = source
+            .find("fn decode_insn(ctx: &mut DecodeCtx<'_>, offset: usize) -> DResult<Decoded> {")
+            .expect("decode_insn must exist");
+        let open = source[start..].find('{').expect("body") + start;
+        let mut depth = 0usize;
+        let mut end = open;
+        for (index, ch) in source[open..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = open + index;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let body = &source[open..end];
+        let mut arms: Vec<u8> = Vec::new();
+        for line in body.lines() {
+            // Top-level arms are indented by eight spaces and carry the
+            // pattern before `=>`; nothing else in the body matches that.
+            let indent = line.len() - line.trim_start().len();
+            if indent != 8 || !line.contains("=>") {
+                continue;
+            }
+            let pattern = line.split("=>").next().unwrap_or("");
+            if !pattern
+                .trim()
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || matches!(c, 'x' | 'X' | '.' | '=' | '|' | ' '))
+            {
+                continue;
+            }
+            // One `0xNN` token at `at`, or `None` when the text there is not an
+            // opcode literal. Every arm in the decoder is spelled with that
+            // prefix, so this is the only token shape to recognise.
+            let opcode_at = |at: usize| -> Option<u8> {
+                let bytes = pattern.as_bytes();
+                if bytes.get(at) != Some(&b'0') {
+                    return None;
+                }
+                if !matches!(bytes.get(at + 1), Some(b'x' | b'X')) {
+                    return None;
+                }
+                let digits = pattern.get(at + 2..at + 4)?;
+                u8::from_str_radix(digits, 16).ok()
+            };
+            let mut index = 0usize;
+            while index < pattern.len() {
+                let Some(low) = opcode_at(index) else {
+                    index += 1;
+                    continue;
+                };
+                arms.push(low);
+                // `0xNN..=0xMM` repeats the `0x` prefix after the `..=`, so the
+                // range end starts seven bytes into the token; a plain
+                // `0xNN`, and each operand of an `A | B` pattern, is four.
+                match opcode_at(index + 7) {
+                    Some(high) if pattern[index + 4..].starts_with("..=") => {
+                        for opcode in low..=high {
+                            arms.push(opcode);
+                        }
+                        index += 12;
+                    }
+                    _ => index += 4,
+                }
+            }
+        }
+        arms.sort_unstable();
+        arms.dedup();
+        assert!(!arms.is_empty(), "no decode arms parsed");
+        assert_eq!(
+            arms.as_slice(),
+            TIER2_SUPPORTED_OPCODES,
+            "TIER2_SUPPORTED_OPCODES must be exactly the decode_insn arm set"
+        );
+        // The table is searched with `binary_search`, so it must stay sorted
+        // and duplicate-free.
+        let mut sorted = TIER2_SUPPORTED_OPCODES.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.as_slice(), TIER2_SUPPORTED_OPCODES);
+    }
+
+    #[test]
+    fn no_wasm_lowering_opcodes_are_a_subset_of_the_supported_table() {
+        for opcode in TIER2_NO_WASM_LOWERING_OPCODES {
+            assert!(
+                tier2_supported_opcode(*opcode),
+                "0x{opcode:02X} is listed as unlowerable but is not decoded"
+            );
+            assert!(!tier2_lowerable_opcode(*opcode));
+        }
+        // `new`, `invokespecial`, every array opcode, `frem` and the
+        // form-dependent shuffles are the group this widening added.
+        for opcode in [0xBBu8, 0xB7, 0xBC, 0xBD, 0xBE, 0x2E, 0x35, 0x4F, 0x56, 0x72, 0x5B, 0x5D, 0x5E] {
+            assert!(tier2_supported_opcode(opcode), "0x{opcode:02X}");
+            assert!(!tier2_lowerable_opcode(opcode), "0x{opcode:02X}");
+        }
+        // The opcodes this lane added with a lowering stay lowerable.
+        for opcode in [0x78u8, 0x7A, 0x7C, 0x7E, 0x80, 0x82, 0x91, 0x92, 0x93, 0x5A, 0xC8] {
+            assert!(tier2_lowerable_opcode(opcode), "0x{opcode:02X}");
+        }
+    }
+
+    // -------------------------------------------------------------------
+    // The widened numeric/stack opcodes (audit P0-5)
+    // -------------------------------------------------------------------
+
+    #[test]
+    fn int_bitwise_shift_and_narrowing_opcodes_verify_execute_and_lower() {
+        // `(II)I` → `a ^ b` through ixor.
+        let mut a = ClassAssembler::new("com/example/Bitwise");
+        let bytes = a.finish(&[MethodSpec::static_method(
+            "xor",
+            "(II)I",
+            2,
+            2,
+            code(&[bc(ILOAD_0), bc(ILOAD_1), bc(0x82), bc(IRETURN)]),
+        )]);
+        let class = parse(&bytes);
+        let method = verify_wide_method(&class, "xor", "(II)I").expect("ixor verifies");
+        assert!(tier2_lowerable_opcode(0x82));
+        emit_wasm_from_verified(&method, &WasmEmitOptions::default()).expect("ixor lowers");
+        let mut host = WideHost::default();
+        let result = wide_run(
+            &bytes,
+            "xor",
+            "(II)I",
+            &[WideValue::Int(0b1100), WideValue::Int(0b1010)],
+            &mut host,
+        );
+        assert_eq!(result.return_value, Some(WideValue::Int(0b0110)));
+
+        // `(I)I` → `1 << value` through ishl.
+        let mut a = ClassAssembler::new("com/example/Shift");
+        let bytes = a.finish(&[MethodSpec::static_method(
+            "shift",
+            "(I)I",
+            2,
+            1,
+            code(&[bc(ICONST_1), bc(ILOAD_0), bc(0x78), bc(IRETURN)]),
+        )]);
+        let mut host = WideHost::default();
+        let result = wide_run(&bytes, "shift", "(I)I", &[WideValue::Int(4)], &mut host);
+        assert_eq!(result.return_value, Some(WideValue::Int(16)));
+        // `iushr` is the logical shift: 0x8000_0000 >> 31 == 1.
+        let mut a = ClassAssembler::new("com/example/ULogShift");
+        let bytes = a.finish(&[MethodSpec::static_method(
+            "shift",
+            "(I)I",
+            2,
+            1,
+            code(&[bc(ILOAD_0), bc(BIPUSH), &[31], bc(0x7C), bc(IRETURN)]),
+        )]);
+        let mut host = WideHost::default();
+        let result = wide_run(&bytes, "shift", "(I)I", &[WideValue::Int(i32::MIN)], &mut host);
+        assert_eq!(result.return_value, Some(WideValue::Int(1)));
+        // `ishr` is arithmetic: 0x8000_0000 >> 31 == -1.
+        let mut a = ClassAssembler::new("com/example/LogShift");
+        let bytes = a.finish(&[MethodSpec::static_method(
+            "shift",
+            "(I)I",
+            2,
+            1,
+            code(&[bc(ILOAD_0), bc(BIPUSH), &[31], bc(0x7A), bc(IRETURN)]),
+        )]);
+        let mut host = WideHost::default();
+        let result = wide_run(&bytes, "shift", "(I)I", &[WideValue::Int(i32::MIN)], &mut host);
+        assert_eq!(result.return_value, Some(WideValue::Int(-1)));
+
+        // Narrowing: `0x1FF` through i2b is `-1`, through i2c is `0x1FF`,
+        // through i2s is `0x1FF`; `0x1_8001` through i2s is `-32767`.
+        for (opcode, input, expected) in [
+            (0x91u8, 0x1FFi32, -1i32),
+            (0x92, 0x1_8001, 1),
+            (0x93, 0x1_8001, -32767),
+        ] {
+            let mut a = ClassAssembler::new("com/example/Narrow");
+            let bytes = a.finish(&[MethodSpec::static_method(
+                "narrow",
+                "(I)I",
+                2,
+                1,
+                code(&[bc(ILOAD_0), bc(opcode), bc(IRETURN)]),
+            )]);
+            let mut host = WideHost::default();
+            let result = wide_run(&bytes, "narrow", "(I)I", &[WideValue::Int(input)], &mut host);
+            assert_eq!(
+                result.return_value,
+                Some(WideValue::Int(expected)),
+                "opcode 0x{opcode:02X}"
+            );
+        }
+    }
+
+    #[test]
+    fn frem_is_the_ieee_remainder_and_lowers_fail_closed() {
+        let mut a = ClassAssembler::new("com/example/Rem");
+        let bytes = a.finish(&[MethodSpec::static_method(
+            "rem",
+            "(FF)F",
+            2,
+            2,
+            code(&[bc(0x23), bc(0x24), bc(0x72), bc(0xAE)]), // fload_0, fload_1, frem, freturn
+        )]);
+        let class = parse(&bytes);
+        let method = verify_wide_method(&class, "rem", "(FF)F").expect("frem verifies");
+        // No MVP `frem`: the lowering must fail closed, not approximate.
+        let error = emit_wasm_from_verified(&method, &WasmEmitOptions::default())
+            .expect_err("frem has no MVP opcode");
+        assert!(matches!(error, VmError::UnsupportedWasmLowering(_)));
+        let mut host = WideHost::default();
+        let result = wide_run(
+            &bytes,
+            "rem",
+            "(FF)F",
+            &[WideValue::Float(7.5), WideValue::Float(2.0)],
+            &mut host,
+        );
+        assert_eq!(result.return_value, Some(WideValue::Float(1.5)));
+    }
+
+    #[test]
+    fn dup_x1_and_the_form_dependent_shuffles_execute_exactly() {
+        // `(II)I` → `iload_0; iload_1; dup_x1; iadd; iadd` == a + 2b.
+        let mut a = ClassAssembler::new("com/example/DupX1");
+        let bytes = a.finish(&[MethodSpec::static_method(
+            "shuffle",
+            "(II)I",
+            3,
+            2,
+            code(&[bc(ILOAD_0), bc(ILOAD_1), bc(0x5A), bc(IADD), bc(IADD), bc(IRETURN)]),
+        )]);
+        let class = parse(&bytes);
+        let method = verify_wide_method(&class, "shuffle", "(II)I").expect("dup_x1 verifies");
+        emit_wasm_from_verified(&method, &WasmEmitOptions::default()).expect("dup_x1 lowers");
+        let mut host = WideHost::default();
+        let result = wide_run(
+            &bytes,
+            "shuffle",
+            "(II)I",
+            &[WideValue::Int(3), WideValue::Int(5)],
+            &mut host,
+        );
+        assert_eq!(result.return_value, Some(WideValue::Int(13)));
+
+        // `dup2_x1` over two ints and one int: `a, b, c` -> `b, c, a, b, c`.
+        // The interpreter form selection is what the depth-only verifier
+        // cannot prove, so this pins the executor exactly.
+        let mut stack = vec![
+            WideValue::Int(1),
+            WideValue::Int(2),
+            WideValue::Int(3),
+        ];
+        dup_x(&mut stack, DupX::Dup2X1).expect("form 1");
+        assert_eq!(
+            stack,
+            vec![
+                WideValue::Int(2),
+                WideValue::Int(3),
+                WideValue::Int(1),
+                WideValue::Int(2),
+                WideValue::Int(3)
+            ]
+        );
+        // `dup2_x2` form 4: `value2(cat2), value1(cat2)` -> `v1, v2, v1`.
+        let mut stack = vec![WideValue::Long(9), WideValue::Double(1.5)];
+        dup_x(&mut stack, DupX::Dup2X2).expect("form 4");
+        assert_eq!(
+            stack,
+            vec![
+                WideValue::Double(1.5),
+                WideValue::Long(9),
+                WideValue::Double(1.5)
+            ]
+        );
+        // `dup_x2` form 2: `value2(cat2), value1(cat1)` -> `v1, v2, v1`.
+        let mut stack = vec![WideValue::Double(1.5), WideValue::Int(7)];
+        dup_x(&mut stack, DupX::X2).expect("form 2");
+        assert_eq!(
+            stack,
+            vec![WideValue::Int(7), WideValue::Double(1.5), WideValue::Int(7)]
+        );
+        // `dup_x1` on a category-2 value is a type error, not a guess.
+        let mut stack = vec![WideValue::Long(1), WideValue::Int(2)];
+        assert!(dup_x(&mut stack, DupX::X1).is_err());
+    }
+
+    // -------------------------------------------------------------------
+    // Hook-local arena: primitive arrays and `new` value objects
+    // -------------------------------------------------------------------
+
+    #[test]
+    fn primitive_arrays_allocate_store_and_load_in_the_hook_arena() {
+        // `()I`: `int[] a = new int[3]; a[1] = 42; return a[1];`
+        let mut a = ClassAssembler::new("com/example/IntArray");
+        let bytes = a.finish(&[MethodSpec::static_method(
+            "fill",
+            "()I",
+            3,
+            1,
+            code(&[
+                bc(ICONST_1),
+                bc(ICONST_1),
+                bc(IADD),
+                bc(ICONST_1),
+                bc(IADD), // 3 elements
+                bc(0xBC),
+                &[10],    // newarray int
+                bc(0x4B), // astore_0
+                bc(ALOAD_0),
+                bc(ICONST_1),
+                bc(BIPUSH),
+                &[42],
+                bc(0x4F), // iastore
+                bc(ALOAD_0),
+                bc(ICONST_1),
+                bc(0x2E), // iaload
+                bc(IRETURN),
+            ]),
+        )]);
+        let class = parse(&bytes);
+        let method = verify_wide_method(&class, "fill", "()I").expect("arrays verify");
+        // Arena arrays have no lowering yet: fail closed, never approximate.
+        let error = emit_wasm_from_verified(&method, &WasmEmitOptions::default())
+            .expect_err("arena arrays are interpreter-only");
+        assert!(matches!(error, VmError::UnsupportedWasmLowering(_)));
+        let mut host = WideHost::default();
+        let result = wide_run(&bytes, "fill", "()I", &[], &mut host);
+        assert_eq!(result.return_value, Some(WideValue::Int(42)));
+        assert_eq!(result.arena.live(), 1);
+        let (handle, payload) = result.arena.entries().next().expect("one array");
+        assert!(is_arena_handle(handle));
+        match payload {
+            ArenaPayload::Array { kind, elements } => {
+                assert_eq!(*kind, ArrayKind::Int);
+                assert_eq!(elements.len(), 3);
+                assert_eq!(elements[1], WideValue::Int(42));
+            }
+            other => panic!("expected an array, got {other:?}"),
+        }
+
+        // `()I`: `boolean[] a = new boolean[5]; a[1] = (boolean) 3;
+        // return a[1];` — `bastore` keeps the low bit, so the answer is 1.
+        let mut a = ClassAssembler::new("com/example/BoolArray");
+        let bytes = a.finish(&[MethodSpec::static_method(
+            "canon",
+            "()I",
+            3,
+            1,
+            code(&[
+                bc(ICONST_1),
+                bc(ICONST_1),
+                bc(IADD),
+                bc(ICONST_1),
+                bc(IADD),
+                bc(ICONST_1),
+                bc(IADD),
+                bc(ICONST_1),
+                bc(IADD), // 5 elements
+                bc(0xBC),
+                &[4],     // newarray boolean
+                bc(0x4B), // astore_0
+                bc(ALOAD_0),
+                bc(ICONST_1),
+                bc(BIPUSH),
+                &[3],
+                bc(0x54), // bastore
+                bc(ALOAD_0),
+                bc(ICONST_1),
+                bc(0x33), // baload
+                bc(IRETURN),
+            ]),
+        )]);
+        let mut host = WideHost::default();
+        let result = wide_run(&bytes, "canon", "()I", &[], &mut host);
+        assert_eq!(result.return_value, Some(WideValue::Int(1)));
+
+        // `arraylength` on a fresh `new int[5]`.
+        let mut a = ClassAssembler::new("com/example/ArrayLength");
+        let bytes = a.finish(&[MethodSpec::static_method(
+            "len",
+            "()I",
+            2,
+            1,
+            code(&[
+                bc(ICONST_1),
+                bc(ICONST_1),
+                bc(IADD),
+                bc(ICONST_1),
+                bc(IADD),
+                bc(ICONST_1),
+                bc(IADD),
+                bc(ICONST_1),
+                bc(IADD), // 5
+                bc(0xBC),
+                &[10], // newarray int
+                bc(0xBE), // arraylength
+                bc(IRETURN),
+            ]),
+        )]);
+        let mut host = WideHost::default();
+        let result = wide_run(&bytes, "len", "()I", &[], &mut host);
+        assert_eq!(result.return_value, Some(WideValue::Int(5)));
+
+        // An index outside the array is a hard error, not a read of
+        // neighbouring arena state.
+        let mut a = ClassAssembler::new("com/example/BadIndex");
+        let bytes = a.finish(&[MethodSpec::static_method(
+            "read",
+            "()I",
+            2,
+            1,
+            code(&[
+                bc(ICONST_1),
+                bc(0xBC),
+                &[10],
+                bc(0x4B),
+                bc(ALOAD_0),
+                bc(ICONST_1), // index 1 in a length-1 array
+                bc(0x2E),
+                bc(IRETURN),
+            ]),
+        )]);
+        let class = parse(&bytes);
+        let method = verify_wide_method(&class, "read", "()I").expect("verifies");
+        let mut host = WideHost::default();
+        let error = execute_verified_wide_method(&method, &[], &mut host, DEFAULT_FUEL)
+            .expect_err("out-of-bounds index");
+        assert!(matches!(error, VmError::TypeMismatch(_)), "{error:?}");
+    }
+
+    #[test]
+    fn new_and_invokespecial_record_an_arena_value_object() {
+        // `(III)V`: `new BlockPos; dup; iload_0..2; invokespecial <init>(III)V`
+        let block_pos = "net/minecraft/core/BlockPos";
+        let mut a = ClassAssembler::new("com/example/ValueObject");
+        let block_pos_class = a.cp.class(block_pos);
+        let init = a.cp.method_ref(block_pos, "<init>", "(III)V");
+        let bytes = a.finish(&[MethodSpec::static_method(
+            "make",
+            "(III)V",
+            5,
+            4,
+            code(&[
+                &invoke(0xBB, block_pos_class),
+                bc(0x59), // dup
+                bc(ILOAD_0),
+                bc(ILOAD_1),
+                bc(ILOAD_2),
+                &invoke(0xB7, init),
+                bc(0x4E), // astore_3
+                bc(RETURN),
+            ]),
+        )]);
+        let class = parse(&bytes);
+        let method = verify_wide_method(&class, "make", "(III)V").expect("new/<init> verifies");
+        let error = emit_wasm_from_verified(&method, &WasmEmitOptions::default())
+            .expect_err("arena value objects need a construct import");
+        assert!(matches!(error, VmError::UnsupportedWasmLowering(_)));
+        let mut host = WideHost::default();
+        let result = wide_run(
+            &bytes,
+            "make",
+            "(III)V",
+            &[WideValue::Int(1), WideValue::Int(2), WideValue::Int(3)],
+            &mut host,
+        );
+        let (handle, payload) = result.arena.entries().next().expect("one value object");
+        assert!(is_arena_handle(handle));
+        match payload {
+            ArenaPayload::Object {
+                class,
+                descriptor,
+                args,
+            } => {
+                assert_eq!(class, block_pos);
+                assert_eq!(descriptor.as_deref(), Some("(III)V"));
+                assert_eq!(
+                    args,
+                    &vec![WideValue::Int(1), WideValue::Int(2), WideValue::Int(3)]
+                );
+            }
+            other => panic!("expected an object record, got {other:?}"),
+        }
+
+        // The constructor must be the one the surface declares: a made-up
+        // `(DD)V` is rejected before execution.
+        let mut a = ClassAssembler::new("com/example/WrongCtor");
+        let block_pos_class = a.cp.class(block_pos);
+        let init = a.cp.method_ref(block_pos, "<init>", "(DD)V");
+        let bytes = a.finish(&[MethodSpec::static_method(
+            "make",
+            "()V",
+            6,
+            1,
+            code(&[
+                &invoke(0xBB, block_pos_class),
+                bc(0x57), // pop
+                &invoke(0xB7, init),
+                bc(RETURN),
+            ]),
+        )]);
+        let class = parse(&bytes);
+        let error =
+            verify_wide_method(&class, "make", "()V").expect_err("undeclared ctor must fail");
+        assert!(matches!(error, VmError::UnsupportedAllocation { .. }));
+    }
+
+    #[test]
+    fn allocation_outside_the_shim_surface_fails_closed() {
+        for class in ["java/lang/Object", "java/lang/StringBuilder", "java/lang/Runtime"] {
+            let mut a = ClassAssembler::new("com/example/BadAlloc");
+            let class_index = a.cp.class(class);
+            let bytes = a.finish(&[MethodSpec::static_method(
+                "make",
+                "()V",
+                2,
+                1,
+                code(&[&invoke(0xBB, class_index), bc(0x57), bc(RETURN)]),
+            )]);
+            let class_file = parse(&bytes);
+            let error = verify_wide_method(&class_file, "make", "()V")
+                .expect_err("arbitrary allocation must not verify");
+            assert!(
+                matches!(
+                    error,
+                    VmError::UnsupportedAllocation { .. } | VmError::ForbiddenHostClass { .. }
+                ),
+                "{class}: got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_arena_handle_cannot_escape_into_a_host_call() {
+        // `new BlockPos(...)` used as an event receiver: the VM must refuse
+        // instead of letting an arena record look like an engine object.
+        let block_pos = "net/minecraft/core/BlockPos";
+        let event = "net/neoforged/neoforge/event/level/BlockEvent$BreakEvent";
+        let mut a = ClassAssembler::new("com/example/Escape");
+        let block_pos_class = a.cp.class(block_pos);
+        let init = a.cp.method_ref(block_pos, "<init>", "(III)V");
+        let get_pos = a.cp.method_ref(event, "getPos", "()Lnet/minecraft/core/BlockPos;");
+        let bytes = a.finish(&[MethodSpec::static_method(
+            "hook",
+            "()V",
+            5,
+            1,
+            code(&[
+                &invoke(0xBB, block_pos_class),
+                bc(0x59),
+                bc(ICONST_0),
+                bc(ICONST_0),
+                bc(ICONST_0),
+                &invoke(0xB7, init),
+                &invoke(INVOKEVIRTUAL, get_pos),
+                bc(0x57),
+                bc(RETURN),
+            ]),
+        )]);
+        let class = parse(&bytes);
+        let method = verify_wide_method(&class, "hook", "()V").expect("verifies");
+        let mut host = WideHost::default();
+        let error = execute_verified_wide_method(&method, &[], &mut host, DEFAULT_FUEL)
+            .expect_err("arena handles must not reach a host call");
+        assert!(matches!(error, VmError::ArenaHandleEscaped(_)), "{error:?}");
+    }
+
+    // -------------------------------------------------------------------
+    // Data-driven event surface (audit P0-8, P0-10)
+    // -------------------------------------------------------------------
+
+    #[test]
+    fn shim_surface_loader_populates_cancellability_and_arena_facts() {
+        let surface = shim_surface();
+        assert!(
+            surface.len() > 50,
+            "the loaded surface must carry the probe classes, got {}",
+            surface.len()
+        );
+        // Cancellable: exactly the classes javap shows setCanceled + isCanceled
+        // on, plus the declared gap rows.
+        for class in [
+            "net/neoforged/neoforge/event/level/BlockEvent$BreakEvent",
+            "net/neoforged/neoforge/event/level/BlockEvent$EntityPlaceEvent",
+            "net/neoforged/neoforge/event/level/BlockEvent$FarmlandTrampleEvent",
+            "net/neoforged/neoforge/event/ServerChatEvent",
+            "net/neoforged/neoforge/event/entity/player/PlayerInteractEvent$RightClickBlock",
+            "net/neoforged/neoforge/event/entity/EntityJoinLevelEvent",
+        ] {
+            assert!(event_is_cancellable(class), "{class} must be cancellable");
+        }
+        // Not cancellable in NeoForge 1.21.1 (audit P0-10).
+        for class in [
+            "net/neoforged/neoforge/event/tick/ServerTickEvent$Pre",
+            "net/neoforged/neoforge/event/tick/ServerTickEvent$Post",
+            "net/neoforged/neoforge/event/RegisterCommandsEvent",
+            "net/neoforged/neoforge/event/entity/living/LivingDamageEvent",
+            "net/neoforged/neoforge/event/entity/living/LivingDamageEvent$Pre",
+            "net/neoforged/neoforge/event/entity/living/LivingDamageEvent$Post",
+            "net/neoforged/neoforge/event/entity/living/LivingDeathEvent",
+        ] {
+            assert!(
+                !event_is_cancellable(class),
+                "{class} must not be cancellable"
+            );
+            assert!(matches!(
+                resolve_host_call(class, "setCanceled", "(Z)V"),
+                HostResolution::Unknown
+            ));
+            assert!(matches!(
+                resolve_host_call(class, "isCanceled", "()Z"),
+                HostResolution::Unknown
+            ));
+        }
+        // Arena constructors come from the same data.
+        assert!(arena_constructible("net/minecraft/core/BlockPos", Some("(III)V")));
+        assert!(!arena_constructible("net/minecraft/core/BlockPos", Some("(DD)V")));
+        assert!(!arena_constructible("java/lang/Object", Some("()V")));
+        // Provenance is always known: files, or the logged embedded fallback.
+        match shim_surface_provenance() {
+            ShimSurfaceProvenance::Files { paths } => {
+                assert!(!paths.is_empty());
+                assert!(paths.iter().any(|path| path.contains("shim-surface.json")));
+            }
+            ShimSurfaceProvenance::EmbeddedFallback { errors } => {
+                assert!(!errors.is_empty());
+            }
+        }
+    }
+
+    /// Every accessor the surface grants must resolve through the VM's host
+    /// allowlist — that is what makes the data path load-bearing rather than
+    /// decorative (and proves the VM is not keeping a second copy).
+    #[test]
+    fn every_surface_event_grant_resolves_to_a_host_kind() {
+        let grants = shim_surface().event_accessor_grants();
+        assert!(!grants.is_empty(), "the surface must grant event accessors");
+        for (class, name, descriptor, kind) in grants {
+            match resolve_host_call(&class, &name, &descriptor) {
+                HostResolution::Kind(resolved) => assert_eq!(
+                    resolved, kind,
+                    "{class}.{name}{descriptor} resolved to a different kind"
+                ),
+                other => panic!("{class}.{name}{descriptor} did not resolve: {other:?}"),
+            }
+        }
+        // And the surface scopes accessors per class: `getPos` exists on
+        // `BreakEvent`, never on a tick event.
+        assert!(matches!(
+            resolve_host_call(
+                "net/neoforged/neoforge/event/level/BlockEvent$BreakEvent",
+                "getPos",
+                "()Lnet/minecraft/core/BlockPos;"
+            ),
+            HostResolution::Kind(HostCallKind::EventGetPos)
+        ));
+        assert!(matches!(
+            resolve_host_call(
+                "net/neoforged/neoforge/event/tick/ServerTickEvent$Pre",
+                "getPos",
+                "()Lnet/minecraft/core/BlockPos;"
+            ),
+            HostResolution::Unknown
+        ));
+        // A non-event class that happens to declare `getLevel()` is not an
+        // event accessor.
+        assert!(matches!(
+            resolve_host_call(
+                "net/minecraft/world/level/block/entity/BlockEntity",
+                "getLevel",
+                "()Lnet/minecraft/world/level/Level;"
+            ),
+            HostResolution::Unknown
+        ));
+    }
+
+    #[test]
+    fn shim_surface_json_parser_reads_the_checked_in_files() {
+        let mut parsed = ShimSurface::default();
+        for path in [
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../compat/neoforge-events/shim-surface.json"
+            ),
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../compat/fabric-probe/shim-surface.json"
+            ),
+        ] {
+            let text = std::fs::read_to_string(path).expect("surface file");
+            absorb_surface_json(&mut parsed, &text).expect("surface parses");
+        }
+        // The parsed surface is the same fact set the compile-time copies hold.
+        let embedded = shim_surface();
+        assert!(parsed.len() >= embedded.len());
+        for class in embedded.class_names() {
+            assert!(parsed.class(class).is_some(), "{class} missing");
+        }
+        // A malformed document is an error, never a silent empty surface.
+        assert!(absorb_surface_json(&mut ShimSurface::default(), "{").is_err());
+        assert!(absorb_surface_shape_error());
+    }
+
+    fn absorb_surface_shape_error() -> bool {
+        let mut surface = ShimSurface::default();
+        absorb_surface_json(&mut surface, "{\"classes\": {\"a/B\": {\"methods\": [1]}}}").is_err()
+    }
+
+    /// The declared gap rows are counted, unique, and not a second mapping.
+    ///
+    /// The rows exist because the NeoForge probe's class set
+    /// (`compat/neoforge-events/java/**` + `dependencies.json`) does not cover
+    /// these events yet, so the count is pinned: extending the probe is the
+    /// fix and an added row is a review event. Every row is a *class* fact —
+    /// the accessor kind must be the one [`event_accessor_kind`] already
+    /// assigns to that `(name, descriptor)`, and a row can only make its class
+    /// cancellable by carrying `setCanceled` itself.
+    #[test]
+    fn shim_surface_gap_rows_are_declared() {
+        assert_eq!(
+            SURFACE_GAP_EVENT_ROWS.len(),
+            24,
+            "the declared gap rows are counted debt; extend the probe instead of the table"
+        );
+        let mut seen = std::collections::BTreeSet::new();
+        for (class, name, descriptor, kind) in SURFACE_GAP_EVENT_ROWS {
+            assert!(
+                is_loader_event_class(*class),
+                "{class} is not a loader event class"
+            );
+            assert!(
+                seen.insert((*class, *name, *descriptor)),
+                "{class}.{name}{descriptor} is declared twice"
+            );
+            assert_eq!(
+                event_accessor_kind(*name, *descriptor),
+                Some(*kind),
+                "{class}.{name}{descriptor} disagrees with the shared accessor mapping"
+            );
+            if shim_surface().class(*class).is_none() {
+                let declares_cancel =
+                    SURFACE_GAP_EVENT_ROWS.iter().any(|(row_class, row_name, _, _)| {
+                        *row_class == *class && *row_name == "setCanceled"
+                    });
+                assert_eq!(event_is_cancellable(*class), declares_cancel, "{class}");
+            }
+        }
+    }
+
+    #[test]
+    fn non_cancellable_events_reject_set_canceled_at_verify_time() {
+        // `event.setCanceled(true)` on a tick event must be a verification
+        // failure naming the call, not a silently dropped call at run time.
+        for class in [
+            "net/neoforged/neoforge/event/tick/ServerTickEvent$Pre",
+            "net/neoforged/neoforge/event/RegisterCommandsEvent",
+            "net/neoforged/neoforge/event/entity/living/LivingDamageEvent$Pre",
+        ] {
+            let mut a = ClassAssembler::new("com/example/BadCancel");
+            let cancel = a.cp.method_ref(class, "setCanceled", "(Z)V");
+            let descriptor = format!("(L{class};)V");
+            let bytes = a.finish(&[MethodSpec::static_method(
+                "hook",
+                &descriptor,
+                3,
+                2,
+                code(&[bc(ALOAD_0), bc(ICONST_1), &invoke(INVOKEVIRTUAL, cancel), bc(RETURN)]),
+            )]);
+            let class_file = parse(&bytes);
+            let error = verify_wide_method(&class_file, "hook", &descriptor)
+                .expect_err("setCanceled on a non-cancellable event must fail");
+            assert!(
+                matches!(error, VmError::UnknownHostCall { .. }),
+                "{class}: got {error:?}"
+            );
+        }
+        // The cancellable row still verifies and runs.
+        let class = "net/neoforged/neoforge/event/level/BlockEvent$FarmlandTrampleEvent";
+        let mut a = ClassAssembler::new("com/example/GoodCancel");
+        let cancel = a.cp.method_ref(class, "setCanceled", "(Z)V");
+        let descriptor = format!("(L{class};)V");
+        let bytes = a.finish(&[MethodSpec::static_method(
+            "hook",
+            &descriptor,
+            3,
+            2,
+            code(&[bc(ALOAD_0), bc(ICONST_1), &invoke(INVOKEVIRTUAL, cancel), bc(RETURN)]),
+        )]);
+        let class_file = parse(&bytes);
+        verify_wide_method(&class_file, "hook", &descriptor).expect("trample is cancellable");
+    }
+
+    #[test]
+    fn scan_method_opcodes_reports_the_same_set_the_table_publishes() {
+        let mut a = ClassAssembler::new("com/example/Scan");
+        let bytes = a.finish(&[MethodSpec::static_method(
+            "shift",
+            "(I)I",
+            2,
+            1,
+            code(&[bc(ILOAD_0), bc(BIPUSH), &[3], bc(0x7C), bc(IRETURN)]),
+        )]);
+        let class = parse(&bytes);
+        let opcodes = scan_method_opcodes(&class, "shift", "(I)I").expect("scan");
+        let decoded: Vec<u8> = opcodes.iter().map(|(_, opcode)| *opcode).collect();
+        assert_eq!(decoded, vec![ILOAD_0, BIPUSH, 0x7C, IRETURN]);
+        assert_eq!(opcodes[0].0, 0);
+        for (_, opcode) in &opcodes {
+            assert!(tier2_supported_opcode(*opcode));
+        }
+        // An opcode outside the table is reported with its offset.
+        let mut a = ClassAssembler::new("com/example/ScanBad");
+        let bytes = a.finish(&[MethodSpec::static_method(
+            "bad",
+            "()V",
+            1,
+            0,
+            code(&[bc(0xBF), bc(RETURN)]), // athrow
+        )]);
+        let class = parse(&bytes);
+        let error = scan_method_opcodes(&class, "bad", "()V").expect_err("athrow is outside");
+        assert!(matches!(error, VmError::DisallowedOpcode { opcode: 0xBF, .. }));
     }
 }

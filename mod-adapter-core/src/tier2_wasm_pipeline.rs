@@ -66,10 +66,11 @@
 use std::fmt;
 use std::path::PathBuf;
 
+use crate::auto_adapter::AdaptationTier;
 use crate::bytecode_subset_vm::{
-    emit_wasm_from_verified, parse_class_methods, parse_method_descriptor, verify_wide_method,
-    EmittedWasmModule, ParsedClassMethods, VerifiedMethod, VmError, WasmEmitOptions, WasmImportAbi,
-    WideType,
+    emit_wasm_from_verified, parse_class_methods, parse_method_descriptor, scan_method_opcodes,
+    tier2_lowerable_opcode, tier2_supported_opcode, verify_wide_method, EmittedWasmModule,
+    ParsedClassMethods, VerifiedMethod, VmError, WasmEmitOptions, WasmImportAbi, WideType,
 };
 use crate::tier2_arena_cache::{
     extract_static_bus_subscriptions, ArenaBudget, ArenaError, ArenaHandle, ArenaValue, CacheError,
@@ -581,6 +582,28 @@ pub enum Tier3EscalationReason {
         /// The cache's exact error.
         error: CacheError,
     },
+    /// The hook's bytecode contains an opcode outside the shared Tier-2
+    /// table ([`crate::bytecode_subset_vm::TIER2_SUPPORTED_OPCODES`]), or one
+    /// the WebAssembly lowering cannot express
+    /// ([`crate::bytecode_subset_vm::TIER2_NO_WASM_LOWERING_OPCODES`]).
+    ///
+    /// This is the pre-flight half of audit P0-6: the same opcode predicate
+    /// the classifier reads decides here, so a hook is escalated with its exact
+    /// opcode and offset instead of failing at run time.
+    UnsupportedOpcode {
+        /// Dot-separated binary class name.
+        class_name: String,
+        /// Handler method name.
+        method_name: String,
+        /// JVM method descriptor.
+        method_descriptor: String,
+        /// Byte offset of the offending instruction.
+        offset: usize,
+        /// The opcode byte.
+        opcode: u8,
+        /// `true` when the opcode is decodable but has no WASM lowering yet.
+        decoded_but_not_lowered: bool,
+    },
 }
 
 impl Tier3EscalationReason {
@@ -594,6 +617,7 @@ impl Tier3EscalationReason {
             Self::WasmLoweringFailed { .. } => "wasm_lowering_failed",
             Self::AbiEntryShapeUnsupported { .. } => "abi_entry_shape_unsupported",
             Self::CacheFailure { .. } => "cache_failure",
+            Self::UnsupportedOpcode { .. } => "unsupported_opcode",
         }
     }
 
@@ -606,7 +630,8 @@ impl Tier3EscalationReason {
             | Self::HandlerVerificationFailed { class_name, .. }
             | Self::WasmLoweringFailed { class_name, .. }
             | Self::AbiEntryShapeUnsupported { class_name, .. }
-            | Self::CacheFailure { class_name, .. } => class_name.as_str(),
+            | Self::CacheFailure { class_name, .. }
+            | Self::UnsupportedOpcode { class_name, .. } => class_name.as_str(),
             Self::SubscriptionScan { .. } => "",
         }
     }
@@ -664,6 +689,26 @@ impl fmt::Display for Tier3EscalationReason {
                 method_name,
                 error,
             } => write!(f, "{class_name}.{method_name}: AOT cache failure: {error}"),
+            Self::UnsupportedOpcode {
+                class_name,
+                method_name,
+                offset,
+                opcode,
+                decoded_but_not_lowered,
+                ..
+            } => {
+                if *decoded_but_not_lowered {
+                    write!(
+                        f,
+                        "{class_name}.{method_name}: opcode 0x{opcode:02X} at offset {offset} is decoded but has no WebAssembly lowering"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "{class_name}.{method_name}: opcode 0x{opcode:02X} at offset {offset} is outside the Tier-2 subset"
+                    )
+                }
+            }
         }
     }
 }
@@ -738,6 +783,105 @@ impl fmt::Display for Tier2Diagnostic {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Canonical tier vocabulary (audit P1-8)
+// ---------------------------------------------------------------------------
+
+/// The three execution tiers, spelled once for the whole stack.
+///
+/// Two vocabularies described the same decision and did not line up:
+/// `tools/mod_tier_classifier.py` names the WASM tier `tier2_zero_jvm_wasm`,
+/// while [`AdaptationTier::Tier2LiftedShim`] uses "Tier 2" for the *JVM shim*
+/// tier, and [`Tier2CompileReport::is_zero_jvm_ready`] said it a third way.
+/// This enum is the one name set; both neighbours convert into it
+/// ([`Self::from_adaptation_tier`], [`Self::from_python_tier`]) so a reader can
+/// always tell which "Tier 2" is meant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ModExecutionTier {
+    /// Data/resource only, or client-only: native, no JVM, no WASM guest.
+    Tier1DataDriven,
+    /// Runs as a lowered WebAssembly module: `.class` → verified subset →
+    /// `.wasm` → `megu-wasm-mod-runtime`. Zero JVM by construction.
+    Tier2ZeroJvmWasm,
+    /// Needs the on-demand minimal JVM (reflection, IO, `invokedynamic`,
+    /// unmapped symbols, exception handlers, arbitrary allocation).
+    Tier3MinimalJvm,
+}
+
+impl ModExecutionTier {
+    /// Canonical spelling: the Python classifier's `tier*` values
+    /// (`tools/mod_tier_classifier.py:TIER1_DATA_DRIVEN` and friends).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tier1DataDriven => "tier1_data_driven",
+            Self::Tier2ZeroJvmWasm => "tier2_zero_jvm_wasm",
+            Self::Tier3MinimalJvm => "tier3_minimal_jvm",
+        }
+    }
+
+    /// Ordinal rank (1/2/3), matching `TIER_RANK` in the classifier report.
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::Tier1DataDriven => 1,
+            Self::Tier2ZeroJvmWasm => 2,
+            Self::Tier3MinimalJvm => 3,
+        }
+    }
+
+    /// Parse both spellings the stack actually uses: the canonical
+    /// `tier*_...` constants of `tools/mod_tier_classifier.py` and the short
+    /// `tier1`/`tier2`/`tier3` keys of its `TIER_VOCABULARY`.
+    pub fn from_python_tier(name: &str) -> Option<Self> {
+        Some(match name {
+            "tier1" | "tier1_data_driven" => Self::Tier1DataDriven,
+            "tier2" | "tier2_zero_jvm_wasm" => Self::Tier2ZeroJvmWasm,
+            "tier3" | "tier3_minimal_jvm" => Self::Tier3MinimalJvm,
+            _ => return None,
+        })
+    }
+
+    /// The `tier` value one JAR carries in the classifier report
+    /// (`tools/mod_tier_classifier.py` `jar_tier`).
+    pub fn python_report_tier(self) -> &'static str {
+        self.as_str()
+    }
+
+    /// The `AdaptationTier` this pipeline's verdict becomes.
+    ///
+    /// The mapping is the one the audit found missing:
+    /// [`AdaptationTier::Tier2LiftedShim`] is the **JVM shim** tier, so it maps
+    /// to [`Self::Tier3MinimalJvm`] — not to the WASM tier, which is what
+    /// [`Self::Tier2ZeroJvmWasm`] names and what
+    /// [`Tier2CompileReport::is_zero_jvm_ready`] reports.
+    pub fn to_adaptation_tier(self) -> AdaptationTier {
+        match self {
+            Self::Tier1DataDriven => AdaptationTier::NativeBundle,
+            Self::Tier2ZeroJvmWasm => AdaptationTier::NativeBundle,
+            Self::Tier3MinimalJvm => AdaptationTier::Tier3FallbackRequired,
+        }
+    }
+
+    /// The tier an `AdaptationTier` verdict belongs to.
+    ///
+    /// [`AdaptationTier::Tier2LiftedShim`] is documented in `auto_adapter` as
+    /// "the mod runs on the bounded JVM shim", so it is a JVM tier here; the
+    /// WASM tier is only ever reached through
+    /// [`Tier2CompileReport::execution_tier`].
+    pub fn from_adaptation_tier(tier: AdaptationTier) -> Self {
+        match tier {
+            AdaptationTier::AutoSkipped | AdaptationTier::NativeBundle => Self::Tier1DataDriven,
+            AdaptationTier::Tier2LiftedShim => Self::Tier3MinimalJvm,
+            AdaptationTier::Tier3FallbackRequired => Self::Tier3MinimalJvm,
+        }
+    }
+}
+
+impl std::fmt::Display for ModExecutionTier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// The Tier-2 verdict for one mod class.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Tier2JarOutcome {
@@ -794,8 +938,30 @@ pub struct Tier2CompileReport {
 
 impl Tier2CompileReport {
     /// `true` when the class needs no JVM.
+    ///
+    /// The verdict is the one [`Tier2JarOutcome`] already carries, and every
+    /// escalation that removes it came from the shared opcode predicate
+    /// ([`tier2_supported_opcode`]/[`tier2_lowerable_opcode`]) or the
+    /// verifier/lowering gates downstream of it — there is no second opcode
+    /// list anywhere in the pipeline.
     pub fn is_zero_jvm_ready(&self) -> bool {
         self.outcome.is_zero_jvm_ready()
+    }
+
+    /// The canonical tier this class' verdict belongs to.
+    pub fn execution_tier(&self) -> ModExecutionTier {
+        match &self.outcome {
+            Tier2JarOutcome::ZeroJvmReady { .. } => ModExecutionTier::Tier2ZeroJvmWasm,
+            Tier2JarOutcome::RequiresLazyJvm { .. } => ModExecutionTier::Tier3MinimalJvm,
+        }
+    }
+
+    /// `true` when one escalation was the opcode gate, with its exact opcode.
+    pub fn unsupported_opcode(&self) -> Option<u8> {
+        self.escalations().iter().find_map(|reason| match reason {
+            Tier3EscalationReason::UnsupportedOpcode { opcode, .. } => Some(*opcode),
+            _ => None,
+        })
     }
 
     /// Every compiled hook.
@@ -912,6 +1078,13 @@ impl Tier2ModCompiler {
             let entry = target.entry.entry();
             if !target.entry.is_dispatchable() {
                 escalations.push(shape_escalation(target, entry));
+                continue;
+            }
+            // The shared opcode table decides first: an opcode outside it (or
+            // outside the lowering) is an escalation with its own identity, not
+            // a late verification or run-time failure (audit P0-6).
+            if let Err(reason) = opcode_gate(&class, target) {
+                escalations.push(reason);
                 continue;
             }
             let key = WasmAotCacheKey {
@@ -1042,6 +1215,50 @@ fn is_instance_method(class: &ParsedClassMethods, target: &Tier2HookTarget) -> b
         // `verify_hook` has already rejected a missing method.
         None => true,
     }
+}
+
+/// Pre-flight opcode gate: the shared Tier-2 opcode table decides whether a
+/// hook may be compiled at all.
+///
+/// [`tier2_supported_opcode`] is the decoder's own set (the table
+/// `tools/mod_tier_classifier.py` reads out of `decode_insn`), and
+/// [`tier2_lowerable_opcode`] subtracts the arena/shuffle forms the WebAssembly
+/// lowering cannot express yet. A hook is escalated here — with the exact
+/// opcode and offset — instead of being promised a module and then failing
+/// during verification or at run time.
+fn opcode_gate(
+    class: &ParsedClassMethods,
+    target: &Tier2HookTarget,
+) -> Result<(), Tier3EscalationReason> {
+    let escalation = |offset: usize, opcode: u8, decoded_but_not_lowered: bool| {
+        Tier3EscalationReason::UnsupportedOpcode {
+            class_name: target.class_name.clone(),
+            method_name: target.method_name.clone(),
+            method_descriptor: target.method_descriptor.clone(),
+            offset,
+            opcode,
+            decoded_but_not_lowered,
+        }
+    };
+    let opcodes = match scan_method_opcodes(class, &target.method_name, &target.method_descriptor) {
+        Ok(opcodes) => opcodes,
+        // `DisallowedOpcode` is the gate itself: report it as the opcode
+        // escalation. Any other decode error is a structural defect the
+        // verifier reports with full context.
+        Err(VmError::DisallowedOpcode { offset, opcode }) => {
+            return Err(escalation(offset, opcode, false))
+        }
+        Err(_) => return Ok(()),
+    };
+    for (offset, opcode) in opcodes {
+        if !tier2_supported_opcode(opcode) {
+            return Err(escalation(offset, opcode, false));
+        }
+        if !tier2_lowerable_opcode(opcode) {
+            return Err(escalation(offset, opcode, true));
+        }
+    }
+    Ok(())
 }
 
 /// Statically verify one hook against the widened fail-closed subset.
@@ -1394,5 +1611,217 @@ mod tests {
             Tier2CompilationPlan::from_class_bytes(b"not a class").expect_err("must fail");
         assert!(matches!(&error, Tier2PipelineError::ClassParse(_)));
         assert!(error.to_string().contains("cannot parse class file"));
+    }
+
+    // -------------------------------------------------------------------
+    // Canonical tier vocabulary (audit P1-8)
+    // -------------------------------------------------------------------
+
+    #[test]
+    fn canonical_tier_names_match_the_python_classifier_schema() {
+        // The exact constants `tools/mod_tier_classifier.py` publishes.
+        assert_eq!(
+            ModExecutionTier::Tier1DataDriven.as_str(),
+            "tier1_data_driven"
+        );
+        assert_eq!(
+            ModExecutionTier::Tier2ZeroJvmWasm.as_str(),
+            "tier2_zero_jvm_wasm"
+        );
+        assert_eq!(
+            ModExecutionTier::Tier3MinimalJvm.as_str(),
+            "tier3_minimal_jvm"
+        );
+        assert_eq!(ModExecutionTier::Tier1DataDriven.rank(), 1);
+        assert_eq!(ModExecutionTier::Tier2ZeroJvmWasm.rank(), 2);
+        assert_eq!(ModExecutionTier::Tier3MinimalJvm.rank(), 3);
+        // Both spellings the classifier publishes round-trip: the canonical
+        // `TIER*` constants and the short `TIER_VOCABULARY` keys.
+        for (name, tier) in [
+            ("tier1", ModExecutionTier::Tier1DataDriven),
+            ("tier1_data_driven", ModExecutionTier::Tier1DataDriven),
+            ("tier2", ModExecutionTier::Tier2ZeroJvmWasm),
+            ("tier2_zero_jvm_wasm", ModExecutionTier::Tier2ZeroJvmWasm),
+            ("tier3", ModExecutionTier::Tier3MinimalJvm),
+            ("tier3_minimal_jvm", ModExecutionTier::Tier3MinimalJvm),
+        ] {
+            assert_eq!(ModExecutionTier::from_python_tier(name), Some(tier), "{name}");
+            assert_eq!(tier.python_report_tier(), tier.as_str());
+        }
+        // Anything the classifier does not publish is not a tier.
+        for name in ["tier4", "", "tier2_subset_wasm", "tier3_lazy_jvm"] {
+            assert_eq!(ModExecutionTier::from_python_tier(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn adaptation_tier_conversions_do_not_call_the_jvm_shim_the_wasm_tier() {
+        // `AdaptationTier::Tier2LiftedShim` is documented as the *bounded JVM
+        // shim*, so it must never be read as the WASM tier.
+        assert_eq!(
+            ModExecutionTier::from_adaptation_tier(AdaptationTier::Tier2LiftedShim),
+            ModExecutionTier::Tier3MinimalJvm
+        );
+        assert_eq!(
+            ModExecutionTier::from_adaptation_tier(AdaptationTier::NativeBundle),
+            ModExecutionTier::Tier1DataDriven
+        );
+        assert_eq!(
+            ModExecutionTier::from_adaptation_tier(AdaptationTier::AutoSkipped),
+            ModExecutionTier::Tier1DataDriven
+        );
+        assert_eq!(
+            ModExecutionTier::from_adaptation_tier(AdaptationTier::Tier3FallbackRequired),
+            ModExecutionTier::Tier3MinimalJvm
+        );
+        // The WASM tier is reachable only from the pipeline's own verdict.
+        assert_eq!(
+            ModExecutionTier::Tier2ZeroJvmWasm.to_adaptation_tier(),
+            AdaptationTier::NativeBundle
+        );
+        assert_eq!(
+            ModExecutionTier::Tier3MinimalJvm.to_adaptation_tier(),
+            AdaptationTier::Tier3FallbackRequired
+        );
+        // Every `AdaptationTier` has a canonical tier.
+        for tier in [
+            AdaptationTier::AutoSkipped,
+            AdaptationTier::NativeBundle,
+            AdaptationTier::Tier2LiftedShim,
+            AdaptationTier::Tier3FallbackRequired,
+        ] {
+            assert!(ModExecutionTier::from_python_tier(
+                ModExecutionTier::from_adaptation_tier(tier).as_str()
+            )
+            .is_some());
+        }
+    }
+
+    #[test]
+    fn report_tier_follows_the_zero_jvm_verdict() {
+        let ready = Tier2CompileReport {
+            class_name: "net.example.Ready".to_string(),
+            outcome: Tier2JarOutcome::ZeroJvmReady {
+                hooks: Vec::new(),
+                arena_budget: ArenaBudget::HARD,
+            },
+            diagnostics: Vec::new(),
+        };
+        assert!(ready.is_zero_jvm_ready());
+        assert_eq!(ready.execution_tier(), ModExecutionTier::Tier2ZeroJvmWasm);
+        assert_eq!(ready.unsupported_opcode(), None);
+
+        let escalated = Tier2CompileReport {
+            class_name: "net.example.Escalated".to_string(),
+            outcome: Tier2JarOutcome::RequiresLazyJvm {
+                lifted_hooks: Vec::new(),
+                escalations: vec![Tier3EscalationReason::UnsupportedOpcode {
+                    class_name: "net.example.Escalated".to_string(),
+                    method_name: "onTick".to_string(),
+                    method_descriptor: "(Lnet/example/Event;)V".to_string(),
+                    offset: 12,
+                    opcode: 0xBA,
+                    decoded_but_not_lowered: false,
+                }],
+            },
+            diagnostics: Vec::new(),
+        };
+        assert!(!escalated.is_zero_jvm_ready());
+        assert_eq!(
+            escalated.execution_tier(),
+            ModExecutionTier::Tier3MinimalJvm
+        );
+        assert_eq!(escalated.unsupported_opcode(), Some(0xBA));
+        let reason = &escalated.escalations()[0];
+        assert_eq!(reason.code(), "unsupported_opcode");
+        assert_eq!(reason.class_name(), "net.example.Escalated");
+        assert!(reason.to_string().contains("outside the Tier-2 subset"));
+    }
+
+    // -------------------------------------------------------------------
+    // Pre-flight opcode gate (audit P0-6)
+    // -------------------------------------------------------------------
+
+    fn hook_target(method_name: &str, descriptor: &str) -> Tier2HookTarget {
+        Tier2HookTarget {
+            subscription: None,
+            class_name: "net.example.Gate".to_string(),
+            method_name: method_name.to_string(),
+            method_descriptor: descriptor.to_string(),
+            entry: Tier2EntryTarget::Unsupported {
+                required: abi_entry("megu_on_event").expect("entry"),
+            },
+        }
+    }
+
+    #[test]
+    fn the_opcode_gate_is_the_shared_table_and_names_the_opcode() {
+        use crate::bytecode_subset_vm::testkit::{ClassAssembler, MethodSpec};
+
+        let code = |parts: &[&[u8]]| -> Vec<u8> { parts.concat() };
+
+        // A hook whose body is `athrow` (0xBF, outside the table).
+        let mut assembler = ClassAssembler::new("net/example/Gate");
+        let bytes = assembler.finish(&[MethodSpec::static_method(
+            "onTick",
+            "(I)V",
+            1,
+            0,
+            code(&[&[0xBF], &[0xB1]]),
+        )]);
+        let class = parse_class_methods(&bytes).expect("parse");
+        let target = hook_target("onTick", "(I)V");
+        let reason = opcode_gate(&class, &target).expect_err("athrow is outside the table");
+        match reason {
+            Tier3EscalationReason::UnsupportedOpcode {
+                opcode,
+                offset,
+                decoded_but_not_lowered,
+                ..
+            } => {
+                assert_eq!(opcode, 0xBF);
+                assert_eq!(offset, 0);
+                assert!(!decoded_but_not_lowered);
+            }
+            other => panic!("expected UnsupportedOpcode, got {other:?}"),
+        }
+
+        // A hook that allocates a primitive array: decoded, but the WASM
+        // lowering cannot express it yet, so it is still not zero-JVM ready.
+        let mut assembler = ClassAssembler::new("net/example/Gate");
+        let bytes = assembler.finish(&[MethodSpec::static_method(
+            "onTick",
+            "(I)V",
+            2,
+            1,
+            code(&[&[0x04], &[0xBC, 0x0A], &[0x57], &[0xB1]]),
+        )]);
+        let class = parse_class_methods(&bytes).expect("parse");
+        let target = hook_target("onTick", "(I)V");
+        let reason = opcode_gate(&class, &target).expect_err("arrays are interpreter-only");
+        match reason {
+            Tier3EscalationReason::UnsupportedOpcode {
+                opcode,
+                decoded_but_not_lowered,
+                ..
+            } => {
+                assert_eq!(opcode, 0xBC);
+                assert!(decoded_but_not_lowered);
+            }
+            other => panic!("expected UnsupportedOpcode, got {other:?}"),
+        }
+
+        // A hook made only of opcodes the table publishes passes the gate.
+        let mut assembler = ClassAssembler::new("net/example/Gate");
+        let bytes = assembler.finish(&[MethodSpec::static_method(
+            "onTick",
+            "(II)I",
+            2,
+            2,
+            code(&[&[0x1A], &[0x1B], &[0x82], &[0xAC]]),
+        )]);
+        let class = parse_class_methods(&bytes).expect("parse");
+        let target = hook_target("onTick", "(II)I");
+        opcode_gate(&class, &target).expect("ixor is in the table");
     }
 }
