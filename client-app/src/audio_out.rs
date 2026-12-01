@@ -3063,6 +3063,13 @@ pub const AUDIO_MIX_BLOCK_SAMPLES: usize = AUDIO_MIX_BLOCK_FRAMES * 2;
 /// Fixed voice slots owned by the mix thread; admission replaces the oldest
 /// slot when all 64 are busy.
 pub const AUDIO_MIX_VOICE_SLOTS: usize = 64;
+/// Linear de-click release ramp applied when a sounding voice is stopped
+/// (`StopVoice`/`StopCategory`): 5 ms at the mix rate, i.e. 240 frames at
+/// 48 kHz. Vanilla drops a stopped `SoundInstance` at the OpenAL source
+/// boundary, which truncates a sustained loop with an audible click; the
+/// mixer ramps the voice out over this window instead and then frees the
+/// slot. One-shots that end at sample end need no ramp.
+const VOICE_RELEASE_SECONDS: f32 = 0.005;
 /// Command-ring capacity (power of two) shared between the Render Thread
 /// producer and the Audio Mix Thread consumer.
 pub const AUDIO_CMD_RING_CAPACITY: usize = 512;
@@ -3092,6 +3099,12 @@ struct PendingVoice {
     /// Vanilla sound-source id (`0..=9`) — `SetVolumes`' per-category
     /// gains index by it exactly like the synchronous mixer does.
     category: i32,
+    /// `true` for a vanilla looping `SoundInstance`
+    /// (`WeatherSoundHandler` rain/snow, underwater ambience, minecart
+    /// riding, portal ambient, streamed music): the frame cursor wraps at
+    /// sample end instead of retiring the voice. Defaults to `false`, so
+    /// every one-shot constructor keeps its exact previous behavior.
+    looping: bool,
 }
 
 /// Lightweight commands the Render Thread posts to the Audio Mix Thread
@@ -3134,6 +3147,35 @@ pub enum AudioCmd {
         /// Vanilla attenuation distance in blocks; the mix thread applies
         /// the same `attenuation_distance * max(volume, 1)` range law as
         /// `AudioRuntime::ingest`.
+        attenuation_distance: f32,
+        /// `true` for the 2D stereo bypass (no spatializer, no reverb send).
+        is_2d: bool,
+        /// Vanilla sound-source id (`0..=9`) selecting the category gain.
+        category: i32,
+    },
+    /// Play an already-decoded clip as a vanilla looping `SoundInstance` —
+    /// the `play_looping` entry point. Identical to [`Self::PlayDecoded`]
+    /// apart from the loop flag: the mix thread wraps the frame cursor at
+    /// sample end and keeps the voice sounding until a stop command reaches
+    /// it, so rain/snow, underwater ambience, `entity.minecart.riding`,
+    /// `block.portal.ambient` and streamed music no longer truncate after
+    /// one pass.
+    PlayDecodedLooping {
+        /// Caller-assigned id used by the voice-scoped commands below
+        /// (`SetVoiceLooping`, `UpdateVoicePos`, `UpdateVoiceGain`,
+        /// `StopVoice`, `ApplyAcousticResult`).
+        voice_id: u64,
+        /// Decoded payload shared over `Arc` — no copy, no decode here.
+        pcm: Arc<DecodedPcm>,
+        /// Emission point in block coordinates.
+        pos: [f32; 3],
+        /// Entity this voice follows, when entity-bound.
+        entity_id: Option<i32>,
+        /// Packet/resolved volume (may exceed 1.0 — it widens range).
+        volume: f32,
+        /// Playback-rate multiplier (clamped 0.5..=2.0).
+        pitch: f32,
+        /// Vanilla attenuation distance in blocks.
         attenuation_distance: f32,
         /// `true` for the 2D stereo bypass (no spatializer, no reverb send).
         is_2d: bool,
@@ -3190,7 +3232,58 @@ pub enum AudioCmd {
         /// Late-reverb send level `0..=1`.
         reverb_send: f32,
     },
-    /// Stop every sounding voice (Stop Sound with a match-all filter).
+    /// Flip the loop flag of one queued or sounding voice — the mixer-level
+    /// mirror of `SoundInstance.isLooping()` changing while the voice plays
+    /// (a `TickableSoundInstance` that stops being tickable keeps its clip
+    /// but finishes at sample end). Unknown ids are ignored.
+    SetVoiceLooping {
+        /// Voice to retune (`PlayDecoded*::voice_id`).
+        voice_id: u64,
+        /// `true` to wrap the cursor at sample end, `false` to let the
+        /// current pass finish.
+        looping: bool,
+    },
+    /// Move one voice that is not entity-bound (minecart, portal, a walking
+    /// ambient origin). Velocity stays as admitted, so Doppler is unchanged.
+    UpdateVoicePos {
+        /// Voice to move (`PlayDecoded*::voice_id`).
+        voice_id: u64,
+        /// New emission point in block coordinates.
+        pos: [f32; 3],
+    },
+    /// Retune one voice's volume/pitch mid-flight, exactly like vanilla
+    /// re-adjusting a tickable instance's `volume`/`pitch` every tick. The
+    /// live master and per-category sliders fold in the same way as at
+    /// admission. The vanilla range law keeps the range it was admitted
+    /// with.
+    UpdateVoiceGain {
+        /// Voice to retune (`PlayDecoded*::voice_id`).
+        voice_id: u64,
+        /// New volume `0..=1` (non-finite reads as silence).
+        volume: f32,
+        /// New playback-rate multiplier (clamped 0.5..=2.0).
+        pitch: f32,
+    },
+    /// Stop one voice with the 5 ms linear de-click ramp — the
+    /// mixer-level `SoundInstance.stop()` a `TickableSoundInstance` uses to
+    /// end rain, underwater ambience, minecart and portal loops without a
+    /// pop. A voice still waiting for admission never sounded, so it is
+    /// dropped outright.
+    StopVoice {
+        /// Voice to stop (`PlayDecoded*::voice_id`).
+        voice_id: u64,
+    },
+    /// Stop every queued and sounding voice of one vanilla sound source
+    /// (Stop Sound with a source filter). Matching voices ramp out; voices
+    /// in other categories are untouched.
+    StopCategory {
+        /// Vanilla sound-source id `0..=9`.
+        category: i32,
+    },
+    /// Stop every sounding voice (Stop Sound with a match-all filter),
+    /// looping voices included. This is the fail-safe/teardown path — the
+    /// device may be going away — so it cuts immediately and frees every
+    /// slot instead of ramping.
     StopAll,
     /// Ask the mix thread to exit its loop cleanly.
     Shutdown,
@@ -3356,6 +3449,21 @@ struct MixVoiceSlot {
     /// range fade + stereo pan, zero spatial DSP — exactly like vanilla
     /// OpenAL positional audio. `None` for spatialized and 2D voices.
     vanilla_range_m: Option<f32>,
+    /// Admitted emitter velocity in blocks/second — re-applied whenever
+    /// [`AudioCmd::UpdateVoicePos`] moves the source, so a position-only
+    /// update never silently kills Doppler.
+    velocity: [f32; 3],
+    /// `true` for a vanilla looping `SoundInstance`: the render cursor wraps
+    /// modulo the clip length and only a stop command retires the voice.
+    looping: bool,
+    /// De-click release envelope, `1.0` while sounding. `release_step == 0.0`
+    /// is the normal state (no stop requested), so the per-frame multiply is
+    /// by exactly `1.0` and the render is bit-identical to the un-enveloped
+    /// path.
+    release_gain: f32,
+    /// Envelope decay per rendered frame once a stop was requested, from
+    /// `VOICE_RELEASE_SECONDS`; `0.0` when no release is running.
+    release_step: f32,
 }
 
 impl MixVoiceSlot {
@@ -3374,12 +3482,40 @@ impl MixVoiceSlot {
             category: 0,
             audible_range_m: f32::INFINITY,
             vanilla_range_m: None,
+            velocity: [0.0; 3],
+            looping: false,
+            release_gain: 1.0,
+            release_step: 0.0,
         }
+    }
+
+    /// Per-frame decay of the de-click release ramp at `sample_rate`
+    /// (`1.0 / (sample_rate * VOICE_RELEASE_SECONDS)`).
+    fn release_step_for(sample_rate: u32) -> f32 {
+        let frames = f64::from(sample_rate.max(1)) * f64::from(VOICE_RELEASE_SECONDS);
+        1.0 / frames.max(1.0) as f32
+    }
+
+    /// Start the de-click release ramp. Idempotent: a second stop request
+    /// while a ramp is already running must not reset the envelope to full —
+    /// that would step the gain back up and click again.
+    fn begin_release(&mut self, sample_rate: u32) {
+        if !self.active || self.release_step > 0.0 {
+            return;
+        }
+        self.release_gain = 1.0;
+        self.release_step = Self::release_step_for(sample_rate);
     }
 
     /// Next `out.len()` mono samples for the spatial path (zeros past the
     /// clip end; stereo assets are downmixed). Linear interpolation on the
     /// fractional pitch cursor — identical to `SoundMixer`'s render.
+    ///
+    /// A looping voice interpolates across the seam (the neighbour of the
+    /// last frame is the first frame) and wraps the cursor modulo the clip
+    /// length every frame, so the loop is continuous and the voice stays
+    /// active until it is stopped. An empty clip retires immediately — a
+    /// looping voice must never spin on a zero-length wrap.
     fn render_mono(&mut self, out: &mut [f32]) {
         let Some(pcm) = &self.pcm else {
             out.fill(0.0);
@@ -3387,24 +3523,61 @@ impl MixVoiceSlot {
             return;
         };
         let frames = pcm.frames();
+        if frames == 0 {
+            // Zero-length payload: nothing to render and nothing to wrap.
+            out.fill(0.0);
+            self.active = false;
+            return;
+        }
+        let looping = self.looping;
         let mono_at = |i: usize| -> f32 {
             match &**pcm {
                 DecodedPcm::Mono(v) => v[i],
                 DecodedPcm::Stereo(v) => (v[i][0] + v[i][1]) * 0.5,
             }
         };
+        // De-click release state, applied per rendered frame.
+        let mut env = self.release_gain;
+        let env_step = self.release_step;
+        let mut released = false;
         for s in out.iter_mut() {
+            if looping && self.cursor >= frames as f64 {
+                // Sample-accurate wrap: whole periods drop and the
+                // fractional phase survives, so even a pitch-scaled step
+                // longer than the clip can never leave the cursor outside.
+                // Wrapping before the read also keeps a loop flag flipped on
+                // a cursor that already passed sample end in bounds.
+                self.cursor %= frames as f64;
+            }
             let i = self.cursor as usize;
-            *s = if i + 1 < frames {
+            *s = if looping {
+                let next = if i + 1 == frames { 0 } else { i + 1 };
+                let frac = (self.cursor - i as f64) as f32;
+                let a = mono_at(i);
+                a + (mono_at(next) - a) * frac
+            } else if i + 1 < frames {
                 let frac = (self.cursor - i as f64) as f32;
                 let a = mono_at(i);
                 a + (mono_at(i + 1) - a) * frac
             } else {
                 0.0
             };
+            *s *= env;
             self.cursor += self.step;
+            if env_step > 0.0 {
+                env -= env_step;
+                if env <= 0.0 {
+                    env = 0.0;
+                    released = true;
+                }
+            }
         }
-        if self.cursor as usize >= frames.saturating_sub(1) {
+        self.release_gain = env;
+        if released {
+            // Ramp finished: retire the slot (the payload `Arc` is dropped at
+            // the next admission, exactly like a finished one-shot).
+            self.active = false;
+        } else if !looping && self.cursor as usize >= frames.saturating_sub(1) {
             self.active = false;
         }
     }
@@ -3412,32 +3585,61 @@ impl MixVoiceSlot {
     /// 2D bypass render straight into the stereo mix: stereo keeps L/R,
     /// mono duplicates — no engine, no reverb send. One interpolated
     /// stereo frame per output frame; mono frames read as `[s, s]`, which
-    /// reproduces the old per-channel math bit-for-bit.
+    /// reproduces the old per-channel math bit-for-bit. Looping and the
+    /// de-click release behave exactly as in [`Self::render_mono`].
     fn render_2d(&mut self, out: &mut [f32]) {
         let Some(pcm) = &self.pcm else {
             self.active = false;
             return;
         };
         let frames = pcm.frames();
+        if frames == 0 {
+            self.active = false;
+            return;
+        }
         let gain = self.gain;
+        let looping = self.looping;
         let frame_at = |i: usize| -> [f32; 2] {
             match &**pcm {
                 DecodedPcm::Stereo(v) => v[i],
                 DecodedPcm::Mono(v) => [v[i], v[i]],
             }
         };
+        let mut env = self.release_gain;
+        let env_step = self.release_step;
+        let mut released = false;
         for i in 0..out.len() / 2 {
+            if looping && self.cursor >= frames as f64 {
+                self.cursor %= frames as f64;
+            }
             let idx = self.cursor as usize;
-            if idx + 1 < frames {
+            let next = if looping {
+                Some(if idx + 1 == frames { 0 } else { idx + 1 })
+            } else if idx + 1 < frames {
+                Some(idx + 1)
+            } else {
+                None
+            };
+            if let Some(next) = next {
                 let frac = (self.cursor - idx as f64) as f32;
                 let a = frame_at(idx);
-                let b = frame_at(idx + 1);
-                out[2 * i] += (a[0] + (b[0] - a[0]) * frac) * gain;
-                out[2 * i + 1] += (a[1] + (b[1] - a[1]) * frac) * gain;
+                let b = frame_at(next);
+                out[2 * i] += (a[0] + (b[0] - a[0]) * frac) * gain * env;
+                out[2 * i + 1] += (a[1] + (b[1] - a[1]) * frac) * gain * env;
             }
             self.cursor += self.step;
+            if env_step > 0.0 {
+                env -= env_step;
+                if env <= 0.0 {
+                    env = 0.0;
+                    released = true;
+                }
+            }
         }
-        if self.cursor as usize >= frames.saturating_sub(1) {
+        self.release_gain = env;
+        if released {
+            self.active = false;
+        } else if !looping && self.cursor as usize >= frames.saturating_sub(1) {
             self.active = false;
         }
     }
@@ -3615,7 +3817,7 @@ impl AudioMixCore {
                 attenuation_distance,
                 is_2d,
                 category,
-            } => self.pending.push_back(PendingVoice {
+            } => self.queue_voice(PendingVoice {
                 voice_id,
                 pcm,
                 pos,
@@ -3625,6 +3827,29 @@ impl AudioMixCore {
                 attenuation_distance,
                 is_2d,
                 category,
+                looping: false,
+            }),
+            AudioCmd::PlayDecodedLooping {
+                voice_id,
+                pcm,
+                pos,
+                entity_id,
+                volume,
+                pitch,
+                attenuation_distance,
+                is_2d,
+                category,
+            } => self.queue_voice(PendingVoice {
+                voice_id,
+                pcm,
+                pos,
+                entity_id,
+                volume,
+                pitch,
+                attenuation_distance,
+                is_2d,
+                category,
+                looping: true,
             }),
             AudioCmd::SetVolumes {
                 master,
@@ -3643,6 +3868,17 @@ impl AudioMixCore {
                 occlusion_db,
                 reverb_send,
             } => self.apply_acoustic_result(voice_id, occlusion_db, reverb_send),
+            AudioCmd::SetVoiceLooping { voice_id, looping } => {
+                self.set_voice_looping(voice_id, looping);
+            }
+            AudioCmd::UpdateVoicePos { voice_id, pos } => self.update_voice_pos(voice_id, pos),
+            AudioCmd::UpdateVoiceGain {
+                voice_id,
+                volume,
+                pitch,
+            } => self.update_voice_gain(voice_id, volume, pitch),
+            AudioCmd::StopVoice { voice_id } => self.stop_voice(voice_id),
+            AudioCmd::StopCategory { category } => self.stop_category(category),
             AudioCmd::StopAll => {
                 self.pending.clear();
                 for slot in &mut self.slots {
@@ -3651,6 +3887,118 @@ impl AudioMixCore {
                 }
             }
             AudioCmd::Shutdown => self.wants_shutdown = true,
+        }
+    }
+
+    /// Queue one decoded payload for the metered admission batch. Both play
+    /// commands land here; only the loop flag differs.
+    fn queue_voice(&mut self, voice: PendingVoice) {
+        self.pending.push_back(voice);
+    }
+
+    /// `SetVoiceLooping`: flip the loop flag on a queued or sounding voice.
+    /// A voice that has not been admitted yet keeps the flag into admission,
+    /// so `PlayDecoded` + `SetVoiceLooping` on the same ring is equivalent to
+    /// `PlayDecodedLooping`. A repeated `voice_id` (one pending plus one
+    /// sounding) is retuned in both places, never just the first one found.
+    fn set_voice_looping(&mut self, voice_id: u64, looping: bool) {
+        for pending in self.pending.iter_mut().filter(|v| v.voice_id == voice_id) {
+            pending.looping = looping;
+        }
+        for slot in self
+            .slots
+            .iter_mut()
+            .filter(|s| s.active && s.voice_id == voice_id)
+        {
+            slot.looping = looping;
+        }
+    }
+
+    /// `UpdateVoicePos`: move a voice that is not entity-bound. The admitted
+    /// velocity is re-applied, so Doppler survives a position-only update.
+    fn update_voice_pos(&mut self, voice_id: u64, pos: [f32; 3]) {
+        for pending in self.pending.iter_mut().filter(|v| v.voice_id == voice_id) {
+            pending.pos = pos;
+        }
+        for slot in self
+            .slots
+            .iter_mut()
+            .filter(|s| s.active && s.voice_id == voice_id)
+        {
+            slot.position = pos;
+            let velocity = slot.velocity;
+            if let Some(engine) = &mut slot.engine {
+                engine.set_source(SoundSource {
+                    position: pos,
+                    velocity,
+                });
+            }
+        }
+    }
+
+    /// `UpdateVoiceGain`: retune a queued or sounding voice's volume/pitch.
+    /// The live master and per-category sliders fold into the sounding gain
+    /// exactly as admission does. Non-finite input reads as silence, and a
+    /// non-finite pitch keeps the current value — a NaN step would stall the
+    /// cursor at frame 0 and leak the slot forever.
+    fn update_voice_gain(&mut self, voice_id: u64, volume: f32, pitch: f32) {
+        // Raw (unclamped) volume: admission re-derives the vanilla range law
+        // `attenuation_distance * max(volume, 1.0)` and the `LongRange`
+        // acoustic class from it, so a high-energy emitter retuned while it is
+        // still queued must keep its `> 1.0` volume.
+        let raw_volume = if volume.is_finite() {
+            volume.max(0.0)
+        } else {
+            0.0
+        };
+        for pending in self.pending.iter_mut().filter(|v| v.voice_id == voice_id) {
+            pending.volume = raw_volume;
+            if pitch.is_finite() {
+                pending.pitch = pitch;
+            }
+        }
+        let master = self.master_gain;
+        let category_gain = self.category_gain;
+        for slot in self
+            .slots
+            .iter_mut()
+            .filter(|s| s.active && s.voice_id == voice_id)
+        {
+            let category = slot.category.clamp(0, 9) as usize;
+            let gain = raw_volume.clamp(0.0, 1.0) * master * category_gain[category];
+            slot.gain = gain.clamp(0.0, 1.0);
+            if pitch.is_finite() {
+                slot.step = f64::from(pitch.clamp(0.5, 2.0));
+            }
+        }
+    }
+
+    /// `StopVoice`: de-click stop of one voice. A queued voice never sounded,
+    /// so it is dropped outright; a sounding voice ramps out over
+    /// `VOICE_RELEASE_SECONDS` and then frees its slot. A second request for
+    /// a voice already ramping is a no-op (never a gain step back up).
+    fn stop_voice(&mut self, voice_id: u64) {
+        self.pending.retain(|v| v.voice_id != voice_id);
+        let sample_rate = self.sample_rate;
+        if let Some(slot) = self
+            .slots
+            .iter_mut()
+            .find(|s| s.active && s.voice_id == voice_id)
+        {
+            slot.begin_release(sample_rate);
+        }
+    }
+
+    /// `StopCategory`: vanilla "stop sound by source". Every queued or
+    /// sounding voice in `category` stops (ramping when it was already
+    /// sounding); other categories are untouched.
+    fn stop_category(&mut self, category: i32) {
+        self.pending.retain(|v| v.category != category);
+        let sample_rate = self.sample_rate;
+        for slot in &mut self.slots {
+            if slot.category == category {
+                slot.begin_release(sample_rate);
+            }
         }
     }
 
@@ -3720,6 +4068,7 @@ impl AudioMixCore {
         for slot in &mut self.slots {
             if slot.entity_id == Some(entity_id) {
                 slot.position = pos;
+                slot.velocity = vel;
                 if let Some(engine) = &mut slot.engine {
                     engine.set_source(SoundSource {
                         position: pos,
@@ -3869,6 +4218,10 @@ impl AudioMixCore {
             category: voice.category,
             audible_range_m,
             vanilla_range_m,
+            velocity,
+            looping: voice.looping,
+            release_gain: 1.0,
+            release_step: 0.0,
         };
     }
 
@@ -4837,6 +5190,261 @@ mod tests {
             is_2d: false,
             category,
         }
+    }
+
+    /// Looping twin of [`play_cmd`] on the 2D bypass (`is_2d: true`): the
+    /// capture then carries the clip frames unscaled (admission gain is
+    /// exactly 1.0 and the limiter is a no-op below the 0.8 knee), so the
+    /// loop seam can be asserted sample-accurately.
+    fn play_looping_cmd(voice_id: u64, pcm: &Arc<DecodedPcm>, category: i32) -> AudioCmd {
+        AudioCmd::PlayDecodedLooping {
+            voice_id,
+            pcm: Arc::clone(pcm),
+            pos: [0.0, 64.0, 0.0],
+            entity_id: None,
+            volume: 1.0,
+            pitch: 1.0,
+            attenuation_distance: 16.0,
+            is_2d: true,
+            category,
+        }
+    }
+
+    /// Core over a capturing sink at the mix rate, plus its command ring, its
+    /// telemetry and the captured interleaved i16 stream.
+    fn capturing_core() -> (
+        AudioMixCore,
+        Arc<Mutex<Vec<i16>>>,
+        AudioCmdRing,
+        AudioMixTelemetry,
+    ) {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let core = AudioMixCore::new(
+            Box::new(CaptureSink {
+                blocks: Arc::clone(&captured),
+            }),
+            &AudioMixThreadOptions::default(),
+        );
+        (
+            core,
+            captured,
+            AudioCmdRing::new(AUDIO_CMD_RING_CAPACITY),
+            AudioMixTelemetry::default(),
+        )
+    }
+
+    /// Snapshot of the interleaved i16 samples written to the sink so far.
+    fn captured_pcm(captured: &Arc<Mutex<Vec<i16>>>) -> Vec<i16> {
+        captured.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// A vanilla looping `SoundInstance` must stay sounding across blocks and
+    /// wrap sample-accurately: 64 frames rendered over three 128-frame blocks
+    /// is 384 output frames, i.e. six loop periods, and every output frame
+    /// must be the clip frame at `n % 64`. Pre-fix the voice retired after its
+    /// first 64 frames and everything after that was silence.
+    #[test]
+    fn looping_voice_wraps_sample_accurately_across_blocks() {
+        let (mut core, captured, ring, telemetry) = capturing_core();
+        core.set_listener_pose([0.0, 64.0, 0.0], [0.0; 3], 0.0, 0.0, false);
+        // Strictly increasing ramp, all below the limiter knee: a wrap shows
+        // up as a jump back to the first value.
+        let clip: Vec<f32> = (0..64).map(|i| 0.1 + i as f32 * 0.005).collect();
+        let pcm = Arc::new(DecodedPcm::Mono(clip.clone()));
+        assert!(ring.try_push(play_looping_cmd(11, &pcm, SOUND_CATEGORY_WEATHER)));
+        for _ in 0..3 {
+            core.step_one_block(&ring, &telemetry);
+        }
+        assert!(
+            core.slots
+                .iter()
+                .any(|s| s.active && s.voice_id == 11 && s.looping),
+            "a looping voice must stay active past its sample end"
+        );
+        assert_eq!(telemetry.active_voices.load(Ordering::Relaxed), 1);
+        let out = captured_pcm(&captured);
+        assert_eq!(out.len(), 3 * AUDIO_MIX_BLOCK_SAMPLES);
+        for n in 0..out.len() / 2 {
+            let want = f32_to_s16(clip[n % 64]);
+            assert_eq!(
+                out[2 * n],
+                want,
+                "L frame {n} (loop frame {}) did not wrap sample-accurately",
+                n % 64
+            );
+            assert_eq!(out[2 * n + 1], want, "R frame {n} (loop frame {})", n % 64);
+        }
+        // Six full periods plus the seam frames really did render audio.
+        assert!(out.iter().any(|&s| s != 0), "loop rendered silence");
+    }
+
+    /// The unchanged one-shot path: `PlayDecoded` still retires at sample end
+    /// and leaves digital silence behind — the looping flag must not leak into
+    /// existing callers.
+    #[test]
+    fn one_shot_voice_still_retires_at_sample_end() {
+        let (mut core, captured, ring, telemetry) = capturing_core();
+        let pcm = Arc::new(DecodedPcm::Mono(vec![0.25; 64]));
+        assert!(ring.try_push(AudioCmd::PlayDecoded {
+            voice_id: 61,
+            pcm: Arc::clone(&pcm),
+            pos: [0.0, 64.0, 0.0],
+            entity_id: None,
+            volume: 1.0,
+            pitch: 1.0,
+            attenuation_distance: 16.0,
+            is_2d: true,
+            category: SOUND_CATEGORY_BLOCK,
+        }));
+        for _ in 0..2 {
+            core.step_one_block(&ring, &telemetry);
+        }
+        assert!(
+            !core.slots.iter().any(|s| s.active),
+            "a one-shot must retire at sample end"
+        );
+        let out = captured_pcm(&captured);
+        assert_eq!(out[0], f32_to_s16(0.25), "the clip must have sounded");
+        assert!(
+            out[AUDIO_MIX_BLOCK_SAMPLES..].iter().all(|&s| s == 0),
+            "a finished one-shot must leave digital silence"
+        );
+    }
+
+    /// An empty payload can never be wrapped: a looping voice over zero frames
+    /// retires on its first block instead of spinning on `cursor % 0`.
+    #[test]
+    fn empty_pcm_looping_voice_retires_without_hanging() {
+        let (mut core, captured, ring, telemetry) = capturing_core();
+        let pcm = Arc::new(DecodedPcm::Mono(Vec::new()));
+        assert!(ring.try_push(play_looping_cmd(51, &pcm, SOUND_CATEGORY_WEATHER)));
+        core.step_one_block(&ring, &telemetry);
+        assert_eq!(telemetry.blocks_mixed.load(Ordering::Relaxed), 1);
+        assert!(
+            !core.slots.iter().any(|s| s.active),
+            "an empty looping clip must retire immediately"
+        );
+        assert!(captured_pcm(&captured).iter().all(|&s| s == 0));
+        // The mix thread keeps its cadence: later blocks still run.
+        for _ in 0..3 {
+            core.step_one_block(&ring, &telemetry);
+        }
+        assert_eq!(telemetry.blocks_mixed.load(Ordering::Relaxed), 4);
+    }
+
+    /// `StopVoice` de-clicks: the voice keeps sounding at the moment of the
+    /// stop, ramps linearly to silence over ~5 ms (240 frames) and then frees
+    /// its slot — no step from full level to zero.
+    #[test]
+    fn stop_voice_ramps_a_looping_voice_out_and_frees_the_slot() {
+        let (mut core, captured, ring, telemetry) = capturing_core();
+        let pcm = Arc::new(DecodedPcm::Mono(vec![0.4; 4096]));
+        assert!(ring.try_push(play_looping_cmd(31, &pcm, SOUND_CATEGORY_WEATHER)));
+        core.step_one_block(&ring, &telemetry);
+        let level = f32_to_s16(0.4);
+        assert_eq!(captured_pcm(&captured)[0], level);
+        assert!(ring.try_push(AudioCmd::StopVoice { voice_id: 31 }));
+        // Block 2 = ramp frames 0..128, block 3 = ramp frames 128..240 (the
+        // release retires the voice at ramp frame 239).
+        for _ in 0..2 {
+            core.step_one_block(&ring, &telemetry);
+        }
+        let out = captured_pcm(&captured);
+        let at = |frame: usize| out[2 * frame];
+        assert_eq!(at(128), level, "the ramp must start at the current level");
+        let half = at(248);
+        assert!(
+            (6000..7000).contains(&half),
+            "ramp should be at ~half level 120 frames in: {half}"
+        );
+        assert!(
+            out[2 * 368..].iter().all(|&s| s == 0),
+            "the voice must be silent once the 5 ms ramp has finished"
+        );
+        // De-click: no sample-to-sample step anywhere near the stop. A hard
+        // cut would jump the full level (≈13107) in one frame.
+        let mut worst = 0i32;
+        for frame in 120..380 {
+            worst = worst.max((i32::from(at(frame)) - i32::from(at(frame + 1))).abs());
+        }
+        assert!(worst <= 100, "stopping clicked: {worst} counts per frame");
+        assert!(
+            !core.slots.iter().any(|s| s.active),
+            "the faded voice must free its slot"
+        );
+    }
+
+    /// `StopCategory` follows vanilla "stop sound by source": the looping
+    /// voices in that category end, every other category keeps sounding.
+    #[test]
+    fn stop_category_stops_only_that_categories_voices() {
+        let (mut core, captured, ring, telemetry) = capturing_core();
+        let rain = Arc::new(DecodedPcm::Mono(vec![0.2; 512]));
+        let ambience = Arc::new(DecodedPcm::Mono(vec![0.2; 512]));
+        assert!(ring.try_push(play_looping_cmd(41, &rain, SOUND_CATEGORY_WEATHER)));
+        assert!(ring.try_push(play_looping_cmd(42, &ambience, SOUND_CATEGORY_AMBIENT)));
+        core.step_one_block(&ring, &telemetry);
+        assert_eq!(telemetry.active_voices.load(Ordering::Relaxed), 2);
+        captured.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        assert!(ring.try_push(AudioCmd::StopCategory {
+            category: SOUND_CATEGORY_WEATHER
+        }));
+        for _ in 0..6 {
+            core.step_one_block(&ring, &telemetry);
+        }
+        assert!(
+            !core.slots
+                .iter()
+                .any(|s| s.active && s.voice_id == 41),
+            "the stopped category's loop must be gone"
+        );
+        assert!(
+            core.slots
+                .iter()
+                .any(|s| s.active && s.voice_id == 42 && s.looping),
+            "a different category's loop must keep sounding"
+        );
+        // Only the ambient loop is left: ~0.2, never silence.
+        let out = captured_pcm(&captured);
+        let last_block = &out[out.len() - AUDIO_MIX_BLOCK_SAMPLES..];
+        assert!(
+            last_block.iter().all(|&s| s == f32_to_s16(0.2)),
+            "ambient loop must still be at full level after the weather stop"
+        );
+    }
+
+    /// `PlayDecoded` + `SetVoiceLooping` is the same voice as
+    /// `PlayDecodedLooping`, and clearing the flag mid-flight lets the current
+    /// pass finish at sample end.
+    #[test]
+    fn set_voice_looping_retunes_a_running_voice() {
+        let (mut core, _captured, ring, telemetry) = capturing_core();
+        let pcm = mono_tone(64);
+        assert!(ring.try_push(play_cmd(21, &pcm, [0.0, 64.0, 0.0], 3)));
+        assert!(ring.try_push(AudioCmd::SetVoiceLooping {
+            voice_id: 21,
+            looping: true
+        }));
+        for _ in 0..3 {
+            core.step_one_block(&ring, &telemetry);
+        }
+        assert!(
+            core.slots
+                .iter()
+                .any(|s| s.active && s.voice_id == 21 && s.looping),
+            "the queued voice must pick up the loop flag before admission"
+        );
+        assert!(ring.try_push(AudioCmd::SetVoiceLooping {
+            voice_id: 21,
+            looping: false
+        }));
+        for _ in 0..2 {
+            core.step_one_block(&ring, &telemetry);
+        }
+        assert!(
+            !core.slots.iter().any(|s| s.active && s.voice_id == 21),
+            "clearing the flag must let the current pass finish"
+        );
     }
 
     /// Vanilla wire yaw/pitch must be negated into the engine's look
