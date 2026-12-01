@@ -6144,6 +6144,18 @@ pub fn lookup_extra(c: char) -> Option<(usize, GlyphBitmap)> {
 /// `true` when `cp` sits in a Unicode East-Asian full-width range — used to
 /// pick the wide fallback box for unmapped codepoints so they still advance
 /// two cells and never overlap neighbors.
+///
+/// DEBT (AGENTS.md "Data-driven vanilla parity"): Vanilla derives both the
+/// painted width and the advance of a codepoint from the resolved provider
+/// glyph (`UnihexProvider$Glyph.right - left + 1`), and a codepoint no
+/// provider covers renders Vanilla's `MissingGlyph` (`5 × 8` solid, advance
+/// `6`) — there is no East-Asian-width list anywhere in the bytecode. This
+/// range list is only the fallback box class for a host with **no** installed
+/// font data, i.e. the branch the atlas ([`GlyphAtlas::ink_span`],
+/// [`GlyphAtlas::unihex_advance`]) and [`MISSING_GLYPH_ROWS`] replace; the
+/// missing extractor is a Unicode East-Asian-Width artifact for the
+/// `vanilla_data` pipeline. Do not extend it to decide the advance or the
+/// painted box of a glyph a provider resolved.
 pub fn is_fullwidth_codepoint(cp: u32) -> bool {
     matches!(
         cp,
@@ -6201,19 +6213,182 @@ fn hex_val(b: u8) -> Option<u32> {
     }
 }
 
+/// Vanilla `UnihexProvider$LineData.d()` over one glyph's 16 rows: OR every
+/// scanline, then
+///
+/// * a zero OR means no ink — `left 0`, `right = width` (`iconst_0; iload_2`),
+///   which makes the span one px wider than the grid on purpose;
+/// * otherwise `left = Integer.numberOfLeadingZeros(combined)` and
+///   `right = 32 - Integer.numberOfTrailingZeros(combined) - 1`, measured over
+///   the provider's 32-bit left-justified row word. The rows here are already
+///   left-justified in a 16-bit word, so the same counts apply directly.
+fn ink_span_of(rows: &[u16; 16], cols: u8) -> UnihexInkSpan {
+    let combined = rows.iter().fold(0u16, |acc, &row| acc | row);
+    if combined == 0 {
+        return UnihexInkSpan {
+            left: 0,
+            right: (u32::from(cols.max(1)) * 8) as u8,
+        };
+    }
+    UnihexInkSpan {
+        left: combined.leading_zeros() as u8,
+        right: 16 - combined.trailing_zeros() as u8 - 1,
+    }
+}
+
+/// Crop the 16 rows to `span`: shift the ink left by `span.left` so the
+/// provider's first inked column sits on the glyph box origin, and blank every
+/// column outside `span`. Vanilla uploads only columns `[left, right]` into the
+/// sheet (`fls.a(IntBuffer, LineData, int, int)`), so a glyph whose ink starts
+/// mid-grid lands flush at the pen instead of `left / 2` px to its right.
+fn crop_to_ink(rows: &[u16; 16], span: UnihexInkSpan) -> [u16; 16] {
+    let shift = u32::from(span.left);
+    let columns = span.columns().min(16);
+    let mask = if columns >= 16 {
+        u16::MAX
+    } else {
+        u16::MAX << (16 - columns)
+    };
+    let mut out = [0u16; 16];
+    for (dst, &row) in out.iter_mut().zip(rows.iter()) {
+        *dst = row.checked_shl(shift).unwrap_or(0) & mask;
+    }
+    out
+}
+
+/// Unifont source pixels per baked font pixel — Vanilla
+/// `UnihexProvider$Glyph$1.oversample()` returns exactly `2.0f`
+/// (`fls$d$1.d()`), so both the glyph box and the keep-out span are the
+/// source span halved.
+pub const UNIHEX_OVERSAMPLE: u32 = 2;
+
+/// Glyph box height of a Unihex glyph in scale-1 font pixels: Vanilla
+/// `SheetGlyphInfo.getPixelHeight()` is `16` (`fls$d$1.b()`) and
+/// `getDown() - getUp()` is `pixelHeight / oversample` = `16 / 2`.
+pub const UNIHEX_BOX_H: u32 = 8;
+
+/// Vanilla `UnihexProvider$Glyph.getAdvance()`: `span / 2 + 1` with **integer**
+/// division (`fls$d.getAdvance()`: `c()` → `iconst_2; idiv; iconst_1; iadd`
+/// over `right - left + 1`). A standard 16-px CJK ideograph therefore advances
+/// `16 / 2 + 1 = 9` px and paints an `8` px box, not a 12-px cell.
+pub fn unihex_advance_span(span: u32) -> u32 {
+    span / UNIHEX_OVERSAMPLE + 1
+}
+
+/// Vanilla `UnihexProvider$Glyph` ink bounds — the inclusive column range
+/// `[left..=right]` of the glyph's ink inside the provider's own column grid.
+///
+/// `UnihexProvider$Definition` stores it per glyph (`fls$d.left/right`) after
+/// applying the provider's `size_overrides`, and the bake uploads only those
+/// columns, so a glyph whose ink starts at column `n` is left-aligned at the
+/// pen instead of being offset by `n / 2` px.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnihexInkSpan {
+    /// First inked column of the provider grid.
+    pub left: u8,
+    /// Last inked column, inclusive.
+    pub right: u8,
+}
+
+impl Default for UnihexInkSpan {
+    fn default() -> Self {
+        // Vanilla's zero-glyph rule (`fls$f.d()`: `combined == 0` ⇒
+        // `(0, width)`) resolves to the same empty span a `Default` glyph
+        // carries; `0..=0` is one blank column.
+        Self { left: 0, right: 0 }
+    }
+}
+
+impl UnihexInkSpan {
+    /// `right - left + 1` — Vanilla `fls$d.c()`.
+    pub fn columns(self) -> u32 {
+        u32::from(self.right).saturating_sub(u32::from(self.left)) + 1
+    }
+
+    /// Painted box width in scale-1 font pixels: `pixelWidth / oversample`
+    /// (`fls$d$1.a()` `span` over `d()` `2.0f`), i.e. `span / 2.0` — a
+    /// fractional value for an odd span, exactly like the bytecode.
+    pub fn box_w(self) -> f32 {
+        self.columns() as f32 / UNIHEX_OVERSAMPLE as f32
+    }
+
+    /// Vanilla `getAdvance()`: [`unihex_advance_span`] of [`Self::columns`].
+    pub fn advance(self) -> u32 {
+        unihex_advance_span(self.columns())
+    }
+}
+
+/// One Vanilla `unihex` `size_overrides` row: every codepoint in
+/// `from..=to` (inclusive both ends, `fls$b.a` offsets 148–226) that the hex
+/// data defines gets its ink span replaced by `left..=right`. The real
+/// `include/unifont.json` uses this to force `left 0, right 15` over the CJK,
+/// Hiragana, Katakana and Hangul blocks, which is why those glyphs all advance
+/// 9 px regardless of their own ink.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnihexInkOverride {
+    pub from: u32,
+    pub to: u32,
+    pub left: u8,
+    pub right: u8,
+}
+
+/// Vanilla `MissingGlyph` glyph box (`flj.d()`, the `MISSING` face): a solid
+/// `5 × 8` block, verified at `flj.a(5, 8, flj::b)` where the per-pixel
+/// predicate is a constant `-1`.
+pub const MISSING_GLYPH_WIDTH: u32 = 5;
+
+/// Vanilla `MissingGlyph` box height (`flj.d()`).
+pub const MISSING_GLYPH_HEIGHT: u32 = 8;
+
+/// Vanilla `MissingGlyph.getAdvance()`: `this.c.getWidth() + 1` = `5 + 1`.
+pub const MISSING_GLYPH_ADVANCE: u32 = 6;
+
+/// One `MISSING` row mask, derived from the box width rather than tabulated:
+/// the face is "every pixel of the 5×8 box lit".
+pub const MISSING_GLYPH_ROW: u8 = u8::MAX << (8 - MISSING_GLYPH_WIDTH as u32);
+
+/// Vanilla `MissingGlyph` `MISSING` bitmap rows (`flj.d()`), MSB = leftmost.
+pub const MISSING_GLYPH_ROWS: [u8; MISSING_GLYPH_HEIGHT as usize] = [MISSING_GLYPH_ROW; 8];
+
 /// Full-height Unifont source rows: `cells` columns of 8 px (1 or 2)
 /// and the 16 source scanlines, MSB = leftmost pixel. Half-width (8×16)
 /// glyphs keep their ink left-justified in the high byte so
 /// `row & (0x8000 >> col)` is one uniform bit test for both widths.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GlyphRows16 {
-    /// 1 = 8×16 half-width, 2 = 16×16 full-width.
+    /// 1 = 8×16 half-width, 2 = 16×16 full-width source class.
     pub cells: u8,
-    /// The 16 scanlines, left-justified.
+    /// Provider ink span, or `None` when the glyph did not come from a
+    /// `unihex` provider (a decimated `bitmap` cell has no provider ink
+    /// bounds — its box comes from [`ProviderCell`]).
+    pub ink: Option<UnihexInkSpan>,
+    /// The 16 scanlines, cropped to the ink span and left-justified.
     pub rows: [u16; 16],
 }
 
 impl GlyphRows16 {
+    /// Painted box width in scale-1 font pixels for a `unihex` glyph, or the
+    /// full source width when the span is unknown.
+    pub fn box_w(&self) -> f32 {
+        match self.ink {
+            Some(ink) => ink.box_w(),
+            None => (u32::from(self.cells.max(1)) * 8) as f32,
+        }
+    }
+
+    /// Vanilla `UnihexProvider$Glyph.getAdvance()` for a `unihex` glyph.
+    pub fn unihex_advance(&self) -> Option<u32> {
+        self.ink.map(UnihexInkSpan::advance)
+    }
+
+    /// Source columns the cropped art actually occupies.
+    pub fn ink_columns(&self) -> u32 {
+        match self.ink {
+            Some(ink) => ink.columns(),
+            None => u32::from(self.cells.max(1)) * 8,
+        }
+    }
+
     /// Deterministic 2:1 vertical decimation into the built-in 8-row
     /// canvas: adjacent source rows are pairwise OR'd (no stroke is
     /// dropped); the 16-bit row splits into the two tiles.
@@ -6230,10 +6405,13 @@ impl GlyphRows16 {
         }
     }
 
-    /// `true` when source pixel `(col, row)` is set.
+    /// `true` when source pixel `(col, row)` is set — `col` is measured from
+    /// the cropped box origin (column `ink.left` of the provider grid).
     pub fn lit(&self, col: u32, row: u32) -> bool {
-        (col < u32::from(self.cells.max(1)) * 8 && row < 16)
-            && self.rows[row as usize] & (0x8000u16 >> col) != 0
+        // A zero-glyph span can be one wider than the source grid
+        // (`fls$f.d()` returns `right = width`), so bound on both.
+        let columns = self.ink_columns().min(16);
+        (col < columns && row < 16) && self.rows[row as usize] & (0x8000u16 >> col) != 0
     }
 }
 
@@ -6345,6 +6523,33 @@ impl GlyphAtlas {
         self.glyphs.get(&(c as u32)).copied()
     }
 
+    /// Every loaded full-height glyph, ordered by codepoint — the input for
+    /// filtering a freshly parsed pack down to the codepoints one `unihex`
+    /// provider actually owns.
+    pub fn glyphs(&self) -> impl Iterator<Item = (u32, GlyphRows16)> + '_ {
+        self.glyphs.iter().map(|(&cp, &glyph)| (cp, glyph))
+    }
+
+    /// Provider ink span of `c`'s `unihex` glyph, if the atlas has one.
+    pub fn ink_span(&self, c: char) -> Option<UnihexInkSpan> {
+        self.glyphs.get(&(c as u32)).and_then(|glyph| glyph.ink)
+    }
+
+    /// Vanilla `UnihexProvider$Glyph.getAdvance()` for `c` — the painted glyph
+    /// box plus its one-pixel gutter (`span / 2 + 1`), or `None` when `c` is
+    /// not a `unihex` glyph.
+    pub fn unihex_advance(&self, c: char) -> Option<u32> {
+        self.glyphs
+            .get(&(c as u32))
+            .and_then(GlyphRows16::unihex_advance)
+    }
+
+    /// Record a `unihex` glyph exactly as the provider parsed it — ink span
+    /// and crop included. Replaces any previous glyph for `c`.
+    pub fn insert_unifont(&mut self, c: char, glyph: GlyphRows16) {
+        self.glyphs.insert(c as u32, glyph);
+    }
+
     /// `bitmap` provider cell for `c` at native resolution, when a provider
     /// bitmap — not Unifont — won the codepoint.
     pub fn provider_cell(&self, c: char) -> Option<ProviderCell> {
@@ -6423,6 +6628,9 @@ impl GlyphAtlas {
             c as u32,
             GlyphRows16 {
                 cells: bitmap.cells,
+                // A decimated `bitmap` cell has no provider ink span; its box
+                // is [`ProviderCell`]'s, not a unihex `left`/`right`.
+                ink: None,
                 rows,
             },
         );
@@ -6431,6 +6639,13 @@ impl GlyphAtlas {
     /// Pixel width of `text` at `scale` under this atlas: characters the
     /// atlas covers advance by their loaded width, everything else by the
     /// built-in lookup (`\n` resets the line).
+    ///
+    /// This is the pack-author diagnostic estimate, not Vanilla's pen: it
+    /// keeps the crate's 8/12-px cell classes. The production advance of a
+    /// `unihex` glyph is [`Self::unihex_advance`] (`span / 2 + 1`, i.e. 9 px
+    /// for a fullwidth CJK glyph), which is what
+    /// `megu_client_gpu::vanilla_font::VanillaFontMetrics` publishes into the
+    /// installed table that both renderers measure with.
     pub fn measure_text_px(&self, text: &str, scale: u32) -> (u32, u32) {
         let mut lines = 0u32;
         let mut width = 0u32;
@@ -6464,7 +6679,27 @@ impl GlyphAtlas {
     /// built-ins. Blank lines are skipped; every other deviation — bad
     /// digits, wrong hex length, out-of-BMP codepoint, duplicate entry,
     /// oversized input — is a hard error.
+    ///
+    /// Every glyph is cropped to its own ink bounds, exactly like Vanilla's
+    /// `UnihexProvider$Definition` → `$Glyph` step: the box starts at the
+    /// pen and is `(right - left + 1) / 2` px wide, and the advance is
+    /// `(right - left + 1) / 2 + 1`. Providers whose JSON declares
+    /// `size_overrides` must use [`Self::load_unifont_hex_with_overrides`]
+    /// instead, otherwise the forced spans (all the CJK blocks in the shipped
+    /// `include/unifont.json`) are lost.
     pub fn load_unifont_hex(text: &str) -> Result<Self, FontPackError> {
+        Self::load_unifont_hex_with_overrides(text, &[])
+    }
+
+    /// [`Self::load_unifont_hex`] with the provider's `size_overrides`
+    /// applied. An override replaces the ink span of every codepoint in
+    /// `from..=to` that the hex data defines — Vanilla `fls$b.a` offsets
+    /// 148–226 iterate the inclusive range and leave codepoints the pack does
+    /// not define untouched.
+    pub fn load_unifont_hex_with_overrides(
+        text: &str,
+        overrides: &[UnihexInkOverride],
+    ) -> Result<Self, FontPackError> {
         if text.len() > MAX_UNIFONT_HEX_BYTES {
             return Err(FontPackError {
                 line: 0,
@@ -6542,7 +6777,19 @@ impl GlyphAtlas {
                     rows[src_row] = ((bits[0] as u16) << 8) | bits[1] as u16;
                 }
             }
-            let glyph = GlyphRows16 { cells: cols, rows };
+            let span = overrides
+                .iter()
+                .find(|row| cp >= row.from && cp <= row.to)
+                .map(|row| UnihexInkSpan {
+                    left: row.left,
+                    right: row.right,
+                })
+                .unwrap_or_else(|| ink_span_of(&rows, cols));
+            let glyph = GlyphRows16 {
+                cells: cols,
+                ink: Some(span),
+                rows: crop_to_ink(&rows, span),
+            };
             if glyphs.insert(cp, glyph).is_some() {
                 return Err(FontPackError {
                     line,
@@ -6705,4 +6952,125 @@ pub fn external_provider_cells() -> Vec<(u32, ProviderCell)> {
         .as_ref()
         .map(|atlas| atlas.cells().collect())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A 16-column glyph whose ink lives only in columns 2..=13: one hex digit
+    /// per 4 columns, so each of the 16 rows is `3FFC` (bits 2..=13 set).
+    const INK_2_TO_13: &str = "4E00:3FFC3FFC3FFC3FFC3FFC3FFC3FFC3FFC3FFC3FFC3FFC3FFC3FFC3FFC3FFC3FFC";
+
+    /// The shipped `include/unifont.json` override for the CJK blocks.
+    const CJK_OVERRIDE: UnihexInkOverride = UnihexInkOverride {
+        from: 0x3200,
+        to: 0x9FFF,
+        left: 0,
+        right: 15,
+    };
+
+    #[test]
+    fn unifont_glyph_crops_to_its_ink_and_reports_the_vanilla_advance() {
+        // Without an override the glyph's own ink span rules: 12 columns of
+        // ink starting at column 2.
+        let atlas = GlyphAtlas::load_unifont_hex(&format!("{INK_2_TO_13}\n")).unwrap();
+        let glyph = atlas.unifont_glyph('\u{4E00}').expect("packed glyph");
+        assert_eq!(glyph.ink, Some(UnihexInkSpan { left: 2, right: 13 }));
+        assert_eq!(glyph.ink_columns(), 12);
+        // `span / 2 + 1` = 7, and the box is `span / 2` = 6 px wide.
+        assert_eq!(glyph.unihex_advance(), Some(7));
+        assert_eq!(atlas.unihex_advance('\u{4E00}'), Some(7));
+        assert_eq!(glyph.box_w(), 6.0);
+        // The crop left-aligns the ink: provider column 2 is now column 0.
+        assert!(glyph.lit(0, 0), "cropped art starts at the box origin");
+        assert!(glyph.lit(11, 15), "last inked column survives the crop");
+        assert!(!glyph.lit(12, 0), "columns past the span stay blank");
+
+        // A fullwidth CJK ideograph under the shipped `size_overrides` keeps
+        // the forced `0..=15` span — the real `include/unifont.json` forces it
+        // for every CJK/Hiragana/Katakana/Hangul block, which is why those
+        // glyphs advance 9 px and paint an 8 px box no matter their own ink.
+        let forced =
+            GlyphAtlas::load_unifont_hex_with_overrides(&format!("{INK_2_TO_13}\n"), &[CJK_OVERRIDE])
+                .unwrap();
+        let wide = forced.unifont_glyph('\u{4E00}').expect("packed glyph");
+        assert_eq!(wide.ink, Some(UnihexInkSpan { left: 0, right: 15 }));
+        assert_eq!(wide.unihex_advance(), Some(9));
+        assert_eq!(
+            wide.box_w(),
+            UNIHEX_BOX_H as f32,
+            "16 source columns over oversample 2"
+        );
+        assert_eq!(forced.unihex_advance('\u{4E00}'), Some(9));
+        // The override widens the box, it does not move the art: ink that was
+        // at column 2 is still at column 2.
+        assert!(wide.lit(2, 0));
+        assert!(!wide.lit(0, 0));
+    }
+
+    #[test]
+    fn half_width_unifont_glyph_keeps_its_own_span() {
+        // Unifont's canonical 8×16 'A': ink in columns 1..=6 of the high byte.
+        let atlas = GlyphAtlas::load_unifont_hex("0041:0000000018242442427E424242420000\n").unwrap();
+        let glyph = atlas.unifont_glyph('A').expect("packed glyph");
+        assert_eq!(glyph.ink, Some(UnihexInkSpan { left: 1, right: 6 }));
+        assert_eq!(glyph.unihex_advance(), Some(4), "6 / 2 + 1");
+        assert_eq!(glyph.box_w(), 3.0);
+        assert_eq!(glyph.cells, 1, "the source width class is unchanged");
+        assert!(glyph.lit(0, 2), "column 1 of the source is column 0 now");
+    }
+
+    #[test]
+    fn blank_glyph_takes_the_zero_span_rule() {
+        // Vanilla `fls$f.d()`: no ink at all ⇒ `left 0`, `right = width`, so a
+        // blank 16-px glyph is 17 columns wide (advance 9) and a blank 8-px one
+        // is 9 columns wide (advance 5). The ideographic space is exactly this
+        // glyph, which is why it advances like any other fullwidth codepoint.
+        let hex = "3000:0000000000000000000000000000000000000000000000000000000000000000\n";
+        let atlas = GlyphAtlas::load_unifont_hex(hex).unwrap();
+        let glyph = atlas.unifont_glyph('\u{3000}').expect("packed glyph");
+        assert_eq!(glyph.ink, Some(UnihexInkSpan { left: 0, right: 16 }));
+        assert_eq!(glyph.ink_columns(), 17);
+        assert_eq!(glyph.unihex_advance(), Some(9));
+        assert!(!(0..17u32).any(|col| glyph.lit(col, 0)), "the space has no ink");
+
+        let half = GlyphAtlas::load_unifont_hex(
+            "0020:00000000000000000000000000000000\n",
+        )
+        .unwrap();
+        let narrow = half.unifont_glyph(' ').expect("packed glyph");
+        assert_eq!(narrow.ink, Some(UnihexInkSpan { left: 0, right: 8 }));
+        assert_eq!(narrow.unihex_advance(), Some(5));
+    }
+
+    #[test]
+    fn missing_glyph_is_vanillas_solid_five_by_eight_box() {
+        // `flj.d()` builds the MISSING face with a per-pixel predicate that
+        // returns -1 for every pixel, i.e. the whole 5×8 box lit, and
+        // `flj.getAdvance()` is `getWidth() + 1` = 6 — not the hollow 8×8
+        // box / advance 8 the built-in fallback tile paints.
+        assert_eq!((MISSING_GLYPH_WIDTH, MISSING_GLYPH_HEIGHT), (5, 8));
+        assert_eq!(MISSING_GLYPH_ADVANCE, 6);
+        for (row, bits) in MISSING_GLYPH_ROWS.iter().enumerate() {
+            assert_eq!(*bits, 0b1111_1000, "row {row} is the leftmost 5 columns");
+        }
+        assert_eq!(MISSING_GLYPH_ROWS, [0xF8u8; 8]);
+    }
+
+    #[test]
+    fn decimated_bitmap_glyphs_carry_no_unihex_span() {
+        // A `bitmap` provider cell travels as a `ProviderCell`; its decimated
+        // 8-row view must not invent a unihex ink span (the box is the cell's).
+        let mut atlas = GlyphAtlas::default();
+        let mut tiles = [[0u8; 8]; 2];
+        tiles[0][0] = 0b0100_0000;
+        atlas.insert('A', GlyphBitmap { cells: 1, tiles });
+        let glyph = atlas.unifont_glyph('A').expect("decimated glyph");
+        assert_eq!(glyph.ink, None);
+        assert_eq!(glyph.unihex_advance(), None);
+        assert_eq!(atlas.unihex_advance('A'), None);
+        assert_eq!(glyph.box_w(), 8.0, "the full source width");
+        assert!(glyph.lit(1, 0));
+    }
 }

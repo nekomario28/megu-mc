@@ -6,7 +6,7 @@
 //! Megu. Every failure degrades to "no external font", so offline hosts
 //! and CI never notice the path exists.
 
-use std::collections::BTreeMap;
+use std::collections::{btree_map::Entry, BTreeMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
@@ -309,11 +309,103 @@ fn font_document(chain: &AssetPackChain, logical_path: &str) -> Option<Vec<u8>> 
     Some(primary)
 }
 
+/// Vanilla `FontOption` state — the live `Options` set a `filter` block is
+/// evaluated against.
+///
+/// Vanilla has exactly two options (`FontOption` = `flc`: `UNIFORM("uniform")`,
+/// `JAPANESE_VARIANTS("jp")`), and `FontManager` builds the active set from the
+/// live options each reload (`flb.b(Options)` offsets 0–59:
+/// `options.forceUnicodeFont().get()` adds `flc.a`,
+/// `options.japaneseGlyphVariants().get()` adds `flc.b`). `FontOption$Filter`
+/// is then an AND over `options.contains(key) == value` (`flc$a.a`), so the
+/// shipped `{"uniform": false}` on `include/default.json` drops every bitmap
+/// provider when Force Unicode Font is on — that is how `uniform.json`'s
+/// space+unifont provider set becomes the active font — and the shipped
+/// `{"jp": true}` on `include/unifont.json`'s first provider is what makes
+/// `unifont_jp.zip` (the JP ideograph forms) win over `unifont.zip`.
+///
+/// `Default` is the neutral both-off state; [`font_options`] resolves Vanilla's
+/// locale-derived default and [`set_font_options`] overrides it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VanillaFontOptions {
+    /// `options.forceUnicodeFont` — default `false`
+    /// (`flb` reads `fgs.bm`, created with `iconst_0`).
+    pub force_unicode_font: bool,
+    /// `options.japaneseGlyphVariants` — default is
+    /// `Locale.getDefault().getLanguage().equalsIgnoreCase("ja")`
+    /// (`fgs.aG()`), so a Japanese host starts with the JP glyph variants on.
+    pub japanese_glyph_variants: bool,
+}
+
+impl VanillaFontOptions {
+    /// Vanilla's default option state for a host whose system language is
+    /// `language` (an ISO-639 code such as `ja`): JP glyph variants on only
+    /// for Japanese, Force Unicode Font off. This is `fgs`'s own formula, not a
+    /// policy choice.
+    pub fn for_language(language: &str) -> Self {
+        Self {
+            force_unicode_font: false,
+            japanese_glyph_variants: language.eq_ignore_ascii_case("ja"),
+        }
+    }
+
+    /// Vanilla default resolved from the host locale — the language part of
+    /// `LC_ALL` / `LC_MESSAGES` / `LANG`, in that precedence. An unset or
+    /// unparsable locale falls back to the neutral (both off) state, which the
+    /// audit lists as vanilla's non-Japanese default.
+    pub fn from_env() -> Self {
+        let raw = ["LC_ALL", "LC_MESSAGES", "LANG"]
+            .iter()
+            .find_map(|key| std::env::var(key).ok())
+            .unwrap_or_default();
+        let language = raw
+            .split(['_', '.', '@'])
+            .next()
+            .unwrap_or_default()
+            .trim();
+        Self::for_language(language)
+    }
+
+    fn flags(self) -> u8 {
+        u8::from(self.force_unicode_font) | (u8::from(self.japanese_glyph_variants) << 1)
+    }
+
+    fn from_flags(flags: u8) -> Self {
+        Self {
+            force_unicode_font: flags & 1 != 0,
+            japanese_glyph_variants: flags & 2 != 0,
+        }
+    }
+}
+
+/// Options not yet resolved from the host locale.
+const FONT_OPTIONS_UNRESOLVED: u8 = 0x80;
+static FONT_OPTION_FLAGS: AtomicU8 = AtomicU8::new(FONT_OPTIONS_UNRESOLVED);
+
+/// Override the font-option state the loader evaluates provider filters
+/// against — the seam `window.rs` calls when the Force Unicode Font or Japanese
+/// glyph variants setting changes. Later probes re-resolve the chain, so a
+/// change takes effect on the next [`try_load_local_minecraft_fonts_detailed`].
+pub fn set_font_options(options: VanillaFontOptions) {
+    FONT_OPTION_FLAGS.store(options.flags(), Ordering::Release);
+}
+
+/// The live font-option state: an explicit [`set_font_options`] value, else
+/// Vanilla's locale-derived default ([`VanillaFontOptions::from_env`]).
+pub fn font_options() -> VanillaFontOptions {
+    let stored = FONT_OPTION_FLAGS.load(Ordering::Acquire);
+    if stored & FONT_OPTIONS_UNRESOLVED != 0 {
+        let resolved = VanillaFontOptions::from_env();
+        FONT_OPTION_FLAGS.store(resolved.flags(), Ordering::Release);
+        return resolved;
+    }
+    VanillaFontOptions::from_flags(stored)
+}
+
 /// Vanilla font-option filter evaluation. Only the two keys Vanilla knows
 /// (`uniform` = Force Unicode Font, `jp` = Japanese glyph variants) can
 /// match; a provider carrying an unknown key never activates, matching the
-/// runtime option map's closed key set. The defaults are the vanilla
-/// defaults: unicode-forcing off, Japanese variants off.
+/// runtime option map's closed key set.
 pub fn font_provider_enabled(
     filter: &BTreeMap<String, bool>,
     force_uniform: bool,
@@ -326,9 +418,19 @@ pub fn font_provider_enabled(
     })
 }
 
+/// [`font_provider_enabled`] against a live [`VanillaFontOptions`] value.
+fn options_allow(filter: &BTreeMap<String, bool>, options: VanillaFontOptions) -> bool {
+    font_provider_enabled(
+        filter,
+        options.force_unicode_font,
+        options.japanese_glyph_variants,
+    )
+}
+
 fn flatten_font_document(
     chain: &AssetPackChain,
     logical_path: &str,
+    options: VanillaFontOptions,
     visiting: &mut Vec<String>,
     out: &mut Vec<VanillaFontProvider>,
 ) {
@@ -343,14 +445,13 @@ fn flatten_font_document(
             VanillaFontProviderKind::Reference { id } => {
                 // The reference's own filter gates the entire document it
                 // pulls in (vanilla uses this for the force-unicode switch).
-                if font_provider_enabled(&provider.filter, false, false) {
+                if options_allow(&provider.filter, options) {
                     if let Some(reference) = font_reference_logical(id) {
-                        flatten_font_document(chain, &reference, visiting, out);
+                        flatten_font_document(chain, &reference, options, visiting, out);
                     }
                 }
             }
-            // Vanilla default font options: force-unicode off, jp off.
-            _ if font_provider_enabled(&provider.filter, false, false) => out.push(provider),
+            _ if options_allow(&provider.filter, options) => out.push(provider),
             _ => {}
         }
     }
@@ -358,16 +459,64 @@ fn flatten_font_document(
 }
 
 /// Load `minecraft/font/default.json` through the authoritative asset chain,
-/// recursively flattening Vanilla `reference` providers with cycle/depth caps.
+/// recursively flattening Vanilla `reference` providers with cycle/depth caps,
+/// under the live font options ([`font_options`]).
 pub fn load_vanilla_font_definition(chain: &AssetPackChain) -> Option<VanillaFontDefinition> {
+    load_vanilla_font_definition_with_options(chain, font_options())
+}
+
+/// [`load_vanilla_font_definition`] with an explicit option state — the
+/// reload path a settings toggle drives, and the deterministic form the tests
+/// pin.
+pub fn load_vanilla_font_definition_with_options(
+    chain: &AssetPackChain,
+    options: VanillaFontOptions,
+) -> Option<VanillaFontDefinition> {
     let mut providers = Vec::new();
-    flatten_font_document(chain, "minecraft/font/default.json", &mut Vec::new(), &mut providers);
+    flatten_font_document(
+        chain,
+        "minecraft/font/default.json",
+        options,
+        &mut Vec::new(),
+        &mut providers,
+    );
     (!providers.is_empty()).then_some(VanillaFontDefinition { providers })
 }
 
 /// Which provider family supplied one glyph metric.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VanillaFontMetricProvider { Bitmap, Space, Unihex }
+pub enum VanillaFontMetricProvider {
+    Bitmap,
+    Space,
+    Unihex,
+    /// No provider resolved the codepoint — Vanilla's `MissingGlyph`
+    /// (`flj`), a solid `5 × 8` box advancing `6.0f`.
+    Missing,
+}
+
+/// Vanilla `GlyphInfo.getBoldOffset()` default (`ezl.a()` → `fconst_1`).
+pub const VANILLA_BOLD_OFFSET: f32 = 1.0;
+
+/// Vanilla `GlyphInfo.getShadowOffset()` default (`ezl.b()` → `fconst_1`).
+pub const VANILLA_SHADOW_OFFSET: f32 = 1.0;
+
+/// Vanilla `UnihexProvider$Glyph` override of **both** offsets
+/// (`fls$d.a()` and `fls$d.b()` → `ldc 0.5f`): a bold unifont glyph advances
+/// `advance + 0.5` and its shadow sits half a pixel down-right.
+pub const VANILLA_UNIHEX_OFFSET: f32 = 0.5;
+
+/// Largest advance Vanilla accepts from a provider glyph
+/// (`FontSet.isAdvanceInvalid` = `fld.b(ezl)` offsets 0–47: `advance < 0` or
+/// `advance > 32` — checked for both the plain and the bold advance).
+pub const VANILLA_MAX_GLYPH_ADVANCE: f32 = 32.0;
+
+/// Vanilla `MissingGlyph.getAdvance()` (`flj.getAdvance()` =
+/// `getWidth() + 1` over the `5 × 8` MISSING face).
+pub const VANILLA_MISSING_GLYPH_ADVANCE: f32 = 6.0;
+
+/// Vanilla `MissingGlyph` box in scale-1 pixels — `flj.d()`, the solid MISSING
+/// face, not a hollow 8×8 tile.
+pub const VANILLA_MISSING_GLYPH_BOX: (u32, u32) = (5, 8);
 
 /// Vanilla-exact glyph metric. Bitmap advances implement the 1.21.1
 /// `0.5 + ink_width * scale` truncation plus one pixel; unihex implements
@@ -380,11 +529,142 @@ pub struct VanillaGlyphMetric {
     pub ink_box: Option<(i32, i32)>,
     pub provider: VanillaFontMetricProvider,
     /// Index of the winning provider in the flattened definition order — the
-    /// provenance the glyph sheet is baked from.
+    /// provenance the glyph sheet is baked from. `u8::MAX` for a missing glyph.
     pub provider_rank: u8,
+    /// Vanilla `getBoldOffset()`: the x offset of the bold second draw and the
+    /// extra advance a bold glyph takes (`ezl.a(boolean)`).
+    pub bold_offset: f32,
+    /// Vanilla `getShadowOffset()`: the drop-shadow displacement of this
+    /// glyph (`ezl.b()`); `0.5` for a unifont glyph, `1.0` otherwise.
+    pub shadow_offset: f32,
 }
 
-/// Vanilla's `Font` line advance in logical pixels: 9 px per line, so stacked
+impl VanillaGlyphMetric {
+    /// Vanilla's marker for "no provider resolves this codepoint": the
+    /// MISSING face, advance `6.0f`, no ink box.
+    pub const fn missing(codepoint: u32) -> Self {
+        Self {
+            codepoint,
+            advance: VANILLA_MISSING_GLYPH_ADVANCE,
+            ascent: None,
+            ink_box: None,
+            provider: VanillaFontMetricProvider::Missing,
+            provider_rank: u8::MAX,
+            bold_offset: VANILLA_BOLD_OFFSET,
+            shadow_offset: VANILLA_SHADOW_OFFSET,
+        }
+    }
+
+    /// `true` when this glyph paints ink at all. A `space` provider glyph
+    /// carries no ink box (`ezl$a.bake` returns `EmptyGlyph`, and
+    /// `fhx$b.accept` skips the draw for it), so a zero-advance codepoint such
+    /// as U+200C advances nothing **and** paints nothing instead of a tofu box.
+    pub fn paints_ink(&self) -> bool {
+        self.ink_box.is_some()
+    }
+
+    /// Vanilla `GlyphInfo.getAdvance(boolean bold)` (`ezl.a(boolean)`):
+    /// `getAdvance() + (bold ? getBoldOffset() : 0.0f)`, deliberately
+    /// **unrounded** — the string total is what gets ceiled.
+    pub fn advance_for(&self, bold: bool) -> f32 {
+        self.advance + if bold { self.bold_offset } else { 0.0 }
+    }
+
+    /// Whether Vanilla keeps this provider glyph or keeps looking
+    /// (`FontSet.isAdvanceInvalid`): the plain and the bold advance must both
+    /// land in `[0, 32]`.
+    pub fn advance_valid(&self) -> bool {
+        valid_advance(self.advance) && valid_advance(self.advance_for(true))
+    }
+}
+
+/// Vanilla's `[0, 32]` glyph-advance validity window.
+fn valid_advance(advance: f32) -> bool {
+    advance.is_finite() && (0.0..=VANILLA_MAX_GLYPH_ADVANCE).contains(&advance)
+}
+
+/// Vanilla `Mth.ceil(float)` (`ayo.f` offsets 0–17): truncate, then add one
+/// when the value had a fractional part. Positive-input equivalent of
+/// `f32::ceil`, spelled the way the bytecode does it.
+pub fn vanilla_ceil(value: f32) -> i32 {
+    let truncated = value as i32;
+    truncated + i32::from(value > truncated as f32)
+}
+
+/// Italic shear offsets of a glyph box's top and bottom edges, in pixels
+/// (`BakedGlyph.render` = `flh.a(boolean italic, …)` offsets 32–68):
+///
+/// ```text
+/// top    = italic ? 1.0f - 0.25f * up   : 0.0f
+/// bottom = italic ? 1.0f - 0.25f * down : 0.0f
+/// ```
+///
+/// so a 8-px-tall box leans 2 px over its height (0.25 px of x per px of y),
+/// applied per vertex — a shear, not a matrix skew.
+pub fn vanilla_italic_shear(italic: bool, up: f32, down: f32) -> (f32, f32) {
+    if italic {
+        (1.0 - 0.25 * up, 1.0 - 0.25 * down)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+/// Vanilla's two 1-px horizontal text rules (`BakedGlyph.Effect` quads queued
+/// by `fhx$b.accept`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VanillaTextRule {
+    /// `Style.isStrikethrough` (`xw.d()`): band `y + 3.5 .. y + 4.5`.
+    Strikethrough,
+    /// `Style.isUnderlined` (`xw.e()`): band `y + 8.0 .. y + 9.0`, i.e. the
+    /// bottom edge of the 9-px line.
+    Underline,
+}
+
+/// One rule band in text space: `y` grows downward from the line top.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VanillaRuleBand {
+    /// Left edge — one pixel left of the pen (`pen - 1.0`).
+    pub left: f32,
+    /// Top edge (the larger `y` of the pair).
+    pub top: f32,
+    /// Right edge — the pen plus the glyph's **bold** advance.
+    pub right: f32,
+    /// Bottom edge, exactly 1 px above `top`.
+    pub bottom: f32,
+}
+
+impl VanillaTextRule {
+    /// Vertical offset of the band's lower edge below the line top, in px
+    /// (`ldc 4.5f` / `ldc 9.0f` in `fhx$b.accept`).
+    pub fn lower_edge(self) -> f32 {
+        match self {
+            Self::Strikethrough => 4.5,
+            Self::Underline => 9.0,
+        }
+    }
+
+    /// The rule quad for one glyph: `(pen - 1, line_top + 4.5|9.0)` to
+    /// `(pen + advance, that − 1.0)`, displaced by `dropShadow`'s offset the
+    /// same way the glyph itself is (offsets 293–373 for strikethrough,
+    /// 383–442 for underline).
+    pub fn band(
+        self,
+        pen_x: f32,
+        line_top: f32,
+        advance: f32,
+        shadow_offset: f32,
+    ) -> VanillaRuleBand {
+        let top = line_top + shadow_offset + self.lower_edge();
+        VanillaRuleBand {
+            left: pen_x + shadow_offset - 1.0,
+            top,
+            right: pen_x + shadow_offset + advance,
+            bottom: top - 1.0,
+        }
+    }
+}
+
+/// Vanilla `Font` line advance in logical pixels: 9 px per line, so stacked
 /// labels never touch. The UI crate publishes the same value as
 /// [`megu_ui::draw::line_height`] / [`megu_ui::vanilla_metrics::FONT_LINE_HEIGHT`].
 pub const VANILLA_LINE_HEIGHT: u32 = 9;
@@ -399,6 +679,52 @@ impl VanillaFontMetrics {
     pub fn glyph(&self, c: char) -> Option<&VanillaGlyphMetric> { self.glyphs.get(&(c as u32)) }
     pub fn advance(&self, c: char) -> Option<f32> { self.glyph(c).map(|g| g.advance) }
 
+    /// The metric Vanilla's `FontSet.getGlyphInfo` hands back for `c`:
+    /// the resolved provider glyph, or the `MissingGlyph` metric when no
+    /// provider claims the codepoint.
+    pub fn resolve(&self, c: char) -> VanillaGlyphMetric {
+        self.glyph(c)
+            .copied()
+            .unwrap_or_else(|| VanillaGlyphMetric::missing(c as u32))
+    }
+
+    /// Vanilla `GlyphInfo.getAdvance(bold)` for `c` — the unrounded float pen,
+    /// missing glyph included.
+    pub fn advance_of(&self, c: char, bold: bool) -> f32 {
+        self.resolve(c).advance_for(bold)
+    }
+
+    /// `Font.width`'s accumulator (`StringSplitter.a(String)`): the plain sum
+    /// of the float advances, **not** rounded per glyph.
+    ///
+    /// Every codepoint is measured through [`Self::resolve`], so an uncovered
+    /// one contributes the missing glyph's `6.0f` — including `'\n'`, which
+    /// Vanilla's `drawInBatch` path also looks up as a glyph (multi-line layout
+    /// is the separate `Font.split` / `StringSplitter` line-break path, not
+    /// this measurement).
+    pub fn run_width(&self, text: &str, bold: bool) -> f32 {
+        text.chars().map(|c| self.advance_of(c, bold)).sum()
+    }
+
+    /// Vanilla `Font.width(String)` (`fhx.b(String)` → `Mth.ceil` over the
+    /// accumulated floats): the per-glyph advances accumulate first and only
+    /// the total is ceiled, so two `4.4f`-wide glyphs measure `9`, not `8`.
+    pub fn string_width(&self, text: &str, bold: bool) -> u32 {
+        vanilla_ceil(self.run_width(text, bold)).max(0) as u32
+    }
+
+    /// Vanilla `Font.width(String)` for a legacy `§`-formatted string: the
+    /// styled spans from [`parse_legacy_formatting`] are measured with the
+    /// style's bold offset, floats accumulate, and the whole string is ceiled
+    /// once.
+    pub fn formatted_width(&self, text: &str) -> u32 {
+        let total: f32 = parse_legacy_formatting(text)
+            .iter()
+            .map(|span| self.run_width(&span.text, span.style.bold))
+            .sum();
+        vanilla_ceil(total).max(0) as u32
+    }
+
     /// Line advance in logical pixels — always [`VANILLA_LINE_HEIGHT`].
     pub fn line_height(&self) -> u32 {
         VANILLA_LINE_HEIGHT
@@ -406,20 +732,31 @@ impl VanillaFontMetrics {
 
     /// Convert the metric machine into the UI crate's installed advance table.
     ///
-    /// This is the bridge that ends the metric table's isolation: the UI
-    /// renders on integer pixels, so a fractional advance rounds here. Every
-    /// resolved codepoint is published, including a `bitmap` cell with no ink
-    /// — Vanilla registers those too, and their advance
+    /// This is the painter's **integer** pen, and it is deliberately the
+    /// narrowest faithful projection of Vanilla's float pen: a provider advance
+    /// that is not already integral is published as its ceiling
+    /// ([`vanilla_ceil`]), so the integer pen is never narrower than Vanilla's
+    /// and consecutive glyphs cannot overlap. Vanilla itself accumulates floats
+    /// and ceils only the string total ([`Self::string_width`], the
+    /// authoritative measurement); the two agree for every advance the shipped
+    /// providers produce, because all three `bitmap` grids run at scale 1 and
+    /// unihex/space advances are integers, and they differ only for a pack that
+    /// declares a fractional `space` advance.
+    ///
+    /// Every resolved codepoint is published, including a `bitmap` cell with no
+    /// ink — Vanilla registers those too, and their advance
     /// `int(0.5 + 0 * scale) + 1 = 1` is what keeps the pen on the provider's
-    /// own grid.
+    /// own grid. A zero-advance `space` codepoint (U+200C) is published as `0`
+    /// so the pen does not move; the painter must skip its draw entirely
+    /// ([`VanillaGlyphMetric::paints_ink`] is `false`).
     pub fn text_metrics(&self) -> megu_ui::draw::TextMetrics {
         let mut out = megu_ui::draw::TextMetrics::with_line_height(self.line_height());
         for (&codepoint, metric) in &self.glyphs {
             let Some(c) = char::from_u32(codepoint) else {
                 continue;
             };
-            let advance = metric.advance.round();
-            if !advance.is_finite() || !(0.0..=u32::MAX as f32).contains(&advance) {
+            let advance = vanilla_ceil(metric.advance);
+            if advance < 0 {
                 continue;
             }
             out = out.with_advance(c, advance as u32);
@@ -438,6 +775,121 @@ impl VanillaFontMetrics {
     }
 }
 
+/// One glyph of a styled run, placed in Vanilla's unrounded float pen space.
+///
+/// This is what `Font.drawGlyph` receives per codepoint: the pen position of
+/// the glyph's box origin, the (unrounded) advance the pen moves by, and — for
+/// a bold glyph — the `x` of the second, y-unshifted draw.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VanillaGlyphPlacement {
+    pub codepoint: u32,
+    /// Pen x of the glyph box origin, one glyph into the run.
+    pub x: f32,
+    /// `x + getBoldOffset()` when the style is bold (`fhx.a` offsets 23–50 draw
+    /// the glyph a second time at that offset, same `y`), else `None`.
+    pub bold_x: Option<f32>,
+    /// `getAdvance(bold)` — unrounded, so a bold unifont glyph moves the pen
+    /// `advance + 0.5`.
+    pub advance: f32,
+    pub metric: VanillaGlyphMetric,
+}
+
+/// Lay one styled run out the way `Font.drawGlyph` walks it: each glyph starts
+/// at the accumulated float pen, a bold glyph draws twice (`x` and
+/// `x + getBoldOffset()`), and the pen moves by the style's unrounded advance.
+/// The starting pen is the caller's (`0.0` for a run at the text origin).
+pub fn vanilla_glyph_placements(
+    metrics: &VanillaFontMetrics,
+    text: &str,
+    style: VanillaTextStyle,
+    pen_start: f32,
+) -> Vec<VanillaGlyphPlacement> {
+    let mut pen = pen_start;
+    let mut out = Vec::with_capacity(text.chars().count());
+    for c in text.chars() {
+        let metric = metrics.resolve(c);
+        let advance = metric.advance_for(style.bold);
+        out.push(VanillaGlyphPlacement {
+            codepoint: c as u32,
+            x: pen,
+            bold_x: style.bold.then(|| pen + metric.bold_offset),
+            advance,
+            metric,
+        });
+        pen += advance;
+    }
+    out
+}
+
+/// Vanilla's `§k` glyph pools (`FontSet` field `k`).
+///
+/// Every codepoint a provider resolves is bucketed by its **ceiled** plain
+/// advance (`fld.a(List, Set, int)` adds `Mth.ceil(getAdvance(false))` → `cp`),
+/// and an obfuscated run draws `pool.getInt(RNG.nextInt(pool.size()))` instead
+/// of the real glyph (`FontSet.getRandomGlyph` = `fld.a(ezl)`). Two glyphs can
+/// therefore only swap for one another when their ceiled advances are equal, so
+/// the pen never moves differently from the character it replaced. Space
+/// (`codepoint != 32` in `fhx$b.accept`) is exempt, and an empty or absent
+/// bucket draws the MISSING glyph (`FontSet` field `e`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VanillaObfuscationPools {
+    pools: BTreeMap<u32, Vec<u32>>,
+}
+
+/// What an obfuscated (`§k`) character draws on this frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VanillaObfuscatedGlyph {
+    /// The character itself — a space is never substituted.
+    Literal(u32),
+    /// A stand-in from the same `ceil(advance)` bucket.
+    Substituted(u32),
+    /// No bucket covers this advance: Vanilla draws the MISSING glyph.
+    Missing,
+}
+
+/// Vanilla's space codepoint, exempt from `§k` substitution.
+const VANILLA_SPACE_CODEPOINT: u32 = 32;
+
+impl VanillaObfuscationPools {
+    /// Build the buckets from a resolved metric table — the same first-provider
+    /// resolution the pen uses, so a bucket can only hold glyphs that are
+    /// really installed.
+    pub fn from_metrics(metrics: &VanillaFontMetrics) -> Self {
+        let mut pools: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        for (&codepoint, metric) in &metrics.glyphs {
+            if !metric.advance_valid() {
+                continue;
+            }
+            let bucket = vanilla_ceil(metric.advance).max(0) as u32;
+            pools.entry(bucket).or_default().push(codepoint);
+        }
+        Self { pools }
+    }
+
+    /// Codepoints whose ceiled plain advance equals `advance`'s.
+    pub fn bucket(&self, advance: f32) -> &[u32] {
+        let key = vanilla_ceil(advance).max(0) as u32;
+        self.pools.get(&key).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// The glyph `codepoint` draws while obfuscated: itself when it is a space,
+    /// a same-width bucket member otherwise. `rng` is the caller's fresh random
+    /// value per glyph per frame — Vanilla holds one `RandomSource` per
+    /// `FontSet` (`FontSet` static init `RandomSource.create()`) and calls
+    /// `nextInt(pool.size())`, so the caller owns the RNG and this stays
+    /// deterministic for tests.
+    pub fn pick(&self, codepoint: u32, advance: f32, rng: u32) -> VanillaObfuscatedGlyph {
+        if codepoint == VANILLA_SPACE_CODEPOINT {
+            return VanillaObfuscatedGlyph::Literal(codepoint);
+        }
+        let pool = self.bucket(advance);
+        match pool.len() {
+            0 => VanillaObfuscatedGlyph::Missing,
+            len => VanillaObfuscatedGlyph::Substituted(pool[(rng as usize) % len]),
+        }
+    }
+}
+
 fn bitmap_ink_width(rgba: &[u8], image_w: u32, cell_w: u32, cell_h: u32, col: u32, row: u32) -> u32 {
     for x in (0..cell_w).rev() {
         for y in 0..cell_h {
@@ -452,8 +904,21 @@ fn bitmap_ink_width(rgba: &[u8], image_w: u32, cell_w: u32, cell_h: u32, col: u3
     0
 }
 
+/// First **valid** provider glyph wins, like Vanilla's `FontSet.getGlyphInfo0`:
+/// a provider whose advance falls outside `[0, 32]` is skipped
+/// (`FontSet.isAdvanceInvalid`) and a later provider may still claim the
+/// codepoint. An earlier winner is never displaced by a later valid one.
 fn insert_metric(metrics: &mut VanillaFontMetrics, metric: VanillaGlyphMetric) {
-    metrics.glyphs.entry(metric.codepoint).or_insert(metric);
+    match metrics.glyphs.entry(metric.codepoint) {
+        Entry::Vacant(slot) => {
+            slot.insert(metric);
+        }
+        Entry::Occupied(mut slot) => {
+            if !slot.get().advance_valid() && metric.advance_valid() {
+                slot.insert(metric);
+            }
+        }
+    }
 }
 
 fn bitmap_metrics(
@@ -488,6 +953,8 @@ fn bitmap_metrics(
                 ink_box: Some((0, ink as i32)),
                 provider: VanillaFontMetricProvider::Bitmap,
                 provider_rank,
+                bold_offset: VANILLA_BOLD_OFFSET,
+                shadow_offset: VANILLA_SHADOW_OFFSET,
             });
         }
     }
@@ -524,8 +991,14 @@ fn parse_unihex_line(line: &str) -> Option<(u32, i32, i32)> {
     Some((cp, left, right))
 }
 
+/// Vanilla `UnihexProvider$Glyph.getAdvance()` = `(right - left + 1) / 2 + 1`
+/// with integer division.
+///
+/// The formula has exactly one owner — [`megu_ui::font_cjk::unihex_advance_span`],
+/// in the crate that also owns the crop and the painted box — so the metric
+/// pass and the painter cannot drift apart.
 fn unihex_advance(left: i32, right: i32) -> f32 {
-    ((right - left + 1) / 2 + 1) as f32
+    megu_ui::font_cjk::unihex_advance_span((right - left + 1).max(0) as u32) as f32
 }
 
 fn unihex_metrics(
@@ -559,6 +1032,8 @@ fn unihex_metrics(
             ink_box: Some((left, right)),
             provider: VanillaFontMetricProvider::Unihex,
             provider_rank,
+            bold_offset: VANILLA_UNIHEX_OFFSET,
+            shadow_offset: VANILLA_UNIHEX_OFFSET,
         });
     }
 }
@@ -598,6 +1073,8 @@ pub fn compute_vanilla_font_metrics(definition: &VanillaFontDefinition, chain: &
                         ink_box: None,
                         provider: VanillaFontMetricProvider::Space,
                         provider_rank,
+                        bold_offset: VANILLA_BOLD_OFFSET,
+                        shadow_offset: VANILLA_SHADOW_OFFSET,
                     });
                 }
             }
@@ -611,6 +1088,13 @@ pub fn compute_vanilla_font_metrics(definition: &VanillaFontDefinition, chain: &
             VanillaFontProviderKind::Reference { .. } => {}
         }
     }
+    // A codepoint whose every provider declares an out-of-window advance
+    // resolves to nothing usable: Vanilla wraps it in `MissingGlyph`
+    // (`new fld$a(fallback, MissingGlyph.INSTANCE)`), so it must not keep the
+    // rejected provider's advance here either. Dropping the entry makes
+    // `resolve` hand back the MISSING metric and keeps the sheet from baking
+    // the rejected cell.
+    metrics.glyphs.retain(|_, metric| metric.advance_valid());
     metrics
 }
 
@@ -618,8 +1102,12 @@ pub fn compute_vanilla_font_metrics(definition: &VanillaFontDefinition, chain: &
 /// down and right.
 pub const VANILLA_TEXT_SHADOW_OFFSET: [i32; 2] = [1, 1];
 
-/// Vanilla 25%-brightness shadow color, implemented with the exact packed
-/// channel mask (`(rgb & 0xfcfcfc) >> 2`) rather than rounded division.
+/// Vanilla's 25 % shadow colour (`Font$TextRenderOutput` ctor offsets 31–43 and
+/// 46–123): each channel is normalised to `channel / 255.0f`, multiplied by
+/// `0.25f`, and stored as a float — the 8-bit result is therefore
+/// `floor(channel / 4)`, which is exactly `(c & 0xfc) >> 2`. The mask is the
+/// integer form of the bytecode formula, not an invented one; the alpha
+/// channel is **not** scaled.
 pub fn vanilla_text_shadow_color(rgb: [u8; 3]) -> [u8; 3] {
     [(rgb[0] & 0xfc) >> 2, (rgb[1] & 0xfc) >> 2, (rgb[2] & 0xfc) >> 2]
 }
@@ -863,7 +1351,121 @@ fn unifont_pack_rank(key: &str) -> u8 {
     }
 }
 
+/// Count of probes that had to fall back to the legacy index-key Unifont scan
+/// because the flattened default-font chain carried no readable `unihex`
+/// provider. Vanilla never takes such a path, so a non-zero value means the
+/// install is missing `include/unifont.json` / its pack object — visible for
+/// diagnostics instead of silently substituting art.
+static UNIFONT_FALLBACK_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// How many probes used the index-key Unifont fallback (the counter behind
+/// that path). Zero on a complete vanilla install.
+pub fn unifont_fallback_count() -> u64 {
+    UNIFONT_FALLBACK_COUNT.load(Ordering::Acquire)
+}
+
+fn record_unifont_fallback() {
+    UNIFONT_FALLBACK_COUNT.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Split one `hex_file` object into `.hex` payload texts — either the payload
+/// itself (a bare `.hex` asset) or every `.hex` member of the pack zip.
+fn hex_payloads(bytes: &[u8]) -> Vec<String> {
+    if bytes.starts_with(b"PK\x03\x04") {
+        let Ok(mut layer) = AssetLayer::from_bytes(bytes, false, |name| name.ends_with(".hex"))
+        else {
+            return Vec::new();
+        };
+        let names = layer.names().to_vec();
+        let mut out = Vec::new();
+        for name in names {
+            if let Ok(payload) = layer.read(&name, MAX_HEX_OBJECT_BYTES) {
+                if let Ok(text) = String::from_utf8(payload) {
+                    out.push(text);
+                }
+            }
+        }
+        out
+    } else {
+        String::from_utf8(bytes.to_vec())
+            .map(|text| vec![text])
+            .unwrap_or_default()
+    }
+}
+
+/// Vanilla `unihex` `size_overrides` in the art crate's shape. The fields are
+/// byte-masked exactly like `fls$c.a(left, right)` packs them
+/// (`((left & 255) << 8) | (right & 255)`).
+fn unihex_ink_overrides(overrides: &[UnihexSizeOverride]) -> Vec<megu_ui::font_cjk::UnihexInkOverride> {
+    overrides
+        .iter()
+        .map(|row| megu_ui::font_cjk::UnihexInkOverride {
+            from: row.from,
+            to: row.to,
+            left: (row.left & 0xff) as u8,
+            right: (row.right & 0xff) as u8,
+        })
+        .collect()
+}
+
+/// Load the art of every `unihex` provider in the flattened font chain.
+///
+/// The provider chain is the same resolution the metric pass uses: a codepoint
+/// is claimed only when `metrics` assigned it to *this* provider, so a JP pack
+/// listed ahead of the base pack (the shipped `{"jp": true}` provider) wins
+/// exactly where Vanilla's first-wins chain says it does, and the provider's
+/// own `size_overrides` reach the ink crop. This replaces the index-key
+/// substring scan as the primary art source — that scan cannot see filters or
+/// overrides and produced a second, disagreeing answer to "which pack owns this
+/// codepoint".
+fn load_unihex_fonts(
+    chain: &AssetPackChain,
+    definition: Option<&VanillaFontDefinition>,
+    metrics: Option<&VanillaFontMetrics>,
+    atlas: &mut GlyphAtlas,
+) -> bool {
+    let Some(definition) = definition else {
+        return false;
+    };
+    let mut loaded_any = false;
+    for (provider_rank, provider) in definition.providers.iter().enumerate() {
+        let provider_rank = provider_rank.min(u8::MAX as usize) as u8;
+        let VanillaFontProviderKind::Unihex { hex_file, size_overrides } = &provider.kind else {
+            continue;
+        };
+        let Some(logical) = direct_logical_path(hex_file) else { continue; };
+        let Some(bytes) = chain.read_asset(&logical, 32 * 1024 * 1024) else { continue; };
+        let overrides = unihex_ink_overrides(size_overrides);
+        for text in hex_payloads(&bytes) {
+            let Ok(pack) = GlyphAtlas::load_unifont_hex_with_overrides(&text, &overrides) else {
+                continue;
+            };
+            for (codepoint, glyph) in pack.glyphs() {
+                let owns = metrics.is_none_or(|metrics| {
+                    metrics.glyphs.get(&codepoint).is_some_and(|metric| {
+                        metric.provider == VanillaFontMetricProvider::Unihex
+                            && metric.provider_rank == provider_rank
+                    })
+                });
+                let Some(c) = char::from_u32(codepoint) else { continue; };
+                if !owns {
+                    continue;
+                }
+                atlas.insert_unifont(c, glyph);
+                loaded_any = true;
+            }
+        }
+    }
+    loaded_any
+}
+
 /// Hydrate Unifont glyphs from the given assets object-store roots.
+///
+/// This is the legacy index-key scan and only runs when the flattened chain has
+/// no readable `unihex` provider (see [`unifont_fallback_count`]). It cannot see
+/// a provider's `filter` or `size_overrides`, so the CJK blocks keep their own
+/// ink span here instead of the forced `0..=15` — the one parity difference the
+/// fallback carries, which is why the primary path is the provider chain.
 fn load_unifont_packs(
     paths: &SessionPaths,
     assets_roots: &[PathBuf],
@@ -1107,20 +1709,30 @@ fn try_load_fonts_from_detailed(
     assets_roots: &[PathBuf],
     jar: Option<&Path>,
 ) -> Option<VanillaFontLoad> {
-    let mut atlas = GlyphAtlas::default();
-    let unifont_loaded = load_unifont_packs(paths, assets_roots, &mut atlas);
-    if unifont_loaded {
-        record_font_component(FONT_READY_UNIFONT);
-    }
     let chain = AssetPackChain::for_session(paths);
-    // One flattened default-font definition feeds both the glyph atlas and the
-    // exact metric table, and the metric table is the single resolution pass:
-    // it decides which provider owns each codepoint, and the provider cells
-    // (and the baked sheet) are taken from that decision.
+    // One flattened default-font definition feeds the glyph atlas and the exact
+    // metric table, and the metric table is the single resolution pass: it
+    // decides which provider owns each codepoint, and the glyph art — `bitmap`
+    // cells and `unihex` glyphs alike — is taken from that decision.
     let definition = load_vanilla_font_definition(&chain);
     let metrics = definition
         .as_ref()
         .map(|definition| compute_vanilla_font_metrics(definition, &chain));
+    let mut atlas = GlyphAtlas::default();
+    let mut unifont_loaded = load_unihex_fonts(&chain, definition.as_ref(), metrics.as_ref(), &mut atlas);
+    if !unifont_loaded {
+        // Vanilla has no such path: this only runs when the install carries no
+        // readable `unihex` provider (a stripped JAR with a bare object-store
+        // pack, as the legacy synthetic fixtures build). Counted so it can
+        // never become the silent normal path for a complete install.
+        unifont_loaded = load_unifont_packs(paths, assets_roots, &mut atlas);
+        if unifont_loaded {
+            record_unifont_fallback();
+            record_font_component(FONT_READY_UNIFONT);
+        }
+    } else {
+        record_font_component(FONT_READY_UNIFONT);
+    }
     let (bitmap_glyphs, mut ascii_loaded) = load_vanilla_bitmap_fonts(
         &chain,
         definition.as_ref(),
@@ -1542,5 +2154,416 @@ mod tests {
         // is host-dependent; the contract is fail-closed silence and never
         // a panic either way.
         let _ = try_load_fonts_from_detailed(&fake_paths(&tmp.0), &[tmp.0.join("assets")], None);
+    }
+
+    /// Write `entries` into a synthetic `versions/1.21.1/1.21.1.jar` under a
+    /// fresh tempdir and resolve it under explicit font options.
+    fn metrics_from_options(
+        tag: &str,
+        entries: &[(&str, &[u8])],
+        options: VanillaFontOptions,
+    ) -> (VanillaFontDefinition, VanillaFontMetrics) {
+        let tmp = TempDir::new(tag);
+        let version_dir = tmp.0.join("versions").join("1.21.1");
+        std::fs::create_dir_all(&version_dir).unwrap();
+        std::fs::write(version_dir.join("1.21.1.jar"), stored_zip(entries)).unwrap();
+        let chain = AssetPackChain::for_session(&fake_paths(&tmp.0));
+        let definition = load_vanilla_font_definition_with_options(&chain, options)
+            .expect("synthetic font definition");
+        let metrics = compute_vanilla_font_metrics(&definition, &chain);
+        (definition, metrics)
+    }
+
+    /// One `unihex` record: `cp` with all 16 rows set to `row` (4 hex digits).
+    fn hex_line(cp: u32, row: &str) -> String {
+        format!("{cp:04X}:{}", row.repeat(16))
+    }
+
+    #[test]
+    fn string_width_accumulates_floats_and_ceils_once() {
+        // The `space` provider keeps its float advance verbatim, so 4.4 is one
+        // of the few shapes that separates "accumulate, then ceil" from
+        // "round each glyph": 2 × 4.4 = 8.8 → 9, while per-glyph rounding
+        // gives 4 + 4 = 8.
+        let font = r#"{"providers":[{"type":"space","advances":{" ":4.4}}]}"#;
+        let metrics = metrics_from_jar(
+            "metrics-ceil",
+            &[("assets/minecraft/font/default.json", font.as_bytes())],
+        );
+        assert_eq!(metrics.advance(' '), Some(4.4));
+        assert_eq!(metrics.run_width(" ", false), 4.4);
+        assert_eq!(metrics.string_width(" ", false), 5);
+        assert_eq!(
+            metrics.string_width("  ", false),
+            9,
+            "Mth.ceil(8.8), not round(4.4) + round(4.4)"
+        );
+        // The integer pen both painters read never gets narrower than the float
+        // pen, so glyphs cannot overlap.
+        assert_eq!(metrics.text_metrics().advance(' '), Some(5));
+        // `vanilla_ceil` is `Mth.ceil`'s truncate-then-bump form.
+        assert_eq!(vanilla_ceil(4.0), 4);
+        assert_eq!(vanilla_ceil(4.5), 5);
+        assert_eq!(vanilla_ceil(0.0), 0);
+    }
+
+    #[test]
+    fn missing_glyph_metrics_match_vanillas_missing_face() {
+        // No provider covers 'x': Vanilla's chain returns `fld$a.c`, built from
+        // `MissingGlyph` — a solid 5×8 box (`flj.d()`) advancing
+        // `getWidth() + 1 = 6`, not the hollow 8×8 tile / advance 8 the
+        // built-in fallback paints.
+        let empty = VanillaFontMetrics::default();
+        let missing = empty.resolve('x');
+        assert_eq!(missing.provider, VanillaFontMetricProvider::Missing);
+        assert_eq!(missing.provider_rank, u8::MAX);
+        assert_eq!(missing.advance, 6.0);
+        assert!(!missing.paints_ink());
+        assert_eq!(missing.ink_box, None);
+        assert_eq!(VANILLA_MISSING_GLYPH_BOX, (5, 8));
+        assert_eq!(empty.string_width("xx", false), 12);
+        // The MISSING face keeps Vanilla's default 1.0 px bold/shadow offsets.
+        assert_eq!(missing.advance_for(true), 7.0);
+        // ...and the art crate carries the same face, so the painter can draw
+        // it without a second, hand-written table.
+        assert_eq!(megu_ui::font_cjk::MISSING_GLYPH_ADVANCE, 6);
+        assert_eq!(
+            megu_ui::font_cjk::MISSING_GLYPH_ROWS,
+            [0b1111_1000u8; 8],
+            "5 lit columns, 8 rows"
+        );
+    }
+
+    #[test]
+    fn provider_advances_outside_the_vanilla_window_are_rejected() {
+        // `FontSet.isAdvanceInvalid` (`fld.b(ezl)`): an advance outside
+        // `[0, 32]` — for the plain *and* the bold advance — makes the chain
+        // keep looking, and a codepoint nothing valid covers resolves to the
+        // MISSING glyph.
+        assert!(VanillaGlyphMetric {
+            advance: 0.0,
+            ..VanillaGlyphMetric::missing(0)
+        }
+        .advance_valid());
+        assert!(
+            VanillaGlyphMetric {
+                advance: 31.0,
+                ..VanillaGlyphMetric::missing(0)
+            }
+            .advance_valid(),
+            "31 plus the 1 px bold offset still lands on 32"
+        );
+        // The window is checked twice, so a plain 32 with a 1 px bold offset
+        // (33 when bold) is already invalid — exactly `fld.b(ezl)`.
+        assert!(!VanillaGlyphMetric {
+            advance: 32.0,
+            ..VanillaGlyphMetric::missing(0)
+        }
+        .advance_valid());
+        assert!(VanillaGlyphMetric {
+            advance: 32.0,
+            bold_offset: 0.0,
+            ..VanillaGlyphMetric::missing(0)
+        }
+        .advance_valid());
+        assert!(!VanillaGlyphMetric {
+            advance: -1.0,
+            ..VanillaGlyphMetric::missing(0)
+        }
+        .advance_valid());
+
+        let font = r#"{"providers":[{"type":"space","advances":{" ":40}}]}"#;
+        let metrics = metrics_from_jar(
+            "metrics-invalid-advance",
+            &[("assets/minecraft/font/default.json", font.as_bytes())],
+        );
+        assert_eq!(metrics.glyph(' '), None, "40 is outside the window");
+        assert_eq!(
+            metrics.resolve(' ').provider,
+            VanillaFontMetricProvider::Missing
+        );
+        assert_eq!(metrics.advance_of(' ', false), 6.0);
+    }
+
+    #[test]
+    fn font_options_gate_the_provider_chain_like_vanilla() {
+        // The shipped `default.json` shape: space, the bitmap chain behind
+        // `{"uniform": false}`, then unifont — whose JP pack sits *first*
+        // behind `{"jp": true}`.
+        let png = ink_png(2, 8, &[&[0], &[0]]); // 'A' and 'B' both advance 2
+        let jp_hex = format!("{}\n", hex_line(0x4E00, "FFFF")); // span 16 → 9
+        let base_hex = format!("{}\n", hex_line(0x4E00, "3F00")); // span 6 → 4
+        let jp_zip = stored_zip(&[("jp.hex", jp_hex.as_bytes())]);
+        let base_zip = stored_zip(&[("base.hex", base_hex.as_bytes())]);
+        let default_json = r#"{"providers":[
+            {"type":"reference","id":"minecraft:include/space"},
+            {"type":"reference","id":"minecraft:include/default","filter":{"uniform":false}},
+            {"type":"reference","id":"minecraft:include/unifont"}
+        ]}"#;
+        let space_json = r#"{"providers":[{"type":"space","advances":{" ":4,"\u200c":0}}]}"#;
+        let bitmap_json = r#"{"providers":[{"type":"bitmap","file":"minecraft:font/ascii.png","ascent":7,"chars":["AB"]}]}"#;
+        let unifont_json = r#"{"providers":[
+            {"type":"unihex","hex_file":"minecraft:font/unifont_jp.zip","filter":{"jp":true}},
+            {"type":"unihex","hex_file":"minecraft:font/unifont.zip"}
+        ]}"#;
+        let entries: &[(&str, &[u8])] = &[
+            ("assets/minecraft/font/default.json", default_json.as_bytes()),
+            ("assets/minecraft/font/include/space.json", space_json.as_bytes()),
+            (
+                "assets/minecraft/font/include/default.json",
+                bitmap_json.as_bytes(),
+            ),
+            (
+                "assets/minecraft/font/include/unifont.json",
+                unifont_json.as_bytes(),
+            ),
+            ("assets/minecraft/font/unifont_jp.zip", &jp_zip),
+            ("assets/minecraft/font/unifont.zip", &base_zip),
+            ("assets/minecraft/textures/font/ascii.png", &png),
+        ];
+
+        // Vanilla defaults: the bitmap chain is live and the JP pack is off.
+        let (default_definition, defaults) =
+            metrics_from_options("font-options-default", entries, VanillaFontOptions::default());
+        assert!(default_definition
+            .providers
+            .iter()
+            .any(|provider| matches!(&provider.kind, VanillaFontProviderKind::Bitmap { .. })));
+        assert_eq!(defaults.advance('A'), Some(2.0));
+        assert_eq!(defaults.advance(' '), Some(4.0));
+        assert_eq!(
+            defaults.advance('一'),
+            Some(4.0),
+            "the base unifont pack owns CJK while jp is off"
+        );
+        // U+200C is a real zero-width provider glyph: it advances nothing and
+        // paints nothing (no ink box ⇒ no tofu box).
+        assert_eq!(defaults.advance_of('\u{200c}', false), 0.0);
+        assert!(!defaults.resolve('\u{200c}').paints_ink());
+        assert_eq!(defaults.text_metrics().advance('\u{200c}'), Some(0));
+
+        // `{"jp": true}` becomes satisfiable: the JP pack is listed first, so
+        // Vanilla's first-wins chain hands CJK to it.
+        let (_, jp) = metrics_from_options(
+            "font-options-jp",
+            entries,
+            VanillaFontOptions {
+                japanese_glyph_variants: true,
+                ..VanillaFontOptions::default()
+            },
+        );
+        assert_eq!(
+            jp.advance('一'),
+            Some(9.0),
+            "unifont_jp.zip is reachable once the option is on"
+        );
+
+        // Force Unicode Font drops the `{"uniform": false}` reference, which is
+        // exactly how `uniform.json`'s space+unifont provider set becomes the
+        // active font.
+        let (uniform_definition, uniform) = metrics_from_options(
+            "font-options-uniform",
+            entries,
+            VanillaFontOptions {
+                force_unicode_font: true,
+                ..VanillaFontOptions::default()
+            },
+        );
+        assert!(
+            !uniform_definition
+                .providers
+                .iter()
+                .any(|provider| matches!(&provider.kind, VanillaFontProviderKind::Bitmap { .. })),
+            "the bitmap reference must be filtered out"
+        );
+        assert_eq!(uniform.glyph('A'), None);
+        assert_eq!(
+            uniform.resolve('A').provider,
+            VanillaFontMetricProvider::Missing
+        );
+        assert_eq!(uniform.advance(' '), Some(4.0), "space is unfiltered");
+        assert_eq!(uniform.advance('一'), Some(4.0));
+
+        // An unknown filter key never activates a provider: the option map is
+        // Vanilla's closed set.
+        let mut unknown = BTreeMap::new();
+        unknown.insert("shader".to_owned(), false);
+        assert!(!font_provider_enabled(&unknown, false, false));
+        assert!(font_provider_enabled(&BTreeMap::new(), false, false));
+    }
+
+    #[test]
+    fn unihex_art_follows_the_provider_chain_that_owns_each_codepoint() {
+        // Two unihex providers, both declaring U+4E00 with different ink spans:
+        // the chain that decides the advance must also decide the art, so the
+        // losing pack cannot resurface in the atlas.
+        let first_hex = format!("{}\n", hex_line(0x4E00, "FFFF"));
+        let second_hex = format!("{}\n{}\n", hex_line(0x4E00, "3F00"), hex_line(0x4E01, "3F00"));
+        let first_zip = stored_zip(&[("a.hex", first_hex.as_bytes())]);
+        let second_zip = stored_zip(&[("b.hex", second_hex.as_bytes())]);
+        let font = r#"{"providers":[
+            {"type":"unihex","hex_file":"minecraft:font/a.zip"},
+            {"type":"unihex","hex_file":"minecraft:font/b.zip"}
+        ]}"#;
+        let tmp = TempDir::new("unihex-ownership");
+        let version_dir = tmp.0.join("versions").join("1.21.1");
+        std::fs::create_dir_all(&version_dir).unwrap();
+        std::fs::write(
+            version_dir.join("1.21.1.jar"),
+            stored_zip(&[
+                ("assets/minecraft/font/default.json", font.as_bytes()),
+                ("assets/minecraft/font/a.zip", &first_zip),
+                ("assets/minecraft/font/b.zip", &second_zip),
+            ]),
+        )
+        .unwrap();
+
+        let fallbacks_before = unifont_fallback_count();
+        let load = try_load_fonts_from_detailed(&fake_paths(&tmp.0), &[], None)
+            .expect("the provider chain supplies the art");
+        assert!(load.unifont_loaded);
+        assert_eq!(
+            unifont_fallback_count(),
+            fallbacks_before,
+            "a readable unihex provider must not fall back to the index-key scan"
+        );
+        let atlas = load.atlas;
+        assert_eq!(
+            atlas.unihex_advance('一'),
+            Some(9),
+            "the first provider owns U+4E00"
+        );
+        assert_eq!(
+            atlas.unifont_glyph('一').unwrap().ink,
+            Some(megu_ui::font_cjk::UnihexInkSpan { left: 0, right: 15 })
+        );
+        assert_eq!(
+            atlas.unihex_advance('丁'),
+            Some(4),
+            "the second provider still owns the codepoint the first lacks"
+        );
+        assert_eq!(megu_ui::draw::installed_advance('一'), Some(9));
+        assert_eq!(megu_ui::draw::installed_advance('丁'), Some(4));
+        megu_ui::draw::clear_text_metrics();
+    }
+
+    #[test]
+    fn bold_italic_rules_and_obfuscation_follow_the_bytecode() {
+        let png = ink_png(2, 8, &[&[0], &[0]]);
+        let font = bitmap_font_json(8, 7, "AB");
+        let metrics = metrics_from_jar(
+            "style-math",
+            &[
+                ("assets/minecraft/font/default.json", font.as_bytes()),
+                ("assets/minecraft/textures/font/ascii.png", &png),
+            ],
+        );
+        assert_eq!(metrics.advance('A'), Some(2.0));
+
+        // Bold is a second draw at `x + getBoldOffset()` with an unshifted y,
+        // and the pen moves by the unrounded `advance + bold_offset`.
+        let bold = VanillaTextStyle {
+            bold: true,
+            ..VanillaTextStyle::default()
+        };
+        let placements = vanilla_glyph_placements(&metrics, "AB", bold, 10.0);
+        assert_eq!(placements.len(), 2);
+        assert_eq!((placements[0].x, placements[0].bold_x), (10.0, Some(11.0)));
+        assert_eq!(placements[0].advance, 3.0);
+        assert_eq!(placements[1].x, 13.0);
+        let plain = vanilla_glyph_placements(&metrics, "AB", VanillaTextStyle::default(), 10.0);
+        assert_eq!(plain[0].bold_x, None);
+        assert_eq!(plain[1].x, 12.0);
+        assert_eq!(metrics.string_width("AB", true), 6);
+        assert_eq!(metrics.string_width("AB", false), 4);
+        // `§l` reaches the same pen through the legacy-format parser.
+        assert_eq!(metrics.formatted_width("§lAB"), 6);
+        assert_eq!(metrics.formatted_width("AB"), 4);
+
+        // A unifont glyph overrides *both* offsets to 0.5 (`fls$d.a`/`.b`).
+        let unifont = VanillaGlyphMetric {
+            codepoint: 0x4E00,
+            advance: 9.0,
+            ascent: None,
+            ink_box: Some((0, 15)),
+            provider: VanillaFontMetricProvider::Unihex,
+            provider_rank: 0,
+            bold_offset: VANILLA_UNIHEX_OFFSET,
+            shadow_offset: VANILLA_UNIHEX_OFFSET,
+        };
+        assert_eq!(unifont.advance_for(true), 9.5);
+        assert_eq!(unifont.shadow_offset, 0.5);
+
+        // Italic shear (`flh.a`): 0.25 px of x per px of y over the box.
+        assert_eq!(vanilla_italic_shear(true, 0.0, 8.0), (1.0, -1.0));
+        assert_eq!(vanilla_italic_shear(false, 0.0, 8.0), (0.0, 0.0));
+
+        // The two 1-px rules (`fhx$b.accept`): 1 px left of the pen to the
+        // bold advance, strikethrough `y + 3.5 ..= y + 4.5`, underline
+        // `y + 8.0 ..= y + 9.0`, both with the shadow copy offset applied.
+        let strike = VanillaTextRule::Strikethrough.band(10.0, 20.0, 9.0, 0.0);
+        assert_eq!(
+            (strike.left, strike.top, strike.right, strike.bottom),
+            (9.0, 24.5, 19.0, 23.5)
+        );
+        let under = VanillaTextRule::Underline.band(10.0, 20.0, 9.0, 0.0);
+        assert_eq!((under.top, under.bottom), (29.0, 28.0));
+        let shadowed = VanillaTextRule::Underline.band(10.0, 20.0, 9.0, 1.0);
+        assert_eq!(
+            (shadowed.left, shadowed.top, shadowed.right),
+            (10.0, 30.0, 20.0)
+        );
+
+        // `§k` pools key on the *ceiled* advance, so a substitution can never
+        // move the pen differently from the glyph it replaces.
+        let pools = VanillaObfuscationPools::from_metrics(&metrics);
+        assert_eq!(pools.bucket(2.0).to_vec(), vec![u32::from('A'), u32::from('B')]);
+        assert_eq!(
+            pools.pick(u32::from('A'), 2.0, 0),
+            VanillaObfuscatedGlyph::Substituted(u32::from('A'))
+        );
+        assert_eq!(
+            pools.pick(u32::from('A'), 2.0, 1),
+            VanillaObfuscatedGlyph::Substituted(u32::from('B'))
+        );
+        assert_eq!(
+            pools.pick(u32::from('A'), 2.0, 2),
+            VanillaObfuscatedGlyph::Substituted(u32::from('A')),
+            "the pick cycles, so the UI animates without a frame timer"
+        );
+        // Space is exempt from substitution, and an advance with no bucket
+        // draws the MISSING glyph.
+        assert_eq!(
+            pools.pick(32, 4.0, 7),
+            VanillaObfuscatedGlyph::Literal(32)
+        );
+        assert_eq!(
+            pools.pick(u32::from('A'), 30.0, 0),
+            VanillaObfuscatedGlyph::Missing
+        );
+        for rng in 0..8 {
+            let VanillaObfuscatedGlyph::Substituted(replacement) =
+                pools.pick(u32::from('A'), 2.0, rng)
+            else {
+                panic!("a populated bucket must substitute");
+            };
+            let replacement = char::from_u32(replacement).unwrap();
+            assert_eq!(
+                vanilla_ceil(metrics.advance_of(replacement, false)),
+                vanilla_ceil(metrics.advance_of('A', false)),
+                "a substituted glyph keeps the ceiled advance"
+            );
+        }
+    }
+
+    #[test]
+    fn shadow_color_is_the_bytecode_quarter_channel() {
+        // `(channel / 255.0f) * 0.25f` kept as a float and truncated is
+        // `channel / 4` for every 8-bit value, which is exactly what the packed
+        // mask computes.
+        for channel in 0u16..=255 {
+            let c = channel as u8;
+            assert_eq!(vanilla_text_shadow_color([c; 3]), [c / 4; 3]);
+        }
     }
 }
