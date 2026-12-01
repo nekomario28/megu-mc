@@ -1028,6 +1028,9 @@ fn dpc1_encode(snapshot: &Dpc1Snapshot) -> Option<Vec<u8>> {
     add_dynamic!(painting_variant, "painting_variant");
     add_dynamic!(banner_pattern, "banner_pattern");
     add_dynamic!(jukebox_song, "jukebox_song");
+    add_dynamic!(trim_material, "trim_material");
+    add_dynamic!(trim_pattern, "trim_pattern");
+    add_dynamic!(instrument, "instrument");
     dpc1_map_into(&mut out, &dynamic);
     // Appended last: a payload written before this section existed decodes to `None`
     // and falls back to a full parse, so there is no version byte to bump.
@@ -1147,6 +1150,9 @@ fn dpc1_decode(bytes: &[u8]) -> Option<Dpc1Snapshot> {
             "painting_variant" => snapshot.dynamic.painting_variant.contains_key(id),
             "banner_pattern" => snapshot.dynamic.banner_pattern.contains_key(id),
             "jukebox_song" => snapshot.dynamic.jukebox_song.contains_key(id),
+            "trim_material" => snapshot.dynamic.trim_material.contains_key(id),
+            "trim_pattern" => snapshot.dynamic.trim_pattern.contains_key(id),
+            "instrument" => snapshot.dynamic.instrument.contains_key(id),
             _ => false,
         };
         if !accepted {
@@ -2090,19 +2096,190 @@ enum PackFormatVerdict {
     Invalid,
 }
 
-/// Parsed `pack.mcmeta`: the format fields plus `filter.block` exclusion rules.
+/// Parsed `pack.mcmeta`: the format fields plus the `filter.block` and
+/// `overlays` sections the resource layer applies.
 struct PackMcmeta {
     pack_format: Option<u32>,
     /// Resolved inclusive `(min, max)` from `supported_formats`.
     supported: Option<(u32, u32)>,
     min_format: Option<PackVersion>,
     max_format: Option<PackVersion>,
-    /// (`namespace` regex, `path` regex) pairs from `filter.block`; a resource
-    /// is blocked when both patterns of any rule fully match (vanilla
-    /// `Matcher.matches()` semantics).
-    filter: Vec<(String, String)>,
+    /// Vanilla `ResourceFilterSection.block`, in declaration order.
+    filter: Vec<PackLocationPattern>,
+    /// Vanilla `OverlayMetadataSection.entries`, in declaration order.
+    overlays: Vec<PackOverlay>,
     /// `false` when the `pack` section is absent or a field was malformed.
     valid: bool,
+}
+
+/// One `filter.block` element — vanilla `ResourceLocationPattern` (`ayx`).
+///
+/// Both halves are Java `Pattern`s applied through `Pattern.asPredicate()`,
+/// i.e. an **unanchored `Matcher.find`**, and an absent half is compiled to the
+/// always-true predicate (`Optional.orElse(s -> true)`). Odd as it looks, the
+/// namespace and path halves are matched independently: `ResourceFilterSection`
+/// runs one `anyMatch` per side and ANDs the two answers, so the halves need
+/// not come from the same rule. `filter_hides` owns that composition.
+struct PackLocationPattern {
+    /// `None` = the key is absent = vanilla's always-true predicate.
+    namespace: Option<Vec<McInst>>,
+    /// `None` = absent, as above.
+    path: Option<Vec<McInst>>,
+}
+
+impl PackLocationPattern {
+    /// Parse one element of the `block` list. `Err` names the defect, because
+    /// vanilla decodes the whole list as `Codec.list` — one bad element drops
+    /// the entire section — and a bounded-regex refusal must stay observable.
+    fn parse(rule: &J) -> Result<PackLocationPattern, String> {
+        if !matches!(rule, J::Obj(_)) {
+            return Err("rule is not an object".to_owned());
+        }
+        let side = |key: &str| -> Result<Option<Vec<McInst>>, String> {
+            let Some(value) = rule.get(key) else {
+                return Ok(None);
+            };
+            let J::Str(pattern) = value else {
+                return Err(format!("{key} is not a string"));
+            };
+            mc_re_compile(pattern)
+                .map(Some)
+                .ok_or_else(|| format!("{key} pattern '{pattern}' is {}", mc_re_reject_reason(pattern)))
+        };
+        Ok(PackLocationPattern {
+            namespace: side("namespace")?,
+            path: side("path")?,
+        })
+    }
+
+    /// `Pattern.asPredicate()` on the namespace half.
+    fn namespace_hit(&self, namespace: &str) -> bool {
+        self.namespace
+            .as_ref()
+            .is_none_or(|prog| mc_re_prog_search(prog, namespace))
+    }
+
+    /// `Pattern.asPredicate()` on the path half.
+    fn path_hit(&self, path: &str) -> bool {
+        self.path
+            .as_ref()
+            .is_none_or(|prog| mc_re_prog_search(prog, path))
+    }
+}
+
+/// Vanilla `ResourceFilterSection` (`aud`): `isNamespaceFiltered(ns) &&
+/// isPathFiltered(path)`, each an independent `anyMatch` over the rules.
+fn filter_hides(filter: &[PackLocationPattern], namespace: &str, path: &str) -> bool {
+    filter.iter().any(|rule| rule.namespace_hit(namespace))
+        && filter.iter().any(|rule| rule.path_hit(path))
+}
+
+/// One `overlays.entries` element — vanilla `OverlayMetadataSection.OverlayEntry`.
+struct PackOverlay {
+    /// `formats` inclusive range, vanilla `InclusiveRange.codec(INT)`.
+    formats: (u32, u32),
+    /// Pack-relative directory whose `data/` tree stacks above the pack root.
+    directory: String,
+}
+
+impl PackOverlay {
+    /// Parse the whole top-level `overlays` section. `entries` is mandatory
+    /// (`Codec.list(...).fieldOf("entries")`), and any defect rejects the
+    /// section — vanilla fails the metadata decode rather than skipping one
+    /// element, so a mostly-valid section is never half-applied.
+    fn parse_section(section: &J) -> Result<Vec<PackOverlay>, String> {
+        let entries = section
+            .get("entries")
+            .ok_or("overlays has no entries list")?
+            .as_arr()
+            .ok_or("overlays.entries is not a list")?;
+        entries
+            .iter()
+            .enumerate()
+            .map(|(i, entry)| {
+                PackOverlay::parse(entry).map_err(|why| format!("overlays.entries[{i}]: {why}"))
+            })
+            .collect()
+    }
+
+    fn parse(entry: &J) -> Result<PackOverlay, String> {
+        if !matches!(entry, J::Obj(_)) {
+            return Err("entry is not an object".to_owned());
+        }
+        let formats = pack_format_range(entry.get("formats").ok_or("no formats")?)?;
+        let directory = match entry.get("directory") {
+            Some(J::Str(directory)) => directory.clone(),
+            Some(_) => return Err("directory is not a string".to_owned()),
+            None => return Err("no directory".to_owned()),
+        };
+        pack_overlay_directory(&directory)?;
+        Ok(PackOverlay { formats, directory })
+    }
+
+    /// Vanilla `OverlayEntry.isApplicable(int)` / `InclusiveRange.contains`.
+    fn applies_to(&self, pack_format: u32) -> bool {
+        self.formats.0 <= pack_format && pack_format <= self.formats.1
+    }
+}
+
+/// `overlays.entries[].formats` — vanilla `InclusiveRange.codec(INT)`: a single
+/// int (`[v, v]`), a two-element `[min, max]`, or `{min_inclusive,
+/// max_inclusive}`. `InclusiveRange`'s constructor throws on `min > max`, so an
+/// inverted range is rejected here too.
+fn pack_format_range(j: &J) -> Result<(u32, u32), String> {
+    let (lo, hi) = match j {
+        J::Num(_) => {
+            let v = pack_u32(j).ok_or("formats is not a non-negative integer")?;
+            (v, v)
+        }
+        J::Arr(a) => {
+            let [lo, hi] = a.as_slice() else {
+                return Err(format!("formats array has {} elements, expected 2", a.len()));
+            };
+            (
+                pack_u32(lo).ok_or("formats minimum is not a non-negative integer")?,
+                pack_u32(hi).ok_or("formats maximum is not a non-negative integer")?,
+            )
+        }
+        J::Obj(_) => (
+            j.get("min_inclusive")
+                .and_then(pack_u32)
+                .ok_or("formats has no integer min_inclusive")?,
+            j.get("max_inclusive")
+                .and_then(pack_u32)
+                .ok_or("formats has no integer max_inclusive")?,
+        ),
+        _ => return Err("formats is not an integer, a [min, max] array, or a range object".to_owned()),
+    };
+    if lo > hi {
+        return Err(format!("formats range [{lo}, {hi}] is inverted"));
+    }
+    Ok((lo, hi))
+}
+
+/// Vanilla `OverlayMetadataSection.DIR_VALIDATOR` = `[-_a-zA-Z0-9.]+` applied
+/// with `Matcher.matches()`, so the check is a full-string match.
+///
+/// Megu additionally refuses `.` and `..`: that character class admits them,
+/// and a `..` directory would re-root the overlay above the pack itself. The
+/// refusal is a deliberate divergence (vanilla would read such a pack); the
+/// charset already excludes `/` and `\`, so no other traversal path exists.
+fn pack_overlay_directory(directory: &str) -> Result<(), String> {
+    if directory.is_empty() {
+        return Err("directory is empty".to_owned());
+    }
+    if matches!(directory, "." | "..") {
+        return Err(format!("directory '{directory}' escapes the pack root"));
+    }
+    if !directory
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(format!(
+            "directory '{directory}' has characters outside [-_a-zA-Z0-9.]"
+        ));
+    }
+    Ok(())
 }
 
 /// A non-negative integer JSON literal, or `None` for any other shape.
@@ -2174,6 +2351,7 @@ impl PackMcmeta {
             min_format: None,
             max_format: None,
             filter: Vec::new(),
+            overlays: Vec::new(),
             valid: true,
         };
         let Some(pack) = j.get("pack") else {
@@ -2202,31 +2380,132 @@ impl PackMcmeta {
                 m.valid = false;
             }
         }
-        if let Some(block) = j
-            .get("filter")
-            .and_then(|f| f.get("block"))
-            .and_then(J::as_arr)
-        {
-            for rule in block {
-                // An absent key compiles to vanilla's match-everything `.*`.
-                let ns = dpj_str_or(rule, "namespace", ".*");
-                let path = dpj_str_or(rule, "path", ".*");
-                if mc_re_compile(&ns).is_none() || mc_re_compile(&path).is_none() {
-                    m.valid = false;
-                    continue;
+        // `filter` is a top-level sibling of `pack`, not a child of it
+        // (`ResourceFilterSection` is `MetadataSectionType.fromCodec("filter")`).
+        // Its `block` list decodes as `Codec.list(ResourceLocationPattern)`, so
+        // one bad element drops the whole section — and the metadata decode with
+        // it, which is what `valid == false` records here.
+        if let Some(section) = j.get("filter") {
+            let block = section.get("block").ok_or(()).and_then(|b| b.as_arr().ok_or(()));
+            match block {
+                Ok(rules) => {
+                    let mut parsed = Vec::with_capacity(rules.len());
+                    let mut defect = None;
+                    for (i, rule) in rules.iter().enumerate() {
+                        match PackLocationPattern::parse(rule) {
+                            Ok(pattern) => parsed.push(pattern),
+                            Err(why) => {
+                                defect = Some(format!("filter.block[{i}]: {why}"));
+                                break;
+                            }
+                        }
+                    }
+                    match defect {
+                        None => m.filter = parsed,
+                        Some(why) => {
+                            eprintln!("[spine] pack.mcmeta filter section dropped ({why})");
+                            m.valid = false;
+                        }
+                    }
                 }
-                m.filter.push((ns, path));
+                Err(()) => {
+                    eprintln!("[spine] pack.mcmeta filter section dropped (no block list)");
+                    m.valid = false;
+                }
+            }
+        }
+        // `overlays` is likewise a top-level sibling of `pack`.
+        if let Some(section) = j.get("overlays") {
+            match PackOverlay::parse_section(section) {
+                Ok(entries) => m.overlays = entries,
+                Err(why) => {
+                    eprintln!("[spine] pack.mcmeta overlays section dropped ({why})");
+                    m.valid = false;
+                }
             }
         }
         Ok(m)
     }
 
-    /// `true` when `namespace:path` is excluded by some `filter.block` rule.
+    /// Vanilla `OverlayMetadataSection.overlaysForVersion(int)`: the overlay
+    /// directories whose `formats` range contains `pack_format`, in declaration
+    /// order. A reader applies them *last-declared first*, because
+    /// `CompositePackResources` searches `reverse(overlays)` before the primary.
+    fn overlay_dirs(&self, pack_format: u32) -> Vec<String> {
+        self.overlays
+            .iter()
+            .filter(|overlay| overlay.applies_to(pack_format))
+            .map(|overlay| overlay.directory.clone())
+            .collect()
+    }
+
+    /// `true` when `namespace:path` is hidden by `filter.block` — vanilla
+    /// `ResourceFilterSection` semantics via [`filter_hides`].
     #[cfg(test)]
     fn blocks(&self, namespace: &str, path: &str) -> bool {
-        self.filter.iter().any(|(ns, p)| {
-            mc_re_match(ns, namespace) && mc_re_match(p, path)
-        })
+        filter_hides(&self.filter, namespace, path)
+    }
+}
+
+/// The two `pack.mcmeta` sections a pack reader applies while resolving a
+/// resource: `filter.block` (hide rules) and the `overlays` directories that
+/// stack above the pack root.
+///
+/// Vanilla owners: `ResourceFilterSection` hides an entry of *this* pack so the
+/// next-lower pack answers, and `CompositePackResources` searches
+/// `reverse(overlays) + primary` — so an overlay directory wins over the pack's
+/// own `data/`, and the last declared overlay wins over the earlier ones.
+/// `src/worldgen.rs`'s `WgPack` is the reader that consumes this; the
+/// `dpc1_snapshot_of` pack loop is the intended second caller, which is why the
+/// rules are parsed from the metadata body alone.
+#[derive(Default)]
+pub(crate) struct PackResourceRules {
+    filter: Vec<PackLocationPattern>,
+    /// Applicable directories in *declaration* order (walk them in reverse).
+    overlays: Vec<String>,
+}
+
+impl PackResourceRules {
+    /// Parse one pack's rules for `pack_format`. An absent body yields no
+    /// rules; a body that is not JSON is reported and ignored, because the
+    /// pack's own format verdict already reports it.
+    pub(crate) fn for_data_pack(mcmeta: Option<&str>, pack_format: u32) -> Self {
+        let Some(body) = mcmeta else {
+            return Self::default();
+        };
+        let meta = match PackMcmeta::parse(body) {
+            Ok(meta) => meta,
+            Err(why) => {
+                eprintln!("[spine] pack.mcmeta rules ignored: {why}");
+                return Self::default();
+            }
+        };
+        Self {
+            filter: meta.filter,
+            overlays: meta.overlay_dirs(pack_format),
+        }
+    }
+
+    /// Overlay directories to search before the pack root, last declared first.
+    pub(crate) fn overlays(&self) -> &[String] {
+        &self.overlays
+    }
+
+    /// `true` when this pack's `filter.block` hides the pack-relative entry
+    /// `data/<namespace>/<path>.<ext>`. Vanilla filters on the pack-relative
+    /// `ResourceLocation`, whose path drops the `data/` root and the extension.
+    pub(crate) fn hides_data_path(&self, rel: &str) -> bool {
+        if self.filter.is_empty() {
+            return false;
+        }
+        let Some((namespace, path)) = rel
+            .strip_prefix("data/")
+            .and_then(|rest| rest.split_once('/'))
+        else {
+            return false;
+        };
+        let path = path.rsplit_once('.').map_or(path, |(stem, _)| stem);
+        filter_hides(&self.filter, namespace, path)
     }
 }
 
@@ -2274,12 +2553,14 @@ fn parse_and_check_pack_mcmeta(
 
 // ---------------------------------------------------------------------------
 // Bounded regex subset for `filter.block`. Vanilla compiles each rule's
-// `namespace`/`path` strings as `java.util.regex.Pattern` and applies
-// `Matcher.matches()` (full-input match). Supported: literals, `.`, `^`, `$`,
-// `*`, `+`, `?`, `{m}`, `{m,}`, `{m,n}`, `(...)` groups, `|` alternation,
-// `[...]` classes with ranges and `^` negation, `\d \D \w \W \s \S` escapes and
-// escaped literals. Compilation and matching are linear — a malicious pack
-// cannot hang the matcher.
+// `namespace`/`path` strings as `java.util.regex.Pattern` and applies them
+// through `Pattern.asPredicate()` — an **unanchored** `Matcher.find`, so a
+// pattern hits anywhere inside the resource id. `^`/`$` still bind to the text
+// ends. Supported: literals, `.`, `^`, `$`, `*`, `+`, `?`, `{m}`, `{m,}`,
+// `{m,n}`, `(...)` groups, `|` alternation, `[...]` classes with ranges and `^`
+// negation, `\d \D \w \W \s \S` escapes and escaped literals. Compilation and
+// matching are linear — a malicious pack cannot hang the matcher. A pattern
+// outside the subset is rejected *and logged* by `PackLocationPattern::parse`.
 // ---------------------------------------------------------------------------
 
 /// Thompson NFA instruction for the `filter.block` matcher.
@@ -2701,7 +2982,21 @@ fn mc_re_program_valid(prog: &[McInst]) -> bool {
         })
 }
 
-#[cfg(test)]
+/// Why `mc_re_compile` refused a pattern. A `filter.block` rejection is a
+/// fail-closed guard, so it has to say what it refused (AGENTS.md: no silent
+/// approximate fallback); the message names the bound that is likelier here.
+fn mc_re_reject_reason(pattern: &str) -> String {
+    if pattern.len() > MC_RE_MAX_INSTS {
+        format!("longer than MC_RE_MAX_INSTS ({MC_RE_MAX_INSTS} bytes)")
+    } else {
+        format!(
+            "outside the bounded subset (unsupported syntax, or over \
+             MC_RE_MAX_REP={MC_RE_MAX_REP}/MC_RE_MAX_INSTS={MC_RE_MAX_INSTS}/\
+             MC_RE_MAX_DEPTH={MC_RE_MAX_DEPTH})"
+        )
+    }
+}
+
 fn mc_re_predef(predef: u8, c: char) -> bool {
     (predef & 1 != 0 && c.is_ascii_digit())
         || (predef & 2 != 0 && (c.is_ascii_alphanumeric() || c == '_'))
@@ -2711,7 +3006,6 @@ fn mc_re_predef(predef: u8, c: char) -> bool {
 /// Epsilon-closure: mark every consuming state reachable from `pc` at text
 /// position `pos`. `Assert` states consume nothing — they gate the path
 /// through to `pc + 1`.
-#[cfg(test)]
 fn mc_re_add(prog: &[McInst], states: &mut [bool], pc: usize, pos: usize, len: usize) {
     let mut stack = vec![pc];
     while let Some(pc) = stack.pop() {
@@ -2735,14 +3029,24 @@ fn mc_re_add(prog: &[McInst], states: &mut [bool], pc: usize, pos: usize, len: u
     }
 }
 
-/// `Matcher.matches()` semantics: `true` only when the whole `text` matches.
-#[cfg(test)]
-fn mc_re_prog_match(prog: &[McInst], text: &str) -> bool {
+/// `Pattern.asPredicate()` semantics — vanilla `Matcher.find`: `true` when the
+/// pattern matches *anywhere* in `text`, so a fresh attempt is seeded at every
+/// input offset. `^`/`$` stay anchored to the text ends because `Assert` is
+/// position-gated. Linear in `text.len() * prog.len()`, like the anchored pass.
+fn mc_re_prog_search(prog: &[McInst], text: &str) -> bool {
     let chars: Vec<char> = text.chars().collect();
+    let len = chars.len();
     let n = prog.len();
     let mut cur = vec![false; n];
-    mc_re_add(prog, &mut cur, 0, 0, chars.len());
-    for (i, ch) in chars.iter().enumerate() {
+    for pos in 0..=len {
+        // A hit may start here; `Assert(^)` only survives at `pos == 0`.
+        mc_re_add(prog, &mut cur, 0, pos, len);
+        if cur[n - 1] {
+            return true;
+        }
+        let Some(ch) = chars.get(pos) else {
+            break;
+        };
         let mut next = vec![false; n];
         for (pc, live) in cur.iter().enumerate() {
             if !*live {
@@ -2763,19 +3067,12 @@ fn mc_re_prog_match(prog: &[McInst], text: &str) -> bool {
                 _ => false,
             };
             if hit {
-                mc_re_add(prog, &mut next, pc + 1, i + 1, chars.len());
+                mc_re_add(prog, &mut next, pc + 1, pos + 1, len);
             }
         }
         cur = next;
     }
-    cur[n - 1]
-}
-
-/// Compile-then-match convenience used by `PackMcmeta::blocks`. A pattern
-/// that fails to compile never blocks a resource.
-#[cfg(test)]
-fn mc_re_match(pattern: &str, text: &str) -> bool {
-    mc_re_compile(pattern).is_some_and(|prog| mc_re_prog_match(&prog, text))
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -3712,11 +4009,12 @@ fn evaluate_loot_table_json(json_str: &str, ctx: &mut LootEvalContext) -> Vec<Lo
 // ---------------------------------------------------------------------------
 // Lane P5g / issue #198 — data-driven dynamic registries.
 //
-// Scans `data/<ns>/<registry>/*.json` for the seven 1.21.1 datapack registries
+// Scans `data/<ns>/<registry>/*.json` for the ten 1.21.1 datapack registries
 // (enchantment, damage_type, chat_type, wolf_variant, painting_variant,
-// banner_pattern, jukebox_song). BTreeMap storage gives the deterministic
-// `ns:path` ordering a configuration `0x07` RegistryData sync needs, and
-// later packs override earlier ones like every other datapack map here.
+// banner_pattern, jukebox_song, trim_material, trim_pattern, instrument).
+// BTreeMap storage gives the deterministic `ns:path` ordering a configuration
+// `0x07` RegistryData sync needs, and later packs override earlier ones like
+// every other datapack map here.
 // ---------------------------------------------------------------------------
 
 /// `data/<ns>/<dir>` → the registry name, accepting both singular and the
@@ -3730,6 +4028,9 @@ fn dyn_registry_kind(dir: &str) -> Option<&'static str> {
         "painting_variant" | "painting_variants" => "painting_variant",
         "banner_pattern" | "banner_patterns" => "banner_pattern",
         "jukebox_song" | "jukebox_songs" => "jukebox_song",
+        "trim_material" | "trim_materials" => "trim_material",
+        "trim_pattern" | "trim_patterns" => "trim_pattern",
+        "instrument" | "instruments" => "instrument",
         _ => return None,
     })
 }
@@ -3964,7 +4265,41 @@ struct DatapackJukeboxSong {
     comparator_output: i64,
 }
 
-/// The seven data-driven registries, each keyed `ns:path` in sorted order.
+/// `data/<ns>/trim_material/*.json` — vanilla `TrimMaterial` (`cwy`). The codec
+/// requires `asset_name`, `ingredient`, `item_model_index` and `description`,
+/// and defaults `override_armor_materials` to an empty map; only the facts a
+/// consumer can act on are kept, plus the body for a byte-faithful sync.
+#[derive(Clone, Debug)]
+struct DatapackTrimMaterial {
+    raw: String,
+    asset_name: String,
+    ingredient: String,
+    #[cfg(test)]
+    item_model_index: f64,
+}
+
+/// `data/<ns>/trim_pattern/*.json` — vanilla `TrimPattern` (`cxa`):
+/// `asset_id`, `template_item`, `description`, `decal`.
+#[derive(Clone, Debug)]
+struct DatapackTrimPattern {
+    raw: String,
+    asset_id: String,
+    template_item: String,
+    decal: bool,
+}
+
+/// `data/<ns>/instrument/*.json` — vanilla `Instrument` (`cui`): `sound_event`,
+/// `use_duration`, `range`. Vanilla registers the goat horns in code, so these
+/// files only appear when a pack adds or overrides one.
+#[derive(Clone, Debug)]
+struct DatapackInstrument {
+    raw: String,
+    sound_event: String,
+    use_duration: f64,
+    range: f64,
+}
+
+/// The ten data-driven registries, each keyed `ns:path` in sorted order.
 #[derive(Default)]
 struct DynamicDataRegistries {
     enchantment: std::collections::BTreeMap<String, DatapackEnchantment>,
@@ -3974,6 +4309,9 @@ struct DynamicDataRegistries {
     painting_variant: std::collections::BTreeMap<String, DatapackPaintingVariant>,
     banner_pattern: std::collections::BTreeMap<String, DatapackBannerPattern>,
     jukebox_song: std::collections::BTreeMap<String, DatapackJukeboxSong>,
+    trim_material: std::collections::BTreeMap<String, DatapackTrimMaterial>,
+    trim_pattern: std::collections::BTreeMap<String, DatapackTrimPattern>,
+    instrument: std::collections::BTreeMap<String, DatapackInstrument>,
 }
 
 impl DynamicDataRegistries {
@@ -4024,7 +4362,62 @@ impl DynamicDataRegistries {
                     self.jukebox_song.insert(id, entry);
                 }
             }
+            "trim_material" => {
+                let entry = dyn_trim_material(body, &j);
+                if dyn_trim_material_usable(&entry) {
+                    self.trim_material.insert(id, entry);
+                }
+            }
+            "trim_pattern" => {
+                let entry = dyn_trim_pattern(body, &j);
+                if dyn_trim_pattern_usable(&entry) {
+                    self.trim_pattern.insert(id, entry);
+                }
+            }
+            "instrument" => {
+                let entry = dyn_instrument(body, &j);
+                if dyn_instrument_usable(&entry) {
+                    self.instrument.insert(id, entry);
+                }
+            }
             _ => {}
+        }
+    }
+
+    /// Fold one pack's `(pack-relative path, body)` entries into the maps with
+    /// its `pack.mcmeta` rules applied: `filter.block` hides an entry so no
+    /// lower layer answers for it, and applicable `overlays` directories sit
+    /// above the pack's own `data/` tree, last declared first — vanilla
+    /// `MultiPackResourceManager` + `CompositePackResources` order.
+    ///
+    /// The caller must pass the whole pack at once: layer precedence is only
+    /// expressible across an entry list, and reading entries one at a time is
+    /// how an overlay override would silently lose to the primary file.
+    pub(crate) fn read_pack_entries(
+        &mut self,
+        mcmeta: Option<&str>,
+        entries: &[(String, String)],
+    ) {
+        let rules = PackResourceRules::for_data_pack(mcmeta, DATAPACK_TARGET_PACK_FORMAT);
+        // Primary first, then overlays in declaration order: a later insert
+        // overrides, so an overlay beats the pack's own file and the last
+        // declared overlay beats the earlier ones — `reverse(overlays) + primary`.
+        let layers = std::iter::once(String::new()).chain(rules.overlays().iter().cloned());
+        for layer in layers {
+            let prefix = (!layer.is_empty()).then(|| format!("{layer}/"));
+            for (path, body) in entries {
+                let rel = match &prefix {
+                    Some(prefix) => match path.strip_prefix(prefix.as_str()) {
+                        Some(rel) => rel,
+                        None => continue,
+                    },
+                    None => path.as_str(),
+                };
+                if !rel.starts_with("data/") || rules.hides_data_path(rel) {
+                    continue;
+                }
+                self.read_entry(rel, body);
+            }
         }
     }
 }
@@ -4179,6 +4572,65 @@ fn dyn_jukebox_song_usable(entry: &DatapackJukeboxSong, j: &J) -> bool {
         && (0..=15).contains(&entry.comparator_output)
 }
 
+fn dyn_trim_material(body: &str, j: &J) -> DatapackTrimMaterial {
+    DatapackTrimMaterial {
+        raw: body.to_owned(),
+        asset_name: dpj_str(j, "asset_name"),
+        ingredient: dpj_str(j, "ingredient"),
+        #[cfg(test)]
+        item_model_index: dpj_f64(j, "item_model_index"),
+    }
+}
+
+/// Codec floor for `trim_material`: `asset_name` and `ingredient` are the two
+/// mandatory fields a consumer reads (the `ingredient` also has to be an
+/// `Item` reference). `description` and `item_model_index` are carried in `raw`
+/// for the sync; nothing here reserializes them.
+fn dyn_trim_material_usable(entry: &DatapackTrimMaterial) -> bool {
+    !entry.asset_name.is_empty() && !entry.ingredient.is_empty()
+}
+
+fn dyn_trim_pattern(body: &str, j: &J) -> DatapackTrimPattern {
+    DatapackTrimPattern {
+        raw: body.to_owned(),
+        asset_id: dpj_str(j, "asset_id"),
+        template_item: dpj_str(j, "template_item"),
+        // `decal` has no consumer yet and a missing one is visually inert, so an
+        // absent key reads as `false` instead of dropping the entry.
+        decal: dpj_i64(j, "decal") != 0,
+    }
+}
+
+/// Codec floor for `trim_pattern`: `asset_id` and `template_item` are the
+/// mandatory `fieldOf`s the codec names, and both must be non-empty ids.
+fn dyn_trim_pattern_usable(entry: &DatapackTrimPattern) -> bool {
+    !entry.asset_id.is_empty() && !entry.template_item.is_empty()
+}
+
+fn dyn_instrument(body: &str, j: &J) -> DatapackInstrument {
+    // `Holder<SoundEvent>` decodes either as a bare id or as `{sound_id, range}`;
+    // both name the same event, so the object form is reduced to its id.
+    let sound_event = match j.get("sound_event") {
+        Some(event) if matches!(event, J::Obj(_)) => dpj_str(event, "sound_id"),
+        _ => dpj_str(j, "sound_event"),
+    };
+    DatapackInstrument {
+        raw: body.to_owned(),
+        sound_event,
+        use_duration: dpj_f64(j, "use_duration"),
+        range: dpj_f64(j, "range"),
+    }
+}
+
+/// Codec floor for `instrument`: `sound_event` is the mandatory
+/// `Holder<SoundEvent>` every consumer needs — a bare id string or the
+/// `{sound_id, range}` object form — and both floats have to be finite.
+fn dyn_instrument_usable(entry: &DatapackInstrument) -> bool {
+    !entry.sound_event.is_empty()
+        && entry.use_duration.is_finite()
+        && entry.range.is_finite()
+}
+
 /// Scan `base` (the `datapacks/` directory) the same way `reload_datapacks`
 /// does — alphabetical sources, disabled packs skipped, `.zip` packs through
 /// the bounded ZIP reader — and merge every recognized registry entry,
@@ -4196,9 +4648,19 @@ fn load_dynamic_registries(base: &std::path::Path) -> DynamicDataRegistries {
         } else {
             dyn_dir_entries(&path)
         };
-        for (path, body) in entries {
-            regs.read_entry(&path, &body);
-        }
+        // The whole pack folds at once so its `overlays` and `filter.block`
+        // apply (see `read_pack_entries`). A directory walk covers only
+        // `data/`, so its metadata is read beside the walk; an archive carries
+        // `pack.mcmeta` as a member.
+        let mcmeta = if zip {
+            entries
+                .iter()
+                .find(|(path, _)| path == "pack.mcmeta")
+                .map(|(_, body)| body.clone())
+        } else {
+            std::fs::read_to_string(path.join("pack.mcmeta")).ok()
+        };
+        regs.read_pack_entries(mcmeta.as_deref(), &entries);
     }
     regs
 }
@@ -4975,29 +5437,33 @@ mod p5g_datapack_tests {
         let m = PackMcmeta::parse(
             r#"{"pack":{"pack_format":48},
                "filter":{"block":[
-                   {"namespace":"evilns","path":"data/.*"},
-                   {"path":"forbidden"},
-                   {"namespace":"literal\\.json"}
+                   {"namespace":"evilns","path":"data/"},
+                   {"namespace":"literal\\.json","path":"^only$"}
                ]}}"#,
         )
         .unwrap();
         assert!(m.valid);
-        // Rule 1: namespace literal + path regex.
+        assert_eq!(m.filter.len(), 2);
+        // `Pattern.asPredicate()` — an unanchored `Matcher.find`: `data/` hits
+        // inside a longer path, where `Matcher.matches` used to miss it.
         assert!(m.blocks("evilns", "data/foo"));
+        assert!(m.blocks("evilns", "deep/data/foo"));
         assert!(!m.blocks("evilns", "other/foo"));
+        // Both sides must hit: a namespace outside every rule is never hidden.
         assert!(!m.blocks("okns", "data/foo"));
-        // Rule 2: absent namespace defaults to `.*` — any ns, literal path.
-        assert!(m.blocks("anything", "forbidden"));
-        assert!(!m.blocks("anything", "forbidden/x"));
-        // Rule 3: escaped `\.` in the namespace must not treat `.` as wildcard.
-        assert!(m.blocks("literal.json", "any/path"));
-        assert!(!m.blocks("literal_json", "any/path"));
-        // A malformed rule invalidates the mcmeta but does not panic.
+        // Escaped `\.` in the namespace must not treat `.` as a wildcard.
+        assert!(m.blocks("literal.json", "only"));
+        assert!(!m.blocks("literal_json", "only"));
+        // `^`/`$` still bind to the text ends even with `find` semantics.
+        assert!(!m.blocks("literal.json", "not-only"));
+        // A malformed rule drops the whole section (vanilla `Codec.list`) and
+        // invalidates the mcmeta without panicking.
         let broken = PackMcmeta::parse(
             r#"{"pack":{"pack_format":48},"filter":{"block":[{"path":"["}]}}"#,
         )
         .unwrap();
         assert!(!broken.valid);
+        assert!(broken.filter.is_empty(), "the section is all-or-nothing");
         assert_eq!(verdict(r#"{"pack":{"pack_format":48},"filter":{"block":[{"path":"["}]}}"#, 48), PackFormatVerdict::Invalid);
     }
 
@@ -5966,6 +6432,379 @@ mod w7_datapack_overlay_tests {
         assert!(
             worldgen::Gen::dp_files("biome").contains_key("custompack:lavender_valley"),
             "custom-namespace biomes register into the worldgen biome inventory"
+        );
+    }
+}
+
+// -------------------------------------------- lane D2/D3 — pack layer ---
+//
+// `pack.mcmeta` `overlays` and `filter.block` are vanilla `OverlayMetadataSection`
+// / `ResourceFilterSection` facts, and the three registries below are what was
+// still missing from `dyn_registry_kind`. Each test pins the production fold —
+// `PackResourceRules` + `DynamicDataRegistries::read_pack_entries` for an entry
+// list (the archive shape) and `worldgen::Gen::dp_resource`/`dp_files` for a
+// directory pack — not a private helper that only the test can reach.
+#[cfg(test)]
+mod d2_d3_pack_layer_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    struct PackDirectory {
+        path: PathBuf,
+        previous: PathBuf,
+    }
+
+    impl PackDirectory {
+        fn enter(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "spine-d2-datapack-{name}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir(&path).unwrap();
+            let previous = std::env::current_dir().unwrap();
+            std::env::set_current_dir(&path).unwrap();
+            Self { path, previous }
+        }
+    }
+
+    impl std::ops::Drop for PackDirectory {
+        fn drop(&mut self) {
+            std::env::set_current_dir(&self.previous).unwrap();
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn write_pack(rel: &str, body: &str) {
+        let file = Path::new(".").join("datapacks").join(rel);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, body).unwrap();
+    }
+
+    fn pack_mcmeta(extra: &str) -> String {
+        format!(r#"{{"pack":{{"pack_format":48}}{extra}}}"#)
+    }
+
+    const TRIM_GOLD: &str = r#"{"asset_name":"gold","description":{"translate":"trim_material.minecraft.gold"},"ingredient":"minecraft:gold_ingot","item_model_index":0.6}"#;
+
+    fn trim_material_body(asset_name: &str) -> String {
+        format!(
+            r#"{{"asset_name":"{asset_name}","ingredient":"minecraft:gold_ingot"}}"#
+        )
+    }
+
+    /// Overlay entries select the directory tree their `formats` range contains,
+    /// and the *last declared* applicable entry wins — vanilla
+    /// `CompositePackResources` searches `reverse(overlays) + primary`.
+    #[test]
+    fn d2_overlays_select_the_matching_data_tree() {
+        let mcmeta = pack_mcmeta(
+            r#","overlays":{"entries":[
+                {"formats":[41,47],"directory":"v47"},
+                {"formats":48,"directory":"v48"},
+                {"formats":{"min_inclusive":48,"max_inclusive":48},"directory":"v48_last"}
+            ]}"#,
+        );
+        // `overlaysForVersion` keeps declaration order and drops inapplicable
+        // entries; a reader walks the slice in reverse.
+        let rules =
+            PackResourceRules::for_data_pack(Some(mcmeta.as_str()), DATAPACK_TARGET_PACK_FORMAT);
+        assert_eq!(rules.overlays().join(","), "v48,v48_last");
+
+        let entries: Vec<(String, String)> = [
+            ("pack.mcmeta".to_string(), mcmeta.clone()),
+            ("data/test/trim_material/base.json".to_string(), trim_material_body("root")),
+            ("v47/data/test/trim_material/base.json".to_string(), trim_material_body("v47")),
+            ("v48/data/test/trim_material/base.json".to_string(), trim_material_body("v48")),
+            (
+                "v48_last/data/test/trim_material/base.json".to_string(),
+                trim_material_body("v48_last"),
+            ),
+            (
+                "v47/data/test/instrument/out_of_range.json".to_string(),
+                r#"{"sound_event":"minecraft:admire_goat_horn","use_duration":7.0,"range":256.0}"#.to_string(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let mut regs = DynamicDataRegistries::default();
+        regs.read_pack_entries(Some(mcmeta.as_str()), &entries);
+
+        assert_eq!(
+            regs.trim_material["test:base"].asset_name, "v48_last",
+            "the last declared applicable overlay beats the earlier ones and the root"
+        );
+        assert!(
+            !regs.instrument.contains_key("test:out_of_range"),
+            "an overlay whose formats range excludes 48 is not applicable"
+        );
+    }
+
+    /// An overlay range that excludes the data pack format contributes nothing,
+    /// so the pack's own `data/` file answers.
+    #[test]
+    fn d2_overlay_out_of_range_leaves_the_pack_root() {
+        let mcmeta = pack_mcmeta(
+            r#","overlays":{"entries":[{"formats":[41,47],"directory":"v47"}]}"#,
+        );
+        let entries: Vec<(String, String)> = [
+            ("data/test/trim_material/base.json".to_string(), trim_material_body("root")),
+            ("v47/data/test/trim_material/base.json".to_string(), trim_material_body("v47")),
+        ]
+        .into_iter()
+        .collect();
+        let mut regs = DynamicDataRegistries::default();
+        regs.read_pack_entries(Some(mcmeta.as_str()), &entries);
+        assert_eq!(regs.trim_material["test:base"].asset_name, "root");
+        assert!(PackResourceRules::for_data_pack(Some(mcmeta.as_str()), DATAPACK_TARGET_PACK_FORMAT)
+            .overlays()
+            .is_empty());
+    }
+
+    /// A directory pack's overlay layers the worldgen readers too: the overlay
+    /// `data/` tree answers `dp_resource` and the merged `dp_files` inventory,
+    /// and the pack's own file stays reachable when nothing overrides it.
+    #[test]
+    fn d2_overlays_layer_worldgen_reads_for_directory_packs() {
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
+        let _dir = PackDirectory::enter("wg-overlay");
+        write_pack(
+            "ovl/pack.mcmeta",
+            &pack_mcmeta(
+                r#","overlays":{"entries":[
+                    {"formats":[1,47],"directory":"v47"},
+                    {"formats":48,"directory":"v48"}]}"#,
+            ),
+        );
+        write_pack(
+            "ovl/data/minecraft/worldgen/noise_settings/probe.json",
+            r#"{"sea_level":63}"#,
+        );
+        write_pack(
+            "ovl/v48/data/minecraft/worldgen/noise_settings/probe.json",
+            r#"{"sea_level":32}"#,
+        );
+        write_pack(
+            "ovl/v47/data/minecraft/worldgen/noise_settings/stale.json",
+            r#"{"sea_level":1}"#,
+        );
+        write_pack(
+            "ovl/v48/data/minecraft/worldgen/noise_settings/overlay_only.json",
+            r#"{"sea_level":7}"#,
+        );
+
+        assert_eq!(
+            worldgen::Gen::dp_resource(
+                "worldgen/noise_settings",
+                "minecraft:probe",
+                "json"
+            )
+            .as_deref(),
+            Some(br#"{"sea_level":32}"#.as_slice()),
+            "the applicable overlay answers before the pack's own data/ tree"
+        );
+        let files = worldgen::Gen::dp_files("noise_settings");
+        assert_eq!(
+            files.get("minecraft:probe").map(Vec::as_slice),
+            Some(br#"{"sea_level":32}"#.as_slice()),
+            "the merged worldgen inventory sees the overlay layer"
+        );
+        assert!(
+            files.contains_key("minecraft:overlay_only"),
+            "an overlay-only entry registers like a root entry"
+        );
+        assert!(
+            !files.contains_key("minecraft:stale"),
+            "the out-of-range overlay's tree is invisible"
+        );
+    }
+
+    /// `filter.block` hides a pack's own entry so the next-lower pack answers,
+    /// in both the resource reader and the merged worldgen inventory.
+    #[test]
+    fn d2_filter_block_falls_through_to_the_lower_pack() {
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
+        let _dir = PackDirectory::enter("wg-filter");
+        // `zz_hide` sorts above `aa_show`, so it would answer without its filter.
+        write_pack(
+            "zz_hide/pack.mcmeta",
+            &pack_mcmeta(
+                r#","filter":{"block":[{"namespace":"minecraft","path":"noise_settings/hidden"}]}"#,
+            ),
+        );
+        write_pack(
+            "zz_hide/data/minecraft/worldgen/noise_settings/hidden.json",
+            r#"{"sea_level":7}"#,
+        );
+        write_pack(
+            "aa_show/data/minecraft/worldgen/noise_settings/hidden.json",
+            r#"{"sea_level":63}"#,
+        );
+
+        assert_eq!(
+            worldgen::Gen::dp_resource("worldgen/noise_settings", "minecraft:hidden", "json")
+                .as_deref(),
+            Some(br#"{"sea_level":63}"#.as_slice()),
+            "a hidden entry must not answer: the lower pack does"
+        );
+        assert_eq!(
+            worldgen::Gen::dp_files("noise_settings")
+                .get("minecraft:hidden")
+                .map(Vec::as_slice),
+            Some(br#"{"sea_level":63}"#.as_slice())
+        );
+    }
+
+    /// `filter.block` is a vanilla `ResourceLocationPattern`: `Matcher.find`, not
+    /// `matches`, with the namespace and path halves matched independently.
+    #[test]
+    fn d2_filter_block_uses_vanilla_find_semantics() {
+        let filter = |body: &str| {
+            let mcmeta = pack_mcmeta(body);
+            PackResourceRules::for_data_pack(Some(mcmeta.as_str()), DATAPACK_TARGET_PACK_FORMAT)
+        };
+        // Unanchored: `data/` hits inside a longer path.
+        let rules = filter(r#","filter":{"block":[{"path":"data/"}]}"#);
+        assert!(rules.hides_data_path("data/minecraft/recipe/x.json"));
+        assert!(!rules.hides_data_path("data/minecraft/advancement/y.json"));
+        // Anchors still bind to the text ends.
+        let anchored = filter(r#","filter":{"block":[{"path":"^noise_settings/exact$"}]}"#);
+        assert!(anchored.hides_data_path("data/minecraft/noise_settings/exact.json"));
+        assert!(!anchored.hides_data_path("data/minecraft/noise_settings/exact_more.json"));
+        // Absent half = vanilla's always-true predicate, and the two sides may
+        // come from different rules (`ResourceFilterSection` runs one `anyMatch`
+        // per side), so a namespace-only plus a path-only rule hides everything.
+        let split = filter(
+            r#","filter":{"block":[{"namespace":"other"},{"path":"noise_settings/x"}]}"#,
+        );
+        assert!(split.hides_data_path("data/minecraft/noise_settings/x.json"));
+        assert!(split.hides_data_path("data/other/noise_settings/x.json"));
+        assert!(
+            split.hides_data_path("data/minecraft/recipe/y.json"),
+            "the namespace side is already satisfied by the path-only rule"
+        );
+        // A namespace-only rule is vanilla's namespace predicate plus an
+        // always-true path predicate, so it hides everything in that namespace.
+        let names_only = filter(r#","filter":{"block":[{"namespace":"minecraft"}]}"#);
+        assert!(names_only.hides_data_path("data/minecraft/recipe/y.json"));
+        assert!(!names_only.hides_data_path("data/other/recipe/y.json"));
+        // No section at all hides nothing.
+        assert!(!filter("").hides_data_path("data/minecraft/recipe/y.json"));
+    }
+
+    /// A bounded-regex or shape refusal is reported, never silently swallowed:
+    /// the section is dropped, the metadata is marked invalid, and the message
+    /// names the offending pattern.
+    #[test]
+    fn d2_pack_section_rejections_are_reported() {
+        for directory in [".", "..", "a/b", "with space", ""] {
+            let body = pack_mcmeta(&format!(
+                r#","overlays":{{"entries":[{{"formats":48,"directory":"{directory}"}}]}}"#
+            ));
+            let m = PackMcmeta::parse(&body).unwrap();
+            assert!(!m.valid, "directory {directory:?} must be rejected");
+            assert!(m.overlays.is_empty(), "directory {directory:?}");
+        }
+        for section in [
+            r#","overlays":{"entries":[{"directory":"d"}]}"#,
+            r#","overlays":{"entries":[{"formats":48}]}"#,
+            r#","overlays":{"entries":[{"formats":[48,41],"directory":"d"}]}"#,
+            r#","overlays":{"entries":[{"formats":[48],"directory":"d"}]}"#,
+            r#","overlays":{"entries":{"directory":"d"}}"#,
+            r#","overlays":{}"#,
+            r#","filter":{"block":[{"path":"["}]}"#,
+            r#","filter":{"block":[{"path":48}]}"#,
+            r#","filter":{"block":{}}"#,
+            r#","filter":{}"#,
+        ] {
+            let m = PackMcmeta::parse(&pack_mcmeta(section)).unwrap();
+            assert!(!m.valid, "{section}");
+            assert!(m.overlays.is_empty() && m.filter.is_empty(), "{section}");
+        }
+        // The rejection names the refused pattern.
+        let rule = jparse(br#"{"namespace":"ok","path":"[a"}"#).unwrap();
+        let why = match PackLocationPattern::parse(&rule) {
+            Ok(_) => panic!("a malformed path pattern must be rejected"),
+            Err(why) => why,
+        };
+        assert!(why.contains("path") && why.contains("[a"), "{why}");
+        // A `{m,n}` past MC_RE_MAX_REP is refused with the bound in the message.
+        let over = jparse(format!(r#"{{"path":"a{{{}}}"}}"#, MC_RE_MAX_REP + 1).as_bytes()).unwrap();
+        let why = match PackLocationPattern::parse(&over) {
+            Ok(_) => panic!("a pattern over MC_RE_MAX_REP must be rejected"),
+            Err(why) => why,
+        };
+        assert!(why.contains("path") && why.contains("bounded"), "{why}");
+    }
+
+    /// The three registries added to `dyn_registry_kind` load from either the
+    /// singular 1.21 folder or the plural fallback, later packs win, and an
+    /// entry the codec would reject is dropped.
+    #[test]
+    fn d3_trim_and_instrument_registries_load_and_override() {
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
+        let _dir = PackDirectory::enter("dyn-registries");
+        write_pack("aa_low/pack.mcmeta", &pack_mcmeta(""));
+        write_pack("aa_low/data/test/trim_material/gold.json", TRIM_GOLD);
+        write_pack(
+            "aa_low/data/test/trim_patterns/sentry.json",
+            r#"{"asset_id":"test:sentry","decal":true,"description":{"translate":"trim_pattern.test.sentry"},"template_item":"minecraft:sentry_armor_trim_smithing_template"}"#,
+        );
+        write_pack(
+            "aa_low/data/test/instrument/horn.json",
+            r#"{"sound_event":"minecraft:ponder_goat_horn","use_duration":7.0,"range":256.0}"#,
+        );
+        // A later pack overrides the material and ships one broken instrument.
+        write_pack("zz_high/pack.mcmeta", &pack_mcmeta(""));
+        write_pack("zz_high/data/test/trim_material/gold.json", &trim_material_body("zz"));
+        write_pack(
+            "zz_high/data/test/instrument/broken.json",
+            r#"{"use_duration":7.0,"range":256.0}"#,
+        );
+
+        let regs = load_dynamic_registries(Path::new("datapacks"));
+        assert_eq!(
+            regs.trim_material["test:gold"].asset_name, "zz",
+            "the later pack overrides the earlier one"
+        );
+        assert_eq!(
+            regs.trim_material["test:gold"].ingredient, "minecraft:gold_ingot"
+        );
+        let pattern = &regs.trim_pattern["test:sentry"];
+        assert_eq!(pattern.asset_id, "test:sentry");
+        assert_eq!(
+            pattern.template_item,
+            "minecraft:sentry_armor_trim_smithing_template"
+        );
+        assert!(pattern.decal, "the plural `trim_patterns` folder loads");
+        let horn = &regs.instrument["test:horn"];
+        assert_eq!(horn.sound_event, "minecraft:ponder_goat_horn");
+        assert_eq!(horn.use_duration, 7.0);
+        assert_eq!(horn.range, 256.0);
+        assert!(
+            !regs.instrument.contains_key("test:broken"),
+            "an instrument without a sound_event is dropped, not defaulted"
+        );
+
+        // A DPC1 warm reload must not lose them: the snapshot round trip
+        // re-reads each entry body through `read_entry`.
+        let snapshot = Dpc1Snapshot {
+            dynamic: regs,
+            ..Dpc1Snapshot::default()
+        };
+        let bytes = dpc1_encode(&snapshot).expect("snapshot encodes");
+        let back = dpc1_decode(&bytes).expect("snapshot decodes");
+        assert_eq!(back.dynamic.trim_material["test:gold"].asset_name, "zz");
+        assert_eq!(back.dynamic.trim_pattern["test:sentry"].asset_id, "test:sentry");
+        assert_eq!(
+            back.dynamic.instrument["test:horn"].sound_event,
+            "minecraft:ponder_goat_horn"
         );
     }
 }

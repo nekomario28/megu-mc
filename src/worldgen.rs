@@ -1084,43 +1084,83 @@ pub(crate) fn register_datapack_dimensions(
     let mut types: std::collections::BTreeMap<(String, String), J> = Default::default();
     let mut dims: std::collections::BTreeMap<(String, String), J> = Default::default();
     for source in sources {
-        let files: Vec<(String, String)> = match source {
-            DatapackDimensionSource::Entries(entries) => entries
-                .iter()
-                .filter(|(path, _)| path.ends_with(".json"))
-                .map(|(path, body)| (path.clone(), body.clone()))
-                .collect(),
-            DatapackDimensionSource::Directory(root) => {
-                let mut dirs = vec![root.join("data")];
-                let mut files = Vec::new();
-                while let Some(dir) = dirs.pop() {
-                    let Ok(entries) = std::fs::read_dir(&dir) else {
-                        continue;
-                    };
-                    for entry in entries.flatten() {
-                        let Ok(file_kind) = entry.file_type() else {
+        // Each source resolves its own `pack.mcmeta` rules. The pack's own
+        // `data/` tree comes first and its applicable overlays follow in
+        // declaration order (later wins), with `filter.block` dropping a hidden
+        // file so the lower layer answers for it — vanilla
+        // `CompositePackResources` + `ResourceFilterSection` order.
+        let rules = match source {
+            DatapackDimensionSource::Entries(entries) => crate::PackResourceRules::for_data_pack(
+                entries
+                    .iter()
+                    .find(|(path, _)| path == "pack.mcmeta")
+                    .map(|(_, body)| body.as_str()),
+                crate::DATAPACK_TARGET_PACK_FORMAT,
+            ),
+            DatapackDimensionSource::Directory(root) => crate::PackResourceRules::for_data_pack(
+                std::fs::read_to_string(root.join("pack.mcmeta"))
+                    .ok()
+                    .as_deref(),
+                crate::DATAPACK_TARGET_PACK_FORMAT,
+            ),
+        };
+        let mut files: Vec<(String, String)> = Vec::new();
+        let layers = std::iter::once(String::new()).chain(rules.overlays().iter().cloned());
+        for layer in layers {
+            let layer_files: Vec<(String, String)> = match source {
+                DatapackDimensionSource::Entries(entries) => {
+                    let prefix = (!layer.is_empty()).then(|| format!("{layer}/"));
+                    entries
+                        .iter()
+                        .filter_map(|(path, body)| {
+                            let rel = match &prefix {
+                                Some(prefix) => path.strip_prefix(prefix.as_str())?,
+                                None => path.as_str(),
+                            };
+                            rel.ends_with(".json").then(|| (rel.to_owned(), body.clone()))
+                        })
+                        .collect()
+                }
+                DatapackDimensionSource::Directory(root) => {
+                    let base = root.join(&layer);
+                    let mut dirs = vec![base.join("data")];
+                    let mut layer_files = Vec::new();
+                    while let Some(dir) = dirs.pop() {
+                        let Ok(entries) = std::fs::read_dir(&dir) else {
                             continue;
                         };
-                        let path = entry.path();
-                        if file_kind.is_dir() {
-                            dirs.push(path);
-                        } else if file_kind.is_file()
-                            && path.extension().is_some_and(|ext| ext == "json")
-                        {
-                            let rel = path
-                                .strip_prefix(root)
-                                .ok()
-                                .and_then(|p| p.to_str())
-                                .map(|p| p.replace('\\', "/"));
-                            if let (Some(rel), Ok(body)) = (rel, std::fs::read_to_string(&path)) {
-                                files.push((rel, body));
+                        for entry in entries.flatten() {
+                            let Ok(file_kind) = entry.file_type() else {
+                                continue;
+                            };
+                            let path = entry.path();
+                            if file_kind.is_dir() {
+                                dirs.push(path);
+                            } else if file_kind.is_file()
+                                && path.extension().is_some_and(|ext| ext == "json")
+                            {
+                                let rel = path
+                                    .strip_prefix(&base)
+                                    .ok()
+                                    .and_then(|p| p.to_str())
+                                    .map(|p| p.replace('\\', "/"));
+                                if let (Some(rel), Ok(body)) =
+                                    (rel, std::fs::read_to_string(&path))
+                                {
+                                    layer_files.push((rel, body));
+                                }
                             }
                         }
                     }
+                    layer_files
                 }
-                files
-            }
-        };
+            };
+            files.extend(
+                layer_files
+                    .into_iter()
+                    .filter(|(rel, _)| !rules.hides_data_path(rel)),
+            );
+        }
         for (rel, body) in files {
             // `data/<ns>/<kind>/<path>.json` — anything else is not a dimension file.
             let mut parts = rel.splitn(3, '/');
@@ -4954,18 +4994,63 @@ fn read_vanilla_jar_resource(path: &str) -> Option<&'static [u8]> {
 /// the same split `DatapackDimensionSource` gives the dimension scan, so a
 /// drop-in datapack (Terralith/Tectonic style, distributed as a zip) feeds
 /// worldgen exactly like a directory pack.
+///
+/// Each variant also carries the pack's `pack.mcmeta` rules
+/// ([`crate::PackResourceRules`]): the `overlays` directories that sit above the
+/// pack's own `data/` tree, and the `filter.block` rules that hide entries so
+/// the next-lower pack answers (vanilla `CompositePackResources` +
+/// `ResourceFilterSection`). Both are resolved once, when the pack list is
+/// built, because they are re-read for every resource lookup.
 enum WgPack {
-    Dir(std::path::PathBuf),
-    Zip(std::path::PathBuf, std::sync::Arc<Vec<(String, Vec<u8>)>>),
+    Dir(std::path::PathBuf, std::sync::Arc<crate::PackResourceRules>),
+    Zip(
+        std::path::PathBuf,
+        std::sync::Arc<Vec<(String, Vec<u8>)>>,
+        std::sync::Arc<crate::PackResourceRules>,
+    ),
 }
 
 impl WgPack {
+    /// The pack's `pack.mcmeta` rules, whichever variant this is.
+    fn rules(&self) -> &crate::PackResourceRules {
+        match self {
+            WgPack::Dir(_, rules) => rules,
+            WgPack::Zip(_, _, rules) => rules,
+        }
+    }
+
     /// The pack-root-relative `data/...` resource, or `None` when absent.
     /// `Err` is the directory reader's non-`NotFound` I/O failure, which the
     /// resource lookup treats as fail-closed like `dp_resource_in` always did.
+    ///
+    /// Resolution order is vanilla `CompositePackResources`: the applicable
+    /// overlays are searched last-declared first, then the pack's own root. A
+    /// `filter.block` hit hides this pack's answer entirely, letting the lower
+    /// priority pack produce it.
     fn read(&self, rel: &str) -> Result<Option<Vec<u8>>, ()> {
+        if self.rules().hides_data_path(rel) {
+            return Ok(None);
+        }
+        let layers = self
+            .rules()
+            .overlays()
+            .iter()
+            .rev()
+            .map(|dir| format!("{dir}/{rel}"))
+            .chain(std::iter::once(rel.to_owned()));
+        for candidate in layers {
+            match self.read_exact(&candidate) {
+                Ok(Some(bytes)) => return Ok(Some(bytes)),
+                Ok(None) => {}
+                Err(()) => return Err(()),
+            }
+        }
+        Ok(None)
+    }
+
+    fn read_exact(&self, rel: &str) -> Result<Option<Vec<u8>>, ()> {
         match self {
-            WgPack::Dir(root) => match std::fs::read(root.join(rel)) {
+            WgPack::Dir(root, _) => match std::fs::read(root.join(rel)) {
                 Ok(bytes) => Ok(Some(bytes)),
                 Err(e)
                     if e.kind() == std::io::ErrorKind::NotFound
@@ -4975,7 +5060,7 @@ impl WgPack {
                 }
                 Err(_) => Err(()),
             },
-            WgPack::Zip(_, entries) => Ok(entries
+            WgPack::Zip(_, entries, _) => Ok(entries
                 .iter()
                 .find(|(path, _)| path == rel)
                 .map(|(_, body)| body.clone())),
@@ -5062,13 +5147,63 @@ impl Gen {
                 // An unreadable or invalid archive contributes nothing, the same
                 // fail-closed answer `reload_datapacks` gives it.
                 if let Some(entries) = Self::zip_pack_entries(&path) {
-                    packs.push(WgPack::Zip(path, entries));
+                    // Resolve the rules before `entries` moves into the pack.
+                    let rules = {
+                        let mcmeta = entries
+                            .iter()
+                            .find(|(member, _)| member == "pack.mcmeta")
+                            .and_then(|(_, body)| std::str::from_utf8(body).ok());
+                        Self::pack_rules(&path, mcmeta)
+                    };
+                    packs.push(WgPack::Zip(path, entries, rules));
                 }
             } else {
-                packs.push(WgPack::Dir(path));
+                let mcmeta = std::fs::read_to_string(path.join("pack.mcmeta")).ok();
+                let rules = Self::pack_rules(&path, mcmeta.as_deref());
+                packs.push(WgPack::Dir(path, rules));
             }
         }
         packs
+    }
+
+    /// A pack's `pack.mcmeta` rules, resolved once per metadata body. The rules
+    /// are re-resolved on every `wg_packs()` call (`dp_resource` runs per
+    /// density function and biome), and every miss would re-read and re-parse
+    /// `pack.mcmeta` plus recompile its `filter.block` patterns — so the cache
+    /// keys on the body text, which is exactly what the rules derive from.
+    fn pack_rules(
+        path: &std::path::Path,
+        mcmeta: Option<&str>,
+    ) -> std::sync::Arc<crate::PackResourceRules> {
+        static CACHE: std::sync::OnceLock<
+            std::sync::Mutex<
+                HashMap<
+                    std::path::PathBuf,
+                    (Option<String>, std::sync::Arc<crate::PackResourceRules>),
+                >,
+            >,
+        > = std::sync::OnceLock::new();
+        let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::default()));
+        {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() > 64 {
+                guard.clear();
+            }
+            if let Some((body, rules)) = guard.get(path) {
+                if body.as_deref() == mcmeta {
+                    return std::sync::Arc::clone(rules);
+                }
+            }
+        }
+        let rules = std::sync::Arc::new(crate::PackResourceRules::for_data_pack(
+            mcmeta,
+            crate::DATAPACK_TARGET_PACK_FORMAT,
+        ));
+        cache.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            path.to_path_buf(),
+            (mcmeta.map(str::to_owned), std::sync::Arc::clone(&rules)),
+        );
+        rules
     }
 
     /// A `.zip` datapack's entries, cached on `(path, len, mtime)` so the per-call
@@ -5122,9 +5257,12 @@ impl Gen {
         disabled.sort();
         let mut key = vec![format!("disabled:{disabled:?}")];
         for pack in Gen::wg_packs() {
+            // The `pack.mcmeta` overlays are part of the fingerprint: editing
+            // one changes which `data/` tree wins, with no pack path change.
+            let overlays = pack.rules().overlays().join(",");
             key.push(match pack {
-                WgPack::Dir(path) => format!("dir:{}", path.display()),
-                WgPack::Zip(path, _) => {
+                WgPack::Dir(path, _) => format!("dir:{}@{overlays}", path.display()),
+                WgPack::Zip(path, _, _) => {
                     let stamp = std::fs::metadata(&path)
                         .map(|m| {
                             let modified = m
@@ -5136,7 +5274,7 @@ impl Gen {
                             format!("{}@{}@{modified}", m.len(), path.display())
                         })
                         .unwrap_or_else(|_| path.display().to_string());
-                    format!("zip:{stamp}")
+                    format!("zip:{stamp}@{overlays}")
                 }
             });
         }
@@ -5155,7 +5293,15 @@ impl Gen {
     ) -> Option<Vec<u8>> {
         let packs: Vec<WgPack> = packs
             .iter()
-            .map(|p| WgPack::Dir(p.clone()))
+            .map(|p| {
+                // A bare root carries no metadata: the caller handed the reader
+                // directories, not datapack sources, so no overlays or filter
+                // can be attributed to them.
+                WgPack::Dir(
+                    p.clone(),
+                    std::sync::Arc::new(crate::PackResourceRules::default()),
+                )
+            })
             .collect();
         Self::dp_resource_wg(&packs, kind, id, extension)
     }
@@ -5226,34 +5372,56 @@ impl Gen {
     /// The pack trees `dp_files` scans, merged low→high: `worldgen/<subdir>`
     /// JSON under every enabled datapack's `data/` tree — directories and `.zip`
     /// packs alike — with later packs overriding earlier ones.
+    ///
+    /// Inside one pack the root `data/` tree comes first and the applicable
+    /// `pack.mcmeta` overlays follow in declaration order, so an overlay beats
+    /// the pack's own file and the last declared overlay beats the earlier ones
+    /// (vanilla `CompositePackResources`: `reverse(overlays) + primary`). A
+    /// `filter.block` hit drops the entry so the lower layer answers for it.
     fn dp_pack_worldgen_files(subdir: &str) -> Vec<(String, Vec<u8>)> {
         let needle = format!("/worldgen/{subdir}/");
         let mut out = Vec::new();
         for pack in Gen::wg_packs() {
-            match pack {
-                WgPack::Dir(root) => {
-                    let data = root.join("data");
-                    if let Ok(nss) = std::fs::read_dir(&data) {
-                        for ns in nss.flatten() {
-                            let dfr = ns.path().join(format!("worldgen/{subdir}"));
-                            let mut stack = vec![dfr.clone()];
-                            while let Some(d) = stack.pop() {
-                                if let Ok(rd) = std::fs::read_dir(&d) {
-                                    for e in rd.flatten() {
-                                        let p = e.path();
-                                        if p.is_dir() {
-                                            stack.push(p);
-                                        } else if p.extension().map(|e| e == "json").unwrap_or(false) {
-                                            if let Ok(rel) = p.strip_prefix(&dfr) {
-                                                if let Ok(b) = std::fs::read(&p) {
-                                                    let key = format!(
-                                                        "{}:{}",
-                                                        ns.file_name().to_string_lossy(),
-                                                        rel.with_extension("")
+            let rules = pack.rules();
+            let layers = std::iter::once(String::new()).chain(rules.overlays().iter().cloned());
+            for layer in layers {
+                match &pack {
+                    WgPack::Dir(root, _) => {
+                        let data = root.join(&layer).join("data");
+                        if let Ok(nss) = std::fs::read_dir(&data) {
+                            for ns in nss.flatten() {
+                                let dfr = ns.path().join(format!("worldgen/{subdir}"));
+                                let mut stack = vec![dfr.clone()];
+                                while let Some(d) = stack.pop() {
+                                    if let Ok(rd) = std::fs::read_dir(&d) {
+                                        for e in rd.flatten() {
+                                            let p = e.path();
+                                            if p.is_dir() {
+                                                stack.push(p);
+                                            } else if p
+                                                .extension()
+                                                .map(|e| e == "json")
+                                                .unwrap_or(false)
+                                            {
+                                                if let Ok(rel) = p.strip_prefix(&dfr) {
+                                                    if let Ok(b) = std::fs::read(&p) {
+                                                        let namespace =
+                                                            ns.file_name().to_string_lossy();
+                                                        let rel_inner = rel
+                                                            .with_extension("")
                                                             .to_string_lossy()
-                                                            .replace('\\', "/")
-                                                    );
-                                                    out.push((key, b));
+                                                            .replace('\\', "/");
+                                                        let hides = format!(
+                                                            "data/{namespace}/worldgen/{subdir}/{rel_inner}.json"
+                                                        );
+                                                        if rules.hides_data_path(&hides) {
+                                                            continue;
+                                                        }
+                                                        out.push((
+                                                            format!("{namespace}:{rel_inner}"),
+                                                            b,
+                                                        ));
+                                                    }
                                                 }
                                             }
                                         }
@@ -5262,36 +5430,42 @@ impl Gen {
                             }
                         }
                     }
-                }
-                WgPack::Zip(_, entries) => {
-                    for (path, body) in entries.iter() {
-                        if !path.ends_with(".json") {
-                            continue;
+                    WgPack::Zip(_, entries, _) => {
+                        let prefix = (!layer.is_empty()).then(|| format!("{layer}/"));
+                        for (path, body) in entries.iter() {
+                            if !path.ends_with(".json") {
+                                continue;
+                            }
+                            let rel = match &prefix {
+                                Some(prefix) => match path.strip_prefix(prefix.as_str()) {
+                                    Some(rel) => rel,
+                                    None => continue,
+                                },
+                                None => path.as_str(),
+                            };
+                            let Some((namespace, rel_inner)) = rel
+                                .strip_prefix("data/")
+                                .and_then(|p| p.split_once(needle.as_str()))
+                                .map(|(ns, inner)| {
+                                    (ns.trim_end_matches('/'), inner.trim_end_matches('/'))
+                                })
+                            else {
+                                continue;
+                            };
+                            if namespace.is_empty()
+                                || rel_inner.is_empty()
+                                || namespace.contains('/')
+                                || rules.hides_data_path(rel)
+                            {
+                                continue;
+                            }
+                            let key = format!(
+                                "{}:{}",
+                                namespace,
+                                rel_inner.strip_suffix(".json").unwrap_or(rel_inner)
+                            );
+                            out.push((key, body.clone()));
                         }
-                        let Some((namespace, rel_inner)) = path
-                            .strip_prefix("data/")
-                            .and_then(|p| p.split_once(needle.as_str()))
-                            .map(|(ns, inner)| {
-                                (
-                                    ns.trim_end_matches('/'),
-                                    inner.trim_end_matches('/'),
-                                )
-                            })
-                        else {
-                            continue;
-                        };
-                        if namespace.is_empty()
-                            || rel_inner.is_empty()
-                            || namespace.contains('/')
-                        {
-                            continue;
-                        }
-                        let key = format!(
-                            "{}:{}",
-                            namespace,
-                            rel_inner.strip_suffix(".json").unwrap_or(rel_inner)
-                        );
-                        out.push((key, body.clone()));
                     }
                 }
             }
@@ -5544,7 +5718,7 @@ impl Gen {
             // `base` names the directory a companion file (the biome tree)
             // can be read from; a zip winner has no directory, so the assets
             // fallback answers exactly like the jar path does.
-            if let WgPack::Dir(root) = pack {
+            if let WgPack::Dir(root, _) = pack {
                 self.base = root.to_string_lossy().to_string();
             }
             break;
@@ -5775,7 +5949,7 @@ impl Gen {
                 tree_candidates.push(std::path::PathBuf::from(&self.base));
             }
             for pack in Gen::wg_packs().iter().rev() {
-                if let WgPack::Dir(root) = pack {
+                if let WgPack::Dir(root, _) = pack {
                     tree_candidates.push(root.clone());
                 }
             }
@@ -26305,6 +26479,118 @@ mod dim_facts_tests {
             let mut facts = PER_DIM.facts.lock().unwrap_or_else(|e| e.into_inner());
             facts[DimId::Nether.index()] = None;
         }
+
+        reset_dimension_registry();
+    }
+
+    /// `pack.mcmeta` `overlays` reach the dimension scan for its archive shape
+    /// (a flat entry list with `pack.mcmeta` as a member). Vanilla
+    /// `CompositePackResources` puts an applicable overlay above the pack root,
+    /// and an out-of-range overlay contributes nothing.
+    #[test]
+    fn dim_pack_mcmeta_overlays_layer_above_the_pack_root() {
+        let _world = crate::world_guard();
+        let _gen = lock_gen_for_tests();
+        let _guard = DIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_dimension_registry();
+
+        let mcmeta = r#"{"pack":{"pack_format":48},
+            "overlays":{"entries":[
+                {"formats":[1,47],"directory":"v47"},
+                {"formats":48,"directory":"v48"}]}}"#;
+        let probe = r#"{"type":"mymod:root","generator":{"type":"minecraft:noise",
+            "settings":"minecraft:nether"}}"#;
+        let sources = dim_entries(&[
+            ("pack.mcmeta", mcmeta),
+            ("data/mymod/dimension_type/root.json", SKY_TYPE),
+            ("data/mymod/dimension/realm.json", probe),
+            // The applicable overlay redefines the type for every dimension
+            // that points at it, and adds a dimension of its own.
+            ("v48/data/mymod/dimension_type/root.json", DEEP_TYPE),
+            ("v48/data/mymod/dimension/overlay_realm.json", probe),
+            // `[1, 47]` does not contain the data pack format, so this one is
+            // invisible: it must not register.
+            ("v47/data/mymod/dimension/stale_realm.json", probe),
+        ]);
+        assert_eq!(
+            register_datapack_dimensions(&sources, |_| Some(1)).unwrap(),
+            2,
+            "the root dimension and the overlay's dimension register"
+        );
+        let realm = DimId::parse_dimension_id("mymod:realm").unwrap();
+        let overlay = DimId::parse_dimension_id("mymod:overlay_realm").unwrap();
+        // DEEP_TYPE wins for both, proving the overlay was read before the root.
+        assert_eq!(min_y_dim(realm), 0);
+        assert_eq!(height_dim(realm), 128);
+        assert_eq!(min_y_dim(overlay), 0);
+        assert_eq!(height_dim(overlay), 128);
+        assert!(
+            DimId::parse_dimension_id("mymod:stale_realm").is_none(),
+            "an overlay whose formats range excludes 48 is not applicable"
+        );
+
+        reset_dimension_registry();
+    }
+
+    /// `filter.block` hides a pack's own file so the next-lower source answers
+    /// — vanilla `ResourceFilterSection` inside `MultiPackResourceManager`.
+    #[test]
+    fn dim_pack_mcmeta_filter_block_falls_through_to_the_lower_source() {
+        let _world = crate::world_guard();
+        let _gen = lock_gen_for_tests();
+        let _guard = DIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_dimension_registry();
+
+        let flat = |biome: &str| {
+            format!(
+                r#"{{"type":"mymod:root","generator":{{"type":"minecraft:flat",
+                    "settings":{{"biome":"{biome}","layers":[
+                        {{"block":"minecraft:stone","height":1}}]}}}}}}"#
+            )
+        };
+        let lower = DatapackDimensionSource::Entries(
+            [
+                ("data/mymod/dimension_type/root.json", SKY_TYPE.to_string()),
+                (
+                    "data/mymod/dimension/filtered_realm.json",
+                    flat("mymod:answered"),
+                ),
+            ]
+            .iter()
+            .map(|(path, body)| ((*path).to_string(), body.clone()))
+            .collect(),
+        );
+        let higher = DatapackDimensionSource::Entries(
+            [
+                (
+                    "pack.mcmeta",
+                    r#"{"pack":{"pack_format":48},
+                        "filter":{"block":[{"namespace":"mymod",
+                            "path":"dimension/filtered_realm"}]}}"#
+                        .to_string(),
+                ),
+                ("data/mymod/dimension_type/root.json", SKY_TYPE.to_string()),
+                (
+                    "data/mymod/dimension/filtered_realm.json",
+                    flat("mymod:hidden"),
+                ),
+            ]
+            .iter()
+            .map(|(path, body)| ((*path).to_string(), body.clone()))
+            .collect(),
+        );
+        // Later sources win, so the hiding pack would answer without its filter.
+        let sources = vec![lower, higher];
+        assert_eq!(
+            register_datapack_dimensions(&sources, |_| Some(1)).unwrap(),
+            1
+        );
+        let filtered = DimId::parse_dimension_id("mymod:filtered_realm").unwrap();
+        assert_eq!(
+            dimension_default_biome(filtered).as_deref(),
+            Some("mymod:answered"),
+            "the hidden file must not answer: the lower source does"
+        );
 
         reset_dimension_registry();
     }
