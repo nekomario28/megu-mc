@@ -40,9 +40,9 @@ mod tree;
 mod world_rng;
 mod worldgen;
 // The award, the tick and the touch are live in `xp_orb_tick`/`xp_award_dim` and
-// in `drop_tick`'s pickup pass. The movement half of the model
-// (`follow_impulse`, `orbs_mut`) still waits for the orb physics pass, and that
-// is what keeps the allowance here.
+// in `drop_tick`'s pickup pass, and the movement half is live in
+// `xp_orb_motion_pass` below, which drives `XpOrbPool::motion_tick` over the live
+// block view every tick.
 mod xp_orbs;
 use megu_server_files::server_tui::*;
 include!("paletted.rs");
@@ -2495,9 +2495,10 @@ fn tick_environment_xp_orbs(region: &Region) {
         // in front of the tick.
         //
         // Split under `MEGU_TICK_PROFILE=1`: a fixture with orbs shows the cap
-        // pass and the model tick as two costs, and "rest" alone cannot tell
-        // them apart. `env/xp_merge` still names the region that lands the
-        // scan, the age count and the merge; the destroy broadcasts ride in it.
+        // pass, the model tick and the movement half as three costs, and "rest"
+        // alone cannot tell them apart. `env/xp_merge` still names the region
+        // that lands the scan, the age count and the merge; the destroy
+        // broadcasts ride in it.
         let __prof = tickprof::enabled();
         let mut __t = __prof.then(std::time::Instant::now);
         {
@@ -2515,8 +2516,198 @@ fn tick_environment_xp_orbs(region: &Region) {
         if let Some(t) = __t {
             tickprof::add("env/xp_merge", t.elapsed());
         }
+        __t = __prof.then(std::time::Instant::now);
+        // The other half of the same vanilla tick: the scan above filled
+        // `followingPlayer`, so the impulse, the move and the friction land on
+        // the tick the scan ran.
+        xp_orb_motion_pass(region);
+        if let Some(t) = __t {
+            tickprof::add("env/xp_motion", t.elapsed());
+        }
         let mut xl = xps().lock().unwrap_or_else(|e| e.into_inner());
         shrink_if_sparse(&mut xl);
+    }
+}
+
+/// The level services `ExperienceOrb.tick`'s movement half reads, bound to one
+/// dimension's live block view.
+///
+/// Each answer names the vanilla owner: `Entity.isInWater`/`isInLava`/
+/// `getFluidState(blockPosition())`, `Level.noCollision`, `Entity.move` and
+/// `BlockBehaviour.Properties.friction`. `block_friction` is deliberately not
+/// overridden: [`xp_orbs::OrbTerrain::block_friction`]'s documentation names the
+/// missing extractor column, and answering `None` keeps that gap at the seam
+/// instead of claiming the block's own value.
+struct XpOrbTerrain {
+    dim: DimId,
+}
+
+impl XpOrbTerrain {
+    /// `EntityDimensions.makeBoundingBox` for the orb's `0.5` by `0.5` box.
+    fn bounds(&self, pos: [f64; 3]) -> EntityAabb {
+        EntityAabb::from_dimensions(
+            pos[0],
+            pos[1],
+            pos[2],
+            xp_orbs::ORB_WIDTH as f32,
+            xp_orbs::ORB_HEIGHT as f32,
+        )
+    }
+}
+
+impl xp_orbs::OrbTerrain for XpOrbTerrain {
+    fn fluid(&mut self, pos: [f64; 3]) -> xp_orbs::OrbFluid {
+        let bounds = self.bounds(pos);
+        let st = block_at_cached_dim(
+            self.dim,
+            pos[0].floor() as i32,
+            pos[1].floor() as i32,
+            pos[2].floor() as i32,
+        );
+        xp_orbs::OrbFluid {
+            // `Entity.isInWater()`: the fluid height over the deflated box.
+            water: aabb_in_water_dim(self.dim, bounds),
+            // `Entity.isInLava()`: the same probe against the lava tag.
+            in_lava: aabb_in_lava_dim(self.dim, bounds),
+            // `Level.getFluidState(blockPosition()).is(FluidTags.LAVA)`.
+            lava_cell: matches!(
+                breg()
+                    .map(|reg| reg.fluid_name(st))
+                    .unwrap_or("minecraft:empty"),
+                "minecraft:lava" | "minecraft:flowing_lava"
+            ),
+        }
+    }
+
+    fn box_blocked(&mut self, pos: [f64; 3]) -> bool {
+        // `!Level.noCollision(getBoundingBox())`: the same sweep
+        // `entity_collide_world_dim` walks.
+        let bounds = self.bounds(pos);
+        any_block_collision_box_dim(
+            self.dim,
+            [bounds.min_x, bounds.min_y, bounds.min_z],
+            [bounds.max_x, bounds.max_y, bounds.max_z],
+        )
+    }
+
+    fn move_self(&mut self, pos: [f64; 3], delta: [f64; 3]) -> xp_orbs::OrbMove {
+        // An orb has `Entity.maxUpStep`'s default of zero, so `Entity.move`'s
+        // step-up arm never runs and the pre-move `onGround` flag it would read is
+        // unused. `CollideResult::vertical_collision_below` is the flag
+        // `Entity.move` stores with `setOnGround`.
+        let (next, res) = step_entity_move_dim(
+            self.dim,
+            pos,
+            xp_orbs::ORB_WIDTH as f32,
+            xp_orbs::ORB_HEIGHT as f32,
+            delta,
+            false,
+            0.0,
+        );
+        xp_orbs::OrbMove {
+            pos: next,
+            applied: res.delta,
+            on_ground: res.vertical_collision_below,
+        }
+    }
+
+    fn next_float(&mut self) -> f32 {
+        // `RandomSource.nextFloat()`'s 24-bit uniform draw. The orb's own
+        // `Entity.random` is a per-entity LCG this server does not carry, and the
+        // lava arm's jitter is its only reader, so the shared world RNG supplies
+        // the same `[0, 1)` range.
+        ((world_rng::next_u64() >> 40) as f32) / (1u64 << 24) as f32
+    }
+}
+
+/// `ExperienceOrb.tick`'s movement half over the live orb store.
+///
+/// `xp_orb_tick` owns the same tick's scan, follow refresh, age count and merge;
+/// this pass runs directly after it in `tick_environment_xp_orbs`, so every orb
+/// gets exactly one lava arm, one gravity/water arm, one follow impulse, one
+/// `Entity.move` and one friction tail per game tick, in the vanilla order.
+/// Positions land back in the row store the spawn scan and the wire read from, so
+/// the two stores cannot disagree, and a moved orb emits the same
+/// `ClientboundTeleportEntityPacket` the projectile passes emit.
+fn xp_orb_motion_pass(region: &Region) {
+    let players = xp_orb_players();
+    let (motion, gone) = {
+        let mut rows = xps().lock().unwrap_or_else(|e| e.into_inner());
+        if rows.is_empty() {
+            return;
+        }
+        let mut model = xp_orb_model().lock().unwrap_or_else(|e| e.into_inner());
+        // One pool per dimension in row order: a pool sees one level's players and
+        // one level's blocks, the way `ExperienceOrb.tick` does. The row index is
+        // built once, so writing a moved orb back is a lookup rather than a scan
+        // over the store.
+        let index: HashMap<i32, usize> = rows
+            .iter()
+            .enumerate()
+            .map(|(at, row)| (row.eid, at))
+            .collect();
+        let mut grouped: Vec<(DimId, Vec<xp_orbs::XpOrb>)> = Vec::new();
+        for row in rows.iter() {
+            let dim = entity_dim_of(row.eid);
+            let orb = xp_orb_of(row, &model);
+            match grouped.iter_mut().find(|(group, _)| *group == dim) {
+                Some((_, orbs)) => orbs.push(orb),
+                None => grouped.push((dim, vec![orb])),
+            }
+        }
+        let mut motion: Vec<xp_orbs::OrbMoved> = Vec::new();
+        let mut gone: Vec<i32> = Vec::new();
+        for (dim, orbs) in grouped {
+            let views: Vec<xp_orbs::OrbPlayer> = players
+                .iter()
+                .filter(|(player_dim, _)| *player_dim == dim)
+                .map(|(_, player)| *player)
+                .collect();
+            let mut pool = xp_orbs::XpOrbPool::from_orbs(orbs);
+            let mut terrain = XpOrbTerrain { dim };
+            let outcome = pool.motion_tick(
+                &views,
+                |orb| region.is_hot(orb.x as i32, orb.z as i32),
+                &mut terrain,
+            );
+            motion.extend(outcome.moved);
+            gone.extend(outcome.gone);
+            for orb in pool.orbs() {
+                if let Some(&at) = index.get(&orb.id) {
+                    let row = &mut rows[at];
+                    row.x = orb.x;
+                    row.y = orb.y;
+                    row.z = orb.z;
+                    // `Xp.val` is the orb's award total and the movement half
+                    // never changes it; re-projecting it from the model keeps the
+                    // row and the model from drifting apart.
+                    row.val = orb.points().clamp(0, XP_ROW_MAX_POINTS) as i16;
+                }
+                model.insert(orb.id, *orb);
+            }
+        }
+        // `ExperienceOrb.hurt`'s `discard()`: a lava-damaged orb leaves the level,
+        // so its row and model entry retire with it.
+        if !gone.is_empty() {
+            rows.retain(|row| !gone.contains(&row.eid));
+            for eid in &gone {
+                model.remove(eid);
+                clear_entity_dim(*eid);
+            }
+        }
+        (motion, gone)
+    };
+    for eid in gone {
+        broadcast_seen_destroy(eid);
+    }
+    for orb in motion {
+        let (eid, pos, on_ground) = (orb.id, orb.pos, orb.on_ground);
+        broadcast_seen_net_budget(eid, (pos[0], pos[1], pos[2]), true, |_c| {
+            (
+                0x70,
+                entity_teleport(eid, pos[0], pos[1], pos[2], 0.0, 0.0, on_ground),
+            )
+        });
     }
 }
 
@@ -27154,6 +27345,99 @@ mod tick_tests;
 mod villager_type_facts_tests;
 mod voxel_faces;
 
+/// The live movement half: `tick_environment_xp_orbs` must move a hot orb through
+/// the real block view and leave a cold one where it is, and `XpOrbTerrain` must
+/// answer the vanilla collision the orb's `Entity.move` asks for.
+#[cfg(test)]
+mod xp_orb_motion_tests {
+    use super::xp_orbs::OrbTerrain as _;
+    use super::*;
+
+    /// A feet height above every generated surface and every other world
+    /// fixture, in the chunk this test marks hot itself, so the fall has nothing
+    /// to land on inside one tick.
+    const ORB_Y: f64 = 300.0;
+
+    #[test]
+    fn the_orb_tick_falls_a_hot_orb_and_leaves_a_cold_one_frozen() {
+        let _guard = world_guard();
+        let old_xps = std::mem::take(&mut *xps().lock().unwrap_or_else(|e| e.into_inner()));
+        let old_model =
+            std::mem::take(&mut *xp_orb_model().lock().unwrap_or_else(|e| e.into_inner()));
+        let (old_hot, old_warm) = test_region();
+        // The first orb's chunk is hot; the second one is a chunk away and cold.
+        set_test_region(HashSet::from([(0, 0)]), HashSet::new());
+        for (eid, x) in [(91_001, 0.5), (91_002, 16.5)] {
+            xps().lock().unwrap_or_else(|e| e.into_inner()).push(Xp {
+                eid,
+                x,
+                y: ORB_Y,
+                z: 0.5,
+                val: 1,
+                age: 0,
+            });
+        }
+        {
+            let region = region_guard();
+            tick_environment_xp_orbs(&region);
+        }
+        let ys: Vec<(i32, f64)> = xps()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|row| (row.eid, row.y))
+            .collect();
+        *xps().lock().unwrap_or_else(|e| e.into_inner()) = old_xps;
+        *xp_orb_model().lock().unwrap_or_else(|e| e.into_inner()) = old_model;
+        set_test_region(old_hot, old_warm);
+        let hot = ys.iter().find(|(eid, _)| *eid == 91_001).map(|(_, y)| *y);
+        let cold = ys.iter().find(|(eid, _)| *eid == 91_002).map(|(_, y)| *y);
+        assert_eq!(
+            hot,
+            Some(ORB_Y - xp_orbs::ORB_GRAVITY),
+            "one tick of vanilla gravity must reach the row store the wire reads"
+        );
+        assert_eq!(cold, Some(ORB_Y), "an unloaded orb must not tick");
+    }
+
+    /// `XpOrbTerrain`'s `Entity.move` arm: a falling `0.5` by `0.5` orb stops on the
+    /// block's top face, reports `onGround`, and rests on the cell
+    /// `getOnPos(0.999999f)` names.
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn the_production_terrain_lands_an_orb_on_a_placed_block() {
+        let _guard = world_guard();
+        let dim = DimId::Overworld;
+        let (x, y, z) = (-701, 70, -701);
+        let previous = block_at_dim(dim, x, y, z);
+        let stone = name_to_state("stone").expect("the block registry is mounted");
+        set_block_dim(dim, x, y, z, stone);
+        let mut terrain = XpOrbTerrain { dim };
+        let floor_top = f64::from(y + 1);
+        let mut pos = [f64::from(x) + 0.5, floor_top + 4.0, f64::from(z) + 0.5];
+        let blocked_in_the_air = terrain.box_blocked(pos);
+        let mut landed = None;
+        for _ in 0..8 {
+            let step = terrain.move_self(pos, [0.0, -1.5, 0.0]);
+            pos = step.pos;
+            if step.on_ground {
+                landed = Some(pos[1]);
+                break;
+            }
+        }
+        let cell = xp_orbs::friction_cell(pos);
+        let blocked_at_rest = terrain.box_blocked(pos);
+        set_block_dim(dim, x, y, z, previous);
+        assert!(!blocked_in_the_air, "four blocks of air are not a block");
+        assert_eq!(
+            landed,
+            Some(floor_top),
+            "the slab's top face stops the fall"
+        );
+        assert_eq!(cell, [x, y, z], "the friction cell is the supporting block");
+        assert!(!blocked_at_rest, "an orb on the slab is not inside a block");
+    }
+}
 
 #[cfg(test)]
 mod sky_tower_parity_tests {
