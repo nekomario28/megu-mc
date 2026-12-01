@@ -411,6 +411,363 @@ fn prop_i64(doc: &PropertiesFile, key: &str, default: i64) -> i64 {
         .unwrap_or(default)
 }
 
+/// Vanilla's `Settings.get(String, String)`: a present key wins, empty
+/// included. [`prop_str`] keeps the older Megu rule (an empty value reads as
+/// the key being absent) because the accessors that shipped with it document
+/// that behavior; the Vanilla 1.21.1 keys added here follow the file.
+fn prop_text(doc: &PropertiesFile, key: &str, default: &str) -> String {
+    doc.get(key)
+        .map(|v| v.trim().to_owned())
+        .unwrap_or_else(|| default.to_owned())
+}
+
+/// A comma-separated key (`initial-enabled-packs`), trimmed, empty entries
+/// dropped; an absent key reads as `default` split the same way.
+fn prop_list(doc: &PropertiesFile, key: &str, default: &str) -> Vec<String> {
+    prop_text(doc, key, default)
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+// ------------------------------------------------- Vanilla 1.21.1 key schema
+//
+// Every key below is one `DedicatedServerProperties.<init>(Properties)` reads
+// in the pinned Vanilla 1.21.1 `server.jar` (`javap -c apo`), with the default
+// its bytecode pushes and the `Settings` accessor it reads through
+// (`get(String, boolean)`, `get(String, int)`, `get(String, String)`), so the
+// parser, the validation diagnostics, [`ServerProperties::fill_vanilla_defaults`]
+// and the typed accessors all come from one table instead of three copies.
+
+/// The value Vanilla 1.21.1's reader for a `server.properties` key expects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PropertyKind {
+    /// `Settings.get(String, boolean)` — `Boolean.parseBoolean`, so any spelling
+    /// but `true` reads as `false` (Megu reports that instead of coercing it
+    /// silently).
+    Bool,
+    /// `Settings.get(String, int)` — `Integer.parseInt`.
+    Int,
+    /// One of a fixed set of file spellings (`RegionFileVersion.get(String)`).
+    Choice(&'static [&'static str]),
+    /// `Settings.get(String, String)` — any text is valid.
+    Str,
+    /// A deprecated spelling of another key. Vanilla still reads it (with a
+    /// warning naming the replacement) and never writes it back.
+    Alias(&'static str),
+    /// A key 1.21.1 still reads into a field nothing uses. Vanilla no longer
+    /// honours it and never writes it back.
+    Removed,
+}
+
+/// One `server.properties` key, its reader's type, Vanilla's default and — for
+/// the keys Megu validates — the range it clamps to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VanillaPropertySpec {
+    /// The key exactly as the file spells it (dots included: `rcon.port` is a
+    /// single key, Java `Properties` has no sections).
+    pub key: &'static str,
+    /// The type Vanilla's reader for this key expects.
+    pub kind: PropertyKind,
+    /// Vanilla's default, spelled the way a first-boot file writes it.
+    pub default: &'static str,
+    /// Inclusive `(min, max)` range the typed accessor clamps to. Vanilla's
+    /// own `DedicatedServerProperties` clamps only `max-world-size` (1…29999984,
+    /// `Mth.clamp`) and `entity-broadcast-range-percentage` (10…1000); the two
+    /// permission levels carry no bytecode clamp but are bounded here because
+    /// Vanilla's command tree has no level above `PermissionLevel.ALL` (4).
+    pub range: Option<(i64, i64)>,
+}
+
+/// The const-table constructor: keeps [`VANILLA_PROPERTY_SPECS`] one line per
+/// key.
+const fn spec(
+    key: &'static str,
+    kind: PropertyKind,
+    default: &'static str,
+    range: Option<(i64, i64)>,
+) -> VanillaPropertySpec {
+    VanillaPropertySpec {
+        key,
+        kind,
+        default,
+        range,
+    }
+}
+
+/// The file spellings `RegionFileVersion` accepts. `gzip` is read-only in
+/// Vanilla (`VERSION_GZIP` is registered with a null name), so these three are
+/// the whole writable set.
+const REGION_FILE_COMPRESSION_VALUES: &[&str] = &["deflate", "none", "lz4"];
+
+/// Every `server.properties` key Vanilla 1.21.1 reads, in the order Vanilla's
+/// own first-boot file lists them (alphabetical).
+pub const VANILLA_PROPERTY_SPECS: &[VanillaPropertySpec] = &[
+    spec("accepts-transfers", PropertyKind::Bool, "false", None),
+    spec("allow-flight", PropertyKind::Bool, "false", None),
+    spec("allow-nether", PropertyKind::Bool, "true", None),
+    spec("announce-player-achievements", PropertyKind::Removed, "", None),
+    spec("broadcast-console-to-ops", PropertyKind::Bool, "true", None),
+    spec("broadcast-rcon-to-ops", PropertyKind::Bool, "true", None),
+    spec("bug-report-link", PropertyKind::Str, "", None),
+    spec("difficulty", PropertyKind::Str, "easy", None),
+    spec("enable-command-block", PropertyKind::Bool, "false", None),
+    spec("enable-jmx-monitoring", PropertyKind::Bool, "false", None),
+    spec("enable-query", PropertyKind::Bool, "false", None),
+    spec("enable-rcon", PropertyKind::Bool, "false", None),
+    spec("enable-status", PropertyKind::Bool, "true", None),
+    // Vanilla's own default; `ServerProperties::enforce_secure_profile` keeps
+    // Megu's absent-key default at `false` on purpose (see that accessor).
+    spec("enforce-secure-profile", PropertyKind::Bool, "true", None),
+    spec("enforce-whitelist", PropertyKind::Bool, "false", None),
+    spec(
+        "entity-broadcast-range-percentage",
+        PropertyKind::Int,
+        "100",
+        Some((10, 1000)),
+    ),
+    spec("force-gamemode", PropertyKind::Bool, "false", None),
+    spec(
+        "function-permission-level",
+        PropertyKind::Int,
+        "2",
+        Some((1, 4)),
+    ),
+    spec("gamemode", PropertyKind::Str, "survival", None),
+    spec("generate-structures", PropertyKind::Bool, "true", None),
+    spec("generator-settings", PropertyKind::Str, "{}", None),
+    spec("hardcore", PropertyKind::Bool, "false", None),
+    spec("hide-online-players", PropertyKind::Bool, "false", None),
+    spec("initial-disabled-packs", PropertyKind::Str, "", None),
+    spec("initial-enabled-packs", PropertyKind::Str, "vanilla", None),
+    spec("level-name", PropertyKind::Str, "world", None),
+    spec("level-seed", PropertyKind::Str, "", None),
+    spec("level-type", PropertyKind::Str, "minecraft:normal", None),
+    spec("log-ips", PropertyKind::Bool, "true", None),
+    spec("max-chained-neighbor-updates", PropertyKind::Int, "1000000", None),
+    spec("max-players", PropertyKind::Int, "20", None),
+    // `TimeUnit.MINUTES.toMillis(1L)` in the constructor: 60000 ms. Negative
+    // disables the watchdog entirely, as Vanilla treats any value <= 0.
+    spec("max-tick-time", PropertyKind::Int, "60000", None),
+    spec(
+        "max-world-size",
+        PropertyKind::Int,
+        "29999984",
+        Some((1, 29_999_984)),
+    ),
+    spec("motd", PropertyKind::Str, "A Minecraft Server", None),
+    spec("network-compression-threshold", PropertyKind::Int, "256", None),
+    spec("online-mode", PropertyKind::Bool, "true", None),
+    spec("op-permission-level", PropertyKind::Int, "4", Some((1, 4))),
+    spec("player-idle-timeout", PropertyKind::Int, "0", None),
+    spec("prevent-proxy-connections", PropertyKind::Bool, "false", None),
+    spec("pvp", PropertyKind::Bool, "true", None),
+    spec("query.port", PropertyKind::Int, "25565", None),
+    spec("rate-limit", PropertyKind::Int, "0", None),
+    spec("rcon.password", PropertyKind::Str, "", None),
+    spec("rcon.port", PropertyKind::Int, "25575", None),
+    spec(
+        "region-file-compression",
+        PropertyKind::Choice(REGION_FILE_COMPRESSION_VALUES),
+        "deflate",
+        None,
+    ),
+    spec("require-resource-pack", PropertyKind::Bool, "false", None),
+    spec("resource-pack", PropertyKind::Str, "", None),
+    // Deprecated alias of `resource-pack-sha1`: 1.21.1 still honours it and logs
+    // "resource-pack-hash is deprecated. Please use resource-pack-sha1 instead."
+    spec(
+        "resource-pack-hash",
+        PropertyKind::Alias("resource-pack-sha1"),
+        "",
+        None,
+    ),
+    spec("resource-pack-id", PropertyKind::Str, "", None),
+    spec("resource-pack-prompt", PropertyKind::Str, "", None),
+    spec("resource-pack-sha1", PropertyKind::Str, "", None),
+    spec("server-ip", PropertyKind::Str, "", None),
+    spec("server-port", PropertyKind::Int, "25565", None),
+    spec("simulation-distance", PropertyKind::Int, "10", None),
+    spec("spawn-animals", PropertyKind::Bool, "true", None),
+    spec("spawn-monsters", PropertyKind::Bool, "true", None),
+    spec("spawn-npcs", PropertyKind::Bool, "true", None),
+    // Vanilla pushes 16 and never clamps it; `<= 0` turns spawn protection off
+    // (`ServerGamePacketListenerImpl.isBlockProtected` short-circuits).
+    spec("spawn-protection", PropertyKind::Int, "16", None),
+    spec("sync-chunk-writes", PropertyKind::Bool, "true", None),
+    spec("text-filtering-config", PropertyKind::Str, "", None),
+    spec("use-native-transport", PropertyKind::Bool, "true", None),
+    spec("view-distance", PropertyKind::Int, "10", None),
+    spec("white-list", PropertyKind::Bool, "false", None),
+];
+
+/// `server.properties` keys Megu defines itself (the fair-play policy in
+/// [`ServerFairPlayPolicy`]). They are recognized so a dropped-in file is not
+/// reported as carrying unknown keys.
+pub const MEGU_PROPERTY_KEYS: &[&str] = &[
+    "allow-cave-map",
+    "allow-mob-radar",
+    "allow-waypoint-teleport",
+    "minimap-mode",
+    "player-radar-scope",
+];
+
+/// The schema entry for `key`, when Vanilla 1.21.1 reads that key.
+pub fn vanilla_property_spec(key: &str) -> Option<&'static VanillaPropertySpec> {
+    VANILLA_PROPERTY_SPECS.iter().find(|spec| spec.key == key)
+}
+
+/// `true` when `key` belongs to the Vanilla 1.21.1 schema or to Megu's own
+/// keys — i.e. when the file spelling is not a typo.
+pub fn is_known_property_key(key: &str) -> bool {
+    vanilla_property_spec(key).is_some() || MEGU_PROPERTY_KEYS.contains(&key)
+}
+
+/// `function-permission-level` clamp (`1…=4`): the level `/function` runs at.
+/// Vanilla's `DedicatedServerProperties` reads the raw integer; the bound is
+/// Megu's, because no Vanilla permission level exceeds `PermissionLevel.ALL`.
+pub fn clamp_function_permission_level(level: i64) -> i64 {
+    level.clamp(1, 4)
+}
+
+/// `max-world-size` clamp, exactly Vanilla's `Mth.clamp(value, 1, 29999984)`.
+pub fn clamp_max_world_size(size: i64) -> i64 {
+    size.clamp(1, 29_999_984)
+}
+
+/// `entity-broadcast-range-percentage` clamp, exactly Vanilla's
+/// `Mth.clamp(value, 10, 1000)`.
+pub fn clamp_entity_broadcast_range_percentage(percent: i64) -> i64 {
+    percent.clamp(10, 1000)
+}
+
+impl VanillaPropertySpec {
+    /// `true` when `value` (trimmed, as the file spells it) is one the reader
+    /// for this key accepts.
+    fn accepts(&self, value: &str) -> bool {
+        match self.kind {
+            PropertyKind::Bool => parse_bool(value).is_some(),
+            PropertyKind::Int => value.parse::<i64>().is_ok(),
+            PropertyKind::Choice(allowed) => allowed.contains(&value),
+            PropertyKind::Str | PropertyKind::Alias(_) => true,
+            PropertyKind::Removed => false,
+        }
+    }
+
+    /// What the reader is willing to accept, for a diagnostic message.
+    fn expectation(&self) -> String {
+        match self.kind {
+            PropertyKind::Bool => "`true` or `false`".to_owned(),
+            PropertyKind::Int => match self.range {
+                Some((min, max)) => format!("an integer within {min}..={max}"),
+                None => "an integer".to_owned(),
+            },
+            PropertyKind::Choice(allowed) => format!("one of {}", allowed.join(", ")),
+            PropertyKind::Str => "any text".to_owned(),
+            PropertyKind::Alias(canonical) => {
+                format!("any text (deprecated: use `{canonical}` instead)")
+            }
+            PropertyKind::Removed => "no value (removed from Vanilla)".to_owned(),
+        }
+    }
+}
+
+/// `region-file-compression` (Vanilla `RegionFileVersion`): the codec a region
+/// file is compressed with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RegionFileCompression {
+    /// `deflate` — Vanilla's default (`VERSION_DEFLATE`, id 2).
+    #[default]
+    Deflate,
+    /// `none` — stored uncompressed (`VERSION_NONE`, id 3).
+    Uncompressed,
+    /// `lz4` (`VERSION_LZ4`, id 4).
+    Lz4,
+}
+
+impl RegionFileCompression {
+    /// The `server.properties` spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Deflate => "deflate",
+            Self::Uncompressed => "none",
+            Self::Lz4 => "lz4",
+        }
+    }
+
+    /// The exact [`Self::as_str`] spellings — `RegionFileVersion.get` is
+    /// case-sensitive and has no fallback, so an unrecognized spelling is
+    /// `None`, never the default.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "deflate" => Some(Self::Deflate),
+            "none" => Some(Self::Uncompressed),
+            "lz4" => Some(Self::Lz4),
+            _ => None,
+        }
+    }
+}
+
+/// `true`/`false` exactly as `Boolean.parseBoolean` reads them (ASCII
+/// case-insensitive); anything else is `None`.
+fn parse_bool(value: &str) -> Option<bool> {
+    if value.eq_ignore_ascii_case("true") {
+        Some(true)
+    } else if value.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// `true` for 40 hexadecimal digits — the shape Vanilla's
+/// `^[a-fA-F0-9]{40}$` check accepts for `resource-pack-sha1`.
+fn is_sha1_hex(text: &str) -> bool {
+    text.len() == 40 && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// `true` for the canonical `8-4-4-4-12` UUID spelling
+/// `UUID.fromString` accepts for `resource-pack-id`.
+fn is_uuid(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() == 36
+        && bytes.iter().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                *byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
+}
+
+/// A recognized `server.properties` key whose value Megu cannot use as the
+/// file spells it. [`ServerProperties::diagnostics`] reports these so an
+/// operator sees why a setting did nothing instead of the parser silently
+/// substituting the default.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PropertyDiagnostic {
+    /// The key as the file spells it.
+    pub key: String,
+    /// The offending value.
+    pub value: String,
+    /// What Vanilla's reader for the key accepts / what the key now means.
+    pub expected: String,
+    /// The effective value Megu uses instead.
+    pub using: String,
+}
+
+impl fmt::Display for PropertyDiagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "`{}={}`: expected {}, using {}",
+            self.key, self.value, self.expected, self.using
+        )
+    }
+}
+
 // -------------------------------------------------------- fair-play policy
 
 /// `minimap-mode`: how much minimap/world-map mods may do on this server.
@@ -779,6 +1136,539 @@ impl ServerProperties {
         );
     }
 
+    // --------------------------------------- Vanilla 1.21.1 gameplay gates
+    //
+    // These are the keys a dedicated server silently ignored in Megu: the
+    // file accepted them (they are Vanilla keys) but nothing read them.
+
+    /// `spawn-protection` (Vanilla `spawnProtection`, default `16`): the
+    /// half-width, in blocks, of the spawn area ordinary players may not edit.
+    /// Vanilla never clamps it and `<= 0` disables spawn protection
+    /// (`ServerGamePacketListenerImpl.isBlockProtected` short-circuits).
+    pub fn spawn_protection(&self) -> i64 {
+        prop_i64(&self.doc, "spawn-protection", 16)
+    }
+    pub fn set_spawn_protection(&mut self, radius: i64) {
+        self.doc.set("spawn-protection", &radius.to_string());
+    }
+
+    /// `force-gamemode` (default `false`): re-apply [`Self::gamemode`] on every
+    /// join instead of only for a player the world has never seen.
+    pub fn force_gamemode(&self) -> bool {
+        prop_bool(&self.doc, "force-gamemode", false)
+    }
+    pub fn set_force_gamemode(&mut self, force: bool) {
+        self.set_bool("force-gamemode", force);
+    }
+
+    /// `allow-nether` (default `true`): nether portals may carry players.
+    pub fn allow_nether(&self) -> bool {
+        prop_bool(&self.doc, "allow-nether", true)
+    }
+    pub fn set_allow_nether(&mut self, allow: bool) {
+        self.set_bool("allow-nether", allow);
+    }
+
+    /// `spawn-monsters` (default `true`): hostile natural spawning.
+    pub fn spawn_monsters(&self) -> bool {
+        prop_bool(&self.doc, "spawn-monsters", true)
+    }
+    pub fn set_spawn_monsters(&mut self, spawn: bool) {
+        self.set_bool("spawn-monsters", spawn);
+    }
+
+    /// `spawn-animals` (default `true`): passive natural spawning.
+    pub fn spawn_animals(&self) -> bool {
+        prop_bool(&self.doc, "spawn-animals", true)
+    }
+    pub fn set_spawn_animals(&mut self, spawn: bool) {
+        self.set_bool("spawn-animals", spawn);
+    }
+
+    /// `spawn-npcs` (default `true`): villager and other NPC spawning.
+    pub fn spawn_npcs(&self) -> bool {
+        prop_bool(&self.doc, "spawn-npcs", true)
+    }
+    pub fn set_spawn_npcs(&mut self, spawn: bool) {
+        self.set_bool("spawn-npcs", spawn);
+    }
+
+    /// `hide-online-players` (default `false`): the status reply and `/list`
+    /// carry no player sample.
+    pub fn hide_online_players(&self) -> bool {
+        prop_bool(&self.doc, "hide-online-players", false)
+    }
+    pub fn set_hide_online_players(&mut self, hide: bool) {
+        self.set_bool("hide-online-players", hide);
+    }
+
+    /// `enable-status` (default `true`): answer server-list pings at all.
+    pub fn enable_status(&self) -> bool {
+        prop_bool(&self.doc, "enable-status", true)
+    }
+    pub fn set_enable_status(&mut self, enabled: bool) {
+        self.set_bool("enable-status", enabled);
+    }
+
+    /// `log-ips` (default `true`): log the address a player joined from.
+    pub fn log_ips(&self) -> bool {
+        prop_bool(&self.doc, "log-ips", true)
+    }
+    pub fn set_log_ips(&mut self, log: bool) {
+        self.set_bool("log-ips", log);
+    }
+
+    /// `prevent-proxy-connections` (default `false`): reject a client whose
+    /// authentication address differs from the address it connected from.
+    pub fn prevent_proxy_connections(&self) -> bool {
+        prop_bool(&self.doc, "prevent-proxy-connections", false)
+    }
+    pub fn set_prevent_proxy_connections(&mut self, prevent: bool) {
+        self.set_bool("prevent-proxy-connections", prevent);
+    }
+
+    // ------------------------------------------ Vanilla 1.21.1 limits
+
+    /// `function-permission-level` (Vanilla default `2`): the permission level
+    /// `/function` runs at, clamped to Vanilla's highest level (4) and its
+    /// lowest (1) — see [`clamp_function_permission_level`].
+    pub fn function_permission_level(&self) -> i64 {
+        clamp_function_permission_level(prop_i64(&self.doc, "function-permission-level", 2))
+    }
+    pub fn set_function_permission_level(&mut self, level: i64) {
+        self.doc.set(
+            "function-permission-level",
+            &clamp_function_permission_level(level).to_string(),
+        );
+    }
+
+    /// `rate-limit` (Vanilla `rateLimitPacketsPerSecond`, default `0`): packets
+    /// per second one connection may send before it is throttled; `0` (or any
+    /// value `<= 0`) leaves the limiter off, as Vanilla does.
+    pub fn rate_limit(&self) -> i64 {
+        prop_i64(&self.doc, "rate-limit", 0)
+    }
+    pub fn set_rate_limit(&mut self, packets_per_second: i64) {
+        self.doc
+            .set("rate-limit", &packets_per_second.to_string());
+    }
+
+    /// `max-world-size` (default `29999984`), clamped exactly as Vanilla's
+    /// `Mth.clamp(value, 1, 29999984)` — the world border radius ceiling.
+    pub fn max_world_size(&self) -> i64 {
+        clamp_max_world_size(prop_i64(&self.doc, "max-world-size", 29_999_984))
+    }
+    pub fn set_max_world_size(&mut self, size: i64) {
+        self.doc
+            .set("max-world-size", &clamp_max_world_size(size).to_string());
+    }
+
+    /// `entity-broadcast-range-percentage` (default `100`), clamped exactly as
+    /// Vanilla's `Mth.clamp(value, 10, 1000)`: the percentage of the
+    /// view-distance tracking range entities sync at.
+    pub fn entity_broadcast_range_percentage(&self) -> i64 {
+        clamp_entity_broadcast_range_percentage(prop_i64(
+            &self.doc,
+            "entity-broadcast-range-percentage",
+            100,
+        ))
+    }
+    pub fn set_entity_broadcast_range_percentage(&mut self, percent: i64) {
+        self.doc.set(
+            "entity-broadcast-range-percentage",
+            &clamp_entity_broadcast_range_percentage(percent).to_string(),
+        );
+    }
+
+    /// `max-tick-time` (default `60000` ms, `TimeUnit.MINUTES.toMillis(1)`): the
+    /// watchdog's single-tick budget. Vanilla stops watching at `<= 0`.
+    pub fn max_tick_time(&self) -> i64 {
+        prop_i64(&self.doc, "max-tick-time", 60_000)
+    }
+    pub fn set_max_tick_time(&mut self, millis: i64) {
+        self.doc.set("max-tick-time", &millis.to_string());
+    }
+
+    /// `max-chained-neighbor-updates` (default `1000000`): how many chained
+    /// block updates one edit may trigger before Vanilla stops the cascade.
+    pub fn max_chained_neighbor_updates(&self) -> i64 {
+        prop_i64(&self.doc, "max-chained-neighbor-updates", 1_000_000)
+    }
+    pub fn set_max_chained_neighbor_updates(&mut self, updates: i64) {
+        self.doc
+            .set("max-chained-neighbor-updates", &updates.to_string());
+    }
+
+    /// `player-idle-timeout` (default `0` minutes, i.e. never kick).
+    pub fn player_idle_timeout(&self) -> i64 {
+        prop_i64(&self.doc, "player-idle-timeout", 0)
+    }
+    pub fn set_player_idle_timeout(&mut self, minutes: i64) {
+        self.doc
+            .set("player-idle-timeout", &minutes.to_string());
+    }
+
+    // ---------------------------------- Vanilla 1.21.1 admin / world keys
+
+    /// `hardcore` (default `false`): one life, spectators on death.
+    pub fn hardcore(&self) -> bool {
+        prop_bool(&self.doc, "hardcore", false)
+    }
+
+    /// `allow-flight` (default `false`): keep survival/adventure players who
+    /// hover airborne instead of kicking them.
+    pub fn allow_flight(&self) -> bool {
+        prop_bool(&self.doc, "allow-flight", false)
+    }
+
+    /// `enable-command-block` (default `false`).
+    pub fn enable_command_block(&self) -> bool {
+        prop_bool(&self.doc, "enable-command-block", false)
+    }
+
+    /// `op-permission-level` (default `4`, clamped `1..=4`): the level a fresh
+    /// `/op` grants.
+    pub fn op_permission_level(&self) -> i64 {
+        prop_i64(&self.doc, "op-permission-level", 4).clamp(1, 4)
+    }
+
+    /// `accepts-transfers` (default `false`): accept a `Transfer` packet from
+    /// another server.
+    pub fn accepts_transfers(&self) -> bool {
+        prop_bool(&self.doc, "accepts-transfers", false)
+    }
+
+    /// `generate-structures` (default `true`): only chooses what a *new* world
+    /// generates; an existing save's level data wins.
+    pub fn generate_structures(&self) -> bool {
+        prop_bool(&self.doc, "generate-structures", true)
+    }
+
+    /// `sync-chunk-writes` (default `true`): flush region writes before the
+    /// write returns.
+    pub fn sync_chunk_writes(&self) -> bool {
+        prop_bool(&self.doc, "sync-chunk-writes", true)
+    }
+
+    /// `use-native-transport` (default `true`): `epoll`/`kqueue` socket
+    /// transport on Linux.
+    pub fn use_native_transport(&self) -> bool {
+        prop_bool(&self.doc, "use-native-transport", true)
+    }
+
+    /// `enable-jmx-monitoring` (default `false`).
+    pub fn enable_jmx_monitoring(&self) -> bool {
+        prop_bool(&self.doc, "enable-jmx-monitoring", false)
+    }
+
+    /// `broadcast-rcon-to-ops` (default `true`): operator chat sees RCON.
+    pub fn broadcast_rcon_to_ops(&self) -> bool {
+        prop_bool(&self.doc, "broadcast-rcon-to-ops", true)
+    }
+
+    /// `broadcast-console-to-ops` (default `true`): operator chat sees console
+    /// commands.
+    pub fn broadcast_console_to_ops(&self) -> bool {
+        prop_bool(&self.doc, "broadcast-console-to-ops", true)
+    }
+
+    /// `bug-report-link` (default empty): the URL the client's bug-report
+    /// screen submits to; empty turns the screen off.
+    pub fn bug_report_link(&self) -> String {
+        prop_text(&self.doc, "bug-report-link", "")
+    }
+
+    /// `text-filtering-config` (default empty): the chat-filtering service
+    /// config blob Vanilla forwards to clients; empty disables filtering.
+    pub fn text_filtering_config(&self) -> String {
+        prop_text(&self.doc, "text-filtering-config", "")
+    }
+
+    /// `region-file-compression` (default `deflate`), an unrecognized spelling
+    /// reading as [`RegionFileCompression::Deflate`] — Vanilla logs the bad
+    /// value and keeps writing deflate.
+    pub fn region_file_compression(&self) -> RegionFileCompression {
+        self.doc
+            .get("region-file-compression")
+            .and_then(RegionFileCompression::parse)
+            .unwrap_or_default()
+    }
+    pub fn set_region_file_compression(&mut self, compression: RegionFileCompression) {
+        self.doc
+            .set("region-file-compression", compression.as_str());
+    }
+
+    /// `announce-player-achievements`: 1.21.1 still reads it into a field
+    /// nothing uses and never writes it back. `Some` when the file still
+    /// carries a readable value, so a caller can tell the operator.
+    pub fn announce_player_achievements(&self) -> Option<bool> {
+        self.doc
+            .get("announce-player-achievements")
+            .and_then(|v| parse_bool(v.trim()))
+    }
+
+    /// `level-type` (default `minecraft:normal`): only chooses a *new* world's
+    /// generator; an existing save's level data wins.
+    pub fn level_type(&self) -> String {
+        prop_text(&self.doc, "level-type", "minecraft:normal")
+    }
+    pub fn set_level_type(&mut self, level_type: &str) {
+        self.doc.set("level-type", level_type);
+    }
+
+    /// `generator-settings` (default `{}`): the flat generator's settings JSON,
+    /// again only for a new world.
+    pub fn generator_settings(&self) -> String {
+        prop_text(&self.doc, "generator-settings", "{}")
+    }
+
+    /// `resource-pack` (default empty): the pack URL clients download.
+    pub fn resource_pack(&self) -> String {
+        prop_text(&self.doc, "resource-pack", "")
+    }
+
+    /// `resource-pack-id` (default empty): the pack's UUID, so a client can
+    /// tell two packs at one URL apart.
+    pub fn resource_pack_id(&self) -> String {
+        prop_text(&self.doc, "resource-pack-id", "")
+    }
+
+    /// `resource-pack-sha1` (default empty): the pack's SHA-1. The deprecated
+    /// `resource-pack-hash` still stands in when `resource-pack-sha1` is empty,
+    /// exactly as 1.21.1 resolves the pair (it logs the deprecation and uses
+    /// the hash); see [`Self::diagnostics`] for the report.
+    pub fn resource_pack_sha1(&self) -> String {
+        let sha1 = prop_text(&self.doc, "resource-pack-sha1", "");
+        if !sha1.is_empty() {
+            return sha1;
+        }
+        prop_text(&self.doc, "resource-pack-hash", "")
+    }
+
+    /// `resource-pack-prompt` (default empty): the JSON chat component the
+    /// prompt shows instead of Vanilla's default text.
+    pub fn resource_pack_prompt(&self) -> String {
+        prop_text(&self.doc, "resource-pack-prompt", "")
+    }
+
+    /// `require-resource-pack` (default `false`): refuse a client that declines
+    /// the pack.
+    pub fn require_resource_pack(&self) -> bool {
+        prop_bool(&self.doc, "require-resource-pack", false)
+    }
+
+    /// `initial-enabled-packs` (default `vanilla`): the datapacks a new world
+    /// enables, comma separated.
+    pub fn initial_enabled_packs(&self) -> Vec<String> {
+        prop_list(&self.doc, "initial-enabled-packs", "vanilla")
+    }
+
+    /// `initial-disabled-packs` (default empty): the datapacks a new world
+    /// leaves off, comma separated.
+    pub fn initial_disabled_packs(&self) -> Vec<String> {
+        prop_list(&self.doc, "initial-disabled-packs", "")
+    }
+
+    // ------------------------------------------------------- diagnostics
+
+    /// Every recognized key this document carries with a value Megu cannot use
+    /// as written: an unparseable boolean/integer, an unrecognized
+    /// `region-file-compression` spelling, a number outside the range Vanilla
+    /// (or Megu) clamps to, or a key Vanilla 1.21.1 no longer honours.
+    ///
+    /// Vanilla coerces silently (`Boolean.parseBoolean("maybe")` is `false`);
+    /// Megu still resolves the same value, but reports it — an operator must be
+    /// able to see why a setting did nothing. Unknown keys are not reported
+    /// here (that is the env bridge's job, [`is_known_property_key`] is the
+    /// shared predicate), and neither is an absent key.
+    pub fn diagnostics(&self) -> Vec<PropertyDiagnostic> {
+        let mut out = Vec::new();
+        for spec in VANILLA_PROPERTY_SPECS {
+            let Some(raw) = self.doc.get(spec.key) else {
+                continue;
+            };
+            let value = raw.trim();
+            if matches!(spec.kind, PropertyKind::Removed) {
+                out.push(PropertyDiagnostic {
+                    key: spec.key.to_owned(),
+                    value: value.to_owned(),
+                    expected: spec.expectation(),
+                    using: "nothing".to_owned(),
+                });
+                continue;
+            }
+            // An empty value is legal only for text keys; Vanilla writes
+            // `server-ip=` and `resource-pack=` to mean "unset".
+            let parses = value.is_empty() && matches!(spec.kind, PropertyKind::Str)
+                || spec.accepts(value);
+            if !parses {
+                out.push(PropertyDiagnostic {
+                    key: spec.key.to_owned(),
+                    value: value.to_owned(),
+                    expected: spec.expectation(),
+                    using: self.resolved_value(spec),
+                });
+                continue;
+            }
+            if let Some((min, max)) = spec.range {
+                if let Ok(number) = value.parse::<i64>() {
+                    if !(min..=max).contains(&number) {
+                        out.push(PropertyDiagnostic {
+                            key: spec.key.to_owned(),
+                            value: value.to_owned(),
+                            expected: spec.expectation(),
+                            using: number.clamp(min, max).to_string(),
+                        });
+                    }
+                }
+            }
+        }
+        // Vanilla's own `resource-pack*` checks (`DedicatedServerProperties`
+        // logs each of these and then resolves the pack anyway), so an operator
+        // whose pack silently does not update or does not serve sees why.
+        let sha1 = prop_text(&self.doc, "resource-pack-sha1", "");
+        let hash = prop_text(&self.doc, "resource-pack-hash", "");
+        if !hash.is_empty() {
+            // The alias is ignored when the canonical key is set, and used as
+            // the SHA-1 when it is not.
+            let (expected, using) = if sha1.is_empty() {
+                (
+                    "no separate value (deprecated: use `resource-pack-sha1` instead)",
+                    hash.clone(),
+                )
+            } else {
+                (
+                    "no value alongside `resource-pack-sha1` (deprecated, ignored)",
+                    sha1.clone(),
+                )
+            };
+            out.push(PropertyDiagnostic {
+                key: "resource-pack-hash".to_owned(),
+                value: hash.clone(),
+                expected: expected.to_owned(),
+                using,
+            });
+        }
+        let effective_sha1 = if sha1.is_empty() { hash } else { sha1 };
+        if !effective_sha1.is_empty() && !is_sha1_hex(&effective_sha1) {
+            out.push(PropertyDiagnostic {
+                key: "resource-pack-sha1".to_owned(),
+                value: effective_sha1.clone(),
+                expected: "40 hexadecimal digits".to_owned(),
+                using: effective_sha1.clone(),
+            });
+        }
+        let pack_id = prop_text(&self.doc, "resource-pack-id", "");
+        if !pack_id.is_empty() && !is_uuid(&pack_id) {
+            // Vanilla fails closed here: a pack whose id is not a UUID is
+            // dropped, so the server serves no resource pack at all.
+            out.push(PropertyDiagnostic {
+                key: "resource-pack-id".to_owned(),
+                value: pack_id,
+                expected: "a UUID (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`)".to_owned(),
+                using: "no resource pack".to_owned(),
+            });
+        }
+        // Megu's own enum keys fail closed to the restrictive variant on an
+        // unrecognized spelling; say so rather than let the lock-down look like
+        // the operator's intent.
+        for (key, expected, using) in [
+            (
+                "minimap-mode",
+                "one of unrestricted, fair_play or disabled",
+                MinimapMode::Disabled.as_str(),
+            ),
+            (
+                "player-radar-scope",
+                "one of all, party_only or none",
+                PlayerRadarScope::None.as_str(),
+            ),
+        ] {
+            let Some(raw) = self.doc.get(key) else { continue };
+            let valid = if key == "minimap-mode" {
+                MinimapMode::parse(raw).is_some()
+            } else {
+                PlayerRadarScope::parse(raw).is_some()
+            };
+            if valid {
+                continue;
+            }
+            out.push(PropertyDiagnostic {
+                key: key.to_owned(),
+                value: raw.trim().to_owned(),
+                expected: expected.to_owned(),
+                using: using.to_owned(),
+            });
+        }
+        out
+    }
+
+    /// The value the typed accessors resolve `spec` to, for a diagnostic.
+    fn resolved_value(&self, spec: &VanillaPropertySpec) -> String {
+        match spec.kind {
+            PropertyKind::Bool => {
+                prop_bool(&self.doc, spec.key, spec.default == "true").to_string()
+            }
+            PropertyKind::Int => {
+                let default = spec.default.parse::<i64>().unwrap_or(0);
+                let number = prop_i64(&self.doc, spec.key, default);
+                match spec.range {
+                    Some((min, max)) => number.clamp(min, max),
+                    None => number,
+                }
+                .to_string()
+            }
+            PropertyKind::Choice(_) => spec.default.to_owned(),
+            PropertyKind::Str | PropertyKind::Alias(_) => {
+                prop_text(&self.doc, spec.key, spec.default)
+            }
+            PropertyKind::Removed => "nothing".to_owned(),
+        }
+    }
+
+    // ------------------------------------------------------ serialization
+
+    /// Append every Vanilla key the document is missing with the default a
+    /// first-boot Vanilla file carries; `true` when anything was written.
+    ///
+    /// Existing entries are never touched, so an operator's comments, ordering
+    /// and hand-picked values survive — Vanilla's `Settings.store` instead
+    /// rewrites the whole file from its resolved state.
+    pub fn fill_vanilla_defaults(&mut self) -> bool {
+        let mut written = false;
+        for spec in VANILLA_PROPERTY_SPECS {
+            if matches!(spec.kind, PropertyKind::Removed | PropertyKind::Alias(_))
+                || self.doc.get(spec.key).is_some()
+            {
+                continue;
+            }
+            written |= self.doc.set(spec.key, spec.default);
+        }
+        written
+    }
+
+    /// Write one Vanilla key, refusing a value the reader for that key would
+    /// not accept (and clamping a numeric key to its range); `false` means the
+    /// document was left untouched.
+    pub fn set_vanilla_property(&mut self, key: &str, value: &str) -> bool {
+        let Some(spec) = vanilla_property_spec(key) else {
+            return false;
+        };
+        let value = value.trim();
+        if !spec.accepts(value) {
+            return false;
+        }
+        if let (Some((min, max)), Ok(number)) = (spec.range, value.parse::<i64>()) {
+            return self.doc.set(key, &number.clamp(min, max).to_string());
+        }
+        self.doc.set(key, value)
+    }
+
+    /// `true`/`false` as the file spells it.
+    fn set_bool(&mut self, key: &str, value: bool) {
+        self.doc.set(key, if value { "true" } else { "false" });
+    }
+
     /// The whole fair-play policy: every key defaults permissive when
     /// absent, and an unrecognized `minimap-mode`/`player-radar-scope`
     /// fails closed to that enum's most restrictive variant rather than
@@ -855,6 +1745,23 @@ impl fmt::Debug for ServerProperties {
             .field("enable_query", &self.enable_query())
             .field("query_port", &self.query_port())
             .field("enforce_secure_profile", &self.enforce_secure_profile())
+            .field("spawn_protection", &self.spawn_protection())
+            .field("force_gamemode", &self.force_gamemode())
+            .field("allow_nether", &self.allow_nether())
+            .field("spawn_monsters", &self.spawn_monsters())
+            .field("spawn_animals", &self.spawn_animals())
+            .field("spawn_npcs", &self.spawn_npcs())
+            .field("function_permission_level", &self.function_permission_level())
+            .field("rate_limit", &self.rate_limit())
+            .field("max_world_size", &self.max_world_size())
+            .field("hide_online_players", &self.hide_online_players())
+            .field("enable_status", &self.enable_status())
+            .field(
+                "entity_broadcast_range_percentage",
+                &self.entity_broadcast_range_percentage(),
+            )
+            .field("log_ips", &self.log_ips())
+            .field("prevent_proxy_connections", &self.prevent_proxy_connections())
             .field("fair_play_policy", &self.fair_play_policy())
             .finish()
     }
@@ -1236,5 +2143,440 @@ mod tests {
         ] {
             assert!(!rendered.contains(key), "{rendered}");
         }
+    }
+
+    // ------------------------------------------- Vanilla 1.21.1 key coverage
+
+    /// The keys `DedicatedServerProperties.<init>(Properties)` reads in the
+    /// pinned 1.21.1 jar that Megu accepted nothing of before this lane. The
+    /// expected defaults are the constants that constructor pushes (see the
+    /// bytecode citation on [`VANILLA_PROPERTY_SPECS`]).
+    const NEWLY_READ_KEYS: &[(&str, &str)] = &[
+        ("accepts-transfers", "false"),
+        ("allow-nether", "true"),
+        ("broadcast-console-to-ops", "true"),
+        ("broadcast-rcon-to-ops", "true"),
+        ("bug-report-link", ""),
+        ("enable-jmx-monitoring", "false"),
+        ("enable-status", "true"),
+        ("entity-broadcast-range-percentage", "100"),
+        ("force-gamemode", "false"),
+        ("function-permission-level", "2"),
+        ("generate-structures", "true"),
+        ("hardcore", "false"),
+        ("hide-online-players", "false"),
+        ("initial-disabled-packs", ""),
+        ("initial-enabled-packs", "vanilla"),
+        ("level-type", "minecraft:normal"),
+        ("log-ips", "true"),
+        ("max-chained-neighbor-updates", "1000000"),
+        ("max-tick-time", "60000"),
+        ("max-world-size", "29999984"),
+        ("player-idle-timeout", "0"),
+        ("prevent-proxy-connections", "false"),
+        ("rate-limit", "0"),
+        ("region-file-compression", "deflate"),
+        ("resource-pack-id", ""),
+        ("resource-pack-prompt", ""),
+        ("resource-pack-sha1", ""),
+        ("spawn-animals", "true"),
+        ("spawn-monsters", "true"),
+        ("spawn-npcs", "true"),
+        ("spawn-protection", "16"),
+        ("sync-chunk-writes", "true"),
+        ("text-filtering-config", ""),
+        ("use-native-transport", "true"),
+    ];
+
+    #[test]
+    fn schema_pins_every_newly_read_vanilla_key_and_its_default() {
+        for &(key, default) in NEWLY_READ_KEYS {
+            let spec = vanilla_property_spec(key).unwrap_or_else(|| panic!("{key} missing"));
+            assert_eq!(spec.default, default, "{key} default");
+            assert!(
+                is_known_property_key(key),
+                "{key} must not be reported unknown"
+            );
+        }
+        // No duplicate entries: the schema is one row per key.
+        let mut keys: Vec<&str> = VANILLA_PROPERTY_SPECS.iter().map(|s| s.key).collect();
+        keys.sort_unstable();
+        let unique = keys.len();
+        keys.dedup();
+        assert_eq!(keys.len(), unique, "duplicate key in VANILLA_PROPERTY_SPECS");
+        // The two Megu-only families are recognized, not "unknown key".
+        for &key in MEGU_PROPERTY_KEYS {
+            assert!(is_known_property_key(key), "{key}");
+        }
+        assert!(!is_known_property_key("spawn-protecton")); // typo
+        assert!(!is_known_property_key("totally-made-up"));
+    }
+
+    #[test]
+    fn absent_new_keys_read_their_vanilla_defaults() {
+        let props = ServerProperties::new();
+        assert_eq!(props.spawn_protection(), 16);
+        assert!(!props.force_gamemode());
+        assert!(props.allow_nether());
+        assert!(props.spawn_monsters());
+        assert!(props.spawn_animals());
+        assert!(props.spawn_npcs());
+        assert_eq!(props.function_permission_level(), 2);
+        assert_eq!(props.rate_limit(), 0);
+        assert_eq!(props.max_world_size(), 29_999_984);
+        assert!(!props.hide_online_players());
+        assert!(props.enable_status());
+        assert_eq!(props.entity_broadcast_range_percentage(), 100);
+        assert!(props.log_ips());
+        assert!(!props.prevent_proxy_connections());
+        // The rest of the constructor's reads.
+        assert_eq!(props.max_tick_time(), 60_000);
+        assert_eq!(props.max_chained_neighbor_updates(), 1_000_000);
+        assert_eq!(props.player_idle_timeout(), 0);
+        assert!(!props.accepts_transfers());
+        assert!(!props.hardcore());
+        assert!(!props.allow_flight());
+        assert!(!props.enable_command_block());
+        assert_eq!(props.op_permission_level(), 4);
+        assert!(props.generate_structures());
+        assert!(props.sync_chunk_writes());
+        assert!(props.use_native_transport());
+        assert!(!props.enable_jmx_monitoring());
+        assert!(props.broadcast_rcon_to_ops());
+        assert!(props.broadcast_console_to_ops());
+        assert_eq!(props.bug_report_link(), "");
+        assert_eq!(props.text_filtering_config(), "");
+        assert_eq!(props.region_file_compression(), RegionFileCompression::Deflate);
+        assert_eq!(props.level_type(), "minecraft:normal");
+        assert_eq!(props.generator_settings(), "{}");
+        assert_eq!(props.resource_pack(), "");
+        assert_eq!(props.resource_pack_id(), "");
+        assert_eq!(props.resource_pack_sha1(), "");
+        assert_eq!(props.resource_pack_prompt(), "");
+        assert!(!props.require_resource_pack());
+        assert_eq!(props.initial_enabled_packs(), ["vanilla"]);
+        assert!(props.initial_disabled_packs().is_empty());
+        assert_eq!(props.announce_player_achievements(), None);
+        // `enforce-secure-profile` is the one accessor whose *absent-key*
+        // default is Megu's (`false`), not the jar's (`Settings.get(key, true)`):
+        // flipping chat enforcement on for a file that never mentions it would
+        // change behavior no operator asked for. The key itself reads
+        // Vanilla's value the moment the file carries it.
+        assert!(!props.enforce_secure_profile());
+        let with_key = ServerProperties::parse("enforce-secure-profile=true\n").unwrap();
+        assert!(with_key.enforce_secure_profile());
+    }
+
+    #[test]
+    fn clamps_reproduce_vanillas_mth_clamp_ranges() {
+        // function-permission-level: Megu clamps 1..=4 (the jar reads it raw,
+        // but no Vanilla permission level exceeds ALL = 4).
+        for (raw, expected) in [("0", 1), ("1", 1), ("2", 2), ("4", 4), ("9", 4), ("-3", 1)] {
+            let props =
+                ServerProperties::parse(&format!("function-permission-level={raw}\n")).unwrap();
+            assert_eq!(props.function_permission_level(), expected, "raw={raw}");
+        }
+        // max-world-size: Mth.clamp(value, 1, 29999984).
+        for (raw, expected) in [
+            ("0", 1),
+            ("1", 1),
+            ("29999984", 29_999_984),
+            ("30000000", 29_999_984),
+            ("-5", 1),
+        ] {
+            let props = ServerProperties::parse(&format!("max-world-size={raw}\n")).unwrap();
+            assert_eq!(props.max_world_size(), expected, "raw={raw}");
+        }
+        // entity-broadcast-range-percentage: Mth.clamp(value, 10, 1000).
+        for (raw, expected) in [("0", 10), ("9", 10), ("10", 10), ("100", 100), ("5000", 1000)] {
+            let props = ServerProperties::parse(&format!(
+                "entity-broadcast-range-percentage={raw}\n"
+            ))
+            .unwrap();
+            assert_eq!(
+                props.entity_broadcast_range_percentage(),
+                expected,
+                "raw={raw}"
+            );
+        }
+        // The setters clamp too, so a command cannot write out-of-range text.
+        let mut props = ServerProperties::new();
+        props.set_function_permission_level(7);
+        props.set_max_world_size(0);
+        props.set_entity_broadcast_range_percentage(1);
+        assert_eq!(props.doc().get("function-permission-level"), Some("4"));
+        assert_eq!(props.doc().get("max-world-size"), Some("1"));
+        assert_eq!(props.doc().get("entity-broadcast-range-percentage"), Some("10"));
+        // And the exported clamp helpers the env bridge shares, so the env
+        // layer and the typed accessor cannot drift apart.
+        assert_eq!(clamp_function_permission_level(9), 4);
+        assert_eq!(clamp_max_world_size(99_999_999), 29_999_984);
+        assert_eq!(clamp_entity_broadcast_range_percentage(0), 10);
+    }
+
+    #[test]
+    fn fill_vanilla_defaults_writes_a_complete_vanilla_file() {
+        let mut props = ServerProperties::new();
+        assert!(props.fill_vanilla_defaults());
+        // Second call is a no-op: every key is present.
+        assert!(!props.fill_vanilla_defaults());
+        let text = props.doc().render();
+        for &(key, default) in NEWLY_READ_KEYS {
+            let line = format!("{key}={default}");
+            assert!(
+                text.lines().any(|l| l == line),
+                "{line} missing from\n{text}"
+            );
+        }
+        // The removed key is never written back, and a filled file has no
+        // diagnostics at all: the parser can use every value it wrote.
+        assert!(!text.contains("announce-player-achievements"), "{text}");
+        // A deprecated alias is read, never written back.
+        assert!(!text.contains("resource-pack-hash"), "{text}");
+        assert!(props.diagnostics().is_empty(), "{:?}", props.diagnostics());
+        // A filled file round-trips byte-identically and still reads vanilla.
+        let reparsed = ServerProperties::parse(&text).unwrap();
+        assert_eq!(reparsed.doc().render(), text);
+        assert_eq!(reparsed.spawn_protection(), 16);
+        // An existing operator value and its comment survive the fill.
+        let mut props = ServerProperties::parse("#keep me\nspawn-protection=0\n").unwrap();
+        assert!(props.fill_vanilla_defaults());
+        let text = props.doc().render();
+        assert!(text.contains("#keep me"), "{text}");
+        assert!(text.contains("spawn-protection=0"), "{text}");
+        assert_eq!(props.spawn_protection(), 0);
+    }
+
+    #[test]
+    fn diagnostics_report_malformed_and_out_of_range_values() {
+        let props = ServerProperties::parse(
+            "spawn-protection=lots\n\
+             force-gamemode=maybe\n\
+             max-world-size=99999999\n\
+             entity-broadcast-range-percentage=5\n\
+             function-permission-level=9\n\
+             region-file-compression=snappy\n\
+             minimap-mode=fair-play\n\
+             player-radar-scope=party-only\n\
+             motd=A Megu Server\n",
+        )
+        .unwrap();
+        let diagnostics = props.diagnostics();
+        let keys: Vec<&str> = diagnostics.iter().map(|d| d.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "entity-broadcast-range-percentage",
+                "force-gamemode",
+                "function-permission-level",
+                "max-world-size",
+                "region-file-compression",
+                "spawn-protection",
+                "minimap-mode",
+                "player-radar-scope",
+            ],
+            "{diagnostics:?}"
+        );
+        let message = |key: &str| {
+            diagnostics
+                .iter()
+                .find(|d| d.key == key)
+                .map(|d| d.to_string())
+                .unwrap_or_default()
+        };
+        // A malformed value still resolves (fail-closed), and the message names
+        // the effective value rather than only the complaint.
+        assert_eq!(props.spawn_protection(), 16);
+        assert!(
+            message("spawn-protection").contains("using 16"),
+            "{:?}",
+            message("spawn-protection")
+        );
+        assert!(message("spawn-protection").contains("an integer"));
+        assert!(!props.force_gamemode());
+        assert!(message("force-gamemode").contains("`true` or `false`"));
+        // Out-of-range numbers report the clamped value actually in effect.
+        assert_eq!(props.max_world_size(), 29_999_984);
+        assert!(message("max-world-size").contains("29999984"));
+        assert_eq!(props.entity_broadcast_range_percentage(), 10);
+        assert_eq!(props.function_permission_level(), 4);
+        // An unrecognized codec name lists what the jar accepts and keeps
+        // deflate, as `RegionFileVersion.get` does.
+        assert_eq!(props.region_file_compression(), RegionFileCompression::Deflate);
+        assert!(message("region-file-compression").contains("deflate, none, lz4"));
+        // Megu's own keys fail closed and say so.
+        assert!(message("minimap-mode").contains("using disabled"));
+        assert!(message("player-radar-scope").contains("using none"));
+        // A well-formed key is never reported.
+        assert!(diagnostics.iter().all(|d| d.key != "motd"), "{diagnostics:?}");
+
+        // A clean file reports nothing at all.
+        assert!(ServerProperties::new().diagnostics().is_empty());
+        assert!(ServerProperties::parse("motd=hi\nspawn-protection=8\n")
+            .unwrap()
+            .diagnostics()
+            .is_empty());
+    }
+
+    #[test]
+    fn announce_player_achievements_is_reported_as_removed() {
+        let props = ServerProperties::parse("announce-player-achievements=true\n").unwrap();
+        assert_eq!(props.announce_player_achievements(), Some(true));
+        let diagnostics = props.diagnostics();
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].key, "announce-player-achievements");
+        assert!(diagnostics[0].to_string().contains("removed"), "{diagnostics:?}");
+    }
+
+    #[test]
+    fn set_vanilla_property_validates_clamps_and_refuses_nonsense() {
+        let mut props = ServerProperties::new();
+        assert!(props.set_vanilla_property("spawn-protection", "4"));
+        assert_eq!(props.spawn_protection(), 4);
+        // Out-of-range numbers are clamped, not rejected: Vanilla accepts them
+        // and clamps at read time.
+        assert!(props.set_vanilla_property("max-world-size", "999999999"));
+        assert_eq!(props.doc().get("max-world-size"), Some("29999984"));
+        // A value the reader cannot parse, an unknown key, and a removed key are
+        // all refused without touching the document.
+        assert!(!props.set_vanilla_property("spawn-protection", "lots"));
+        assert!(!props.set_vanilla_property("spawn-protecton", "4"));
+        assert!(!props.set_vanilla_property("announce-player-achievements", "true"));
+        assert!(!props.set_vanilla_property("region-file-compression", "snappy"));
+        assert!(props.set_vanilla_property("region-file-compression", "lz4"));
+        assert_eq!(props.region_file_compression(), RegionFileCompression::Lz4);
+        assert_eq!(props.doc().get("spawn-protection"), Some("4"));
+        assert_eq!(props.doc().get("spawn-protecton"), None);
+    }
+
+    #[test]
+    fn new_keys_roundtrip_through_parse_and_render() {
+        let mut props = ServerProperties::new();
+        props.set_spawn_protection(0);
+        props.set_force_gamemode(true);
+        props.set_allow_nether(false);
+        props.set_spawn_monsters(false);
+        props.set_spawn_animals(false);
+        props.set_spawn_npcs(false);
+        props.set_hide_online_players(true);
+        props.set_enable_status(false);
+        props.set_log_ips(false);
+        props.set_prevent_proxy_connections(true);
+        props.set_function_permission_level(4);
+        props.set_rate_limit(20);
+        props.set_max_world_size(1000);
+        props.set_entity_broadcast_range_percentage(250);
+        props.set_region_file_compression(RegionFileCompression::Uncompressed);
+        props.set_level_type("minecraft:flat");
+        let text = props.doc().render();
+        for line in [
+            "spawn-protection=0",
+            "force-gamemode=true",
+            "allow-nether=false",
+            "spawn-monsters=false",
+            "spawn-animals=false",
+            "spawn-npcs=false",
+            "hide-online-players=true",
+            "enable-status=false",
+            "log-ips=false",
+            "prevent-proxy-connections=true",
+            "function-permission-level=4",
+            "rate-limit=20",
+            "max-world-size=1000",
+            "entity-broadcast-range-percentage=250",
+            "region-file-compression=none",
+            "level-type=minecraft:flat",
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line} missing in\n{text}");
+        }
+        let back = ServerProperties::parse(&text).unwrap();
+        assert_eq!(back.spawn_protection(), 0);
+        assert!(back.force_gamemode());
+        assert!(!back.allow_nether());
+        assert!(!back.spawn_monsters());
+        assert!(!back.spawn_animals());
+        assert!(!back.spawn_npcs());
+        assert!(back.hide_online_players());
+        assert!(!back.enable_status());
+        assert!(!back.log_ips());
+        assert!(back.prevent_proxy_connections());
+        assert_eq!(back.function_permission_level(), 4);
+        assert_eq!(back.rate_limit(), 20);
+        assert_eq!(back.max_world_size(), 1000);
+        assert_eq!(back.entity_broadcast_range_percentage(), 250);
+        assert_eq!(
+            back.region_file_compression(),
+            RegionFileCompression::Uncompressed
+        );
+        assert_eq!(back.level_type(), "minecraft:flat");
+        assert_eq!(back.doc().render(), text);
+    }
+
+    #[test]
+    fn resource_pack_keys_report_vanillas_own_warnings() {
+        let sha1 = "0123456789abcdef0123456789abcdef01234567";
+        // The deprecated alias alone stands in for the SHA-1 (Vanilla logs the
+        // deprecation and uses it), and the report says so.
+        let alias_only = ServerProperties::parse(&format!(
+            "resource-pack=https://example.invalid/p.zip\nresource-pack-hash={sha1}\n"
+        ))
+        .unwrap();
+        assert_eq!(alias_only.resource_pack_sha1(), sha1);
+        let diagnostics = alias_only.diagnostics();
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].key, "resource-pack-hash");
+        assert!(
+            diagnostics[0].to_string().contains("deprecated"),
+            "{diagnostics:?}"
+        );
+
+        // Alongside the canonical key it is ignored, and the report says that.
+        let both = ServerProperties::parse(&format!(
+            "resource-pack-sha1={sha1}\nresource-pack-hash={}\n",
+            "b".repeat(40)
+        ))
+        .unwrap();
+        assert_eq!(both.resource_pack_sha1(), sha1);
+        let diagnostics = both.diagnostics();
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert!(
+            diagnostics[0].to_string().contains("ignored"),
+            "{diagnostics:?}"
+        );
+
+        // A SHA-1 that is not 40 hex digits, and a pack id that is not a UUID
+        // (Vanilla drops the pack entirely for the latter).
+        let bad =
+            ServerProperties::parse("resource-pack-sha1=deadbeef\nresource-pack-id=not-a-uuid\n")
+                .unwrap();
+        let keys: Vec<&str> = bad.diagnostics().iter().map(|d| d.key.as_str()).collect();
+        assert_eq!(keys, ["resource-pack-sha1", "resource-pack-id"]);
+        assert!(is_uuid("0123abcd-0000-0000-0000-000000000000"));
+        assert!(!is_uuid("0123abcd-0000-0000-0000-00000000000"));
+        assert!(!is_uuid("0123abcdx0000-0000-0000-000000000000"));
+        assert!(is_sha1_hex(sha1));
+        assert!(!is_sha1_hex("deadbeef"));
+        assert!(!is_sha1_hex(&"g".repeat(40)));
+    }
+
+    #[test]
+    fn region_file_compression_spellings_are_exact() {
+        assert_eq!(
+            RegionFileCompression::parse("deflate"),
+            Some(RegionFileCompression::Deflate)
+        );
+        assert_eq!(
+            RegionFileCompression::parse(" none "),
+            Some(RegionFileCompression::Uncompressed)
+        );
+        assert_eq!(
+            RegionFileCompression::parse("lz4"),
+            Some(RegionFileCompression::Lz4)
+        );
+        // `RegionFileVersion.get` is case-sensitive and knows no `gzip` name.
+        for bad in ["", "DEFLATE", "gzip", "zlib", "lz"] {
+            assert_eq!(RegionFileCompression::parse(bad), None, "{bad}");
+        }
+        assert_eq!(RegionFileCompression::default().as_str(), "deflate");
     }
 }

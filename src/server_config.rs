@@ -130,6 +130,192 @@ pub(crate) fn live_allow_flight() -> bool {
     LIVE_ALLOW_FLIGHT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+// ------------------------------- Vanilla `server.properties` runtime view ----
+//
+// `DedicatedServerProperties` reads 60+ keys. The boot export above carries the
+// ones an existing `MEGU_*` consumer already owns; the rest — the gameplay
+// gates and limits that had no reader at all — land here, resolved once at boot
+// from the same dropped-in file through the typed accessors (and their Vanilla
+// clamps) in `megu_server_files::properties::ServerProperties`.
+//
+// The field names are `DedicatedServerProperties`' own names, so a consumer can
+// be read against the jar field by field. Reads go through
+// `vanilla_properties()`, never through a second parse of the file.
+
+/// Every Vanilla 1.21.1 `server.properties` value the server now parses but
+/// still has no `MEGU_*` consumer for. Values are already defaulted and
+/// clamped by the typed accessors, so a consumer never re-validates.
+///
+/// A key keeps exactly one owner: the ones `SERVER_PROPERTIES_KEYS` already
+/// exports stay out of this struct (`view-distance`, `simulation-distance`,
+/// `max-players`, `pvp`, `allow-flight`, `enable-command-block`,
+/// `op-permission-level`, `level-type`, `generator-settings`,
+/// `player-idle-timeout`, `resource-pack`, `require-resource-pack`), so there is
+/// never a second, silently-different resolution of the same key.
+pub(crate) struct VanillaServerProperties {
+    pub spawn_protection: i64,
+    pub force_gamemode: bool,
+    pub allow_nether: bool,
+    pub spawn_monsters: bool,
+    pub spawn_animals: bool,
+    pub spawn_npcs: bool,
+    pub hide_online_players: bool,
+    pub enable_status: bool,
+    pub log_ips: bool,
+    pub prevent_proxy_connections: bool,
+    pub function_permission_level: i64,
+    pub rate_limit: i64,
+    pub max_world_size: i64,
+    pub entity_broadcast_range_percentage: i64,
+    pub max_tick_time: i64,
+    pub max_chained_neighbor_updates: i64,
+    pub accepts_transfers: bool,
+    pub bug_report_link: String,
+    pub region_file_compression: megu_server_files::properties::RegionFileCompression,
+    pub resource_pack_id: String,
+    pub resource_pack_sha1: String,
+    pub resource_pack_prompt: String,
+    pub generate_structures: bool,
+    pub sync_chunk_writes: bool,
+    pub use_native_transport: bool,
+    pub initial_enabled_packs: Vec<String>,
+    pub initial_disabled_packs: Vec<String>,
+    pub text_filtering_config: String,
+}
+
+impl VanillaServerProperties {
+    /// Read the typed view of the file. `ServerProperties::new()` — the state a
+    /// missing `server.properties` produces — reads exactly Vanilla's defaults.
+    fn from_properties(props: &megu_server_files::properties::ServerProperties) -> Self {
+        Self {
+            spawn_protection: props.spawn_protection(),
+            force_gamemode: props.force_gamemode(),
+            allow_nether: props.allow_nether(),
+            spawn_monsters: props.spawn_monsters(),
+            spawn_animals: props.spawn_animals(),
+            spawn_npcs: props.spawn_npcs(),
+            hide_online_players: props.hide_online_players(),
+            enable_status: props.enable_status(),
+            log_ips: props.log_ips(),
+            prevent_proxy_connections: props.prevent_proxy_connections(),
+            function_permission_level: props.function_permission_level(),
+            rate_limit: props.rate_limit(),
+            max_world_size: props.max_world_size(),
+            entity_broadcast_range_percentage: props.entity_broadcast_range_percentage(),
+            max_tick_time: props.max_tick_time(),
+            max_chained_neighbor_updates: props.max_chained_neighbor_updates(),
+            accepts_transfers: props.accepts_transfers(),
+            bug_report_link: props.bug_report_link(),
+            region_file_compression: props.region_file_compression(),
+            resource_pack_id: props.resource_pack_id(),
+            resource_pack_sha1: props.resource_pack_sha1(),
+            resource_pack_prompt: props.resource_pack_prompt(),
+            generate_structures: props.generate_structures(),
+            sync_chunk_writes: props.sync_chunk_writes(),
+            use_native_transport: props.use_native_transport(),
+            initial_enabled_packs: props.initial_enabled_packs(),
+            initial_disabled_packs: props.initial_disabled_packs(),
+            text_filtering_config: props.text_filtering_config(),
+        }
+    }
+
+    /// Every resolved value as `(server.properties key, value)`, in Vanilla's
+    /// own key order — the form the boot line and the tests read.
+    fn key_values(&self) -> Vec<(&'static str, String)> {
+        vec![
+            ("spawn-protection", self.spawn_protection.to_string()),
+            ("force-gamemode", self.force_gamemode.to_string()),
+            ("allow-nether", self.allow_nether.to_string()),
+            ("spawn-monsters", self.spawn_monsters.to_string()),
+            ("spawn-animals", self.spawn_animals.to_string()),
+            ("spawn-npcs", self.spawn_npcs.to_string()),
+            (
+                "function-permission-level",
+                self.function_permission_level.to_string(),
+            ),
+            ("rate-limit", self.rate_limit.to_string()),
+            ("max-world-size", self.max_world_size.to_string()),
+            (
+                "entity-broadcast-range-percentage",
+                self.entity_broadcast_range_percentage.to_string(),
+            ),
+            ("hide-online-players", self.hide_online_players.to_string()),
+            ("enable-status", self.enable_status.to_string()),
+            ("log-ips", self.log_ips.to_string()),
+            (
+                "prevent-proxy-connections",
+                self.prevent_proxy_connections.to_string(),
+            ),
+            ("max-tick-time", self.max_tick_time.to_string()),
+            (
+                "max-chained-neighbor-updates",
+                self.max_chained_neighbor_updates.to_string(),
+            ),
+            ("accepts-transfers", self.accepts_transfers.to_string()),
+            ("bug-report-link", self.bug_report_link.clone()),
+            (
+                "region-file-compression",
+                self.region_file_compression.as_str().to_owned(),
+            ),
+            ("resource-pack-id", self.resource_pack_id.clone()),
+            ("resource-pack-sha1", self.resource_pack_sha1.clone()),
+            ("resource-pack-prompt", self.resource_pack_prompt.clone()),
+            (
+                "generate-structures",
+                self.generate_structures.to_string(),
+            ),
+            ("sync-chunk-writes", self.sync_chunk_writes.to_string()),
+            (
+                "use-native-transport",
+                self.use_native_transport.to_string(),
+            ),
+            (
+                "initial-enabled-packs",
+                self.initial_enabled_packs.join(","),
+            ),
+            (
+                "initial-disabled-packs",
+                self.initial_disabled_packs.join(","),
+            ),
+            ("text-filtering-config", self.text_filtering_config.clone()),
+        ]
+    }
+
+    /// The one boot line reporting what the file resolved to: the audit that
+    /// opened this lane found these keys silently absent, so the values now in
+    /// effect are logged instead of being invisible.
+    fn summary(&self) -> String {
+        let mut out = String::from("vanilla properties:");
+        for (key, value) in self.key_values() {
+            out.push(' ');
+            out.push_str(key);
+            out.push('=');
+            out.push_str(&value);
+        }
+        out
+    }
+}
+
+impl Default for VanillaServerProperties {
+    fn default() -> Self {
+        Self::from_properties(&megu_server_files::properties::ServerProperties::new())
+    }
+}
+
+static VANILLA_PROPERTIES: OnceLock<VanillaServerProperties> = OnceLock::new();
+
+/// The Vanilla 1.21.1 settings resolved at boot. Before `server_config_boot`
+/// runs — or when no `server.properties` exists — this is Vanilla's defaults.
+pub(crate) fn vanilla_properties() -> &'static VanillaServerProperties {
+    VANILLA_PROPERTIES.get_or_init(VanillaServerProperties::default)
+}
+
+/// Install the boot resolution. A second call is ignored, like every other
+/// boot-time `OnceLock` in this module.
+fn install_vanilla_properties(props: &megu_server_files::properties::ServerProperties) {
+    let _ = VANILLA_PROPERTIES.set(VanillaServerProperties::from_properties(props));
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum ServerConfigValue {
     Str(String),
@@ -384,13 +570,6 @@ const SERVER_PROPERTIES_KEYS: &[(&str, &str)] = &[
     ("enforce-secure-profile", "MEGU_ENFORCE_SECURE_PROFILE"),
 ];
 
-/// Properties keys handled without an env export. `enable-rcon` is Vanilla's
-/// switch and defaults off: it gates the `rcon.*` fills inside
-/// `server_properties_env`, so a properties file carrying a bare `rcon.port`
-/// cannot open the listener (which only reads `MEGU_RCON_PORT`) — and the
-/// switch itself never becomes a `MEGU_*` variable nothing would read.
-const SERVER_PROPERTIES_HANDLED_KEYS: &[&str] = &["enable-rcon"];
-
 /// Java `.properties` escape sequences. `\n`, `\t`, `\r`, `\f` and `\uXXXX` produce
 /// the named character; any other escaped character (including `\=`, `\:` and `\\`)
 /// stands for itself.
@@ -469,18 +648,24 @@ fn server_properties_path(config_path: &std::path::Path) -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from("server.properties"))
 }
 
-/// Read the Vanilla file when one exists. Unlike `server.toml` it is never created:
-/// the commented `server.toml` stays the clean default, an operator's dropped-in
-/// `server.properties` is simply honored.
-fn server_properties_read(path: &std::path::Path) -> Option<BTreeMap<String, String>> {
+/// Read the Vanilla file's text when one exists. Unlike `server.toml` it is never
+/// created: the commented `server.toml` stays the clean default, an operator's
+/// dropped-in `server.properties` is simply honored.
+fn server_properties_read_text(path: &std::path::Path) -> Option<String> {
     match std::fs::read_to_string(path) {
-        Ok(text) => Some(server_properties_parse(&text)),
+        Ok(text) => Some(text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => {
             eprintln!("[config] could not read {}: {e}; skipping", path.display());
             None
         }
     }
+}
+
+/// Read the Vanilla file when one exists, as the flat key/value map the env
+/// bridge and the ops knobs consume.
+fn server_properties_read(path: &std::path::Path) -> Option<BTreeMap<String, String>> {
+    server_properties_read_text(path).map(|text| server_properties_parse(&text))
 }
 
 /// Vanilla keys as `(env var, value)` for every variable not already set. Values
@@ -495,7 +680,9 @@ fn server_properties_env(
     let mut out = Vec::new();
     let mut emitted = HashSet::new();
     // `enable-rcon=false` (or absent — the Vanilla default) suppresses the
-    // `rcon.*` exports entirely: the port alone must not open the socket.
+    // `rcon.*` exports entirely: the port alone must not open the socket. The
+    // switch itself exports nothing: it never becomes a `MEGU_*` variable
+    // nothing would read.
     let rcon_enabled = props
         .get("enable-rcon")
         .map(|value| ops_bool_str(value).unwrap_or(false))
@@ -535,16 +722,20 @@ fn server_properties_env(
     out
 }
 
-/// Properties keys `SERVER_PROPERTIES_KEYS` does not map, one warning each —
-/// the same `(ignored)` treatment `server.toml` unknown keys get, so a typo in
-/// a dropped-in Vanilla file is reported instead of vanishing silently.
+/// Properties keys Megu does not read, one warning each — the same `(ignored)`
+/// treatment `server.toml` unknown keys get, so a typo in a dropped-in Vanilla
+/// file is reported instead of vanishing silently.
+///
+/// The predicate is the properties crate's schema
+/// (`megu_server_files::properties::is_known_property_key`),
+/// not this module's env table: every Vanilla 1.21.1 key is a *known* key even
+/// when no `MEGU_*` variable carries it (the keys the typed
+/// [`VanillaServerProperties`] view reads), and Megu's own fair-play keys are
+/// known too. One table decides what "recognized" means.
 fn server_properties_unknown_keys(props: &BTreeMap<String, String>) -> Vec<String> {
     props
         .keys()
-        .filter(|key| {
-            !SERVER_PROPERTIES_KEYS.iter().any(|(known, _)| known == key)
-                && !SERVER_PROPERTIES_HANDLED_KEYS.contains(&key.as_str())
-        })
+        .filter(|key| !megu_server_files::properties::is_known_property_key(key))
         .map(|key| format!("unknown key `{key}`"))
         .collect()
 }
@@ -708,13 +899,34 @@ fn server_config_boot() -> ServerConfigDoc {
     }
     // A Vanilla `server.properties` next to the config sits under both layers above:
     // it only fills variables still unset after the environment and `server.toml`.
-    if let Some(props) = server_properties_read(&server_properties_path(&path)) {
+    let properties_path = server_properties_path(&path);
+    if let Some(text) = server_properties_read_text(&properties_path) {
+        let props = server_properties_parse(&text);
         for (env, value) in server_properties_env(&props, |name| std::env::var_os(name).is_some()) {
             std::env::set_var(env, value);
         }
         for w in server_properties_unknown_keys(&props) {
-            eprintln!("[config] {}: {w} (ignored)", server_properties_path(&path).display());
+            eprintln!("[config] {}: {w} (ignored)", properties_path.display());
         }
+        // The same text through the typed layer: `.properties` escapes,
+        // continuation lines and Java's duplicate-key rule come from the
+        // `megu-server-files` parser (the authority for them), the keys the env
+        // bridge does not carry land in `vanilla_properties()`, and every value
+        // the file spells in a way Vanilla cannot use is reported instead of
+        // being silently coerced.
+        match megu_server_files::properties::ServerProperties::parse(&text) {
+            Ok(typed) => {
+                for diagnostic in typed.diagnostics() {
+                    eprintln!("[config] {}: {diagnostic}", properties_path.display());
+                }
+                install_vanilla_properties(&typed);
+            }
+            Err(e) => eprintln!(
+                "[config] {}: {e}; Vanilla keys ignored",
+                properties_path.display()
+            ),
+        }
+        eprintln!("[config] {}", vanilla_properties().summary());
     }
     // `MEGU_WHITELIST` is the historical variable; `MEGU_WHITELIST_ENABLED` is
     // the canonical name `white-list`/`enforce-whitelist` export into. Both
@@ -1960,6 +2172,205 @@ mod server_config_tests {
         let c = RuntimeOpsConfig::from_doc(&doc, |_| None);
         assert_eq!(c.target_version, "1.21.1");
         assert!(c.notes.iter().any(|n| n.contains("must be a string")));
+    }
+
+    // -------------------------------- Vanilla `server.properties` runtime view
+
+    fn typed(body: &str) -> megu_server_files::properties::ServerProperties {
+        megu_server_files::properties::ServerProperties::parse(body).unwrap()
+    }
+
+    #[test]
+    fn vanilla_snapshot_reads_the_file_and_defaults_to_the_jar_values() {
+        // A missing file resolves to `DedicatedServerProperties`' own defaults.
+        let defaults = VanillaServerProperties::default();
+        assert_eq!(defaults.spawn_protection, 16);
+        assert!(!defaults.force_gamemode);
+        assert!(defaults.allow_nether);
+        assert!(defaults.spawn_monsters);
+        assert!(defaults.spawn_animals);
+        assert!(defaults.spawn_npcs);
+        assert_eq!(defaults.function_permission_level, 2);
+        assert_eq!(defaults.rate_limit, 0);
+        assert_eq!(defaults.max_world_size, 29_999_984);
+        assert!(!defaults.hide_online_players);
+        assert!(defaults.enable_status);
+        assert_eq!(defaults.entity_broadcast_range_percentage, 100);
+        assert!(defaults.log_ips);
+        assert!(!defaults.prevent_proxy_connections);
+        assert_eq!(defaults.max_tick_time, 60_000);
+        assert_eq!(defaults.max_chained_neighbor_updates, 1_000_000);
+        assert!(!defaults.accepts_transfers);
+        assert_eq!(
+            defaults.region_file_compression,
+            megu_server_files::properties::RegionFileCompression::Deflate
+        );
+        assert_eq!(defaults.resource_pack_id, "");
+        assert_eq!(defaults.resource_pack_sha1, "");
+        assert_eq!(defaults.resource_pack_prompt, "");
+        assert_eq!(defaults.bug_report_link, "");
+        assert_eq!(defaults.text_filtering_config, "");
+        assert!(defaults.generate_structures);
+        assert!(defaults.sync_chunk_writes);
+        assert!(defaults.use_native_transport);
+        assert!(defaults.initial_enabled_packs == ["vanilla"]);
+        assert!(defaults.initial_disabled_packs.is_empty());
+
+        // Every gate reads the file when it carries the keys.
+        let props = typed(
+            "spawn-protection=0\n\
+             force-gamemode=true\n\
+             allow-nether=false\n\
+             spawn-monsters=false\n\
+             spawn-animals=false\n\
+             spawn-npcs=false\n\
+             function-permission-level=4\n\
+             rate-limit=64\n\
+             max-world-size=1000\n\
+             entity-broadcast-range-percentage=250\n\
+             hide-online-players=true\n\
+             enable-status=false\n\
+             log-ips=false\n\
+             prevent-proxy-connections=true\n\
+             max-tick-time=-1\n\
+             max-chained-neighbor-updates=5000\n\
+             accepts-transfers=true\n\
+             region-file-compression=lz4\n\
+             resource-pack-id=0123abcd-0000-0000-0000-000000000000\n\
+             resource-pack-sha1=0123456789abcdef0123456789abcdef01234567\n\
+             generate-structures=false\n\
+             sync-chunk-writes=false\n\
+             use-native-transport=false\n",
+        );
+        let resolved = VanillaServerProperties::from_properties(&props);
+        assert_eq!(resolved.spawn_protection, 0);
+        assert!(resolved.force_gamemode);
+        assert!(!resolved.allow_nether);
+        assert!(!resolved.spawn_monsters);
+        assert!(!resolved.spawn_animals);
+        assert!(!resolved.spawn_npcs);
+        assert_eq!(resolved.function_permission_level, 4);
+        assert_eq!(resolved.rate_limit, 64);
+        assert_eq!(resolved.max_world_size, 1000);
+        assert_eq!(resolved.entity_broadcast_range_percentage, 250);
+        assert!(resolved.hide_online_players);
+        assert!(!resolved.enable_status);
+        assert!(!resolved.log_ips);
+        assert!(resolved.prevent_proxy_connections);
+        assert_eq!(resolved.max_tick_time, -1);
+        assert_eq!(resolved.max_chained_neighbor_updates, 5000);
+        assert!(resolved.accepts_transfers);
+        assert_eq!(
+            resolved.region_file_compression,
+            megu_server_files::properties::RegionFileCompression::Lz4
+        );
+        assert_eq!(
+            resolved.resource_pack_id,
+            "0123abcd-0000-0000-0000-000000000000"
+        );
+        assert_eq!(
+            resolved.resource_pack_sha1,
+            "0123456789abcdef0123456789abcdef01234567"
+        );
+        assert!(!resolved.generate_structures);
+        assert!(!resolved.sync_chunk_writes);
+        assert!(!resolved.use_native_transport);
+    }
+
+    #[test]
+    fn vanilla_snapshot_carries_the_typed_clamps_not_raw_file_text() {
+        // The snapshot never re-validates: a file value outside Vanilla's range
+        // arrives clamped, so `spawn-protection`-style consumers cannot see an
+        // impossible percentage or world size.
+        let resolved = VanillaServerProperties::from_properties(&typed(
+            "function-permission-level=9\n\
+             max-world-size=99999999\n\
+             entity-broadcast-range-percentage=1\n\
+             max-players=garbage\n",
+        ));
+        assert_eq!(resolved.function_permission_level, 4);
+        assert_eq!(resolved.max_world_size, 29_999_984);
+        assert_eq!(resolved.entity_broadcast_range_percentage, 10);
+        // A malformed value falls back to the Vanilla default, and the typed
+        // diagnostics (printed at boot) are what tells the operator.
+        assert_eq!(
+            typed("max-world-size=lots\n").diagnostics().len(),
+            1,
+            "the boot log must name the bad value"
+        );
+    }
+
+    #[test]
+    fn vanilla_summary_names_every_resolved_key() {
+        let summary = VanillaServerProperties::default().summary();
+        let pairs = VanillaServerProperties::default().key_values();
+        // One entry per field, no duplicates, each one in the boot line.
+        let mut keys: Vec<&str> = pairs.iter().map(|(key, _)| *key).collect();
+        keys.sort_unstable();
+        let unique = keys.len();
+        keys.dedup();
+        assert_eq!(keys.len(), unique, "duplicate key in key_values");
+        for (key, value) in &pairs {
+            let needle = format!("{key}={value}");
+            assert!(
+                summary.contains(needle.as_str()),
+                "{needle} missing in {summary}"
+            );
+            // Every reported key is a real Vanilla 1.21.1 key with a schema row,
+            // and its resolved text parses as that row's type.
+            let spec = megu_server_files::properties::vanilla_property_spec(key)
+                .unwrap_or_else(|| panic!("{key} is not in the Vanilla schema"));
+            match spec.kind {
+                megu_server_files::properties::PropertyKind::Bool => {
+                    assert!(value == "true" || value == "false", "{key}={value}")
+                }
+                megu_server_files::properties::PropertyKind::Int => {
+                    assert!(value.parse::<i64>().is_ok(), "{key}={value}")
+                }
+                _ => {}
+            }
+        }
+        assert!(summary.starts_with("vanilla properties: spawn-protection=16"));
+    }
+
+    #[test]
+    fn every_vanilla_key_and_megu_key_is_recognized_but_a_typo_is_not() {
+        // The new keys must not be reported as unknown: they are Vanilla keys the
+        // typed view reads.
+        let props = server_properties_parse(
+            "spawn-protection=16\n\
+             force-gamemode=false\n\
+             allow-nether=true\n\
+             spawn-monsters=true\n\
+             spawn-animals=true\n\
+             spawn-npcs=true\n\
+             function-permission-level=2\n\
+             rate-limit=0\n\
+             max-world-size=29999984\n\
+             hide-online-players=false\n\
+             enable-status=true\n\
+             entity-broadcast-range-percentage=100\n\
+             log-ips=true\n\
+             prevent-proxy-connections=false\n\
+             max-tick-time=60000\n\
+             accepts-transfers=false\n\
+             bug-report-link=\n\
+             region-file-compression=deflate\n\
+             minimap-mode=fair_play\n\
+             allow-cave-map=false\n",
+        );
+        assert!(
+            server_properties_unknown_keys(&props).is_empty(),
+            "{:?}",
+            server_properties_unknown_keys(&props)
+        );
+        // A typo is still reported, so the widened schema did not swallow the
+        // warning it exists to give.
+        let misspelled = server_properties_parse("spawn-protecton=16\nminimapmode=fair_play\n");
+        assert_eq!(
+            server_properties_unknown_keys(&misspelled),
+            ["unknown key `minimapmode`", "unknown key `spawn-protecton`"]
+        );
     }
 }
 
