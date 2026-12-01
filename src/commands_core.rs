@@ -6162,33 +6162,34 @@ const EXECUTE_STORE_PATHS: &[&[(&str, bool)]] = &[
     ],
 ];
 
-/// One `/execute` pipeline level's clause nodes, sharing the level below.
+/// One `/execute` pipeline level's clause nodes, merged by literal name before
+/// returning so every parent level attaches each distinct child (`if`, `unless`,
+/// `store`, ...) once rather than re-merging shared DAG tails exponentially.
 fn execute_level_nodes(remaining: usize) -> Vec<brigadier::CommandNode<()>> {
     let next = if remaining == 0 {
         Vec::new()
     } else {
         execute_level_nodes(remaining - 1)
     };
-    let mut nodes = vec![
+    let mut level = PlayCommandBuilder::literal("execute")
         // `run <command>` is terminal: its argument is the whole rest of the
         // line, so vanilla offers no completion there either.
-        chain_node(&[("run", false), ("command", true)], &[]),
-    ];
+        .then_node(chain_node(&[("run", false), ("command", true)], &[]));
     for &path in EXECUTE_MODIFIER_PATHS {
-        nodes.push(chain_node(path, &next));
+        level = level.then_node(chain_node(path, &next));
     }
     for &path in EXECUTE_STORE_PATHS {
-        nodes.push(chain_node(path, &next));
+        level = level.then_node(chain_node(path, &next));
     }
     for check in ["if", "unless"] {
         for &path in EXECUTE_CONDITION_PATHS {
             let mut steps: Vec<(&'static str, bool)> = Vec::with_capacity(path.len() + 1);
             steps.push((check, false));
             steps.extend_from_slice(path);
-            nodes.push(chain_node(&steps, &next));
+            level = level.then_node(chain_node(&steps, &next));
         }
     }
-    nodes
+    level.build().children()
 }
 
 /// The `/execute` node: the root literal plus the first pipeline level.

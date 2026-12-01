@@ -4230,6 +4230,9 @@ impl<S> CommandNode<S> {
             inner.by_name.get(&name).map(|index| inner.ordered[*index].clone())
         };
         if let Some(existing) = existing {
+            if Arc::ptr_eq(&existing.data, &node.data) {
+                return Ok(());
+            }
             return existing.absorb(&node);
         }
         let mut inner = write_lock(&self.data.inner);
@@ -4237,6 +4240,9 @@ impl<S> CommandNode<S> {
             // Another thread inserted the same name first; merge below the lock-free path.
             let existing = inner.ordered[*index].clone();
             drop(inner);
+            if Arc::ptr_eq(&existing.data, &node.data) {
+                return Ok(());
+            }
             return existing.absorb(&node);
         }
         let index = inner.ordered.len();

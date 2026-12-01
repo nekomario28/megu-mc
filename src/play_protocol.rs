@@ -11602,12 +11602,12 @@ fn dim_type_wire_id(dim: DimId) -> i32 {
     let Some(spec) = worldgen::dimension_spec(dim) else {
         return dim_type_wire_ids()[0];
     };
-    dim_type_entry_ids()
+    let found = dim_type_entry_ids()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(spec.type_key)
-        .copied()
-        .unwrap_or_else(|| dim_type_wire_ids()[0])
+        .copied();
+    found.unwrap_or_else(|| dim_type_wire_ids()[0])
 }
 
 /// 0x2b Join Game. Every dimension type the client can be moved into is declared so a

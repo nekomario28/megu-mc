@@ -17460,6 +17460,7 @@ fn live_loom_patterns(menu: &LoomMenu) -> Vec<String> {
         if let Some(tags) = tags {
             tag_expand_into(tags, &tag, &mut HashSet::new(), &mut HashSet::new(), &mut members);
         } else if !vanilla_datapack_loaded() {
+            drop(registry);
             return menu.selectable_patterns();
         }
     }

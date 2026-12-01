@@ -6373,16 +6373,19 @@ impl TrialSpawnerState {
     /// Omen check: any detected player with the omen flips the whole trial
     /// ominous, which strengthens the wave and upgrades the reward key.
     fn detect_player(&mut self, carrying_omen: bool) {
-        self.observe_players(self.detected_players + 1, carrying_omen);
+        self.detected_players = self.detected_players.saturating_add(1);
+        if carrying_omen {
+            self.ominous = true;
+        }
     }
 
     /// Adopt the live detection count for this tick. The scan replaces the set
     /// (`TrialSpawnerData.reset` clears it when nobody is in range) and an
     /// omen-carrier who is still in range keeps the trial ominous.
     fn observe_players(&mut self, detected: usize, carrying_omen: bool) {
-        self.detected_players = 0;
-        for _ in 0..detected {
-            self.detect_player(carrying_omen);
+        self.detected_players = detected;
+        if detected > 0 && carrying_omen {
+            self.ominous = true;
         }
     }
 
