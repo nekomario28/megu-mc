@@ -28,7 +28,7 @@ use crate::state::{tr, LiveStatusEffect, UiLang};
 use crate::vanilla_metrics as vm;
 use crate::vanilla_widgets::{
     default_tooltip_origin, draw_vanilla_arrow, draw_vanilla_ghost_item, format_tick_duration,
-    item_cooldown_curtain, tooltip_row_budget, wrap_text_px, ITEM_COOLDOWN_TINT,
+    tooltip_row_budget, wrap_text_px, ITEM_COOLDOWN_TINT,
 };
 
 pub const VANILLA_MENU_COUNT: usize = 25;
@@ -1140,9 +1140,10 @@ pub struct UiItemStack {
     /// the hashed swatch fallback.
     pub namespaced_id: String,
     pub max_stack: u8,
-    /// Remaining durability; `-1` means not damageable.
+    /// Remaining durability; `-1` means not damageable. Vanilla's damage
+    /// counter is the complement — see [`Self::damage_value`].
     pub durability: i32,
-    /// Maximum durability for the bar; `0` disables it.
+    /// `ItemStack.getMaxDamage()`; `0` disables the durability bar.
     pub max_durability: i32,
     pub display_name: String,
     pub lore: Vec<String>,
@@ -1204,6 +1205,20 @@ impl UiItemStack {
         self.durability = durability;
         self.max_durability = max_durability.max(0);
         self
+    }
+
+    /// `ItemStack.getDamageValue()` (`cuq.n`).
+    ///
+    /// The record stores the *remaining* durability (see
+    /// [`Self::durability`]), so Vanilla's damage counter — the only input
+    /// `Item.isBarVisible`/`getBarWidth`/`getBarColor` take — is the
+    /// complement, clamped into `0..=max` exactly like the bytecode's
+    /// `Mth.clamp(storedDamage, 0, getMaxDamage())`.
+    pub fn damage_value(&self) -> i32 {
+        if self.max_durability <= 0 {
+            return 0;
+        }
+        (self.max_durability - self.durability).clamp(0, self.max_durability)
     }
 
     pub fn with_lore(mut self, lore: impl IntoIterator<Item = impl Into<String>>) -> Self {
@@ -2511,33 +2526,27 @@ impl ContainerScreenState {
         out.border_rect(UiRect::new(x + 4, y + 4, 10, 10), palette::DANGER, 1);
     }
 
-    /// Icon, stack-count label and durability bar of one slot stack.
+    /// Icon plus the shared [`render_item_decorations`] pass (count, durability
+    /// bar, cooldown curtain) of one slot stack.
     ///
     /// `fot.a(fhz, cuq, int x, int y, ..)` hands the *slot origin* straight to
     /// `renderItem`, which paints the 16×16 icon there; the 18×18 well art is
     /// baked at `(x-1, y-1)` into the container texture. The old `+2` inset put
     /// the icon two pixels past that (six with the retired content pad).
+    ///
+    /// `AbstractContainerScreen.renderSlot` (`fot.a(fhz, crq)`, 461–473) then
+    /// feeds that same origin to `GuiGraphics.renderItemDecorations`, so no
+    /// decoration offset is re-derived here.
     fn draw_stack(&self, rect: UiRect, item: &UiItemStack, out: &mut UiDrawList) {
+        let icon = UiRect::new(rect.x, rect.y, 16, 16);
         if item.namespaced_id.is_empty() {
             out.fill_rect(UiRect::new(rect.x + 3, rect.y + 3, 12, 12), palette::ACCENT);
         } else {
-            let icon = UiRect::new(rect.x, rect.y, 16, 16);
             out.item_icon_str(icon, &item.namespaced_id);
         }
-        draw_count_label(out, rect, item.count);
-        // `GuiGraphics.renderItemDecorations` order: count, cooldown
-        // curtain, durability bar — the bar stays on top of the wipe.
-        if let Some(frac) = self.item_cooldowns.get(&item.namespaced_id) {
-            if let Some(curtain) = item_cooldown_curtain(UiRect::new(rect.x, rect.y, 16, 16), *frac)
-            {
-                out.fill_rect(curtain, ITEM_COOLDOWN_TINT);
-            }
-        }
-        if item.max_durability > 0 && item.durability >= 0 {
-            let frac = (item.durability as f32 / item.max_durability as f32).clamp(0.0, 1.0);
-            let bar = UiRect::new(rect.x + 1, rect.bottom() - 4, 16, 3);
-            out.progress_bar(bar, frac, palette::HEALTH, palette::SLOT, palette::PANEL_BORDER);
-        }
+        let decorations = ItemDecorations::of_stack(item)
+            .with_cooldown(self.item_cooldowns.get(&item.namespaced_id).copied());
+        render_item_decorations(out, icon, 1, &decorations);
     }
 
     /// Menu buttons: enchant tiers, loom/stonecutter entry cards, plain labels.
@@ -2593,13 +2602,17 @@ impl ContainerScreenState {
         };
         let rect = UiRect::new(vw - 24, vh - 24, 20, 20);
         draw_frame(out, rect, palette::SLOT, palette::BUTTON_BORDER_HOVER);
+        let icon = UiRect::new(rect.x + 2, rect.y + 2, 16, 16);
         if cursor.namespaced_id.is_empty() {
             out.fill_rect(UiRect::new(rect.x + 3, rect.y + 3, 14, 14), palette::ACCENT);
         } else {
-            let icon = UiRect::new(rect.x + 2, rect.y + 2, 16, 16);
             out.item_icon_str(icon, &cursor.namespaced_id);
         }
-        draw_count_label(out, rect, cursor.count);
+        // `renderFloatingItem` (`fot.a` private overload, 27–65) decorates the
+        // carried stack with the same `renderItemDecorations` call.
+        let decorations = ItemDecorations::of_stack(&cursor)
+            .with_cooldown(self.item_cooldowns.get(&cursor.namespaced_id).copied());
+        render_item_decorations(out, icon, 1, &decorations);
     }
 
     /// Tooltip frame with pixel-clipped, row-budgeted lines. Every row carries
@@ -2695,14 +2708,213 @@ fn button_face(enabled: bool) -> UiColor {
     if enabled { palette::BUTTON } else { palette::BUTTON_DISABLED }
 }
 
-/// Bottom-right stack-count label of a slot or cursor stack.
-fn draw_count_label(out: &mut UiDrawList, rect: UiRect, count: u8) {
-    if count < 2 {
-        return;
+// ---------------------------------------------------------------------------
+// `GuiGraphics.renderItemDecorations` — the one item-decoration painter
+// ---------------------------------------------------------------------------
+
+/// `GuiGraphics.renderItemDecorations` durability background: the bytecode
+/// fills the 13×2 backing with `-16777216` (`0xFF000000`, opaque black).
+pub const ITEM_DURABILITY_BAR_BACKGROUND: UiColor = UiColor::rgb(0, 0, 0);
+
+/// One stack's [`render_item_decorations`] inputs.
+///
+/// Mirrors the `ItemStack` queries `GuiGraphics.renderItemDecorations`
+/// (`fhz.a(fhx, cuq, int, int, String)`, bytecode 0–279) makes — `getCount`
+/// (`cuq.H`), the `getCount() == 1` suppression, `isBarVisible` (`cuq.m`) via
+/// `getDamageValue`/`getMaxDamage` (`cuq.n`/`cuq.o`) — plus the cooldown
+/// fraction its caller resolves from `ItemCooldowns`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ItemDecorations<'a> {
+    /// `ItemStack.getCount()` (`cuq.H`).
+    pub count: u8,
+    /// `drawString` override. Vanilla passes one only for the QUICK_CRAFT
+    /// "exceeds max" marker (`fot.a(fhz, crq)`, 244–261), and a `Some` forces
+    /// the label even at count 1 (bytecode 15–28).
+    pub label: Option<&'a str>,
+    /// `ItemStack.getDamageValue()` (`cuq.n`); damage, not remaining
+    /// durability. See [`UiItemStack::damage_value`].
+    pub damage: i32,
+    /// `ItemStack.getMaxDamage()` (`cuq.o`); `0` = not damageable.
+    pub max_damage: i32,
+    /// `ItemCooldowns.getCooldownPercent` of the stack's item — `1.0` right
+    /// after a use, `0.0` (or `None`) once it is ready again.
+    pub cooldown: Option<f32>,
+}
+
+impl<'a> ItemDecorations<'a> {
+    /// Decorations of a container-slot record.
+    pub fn of_stack(stack: &UiItemStack) -> Self {
+        Self {
+            count: stack.count,
+            label: None,
+            damage: stack.damage_value(),
+            max_damage: stack.max_durability,
+            cooldown: None,
+        }
     }
-    let label = count.to_string();
-    let x = rect.right() - 2 - text_width(&label, 1) as i32;
-    out.text(x, rect.bottom() - 9, 1, palette::TEXT, label);
+
+    /// Attach the live cooldown fraction of the stack's item.
+    pub fn with_cooldown(mut self, fraction: Option<f32>) -> Self {
+        self.cooldown = fraction;
+        self
+    }
+}
+
+/// `Item.isBarVisible` (`cul.d(cuq)` → `cuq.m()`): damageable **and** damaged.
+///
+/// `cuq.m()` is `isDamageableItem() && getDamageValue() > 0`, and
+/// `getDamageValue()` is itself clamped into `0..=max`, so the clamp lives
+/// here for callers that pass a raw counter.
+pub fn vanilla_bar_visible(damage: i32, max_damage: i32) -> bool {
+    max_damage > 0 && damage.clamp(0, max_damage) > 0
+}
+
+/// `Item.getBarWidth` (`cul.e(cuq)`, bytecode 0–28).
+///
+/// `Mth.clamp(Math.round(13.0f - (float)damage * 13.0f / (float)maxDamage),
+/// 0, 13)` — `Math.round(float)` is `floor(x + 0.5f)`, *not* Rust's
+/// half-away-from-zero `f32::round`; the two disagree on the `-0.5` step a
+/// counter beyond `maxDamage` produces.
+pub fn vanilla_durability_bar_width(damage: i32, max_damage: i32) -> u32 {
+    debug_assert!(max_damage > 0, "callers gate the bar on a positive max");
+    if max_damage <= 0 {
+        return 0;
+    }
+    let damage = damage.clamp(0, max_damage);
+    let raw = 13.0 - damage as f32 * 13.0 / max_damage as f32;
+    (raw + 0.5).floor().clamp(0.0, 13.0) as u32
+}
+
+/// `Item.getBarColor` (`cul.f(cuq)`, bytecode 0–31).
+///
+/// `Mth.hsvToRgb(max(0.0f, (maxDamage - damage) / maxDamage) / 3.0f, 1.0f,
+/// 1.0f)`: a six-sector HSV sweep from green at full through yellow at half
+/// to red at empty — not a linear red/green channel ramp. The returned colour
+/// is opaque because `renderItemDecorations` ORs `0xFF000000` into it (163).
+pub fn vanilla_durability_bar_color(damage: i32, max_damage: i32) -> UiColor {
+    debug_assert!(max_damage > 0, "callers gate the bar on a positive max");
+    if max_damage <= 0 {
+        return ITEM_DURABILITY_BAR_BACKGROUND;
+    }
+    let damage = damage.clamp(0, max_damage);
+    let remaining = ((max_damage - damage) as f32 / max_damage as f32).max(0.0);
+    let (r, g, b) = mth_hsv_to_rgb(remaining / 3.0, 1.0, 1.0);
+    UiColor::rgb(r, g, b)
+}
+
+/// `Mth.hsvToRgb(float, float, float, int)` (`ayo.a(FFFI)`, bytecode 0–235) as
+/// reached through `Mth.hsvToRgb(h, s, v)` = `hsvToRgb(h, s, v, 0)`
+/// (`ayo.h(FFF)`, 0–7).
+fn mth_hsv_to_rgb(hue: f32, saturation: f32, value: f32) -> (u8, u8, u8) {
+    // Java truncates `(int)(hue * 6.0f)`, tableswitches on that `% 6`, and
+    // subtracts the *modded* sector back out for the fractional offset
+    // (bytecode 5–9 and 16–20). It throws for anything outside `0..=5`, but
+    // `getBarColor` clamps `remaining` at `max(0.0f, …)` first, so only
+    // sectors `0..=2` are reachable; `rem_euclid` keeps the port total.
+    let scaled = hue * 6.0;
+    let sector = (scaled as i32).rem_euclid(6);
+    let f = scaled - sector as f32;
+    let low = value * (1.0 - saturation);
+    let falling = value * (1.0 - f * saturation);
+    let rising = value * (1.0 - (1.0 - f) * saturation);
+    let (r, g, b) = match sector {
+        0 => (value, rising, low),
+        1 => (falling, value, low),
+        2 => (low, value, rising),
+        3 => (low, falling, value),
+        4 => (rising, low, value),
+        _ => (value, low, falling),
+    };
+    // `Mth.clamp((int)(channel * 255.0f), 0, 255)` — truncation, not rounding.
+    let channel = |v: f32| (v.clamp(0.0, 1.0) * 255.0) as u8;
+    (channel(r), channel(g), channel(b))
+}
+
+/// Vanilla item-cooldown curtain over a `16 × gui_px` icon.
+///
+/// `renderItemDecorations` 171–272 computes `Mth.floor(16.0f * (1.0f - f))`
+/// from the icon top and `Mth.ceil(16.0f * f)` as its height, then fills
+/// `[x, top, x + 16, top + height]` with `2147483647` (`0x7FFFFFFF`).
+///
+/// [`crate::vanilla_widgets::item_cooldown_curtain`] is the older,
+/// unscaled/truncating copy of this geometry; this function is the one the
+/// decoration painter uses so containers, the carried stack and any future
+/// hotbar consumer share bytecode-exact offsets.
+pub fn vanilla_item_cooldown_curtain(icon: UiRect, gui_px: u32, fraction: f32) -> Option<UiRect> {
+    if !fraction.is_finite() || fraction <= 0.0 {
+        return None;
+    }
+    let px = gui_px.max(1);
+    let span = 16.0 * px as f32;
+    let top = icon.y + (span * (1.0 - fraction.min(1.0))).floor() as i32;
+    let bottom = top + (span * fraction.min(1.0)).ceil() as i32;
+    (bottom > top).then(|| UiRect::new(icon.x, top, 16 * px, (bottom - top) as u32))
+}
+
+/// Vanilla `GuiGraphics.renderItemDecorations`
+/// (`fhz.a(fhx, cuq, int, int, String)`, bytecode 0–279) — the single painter
+/// behind every slot, carried and hotbar stack.
+///
+/// `icon` is the 16×16 `renderItem` origin (`Slot.x`/`Slot.y`,
+/// `HotbarLayout`'s icon rect) — never a slot well or a hotbar cell. `gui_px`
+/// is how many draw-list units one GUI pixel spans: `1` for
+/// [`ContainerScreenState`], whose rects are gui-scaled logical pixels until
+/// [`GuiSpace::to_device_rect`], and the GUI scale for a caller that already
+/// works in device pixels.
+///
+/// Paint order is the bytecode's own: count (59–90), durability bar
+/// (91–168), cooldown curtain (171–272) — the curtain therefore lies *on top
+/// of* the durability bar, not under it.
+pub fn render_item_decorations(
+    out: &mut UiDrawList,
+    icon: UiRect,
+    gui_px: u32,
+    decorations: &ItemDecorations<'_>,
+) {
+    let px = gui_px.max(1);
+    let unit = px as i32;
+    // 15–28: `if (stack.getCount() == 1 && label == null) return;`
+    if decorations.count != 1 || decorations.label.is_some() {
+        // 59–90: `drawString(font, label, x + 19 - 2 - font.width(label),
+        // y + 6 + 3, 0xFFFFFF, shadow = true)`.
+        let label = match decorations.label {
+            Some(label) => label.to_owned(),
+            None => decorations.count.to_string(),
+        };
+        let width = text_width(&label, px) as i32;
+        out.text_shadowed(
+            icon.x + 17 * unit - width,
+            icon.y + 9 * unit,
+            px,
+            palette::TEXT,
+            label,
+        );
+    }
+    // 91–121: `if (stack.isBarVisible())`.
+    if vanilla_bar_visible(decorations.damage, decorations.max_damage) {
+        let width = vanilla_durability_bar_width(decorations.damage, decorations.max_damage);
+        let (x, y) = (icon.x + 2 * unit, icon.y + 13 * unit);
+        // 122–144: the 13×2 `0xFF000000` backing.
+        out.fill_rect(
+            UiRect::new(x, y, 13 * px, 2 * px),
+            ITEM_DURABILITY_BAR_BACKGROUND,
+        );
+        // 145–168: `barWidth × 1` of `Item.getBarColor | 0xFF000000`. A zero
+        // width spans no pixels in `fill`, so it emits no command.
+        if width > 0 {
+            out.fill_rect(
+                UiRect::new(x, y, width * px, px),
+                vanilla_durability_bar_color(decorations.damage, decorations.max_damage),
+            );
+        }
+    }
+    // 171–272: the cooldown curtain, tinted `0x7FFFFFFF`.
+    if let Some(curtain) = decorations
+        .cooldown
+        .and_then(|fraction| vanilla_item_cooldown_curtain(icon, px, fraction))
+    {
+        out.fill_rect(curtain, ITEM_COOLDOWN_TINT);
+    }
 }
 
 /// Single-glyph mark of a namespaced pattern id (`minecraft:base` -> `B`).
@@ -4598,5 +4810,405 @@ mod tests {
         assert_eq!(action.button, 2);
         assert_eq!(screen.cursor.as_ref().unwrap().count, 12);
         assert_eq!(screen.slot(10).unwrap().count, 12);
+    }
+
+    // -----------------------------------------------------------------------
+    // `GuiGraphics.renderItemDecorations`
+    // -----------------------------------------------------------------------
+
+    type TextCommand = (i32, i32, u32, UiColor, String, bool);
+
+    fn text_commands(list: &UiDrawList) -> Vec<TextCommand> {
+        list.commands
+            .iter()
+            .filter_map(|command| match command {
+                UiCommand::Text {
+                    x,
+                    y,
+                    scale,
+                    color,
+                    text,
+                    shadow,
+                } => Some((*x, *y, *scale, *color, text.clone(), *shadow)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn fill_rects(list: &UiDrawList) -> Vec<(UiRect, UiColor)> {
+        list.commands
+            .iter()
+            .filter_map(|command| match command {
+                UiCommand::FillRect { rect, color } => Some((*rect, *color)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn item_count_lands_at_the_vanilla_origin_with_the_drop_shadow() {
+        // `renderItemDecorations` 59–90: `drawString(font, count,
+        // x + 19 - 2 - font.width(count), y + 6 + 3, 0xFFFFFF, true)`.
+        let icon = UiRect::new(10, 20, 16, 16);
+        let mut list = UiDrawList::new();
+        render_item_decorations(
+            &mut list,
+            icon,
+            1,
+            &ItemDecorations {
+                count: 64,
+                ..ItemDecorations::default()
+            },
+        );
+        let text = text_commands(&list);
+        assert_eq!(text.len(), 1, "one count label: {text:?}");
+        let (x, y, scale, color, label, shadow) = text[0].clone();
+        let width = text_width("64", 1) as i32;
+        assert_eq!((x, y), (icon.x + 17 - width, icon.y + 9), "count origin");
+        assert!(shadow, "vanilla passes shadow = true (iconst_1 at 86)");
+        assert_eq!(color, palette::TEXT, "0xFFFFFF label colour");
+        assert_eq!(scale, 1);
+        assert_eq!(label, "64");
+        // A pristine single item draws nothing at all (15–28), while the
+        // QUICK_CRAFT override label forces the row back at count 1.
+        let mut single = UiDrawList::new();
+        render_item_decorations(
+            &mut single,
+            icon,
+            1,
+            &ItemDecorations {
+                count: 1,
+                ..ItemDecorations::default()
+            },
+        );
+        assert!(single.is_empty(), "count 1 with no override is silent");
+        let mut overridden = UiDrawList::new();
+        render_item_decorations(
+            &mut overridden,
+            icon,
+            1,
+            &ItemDecorations {
+                count: 1,
+                label: Some("64"),
+                ..ItemDecorations::default()
+            },
+        );
+        assert_eq!(text_commands(&overridden), text_commands(&list));
+    }
+
+    #[test]
+    fn durability_bar_is_a_13x2_backing_plus_a_one_pixel_hsv_fill() {
+        // 91–168: black `13 × 2` at `(x + 2, y + 13)`, then `barWidth × 1` of
+        // `getBarColor | 0xFF000000` from the same origin — no border, no
+        // 16 × 3 progress bar.
+        let icon = UiRect::new(10, 20, 16, 16);
+        let mut list = UiDrawList::new();
+        render_item_decorations(
+            &mut list,
+            icon,
+            1,
+            &ItemDecorations {
+                count: 1,
+                damage: 50,
+                max_damage: 100,
+                ..ItemDecorations::default()
+            },
+        );
+        let rects = fill_rects(&list);
+        assert_eq!(rects.len(), 2, "backing + fill only: {rects:?}");
+        assert_eq!(
+            rects[0],
+            (
+                UiRect::new(icon.x + 2, icon.y + 13, 13, 2),
+                ITEM_DURABILITY_BAR_BACKGROUND
+            ),
+            "13×2 opaque-black backing at (+2, +13)"
+        );
+        assert_eq!(
+            rects[1],
+            (
+                // `round(13 - 50·13/100)` = 7 whole pixels, one tall.
+                UiRect::new(icon.x + 2, icon.y + 13, 7, 1),
+                UiColor::rgb(255, 255, 0)
+            ),
+            "barWidth×1 HSV fill at (+2, +13)"
+        );
+        assert!(
+            !list
+                .commands
+                .iter()
+                .any(|command| matches!(command, UiCommand::ProgressBar { .. })),
+            "the bordered progress-bar idiom is not vanilla here"
+        );
+    }
+
+    #[test]
+    fn durability_bar_follows_is_bar_visible_not_just_max_durability() {
+        let icon = UiRect::new(0, 0, 16, 16);
+        let bar = |damage: i32, max_damage: i32| {
+            let mut list = UiDrawList::new();
+            render_item_decorations(
+                &mut list,
+                icon,
+                1,
+                &ItemDecorations {
+                    count: 1,
+                    damage,
+                    max_damage,
+                    ..ItemDecorations::default()
+                },
+            );
+            fill_rects(&list)
+        };
+        // `isBarVisible` = damageable && damaged: a pristine item shows nothing.
+        assert!(bar(0, 100).is_empty(), "undamaged stacks carry no bar");
+        assert!(bar(0, 0).is_empty(), "not damageable, no bar");
+        assert!(bar(5, 0).is_empty(), "not damageable, no bar");
+        assert_eq!(bar(1, 100).len(), 2);
+        // A bar at zero remaining keeps its black backing only.
+        assert_eq!(
+            bar(100, 100),
+            vec![(UiRect::new(2, 13, 13, 2), ITEM_DURABILITY_BAR_BACKGROUND)]
+        );
+    }
+
+    #[test]
+    fn durability_bar_width_matches_item_get_bar_width() {
+        // `cul.e(cuq)`: `clamp(round(13 - damage·13/max), 0, 13)`.
+        assert_eq!(vanilla_durability_bar_width(0, 1561), 13);
+        assert_eq!(vanilla_durability_bar_width(300, 1561), 11);
+        assert_eq!(vanilla_durability_bar_width(780, 1561), 7);
+        assert_eq!(vanilla_durability_bar_width(1560, 1561), 0);
+        assert_eq!(vanilla_durability_bar_width(1561, 1561), 0);
+        // `Mth.clamp` bounds both ends, so an out-of-range counter cannot
+        // widen the bar past 13 or go negative.
+        assert_eq!(vanilla_durability_bar_width(9999, 1561), 0);
+        assert_eq!(vanilla_durability_bar_width(-5, 1561), 13);
+        assert_eq!(vanilla_durability_bar_width(50, 100), 7);
+        assert!(vanilla_bar_visible(50, 100));
+        assert!(!vanilla_bar_visible(0, 100));
+        assert!(!vanilla_bar_visible(50, 0));
+    }
+
+    #[test]
+    fn durability_bar_color_sweeps_hsv_not_a_linear_channel_ramp() {
+        // `cul.f(cuq)`: `Mth.hsvToRgb(max(0, (max − damage)/max)/3, 1, 1)`.
+        // Green at full → yellow at half → red at empty, truncated per
+        // channel (`Mth.clamp((int)(c · 255), 0, 255)`).
+        assert_eq!(vanilla_durability_bar_color(0, 4), UiColor::rgb(0, 255, 0));
+        // A linear `(remaining·255, …)` red/green ramp would answer
+        // `(64, 191, 0)` here; the HSV sector answers `(127, 255, 0)`.
+        assert_eq!(
+            vanilla_durability_bar_color(1, 4),
+            UiColor::rgb(127, 255, 0)
+        );
+        assert_eq!(
+            vanilla_durability_bar_color(2, 4),
+            UiColor::rgb(255, 255, 0)
+        );
+        assert_eq!(
+            vanilla_durability_bar_color(3, 4),
+            UiColor::rgb(255, 127, 0)
+        );
+        assert_eq!(vanilla_durability_bar_color(4, 4), UiColor::rgb(255, 0, 0));
+        // Near-broken: hue 1/39, sector 0, `f = 6/39 = 0.1538`.4 → 39 of green.
+        assert_eq!(
+            vanilla_durability_bar_color(12, 13),
+            UiColor::rgb(255, 39, 0)
+        );
+        assert_ne!(
+            vanilla_durability_bar_color(1, 4),
+            UiColor::rgb(191, 127, 0),
+            "not the old linear ramp"
+        );
+    }
+
+    #[test]
+    fn painter_order_is_count_then_bar_then_cooldown_curtain() {
+        let icon = UiRect::new(4, 6, 16, 16);
+        let mut list = UiDrawList::new();
+        render_item_decorations(
+            &mut list,
+            icon,
+            1,
+            &ItemDecorations {
+                count: 3,
+                damage: 5,
+                max_damage: 10,
+                cooldown: Some(0.5),
+                ..ItemDecorations::default()
+            },
+        );
+        let count = list
+            .commands
+            .iter()
+            .position(|command| matches!(command, UiCommand::Text { .. }))
+            .expect("count label");
+        let bar = list
+            .commands
+            .iter()
+            .position(|command| matches!(command, UiCommand::FillRect { rect, .. } if rect.h == 2))
+            .expect("durability backing");
+        let curtain = list
+            .commands
+            .iter()
+            .position(|command| {
+                matches!(command, UiCommand::FillRect { color, .. } if *color == ITEM_COOLDOWN_TINT)
+            })
+            .expect("cooldown curtain");
+        assert!(
+            count < bar && bar < curtain,
+            "bytecode order 59–90, 91–168, 171–272: {count} {bar} {curtain}"
+        );
+        // The curtain covers the lower half, so it hides the bar it is drawn
+        // over — the opposite of the pre-fix "bar on top of the wipe".
+        let curtain_rect = list
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                UiCommand::FillRect { rect, color } if *color == ITEM_COOLDOWN_TINT => Some(*rect),
+                _ => None,
+            })
+            .expect("curtain rect");
+        assert_eq!(curtain_rect, UiRect::new(icon.x, icon.y + 8, 16, 8));
+    }
+
+    #[test]
+    fn cooldown_curtain_uses_mth_floor_and_ceil() {
+        let icon = UiRect::new(100, 50, 16, 16);
+        assert_eq!(
+            vanilla_item_cooldown_curtain(icon, 1, 1.0),
+            Some(UiRect::new(100, 50, 16, 16))
+        );
+        assert_eq!(
+            vanilla_item_cooldown_curtain(icon, 1, 0.5),
+            Some(UiRect::new(100, 58, 16, 8))
+        );
+        // `Mth.ceil(16 · 0.05)` = 1 pixel, where a truncating port answers 0
+        // and drops the curtain entirely.
+        assert_eq!(
+            vanilla_item_cooldown_curtain(icon, 1, 0.05),
+            Some(UiRect::new(100, 65, 16, 1))
+        );
+        // `Mth.ceil(16 · 0.3)` = 5, not 4.
+        assert_eq!(
+            vanilla_item_cooldown_curtain(icon, 1, 0.3),
+            Some(UiRect::new(100, 61, 16, 5))
+        );
+        assert_eq!(vanilla_item_cooldown_curtain(icon, 1, 0.0), None);
+        assert_eq!(vanilla_item_cooldown_curtain(icon, 1, -1.0), None);
+        assert_eq!(vanilla_item_cooldown_curtain(icon, 1, f32::NAN), None);
+    }
+
+    #[test]
+    fn damage_value_is_the_complement_of_the_stored_remaining_durability() {
+        assert_eq!(UiItemStack::new(1, 1).damage_value(), 0);
+        assert_eq!(
+            UiItemStack::new(1, 1)
+                .with_durability(300, 1561)
+                .damage_value(),
+            1261
+        );
+        assert_eq!(
+            UiItemStack::new(1, 1)
+                .with_durability(0, 100)
+                .damage_value(),
+            100
+        );
+        // Clamped into `0..=max` like `cuq.n()`.
+        assert_eq!(
+            UiItemStack::new(1, 1)
+                .with_durability(500, 100)
+                .damage_value(),
+            0
+        );
+        assert_eq!(
+            UiItemStack::new(1, 1)
+                .with_durability(-40, 100)
+                .damage_value(),
+            100
+        );
+    }
+
+    #[test]
+    fn container_slots_paint_through_the_shared_decoration_painter() {
+        // Production path: `render` → `draw_slots` → `draw_stack` →
+        // `render_item_decorations`, relative to the slot's item origin.
+        let mut screen = test_state(2);
+        screen.set_slot(
+            0,
+            items(1, 5)
+                .with_namespaced_id("minecraft:diamond_pickaxe")
+                .with_durability(50, 100),
+        );
+        screen.set_item_cooldowns(&BTreeMap::from([(
+            "minecraft:diamond_pickaxe".to_owned(),
+            0.5f32,
+        )]));
+        let mut list = UiDrawList::new();
+        screen.render(320.0, 240.0, &mut list);
+        let panel = screen.panel_rect(320.0, 240.0);
+        let slot = screen.slot_rect(0, panel).expect("slot 0");
+        let count = text_commands(&list)
+            .into_iter()
+            .find(|(_, _, _, _, label, _)| label.as_str() == "5")
+            .expect("stack count");
+        assert_eq!(
+            (count.0, count.1),
+            (slot.x + 17 - text_width("5", 1) as i32, slot.y + 9),
+            "count origin"
+        );
+        assert!(count.5, "count label is shadowed");
+        let rects = fill_rects(&list);
+        assert!(
+            rects.contains(&(
+                UiRect::new(slot.x + 2, slot.y + 13, 13, 2),
+                ITEM_DURABILITY_BAR_BACKGROUND
+            )),
+            "13×2 backing at the slot-relative (+2, +13): {rects:?}"
+        );
+        assert!(
+            rects.contains(&(
+                UiRect::new(slot.x + 2, slot.y + 13, 7, 1),
+                UiColor::rgb(255, 255, 0)
+            )),
+            "7×1 HSV fill over the backing"
+        );
+        assert!(rects.contains(&(UiRect::new(slot.x, slot.y + 8, 16, 8), ITEM_COOLDOWN_TINT)));
+        assert!(!list.commands.iter().any(
+            |command| matches!(command, UiCommand::ProgressBar { rect, .. } if rect.w == 16 && rect.h == 3)
+        ));
+    }
+
+    #[test]
+    fn carried_stack_paints_through_the_shared_decoration_painter() {
+        let mut screen = test_state(0);
+        screen.set_cursor(Some(items(1, 12).with_durability(99, 100)));
+        let mut list = UiDrawList::new();
+        screen.render(320.0, 240.0, &mut list);
+        let icon = UiRect::new(320 - 24 + 2, 240 - 24 + 2, 16, 16);
+        let count = text_commands(&list)
+            .into_iter()
+            .find(|(_, _, _, _, label, _)| label.as_str() == "12")
+            .expect("carried stack count");
+        assert_eq!(
+            (count.0, count.1),
+            (icon.x + 17 - text_width("12", 1) as i32, icon.y + 9)
+        );
+        assert!(count.5, "carried count is shadowed too");
+        let rects = fill_rects(&list);
+        assert!(rects.contains(&(
+            UiRect::new(icon.x + 2, icon.y + 13, 13, 2),
+            ITEM_DURABILITY_BAR_BACKGROUND
+        )));
+        assert!(
+            rects.contains(&(
+                UiRect::new(icon.x + 2, icon.y + 13, 13, 1),
+                // One point of 100 used: the full 13-pixel fill, one
+                // 255-scale step off pure green (`f = 0.98` in sector 1).
+                UiColor::rgb(5, 255, 0)
+            )),
+            "13×1 near-full fill: {rects:?}"
+        );
     }
 }

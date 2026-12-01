@@ -15,6 +15,7 @@
 
 use megu_client_ui::container_screen::{
     menu_schema, ContainerScreenState, GuiSpace, MenuScreenSchema, UiItemStack, ALL_VANILLA_MENUS,
+    ITEM_DURABILITY_BAR_BACKGROUND,
 };
 use megu_client_ui::creative_screen::{CreativeClick, CreativeInventoryState};
 use megu_client_ui::draw::{GuiSpriteAtlas, UiColor, UiCommand, UiDrawList, UiRect};
@@ -501,12 +502,21 @@ fn item_cooldown_curtain_tracks_the_remaining_fraction() {
             )
         })
         .expect("cooldown curtain painted over slot 0");
+    // `renderItemDecorations` paints the durability bar (122-168) *before* the
+    // cooldown curtain (171-272), so the curtain lies over the bar.
     let bar = list
         .commands
         .iter()
-        .position(|command| matches!(command, UiCommand::ProgressBar { .. }))
-        .expect("durability bar");
-    assert!(curtain < bar, "the durability bar stays on top of the wipe");
+        .position(|command| {
+            matches!(
+                command,
+                UiCommand::FillRect { rect, color }
+                    if *rect == project(UiRect::new(well.x + 2, well.y + 13, 13, 2), 4)
+                        && *color == ITEM_DURABILITY_BAR_BACKGROUND
+            )
+        })
+        .expect("durability backing");
+    assert!(bar < curtain, "the curtain is painted over the durability bar");
     assert_eq!(ITEM_COOLDOWN_TINT, UiColor::rgba(255, 255, 255, 0x7F));
 }
 

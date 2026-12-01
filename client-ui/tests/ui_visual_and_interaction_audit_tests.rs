@@ -53,7 +53,8 @@
 
 use megu_client_ui::claims_ui::{ChunkClaimState, ClaimChunkCell, ClaimsUiState, ClaimsWidgetId};
 use megu_client_ui::container_screen::{
-    menu_schema, ContainerScreenState, UiItemStack, SLOT_SIZE, VANILLA_MENU_COUNT,
+    menu_schema, ContainerScreenState, UiItemStack, ITEM_DURABILITY_BAR_BACKGROUND, SLOT_SIZE,
+    VANILLA_MENU_COUNT,
 };
 use megu_client_ui::draw::{
     text_height, text_width, GuiSpriteAtlas, ItemIconAtlas, UiColor, UiCommand, UiDrawList, UiRect,
@@ -959,26 +960,36 @@ fn container_durability_bars_render_inside_their_slots() {
         let slot_rects: Vec<UiRect> = (0..screen.slot_count() as i16)
             .filter_map(|i| screen.slot_rect(i, panel))
             .collect();
-        let bars = list.commands.iter().filter(
-            |cmd| matches!(cmd, UiCommand::ProgressBar { rect, .. } if rect.h == 3 && rect.w == 16),
-        );
+        // `renderItemDecorations` 122-144: one opaque-black 13x2 backing per
+        // damaged stack at the item-relative `(x + 2, y + 13)`; the fill is
+        // `barWidth x 1` from that same origin.
+        let backings: Vec<UiRect> = list
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                UiCommand::FillRect { rect, color }
+                    if rect.w == 13 && rect.h == 2 && *color == ITEM_DURABILITY_BAR_BACKGROUND =>
+                {
+                    Some(*rect)
+                }
+                _ => None,
+            })
+            .collect();
         assert_eq!(
-            bars.clone().count(),
+            backings.len(),
             2,
             "{context}: expected one durability bar per damaged stack"
         );
-        for cmd in bars {
-            if let UiCommand::ProgressBar { rect, .. } = cmd {
-                assert!(
-                    slot_rects.iter().any(|slot| {
-                        rect.x >= slot.x
-                            && rect.y >= slot.y
-                            && rect.right() <= slot.right()
-                            && rect.bottom() <= slot.bottom()
-                    }),
-                    "{context}: durability bar escapes its slot: {rect:?}"
-                );
-            }
+        for backing in backings {
+            assert!(
+                slot_rects.iter().any(|slot| {
+                    backing.x == slot.x + 2
+                        && backing.y == slot.y + 13
+                        && backing.right() <= slot.right()
+                        && backing.bottom() <= slot.bottom()
+                }),
+                "{context}: durability bar escapes its slot: {backing:?}"
+            );
         }
     }
 }
@@ -2049,26 +2060,30 @@ fn container_player_inventory_uses_non_overlapping_vanilla_slot_pitches() {
             let mut draw_list = UiDrawList::new();
             screen.render(width as f32, height as f32, &mut draw_list);
             assert_draws_in_viewport(&draw_list, width, height, &context);
-            let durability_bars: Vec<_> = draw_list
+            let durability_backings: Vec<UiRect> = draw_list
                 .commands
                 .iter()
                 .filter_map(|command| match command {
-                    UiCommand::ProgressBar { rect, .. } if rect.w == 16 && rect.h == 3 => {
+                    UiCommand::FillRect { rect, color }
+                        if rect.w == 13
+                            && rect.h == 2
+                            && *color == ITEM_DURABILITY_BAR_BACKGROUND =>
+                    {
                         Some(*rect)
                     }
                     _ => None,
                 })
                 .collect();
-            assert_eq!(durability_bars.len(), 36, "{context}");
-            for bar in durability_bars {
+            assert_eq!(durability_backings.len(), 36, "{context}");
+            for backing in durability_backings {
                 assert!(
                     player_slots.iter().any(|slot| {
-                        bar.x > slot.rect.x
-                            && bar.y == slot.rect.bottom() - 4
-                            && bar.right() < slot.rect.right()
-                            && bar.bottom() <= slot.rect.bottom()
+                        backing.x == slot.rect.x + 2
+                            && backing.y == slot.rect.y + 13
+                            && backing.right() <= slot.rect.right()
+                            && backing.bottom() <= slot.rect.bottom()
                     }),
-                    "{context}: durability bar escapes its slot: {bar:?}"
+                    "{context}: durability bar escapes its slot: {backing:?}"
                 );
             }
         }
