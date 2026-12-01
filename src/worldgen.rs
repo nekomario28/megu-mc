@@ -5343,7 +5343,9 @@ impl Gen {
             {
                 use std::sync::{Mutex, OnceLock};
                 type Key = (u64, u8, usize, bool, Vec<String>);
-                static CACHE: OnceLock<Mutex<HashMap<Key, Option<std::sync::Arc<GenData>>>>> =
+                // Successful builds only — the value type cannot spell a failure. See
+                // the insert below for why a cached `None` is the wrong contract.
+                static CACHE: OnceLock<Mutex<HashMap<Key, std::sync::Arc<GenData>>>> =
                     OnceLock::new();
                 let preset_id = match preset {
                     NoisePreset::Overworld => 0,
@@ -5354,16 +5356,20 @@ impl Gen {
                 let key = (seed, preset_id, res as usize, noaq, Self::wg_pack_cache_key());
                 let cache = CACHE.get_or_init(|| Mutex::new(HashMap::default()));
                 if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-                    return hit
-                        .as_ref()
-                        .map(|d| Self::fresh_scratch(std::sync::Arc::clone(d)));
+                    return Some(Self::fresh_scratch(std::sync::Arc::clone(hit)));
                 }
                 let built = Self::load_preset_uncached(seed, res, preset);
-                let entry = built.as_ref().map(|g| std::sync::Arc::clone(&g.data));
-                cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(key, entry);
+                // A failed build is never memoized. `None` here means the inputs were
+                // unusable at that moment (a datapack overlay or dimension registry
+                // another test is mid-mutation on), so caching it would poison the key
+                // for the rest of the process: every later `Gen::load` would replay the
+                // transient failure. The next call retries the build instead.
+                if let Some(g) = built.as_ref() {
+                    cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(key, std::sync::Arc::clone(&g.data));
+                }
                 return built;
             }
         }
@@ -18711,6 +18717,69 @@ pub(crate) fn lock_gen_for_tests() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(all(test, megu_vanilla_data))]
 mod wg_tests {
     use super::*;
+
+    /// The test cache around [`Gen::load_preset`] exists because a build is
+    /// expensive, and it may only remember builds that succeeded. A build that
+    /// failed did so on inputs that were transiently unusable (a datapack overlay
+    /// or the dimension registry being mutated by another test at that instant),
+    /// so a cached `None` would turn one racy failure into a key that reports the
+    /// same failure for the rest of the process.
+    ///
+    /// The fixture is the id resolver itself: `flaky_res` misses every block-state
+    /// lookup on demand, which fails the load at the surface's `default_block`
+    /// without touching the datapack or any global.
+    #[test]
+    fn gen_load_cache_memoizes_successes_but_never_a_failed_build() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Touches process-global server state; serialized on the world guard.
+        let _guard = crate::world_guard();
+
+        crate::test_support::require_vanilla_data();
+        if std::env::var_os("LOAD_TRACE").is_some() || std::env::var_os("MEGU_VEINDBG").is_some() {
+            // Those settings bypass the test cache on purpose (a traced load must
+            // build every time), so there is no cache behaviour to observe here.
+            return;
+        }
+
+        static FAIL: AtomicBool = AtomicBool::new(false);
+        fn flaky_res(name: &str) -> Option<u32> {
+            if FAIL.load(Ordering::SeqCst) {
+                None
+            } else {
+                crate::name_to_state(name)
+            }
+        }
+
+        // One fn pointer for all three calls: it is part of the cache key.
+        let res: fn(&str) -> Option<u32> = flaky_res;
+        // A seed no other test pins, so nothing else can share the key.
+        let seed = u64::MAX - 7;
+
+        FAIL.store(true, Ordering::SeqCst);
+        assert!(
+            Gen::load_preset(seed, res, NoisePreset::Nether).is_none(),
+            "unresolvable ids must fail the build; the retry below has no fixture otherwise"
+        );
+
+        // The transient input problem is gone. The failed build must not be served
+        // from the cache: this call has to build again, and the build has to work.
+        FAIL.store(false, Ordering::SeqCst);
+        assert!(
+            Gen::load_preset(seed, res, NoisePreset::Nether).is_some(),
+            "a failed build was memoized: the retry was answered with the cached None"
+        );
+
+        // And the retry did populate the cache, so making the inputs unusable again
+        // must not matter: this pins that the success path still caches (the changed
+        // branch is the one being exercised, not a cache that silently stopped).
+        FAIL.store(true, Ordering::SeqCst);
+        assert!(
+            Gen::load_preset(seed, res, NoisePreset::Nether).is_some(),
+            "a successful build must still be served from the cache"
+        );
+        FAIL.store(false, Ordering::SeqCst);
+    }
 
     /// Issue #199: a surface_rule that fails to parse used to give up with only
     /// a `LOAD_TRACE`-gated line. Now the load records the exact
