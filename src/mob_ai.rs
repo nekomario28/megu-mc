@@ -2443,19 +2443,60 @@ impl Goal for PanicGoal {
     }
 }
 
+/// One `ItemStack` predicate a vanilla 1.21.1 `TemptGoal` is registered with.
+///
+/// Every class that builds one names either an `ItemTags` constant
+/// (`stack -> stack.is(ItemTags.PIG_FOOD)`) or a single `Items` entry
+/// (`stack -> stack.is(Items.CARROT_ON_A_STICK)`); both reach the goal as a
+/// lambda in `registerGoals` (`javap -p -c` on the pinned jar, resolved through
+/// `lambda$registerGoals$N`). The *members* of a tag live in
+/// `datapacks/*/data/*/tags/item/*.json`, so a pack that adds a food item
+/// widens or narrows the goal without touching this file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TemptSource {
+    /// `stack.is(#<tag>)`, resolved through the mounted `tags/item` registry.
+    Tag(&'static str),
+    /// `stack.is(Items.<name>)` — one item, no tag involved.
+    Item(&'static str),
+}
+
+impl TemptSource {
+    /// `ItemStack.is(...)` for a protocol item id.
+    ///
+    /// Vanilla keeps the `TagKey` and re-tests the live tag holder set on every
+    /// `canUse` (`stack.is(tagKey)`), so a `/reload` that rewrites `tags/item`
+    /// takes effect without rebuilding the goal; this membership probe has the
+    /// same property. A tag no enabled pack defines expands to no members,
+    /// which is exactly what vanilla's `Ingredient` does for a tag the pack set
+    /// never declared.
+    fn matches(self, item: u32) -> bool {
+        let Some(name) = item_to_name(i64::from(item)) else {
+            return false;
+        };
+        match self {
+            Self::Item(wanted) => dp_bare_id(wanted) == name,
+            Self::Tag(tag) => datapack_tag_contains("item", &dp_norm_id(tag), &dp_norm_id(name)),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct TemptGoal {
     pub priority: i32,
-    pub tempting_item: u32,
+    /// The class's `TemptGoal` predicates. Vanilla registers one goal per
+    /// predicate at the same priority (a pig is tempted by `#pig_food` *and*
+    /// `carrot_on_a_stick` as two goals); one goal answering the union selects
+    /// the same target, so Megu keeps a single instance per animal.
+    pub tempting: &'static [TemptSource],
     pub calm_down_on_interrupt: bool,
     calm_down: u32,
 }
 
 impl TemptGoal {
-    pub fn new(priority: i32, tempting_item: u32) -> Self {
+    pub fn new(priority: i32, tempting: &'static [TemptSource]) -> Self {
         Self {
             priority,
-            tempting_item,
+            tempting,
             calm_down_on_interrupt: true,
             calm_down: 0,
         }
@@ -2472,7 +2513,9 @@ impl Goal for TemptGoal {
             return false;
         }
         ctx.nearest_player.is_some_and(|player| {
-            player.held_item == Some(self.tempting_item)
+            player
+                .held_item
+                .is_some_and(|item| self.tempting.iter().any(|source| source.matches(item)))
                 && entity_distance_sq(ctx.position, player.position) < 100.0
         })
     }
@@ -3224,30 +3267,6 @@ pub fn ai_phantom_can_target_insomniac(time_since_rest: u32) -> bool {
     time_since_rest >= AI_PHANTOM_INSOMNIA_TICKS
 }
 
-/// Wolf variant selection by 1.21.1 spawn biome. Unlisted biomes produce the
-/// classic pale wolf.
-///
-/// DEBT (AGENTS.md exception): vanilla owns this as the `minecraft:wolf_variant`
-/// biome tags in the jar (`data/minecraft/tags/wolf_variant/{pale,woods,ashen,black,
-/// chestnut,rusty,spotted,striped,snowy}.json`), i.e. one tag per variant naming its
-/// biomes. The missing extractor is a jar tag export loaded through the same tag
-/// machinery `datapack.rs` uses for block tags (`assets/vanilla_world_facts_1211.json`'s
-/// `mob_variants` section lists the variants but not their biome tags), so this table
-/// has a data path only once item/entity tag directories are mounted.
-pub fn ai_wolf_variant_for_biome(biome: &str) -> &'static str {
-    match biome.strip_prefix("minecraft:").unwrap_or(biome) {
-        "forest" => "minecraft:woods",
-        "snowy_taiga" => "minecraft:ashen",
-        "old_growth_pine_taiga" => "minecraft:black",
-        "old_growth_spruce_taiga" => "minecraft:chestnut",
-        "jungle" | "sparse_jungle" | "bamboo_jungle" => "minecraft:rusty",
-        "savanna" | "savanna_plateau" | "windswept_savanna" => "minecraft:spotted",
-        "badlands" | "eroded_badlands" | "wooded_badlands" => "minecraft:striped",
-        "grove" => "minecraft:snowy",
-        _ => "minecraft:pale",
-    }
-}
-
 /// Vanilla wolf pack alerts scan a 32-block radius. A tame wolf joins only
 /// when its owner was attacked; wild pack members join a wild packmate.
 pub fn ai_wolf_pack_member_joins_anger(
@@ -3725,6 +3744,202 @@ impl MobGoalPlan {
     }
 }
 
+/// A `registerGoals` row for one breedable animal, restricted to the goal
+/// kinds `mob_ai` implements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnimalGoal {
+    Float,
+    Panic,
+    Breed,
+    Tempt,
+    WaterAvoidingStroll,
+    LookAtPlayer,
+}
+
+/// One animal class's verified `registerGoals` rows and the `TemptGoal`
+/// predicates its `Tempt` row is registered with.
+///
+/// Priorities and predicates come from the pinned 1.21.1 jar
+/// (`javap -p -c <class>`: every `GoalSelector.addGoal(int, Goal)` plus the
+/// `lambda$registerGoals$N` static predicate the `TemptGoal` construction is
+/// handed, resolved through `tools/vanilla_graphics_facts` mappings). The
+/// tempting *items* stay in `datapacks/*/data/*/tags/item/*_food.json`; this
+/// table names the `ItemTags`/`Items` constant each class uses and nothing
+/// about its members.
+///
+/// Rows vanilla registers that `mob_ai` has no goal kind for yet
+/// (`FollowParentGoal`, `RandomLookAroundGoal` for these classes,
+/// `EatBlockGoal`, `TurtleLayEggGoal`, the rabbit/ocelot avoid-and-panic
+/// subclasses) are omitted rather than approximated. `FloatGoal` at priority 0
+/// is the row every class here registers and the one the previous generic
+/// schedule installed for every mob, so it stays first.
+#[derive(Clone, Copy, Debug)]
+struct AnimalGoalPlan {
+    goals: &'static [(i32, AnimalGoal)],
+    tempting: &'static [TemptSource],
+}
+
+const COW_ANIMAL_PLAN: AnimalGoalPlan = AnimalGoalPlan {
+    goals: &[
+        (0, AnimalGoal::Float),
+        (1, AnimalGoal::Panic),
+        (2, AnimalGoal::Breed),
+        (3, AnimalGoal::Tempt),
+        (5, AnimalGoal::WaterAvoidingStroll),
+        (6, AnimalGoal::LookAtPlayer),
+    ],
+    tempting: &[TemptSource::Tag("minecraft:cow_food")],
+};
+
+const SHEEP_ANIMAL_PLAN: AnimalGoalPlan = AnimalGoalPlan {
+    goals: &[
+        (0, AnimalGoal::Float),
+        (1, AnimalGoal::Panic),
+        (2, AnimalGoal::Breed),
+        (3, AnimalGoal::Tempt),
+        (6, AnimalGoal::WaterAvoidingStroll),
+        (7, AnimalGoal::LookAtPlayer),
+    ],
+    tempting: &[TemptSource::Tag("minecraft:sheep_food")],
+};
+
+/// `Pig.registerGoals` builds two `TemptGoal`s at priority 4 — `#minecraft:pig_food`
+/// and `Items.CARROT_ON_A_STICK` — which one goal answering the union selects
+/// identically (`TemptGoal.tick` steers at the same player either way).
+const PIG_ANIMAL_PLAN: AnimalGoalPlan = AnimalGoalPlan {
+    goals: &[
+        (0, AnimalGoal::Float),
+        (1, AnimalGoal::Panic),
+        (3, AnimalGoal::Breed),
+        (4, AnimalGoal::Tempt),
+        (6, AnimalGoal::WaterAvoidingStroll),
+        (7, AnimalGoal::LookAtPlayer),
+    ],
+    tempting: &[
+        TemptSource::Tag("minecraft:pig_food"),
+        TemptSource::Item("minecraft:carrot_on_a_stick"),
+    ],
+};
+
+const CHICKEN_ANIMAL_PLAN: AnimalGoalPlan = AnimalGoalPlan {
+    goals: &[
+        (0, AnimalGoal::Float),
+        (1, AnimalGoal::Panic),
+        (2, AnimalGoal::Breed),
+        (3, AnimalGoal::Tempt),
+        (5, AnimalGoal::WaterAvoidingStroll),
+        (6, AnimalGoal::LookAtPlayer),
+    ],
+    tempting: &[TemptSource::Tag("minecraft:chicken_food")],
+};
+
+/// Rabbit's priority-1 goal is `Rabbit$RabbitPanicGoal`, which extends
+/// `PanicGoal` with a powder-snow/on-fire clause; `PanicGoal` is the owning
+/// class without that subclass condition.
+const RABBIT_ANIMAL_PLAN: AnimalGoalPlan = AnimalGoalPlan {
+    goals: &[
+        (1, AnimalGoal::Float),
+        (1, AnimalGoal::Panic),
+        (2, AnimalGoal::Breed),
+        (3, AnimalGoal::Tempt),
+        (6, AnimalGoal::WaterAvoidingStroll),
+        (11, AnimalGoal::LookAtPlayer),
+    ],
+    tempting: &[TemptSource::Tag("minecraft:rabbit_food")],
+};
+
+/// Striders are tempted by `#minecraft:strider_tempt_items`, which the datapack
+/// defines as `#minecraft:strider_food` plus `warped_fungus_on_a_stick`.
+const STRIDER_ANIMAL_PLAN: AnimalGoalPlan = AnimalGoalPlan {
+    goals: &[
+        (0, AnimalGoal::Float),
+        (1, AnimalGoal::Panic),
+        (2, AnimalGoal::Breed),
+        (2, AnimalGoal::Tempt),
+        (8, AnimalGoal::LookAtPlayer),
+    ],
+    tempting: &[TemptSource::Tag("minecraft:strider_tempt_items")],
+};
+
+const TURTLE_ANIMAL_PLAN: AnimalGoalPlan = AnimalGoalPlan {
+    goals: &[
+        (0, AnimalGoal::Float),
+        (0, AnimalGoal::Panic),
+        (1, AnimalGoal::Breed),
+        (2, AnimalGoal::Tempt),
+        (8, AnimalGoal::LookAtPlayer),
+    ],
+    tempting: &[TemptSource::Tag("minecraft:turtle_food")],
+};
+
+const LLAMA_ANIMAL_PLAN: AnimalGoalPlan = AnimalGoalPlan {
+    goals: &[
+        (0, AnimalGoal::Float),
+        (3, AnimalGoal::Panic),
+        (4, AnimalGoal::Breed),
+        (5, AnimalGoal::Tempt),
+        (7, AnimalGoal::WaterAvoidingStroll),
+        (8, AnimalGoal::LookAtPlayer),
+    ],
+    tempting: &[TemptSource::Tag("minecraft:llama_tempt_items")],
+};
+
+/// Vanilla `registerGoals` plan for a breedable animal, or `None` for a class
+/// this table has no verified rows for. `Mooshroom`/`TraderLlama` inherit their
+/// parent's `registerGoals`, so they resolve to the same plan.
+fn animal_goal_plan(name: &str) -> Option<&'static AnimalGoalPlan> {
+    let name = name.strip_prefix("minecraft:").unwrap_or(name);
+    Some(match name {
+        "cow" | "mooshroom" => &COW_ANIMAL_PLAN,
+        "sheep" => &SHEEP_ANIMAL_PLAN,
+        "pig" => &PIG_ANIMAL_PLAN,
+        "chicken" => &CHICKEN_ANIMAL_PLAN,
+        "rabbit" => &RABBIT_ANIMAL_PLAN,
+        "strider" => &STRIDER_ANIMAL_PLAN,
+        "turtle" => &TURTLE_ANIMAL_PLAN,
+        "llama" | "trader_llama" => &LLAMA_ANIMAL_PLAN,
+        _ => return None,
+    })
+}
+
+/// `MOVEMENT_SPEED` for the four farm animals the profile drives at `0.2`
+/// rather than the default `0.25`.
+///
+/// DEBT (AGENTS.md exception): vanilla owns this as each class's
+/// `createAttributes()` `MOVEMENT_SPEED`, which
+/// `assets/vanilla_world_facts_1211.json` does not carry yet — the missing
+/// extractor is an `entity_attributes` section in `tools/vanilla_world_facts.py`
+/// keyed like `entity_types`. Until then this names the classes the previous
+/// protocol-id table meant (`19 | 22 | 77 | 87`) and leaves their values
+/// unchanged, rather than repeating registry ids at the call site.
+fn animal_movement_speed(name: &str) -> f64 {
+    match name.strip_prefix("minecraft:").unwrap_or(name) {
+        "chicken" | "cow" | "pig" | "sheep" => 0.2,
+        _ => 0.25,
+    }
+}
+
+fn build_animal_selector(plan: &AnimalGoalPlan, seed: u64) -> GoalSelector {
+    let mut selector = GoalSelector::default();
+    for &(priority, kind) in plan.goals {
+        let goal: Box<dyn Goal> = match kind {
+            AnimalGoal::Float => Box::new(FloatGoal { priority }),
+            AnimalGoal::Panic => Box::new(PanicGoal::new(priority)),
+            AnimalGoal::Breed => Box::new(BreedGoal::new(priority)),
+            AnimalGoal::Tempt => Box::new(TemptGoal::new(priority, plan.tempting)),
+            AnimalGoal::WaterAvoidingStroll => {
+                Box::new(WaterAvoidingRandomStrollGoal::new(priority, seed))
+            }
+            AnimalGoal::LookAtPlayer => Box::new(LookAtPlayerGoal {
+                priority,
+                look_distance: 8.0,
+            }),
+        };
+        selector.add_goal(goal);
+    }
+    selector
+}
+
 /// Selects the goal schedule from the pinned protocol-767 entity registry.
 /// Goals are stateful, so a selector is constructed once for each mob.
 pub(crate) fn build_goal_selector_for_etype(etype: i64) -> GoalSelector {
@@ -3752,6 +3967,12 @@ pub(crate) fn build_goal_selector_for_etype(etype: i64) -> GoalSelector {
         return selector;
     }
 
+    // Breedable animals answer their class's `registerGoals` plan, whose
+    // temptation row resolves through the datapack's `tags/item` files.
+    if let Some(plan) = animal_goal_plan(spec.name) {
+        return build_animal_selector(plan, seed);
+    }
+
     let mut selector = GoalSelector::default();
     selector.add_goal(Box::new(FloatGoal { priority: 0 }));
     match spec.name {
@@ -3759,17 +3980,6 @@ pub(crate) fn build_goal_selector_for_etype(etype: i64) -> GoalSelector {
         "minecraft:iron_golem" => selector.add_goal(Box::new(MeleeAttackGoal::new(1))),
         "minecraft:fox" => selector.add_goal(Box::new(MeleeAttackGoal::new(4))),
         "minecraft:wolf" => selector.add_goal(Box::new(MeleeAttackGoal::new(7))),
-        "minecraft:cow" | "minecraft:pig" | "minecraft:sheep" | "minecraft:chicken" => {
-            // Item IDs are the existing 1.21.1 server item mappings.
-            let tempting_item = match spec.name {
-                "minecraft:pig" => 1097,    // carrot
-                "minecraft:chicken" => 853, // wheat_seeds
-                _ => 854,                   // wheat
-            };
-            selector.add_goal(Box::new(PanicGoal::new(1)));
-            selector.add_goal(Box::new(BreedGoal::new(2)));
-            selector.add_goal(Box::new(TemptGoal::new(3, tempting_item)));
-        }
         _ => {}
     }
     selector.add_goal(Box::new(WaterAvoidingRandomStrollGoal::new(6, seed)));
@@ -3805,11 +4015,7 @@ pub(crate) struct MobAiProfile {
 impl MobAiProfile {
     pub fn new(etype: i64) -> Self {
         let spec = entity_spec_by_id(etype);
-        let movement_speed = if matches!(etype, 19 | 22 | 77 | 87) {
-            0.2
-        } else {
-            0.25
-        };
+        let movement_speed = spec.map_or(0.25, |spec| animal_movement_speed(spec.name));
         Self {
             etype,
             entity_id: 0,
@@ -4082,601 +4288,6 @@ fn step_cramming_damage(ctx: &GoalContext<'_>) -> f32 {
         non_passengers,
         roll_mod_4,
     )
-}
-
-// ---------- vanilla 1.21.1 boss / warden / breeze / trial-spawner states ----------
-//
-// These are the pure state-machine facts for the 1.21.1 ender dragon, wither,
-// warden, breeze and trial spawner. The live entity drivers live in
-// `mob_behaviors.rs`/`player_mechanisms.rs`; this layer owns the tick counts,
-// thresholds and transitions so both sides can be pinned by tests.
-
-/// `EnderDragonPhase` — the full vanilla phase set, including `Hovering`
-/// (`DragonHoverPhase`) which the live driver folds into its patrol logic.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DragonBossPhase {
-    HoldingPattern,
-    StrafePlayer,
-    LandingApproach,
-    Landing,
-    Takeoff,
-    SittingFlaming,
-    SittingScanning,
-    SittingAttacking,
-    ChargingPlayer,
-    Dying,
-    Hovering,
-}
-
-impl DragonBossPhase {
-    /// `EnderDragon.isSitting` — the perched attack cluster.
-    pub fn is_sitting(self) -> bool {
-        matches!(
-            self,
-            Self::SittingFlaming | Self::SittingScanning | Self::SittingAttacking
-        )
-    }
-
-    /// `EnderDragonPhase.DYING` is terminal for the fight; every other phase
-    /// can still transition.
-    pub fn is_terminal(self) -> bool {
-        self == Self::Dying
-    }
-}
-
-/// `EnderDragon` fight facts (`EnderDragon.java` / `EnderDragonPhase` owners).
-pub struct DragonController {
-    pub phase: DragonBossPhase,
-    pub ticks_in_phase: u32,
-    pub health: f32,
-    max_health: f32,
-    /// Damage accumulated while perched; crossing 25% of max health forces
-    /// `Takeoff` (`DragonSitting*Phase` bail-out rule).
-    sitting_damage: f32,
-    /// Ticks the dragon has been tethered to its current end crystal.
-    crystal_tether_ticks: u32,
-    crystal_tethered: bool,
-    /// Ticks elapsed in `Dying`; the return portal opens at 200.
-    pub dying_ticks: u32,
-    pub portal_opened: bool,
-}
-
-impl DragonController {
-    pub const CRYSTAL_HEAL_INTERVAL_TICKS: u32 = 10;
-    pub const CRYSTAL_HEAL_AMOUNT: f32 = 1.0;
-    pub const CRYSTAL_DESTROY_DAMAGE: f32 = 10.0;
-    pub const SITTING_DAMAGE_CAP_FRACTION: f32 = 0.25;
-    pub const DEATH_SEQUENCE_TICKS: u32 = 200;
-
-    pub fn new(max_health: f32) -> Self {
-        Self {
-            phase: DragonBossPhase::HoldingPattern,
-            ticks_in_phase: 0,
-            health: max_health,
-            max_health,
-            sitting_damage: 0.0,
-            crystal_tether_ticks: 0,
-            crystal_tethered: false,
-            dying_ticks: 0,
-            portal_opened: false,
-        }
-    }
-
-    pub fn max_health(&self) -> f32 {
-        self.max_health
-    }
-
-    /// The perched `(0, y, 0)` arrival check used by `DragonLandingPhase`:
-    /// the dragon is on the perch when its horizontal offset from the fight
-    /// centre is within one block.
-    pub fn at_perch(position: (f64, f64, f64)) -> bool {
-        position.0.hypot(position.2) <= 1.0
-    }
-
-    /// `EnderDragon.setPhase` — every transition resets the phase clock.
-    pub fn set_phase(&mut self, phase: DragonBossPhase) {
-        self.phase = phase;
-        self.ticks_in_phase = 0;
-        if phase == DragonBossPhase::Dying {
-            self.dying_ticks = 0;
-            self.portal_opened = false;
-        }
-    }
-
-    /// Records whether an end crystal currently tethers the dragon this tick.
-    /// While tethered the dragon heals `CRYSTAL_HEAL_AMOUNT` every
-    /// `CRYSTAL_HEAL_INTERVAL_TICKS` ticks, capped at max health.
-    pub fn set_crystal_tethered(&mut self, tethered: bool) {
-        self.crystal_tethered = tethered;
-        if !tethered {
-            self.crystal_tether_ticks = 0;
-        }
-    }
-
-    /// `EnderCrystal` removal while tethered: the dragon takes
-    /// `CRYSTAL_DESTROY_DAMAGE` and loses its heal source.
-    pub fn crystal_destroyed(&mut self) {
-        self.set_crystal_tethered(false);
-        self.health = (self.health - Self::CRYSTAL_DESTROY_DAMAGE).max(0.0);
-        if self.health == 0.0 && self.phase != DragonBossPhase::Dying {
-            self.set_phase(DragonBossPhase::Dying);
-        }
-    }
-
-    /// Perched damage. Vanilla forces the dragon airborne once the damage
-    /// taken during a single sit exceeds 25% of its max health.
-    pub fn damage_while_sitting(&mut self, amount: f32) -> bool {
-        if !self.phase.is_sitting() || amount <= 0.0 {
-            return false;
-        }
-        self.sitting_damage += amount;
-        if self.sitting_damage > self.max_health * Self::SITTING_DAMAGE_CAP_FRACTION {
-            self.sitting_damage = 0.0;
-            self.set_phase(DragonBossPhase::Takeoff);
-            return true;
-        }
-        false
-    }
-
-    pub fn reset_sitting_damage(&mut self) {
-        self.sitting_damage = 0.0;
-    }
-
-    /// Advance one tick. Returns `true` on ticks where a discrete event fires:
-    /// a crystal heal tick, or the tick the 200-tick death sequence finishes
-    /// and the vanilla End return portal opens.
-    pub fn tick(&mut self) -> bool {
-        self.ticks_in_phase = self.ticks_in_phase.saturating_add(1);
-        let mut event = false;
-        if self.crystal_tethered {
-            self.crystal_tether_ticks = self.crystal_tether_ticks.saturating_add(1);
-            if self.crystal_tether_ticks.is_multiple_of(Self::CRYSTAL_HEAL_INTERVAL_TICKS) {
-                self.health = (self.health + Self::CRYSTAL_HEAL_AMOUNT).min(self.max_health);
-                event = true;
-            }
-        }
-        if self.phase == DragonBossPhase::Dying && !self.portal_opened {
-            self.dying_ticks += 1;
-            if self.dying_ticks >= Self::DEATH_SEQUENCE_TICKS {
-                self.portal_opened = true;
-                return true;
-            }
-        }
-        event
-    }
-}
-
-/// `WitherBoss` controller: spawn invulnerability, powered armor state,
-/// natural regen, and black/blue skull selection.
-pub struct WitherController {
-    /// Counts down from `SPAWN_INVULNERABLE_TICKS`; zero means the wither is
-    /// vulnerable and the spawn explosion has fired.
-    pub spawn_ticks: u32,
-    /// `WitherBoss.invulnerableTicks`-style post-hit immunity is owned by the
-    /// caller; this tracks only the 20-tick natural regen cadence.
-    regen_ticks: u32,
-}
-
-/// `WitherSkull` colour (`WitherSkull.java`): powered withers fire the blue
-/// (`WITHER`) skull, which deals more damage and applies a stronger effect.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WitherSkullKind {
-    Black,
-    Blue,
-}
-
-impl WitherController {
-    pub const SPAWN_INVULNERABLE_TICKS: u32 = 220;
-    pub const SPAWN_EXPLOSION_POWER: f32 = 7.0;
-    /// `WitherBoss` natural regen: 1.0 HP every second (20 ticks).
-    pub const REGEN_INTERVAL_TICKS: u32 = 20;
-    pub const REGEN_AMOUNT: f32 = 1.0;
-
-    pub fn new() -> Self {
-        Self {
-            spawn_ticks: Self::SPAWN_INVULNERABLE_TICKS,
-            regen_ticks: 0,
-        }
-    }
-
-    pub fn is_invulnerable(&self) -> bool {
-        self.spawn_ticks > 0
-    }
-
-    /// `WitherBoss.isPowered`: at or below half health the wither gains
-    /// Wither Armor — `hurt()` ignores `Arrow`, `Trident` and `WindCharge`
-    /// projectiles for the rest of the fight.
-    pub fn is_powered(health: f32, max_health: f32) -> bool {
-        health <= max_health * 0.5
-    }
-
-    /// Whether the given damage source is blocked by Wither Armor. Only
-    /// projectile-class hits (`Arrow`/`Trident`/`WindCharge`) are filtered;
-    /// melee, magic and explosions still land.
-    pub fn immune_to_projectile(powered: bool, projectile: bool) -> bool {
-        powered && projectile
-    }
-
-    /// Blue-skull selection (`WitherBoss.performRangedAttack` /
-    /// `WitherSkull` constructor): a powered wither always fires blue.
-    pub fn next_skull(powered: bool) -> WitherSkullKind {
-        if powered {
-            WitherSkullKind::Blue
-        } else {
-            WitherSkullKind::Black
-        }
-    }
-
-    /// Advance one tick. Returns `Some(SPAWN_EXPLOSION_POWER)` on the tick the
-    /// 220-tick invulnerability ends, and otherwise regens 1.0 HP every 20
-    /// ticks (capped at `max_health`).
-    pub fn tick(&mut self, health: &mut f32, max_health: f32) -> Option<f32> {
-        if self.spawn_ticks > 0 {
-            self.spawn_ticks -= 1;
-            if self.spawn_ticks == 0 {
-                return Some(Self::SPAWN_EXPLOSION_POWER);
-            }
-            return None;
-        }
-        self.regen_ticks += 1;
-        if self.regen_ticks >= Self::REGEN_INTERVAL_TICKS {
-            self.regen_ticks = 0;
-            *health = (*health + Self::REGEN_AMOUNT).min(max_health);
-        }
-        None
-    }
-}
-
-impl Default for WitherController {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Per-suspect warden anger (`Warden.anger` / `AngerManagement` facts).
-/// Values are clamped to `ANGER_MAX` (150); the acquisition thresholds are
-/// `Calm < 40`, `Agitated 40..80`, `Angry >= 80`.
-pub type WardenSuspectId = i32;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WardenAngerLevel {
-    Calm,
-    Agitated,
-    Angry,
-}
-
-pub struct WardenAngerMap {
-    anger: std::collections::HashMap<WardenSuspectId, u16>,
-    /// Vanilla decays anger once per second (every 20 ticks).
-    decay_ticks: u8,
-}
-
-impl Default for WardenAngerMap {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl WardenAngerMap {
-    pub const ANGER_MAX: u16 = 150;
-    pub const VIBRATION_ANGER: u16 = 35;
-    pub const ATTACK_ANGER: u16 = 100;
-    pub const DECAY_INTERVAL_TICKS: u8 = 20;
-    pub const DECAY_AMOUNT: u16 = 1;
-    pub const AGITATED_THRESHOLD: u16 = 40;
-    pub const ANGRY_THRESHOLD: u16 = 80;
-
-    pub fn new() -> Self {
-        Self {
-            anger: std::collections::HashMap::new(),
-            decay_ticks: 0,
-        }
-    }
-
-    fn add(&mut self, suspect: WardenSuspectId, amount: u16) -> u16 {
-        let entry = self.anger.entry(suspect).or_insert(0);
-        *entry = entry.saturating_add(amount).min(Self::ANGER_MAX);
-        *entry
-    }
-
-    /// `VibrationSystem` listener → `+35` per received vibration.
-    pub fn add_vibration(&mut self, suspect: WardenSuspectId) -> u16 {
-        self.add(suspect, Self::VIBRATION_ANGER)
-    }
-
-    /// Direct melee or projectile hit → `+100`.
-    pub fn add_attack(&mut self, suspect: WardenSuspectId) -> u16 {
-        self.add(suspect, Self::ATTACK_ANGER)
-    }
-
-    pub fn anger(&self, suspect: WardenSuspectId) -> u16 {
-        self.anger.get(&suspect).copied().unwrap_or(0)
-    }
-
-    pub fn level(&self, suspect: WardenSuspectId) -> WardenAngerLevel {
-        match self.anger(suspect) {
-            a if a >= Self::ANGRY_THRESHOLD => WardenAngerLevel::Angry,
-            a if a >= Self::AGITATED_THRESHOLD => WardenAngerLevel::Agitated,
-            _ => WardenAngerLevel::Calm,
-        }
-    }
-
-    pub fn forget(&mut self, suspect: WardenSuspectId) {
-        self.anger.remove(&suspect);
-    }
-
-    /// Per-tick decay hook: `-1` anger per suspect every 20 ticks.
-    pub fn tick(&mut self) {
-        self.decay_ticks += 1;
-        if self.decay_ticks >= Self::DECAY_INTERVAL_TICKS {
-            self.decay_ticks = 0;
-            self.anger.retain(|_, anger| {
-                *anger = anger.saturating_sub(Self::DECAY_AMOUNT);
-                *anger > 0
-            });
-        }
-    }
-}
-
-/// `SonicBoom` behavior state (`warden/SonicBoom.java`): a 34-tick windup
-/// followed by a blast that pierces walls and armor.
-pub struct SonicBoomState {
-    ticks_until_boom: u32,
-}
-
-/// The resolved blast facts; `damage` depends on difficulty and the hit
-/// ignores armor and shields (`bypass_armor`/`bypass_shield`).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SonicBoomBlast {
-    pub damage: f32,
-    pub applies_knockback: bool,
-    pub pierces_walls: bool,
-    pub bypasses_armor: bool,
-    pub bypasses_shield: bool,
-}
-
-impl SonicBoomState {
-    pub const WINDUP_TICKS: u32 = 34;
-    pub const RANGE_BLOCKS: f64 = 15.0;
-    pub const VERTICAL_RANGE: f64 = 20.0;
-    pub const DAMAGE_NORMAL: f32 = 10.0;
-    pub const DAMAGE_HARD: f32 = 15.0;
-    /// `SonicBoom` behavior cooldown between charges.
-    pub const COOLDOWN_TICKS: u32 = 40;
-
-    pub fn new() -> Self {
-        Self {
-            ticks_until_boom: 0,
-        }
-    }
-
-    pub fn is_charging(&self) -> bool {
-        self.ticks_until_boom > 0
-    }
-
-    /// Begin the windup if the target is inside range (15 blocks horizontally,
-    /// 20 vertically). Returns `false` when out of range — no charge starts.
-    pub fn try_charge(&mut self, offset: (f64, f64, f64)) -> bool {
-        let horizontal_sq = offset.0 * offset.0 + offset.2 * offset.2;
-        if horizontal_sq > Self::RANGE_BLOCKS * Self::RANGE_BLOCKS || offset.1.abs() > Self::VERTICAL_RANGE
-        {
-            return false;
-        }
-        self.ticks_until_boom = Self::WINDUP_TICKS;
-        true
-    }
-
-    /// Advance the windup; returns the blast on the tick it fires.
-    pub fn tick(&mut self, hard_difficulty: bool) -> Option<SonicBoomBlast> {
-        if self.ticks_until_boom == 0 {
-            return None;
-        }
-        self.ticks_until_boom -= 1;
-        if self.ticks_until_boom > 0 {
-            return None;
-        }
-        Some(SonicBoomBlast {
-            damage: if hard_difficulty {
-                Self::DAMAGE_HARD
-            } else {
-                Self::DAMAGE_NORMAL
-            },
-            applies_knockback: true,
-            pierces_walls: true,
-            bypasses_armor: true,
-            bypasses_shield: true,
-        })
-    }
-}
-
-impl Default for SonicBoomState {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// `Breeze` controller: projectile deflection, the wind-charge attack and the
-/// long jump used to close distance (`Breeze.java` / `BreezeAi`).
-pub struct BreezeController {
-    /// Cooldown between wind-charge attack attempts (32 ticks, 1.6 s).
-    attack_cooldown: u32,
-    /// Cooldown between long jumps.
-    jump_cooldown: u32,
-}
-
-impl BreezeController {
-    /// `Breeze` wind-charge attack cooldown between attempts.
-    pub const WIND_CHARGE_COOLDOWN_TICKS: u32 = 32;
-    /// Maximum distance at which a breeze fires a wind charge (16 blocks).
-    pub const WIND_CHARGE_RANGE: f64 = 16.0;
-    /// `BreezeJumpGoal` leap window: the breeze only leaps when the target is
-    /// between these squared distances away.
-    pub const LONG_JUMP_MIN_DIST_SQ: f64 = 4.0 * 4.0;
-    pub const LONG_JUMP_MAX_DIST_SQ: f64 = 10.0 * 10.0;
-    pub const LONG_JUMP_COOLDOWN_TICKS: u32 = 100;
-
-    pub fn new() -> Self {
-        Self {
-            attack_cooldown: 0,
-            jump_cooldown: 0,
-        }
-    }
-
-    /// Deflect an incoming projectile back at its shooter. Per the 1.21
-    /// changelog a breeze deflects almost everything — the one exception is a
-    /// `WindCharge`, which sails through.
-    pub fn deflects_projectile(wind_charge: bool) -> bool {
-        !wind_charge
-    }
-
-    /// Returns the reflected velocity direction when the projectile is
-    /// deflected: the incoming vector is mirrored back along its approach.
-    pub fn deflection_velocity(incoming: (f64, f64, f64)) -> (f64, f64, f64) {
-        (-incoming.0, -incoming.1, -incoming.2)
-    }
-
-    /// Begin a wind-charge attack if off cooldown and the target is within
-    /// 16 blocks. Consumes the cooldown on success.
-    pub fn try_wind_charge(&mut self, distance: f64) -> bool {
-        if self.attack_cooldown > 0 || distance > Self::WIND_CHARGE_RANGE {
-            return false;
-        }
-        self.attack_cooldown = Self::WIND_CHARGE_COOLDOWN_TICKS;
-        true
-    }
-
-    /// `BreezeJumpGoal`: leap toward the target when it sits in the 4..10
-    /// block window and the jump is off cooldown. Returns the horizontal leap
-    /// direction (unit-scaled impulse the caller turns into velocity).
-    pub fn try_long_jump(&mut self, offset: (f64, f64, f64)) -> Option<(f64, f64)> {
-        let distance_sq = offset.0 * offset.0 + offset.1 * offset.1 + offset.2 * offset.2;
-        if self.jump_cooldown > 0
-            || !(Self::LONG_JUMP_MIN_DIST_SQ..=Self::LONG_JUMP_MAX_DIST_SQ).contains(&distance_sq)
-        {
-            return None;
-        }
-        self.jump_cooldown = Self::LONG_JUMP_COOLDOWN_TICKS;
-        let len = distance_sq.sqrt();
-        Some((offset.0 / len, offset.2 / len))
-    }
-
-    pub fn tick(&mut self) {
-        self.attack_cooldown = self.attack_cooldown.saturating_sub(1);
-        self.jump_cooldown = self.jump_cooldown.saturating_sub(1);
-    }
-}
-
-impl Default for BreezeController {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// `TrialSpawner` block-entity state machine (`TrialSpawner.java`,
-/// 1.21.1): `INACTIVE → WAITING_FOR_PLAYERS → ACTIVE →
-/// WAITING_FOR_REWARD_EJECTION → EJECTING_REWARD → COOLDOWN → WAITING_FOR_PLAYERS`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TrialSpawnerPhase {
-    Inactive,
-    WaitingForPlayers,
-    Active,
-    WaitingForRewardEjection,
-    EjectingReward,
-    Cooldown,
-}
-
-/// Runtime state for one trial spawner. `ominous` flips permanently once any
-/// detected player carries the `TrialOmen` effect (`ominous_config` swap),
-/// upgrading the spawned mobs and the reward key.
-pub struct TrialSpawnerCycle {
-    pub phase: TrialSpawnerPhase,
-    /// Ticks remaining in `Cooldown` (36,000 = 30 minutes).
-    pub cooldown_ticks: u32,
-    pub ominous: bool,
-    players_detected: bool,
-}
-
-impl Default for TrialSpawnerCycle {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl TrialSpawnerCycle {
-    pub const COOLDOWN_TICKS: u32 = 36_000;
-
-    pub fn new() -> Self {
-        Self {
-            phase: TrialSpawnerPhase::Inactive,
-            cooldown_ticks: 0,
-            ominous: false,
-            players_detected: false,
-        }
-    }
-
-    /// Players entered detection range this tick. `trial_omen` is the vanilla
-    /// `TrialOmen` effect check: any omen carrier upgrades the whole trial.
-    pub fn detect_players(&mut self, count: usize, trial_omen: bool) {
-        if count > 0 {
-            self.players_detected = true;
-        }
-        if trial_omen {
-            self.ominous = true;
-        }
-    }
-
-    pub fn start(&mut self) {
-        if self.phase == TrialSpawnerPhase::Inactive {
-            self.phase = TrialSpawnerPhase::WaitingForPlayers;
-        }
-    }
-
-    /// Wave cleared: the spawner waits for the ejection animation delay, then
-    /// ejects one reward per detected player and enters the 30-minute cooldown.
-    pub fn wave_cleared(&mut self) {
-        if self.phase == TrialSpawnerPhase::Active {
-            self.phase = TrialSpawnerPhase::WaitingForRewardEjection;
-        }
-    }
-
-    /// The ejection delay elapsed; rewards are emitted and the cooldown arms.
-    /// Returns `true` on the transition tick so the caller ejects rewards.
-    pub fn begin_reward_ejection(&mut self) -> bool {
-        if self.phase != TrialSpawnerPhase::WaitingForRewardEjection {
-            return false;
-        }
-        self.phase = TrialSpawnerPhase::EjectingReward;
-        true
-    }
-
-    pub fn finish_reward_ejection(&mut self) {
-        if self.phase == TrialSpawnerPhase::EjectingReward {
-            self.phase = TrialSpawnerPhase::Cooldown;
-            self.cooldown_ticks = Self::COOLDOWN_TICKS;
-            self.players_detected = false;
-        }
-    }
-
-    /// Advance one tick. Returns `true` on ticks where the phase machine
-    /// transitions: `WaitingForPlayers → Active` once players are detected,
-    /// and `Cooldown → WaitingForPlayers` when the 36,000-tick cooldown ends.
-    pub fn tick(&mut self) -> bool {
-        match self.phase {
-            TrialSpawnerPhase::WaitingForPlayers if self.players_detected => {
-                self.phase = TrialSpawnerPhase::Active;
-                return true;
-            }
-            TrialSpawnerPhase::Cooldown => {
-                self.cooldown_ticks = self.cooldown_ticks.saturating_sub(1);
-                if self.cooldown_ticks == 0 {
-                    self.phase = TrialSpawnerPhase::WaitingForPlayers;
-                    return true;
-                }
-            }
-            _ => {}
-        }
-        false
-    }
 }
 
 #[cfg(test)]
@@ -5224,6 +4835,9 @@ mod mob_ai_tests {
     #[test]
     #[cfg(megu_vanilla_data)]
     fn mob_goal_factories_and_tick_driver() {
+        // The animal temptation row resolves through `#minecraft:cow_food`,
+        // so the mounted vanilla pack must supply `tags/item`.
+        mount_vanilla_item_tags();
         let mut creeper = build_goal_selector_for_etype(23);
         let mut zombie = build_goal_selector_for_etype(124);
         let mut cow = build_goal_selector_for_etype(22);
@@ -5809,10 +5423,12 @@ mod mob_ai_tests {
 
     #[test]
     fn temptation_requires_held_item_and_observes_calm_down() {
+        const CARROT: &[TemptSource] = &[TemptSource::Item("minecraft:carrot")];
+        let carrot = u32::try_from(item_id_by_name("minecraft:carrot").unwrap()).unwrap();
         let mut selector = GoalSelector::default();
-        selector.add_goal(Box::new(TemptGoal::new(3, 42)));
+        selector.add_goal(Box::new(TemptGoal::new(3, CARROT)));
         let mut player = target(8, 5.0, 1.0, 0.0);
-        player.held_item = Some(42);
+        player.held_item = Some(carrot);
         let mut ctx = GoalContext {
             nearest_player: Some(player),
             ..GoalContext::default()
@@ -5830,9 +5446,192 @@ mod mob_ai_tests {
             assert!(selector.tick(&ctx).move_target.is_none());
         }
         assert_eq!(selector.tick(&ctx).move_target, Some(player.position));
-        let mut different = TemptGoal::new(1, 9);
+        let mut different = TemptGoal::new(1, &[TemptSource::Item("minecraft:potato")]);
         different.calm_down_on_interrupt = false;
         assert!(!different.can_use(&ctx));
+    }
+
+    /// Mount `datapacks/vanilla` so `tags/item/*_food.json` resolves.
+    ///
+    /// Other modules in this crate mount the same tree; `reload_datapacks`
+    /// refuses an overlapping reload, in which case the pack set the other
+    /// reload is publishing is the same vanilla one, so the tags still answer.
+    #[cfg(megu_vanilla_data)]
+    fn mount_vanilla_item_tags() {
+        if reload_datapacks(std::path::Path::new(DATAPACK_DIRECTORY), None, false).is_err() {
+            assert!(
+                datapack_tag_known("item", "minecraft:pig_food"),
+                "a concurrent reload owns the pack lock and no vanilla item tags are mounted"
+            );
+        }
+    }
+
+    /// Move target (if any) a species' selector produces for a player holding
+    /// `item`, with the vanilla pack mounted so `tags/item` resolves.
+    #[cfg(megu_vanilla_data)]
+    fn temptation_move_target(name: &str, item: &str) -> Option<(f64, f64, f64)> {
+        let etype = entity_spec_by_name(name).unwrap().id;
+        let mut selector = build_goal_selector_for_etype(etype);
+        let mut player = target(8, 5.0, 1.0, 0.0);
+        player.held_item = Some(u32::try_from(item_id_by_name(item).unwrap()).unwrap());
+        let ctx = GoalContext {
+            position: (0.0, 1.0, 0.0),
+            nearest_player: Some(player),
+            ..GoalContext::default()
+        };
+        selector.tick(&ctx).move_target
+    }
+
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn pig_is_tempted_by_every_pig_food_member() {
+        mount_vanilla_item_tags();
+        // `datapacks/vanilla/data/minecraft/tags/item/pig_food.json` is
+        // [carrot, potato, beetroot]; the tag, not a code list, decides.
+        let members = datapack_item_tag_members("minecraft:pig_food");
+        for food in ["carrot", "potato", "beetroot"] {
+            assert!(
+                members.iter().any(|m| dp_bare_id(m) == food),
+                "pig_food must carry {food}: {members:?}"
+            );
+            assert_eq!(
+                temptation_move_target("pig", food),
+                Some((5.0, 1.0, 0.0)),
+                "pig must be tempted by {food}"
+            );
+        }
+        // Wheat feeds cows and sheep, not pigs.
+        assert_eq!(temptation_move_target("pig", "wheat"), None);
+        assert_eq!(temptation_move_target("pig", "carrot_on_a_stick"), Some((5.0, 1.0, 0.0)));
+    }
+
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn chicken_is_tempted_by_every_chicken_food_seed() {
+        mount_vanilla_item_tags();
+        // `chicken_food` is all six seeds, including the 1.20+ torchflower and
+        // pitcher crop seeds the single-item table dropped.
+        let members = datapack_item_tag_members("minecraft:chicken_food");
+        assert_eq!(
+            members.len(),
+            6,
+            "chicken_food members: {members:?}"
+        );
+        for seed in [
+            "wheat_seeds",
+            "melon_seeds",
+            "pumpkin_seeds",
+            "beetroot_seeds",
+            "torchflower_seeds",
+            "pitcher_pod",
+        ] {
+            assert!(
+                members.iter().any(|m| dp_bare_id(m) == seed),
+                "chicken_food must carry {seed}: {members:?}"
+            );
+            assert_eq!(
+                temptation_move_target("chicken", seed),
+                Some((5.0, 1.0, 0.0)),
+                "chicken must be tempted by {seed}"
+            );
+        }
+        assert_eq!(temptation_move_target("chicken", "carrot"), None);
+    }
+
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn animal_temptation_rows_carry_vanilla_priorities_and_sources() {
+        mount_vanilla_item_tags();
+        let case = |name: &str| animal_goal_plan(name).copied();
+        // Priorities from each class's `registerGoals`.
+        for (name, tempt_priority) in [
+            ("cow", 3),
+            ("mooshroom", 3),
+            ("sheep", 3),
+            ("pig", 4),
+            ("chicken", 3),
+            ("rabbit", 3),
+            ("strider", 2),
+            ("turtle", 2),
+            ("llama", 5),
+            ("trader_llama", 5),
+        ] {
+            let plan = case(name).unwrap_or_else(|| panic!("{name} must carry a plan"));
+            let tempt = plan
+                .goals
+                .iter()
+                .filter(|(_, kind)| *kind == AnimalGoal::Tempt)
+                .map(|(priority, _)| *priority)
+                .collect::<Vec<_>>();
+            assert_eq!(tempt, vec![tempt_priority], "{name}");
+        }
+        // Classes this table deliberately leaves out: their `registerGoals`
+        // rows are not extracted yet (horse/donkey/mule/camel via
+        // `AbstractHorse`, bee, panda, goat, sniffer, armadillo) or vanilla
+        // registers no plain `TemptGoal` there (wolf/fox use `BegGoal`, cat
+        // reaches `cat_food` only through `Animal.isFood`, ocelot uses the
+        // `Ocelot$OcelotTemptGoal` subclass, frog and axolotl likewise have no
+        // temptation goal). None may answer a plan, so no invented schedule
+        // ships.
+        for name in [
+            "wolf", "fox", "cat", "frog", "axolotl", "horse", "donkey", "mule", "camel", "goat",
+            "sniffer", "armadillo", "bee", "panda", "ocelot",
+        ] {
+            assert!(case(name).is_none(), "{name} must not carry an unverified plan");
+        }
+        // Every tempting tag the table names must exist in the vanilla pack.
+        for name in ["cow", "sheep", "pig", "chicken", "rabbit", "strider", "turtle", "llama"] {
+            let plan = case(name).unwrap();
+            for source in plan.tempting {
+                if let TemptSource::Tag(tag) = *source {
+                    assert!(
+                        datapack_tag_known("item", &dp_norm_id(tag)),
+                        "{name} names an unloaded tag {tag}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn default_malus_matches_path_type_static_init_bit_for_bit() {
+        // `PathType.<clinit>` malus values; the tags below were verified
+        // against the pinned 1.21.1 jar and must not be "simplified".
+        use BlockPathType::*;
+        for (path_type, bits) in [
+            (Blocked, (-1.0_f32).to_bits()),
+            (Open, 0.0_f32.to_bits()),
+            (Walkable, 0.0_f32.to_bits()),
+            (WalkableDoor, 0.0_f32.to_bits()),
+            (Trapdoor, 0.0_f32.to_bits()),
+            (PowderSnow, (-1.0_f32).to_bits()),
+            (DangerPowdersnow, 0.0_f32.to_bits()),
+            (Fence, (-1.0_f32).to_bits()),
+            (Lava, (-1.0_f32).to_bits()),
+            (Water, 8.0_f32.to_bits()),
+            (WaterBorder, 8.0_f32.to_bits()),
+            (Rail, 0.0_f32.to_bits()),
+            (UnpassableRail, (-1.0_f32).to_bits()),
+            (DangerFire, 8.0_f32.to_bits()),
+            (DamageFire, 16.0_f32.to_bits()),
+            (DangerOther, 8.0_f32.to_bits()),
+            (DamageOther, (-1.0_f32).to_bits()),
+            (DoorOpen, 0.0_f32.to_bits()),
+            (DoorWoodClosed, (-1.0_f32).to_bits()),
+            (DoorIronClosed, (-1.0_f32).to_bits()),
+            (Breach, 4.0_f32.to_bits()),
+            (Leaves, (-1.0_f32).to_bits()),
+            (StickyHoney, 8.0_f32.to_bits()),
+            (Cocoa, 0.0_f32.to_bits()),
+            (DamageCautious, 0.0_f32.to_bits()),
+            (DangerTrapdoor, 0.0_f32.to_bits()),
+        ] {
+            assert_eq!(
+                default_malus(path_type).to_bits(),
+                bits,
+                "{path_type:?} malus changed"
+            );
+        }
     }
 
     #[test]
@@ -6789,16 +6588,6 @@ mod mob_ai_tests {
 
         assert!(ai_phantom_can_target_insomniac(72_000));
         assert!(!ai_phantom_can_target_insomniac(71_999));
-        assert_eq!(ai_wolf_variant_for_biome("minecraft:old_growth_pine_taiga"), "minecraft:black");
-        assert_eq!(ai_wolf_variant_for_biome("minecraft:sparse_jungle"), "minecraft:rusty");
-        assert_eq!(ai_wolf_variant_for_biome("minecraft:savanna_plateau"), "minecraft:spotted");
-        assert_eq!(ai_wolf_variant_for_biome("minecraft:wooded_badlands"), "minecraft:striped");
-        assert_eq!(ai_wolf_variant_for_biome("minecraft:grove"), "minecraft:snowy");
-        assert_eq!(ai_wolf_variant_for_biome("minecraft:plains"), "minecraft:pale");
-        // The remaining 1.21 biome-map entries.
-        assert_eq!(ai_wolf_variant_for_biome("minecraft:forest"), "minecraft:woods");
-        assert_eq!(ai_wolf_variant_for_biome("minecraft:snowy_taiga"), "minecraft:ashen");
-        assert_eq!(ai_wolf_variant_for_biome("minecraft:old_growth_spruce_taiga"), "minecraft:chestnut");
         assert!(ai_wolf_pack_member_joins_anger(32.0_f64.powi(2), false, false));
         assert!(!ai_wolf_pack_member_joins_anger(32.1_f64.powi(2), false, false));
         assert!(!ai_wolf_pack_member_joins_anger(1.0, true, false));
@@ -7200,322 +6989,5 @@ mod mob_ai_tests {
             });
             assert!(!goal.can_use(&ctx));
         }
-    }
-
-    // ---------- 1.21.1 boss / warden / breeze / trial-spawner state machines ----------
-
-    #[test]
-    fn dragon_phase_set_matches_vanilla_1_21_1() {
-        use DragonBossPhase::*;
-        for phase in [
-            HoldingPattern,
-            StrafePlayer,
-            LandingApproach,
-            Landing,
-            Takeoff,
-            SittingFlaming,
-            SittingScanning,
-            SittingAttacking,
-            ChargingPlayer,
-            Dying,
-            Hovering,
-        ] {
-            assert!(!phase.is_terminal() || phase == Dying);
-        }
-        assert!(SittingFlaming.is_sitting());
-        assert!(SittingScanning.is_sitting());
-        assert!(SittingAttacking.is_sitting());
-        assert!(!Landing.is_sitting());
-        assert!(Dying.is_terminal());
-        assert!(!Hovering.is_terminal());
-    }
-
-    #[test]
-    fn dragon_crystal_tether_heals_one_hp_every_ten_ticks() {
-        let mut dragon = DragonController::new(200.0);
-        dragon.health = 50.0;
-        dragon.set_crystal_tethered(true);
-        for _ in 0..9 {
-            assert!(!dragon.tick());
-        }
-        assert_eq!(dragon.health, 50.0, "no heal before the 10-tick interval");
-        assert!(dragon.tick());
-        assert_eq!(dragon.health, 51.0);
-        for _ in 0..10 {
-            dragon.tick();
-        }
-        assert_eq!(dragon.health, 52.0);
-    }
-
-    #[test]
-    fn dragon_crystal_heal_caps_at_max_health() {
-        let mut dragon = DragonController::new(200.0);
-        dragon.health = 199.5;
-        dragon.set_crystal_tethered(true);
-        for _ in 0..10 {
-            dragon.tick();
-        }
-        assert_eq!(dragon.health, 200.0);
-    }
-
-    #[test]
-    fn dragon_crystal_destroyed_deals_ten_and_drops_tether() {
-        let mut dragon = DragonController::new(200.0);
-        dragon.health = 100.0;
-        dragon.set_crystal_tethered(true);
-        dragon.crystal_destroyed();
-        assert_eq!(dragon.health, 90.0);
-        dragon.tick();
-        assert_eq!(dragon.health, 90.0, "heal stops once the crystal is gone");
-    }
-
-    #[test]
-    fn dragon_crystal_lethal_hit_starts_dying() {
-        let mut dragon = DragonController::new(200.0);
-        dragon.health = 5.0;
-        dragon.crystal_destroyed();
-        assert_eq!(dragon.phase, DragonBossPhase::Dying);
-        assert_eq!(dragon.health, 0.0);
-    }
-
-    #[test]
-    fn dragon_sitting_damage_cap_forces_takeoff_at_25_percent() {
-        let mut dragon = DragonController::new(200.0);
-        dragon.set_phase(DragonBossPhase::SittingFlaming);
-        assert!(!dragon.damage_while_sitting(49.0));
-        assert_eq!(dragon.phase, DragonBossPhase::SittingFlaming);
-        assert!(!dragon.damage_while_sitting(1.0), "exactly 25% does not exceed the cap");
-        assert_eq!(dragon.phase, DragonBossPhase::SittingFlaming);
-        assert!(dragon.damage_while_sitting(0.1), "past 25% forces takeoff");
-        assert_eq!(dragon.phase, DragonBossPhase::Takeoff);
-        assert_eq!(dragon.ticks_in_phase, 0);
-    }
-
-    #[test]
-    fn dragon_sitting_damage_ignored_outside_sitting_phases() {
-        let mut dragon = DragonController::new(200.0);
-        dragon.set_phase(DragonBossPhase::HoldingPattern);
-        assert!(!dragon.damage_while_sitting(500.0));
-        assert_eq!(dragon.phase, DragonBossPhase::HoldingPattern);
-    }
-
-    #[test]
-    fn dragon_perch_arrival_is_within_one_block_of_origin() {
-        assert!(DragonController::at_perch((0.0, 64.0, 0.0)));
-        assert!(DragonController::at_perch((0.6, 64.0, -0.6)));
-        assert!(!DragonController::at_perch((1.5, 64.0, 0.0)));
-        assert!(!DragonController::at_perch((0.0, 64.0, 2.0)));
-    }
-
-    #[test]
-    fn dragon_dying_sequence_opens_portal_after_200_ticks() {
-        let mut dragon = DragonController::new(200.0);
-        dragon.set_phase(DragonBossPhase::Dying);
-        for i in 0..DragonController::DEATH_SEQUENCE_TICKS - 1 {
-            assert!(!dragon.tick(), "tick {} must not finish the sequence", i);
-        }
-        assert_eq!(dragon.dying_ticks, 199);
-        assert!(!dragon.portal_opened);
-        assert!(dragon.tick());
-        assert_eq!(dragon.dying_ticks, 200);
-        assert!(dragon.portal_opened);
-        assert!(!dragon.tick(), "portal signal fires exactly once");
-    }
-
-    #[test]
-    fn wither_spawn_invulnerability_explodes_at_tick_220() {
-        let mut wither = WitherController::new();
-        assert_eq!(wither.spawn_ticks, 220);
-        assert!(wither.is_invulnerable());
-        let mut hp = 100.0;
-        for i in 0..219 {
-            assert_eq!(wither.tick(&mut hp, 300.0), None, "tick {}", i);
-            assert!(wither.is_invulnerable());
-        }
-        assert_eq!(wither.tick(&mut hp, 300.0), Some(7.0));
-        assert!(!wither.is_invulnerable());
-    }
-
-    #[test]
-    fn wither_powered_at_half_health_gates_projectile_immunity() {
-        // Exactly half health is powered (<=).
-        assert!(!WitherController::is_powered(151.0, 300.0));
-        assert!(WitherController::is_powered(150.0, 300.0));
-        assert!(WitherController::is_powered(0.0, 300.0));
-        assert!(!WitherController::immune_to_projectile(false, true));
-        assert!(!WitherController::immune_to_projectile(true, false));
-        assert!(WitherController::immune_to_projectile(true, true));
-    }
-
-    #[test]
-    fn wither_regens_one_hp_every_twenty_ticks_after_spawn() {
-        let mut wither = WitherController::new();
-        wither.spawn_ticks = 0;
-        let mut hp = 100.0;
-        for _ in 0..19 {
-            wither.tick(&mut hp, 300.0);
-        }
-        assert_eq!(hp, 100.0);
-        wither.tick(&mut hp, 300.0);
-        assert_eq!(hp, 101.0);
-        hp = 299.5;
-        for _ in 0..20 {
-            wither.tick(&mut hp, 300.0);
-        }
-        assert_eq!(hp, 300.0, "regen caps at max health");
-    }
-
-    #[test]
-    fn wither_skull_colour_follows_powered_state() {
-        assert_eq!(WitherController::next_skull(false), WitherSkullKind::Black);
-        assert_eq!(WitherController::next_skull(true), WitherSkullKind::Blue);
-    }
-
-    #[test]
-    fn warden_anger_vibration_attack_cap_and_thresholds() {
-        let mut anger = WardenAngerMap::new();
-        assert_eq!(anger.level(7), WardenAngerLevel::Calm);
-        for _ in 0..2 {
-            anger.add_vibration(7);
-        }
-        assert_eq!(anger.anger(7), 70);
-        assert_eq!(anger.level(7), WardenAngerLevel::Agitated);
-        anger.add_attack(7);
-        assert_eq!(anger.anger(7), WardenAngerMap::ANGER_MAX, "caps at 150");
-        assert_eq!(anger.level(7), WardenAngerLevel::Angry);
-        anger.add_vibration(7);
-        assert_eq!(anger.anger(7), 150, "saturates at the ceiling");
-    }
-
-    #[test]
-    fn warden_anger_decays_one_per_second_and_forgets_empty() {
-        let mut anger = WardenAngerMap::new();
-        anger.add_vibration(3);
-        for _ in 0..19 {
-            anger.tick();
-        }
-        assert_eq!(anger.anger(3), 35);
-        anger.tick();
-        assert_eq!(anger.anger(3), 34);
-        for _ in 0..40 * 20 {
-            anger.tick();
-        }
-        assert_eq!(anger.anger(3), 0);
-        assert_eq!(anger.level(3), WardenAngerLevel::Calm);
-    }
-
-    #[test]
-    fn warden_sonic_boom_windup_range_and_damage() {
-        let mut boom = SonicBoomState::new();
-        assert!(!boom.try_charge((16.0, 0.0, 0.0)), "outside 15-block range");
-        assert!(boom.try_charge((10.0, 0.0, 10.0)));
-        for _ in 0..33 {
-            assert!(boom.tick(false).is_none());
-        }
-        let blast = boom.tick(false).expect("boom fires on tick 34");
-        assert_eq!(blast.damage, 10.0);
-        assert!(blast.applies_knockback);
-        assert!(blast.pierces_walls);
-        assert!(blast.bypasses_armor);
-        assert!(blast.bypasses_shield);
-        assert!(!boom.is_charging());
-    }
-
-    #[test]
-    fn warden_sonic_boom_hard_difficulty_hits_harder() {
-        let mut boom = SonicBoomState::new();
-        boom.try_charge((0.0, 0.0, 5.0));
-        for _ in 0..33 {
-            boom.tick(true);
-        }
-        assert_eq!(boom.tick(true).unwrap().damage, 15.0);
-    }
-
-    #[test]
-    fn warden_sonic_boom_rejects_vertical_misses() {
-        let mut boom = SonicBoomState::new();
-        assert!(!boom.try_charge((0.0, 21.0, 0.0)), "beyond 20-block vertical range");
-        assert!(!boom.is_charging());
-    }
-
-    #[test]
-    fn breeze_deflects_everything_except_wind_charges() {
-        assert!(BreezeController::deflects_projectile(false));
-        assert!(!BreezeController::deflects_projectile(true));
-        assert_eq!(
-            BreezeController::deflection_velocity((1.0, 2.0, 3.0)),
-            (-1.0, -2.0, -3.0)
-        );
-    }
-
-    #[test]
-    fn breeze_wind_charge_respects_16_block_range_and_32_tick_cooldown() {
-        let mut breeze = BreezeController::new();
-        assert!(!breeze.try_wind_charge(17.0));
-        assert!(breeze.try_wind_charge(16.0));
-        assert!(!breeze.try_wind_charge(1.0), "cooling down");
-        for _ in 0..31 {
-            breeze.tick();
-        }
-        assert!(!breeze.try_wind_charge(1.0));
-        breeze.tick();
-        assert!(breeze.try_wind_charge(1.0));
-    }
-
-    #[test]
-    fn breeze_long_jump_only_in_the_4_to_10_block_window() {
-        let mut breeze = BreezeController::new();
-        assert!(breeze.try_long_jump((3.0, 0.0, 0.0)).is_none(), "too close");
-        assert!(breeze.try_long_jump((30.0, 0.0, 0.0)).is_none(), "too far");
-        let dir = breeze.try_long_jump((6.0, 0.0, 8.0)).expect("in window");
-        let len = (dir.0 * dir.0 + dir.1 * dir.1).sqrt();
-        assert!((len - 1.0).abs() < 1e-6, "unit horizontal direction");
-        assert!((dir.0 - 0.6).abs() < 1e-6 && (dir.1 - 0.8).abs() < 1e-6);
-        assert!(breeze.try_long_jump((6.0, 0.0, 8.0)).is_none(), "jump cooldown");
-    }
-
-    #[test]
-    fn trial_spawner_full_cycle_includes_ominous_upgrade_and_36000_cooldown() {
-        let mut spawner = TrialSpawnerCycle::new();
-        assert_eq!(spawner.phase, TrialSpawnerPhase::Inactive);
-        spawner.start();
-        assert_eq!(spawner.phase, TrialSpawnerPhase::WaitingForPlayers);
-        spawner.detect_players(2, false);
-        assert!(spawner.tick());
-        assert_eq!(spawner.phase, TrialSpawnerPhase::Active);
-        // Trial Omen flips the trial ominous even mid-wave.
-        spawner.detect_players(1, true);
-        assert!(spawner.ominous);
-        spawner.wave_cleared();
-        assert_eq!(spawner.phase, TrialSpawnerPhase::WaitingForRewardEjection);
-        assert!(spawner.begin_reward_ejection());
-        assert_eq!(spawner.phase, TrialSpawnerPhase::EjectingReward);
-        spawner.finish_reward_ejection();
-        assert_eq!(spawner.phase, TrialSpawnerPhase::Cooldown);
-        assert_eq!(spawner.cooldown_ticks, TrialSpawnerCycle::COOLDOWN_TICKS);
-        assert_eq!(TrialSpawnerCycle::COOLDOWN_TICKS, 36_000);
-        for _ in 0..TrialSpawnerCycle::COOLDOWN_TICKS - 1 {
-            assert!(!spawner.tick());
-        }
-        assert!(spawner.tick(), "cooldown expiry returns to waiting");
-        assert_eq!(spawner.phase, TrialSpawnerPhase::WaitingForPlayers);
-        assert!(spawner.ominous, "ominous persists across cycles");
-    }
-
-    #[test]
-    fn trial_spawner_ignores_signals_in_wrong_phases() {
-        let mut spawner = TrialSpawnerCycle::new();
-        assert!(!spawner.begin_reward_ejection());
-        spawner.wave_cleared();
-        assert_eq!(spawner.phase, TrialSpawnerPhase::Inactive);
-        spawner.start();
-        spawner.detect_players(1, false);
-        spawner.tick();
-        assert_eq!(spawner.phase, TrialSpawnerPhase::Active);
-        // Spurious second clear is a no-op until the wave actually ends once.
-        spawner.wave_cleared();
-        assert_eq!(spawner.phase, TrialSpawnerPhase::WaitingForRewardEjection);
-        spawner.wave_cleared();
-        assert_eq!(spawner.phase, TrialSpawnerPhase::WaitingForRewardEjection);
     }
 }
