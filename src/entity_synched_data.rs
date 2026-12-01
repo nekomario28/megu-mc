@@ -468,6 +468,71 @@ fn biome_in_tag(biome: Option<&str>, tag: &str) -> bool {
     datapack_tag_contains("worldgen/biome", tag, biome)
 }
 
+/// The `entity_types` section of `assets/vanilla_world_facts_1211.json`: one
+/// row per `EntityType` registration, carrying the dimensions, category, sync
+/// facts, attribute health and the `Mob` despawn/persistence/pickup facts the
+/// class hierarchy of the pinned 1.21.1 jar answers.
+///
+/// The artefact is a generated local output (`.gitignore` keeps every
+/// `assets/**/*_1211*` table out of the index), so a stripped checkout has no
+/// rows at all. That case is reported once, loudly, and every lookup answers
+/// `None` — an absent artefact must never look like "vanilla says no".
+fn entity_type_fact_rows() -> Option<&'static [J]> {
+    static FACTS: OnceLock<Option<J>> = OnceLock::new();
+    let facts = FACTS
+        .get_or_init(|| {
+            let parsed = crate::structure_transform::pinned_data_bytes(
+                "assets/vanilla_world_facts_1211.json",
+            )
+            .and_then(|bytes| jparse(&bytes));
+            if parsed.is_none() {
+                eprintln!(
+                    "[entity-facts] assets/vanilla_world_facts_1211.json is absent; the \
+                     per-type Mob and attribute facts are unavailable and every lookup \
+                     answers None. Regenerate with `python3 tools/vanilla_world_facts.py \
+                     --write`."
+                );
+            }
+            parsed
+        })
+        .as_ref()?;
+    let rows = facts.get("entity_types")?.as_arr()?;
+    if rows.is_empty() {
+        eprintln!(
+            "[entity-facts] assets/vanilla_world_facts_1211.json carries no entity_types \
+             rows; regenerate with `python3 tools/vanilla_world_facts.py --write`."
+        );
+        return None;
+    }
+    Some(rows.as_slice())
+}
+
+/// The `entity_types` rows indexed by their canonical id, built once: the
+/// despawn and pickup paths ask this per mob per tick, so the lookup is a single
+/// map probe rather than a walk over the 130 registrations.
+fn entity_type_fact_index() -> Option<&'static HashMap<&'static str, &'static J>> {
+    static INDEX: OnceLock<Option<HashMap<&'static str, &'static J>>> = OnceLock::new();
+    INDEX
+        .get_or_init(|| {
+            let rows = entity_type_fact_rows()?;
+            let mut index = HashMap::with_capacity(rows.len());
+            for row in rows {
+                // A row without an id would make every lookup above it wrong, so
+                // the whole index fails closed instead of skipping it.
+                index.insert(row.get("id")?.str(), row);
+            }
+            Some(index)
+        })
+        .as_ref()
+}
+
+/// The raw fact row of one `minecraft:<name>` entity type, or `None` when the
+/// artefact is absent or the type is not registered.
+pub(crate) fn entity_type_fact_row(name: &str) -> Option<&'static J> {
+    let id = dp_norm_id(name);
+    entity_type_fact_index()?.get(id.as_str()).copied()
+}
+
 /// Bootstrap-registry variant ids in wire order, read from
 /// `assets/vanilla_world_facts_1211.json` `mob_variants.<kind>` — the pinned
 /// 1.21.1 jar export records the bootstrap order the client resolves
@@ -1276,6 +1341,28 @@ fn broadcast_sheep_wool(eid: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The `entity_types` loader contract: one row per registration, keyed by
+    /// the normalized `minecraft:` id, and nothing for an unregistered type. A
+    /// missing artefact makes the lookup answer `None` rather than pretend the
+    /// type has no facts, so this test names the generator when it fails.
+    #[test]
+    fn entity_type_fact_rows_are_keyed_by_normalized_id() {
+        let row = entity_type_fact_row("cow").unwrap_or_else(|| {
+            panic!(
+                "no entity_types row for cow; regenerate \
+                 assets/vanilla_world_facts_1211.json with \
+                 `python3 tools/vanilla_world_facts.py --write`"
+            )
+        });
+        assert_eq!(row.get("id").map(|value| value.str()), Some("minecraft:cow"));
+        assert_eq!(
+            entity_type_fact_row("minecraft:cow").map(|found| found.get("id").map(|v| v.str())),
+            Some(Some("minecraft:cow"))
+        );
+        assert!(entity_type_fact_row("minecraft:not_a_vanilla_type").is_none());
+        assert!(entity_type_fact_rows().is_some_and(|rows| rows.len() == 130));
+    }
 
     /// The `VILLAGER_DATA` dirty rule: only profession/level decide a
     /// broadcast, the spawn-fixed kind rides the stored record, and the biome

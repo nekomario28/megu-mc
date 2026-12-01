@@ -441,6 +441,108 @@ pub(crate) fn entity_is_fire_immune_1211(id: i64) -> bool {
         .is_some_and(|spec| spec.fire_immune)
 }
 
+// ---------- per-type Mob behaviour facts ----------
+//
+// Vanilla owner: `Mob.checkDespawn` asks the overridable
+// `Mob.shouldDespawnInPeaceful()`, `Mob.removeWhenFarAway(double)` and
+// `Mob.requiresCustomPersistence()`, `Mob`'s constructor or spawn finaliser
+// fixes the `setCanPickUpLoot` default, and `DefaultAttributes` supplies
+// `Attributes.MAX_HEALTH`. Megu owner: this module. Each answer is the row
+// `tools/vanilla_world_facts.py` extracted from the pinned 1.21.1 jar into
+// `assets/vanilla_world_facts_1211.json` for the registration's own class, so a
+// type's policy is read from the class hierarchy, never matched by name.
+//
+// Every accessor answers `None` when the generated artefact is absent (a
+// stripped checkout has no `assets/**/*_1211*` tables) or when the jar itself
+// gives no type-level constant — `Slime` asks its live size. `None` therefore
+// means "the jar does not answer this for the type", never "vanilla says no":
+// the loader reports the absent artefact once, and a consumer has to pick its
+// own fallback explicitly.
+
+/// The body one entity class resolves to for `Mob.removeWhenFarAway(double)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RemoveWhenFarAway {
+    /// `return true`: the type drops out once the nearest player is past the
+    /// category's despawn distance.
+    Always,
+    /// `return false`: the type ignores that distance entirely (`Animal`,
+    /// `AbstractGolem`, `Villager`, `Allay`, the warden, ...).
+    Never,
+    /// The override asks live entity state (a live raid, a bucket, a tameness
+    /// roll, a jockey), so the answer is not a property of the type alone.
+    Conditional,
+}
+
+fn fact_flag(row: &J, key: &str) -> Option<bool> {
+    match row.get(key)? {
+        J::Num(value) => Some(*value != 0.0),
+        J::Str(text) => Some(text.as_str() == "true"),
+        _ => None,
+    }
+}
+
+/// `Mob.shouldDespawnInPeaceful()` for one entity type: does `checkDespawn`
+/// discard this type on Peaceful difficulty?
+pub(crate) fn entity_should_despawn_in_peaceful(name: &str) -> Option<bool> {
+    fact_flag(
+        entity_type_fact_row(name)?,
+        "should_despawn_in_peaceful",
+    )
+}
+
+/// `Mob.removeWhenFarAway(double)` for one entity type.
+pub(crate) fn entity_remove_when_far_away(name: &str) -> Option<RemoveWhenFarAway> {
+    let row = entity_type_fact_row(name)?;
+    match row.get("remove_when_far_away")?.str() {
+        "always" => Some(RemoveWhenFarAway::Always),
+        "never" => Some(RemoveWhenFarAway::Never),
+        "conditional" => Some(RemoveWhenFarAway::Conditional),
+        _ => None,
+    }
+}
+
+/// Whether the type's constructor or spawn finaliser arms `setCanPickUpLoot`.
+pub(crate) fn entity_can_pick_up_loot(name: &str) -> Option<bool> {
+    fact_flag(
+        entity_type_fact_row(name)?,
+        "can_pick_up_loot",
+    )
+}
+
+/// Whether `Mob.requiresCustomPersistence()` answers `fromBucket()` for the
+/// type, so a mob taken out of a bucket is never despawned.
+pub(crate) fn entity_persists_from_bucket(name: &str) -> Option<bool> {
+    fact_flag(
+        entity_type_fact_row(name)?,
+        "persists_from_bucket",
+    )
+}
+
+/// `Attributes.MAX_HEALTH` the type's attribute supplier resolves to.
+pub(crate) fn entity_max_health(name: &str) -> Option<f32> {
+    match entity_type_fact_row(name)?.get("max_health")? {
+        J::Num(value) => Some(*value as f32),
+        _ => None,
+    }
+}
+
+/// `EntityType.updateInterval` in ticks, the client sync period of the type.
+pub(crate) fn entity_update_interval(name: &str) -> Option<i32> {
+    match entity_type_fact_row(name)?.get("update_interval")? {
+        J::Num(value) => Some(*value as i32),
+        _ => None,
+    }
+}
+
+// The seam lane MA-2 consumes: pin every signature so a refactor of the
+// artefact reader cannot quietly change what the despawn passes call.
+const _: fn(&str) -> Option<bool> = entity_should_despawn_in_peaceful;
+const _: fn(&str) -> Option<RemoveWhenFarAway> = entity_remove_when_far_away;
+const _: fn(&str) -> Option<bool> = entity_can_pick_up_loot;
+const _: fn(&str) -> Option<bool> = entity_persists_from_bucket;
+const _: fn(&str) -> Option<f32> = entity_max_health;
+const _: fn(&str) -> Option<i32> = entity_update_interval;
+
 // ---------- #218: rich entity persistence model ----------
 //
 // `MobSave` (save_v2.rs) keeps only eid/kind/pos/hp because the live spawner
@@ -1323,6 +1425,171 @@ mod entity_registry_tests {
         assert_eq!(PAINTING_VARIANTS_1211[49].name, "wither");
         let total: i32 = PAINTING_VARIANTS_1211.iter().map(|v| v.area()).sum();
         assert_eq!(total, 312);
+    }
+
+    #[test]
+    fn entity_removal_policy_is_read_from_the_jar_hierarchy() {
+        // `Animal`, `AbstractGolem`, `Villager`, `WanderingTrader`, `Allay` and
+        // the warden override `Mob.removeWhenFarAway(double)` with `return
+        // false`, so the despawn distance must never drop them.
+        for name in [
+            "cow", "sheep", "villager", "iron_golem", "allay", "snow_golem",
+            "horse", "wolf", "wandering_trader", "warden",
+        ] {
+            assert_eq!(
+                entity_remove_when_far_away(name),
+                Some(RemoveWhenFarAway::Never),
+                "{name} must ignore the despawn distance"
+            );
+        }
+        // `Mob`'s own body answers `true`; the overrides that ask live state are
+        // neither.
+        for name in ["zombie", "skeleton", "creeper", "ghast"] {
+            assert_eq!(
+                entity_remove_when_far_away(name),
+                Some(RemoveWhenFarAway::Always),
+                "{name} drops out at the despawn distance"
+            );
+        }
+        for name in [
+            "pillager", "vindicator", "witch", "piglin", "hoglin", "zombie_villager",
+            "cod", "salmon", "axolotl", "cat", "ocelot", "chicken",
+        ] {
+            assert_eq!(
+                entity_remove_when_far_away(name),
+                Some(RemoveWhenFarAway::Conditional),
+                "{name} asks live state"
+            );
+        }
+    }
+
+    #[test]
+    fn entity_peaceful_despawn_is_read_from_the_jar_hierarchy() {
+        // `Monster.shouldDespawnInPeaceful()` answers true, and `Ghast` declares
+        // its own override even though it is only a `FlyingMob`.
+        for name in ["ghast", "warden", "wither", "zombie", "phantom"] {
+            assert_eq!(
+                entity_should_despawn_in_peaceful(name),
+                Some(true),
+                "{name} is discarded on Peaceful"
+            );
+        }
+        // `EnderDragon` is a plain `Mob`, `Hoglin` an `Animal` and `Shulker` an
+        // `AbstractGolem`: none of them answers true.
+        for name in ["ender_dragon", "hoglin", "shulker", "cow", "villager"] {
+            assert_eq!(
+                entity_should_despawn_in_peaceful(name),
+                Some(false),
+                "{name} survives Peaceful"
+            );
+        }
+        // `Slime` answers `getSize() > 0`, so the jar gives no type-level answer.
+        assert_eq!(entity_should_despawn_in_peaceful("slime"), None);
+        assert_eq!(entity_should_despawn_in_peaceful("magma_cube"), None);
+    }
+
+    #[test]
+    fn entity_loot_pickup_is_read_from_the_jar_hierarchy() {
+        for name in ["dolphin", "panda", "pillager", "piglin_brute", "villager",
+                     "fox", "piglin", "skeleton", "zombie"] {
+            assert_eq!(entity_can_pick_up_loot(name), Some(true), "{name}");
+        }
+        for name in ["cow", "sheep", "ghast", "ender_dragon"] {
+            assert_eq!(entity_can_pick_up_loot(name), Some(false), "{name}");
+        }
+    }
+
+    #[test]
+    fn entity_bucket_persistence_is_read_from_the_jar_hierarchy() {
+        // `AbstractFish` and `Axolotl` answer `fromBucket()` from
+        // `requiresCustomPersistence`, so a mob out of a bucket is kept.
+        for name in ["axolotl", "cod", "salmon", "tropical_fish", "pufferfish",
+                     "tadpole"] {
+            assert_eq!(entity_persists_from_bucket(name), Some(true), "{name}");
+        }
+        assert_eq!(entity_persists_from_bucket("dolphin"), Some(false));
+        assert_eq!(entity_persists_from_bucket("cow"), Some(false));
+    }
+
+    /// The hand-written `ENTITY_REGISTRY_1211` columns and the generated
+    /// `entity_types` rows are the same 130 registrations, read two ways: this
+    /// test is the drift guard that keeps the compiled table honest until the
+    /// last consumer moves onto the artefact.
+    #[test]
+    fn compiled_spec_columns_agree_with_the_pinned_artifact() {
+        for entry in ENTITY_REGISTRY_1211.iter() {
+            let name = entry.name;
+            let row = entity_type_fact_row(name)
+                .unwrap_or_else(|| panic!(
+                    "no entity_types row for {name}; regenerate \
+                     assets/vanilla_world_facts_1211.json with \
+                     `python3 tools/vanilla_world_facts.py --write`"
+                ));
+            let number = |key: &str| row.get(key).map(|value| value.num());
+            let close = |found: Option<f32>, want: f32, key: &str| {
+                let found = found.unwrap_or_else(|| panic!("{name} has no {key}"));
+                assert!(
+                    (found - want).abs() < 1e-4,
+                    "{name} {key} {found} != {want}"
+                );
+            };
+            close(number("width").map(|value| value as f32), entry.width, "width");
+            close(number("height").map(|value| value as f32), entry.height, "height");
+            // The artefact omits `eye_height` where the builder never sets it;
+            // `EntityDimensions` then defaults `eyeHeight = height * 0.85`.
+            close(
+                number("eye_height").map(|value| value as f32),
+                entry.height * 0.85,
+                "eye_height default",
+            );
+            assert!(
+                (number("eye_height").map(|value| value as f32)
+                    .unwrap_or(entry.height * 0.85)
+                    - entry.eye_height)
+                    .abs()
+                    < 1e-4,
+                "{name} eye_height != {}",
+                entry.eye_height
+            );
+            assert_eq!(
+                row.get("category").map(|value| value.str()),
+                Some(match entry.category {
+                    EntityMobCategory::Monster => "MONSTER",
+                    EntityMobCategory::Creature => "CREATURE",
+                    EntityMobCategory::Ambient => "AMBIENT",
+                    EntityMobCategory::Axolotls => "AXOLOTLS",
+                    EntityMobCategory::UndergroundWaterCreature =>
+                        "UNDERGROUND_WATER_CREATURE",
+                    EntityMobCategory::WaterCreature => "WATER_CREATURE",
+                    EntityMobCategory::WaterAmbient => "WATER_AMBIENT",
+                    EntityMobCategory::Misc => "MISC",
+                }),
+                "{name} category"
+            );
+            assert_eq!(
+                fact_flag(row, "fire_immune"),
+                Some(entry.fire_immune),
+                "{name} fire_immune"
+            );
+            assert_eq!(
+                entity_update_interval(name),
+                Some(entry.update_interval),
+                "{name} update_interval"
+            );
+            assert_eq!(
+                number("client_tracking_range").map(|value| value as i32),
+                Some(entry.client_tracking_range),
+                "{name} client_tracking_range"
+            );
+            // A non-living type carries no attribute supplier, and the compiled
+            // table spells that as 0.0.
+            let health = entity_max_health(name).unwrap_or(0.0);
+            assert!(
+                (health - entry.max_health).abs() < 1e-4,
+                "{name} max_health {health} != {}",
+                entry.max_health
+            );
+        }
     }
 
     #[test]

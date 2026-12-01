@@ -104,7 +104,7 @@ ASSET = ROOT / "assets/vanilla_world_facts_1211.json"
 PIN = ROOT / "tools/vanilla_world_facts.pin.json"
 PACK = ROOT / "datapacks/vanilla"
 EXTRACTOR = "tools/vanilla_world_facts.py"
-EXTRACTOR_VERSION = 2
+EXTRACTOR_VERSION = 3
 SCHEMA_FORMAT = 1
 MC_VERSION = "1.21.1"
 CLIENT_JAR_SHA1 = "30c73b1c5da787909b2f73340419fdf13b9def88"
@@ -132,6 +132,14 @@ CLASSES = {
     "entity_type": "net.minecraft.world.entity.EntityType",
     "entity_type_builder": "net.minecraft.world.entity.EntityType$Builder",
     "mob_category": "net.minecraft.world.entity.MobCategory",
+    "mob": "net.minecraft.world.entity.Mob",
+    "monster": "net.minecraft.world.entity.monster.Monster",
+    "enemy": "net.minecraft.world.entity.monster.Enemy",
+    "bucketable": "net.minecraft.world.entity.animal.Bucketable",
+    "default_attributes": "net.minecraft.world.entity.ai.attributes.DefaultAttributes",
+    "attribute_supplier_builder":
+        "net.minecraft.world.entity.ai.attributes.AttributeSupplier$Builder",
+    "attributes": "net.minecraft.world.entity.ai.attributes.Attributes",
     "blocks": "net.minecraft.world.level.block.Blocks",
     "registry": "net.minecraft.core.Registry",
     "bootstrap_context": "net.minecraft.data.worldgen.BootstrapContext",
@@ -193,6 +201,16 @@ EXPECTED = {
     "creative_tabs": 14,
     "variants": {"wolf": 9, "cat": 11, "frog": 3, "parrot": 5, "fox": 2,
                  "rabbit": 7, "axolotl": 5, "horse": 7, "boat": 9},
+    # The class-hierarchy answers of the 1.21.1 build. A mismatch means the
+    # hierarchy moved under the generator, so the run fails rather than shipping
+    # a moved table.
+    "entity_behaviour": {
+        "should_despawn_in_peaceful": 33,
+        "remove_when_far_away_never": 32,
+        "remove_when_far_away_conditional": 18,
+        "can_pick_up_loot": 16,
+        "persists_from_bucket": 6,
+    },
 }
 
 BIOME_CLIMATE_FIELDS = ("temperature", "downfall", "has_precipitation")
@@ -202,7 +220,27 @@ BIOME_EFFECT_FIELDS = ("sky_color", "fog_color", "water_color", "water_fog_color
 # (attachment, feature flags, save/summon suppression) is irrelevant here, and a
 # member that does not resolve leaves the row incomplete, which fails.
 BUILDER_MEMBERS = ("of", "createNothing", "sized", "eyeHeight", "fireImmune",
-                   "clientTrackingRange")
+                   "clientTrackingRange", "updateInterval")
+
+# The `Mob` members whose body a subclass may replace, with the exact descriptor
+# each one has. `checkDespawn` dispatches every one of them virtually, so a row's
+# value is whatever the nearest declaration in the entity class's superclass
+# chain says — never a hand-named list of types.
+MOB_PREDICATES = (
+    ("remove_when_far_away", "removeWhenFarAway", "(D)Z"),
+    ("should_despawn_in_peaceful", "shouldDespawnInPeaceful", "()Z"),
+    ("requires_custom_persistence", "requiresCustomPersistence", "()Z"),
+)
+
+# `Mob.setCanPickUpLoot(Z)V`, the setter a mob's constructor or spawn finaliser
+# calls to arm loot pickup. `Mob.readAdditionalSaveData` also calls it, but that
+# restores a saved flag and cannot make a type loot-capable, so the site has to
+# be one of these methods.
+PICK_UP_LOOT_MEMBER = ("setCanPickUpLoot", "(Z)V")
+PICK_UP_LOOT_METHODS = ("<init>", "finalizeSpawn")
+
+REMOVAL_POLICIES = ("always", "never", "conditional")
+PICK_UP_LOOT_POLICIES = ("always", "spawn_roll", "self_copy", "never")
 
 DERIVATION = {
     "biome_visuals": "resource: the jar's own data/minecraft/worldgen/biome/*.json, "
@@ -214,7 +252,12 @@ DERIVATION = {
                        "checked against the jar",
     "entity_types": "bytecode: EntityType.<clinit> and each entry's "
                     "EntityType.Builder calls, member names resolved by descriptor "
-                    "through the pinned mappings",
+                    "through the pinned mappings; the per-type behaviour facts are "
+                    "the class hierarchy DefaultAttributes.<clinit> names for the "
+                    "type, each class's createAttributes() chain (Attributes "
+                    "MAX_HEALTH last write wins), and the Mob member the class "
+                    "resolves to for removeWhenFarAway, shouldDespawnInPeaceful, "
+                    "requiresCustomPersistence and setCanPickUpLoot",
     "mob_variants": "bytecode: CatVariant/FrogVariant/WolfVariants key order and "
                     "bootstrap asset strings, and every variant enum's static "
                     "initializer; resource: data/minecraft/wolf_variant/*.json",
@@ -739,6 +782,49 @@ def builder_defaults(bytecode, mappings, owner, named):
     return defaults
 
 
+def bootstrap_constructors(bytecode, klass, named):
+    """{bootstrap index: obf class whose constructor the handle invokes}.
+
+    `EntityType.<clinit>` passes each registration's entity factory as a method
+    reference (`Allay::new`), which javac compiles to an `invokedynamic` whose
+    bootstrap entry names `REF_newInvokeSpecial <class>."<init>"`. That handle is
+    the only place the jar states which class an `EntityType` registers, so the
+    class is read from it rather than inferred from a constructor's name.
+    """
+    table = {}
+    inside = False
+    current = None
+    for line in bytecode.verbose(klass).splitlines():
+        if line.startswith("BootstrapMethods:"):
+            inside = True
+            continue
+        if not inside:
+            continue
+        if line and not line.startswith(" "):
+            break
+        head = re.match(r"^\s+(\d+): #", line)
+        if head:
+            current = int(head.group(1))
+            continue
+        handle = re.search(r'REF_newInvokeSpecial ([\w$]+)\.', line)
+        if handle and current is not None and '"<init>"' in line:
+            table[current] = handle.group(1)
+    if not table:
+        fail(f"{named} declares no constructor method references")
+    return table
+
+
+def factory_handle(body):
+    """The bootstrap index of the entity factory method reference in one body."""
+    for opcode, operand in body:
+        if opcode != "invokedynamic":
+            continue
+        match = re.search(r"InvokeDynamic #(\d+):create:", operand)
+        if match:
+            return int(match.group(1))
+    return None
+
+
 def entity_types(bytecode, mappings, obf):
     """Every `EntityType` registration with the builder values that define it."""
     owner = obf["entity_type"]
@@ -748,6 +834,7 @@ def entity_types(bytecode, mappings, obf):
                                 CLASSES["entity_type_builder"])
     if "clientTrackingRange" not in defaults:
         fail(f"{CLASSES['entity_type_builder']} starts without a tracking range")
+    factories = bootstrap_constructors(bytecode, owner, named)
     rows = []
     for field, pending in putstatic_groups(static_body(bytecode, owner, named), owner):
         if field is None:
@@ -787,17 +874,515 @@ def entity_types(bytecode, mappings, obf):
         tracking = (integer(calls["clientTrackingRange"][0], where)
                     if "clientTrackingRange" in calls
                     else defaults["clientTrackingRange"])
+        handle = factory_handle(pending)
+        if handle is None:
+            # `EntityType.Builder.of(MobCategory)` hands over the factory that
+            # returns null, so `player` registers no entity class of its own; the
+            # attribute supplier names it instead. Any other shape is a
+            # registration the reader does not model.
+            if "createNothing" not in calls:
+                fail(f"{where} registers no entity factory method reference and "
+                     f"is not a createNothing registration")
+            klass = None
+        else:
+            if handle not in factories:
+                fail(f"{where} has no constructor method reference at "
+                     f"bootstrap #{handle}")
+            klass = mappings.named_class(factories[handle])
+            if klass is None:
+                fail(f"{where} registers {factories[handle]}, which the "
+                     "mappings do not name")
         row = {
             "id": "minecraft:" + identifiers[0],
+            "entity_class": klass,
             "width": decimal(calls["sized"][0], where),
             "height": decimal(calls["sized"][1], where),
             "category": mappings.named_field(obf["mob_category"], category[1][1]),
             "fire_immune": "fireImmune" in calls,
             "client_tracking_range": tracking,
+            # `EntityType.updateInterval` is the client sync period in ticks; an
+            # entry that never calls `updateInterval` keeps the builder default,
+            # which is a fact of the builder's own constructor.
+            "update_interval": (integer(calls["updateInterval"][0], where)
+                                if "updateInterval" in calls
+                                else defaults["updateInterval"]),
         }
         if "eyeHeight" in calls:
             row["eye_height"] = decimal(calls["eyeHeight"][0], where)
         rows.append(row)
+    return rows
+
+
+# --- entity behaviour facts ------------------------------------------------
+
+def class_header(bytecode, klass, named):
+    """The javap declaration line of `klass`, with every generic block removed."""
+    header = None
+    for line in bytecode.text(klass).splitlines():
+        pattern = r"\b(?:class|interface|enum|record) " + re.escape(klass) + r"\b"
+        if re.search(pattern, line):
+            header = line
+            break
+    if header is None:
+        fail(f"javap printed no class header for {named} ({klass})")
+    for _ in range(4):
+        header = re.sub(r"<[^<>]*>", "", header)
+    return header
+
+
+def class_interfaces(bytecode, klass, named):
+    """The obf interfaces `klass` itself implements, in declaration order."""
+    header = class_header(bytecode, klass, named)
+    match = re.search(r" implements ([\w$., ]+?)\s*\{?\s*$", header)
+    if match is None:
+        return []
+    return [entry.strip() for entry in match.group(1).split(",") if entry.strip()]
+
+
+def entity_registration_ids(bytecode, mappings, obf):
+    """{`EntityType` static field: registry id} for every registration.
+
+    `entity_types` reports the builder facts; this is the field each id was
+    stored in, which is how `DefaultAttributes.<clinit>` names the same type.
+    """
+    owner = obf["entity_type"]
+    builder = obf["entity_type_builder"]
+    named = CLASSES["entity_type"]
+    identifiers = {}
+    for field, pending in putstatic_groups(static_body(bytecode, owner, named), owner):
+        if field is None:
+            continue
+        events = simulate(pending, owner, f"{named}.{field[1]}")
+        if not any(ref[0] == builder for _, ref, _ in events):
+            continue
+        names = strings_in(pending)
+        if len(names) != 1:
+            fail(f"{named}.{field[1]} has {len(names)} string constants, expected one id")
+        identifiers[field[1]] = names[0]
+    return identifiers
+
+
+def default_attributes(bytecode, mappings, obf):
+    """{`EntityType` field: (entity class, its `createAttributes` obf name)}.
+
+    `DefaultAttributes.<clinit>` builds one `ImmutableMap` entry per living type
+    as `getstatic EntityType.X; invokestatic <class>.createAttributes();
+    invokevirtual AttributeSupplier$Builder.build();
+    invokevirtual ImmutableMap$Builder.put(System,Object)`. The `invokestatic`
+    names the type's own class, so the entry is the id -> class link the
+    behaviour tier follows; a type the map omits is not a `LivingEntity`.
+    """
+    owner = obf["default_attributes"]
+    named = CLASSES["default_attributes"]
+    entity_type = obf["entity_type"]
+    builder = obf["attribute_supplier_builder"]
+    entries = {}
+    field = None
+    klass = None
+    member = None
+    for opcode, operand in static_body(bytecode, owner, named):
+        if opcode == "getstatic":
+            reference = field_ref(operand, owner)
+            if reference is not None and reference[0] == entity_type:
+                field = reference[1]
+        elif opcode == "invokestatic":
+            reference = call_ref(operand, owner)
+            if reference is not None and reference[2] == f"()L{builder};":
+                klass, member = reference[0], reference[1]
+        elif opcode == "invokevirtual" and "ImmutableMap$Builder.put" in operand:
+            if field is not None and klass is not None:
+                entries[field] = (klass, member)
+            field = klass = member = None
+    return entries
+
+
+JAVAP_TYPES = {descriptor: named for named, descriptor in JAVA_PRIMITIVES.items()}
+
+
+def signature_descriptor(signature):
+    """The JVM descriptor a javap signature spells, or None when it is generic.
+
+    javap prints the parameter list and the return type as separate words, so an
+    overloaded member (`Mob.a(CompoundTag)` next to `Mob.a(EntityType, boolean)`)
+    is only identified once both halves are turned back into a descriptor.
+    """
+    head = signature.partition("(")[0]
+    words = head.split()
+    if len(words) < 2:
+        return None
+    tokens = signature_tokens(signature)
+    if any(token is None for token in tokens):
+        return None
+    returned = re.sub(r"<[^<>]*>", "", words[-2])
+    if returned in JAVA_PRIMITIVES:
+        tail = JAVA_PRIMITIVES[returned]
+    elif returned.endswith("[]"):
+        tail = "[L" + returned[:-2] + ";"
+    elif len(returned) == 1 and returned.isupper():
+        return None
+    else:
+        tail = "L" + returned + ";"
+    return "(" + "".join(tokens) + ")" + tail
+
+
+def signature_matches(descriptor, signature):
+    """True when one javap method signature is exactly `descriptor`.
+
+    javap prints a method's parameter list and its return type as two separate
+    words, so a member that is overloaded on its parameter list (`Mob.h(double)`
+    next to `Mob.h(LivingEntity)`) is only identified by checking both halves.
+    """
+    return_type = descriptor[descriptor.find(")") + 1:]
+    named = JAVAP_TYPES.get(return_type)
+    words = signature.partition("(")[0].split()
+    if named is None or len(words) < 2 or words[-2] != named:
+        return False
+    return parameters_match(descriptor, signature)
+
+
+def attribute_factory(signature, builder):
+    """True for the javap signature of `static <builder> name()`."""
+    head, _, params = signature.partition("(")
+    words = head.split()
+    return (len(words) >= 3 and "static" in words[:-1] and words[-2] == builder
+            and "(" + params == "()")
+
+
+def attribute_body(bytecode, klass, member, builder, named):
+    """The `createAttributes` body `klass.member` links to, walking up the chain.
+
+    javac names the owner of an inherited static call as the class the source
+    expression spells (`AbstractChestedHorse.createAttributes()`), so the member
+    is resolved the way the JVM links it rather than from the class alone.
+    """
+    owner = klass
+    while owner is not None:
+        for signature, body in bytecode.methods(owner).items():
+            if (signature.split("(")[0].split()[-1] == member
+                    and attribute_factory(signature, builder)):
+                return owner, body
+        owner = superclass(bytecode, owner, named)
+    fail(f"{named}: {klass}.{member} resolves to no attribute factory")
+
+
+def default_max_health(bytecode, mappings, obf):
+    """`Attributes.MAX_HEALTH`'s own `RangedAttribute` default.
+
+    It is the value a supplier has when no `createAttributes` in the chain adds
+    the attribute, so the health resolver starts from it instead of a constant.
+    """
+    owner = obf["attributes"]
+    named = CLASSES["attributes"]
+    field = field_obf(mappings, owner, "MAX_HEALTH")
+    body = static_body(bytecode, owner, named)
+    for index, (opcode, operand) in enumerate(body):
+        if opcode != "putstatic":
+            continue
+        reference = field_ref(operand, owner)
+        if reference is None or reference[1] != field:
+            continue
+        for earlier in body[max(index - 8, 0):index]:
+            if earlier[0] != "ldc2_w":
+                continue
+            match = re.search(r"// double (\S+)$", earlier[1])
+            if match:
+                return float(match.group(1).rstrip("d"))
+        fail(f"{named}.{field} stores no double default")
+    fail(f"{named} never stores {field}")
+
+
+MAX_HEALTH_ADD = re.compile(r"\(L[^;]+;D\)L[^;]+;")
+
+
+def max_health_by_class(bytecode, mappings, obf, factories):
+    """{entity class: the `Attributes.MAX_HEALTH` its attribute chain leaves}.
+
+    A `createAttributes` body either starts from a superclass factory
+    (`invokestatic ...()LAttributeSupplier$Builder;`) or from the attribute's own
+    default, then adds attributes in order; the last `MAX_HEALTH` write wins.
+    """
+    attributes = obf["attributes"]
+    builder = obf["attribute_supplier_builder"]
+    target = field_obf(mappings, attributes, "MAX_HEALTH")
+    named = CLASSES["attributes"]
+    default = default_max_health(bytecode, mappings, obf)
+    cache = {}
+
+    def value_of(klass, member, depth=0):
+        key = (klass, member)
+        if key in cache:
+            return cache[key]
+        if depth > 32:
+            fail(f"{named}: the createAttributes chain is deeper than 32 classes "
+                 f"at {klass}")
+        owner, body = attribute_body(bytecode, klass, member, builder, named)
+        value = default
+        # One `add(Attributes.X, <double>)` chain: the attribute is pushed by a
+        # `getstatic`, the value by the constant load right after it, and the
+        # call consumes both. Only the call clears them, so an add keeps the pair
+        # it pushed.
+        field = None
+        constant = None
+        for opcode, operand in body:
+            if opcode == "getstatic":
+                reference = field_ref(operand, owner)
+                field = (reference[1]
+                         if reference is not None and reference[0] == attributes
+                         else None)
+                continue
+            if opcode == "ldc2_w":
+                match = re.search(r"// double (\S+)$", operand)
+                constant = float(match.group(1).rstrip("d")) if match else None
+                continue
+            if opcode in DCONST:
+                constant = DCONST[opcode]
+                continue
+            if opcode == "invokevirtual":
+                reference = call_ref(operand, owner)
+                if (reference is not None and MAX_HEALTH_ADD.fullmatch(reference[2])
+                        and field == target):
+                    if constant is None:
+                        fail(f"{owner} adds MAX_HEALTH without a double constant")
+                    value = constant
+            elif opcode == "invokestatic":
+                reference = call_ref(operand, owner)
+                if reference is not None and reference[2] == f"()L{builder};":
+                    value = value_of(reference[0], reference[1], depth + 1)
+            field = None
+            constant = None
+        cache[key] = value
+        return value
+
+    return {(klass, member): value_of(klass, member) for klass, member in factories}
+
+
+def entity_behaviour(bytecode, mappings, obf, rows):
+    """Append the per-type `Mob` and attribute facts to the `entity_types` rows.
+
+    Every value comes from the class the registration names, never from a list of
+    type names: `should_despawn_in_peaceful` and `remove_when_far_away` are the
+    bodies the class resolves to for the `Mob` members `checkDespawn` dispatches,
+    `max_health` is the attribute supplier `DefaultAttributes` registers for the
+    type, and `can_pick_up_loot` is a `setCanPickUpLoot` call site.
+    """
+    by_name = {named: klass for klass, named in mappings.classes.items()}
+    identifiers = entity_registration_ids(bytecode, mappings, obf)
+    field_of = {identifier: field for field, identifier in identifiers.items()}
+    attributes = default_attributes(bytecode, mappings, obf)
+    health = max_health_by_class(bytecode, mappings, obf,
+                                sorted(set(attributes.values())))
+    mob = obf["mob"]
+    monster = obf["monster"]
+    enemy = obf["enemy"]
+    chains = {}
+
+    def chain(klass):
+        if klass not in chains:
+            out = []
+            current = klass
+            while current is not None:
+                out.append(current)
+                current = superclass(bytecode, current,
+                                     mappings.named_class(current) or current)
+            chains[klass] = out
+        return chains[klass]
+
+    def resolved(klass, member, descriptor):
+        """(declaring class, body) for the nearest declaration of one member."""
+        for owner in chain(klass):
+            for signature, body in bytecode.methods(owner).items():
+                if (signature.partition("(")[0].split()[-1] == member
+                        and signature_matches(descriptor, signature)):
+                    return owner, body
+        fail(f"{klass} resolves no {member}{descriptor}")
+
+    def self_calls(owner, body):
+        """The official names of every invocation one predicate body makes.
+
+        javap omits the owner of a call that resolves against the class being
+        disassembled, which includes one a superclass declares, so the name is
+        looked up along the whole superclass chain before it is reported as
+        unresolved.
+        """
+        names = []
+        for opcode, operand in body:
+            if not opcode.startswith("invoke"):
+                continue
+            reference = call_ref(operand, owner)
+            if reference is None:
+                continue
+            name = next((found for found in (
+                mappings.try_overload_name(candidate, reference[1], reference[2])
+                for candidate in chain(owner)) if found is not None), None)
+            if name is None:
+                name = f"unresolved {reference[1]}{reference[2]}"
+            if name not in names:
+                names.append(name)
+        return names
+
+    def constants_in(body):
+        """The double constants a predicate body compares against."""
+        values = []
+        for opcode, operand in body:
+            if opcode == "ldc2_w":
+                match = re.search(r"// double (\S+)$", operand)
+                if match:
+                    values.append(float(match.group(1).rstrip("d")))
+            elif opcode in DCONST and DCONST[opcode] != 1.0:
+                values.append(DCONST[opcode])
+        return values
+
+    members = {}
+    for role, name, descriptor in MOB_PREDICATES:
+        members[role] = mappings.descriptor_obf(mob, name, descriptor)
+    pick_up = mappings.descriptor_obf(mob, *PICK_UP_LOOT_MEMBER)
+    reads_pick_up = mappings.descriptor_obf(mob, "canPickUpLoot", "()Z")
+
+    # `fromBucket`: the member name the working `requiresCustomPersistence`
+    # override calls is only resolvable through the class that declares it, and
+    # `Bucketable` is an interface that does not carry it in the mappings.
+    bucket = set()
+    for klass in sorted({klass for klass, _ in attributes.values()}):
+        for owner in chain(klass):
+            for obfs in (mappings.declared_methods(owner).get("fromBucket") or ()):
+                bucket.add((owner, obfs))
+
+    # A loot-pickup site only counts when the class arms the flag as it is
+    # constructed or finalised; `readAdditionalSaveData` also calls the setter,
+    # but it restores a saved flag and cannot make a type loot-capable.
+    closures = set()
+    for klass in sorted({klass for klass, _ in attributes.values()}):
+        closures.update(chain(klass))
+    sites = {}
+    for klass in sorted(closures):
+        for signature, body in bytecode.methods(klass).items():
+            name = signature.split("(")[0].split()[-1]
+            descriptor = signature_descriptor(signature)
+            if name == klass:
+                official = {"<init>"}
+            elif descriptor is None:
+                continue
+            else:
+                official = mappings.descriptor_names(klass, name, descriptor)
+            # A constant `true` counts wherever the class writes it: `Pillager`
+            # arms the flag in `readAdditionalSaveData` as well as a constructor.
+            # A computed argument only counts from the constructor or the spawn
+            # finaliser, because `Mob.readAdditionalSaveData` recomputes the flag
+            # from the saved compound tag and cannot make a type loot-capable.
+            spawn_site = bool(official & set(PICK_UP_LOOT_METHODS))
+            for index, (opcode, operand) in enumerate(body):
+                if opcode != "invokevirtual":
+                    continue
+                reference = call_ref(operand, klass)
+                if reference is None or reference[2] != "(Z)V":
+                    continue
+                if reference[1] != pick_up or reference[0] not in (mob, klass):
+                    continue
+                if index == 0:
+                    fail(f"{klass}.{signature} sets the loot flag with no operand")
+                previous = body[index - 1]
+                if previous[0] == "iconst_1":
+                    arm = "always"
+                elif not spawn_site:
+                    continue
+                elif (previous[0].startswith("invoke")
+                      and (call_ref(previous[1], klass) or ("", "", ""))[1]
+                      == reads_pick_up):
+                    arm = "self_copy"
+                else:
+                    arm = "spawn_roll"
+                sites.setdefault(klass, {}).setdefault(
+                    arm, sorted(official)[0] if official else name)
+
+    living = by_name["net.minecraft.world.entity.LivingEntity"]
+    class_of = {}
+    for row in rows:
+        field = field_of.get(row["id"].removeprefix("minecraft:"))
+        if field is None:
+            fail(f"{row['id']} has no EntityType static field")
+        supplier = attributes.get(field)
+        klass = by_name.get(row["entity_class"]) if row["entity_class"] else None
+        if klass is None and supplier is not None:
+            # A `createNothing` registration (`player`) names no entity class, so
+            # the attribute supplier is the class evidence the jar carries.
+            klass = supplier[0]
+            row["entity_class"] = mappings.named_class(klass)
+            row["entity_class_source"] = "default_attributes"
+        class_of[row["id"]] = (klass, supplier)
+
+    def not_a_mob(row):
+        """The facts of a type `Mob.checkDespawn` never examines."""
+        row["should_despawn_in_peaceful"] = False
+        row["remove_when_far_away"] = None
+        row["requires_custom_persistence"] = []
+        row["persists_from_bucket"] = False
+        row["can_pick_up_loot"] = False
+        row["can_pick_up_loot_site"] = "never"
+
+    for row in rows:
+        klass, supplier = class_of[row["id"]]
+        if klass is None:
+            fail(f"{row['id']} registers no entity class and no attribute "
+                 "supplier, so nothing in the jar names its behaviour")
+        hierarchy = chain(klass)
+        interfaces = set()
+        for owner in hierarchy:
+            interfaces.update(class_interfaces(bytecode, owner,
+                                               mappings.named_class(owner) or owner))
+        row["is_monster_subclass"] = monster in hierarchy
+        row["implements_enemy"] = enemy in interfaces
+        if (supplier is not None) != (living in hierarchy):
+            fail(f"{row['id']} disagrees with DefaultAttributes about whether it "
+                 "is a LivingEntity")
+        row["max_health"] = health[supplier] if supplier is not None else None
+        if mob not in hierarchy:
+            # `Mob.checkDespawn` never examines a type that is not a `Mob` (an
+            # arrow, a boat, `armor_stand`, `player`), so none of its predicates
+            # own anything here and reporting `always`/`never` would invent a
+            # policy vanilla never asks.
+            not_a_mob(row)
+            continue
+        owner, body = resolved(klass, members["should_despawn_in_peaceful"], "()Z")
+        shapes = [opcode for opcode, _ in body]
+        if shapes == ["iconst_0", "ireturn"]:
+            row["should_despawn_in_peaceful"] = False
+        elif shapes == ["iconst_1", "ireturn"]:
+            row["should_despawn_in_peaceful"] = True
+        else:
+            # `Slime` answers `getSize() > 0`, so the type-level fact is a shape
+            # rather than a constant: the artifact records that the answer is
+            # state dependent and the evidence it depends on, never a guess.
+            row["should_despawn_in_peaceful"] = None
+            row["should_despawn_in_peaceful_owner"] = mappings.named_class(owner)
+            row["should_despawn_in_peaceful_predicates"] = self_calls(owner, body)
+        owner, body = resolved(klass, members["remove_when_far_away"], "(D)Z")
+        shapes = [opcode for opcode, _ in body]
+        if shapes == ["iconst_1", "ireturn"]:
+            row["remove_when_far_away"] = "always"
+        elif shapes == ["iconst_0", "ireturn"]:
+            row["remove_when_far_away"] = "never"
+        else:
+            row["remove_when_far_away"] = "conditional"
+            row["remove_when_far_away_owner"] = mappings.named_class(owner)
+            row["remove_when_far_away_predicates"] = self_calls(owner, body)
+            row["remove_when_far_away_constants"] = constants_in(body)
+        owner, body = resolved(klass, members["requires_custom_persistence"], "()Z")
+        calls = self_calls(owner, body)
+        row["requires_custom_persistence"] = calls
+        row["persists_from_bucket"] = any(
+            (call_ref(operand, owner) or ("", ""))[0:2] in bucket
+            for opcode, operand in body if opcode.startswith("invoke"))
+        arms = {}
+        for parent in hierarchy:
+            for arm, method in sites.get(parent, {}).items():
+                arms.setdefault(arm, (parent, method))
+        site = next((arm for arm in PICK_UP_LOOT_POLICIES if arm in arms), "never")
+        row["can_pick_up_loot_site"] = site
+        row["can_pick_up_loot"] = site in ("always", "spawn_roll")
+        if site != "never":
+            source, method = arms[site]
+            row["can_pick_up_loot_owner"] = mappings.named_class(source)
+            row["can_pick_up_loot_method"] = method
     return rows
 
 
@@ -1036,15 +1621,7 @@ def superclass(bytecode, klass, named):
     parameter can carry its own `extends` bound, so the generic blocks are
     removed before the header is read.
     """
-    header = None
-    for line in bytecode.text(klass).splitlines():
-        if re.search(r"\bclass " + re.escape(klass) + r"\b", line):
-            header = line
-            break
-    if header is None:
-        fail(f"javap printed no class header for {named} ({klass})")
-    for _ in range(4):
-        header = re.sub(r"<[^<>]*>", "", header)
+    header = class_header(bytecode, klass, named)
     match = re.search(r" extends ([\w$]+)", header)
     return match.group(1) if match else None
 
@@ -2162,8 +2739,9 @@ def build(jar_path, mappings_path, pack=None):
         "about": (
             "World facts the 1.21.1 jar itself carries: per-biome effects colours and "
             "climate, the map decoration table with its sprite and record flags, every "
-            "entity type's dimensions, category, fire immunity and client tracking "
-            "range, the mob variant registries and enums in registration order, "
+            "entity type's dimensions, category, fire immunity, client tracking range, "
+            "sync interval, attribute supplier health and despawn/persistence/pickup "
+            "behaviour, the mob variant registries and enums in registration order, "
             "every entity renderer's shadow radius and default texture, and every "
             "creative tab's ordered item list. "
             "`derivation` names the tier of every section: `resource` reads jar members "
@@ -2188,7 +2766,8 @@ def build(jar_path, mappings_path, pack=None):
         bytecode = Bytecode(payload, work)
         obf = facts["obf"]
         facts["map_decorations"] = map_decorations(bytecode, mappings, obf)
-        facts["entity_types"] = entity_types(bytecode, mappings, obf)
+        facts["entity_types"] = entity_behaviour(
+            bytecode, mappings, obf, entity_types(bytecode, mappings, obf))
         facts["mob_variants"] = mob_variants(bytecode, mappings, obf)
         shadows, textures = entity_renderer_facts(bytecode, mappings, obf)
         facts["entity_shadow_radii"] = shadows
@@ -2295,6 +2874,64 @@ def validate(facts):
         if "eye_height" in row and not 0 <= row["eye_height"] <= row["height"]:
             fail(f"artifact entity type {row['id']} has an eye_height outside "
                  "its height")
+        if not isinstance(row["update_interval"], int) or row["update_interval"] <= 0:
+            fail(f"artifact entity type {row['id']} has no update interval")
+        for field in ("is_monster_subclass", "implements_enemy",
+                      "persists_from_bucket", "can_pick_up_loot"):
+            if not isinstance(row[field], bool):
+                fail(f"artifact entity type {row['id']} has a non-boolean {field}")
+        # `null` is the honest answer for `Slime`/`MagmaCube`, whose override asks
+        # the entity's live size; a state-dependent answer is never pinned to a
+        # constant here, and the evidence keys say what it depends on.
+        if row["should_despawn_in_peaceful"] is not None \
+                and not isinstance(row["should_despawn_in_peaceful"], bool):
+            fail(f"artifact entity type {row['id']} has a non-boolean "
+                 "should_despawn_in_peaceful")
+        if row["should_despawn_in_peaceful"] is None \
+                and not row.get("should_despawn_in_peaceful_predicates"):
+            fail(f"artifact entity type {row['id']} has a state-dependent "
+                 "should_despawn_in_peaceful with no predicate evidence")
+        if row["remove_when_far_away"] is not None \
+                and row["remove_when_far_away"] not in REMOVAL_POLICIES:
+            fail(f"artifact entity type {row['id']} has an unknown removal policy "
+                 f"{row['remove_when_far_away']}")
+        if row["can_pick_up_loot_site"] not in PICK_UP_LOOT_POLICIES:
+            fail(f"artifact entity type {row['id']} has an unknown loot pickup site "
+                 f"{row['can_pick_up_loot_site']}")
+        if row["can_pick_up_loot"] != (row["can_pick_up_loot_site"]
+                                       in ("always", "spawn_roll")):
+            fail(f"artifact entity type {row['id']} disagrees with its own loot "
+                 "pickup site")
+        if not row["entity_class"]:
+            fail(f"artifact entity type {row['id']} names no entity class")
+        if row.get("entity_class_source") not in (None, "default_attributes"):
+            fail(f"artifact entity type {row['id']} has an unknown entity class "
+                 f"source {row['entity_class_source']}")
+        # `max_health` is null exactly when the type has no attribute supplier:
+        # an arrow, a boat and a display entity are not living things.
+        if row["max_health"] is not None and not 0 < row["max_health"]:
+            fail(f"artifact entity type {row['id']} has a non-positive max_health")
+        if row["max_health"] is None and row["remove_when_far_away"] is not None:
+            fail(f"artifact entity type {row['id']} has a despawn policy but no "
+                 "attribute supplier")
+        if row["persists_from_bucket"] and not row["requires_custom_persistence"]:
+            fail(f"artifact entity type {row['id']} persists from a bucket without "
+                 "a requiresCustomPersistence predicate")
+    counts = {
+        "should_despawn_in_peaceful": sum(1 for row in entities
+                                          if row["should_despawn_in_peaceful"]),
+        "remove_when_far_away_never": sum(1 for row in entities
+                                          if row["remove_when_far_away"] == "never"),
+        "remove_when_far_away_conditional": sum(
+            1 for row in entities if row["remove_when_far_away"] == "conditional"),
+        "can_pick_up_loot": sum(1 for row in entities if row["can_pick_up_loot"]),
+        "persists_from_bucket": sum(1 for row in entities
+                                    if row["persists_from_bucket"]),
+    }
+    if counts != {key: EXPECTED["entity_behaviour"][key] for key in counts}:
+        fail(f"artifact entity behaviour counts {counts} are not the pinned "
+             f"{EXPECTED['entity_behaviour']}; the class hierarchy moved under the "
+             "generator")
     variants = facts["mob_variants"]
     for family, _ in VARIANT_FAMILIES:
         table = variants.get(family)
