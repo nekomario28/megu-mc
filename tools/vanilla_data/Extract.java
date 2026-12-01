@@ -13,9 +13,9 @@
 //   `--queries FILE` answers the queries in FILE (same line format as vanilla_vectors.tsv, without
 //   the answer) instead of the generated ones, to check some other table of points against the game.
 //   `--items-only` writes item_facts.tsv + instrument_registry.tsv plus the component facts
-//   (item_attribute_modifiers.tsv, item_food_effects.tsv, item_tool.tsv, item_tool_rules.tsv) and
-//   skips the world data, so the per-item facts can be re-checked without rerunning the data
-//   generator.
+//   (item_attribute_modifiers.tsv, item_food_effects.tsv, item_tool.tsv, item_tool_rules.tsv,
+//   item_block_attack.tsv) and skips the world data, so the per-item facts can be re-checked
+//   without rerunning the data generator.
 //   `--potions-only` writes potion_registry.tsv, potion_effects.tsv, mob_effect_facts.tsv and
 //   game_version.tsv and skips the world data, so the potion/effect registries can be re-checked
 //   without the block-state sweep.
@@ -179,6 +179,7 @@ public class Extract {
 
         extractItemFacts(out);
         extractItemComponentFacts(out);
+        extractItemBlockAttackFacts(out);
         if (itemsOnly) return;
 
         extractPotionFacts(out);
@@ -719,6 +720,104 @@ public class Extract {
         Files.writeString(out.resolve("item_food_effects.tsv"), foodRows.toString());
         Files.writeString(out.resolve("item_tool.tsv"), toolRows.toString());
         Files.writeString(out.resolve("item_tool_rules.tsv"), ruleRows.toString());
+    }
+
+    /// `Item.canMine` is `Item.canAttackBlock`: `ServerPlayerInteractionManager.canDestroyBlock`
+    /// (`aqw.a(jd)`) reads the held item's answer before a break. Every 1.21.1 override answers
+    /// either a constant or `!player.isCreative()` (`SwordItem`, `MaceItem`, `TridentItem`;
+    /// `DebugStickItem` is the constant `false`). The fact is therefore the answer pair
+    /// (creative, survival), read by calling the game's own method with two players whose
+    /// `isCreative()` differs — neither the override list nor its formula is written here.
+    ///
+    /// `item_block_attack.tsv`   id, creative answer (`1`/`0`), survival answer (`1`/`0`). Rows
+    ///                           are written only for items whose pair is not `1,1`, the base
+    ///                           `Item.canAttackBlock` answer.
+    ///
+    /// The player and its interaction manager are allocated without running their constructors
+    /// (a real `ServerPlayerEntity` needs a running server): the only state
+    /// `ServerPlayerEntity.isCreative()` reads is `interactionManager.getGameMode()`, so the probe
+    /// sets exactly that field on each.
+    static void extractItemBlockAttackFacts(Path out) throws Exception {
+        Class<?> regC = cls("net/minecraft/registry/Registry");
+        Class<?> registriesC = cls("net/minecraft/registry/Registries");
+        Class<?> indexedC = cls("net/minecraft/util/collection/IndexedIterable");
+        Class<?> itemC = cls("net/minecraft/item/Item");
+        Class<?> stateC = cls("net/minecraft/block/BlockState");
+        Class<?> worldC = cls("net/minecraft/world/World");
+        Class<?> posC = cls("net/minecraft/util/math/BlockPos");
+        Class<?> playerC = cls("net/minecraft/entity/player/PlayerEntity");
+        Class<?> gameModeC = cls("net/minecraft/world/GameMode");
+        Class<?> managerC = cls("net/minecraft/server/network/ServerPlayerInteractionManager");
+        Class<?> serverPlayerC = cls("net/minecraft/server/network/ServerPlayerEntity");
+        Class<?> serverWorldC = cls("net/minecraft/server/world/ServerWorld");
+
+        Method mRawId = method(indexedC, "getRawId", Object.class);
+        Method mName = method(regC, "getId", Object.class);
+        Method mCanMine = method(itemC, "canMine", stateC, worldC, posC, playerC);
+        Object itemReg = field(registriesC, "ITEM").get(null);
+
+        Object stone = field(cls("net/minecraft/block/Blocks"), "STONE").get(null);
+        Object state = method(cls("net/minecraft/block/Block"), "getDefaultState").invoke(stone);
+        Object pos = field(posC, "ORIGIN").get(null);
+        // The probe never runs a server tick. `isClient` is set so the one override that reads the
+        // level at all (`DebugStickItem.canMine`) takes its immediate-return arm; both of that
+        // method's arms return `false`, so the side does not change any answer.
+        Object world = allocateWithoutConstructor(serverWorldC);
+        field(worldC, "isClient").setBoolean(world, true);
+
+        Object creativePlayer = probePlayer(serverPlayerC, managerC, gameModeC, "CREATIVE");
+        Object survivalPlayer = probePlayer(serverPlayerC, managerC, gameModeC, "SURVIVAL");
+
+        StringBuilder rows = new StringBuilder();
+        for (Object item : (Iterable<?>) itemReg) {
+            int id = (Integer) mRawId.invoke(itemReg, item);
+            String name = String.valueOf(mName.invoke(itemReg, item));
+            boolean creative = (Boolean) mCanMine.invoke(item, state, world, pos, creativePlayer);
+            boolean survival = (Boolean) mCanMine.invoke(item, state, world, pos, survivalPlayer);
+            if (creative && survival) continue; // the base `Item.canAttackBlock` arm
+            if (creative) {
+                throw new IllegalStateException("item " + name + " rejects blocks only outside creative");
+            }
+            rows.append(id).append('\t').append(creative ? 1 : 0)
+                .append('\t').append(survival ? 1 : 0).append('\n');
+        }
+        Files.writeString(out.resolve("item_block_attack.tsv"), rows.toString());
+    }
+
+    /// A synthetic `ServerPlayerEntity` whose `isCreative()` reads the requested game mode.
+    /// `ServerPlayerEntity.isCreative()` is `interactionManager.getGameMode() == GameMode.CREATIVE`,
+    /// so only those two fields are set and everything else stays at its zero value.
+    static Object probePlayer(Class<?> serverPlayerC, Class<?> managerC, Class<?> gameModeC,
+                              String mode) throws Exception {
+        Object manager = allocateWithoutConstructor(managerC);
+        field(managerC, "gameMode").set(manager, enumConst(gameModeC, mode));
+        Object player = allocateWithoutConstructor(serverPlayerC);
+        fieldOfType(serverPlayerC, managerC).set(player, manager);
+        return player;
+    }
+
+    /// `sun.misc.Unsafe.allocateInstance`: the probe needs the objects but not their
+    /// constructors, which require a bootstrapped client or server.
+    static Object allocateWithoutConstructor(Class<?> c) throws Exception {
+        Class<?> unsafeC = Class.forName("sun.misc.Unsafe");
+        Field f = unsafeC.getDeclaredField("theUnsafe");
+        f.setAccessible(true);
+        Object unsafe = f.get(null);
+        return unsafeC.getMethod("allocateInstance", Class.class).invoke(unsafe, c);
+    }
+
+    /// The first field of `type` on `c` or its superclasses. Used instead of a mapping name for
+    /// `ServerPlayerEntity.interactionManager`, whose spelling is not a fact this probe owns.
+    static Field fieldOfType(Class<?> c, Class<?> type) {
+        for (Class<?> k = c; k != null; k = k.getSuperclass()) {
+            for (Field f : k.getDeclaredFields()) {
+                if (f.getType() == type) {
+                    f.setAccessible(true);
+                    return f;
+                }
+            }
+        }
+        throw new IllegalStateException("no field of type " + type.getName() + " on " + c.getName());
     }
 
     /// Per-potion and per-mob-effect facts the vanilla registries answer once they are

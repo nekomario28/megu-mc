@@ -7,13 +7,14 @@ after checking it against the data generator's own reports.
 Reads   <extract-dir>/{state_facts.tsv,state_shapes.tsv,biome_tree.json,biome_probe.tsv,biome_probe_ties.tsv,
         random_next_int.tsv,vanilla_vectors.tsv,item_facts.tsv,instrument_registry.tsv,
         item_attribute_modifiers.tsv,item_food_effects.tsv,item_tool.tsv,item_tool_rules.tsv,
+        item_block_attack.tsv,
         mob_effect_facts.tsv,potion_registry.tsv,potion_effects.tsv,game_version.tsv}   (Extract.java)
         <datagen-reports-dir>/{blocks.json,registries.json,biome_parameters/minecraft/*.json}  (vanilla --reports)
 Writes  assets/block_states_1211.json        per-state light / flag / face / collision facts, our schema
         assets/item_facts_1211.json          per-item max count / max damage / enchantability, the
-                                             instrument registry order and the three gameplay
-                                             components (`attribute_modifiers`, `food_effects`,
-                                             `tools`), cross-checked against the report
+                                             instrument registry order and the gameplay components
+                                             (`attribute_modifiers`, `food_effects`, `tools`,
+                                             `block_attack`), cross-checked against the report
         assets/potion_facts_1211.json        potion / mob-effect registry ids, potion effects and each
                                              effect's colour, category and instant flag, cross-checked
                                              against the same report
@@ -458,6 +459,40 @@ attribute_modifiers, food_effects, tools = build_item_component_facts(item_names
 print(f"item components: {len(attribute_modifiers)} items with attribute modifiers, "
       f"{len(food_effects)} with food effects, {len(tools)} with a tool spec")
 
+# ---- item canAttackBlock overrides ------------------------------------------------------------
+# `Item.canAttackBlock` is the block-break permission `ServerPlayerInteractionManager
+# .canDestroyBlock` asks before a break. The base returns true; SwordItem/MaceItem/TridentItem
+# return `!player.isCreative()` and DebugStickItem returns false for everyone. Extract.java reads
+# the pair by calling the game's own method with a creative and an on-foot player, and writes a
+# row only where the pair is not `true,true`. The artifact keeps the two answers as one predicate
+# name so a reader never re-derives the override formula, and a pair vanilla does not produce fails
+# the build instead of mapping onto a neighbour.
+BLOCK_ATTACK_MODES = {
+    (0, 1): "not_creative",
+    (0, 0): "never",
+}
+
+
+def build_block_attack_facts(item_names):
+    """`item_names` maps raw item id -> registry name, from the checked item table above."""
+    block_attack = {}
+    for fields in read_registry_tsv("item_block_attack.tsv", 3):
+        raw_id, creative, survival = int(fields[0]), fields[1], fields[2]
+        assert raw_id in item_names, f"canAttackBlock facts for unknown item id {raw_id}"
+        assert creative in ("0", "1") and survival in ("0", "1"), \
+            f"item {item_names[raw_id]}: canAttackBlock answers {creative}/{survival}"
+        pair = (int(creative), int(survival))
+        assert pair != (1, 1), \
+            f"item {item_names[raw_id]}: the base arm must not be written"
+        name = item_names[raw_id]
+        assert name not in block_attack, f"item {name}: two canAttackBlock rows"
+        block_attack[name] = BLOCK_ATTACK_MODES[pair]
+    return block_attack
+
+
+block_attack = build_block_attack_facts(item_names)
+print(f"item block attack: {len(block_attack)} items whose canAttackBlock is not always true")
+
 item_facts = {
     "format": 1,
     "minecraft": "1.21.1",
@@ -468,9 +503,9 @@ item_facts = {
              "bootstrapped: the raw registry id, the registry name, Item.getMaxCount(), the "
              "default stack's getMaxDamage() and Item.getEnchantability(). `instruments` is the "
              "instrument registry in raw-id order, the ids `Holder<Instrument>` is written with. "
-             "`attribute_modifiers`, `food_effects` and `tools` are the three gameplay components, "
-             "keyed by the same registry names the `items` rows carry. Not derived from any other "
-             "implementation.",
+             "`attribute_modifiers`, `food_effects`, `tools` and `block_attack` are the gameplay "
+             "components, keyed by the same registry names the `items` rows carry. Not derived "
+             "from any other implementation.",
     "derivation": {
         "items": "Item.getMaxCount(), the default stack's ItemStack.getMaxDamage() and "
                  "Item.getEnchantability(), in registry raw-id order, every id and name checked "
@@ -494,12 +529,19 @@ item_facts = {
                  "carries the tag's membership) or explicit block names; `speed` and "
                  "`correct_for_drops` are null where the rule carries none, which is how "
                  "Tool.getSpeed/isCorrectForDrops fall through to the default and to false",
+        "block_attack": "Item.canAttackBlock as the item overrides it, read by calling the game's "
+                        "own method with a creative and with an on-foot player: "
+                        "`not_creative` is SwordItem/MaceItem/TridentItem's "
+                        "`!player.isCreative()` and `never` is DebugStickItem's constant "
+                        "false. An item absent from the section is the base `true` arm, so only "
+                        "the restricting items are written",
     },
     "items": items,
     "instruments": instruments,
     "attribute_modifiers": attribute_modifiers,
     "food_effects": food_effects,
     "tools": tools,
+    "block_attack": block_attack,
 }
 
 # ---- biome trees ----------------------------------------------------------------------------

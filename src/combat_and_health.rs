@@ -2667,7 +2667,11 @@ fn wind_charge_strike_entity(
             continue;
         }
         let (px, py, pz, ..) = *lk(&c.pos);
-        let eye = f64::from(player_eye_height(*lk(&c.sneaking), *lk(&c.fall_fly)));
+        let eye = f64::from(player_eye_height_for_state(
+            *lk(&c.sneaking),
+            *lk(&c.fall_fly),
+            client_abilities_flying_bit(c.eid),
+        ));
         if !(px - 0.3 <= at[0]
             && at[0] <= px + 0.3
             && py <= at[1]
@@ -3234,7 +3238,12 @@ fn trident_thrower_wet(c: &Client) -> bool {
         && can_see_sky(
             dim,
             x.floor() as i32,
-            (y + f64::from(player_eye_height(sneaking, fall_fly))).floor() as i32,
+            (y + f64::from(player_eye_height_for_state(
+                sneaking,
+                fall_fly,
+                client_abilities_flying_bit(c.eid),
+            )))
+            .floor() as i32,
             z.floor() as i32,
         )
 }
@@ -4851,7 +4860,11 @@ fn arrow_trident_gate(
             .find(|c| c.eid == a.owner && *lk(&c.dim) == entity_dim_of(eid))
             .map(|c| {
                 let p = lk(&c.pos);
-                let eye = f64::from(player_eye_height(*lk(&c.sneaking), *lk(&c.fall_fly)));
+                let eye = f64::from(player_eye_height_for_state(
+                    *lk(&c.sneaking),
+                    *lk(&c.fall_fly),
+                    client_abilities_flying_bit(c.eid),
+                ));
                 (p.0, p.1 + eye, p.2)
             });
         // `ThrownTrident.isAcceptibleReturnOwner`, false path: the trident is
@@ -5051,6 +5064,20 @@ fn arrow_stuck_step(a: &mut Arrow, eid: i32, adim: DimId, dead: &mut Vec<i32>) {
     dead.push(eid);
 }
 
+/// The connection authority for `Player.abilities.flying`: the bit
+/// `ServerboundPlayerAbilitiesPacket` last wrote for this connection, the same
+/// field `ServerPlayer` reads (`ServerPlayerEntity.isCreative` is the game mode,
+/// while the pose predicate needs the ability flag). A client that never sent
+/// abilities is on foot, which is the packet's own default.
+fn client_abilities_flying_bit(eid: i32) -> bool {
+    client_abilities_flying()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&eid)
+        .copied()
+        .unwrap_or(false)
+}
+
 /// Snapshot target geometry once per projectile family, without retaining
 /// world or entity locks across damage callbacks.
 fn projectile_targets(players: &[Arc<Client>]) -> Vec<(DimId, i32, ProjectileBounds)> {
@@ -5086,12 +5113,7 @@ fn projectile_targets(players: &[Arc<Client>]) -> Vec<(DimId, i32, ProjectileBou
         // with shift keeps the standing hitbox. The server's authority for that bit is
         // the flying flag `ServerboundPlayerAbilitiesPacket` last set on the connection,
         // the same field `ServerPlayer` reads.
-        let abilities_flying = client_abilities_flying()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&c.eid)
-            .copied()
-            .unwrap_or(false);
+        let abilities_flying = client_abilities_flying_bit(c.eid);
         let pose = megu_core::pose_ray::movement_pose_for_state(
             megu_core::pose_ray::PoseInput {
                 crouching: sneaking,
@@ -6830,6 +6852,15 @@ fn explosion_trigger_blocks(dim: DimId, origin: [f64; 3], radius: f64) {
     wind_charge_trigger_blocks(dim, origin, radius);
 }
 
+/// `Explosion.explode`'s `hitPlayers` membership inverted: a spectator, and a
+/// creative player, are recorded with no knockback impulse — `finalizeExplosion`
+/// sends `Vec3.ZERO` for anyone missing from the map. The damage half of the
+/// same arm is `Player.isInvulnerableTo`, which denies spectator and creative
+/// players unless the source bypasses invulnerability.
+fn explosion_knockback_exempt(game_mode: u8) -> bool {
+    game_mode == 1 || game_mode == 3
+}
+
 /// `Explosion.hurtEntities` plus the knockback map
 /// `Explosion.finalizeExplosion` needs. The blast reaches every living entity in
 /// the dimension — players *and* mobs — with the vanilla exposure arithmetic,
@@ -6849,6 +6880,9 @@ fn explosion_hurt_entities(
             continue;
         }
         let gm = *lk(&cl.gm);
+        // `Explosion.explode` leaves a spectator out of `hitPlayers` entirely,
+        // so the blast neither hurts nor pushes one (`Player.isInvulnerableTo`
+        // is the damage half of the same rule).
         if gm == 3 {
             continue;
         }
@@ -6894,9 +6928,11 @@ fn explosion_hurt_entities(
         // `Explosion.explode` records a player in `hitPlayers` only outside the
         // `isSpectator || (isCreative && abilities.invulnerable)` arm, and
         // `finalizeExplosion` sends `Vec3.ZERO` for anyone missing from it. A
-        // creative player therefore sees the blast and keeps its momentum; the
-        // presenter already falls back to a zero impulse for a missing entry.
-        if gm != 1 {
+        // creative or spectator player therefore sees the blast and keeps its
+        // momentum; the presenter already falls back to a zero impulse for a
+        // missing entry. Spectators also skip the loop above, so this arm is the
+        // predicate's second guard rather than the only one.
+        if !explosion_knockback_exempt(gm) {
             impulses.insert(cl.eid, impulse);
         }
     }
@@ -8097,7 +8133,7 @@ fn player_movement_exhaustion(c: &Client, (x, y, z): (f64, f64, f64)) -> f32 {
             x,
             y,
             z,
-            player_eye_height(sneaking, fall_fly),
+            player_eye_height_for_state(sneaking, fall_fly, client_abilities_flying_bit(c.eid)),
             EntityFluidKind::Water,
             &|bx, by, bz| block_at_cached_dim(dim, bx, by, bz),
         ) {
@@ -13182,6 +13218,18 @@ mod explosion_parity_tests {
         assert_eq!(explosion_damage_value(4.0, 0.0, 0.0), 0.0);
     }
 
+    /// `Explosion.explode`'s `hitPlayers` predicate: a creative player and a
+    /// spectator are exempt from the blast impulse, a survival or adventure
+    /// player is not. The old gate was `gm != 1`, so `gm == 3` still received an
+    /// impulse entry here.
+    #[test]
+    fn explosion_knockback_is_exempt_for_creative_and_spectator() {
+        assert!(explosion_knockback_exempt(1), "creative");
+        assert!(explosion_knockback_exempt(3), "spectator");
+        assert!(!explosion_knockback_exempt(0), "survival");
+        assert!(!explosion_knockback_exempt(2), "adventure");
+    }
+
     #[test]
     fn explosion_knockback_is_reduced_by_resistance_attribute() {
         let unarmored = explosion_knockback_strength(0.5, 1.0, 0.0);
@@ -13189,6 +13237,63 @@ mod explosion_parity_tests {
         assert!((unarmored - 0.5).abs() < 1e-9);
         assert!((blast_protection_iv - 0.2).abs() < 1e-9);
         assert_eq!(explosion_knockback_strength(0.5, 1.0, 1.0), 0.0);
+    }
+
+    /// `Explosion.explode` records a player in `hitPlayers` only outside
+    /// `isSpectator() || (isCreative() && abilities.invulnerable)`, and
+    /// `finalizeExplosion` sends `Vec3.ZERO` to a player missing from it. A
+    /// spectator standing in the same blast as a survival player must therefore
+    /// take neither the impulse nor the damage, while the survival player takes
+    /// both. The old gate was `gm != 1`, so the spectator at `gm == 3` still got
+    /// an impulse entry.
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn explosion_spectator_is_exempt_from_knockback_but_survival_is_not() {
+        crate::test_support::require_vanilla_data();
+        let _guard = world_guard();
+        let _w = DimWorld::take();
+        set_test_region(HashSet::from([(0, 0)]), HashSet::new());
+        let mut survival = crate::effect_tests::client_pair_with_eid(990_311).0;
+        *lk(&survival.gm) = 0;
+        *lk(&survival.pos) = (1.0, 100.0, 0.5, 0.0, 0.0, true);
+        let mut spectator = crate::effect_tests::client_pair_with_eid(990_312).0;
+        *lk(&spectator.gm) = 3;
+        *lk(&spectator.pos) = (1.0, 100.0, 0.5, 0.0, 0.0, true);
+        let survival = Arc::new(survival);
+        let spectator = Arc::new(spectator);
+        lk(clients()).extend([survival.clone(), spectator.clone()]);
+
+        let spec = ExplosionSpec::new(
+            DimId::Overworld,
+            [0.5, 100.5, 0.5],
+            4.0,
+            ExplosionInteraction::Mob,
+            DamageSource::new("explosion"),
+        );
+        let impulses = explosion_hurt_entities(&spec, 4.0);
+        let survival_impulse = impulses
+            .get(&990_311)
+            .copied()
+            .expect("a survival player takes the explosion impulse");
+        assert!(
+            survival_impulse.iter().any(|component| *component != 0.0),
+            "the survival impulse is not zero: {survival_impulse:?}"
+        );
+        assert!(
+            !impulses.contains_key(&990_312),
+            "a spectator is missing from hitPlayers, so its packet impulse is Vec3.ZERO"
+        );
+        assert!(
+            *lk(&survival.hp) < 20.0,
+            "the blast hurts the survival player"
+        );
+        assert_eq!(
+            *lk(&spectator.hp),
+            20.0,
+            "the blast cannot hurt a spectator"
+        );
+        // Leave the shared client list as the rest of the suite expects it.
+        lk(clients()).retain(|client| ![990_311, 990_312].contains(&client.eid));
     }
 
     #[cfg(megu_vanilla_data)]

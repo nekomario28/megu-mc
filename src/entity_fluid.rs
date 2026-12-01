@@ -272,11 +272,17 @@ fn player_eye_height_for_pose(pose: PlayerEyePose) -> f32 {
     }
 }
 
+/// `Player.updatePlayerPose` (`cmx.gG`): the shift key shrinks the box to the
+/// crouching pose only while `!abilities.flying`, so a creative or spectator
+/// player gliding downward with shift held keeps the `1.62` standing eye
+/// height. The flag order is the vanilla arm order: sleeping, fall-flying,
+/// swimming, crouching, standing.
 fn player_eye_pose_from_flags(
     sneaking: bool,
     fall_fly: bool,
     swimming: bool,
     sleeping: bool,
+    abilities_flying: bool,
 ) -> PlayerEyePose {
     if sleeping {
         PlayerEyePose::Sleeping
@@ -284,17 +290,33 @@ fn player_eye_pose_from_flags(
         PlayerEyePose::FallFlying
     } else if swimming {
         PlayerEyePose::Swimming
-    } else if sneaking {
+    } else if sneaking && !abilities_flying {
         PlayerEyePose::Crouching
     } else {
         PlayerEyePose::Standing
     }
 }
 
-fn player_eye_height(sneaking: bool, fall_fly: bool) -> f32 {
+/// `Player.updatePlayerPose`'s crouch predicate as a state triple, for the
+/// callers that know the connection's `abilities.flying` bit
+/// (`ServerboundPlayerAbilitiesPacket` is its server authority). The two-flag
+/// form below stays the on-foot default for callers that do not.
+pub(crate) fn player_eye_height_for_state(
+    sneaking: bool,
+    fall_fly: bool,
+    abilities_flying: bool,
+) -> f32 {
     player_eye_height_for_pose(player_eye_pose_from_flags(
-        sneaking, fall_fly, false, false,
+        sneaking,
+        fall_fly,
+        false,
+        false,
+        abilities_flying,
     ))
+}
+
+fn player_eye_height(sneaking: bool, fall_fly: bool) -> f32 {
+    player_eye_height_for_state(sneaking, fall_fly, false)
 }
 
 /// Whether a player box `0.6 x height` fits at `(x, y, z)`, checked against
@@ -323,9 +345,26 @@ fn player_eye_height_at(
     fall_fly: bool,
     swimming: bool,
 ) -> f32 {
+    player_eye_height_at_for_state(dim, x, y, z, sneaking, fall_fly, swimming, false)
+}
+
+/// The collision-aware resolver with the `abilities.flying` bit: `sneaking`
+/// only requests the crouching pose while the player is not flying (vanilla
+/// `Player.updatePlayerPose`), and the collision cascade still wins when even
+/// the standing box does not fit.
+pub(crate) fn player_eye_height_at_for_state(
+    dim: DimId,
+    x: f64,
+    y: f64,
+    z: f64,
+    sneaking: bool,
+    fall_fly: bool,
+    swimming: bool,
+    abilities_flying: bool,
+) -> f32 {
     let pose = if fall_fly || swimming {
-        player_eye_pose_from_flags(sneaking, fall_fly, swimming, false)
-    } else if sneaking && player_pose_fits(dim, x, y, z, 1.5) {
+        player_eye_pose_from_flags(sneaking, fall_fly, swimming, false, abilities_flying)
+    } else if sneaking && !abilities_flying && player_pose_fits(dim, x, y, z, 1.5) {
         PlayerEyePose::Crouching
     } else if player_pose_fits(dim, x, y, z, 1.8) {
         PlayerEyePose::Standing
@@ -920,9 +959,26 @@ mod entity_fluid_single_source_tests {
         assert_eq!(player_eye_height(true, false), 1.27);
         assert_eq!(player_eye_height(false, true), 0.40);
         assert_eq!(
-            player_eye_height_for_pose(player_eye_pose_from_flags(false, false, false, true)),
+            player_eye_height_for_pose(player_eye_pose_from_flags(
+                false, false, false, true, false
+            )),
             0.20
         );
+    }
+
+    /// `Player.updatePlayerPose`'s crouch arm is `isShiftKeyDown() &&
+    /// !abilities.flying`, so a sneaking creative/spectator flyer keeps the
+    /// `1.62` standing eye height. The old two-flag helper answered `1.27` for
+    /// it because the `abilities.flying` bit was never an input.
+    #[test]
+    fn player_eye_height_honours_abilities_flying() {
+        assert_eq!(player_eye_height_for_state(true, false, true), 1.62);
+        assert_eq!(player_eye_height_for_state(true, false, false), 1.27);
+        // Fall-flying and swimming keep their own poses regardless of the bit.
+        assert_eq!(player_eye_height_for_state(true, true, true), 0.40);
+        assert_eq!(player_eye_height_for_state(false, false, true), 1.62);
+        // The backwards-compatible two-flag form is the on-foot default.
+        assert_eq!(player_eye_height(true, false), 1.27);
     }
 
     #[test]

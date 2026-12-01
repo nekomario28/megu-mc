@@ -97,6 +97,36 @@ struct ItemToolSpec {
     rules: Vec<ItemToolRule>,
 }
 
+/// `Item.canAttackBlock` as the item overrides it. The base implementation
+/// answers `true`; `SwordItem`/`MaceItem`/`TridentItem` answer
+/// `!player.isCreative()` and `DebugStickItem` answers `false` unconditionally.
+/// An item absent from the section is the base `always` arm, so only the
+/// restricting items are written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ItemBlockAttackMode {
+    /// `!player.isCreative()`: a survival/adventure player still breaks blocks.
+    NotCreative,
+    /// `false` for every player, creative included.
+    Never,
+}
+
+impl ItemBlockAttackMode {
+    fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "not_creative" => ItemBlockAttackMode::NotCreative,
+            "never" => ItemBlockAttackMode::Never,
+            _ => return None,
+        })
+    }
+
+    /// The `canAttackBlock` answer for a creative player.
+    fn creative(self) -> bool {
+        match self {
+            ItemBlockAttackMode::NotCreative | ItemBlockAttackMode::Never => false,
+        }
+    }
+}
+
 struct ItemFacts {
     by_name: std::collections::HashMap<String, ItemFact>,
     /// Instrument registry names in raw-id order: the id `Holder<Instrument>`
@@ -108,6 +138,9 @@ struct ItemFacts {
     food_effects: std::collections::HashMap<String, Vec<ItemFoodEffect>>,
     /// `minecraft:tool`, keyed by the bare item path.
     tools: std::collections::HashMap<String, ItemToolSpec>,
+    /// `Item.canAttackBlock` overrides, keyed by the bare item path. Absent is
+    /// the base `true` arm.
+    block_attack: std::collections::HashMap<String, ItemBlockAttackMode>,
 }
 
 impl ItemFacts {
@@ -134,6 +167,9 @@ impl ItemFacts {
         }
         for name in self.tools.keys() {
             check("tools", name)?;
+        }
+        for name in self.block_attack.keys() {
+            check("block_attack", name)?;
         }
         Ok(())
     }
@@ -286,6 +322,7 @@ fn parse_item_facts(bytes: &[u8]) -> Result<ItemFacts, String> {
         attribute_modifiers: parse_attribute_modifiers(&doc)?,
         food_effects: parse_food_effects(&doc)?,
         tools: parse_tool_specs(&doc)?,
+        block_attack: parse_block_attack(&doc)?,
     };
     facts.check_section_names()?;
     Ok(facts)
@@ -498,6 +535,28 @@ fn parse_tool_specs(
     Ok(out)
 }
 
+/// `Item.canAttackBlock` overrides per item. The value is the predicate family
+/// the extractor observed by calling the game's own method with a creative and
+/// an on-foot player, so neither the override list nor its formula is restated
+/// here. An unknown name fails the load instead of reading as `always`.
+fn parse_block_attack(
+    doc: &crate::json::J,
+) -> Result<std::collections::HashMap<String, ItemBlockAttackMode>, String> {
+    let mut out = std::collections::HashMap::new();
+    let Some(pairs) = item_fact_section(doc, "block_attack")? else {
+        return Ok(out);
+    };
+    for (name, mode) in pairs {
+        let Some(mode) = ItemBlockAttackMode::from_name(mode.str()) else {
+            return Err(format!("item {name} names an unknown canAttackBlock mode"));
+        };
+        if out.insert(item_fact_key(name).to_owned(), mode).is_some() {
+            return Err(format!("duplicate item name {name} in block_attack"));
+        }
+    }
+    Ok(out)
+}
+
 /// `minecraft:max_damage` for the item, from the pinned per-item table.
 /// `None` when the item is undamageable: every vanilla item without a damage
 /// component answers 0, and a 0 durability is "no durability bar", not a
@@ -553,6 +612,23 @@ pub(crate) fn item_food_effects(name: &str) -> Option<&'static [ItemFoodEffect]>
 pub(crate) fn item_tool_spec(name: &str) -> Option<&'static ItemToolSpec> {
     item_facts()?.tools.get(item_fact_key(name))
 }
+
+/// `Item.canAttackBlock`'s creative answer for the item: `false` only for an
+/// item whose override rejects a creative player (`SwordItem`, `MaceItem`,
+/// `TridentItem`, `DebugStickItem`), `true` for the base arm and for every item
+/// that does not override. An unloaded artifact answers `true`, the base
+/// behavior, instead of denying a break.
+pub(crate) fn item_can_attack_block_in_creative(name: &str) -> bool {
+    item_facts()
+        .and_then(|facts| facts.block_attack.get(item_fact_key(name)))
+        .copied()
+        .is_none_or(ItemBlockAttackMode::creative)
+}
+
+/// API pin: the dig gate in `src/play_protocol.rs` calls this lookup before a
+/// creative instant break, so the signature is frozen here while that call and
+/// this table are reviewed separately.
+const _: fn(&str) -> bool = item_can_attack_block_in_creative;
 
 /// Raw registry id of an instrument (`minecraft:ponder_goat_horn`), which is
 /// the id `Holder<Instrument>` is written with. `None` when the item-facts
@@ -1122,5 +1198,21 @@ mod pinned_item_component_facts_tests {
             )
         );
         assert!(parse_item_facts(bad_chance.as_bytes()).is_err());
+
+        // A `canAttackBlock` mode the game does not produce, and a keyed item
+        // the table lacks, both fail the load instead of reading as `always`.
+        let known_mode = format!(
+            r#"{header},"block_attack":{{"minecraft:test_item":"never"}}}}"#
+        );
+        let facts = parse_item_facts(known_mode.as_bytes()).expect("a known mode parses");
+        assert_eq!(facts.block_attack["test_item"], ItemBlockAttackMode::Never);
+        let unknown_mode = format!(
+            r#"{header},"block_attack":{{"minecraft:test_item":"sometimes"}}}}"#
+        );
+        assert!(parse_item_facts(unknown_mode.as_bytes()).is_err());
+        let unknown_item = format!(
+            r#"{header},"block_attack":{{"minecraft:missing_item":"never"}}}}"#
+        );
+        assert!(parse_item_facts(unknown_item.as_bytes()).is_err());
     }
 }

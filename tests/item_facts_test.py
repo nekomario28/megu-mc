@@ -50,7 +50,7 @@ MINECRAFT = "1.21.1"
 GENERATOR = "tools/vanilla_data/gen_vanilla_data.sh"
 EXTRACTOR = "tools/vanilla_data/Extract.java"
 FORMAT = 1
-SECTIONS = ("attribute_modifiers", "food_effects", "tools")
+SECTIONS = ("attribute_modifiers", "food_effects", "tools", "block_attack")
 # The header keys that predate the component sections.
 LEGACY_KEYS = ("format", "minecraft", "jar_sha1", "extractor", "generated_by", "about")
 
@@ -67,6 +67,9 @@ FOOD_EFFECT_KEYS = {
 }
 TOOL_KEYS = {"default_mining_speed", "damage_per_block", "rules"}
 RULE_KEYS = {"blocks", "speed", "correct_for_drops"}
+# `Item.canAttackBlock` override families: `not_creative` is `!player.isCreative()`
+# (SwordItem/MaceItem/TridentItem), `never` is DebugStickItem's constant false.
+BLOCK_ATTACK_MODES = {"not_creative", "never"}
 
 
 def artifact():
@@ -186,6 +189,13 @@ class ArtifactShape(unittest.TestCase):
                 self.assertTrue(rule["correct_for_drops"] is None
                                 or isinstance(rule["correct_for_drops"], bool), name)
 
+    def test_block_attack_rows_keep_the_shape_the_loader_reads(self):
+        # One predicate name per restricting item; the base `always` arm is absent.
+        self.assertIsInstance(self.document["block_attack"], dict)
+        for name, mode in self.document["block_attack"].items():
+            self.assertIsInstance(mode, str, name)
+            self.assertIn(mode, BLOCK_ATTACK_MODES, name)
+
 
 class VanillaValues(unittest.TestCase):
     """The numbers the 1.21.1 jar answers for the anchors the gameplay lanes read."""
@@ -290,6 +300,31 @@ class VanillaValues(unittest.TestCase):
         self.assertEqual(tool_rule(self.document, "diamond_sword", "minecraft:cobweb")["speed"], 15.0)
         self.assertEqual(
             tool_rule(self.document, "diamond_sword", "#minecraft:sword_efficient")["speed"], 1.5)
+
+    def test_block_attack_predicates_are_the_vanilla_overrides(self):
+        # `Item.canAttackBlock` base is true; the sword/mace/trident override is
+        # `!player.isCreative()` and the debug stick is false unconditionally.
+        block_attack = self.document["block_attack"]
+        for name in (
+            "wooden_sword",
+            "stone_sword",
+            "iron_sword",
+            "golden_sword",
+            "diamond_sword",
+            "netherite_sword",
+            "mace",
+            "trident",
+        ):
+            self.assertEqual(block_attack[f"minecraft:{name}"], "not_creative", name)
+        self.assertEqual(block_attack["minecraft:debug_stick"], "never")
+        # The debug stick is the only item that refuses a non-creative break, and
+        # a pickaxe/shovel/shears keeps the base `true` arm.
+        self.assertEqual(
+            {name for name, mode in block_attack.items() if mode == "never"},
+            {"minecraft:debug_stick"},
+        )
+        for name in ("diamond_pickaxe", "netherite_shovel", "iron_hoe", "shears"):
+            self.assertNotIn(f"minecraft:{name}", block_attack, name)
 
 
 class Coverage(unittest.TestCase):
@@ -409,6 +444,12 @@ class LoaderContract(unittest.TestCase):
         self.assertTrue(slots, "no modifier rows to check")
         self.assertEqual(slots - rust_snbt_names(MENUS_AND_ITEMS, "ItemAttrSlotGroup"), set())
 
+    def test_every_block_attack_mode_is_one_the_loader_parses(self):
+        modes = set(self.document["block_attack"].values())
+        self.assertTrue(modes, "no block_attack rows to check")
+        for mode in modes:
+            self.assertIn(f'"{mode}" =>', self.source, f"{mode} is not parsed")
+
     def test_the_loader_reads_exactly_the_keys_the_artifact_writes(self):
         # Every field name the parser looks up for a section must be a key the
         # artifact writes, so a rename cannot silently read `0`/`None` instead.
@@ -426,6 +467,8 @@ class LoaderContract(unittest.TestCase):
         # And the section names themselves.
         for section in SECTIONS:
             self.assertIn(f'item_fact_section(doc, "{section}")', self.source, section)
+        # A `block_attack` value is a bare predicate name, not a nested row.
+        self.assertIn('"block_attack"', self.source)
 
 
 class BackwardCompat(unittest.TestCase):
