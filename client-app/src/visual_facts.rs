@@ -15,6 +15,10 @@
 //!   icon sprite id
 //! - `dyed_entity_textures` — the dye-parameterised `entity/bed/*`,
 //!   `entity/shulker/shulker_*` and `entity/llama/decor/*` texture members
+//! - `atlas_sources` — every atlas's `SpriteSourceList` and the sprite ids it
+//!   resolves to (`paintings` 51, `particles` 228, `gui` 400, …), so a
+//!   consumer keying a sprite by name reads the jar's own catalogue instead of
+//!   listing the names itself
 //! - `redstone_wire_tint` — the 16 power colours
 //! - `block_tint_providers` — `BlockColors.createDefault()` registrations
 //! - `item_use` — per-item `ItemStack.getUseDuration`/`Item.getUseAnimation`:
@@ -31,7 +35,7 @@
 //! artifact is either parsed and validated, or [`active`] answers `None` and
 //! [`unavailable_reason`] says why.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -465,6 +469,42 @@ pub struct ModelMaterial {
     pub sprite: String,
 }
 
+/// One atlas's resolved `SpriteSourceList`: the sprite ids the jar's atlas
+/// publishes, the `textures/`-relative member each one names, and the suffix
+/// list of any `paletted_permutations` source.
+///
+/// `sprites` and `texture_members` are parallel: `particle/generic_0` is the
+/// member for sprite id `generic_0` under the `particles` atlas, and
+/// `gui/sprites/advancements/box_obtained` the member for
+/// `advancements/box_obtained` under `gui`. A loader keys a pack member by the
+/// latter; a UI seam keys a sprite by the former.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AtlasFacts {
+    sprites: Vec<String>,
+    texture_members: Vec<String>,
+    permutations: Vec<String>,
+}
+
+impl AtlasFacts {
+    /// Atlas-relative sprite ids, in the order the artifact resolved them.
+    pub fn sprites(&self) -> &[String] {
+        &self.sprites
+    }
+
+    /// `textures/`-relative member path for each entry of
+    /// [`sprites`](Self::sprites), same index.
+    pub fn texture_members(&self) -> &[String] {
+        &self.texture_members
+    }
+
+    /// `paletted_permutations` suffixes — the armor-trim materials for
+    /// `armor_trims`. A permutation resolves no sprites of its own, so an
+    /// atlas may carry these and no `sprites`.
+    pub fn permutations(&self) -> &[String] {
+        &self.permutations
+    }
+}
+
 /// The parsed artifact.
 #[derive(Debug)]
 pub struct VisualFacts {
@@ -479,6 +519,7 @@ pub struct VisualFacts {
     tint_by_block: BTreeMap<String, usize>,
     item_use: ItemUseFacts,
     model_materials: BTreeMap<String, ModelMaterial>,
+    atlases: BTreeMap<String, AtlasFacts>,
     firework: FireworkFacts,
 }
 
@@ -573,6 +614,23 @@ impl VisualFacts {
             root.get("crossbow_charge_enchantments").unwrap(),
         )?;
         let model_materials = parse_model_materials(root.get("model_materials").unwrap())?;
+        let atlases = match root.get("atlas_sources") {
+            Some(section) => {
+                // Present, so it has to be as provenance-checked as the rest:
+                // the artifact names the derivation tier for it.
+                let named = derivation.iter().any(|(name, value)| {
+                    name == "atlas_sources" && value.as_str().is_some_and(|tier| !tier.is_empty())
+                });
+                if !named {
+                    return Err(FactsError::new("section atlas_sources names no derivation"));
+                }
+                parse_atlas_sources(section)?
+            }
+            // Absent in an artifact generated before the section existed: the
+            // document stays readable, and [`atlas`](VisualFacts::atlas) answers
+            // `None` so a consumer reports the gap instead of inventing ids.
+            None => BTreeMap::new(),
+        };
         let firework = parse_firework(root.get("firework").unwrap())?;
         Ok(Self {
             source,
@@ -586,6 +644,7 @@ impl VisualFacts {
             tint_by_block,
             item_use,
             model_materials,
+            atlases,
             firework,
         })
     }
@@ -733,6 +792,38 @@ impl VisualFacts {
     /// The per-item use duration and animation facts, from the same document.
     pub fn item_use(&self) -> &ItemUseFacts {
         &self.item_use
+    }
+
+    /// One atlas's resolved sources, by atlas name (`paintings`, `gui`,
+    /// `particles`, `armor_trims`, …). `None` when the artifact carries no such
+    /// atlas, including an artifact generated before `atlas_sources` existed.
+    pub fn atlas(&self, name: &str) -> Option<&AtlasFacts> {
+        self.atlases.get(name)
+    }
+
+    /// Every atlas the artifact resolved, in name order.
+    pub fn atlases(&self) -> impl Iterator<Item = (&str, &AtlasFacts)> {
+        self.atlases
+            .iter()
+            .map(|(name, atlas)| (name.as_str(), atlas))
+    }
+
+    /// `textures/`-relative members of one atlas — empty when the artifact
+    /// carries no such atlas, which is the documented no-fact path.
+    pub fn atlas_texture_members(&self, name: &str) -> &[String] {
+        self.atlases
+            .get(name)
+            .map(AtlasFacts::texture_members)
+            .unwrap_or_default()
+    }
+
+    /// `paletted_permutations` suffixes of one atlas (the armor-trim material
+    /// list for `armor_trims`); empty when it carries none.
+    pub fn atlas_permutations(&self, name: &str) -> &[String] {
+        self.atlases
+            .get(name)
+            .map(AtlasFacts::permutations)
+            .unwrap_or_default()
     }
 }
 
@@ -911,6 +1002,128 @@ fn parse_model_materials(
         return Err(FactsError::new("model_materials: no entries"));
     }
     Ok(out)
+}
+
+/// `atlas_sources`: atlas name -> the `SpriteSourceList` its `atlases/*.json`
+/// declared, resolved by the extractor against the jar's own texture members.
+fn parse_atlas_sources(section: &JsonValue) -> Result<BTreeMap<String, AtlasFacts>, FactsError> {
+    let entries = section
+        .as_object()
+        .ok_or_else(|| FactsError::new("atlas_sources: not an object"))?;
+    let mut out = BTreeMap::new();
+    for (atlas, body) in entries {
+        let sources = body
+            .get("sources")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| FactsError::new(format!("atlas_sources.{atlas}: no sources")))?;
+        let mut facts = AtlasFacts::default();
+        let mut seen_sprites: BTreeSet<String> = BTreeSet::new();
+        let mut seen_permutations: BTreeSet<String> = BTreeSet::new();
+        for source in sources {
+            let kind = source.get_str("type").ok_or_else(|| {
+                FactsError::new(format!("atlas_sources.{atlas}: a source has no type"))
+            })?;
+            if kind == "paletted_permutations" {
+                let permutations = source
+                    .get("permutations")
+                    .and_then(JsonValue::as_array)
+                    .ok_or_else(|| {
+                        FactsError::new(format!(
+                            "atlas_sources.{atlas}: paletted_permutations names no permutations"
+                        ))
+                    })?;
+                for permutation in permutations {
+                    let permutation = permutation.as_str().ok_or_else(|| {
+                        FactsError::new(format!(
+                            "atlas_sources.{atlas}: a permutation is not a string"
+                        ))
+                    })?;
+                    if !is_atlas_path(permutation) {
+                        return Err(FactsError::new(format!(
+                            "atlas_sources.{atlas}: {permutation:?} is not a sprite id"
+                        )));
+                    }
+                    if seen_permutations.insert(permutation.to_owned()) {
+                        facts.permutations.push(permutation.to_owned());
+                    }
+                }
+                continue;
+            }
+            // A `directory` source names the texture directory it reads
+            // (`entity/chest`); a `single` source names its member outright.
+            let directory = match kind {
+                "directory" => Some(
+                    source
+                        .get_str("source")
+                        .ok_or_else(|| {
+                            FactsError::new(format!(
+                                "atlas_sources.{atlas}: directory source has no source"
+                            ))
+                        })?
+                        .to_owned(),
+                ),
+                "single" => None,
+                other => {
+                    return Err(FactsError::new(format!(
+                        "atlas_sources.{atlas}: unknown source type {other:?}"
+                    )));
+                }
+            };
+            let Some(sprites) = source.get("sprites").and_then(JsonValue::as_array) else {
+                // A directory too large to enumerate carries its count only.
+                continue;
+            };
+            if let Some(count) = source.get("sprite_count").and_then(JsonValue::as_u64) {
+                if usize::try_from(count).ok() != Some(sprites.len()) {
+                    return Err(FactsError::new(format!(
+                        "atlas_sources.{atlas}: sprite_count {count} does not match {} sprites",
+                        sprites.len()
+                    )));
+                }
+            }
+            let prefix = directory.as_ref().map(|directory| format!("{directory}/"));
+            for sprite in sprites {
+                let sprite = sprite.as_str().ok_or_else(|| {
+                    FactsError::new(format!("atlas_sources.{atlas}: a sprite is not a string"))
+                })?;
+                if !is_atlas_path(sprite) {
+                    return Err(FactsError::new(format!(
+                        "atlas_sources.{atlas}: {sprite:?} is not a sprite id"
+                    )));
+                }
+                // The extractor emits the atlas-relative id, so `alban` under
+                // `painting` and `entity/chest/normal` under `entity/chest`
+                // are both the member their directory plus the id names.
+                let member = match &prefix {
+                    Some(prefix) if !sprite.starts_with(prefix.as_str()) => {
+                        format!("{prefix}{sprite}")
+                    }
+                    _ => sprite.to_owned(),
+                };
+                if seen_sprites.insert(member.clone()) {
+                    facts.sprites.push(sprite.to_owned());
+                    facts.texture_members.push(member);
+                }
+            }
+        }
+        out.insert(atlas.clone(), facts);
+    }
+    Ok(out)
+}
+
+/// An atlas sprite id or `textures/`-relative member: lowercase `/`-separated
+/// segments, no traversal, no absolute path.
+fn is_atlas_path(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 256
+        && !id.contains('\\')
+        && !id.starts_with('/')
+        && id.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"/_.-".contains(&byte)
+        })
+        && id
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
 fn parse_firework(section: &JsonValue) -> Result<FireworkFacts, FactsError> {

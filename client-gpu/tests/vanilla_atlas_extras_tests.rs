@@ -8,6 +8,80 @@ use megu_client_gpu::vanilla_atlas_extras::{recolor_armor_trim, VanillaAtlasExtr
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
+/// The pinned 1.21.1 painting atlas, exactly as
+/// `assets/vanilla_graphics_facts_1211.json` resolves `paintings`. The sixteen
+/// names from `backyard` on are the paintings 1.21 added; the hand-written
+/// 35-id catalogue this loader used to carry was missing all of them.
+const PAINTINGS_1211: [&str; 51] = [
+    "alban",
+    "aztec",
+    "aztec2",
+    "back",
+    "backyard",
+    "baroque",
+    "bomb",
+    "bouquet",
+    "burning_skull",
+    "bust",
+    "cavebird",
+    "changing",
+    "cotan",
+    "courbet",
+    "creebet",
+    "donkey_kong",
+    "earth",
+    "endboss",
+    "fern",
+    "fighters",
+    "finding",
+    "fire",
+    "graham",
+    "humble",
+    "kebab",
+    "lowmist",
+    "match",
+    "meditative",
+    "orb",
+    "owlemons",
+    "passage",
+    "pigscene",
+    "plant",
+    "pointer",
+    "pond",
+    "pool",
+    "prairie_ride",
+    "sea",
+    "skeleton",
+    "skull_and_roses",
+    "stage",
+    "sunflowers",
+    "sunset",
+    "tides",
+    "unpacked",
+    "void",
+    "wanderer",
+    "wasteland",
+    "water",
+    "wind",
+    "wither",
+];
+
+/// `textures/`-relative members of one atlas, from the pinned graphics facts.
+/// The artifacts are generated (gitignored), so a clean checkout has to run
+/// `tools/vanilla_graphics_facts.py --write` before this binary means anything
+/// — the same contract `item_use_facts_tests` and `entity_flame_tests` state.
+fn atlas_members(atlas: &str) -> Vec<String> {
+    let facts = megu_client::visual_facts::active().unwrap_or_else(|| {
+        panic!(
+            "assets/vanilla_graphics_facts_1211.json must be generated for the wave build \
+             (tools/vanilla_graphics_facts.py --write)"
+        )
+    });
+    let members = facts.atlas_texture_members(atlas).to_vec();
+    assert!(!members.is_empty(), "atlas {atlas} resolved no sprites");
+    members
+}
+
 struct Temp(PathBuf);
 impl Temp {
     fn new() -> Self {
@@ -180,6 +254,97 @@ fn procedural_fallbacks_cover_all_extended_categories() {
     assert!(a.hud_extra("hud/heart/frozen_half").is_some());
     assert!(a.hud_extra("toast/tutorial").is_some());
     assert!(a.empty_slot_sprite("shield").is_some());
+}
+
+/// The placeholder catalogue is the jar's own atlas, not a list in the loader:
+/// every member the pinned artifact resolves for a recognised family has a
+/// placeholder. A hand-maintained catalogue fails here as soon as the jar gains
+/// a sprite, and the 1.21 paintings are exactly that case — the stale 35-id
+/// table this replaced had none of the sixteen below.
+#[test]
+fn every_artifact_atlas_member_gets_a_placeholder() {
+    let a = VanillaAtlasExtras::fallback();
+    assert!(
+        a.fallback_count() >= 300,
+        "catalogue collapsed to {}",
+        a.fallback_count()
+    );
+
+    let paintings: Vec<String> = atlas_members("paintings")
+        .iter()
+        .map(|member| member.trim_start_matches("painting/").to_owned())
+        .collect();
+    assert_eq!(paintings.len(), PAINTINGS_1211.len());
+    for id in PAINTINGS_1211 {
+        assert!(
+            paintings.iter().any(|entry| entry.as_str() == id),
+            "the painting atlas lacks {id}"
+        );
+        assert!(a.painting(id).is_some(), "no placeholder for painting/{id}");
+    }
+    for id in [
+        "backyard",
+        "bouquet",
+        "cavebird",
+        "changing",
+        "cotan",
+        "endboss",
+        "fern",
+        "finding",
+        "lowmist",
+        "orb",
+        "owlemons",
+        "passage",
+        "pond",
+        "prairie_ride",
+        "sunflowers",
+        "tides",
+    ] {
+        assert!(a.painting(id).is_some(), "1.21 painting {id}");
+    }
+
+    for member in atlas_members("mob_effects") {
+        let id = member.trim_start_matches("mob_effect/");
+        assert!(a.mob_effect(id).is_some(), "{member}");
+    }
+    for member in atlas_members("map_decorations") {
+        let id = member.trim_start_matches("map/decorations/");
+        assert!(a.map_decoration(id).is_some(), "{member}");
+    }
+    for member in atlas_members("banner_patterns") {
+        if let Some(id) = member.strip_prefix("entity/banner/") {
+            assert!(a.banner_pattern(id).is_some(), "{member}");
+        }
+    }
+    for member in atlas_members("shield_patterns") {
+        if let Some(id) = member.strip_prefix("entity/shield/") {
+            assert!(a.shield_pattern(id).is_some(), "{member}");
+        }
+    }
+    // Boss bars and HUD/toast sprites are `gui/sprites/` members, so the bar
+    // colours, the notched widths and the extended HUD list all come from the
+    // atlas rather than from the loader.
+    let mut boss_bars = 0;
+    for member in atlas_members("gui") {
+        let Some(sprite) = member.strip_prefix("gui/sprites/") else {
+            continue;
+        };
+        if let Some(rest) = sprite.strip_prefix("boss_bar/") {
+            let (color, part) = rest.rsplit_once('_').expect("boss bar sprite name");
+            assert!(a.boss_bar(color, part == "progress").is_some(), "{member}");
+            boss_bars += 1;
+        } else if sprite.starts_with("hud/") || sprite.starts_with("toast/") {
+            assert!(a.hud_extra(sprite).is_some(), "{member}");
+        }
+    }
+    assert!(boss_bars >= 22, "boss bar sprites: {boss_bars}");
+    let facts = megu_client::visual_facts::active().expect("graphics facts");
+    for material in facts.atlas_permutations("armor_trims") {
+        assert!(
+            a.trim_palette(material).is_some(),
+            "trim palette {material}"
+        );
+    }
 }
 
 #[test]

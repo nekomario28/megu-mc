@@ -13,58 +13,31 @@ use crate::title_branding::RgbaImage;
 use crate::vanilla_jar::{
     AssetLayer, MAX_DECODED_RGBA_BYTES, check_png_budget, decode_asset_png, prioritized_packs,
 };
-use megu_client::visual_facts;
+use crate::world_facts;
 
 const ASSET_PREFIX: &str = "assets/minecraft/textures/";
 const MAX_TEXTURE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_TEXTURES: usize = 4096;
 
-const TRIM_MATERIALS: &[&str] = &[
-    "quartz",
-    "iron",
-    "iron_darker",
-    "netherite",
-    "netherite_darker",
-    "redstone",
-    "copper",
-    "gold",
-    "gold_darker",
-    "emerald",
-    "diamond",
-    "diamond_darker",
-    "lapis",
-    "amethyst",
-];
-const BOSS_COLORS: &[&str] = &["pink", "blue", "red", "green", "yellow", "purple", "white"];
-const BOSS_PARTS: &[&str] = &["background", "progress"];
-const NOTCHED: &[&str] = &["6", "10", "12", "20"];
-const HUD_EXTRAS: &[&str] = &[
-    "hud/air",
-    "hud/air_bursting",
-    "hud/jump_bar_background",
-    "hud/jump_bar_cooldown",
-    "hud/jump_bar_progress",
-    "hud/hotbar_offhand_left",
-    "hud/hotbar_offhand_right",
-    "hud/crosshair_attack_indicator_background",
-    "hud/crosshair_attack_indicator_full",
-    "hud/crosshair_attack_indicator_progress",
-    "toast/advancement",
-    "toast/recipe",
-    "toast/system",
-    "toast/tutorial",
-    "hud/heart/absorbing_full",
-    "hud/heart/absorbing_half",
-    "hud/heart/poisoned_full",
-    "hud/heart/poisoned_half",
-    "hud/heart/withered_full",
-    "hud/heart/withered_half",
-    "hud/heart/frozen_full",
-    "hud/heart/frozen_half",
-    "hud/heart/vehicle_full",
-    "hud/heart/vehicle_half",
-    "hud/heart/hardcore_full",
-    "hud/heart/hardcore_half",
+const TRIM_PATTERNS: &[&str] = &[
+    "bolt",
+    "flow",
+    "coast",
+    "dune",
+    "eye",
+    "host",
+    "raiser",
+    "rib",
+    "sentry",
+    "shaper",
+    "silence",
+    "snout",
+    "spire",
+    "tide",
+    "vex",
+    "ward",
+    "wayfinder",
+    "wild",
 ];
 const EMPTY_SLOTS: &[(&str, &str)] = &[
     ("armor", "item/empty_armor_slot_chestplate.png"),
@@ -118,199 +91,71 @@ impl VanillaAtlasExtras {
     }
 
     /// Procedural, deterministic defaults for every catalogued family.
+    ///
+    /// The catalogue is the jar's own, not a list here: every
+    /// `SpriteSourceList` member in `assets/vanilla_graphics_facts_1211.json`'s
+    /// `atlas_sources` that this loader recognises ([`asset_key`]) gets a
+    /// placeholder, so a painting, effect icon, banner pattern or atlas-only
+    /// HUD sprite a later Vanilla version adds appears without a source edit.
+    /// The armor-trim material palettes are that atlas's
+    /// `paletted_permutations` suffix list.
+    ///
+    /// Without the artifact the loader answers only the structural families
+    /// below and reports the gap once: no invented catalogue stands in for a
+    /// sprite list the jar never shipped.
     pub fn fallback() -> Self {
         let mut out = Self::default();
+        let mut catalogued = 0usize;
+        for (_atlas, members) in world_facts::atlases() {
+            for member in members {
+                let name = format!("{ASSET_PREFIX}{member}.png");
+                let Some(key) = asset_key(&name) else {
+                    continue;
+                };
+                if out.images.contains_key(key) {
+                    continue;
+                }
+                out.images.insert(key.to_owned(), procedural(member));
+                catalogued += 1;
+            }
+        }
+        if catalogued == 0 {
+            report_missing_atlas_catalogue();
+        }
         let mut add = |key: String, seed: &str| {
             out.images.insert(key, procedural(seed));
         };
-        for id in [
-            "kebab",
-            "aztec",
-            "alban",
-            "aztec2",
-            "bomb",
-            "plant",
-            "wasteland",
-            "pool",
-            "courbet",
-            "sea",
-            "sunset",
-            "creebet",
-            "wanderer",
-            "graham",
-            "match",
-            "bust",
-            "stage",
-            "void",
-            "skull_and_roses",
-            "wither",
-            "fighters",
-            "pointer",
-            "pigscene",
-            "burning_skull",
-            "skeleton",
-            "donkey_kong",
-            "earth",
-            "wind",
-            "fire",
-            "water",
-            "baroque",
-            "humble",
-            "meditative",
-            "unpacked",
-            "back",
-        ] {
-            let id = id.trim();
-            add(format!("painting/{id}.png"), id);
-        }
-        // `MobEffects.<clinit>` order and icon sprite ids come from the pinned
-        // graphics facts; `mob_effect/<id>.png` is the jar member the extractor
-        // confirms for each of them.
-        if let Some(facts) = visual_facts::active() {
-            for id in facts.effect_sprites() {
-                add(format!("mob_effect/{id}.png"), id);
-            }
-        }
+        // Map backgrounds are their own members (`textures/map/`), not sprites
+        // of the map-decoration atlas.
         add("map/map_background.png".into(), "map_background");
         add(
             "map/map_background_checkerboard.png".into(),
             "map_checkerboard",
         );
-        for id in [
-            "player",
-            "frame",
-            "red_marker",
-            "blue_marker",
-            "target_x",
-            "target_point",
-            "player_off_map",
-            "player_off_limits",
-            "woodland_mansion",
-            "ocean_monument",
-            "trial_chambers",
-            "red_x",
-            "desert_village",
-            "jungle_temple",
-            "snowy_village",
-            "plains_village",
-            "taiga_village",
-            "swamp_hut",
-            "savanna_village",
-            "white_banner",
-            "orange_banner",
-            "magenta_banner",
-            "light_blue_banner",
-            "yellow_banner",
-            "lime_banner",
-            "pink_banner",
-            "gray_banner",
-            "light_gray_banner",
-            "cyan_banner",
-            "purple_banner",
-            "blue_banner",
-            "brown_banner",
-            "green_banner",
-            "red_banner",
-            "black_banner",
-        ] {
-            add(format!("map/decorations/{id}.png"), id);
-        }
-        for suffix in ["", "_leggings"] {
-            for id in [
-                "bolt",
-                "flow",
-                "coast",
-                "dune",
-                "eye",
-                "host",
-                "raiser",
-                "rib",
-                "sentry",
-                "shaper",
-                "silence",
-                "snout",
-                "spire",
-                "tide",
-                "vex",
-                "ward",
-                "wayfinder",
-                "wild",
-            ] {
-                add(format!("trims/models/armor/{id}{suffix}.png"), id);
-            }
-        }
+        // The trim base palette every material permutation recolours.
         add(
             "trims/color_palettes/trim_palette.png".into(),
             "trim_palette",
         );
-        for id in TRIM_MATERIALS {
-            add(format!("trims/color_palettes/{id}.png"), id);
+        for material in world_facts::atlas_permutations("armor_trims") {
+            add(format!("trims/color_palettes/{material}.png"), material);
         }
-        for id in [
-            "base",
-            "border",
-            "bricks",
-            "circle",
-            "creeper",
-            "cross",
-            "curly_border",
-            "diagonal_left",
-            "diagonal_right",
-            "diagonal_up_left",
-            "diagonal_up_right",
-            "flower",
-            "globe",
-            "gradient",
-            "gradient_up",
-            "half_vertical",
-            "half_horizontal",
-            "mojang",
-            "piglin",
-            "rhombus",
-            "skull",
-            "small_stripes",
-            "square_bottom_left",
-            "square_bottom_right",
-            "square_top_left",
-            "square_top_right",
-            "straight_cross",
-            "stripe_bottom",
-            "stripe_center",
-            "stripe_downleft",
-            "stripe_downright",
-            "stripe_left",
-            "stripe_middle",
-            "stripe_right",
-            "stripe_top",
-            "triangle_bottom",
-            "triangle_top",
-            "triangles_bottom",
-            "triangles_top",
-            "flow",
-            "guster",
-        ] {
-            add(format!("entity/banner/{id}.png"), id);
-            add(format!("entity/shield/{id}.png"), id);
-        }
-        for color in BOSS_COLORS {
-            for part in BOSS_PARTS {
-                add(
-                    format!("gui/sprites/boss_bar/{color}_{part}.png"),
-                    &format!("boss_{color}_{part}"),
-                );
+        // Armor-trim *models* (`trims/models/armor/<pattern>[_leggings].png`) are
+        // bound by the trim model pipeline, not by an atlas member, so
+        // `atlas_sources` cannot enumerate them. DEBT: no extracted fact carries
+        // the `trim_pattern` registry yet — `tools/vanilla_graphics_facts.py`
+        // emits no `trim_patterns` section — so this id list is the one
+        // remaining pattern catalogue here and should be replaced by that
+        // section once the extractor carries it.
+        for id in TRIM_PATTERNS {
+            for suffix in ["", "_leggings"] {
+                add(format!("trims/models/armor/{id}{suffix}.png"), id);
             }
         }
-        for count in NOTCHED {
-            for part in BOSS_PARTS {
-                add(
-                    format!("gui/sprites/boss_bar/notched_{count}_{part}.png"),
-                    &format!("boss_notched_{count}_{part}"),
-                );
-            }
-        }
-        for id in HUD_EXTRAS {
-            add(format!("gui/sprites/{id}.png"), id);
-        }
+        // Empty-slot silhouettes are container `item/` members and
+        // `container/loom/` GUI sprites, neither of which `atlas_sources`
+        // enumerates (`blocks` omits its sprite lists, and the loom slots are
+        // container chrome this loader keys by slot name).
         for &(id, path) in EMPTY_SLOTS {
             add(path.to_owned(), id);
         }
@@ -494,6 +339,22 @@ fn asset_key(name: &str) -> Option<&str> {
         || key == BREWING_SHEET
         || EMPTY_SLOTS.iter().any(|(_, path)| *path == key);
     recognized.then_some(key)
+}
+
+/// One line, once per process: an artifact without `atlas_sources` is a defect
+/// — the extended sprites then have no catalogue at all — not a variant, and
+/// it is never filled in with a list from this file.
+fn report_missing_atlas_catalogue() {
+    use std::sync::OnceLock;
+    static REPORTED: OnceLock<()> = OnceLock::new();
+    if REPORTED.set(()).is_ok() {
+        eprintln!(
+            "megu-client: atlas extras: {} carries no atlas_sources; painting, effect, map, \
+             banner/shield and HUD placeholders are unavailable until it is regenerated with \
+             tools/vanilla_graphics_facts.py",
+            megu_client::visual_facts::ARTIFACT
+        );
+    }
 }
 fn decode(bytes: &[u8], remaining: usize) -> Result<RgbaImage, String> {
     check_png_budget(bytes, remaining)?;

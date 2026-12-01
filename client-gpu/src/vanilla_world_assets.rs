@@ -14,6 +14,11 @@ use crate::vanilla_jar::{
 
 const MAX_TEXTURE_PNG_BYTES: usize = 8 * 1024 * 1024;
 
+/// Block-breaking overlay sheets vanilla ships, `destroy_stage_0..=9`: the
+/// number of steps a block's breaking progress is bucketed into. It is the
+/// array type's width, not a content list.
+const DESTROY_STAGE_COUNT: usize = 10;
+
 /// A decoded RGBA8 texture and whether its current pixels came from the
 /// client's Vanilla JAR. Resource-pack overrides and procedural fallbacks
 /// have `from_jar == false`.
@@ -129,25 +134,35 @@ enum AssetKey {
 }
 
 impl AssetKey {
-    const fn path(self) -> &'static str {
+    fn path(self) -> &'static str {
         match self {
             Self::Environment(key) => key.path(),
             Self::Colormap(key) => key.path(),
             Self::Overlay(key) => key.path(),
-            Self::DestroyStage(stage) => match stage {
-                0 => "assets/minecraft/textures/block/destroy_stage_0.png",
-                1 => "assets/minecraft/textures/block/destroy_stage_1.png",
-                2 => "assets/minecraft/textures/block/destroy_stage_2.png",
-                3 => "assets/minecraft/textures/block/destroy_stage_3.png",
-                4 => "assets/minecraft/textures/block/destroy_stage_4.png",
-                5 => "assets/minecraft/textures/block/destroy_stage_5.png",
-                6 => "assets/minecraft/textures/block/destroy_stage_6.png",
-                7 => "assets/minecraft/textures/block/destroy_stage_7.png",
-                8 => "assets/minecraft/textures/block/destroy_stage_8.png",
-                _ => "assets/minecraft/textures/block/destroy_stage_9.png",
-            },
+            Self::DestroyStage(stage) => destroy_stage_path(stage),
         }
     }
+}
+
+/// `destroy_stage_<stage>` breaking overlays, resolved from the stage index.
+///
+/// Vanilla breaks a block in [`DESTROY_STAGE_COUNT`] steps, one sheet each, so
+/// the sheet a stage names is its own index — ten literals said the same thing
+/// and had to be edited in step with the array type.
+fn destroy_stage_path(stage: u8) -> &'static str {
+    use std::sync::OnceLock;
+    static PATHS: OnceLock<Vec<&'static str>> = OnceLock::new();
+    let paths = PATHS.get_or_init(|| {
+        (0..DESTROY_STAGE_COUNT)
+            .map(|stage| {
+                let path = format!("assets/minecraft/textures/block/destroy_stage_{stage}.png");
+                // Leak-once interning: [`AssetKey::path`] hands out `&'static
+                // str`, and the loader builds one index per process.
+                &*Box::leak(path.into_boxed_str())
+            })
+            .collect()
+    });
+    paths[usize::from(stage).min(DESTROY_STAGE_COUNT - 1)]
 }
 
 const ALL_ASSETS: [AssetKey; 27] = [
@@ -187,7 +202,7 @@ pub struct VanillaWorldAssets {
     pub env_textures: BTreeMap<VanillaEnvTexture, DecodedRgbaTexture>,
     pub colormaps: BTreeMap<VanillaColormap, DecodedRgbaTexture>,
     pub misc_overlays: BTreeMap<VanillaMiscOverlay, DecodedRgbaTexture>,
-    pub destroy_stages: [DecodedRgbaTexture; 10],
+    pub destroy_stages: [DecodedRgbaTexture; DESTROY_STAGE_COUNT],
     pub notes: Vec<String>,
 }
 
@@ -263,7 +278,7 @@ impl VanillaWorldAssets {
 
     /// Return a mining crack texture, clamping the stage to `0..=9`.
     pub fn destroy_stage(&self, stage: u8) -> &DecodedRgbaTexture {
-        &self.destroy_stages[usize::from(stage.min(9))]
+        &self.destroy_stages[usize::from(stage).min(DESTROY_STAGE_COUNT - 1)]
     }
 
     /// Sample the grass colormap using Vanilla's temperature/downfall lookup.

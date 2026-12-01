@@ -481,6 +481,48 @@ pub fn install_from_assets_dir(assets_dir: &Path) -> Option<&'static WorldFacts>
     }
 }
 
+/// `textures/`-relative members of one vanilla atlas, from the pinned
+/// `assets/vanilla_graphics_facts_1211.json` (`atlas_sources`).
+///
+/// The atlas catalogue lives in the graphics artifact, not in this module's
+/// world document, but `client-gpu` resolves every extracted jar fact through
+/// this module — so this is the crate's one bridge to it, and no crate file
+/// opens the graphics JSON beside `megu_client::visual_facts`.
+///
+/// Empty means "this artifact resolved no such atlas" (an artifact generated
+/// before `atlas_sources` existed, or an atlas the jar does not declare). A
+/// caller must render its documented no-fact path then, not an invented
+/// catalogue.
+pub fn atlas_texture_members(atlas: &str) -> &'static [String] {
+    static EMPTY: &[String] = &[];
+    match megu_client::visual_facts::active() {
+        Some(facts) => facts.atlas_texture_members(atlas),
+        None => EMPTY,
+    }
+}
+
+/// `paletted_permutations` suffixes of one atlas — the armor-trim material
+/// list for `armor_trims`; empty when the atlas carries none.
+pub fn atlas_permutations(atlas: &str) -> &'static [String] {
+    static EMPTY: &[String] = &[];
+    match megu_client::visual_facts::active() {
+        Some(facts) => facts.atlas_permutations(atlas),
+        None => EMPTY,
+    }
+}
+
+/// Every atlas the graphics artifact resolved, in name order, each paired with
+/// its `textures/`-relative members.
+pub fn atlases() -> impl Iterator<Item = (&'static str, &'static [String])> {
+    megu_client::visual_facts::active()
+        .into_iter()
+        .flat_map(|facts| {
+            facts
+                .atlases()
+                .map(|(name, atlas)| (name, atlas.texture_members()))
+        })
+}
+
 /// The process-wide facts, loaded from the standard asset roots on first
 /// use. One of those roots is the directory the graphics-facts artifact
 /// resolved from, so a `<game dir>/assets` install found by

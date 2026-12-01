@@ -1638,8 +1638,9 @@ fn entity_texture_path_registry() -> &'static std::sync::Mutex<BTreeMap<u16, Opt
 }
 
 /// Bounded interner for resolved member paths — same leak-once pattern as
-/// `entity_rig::intern_entity_name`, keeping the `&'static str` contract.
-fn intern_entity_texture_path(path: &str) -> &'static str {
+/// `entity_rig::intern_entity_name`, keeping the `&'static str` contract the
+/// texture-path accessors hand out.
+fn intern_texture_path(path: &str) -> &'static str {
     use std::sync::{Mutex, OnceLock};
     static PATHS: OnceLock<Mutex<Vec<&'static str>>> = OnceLock::new();
     let paths = PATHS.get_or_init(|| Mutex::new(Vec::new()));
@@ -1667,9 +1668,9 @@ fn intern_entity_texture_path(path: &str) -> &'static str {
 /// which are the documented no-fact path, never a second opinion about vanilla.
 fn entity_texture_fact_member(name: &str) -> Option<&'static str> {
     match world_facts::active()?.entity_default_texture(name)? {
-        world_facts::EntityDefaultTexture::Constant(member) => Some(intern_entity_texture_path(
-            &format!("assets/minecraft/textures/{member}.png"),
-        )),
+        world_facts::EntityDefaultTexture::Constant(member) => Some(intern_texture_path(&format!(
+            "assets/minecraft/textures/{member}.png"
+        ))),
         world_facts::EntityDefaultTexture::Candidates(_)
         | world_facts::EntityDefaultTexture::StateDriven => None,
     }
@@ -1730,7 +1731,7 @@ pub fn entity_texture_path_for_id(entity_type_id: u16) -> Option<&'static str> {
     }
     let member = match entity_texture_fact_member(name).or_else(|| state_gap_alias_member(name)) {
         Some(member) => member,
-        None => intern_entity_texture_path(&provisional_entity_texture_member(name)),
+        None => intern_texture_path(&provisional_entity_texture_member(name)),
     };
     guard.insert(entity_type_id, Some(member));
     Some(member)
@@ -2112,6 +2113,23 @@ pub fn mod_entity_texture_path(packs: &[&[u8]], reference: &str) -> Option<Strin
 
 /// Texture path for a vanilla block-entity renderer (BER) by normalized
 /// renderer name. Names may be supplied with or without `minecraft:`.
+///
+/// DEBT: this is the one texture-path catalogue left in this crate, and it
+/// cannot be derived from what the extractors emit today. Vanilla's owner is
+/// each renderer's own `Material` constant (`ChestRenderer`,
+/// `ChestSpecialRenderer`, `DecoratedPotRenderer`, `BeaconRenderer`, …);
+/// `atlas_sources` records *membership* only, so it cannot say which renderer
+/// binds which member — and the two disagree where it matters: `chest` binds
+/// `entity/chest/normal` (not a member named `chest`), while
+/// `decorated_pot`'s atlas entry is `decorated_pot_side` but the renderer binds
+/// `decorated_pot_base`. `model_materials` carries the `ModelBakery` statics
+/// (it does fix `entity/banner_base`), not the renderer-local ones — and while
+/// the `blocks` atlas does carry `entity/bell/bell_body`,
+/// `entity/enchanting_table_book` and the `entity/conduit/` directory, nothing
+/// in the artifact says a renderer named `bell` binds the first of them.
+/// `beacon`, `end_portal` and `end_gateway` are not atlas sprites at all.
+/// Replace this match once a `ber_materials` section (renderer name -> material
+/// sprite) exists beside them.
 pub fn ber_texture_path_for_name(name: &str) -> Option<&'static str> {
     Some(match name.strip_prefix("minecraft:").unwrap_or(name) {
         "chest" => "assets/minecraft/textures/entity/chest/normal.png",
@@ -2133,312 +2151,123 @@ pub fn ber_texture_path_for_name(name: &str) -> Option<&'static str> {
     })
 }
 
-/// Sprite paths used by the protocol-767 particle palette. Animated entries
-/// are represented as a frame sequence; nonanimated particles have one path.
+/// Highest protocol-767 particle id. `PROTOCOL767_PARTICLE_KINDS` ends here,
+/// so the fallback index and the atlas loader enumerate the same range.
+const MAX_PROTOCOL_PARTICLE_ID: u8 = 108;
+/// The atlas `atlas_sources` files the particle sprites under.
+const PARTICLE_ATLAS: &str = "particles";
+/// `textures/`-relative directory the particle sprites live in.
+const PARTICLE_SPRITE_DIRECTORY: &str = "particle/";
+/// `ParticleTypes`' simple particles all share vanilla's `generic` sprite set,
+/// so it is the answer for a kind the atlas does not name.
+const GENERIC_PARTICLE_FAMILY: &str = "generic";
+
+/// Sprite paths the protocol-767 particle palette names for `particle_id`.
+///
+/// Vanilla's authority for a particle's sprite sequence is its definition in
+/// the pack stack — `assets/<ns>/particles/<id>.json`, whose `textures` array
+/// [`parse_particle_frames`] reads and [`load_particle_atlas`] lays over this
+/// answer. What is left here is the no-definition fallback: the sprite family
+/// `vanilla_graphics_facts_1211.json`'s `atlas_sources/particles` carries under
+/// the particle's own name (`explosion` -> `explosion_0..15`, `flame` ->
+/// `flame`), in frame order, else the `generic` set vanilla registers for its
+/// simple particles, else — with no atlas facts at all — the one sprite the
+/// kind is named after. The frame sets are the jar's, so a particle the atlas
+/// grows needs no edit here.
+///
+/// DEBT: the sprite-set *name* per `ParticleTypes` entry is a bytecode fact
+/// (`ParticleTypes.<clinit>`'s `spriteSet` argument, which `particles/*.json`
+/// mirrors) and no extracted section carries it yet, so the kinds whose set
+/// name is not their registry name — `enchant` (`sga`), `explosion_emitter`
+/// (`explosion`), `gust_emitter_*` (`gust`), `wax_on`/`wax_off` (`glitter`),
+/// `crit`/`damage_indicator` (`critical_hit`), `electric_spark`/`enchanted_hit`/
+/// `end_rod` (`spark`), `firework` (`spark`, reversed), `small_flame` (`flame`),
+/// `bubble_column_up` (`bubble`), `instant_effect`/`entity_effect` (`effect`),
+/// `cherry_leaves` (`cherry`), `glow` (`glitter`) and the
+/// `dripping_*`/`falling_*`/`landing_*` groups (`drip_hang`/`drip_fall`/
+/// `drip_land`) — answer the `generic` set or their own sprite here until
+/// `tools/vanilla_graphics_facts.py` emits that section. A jar that ships
+/// definitions — vanilla's and every modded pack's — overrides this answer, so
+/// the gap only shows in the no-JAR placeholder atlas.
 pub fn particle_texture_paths_for_id(particle_id: u16) -> &'static [&'static str] {
-    const EMPTY: &[&str] = &[];
-    const GENERIC: &[&str] = &[
-        "assets/minecraft/textures/particle/generic_7.png",
-        "assets/minecraft/textures/particle/generic_6.png",
-        "assets/minecraft/textures/particle/generic_5.png",
-        "assets/minecraft/textures/particle/generic_4.png",
-        "assets/minecraft/textures/particle/generic_3.png",
-        "assets/minecraft/textures/particle/generic_2.png",
-        "assets/minecraft/textures/particle/generic_1.png",
-        "assets/minecraft/textures/particle/generic_0.png",
-    ];
-    const FLAME: &[&str] = &["assets/minecraft/textures/particle/flame.png"];
-    const SOUL_FLAME: &[&str] = &["assets/minecraft/textures/particle/soul_fire_flame.png"];
-    const BUBBLE: &[&str] = &["assets/minecraft/textures/particle/bubble.png"];
-    const HEART: &[&str] = &["assets/minecraft/textures/particle/heart.png"];
-    const NOTE: &[&str] = &["assets/minecraft/textures/particle/note.png"];
-    const EXPLOSION: &[&str] = &[
-        "assets/minecraft/textures/particle/explosion_0.png",
-        "assets/minecraft/textures/particle/explosion_1.png",
-        "assets/minecraft/textures/particle/explosion_2.png",
-        "assets/minecraft/textures/particle/explosion_3.png",
-        "assets/minecraft/textures/particle/explosion_4.png",
-        "assets/minecraft/textures/particle/explosion_5.png",
-        "assets/minecraft/textures/particle/explosion_6.png",
-        "assets/minecraft/textures/particle/explosion_7.png",
-        "assets/minecraft/textures/particle/explosion_8.png",
-        "assets/minecraft/textures/particle/explosion_9.png",
-        "assets/minecraft/textures/particle/explosion_10.png",
-        "assets/minecraft/textures/particle/explosion_11.png",
-        "assets/minecraft/textures/particle/explosion_12.png",
-        "assets/minecraft/textures/particle/explosion_13.png",
-        "assets/minecraft/textures/particle/explosion_14.png",
-        "assets/minecraft/textures/particle/explosion_15.png",
-    ];
-    const GUST: &[&str] = &[
-        "assets/minecraft/textures/particle/gust_0.png",
-        "assets/minecraft/textures/particle/gust_1.png",
-        "assets/minecraft/textures/particle/gust_2.png",
-        "assets/minecraft/textures/particle/gust_3.png",
-        "assets/minecraft/textures/particle/gust_4.png",
-        "assets/minecraft/textures/particle/gust_5.png",
-        "assets/minecraft/textures/particle/gust_6.png",
-        "assets/minecraft/textures/particle/gust_7.png",
-        "assets/minecraft/textures/particle/gust_8.png",
-        "assets/minecraft/textures/particle/gust_9.png",
-        "assets/minecraft/textures/particle/gust_10.png",
-        "assets/minecraft/textures/particle/gust_11.png",
-    ];
-    const SONIC: &[&str] = &[
-        "assets/minecraft/textures/particle/sonic_boom_0.png",
-        "assets/minecraft/textures/particle/sonic_boom_1.png",
-        "assets/minecraft/textures/particle/sonic_boom_2.png",
-        "assets/minecraft/textures/particle/sonic_boom_3.png",
-        "assets/minecraft/textures/particle/sonic_boom_4.png",
-        "assets/minecraft/textures/particle/sonic_boom_5.png",
-        "assets/minecraft/textures/particle/sonic_boom_6.png",
-        "assets/minecraft/textures/particle/sonic_boom_7.png",
-        "assets/minecraft/textures/particle/sonic_boom_8.png",
-        "assets/minecraft/textures/particle/sonic_boom_9.png",
-        "assets/minecraft/textures/particle/sonic_boom_10.png",
-        "assets/minecraft/textures/particle/sonic_boom_11.png",
-        "assets/minecraft/textures/particle/sonic_boom_12.png",
-        "assets/minecraft/textures/particle/sonic_boom_13.png",
-        "assets/minecraft/textures/particle/sonic_boom_14.png",
-        "assets/minecraft/textures/particle/sonic_boom_15.png",
-    ];
-    const SCULK: &[&str] = &[
-        "assets/minecraft/textures/particle/sculk_soul_0.png",
-        "assets/minecraft/textures/particle/sculk_soul_1.png",
-        "assets/minecraft/textures/particle/sculk_soul_2.png",
-        "assets/minecraft/textures/particle/sculk_soul_3.png",
-        "assets/minecraft/textures/particle/sculk_soul_4.png",
-        "assets/minecraft/textures/particle/sculk_soul_5.png",
-        "assets/minecraft/textures/particle/sculk_soul_6.png",
-        "assets/minecraft/textures/particle/sculk_soul_7.png",
-        "assets/minecraft/textures/particle/sculk_soul_8.png",
-        "assets/minecraft/textures/particle/sculk_soul_9.png",
-        "assets/minecraft/textures/particle/sculk_soul_10.png",
-    ];
-    const CHERRY: &[&str] = &[
-        "assets/minecraft/textures/particle/cherry_0.png",
-        "assets/minecraft/textures/particle/cherry_1.png",
-        "assets/minecraft/textures/particle/cherry_2.png",
-        "assets/minecraft/textures/particle/cherry_3.png",
-        "assets/minecraft/textures/particle/cherry_4.png",
-        "assets/minecraft/textures/particle/cherry_5.png",
-        "assets/minecraft/textures/particle/cherry_6.png",
-        "assets/minecraft/textures/particle/cherry_7.png",
-        "assets/minecraft/textures/particle/cherry_8.png",
-        "assets/minecraft/textures/particle/cherry_9.png",
-        "assets/minecraft/textures/particle/cherry_10.png",
-        "assets/minecraft/textures/particle/cherry_11.png",
-    ];
-    const EFFECT: &[&str] = &[
-        "assets/minecraft/textures/particle/effect_0.png",
-        "assets/minecraft/textures/particle/effect_1.png",
-        "assets/minecraft/textures/particle/effect_2.png",
-        "assets/minecraft/textures/particle/effect_3.png",
-        "assets/minecraft/textures/particle/effect_4.png",
-        "assets/minecraft/textures/particle/effect_5.png",
-        "assets/minecraft/textures/particle/effect_6.png",
-        "assets/minecraft/textures/particle/effect_7.png",
-    ];
-    const SPARK: &[&str] = &[
-        "assets/minecraft/textures/particle/spark_0.png",
-        "assets/minecraft/textures/particle/spark_1.png",
-        "assets/minecraft/textures/particle/spark_2.png",
-        "assets/minecraft/textures/particle/spark_3.png",
-        "assets/minecraft/textures/particle/spark_4.png",
-        "assets/minecraft/textures/particle/spark_5.png",
-        "assets/minecraft/textures/particle/spark_6.png",
-        "assets/minecraft/textures/particle/spark_7.png",
-    ];
-    // `assets/minecraft/particles/firework.json` lists the spark frames in
-    // *reverse* declaration order, and `SimpleAnimatedParticle.setSpriteFromAge`
-    // plays the set in list order, so the firework set is not `SPARK`.
-    const FIREWORK_SPARK: &[&str] = &[
-        "assets/minecraft/textures/particle/spark_7.png",
-        "assets/minecraft/textures/particle/spark_6.png",
-        "assets/minecraft/textures/particle/spark_5.png",
-        "assets/minecraft/textures/particle/spark_4.png",
-        "assets/minecraft/textures/particle/spark_3.png",
-        "assets/minecraft/textures/particle/spark_2.png",
-        "assets/minecraft/textures/particle/spark_1.png",
-        "assets/minecraft/textures/particle/spark_0.png",
-    ];
-    // `assets/minecraft/particles/flash.json`: the single `flash` sprite the
-    // firework overlay expands over four ticks.
-    const FLASH: &[&str] = &["assets/minecraft/textures/particle/flash.png"];
-    const DRIP_HANG: &[&str] = &["assets/minecraft/textures/particle/drip_hang.png"];
-    const DRIP_FALL: &[&str] = &["assets/minecraft/textures/particle/drip_fall.png"];
-    const DRIP_LAND: &[&str] = &["assets/minecraft/textures/particle/drip_land.png"];
-    const GLITTER: &[&str] = &[
-        "assets/minecraft/textures/particle/glitter_0.png",
-        "assets/minecraft/textures/particle/glitter_1.png",
-        "assets/minecraft/textures/particle/glitter_2.png",
-        "assets/minecraft/textures/particle/glitter_3.png",
-        "assets/minecraft/textures/particle/glitter_4.png",
-        "assets/minecraft/textures/particle/glitter_5.png",
-        "assets/minecraft/textures/particle/glitter_6.png",
-        "assets/minecraft/textures/particle/glitter_7.png",
-    ];
-    const SGA: &[&str] = &[
-        "assets/minecraft/textures/particle/sga_a.png",
-        "assets/minecraft/textures/particle/sga_b.png",
-        "assets/minecraft/textures/particle/sga_c.png",
-        "assets/minecraft/textures/particle/sga_d.png",
-        "assets/minecraft/textures/particle/sga_e.png",
-        "assets/minecraft/textures/particle/sga_f.png",
-        "assets/minecraft/textures/particle/sga_g.png",
-        "assets/minecraft/textures/particle/sga_h.png",
-        "assets/minecraft/textures/particle/sga_i.png",
-        "assets/minecraft/textures/particle/sga_j.png",
-        "assets/minecraft/textures/particle/sga_k.png",
-        "assets/minecraft/textures/particle/sga_l.png",
-        "assets/minecraft/textures/particle/sga_m.png",
-        "assets/minecraft/textures/particle/sga_n.png",
-        "assets/minecraft/textures/particle/sga_o.png",
-        "assets/minecraft/textures/particle/sga_p.png",
-        "assets/minecraft/textures/particle/sga_q.png",
-        "assets/minecraft/textures/particle/sga_r.png",
-        "assets/minecraft/textures/particle/sga_s.png",
-        "assets/minecraft/textures/particle/sga_t.png",
-        "assets/minecraft/textures/particle/sga_u.png",
-        "assets/minecraft/textures/particle/sga_v.png",
-        "assets/minecraft/textures/particle/sga_w.png",
-        "assets/minecraft/textures/particle/sga_x.png",
-        "assets/minecraft/textures/particle/sga_y.png",
-        "assets/minecraft/textures/particle/sga_z.png",
-    ];
-    use megu_client_mesh::ber_instancing::VanillaParticleKind as K;
-    let Some(kind) = u8::try_from(particle_id).ok().and_then(K::from_protocol_id) else {
-        return EMPTY;
+    particle_fallback_frames()
+        .get(usize::from(particle_id))
+        .copied()
+        .unwrap_or(&[])
+}
+
+/// One fallback frame sequence per protocol particle id, resolved once.
+fn particle_fallback_frames() -> &'static [&'static [&'static str]] {
+    use std::sync::OnceLock;
+    static FRAMES: OnceLock<Vec<&'static [&'static str]>> = OnceLock::new();
+    FRAMES.get_or_init(|| {
+        let members = world_facts::atlas_texture_members(PARTICLE_ATLAS);
+        (0..=u16::from(MAX_PROTOCOL_PARTICLE_ID))
+            .map(|particle_id| particle_fallback_frame(members, particle_id))
+            .collect()
+    })
+}
+
+/// The fallback sequence for one kind; see [`particle_texture_paths_for_id`].
+fn particle_fallback_frame(members: &[String], particle_id: u16) -> &'static [&'static str] {
+    use megu_client_mesh::ber_instancing::VanillaParticleKind;
+    let Ok(id) = u8::try_from(particle_id) else {
+        return &[];
     };
-    match kind.registry_name() {
-        "flame" | "small_flame" => FLAME,
-        "soul_fire_flame" => SOUL_FLAME,
-        "bubble" | "bubble_column_up" => BUBBLE,
-        "bubble_pop" => &[
-            "assets/minecraft/textures/particle/bubble_pop_0.png",
-            "assets/minecraft/textures/particle/bubble_pop_1.png",
-            "assets/minecraft/textures/particle/bubble_pop_2.png",
-            "assets/minecraft/textures/particle/bubble_pop_3.png",
-            "assets/minecraft/textures/particle/bubble_pop_4.png",
-        ],
-        "heart" => HEART,
-        "splash" => &[
-            "assets/minecraft/textures/particle/splash_0.png",
-            "assets/minecraft/textures/particle/splash_1.png",
-            "assets/minecraft/textures/particle/splash_2.png",
-            "assets/minecraft/textures/particle/splash_3.png",
-        ],
-        "note" => NOTE,
-        "explosion" | "explosion_emitter" => EXPLOSION,
-        "gust" | "gust_emitter_large" | "gust_emitter_small" => GUST,
-        "small_gust" => &[
-            "assets/minecraft/textures/particle/small_gust_0.png",
-            "assets/minecraft/textures/particle/small_gust_1.png",
-            "assets/minecraft/textures/particle/small_gust_2.png",
-            "assets/minecraft/textures/particle/small_gust_3.png",
-            "assets/minecraft/textures/particle/small_gust_4.png",
-            "assets/minecraft/textures/particle/small_gust_5.png",
-            "assets/minecraft/textures/particle/small_gust_6.png",
-        ],
-        "sonic_boom" => SONIC,
-        "sculk_soul" => SCULK,
-        "cherry_leaves" => CHERRY,
-        "effect" | "instant_effect" | "entity_effect" => EFFECT,
-        "crit" | "damage_indicator" => &["assets/minecraft/textures/particle/critical_hit.png"],
-        "electric_spark" | "enchanted_hit" | "end_rod" => SPARK,
-        // `ParticleTypes.FIREWORK` = the `firework` sprite set above;
-        // `ParticleTypes.FLASH` = the single `flash` sprite the explosion's
-        // overlay expands.
-        "firework" => FIREWORK_SPARK,
-        "flash" => FLASH,
-        "dripping_lava"
-        | "dripping_water"
-        | "dripping_honey"
-        | "dripping_obsidian_tear"
-        | "dripping_dripstone_lava"
-        | "dripping_dripstone_water" => DRIP_HANG,
-        "falling_lava"
-        | "falling_water"
-        | "falling_honey"
-        | "falling_obsidian_tear"
-        | "falling_dripstone_lava"
-        | "falling_dripstone_water" => DRIP_FALL,
-        "landing_lava" | "landing_honey" | "landing_obsidian_tear" => DRIP_LAND,
-        "wax_on" | "wax_off" | "glow" | "glow_squid_ink" => GLITTER,
-        "enchant" => SGA,
-        "trial_spawner_detected_player" => &[
-            "assets/minecraft/textures/particle/trial_spawner_detection_0.png",
-            "assets/minecraft/textures/particle/trial_spawner_detection_1.png",
-            "assets/minecraft/textures/particle/trial_spawner_detection_2.png",
-            "assets/minecraft/textures/particle/trial_spawner_detection_3.png",
-            "assets/minecraft/textures/particle/trial_spawner_detection_4.png",
-        ],
-        "trial_spawner_detected_player_ominous" => &[
-            "assets/minecraft/textures/particle/trial_spawner_detection_ominous_0.png",
-            "assets/minecraft/textures/particle/trial_spawner_detection_ominous_1.png",
-            "assets/minecraft/textures/particle/trial_spawner_detection_ominous_2.png",
-            "assets/minecraft/textures/particle/trial_spawner_detection_ominous_3.png",
-            "assets/minecraft/textures/particle/trial_spawner_detection_ominous_4.png",
-        ],
-        "ominous_spawning" => &["assets/minecraft/textures/particle/ominous_spawning.png"],
-        "angry_villager"
-        | "block"
-        | "block_marker"
-        | "cloud"
-        | "dragon_breath"
-        | "dust"
-        | "dust_color_transition"
-        | "elder_guardian"
-        | "falling_dust"
-        | "fishing"
-        | "infested"
-        | "sculk_charge"
-        | "sculk_charge_pop"
-        | "soul"
-        | "happy_villager"
-        | "composter"
-        | "item"
-        | "vibration"
-        | "item_slime"
-        | "item_cobweb"
-        | "item_snowball"
-        | "large_smoke"
-        | "lava"
-        | "mycelium"
-        | "poof"
-        | "portal"
-        | "rain"
-        | "smoke"
-        | "white_smoke"
-        | "spit"
-        | "squid_ink"
-        | "sweep_attack"
-        | "totem_of_undying"
-        | "underwater"
-        | "witch"
-        | "current_down"
-        | "nautilus"
-        | "dolphin"
-        | "campfire_cosy_smoke"
-        | "campfire_signal_smoke"
-        | "falling_nectar"
-        | "falling_spore_blossom"
-        | "ash"
-        | "crimson_spore"
-        | "warped_spore"
-        | "spore_blossom_air"
-        | "reverse_portal"
-        | "white_ash"
-        | "snowflake"
-        | "shriek"
-        | "egg_crack"
-        | "dust_plume"
-        | "vault_connection"
-        | "dust_pillar"
-        | "raid_omen"
-        | "trial_omen" => GENERIC,
-        _ => GENERIC,
+    let Some(kind) = VanillaParticleKind::from_protocol_id(id) else {
+        return &[];
+    };
+    // The kind's own name first, then the name its definition is filed under:
+    // `trial_spawner_detected_player`'s sheets are `trial_spawner_detection_*`.
+    for family in [Some(kind.registry_name()), particle_definition_name(id)] {
+        let Some(family) = family else { continue };
+        let frames = particle_sprite_family(members, family);
+        if !frames.is_empty() {
+            return intern_particle_frames(&frames);
+        }
     }
+    let generic = particle_sprite_family(members, GENERIC_PARTICLE_FAMILY);
+    if !generic.is_empty() {
+        return intern_particle_frames(&generic);
+    }
+    // No atlas facts: name the sprite the kind is called, one placeholder.
+    intern_particle_frames(&[format!(
+        "assets/minecraft/textures/{PARTICLE_SPRITE_DIRECTORY}{}.png",
+        kind.registry_name()
+    )])
+}
+
+/// Member paths for one sprite family: the family sprite itself when the atlas
+/// carries one, then its numbered frames in frame order (`explosion_0..15`).
+fn particle_sprite_family(members: &[String], family: &str) -> Vec<String> {
+    let frame_prefix = format!("{family}_");
+    let mut exact: Vec<&str> = Vec::new();
+    let mut numbered: Vec<(u32, &str)> = Vec::new();
+    for member in members {
+        let Some(sprite) = member.strip_prefix(PARTICLE_SPRITE_DIRECTORY) else {
+            continue;
+        };
+        if sprite == family {
+            exact.push(sprite);
+        } else if let Some(frame) = sprite.strip_prefix(frame_prefix.as_str()) {
+            if let Ok(number) = frame.parse::<u32>() {
+                numbered.push((number, sprite));
+            }
+        }
+    }
+    numbered.sort_unstable();
+    exact
+        .into_iter()
+        .chain(numbered.into_iter().map(|(_, sprite)| sprite))
+        .map(|sprite| format!("assets/minecraft/textures/{PARTICLE_SPRITE_DIRECTORY}{sprite}.png"))
+        .collect()
+}
+
+/// Interns one frame sequence, keeping the `&'static [&'static str]` contract
+/// [`particle_texture_paths_for_id`] hands the atlas loader and its callers.
+fn intern_particle_frames(paths: &[String]) -> &'static [&'static str] {
+    let frames: Vec<&'static str> = paths.iter().map(|path| intern_texture_path(path)).collect();
+    &*Box::leak(frames.into_boxed_slice())
 }
 
 /// CPU-side tightly packed atlas pixels and normalized UV rectangles.
@@ -2779,9 +2608,7 @@ fn load_entity_atlas(
                 });
             registry.insert(
                 id,
-                member
-                    .as_ref()
-                    .map(|member| intern_entity_texture_path(member)),
+                member.as_ref().map(|member| intern_texture_path(member)),
             );
             let sprite = member.map(|member| {
                 model_textures
@@ -2924,14 +2751,24 @@ pub(crate) fn load_visual_atlases_from_paths(
     )
 }
 
-fn particle_definition_path(id: u8) -> Option<String> {
+/// The name a particle's definition is filed under: its registry name, except
+/// where the sprite sheets it names are filed under a shorter one.
+fn particle_definition_name(id: u8) -> Option<&'static str> {
     use megu_client_mesh::ber_instancing::VanillaParticleKind;
-    let name = match VanillaParticleKind::from_protocol_id(id)?.registry_name() {
-        "trial_spawner_detected_player" => "trial_spawner_detection",
-        "trial_spawner_detected_player_ominous" => "trial_spawner_detection_ominous",
-        name => name,
-    };
-    Some(format!("assets/minecraft/particles/{name}.json"))
+    Some(
+        match VanillaParticleKind::from_protocol_id(id)?.registry_name() {
+            "trial_spawner_detected_player" => "trial_spawner_detection",
+            "trial_spawner_detected_player_ominous" => "trial_spawner_detection_ominous",
+            name => name,
+        },
+    )
+}
+
+fn particle_definition_path(id: u8) -> Option<String> {
+    Some(format!(
+        "assets/minecraft/particles/{}.json",
+        particle_definition_name(id)?
+    ))
 }
 
 fn parse_particle_frames(bytes: &[u8]) -> Option<Vec<String>> {
@@ -2964,7 +2801,7 @@ fn load_particle_atlas(
     base: Option<AssetInput<'_>>,
     packs: &[AssetInput<'_>],
 ) -> VanillaParticleTextureAtlas {
-    let mut frames: Vec<Vec<String>> = (0..=108)
+    let mut frames: Vec<Vec<String>> = (0..=u16::from(MAX_PROTOCOL_PARTICLE_ID))
         .map(|id| {
             particle_texture_paths_for_id(id)
                 .iter()
@@ -2972,7 +2809,7 @@ fn load_particle_atlas(
                 .collect()
         })
         .collect();
-    let definitions: BTreeMap<_, _> = (0..=108)
+    let definitions: BTreeMap<_, _> = (0..=MAX_PROTOCOL_PARTICLE_ID)
         .filter_map(|id| Some((particle_definition_path(id)?, usize::from(id))))
         .collect();
     for (input, pack) in base
