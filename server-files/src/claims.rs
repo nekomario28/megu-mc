@@ -38,7 +38,10 @@
 //!   `InvalidData`, never a half-loaded world.
 
 use crate::atomic::write_atomic;
-use crate::claims_wire::{build_delta_batches, build_dimension_sync_batches, ClaimsWireBatch};
+use crate::claims_wire::{
+    build_delta_batches, build_dimension_sync_batches, encode_custom_payload_frame,
+    ClaimsWireBatch, CHANNEL_MEGU_CLAIMS_V1,
+};
 use crate::json::{self, Json};
 use megu_core::id::ResourceLocation;
 use std::collections::{BTreeMap, BTreeSet};
@@ -750,6 +753,19 @@ impl ClaimsSyncDelta {
     }
 }
 
+/// One drained [`ClaimsWireBatch`] already framed for the wire: the dimension
+/// it belongs to — the play loop's audience filter, since only players standing
+/// in that dimension can paint the chunks — and the exact `0x19`
+/// `ClientboundCustomPayload` body the channel rides on
+/// (`VarInt(channel_len) channel payload`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaimsWireFrame {
+    /// Canonical `namespace:path` dimension the batch describes.
+    pub dimension: String,
+    /// The complete `megu:claims_v1` custom-payload body.
+    pub body: Vec<u8>,
+}
+
 // --------------------------------------------------------------- the world
 
 /// The whole claims+parties engine state.
@@ -1222,6 +1238,38 @@ impl ClaimsWorld {
         max_per_batch: usize,
     ) -> Vec<ClaimsWireBatch> {
         build_dimension_sync_batches(self, dimension, max_per_batch)
+    }
+
+    /// Drain the sync queue and frame each batch for `megu:claims_v1` in one
+    /// step — the play loop's per-tick claims flush. The server's
+    /// `claims_sync_tick` (`src/main.rs`) sends each frame to the players
+    /// standing in that frame's dimension.
+    ///
+    /// The steady state allocates nothing: a world whose claims did not change
+    /// since the last drain returns an empty `Vec` without touching the queue.
+    ///
+    /// A batch the codec refuses is dropped **and reported**. The only
+    /// reachable refusal for a [`build_delta_batches`] product is a dimension
+    /// id longer than [`crate::claims_wire::MAX_WIRE_STRING_BYTES`]; a silent
+    /// skip would strand a client's feed with no evidence of why.
+    pub fn drain_wire_frames(&mut self) -> Vec<ClaimsWireFrame> {
+        if self.deltas.is_empty() {
+            return Vec::new();
+        }
+        let mut frames = Vec::new();
+        for batch in self.drain_wire_batches() {
+            match encode_custom_payload_frame(CHANNEL_MEGU_CLAIMS_V1, &batch) {
+                Ok(body) => frames.push(ClaimsWireFrame {
+                    dimension: batch.dimension,
+                    body,
+                }),
+                Err(error) => eprintln!(
+                    "[claims] claims-sync frame refused ({} revision {}..{}): {error}",
+                    batch.dimension, batch.revision_from, batch.revision_to
+                ),
+            }
+        }
+        frames
     }
 
     /// Record that `uuid` (display name `name`) was seen at `tick`. The
@@ -3754,6 +3802,55 @@ mod tests {
         assert!(w.pending_deltas().is_empty());
         w.claim_chunk(&a, key, &main).unwrap();
         assert_eq!(w.drain_deltas()[0].revision(), 4);
+    }
+
+    /// The play loop's claims flush: one claim mutation must surface as one
+    /// ready-to-send `megu:claims_v1` frame carrying that chunk, and a second
+    /// flush must find nothing (the steady state that costs no allocation).
+    #[test]
+    fn a_claim_mutation_drains_as_one_megu_claims_v1_frame() {
+        use crate::claims_wire::{
+            decode_custom_payload_frame, CHANNEL_MEGU_CLAIMS_V1, MAX_WIRE_CLAIMS_PER_BATCH,
+        };
+
+        let mut w = ClaimsWorld::new();
+        let a = uuid(1);
+        let main = main_sub();
+
+        // Nothing changed yet: the flush is a no-op.
+        assert!(w.drain_wire_frames().is_empty());
+
+        w.claim_chunk(&a, k("overworld", 7, -9), &main).unwrap();
+        w.claim_chunk(&a, k("the_nether", 1, 2), &main).unwrap();
+        let frames = w.drain_wire_frames();
+        assert_eq!(frames.len(), 2, "one frame per changed dimension");
+
+        let expected = [
+            ("minecraft:the_nether", 1, 2, 2),
+            ("minecraft:overworld", 7, -9, 1),
+        ];
+        for (frame, (dimension, cx, cz, revision)) in frames.iter().zip(expected) {
+            assert_eq!(frame.dimension, dimension);
+            let (channel, batch) = decode_custom_payload_frame(&frame.body)
+                .expect("the flush emits a frame the codec reads back");
+            assert_eq!(channel, CHANNEL_MEGU_CLAIMS_V1);
+            assert_eq!(batch.dimension, dimension);
+            assert_eq!(batch.revision_from, revision);
+            assert_eq!(batch.revision_to, revision);
+            assert_eq!(batch.entries.len(), 1);
+            assert_eq!((batch.entries[0].cx, batch.entries[0].cz), (cx, cz));
+            let cell = batch.entries[0]
+                .state
+                .as_ref()
+                .expect("a staked chunk paints its claim");
+            assert_eq!(cell.owner_id, a);
+            assert_eq!(cell.sub_claim, "main");
+            assert!(batch.entries.len() <= MAX_WIRE_CLAIMS_PER_BATCH);
+        }
+
+        // Drained: the next flush has nothing to send and allocates no frame.
+        assert!(w.drain_wire_frames().is_empty());
+        assert!(w.pending_deltas().is_empty());
     }
 
     #[test]

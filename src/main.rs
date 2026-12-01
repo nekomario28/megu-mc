@@ -24680,6 +24680,146 @@ fn seed_debug_mobs(enabled: bool) {
     }
 }
 
+/// Drain the live claim store's pending revision deltas as ready-to-send
+/// `megu:claims_v1` frames. The claims store is the one owner of claim state
+/// (`LiveClaims` in `operator_ux.rs`); this is where its queue leaves the
+/// server, so a staked chunk reaches the client overlays that listen on the
+/// channel instead of dying in `ClaimsWorld::pending_deltas`.
+fn take_claim_sync_frames() -> Vec<megu_server_files::claims::ClaimsWireFrame> {
+    // The guard is released before any socket or client lock is touched: the
+    // claim store is only read here, and the send path below must not run
+    // under it.
+    let mut store = lock_recover(live_claims());
+    store.world.drain_wire_frames()
+}
+
+/// The play loop's claims-sync flush (`megu:claims_v1`): one custom payload per
+/// changed dimension, sent to the players standing in that dimension. A world
+/// whose claims did not change since the last tick returns after one lock and
+/// allocates nothing, which is the steady state.
+fn claims_sync_tick() {
+    let frames = take_claim_sync_frames();
+    if frames.is_empty() {
+        return;
+    }
+    let audience = client_snapshot();
+    let mut shared = None;
+    for frame in frames {
+        let Some(dim) = DimId::parse_dimension_id(&frame.dimension) else {
+            // A claim in a dimension this server cannot name (a datapack
+            // dimension removed after the claim landed): no player can be
+            // standing in it, so there is nobody to paint it for.
+            continue;
+        };
+        fanout_packet_in(
+            &audience,
+            |c| *c.dim.lock().unwrap_or_else(|e| e.into_inner()) == dim,
+            0x19,
+            &frame.body,
+            &mut shared,
+        );
+    }
+}
+
+#[cfg(test)]
+mod claims_sync_wire_tests {
+    use super::*;
+    use megu_server_files::claims_wire::{decode_custom_payload_frame, CHANNEL_MEGU_CLAIMS_V1};
+
+    /// Read one uncompressed play frame: `VarInt(length) VarInt(id) body`.
+    fn read_play_frame(stream: &mut TcpStream) -> Option<(i64, Vec<u8>)> {
+        let mut length = 0i64;
+        let mut shift = 0;
+        loop {
+            let mut byte = [0u8; 1];
+            stream.read_exact(&mut byte).ok()?;
+            length |= i64::from(byte[0] & 0x7f) << shift;
+            if byte[0] & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+            if shift > 28 {
+                return None;
+            }
+        }
+        let mut body = vec![0u8; usize::try_from(length).ok()?];
+        stream.read_exact(&mut body).ok()?;
+        let mut rest = body.as_slice();
+        let id = read_varint(&mut rest)?;
+        Some((id, rest.to_vec()))
+    }
+
+    fn reset_claim_store() {
+        let mut store = lock_recover(live_claims());
+        store.clear();
+    }
+
+    /// The claims flush on the production path: one staked chunk must leave the
+    /// tick as a `megu:claims_v1` custom payload on the socket of a player
+    /// standing in that dimension, reach nobody else, and repeat nothing on an
+    /// unchanged tick.
+    #[test]
+    fn a_staked_claim_reaches_the_players_in_its_dimension() {
+        let _guard = world_guard();
+        let saved_clients =
+            std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner()));
+        reset_claim_store();
+
+        let (here, mut here_rx) = effect_tests::client_pair_with_eid(8_123_457);
+        *here.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Overworld;
+        let (elsewhere, mut elsewhere_rx) = effect_tests::client_pair_with_eid(8_123_458);
+        *elsewhere.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Nether;
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend([Arc::new(here), Arc::new(elsewhere)]);
+
+        let owner = "00000000-0000-0000-0000-000000c1a1a1".to_owned();
+        {
+            let mut store = lock_recover(live_claims());
+            let _ = store.insert(
+                (DimId::Overworld, 5, -7),
+                LiveClaimRecord {
+                    owner: owner.clone(),
+                    trusted: Default::default(),
+                    created_tick: 0,
+                },
+            );
+        }
+
+        claims_sync_tick();
+
+        let (id, body) = read_play_frame(&mut here_rx).expect("the claim reaches the player");
+        assert_eq!(id, 0x19, "a custom payload, not a vanilla menu packet");
+        let (channel, batch) = decode_custom_payload_frame(&body).expect("a claims frame");
+        assert_eq!(channel, CHANNEL_MEGU_CLAIMS_V1);
+        assert_eq!(batch.dimension, "minecraft:overworld");
+        let entry = batch
+            .entries
+            .iter()
+            .find(|entry| (entry.cx, entry.cz) == (5, -7))
+            .expect("the staked chunk is in the batch");
+        let cell = entry
+            .state
+            .as_ref()
+            .expect("a staked chunk paints its claim");
+        assert_eq!(cell.owner_id, owner);
+
+        // A player in another dimension is not part of the audience.
+        assert!(
+            read_play_frame(&mut elsewhere_rx).is_none(),
+            "only the claimed dimension's players are sent"
+        );
+
+        // Steady state: nothing changed since the drain, so nothing is sent.
+        claims_sync_tick();
+        assert!(read_play_frame(&mut here_rx).is_none());
+
+        reset_claim_store();
+        *clients().lock().unwrap_or_else(|e| e.into_inner()) = saved_clients;
+    }
+}
+
 // Stage entry points for the mechanism passes that live in the mechanism
 // source files. `run` stores a `fn()` item, so the named shims keep each
 // call a real direct call the audit (and backtraces) can see.
@@ -24707,6 +24847,9 @@ fn stage_command_blocks() {
 fn stage_command_minecarts() {
     command_minecart_tick();
 }
+fn stage_claims_sync() {
+    claims_sync_tick();
+}
 
 /// The song resolver every live jukebox path passes to `Jukebox`; naming the
 /// closure target keeps `live_jukebox_song` a direct call.
@@ -24730,6 +24873,898 @@ fn beacon_wire_effect(effect: BeaconEffect) -> i16 {
 /// this adapter; named here so the mechanism call is direct.
 fn block_entity_field_uuid(field: &Tag) -> Option<BlockEntityUuid> {
     block_entity_uuid(field)
+}
+
+// ---------------------------------------------------------------- mod menus
+//
+// `megu:mod_menu_open_v1` (`DMO1`) — the server half of a modded `MenuType`
+// screen.
+//
+// Vanilla opens a menu with `ClientboundOpenScreenPacket`, whose `menu_type` is
+// a `minecraft:menu` registry id. A loaded mod's own `MenuType` has no such id
+// on the client, so its screen's descriptor travels once per open on this
+// channel. `proto/src/mod_wire.rs` owns the channel name and documents the
+// layout; `client-ui/src/gui_bridge.rs` owns the codec the client decodes with
+// and is deliberately the single authority for the byte order (that crate is
+// the zero-dependency GUI ABI and cannot depend on `megu-proto`). This binary
+// can link neither, so the producer below mirrors that contract and
+// `mod_menu_open_wire_tests` pins every constant and kind tag back to the
+// canonical file with `include_str!` — the same ratchet
+// `entity_metadata_parity_tests` applies to the entity-metadata bodies.
+
+/// Custom-payload channel a modded `MenuType` screen opens on.
+const MOD_MENU_OPEN_CHANNEL: &str = "megu:mod_menu_open_v1";
+/// Wire magic of that frame.
+const DMO1_MAGIC: [u8; 4] = *b"DMO1";
+/// The only DMO1 version this producer emits.
+const DMO1_VERSION: u8 = 1;
+/// The GUI ABI crate's `MAX_BRIDGE_STRING`: the longest length-prefixed field.
+const MAX_MOD_MENU_STRING_BYTES: usize = 512;
+/// Most slots one open frame may declare.
+const MAX_DYNAMIC_MENU_SLOTS: usize = 256;
+/// Most `DataSlot` bars one open frame may declare.
+const MAX_DYNAMIC_MENU_BARS: usize = 64;
+/// Largest panel side, in GUI units.
+const MAX_DYNAMIC_MENU_PANEL: u16 = 1024;
+/// Largest bar side, in GUI units.
+const MAX_DYNAMIC_MENU_BAR_SIDE: u16 = 1024;
+/// Largest magnitude of a slot/bar origin, in GUI units.
+const MAX_DYNAMIC_MENU_COORD: i16 = 2048;
+
+/// Semantic role of one menu slot (`SlotKind` in the client codec).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ServerMenuSlotKind {
+    /// A plain `new Slot(container, index, x, y)` slot.
+    Normal,
+    /// A machine input slot.
+    Input,
+    /// A fuel slot.
+    Fuel,
+    /// An output slot the player may only take from.
+    Output,
+    /// An armor slot.
+    Armor,
+    /// The offhand slot.
+    Offhand,
+    /// A locked display slot.
+    Locked,
+}
+
+impl ServerMenuSlotKind {
+    /// The stable wire tag (`SLOT_KIND_*`, append only).
+    const fn wire_tag(self) -> u8 {
+        match self {
+            Self::Normal => 0x00,
+            Self::Input => 0x01,
+            Self::Fuel => 0x02,
+            Self::Output => 0x03,
+            Self::Armor => 0x04,
+            Self::Offhand => 0x05,
+            Self::Locked => 0x06,
+        }
+    }
+}
+
+/// Shape of one `DataSlot`-bound bar (`PropertyBarKind` in the client codec).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ServerMenuBarKind {
+    /// Furnace flame.
+    Flame,
+    /// Progress arrow.
+    Arrow,
+    /// Air bubbles.
+    Bubbles,
+    /// Fuel gauge.
+    Fuel,
+    /// Enchantment-level gauge.
+    Levels,
+    /// Cost gauge.
+    Costs,
+    /// Energy cell.
+    Energy,
+    /// Fluid tank.
+    Fluid,
+}
+
+impl ServerMenuBarKind {
+    /// The stable wire tag (`BAR_KIND_*`, append only).
+    const fn wire_tag(self) -> u8 {
+        match self {
+            Self::Flame => 0x00,
+            Self::Arrow => 0x01,
+            Self::Bubbles => 0x02,
+            Self::Fuel => 0x03,
+            Self::Levels => 0x04,
+            Self::Costs => 0x05,
+            Self::Energy => 0x06,
+            Self::Fluid => 0x07,
+        }
+    }
+}
+
+/// One slot of a mod's own screen, in `AbstractContainerMenu.addSlot` order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ServerMenuSlot {
+    /// Dense `addSlot` position; the wire rejects any other value.
+    index: u16,
+    x: i16,
+    y: i16,
+    kind: ServerMenuSlotKind,
+}
+
+/// One `DataSlot`-bound bar of a mod's own screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ServerMenuBar {
+    property: u16,
+    max_property: u16,
+    kind: ServerMenuBarKind,
+    x: i16,
+    y: i16,
+    w: u16,
+    h: u16,
+}
+
+/// A mod's own `MenuType` screen as the server declares it — the `DMO1`
+/// payload's fields in frame order, so encoding is field order rather than a
+/// translation table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ServerDynamicMenuOpen {
+    /// `ResourceLocation` of the mod `MenuType`.
+    menu_id: String,
+    /// `ClientboundOpenScreenPacket` container id.
+    window_id: u8,
+    /// Localized screen title (`Component.getString()`).
+    title: String,
+    panel_w: u16,
+    panel_h: u16,
+    /// Atlas key of the mod's own panel texture, when it ships one.
+    texture: Option<String>,
+    slots: Vec<ServerMenuSlot>,
+    bars: Vec<ServerMenuBar>,
+}
+
+/// Why the server refused to emit a `DMO1` frame. Every variant names a frame
+/// the client's `decode_dynamic_menu_open` rejects, so a refused descriptor
+/// never reaches a player as a half-built screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ServerMenuOpenError {
+    /// The menu id is not a `namespace:path` `ResourceLocation`.
+    InvalidMenuId(String),
+    /// A string field exceeds the GUI ABI's cap.
+    StringTooLong(&'static str, usize),
+    /// Slot count exceeds [`MAX_DYNAMIC_MENU_SLOTS`].
+    TooManySlots(usize),
+    /// Bar count exceeds [`MAX_DYNAMIC_MENU_BARS`].
+    TooManyBars(usize),
+    /// Panel dimensions were zero or above [`MAX_DYNAMIC_MENU_PANEL`].
+    InvalidPanelSize { w: u16, h: u16 },
+    /// Slot indices must be the dense `0..len` add order.
+    SlotIndexOrder { position: usize, index: u16 },
+    /// A slot or bar origin was outside ±[`MAX_DYNAMIC_MENU_COORD`].
+    CoordinateOutOfRange(i16),
+    /// Bar sides were zero or above [`MAX_DYNAMIC_MENU_BAR_SIDE`].
+    InvalidBarSide { w: u16, h: u16 },
+    /// A `DataSlot` index does not fit the client's `i16` property map.
+    PropertyIndexOutOfRange(u16),
+    /// The frame could not be written to the player's connection.
+    Transport(String),
+}
+
+impl std::fmt::Display for ServerMenuOpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidMenuId(id) => write!(f, "`{id}` is not a namespace:path menu id"),
+            Self::StringTooLong(field, len) => {
+                write!(
+                    f,
+                    "{field} of {len} bytes exceeds {MAX_MOD_MENU_STRING_BYTES}"
+                )
+            }
+            Self::TooManySlots(count) => {
+                write!(f, "slot count {count} exceeds {MAX_DYNAMIC_MENU_SLOTS}")
+            }
+            Self::TooManyBars(count) => {
+                write!(f, "bar count {count} exceeds {MAX_DYNAMIC_MENU_BARS}")
+            }
+            Self::InvalidPanelSize { w, h } => write!(f, "panel {w}x{h} is out of range"),
+            Self::SlotIndexOrder { position, index } => {
+                write!(f, "slot at position {position} carries index {index}")
+            }
+            Self::CoordinateOutOfRange(value) => {
+                write!(f, "coordinate {value} is outside ±{MAX_DYNAMIC_MENU_COORD}")
+            }
+            Self::InvalidBarSide { w, h } => write!(f, "bar {w}x{h} is out of range"),
+            Self::PropertyIndexOutOfRange(value) => {
+                write!(f, "DataSlot index {value} does not fit i16")
+            }
+            Self::Transport(error) => write!(f, "could not send the frame: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for ServerMenuOpenError {}
+
+fn push_menu_u16(out: &mut Vec<u8>, value: u16) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_menu_i16(out: &mut Vec<u8>, value: i16) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_menu_str(out: &mut Vec<u8>, text: &str) {
+    push_menu_u16(out, text.len() as u16);
+    out.extend_from_slice(text.as_bytes());
+}
+
+/// The fail-closed structural check shared by the declaration path and the
+/// encoder — the client's `validate_dynamic_menu_open` restated, so the two can
+/// never disagree about what is emittable.
+fn validate_mod_menu_open(open: &ServerDynamicMenuOpen) -> Result<(), ServerMenuOpenError> {
+    if open.slots.len() > MAX_DYNAMIC_MENU_SLOTS {
+        return Err(ServerMenuOpenError::TooManySlots(open.slots.len()));
+    }
+    if open.bars.len() > MAX_DYNAMIC_MENU_BARS {
+        return Err(ServerMenuOpenError::TooManyBars(open.bars.len()));
+    }
+    for (field, text) in [
+        ("menu_id", Some(open.menu_id.as_str())),
+        ("title", Some(open.title.as_str())),
+        ("texture", open.texture.as_deref()),
+    ] {
+        if let Some(text) = text {
+            if text.len() > MAX_MOD_MENU_STRING_BYTES {
+                return Err(ServerMenuOpenError::StringTooLong(field, text.len()));
+            }
+        }
+    }
+    // The id grammar is the shared vanilla `ResourceLocation` rule, not a
+    // second spelling of it.
+    if megu_core::id::ResourceLocation::parse(&open.menu_id).is_err() {
+        return Err(ServerMenuOpenError::InvalidMenuId(open.menu_id.clone()));
+    }
+    if !(1..=MAX_DYNAMIC_MENU_PANEL).contains(&open.panel_w)
+        || !(1..=MAX_DYNAMIC_MENU_PANEL).contains(&open.panel_h)
+    {
+        return Err(ServerMenuOpenError::InvalidPanelSize {
+            w: open.panel_w,
+            h: open.panel_h,
+        });
+    }
+    for (position, slot) in open.slots.iter().enumerate() {
+        if usize::from(slot.index) != position {
+            return Err(ServerMenuOpenError::SlotIndexOrder {
+                position,
+                index: slot.index,
+            });
+        }
+        for coordinate in [slot.x, slot.y] {
+            if !(-MAX_DYNAMIC_MENU_COORD..=MAX_DYNAMIC_MENU_COORD).contains(&coordinate) {
+                return Err(ServerMenuOpenError::CoordinateOutOfRange(coordinate));
+            }
+        }
+    }
+    for bar in &open.bars {
+        if bar.w == 0
+            || bar.h == 0
+            || bar.w > MAX_DYNAMIC_MENU_BAR_SIDE
+            || bar.h > MAX_DYNAMIC_MENU_BAR_SIDE
+        {
+            return Err(ServerMenuOpenError::InvalidBarSide { w: bar.w, h: bar.h });
+        }
+        for coordinate in [bar.x, bar.y] {
+            if !(-MAX_DYNAMIC_MENU_COORD..=MAX_DYNAMIC_MENU_COORD).contains(&coordinate) {
+                return Err(ServerMenuOpenError::CoordinateOutOfRange(coordinate));
+            }
+        }
+        for property in [bar.property, bar.max_property] {
+            if property > i16::MAX as u16 {
+                return Err(ServerMenuOpenError::PropertyIndexOutOfRange(property));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Serialize `open` into the `DMO1` payload. Refuses every frame the client's
+/// decoder would reject, so a producer bug surfaces here rather than as a
+/// screen the player never sees.
+fn encode_mod_menu_open_frame(
+    open: &ServerDynamicMenuOpen,
+) -> Result<Vec<u8>, ServerMenuOpenError> {
+    validate_mod_menu_open(open)?;
+    let mut out =
+        Vec::with_capacity(24 + open.menu_id.len() + open.slots.len() * 7 + open.bars.len() * 13);
+    out.extend_from_slice(&DMO1_MAGIC);
+    out.push(DMO1_VERSION);
+    out.push(0); // reserved flags: the client rejects any other value
+    out.push(open.window_id);
+    push_menu_str(&mut out, &open.menu_id);
+    push_menu_str(&mut out, &open.title);
+    push_menu_u16(&mut out, open.panel_w);
+    push_menu_u16(&mut out, open.panel_h);
+    match &open.texture {
+        Some(texture) => {
+            out.push(1);
+            push_menu_str(&mut out, texture);
+        }
+        None => out.push(0),
+    }
+    push_menu_u16(&mut out, open.slots.len() as u16);
+    for slot in &open.slots {
+        push_menu_u16(&mut out, slot.index);
+        push_menu_i16(&mut out, slot.x);
+        push_menu_i16(&mut out, slot.y);
+        out.push(slot.kind.wire_tag());
+    }
+    push_menu_u16(&mut out, open.bars.len() as u16);
+    for bar in &open.bars {
+        push_menu_u16(&mut out, bar.property);
+        push_menu_u16(&mut out, bar.max_property);
+        out.push(bar.kind.wire_tag());
+        push_menu_i16(&mut out, bar.x);
+        push_menu_i16(&mut out, bar.y);
+        push_menu_u16(&mut out, bar.w);
+        push_menu_u16(&mut out, bar.h);
+    }
+    Ok(out)
+}
+
+/// The `0x19` `ClientboundCustomPayload` body for `open`: the channel
+/// identifier as a length-prefixed UTF-8 string, then the `DMO1` payload.
+fn mod_menu_open_payload(open: &ServerDynamicMenuOpen) -> Result<Vec<u8>, ServerMenuOpenError> {
+    let frame = encode_mod_menu_open_frame(open)?;
+    let mut body = Vec::with_capacity(MOD_MENU_OPEN_CHANNEL.len() + frame.len() + 2);
+    write_varint(&mut body, MOD_MENU_OPEN_CHANNEL.len() as i64);
+    body.extend_from_slice(MOD_MENU_OPEN_CHANNEL.as_bytes());
+    body.extend_from_slice(&frame);
+    Ok(body)
+}
+
+/// Send a mod's own `MenuType` screen to one player on
+/// [`MOD_MENU_OPEN_CHANNEL`]. This is the whole server half of the channel: a
+/// mod's GUI can only appear because this frame exists.
+fn send_dynamic_mod_menu_open(
+    c: &Client,
+    open: &ServerDynamicMenuOpen,
+) -> Result<(), ServerMenuOpenError> {
+    let body = mod_menu_open_payload(open)?;
+    let mut socket = c.sock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Err(error) = send_packet(&mut socket, 0x19, body) {
+        // Observable: a screen that never arrived is not a silent no-op.
+        eprintln!(
+            "[mod-menu] '{}' frame for '{}' failed: {error}",
+            open.menu_id, c.name
+        );
+        return Err(ServerMenuOpenError::Transport(error.to_string()));
+    }
+    Ok(())
+}
+
+/// A screen a loaded mod declared for its own `MenuType`: the descriptor plus
+/// the block whose right-click opens it (`None` = opened by menu id only).
+#[derive(Clone, Debug)]
+struct DeclaredModMenu {
+    block: Option<String>,
+    open: ServerDynamicMenuOpen,
+}
+
+fn declared_mod_menus() -> &'static Mutex<std::collections::BTreeMap<String, DeclaredModMenu>> {
+    static MENUS: OnceLock<Mutex<std::collections::BTreeMap<String, DeclaredModMenu>>> =
+        OnceLock::new();
+    MENUS.get_or_init(|| Mutex::new(std::collections::BTreeMap::new()))
+}
+
+/// Declare a loaded mod's own `MenuType` screen. The descriptor is validated
+/// here rather than at open time, so a mod learns at registration that its
+/// frame would never decode instead of the first player learning it by seeing
+/// nothing. `false` (with the reason logged) for an unencodable descriptor.
+fn declare_mod_dynamic_menu(block: Option<&str>, open: ServerDynamicMenuOpen) -> bool {
+    if let Err(error) = validate_mod_menu_open(&open) {
+        eprintln!("[mod-menu] '{}' refused: {error}", open.menu_id);
+        return false;
+    }
+    let menu_id = open.menu_id.clone();
+    let mut menus = declared_mod_menus()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _ = menus.insert(
+        menu_id,
+        DeclaredModMenu {
+            block: block.map(str::to_owned),
+            open,
+        },
+    );
+    true
+}
+
+/// The screen declared under `menu_id`, if a loaded mod declared one.
+fn declared_mod_menu(menu_id: &str) -> Option<ServerDynamicMenuOpen> {
+    declared_mod_menus()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(menu_id)
+        .map(|declared| declared.open.clone())
+}
+
+/// The screen the block `block_id` declares, if a loaded mod declared one.
+fn declared_mod_menu_for_block(block_id: &str) -> Option<ServerDynamicMenuOpen> {
+    declared_mod_menus()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .find(|declared| declared.block.as_deref() == Some(block_id))
+        .map(|declared| declared.open.clone())
+}
+
+/// The container window id for a modded screen: the same `4..=100` rotation
+/// `open_live_menu` allocates from, so a runtime screen never collides with the
+/// player inventory (0) or the reserved chest/furnace windows. `None` when the
+/// player has no live menu session to key it to.
+fn next_mod_menu_window_id(c: &Client) -> Option<u8> {
+    let connection = live_menu_connection(c)?;
+    let id = loop {
+        let current = connection.next_id.load(Ordering::Relaxed);
+        let next = if current == 100 { 4 } else { current + 1 };
+        if connection
+            .next_id
+            .compare_exchange(current, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            break current;
+        }
+    };
+    Some(id)
+}
+
+/// Open `open` on `c`: allocate the container window id and emit the frame.
+fn open_declared_mod_menu(c: &Client, open: &ServerDynamicMenuOpen) -> bool {
+    let Some(window_id) = next_mod_menu_window_id(c) else {
+        eprintln!(
+            "[mod-menu] '{}' not opened for '{}': no live menu session",
+            open.menu_id, c.name
+        );
+        return false;
+    };
+    let mut open = open.clone();
+    open.window_id = window_id;
+    send_dynamic_mod_menu_open(c, &open).is_ok()
+}
+
+/// Open the screen a loaded mod declared as `menu_id` on `c`.
+fn open_mod_dynamic_menu(c: &Client, menu_id: &str) -> bool {
+    match declared_mod_menu(menu_id) {
+        Some(open) => open_declared_mod_menu(c, &open),
+        None => {
+            eprintln!("[mod-menu] '{menu_id}' is not declared by a loaded mod");
+            false
+        }
+    }
+}
+
+/// The block-use seam for a modded block that declares its own `MenuType`
+/// screen: `state` is the clicked block's live state id, resolved through the
+/// block registry exactly as every other modded-block dispatch resolves a name.
+/// `true` when a screen was opened, so the interact path can answer the click
+/// as handled.
+fn modded_block_dynamic_menu(c: &Client, state: u32) -> bool {
+    let Some(registry) = breg() else {
+        return false;
+    };
+    match declared_mod_menu_for_block(registry.name_of(state)) {
+        Some(open) => open_declared_mod_menu(c, &open),
+        None => false,
+    }
+}
+
+// A mod loader owns the declaration side and the block-use path owns the click
+// side; nothing in this crate calls either entry point directly. Pinning both
+// keeps the published surface type-checked instead of silently rotting — the
+// rule `src/live_mod_bridge.rs` applies to its loader-owned registrars.
+const _: for<'a> fn(Option<&'a str>, ServerDynamicMenuOpen) -> bool = declare_mod_dynamic_menu;
+const _: fn(&Client, u32) -> bool = modded_block_dynamic_menu;
+const _: fn(&Client, &str) -> bool = open_mod_dynamic_menu;
+
+#[cfg(test)]
+mod mod_menu_open_wire_tests {
+    use super::*;
+
+    /// The canonical client codec and the shared channel declaration this
+    /// producer mirrors. Reading them here is what keeps the two from drifting:
+    /// a changed cap, tag byte or channel name breaks this test, not a player's
+    /// screen.
+    const CLIENT_CODEC: &str = include_str!("../client-ui/src/gui_bridge.rs");
+    const PROTO_WIRE: &str = include_str!("../proto/src/mod_wire.rs");
+
+    /// The right-hand side of `const NAME: T = <value>;` in `source`.
+    fn canonical_const(source: &str, name: &str) -> Option<String> {
+        for line in source.lines() {
+            let line = line.trim();
+            let Some(rest) = line
+                .strip_prefix("pub const ")
+                .or_else(|| line.strip_prefix("const "))
+            else {
+                continue;
+            };
+            let Some((declared, value)) = rest.split_once('=') else {
+                continue;
+            };
+            let declared = declared.split(':').next().unwrap_or(declared).trim();
+            if declared == name {
+                return Some(value.trim().trim_end_matches(';').trim().to_string());
+            }
+        }
+        None
+    }
+
+    /// A canonical constant as an integer (decimal or `0x` hex).
+    fn canonical_int(source: &str, name: &str) -> i64 {
+        let raw = canonical_const(source, name).unwrap_or_else(|| panic!("no const {name}"));
+        let raw = raw.trim();
+        if let Some(hex) = raw.strip_prefix("0x") {
+            i64::from_str_radix(hex, 16).unwrap_or_else(|_| panic!("bad hex for {name}: {raw}"))
+        } else {
+            raw.parse()
+                .unwrap_or_else(|_| panic!("bad int for {name}: {raw}"))
+        }
+    }
+
+    fn sample_open() -> ServerDynamicMenuOpen {
+        ServerDynamicMenuOpen {
+            menu_id: "example:machine_menu".to_owned(),
+            window_id: 0,
+            title: "Machine".to_owned(),
+            panel_w: 176,
+            panel_h: 166,
+            texture: Some("example:textures/gui/machine.png".to_owned()),
+            slots: vec![
+                ServerMenuSlot {
+                    index: 0,
+                    x: 26,
+                    y: 17,
+                    kind: ServerMenuSlotKind::Input,
+                },
+                ServerMenuSlot {
+                    index: 1,
+                    x: 62,
+                    y: 17,
+                    kind: ServerMenuSlotKind::Fuel,
+                },
+                ServerMenuSlot {
+                    index: 2,
+                    x: 116,
+                    y: 31,
+                    kind: ServerMenuSlotKind::Output,
+                },
+            ],
+            bars: vec![ServerMenuBar {
+                property: 0,
+                max_property: 200,
+                kind: ServerMenuBarKind::Flame,
+                x: 56,
+                y: 36,
+                w: 14,
+                h: 14,
+            }],
+        }
+    }
+
+    /// Read one uncompressed play frame: `VarInt(length) VarInt(id) body`.
+    fn read_play_frame(stream: &mut TcpStream) -> Option<(i64, Vec<u8>)> {
+        let mut length = 0i64;
+        let mut shift = 0;
+        loop {
+            let mut byte = [0u8; 1];
+            stream.read_exact(&mut byte).ok()?;
+            length |= i64::from(byte[0] & 0x7f) << shift;
+            if byte[0] & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+            if shift > 28 {
+                return None;
+            }
+        }
+        let mut body = vec![0u8; usize::try_from(length).ok()?];
+        stream.read_exact(&mut body).ok()?;
+        let mut rest = body.as_slice();
+        let id = read_varint(&mut rest)?;
+        Some((id, rest.to_vec()))
+    }
+
+    /// The emitted payload is the `DMO1` frame `client-ui/src/gui_bridge.rs`
+    /// decodes: `DMO1 | version | flags | window_id | menu id | title | panel |
+    /// texture | slots | bars`, every integer little-endian, in that order.
+    #[test]
+    fn dynamic_mod_menu_open_frame_matches_the_dmo1_layout() {
+        let mut open = sample_open();
+        open.window_id = 7;
+        let frame = encode_mod_menu_open_frame(&open).expect("a valid descriptor encodes");
+        assert_eq!(&frame[..4], b"DMO1");
+        assert_eq!(
+            &frame[4..7],
+            &[DMO1_VERSION, 0, 7],
+            "version, reserved flags, window id"
+        );
+
+        let mut at = 7;
+        let mut u16_at = |at: &mut usize| {
+            let value = u16::from_le_bytes([frame[*at], frame[*at + 1]]);
+            *at += 2;
+            value
+        };
+        let menu_len = u16_at(&mut at) as usize;
+        assert_eq!(&frame[at..at + menu_len], b"example:machine_menu");
+        at += menu_len;
+        let title_len = u16_at(&mut at) as usize;
+        assert_eq!(&frame[at..at + title_len], b"Machine");
+        at += title_len;
+        assert_eq!(u16_at(&mut at), 176, "panel width");
+        assert_eq!(u16_at(&mut at), 166, "panel height");
+        assert_eq!(frame[at], 1, "has_texture");
+        at += 1;
+        let texture_len = u16_at(&mut at) as usize;
+        assert_eq!(
+            &frame[at..at + texture_len],
+            b"example:textures/gui/machine.png"
+        );
+        at += texture_len;
+        assert_eq!(u16_at(&mut at), 3, "slot count");
+        for (index, x, y, kind) in [
+            (0u16, 26i16, 17i16, ServerMenuSlotKind::Input),
+            (1, 62, 17, ServerMenuSlotKind::Fuel),
+            (2, 116, 31, ServerMenuSlotKind::Output),
+        ] {
+            assert_eq!(u16_at(&mut at), index, "slot index");
+            assert_eq!(i16::from_le_bytes([frame[at], frame[at + 1]]), x);
+            at += 2;
+            assert_eq!(i16::from_le_bytes([frame[at], frame[at + 1]]), y);
+            at += 2;
+            assert_eq!(frame[at], kind.wire_tag(), "slot kind");
+            at += 1;
+        }
+        assert_eq!(u16_at(&mut at), 1, "bar count");
+        assert_eq!(u16_at(&mut at), 0, "bar property");
+        assert_eq!(u16_at(&mut at), 200, "bar max property");
+        assert_eq!(frame[at], ServerMenuBarKind::Flame.wire_tag(), "bar kind");
+        at += 1;
+        assert_eq!(i16::from_le_bytes([frame[at], frame[at + 1]]), 56);
+        at += 2;
+        assert_eq!(i16::from_le_bytes([frame[at], frame[at + 1]]), 36);
+        at += 2;
+        assert_eq!(u16_at(&mut at), 14, "bar width");
+        assert_eq!(u16_at(&mut at), 14, "bar height");
+        assert_eq!(at, frame.len(), "no trailing bytes");
+    }
+
+    /// The `0x19` body is the channel identifier followed by the payload, and
+    /// the channel is the one both canonical files name.
+    #[test]
+    fn dynamic_mod_menu_open_payload_carries_the_registered_channel() {
+        let open = sample_open();
+        let body = mod_menu_open_payload(&open).expect("a valid descriptor frames");
+        let channel_len = usize::from(body[0]);
+        assert_eq!(&body[1..1 + channel_len], MOD_MENU_OPEN_CHANNEL.as_bytes());
+        assert_eq!(
+            &body[1 + channel_len..],
+            encode_mod_menu_open_frame(&open).unwrap().as_slice(),
+            "the payload is the DMO1 frame and nothing else"
+        );
+    }
+
+    /// Every constant and kind tag this producer writes is pinned to the
+    /// canonical client codec and to the shared channel declaration.
+    #[test]
+    fn dmo1_caps_and_kind_tags_match_the_canonical_files() {
+        assert_eq!(
+            canonical_const(CLIENT_CODEC, "DYNAMIC_MENU_OPEN_CHANNEL")
+                .expect("the client codec names the channel")
+                .trim_matches('"'),
+            MOD_MENU_OPEN_CHANNEL
+        );
+        assert_eq!(
+            canonical_const(PROTO_WIRE, "MOD_MENU_OPEN_CHANNEL")
+                .expect("the shared wire module names the channel")
+                .trim_matches('"'),
+            MOD_MENU_OPEN_CHANNEL
+        );
+        assert_eq!(
+            canonical_int(CLIENT_CODEC, "DMO1_VERSION") as u8,
+            DMO1_VERSION
+        );
+        assert!(
+            CLIENT_CODEC.contains("DMO1_MAGIC: [u8; 4] = *b\"DMO1\""),
+            "the magic is the four ASCII bytes DMO1"
+        );
+        assert_eq!(
+            canonical_int(CLIENT_CODEC, "MAX_BRIDGE_STRING") as usize,
+            MAX_MOD_MENU_STRING_BYTES
+        );
+        assert_eq!(
+            canonical_int(CLIENT_CODEC, "MAX_DYNAMIC_MENU_SLOTS") as usize,
+            MAX_DYNAMIC_MENU_SLOTS
+        );
+        assert_eq!(
+            canonical_int(CLIENT_CODEC, "MAX_DYNAMIC_MENU_BARS") as usize,
+            MAX_DYNAMIC_MENU_BARS
+        );
+        assert_eq!(
+            canonical_int(CLIENT_CODEC, "MAX_DYNAMIC_MENU_PANEL") as u16,
+            MAX_DYNAMIC_MENU_PANEL
+        );
+        assert_eq!(
+            canonical_int(CLIENT_CODEC, "MAX_DYNAMIC_MENU_BAR_SIDE") as u16,
+            MAX_DYNAMIC_MENU_BAR_SIDE
+        );
+        assert_eq!(
+            canonical_int(CLIENT_CODEC, "MAX_DYNAMIC_MENU_COORD") as i16,
+            MAX_DYNAMIC_MENU_COORD
+        );
+        for (kind, name) in [
+            (ServerMenuSlotKind::Normal, "SLOT_KIND_NORMAL"),
+            (ServerMenuSlotKind::Input, "SLOT_KIND_INPUT"),
+            (ServerMenuSlotKind::Fuel, "SLOT_KIND_FUEL"),
+            (ServerMenuSlotKind::Output, "SLOT_KIND_OUTPUT"),
+            (ServerMenuSlotKind::Armor, "SLOT_KIND_ARMOR"),
+            (ServerMenuSlotKind::Offhand, "SLOT_KIND_OFFHAND"),
+            (ServerMenuSlotKind::Locked, "SLOT_KIND_LOCKED"),
+        ] {
+            assert_eq!(
+                canonical_int(CLIENT_CODEC, name) as u8,
+                kind.wire_tag(),
+                "{name} is the tag {kind:?} must write"
+            );
+        }
+        for (kind, name) in [
+            (ServerMenuBarKind::Flame, "BAR_KIND_FLAME"),
+            (ServerMenuBarKind::Arrow, "BAR_KIND_ARROW"),
+            (ServerMenuBarKind::Bubbles, "BAR_KIND_BUBBLES"),
+            (ServerMenuBarKind::Fuel, "BAR_KIND_FUEL"),
+            (ServerMenuBarKind::Levels, "BAR_KIND_LEVELS"),
+            (ServerMenuBarKind::Costs, "BAR_KIND_COSTS"),
+            (ServerMenuBarKind::Energy, "BAR_KIND_ENERGY"),
+            (ServerMenuBarKind::Fluid, "BAR_KIND_FLUID"),
+        ] {
+            assert_eq!(
+                canonical_int(CLIENT_CODEC, name) as u8,
+                kind.wire_tag(),
+                "{name} is the tag {kind:?} must write"
+            );
+        }
+    }
+
+    /// A descriptor the client decoder would reject is refused here, at
+    /// declaration and at encode time — never sent as a half-built screen.
+    #[test]
+    fn the_encoder_refuses_every_frame_the_client_would_reject() {
+        let mut bad_id = sample_open();
+        bad_id.menu_id = "Example:Menu".to_owned();
+        assert!(matches!(
+            encode_mod_menu_open_frame(&bad_id),
+            Err(ServerMenuOpenError::InvalidMenuId(_))
+        ));
+        assert!(!declare_mod_dynamic_menu(None, bad_id));
+
+        let mut sparse = sample_open();
+        sparse.slots[1].index = 5;
+        assert!(matches!(
+            encode_mod_menu_open_frame(&sparse),
+            Err(ServerMenuOpenError::SlotIndexOrder {
+                position: 1,
+                index: 5
+            })
+        ));
+
+        let mut flat_panel = sample_open();
+        flat_panel.panel_w = 0;
+        assert!(matches!(
+            encode_mod_menu_open_frame(&flat_panel),
+            Err(ServerMenuOpenError::InvalidPanelSize { w: 0, h: 166 })
+        ));
+
+        let mut off_panel = sample_open();
+        off_panel.slots[0].x = MAX_DYNAMIC_MENU_COORD + 1;
+        assert!(matches!(
+            encode_mod_menu_open_frame(&off_panel),
+            Err(ServerMenuOpenError::CoordinateOutOfRange(2049))
+        ));
+
+        let mut too_many_slots = sample_open();
+        too_many_slots.slots = (0..=MAX_DYNAMIC_MENU_SLOTS)
+            .map(|index| ServerMenuSlot {
+                index: index as u16,
+                x: 0,
+                y: 0,
+                kind: ServerMenuSlotKind::Normal,
+            })
+            .collect();
+        assert!(matches!(
+            encode_mod_menu_open_frame(&too_many_slots),
+            Err(ServerMenuOpenError::TooManySlots(257))
+        ));
+
+        let mut flat_bar = sample_open();
+        flat_bar.bars[0].h = 0;
+        assert!(matches!(
+            encode_mod_menu_open_frame(&flat_bar),
+            Err(ServerMenuOpenError::InvalidBarSide { w: 14, h: 0 })
+        ));
+
+        let mut wide_property = sample_open();
+        wide_property.bars[0].max_property = i16::MAX as u16 + 1;
+        assert!(matches!(
+            encode_mod_menu_open_frame(&wide_property),
+            Err(ServerMenuOpenError::PropertyIndexOutOfRange(_))
+        ));
+
+        let mut long_title = sample_open();
+        long_title.title = "x".repeat(MAX_MOD_MENU_STRING_BYTES + 1);
+        assert!(matches!(
+            encode_mod_menu_open_frame(&long_title),
+            Err(ServerMenuOpenError::StringTooLong("title", 513))
+        ));
+    }
+
+    /// The production open path: a declared screen reaches the player as one
+    /// `0x19` custom payload on the channel, with a container window id from the
+    /// vanilla allocator.
+    #[test]
+    fn a_declared_mod_menu_reaches_the_player_as_one_custom_payload() {
+        let _guard = world_guard();
+        let saved_sessions = std::mem::take(
+            &mut *player_mechanism_sessions()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        declared_mod_menus()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+
+        let (client, mut receiver) = effect_tests::client_pair_with_eid(8_123_459);
+        {
+            let mut sessions = player_mechanism_sessions()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let _ = sessions.insert(
+                client.eid,
+                PlayerMechanismSession {
+                    xp_bar: (0, 0.0),
+                    food_timer: 0,
+                    menus: Arc::new(LiveMenuConnection {
+                        active: Mutex::new(None),
+                        next_id: std::sync::atomic::AtomicU8::new(4),
+                        enchantment_seed: Mutex::new(0),
+                    }),
+                },
+            );
+        }
+
+        assert!(
+            declare_mod_dynamic_menu(Some("example:machine"), sample_open()),
+            "a valid descriptor is declared"
+        );
+        assert!(open_mod_dynamic_menu(&client, "example:machine"));
+
+        let (id, body) = read_play_frame(&mut receiver).expect("the screen reaches the player");
+        assert_eq!(id, 0x19, "the play-phase custom payload id");
+        let channel_len = usize::from(body[0]);
+        assert_eq!(&body[1..1 + channel_len], MOD_MENU_OPEN_CHANNEL.as_bytes());
+        let frame = &body[1 + channel_len..];
+        assert_eq!(&frame[..4], b"DMO1");
+        assert_eq!(frame[6], 4, "the first window id the allocator hands out");
+
+        // A menu no mod declared opens nothing, and says so.
+        assert!(!open_mod_dynamic_menu(&client, "example:undeclared"));
+
+        declared_mod_menus()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        *player_mechanism_sessions()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = saved_sessions;
+    }
 }
 
 #[cfg(feature = "create-offload")]
@@ -24944,6 +25979,10 @@ fn game_tick(mut step: impl FnMut(&'static str, fn())) {
     run("neoforge_player_tick", neoforge_player_tick);
     run("block_updates", apply_queued_block_updates);
     run("chest_viewers", stage_chest_viewers);
+    // `megu:claims_v1`: the claim store's drained revision deltas reach the
+    // client overlays (Xaero's, OpenPAC, FTB Chunks bridges) here. Empty on a
+    // tick whose claims did not change, so an unclaimed world pays one lock.
+    run("claims_sync", stage_claims_sync);
     #[cfg(feature = "create-offload")]
     run("mod_offload", mod_offload_tick);
     run("live_mods", live_mod_tick);
