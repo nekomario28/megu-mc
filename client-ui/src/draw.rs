@@ -35,12 +35,15 @@
 //! a `const fn`. It covers printable ASCII `0x20..=0x7E` on the 8×8 cell
 //! plus the full-width CJK/kana/punctuation/Hangul and half-width extended
 //! Latin/Cyrillic sets in [`crate::font_cjk`] — every code point the
-//! bilingual UI can emit — on a 16×8 "double cell" canvas that paints
-//! squeezed to [`FULLWIDTH_PX`] px (near-square instead of a 2:1
-//! pancake). Anything still unmapped draws the
-//! [`FALLBACK_GLYPH`] box (or its wide twin) so labels never silently
-//! disappear, and an external [`crate::font_cjk::GlyphAtlas`] font pack can
-//! fill the remaining gaps at runtime.
+//! bilingual UI can emit — on a 16×8 "double cell" canvas. That canvas is only
+//! the clean-room fallback: a real `unihex` glyph from an installed
+//! [`crate::font_cjk::GlyphAtlas`] pack paints its provider ink box (`span / 2`
+//! px, 8 px for a CJK ideograph) and advances `span / 2 + 1`, and the
+//! process-wide [`TextMetrics`] table owns the pen for every codepoint the
+//! provider chain resolved. A codepoint nothing covers draws Vanilla's
+//! `MissingGlyph` `5 × 8` face once a chain is installed, and the
+//! [`FALLBACK_GLYPH`] box (or its wide twin) only on a host with no font data,
+//! so labels never silently disappear.
 
 /// Axis-aligned rectangle in physical pixels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -257,8 +260,11 @@ pub mod palette {
     pub const OVERLAY_DIM: UiColor = UiColor::from_rgba8(V.scrim);
 }
 
-/// Vanilla paints a text shadow one logical pixel right and down of the glyph
-/// (`VanillaThemeTokens::TEXT_SHADOW_OFFSET_PX`), before the glyph itself.
+/// Vanilla `GlyphInfo.getShadowOffset()`'s default: a text shadow sits this far
+/// right and down of the glyph (`VanillaThemeTokens::TEXT_SHADOW_OFFSET_PX`),
+/// painted before the glyph itself. A `unihex` glyph overrides it to `0.5`
+/// ([`shadow_offset_of`]), which is why the displacement is resolved per glyph
+/// rather than once per run.
 pub const TEXT_SHADOW_OFFSET: [i32; 2] = [1, 1];
 
 /// Vanilla's text shadow color: every channel masked to its top six bits and
@@ -275,9 +281,150 @@ pub fn text_shadow_color(color: UiColor) -> UiColor {
     )
 }
 
+/// Vanilla's legacy formatting introducer (`ChatFormatting.PREFIX_CODE`, `§`
+/// = U+00A7) — the character [`styled_chars`] consumes.
+pub const LEGACY_FORMATTING_CHAR: char = '\u{a7}';
+
+/// Vanilla `BakedGlyph.Effect` band edge for a strike-through rule, in logical
+/// px below the line top: the quad runs `y + 4.5` down to `y + 3.5` (`fhx$b
+/// .accept` offsets 314–373: `ldc 4.5f`, then `fconst_1; fsub`), so the band's
+/// upper edge is 3.5 and it is exactly one pixel tall.
+pub const STRIKETHROUGH_EDGE: f32 = 3.5;
+
+/// Vanilla `BakedGlyph.Effect` band edge for an underline: `y + 9.0` down to
+/// `y + 8.0` (offsets 383–442) — the bottom edge of the 9-px line, one pixel
+/// tall, straddling the glyph box's last row.
+pub const UNDERLINE_EDGE: f32 = 8.0;
+
+/// The five style flags of Vanilla's legacy `§` formatting, as one glyph of a
+/// formatted run carries them.
+///
+/// Vanilla owner: `Style` (`xw`) for the three decorations
+/// (`isStrikethrough`/`isUnderlined`/`isObfuscated`, read by
+/// `Font$TextRenderOutput.accept` = `fhx$b` offsets 28–57, 307, 376) and the
+/// two `Font.drawGlyph` (`fhx.a`) booleans `bold`/`italic`; the flags are
+/// switched by `ChatFormatting` codes in the legacy parser. Megu owner: this
+/// struct, the [`styled_chars`] tokenizer that fills it, and the two painters
+/// ([`tessellate_draw_list_full_into`] and [`Frame::text`]) that read it.
+///
+/// A **colour** code (`§0`–`§f`) resets every flag exactly like `§r`, because
+/// `ChatFormatting.isColor()` means "and format is reset". It cannot also
+/// retint the text here: the sixteen `ChatFormatting` RGB triples have no
+/// generated artifact in this tree — the only copy is `client-gpu`'s private
+/// `LEGACY_COLORS` (`client-ui` may not depend on `client-gpu`) and re-typing
+/// the table into this file is the hand-maintained vanilla content table
+/// AGENTS.md §"Data-driven vanilla parity" forbids. The missing extractor is a
+/// `ChatFormatting` artifact in the `vanilla_data` pipeline; until it exists a
+/// colour code is consumed, contributes no width, resets the styles, and the
+/// run keeps the colour the [`UiCommand::Text`] caller chose.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TextStyle {
+    /// `§l` — Vanilla draws the glyph a second time one `getBoldOffset()` to
+    /// the right and widens the advance by the same amount.
+    pub bold: bool,
+    /// `§o` — Vanilla shears the glyph quad `±0.25` px of x per px of height.
+    pub italic: bool,
+    /// `§n` — a 1-px rule at [`UNDERLINE_EDGE`] under the whole span.
+    pub underlined: bool,
+    /// `§m` — a 1-px rule at [`STRIKETHROUGH_EDGE`] across the whole span.
+    pub strikethrough: bool,
+    /// `§k` — substitute a same-advance glyph from the installed pool.
+    pub obfuscated: bool,
+}
+
+impl TextStyle {
+    /// The two horizontal rules this style paints, in Vanilla's flush order
+    /// (`fhx$b.accept` queues the strike-through quad before the underline).
+    pub fn rules(self) -> impl Iterator<Item = f32> {
+        [
+            self.strikethrough.then_some(STRIKETHROUGH_EDGE),
+            self.underlined.then_some(UNDERLINE_EDGE),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
+/// Tokenizer for a legacy `§`-formatted string: `(byte_index, glyph, style)`
+/// for every glyph that actually renders, with each recognized `§x` pair
+/// consumed.
+///
+/// `§l`/`§o`/`§n`/`§m`/`§k` switch one flag on, `§r` and every colour code
+/// `§0`–`§f` clear all five (see [`TextStyle`]), and an unrecognized pair — or
+/// a trailing lone `§` — stays literal text, which is the fallback Vanilla's
+/// `StringDecomposer`/`FormattedCharSequence` path keeps.
+struct StyledChars<'a> {
+    source: std::iter::Peekable<std::str::CharIndices<'a>>,
+    style: TextStyle,
+}
+
+impl Iterator for StyledChars<'_> {
+    type Item = (usize, char, TextStyle);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let (index, c) = self.source.next()?;
+            if c != LEGACY_FORMATTING_CHAR {
+                return Some((index, c, self.style));
+            }
+            let Some(&(_, code)) = self.source.peek() else {
+                return Some((index, c, self.style));
+            };
+            let switched = match code.to_ascii_lowercase() {
+                // A colour code and `§r` both reset every flag.
+                '0'..='9' | 'a'..='f' | 'r' => {
+                    self.style = TextStyle::default();
+                    true
+                }
+                'l' => {
+                    self.style.bold = true;
+                    true
+                }
+                'o' => {
+                    self.style.italic = true;
+                    true
+                }
+                'n' => {
+                    self.style.underlined = true;
+                    true
+                }
+                'm' => {
+                    self.style.strikethrough = true;
+                    true
+                }
+                'k' => {
+                    self.style.obfuscated = true;
+                    true
+                }
+                _ => false,
+            };
+            if switched {
+                self.source.next();
+            } else {
+                return Some((index, c, self.style));
+            }
+        }
+    }
+}
+
+/// Walk `text` as Vanilla legacy formatting: every rendering glyph in order,
+/// with its byte index and the style active for it, and no `§x` pair among
+/// them. This is the single tokenizer the pen ([`text_width`],
+/// [`split_lines`]) and both painters share, so a formatted run measures and
+/// paints the same glyphs.
+pub fn styled_chars(text: &str) -> impl Iterator<Item = (usize, char, TextStyle)> + '_ {
+    StyledChars {
+        source: text.char_indices().peekable(),
+        style: TextStyle::default(),
+    }
+}
+
 /// One recorded draw operation. Text positions are the *top-left* of the
 /// first glyph cell; `scale` multiplies the 8×8 cell, so `scale = 2` yields
-/// 16-px-tall glyphs (full-width glyphs advance [`FULLWIDTH_PX`]×scale px).
+/// 16-px-tall glyphs, and each glyph advances its own
+/// [`glyph_advance`]×scale px — a provider `unihex` glyph 9, not
+/// [`FULLWIDTH_PX`]. `§` codes in `text` are consumed as formatting (see
+/// [`TextStyle`]) and are zero-width.
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiCommand {
     /// Filled rectangle.
@@ -667,15 +814,24 @@ impl UiDrawList {
 /// [`glyph_advance`], [`text_width`] and both renderers read it back, so the
 /// measured pen and the painted pen can never disagree.
 ///
-/// [`glyph_advance`] honors the table for printable ASCII only: those are the
-/// glyphs this renderer paints ink-driven inside a single 8×8 cell, exactly the
-/// model Vanilla's `bitmap` provider measures. Full-width glyphs keep the
-/// crate's [`FULLWIDTH_PX`] cell policy instead, because their 16-px art is
-/// squeezed rather than painted 1:1, so a unihex advance would desync pen from
-/// paint.
+/// [`glyph_advance`] honors the table for **every** codepoint — Vanilla makes an
+/// advance a property of the resolved glyph, so the pen must be the provider's
+/// own number for ASCII, kana and everything else. A codepoint the table does
+/// not carry falls back to the installed art (`ascii.png` ink, the Unifont
+/// pack's `span / 2 + 1`) and finally to the clean-room width classes
+/// ([`FULLWIDTH_PX`] / [`GLYPH_SIZE`]).
+///
+/// Both painters read the same table (`glyph_advance`, then the cropped ink
+/// span for the painted box), so the measured pen and the painted advance
+/// cannot disagree — the P0 defect this table exists to prevent.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TextMetrics {
     advances: std::collections::BTreeMap<u32, u32>,
+    /// Vanilla `FontSet.advanceToCodepoints`: every tabulated codepoint grouped
+    /// by its **ceiled advance**, built once here so `§k` obfuscation can draw
+    /// from an equal-advance pool without rescanning the table per glyph
+    /// (`fld.a(List,Set,int)` offsets 62–91 builds the same map per `FontSet`).
+    by_advance: std::collections::BTreeMap<u32, Vec<u32>>,
     line_height: u32,
 }
 
@@ -690,14 +846,27 @@ impl TextMetrics {
     pub fn with_line_height(line_height: u32) -> Self {
         Self {
             advances: std::collections::BTreeMap::new(),
+            by_advance: std::collections::BTreeMap::new(),
             line_height: line_height.max(1),
         }
     }
 
     /// Builder: record `advance` scale-1 pixels for `c`.
     pub fn with_advance(mut self, c: char, advance: u32) -> Self {
-        self.advances.insert(c as u32, advance);
+        if let Some(previous) = self.advances.insert(c as u32, advance) {
+            if let Some(pool) = self.by_advance.get_mut(&previous) {
+                pool.retain(|&codepoint| codepoint != c as u32);
+            }
+        }
+        self.by_advance.entry(advance).or_default().push(c as u32);
         self
+    }
+
+    /// Vanilla `FontSet.advanceToCodepoints` for `advance`: the codepoints whose
+    /// ceiled advance equals it, i.e. the pool `§k` may substitute without
+    /// changing the run's width. Empty when the table has no such glyph.
+    pub fn obfuscation_pool(&self, advance: u32) -> &[u32] {
+        self.by_advance.get(&advance).map_or(&[], Vec::as_slice)
     }
 
     /// Installed advance for `c`, in scale-1 pixels.
@@ -758,6 +927,82 @@ pub fn line_height() -> u32 {
             crate::vanilla_metrics::FONT_LINE_HEIGHT,
             TextMetrics::line_height,
         )
+}
+
+/// `true` when a provider chain has published advances — i.e. the host loaded
+/// Vanilla's `font/*.json` chain, so "no entry for this codepoint" means
+/// Vanilla's `MissingGlyph` rather than "no font data at all".
+///
+/// This is the gate for [`glyph_is_missing`]: an empty table is what a host
+/// without local assets installs ([`TextMetrics::vanilla`]), and there Vanilla
+/// has no opinion to reproduce, so the clean-room width classes keep owning the
+/// pen. A populated table is the provider chain's own answer.
+fn text_metrics_resolved() -> bool {
+    TEXT_METRICS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|metrics| !metrics.is_empty())
+}
+
+/// Seed for `§k` obfuscation, advanced by the host once per frame.
+///
+/// Vanilla owns one `RandomSource` per `FontSet` (`fld` static init offsets
+/// 0–3) and calls `nextInt` per drawn glyph, so obfuscated text re-rolls every
+/// frame. Megu has no per-frame RNG here: the host publishes a frame counter
+/// through [`set_obfuscation_seed`] and the substitution is a pure function of
+/// `(seed, glyph ordinal)`. A host that never sets it keeps `0`, which makes
+/// `§k` deterministic — and therefore unit-testable — without changing the
+/// advance of any glyph.
+static OBFUSCATION_SEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Set the [`OBFUSCATION_SEED`] every following `§k` substitution reads. Call
+/// once per frame (the frame counter is enough) to animate obfuscated text; see
+/// [`obfuscated_glyph`].
+pub fn set_obfuscation_seed(seed: u64) {
+    OBFUSCATION_SEED.store(seed, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The [`OBFUSCATION_SEED`] currently driving `§k`.
+pub fn obfuscation_seed() -> u64 {
+    OBFUSCATION_SEED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Vanilla `FontSet.getRandomGlyph` (`fld.a(ezl)`) for `c`: pick a codepoint
+/// from the installed pool whose **ceiled advance** equals `c`'s, so an
+/// obfuscated glyph never changes the run's width.
+///
+/// Keyed on `Mth.ceil(getAdvance(false))` exactly like the bytecode, drawn with
+/// a `splitmix64` mix of `(seed, ordinal)` in place of `RandomSource.nextInt`.
+/// `ordinal` is the glyph's index in the run, so distinct glyphs in one frame
+/// pick independently; the same `(seed, ordinal)` always returns the same
+/// codepoint. `None`/empty pool (no installed table, or a unique advance) keeps
+/// `c`, which is Vanilla's "fall back to the glyph itself" branch.
+pub fn obfuscated_glyph(c: char, ordinal: usize) -> char {
+    let advance = glyph_advance(c);
+    let metrics = TEXT_METRICS.read().unwrap_or_else(|e| e.into_inner());
+    let Some(pool) = metrics
+        .as_ref()
+        .map(|metrics| metrics.obfuscation_pool(advance))
+        .filter(|pool| !pool.is_empty())
+    else {
+        return c;
+    };
+    let pick = splitmix64(obfuscation_seed() ^ ordinal as u64) % pool.len() as u64;
+    pool.get(pick as usize)
+        .and_then(|&codepoint| char::from_u32(codepoint))
+        .unwrap_or(c)
+}
+
+/// `splitmix64` — the deterministic mixer standing in for Vanilla's
+/// `RandomSource` in [`obfuscated_glyph`]. Chosen for being allocation-free,
+/// stateless and platform-stable, so a `§k` test can pin its output.
+fn splitmix64(mut state: u64) -> u64 {
+    state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
 }
 
 // ---------------------------------------------------------------------------
@@ -987,13 +1232,23 @@ fn sheet_cell(c: char) -> Option<SheetCell> {
 /// Pixel width/height of one glyph cell at `scale = 1`.
 pub const GLYPH_SIZE: u32 = 8;
 
-/// Logical-pixel advance (and painted width) of a full-width glyph at
-/// `scale = 1`. The glyph art lives on a 16-column "double cell" canvas
-/// (see [`crate::font_cjk`]); painting it 1:1 made every CJK label read
-/// as a squashed 2:1 pancake and pushed Japanese button captions past
-/// their rects, so both renderers squeeze the 16 source columns into
-/// [`FULLWIDTH_PX`] px — near the 8-px line height, i.e. close to the
-/// square proportions East-Asian glyphs are designed for.
+/// Advance (and painted width) of one built-in full-width glyph at
+/// `scale = 1` — the **clean-room** width class, not a Vanilla number.
+///
+/// The built-in art lives on a 16-column "double cell" canvas (see
+/// [`crate::font_cjk`]), so both renderers squeeze its 16 source columns into
+/// this many pixels and advance by it. A `unihex` provider glyph no longer uses
+/// this value: its advance is the provider's `span / 2 + 1` (9 px for an
+/// ideograph) and its painted box is `span / 2` (8 px), read from
+/// [`crate::font_cjk::GlyphRows16::unihex_advance`] through [`glyph_advance`].
+///
+/// DEBT (AGENTS.md "Data-driven vanilla parity"): Vanilla has no width class at
+/// all — every advance is a resolved provider glyph's — so this constant only
+/// answers "what does the built-in face look like on a host with **no** font
+/// data". The missing artifact is the built-in face's own metric table; until
+/// one exists this stays the clean-room fallback and
+/// `crate::font_cjk::GlyphAtlas::measure_text_px` (the pack-author diagnostic)
+/// reports it.
 pub const FULLWIDTH_PX: u32 = 12;
 
 /// Number of glyphs in [`FONT_8X8`]: printable ASCII `0x20..=0x7E`.
@@ -1300,9 +1555,11 @@ pub fn glyph_bitmap(c: char) -> crate::font_cjk::GlyphBitmap {
 }
 
 /// Width class of `c` in 8-px source cells: 1 for half-width, 2 for
-/// full-width. This counts the glyph's *source tiles* — the rendered
-/// pen advance is [`glyph_advance`] (a full-width glyph's two 8×8 tiles
-/// squeeze into [`FULLWIDTH_PX`] px).
+/// full-width. This counts the glyph's *source tiles*, which is the
+/// cell-budget measure (`text_cells`, `first_cells`) — the rendered pen advance
+/// is [`glyph_advance`], which for a provider `unihex` glyph is the ink span
+/// (`span / 2 + 1`, 9 px) and for the built-in face is [`FULLWIDTH_PX`] /
+/// [`GLYPH_SIZE`].
 pub fn glyph_cells(c: char) -> u32 {
     u32::from(glyph_bitmap(c).cells.max(1))
 }
@@ -1389,17 +1646,174 @@ fn estimated_ascii_advance(c: char, ink_span: u32) -> u32 {
 /// does not cover — the width class decides: [`FULLWIDTH_PX`] for a
 /// full-width glyph, [`GLYPH_SIZE`] otherwise, which is the only estimate
 /// that keeps a host with no local assets self-consistent.
+///
+/// A `unihex` glyph from an installed Unifont pack advances exactly Vanilla's
+/// `UnihexProvider$Glyph.getAdvance()` — [`crate::font_cjk::GlyphRows16::unihex_advance`],
+/// i.e. the **cropped ink span** `span / 2 + 1`, 9 px for a 16-px CJK ideograph
+/// rather than the old 12-px cell guess. A codepoint no provider answered for
+/// (_and_ a chain is installed) advances Vanilla's `MissingGlyph` `6.0f`.
 pub fn glyph_advance(c: char) -> u32 {
     if let Some(advance) = installed_advance(c) {
         return advance;
     }
     if let Some(glyph) = ascii_glyph(c) {
-        glyph.advance
-    } else if glyph_cells(c) >= 2 {
+        return glyph.advance;
+    }
+    if let Some(advance) = crate::font_cjk::external_unifont_glyph(c)
+        .and_then(|glyph| glyph.unihex_advance())
+    {
+        return advance;
+    }
+    if glyph_is_missing(c) {
+        return crate::font_cjk::MISSING_GLYPH_ADVANCE;
+    }
+    if glyph_cells(c) >= 2 {
         FULLWIDTH_PX
     } else {
         GLYPH_SIZE
     }
+}
+
+/// `true` when `c` is a codepoint a resolved provider chain answered nothing
+/// for — Vanilla's `MissingGlyph` fallback (`fld.b(int)`: every provider
+/// returns `null`, so `fld$a.c`'s `(MISSING, MISSING)` pair wins).
+///
+/// Gated on [`text_metrics_resolved`] because "uncovered" only means
+/// `MissingGlyph` once a chain has published advances. A host with no local
+/// assets has no chain to ask, so its clean-room width classes keep owning the
+/// pen — the documented debt `glyph_advance` describes.
+fn glyph_is_missing(c: char) -> bool {
+    !glyph_is_covered(c) && text_metrics_resolved()
+}
+
+/// Which provider branch owns one codepoint's art — the single decision point
+/// the pen ([`glyph_advance`]), the quad tessellator and the software
+/// rasterizer all read, so measure and paint can never disagree about a glyph's
+/// advance, its box or its bold/shadow offsets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GlyphSource {
+    /// A `bitmap` provider cell baked onto the glyph sheet ([`sheet_cell`]).
+    Baked,
+    /// A printable-ASCII cell owned by the built-in face or an installed
+    /// `ascii.png` table ([`ascii_glyph`]).
+    Ascii,
+    /// A `unihex` provider glyph from the installed Unifont pack.
+    Unifont,
+    /// The built-in clean-room table's own art
+    /// ([`crate::font_cjk::EXTRA_GLYPHS`], [`FALLBACK_GLYPH`]).
+    Builtin,
+    /// No provider answered: Vanilla's `MissingGlyph` `5 × 8` face.
+    Missing,
+}
+
+/// Resolve `c`'s owning provider branch, in Vanilla's first-provider-wins order
+/// (`default.json` = `bitmap` ∪ `space` before `unifont.json`).
+fn glyph_source(c: char) -> GlyphSource {
+    if sheet_cell(c).is_some() {
+        GlyphSource::Baked
+    } else if ascii_glyph(c).is_some() {
+        GlyphSource::Ascii
+    } else if crate::font_cjk::external_unifont_glyph(c).is_some() {
+        GlyphSource::Unifont
+    } else if glyph_is_missing(c) {
+        GlyphSource::Missing
+    } else {
+        GlyphSource::Builtin
+    }
+}
+
+/// Vanilla `GlyphInfo.getBoldOffset()` for one provider branch: the `1.0f`
+/// default of `ezl.a()`, or the `0.5f` `UnihexProvider$Glyph` override
+/// (`fls$d.a()` → `ldc 0.5f`). The bold second draw sits this far right of the
+/// first, and the advance grows by the same amount (`ezl.a(boolean)`).
+fn bold_offset_of(source: GlyphSource) -> f32 {
+    match source {
+        GlyphSource::Unifont => 0.5,
+        _ => 1.0,
+    }
+}
+
+/// Vanilla `GlyphInfo.getShadowOffset()` for one provider branch: the `1.0f`
+/// default of `ezl.b()` — the same pair [`TEXT_SHADOW_OFFSET`] publishes as
+/// `VanillaThemeTokens::TEXT_SHADOW_OFFSET_PX` — or `UnihexProvider$Glyph`'s
+/// `0.5f` (`fls$d.b()`). `Font$TextRenderOutput.accept` adds it to both x and y
+/// of the drop-shadow pass, so a CJK shadow sits half a pixel closer than a
+/// Latin one.
+fn shadow_offset_of(source: GlyphSource) -> f32 {
+    match source {
+        GlyphSource::Unifont => 0.5,
+        _ => TEXT_SHADOW_OFFSET[0] as f32,
+    }
+}
+
+/// Device-pixel bold step of one glyph at `scale`.
+///
+/// Vanilla adds the unrounded `getBoldOffset()` to the float advance and ceils
+/// only the string total; this integer pen ceils per glyph, so the step is
+/// `ceil(offset × scale)` — never narrower than Vanilla, so a bold glyph cannot
+/// collide with the one after it. It is 1 px for the `1.0f` default and 1 px for
+/// the `0.5f` unihex override at scale 1 (0.5 px is not addressable), and 1 px
+/// against ASCII's 2 px at scale 2, exactly where Vanilla's half-pixel shows.
+fn bold_step(source: GlyphSource, scale: u32) -> i32 {
+    (bold_offset_of(source) * scale as f32).ceil() as i32
+}
+
+/// Vanilla's italic shear at one glyph box row: `BakedGlyph.render` offsets the
+/// quad's top edge by `1.0 − 0.25·up` and its bottom edge by `1.0 − 0.25·down`
+/// (`flh.a(boolean,…)` offsets 32–68), i.e. 0.25 px of x per 1 px of height.
+///
+/// Evaluated at the row centre in **logical** px and scaled back to device px,
+/// so the shear grows with GUI scale exactly as Vanilla's scaled geometry does;
+/// rounded to whole device pixels because these painters address whole pixels.
+/// A `[0, 8)` box therefore leans `+1 … −1` px across its height.
+fn italic_shift(italic: bool, dy: i32, scale: u32) -> i32 {
+    if !italic || scale == 0 {
+        return 0;
+    }
+    let logical_y = (dy as f32 + 0.5) / scale as f32;
+    ((1.0 - 0.25 * logical_y) * scale as f32).round() as i32
+}
+
+/// Device-pixel drop-shadow displacement of one glyph at `scale`, quantized to
+/// the nearest whole pixel: Vanilla's fractional `getShadowOffset()` shifts a
+/// floated quad and lets the GPU cover the fractional pixels, while these
+/// painters emit whole-pixel quads, so `round` is the closest reproducible
+/// placement (1 px for a `1.0` offset at any scale, 1 px for a `0.5` unihex
+/// offset at scale 1 and at scale 2 against ASCII's 2 px).
+fn shadow_shift(source: GlyphSource, scale: u32) -> i32 {
+    (shadow_offset_of(source) * scale as f32).round() as i32
+}
+
+/// Pen advance of one glyph in device px for `style`, given its resolved
+/// [`GlyphSource`] — the exact number both painters step `cx` by, and the one
+/// `styled_advance` derives for the measuring path.
+fn styled_advance_from(c: char, style: TextStyle, source: GlyphSource, scale: u32) -> i32 {
+    let plain = glyph_advance(c) as i32 * scale as i32;
+    if style.bold {
+        plain + bold_step(source, scale)
+    } else {
+        plain
+    }
+}
+
+/// [`styled_advance_from`] resolving `c`'s own provider branch — the pen behind
+/// [`text_width`], [`split_lines`] and every px-budget helper. The branch probe
+/// only runs for a bold glyph, so the common measuring path stays one table
+/// read.
+pub fn styled_advance(c: char, style: TextStyle, scale: u32) -> i32 {
+    let plain = glyph_advance(c) as i32 * scale as i32;
+    if style.bold {
+        plain + bold_step(glyph_source(c), scale)
+    } else {
+        plain
+    }
+}
+
+/// Rule band top in device px below the line top: Vanilla's `4.5 − 1.0` /
+/// `9.0 − 1.0` edges (`fhx$b.accept`) floored, which is the row containing the
+/// band's upper edge — 1 px tall at every scale.
+fn rule_top(edge: f32, scale: u32) -> i32 {
+    (edge * scale as f32) as i32
 }
 
 /// `true` when dst pixel `(dx, dy)` of a `dw`×`dh` px destination cell
@@ -1409,6 +1823,12 @@ pub fn glyph_advance(c: char) -> u32 {
 /// is set. Max-pooling keeps every thin stroke (a sampled-source render
 /// would drop alternate rows at `scale = 1`); at `scale ≥ 2` each of the
 /// 16 source rows maps to ≥1 dst row so the un-squashed art shows fully.
+///
+/// `sw` is the glyph's **cropped** source span
+/// ([`crate::font_cjk::GlyphRows16::ink_columns`]) — the columns the provider
+/// actually uploaded (`fls.a(IntBuffer,LineData,int,int)`), not the whole
+/// 8/16-px grid — so the art lands flush at the pen instead of `left / 2` px to
+/// its right and is never stretched to a wider cell.
 fn scaled_unifont_lit(
     g: &crate::font_cjk::GlyphRows16,
     dx: u32,
@@ -1416,7 +1836,7 @@ fn scaled_unifont_lit(
     dw: u32,
     dh: u32,
 ) -> bool {
-    let sw = u32::from(g.cells.max(1)) * 8;
+    let sw = g.ink_columns().min(16);
     let (dw, dh) = (dw.max(1), dh.max(1));
     let x0 = dx * sw / dw;
     let x1 = ((dx + 1) * sw / dw).max(x0 + 1).min(sw);
@@ -1448,17 +1868,19 @@ pub fn glyph_is_covered(c: char) -> bool {
 }
 
 /// Pixel width of `text` rendered at `scale`: every glyph advances
-/// [`glyph_advance`] `× scale` px, including spaces. A newline resets
-/// the pen to the start of the next line.
+/// [`styled_advance`] (`glyph_advance × scale`, plus Vanilla's bold offset for a
+/// `§l` span), including spaces. A newline resets the pen to the start of the
+/// next line. `§x` codes are consumed by [`styled_chars`], so they are
+/// zero-width — a formatted string measures exactly what it paints.
 pub fn text_width(text: &str, scale: u32) -> u32 {
     let mut width = 0u32;
     let mut line = 0u32;
-    for c in text.chars() {
+    for (_, c, style) in styled_chars(text) {
         if c == '\n' {
             width = width.max(line);
             line = 0;
         } else {
-            line += glyph_advance(c) * scale;
+            line += styled_advance(c, style, scale).max(0) as u32;
         }
     }
     width.max(line)
@@ -1499,11 +1921,9 @@ pub fn split_lines(text: &str, max_width_px: usize) -> Vec<&str> {
         let mut width = 0.0f32;
         let mut has_width = false;
         let mut last_space: Option<usize> = None;
-        let mut scan = start;
         let mut break_at = text.len();
-        for c in text[start..].chars() {
-            let glyph_start = scan;
-            scan += c.len_utf8();
+        for (glyph_start, c, style) in styled_chars(&text[start..]) {
+            let glyph_start = start + glyph_start;
             if c == '\n' {
                 break_at = glyph_start;
                 break;
@@ -1511,7 +1931,9 @@ pub fn split_lines(text: &str, max_width_px: usize) -> Vec<&str> {
             if c == ' ' {
                 last_space = Some(glyph_start);
             }
-            let advance = glyph_advance(c) as f32;
+            // `fgz$f.getWidth(cp, style)` — a bold span carries Vanilla's bold
+            // offset, so a wrapped `§l` row fills the budget like Vanilla's.
+            let advance = styled_advance(c, style, 1).max(0) as f32;
             width += advance;
             if has_width && width > max_width {
                 break_at = last_space.unwrap_or(glyph_start);
@@ -1541,10 +1963,11 @@ pub fn measure_text_px(text: &str, scale: u32) -> (u32, u32) {
 }
 
 /// Glyph cells `text` occupies (sum of [`glyph_cells`], `'\n'` excluded
-/// from the running count). Use [`text_width`] for pixel-width budgets.
+/// from the running count, `§x` codes consumed). Use [`text_width`] for
+/// pixel-width budgets.
 pub fn text_cells(text: &str) -> usize {
     let mut cells = 0usize;
-    for c in text.chars() {
+    for (_, c, _) in styled_chars(text) {
         if c != '\n' {
             cells += glyph_cells(c) as usize;
         }
@@ -1554,10 +1977,10 @@ pub fn text_cells(text: &str) -> usize {
 
 /// Longest prefix of `text` that fits `limit` glyph cells (no allocation).
 /// A full-width glyph that would only half-fit is dropped whole — glyphs
-/// are never clipped mid-cell.
+/// are never clipped mid-cell. A `§x` code contributes no cell.
 pub fn first_cells(text: &str, limit: usize) -> &str {
     let mut used = 0usize;
-    for (end, c) in text.char_indices() {
+    for (end, c, _) in styled_chars(text) {
         let cells = glyph_cells(c) as usize;
         if used + cells > limit {
             return &text[..end];
@@ -1569,12 +1992,31 @@ pub fn first_cells(text: &str, limit: usize) -> &str {
 
 /// Longest suffix of `text` that fits `limit` glyph cells — the
 /// mirror of [`first_cells`] for right-aligned scrolling text.
+///
+/// Unformatted text keeps the allocation-free reverse scan; a `§`-formatted
+/// string collects its `(index, cells)` pairs first, because a glyph's active
+/// style is only known after walking forward from the start.
 pub fn last_cells(text: &str, limit: usize) -> &str {
+    if !text.contains(LEGACY_FORMATTING_CHAR) {
+        let mut used = 0usize;
+        for (start, c) in text.char_indices().rev() {
+            let cells = glyph_cells(c) as usize;
+            if used + cells > limit {
+                return &text[start + c.len_utf8()..];
+            }
+            used += cells;
+        }
+        return text;
+    }
+    // `(end of this glyph, its cells)` — the suffix starts after a glyph that
+    // does not fit, exactly like the reverse scan above.
+    let glyphs: Vec<(usize, usize)> = styled_chars(text)
+        .map(|(index, c, _)| (index + c.len_utf8(), glyph_cells(c) as usize))
+        .collect();
     let mut used = 0usize;
-    for (start, c) in text.char_indices().rev() {
-        let cells = glyph_cells(c) as usize;
+    for &(end, cells) in glyphs.iter().rev() {
         if used + cells > limit {
-            return &text[start + c.len_utf8()..];
+            return &text[end..];
         }
         used += cells;
     }
@@ -1583,13 +2025,14 @@ pub fn last_cells(text: &str, limit: usize) -> &str {
 
 /// Longest prefix of `text` whose rendered advance fits `limit_px`
 /// scale-1 pixels. The exact counterpart of [`first_cells`] for pixel
-/// budgets: a full-width glyph costs [`FULLWIDTH_PX`] px, not two 8-px
-/// cells, so pixel-budget callers get the true fit instead of
-/// under-filling Japanese text by a third.
+/// budgets: the fit uses [`styled_advance`], so a full-width glyph costs its
+/// provider advance (9 px for a Unihex ideograph) and a `§l` span its bold
+/// offset — pixel-budget callers get the true fit instead of under-filling
+/// Japanese text.
 pub fn first_px(text: &str, limit_px: usize) -> &str {
     let mut used = 0usize;
-    for (end, c) in text.char_indices() {
-        let w = glyph_advance(c) as usize;
+    for (end, c, style) in styled_chars(text) {
+        let w = styled_advance(c, style, 1).max(0) as usize;
         if used + w > limit_px {
             return &text[..end];
         }
@@ -1599,13 +2042,32 @@ pub fn first_px(text: &str, limit_px: usize) -> &str {
 }
 
 /// Longest suffix of `text` whose rendered advance fits `limit_px`
-/// scale-1 pixels — the mirror of [`first_px`].
+/// scale-1 pixels — the mirror of [`first_px`], with the same
+/// unformatted-fast-path / formatted-collect split as [`last_cells`].
 pub fn last_px(text: &str, limit_px: usize) -> &str {
+    if !text.contains(LEGACY_FORMATTING_CHAR) {
+        let mut used = 0usize;
+        for (start, c) in text.char_indices().rev() {
+            let w = glyph_advance(c) as usize;
+            if used + w > limit_px {
+                return &text[start + c.len_utf8()..];
+            }
+            used += w;
+        }
+        return text;
+    }
+    let glyphs: Vec<(usize, usize)> = styled_chars(text)
+        .map(|(index, c, style)| {
+            (
+                index + c.len_utf8(),
+                styled_advance(c, style, 1).max(0) as usize,
+            )
+        })
+        .collect();
     let mut used = 0usize;
-    for (start, c) in text.char_indices().rev() {
-        let w = glyph_advance(c) as usize;
+    for &(end, w) in glyphs.iter().rev() {
         if used + w > limit_px {
-            return &text[start + c.len_utf8()..];
+            return &text[end..];
         }
         used += w;
     }
@@ -2809,6 +3271,317 @@ pub fn tessellate_draw_list_full(
     mesh
 }
 
+/// One atlas glyph quad, sheared for an italic span.
+///
+/// Vanilla shears the glyph quad's **four vertices** (`BakedGlyph.render`,
+/// `flh.a(boolean,…)` offsets 32–243: `1.0 − 0.25·up` on the top edge,
+/// `1.0 − 0.25·down` on the bottom), so a straight-through textured quad cannot
+/// express it. This splits the box into one quad per source row — each carrying
+/// its own [`italic_shift`] and its own v band — and collapses back to the
+/// single quad the moment the span is not italic, so an upright glyph is still
+/// exactly one quad.
+fn push_glyph_band(
+    vertices: &mut Vec<UiVertex>,
+    indices: &mut Vec<u32>,
+    clip: Option<UiRect>,
+    uv: [f32; 4],
+    rect: UiRect,
+    color: UiColor,
+    italic: bool,
+    scale: u32,
+) {
+    let scale = scale.max(1);
+    if !italic {
+        push_ui_quad_clipped(vertices, indices, rect, uv, color, clip);
+        return;
+    }
+    let rows = (rect.h / scale).max(1);
+    for row in 0..rows {
+        let mut band = uv;
+        band[1] = uv[1] + (uv[3] - uv[1]) * row as f32 / rows as f32;
+        band[3] = uv[1] + (uv[3] - uv[1]) * (row + 1) as f32 / rows as f32;
+        push_ui_quad_clipped(
+            vertices,
+            indices,
+            UiRect::new(
+                rect.x + italic_shift(true, (row * scale) as i32, scale),
+                rect.y + (row * scale) as i32,
+                rect.w,
+                scale,
+            ),
+            band,
+            color,
+            clip,
+        );
+    }
+}
+
+/// Tessellate one [`UiCommand::Text`] — the quad twin of [`Frame::text`], and
+/// the single place the GPU path turns a styled run into geometry.
+///
+/// Vanilla order, preserved here:
+///
+/// 1. `Font.drawInternal` (`fhx.b` offsets 29–84) renders the whole string in
+///    the drop-shadow pose first, then the glyphs; the displacement itself is
+///    per glyph (`GlyphInfo.getShadowOffset()`, `0.5` for unihex) and is added
+///    inside the loop.
+/// 2. Each glyph paints through its [`GlyphSource`] branch: a baked `bitmap`
+///    cell, the `ascii.png` face, a cropped Unifont glyph, the built-in
+///    clean-room tiles, or Vanilla's `MissingGlyph` `5 × 8` face.
+/// 3. A bold glyph paints a second time at `x + getBoldOffset()` (`fhx.a`
+///    offsets 23–50), and the pen grows by [`bold_step`].
+/// 4. `underline` / `strikethrough` queue `BakedGlyph.Effect` quads that
+///    `fhx$b.a(int,float)` flushes when the batch closes, so the rules paint
+///    above every glyph of the pass rather than interleaved.
+#[allow(clippy::too_many_arguments)]
+fn tessellate_styled_text(
+    vertices: &mut Vec<UiVertex>,
+    indices: &mut Vec<u32>,
+    clip: Option<UiRect>,
+    white: [f32; 4],
+    x: i32,
+    y: i32,
+    scale: u32,
+    color: UiColor,
+    text: &str,
+    shadow: bool,
+) {
+    let cell = GLYPH_SIZE * scale;
+    let line = line_height() * scale;
+    let passes = [(true, text_shadow_color(color)), (false, color)];
+    for (shadowing, ink) in passes.into_iter().skip(usize::from(!shadow)) {
+        let (mut cx, mut cy) = (x, y);
+        let mut ordinal = 0usize;
+        let mut rules: Vec<UiRect> = Vec::new();
+        for (_, ch, style) in styled_chars(text) {
+            if ch == '\n' {
+                cx = x;
+                cy += line as i32;
+                ordinal = 0;
+                continue;
+            }
+            // `fhx$b.accept` offsets 28–57: an obfuscated codepoint paints an
+            // equal-advance substitute; `' '` is exempt.
+            let drawn = if style.obfuscated && ch != ' ' {
+                obfuscated_glyph(ch, ordinal)
+            } else {
+                ch
+            };
+            ordinal += 1;
+            let source = glyph_source(drawn);
+            let jump = if shadowing {
+                shadow_shift(source, scale)
+            } else {
+                0
+            };
+            let (gx, gy) = (cx + jump, cy + jump);
+            let advance = styled_advance_from(drawn, style, source, scale);
+            let bold = if style.bold {
+                (bold_offset_of(source) * scale as f32).round() as i32
+            } else {
+                0
+            };
+            // `fhx.a` offsets 23–50: a bold glyph is drawn a second time at
+            // `x + getBoldOffset()`, same y.
+            let offsets = [0, bold];
+            let draws: &[i32] = if bold > 0 { &offsets } else { &offsets[..1] };
+            for &bdx in draws {
+                match source {
+                    // A `bitmap` provider won this codepoint: the provider's
+                    // own cell, box top at `7 - ascent` (a 9×12 accented cell
+                    // hangs 3 px below the baseline).
+                    GlyphSource::Baked => {
+                        if let Some(baked) = sheet_cell(drawn) {
+                            if baked.box_w > 0 && baked.box_h > 0 {
+                                push_glyph_band(
+                                    vertices,
+                                    indices,
+                                    clip,
+                                    baked.uv,
+                                    UiRect::new(
+                                        gx + bdx,
+                                        gy + baked.up * scale as i32,
+                                        baked.box_w * scale,
+                                        baked.box_h * scale,
+                                    ),
+                                    ink,
+                                    style.italic,
+                                    scale,
+                                );
+                            }
+                        }
+                    }
+                    GlyphSource::Ascii => {
+                        if let Some(glyph) = ascii_glyph(drawn) {
+                            if glyph.width > 0 && drawn != ' ' {
+                                if glyph.external {
+                                    // External faces own no baked atlas tile.
+                                    for (col, row) in glyph.pixels() {
+                                        let dy = (row * scale) as i32;
+                                        push_ui_quad_clipped(
+                                            vertices,
+                                            indices,
+                                            UiRect::new(
+                                                gx + bdx
+                                                    + (col * scale) as i32
+                                                    + italic_shift(
+                                                        style.italic,
+                                                        dy,
+                                                        scale,
+                                                    ),
+                                                gy + dy,
+                                                scale,
+                                                scale,
+                                            ),
+                                            white,
+                                            ink,
+                                            clip,
+                                        );
+                                    }
+                                } else {
+                                    let mut uv = tile_uv(glyph_index(drawn));
+                                    uv[0] += glyph.left as f32 / FONT_ATLAS_WIDTH as f32;
+                                    uv[2] =
+                                        uv[0] + glyph.width as f32 / FONT_ATLAS_WIDTH as f32;
+                                    push_glyph_band(
+                                        vertices,
+                                        indices,
+                                        clip,
+                                        uv,
+                                        UiRect::new(
+                                            gx + bdx + (glyph.bearing * scale) as i32,
+                                            gy,
+                                            glyph.width * scale,
+                                            cell,
+                                        ),
+                                        ink,
+                                        style.italic,
+                                        scale,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    // A `unihex` glyph paints inside the provider's cropped
+                    // ink box — `span / 2` px wide (8 for a 16-px CJK
+                    // ideograph), 8 px tall, ink flush at the pen — and the pen
+                    // moves `span / 2 + 1`, leaving Vanilla's 1-px gutter.
+                    GlyphSource::Unifont => {
+                        if let Some(g) = crate::font_cjk::external_unifont_glyph(drawn) {
+                            let dw = (g.box_w() * scale as f32).round().max(1.0) as u32;
+                            let dh = cell.max(1);
+                            for dy in 0..dh {
+                                let shear = italic_shift(style.italic, dy as i32, scale);
+                                for dx in 0..dw {
+                                    if scaled_unifont_lit(&g, dx, dy, dw, dh) {
+                                        push_ui_quad_clipped(
+                                            vertices,
+                                            indices,
+                                            UiRect::new(
+                                                gx + bdx + dx as i32 + shear,
+                                                gy + dy as i32,
+                                                1,
+                                                1,
+                                            ),
+                                            white,
+                                            ink,
+                                            clip,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // The built-in clean-room art: the extended table's own
+                    // tiles, and — only on a host with no font data — the
+                    // width-class fallback box.
+                    GlyphSource::Builtin => {
+                        let wide = glyph_cells(drawn) >= 2;
+                        let adv = (glyph_advance(drawn) * scale) as u32;
+                        let base = glyph_index(drawn);
+                        if wide {
+                            // The 16 source columns squeeze into the advance:
+                            // each 8-px tile paints into half of it.
+                            let half = adv / 2;
+                            push_glyph_band(
+                                vertices,
+                                indices,
+                                clip,
+                                tile_uv(base),
+                                UiRect::new(gx + bdx, gy, half.max(1), cell),
+                                ink,
+                                style.italic,
+                                scale,
+                            );
+                            push_glyph_band(
+                                vertices,
+                                indices,
+                                clip,
+                                tile_uv(base + 1),
+                                UiRect::new(gx + bdx + half as i32, gy, adv - half, cell),
+                                ink,
+                                style.italic,
+                                scale,
+                            );
+                        } else {
+                            push_glyph_band(
+                                vertices,
+                                indices,
+                                clip,
+                                tile_uv(base),
+                                UiRect::new(gx + bdx, gy, cell, cell),
+                                ink,
+                                style.italic,
+                                scale,
+                            );
+                        }
+                    }
+                    // Vanilla `MissingGlyph` (`flj.d()`): the solid 5 × 8 face
+                    // and its `width + 1` advance, taken from the `font_cjk`
+                    // rows so the box is the bytecode's own bitmap.
+                    GlyphSource::Missing => {
+                        let face = crate::font_cjk::MISSING_GLYPH_ROWS;
+                        for (row, &bits) in face.iter().enumerate() {
+                            let dy = (row as u32 * scale) as i32;
+                            let shear = italic_shift(style.italic, dy, scale);
+                            for col in 0..crate::font_cjk::MISSING_GLYPH_WIDTH {
+                                if bits & (0x80u8 >> col) == 0 {
+                                    continue;
+                                }
+                                push_ui_quad_clipped(
+                                    vertices,
+                                    indices,
+                                    UiRect::new(
+                                        gx + bdx + (col * scale) as i32 + shear,
+                                        gy + dy,
+                                        scale,
+                                        scale,
+                                    ),
+                                    white,
+                                    ink,
+                                    clip,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            for edge in style.rules() {
+                rules.push(UiRect::new(
+                    gx - scale as i32,
+                    gy + rule_top(edge, scale),
+                    (advance + scale as i32).max(0) as u32,
+                    scale,
+                ));
+            }
+            cx += advance;
+        }
+        for rule in rules {
+            push_ui_quad_clipped(vertices, indices, rule, white, ink, clip);
+        }
+    }
+}
+
 /// [`tessellate_draw_list_full`] filling caller-owned buffers (see
 /// [`tessellate_draw_list_into`]).
 pub fn tessellate_draw_list_full_into(
@@ -2844,159 +3617,18 @@ pub fn tessellate_draw_list_full_into(
                 text,
                 shadow,
             } => {
-                let cell = GLYPH_SIZE * scale;
-                let line = line_height() * scale;
-                // Vanilla's `Font.drawInternal` runs the whole string through
-                // the shadow pose first — same glyphs, one logical pixel right
-                // and down, `0.25` brightness — then the glyphs themselves.
-                let shadow_pass = shadow.then(|| {
-                    (
-                        TEXT_SHADOW_OFFSET[0] * *scale as i32,
-                        TEXT_SHADOW_OFFSET[1] * *scale as i32,
-                        text_shadow_color(*base_color),
-                    )
-                });
-                for (off_x, off_y, ink) in shadow_pass.into_iter().chain([(0, 0, *base_color)]) {
-                    let x = *base_x + off_x;
-                    let y = *base_y + off_y;
-                    let color = &ink;
-                    let (mut cx, mut cy) = (x, y);
-                    for ch in text.chars() {
-                        if ch == '\n' {
-                            cx = x;
-                            cy += line as i32;
-                            continue;
-                        }
-                        if let Some(baked) = sheet_cell(ch) {
-                            // A `bitmap` provider won this codepoint: one
-                            // textured quad of the provider's own cell, its box
-                            // top at `7 - ascent` (so a 9×12 accented cell hangs
-                            // 3 px below the baseline) and the pen from the
-                            // installed advance table.
-                            if baked.box_w > 0 && baked.box_h > 0 {
-                                push_ui_quad_clipped(
-                                    vertices,
-                                    indices,
-                                    UiRect::new(
-                                        cx,
-                                        cy + baked.up * *scale as i32,
-                                        baked.box_w * scale,
-                                        baked.box_h * scale,
-                                    ),
-                                    baked.uv,
-                                    *color,
-                                    clip,
-                                );
-                            }
-                            cx += (glyph_advance(ch) * scale) as i32;
-                            continue;
-                        }
-                        if let Some(glyph) = ascii_glyph(ch) {
-                            if glyph.width > 0 && ch != ' ' {
-                                if glyph.external {
-                                    // External fonts do not occupy a baked atlas tile.
-                                    for (col, row) in glyph.pixels() {
-                                        push_ui_quad_clipped(
-                                            vertices,
-                                            indices,
-                                            UiRect::new(
-                                                cx + (col * scale) as i32,
-                                                cy + (row * scale) as i32,
-                                                *scale,
-                                                *scale,
-                                            ),
-                                            white,
-                                            *color,
-                                            clip,
-                                        );
-                                    }
-                                } else {
-                                    let mut uv = tile_uv(glyph_index(ch));
-                                    uv[0] += glyph.left as f32 / FONT_ATLAS_WIDTH as f32;
-                                    uv[2] = uv[0] + glyph.width as f32 / FONT_ATLAS_WIDTH as f32;
-                                    push_ui_quad_clipped(
-                                        vertices,
-                                        indices,
-                                        UiRect::new(
-                                            cx + (glyph.bearing * scale) as i32,
-                                            cy,
-                                            glyph.width * scale,
-                                            cell,
-                                        ),
-                                        uv,
-                                        *color,
-                                        clip,
-                                    );
-                                }
-                            }
-                            cx += (glyph.advance * scale) as i32;
-                            continue;
-                        }
-                        let wide = glyph_cells(ch) >= 2;
-                        let adv = if wide {
-                            FULLWIDTH_PX * scale
-                        } else {
-                            GLYPH_SIZE * scale
-                        };
-                        if ch != '\u{3000}' {
-                            let mut emitted = false;
-                            if let Some(g) = crate::font_cjk::external_unifont_glyph(ch) {
-                                // Un-squashed 16-row Unifont: per-pixel quads
-                                // squeezed into the advance×line-height cell.
-                                for dy in 0..cell {
-                                    for dx in 0..adv {
-                                        if scaled_unifont_lit(&g, dx, dy, adv, cell) {
-                                            push_ui_quad_clipped(
-                                                vertices,
-                                                indices,
-                                                UiRect::new(cx + dx as i32, cy + dy as i32, 1, 1),
-                                                white,
-                                                *color,
-                                                clip,
-                                            );
-                                        }
-                                    }
-                                }
-                                emitted = true;
-                            }
-                            if !emitted {
-                                let base = glyph_index(ch);
-                                if wide {
-                                    // Full-width art squeezes 16 -> FULLWIDTH_PX
-                                    // columns: each 8-px tile paints into half
-                                    // the advance so strokes compress before scissor cropping.
-                                    let half = adv / 2;
-                                    push_ui_quad_clipped(
-                                        vertices,
-                                        indices,
-                                        UiRect::new(cx, cy, half, cell),
-                                        tile_uv(base),
-                                        *color,
-                                        clip,
-                                    );
-                                    push_ui_quad_clipped(
-                                        vertices,
-                                        indices,
-                                        UiRect::new(cx + half as i32, cy, adv - half, cell),
-                                        tile_uv(base + 1),
-                                        *color,
-                                        clip,
-                                    );
-                                } else {
-                                    push_ui_quad_clipped(
-                                        vertices,
-                                        indices,
-                                        UiRect::new(cx, cy, cell, cell),
-                                        tile_uv(base),
-                                        *color,
-                                        clip,
-                                    );
-                                }
-                            }
-                        }
-                        cx += adv as i32;
-                    }
-                }
+                tessellate_styled_text(
+                    vertices,
+                    indices,
+                    clip,
+                    white,
+                    *base_x,
+                    *base_y,
+                    *scale,
+                    *base_color,
+                    text,
+                    *shadow,
+                );
             }
             UiCommand::ProgressBar {
                 rect,
@@ -3272,7 +3904,14 @@ impl Frame<'_> {
             let cell = (GLYPH_SIZE * scale) as i32;
             let cx = rect.x + ((rect.w as i32 - cell) / 2).max(0);
             let cy = rect.y + ((rect.h as i32 - cell) / 2).max(0);
-            self.text(cx, cy, scale, UiColor::rgb(30, 30, 34), &letter.to_string());
+            self.text(
+                cx,
+                cy,
+                scale,
+                UiColor::rgb(30, 30, 34),
+                &letter.to_string(),
+                false,
+            );
         }
     }
 
@@ -3322,115 +3961,184 @@ impl Frame<'_> {
         );
     }
 
-    fn glyph_cell(&mut self, ch: char, x: i32, y: i32, scale: u32, color: UiColor) {
-        if let Some(g) = crate::font_cjk::external_unifont_glyph(ch) {
-            // Real Unifont — paint the un-squashed 16-row source scaled
-            // into the line-height cell (FULLWIDTH_PX advance stays, so
-            // labels keep their measured bounds).
-            let dw = if g.cells >= 2 {
-                FULLWIDTH_PX * scale
-            } else {
-                GLYPH_SIZE * scale
-            };
-            let dh = GLYPH_SIZE * scale;
-            for dy in 0..dh {
-                for dx in 0..dw {
-                    if scaled_unifont_lit(&g, dx, dy, dw, dh) {
-                        self.fill(UiRect::new(x + dx as i32, y + dy as i32, 1, 1), color);
-                    }
-                }
-            }
-            return;
-        }
-        let bitmap = glyph_bitmap(ch);
-        let wide = bitmap.cells >= 2;
-        for (tile_idx, tile) in bitmap.tiles.iter().enumerate() {
-            if tile_idx >= bitmap.cells as usize {
-                break;
-            }
-            for (row, bits) in tile.iter().enumerate() {
-                for col in 0..8u32 {
-                    if (bits & (0x80 >> col)) == 0 {
-                        continue;
-                    }
-                    let src_x = tile_idx as i32 * 8 + col as i32;
-                    // Full-width art squeezes 16 -> FULLWIDTH_PX columns:
-                    // the floor map merges adjacent source columns so no
-                    // stroke ever disappears (the GPU path samples both
-                    // tiles into the same squeezed quad pair).
-                    let dst_x = if wide {
-                        src_x * FULLWIDTH_PX as i32 / 16
-                    } else {
-                        src_x
-                    };
-                    self.fill(
-                        UiRect::new(
-                            x + dst_x * scale as i32,
-                            y + (row as i32) * scale as i32,
-                            scale,
-                            scale,
-                        ),
-                        color,
-                    );
-                }
-            }
-        }
+    /// One glyph pixel quad, `scale`×`scale` device px.
+    fn glyph_dot(&mut self, x: i32, y: i32, scale: u32, color: UiColor) {
+        self.fill(UiRect::new(x, y, scale, scale), color);
     }
 
-    fn text(&mut self, x: i32, y: i32, scale: u32, color: UiColor, text: &str) {
-        let line = (line_height() * scale) as i32;
-        let (mut cx, mut cy) = (x, y);
-        for ch in text.chars() {
-            if ch == '\n' {
-                cx = x;
-                cy += line;
-                continue;
-            }
-            if let Some(baked) = sheet_cell(ch) {
-                // Same baked provider cell the GPU path samples, painted from
-                // its native ink at the provider's own box geometry.
-                if let Some(cell) = crate::font_cjk::external_provider_cell(ch) {
+    /// Paint one glyph through its resolved [`GlyphSource`] at the pen origin
+    /// `(x, y)` — the software twin of the per-source arms in
+    /// [`tessellate_styled_text`], reading the same [`GlyphSource`] so the two
+    /// painters cannot paint different art for the same codepoint.
+    fn glyph(
+        &mut self,
+        ch: char,
+        source: GlyphSource,
+        style: TextStyle,
+        x: i32,
+        y: i32,
+        scale: u32,
+        color: UiColor,
+    ) {
+        match source {
+            GlyphSource::Baked => {
+                if let (Some(baked), Some(cell)) = (
+                    sheet_cell(ch),
+                    crate::font_cjk::external_provider_cell(ch),
+                ) {
                     for dy in 0..baked.box_h {
+                        let shear = italic_shift(style.italic, (dy * scale) as i32, scale);
                         for dx in 0..baked.box_w {
                             let (sx, sy) = cell.source_pixel(dx, dy);
                             if !cell.lit(sx, sy) {
                                 continue;
                             }
-                            self.fill(
-                                UiRect::new(
-                                    cx + (dx * scale) as i32,
-                                    cy + (baked.up + dy as i32) * scale as i32,
-                                    scale,
-                                    scale,
-                                ),
+                            self.glyph_dot(
+                                x + (dx * scale) as i32 + shear,
+                                y + (baked.up + dy as i32) * scale as i32,
+                                scale,
                                 color,
                             );
                         }
                     }
                 }
-                cx += (glyph_advance(ch) * scale) as i32;
-                continue;
             }
-            if let Some(glyph) = ascii_glyph(ch) {
-                if ch != ' ' {
-                    for (col, row) in glyph.pixels() {
-                        self.fill(
-                            UiRect::new(
-                                cx + (col * scale) as i32,
-                                cy + (row * scale) as i32,
+            GlyphSource::Ascii => {
+                if let Some(glyph) = ascii_glyph(ch) {
+                    if ch != ' ' {
+                        for (col, row) in glyph.pixels() {
+                            let dy = (row * scale) as i32;
+                            self.glyph_dot(
+                                x + (col * scale) as i32 + italic_shift(style.italic, dy, scale),
+                                y + dy,
                                 scale,
-                                scale,
-                            ),
+                                color,
+                            );
+                        }
+                    }
+                }
+            }
+            // The cropped `unihex` box: `span / 2` px wide, 8 px tall, ink
+            // flush at the pen — so a CJK glyph advances 9 px while painting 8.
+            GlyphSource::Unifont => {
+                if let Some(g) = crate::font_cjk::external_unifont_glyph(ch) {
+                    let dw = (g.box_w() * scale as f32).round().max(1.0) as u32;
+                    let dh = GLYPH_SIZE * scale;
+                    for dy in 0..dh {
+                        let shear = italic_shift(style.italic, dy as i32, scale);
+                        for dx in 0..dw {
+                            if scaled_unifont_lit(&g, dx, dy, dw, dh) {
+                                self.fill(
+                                    UiRect::new(x + dx as i32 + shear, y + dy as i32, 1, 1),
+                                    color,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            GlyphSource::Builtin => {
+                let bitmap = glyph_bitmap(ch);
+                let wide = bitmap.cells >= 2;
+                let advance = glyph_advance(ch) as i32;
+                for (tile_idx, tile) in bitmap.tiles.iter().enumerate() {
+                    if tile_idx >= bitmap.cells as usize {
+                        break;
+                    }
+                    for (row, bits) in tile.iter().enumerate() {
+                        let dy = (row as u32 * scale) as i32;
+                        let shear = italic_shift(style.italic, dy, scale);
+                        for col in 0..8u32 {
+                            if (bits & (0x80 >> col)) == 0 {
+                                continue;
+                            }
+                            let src_x = tile_idx as i32 * 8 + col as i32;
+                            // Full-width art squeezes 16 source columns into
+                            // the resolved advance: the floor map merges
+                            // adjacent source columns so no stroke disappears.
+                            let dst_x = if wide { src_x * advance / 16 } else { src_x };
+                            self.fill(
+                                UiRect::new(x + dst_x * scale as i32 + shear, y + dy, scale, scale),
+                                color,
+                            );
+                        }
+                    }
+                }
+            }
+            // Vanilla `MissingGlyph`: the solid 5 × 8 face.
+            GlyphSource::Missing => {
+                let face = crate::font_cjk::MISSING_GLYPH_ROWS;
+                for (row, &bits) in face.iter().enumerate() {
+                    let dy = (row as u32 * scale) as i32;
+                    let shear = italic_shift(style.italic, dy, scale);
+                    for col in 0..crate::font_cjk::MISSING_GLYPH_WIDTH {
+                        if bits & (0x80u8 >> col) == 0 {
+                            continue;
+                        }
+                        self.glyph_dot(
+                            x + (col * scale) as i32 + shear,
+                            y + dy,
+                            scale,
                             color,
                         );
                     }
                 }
-                cx += (glyph.advance * scale) as i32;
-            } else {
-                if ch != '\u{3000}' {
-                    self.glyph_cell(ch, cx, cy, scale, color);
+            }
+        }
+    }
+
+    /// Paint one [`UiCommand::Text`]: the drop-shadow pose first when asked,
+    /// then the glyphs, then the pass's underline/strike-through rules — the
+    /// same order and the same geometry [`tessellate_styled_text`] emits.
+    fn text(&mut self, x: i32, y: i32, scale: u32, color: UiColor, text: &str, shadow: bool) {
+        let line = (line_height() * scale) as i32;
+        let passes = [(true, text_shadow_color(color)), (false, color)];
+        for (shadowing, ink) in passes.into_iter().skip(usize::from(!shadow)) {
+            let (mut cx, mut cy) = (x, y);
+            let mut ordinal = 0usize;
+            let mut rules: Vec<(i32, i32, u32)> = Vec::new();
+            for (_, ch, style) in styled_chars(text) {
+                if ch == '\n' {
+                    cx = x;
+                    cy += line;
+                    ordinal = 0;
+                    continue;
                 }
-                cx += (glyph_advance(ch) * scale) as i32;
+                let drawn = if style.obfuscated && ch != ' ' {
+                    obfuscated_glyph(ch, ordinal)
+                } else {
+                    ch
+                };
+                ordinal += 1;
+                let source = glyph_source(drawn);
+                let jump = if shadowing {
+                    shadow_shift(source, scale)
+                } else {
+                    0
+                };
+                let (gx, gy) = (cx + jump, cy + jump);
+                let advance = styled_advance_from(drawn, style, source, scale);
+                let bold = if style.bold {
+                    (bold_offset_of(source) * scale as f32).round() as i32
+                } else {
+                    0
+                };
+                let offsets = [0, bold];
+                let draws: &[i32] = if bold > 0 { &offsets } else { &offsets[..1] };
+                for &bdx in draws {
+                    self.glyph(drawn, source, style, gx + bdx, gy, scale, ink);
+                }
+                for edge in style.rules() {
+                    rules.push((
+                        gx - scale as i32,
+                        gy + rule_top(edge, scale),
+                        (advance + scale as i32).max(0) as u32,
+                    ));
+                }
+                cx += advance;
+            }
+            for (rx, ry, rw) in rules {
+                self.fill(UiRect::new(rx, ry, rw, scale), ink);
             }
         }
     }
@@ -3498,18 +4206,10 @@ fn rasterize_into(
                     text,
                     shadow,
                 } => {
-                    // Same two-pass order as the tessellator: dimmed copy at
-                    // `+1,+1` logical px first, then the glyphs.
-                    if *shadow {
-                        frame.text(
-                            *x + TEXT_SHADOW_OFFSET[0] * *scale as i32,
-                            *y + TEXT_SHADOW_OFFSET[1] * *scale as i32,
-                            *scale,
-                            text_shadow_color(*color),
-                            text,
-                        );
-                    }
-                    frame.text(*x, *y, *scale, *color, text);
+                    // The shadow pose is per glyph (`GlyphInfo.getShadowOffset`),
+                    // so it lives inside `Frame::text` — same two-pass order as
+                    // the tessellator.
+                    frame.text(*x, *y, *scale, *color, text, *shadow);
                 }
                 UiCommand::ProgressBar {
                     rect,
@@ -3630,6 +4330,7 @@ mod tests {
 
     #[test]
     fn installed_table_drives_measurement_and_clears_back_to_the_estimate() {
+        let _guard = font_lock();
         // 'M' inks column 0, so Vanilla's advance and the ink estimate agree:
         // installing it is invisible to the rest of this test binary while it
         // still proves the process-wide install/read/clear plumbing.
@@ -3893,5 +4594,406 @@ mod tests {
         bound.sprite(UiRect::new(0, 0, 8, 8), SpriteId::Panel);
         let sampled = rasterize_draw_list_with_atlas(8, 8, &bound, &atlas);
         assert_ne!(fallback, sampled, "fallback and sampled sprite must differ");
+    }
+
+    // -------------------------------------------------------------------
+    // Styled display-font painter (unihex ink box, missing glyph, §-styles)
+    // -------------------------------------------------------------------
+
+    /// Serializes the process-wide font installs these tests drive: the
+    /// advance table and the external atlas are global, exactly like the host's
+    /// one-shot installer.
+    static FONT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn font_lock() -> std::sync::MutexGuard<'static, ()> {
+        FONT_LOCK.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// One 16×16 Unifont ideograph (U+4E00) whose ink fills the whole grid, so
+    /// its provider ink span is 16 columns and Vanilla's advance is
+    /// `16 / 2 + 1 = 9` over an `8`-px box.
+    const UNIFONT_IDEOGRAPH: &str = "4E00:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\n";
+
+    /// Serialized x of every emitted quad's top-left corner, in emission order.
+    fn quad_lefts(mesh: &UiMesh) -> Vec<i32> {
+        mesh.vertices
+            .chunks(4)
+            .map(|quad| quad[0].position[0] as i32)
+            .collect()
+    }
+
+    /// Serialized y of every emitted quad's top-left corner, in emission order.
+    fn quad_tops(mesh: &UiMesh) -> Vec<i32> {
+        mesh.vertices
+            .chunks(4)
+            .map(|quad| quad[0].position[1] as i32)
+            .collect()
+    }
+
+    fn styled_mesh(text: &str, scale: u32) -> UiMesh {
+        let mut list = UiDrawList::new();
+        list.text(0, 0, scale, UiColor::rgb(255, 255, 255), text);
+        tessellate_draw_list(64, 32, &list)
+    }
+
+    /// The software twin's lit columns on row `row`.
+    fn raster_row(text: &str, row: u32, width: u32) -> Vec<u32> {
+        let mut list = UiDrawList::new();
+        list.text(0, 0, 1, UiColor::rgb(255, 255, 255), text);
+        let px = rasterize_draw_list(width, 16, &list);
+        (0..width)
+            .filter(|&x| px[((row * width + x) * 4 + 3) as usize] != 0)
+            .collect()
+    }
+
+    /// A full-width Unihex glyph advances `span / 2 + 1` = 9 px and paints its
+    /// cropped `span / 2` = 8 px box — the P0 pen/paint split this lane closes.
+    #[test]
+    fn fullwidth_unihex_glyph_advances_nine_and_paints_eight() {
+        let _guard = font_lock();
+        clear_text_metrics();
+        let atlas = crate::font_cjk::GlyphAtlas::load_unifont_hex(UNIFONT_IDEOGRAPH)
+            .expect("synthetic unifont pack");
+        crate::font_cjk::install_external_font(atlas);
+
+        // The pen is Vanilla's `UnihexProvider$Glyph.getAdvance()`, not the
+        // crate's old `FULLWIDTH_PX` cell guess.
+        assert_eq!(glyph_advance('一'), 9, "span / 2 + 1");
+        assert_ne!(glyph_advance('一'), FULLWIDTH_PX, "the 12-px cell guess is gone");
+        assert_eq!(text_width("一", 1), 9);
+        assert_eq!(text_width("一一", 1), 18);
+
+        // Both painters emit the 8-px ink box and step the pen 9 px, so the
+        // second glyph starts one gutter later instead of overlapping.
+        let mesh = styled_mesh("一一", 1);
+        let mut columns = quad_lefts(&mesh);
+        columns.sort_unstable();
+        columns.dedup();
+        let expected: Vec<i32> = (0..8).chain(9..17).collect();
+        assert_eq!(columns, expected, "8-px box, 1-px gutter, twice");
+
+        let lit = raster_row("一一", 0, 32);
+        assert_eq!(
+            lit,
+            (0..8u32).chain(9..17).collect::<Vec<u32>>(),
+            "the software rasterizer paints the same 8-px box"
+        );
+
+        crate::font_cjk::clear_external_font();
+        clear_text_metrics();
+    }
+
+    /// The painted box comes from the provider's **cropped** ink span, so a
+    /// glyph whose ink starts mid-grid lands flush at the pen instead of being
+    /// offset and stretched.
+    #[test]
+    fn unihex_box_follows_the_cropped_ink_span() {
+        let _guard = font_lock();
+        // U+4E01 inks only columns 4..11 of the 16-column grid and every row.
+        let atlas = crate::font_cjk::GlyphAtlas::load_unifont_hex(
+            "4E01:0FF00FF00FF00FF00FF00FF00FF00FF00FF00FF00FF00FF00FF00FF00FF00FF0\n",
+        )
+        .expect("synthetic unifont pack");
+        let glyph = atlas.unifont_glyph('丁').expect("fixture covers U+4E01");
+        assert_eq!(glyph.ink, Some(crate::font_cjk::UnihexInkSpan { left: 4, right: 11 }));
+        assert_eq!(glyph.ink_columns(), 8, "the crop is the ink span");
+        assert_eq!(glyph.box_w(), 4.0, "painted box is span / 2");
+        assert_eq!(glyph.unihex_advance(), Some(5), "span / 2 + 1");
+        // Every inked source column is kept: the crop shifts ink to column 0
+        // rather than dropping it.
+        for column in 0..8u32 {
+            assert!(glyph.lit(column, 0), "cropped column {column} lost its ink");
+        }
+        assert!(!glyph.lit(8, 0), "the crop kept columns past the span");
+    }
+
+    /// A codepoint a resolved provider chain answered nothing for paints
+    /// Vanilla's solid `5 × 8` `MissingGlyph` face and advances 6 px.
+    #[test]
+    fn uncovered_codepoint_paints_vanillas_missing_glyph_box() {
+        let _guard = font_lock();
+        clear_text_metrics();
+        crate::font_cjk::clear_external_font();
+
+        // The width class stays what it was: a `MissingGlyph` is 5 px wide and
+        // 8 px tall but still one narrow source cell for cell-count budgets.
+        assert_eq!(glyph_cells('\u{9fff}'), 2, "width class unchanged");
+        assert_eq!(crate::font_cjk::MISSING_GLYPH_WIDTH, 5);
+
+        // A resolved chain (any non-empty table) makes "uncovered" mean
+        // Vanilla's `MissingGlyph`; with no chain there is no provider answer
+        // to reproduce, which `client_ui_tests::fullwidth_advance_is_near_square`
+        // pins from the other side.
+        install_text_metrics(TextMetrics::vanilla().with_advance('a', 6));
+        assert_eq!(
+            glyph_advance('\u{9fff}'),
+            crate::font_cjk::MISSING_GLYPH_ADVANCE,
+            "MissingGlyph.getAdvance() = width + 1"
+        );
+        assert_eq!(text_width("\u{9fff}", 1), 6);
+
+        let mesh = styled_mesh("\u{9fff}", 1);
+        let mut columns = quad_lefts(&mesh);
+        columns.sort_unstable();
+        columns.dedup();
+        assert_eq!(columns, (0..5).collect::<Vec<i32>>(), "5-px-wide face");
+        let mut rows = quad_tops(&mesh);
+        rows.sort_unstable();
+        rows.dedup();
+        assert_eq!(rows, (0..8).collect::<Vec<i32>>(), "8-px-tall face");
+        assert_eq!(
+            mesh.vertices.len(),
+            4 * 5 * 8,
+            "the face is solid: every one of its 40 pixels is painted"
+        );
+
+        assert_eq!(
+            raster_row("\u{9fff}", 0, 16),
+            (0..5u32).collect::<Vec<u32>>(),
+            "the software rasterizer paints the same 5-px row"
+        );
+
+        clear_text_metrics();
+    }
+
+    /// `§l` paints the glyph a second time one pixel right and widens the pen by
+    /// Vanilla's `getBoldOffset()` — for the `1.0f` default and, ceiled, for the
+    /// `0.5f` unihex override.
+    #[test]
+    fn bold_paints_a_second_pass_and_widens_the_pen() {
+        let _guard = font_lock();
+        clear_text_metrics();
+        let plain = TextStyle::default();
+        let bold = TextStyle {
+            bold: true,
+            ..TextStyle::default()
+        };
+
+        let plain_advance = styled_advance('M', plain, 1);
+        assert_eq!(
+            styled_advance('M', bold, 1),
+            plain_advance + 1,
+            "vanilla ezl.a(boolean): advance + boldOffset, never narrower"
+        );
+        assert_eq!(text_width("§lMMMM", 1), 4 * (plain_advance + 1));
+        assert_eq!(
+            text_width("§lMMMM", 1) - text_width("MMMM", 1),
+            4,
+            "one extra pixel per bold glyph"
+        );
+
+        // The second draw is an unshifted-y copy at `+boldOffset`.
+        let upright = styled_mesh("M", 1);
+        let heavy = styled_mesh("§lM", 1);
+        assert_eq!(upright.vertices.len(), 4, "one glyph is one quad");
+        assert_eq!(heavy.vertices.len(), 8, "bold draws the glyph twice");
+        let (first, second) = (&heavy.vertices[..4], &heavy.vertices[4..]);
+        assert_eq!(second[0].position[0] - first[0].position[0], 1.0);
+        assert_eq!(second[0].position[1], first[0].position[1], "same y");
+
+        // The `0.5f` unihex override: half a pixel per scale step.
+        assert_eq!(bold_step(GlyphSource::Unifont, 1), 1, "0.5 ceils to 1");
+        assert_eq!(bold_step(GlyphSource::Unifont, 2), 1, "0.5 × 2 = 1 px");
+        assert_eq!(bold_step(GlyphSource::Ascii, 2), 2, "1.0 × 2 = 2 px");
+        assert_eq!(
+            shadow_shift(GlyphSource::Unifont, 2),
+            1,
+            "a CJK shadow sits half as far as a Latin one at scale 2"
+        );
+        assert_eq!(shadow_shift(GlyphSource::Ascii, 2), 2);
+    }
+
+    /// `§o` shears the glyph box: the top rows move right, the bottom rows left,
+    /// `0.25` px of x per px of height like `BakedGlyph.render`.
+    #[test]
+    fn italic_shears_top_rows_right_and_bottom_rows_left() {
+        let _guard = font_lock();
+        clear_text_metrics();
+        assert_eq!(italic_shift(true, 0, 1), 1);
+        assert_eq!(italic_shift(true, 1, 1), 1);
+        assert_eq!(italic_shift(true, 4, 1), 0);
+        assert_eq!(italic_shift(true, 6, 1), -1);
+        assert_eq!(italic_shift(true, 7, 1), -1);
+        assert_eq!(italic_shift(false, 0, 1), 0, "an upright glyph never shears");
+
+        // One quad per glyph row, each carrying its own shear.
+        let mesh = styled_mesh("§oM", 1);
+        let lefts = quad_lefts(&mesh);
+        let tops = quad_tops(&mesh);
+        assert_eq!(tops, (0..8).collect::<Vec<i32>>(), "one band per row");
+        let top = lefts[0];
+        let bottom = lefts[7];
+        assert_eq!(top - bottom, 2, "the box leans two pixels across 8 rows");
+        assert!(
+            lefts[..2].iter().all(|&x| x > bottom),
+            "the upper rows lean right of the lower ones: {lefts:?}"
+        );
+        assert!(
+            lefts[6..].iter().all(|&x| x < top),
+            "the lower rows lean left of the upper ones: {lefts:?}"
+        );
+    }
+
+    /// `§m` / `§n` queue Vanilla's two 1-px `BakedGlyph.Effect` bands: the
+    /// strike-through at `y + 3.5` and the underline at the line's bottom edge
+    /// `y + 8`.
+    #[test]
+    fn strikethrough_and_underline_paint_vanillas_rule_rows() {
+        let _guard = font_lock();
+        clear_text_metrics();
+        let advance = glyph_advance('M') as i32;
+
+        let struck = styled_mesh("§mM", 1);
+        assert_eq!(struck.vertices.len(), 8, "the glyph quad plus one rule");
+        let rule = &struck.vertices[4..];
+        assert_eq!(rule[0].position[1], STRIKETHROUGH_EDGE.floor(), "y + 3");
+        assert_eq!(rule[0].position[0], -1.0, "the band starts 1 px left of the pen");
+        assert_eq!(rule[2].position[0], advance as f32, "and ends at pen + advance");
+        assert_eq!(rule[2].position[1] - rule[0].position[1], 1.0, "1 px tall");
+
+        let underlined = styled_mesh("§nM", 1);
+        assert_eq!(underlined.vertices.len(), 8);
+        let rule = &underlined.vertices[4..];
+        assert_eq!(rule[0].position[1], UNDERLINE_EDGE, "the line's bottom edge");
+        assert_eq!(rule[2].position[1] - rule[0].position[1], 1.0);
+
+        // Both rules of a doubly-decorated span are flushed after the glyph.
+        let both = styled_mesh("§m§nM", 1);
+        assert_eq!(both.vertices.len(), 12);
+        assert_eq!(quad_tops(&both), [0, 3, 8]);
+
+        // The shadow pass repeats the rules, displaced like the glyph.
+        let mut list = UiDrawList::new();
+        list.text_shadowed_str(0, 0, 1, UiColor::rgb(255, 255, 255), "§nM");
+        let mesh = tessellate_draw_list(64, 32, &list);
+        assert_eq!(
+            quad_tops(&mesh),
+            [1, 9, 0, 8],
+            "the shadow pass paints its own rule one pixel down"
+        );
+        clear_text_metrics();
+    }
+
+    /// `§k` substitutes an equal-advance glyph, so an obfuscated run measures and
+    /// paints exactly as wide as the plain one.
+    #[test]
+    fn obfuscation_preserves_the_line_advance() {
+        let _guard = font_lock();
+        clear_text_metrics();
+        install_text_metrics(
+            TextMetrics::vanilla()
+                .with_advance('a', 6)
+                .with_advance('b', 6)
+                .with_advance('c', 6),
+        );
+
+        assert_eq!(text_width("§kabc", 1), text_width("abc", 1));
+        assert_eq!(
+            text_width("§kabc", 1),
+            18,
+            "the pool is keyed on the ceiled advance, so the width cannot move"
+        );
+        let plain = quad_lefts(&styled_mesh("abc", 1));
+        let obfuscated = quad_lefts(&styled_mesh("§kabc", 1));
+        assert_eq!(
+            plain.len(),
+            obfuscated.len(),
+            "the same glyph slots are painted"
+        );
+
+        // Deterministic per `(seed, ordinal)`, and always a pool member.
+        set_obfuscation_seed(7);
+        let picks: Vec<char> = (0..16).map(|i| obfuscated_glyph('a', i)).collect();
+        assert_eq!(
+            picks,
+            (0..16).map(|i| obfuscated_glyph('a', i)).collect::<Vec<char>>(),
+            "the same seed and ordinal must pick the same glyph"
+        );
+        assert!(
+            picks.iter().all(|c| "abc".contains(*c)),
+            "an obfuscated glyph must come from its advance pool: {picks:?}"
+        );
+        let distinct: std::collections::BTreeSet<char> = picks.iter().copied().collect();
+        assert!(distinct.len() > 1, "`§k` cycles instead of freezing: {picks:?}");
+        // Every substituted glyph keeps the advance the pool was keyed on.
+        for c in &picks {
+            assert_eq!(glyph_advance(*c), 6);
+        }
+        set_obfuscation_seed(0);
+        assert_eq!(obfuscation_seed(), 0);
+
+        clear_text_metrics();
+    }
+
+    /// `§r` and every colour code clear all five flags; an unrecognized pair and
+    /// a lone trailing `§` stay literal text.
+    #[test]
+    fn reset_and_colour_codes_clear_every_style_flag() {
+        let _guard = font_lock();
+        clear_text_metrics();
+        let all = TextStyle {
+            bold: true,
+            italic: true,
+            underlined: true,
+            strikethrough: true,
+            obfuscated: true,
+        };
+        let walked: Vec<(char, TextStyle)> =
+            styled_chars("§l§o§n§m§kA§rB").map(|(_, c, s)| (c, s)).collect();
+        assert_eq!(walked, [('A', all), ('B', TextStyle::default())]);
+
+        // A colour code is `isColor()`: it resets the format too.
+        let coloured: Vec<(char, TextStyle)> =
+            styled_chars("§lA§cB").map(|(_, c, s)| (c, s)).collect();
+        assert_eq!(coloured, [('A', TextStyle { bold: true, ..TextStyle::default() }), ('B', TextStyle::default())]);
+        // ... and contributes no width, no cell and no glyph.
+        assert_eq!(text_cells("§cAB"), 2);
+        assert_eq!(text_width("§cAB", 1), text_width("AB", 1));
+        assert_eq!(
+            first_px("§cAB", 100),
+            "§cAB",
+            "a format pair is never clipped mid-code"
+        );
+        assert_eq!(first_px("§cAB", glyph_advance('A') as usize), "§cA");
+        assert_eq!(last_px("§cAB", glyph_advance('B') as usize), "B");
+
+        // Unknown codes and a trailing lone `§` stay literal.
+        let literal: Vec<char> = styled_chars("§z§").map(|(_, c, _)| c).collect();
+        assert_eq!(literal, ['§', 'z', '§']);
+        assert_eq!(
+            text_width("§z", 1),
+            glyph_advance('§') + glyph_advance('z'),
+            "an unknown pair keeps both glyphs"
+        );
+    }
+
+    /// `§l` reaches the wrap: a bold span fills the budget with its bold
+    /// advance, so a wrapped row measures what it paints.
+    #[test]
+    fn formatted_runs_wrap_on_their_own_advance() {
+        let _guard = font_lock();
+        clear_text_metrics();
+        let plain = glyph_advance('a') as usize;
+        let bold = styled_advance(
+            'a',
+            TextStyle {
+                bold: true,
+                ..TextStyle::default()
+            },
+            1,
+        ) as usize;
+        assert_eq!(bold, plain + 1);
+        assert_eq!(split_lines("§laaa", 3 * bold), ["§laaa"]);
+        assert_eq!(
+            split_lines("§laaa", 3 * bold - 1),
+            ["§laa", "a"],
+            "the row budget is the bold pen, so it breaks one pixel earlier"
+        );
+        assert_eq!(
+            split_lines("aaa", 3 * bold),
+            ["aaa"],
+            "an unstyled run keeps the plain pen"
+        );
+        clear_text_metrics();
     }
 }
