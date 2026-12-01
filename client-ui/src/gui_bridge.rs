@@ -1495,7 +1495,7 @@ impl DynamicMenuOpen {
         );
         for slot in &self.slots {
             schema = schema.with_slot(
-                i16::from(slot.index),
+                u16_to_i16(slot.index),
                 i32::from(slot.x),
                 i32::from(slot.y),
                 slot.kind,
@@ -1503,8 +1503,8 @@ impl DynamicMenuOpen {
         }
         for bar in &self.bars {
             schema = schema.with_bar(DynamicBarDef::new(
-                i16::from(bar.property),
-                i16::from(bar.max_property),
+                u16_to_i16(bar.property),
+                u16_to_i16(bar.max_property),
                 bar.kind,
                 i32::from(bar.x),
                 i32::from(bar.y),
@@ -1534,12 +1534,16 @@ impl DynamicMenuOpen {
             .bars
             .iter()
             .flat_map(|bar| [bar.property, bar.max_property])
-            .map(|property| i16::from(property))
+            .map(u16_to_i16)
             .collect();
         indices.sort_unstable();
         indices.dedup();
         indices
     }
+}
+
+fn u16_to_i16(value: u16) -> i16 {
+    i16::try_from(value).unwrap_or(i16::MAX)
 }
 
 /// Apply one synchronized `DataSlot` value to a runtime menu screen and return
@@ -1557,7 +1561,7 @@ pub fn apply_dynamic_data_slot(
         .iter()
         .enumerate()
         .filter(|(_, bar)| {
-            i16::from(bar.property) == property || i16::from(bar.max_property) == property
+            u16_to_i16(bar.property) == property || u16_to_i16(bar.max_property) == property
         })
         .map(|(index, bar)| {
             (index, screen.dynamic_bar_fraction(&i16_bar(bar)))
@@ -1567,8 +1571,8 @@ pub fn apply_dynamic_data_slot(
 
 fn i16_bar(bar: &DynamicMenuBar) -> DynamicBarDef {
     DynamicBarDef::new(
-        i16::from(bar.property),
-        i16::from(bar.max_property),
+        u16_to_i16(bar.property),
+        u16_to_i16(bar.max_property),
         bar.kind,
         i32::from(bar.x),
         i32::from(bar.y),
@@ -1600,7 +1604,7 @@ pub fn admit_dynamic_menu_click(
     if !open
         .slots
         .iter()
-        .any(|registered| i16::from(registered.index) == slot)
+        .any(|registered| u16_to_i16(registered.index) == slot)
     {
         return None;
     }
