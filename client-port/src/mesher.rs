@@ -1254,3 +1254,163 @@ mod tests {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Bytecode-oracle vectors
+// ---------------------------------------------------------------------------
+
+/// The corner values `tools/vanilla_mesh_shadow_oracle.py` reads out of the
+/// pinned 1.21.1 client jar, pinned against [`crate::ambient_occlusion`] so the
+/// faithful module and the bytecode cannot drift apart.
+///
+/// The vectors live in this file because the lane that produced them owns no
+/// other Rust module; the code they cover is `crate::ambient_occlusion`, and
+/// they belong there the next time that module is touched.
+/// `tools/vanilla_mesh_shadow_oracle.py --verify --strict` is the authority: it
+/// re-reads `ModelBlockRenderer$AmbientOcclusionFace` at pinned offsets and
+/// fails on either side drifting.
+#[cfg(test)]
+mod mesh_shadow_oracle {
+    use crate::ambient_occlusion::{
+        ao_brightness, face_corners, AoSample, FaceSamples, AO_BRIGHTNESS,
+        SHADE_BRIGHTNESS_FULL_CUBE, SHADE_BRIGHTNESS_OPEN,
+    };
+    use crate::section::Light;
+
+    /// The oracle's five band values, brightest first — `AO_BRIGHTNESS`.
+    const ORACLE_BANDS: [f32; 5] = [1.0, 0.8, 0.6, 0.4, 0.2];
+
+    fn sample(full_cube: bool) -> AoSample {
+        AoSample::new(Light::new(15, 15), full_cube)
+    }
+
+    /// Corner 0 is `(side -u, side -v, diagonal -u-v, centre)`, so the oracle's
+    /// canonical cases map onto it one at a time.
+    fn first_corner(
+        side_u: bool,
+        side_v: bool,
+        diagonal: bool,
+        centre: bool,
+        diagonal_open: bool,
+    ) -> f32 {
+        let samples = FaceSamples {
+            sides: [
+                sample(side_u),
+                AoSample::default(),
+                sample(side_v),
+                AoSample::default(),
+            ],
+            diagonals: [
+                sample(diagonal),
+                AoSample::default(),
+                AoSample::default(),
+                AoSample::default(),
+            ],
+            centre: sample(centre),
+            diagonal_open: [diagonal_open; 4],
+        };
+        ao_brightness(face_corners(&samples)[0].shade)
+    }
+
+    /// `BlockBehaviour.getShadeBrightness` takes exactly two values, so the four
+    /// weighted terms can only produce these five corners.
+    #[test]
+    fn oracle_bands_are_the_five_step_table() {
+        for (index, value) in ORACLE_BANDS.iter().copied().enumerate() {
+            let band = AO_BRIGHTNESS[index];
+            assert!((band - value).abs() < 1.0e-6, "{band} vs {value}");
+            assert!(
+                (ao_brightness(index as u8) - value).abs() < 1.0e-6,
+                "ao_brightness({index})"
+            );
+        }
+        assert!((AO_BRIGHTNESS[0] - SHADE_BRIGHTNESS_OPEN).abs() < 1.0e-6);
+        assert!((AO_BRIGHTNESS[4] - SHADE_BRIGHTNESS_FULL_CUBE).abs() < 1.0e-6);
+    }
+
+    /// The oracle's `canonical` rows, corner 0 only: every case is
+    /// `(sideA + sideB + gatedDiagonal + centre) * 0.25`.
+    #[test]
+    fn oracle_canonical_corners_match_the_bytecode_vectors() {
+        // `vanilla_mesh_shadow_oracle.py --emit-rust-test` regenerates these.
+        const CASES: [(&str, bool, bool, bool, bool, f32); 7] = [
+            // name, side -u, side -v, diagonal, centre, corner brightness
+            ("open_top", false, false, false, false, 1.0),
+            ("one_side", true, false, false, false, 0.8),
+            ("two_sides_open_gate", true, true, false, false, 0.6),
+            ("two_sides_closed_ring", true, true, true, false, 0.4),
+            ("inset_face", false, false, false, true, 0.8),
+            ("inset_darkest", true, true, true, true, 0.2),
+            ("glass_gate", true, false, true, false, 0.6),
+        ];
+        for (name, side_u, side_v, diagonal, centre, expected) in CASES {
+            let brightness = first_corner(side_u, side_v, diagonal, centre, true);
+            assert!(
+                (brightness - expected).abs() < 1.0e-6,
+                "{name}: {brightness} vs {expected}"
+            );
+        }
+    }
+
+    /// A closed gate drops the diagonal and reads side sample 0, which is the
+    /// substitution vanilla's `fload 14` fallback performs at offsets 540/620/
+    /// 700/780. The oracle's `glass_gate` row is the visible form of it: glass is
+    /// collision-full but not view blocking, so its gate stays open.
+    #[test]
+    fn a_closed_gate_reads_side_sample_zero() {
+        let open_gate = first_corner(true, true, false, false, true);
+        let closed_gate = first_corner(true, true, false, false, false);
+        assert!((open_gate - 0.6).abs() < 1.0e-6, "{open_gate}");
+        assert!((closed_gate - 0.4).abs() < 1.0e-6, "{closed_gate}");
+    }
+
+    /// Vanilla's darkest step is reachable only when the centre term is closed —
+    /// an inset quad, whose centre sample is the block's own cell. An on-plane
+    /// face floors at 0.4, which is why a two-bit corner cannot express 0.2
+    /// (the oracle's `greedy-ao-no-centre-sample` finding).
+    #[test]
+    fn the_darkest_step_needs_the_centre_term() {
+        let inset = FaceSamples {
+            sides: [sample(true); 4],
+            diagonals: [sample(true); 4],
+            centre: sample(true),
+            diagonal_open: [true; 4],
+        };
+        let corners = face_corners(&inset);
+        assert!(corners.iter().all(|corner| corner.shade == 4));
+        assert!(corners
+            .iter()
+            .all(|corner| (ao_brightness(corner.shade) - 0.2).abs() < 1.0e-6));
+
+        let on_plane = FaceSamples {
+            centre: sample(false),
+            ..inset
+        };
+        let corners = face_corners(&on_plane);
+        assert!(corners.iter().all(|corner| corner.shade == 3));
+        assert!(corners
+            .iter()
+            .all(|corner| (ao_brightness(corner.shade) - 0.4).abs() < 1.0e-6));
+    }
+
+    /// The corner-to-sample pairing the oracle reads out of
+    /// `AmbientOcclusionFace`'s four corner windows: corner 0 is `(-u, -v)` and
+    /// corner 3 is `(-u, +v)`, so one occluded side darkens exactly those two.
+    /// `inset_shape_blend` is the row that changes once the `doNonCubicWeight`
+    /// blend lands here; until then each vertex keeps its own corner.
+    #[test]
+    fn the_corner_pairing_matches_the_bytecode_windows() {
+        let samples = FaceSamples {
+            sides: [sample(true), AoSample::default(), AoSample::default(), AoSample::default()],
+            diagonals: [sample(false); 4],
+            centre: sample(false),
+            diagonal_open: [true; 4],
+        };
+        let corners = face_corners(&samples);
+        // Corner 0 reads the one occluded side; the other three read open ones.
+        assert_eq!(corners[0].shade, 1);
+        assert_eq!(corners[1].shade, 0);
+        assert_eq!(corners[2].shade, 0);
+        assert_eq!(corners[3].shade, 1);
+    }
+}
