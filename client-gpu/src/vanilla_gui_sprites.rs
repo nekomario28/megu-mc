@@ -1377,8 +1377,166 @@ pub fn panorama_yaw_pitch(elapsed_secs: f32) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::{
-        GUI_TEX_PREFIX, VanillaGuiSpriteId, gui_texture_entry, gui_texture_full_path, gui_texture_key,
+        GUI_TEX_PREFIX, VANILLA_WORKSTATION_SPRITES, VanillaGuiSpriteId, gui_texture_entry,
+        gui_texture_full_path, gui_texture_key, load_vanilla_gui_from_jar_bytes,
     };
+
+    /// Minimal stored-mode ZIP writer for synthetic JAR fixtures: local
+    /// headers, central directory, EOCD — the layout `AssetLayer` indexes,
+    /// with no compression so the fixture needs no deflate.
+    fn stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, data) in entries {
+            let local_offset = out.len() as u32;
+            let crc = megu_core::hash::crc32_ieee(data);
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(data);
+
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&local_offset.to_le_bytes());
+            central.extend_from_slice(name.as_bytes());
+        }
+        let central_offset = out.len() as u32;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+        out.extend_from_slice(&central_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    /// Solid 2x2 RGBA PNG so loaded pixels are checkable byte for byte.
+    fn solid_png(color: [u8; 4]) -> Vec<u8> {
+        megu_ui::draw::encode_png_rgba(2, 2, &color.repeat(4))
+    }
+
+    /// The `gui` atlas document vanilla ships: a directory sprite source over
+    /// `textures/gui/sprites`, which is what makes every GUI sprite data
+    /// rather than a catalog entry.
+    fn gui_atlas_document() -> Vec<u8> {
+        br#"{"sources":[{"type":"directory","source":"gui","prefix":"sprites/"}]}"#.to_vec()
+    }
+
+    /// Discovery is the archive index, not a path list: a JAR whose GUI
+    /// textures appear in neither `ALL_GUI_SPRITES` nor
+    /// `VANILLA_WORKSTATION_SPRITES` still loads them, mod namespaces
+    /// included. Any hand-maintained table would find nothing here.
+    #[test]
+    fn jar_index_discovery_outruns_the_published_catalogs() {
+        let uncatalogued = [
+            "assets/minecraft/textures/gui/sprites/custom/foo.png",
+            "assets/minecraft/textures/gui/container/custom_panel.png",
+            "assets/mymod/textures/gui/sprites/custom/bar.png",
+        ];
+        for path in uncatalogued {
+            assert!(
+                !super::ALL_GUI_SPRITES
+                    .iter()
+                    .any(|id| id.jar_entry() == path),
+                "{path} must not be a typed catalog entry"
+            );
+            let full = path
+                .split_once("/textures/gui/")
+                .map(|(_, relative)| format!("{GUI_TEX_PREFIX}{relative}"))
+                .expect("fixture path carries the gui root");
+            assert!(
+                !VANILLA_WORKSTATION_SPRITES
+                    .iter()
+                    .any(|known| format!("{GUI_TEX_PREFIX}{known}") == full),
+                "{path} must not be a workstation catalog entry"
+            );
+        }
+
+        let foo = solid_png([10, 20, 30, 255]);
+        let panel = solid_png([40, 50, 60, 255]);
+        let bar = solid_png([70, 80, 90, 255]);
+        let atlas = gui_atlas_document();
+        let jar = stored_zip(&[
+            ("assets/minecraft/atlases/gui.json", atlas.as_slice()),
+            (uncatalogued[0], foo.as_slice()),
+            (uncatalogued[1], panel.as_slice()),
+            (uncatalogued[2], bar.as_slice()),
+        ]);
+
+        let assets = load_vanilla_gui_from_jar_bytes(&jar, &[]);
+        assert_eq!(
+            assets.named_textures.len(),
+            3,
+            "every assets/<ns>/textures/gui/** PNG is discovered"
+        );
+        assert!(
+            assets.sprites.is_empty(),
+            "no typed catalog id is present in this jar"
+        );
+        assert!(!assets.has_widget_skin());
+        assert!(assets.notes.is_empty(), "notes: {:?}", assets.notes);
+        for (key, color) in [
+            ("sprites/custom/foo.png", [10, 20, 30, 255]),
+            ("container/custom_panel.png", [40, 50, 60, 255]),
+            ("mymod:sprites/custom/bar.png", [70, 80, 90, 255]),
+        ] {
+            let image = assets
+                .named_texture(key)
+                .unwrap_or_else(|| panic!("{key} must be discovered"));
+            assert_eq!((image.width, image.height), (2, 2), "{key} dimensions");
+            let first = [image.rgba[0], image.rgba[1], image.rgba[2], image.rgba[3]];
+            assert_eq!(first, color, "{key} pixels");
+        }
+    }
+
+    /// An unreadable client JAR is observable, never a silent blank success:
+    /// the failure is named in `notes`, nothing is invented in `sprites`, and
+    /// the clean-room pixel art stays separately keyed.
+    #[test]
+    fn unreadable_jar_is_reported_instead_of_invented() {
+        let assets = load_vanilla_gui_from_jar_bytes(&b""[..], &[]);
+        assert!(assets.sprites.is_empty(), "no sprite may be synthesized");
+        assert!(assets.named_textures.is_empty());
+        assert!(assets.source_jar.is_none());
+        assert!(!assets.has_widget_skin());
+        assert!(
+            assets.notes.iter().any(|note| note.contains("client.jar")),
+            "the unreadable base layer must be reported: {:?}",
+            assets.notes
+        );
+        assert!(
+            assets
+                .sprite_or_fallback(VanillaGuiSpriteId::Button)
+                .is_some(),
+            "typed pixel-art fallbacks stay available and separate"
+        );
+    }
 
     #[test]
     fn gui_texture_scan_accepts_any_resource_namespace() {
