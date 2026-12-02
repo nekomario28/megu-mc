@@ -1626,63 +1626,121 @@ fn rebuild_derived_indexes() {
         .get()
         .map(|owner| owner.lock().unwrap_or_else(|e| e.into_inner()).owned.clone())
         .unwrap_or_default();
-    let w = world().read_all();
-    let mut wtr = waters().lock().unwrap_or_else(|e| e.into_inner());
-    let mut hh = hoppers().lock().unwrap_or_else(|e| e.into_inner());
-    let mut cg = crops().lock().unwrap_or_else(|e| e.into_inner());
-    let mut cells = plugin_cells().lock().unwrap_or_else(|e| e.into_inner());
     let lamp_on = !plugins().lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-    // The indexes below hold positions, not `(dimension, position)`, so they describe the
-    // Overworld: `rebuild_derived_indexes` walks the Overworld's edits and leaves another
-    // dimension's alone until the indexes name a dimension themselves (S3).
-    for (&(dim, cx, cz), c) in w.iter() {
-        if dim != DimId::Overworld {
-            continue;
-        }
-        for (idx, st) in c.iter() {
-            let x = cx * 16 + (*idx & 15) as i32;
-            let z = cz * 16 + ((*idx >> 4) & 15) as i32;
-            let y = (*idx >> 8) as i32 + MIN_Y;
-            if (80..=95).contains(st) {
-                wtr.insert((x, y, z));
-                if !owned.contains(&(x, y, z)) {
-                    water_queue().lock().unwrap_or_else(|e| e.into_inner()).schedule((x, y, z), 1);
+    // Scan phase: the Overworld walk runs with no derived index or queue
+    // locked, so the rebuild never nests the five stores it feeds.
+    let mut waters_new: Vec<(i32, i32, i32)> = Vec::new();
+    let mut water_sched: Vec<(i32, i32, i32)> = Vec::new();
+    let mut lavas_new: Vec<(i32, i32, i32)> = Vec::new();
+    let mut lava_sched: Vec<(i32, i32, i32)> = Vec::new();
+    let mut hoppers_new: Vec<(i32, i32, i32)> = Vec::new();
+    let mut hopper_sched: Vec<(i32, i32, i32)> = Vec::new();
+    let mut crops_new: Vec<((DimId, i32, i32, i32), u8)> = Vec::new();
+    let mut cells_new: Vec<((DimId, i32, i32), PluginCell)> = Vec::new();
+    {
+        // The indexes below hold positions, not `(dimension, position)`, so they describe the
+        // Overworld: `rebuild_derived_indexes` walks the Overworld's edits and leaves another
+        // dimension's alone until the indexes name a dimension themselves (S3).
+        let w = world().read_all();
+        for (&(dim, cx, cz), c) in w.iter() {
+            if dim != DimId::Overworld {
+                continue;
+            }
+            for (idx, st) in c.iter() {
+                let x = cx * 16 + (*idx & 15) as i32;
+                let z = cz * 16 + ((*idx >> 4) & 15) as i32;
+                let y = (*idx >> 8) as i32 + MIN_Y;
+                if (80..=95).contains(st) {
+                    waters_new.push((x, y, z));
+                    if !owned.contains(&(x, y, z)) {
+                        water_sched.push((x, y, z));
+                    }
                 }
-            }
-            if (96..=111).contains(st) {
-                lavas().lock().unwrap_or_else(|e| e.into_inner()).insert((x, y, z));
-                if !owned.contains(&(x, y, z)) {
-                    lava_queue().lock().unwrap_or_else(|e| e.into_inner()).schedule((x, y, z), 1);
+                if (96..=111).contains(st) {
+                    lavas_new.push((x, y, z));
+                    if !owned.contains(&(x, y, z)) {
+                        lava_sched.push((x, y, z));
+                    }
                 }
-            }
-            if (9225..=9234).contains(st) {
-                hh.insert((x, y, z));
-                hopper_queue().lock().unwrap_or_else(|e| e.into_inner()).schedule((x, y, z), 1);
-            }
-            if (4278..=4285).contains(st) {
-                cg.insert((DimId::Overworld, x, y, z), (*st - 4278) as u8);
-            }
-            if lamp_on && *st == ST_GROWTH_LAMP {
-                cells
-                    .entry((DimId::Overworld, cx, cz))
-                    .or_default()
-                    .push(PluginCell {
-                    pi: 0,
-                    x,
-                    y,
-                    z,
-                    key: 0,
-                    warm_ok: true,
-                });
+                if (9225..=9234).contains(st) {
+                    hoppers_new.push((x, y, z));
+                    hopper_sched.push((x, y, z));
+                }
+                if (4278..=4285).contains(st) {
+                    crops_new.push(((DimId::Overworld, x, y, z), (*st - 4278) as u8));
+                }
+                if lamp_on && *st == ST_GROWTH_LAMP {
+                    cells_new.push((
+                        (DimId::Overworld, cx, cz),
+                        PluginCell {
+                            pi: 0,
+                            x,
+                            y,
+                            z,
+                            key: 0,
+                            warm_ok: true,
+                        },
+                    ));
+                }
             }
         }
     }
+    // Apply phase: one store locked at a time.
+    let water_len = {
+        let mut wtr = waters().lock().unwrap_or_else(|e| e.into_inner());
+        for pos in waters_new {
+            wtr.insert(pos);
+        }
+        wtr.len()
+    };
+    {
+        let mut queue = water_queue().lock().unwrap_or_else(|e| e.into_inner());
+        for pos in water_sched {
+            queue.schedule(pos, 1);
+        }
+    }
+    {
+        let mut lavas = lavas().lock().unwrap_or_else(|e| e.into_inner());
+        for pos in lavas_new {
+            lavas.insert(pos);
+        }
+    }
+    {
+        let mut queue = lava_queue().lock().unwrap_or_else(|e| e.into_inner());
+        for pos in lava_sched {
+            queue.schedule(pos, 1);
+        }
+    }
+    let hopper_len = {
+        let mut hh = hoppers().lock().unwrap_or_else(|e| e.into_inner());
+        for pos in hoppers_new {
+            hh.insert(pos);
+        }
+        hh.len()
+    };
+    {
+        let mut queue = hopper_queue().lock().unwrap_or_else(|e| e.into_inner());
+        for pos in hopper_sched {
+            queue.schedule(pos, 1);
+        }
+    }
+    let crop_len = {
+        let mut cg = crops().lock().unwrap_or_else(|e| e.into_inner());
+        for (key, age) in crops_new {
+            cg.insert(key, age);
+        }
+        cg.len()
+    };
+    let cell_len = {
+        let mut cells = plugin_cells().lock().unwrap_or_else(|e| e.into_inner());
+        for (key, cell) in cells_new {
+            cells.entry(key).or_default().push(cell);
+        }
+        cells.len()
+    };
     eprintln!(
         "[spine] rebuilt indexes: {} water, {} hoppers, {} crops, {} cells",
-        wtr.len(),
-        hh.len(),
-        cg.len(),
-        cells.len()
+        water_len, hopper_len, crop_len, cell_len
     );
 }
 
@@ -3533,11 +3591,13 @@ fn save_world_into_impl(f: &mut Vec<u8>, companion_sink: Option<&mut WorldCompan
         }
         // forceload tail — vanilla keeps forced chunks across restarts;
         // losing them would silently freeze fixture+machine regions.
-        let fl = forceloaded().lock().unwrap_or_else(|e| e.into_inner());
-        megu_core::varint::write_varlong_i64(fl.len() as i64, &mut *f);
-        for &(cx, cz) in fl.iter() {
-            (*f).extend_from_slice(&cx.to_be_bytes());
-            (*f).extend_from_slice(&cz.to_be_bytes());
+        {
+            let fl = forceloaded().lock().unwrap_or_else(|e| e.into_inner());
+            megu_core::varint::write_varlong_i64(fl.len() as i64, &mut *f);
+            for &(cx, cz) in fl.iter() {
+                (*f).extend_from_slice(&cx.to_be_bytes());
+                (*f).extend_from_slice(&cz.to_be_bytes());
+            }
         }
         // Players log back in where they left. The legacy six fields are
         // written for every player (so an Overworld-only save is byte-identical); the dimension of
@@ -3702,63 +3762,71 @@ fn save_world_into_impl(f: &mut Vec<u8>, companion_sink: Option<&mut WorldCompan
         // projectiles + primed tnt are world entities in vanilla —
         // they survive restart mid-flight
         {
-            let ar = arrows().lock().unwrap_or_else(|e| e.into_inner());
-            // ARW2: stuck flag persists so saved arrows resume embedded
-            (*f).extend_from_slice(b"ARW2");
-            // Tridents travel in the drop list above, so they are excluded here
-            // rather than removed from the live arrow list.
-            let persisted: Vec<&Arrow> = ar
-                .iter()
-                .filter(|a| !(a.kind == 1 && a.ret_item > 0))
-                .collect();
-            megu_core::varint::write_varlong_i64(persisted.len() as i64, &mut *f);
-            for a in persisted {
-                (*f).extend_from_slice(&a.eid.to_be_bytes());
-                (*f).extend_from_slice(&a.owner.to_be_bytes());
-                (*f).extend_from_slice(&a.x.to_be_bytes());
-                (*f).extend_from_slice(&a.y.to_be_bytes());
-                (*f).extend_from_slice(&a.z.to_be_bytes());
-                (*f).extend_from_slice(&a.dx.to_be_bytes());
-                (*f).extend_from_slice(&a.dy.to_be_bytes());
-                (*f).extend_from_slice(&a.dz.to_be_bytes());
-                (*f).extend_from_slice(&a.ttl.to_be_bytes());
-                (*f).push(a.stuck as u8);
+            {
+                let ar = arrows().lock().unwrap_or_else(|e| e.into_inner());
+                // ARW2: stuck flag persists so saved arrows resume embedded
+                (*f).extend_from_slice(b"ARW2");
+                // Tridents travel in the drop list above, so they are excluded here
+                // rather than removed from the live arrow list.
+                let persisted: Vec<&Arrow> = ar
+                    .iter()
+                    .filter(|a| !(a.kind == 1 && a.ret_item > 0))
+                    .collect();
+                megu_core::varint::write_varlong_i64(persisted.len() as i64, &mut *f);
+                for a in persisted {
+                    (*f).extend_from_slice(&a.eid.to_be_bytes());
+                    (*f).extend_from_slice(&a.owner.to_be_bytes());
+                    (*f).extend_from_slice(&a.x.to_be_bytes());
+                    (*f).extend_from_slice(&a.y.to_be_bytes());
+                    (*f).extend_from_slice(&a.z.to_be_bytes());
+                    (*f).extend_from_slice(&a.dx.to_be_bytes());
+                    (*f).extend_from_slice(&a.dy.to_be_bytes());
+                    (*f).extend_from_slice(&a.dz.to_be_bytes());
+                    (*f).extend_from_slice(&a.ttl.to_be_bytes());
+                    (*f).push(a.stuck as u8);
+                }
             }
-            let bo = bobbers().lock().unwrap_or_else(|e| e.into_inner());
-            megu_core::varint::write_varlong_i64(bo.len() as i64, &mut *f);
-            for a in bo.iter() {
-                (*f).extend_from_slice(&a.eid.to_be_bytes());
-                (*f).extend_from_slice(&a.owner.to_be_bytes());
-                (*f).extend_from_slice(&a.x.to_be_bytes());
-                (*f).extend_from_slice(&a.y.to_be_bytes());
-                (*f).extend_from_slice(&a.z.to_be_bytes());
-                (*f).extend_from_slice(&a.dx.to_be_bytes());
-                (*f).extend_from_slice(&a.dy.to_be_bytes());
-                (*f).extend_from_slice(&a.dz.to_be_bytes());
-                (*f).extend_from_slice(&a.age.to_be_bytes());
-                (*f).push(a.bit as u8);
+            {
+                let bo = bobbers().lock().unwrap_or_else(|e| e.into_inner());
+                megu_core::varint::write_varlong_i64(bo.len() as i64, &mut *f);
+                for a in bo.iter() {
+                    (*f).extend_from_slice(&a.eid.to_be_bytes());
+                    (*f).extend_from_slice(&a.owner.to_be_bytes());
+                    (*f).extend_from_slice(&a.x.to_be_bytes());
+                    (*f).extend_from_slice(&a.y.to_be_bytes());
+                    (*f).extend_from_slice(&a.z.to_be_bytes());
+                    (*f).extend_from_slice(&a.dx.to_be_bytes());
+                    (*f).extend_from_slice(&a.dy.to_be_bytes());
+                    (*f).extend_from_slice(&a.dz.to_be_bytes());
+                    (*f).extend_from_slice(&a.age.to_be_bytes());
+                    (*f).push(a.bit as u8);
+                }
             }
-            let pe = pearls().lock().unwrap_or_else(|e| e.into_inner());
-            megu_core::varint::write_varlong_i64(pe.len() as i64, &mut *f);
-            for a in pe.iter() {
-                (*f).extend_from_slice(&a.eid.to_be_bytes());
-                (*f).extend_from_slice(&a.owner.to_be_bytes());
-                (*f).extend_from_slice(&a.x.to_be_bytes());
-                (*f).extend_from_slice(&a.y.to_be_bytes());
-                (*f).extend_from_slice(&a.z.to_be_bytes());
-                (*f).extend_from_slice(&a.dx.to_be_bytes());
-                (*f).extend_from_slice(&a.dy.to_be_bytes());
-                (*f).extend_from_slice(&a.dz.to_be_bytes());
-                (*f).extend_from_slice(&a.ttl.to_be_bytes());
+            {
+                let pe = pearls().lock().unwrap_or_else(|e| e.into_inner());
+                megu_core::varint::write_varlong_i64(pe.len() as i64, &mut *f);
+                for a in pe.iter() {
+                    (*f).extend_from_slice(&a.eid.to_be_bytes());
+                    (*f).extend_from_slice(&a.owner.to_be_bytes());
+                    (*f).extend_from_slice(&a.x.to_be_bytes());
+                    (*f).extend_from_slice(&a.y.to_be_bytes());
+                    (*f).extend_from_slice(&a.z.to_be_bytes());
+                    (*f).extend_from_slice(&a.dx.to_be_bytes());
+                    (*f).extend_from_slice(&a.dy.to_be_bytes());
+                    (*f).extend_from_slice(&a.dz.to_be_bytes());
+                    (*f).extend_from_slice(&a.ttl.to_be_bytes());
+                }
             }
-            let pr = primed().lock().unwrap_or_else(|e| e.into_inner());
-            megu_core::varint::write_varlong_i64(pr.len() as i64, &mut *f);
-            for a in pr.iter() {
-                (*f).extend_from_slice(&a.eid.to_be_bytes());
-                (*f).extend_from_slice(&a.x.to_be_bytes());
-                (*f).extend_from_slice(&a.y.to_be_bytes());
-                (*f).extend_from_slice(&a.z.to_be_bytes());
-                (*f).extend_from_slice(&a.left.to_be_bytes());
+            {
+                let pr = primed().lock().unwrap_or_else(|e| e.into_inner());
+                megu_core::varint::write_varlong_i64(pr.len() as i64, &mut *f);
+                for a in pr.iter() {
+                    (*f).extend_from_slice(&a.eid.to_be_bytes());
+                    (*f).extend_from_slice(&a.x.to_be_bytes());
+                    (*f).extend_from_slice(&a.y.to_be_bytes());
+                    (*f).extend_from_slice(&a.z.to_be_bytes());
+                    (*f).extend_from_slice(&a.left.to_be_bytes());
+                }
             }
         }
         // weather is world state in vanilla — rain budget survives restart
@@ -3815,47 +3883,53 @@ fn save_world_into_impl(f: &mut Vec<u8>, companion_sink: Option<&mut WorldCompan
         // persisted — re-anchor on load)
         {
             let t_now = TICK.load(Ordering::Relaxed);
-            let sf = sched_fns().lock().unwrap_or_else(|e| e.into_inner());
-            let n_sched = sf.len();
-            megu_core::varint::write_varlong_i64(n_sched as i64, &mut *f);
-            for (f2, due) in sf.iter() {
-                (*f).extend_from_slice(&(f2.len() as u16).to_be_bytes());
-                (*f).extend_from_slice(f2.as_bytes());
-                (*f).extend_from_slice(&(due.saturating_sub(t_now)).to_be_bytes());
+            {
+                let sf = sched_fns().lock().unwrap_or_else(|e| e.into_inner());
+                let n_sched = sf.len();
+                megu_core::varint::write_varlong_i64(n_sched as i64, &mut *f);
+                for (f2, due) in sf.iter() {
+                    (*f).extend_from_slice(&(f2.len() as u16).to_be_bytes());
+                    (*f).extend_from_slice(f2.as_bytes());
+                    (*f).extend_from_slice(&(due.saturating_sub(t_now)).to_be_bytes());
+                }
             }
-            let ag = adv_done().lock().unwrap_or_else(|e| e.into_inner());
-            megu_core::varint::write_varlong_i64(ag.len() as i64, &mut *f);
-            let mut players: Vec<_> = ag.iter().collect();
-            // Keep the original legacy layout when no IDs were earned, including
-            // worlds with empty per-player entries; ADV1 is absent there too.
-            if ag.values().any(|ids| !ids.is_empty()) {
-                players.sort_unstable_by(|a, b| a.0.cmp(b.0));
-            }
-            for (pn, ids) in players {
-                (*f).extend_from_slice(&(pn.len() as u16).to_be_bytes());
-                (*f).extend_from_slice(pn.as_bytes());
-                megu_core::varint::write_varlong_i64(ids.len() as i64, &mut *f);
-                let mut ids: Vec<_> = ids.iter().collect();
-                ids.sort_unstable();
-                for id in ids {
-                    (*f).extend_from_slice(&(id.len() as u16).to_be_bytes());
-                    (*f).extend_from_slice(id.as_bytes());
+            {
+                let ag = adv_done().lock().unwrap_or_else(|e| e.into_inner());
+                megu_core::varint::write_varlong_i64(ag.len() as i64, &mut *f);
+                let mut players: Vec<_> = ag.iter().collect();
+                // Keep the original legacy layout when no IDs were earned, including
+                // worlds with empty per-player entries; ADV1 is absent there too.
+                if ag.values().any(|ids| !ids.is_empty()) {
+                    players.sort_unstable_by(|a, b| a.0.cmp(b.0));
+                }
+                for (pn, ids) in players {
+                    (*f).extend_from_slice(&(pn.len() as u16).to_be_bytes());
+                    (*f).extend_from_slice(pn.as_bytes());
+                    megu_core::varint::write_varlong_i64(ids.len() as i64, &mut *f);
+                    let mut ids: Vec<_> = ids.iter().collect();
+                    ids.sort_unstable();
+                    for id in ids {
+                        (*f).extend_from_slice(&(id.len() as u16).to_be_bytes());
+                        (*f).extend_from_slice(id.as_bytes());
+                    }
                 }
             }
             // player attributes (p: keys) — e: keys are transient by design
-            let at = attrs().lock().unwrap_or_else(|e| e.into_inner());
-            let pa: Vec<(&String, &HashMap<String, f64>)> =
-                at.iter().filter(|(k, _)| k.starts_with("p:")).collect();
-            megu_core::varint::write_varlong_i64(pa.len() as i64, &mut *f);
-            for (k, m) in pa {
-                let nm = &k[2..];
-                (*f).extend_from_slice(&(nm.len() as u16).to_be_bytes());
-                (*f).extend_from_slice(nm.as_bytes());
-                megu_core::varint::write_varlong_i64(m.len() as i64, &mut *f);
-                for (an, v) in m.iter() {
-                    (*f).extend_from_slice(&(an.len() as u16).to_be_bytes());
-                    (*f).extend_from_slice(an.as_bytes());
-                    (*f).extend_from_slice(&v.to_be_bytes());
+            {
+                let at = attrs().lock().unwrap_or_else(|e| e.into_inner());
+                let pa: Vec<(&String, &HashMap<String, f64>)> =
+                    at.iter().filter(|(k, _)| k.starts_with("p:")).collect();
+                megu_core::varint::write_varlong_i64(pa.len() as i64, &mut *f);
+                for (k, m) in pa {
+                    let nm = &k[2..];
+                    (*f).extend_from_slice(&(nm.len() as u16).to_be_bytes());
+                    (*f).extend_from_slice(nm.as_bytes());
+                    megu_core::varint::write_varlong_i64(m.len() as i64, &mut *f);
+                    for (an, v) in m.iter() {
+                        (*f).extend_from_slice(&(an.len() as u16).to_be_bytes());
+                        (*f).extend_from_slice(an.as_bytes());
+                        (*f).extend_from_slice(&v.to_be_bytes());
+                    }
                 }
             }
             // Legacy objective criteria and sidebar selection.
@@ -6847,28 +6921,30 @@ fn decode_legacy_meta(
             p += 1;
         }
         if p < payload.len() {
-            let mut tm = tags().lock().unwrap_or_else(|e| e.into_inner());
-            let pn = rv(payload, &mut p);
-            for _ in 0..pn {
-                let Some(nm) = read_legacy_string(payload, &mut p) else {
-                    break;
-                };
-                let tc = rv(payload, &mut p);
-                let mut st = HashSet::new();
-                for _ in 0..tc {
-                    if p + 2 > payload.len() {
+            {
+                let mut tm = tags().lock().unwrap_or_else(|e| e.into_inner());
+                let pn = rv(payload, &mut p);
+                for _ in 0..pn {
+                    let Some(nm) = read_legacy_string(payload, &mut p) else {
                         break;
+                    };
+                    let tc = rv(payload, &mut p);
+                    let mut st = HashSet::new();
+                    for _ in 0..tc {
+                        if p + 2 > payload.len() {
+                            break;
+                        }
+                        let tl = u16::from_be_bytes(b[p..p + 2].try_into().unwrap_or_default()) as usize;
+                        p += 2;
+                        if p + tl > payload.len() {
+                            break;
+                        }
+                        st.insert(String::from_utf8_lossy(&payload[p..p + tl]).to_string());
+                        p += tl;
                     }
-                    let tl = u16::from_be_bytes(b[p..p + 2].try_into().unwrap_or_default()) as usize;
-                    p += 2;
-                    if p + tl > payload.len() {
-                        break;
+                    if !st.is_empty() {
+                        tm.insert(format!("p:{}", nm), st);
                     }
-                    st.insert(String::from_utf8_lossy(&payload[p..p + tl]).to_string());
-                    p += tl;
-                }
-                if !st.is_empty() {
-                    tm.insert(format!("p:{}", nm), st);
                 }
             }
             let mn2 = rv(payload, &mut p);
@@ -6939,30 +7015,32 @@ fn decode_legacy_meta(
             // player attributes
             if p < payload.len() {
                 let an = rv(payload, &mut p);
-                let mut at = attrs().lock().unwrap_or_else(|e| e.into_inner());
-                for _ in 0..an {
-                    let Some(nm) = read_legacy_string(payload, &mut p) else {
-                        break;
-                    };
-                    let cnt = rv(payload, &mut p);
-                    let mut m = HashMap::new();
-                    for _ in 0..cnt {
-                        if p + 2 > payload.len() {
+                {
+                    let mut at = attrs().lock().unwrap_or_else(|e| e.into_inner());
+                    for _ in 0..an {
+                        let Some(nm) = read_legacy_string(payload, &mut p) else {
                             break;
+                        };
+                        let cnt = rv(payload, &mut p);
+                        let mut m = HashMap::new();
+                        for _ in 0..cnt {
+                            if p + 2 > payload.len() {
+                                break;
+                            }
+                            let kl = u16::from_be_bytes(b[p..p + 2].try_into().unwrap_or_default()) as usize;
+                            p += 2;
+                            if p + kl + 8 > payload.len() {
+                                break;
+                            }
+                            let kn = String::from_utf8_lossy(&payload[p..p + kl]).to_string();
+                            p += kl;
+                            let v = f64::from_be_bytes(b[p..p + 8].try_into().unwrap_or_default());
+                            p += 8;
+                            m.insert(kn, v);
                         }
-                        let kl = u16::from_be_bytes(b[p..p + 2].try_into().unwrap_or_default()) as usize;
-                        p += 2;
-                        if p + kl + 8 > payload.len() {
-                            break;
+                        if !m.is_empty() {
+                            at.insert(format!("p:{}", nm), m);
                         }
-                        let kn = String::from_utf8_lossy(&payload[p..p + kl]).to_string();
-                        p += kl;
-                        let v = f64::from_be_bytes(b[p..p + 8].try_into().unwrap_or_default());
-                        p += 8;
-                        m.insert(kn, v);
-                    }
-                    if !m.is_empty() {
-                        at.insert(format!("p:{}", nm), m);
                     }
                 }
                 // objective types + sidebar
@@ -7006,11 +7084,13 @@ fn decode_legacy_meta(
                 }
             }
         }
+        // One store per statement: two guards inside one argument list would
+        // hold both stores for the whole `eprintln!`.
+        let inv_len = inv_store().lock().unwrap_or_else(|e| e.into_inner()).len();
+        let chest_len = chests().lock().unwrap_or_else(|e| e.into_inner()).len();
         eprintln!(
             "[spine] loaded meta: {} mobs, {} invs, {} chests",
-            mn,
-            inv_store().lock().unwrap_or_else(|e| e.into_inner()).len(),
-            chests().lock().unwrap_or_else(|e| e.into_inner()).len()
+            mn, inv_len, chest_len
         );
     }
 
@@ -7053,8 +7133,16 @@ fn restore_legacy_mobs(
             }
         }
         let mut extra = extra.into_iter();
-        let mut ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
-        let first = ms.len();
+        // The restored rows and their side-table entries are built with no
+        // store locked, then applied store by store: the mob store guard is
+        // never held while the state, cat, villager, attribute, sheared or tag
+        // stores are locked. The load runs under the save guard, so no reader
+        // observes the intermediate rows.
+        let mut built: Vec<Arc<Mob>> = Vec::with_capacity(restored_mobs.len());
+        let mut eids: Vec<i32> = Vec::with_capacity(restored_mobs.len());
+        let mut states: Vec<(i32, LiveMobState)> = Vec::new();
+        let mut cats: Vec<i32> = Vec::new();
+        let mut villagers: Vec<(i32, Villager)> = Vec::new();
         for (index, (etype, x, y, z, hp)) in restored_mobs.into_iter().enumerate() {
             let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
             let mut uuid = [0; 16];
@@ -7076,17 +7164,17 @@ fn restore_legacy_mobs(
                     || saved.state.blaze_charged
                     || !saved.state.potions.is_empty()
                 {
-                    live_mob_states().lock().unwrap_or_else(|e| e.into_inner()).insert(eid, saved.state);
+                    states.push((eid, saved.state));
                 }
                 if saved.sitting_cat {
-                    sitting_cats().lock().unwrap_or_else(|e| e.into_inner()).insert(eid);
+                    cats.push(eid);
                 }
                 if let Some(villager) = saved.villager {
-                    live_villagers().lock().unwrap_or_else(|e| e.into_inner()).insert(eid, villager);
+                    villagers.push((eid, villager));
                 }
             }
             let last_action = Instant::now() - Duration::from_secs(10);
-            ms.push(Arc::new(Mob {
+            built.push(Arc::new(Mob {
                 dim: mob_dimensions.get(index).copied().unwrap_or(DimId::Overworld),
                 eid,
                 uuid,
@@ -7102,24 +7190,51 @@ fn restore_legacy_mobs(
                 love: Mutex::new(love),
                 air: Mutex::new(air),
             }));
+            eids.push(eid);
         }
-        let mut attributes = attrs().lock().unwrap_or_else(|e| e.into_inner());
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(built);
+        for (eid, state) in states {
+            live_mob_states()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(eid, state);
+        }
+        for eid in cats {
+            sitting_cats()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(eid);
+        }
+        for (eid, villager) in villagers {
+            live_villagers()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(eid, villager);
+        }
         for (index, selector_key, values) in mob_attributes {
+            let Some(eid) = eids.get(index) else { continue };
             let prefix = if selector_key { "e:m:" } else { "e:" };
-            attributes.insert(format!("{}{}", prefix, ms[first + index].eid), values);
+            attrs()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(format!("{}{}", prefix, eid), values);
         }
-        let mut sh = sheared().lock().unwrap_or_else(|e| e.into_inner());
         for index in restored_sheared {
-            if let Some(m) = ms.get(first + index) {
-                sh.insert(m.eid);
-            }
+            let Some(&eid) = eids.get(index) else { continue };
+            sheared()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(eid);
         }
-        drop(sh);
-        let mut tm = tags().lock().unwrap_or_else(|e| e.into_inner());
         for (index, state) in restored_mob_tags {
-            if let Some(m) = ms.get(first + index) {
-                tm.insert(format!("e:{}", m.eid), state);
-            }
+            let Some(&eid) = eids.get(index) else { continue };
+            tags()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(format!("e:{}", eid), state);
         }
     }
 }
@@ -7167,40 +7282,54 @@ struct WorldOwnedEntityState {
 
 impl WorldOwnedEntityState {
     /// Park every world-owned entity pool, leaving the live stores empty.
+    ///
+    /// One pool per statement: each guard is released before the next pool is
+    /// locked, so parking the world never nests the global stores.
     fn take() -> Self {
+        let falling = std::mem::take(&mut *falling().lock().unwrap_or_else(|e| e.into_inner()));
+        let drops = std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner()));
+        let xps = std::mem::take(&mut *xps().lock().unwrap_or_else(|e| e.into_inner()));
+        let arrows = std::mem::take(&mut *arrows().lock().unwrap_or_else(|e| e.into_inner()));
+        let bobbers = std::mem::take(&mut *bobbers().lock().unwrap_or_else(|e| e.into_inner()));
+        let pearls = std::mem::take(&mut *pearls().lock().unwrap_or_else(|e| e.into_inner()));
+        let primed = std::mem::take(&mut *primed().lock().unwrap_or_else(|e| e.into_inner()));
+        let mobs = std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner()));
+        let sheared = std::mem::take(&mut *sheared().lock().unwrap_or_else(|e| e.into_inner()));
+        let tags = std::mem::take(&mut *tags().lock().unwrap_or_else(|e| e.into_inner()));
+        let attributes = std::mem::take(&mut *attrs().lock().unwrap_or_else(|e| e.into_inner()));
+        let mob_states =
+            std::mem::take(&mut *live_mob_states().lock().unwrap_or_else(|e| e.into_inner()));
+        let sitting_cats =
+            std::mem::take(&mut *sitting_cats().lock().unwrap_or_else(|e| e.into_inner()));
+        let villagers =
+            std::mem::take(&mut *live_villagers().lock().unwrap_or_else(|e| e.into_inner()));
+        let saved_raids =
+            std::mem::take(&mut *saved_raids().lock().unwrap_or_else(|e| e.into_inner()));
+        let live_raid_mobs =
+            std::mem::take(&mut *live_raid_mobs().lock().unwrap_or_else(|e| e.into_inner()));
+        let live_raid_captains =
+            std::mem::take(&mut *live_raid_captains().lock().unwrap_or_else(|e| e.into_inner()));
+        let live_raid_wave_totals =
+            std::mem::take(&mut *live_raid_wave_totals().lock().unwrap_or_else(|e| e.into_inner()));
         Self {
-            falling: std::mem::take(&mut *falling().lock().unwrap_or_else(|e| e.into_inner())),
-            drops: std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner())),
-            xps: std::mem::take(&mut *xps().lock().unwrap_or_else(|e| e.into_inner())),
-            arrows: std::mem::take(&mut *arrows().lock().unwrap_or_else(|e| e.into_inner())),
-            bobbers: std::mem::take(&mut *bobbers().lock().unwrap_or_else(|e| e.into_inner())),
-            pearls: std::mem::take(&mut *pearls().lock().unwrap_or_else(|e| e.into_inner())),
-            primed: std::mem::take(&mut *primed().lock().unwrap_or_else(|e| e.into_inner())),
-            mobs: std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner())),
-            sheared: std::mem::take(&mut *sheared().lock().unwrap_or_else(|e| e.into_inner())),
-            tags: std::mem::take(&mut *tags().lock().unwrap_or_else(|e| e.into_inner())),
-            attributes: std::mem::take(&mut *attrs().lock().unwrap_or_else(|e| e.into_inner())),
-            mob_states: std::mem::take(
-                &mut *live_mob_states().lock().unwrap_or_else(|e| e.into_inner()),
-            ),
-            sitting_cats: std::mem::take(
-                &mut *sitting_cats().lock().unwrap_or_else(|e| e.into_inner()),
-            ),
-            villagers: std::mem::take(
-                &mut *live_villagers().lock().unwrap_or_else(|e| e.into_inner()),
-            ),
-            saved_raids: std::mem::take(
-                &mut *saved_raids().lock().unwrap_or_else(|e| e.into_inner()),
-            ),
-            live_raid_mobs: std::mem::take(
-                &mut *live_raid_mobs().lock().unwrap_or_else(|e| e.into_inner()),
-            ),
-            live_raid_captains: std::mem::take(
-                &mut *live_raid_captains().lock().unwrap_or_else(|e| e.into_inner()),
-            ),
-            live_raid_wave_totals: std::mem::take(
-                &mut *live_raid_wave_totals().lock().unwrap_or_else(|e| e.into_inner()),
-            ),
+            falling,
+            drops,
+            xps,
+            arrows,
+            bobbers,
+            pearls,
+            primed,
+            mobs,
+            sheared,
+            tags,
+            attributes,
+            mob_states,
+            sitting_cats,
+            villagers,
+            saved_raids,
+            live_raid_mobs,
+            live_raid_captains,
+            live_raid_wave_totals,
         }
     }
 
@@ -10939,47 +11068,51 @@ fn live_resident_chunks() -> HashSet<DimChunkKey> {
                 ContainerKey::Cart(_) => None,
             }),
     );
-    for keys in [
+    // One store per statement: an array literal of `keys()` copies would keep
+    // every block-entity store locked until the whole `for` finished.
+    out.extend(
         furnaces()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .keys()
-            .copied()
-            .collect::<Vec<DimBlockPos>>(),
+            .map(block_chunk),
+    );
+    out.extend(
         live_brewing_stands()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .keys()
-            .copied()
-            .collect(),
+            .map(block_chunk),
+    );
+    out.extend(
         anvil_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .keys()
-            .copied()
-            .collect(),
+            .map(block_chunk),
+    );
+    out.extend(
         live_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .entries
             .keys()
-            .copied()
-            .collect(),
+            .map(block_chunk),
+    );
+    out.extend(
         crops()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .keys()
-            .copied()
-            .collect(),
+            .map(block_chunk),
+    );
+    out.extend(
         pending_block_loot()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .keys()
-            .copied()
-            .collect(),
-    ] {
-        out.extend(keys.iter().map(block_chunk));
-    }
+            .map(block_chunk),
+    );
     out.extend(
         signs()
             .lock()
@@ -11180,50 +11313,50 @@ fn drain_chunk_entities(dim: DimId, cx: i32, cz: i32) -> (usize, Vec<ParkedMob>,
     }
     // One store lock per statement: a `MutexGuard` temporary inside a struct
     // literal lives to the end of the whole expression, which would hold every
-    // store at once — and re-locking `attrs()` there deadlocks.
-    let parked_mobs: Vec<ParkedMob> = parked_mobs
-        .into_iter()
-        .map(|mob| {
-            let eid = mob.eid;
-            let live_state = live_mob_states()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&eid);
-            let sitting_cat = sitting_cats()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&eid);
-            let villager = live_villagers()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&eid);
-            let sheared = sheared()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&eid);
-            let tags = tags()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&format!("e:{eid}"));
-            let (attrs_map, selector_attrs) = {
-                let mut attrs = attrs().lock().unwrap_or_else(|e| e.into_inner());
-                (
-                    attrs.remove(&format!("e:{eid}")),
-                    attrs.remove(&format!("e:m:{eid}")),
-                )
-            };
-            ParkedMob {
-                mob,
-                live_state,
-                sitting_cat,
-                villager,
-                sheared,
-                tags,
-                attrs: attrs_map,
-                selector_attrs,
-            }
-        })
-        .collect();
+    // store at once — and re-locking `attrs()` there deadlocks. The loop is a
+    // plain `for` rather than a `map` closure so each side-table guard is
+    // released at its own statement instead of at the end of the call.
+    let mut parked: Vec<ParkedMob> = Vec::with_capacity(parked_mobs.len());
+    for mob in parked_mobs {
+        let eid = mob.eid;
+        let live_state = live_mob_states()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&eid);
+        let sitting_cat = sitting_cats()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&eid);
+        let villager = live_villagers()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&eid);
+        let sheared = sheared()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&eid);
+        let tags = tags()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&format!("e:{eid}"));
+        let (attrs_map, selector_attrs) = {
+            let mut attrs = attrs().lock().unwrap_or_else(|e| e.into_inner());
+            (
+                attrs.remove(&format!("e:{eid}")),
+                attrs.remove(&format!("e:m:{eid}")),
+            )
+        };
+        parked.push(ParkedMob {
+            mob,
+            live_state,
+            sitting_cat,
+            villager,
+            sheared,
+            tags,
+            attrs: attrs_map,
+            selector_attrs,
+        });
+    }
     let mut parked_drops = Vec::new();
     if dim == DimId::Overworld {
         let mut ds = drops().lock().unwrap_or_else(|e| e.into_inner());
@@ -11238,7 +11371,7 @@ fn drain_chunk_entities(dim: DimId, cx: i32, cz: i32) -> (usize, Vec<ParkedMob>,
             }
         }
     }
-    (parked_mobs.len() + parked_drops.len(), parked_mobs, parked_drops)
+    (parked.len() + parked_drops.len(), parked, parked_drops)
 }
 
 /// Evict one unticketed chunk: flush its dirty overlay and block entities to

@@ -11,6 +11,9 @@ struct Eff {
 } // left: server ticks (TICK_MS)
 
 // ---------- arrows ----------
+// `Clone` is what lets `arrow_tick` integrate a tick on a snapshot of the
+// store and apply it back under one short guard.
+#[derive(Clone)]
 struct Arrow {
     eid: i32,
     owner: i32,
@@ -5499,213 +5502,228 @@ fn arrow_tick() {
     let mut dead: Vec<i32> = vec![];
     let mut hits: Vec<ArrowHit> = vec![];
     let mut mob_dead: Vec<(i32, i64, f64, f64, f64)> = vec![];
-    {
-        let mut ar = lk(arrows());
-        static FLIGHTS: OnceLock<Mutex<ProjectileFlights>> = OnceLock::new();
-        let mut flights = ProjectileFlights::begin(&FLIGHTS);
-        if ar.is_empty() {
-            return;
-        }
-        let targets = projectile_targets(&client_snapshot());
+    // The projectile store is the only store this sweep writes, so the tick
+    // integrates a snapshot and applies it back under one short guard at the
+    // end. No global store guard is held across worldgen probes, the client
+    // registry, the mob store or the trident bookkeeping.
+    let mut ar = lk(arrows()).clone();
+    static FLIGHTS: OnceLock<Mutex<ProjectileFlights>> = OnceLock::new();
+    let mut flights = ProjectileFlights::begin(&FLIGHTS);
+    if ar.is_empty() {
+        return;
+    }
+    let targets = projectile_targets(&client_snapshot());
+    // The hot gate is resolved up front from the same snapshot the loop walks,
+    // so the region guard is dropped before any other store is locked and the
+    // pre-check costs one read lock for the whole sweep instead of one per
+    // arrow. Positions are only mutated after their own arrow's gate ran.
+    let hot: Vec<bool> = {
         let region = region_guard();
-        let mut returning = lk(trident_returning());
-        let mut seen_tridents = lk(trident_seen());
-        for a in ar.iter_mut() {
-            let eid = a.eid;
-            // The projectile's own dimension: block probes, target filters and
-            // the channeling sky check all resolve against `adim`'s world.
-            let adim = entity_dim_of(eid);
-            let flight = flights.track(eid);
-            if !region.is_hot(a.x as i32, a.z as i32) {
-                continue;
-            }
-            if a.kind == 1
-                && arrow_trident_gate(a, eid, &mut dead, &mut returning, &mut seen_tridents)
-            {
-                continue;
-            }
-            if a.stuck {
-                arrow_stuck_step(a, eid, adim, &mut dead);
-                continue;
-            }
-            let path = ProjectilePath {
-                kind: if a.kind == 1 {
-                    ProjectileKind::Trident
-                } else {
-                    ProjectileKind::Arrow
-                },
-                dim: adim,
-                owner: a.owner,
-                targets: &targets,
+        ar.iter()
+            .map(|a| region.is_hot(a.x as i32, a.z as i32))
+            .collect()
+    };
+    // Loyalty bookkeeping works on a copy; the delta is applied after the
+    // sweep so a concurrent insert is never clobbered by this tick's view.
+    let mut returning: HashSet<i32> = lk(trident_returning()).clone();
+    let mut seen_tridents: HashSet<i32> = lk(trident_seen()).clone();
+    let returning_before = returning.clone();
+    let seen_before = seen_tridents.clone();
+    for (idx, a) in ar.iter_mut().enumerate() {
+    let eid = a.eid;
+    // The projectile's own dimension: block probes, target filters and
+    // the channeling sky check all resolve against `adim`'s world.
+    let adim = entity_dim_of(eid);
+    let flight = flights.track(eid);
+    if !hot[idx] {
+        continue;
+    }
+        if a.kind == 1
+            && arrow_trident_gate(a, eid, &mut dead, &mut returning, &mut seen_tridents)
+        {
+            continue;
+        }
+        if a.stuck {
+            arrow_stuck_step(a, eid, adim, &mut dead);
+            continue;
+        }
+        let path = ProjectilePath {
+            kind: if a.kind == 1 {
+                ProjectileKind::Trident
+            } else {
+                ProjectileKind::Arrow
+            },
+            dim: adim,
+            owner: a.owner,
+            targets: &targets,
+        };
+        let pos = [a.x, a.y, a.z];
+        let vel = [a.dx, a.dy, a.dz];
+        let (end, next_vel) = path.step(pos, vel);
+        if a.last_hit >= 0 && !flight.pierced.contains(&a.last_hit) {
+            flight.pierced.push(a.last_hit);
+        }
+        loop {
+            let Some(hit) = path.hit(pos, vel, flight) else {
+                [a.x, a.y, a.z] = end;
+                [a.dx, a.dy, a.dz] = next_vel;
+                break;
             };
-            let pos = [a.x, a.y, a.z];
-            let vel = [a.dx, a.dy, a.dz];
-            let (end, next_vel) = path.step(pos, vel);
-            if a.last_hit >= 0 && !flight.pierced.contains(&a.last_hit) {
-                flight.pierced.push(a.last_hit);
-            }
-            loop {
-                let Some(hit) = path.hit(pos, vel, flight) else {
-                    [a.x, a.y, a.z] = end;
-                    [a.dx, a.dy, a.dz] = next_vel;
-                    break;
-                };
-                [a.x, a.y, a.z] = hit.point;
-                let ProjectileContact::Entity(id) = hit.contact else {
-                    if let ProjectileContact::Block { normal, .. } = hit.contact {
-                        // Downstream consumers (`w1_arrow_tick_inner`,
-                        // `projectilesCanBreakBlocks`) re-derive the struck
-                        // cell with `floor(pos)`. A point on a max-side face
-                        // floors into the air cell beside the block, so park
-                        // the stuck position a centimetre inside the struck
-                        // cell — the same nudge `main.rs`'s mob-projectile
-                        // path applies to its hit point.
-                        if normal != [0; 3] {
-                            a.x -= f64::from(normal[0]) * 0.01;
-                            a.y -= f64::from(normal[1]) * 0.01;
-                            a.z -= f64::from(normal[2]) * 0.01;
-                        }
+            [a.x, a.y, a.z] = hit.point;
+            let ProjectileContact::Entity(id) = hit.contact else {
+                if let ProjectileContact::Block { normal, .. } = hit.contact {
+                    // Downstream consumers (`w1_arrow_tick_inner`,
+                    // `projectilesCanBreakBlocks`) re-derive the struck
+                    // cell with `floor(pos)`. A point on a max-side face
+                    // floors into the air cell beside the block, so park
+                    // the stuck position a centimetre inside the struck
+                    // cell — the same nudge `main.rs`'s mob-projectile
+                    // path applies to its hit point.
+                    if normal != [0; 3] {
+                        a.x -= f64::from(normal[0]) * 0.01;
+                        a.y -= f64::from(normal[1]) * 0.01;
+                        a.z -= f64::from(normal[2]) * 0.01;
                     }
-                    if a.kind == 1 && a.loy > 0 {
-                        // Loyalty trident: `ThrownTrident.tick`'s return
-                        // branch (`l()`), whoosh once on the first tick.
-                        trident_return_whoosh(a);
-                        returning.insert(eid);
-                    } else {
-                        // `AbstractArrow.a(Lewy;)`: inGround + shakeTime 7 —
-                        // tridents included; a loyalty-0 trident sticks and
-                        // stays pickup-able exactly like an arrow.
-                        a.stuck = true;
-                        a.shake = 7;
-                        a.ttl = server_ticks(ARROW_TTL_GT) as i32;
-                        [a.dx, a.dy, a.dz] = [0.0; 3];
-                    }
-                    break;
-                };
-                let speed = (vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]).sqrt();
-                let mob = lk(mobs())
-                    .iter()
-                    .find(|m| m.eid == id && m.dim == adim)
-                    .cloned();
-                if a.kind == 1 && a.last_hit == -2 {
-                    // `ThrownTrident.a(exc,exc)`: once `dealtDamage` is set
-                    // the entity sweep reports nothing — a trident can only
-                    // ever strike one entity.
-                    flight.pierced.push(id);
-                    continue;
                 }
-                if a.kind == 1 {
-                    // `ThrownTrident.a(Lewz;)`: flat enchant-adjusted damage,
-                    // then `deltaMovement *= (-0.01, -0.1, -0.01)` plus
-                    // `item.trident.hit`. The trident never discards on an
-                    // entity hit; only a successful hit on an enderman
-                    // (`bsx.H`, registry 33) skips the damp tail.
-                    let mut damp = true;
-                    match &mob {
-                        Some(m) => {
-                            damp = !(arrow_strike_mob(a, m, &mut mob_dead)
-                                == ArrowStrike::Enderman);
-                        }
-                        None => {
-                            hits.push(ArrowHit {
-                                dim: adim,
-                                victim: id,
-                                dmg: arrow_impact_damage(a, speed, None),
-                                ax: a.x,
-                                az: a.z,
-                                owner: a.owner,
-                                kind: a.kind,
-                                weapon: renamed_custom_name(&a.ret_comps),
-                                arrow: eid,
-                                pierce: a.pierce,
-                            });
-                        }
-                    }
-                    if damp {
-                        [a.dx, a.dy, a.dz] = [a.dx * -0.01, a.dy * -0.1, a.dz * -0.01];
-                        let snd = sound_pkt_named_ex(
-                            "item.trident.hit",
-                            SOUND_SOURCE_NEUTRAL,
-                            a.x,
-                            a.y,
-                            a.z,
-                            1.0,
-                            1.0,
-                        );
-                        broadcast_seen(eid, |_c| (0x68, snd.clone()));
-                    }
-                    if a.loy > 0 {
-                        trident_return_whoosh(a);
-                        returning.insert(eid);
-                    }
-                    a.last_hit = -2;
-                    break;
-                }
-                // `AbstractArrow.a(Lewz;)`: the hit set grows before `hurt`
-                // runs; a contact beyond `pierceLevel + 1` entries discards
-                // the arrow without touching the victim.
-                if a.pierce > 0 && flight.pierced.len() > a.pierce as usize {
-                    dead.push(eid);
-                    break;
-                }
-                if a.pierce > 0 && !flight.pierced.contains(&id) {
-                    flight.pierced.push(id);
-                }
-                if let Some(m) = mob {
-                    match arrow_strike_mob(a, &m, &mut mob_dead) {
-                        ArrowStrike::Failed => {
-                            // `hurt` failed: the deflect branch hands the
-                            // projectile the victim's look direction at 0.2× —
-                            // it survives and keeps flying.
-                            let (_, _, _, yaw, pitch) = *lk(&m.pos);
-                            let look = entity_look_vector(yaw, pitch);
-                            [a.dx, a.dy, a.dz] = [look[0] * 0.2, look[1] * 0.2, look[2] * 0.2];
-                            break;
-                        }
-                        ArrowStrike::Enderman => {
-                            // `bsx.H` early `return`: the arrow passed
-                            // through — it is not discarded and keeps
-                            // scanning this tick's segment. The pierce>0
-                            // pre-check above already recorded the id.
-                            if !flight.pierced.contains(&id) {
-                                flight.pierced.push(id);
-                            }
-                            a.last_hit = id;
-                            continue;
-                        }
-                        ArrowStrike::Hit => {
-                            if a.pierce <= 0 {
-                                dead.push(eid);
-                                break;
-                            }
-                        }
-                    }
+                if a.kind == 1 && a.loy > 0 {
+                    // Loyalty trident: `ThrownTrident.tick`'s return
+                    // branch (`l()`), whoosh once on the first tick.
+                    trident_return_whoosh(a);
+                    returning.insert(eid);
                 } else {
-                    hits.push(ArrowHit {
-                        dim: adim,
-                        victim: id,
-                        dmg: arrow_impact_damage(a, speed, None),
-                        ax: a.x,
-                        az: a.z,
-                        owner: a.owner,
-                        kind: a.kind,
-                        weapon: renamed_custom_name(&a.ret_comps),
-                        arrow: eid,
-                        pierce: a.pierce,
-                    });
-                    if a.pierce <= 0 {
-                        // Vanilla decides discard-vs-deflect only after
-                        // `hurt` returns; `arrow_apply_hit` resolves it.
+                    // `AbstractArrow.a(Lewy;)`: inGround + shakeTime 7 —
+                    // tridents included; a loyalty-0 trident sticks and
+                    // stays pickup-able exactly like an arrow.
+                    a.stuck = true;
+                    a.shake = 7;
+                    a.ttl = server_ticks(ARROW_TTL_GT) as i32;
+                    [a.dx, a.dy, a.dz] = [0.0; 3];
+                }
+                break;
+            };
+            let speed = (vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]).sqrt();
+            let mob = lk(mobs())
+                .iter()
+                .find(|m| m.eid == id && m.dim == adim)
+                .cloned();
+            if a.kind == 1 && a.last_hit == -2 {
+                // `ThrownTrident.a(exc,exc)`: once `dealtDamage` is set
+                // the entity sweep reports nothing — a trident can only
+                // ever strike one entity.
+                flight.pierced.push(id);
+                continue;
+            }
+            if a.kind == 1 {
+                // `ThrownTrident.a(Lewz;)`: flat enchant-adjusted damage,
+                // then `deltaMovement *= (-0.01, -0.1, -0.01)` plus
+                // `item.trident.hit`. The trident never discards on an
+                // entity hit; only a successful hit on an enderman
+                // (`bsx.H`, registry 33) skips the damp tail.
+                let mut damp = true;
+                match &mob {
+                    Some(m) => {
+                        damp = !(arrow_strike_mob(a, m, &mut mob_dead)
+                            == ArrowStrike::Enderman);
+                    }
+                    None => {
+                        hits.push(ArrowHit {
+                            dim: adim,
+                            victim: id,
+                            dmg: arrow_impact_damage(a, speed, None),
+                            ax: a.x,
+                            az: a.z,
+                            owner: a.owner,
+                            kind: a.kind,
+                            weapon: renamed_custom_name(&a.ret_comps),
+                            arrow: eid,
+                            pierce: a.pierce,
+                        });
+                    }
+                }
+                if damp {
+                    [a.dx, a.dy, a.dz] = [a.dx * -0.01, a.dy * -0.1, a.dz * -0.01];
+                    let snd = sound_pkt_named_ex(
+                        "item.trident.hit",
+                        SOUND_SOURCE_NEUTRAL,
+                        a.x,
+                        a.y,
+                        a.z,
+                        1.0,
+                        1.0,
+                    );
+                    broadcast_seen(eid, |_c| (0x68, snd.clone()));
+                }
+                if a.loy > 0 {
+                    trident_return_whoosh(a);
+                    returning.insert(eid);
+                }
+                a.last_hit = -2;
+                break;
+            }
+            // `AbstractArrow.a(Lewz;)`: the hit set grows before `hurt`
+            // runs; a contact beyond `pierceLevel + 1` entries discards
+            // the arrow without touching the victim.
+            if a.pierce > 0 && flight.pierced.len() > a.pierce as usize {
+                dead.push(eid);
+                break;
+            }
+            if a.pierce > 0 && !flight.pierced.contains(&id) {
+                flight.pierced.push(id);
+            }
+            if let Some(m) = mob {
+                match arrow_strike_mob(a, &m, &mut mob_dead) {
+                    ArrowStrike::Failed => {
+                        // `hurt` failed: the deflect branch hands the
+                        // projectile the victim's look direction at 0.2× —
+                        // it survives and keeps flying.
+                        let (_, _, _, yaw, pitch) = *lk(&m.pos);
+                        let look = entity_look_vector(yaw, pitch);
+                        [a.dx, a.dy, a.dz] = [look[0] * 0.2, look[1] * 0.2, look[2] * 0.2];
                         break;
                     }
+                    ArrowStrike::Enderman => {
+                        // `bsx.H` early `return`: the arrow passed
+                        // through — it is not discarded and keeps
+                        // scanning this tick's segment. The pierce>0
+                        // pre-check above already recorded the id.
+                        if !flight.pierced.contains(&id) {
+                            flight.pierced.push(id);
+                        }
+                        a.last_hit = id;
+                        continue;
+                    }
+                    ArrowStrike::Hit => {
+                        if a.pierce <= 0 {
+                            dead.push(eid);
+                            break;
+                        }
+                    }
                 }
-                a.last_hit = id;
+            } else {
+                hits.push(ArrowHit {
+                    dim: adim,
+                    victim: id,
+                    dmg: arrow_impact_damage(a, speed, None),
+                    ax: a.x,
+                    az: a.z,
+                    owner: a.owner,
+                    kind: a.kind,
+                    weapon: renamed_custom_name(&a.ret_comps),
+                    arrow: eid,
+                    pierce: a.pierce,
+                });
+                if a.pierce <= 0 {
+                    // Vanilla decides discard-vs-deflect only after
+                    // `hurt` returns; `arrow_apply_hit` resolves it.
+                    break;
+                }
             }
-            flight.age_ticks = flight.age_ticks.saturating_add(1);
-            broadcast_seen(eid, |_c| {
-                (0x70, entity_teleport(eid, a.x, a.y, a.z, 0.0, 0.0, true))
-            });
+            a.last_hit = id;
         }
+        flight.age_ticks = flight.age_ticks.saturating_add(1);
+        broadcast_seen(eid, |_c| {
+            (0x70, entity_teleport(eid, a.x, a.y, a.z, 0.0, 0.0, true))
+        });
     }
     for (deid, etype, mx, my, mz) in mob_dead {
         kill_mob(deid, etype, mx, my, mz);
@@ -5734,23 +5752,44 @@ fn arrow_tick() {
             }
         }
     }
-    if !deflected.is_empty() {
-        let mut ar = lk(arrows());
-        for (eid, vel) in deflected {
-            if let Some(a) = ar.iter_mut().find(|a| a.eid == eid) {
-                [a.dx, a.dy, a.dz] = vel;
-            }
+    for (eid, vel) in deflected {
+        if let Some(a) = ar.iter_mut().find(|a| a.eid == eid) {
+            [a.dx, a.dy, a.dz] = vel;
         }
     }
     // `arrow_land_tridents` is also the only sweep that retains dead
     // projectiles out of the store, so it must run after `arrow_apply_hit`
     // has finished queueing player-hit deaths into `dead` — landing it
-    // earlier left those arrows alive to strike again next tick.
+    // earlier left those arrows alive to strike again next tick. It runs on
+    // the snapshot and the loyalty copies, so it takes no store guard.
+    arrow_land_tridents(&mut ar, &dead, &mut returning, &mut seen_tridents);
+    // Apply: the store is locked once for the merge. Each eid this tick
+    // integrated is re-verified against the live rows, so an arrow another
+    // thread removed meanwhile stays removed and one it added keeps its own
+    // state, and the rows this tick retired are dropped under the same guard.
     {
-        let mut ar = lk(arrows());
-        let mut returning = lk(trident_returning());
-        let mut seen_tridents = lk(trident_seen());
-        arrow_land_tridents(&mut ar, &dead, &mut returning, &mut seen_tridents);
+        let mut store = lk(arrows());
+        let index: HashMap<i32, usize> = store.iter().enumerate().map(|(i, s)| (s.eid, i)).collect();
+        for a in ar.drain(..) {
+            if let Some(&slot) = index.get(&a.eid) {
+                store[slot] = a;
+            }
+        }
+        store.retain(|s| !dead.contains(&s.eid));
+    }
+    // Apply the loyalty delta: inserts and removals only, so neither store
+    // loses an entry another path added while the sweep was running.
+    for eid in returning.difference(&returning_before) {
+        lk(trident_returning()).insert(*eid);
+    }
+    for eid in returning_before.difference(&returning) {
+        lk(trident_returning()).remove(eid);
+    }
+    for eid in seen_tridents.difference(&seen_before) {
+        lk(trident_seen()).insert(*eid);
+    }
+    for eid in seen_before.difference(&seen_tridents) {
+        lk(trident_seen()).remove(eid);
     }
     for eid in &dead {
         broadcast_seen_destroy(*eid);
@@ -11990,29 +12029,36 @@ mod mega_scale_t1t3_tests {
 
     impl MegaWorld {
         pub(super) fn take() -> Self {
+            // One store per statement: every guard is released before the next
+            // store is locked, so the fixture never nests global locks.
             let tile_drops = GR_DO_TILE_DROPS.swap(1, Ordering::Relaxed);
+            let world = world().take_all();
+            let primed = std::mem::take(&mut *primed().lock().unwrap_or_else(|e| e.into_inner()));
+            let drops = std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner()));
+            let drop_pending = std::mem::take(&mut *drop_pending().lock().unwrap_or_else(|e| e.into_inner()));
+            let xps = std::mem::take(&mut *xps().lock().unwrap_or_else(|e| e.into_inner()));
+            let queue = std::mem::take(&mut *mega_blast_queue().lock().unwrap_or_else(|e| e.into_inner()));
+            let clients = std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner()));
+            let forced = std::mem::take(&mut *forceloaded().lock().unwrap_or_else(|e| e.into_inner()));
+            let region = test_region();
+            let rng = world_rng::saved_state();
+            let scheduled = std::mem::replace(
+                &mut *lk(block_ticks()),
+                scheduled_ticks::ScheduledTicks::new(),
+            );
             Self {
-                world: world().take_all(),
-                primed: std::mem::take(&mut *lk(primed())),
-                drops: std::mem::take(&mut *lk(drops())),
-                drop_pending: std::mem::take(
-                    &mut *lk(drop_pending()),
-                ),
-                xps: std::mem::take(&mut *lk(xps())),
-                queue: std::mem::take(
-                    &mut *lk(mega_blast_queue()),
-                ),
-                clients: std::mem::take(&mut *lk(clients())),
-                forced: std::mem::take(
-                    &mut *lk(forceloaded()),
-                ),
-                region: test_region(),
-                rng: world_rng::saved_state(),
+                world,
+                primed,
+                drops,
+                drop_pending,
+                xps,
+                queue,
+                clients,
+                forced,
+                region,
+                rng,
                 tile_drops,
-                scheduled: std::mem::replace(
-                    &mut *lk(block_ticks()),
-                    scheduled_ticks::ScheduledTicks::new(),
-                ),
+                scheduled,
             }
         }
     }
@@ -12327,51 +12373,58 @@ mod dim_entity_tests {
 
     impl DimWorld {
         pub(super) fn take() -> Self {
+            // One store per statement: every guard is released before the next
+            // store is locked, so the fixture never nests global locks.
             let tile_drops = GR_DO_TILE_DROPS.swap(1, Ordering::Relaxed);
             let mob_loot = GR_MOB_LOOT.swap(1, Ordering::Relaxed);
+            let world = world().take_all();
+            let mobs = std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner()));
+            let live_mob_states = std::mem::take(&mut *live_mob_states().lock().unwrap_or_else(|e| e.into_inner()));
+            let arrows = std::mem::take(&mut *arrows().lock().unwrap_or_else(|e| e.into_inner()));
+            let primed = std::mem::take(&mut *primed().lock().unwrap_or_else(|e| e.into_inner()));
+            let fireworks = std::mem::take(&mut *fireworks().lock().unwrap_or_else(|e| e.into_inner()));
+            let drops = std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner()));
+            let drop_pending = std::mem::take(&mut *drop_pending().lock().unwrap_or_else(|e| e.into_inner()));
+            let xps = std::mem::take(&mut *xps().lock().unwrap_or_else(|e| e.into_inner()));
+            let entity_dims = std::mem::take(&mut *entity_dims().write().unwrap_or_else(|e| e.into_inner()));
+            let queue = std::mem::take(&mut *mega_blast_queue().lock().unwrap_or_else(|e| e.into_inner()));
+            let clients = std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner()));
+            let forced = std::mem::take(&mut *forceloaded().lock().unwrap_or_else(|e| e.into_inner()));
+            let region = test_region();
+            let rng = world_rng::saved_state();
+            let scheduled = std::mem::replace(
+                &mut *lk(block_ticks()),
+                scheduled_ticks::ScheduledTicks::new(),
+            );
+            let fire_ticks = std::mem::take(&mut *mob_fire_ticks().lock().unwrap_or_else(|e| e.into_inner()));
+            let sheared = std::mem::take(&mut *sheared().lock().unwrap_or_else(|e| e.into_inner()));
+            let loot_hits = std::mem::take(&mut *mob_loot_hits().lock().unwrap_or_else(|e| e.into_inner()));
+            let tick = TICK_IDX.swap(0, Ordering::Relaxed);
+            let thundering = THUNDERING.swap(0, Ordering::Relaxed);
             Self {
-                world: world().take_all(),
-                mobs: std::mem::take(&mut *lk(mobs())),
-                live_mob_states: std::mem::take(
-                    &mut *lk(live_mob_states()),
-                ),
-                arrows: std::mem::take(&mut *lk(arrows())),
-                primed: std::mem::take(&mut *lk(primed())),
-                fireworks: std::mem::take(
-                    &mut *lk(fireworks()),
-                ),
-                drops: std::mem::take(&mut *lk(drops())),
-                drop_pending: std::mem::take(
-                    &mut *lk(drop_pending()),
-                ),
-                xps: std::mem::take(&mut *lk(xps())),
-                entity_dims: std::mem::take(
-                    &mut *wr(entity_dims()),
-                ),
-                queue: std::mem::take(
-                    &mut *lk(mega_blast_queue()),
-                ),
-                clients: std::mem::take(&mut *lk(clients())),
-                forced: std::mem::take(
-                    &mut *lk(forceloaded()),
-                ),
-                region: test_region(),
-                rng: world_rng::saved_state(),
+                world,
+                mobs,
+                live_mob_states,
+                arrows,
+                primed,
+                fireworks,
+                drops,
+                drop_pending,
+                xps,
+                entity_dims,
+                queue,
+                clients,
+                forced,
+                region,
+                rng,
                 tile_drops,
                 mob_loot,
-                scheduled: std::mem::replace(
-                    &mut *lk(block_ticks()),
-                    scheduled_ticks::ScheduledTicks::new(),
-                ),
-                fire_ticks: std::mem::take(
-                    &mut *lk(mob_fire_ticks()),
-                ),
-                sheared: std::mem::take(
-                    &mut *lk(sheared()),
-                ),
-                loot_hits: std::mem::take(&mut *lk(mob_loot_hits())),
-                tick: TICK_IDX.swap(0, Ordering::Relaxed),
-                thundering: THUNDERING.swap(0, Ordering::Relaxed),
+                scheduled,
+                fire_ticks,
+                sheared,
+                loot_hits,
+                tick,
+                thundering,
             }
         }
     }
