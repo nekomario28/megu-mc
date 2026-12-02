@@ -6171,7 +6171,7 @@ fn apply_live_mob_effects(
 // lane owns, so the four families it does not enumerate keep their behavior
 // structs in this parallel map. The live `mob_tick` steps them on the same
 // path as the enum-dispatched families, and their attacks replace the
-// generic melee fallback at the bottom of `live_mob_tick_dimension`.
+// generic melee fallback at the bottom of `commit_live_mob_dimension`.
 
 enum W1LiveMobAi {
     Phantom(PhantomBehavior),
@@ -7064,13 +7064,9 @@ fn w1_hostile_mob_tick(
 struct MobTickScratch {
     clients: Vec<Arc<Client>>,
     snap: Vec<Arc<Mob>>,
-    dim_mobs: Vec<Arc<Mob>>,
-    dim_clients: Vec<Arc<Client>>,
-    dead: Vec<bool>,
-    hot: Vec<bool>,
     breed_cands: Vec<u32>,
-    crystals: Vec<DragonCrystal>,
-    density: HashMap<(i32, i32), u32>,
+    /// One prepared stage per registered dimension, retained across ticks.
+    dims: Vec<DimTickStage>,
 }
 
 thread_local! {
@@ -7078,13 +7074,8 @@ thread_local! {
         std::cell::RefCell::new(MobTickScratch {
             clients: Vec::new(),
             snap: Vec::new(),
-            dim_mobs: Vec::new(),
-            dim_clients: Vec::new(),
-            dead: Vec::new(),
-            hot: Vec::new(),
             breed_cands: Vec::new(),
-            crystals: Vec::new(),
-            density: HashMap::new(),
+            dims: Vec::new(),
         });
 }
 
@@ -7093,13 +7084,8 @@ fn mob_tick() {
         let MobTickScratch {
             clients: clients_snap,
             snap,
-            dim_mobs,
-            dim_clients,
-            dead,
-            hot,
             breed_cands,
-            crystals,
-            density,
+            dims,
         } = &mut *scratch.borrow_mut();
         clients_snap.clear();
         clients_snap.extend(
@@ -7145,23 +7131,41 @@ fn mob_tick() {
             return;
         };
         tick_live_mob_projectiles(reg, &players);
-        for dim in DimId::all_registered() {
-            dim_mobs.clear();
-            dim_mobs.extend(snap.iter().filter(|mob| mob.dim == dim).cloned());
-            if !dim_mobs.is_empty() && players.iter().any(|player| player.dim == dim) {
-                live_mob_tick_dimension(
-                    dim,
-                    reg,
-                    dim_mobs,
-                    &players,
-                    dim_clients,
-                    dead,
-                    hot,
-                    breed_cands,
-                    crystals,
-                    density,
-                );
+        let registered = DimId::all_registered();
+        while dims.len() < registered.len() {
+            dims.push(DimTickStage::default());
+        }
+        // Phase 1 — prepare and dispatch every active dimension's probe batch.
+        // Each `prepare_live_mob_dimension` hands its read-only per-mob probes to
+        // the tick worker pool, so by the time the first dimension commits the
+        // pool already holds the work for every live dimension instead of one
+        // dimension at a time.
+        for (slot, dim) in registered.iter().enumerate() {
+            let stage = &mut dims[slot];
+            stage.mobs.clear();
+            stage
+                .mobs
+                .extend(snap.iter().filter(|mob| mob.dim == *dim).cloned());
+            stage.active =
+                !stage.mobs.is_empty() && players.iter().any(|player| player.dim == *dim);
+            if stage.active {
+                prepare_live_mob_dimension(*dim, stage, &players);
             }
+        }
+        // Phase 2 — commit in `DimId::all_registered()` order, which is the
+        // serial order vanilla ticks `ServerLevel`s in.
+        for (slot, dim) in registered.iter().enumerate() {
+            let stage = &mut dims[slot];
+            if !stage.active {
+                continue;
+            }
+            commit_live_mob_dimension(*dim, reg, stage, &players, &mut *breed_cands);
+            stage.active = false;
+        }
+        // Drop every dimension's spatial grid together, so the shared buffers go
+        // back to their pool once per tick instead of once per dimension.
+        for stage in dims.iter_mut() {
+            stage.grid = None;
         }
         mob_fire_and_persistence_tick();
     });
@@ -7169,27 +7173,35 @@ fn mob_tick() {
 
 fn mob_fire_and_persistence_tick() {
     let live = mobs().lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let mut tick_mobs: Vec<Mob> = live
-        .iter()
-        .map(|mob| Mob {
+    // The persistence step mutates a throwaway copy of every live mob, so the
+    // copy is the stage's read-only half: it runs on the tick worker pool, and
+    // this loop rebuilds the same `Vec<Mob>` in the same order the serial
+    // `map` did. A slot the pool could not finish falls back to the identical
+    // inline read.
+    let mut fields_batch = crate::tick_workers::mob_field_snapshot_batch(&live);
+    let mut tick_mobs: Vec<Mob> = Vec::with_capacity(live.len());
+    for (idx, mob) in live.iter().enumerate() {
+        let fields = match fields_batch.resolve(idx) {
+            Some(fields) => fields,
+            None => crate::tick_workers::mob_fields(mob),
+        };
+        tick_mobs.push(Mob {
             dim: mob.dim,
             eid: mob.eid,
             uuid: mob.uuid,
             etype: mob.etype,
-            pos: Mutex::new(*mob.pos.lock().unwrap_or_else(|e| e.into_inner())),
-            hp: Mutex::new(*mob.hp.lock().unwrap_or_else(|e| e.into_inner())),
-            last_hit: Mutex::new(*mob.last_hit.lock().unwrap_or_else(|e| e.into_inner())),
-            hurt_at: Mutex::new(*mob.hurt_at.lock().unwrap_or_else(|e| e.into_inner())),
-            last_hurt_tick: Mutex::new(
-                *mob.last_hurt_tick.lock().unwrap_or_else(|e| e.into_inner()),
-            ),
-            fuse: Mutex::new(*mob.fuse.lock().unwrap_or_else(|e| e.into_inner())),
-            fire_ticks: Mutex::new(*mob.fire_ticks.lock().unwrap_or_else(|e| e.into_inner())),
-            love: Mutex::new(*mob.love.lock().unwrap_or_else(|e| e.into_inner())),
-            air: Mutex::new(*mob.air.lock().unwrap_or_else(|e| e.into_inner())),
-            vel: Mutex::new(*mob.vel.lock().unwrap_or_else(|e| e.into_inner())),
-        })
-        .collect();
+            pos: Mutex::new(fields.pos),
+            hp: Mutex::new(fields.hp),
+            last_hit: Mutex::new(fields.last_hit),
+            hurt_at: Mutex::new(fields.hurt_at),
+            last_hurt_tick: Mutex::new(fields.last_hurt_tick),
+            fuse: Mutex::new(fields.fuse),
+            fire_ticks: Mutex::new(fields.fire_ticks),
+            love: Mutex::new(fields.love),
+            air: Mutex::new(fields.air),
+            vel: Mutex::new(fields.vel),
+        });
+    }
     let candidates: Vec<_> = drops()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -7563,121 +7575,206 @@ fn apply_entity_push_step_dim(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
-fn live_mob_tick_dimension(
+/// One dimension's `mob_tick` state. `mob_tick` prepares — and probe-dispatches —
+/// every active dimension before it commits any of them, so each dimension needs
+/// its own filter list, crowding gates, spatial grid and probe batch instead of
+/// sharing one set of scratch buffers dimension by dimension.
+#[derive(Default)]
+struct DimTickStage {
+    mobs: Vec<Arc<Mob>>,
+    clients: Vec<Arc<Client>>,
+    dead: Vec<bool>,
+    hot: Vec<bool>,
+    density: HashMap<(i32, i32), u32>,
+    crystals: Vec<DragonCrystal>,
+    /// Built by the prepare pass, dropped with the stage at the end of the tick
+    /// so the shared spatial buffers go back to their pool.
+    grid: Option<EntitySpatialGrid>,
+    observed: Vec<ObservedPlayer>,
+    /// The read-only probe batch this dimension dispatched in the prepare pass.
+    plans: Option<crate::tick_workers::MobPlanSet>,
+    tick: u64,
+    day: bool,
+    raining: bool,
+    hostile: bool,
+    activation: i32,
+    activation_sq: f64,
+    /// `true` while this dimension has live mobs and an online player.
+    active: bool,
+}
+
+/// Phase 1 of `mob_tick` for one dimension: build this dimension's spatial grid,
+/// derive the crowding gates that read the pre-push snapshot (hot regions, chunk
+/// density, observed players) and dispatch the read-only probe batch.
+///
+/// `pushEntities` stays in `commit_live_mob_dimension`: it draws from the shared
+/// world RNG and applies cramming damage, so it must keep exactly the serial
+/// order across dimensions. Everything here is a read, which is why every live
+/// dimension's probes can compute on the pool before the first commit runs. The
+/// tick-wide inputs sampled here (`TICK`, `WORLD_TIME`, rain, difficulty, the
+/// load budget) are constant for the duration of `mob_tick`.
+fn prepare_live_mob_dimension(
     dim: DimId,
-    reg: &crate::block_registry::BReg,
-    mobs_snap: &[Arc<Mob>],
+    stage: &mut DimTickStage,
     players: &[LiveMobPlayer<'_>],
-    dim_clients: &mut Vec<Arc<Client>>,
-    dead_by_cramming: &mut Vec<bool>,
-    hot: &mut Vec<bool>,
-    breed_cands: &mut Vec<u32>,
-    crystals: &mut Vec<DragonCrystal>,
-    density: &mut HashMap<(i32, i32), u32>,
 ) {
-    dim_clients.clear();
-    dim_clients.extend(
+    stage.clients.clear();
+    stage.clients.extend(
         players
             .iter()
             .filter(|p| p.dim == dim)
             .map(|p| p.client.clone()),
     );
-    let grid = EntitySpatialGrid::build_mobs_and_clients(mobs_snap, dim_clients);
+    let grid = EntitySpatialGrid::build_mobs_and_clients(&stage.mobs, &stage.clients);
+    let mob_count = stage.mobs.len();
     {
         let region = region_guard();
-        // Entity push now runs in every dimension; the collision/support
-        // lookups are dimension-aware — `apply_entity_push_step_dim` keeps the
-        // Overworld on the original zero-alloc kernels and uses the dim-block
-        // readers elsewhere (MEGA-W2 §3.3).
-        dead_by_cramming.clear();
-        dead_by_cramming.resize(mobs_snap.len(), false);
-        apply_entity_push_step_dim(
-            dim,
-            mobs_snap,
-            dim_clients,
-            &region,
-            &grid,
-            dead_by_cramming,
-        );
-        hot.clear();
-        hot.extend(
+        // The cramming flags are the push step's output, filled in the commit
+        // pass; the probe batch only needs a correctly sized "nothing dead yet"
+        // gate, and a plan for a mob the push later kills is simply never
+        // consumed.
+        stage.dead.clear();
+        stage.dead.resize(mob_count, false);
+        stage.hot.clear();
+        stage.hot.extend(
             grid.entities
                 .iter()
-                .take(mobs_snap.len())
+                .take(mob_count)
                 .map(|entity| region.is_hot(entity.x.floor() as i32, entity.z.floor() as i32)),
         );
         // CrowdTickGuard density recount: the bridge decides per-mob from the
         // count we hand it, so every populated chunk's crowding is this
         // tick's own (MEGA-W2 §3.1).
-        density.clear();
-        for entity in grid.entities.iter().take(mobs_snap.len()) {
-            *density
-                .entry((
-                    (entity.x.floor() as i32) >> 4,
-                    (entity.z.floor() as i32) >> 4,
-                ))
-                .or_insert(0) += 1;
+        {
+            let density = &mut stage.density;
+            density.clear();
+            for entity in grid.entities.iter().take(mob_count) {
+                *density
+                    .entry((
+                        (entity.x.floor() as i32) >> 4,
+                        (entity.z.floor() as i32) >> 4,
+                    ))
+                    .or_insert(0) += 1;
+            }
         }
     }
-    let density = &*density;
-    let dead_by_cramming = &*dead_by_cramming;
-    let hot = &*hot;
-    let mut breed_scratch = SpatialScratch::default();
-    let breed_cands = &mut *breed_cands;
-    let world = LiveWorldPathAdapter::new(dim, reg);
-    crystals.clear();
-    crystals.extend(mobs_snap.iter().filter(|mob| mob.etype == 30).map(|mob| {
-        let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
-        DragonCrystal {
-            entity: mob.eid,
-            position: [x, y, z],
-        }
-    }));
-    let crystals = &*crystals;
-    let tick = TICK.load(Ordering::Relaxed);
+    stage.tick = TICK.load(Ordering::Relaxed);
     let wt = WORLD_TIME.load(Ordering::Relaxed) % 24000;
     // `Level.isDay()`: the sky-darken threshold on the ramped weather levels.
-    let day = megu_core::world_cycle::VanillaSleepState::is_day(
+    stage.day = megu_core::world_cycle::VanillaSleepState::is_day(
         wt as i64,
         rain_level_now(),
         thunder_level_now(),
     );
-    let raining = dim == DimId::Overworld && RAINING.load(Ordering::Relaxed) != 0;
-    let hostile = DIFFICULTY.load(Ordering::Relaxed) != 0;
+    stage.raining = dim == DimId::Overworld && RAINING.load(Ordering::Relaxed) != 0;
+    stage.hostile = DIFFICULTY.load(Ordering::Relaxed) != 0;
     // Under real overload the smoother shrinks how far from a player a mob
     // still gets its AI tick; at the baseline range this check never runs.
-    let activation = current_load_budget().entity_activation_range;
-    let activation_sq = (activation as f64) * (activation as f64);
+    stage.activation = current_load_budget().entity_activation_range;
+    stage.activation_sq = (stage.activation as f64) * (stage.activation as f64);
     // `TargetingConditions.test` asks `Player.canBeSeenAsEnemy()` about every
     // candidate: creative and spectator carry `abilities.invulnerable`, so no
     // goal may take one as a target. The goal layer cannot read a game mode on
     // its own, so this scan — the owner of the player observation — transports
     // it, once per dimension tick rather than once per mob.
-    let observed_players: Vec<ObservedPlayer> = players
-        .iter()
-        .filter(|player| player.dim == dim)
-        .map(|player| ObservedPlayer {
-            entity_id: player.client.eid,
-            game_mode: *player.client.gm.lock().unwrap_or_else(|e| e.into_inner()),
-            alive: *player.client.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0,
-        })
-        .collect();
-    // H9/H10/H11: the pure per-mob probes (block/fluid/env reads, the pet
-    // teleport search, player targeting) go to the tick worker pool; every
-    // mutation below still runs on this thread in the same order.
-    let mut plans = crate::tick_workers::mob_plans(
-        dim,
-        mobs_snap,
-        players,
-        dead_by_cramming,
-        hot,
-        crate::tick_workers::MobPlanOptions {
-            day,
-            hostile,
-            activation,
-        },
+    stage.observed.clear();
+    stage.observed.extend(
+        players
+            .iter()
+            .filter(|player| player.dim == dim)
+            .map(|player| ObservedPlayer {
+                entity_id: player.client.eid,
+                game_mode: *player.client.gm.lock().unwrap_or_else(|e| e.into_inner()),
+                alive: *player.client.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0,
+            }),
     );
+    // H9/H10/H11: the pure per-mob probes (block/fluid/env reads, the pet
+    // teleport search, player targeting) go to the tick worker pool. Every
+    // mutation still runs on this thread in the serial order, in
+    // `commit_live_mob_dimension`.
+    let options = crate::tick_workers::MobPlanOptions {
+        day: stage.day,
+        hostile: stage.hostile,
+        activation: stage.activation,
+    };
+    let plans =
+        crate::tick_workers::mob_plans(dim, &stage.mobs, players, &stage.dead, &stage.hot, options);
+    stage.plans = Some(plans);
+    stage.grid = Some(grid);
+}
+
+/// Phase 2 of `mob_tick` for one dimension: `pushEntities` and the untouched
+/// serial mob loop. Every mutation, broadcast and RNG draw in the tick's mob
+/// phase happens here, in `DimId::all_registered()` order — the prepare pass
+/// only read.
+fn commit_live_mob_dimension(
+    dim: DimId,
+    reg: &crate::block_registry::BReg,
+    stage: &mut DimTickStage,
+    players: &[LiveMobPlayer<'_>],
+    breed_cands: &mut Vec<u32>,
+) {
+    let Some(grid) = stage.grid.as_ref() else {
+        return;
+    };
+    {
+        let region = region_guard();
+        // Entity push now runs in every dimension; the collision/support
+        // lookups are dimension-aware — `apply_entity_push_step_dim` keeps the
+        // Overworld on the original zero-alloc kernels and uses the dim-block
+        // readers elsewhere (MEGA-W2 §3.3). It draws from the shared world RNG
+        // and applies cramming damage, so it stays inside the ordered commit.
+        apply_entity_push_step_dim(
+            dim,
+            &stage.mobs,
+            &stage.clients,
+            &region,
+            grid,
+            &mut stage.dead,
+        );
+    }
+    {
+        // `DragonCrystal` positions are read after the push, like the serial
+        // pass did.
+        let crystals = &mut stage.crystals;
+        crystals.clear();
+        crystals.extend(stage.mobs.iter().filter(|mob| mob.etype == 30).map(|mob| {
+            let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+            DragonCrystal {
+                entity: mob.eid,
+                position: [x, y, z],
+            }
+        }));
+    }
+    let mut plans = match stage.plans.take() {
+        Some(plans) => plans,
+        // Every active dimension dispatched in the prepare pass; a missing batch
+        // still ticks this dimension serially rather than skipping it.
+        None => crate::tick_workers::mob_plans(
+            dim,
+            &stage.mobs,
+            players,
+            &stage.dead,
+            &stage.hot,
+            crate::tick_workers::MobPlanOptions {
+                day: stage.day,
+                hostile: stage.hostile,
+                activation: stage.activation,
+            },
+        ),
+    };
+    let mobs_snap: &[Arc<Mob>] = &stage.mobs;
+    let dead_by_cramming: &[bool] = &stage.dead;
+    let hot: &[bool] = &stage.hot;
+    let density: &HashMap<(i32, i32), u32> = &stage.density;
+    let crystals: &[DragonCrystal] = &stage.crystals;
+    let observed_players: &[ObservedPlayer] = &stage.observed;
+    let tick = stage.tick;
+    let (day, raining, hostile) = (stage.day, stage.raining, stage.hostile);
+    let (activation, activation_sq) = (stage.activation, stage.activation_sq);
+    let mut breed_scratch = SpatialScratch::default();
+    let breed_cands = &mut *breed_cands;
+    let world = LiveWorldPathAdapter::new(dim, reg);
     for (mob_idx, m) in mobs_snap.iter().enumerate() {
         if dead_by_cramming[mob_idx] {
             continue;
@@ -26273,6 +26370,10 @@ fn game_tick(mut step: impl FnMut(&'static str, fn())) {
     let n = tickprof::TICKS.fetch_add(1, Ordering::Relaxed) + 1;
     if prof && n.is_multiple_of(100) {
         tickprof::report();
+        // Per-stage rows for the off-tick worker batches (`tick_workers`): which
+        // stage asked for the work, how much a worker finished, and how much the
+        // commit could trust versus recompute inline.
+        crate::tick_workers::report_stages();
         lockprof::report();
         loopprof::report();
         // The worldgen lock is the other queue the tick thread sits in: a section pass

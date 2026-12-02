@@ -1,48 +1,56 @@
-//! Bounded off-tick compute for `mob_tick`'s pure per-entity reads (H9/H10/H11).
+//! Bounded off-tick compute for `game_tick`'s read-only stage work.
 //!
-//! `live_mob_tick_dimension` walks `mobs_snap` in order and, before any mutation,
-//! does a handful of read-only probes per mob: feet/above block states, water and
-//! lava classification, the drowning "eye submerged" scan, the suffocating-cell
-//! scan, sky visibility for sun burning, the block under a sheep, the pet
-//! teleport candidate search, and the nearest/attackable/stare/look player
-//! targeting scan (including the enderman's raycast). All of those only need the
-//! entity snapshot plus read-only world/player access, so this module computes
-//! them on a small fixed pool while the tick thread is still upstream in the
-//! loop, then the loop commits the answers in the exact same serial order —
-//! every mutation, broadcast, and RNG draw still happens on the tick thread.
+//! One scheduler primitive serves every stage: a pure `Fn(&I) -> Result<R, ()>`
+//! compute runs on a small resident pool while the tick thread is still
+//! upstream, and the ordered commit on the tick thread consumes a value only
+//! while the inputs it recorded are still true — otherwise it recomputes
+//! exactly what the serial code computed, at the same point in the tick. Every
+//! mutation, broadcast, and RNG draw stays on the tick thread.
+//!
+//! Stages:
+//!
+//! * [`TickStage::MobProbe`] (`mob_plans`) — `commit_live_mob_dimension`'s
+//!   read-only per-mob probes: feet/above block states, water and lava
+//!   classification, the drowning "eye submerged" scan, the suffocating-cell
+//!   scan, sky visibility for sun burning, the block under a sheep, the pet
+//!   teleport candidate search, and the nearest/attackable/stare/look player
+//!   targeting scan (including the enderman's raycast).
+//! * [`TickStage::MobFireSnapshot`] (`mob_field_snapshot_batch`) —
+//!   `mob_fire_and_persistence_tick`'s per-mob field copy.
+//!
+//! A probe plan is only applied while it is still true: the mob must not have
+//! moved since the probe position was captured, the recorded world epoch
+//! (`CHUNK_VERSION_SEQ`) and generation seq must still match so no `set_block`
+//! landed mid-batch, the recorded spectator flags and enderman stare inputs
+//! (live player pose + helmet slot) must still match, and the recorded provoked
+//! flag must match the live `hurt_at` value. Anything stale falls back to the
+//! identical inline computation — observable behavior is bit-identical to
+//! serial.
 //!
 //! Safety rules mirror `stream_gen.rs`:
 //!
 //! * Fixed worker count (default `max(1, threads-2)` clamped to `1..=4`,
-//!   `MEGU_TICK_WORKERS` to override), one bounded job list per dimension tick —
-//!   never an unbounded queue: at most one `MobJobInput` per snapped mob exists.
+//!   `MEGU_TICK_WORKERS` to override), one bounded job list per batch — never an
+//!   unbounded queue: at most one job per input, submitted in
+//!   [`STAGE_BATCH_SIZE`]-sized ranges that land under one results lock.
 //! * Every worker job runs under `catch_unwind`; a panic or a pool failure
-//!   resolves that mob's slot to `Err`, and the tick thread recomputes the same
+//!   resolves that slot to `Failed`, and the tick thread recomputes the same
 //!   values inline exactly where the serial code computed them.
-//! * A plan is only applied while it is still true: the mob must not have moved
-//!   since the probe position was captured, the recorded world epoch
-//!   (`CHUNK_VERSION_SEQ`) must still match so no `set_block` landed mid-batch,
-//!   the generation seq must match, the recorded spectator flags and enderman
-//!   stare inputs (live player pose + helmet slot) must still match, and the
-//!   recorded provoked flag must match the live `hurt_at` value. Anything stale
-//!   falls back to the identical inline computation — observable behavior is
-//!   bit-identical to serial.
-//! * Kill switch `MEGU_TICK_PARALLEL=0` (checked once at startup) makes every
-//!   batch resolve as "no plan", so the loop executes the untouched serial
-//!   expressions inline.
+//! * Kill switch `MEGU_TICK_PARALLEL=0` (checked once at startup, or forced per
+//!   test) makes every batch resolve as "no plan", so the tick executes the
+//!   untouched serial expressions inline.
 //!
-//! Counters: `TICKPAR_REQUESTED` jobs enqueued, `TICKPAR_COMPUTED` plans a
-//! worker finished (the "off-tick compute ran" proof), `TICKPAR_FRESH` plans
-//! the commit consumed, `TICKPAR_STALE` plans discarded for changed inputs,
-//! `TICKPAR_FAILED` pool/panic/timeout losses. `MEGU_TICKPAR_PROF=1` prints a
-//! summary line every 64 resolved batches.
+//! Aggregate counters: `TICKPAR_REQUESTED` jobs enqueued, `TICKPAR_COMPUTED`
+//! plans a worker finished (the "off-tick compute ran" proof), `TICKPAR_FRESH`
+//! plans the commit consumed, `TICKPAR_STALE` plans discarded for changed
+//! inputs, `TICKPAR_FAILED` pool/panic/timeout losses. [`stage_report`] returns
+//! the same numbers per stage for the tick profiler, and
+//! `MEGU_TICKPAR_PROF=1` prints a summary line every 64 resolved batches.
 
-use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicI64, AtomicI8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::thread::LocalKey;
 use std::time::{Duration, Instant};
 
 use crate::block_registry::{breg, BReg};
@@ -51,8 +59,8 @@ use crate::{
     block_at, block_at_cached, block_at_cached_dim, drowned_should_hide_in_water,
     enderman_stared_at, entity_distance_sq, entity_spec_by_id, height_at, item_to_name,
     live_mob_block_hit, live_mob_states, mob_cell_solid, mob_drowning_submerged, mob_in_lava,
-    mob_in_water, pet_follow_teleport_step, shrink_if_sparse, spider_is_hostile,
-    AiEntityPerception, Client, LiveMobPlayer, Mob, MobBehaviorState, CHUNK_VERSION_SEQ,
+    mob_in_water, pet_follow_teleport_step, spider_is_hostile, AiEntityPerception, Client,
+    LiveMobPlayer, Mob, MobBehaviorState, CHUNK_VERSION_SEQ,
 };
 
 // ---------------------------------------------------------------------------
@@ -102,25 +110,25 @@ pub(crate) fn set_parallel_override(v: Option<bool>) {
     PARALLEL_OVERRIDE.store(v.map(i8::from).unwrap_or(-1), Ordering::Relaxed);
 }
 
-/// Mob jobs one worker task prepares and commits as a single batch. A range
-/// worker still computes each mob independently — identical inputs, identical
-/// plan output — but lands up to this many results under one `results` lock
-/// and one condvar wake instead of one task/lock/notify per mob.
-const MOB_BATCH_SIZE: usize = 32;
+/// Stage jobs one worker task computes and commits as a single batch. A range
+/// worker still computes each job independently — identical inputs, identical
+/// output — but lands up to this many results under one `results` lock and one
+/// condvar wake instead of one task/lock/notify per job.
+const STAGE_BATCH_SIZE: usize = 32;
 
-/// -1 = `MOB_BATCH_SIZE`, otherwise the fixed range size (test hook).
-static MOB_BATCH_OVERRIDE: AtomicI64 = AtomicI64::new(-1);
+/// -1 = `STAGE_BATCH_SIZE`, otherwise the fixed range size (test hook).
+static STAGE_BATCH_OVERRIDE: AtomicI64 = AtomicI64::new(-1);
 
-fn mob_batch_size() -> usize {
-    match MOB_BATCH_OVERRIDE.load(Ordering::Relaxed) {
+fn stage_batch_size() -> usize {
+    match STAGE_BATCH_OVERRIDE.load(Ordering::Relaxed) {
         n if n > 0 => n as usize,
-        _ => MOB_BATCH_SIZE,
+        _ => STAGE_BATCH_SIZE,
     }
 }
 
 #[cfg(all(test, megu_vanilla_data))]
-fn set_mob_batch_override(v: Option<usize>) {
-    MOB_BATCH_OVERRIDE.store(v.map(|n| n as i64).unwrap_or(-1), Ordering::Relaxed);
+fn set_stage_batch_override(v: Option<usize>) {
+    STAGE_BATCH_OVERRIDE.store(v.map(|n| n as i64).unwrap_or(-1), Ordering::Relaxed);
 }
 
 fn prof_enabled() -> bool {
@@ -146,6 +154,153 @@ fn prof_note() {
         TICKPAR_STALE.load(Ordering::Relaxed),
         TICKPAR_FAILED.load(Ordering::Relaxed),
     );
+}
+
+// ---------------------------------------------------------------------------
+// Per-stage metrics
+// ---------------------------------------------------------------------------
+
+/// One stage's counter row. Every batch a stage dispatches adds to it, so a
+/// profile reader can tell which stage asked for the work, which part of it a
+/// worker finished, and how much the commit could trust (`fresh`) versus
+/// recompute inline (`stale`, `failed`).
+struct StageMetrics {
+    requested: AtomicU64,
+    computed: AtomicU64,
+    fresh: AtomicU64,
+    stale: AtomicU64,
+    failed: AtomicU64,
+    elapsed_ns: AtomicU64,
+}
+
+impl StageMetrics {
+    const fn new() -> Self {
+        Self {
+            requested: AtomicU64::new(0),
+            computed: AtomicU64::new(0),
+            fresh: AtomicU64::new(0),
+            stale: AtomicU64::new(0),
+            failed: AtomicU64::new(0),
+            elapsed_ns: AtomicU64::new(0),
+        }
+    }
+}
+
+/// A `game_tick` stage that hands its read-only half to the worker pool. A new
+/// stage costs one variant, one entry in [`TickStage::ALL`], and one batch in
+/// the stage's owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TickStage {
+    /// `commit_live_mob_dimension`'s per-mob block/fluid/targeting probes.
+    MobProbe,
+    /// `mob_fire_and_persistence_tick`'s per-mob field snapshot.
+    MobFireSnapshot,
+}
+
+static MOB_PROBE_METRICS: StageMetrics = StageMetrics::new();
+static MOB_FIRE_METRICS: StageMetrics = StageMetrics::new();
+
+impl TickStage {
+    const ALL: [TickStage; 2] = [TickStage::MobProbe, TickStage::MobFireSnapshot];
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            TickStage::MobProbe => "mob_probe",
+            TickStage::MobFireSnapshot => "mob_fire_snapshot",
+        }
+    }
+
+    fn metrics(self) -> &'static StageMetrics {
+        match self {
+            TickStage::MobProbe => &MOB_PROBE_METRICS,
+            TickStage::MobFireSnapshot => &MOB_FIRE_METRICS,
+        }
+    }
+
+    fn note_requested(self, n: u64) {
+        self.metrics().requested.fetch_add(n, Ordering::Relaxed);
+        TICKPAR_REQUESTED.fetch_add(n, Ordering::Relaxed);
+    }
+
+    fn note_computed(self) {
+        self.metrics().computed.fetch_add(1, Ordering::Relaxed);
+        TICKPAR_COMPUTED.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn note_fresh(self, n: u64) {
+        self.metrics().fresh.fetch_add(n, Ordering::Relaxed);
+        TICKPAR_FRESH.fetch_add(n, Ordering::Relaxed);
+    }
+
+    fn note_stale(self, n: u64) {
+        self.metrics().stale.fetch_add(n, Ordering::Relaxed);
+        TICKPAR_STALE.fetch_add(n, Ordering::Relaxed);
+    }
+
+    fn note_failed(self, n: u64) {
+        self.metrics().failed.fetch_add(n, Ordering::Relaxed);
+        TICKPAR_FAILED.fetch_add(n, Ordering::Relaxed);
+    }
+
+    fn note_elapsed(self, elapsed: Duration) {
+        let ns = elapsed.as_nanos().min(u128::from(u64::MAX)) as u64;
+        self.metrics().elapsed_ns.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    fn snapshot(self) -> StageSnapshot {
+        let metrics = self.metrics();
+        StageSnapshot {
+            stage: self,
+            requested: metrics.requested.load(Ordering::Relaxed),
+            computed: metrics.computed.load(Ordering::Relaxed),
+            fresh: metrics.fresh.load(Ordering::Relaxed),
+            stale: metrics.stale.load(Ordering::Relaxed),
+            failed: metrics.failed.load(Ordering::Relaxed),
+            elapsed_ns: metrics.elapsed_ns.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// One stage's counters as the tick profiler reads them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StageSnapshot {
+    pub stage: TickStage,
+    pub requested: u64,
+    pub computed: u64,
+    pub fresh: u64,
+    pub stale: u64,
+    pub failed: u64,
+    pub elapsed_ns: u64,
+}
+
+/// Every stage's counters, in dispatch order.
+pub(crate) fn stage_report() -> Vec<StageSnapshot> {
+    TickStage::ALL
+        .iter()
+        .copied()
+        .map(TickStage::snapshot)
+        .collect()
+}
+
+/// Print one row per stage. Shares `MEGU_TICKPAR_PROF=1` with the aggregate
+/// line `prof_note` writes every 64 batches.
+pub(crate) fn report_stages() {
+    if !prof_enabled() {
+        return;
+    }
+    for row in stage_report() {
+        let elapsed_ms = row.elapsed_ns as f64 / 1_000_000.0;
+        eprintln!(
+            "TICKPAR stage={} requested={} computed={} fresh={} stale={} failed={} elapsed_ms={:.3}",
+            row.stage.name(),
+            row.requested,
+            row.computed,
+            row.fresh,
+            row.stale,
+            row.failed,
+            elapsed_ms,
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -357,7 +512,7 @@ pub(crate) struct MobPlan {
 // serial semantics stay verbatim in exactly one place)
 // ---------------------------------------------------------------------------
 
-/// The env probe block serial `live_mob_tick_dimension` ran inline. Reads are
+/// The env probe block serial `commit_live_mob_dimension` ran inline. Reads are
 /// the same expressions, same order, same early-outs.
 pub(crate) fn env_probe(dim: DimId, reg: &BReg, etype: i64, pos: (f64, f64, f64)) -> MobEnv {
     let [bx, by, bz] = [
@@ -612,95 +767,290 @@ fn compute_targeting(
 }
 
 // ---------------------------------------------------------------------------
-// Worker pool + ordered batch
+// Stage scheduler: pure compute on the pool, ordered commit on the tick thread
 // ---------------------------------------------------------------------------
 
-struct MobJobInput {
-    mob: Arc<Mob>,
-    pos: (f64, f64, f64),
-    hurt_at: Instant,
-    eye_height: f32,
-}
-
-/// Outcome for one plan slot. `Skipped` jobs were gated out before dispatch
-/// (dead, cold, out of activation range — the loop resolves them as ordinary
-/// inline fallbacks without a failure count); `Failed` means a dispatched job
-/// was lost to panic or pool failure and is counted in `TICKPAR_FAILED`.
-enum Slot {
-    Skipped,
+/// One resolved slot: the computed value, or the failure marker a panicking or
+/// lost job leaves so the commit falls back inline instead of parking on a slot
+/// nothing will ever fill.
+enum StageSlot<R> {
+    Done(Box<R>),
     Failed,
-    Done(Box<MobPlan>),
 }
 
-/// Shared state for one dimension's worth of plan jobs. `results[i]` is
-/// `Some(slot)` once resolved (by a worker or by pre-dispatch gating), `None`
-/// while a dispatched job is still pending.
-struct BatchShared {
-    jobs: Vec<Option<MobJobInput>>,
-    results: Mutex<Vec<Option<Slot>>>,
+/// The pure compute one stage hands the pool: one input, one value, or `Err`
+/// for "this slot has no value" (the same fallback a panic takes).
+type StageCompute<I, R> = Arc<dyn Fn(&I) -> Result<R, ()> + Send + Sync>;
+
+/// State one dispatched batch shares with its workers. `inputs[i]` is `None`
+/// for a job gated out before dispatch: the commit resolves such a slot as an
+/// ordinary inline fallback, without counting a failure.
+struct StageShared<I, R> {
+    inputs: Vec<Option<I>>,
+    results: Mutex<Vec<Option<StageSlot<R>>>>,
     done_cv: Condvar,
-    players: Arc<Vec<TargetPlayer>>,
-    dim: DimId,
-    day: bool,
-    hostile: bool,
+    compute: StageCompute<I, R>,
+    stage: TickStage,
 }
 
-thread_local! {
-    /// The per-tick `jobs`/`results` buffers, recycled through
-    /// [`BatchShared::drop`] so a steady mob count stops paying two fresh
-    /// `Vec`s per dimension tick. Each is `mem::take`n out for the batch and
-    /// handed back (cleared, sparsity-bounded) when the last `Arc` drops —
-    /// normally on the tick thread, which is also where `mob_plans` runs.
-    static JOB_VECS: RefCell<Vec<Option<MobJobInput>>> = const { RefCell::new(Vec::new()) };
-    static RESULT_VECS: RefCell<Vec<Option<Slot>>> = const { RefCell::new(Vec::new()) };
-    /// Commit scratch on worker threads: `(job index, resolved slot)` pairs
-    /// gathered for one `MOB_BATCH_SIZE` range so the whole batch lands under
-    /// a single `results` lock + one condvar wake. `try_borrow_mut` keeps a
-    /// nested use on a local `Vec` — no panics — and the buffer shrinks when
-    /// a spike leaves it far above steady use.
-    static RANGE_SCRATCH: RefCell<Vec<(usize, Slot)>> = const { RefCell::new(Vec::new()) };
-}
-
-fn take_vec_scratch<T>(cell: &'static LocalKey<RefCell<Vec<T>>>) -> Vec<T> {
-    cell.try_with(|c| match c.try_borrow_mut() {
-        Ok(mut v) => std::mem::take(&mut *v),
-        Err(_) => Vec::new(),
-    })
-    .unwrap_or_default()
-}
-
-fn return_vec_scratch<T>(cell: &'static LocalKey<RefCell<Vec<T>>>, mut v: Vec<T>) {
-    if v.is_empty() {
-        return;
-    }
-    // Bound while `len` still describes this tick's mob count, then clear —
-    // a one-time spike must not pin its peak capacity forever.
-    shrink_if_sparse(&mut v);
-    v.clear();
-    let _ = cell.try_with(move |c| {
-        if let Ok(mut slot) = c.try_borrow_mut() {
-            *slot = v;
+impl<I, R> StageShared<I, R>
+where
+    I: Send + Sync + 'static,
+    R: Send + 'static,
+{
+    /// Compute every pending job in `start..end`, then land the whole range
+    /// under one `results` lock and one condvar wake. Jobs run in index order
+    /// with the inputs the dispatch recorded, so each value is the one the
+    /// serial code computes — only the granularity of the synchronization
+    /// changed.
+    fn resolve_range(&self, start: usize, end: usize) {
+        let mut resolved: Vec<(usize, StageSlot<R>)> = Vec::with_capacity(end - start);
+        for idx in start..end {
+            let Some(input) = self.inputs[idx].as_ref() else {
+                continue;
+            };
+            let slot = match catch_unwind(AssertUnwindSafe(|| (self.compute)(input))) {
+                Ok(Ok(value)) => {
+                    self.stage.note_computed();
+                    StageSlot::Done(Box::new(value))
+                }
+                Ok(Err(())) | Err(_) => StageSlot::Failed,
+            };
+            resolved.push((idx, slot));
         }
-    });
+        if resolved.is_empty() {
+            return;
+        }
+        {
+            let mut results = self.results.lock().unwrap_or_else(|e| e.into_inner());
+            for (idx, slot) in resolved {
+                results[idx] = Some(slot);
+            }
+        }
+        self.done_cv.notify_all();
+    }
+
+    /// Fail every still-pending slot in `start..end`. Reached when a range body
+    /// unwinds outside a single job (a poisoned results lock, say): the commit
+    /// must never park on a slot no worker will fill. The loss is counted when
+    /// the commit resolves the slot, like every other lost job.
+    fn fail_range(&self, start: usize, end: usize) {
+        let mut failed = false;
+        {
+            let mut results = self.results.lock().unwrap_or_else(|e| e.into_inner());
+            for idx in start..end {
+                if self.inputs[idx].is_some() && results[idx].is_none() {
+                    results[idx] = Some(StageSlot::Failed);
+                    failed = true;
+                }
+            }
+        }
+        if failed {
+            self.done_cv.notify_all();
+        }
+    }
 }
 
-impl Drop for BatchShared {
-    fn drop(&mut self) {
-        let jobs = std::mem::take(&mut self.jobs);
-        let results = std::mem::take(self.results.get_mut().unwrap_or_else(|e| e.into_inner()));
-        return_vec_scratch(&JOB_VECS, jobs);
-        return_vec_scratch(&RESULT_VECS, results);
+/// A dispatched stage batch — the ordered commit handle. Resolving slot `i`
+/// waits for that job; the caller then decides whether the value still
+/// describes the world it is about to mutate
+/// ([`TickStageBatch::accept`]).
+pub(crate) struct TickStageBatch<I, R> {
+    shared: Option<Arc<StageShared<I, R>>>,
+    stage: TickStage,
+    len: usize,
+    epoch: Option<u64>,
+    gen_seq: u64,
+    started: Instant,
+    stalled: bool,
+}
+
+impl<I, R> TickStageBatch<I, R>
+where
+    I: Send + Sync + 'static,
+    R: Send + 'static,
+{
+    /// A batch that dispatched nothing. `validate_epoch` still records the
+    /// world epoch, so a serial batch reports the same freshness verdict the
+    /// dispatched one would have.
+    fn empty(stage: TickStage, len: usize, validate_epoch: bool) -> Self {
+        Self {
+            shared: None,
+            stage,
+            len,
+            epoch: validate_epoch.then(|| CHUNK_VERSION_SEQ.load(Ordering::Relaxed)),
+            gen_seq: if validate_epoch {
+                crate::current_gen_seq()
+            } else {
+                0
+            },
+            started: Instant::now(),
+            stalled: false,
+        }
     }
+
+    /// `true` while no block write and no generation reset has landed since the
+    /// batch was dispatched — the batch's world reads still describe the world
+    /// the serial code would see. A stage that reads no world state
+    /// (`validate_epoch == false`) is always fresh, and every value it resolves
+    /// counts as consumed.
+    pub(crate) fn epoch_fresh(&self) -> bool {
+        match self.epoch {
+            Some(epoch) => {
+                CHUNK_VERSION_SEQ.load(Ordering::Relaxed) == epoch
+                    && crate::current_gen_seq() == self.gen_seq
+            }
+            None => true,
+        }
+    }
+
+    /// Slot `i`'s value, waiting for its worker if needed. `None` when the slot
+    /// was gated out before dispatch, the job failed, or the batch stalled.
+    pub(crate) fn resolve(&mut self, i: usize) -> Option<R> {
+        if self.stalled {
+            return None;
+        }
+        let Some(shared) = self.shared.as_ref() else {
+            return None;
+        };
+        if i >= self.len || i >= shared.inputs.len() || shared.inputs[i].is_none() {
+            return None;
+        }
+        let mut results = shared.results.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(slot) = results[i].take() {
+                return match slot {
+                    StageSlot::Done(value) => {
+                        // A stage with no epoch gate has nothing left to
+                        // re-check: resolving slot `i` *is* consuming it, so it
+                        // is counted `fresh` here instead of via `accept`.
+                        if self.epoch.is_none() {
+                            self.stage.note_fresh(1);
+                        }
+                        Some(*value)
+                    }
+                    StageSlot::Failed => {
+                        self.stage.note_failed(1);
+                        None
+                    }
+                };
+            }
+            let (guard, timeout) = shared
+                .done_cv
+                .wait_timeout(results, Duration::from_millis(250))
+                .unwrap_or_else(|e| e.into_inner());
+            results = guard;
+            if timeout.timed_out() {
+                // A lost worker must never hang the tick: give up on the whole
+                // batch — later slots resolve instantly as inline fallbacks.
+                self.stalled = true;
+                self.stage.note_failed(1);
+                return None;
+            }
+        }
+    }
+
+    /// Book-keeping for the commit's own freshness decision: `ok` counts as a
+    /// consumed (`fresh`) value, `!ok` as a discarded (`stale`) one.
+    pub(crate) fn accept(&self, ok: bool) -> bool {
+        if ok {
+            self.stage.note_fresh(1);
+        } else {
+            self.stage.note_stale(1);
+        }
+        ok
+    }
+
+    /// Count `n` values the commit rejected for an input that changed after
+    /// dispatch, without going through [`TickStageBatch::accept`].
+    pub(crate) fn reject(&self, n: u64) {
+        self.stage.note_stale(n);
+    }
+}
+
+impl<I, R> Drop for TickStageBatch<I, R> {
+    fn drop(&mut self) {
+        self.stage.note_elapsed(self.started.elapsed());
+        prof_note();
+    }
+}
+
+/// Dispatch `inputs` to the resident pool and return the ordered commit handle.
+///
+/// `compute` must be a pure function of one input. The commit re-checks the
+/// inputs it recorded before consuming a value, so a worker that read a world
+/// the tick thread has since changed only costs an inline recomputation. `Err`
+/// means "this slot has no value" — the same fallback a panic takes.
+pub(crate) fn run_parallel_stage_batch<I, R>(
+    stage: TickStage,
+    inputs: Vec<Option<I>>,
+    validate_epoch: bool,
+    compute: impl Fn(&I) -> Result<R, ()> + Send + Sync + 'static,
+) -> TickStageBatch<I, R>
+where
+    I: Send + Sync + 'static,
+    R: Send + 'static,
+{
+    let len = inputs.len();
+    let mut batch = TickStageBatch::empty(stage, len, validate_epoch);
+    if len == 0 || !parallel_enabled() {
+        return batch;
+    }
+    let pool = pool();
+    if !pool.ensure_spawned() {
+        stage.note_failed(1);
+        return batch;
+    }
+    let shared = Arc::new(StageShared {
+        inputs,
+        results: Mutex::new((0..len).map(|_| None).collect()),
+        done_cv: Condvar::new(),
+        compute: Arc::new(compute),
+        stage,
+    });
+    // Chunk the inputs into fixed-size ranges: each pool task computes a
+    // contiguous slice and commits it under one lock + one wake, so 500 jobs
+    // cost ~16 tasks and ~16 synchronizations instead of 1,500 of each. Slots
+    // stay indexed by input position, so resolution order — and therefore every
+    // observable output — is unchanged.
+    let size = stage_batch_size();
+    let mut requested = 0u64;
+    let mut start = 0usize;
+    while start < len {
+        let end = (start + size).min(len);
+        let pending = shared.inputs[start..end]
+            .iter()
+            .filter(|job| job.is_some())
+            .count();
+        if pending > 0 {
+            requested += pending as u64;
+            let range = Arc::clone(&shared);
+            let job = Work::Stage(Box::new(move || {
+                if catch_unwind(AssertUnwindSafe(|| range.resolve_range(start, end))).is_err() {
+                    range.fail_range(start, end);
+                }
+            }));
+            if !pool.submit(job) {
+                // The pool is stopping: drop this batch and let the stage run
+                // the untouched serial expressions inline — the same fallback a
+                // failed spawn takes, instead of parking the tick on slots no
+                // worker will ever drain. Ranges already accepted still
+                // compute; their values are simply never consumed.
+                stage.note_failed(requested);
+                return batch;
+            }
+        }
+        start = end;
+    }
+    stage.note_requested(requested);
+    batch.shared = Some(shared);
+    batch
 }
 
 enum Work {
-    /// Prepare the dispatched jobs in `start..end` of one dimension batch
-    /// and commit them under a single results lock.
-    Plan {
-        batch: Arc<BatchShared>,
-        start: usize,
-        end: usize,
-    },
+    /// One bounded range of a dispatched stage batch: compute every pending
+    /// input in the range and land it under one results lock.
+    Stage(Box<dyn FnOnce() + Send + 'static>),
     /// Bare job used by the pool's own tests (panic survival, job accounting).
     #[cfg(test)]
     Test(Box<dyn FnOnce() + Send>),
@@ -905,27 +1255,12 @@ impl PoolShared {
                 }
             };
             match work {
-                Work::Plan { batch, start, end } => {
-                    // Per-job catch inside `run_plan_range`; this outer catch
-                    // only guards the commit path — a panic there fails every
-                    // still-pending slot in the range so the tick falls back
-                    // inline instead of stalling on the condvar timeout.
-                    if catch_unwind(AssertUnwindSafe(|| run_plan_range(&batch, start, end)))
-                        .is_err()
-                    {
-                        let mut results = batch.results.lock().unwrap_or_else(|e| e.into_inner());
-                        let mut failed = false;
-                        for idx in start..end {
-                            if batch.jobs[idx].is_some() && results[idx].is_none() {
-                                results[idx] = Some(Slot::Failed);
-                                failed = true;
-                            }
-                        }
-                        drop(results);
-                        if failed {
-                            batch.done_cv.notify_all();
-                        }
-                    }
+                // A stage range guards itself: `resolve_range` catches per job,
+                // and an unwind outside one job still fails every pending slot
+                // in the range so the tick falls back inline instead of
+                // stalling on the condvar timeout.
+                Work::Stage(job) => {
+                    let _ = catch_unwind(AssertUnwindSafe(job));
                 }
                 #[cfg(test)]
                 Work::Test(job) => {
@@ -936,63 +1271,35 @@ impl PoolShared {
     }
 }
 
-/// Prepare every dispatched job in `start..end` and land all of them under
-/// one `results` lock + one condvar wake. Jobs run in index order on this
-/// worker with the same inputs the per-mob dispatch used, so each plan is
-/// bit-identical — only the synchronization granularity changed.
-fn run_plan_range(batch: &BatchShared, start: usize, end: usize) {
-    RANGE_SCRATCH.with(|cell| match cell.try_borrow_mut() {
-        Ok(mut v) => {
-            v.clear();
-            run_plan_range_into(batch, start, end, &mut v);
-            // `len` is 0 after the drain, so bound on capacity directly: a
-            // spike (huge override in tests) must not pin memory forever.
-            if v.capacity() > 4096 {
-                v.shrink_to(2048);
-            }
-        }
-        Err(_) => {
-            let mut v = Vec::new();
-            run_plan_range_into(batch, start, end, &mut v);
-        }
-    });
+/// One mob's probe inputs, snapshotted on the tick thread when the batch is
+/// dispatched: the mob handle, the position every read is made at, the live
+/// `hurt_at` instant the provoked flag is derived from, and the spec's eye
+/// height.
+struct MobJobInput {
+    mob: Arc<Mob>,
+    pos: (f64, f64, f64),
+    hurt_at: Instant,
+    eye_height: f32,
 }
 
-fn run_plan_range_into(
-    batch: &BatchShared,
-    start: usize,
-    end: usize,
-    buf: &mut Vec<(usize, Slot)>,
-) {
-    for idx in start..end {
-        if batch.jobs[idx].is_none() {
-            continue;
-        }
-        let slot = match catch_unwind(AssertUnwindSafe(|| prepare(batch, idx))) {
-            Ok(Ok(plan)) => Slot::Done(Box::new(plan)),
-            _ => Slot::Failed,
-        };
-        buf.push((idx, slot));
-    }
-    if buf.is_empty() {
-        return;
-    }
-    {
-        let mut results = batch.results.lock().unwrap_or_else(|e| e.into_inner());
-        for (idx, slot) in buf.drain(..) {
-            results[idx] = Some(slot);
-        }
-    }
-    batch.done_cv.notify_all();
-}
-
-fn prepare(batch: &BatchShared, idx: usize) -> Result<MobPlan, ()> {
-    let job = batch.jobs[idx].as_ref().ok_or(())?;
+/// One mob's probe bundle. Shared by the pool's compute closure and (through
+/// [`env_or`] and [`MobPlanSet::targeting`]) by the inline fallback, so the
+/// off-tick and serial paths run the same expressions.
+///
+/// `breg()` cannot be missing mid-tick — `mob_tick` returns before it starts
+/// without a registry — so a `None` here is a pool-side loss: `Err(())` leaves
+/// the slot without a plan, and the commit recomputes inline.
+fn probe_mob(
+    job: &MobJobInput,
+    players: &[TargetPlayer],
+    dim: DimId,
+    day: bool,
+    hostile: bool,
+) -> Result<MobPlan, ()> {
     let reg = breg().ok_or(())?;
-    let env = env_probe(batch.dim, reg, job.mob.etype, job.pos);
-    let pet = matches!(job.mob.etype, 15 | 122).then(|| {
-        pet_probe(batch.dim, reg, job.mob.eid, job.pos, &batch.players)
-    });
+    let env = env_probe(dim, reg, job.mob.etype, job.pos);
+    let pet = matches!(job.mob.etype, 15 | 122)
+        .then(|| pet_probe(dim, reg, job.mob.eid, job.pos, players));
     let provoked = job.hurt_at.elapsed() < Duration::from_secs(10);
     let targeting = compute_targeting(
         job.mob.etype,
@@ -1003,16 +1310,15 @@ fn prepare(batch: &BatchShared, idx: usize) -> Result<MobPlan, ()> {
             job.pos.1.floor() as i32,
             job.pos.2.floor() as i32,
         ),
-        &batch.players,
-        batch.dim,
+        players,
+        dim,
         reg,
-        batch.day,
-        batch.hostile,
+        day,
+        hostile,
         provoked,
         env.in_water,
         env.sky_height,
     );
-    TICKPAR_COMPUTED.fetch_add(1, Ordering::Relaxed);
     Ok(MobPlan {
         pos: job.pos,
         env,
@@ -1021,16 +1327,12 @@ fn prepare(batch: &BatchShared, idx: usize) -> Result<MobPlan, ()> {
     })
 }
 
-/// Per-dimension plan set. `take_valid` resolves slot `i` (waiting on the
-/// worker if needed) and returns the plan only while it still describes the
-/// world the commit is about to act on.
+/// One dimension's dispatched probe batch. `take_valid` resolves slot `i`
+/// (waiting on the worker if needed) and returns the plan only while it still
+/// describes the mob and the world the commit is about to act on.
 pub(crate) struct MobPlanSet {
-    batch: Option<Arc<BatchShared>>,
-    len: usize,
-    epoch: u64,
-    gen_seq: u64,
+    batch: TickStageBatch<MobJobInput, MobPlan>,
     players: Arc<Vec<TargetPlayer>>,
-    stalled: bool,
 }
 
 impl MobPlanSet {
@@ -1038,56 +1340,21 @@ impl MobPlanSet {
     /// batch was dispatched — the plans' world reads are still the world the
     /// serial code would have seen.
     pub(crate) fn epoch_fresh(&self) -> bool {
-        CHUNK_VERSION_SEQ.load(Ordering::Relaxed) == self.epoch
-            && crate::current_gen_seq() == self.gen_seq
+        self.batch.epoch_fresh()
     }
 
     /// Slot `i`'s plan, iff a worker produced one and it was captured at this
     /// exact mob position with a still-fresh epoch.
     pub(crate) fn take_valid(&mut self, i: usize, pos: (f64, f64, f64)) -> Option<MobPlan> {
         let plan = self.resolve(i)?;
-        if plan.pos == pos && self.epoch_fresh() {
-            TICKPAR_FRESH.fetch_add(1, Ordering::Relaxed);
-            Some(plan)
-        } else {
-            TICKPAR_STALE.fetch_add(1, Ordering::Relaxed);
-            None
-        }
+        let fresh = plan.pos == pos && self.batch.epoch_fresh();
+        self.batch.accept(fresh).then_some(plan)
     }
 
+    /// Slot `i`'s plan, waiting on its worker if needed. `None` when the plan
+    /// was gated out, lost to a panic or timeout, or the batch stalled.
     fn resolve(&mut self, i: usize) -> Option<MobPlan> {
-        if self.stalled {
-            return None;
-        }
-        let batch = self.batch.as_ref()?;
-        if i >= batch.jobs.len() {
-            return None;
-        }
-        let mut results = batch.results.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            if let Some(r) = results[i].take() {
-                return match r {
-                    Slot::Done(plan) => Some(*plan),
-                    Slot::Failed => {
-                        TICKPAR_FAILED.fetch_add(1, Ordering::Relaxed);
-                        None
-                    }
-                    Slot::Skipped => None,
-                };
-            }
-            let (g, timeout) = batch
-                .done_cv
-                .wait_timeout(results, Duration::from_millis(250))
-                .unwrap_or_else(|e| e.into_inner());
-            results = g;
-            if timeout.timed_out() {
-                // A lost worker must never hang the tick: give up on the whole
-                // batch — later slots resolve instantly as inline fallbacks.
-                self.stalled = true;
-                TICKPAR_FAILED.fetch_add(1, Ordering::Relaxed);
-                return None;
-            }
-        }
+        self.batch.resolve(i)
     }
 
     /// The targeting plan for this mob iff every recorded input (position,
@@ -1116,7 +1383,7 @@ impl MobPlanSet {
             {
                 return t;
             }
-            TICKPAR_STALE.fetch_add(1, Ordering::Relaxed);
+            self.batch.reject(1);
         }
         compute_targeting(
             etype,
@@ -1135,13 +1402,7 @@ impl MobPlanSet {
     }
 }
 
-impl Drop for MobPlanSet {
-    fn drop(&mut self) {
-        prof_note();
-    }
-}
-
-/// Entry point for `live_mob_tick_dimension`: snapshot the planning inputs and
+/// Entry point for `prepare_live_mob_dimension`: snapshot the planning inputs and
 /// hand the pure probes to the pool. Every mutation still happens on the tick
 /// thread; this only prepares answers.
 #[derive(Clone, Copy)]
@@ -1172,38 +1433,14 @@ pub(crate) fn mob_plans(
             })
             .collect(),
     );
-    let mut set = MobPlanSet {
-        batch: None,
-        len: mobs_snap.len(),
-        epoch: CHUNK_VERSION_SEQ.load(Ordering::Relaxed),
-        gen_seq: crate::current_gen_seq(),
-        players: players.clone(),
-        stalled: false,
-    };
-    if !parallel_enabled() || set.len == 0 {
-        return set;
-    }
-    let pool = pool();
-    if !pool.ensure_spawned() {
-        TICKPAR_FAILED.fetch_add(1, Ordering::Relaxed);
-        return set;
-    }
-
     // Job selection mirrors the loop's own early-out gates (dead, cold, dead-
     // soon, spec-less, out of activation range) so workers don't spend time on
     // plans the loop can never consume.
     let activation_full = options.activation >= crate::LoadBudget::FULL.entity_activation_range;
     let activation_sq = (options.activation as f64).powi(2);
-    // The two per-mob buffers ride the tick thread's recycling pool: taken
-    // out with their steady-state capacity and handed back by
-    // `BatchShared::drop`, so a stable mob count allocates nothing here.
-    let mut jobs = take_vec_scratch(&JOB_VECS);
-    let mut results = take_vec_scratch(&RESULT_VECS);
-    jobs.clear();
-    results.clear();
+    let mut inputs: Vec<Option<MobJobInput>> = Vec::with_capacity(mobs_snap.len());
     for (i, m) in mobs_snap.iter().enumerate() {
         let mut job = None;
-        let mut result = None;
         if !dead[i] && hot[i] && *m.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0 {
             let pos_guard = m.pos.lock().unwrap_or_else(|e| e.into_inner());
             let pos = (pos_guard.0, pos_guard.1, pos_guard.2);
@@ -1213,9 +1450,9 @@ pub(crate) fn mob_plans(
                 pos.2.floor() as i32,
             ];
             let activation_ok = activation_full
-                || players.iter().any(|p| {
-                    p.dim == dim && entity_distance_sq(pos, p.pos) <= activation_sq
-                });
+                || players
+                    .iter()
+                    .any(|p| p.dim == dim && entity_distance_sq(pos, p.pos) <= activation_sq);
             if let (true, Some(spec)) = (activation_ok, entity_spec_by_id(m.etype)) {
                 if spec.max_health > 0.0 && cell[1] >= -64 && cell[1] <= 320 {
                     job = Some(MobJobInput {
@@ -1227,60 +1464,70 @@ pub(crate) fn mob_plans(
                 }
             }
         }
-        if job.is_none() {
-            result = Some(Slot::Skipped);
-        }
-        jobs.push(job);
-        results.push(result);
+        inputs.push(job);
     }
+    let probe_players = Arc::clone(&players);
+    let (day, hostile) = (options.day, options.hostile);
+    let batch = run_parallel_stage_batch(
+        TickStage::MobProbe,
+        inputs,
+        true,
+        move |job: &MobJobInput| probe_mob(job, &probe_players, dim, day, hostile),
+    );
+    MobPlanSet { batch, players }
+}
 
-    let batch = Arc::new(BatchShared {
-        jobs,
-        results: Mutex::new(results),
-        done_cv: Condvar::new(),
-        players,
-        dim,
-        day: options.day,
-        hostile: options.hostile,
-    });
-    // Chunk the mob list into fixed-size ranges: each pool task prepares a
-    // contiguous slice and commits it under one lock + one wake, so 500 mobs
-    // cost ~16 tasks and ~16 synchronizations instead of 1,500 of each.
-    // Slots are still indexed by mob position, so resolution order — and
-    // therefore every observable output — is unchanged.
-    let batch_size = mob_batch_size();
-    let mut n = 0u64;
-    let mut start = 0usize;
-    let mut refused = false;
-    while start < batch.jobs.len() {
-        let end = (start + batch_size).min(batch.jobs.len());
-        let pending = batch.jobs[start..end].iter().filter(|j| j.is_some()).count();
-        if pending > 0 {
-            n += pending as u64;
-            if !pool.submit(Work::Plan {
-                batch: batch.clone(),
-                start,
-                end,
-            }) {
-                refused = true;
-                break;
-            }
-        }
-        start = end;
+// ---------------------------------------------------------------------------
+// `MobFireSnapshot`: per-mob field copy for the persistence stage
+// ---------------------------------------------------------------------------
+
+/// Every mutable field of a live [`Mob`], each read under its own lock. The
+/// serial `mob_fire_and_persistence_tick` copied exactly these into the
+/// throwaway `Mob` the persistence step mutates; that copy is the stage's
+/// read-only half, so it runs on the pool and the ordered commit rebuilds the
+/// same `Vec<Mob>` it always did.
+#[derive(Debug, PartialEq)]
+pub(crate) struct MobFields {
+    pub pos: (f64, f64, f64, f32, f32),
+    pub hp: f32,
+    pub last_hit: Instant,
+    pub hurt_at: Instant,
+    pub last_hurt_tick: Option<u64>,
+    pub fuse: i32,
+    pub fire_ticks: i32,
+    pub love: i32,
+    pub air: i32,
+    pub vel: [f64; 3],
+}
+
+/// One mob's fields. The pool's compute closure and the commit's inline
+/// fallback both call this, so the two paths cannot drift apart.
+pub(crate) fn mob_fields(mob: &Mob) -> MobFields {
+    MobFields {
+        pos: *mob.pos.lock().unwrap_or_else(|e| e.into_inner()),
+        hp: *mob.hp.lock().unwrap_or_else(|e| e.into_inner()),
+        last_hit: *mob.last_hit.lock().unwrap_or_else(|e| e.into_inner()),
+        hurt_at: *mob.hurt_at.lock().unwrap_or_else(|e| e.into_inner()),
+        last_hurt_tick: *mob.last_hurt_tick.lock().unwrap_or_else(|e| e.into_inner()),
+        fuse: *mob.fuse.lock().unwrap_or_else(|e| e.into_inner()),
+        fire_ticks: *mob.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()),
+        love: *mob.love.lock().unwrap_or_else(|e| e.into_inner()),
+        air: *mob.air.lock().unwrap_or_else(|e| e.into_inner()),
+        vel: *mob.vel.lock().unwrap_or_else(|e| e.into_inner()),
     }
-    if refused {
-        // The pool is stopping: drop this batch and let the whole dimension
-        // tick run the untouched serial expressions inline — the same fallback
-        // a failed spawn takes, instead of parking the tick on slots no worker
-        // will ever drain. Ranges already accepted still compute; their plans
-        // are simply never consumed (`set.batch` stays `None`), and the last
-        // `Arc` drop returns the two buffers to the scratch pools.
-        TICKPAR_FAILED.fetch_add(n, Ordering::Relaxed);
-        return set;
-    }
-    TICKPAR_REQUESTED.fetch_add(n, Ordering::Relaxed);
-    set.batch = Some(batch);
-    set
+}
+
+/// Dispatch one batch of per-mob field snapshots. The stage reads no world
+/// state — a mob's fields are its own and the tick thread is the only writer —
+/// so no epoch validation is needed.
+pub(crate) fn mob_field_snapshot_batch(mobs: &[Arc<Mob>]) -> TickStageBatch<Arc<Mob>, MobFields> {
+    let inputs: Vec<Option<Arc<Mob>>> = mobs.iter().cloned().map(Some).collect();
+    run_parallel_stage_batch(
+        TickStage::MobFireSnapshot,
+        inputs,
+        false,
+        |mob: &Arc<Mob>| Ok(mob_fields(mob)),
+    )
 }
 
 #[cfg(test)]
@@ -1312,29 +1559,64 @@ mod tests {
         }
     }
 
+    /// A mob a plan can be prepared for. Zombie: a spec'd hostile with no pet,
+    /// tempting, or spider branch, so every plan field is a pure function of
+    /// the shared inputs.
+    fn stub_mob(dim: DimId, eid: i32, x: f64) -> Arc<Mob> {
+        Arc::new(Mob {
+            dim,
+            eid,
+            uuid: [eid as u8; 16],
+            etype: 124,
+            pos: Mutex::new((x, 65.0, x, 0.0, 0.0)),
+            hp: Mutex::new(20.0),
+            last_hit: Mutex::new(Instant::now() - Duration::from_secs(60)),
+            hurt_at: Mutex::new(Instant::now() - Duration::from_secs(60)),
+            last_hurt_tick: Mutex::new(None),
+            vel: Mutex::new([0.0; 3]),
+            fuse: Mutex::new(0),
+            fire_ticks: Mutex::new(0),
+            love: Mutex::new(0),
+            air: Mutex::new(300),
+        })
+    }
+
+    fn stub_job(eid: i32, x: f64) -> MobJobInput {
+        MobJobInput {
+            mob: stub_mob(DimId::Overworld, eid, x),
+            pos: (x, 65.0, x),
+            hurt_at: Instant::now() - Duration::from_secs(60),
+            eye_height: 1.62,
+        }
+    }
+
+    /// A plan set whose slots the caller fills by hand. The batch is dispatched
+    /// (not empty), so `resolve`/`take_valid` see exactly the slot contents the
+    /// test installs — including a slot that never resolves.
     fn make_set(
-        jobs: Vec<Option<MobJobInput>>,
-        results: Vec<Option<Slot>>,
-    ) -> (Arc<BatchShared>, MobPlanSet) {
+        inputs: Vec<Option<MobJobInput>>,
+        results: Vec<Option<StageSlot<MobPlan>>>,
+    ) -> (Arc<StageShared<MobJobInput, MobPlan>>, MobPlanSet) {
         let players = Arc::new(Vec::new());
-        let batch = Arc::new(BatchShared {
-            jobs,
+        let len = inputs.len();
+        let epoch = CHUNK_VERSION_SEQ.load(Ordering::Relaxed);
+        let shared = Arc::new(StageShared {
+            inputs,
             results: Mutex::new(results),
             done_cv: Condvar::new(),
-            players: players.clone(),
-            dim: DimId::Overworld,
-            day: true,
-            hostile: true,
+            compute: Arc::new(|_job: &MobJobInput| Err(())),
+            stage: TickStage::MobProbe,
         });
-        let set = MobPlanSet {
-            batch: Some(batch.clone()),
-            len: batch.jobs.len(),
-            epoch: CHUNK_VERSION_SEQ.load(Ordering::Relaxed),
+        let batch = TickStageBatch {
+            shared: Some(Arc::clone(&shared)),
+            stage: TickStage::MobProbe,
+            len,
+            epoch: Some(epoch),
             gen_seq: crate::current_gen_seq(),
-            players,
+            started: Instant::now(),
             stalled: false,
         };
-        (batch, set)
+        (shared, MobPlanSet { batch, players })
     }
 
     #[test]
@@ -1368,7 +1650,11 @@ mod tests {
         let pos_b = (2.0, 65.0, 2.0);
         let pos_c = (3.0, 65.0, 3.0);
         let (batch, mut set) = make_set(
-            vec![None, None, None],
+            vec![
+                Some(stub_job(1, 1.0)),
+                Some(stub_job(2, 2.0)),
+                Some(stub_job(3, 3.0)),
+            ],
             vec![None, None, None],
         );
         // A writer fills the slots out of order, like racing workers would;
@@ -1381,7 +1667,7 @@ mod tests {
             for (idx, pos) in [(2usize, pos_c), (0, pos_a), (1, pos_b)] {
                 std::thread::sleep(Duration::from_millis(10));
                 writer.results.lock().unwrap_or_else(|e| e.into_inner())[idx] =
-                    Some(Slot::Done(Box::new(stub_plan(pos))));
+                    Some(StageSlot::Done(Box::new(stub_plan(pos))));
                 writer.done_cv.notify_all();
             }
         });
@@ -1397,7 +1683,8 @@ mod tests {
         let _guard = crate::world_guard();
 
         let before = TICKPAR_FAILED.load(Ordering::Relaxed);
-        let (_batch, mut set) = make_set(vec![None], vec![Some(Slot::Failed)]);
+        let (_batch, mut set) =
+            make_set(vec![Some(stub_job(1, 1.0))], vec![Some(StageSlot::Failed)]);
         assert!(set.take_valid(0, (0.0, 0.0, 0.0)).is_none());
         assert_eq!(TICKPAR_FAILED.load(Ordering::Relaxed), before + 1);
     }
@@ -1409,7 +1696,9 @@ mod tests {
         let _guard = crate::world_guard();
 
         let before = TICKPAR_FAILED.load(Ordering::Relaxed);
-        let (_batch, mut set) = make_set(vec![None], vec![Some(Slot::Skipped)]);
+        // A job gated out before dispatch has no slot to fill: the commit
+        // resolves it as an ordinary inline fallback without a failure count.
+        let (_batch, mut set) = make_set(vec![None], vec![None]);
         assert!(set.take_valid(0, (0.0, 0.0, 0.0)).is_none());
         assert_eq!(TICKPAR_FAILED.load(Ordering::Relaxed), before);
     }
@@ -1422,8 +1711,10 @@ mod tests {
 
         let before = TICKPAR_STALE.load(Ordering::Relaxed);
         let plan_pos = (1.0, 65.0, 1.0);
-        let (_batch, mut set) =
-            make_set(vec![None], vec![Some(Slot::Done(Box::new(stub_plan(plan_pos))))]);
+        let (_batch, mut set) = make_set(
+            vec![Some(stub_job(1, plan_pos.0))],
+            vec![Some(StageSlot::Done(Box::new(stub_plan(plan_pos))))],
+        );
         // The mob moved between dispatch and commit (pet teleport, knockback):
         // the plan no longer describes it and must not be consumed.
         assert!(set.take_valid(0, (9.0, 65.0, 9.0)).is_none());
@@ -1437,14 +1728,18 @@ mod tests {
         let _guard = crate::world_guard();
 
         let plan_pos = (1.0, 65.0, 1.0);
-        let (_batch, mut set) =
-            make_set(vec![None], vec![Some(Slot::Done(Box::new(stub_plan(plan_pos))))]);
+        let (_batch, mut set) = make_set(
+            vec![Some(stub_job(1, plan_pos.0))],
+            vec![Some(StageSlot::Done(Box::new(stub_plan(plan_pos))))],
+        );
+        let stale_before = TICKPAR_STALE.load(Ordering::Relaxed);
         // A `set_block` (or generation write) after dispatch bumps the epoch;
         // the plan's world reads no longer describe the world serial would see.
         // Simulated by rewinding the batch's recorded epoch — touching the
         // real global would race other tests' in-flight batches.
-        set.epoch = set.epoch.wrapping_sub(1);
+        set.batch.epoch = Some(CHUNK_VERSION_SEQ.load(Ordering::Relaxed).wrapping_sub(1));
         assert!(set.take_valid(0, plan_pos).is_none());
+        assert_eq!(TICKPAR_STALE.load(Ordering::Relaxed), stale_before + 1);
     }
 
     #[test]
@@ -1456,11 +1751,14 @@ mod tests {
         // A slot that never resolves must not hang the commit: after the
         // timeout the whole batch is marked dead and later slots resolve
         // instantly as fallbacks.
-        let (_batch, mut set) = make_set(vec![None, None], vec![None, None]);
+        let (_batch, mut set) = make_set(
+            vec![Some(stub_job(1, 1.0)), Some(stub_job(2, 2.0))],
+            vec![None, None],
+        );
         let started = Instant::now();
         assert!(set.take_valid(0, (0.0, 0.0, 0.0)).is_none());
         assert!(started.elapsed() >= Duration::from_millis(200));
-        assert!(set.stalled);
+        assert!(set.batch.stalled);
         let again = Instant::now();
         assert!(set.take_valid(1, (0.0, 0.0, 0.0)).is_none());
         assert!(again.elapsed() < Duration::from_millis(50));
@@ -1473,12 +1771,8 @@ mod tests {
         let _guard = crate::world_guard();
 
         let mut set = MobPlanSet {
-            batch: None,
-            len: 4,
-            epoch: CHUNK_VERSION_SEQ.load(Ordering::Relaxed),
-            gen_seq: crate::current_gen_seq(),
+            batch: TickStageBatch::empty(TickStage::MobProbe, 4, true),
             players: Arc::new(Vec::new()),
-            stalled: false,
         };
         for i in 0..4 {
             assert!(set.take_valid(i, (0.0, 0.0, 0.0)).is_none());
@@ -1611,31 +1905,9 @@ mod tests {
                 activation: 32,
             },
         );
-        assert!(set.batch.is_none());
+        assert!(set.batch.shared.is_none());
         assert!(set.take_valid(0, (0.0, 0.0, 0.0)).is_none());
         set_parallel_override(None);
-    }
-
-    #[cfg(megu_vanilla_data)]
-    fn plan_mob(eid: i32, x: f64) -> Arc<Mob> {
-        Arc::new(Mob {
-            dim: DimId::Overworld,
-            eid,
-            uuid: [eid as u8; 16],
-            // Zombie: a spec'd hostile with no pet, tempting, or spider branches,
-            // so every plan field is a pure function of the shared inputs.
-            etype: 124,
-            pos: Mutex::new((x, 65.0, x, 0.0, 0.0)),
-            hp: Mutex::new(20.0),
-            last_hit: Mutex::new(Instant::now() - Duration::from_secs(60)),
-            hurt_at: Mutex::new(Instant::now() - Duration::from_secs(60)),
-            last_hurt_tick: Mutex::new(None),
-            vel: Mutex::new([0.0; 3]),
-            fuse: Mutex::new(0),
-            fire_ticks: Mutex::new(0),
-            love: Mutex::new(0),
-            air: Mutex::new(300),
-        })
     }
 
     #[cfg(megu_vanilla_data)]
@@ -1705,9 +1977,9 @@ mod tests {
         let _guard = crate::world_guard();
         set_parallel_override(Some(true));
         let run = |n: usize, batch: Option<usize>| -> Vec<Option<MobPlan>> {
-            set_mob_batch_override(batch);
+            set_stage_batch_override(batch);
             let mobs: Vec<Arc<Mob>> = (0..n)
-                .map(|i| plan_mob(10_000 + i as i32, i as f64 * 0.5))
+                .map(|i| stub_mob(DimId::Overworld, 10_000 + i as i32, i as f64 * 0.5))
                 .collect();
             let dead = vec![false; n];
             let hot = vec![true; n];
@@ -1755,7 +2027,7 @@ mod tests {
                 }
             }
         }
-        set_mob_batch_override(None);
+        set_stage_batch_override(None);
         set_parallel_override(None);
     }
 
@@ -1808,5 +2080,278 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner())
             .insert(5, (crate::name_to_item("minecraft:carved_pumpkin").unwrap(), 1, Vec::new()));
         assert!(!t.inputs_live(&players));
+    }
+
+    /// The scheduler primitive is stage-agnostic: a stage with no world reads
+    /// and no epoch gate still lands every value in input order, dispatching
+    /// each input exactly once.
+    #[test]
+    fn stage_batch_is_reusable_and_commits_in_input_order() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
+        let inputs: Vec<Option<u32>> = (0..64u32).map(Some).collect();
+        let expected: Vec<u32> = (0..64u32).map(|i| i * 3).collect();
+        let mut dispatched = 0u64;
+        for _ in 0..8 {
+            set_parallel_override(Some(true));
+            let before = TICKPAR_REQUESTED.load(Ordering::Relaxed);
+            let mut batch = run_parallel_stage_batch(
+                TickStage::MobFireSnapshot,
+                inputs.clone(),
+                false,
+                |i: &u32| Ok(i * 3),
+            );
+            let mut committed = Vec::with_capacity(inputs.len());
+            for i in 0..inputs.len() {
+                committed.push(batch.resolve(i).unwrap_or(i as u32 * 3));
+            }
+            dispatched = TICKPAR_REQUESTED.load(Ordering::Relaxed) - before;
+            assert_eq!(committed, expected, "the commit changed the values");
+            assert!(!batch.stalled, "the pool stalled on a live batch");
+            if dispatched == inputs.len() as u64 {
+                break;
+            }
+        }
+        set_parallel_override(None);
+        assert_eq!(
+            dispatched,
+            inputs.len() as u64,
+            "the pool never accepted one job per input"
+        );
+    }
+
+    /// A stage whose compute reads the world hands nothing to a commit whose
+    /// world epoch moved: the value is discarded and the owner recomputes
+    /// inline.
+    #[test]
+    fn stale_epoch_rejects_every_computed_value() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
+        set_parallel_override(Some(true));
+        let inputs: Vec<Option<u32>> = (0..8u32).map(Some).collect();
+        let mut batch =
+            run_parallel_stage_batch(TickStage::MobProbe, inputs, true, |i: &u32| Ok(*i));
+        assert!(batch.epoch_fresh(), "a just-dispatched batch must be fresh");
+        // A `set_block` landing between dispatch and commit is simulated by
+        // rewinding the recorded epoch: touching the real global would race
+        // other tests' in-flight batches.
+        batch.epoch = Some(CHUNK_VERSION_SEQ.load(Ordering::Relaxed).wrapping_sub(1));
+        assert!(!batch.epoch_fresh());
+        let stale_before = TICKPAR_STALE.load(Ordering::Relaxed);
+        for i in 0..8usize {
+            // The value the worker produced is still there — the commit is the
+            // side that must refuse it.
+            assert_eq!(batch.resolve(i).unwrap_or(i as u32), i as u32);
+            assert!(
+                !batch.accept(batch.epoch_fresh()),
+                "a stale value was accepted"
+            );
+        }
+        assert_eq!(
+            TICKPAR_STALE.load(Ordering::Relaxed) - stale_before,
+            8,
+            "every rejected value must be counted as stale"
+        );
+        set_parallel_override(None);
+    }
+
+    /// A panicking job costs exactly its own slot: the commit falls back inline
+    /// for it, the failure is counted, and the pool stays healthy for the next
+    /// batch.
+    #[test]
+    fn panicking_job_fails_only_its_slot_and_pool_stays_healthy() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
+        let mut saw_failure = false;
+        for _ in 0..8 {
+            set_parallel_override(Some(true));
+            let failed_before = TICKPAR_FAILED.load(Ordering::Relaxed);
+            let inputs: Vec<Option<u32>> = (0..12u32).map(Some).collect();
+            let mut batch =
+                run_parallel_stage_batch(TickStage::MobFireSnapshot, inputs, false, |i: &u32| {
+                    assert_ne!(*i, 3, "job 3 explodes");
+                    Ok(*i)
+                });
+            let mut committed = Vec::new();
+            for i in 0..12usize {
+                committed.push(batch.resolve(i).unwrap_or(i as u32));
+            }
+            assert_eq!(
+                committed,
+                (0..12u32).collect::<Vec<_>>(),
+                "the panicking slot must fall back inline, not corrupt the batch"
+            );
+            if TICKPAR_FAILED.load(Ordering::Relaxed) > failed_before {
+                saw_failure = true;
+                break;
+            }
+        }
+        assert!(saw_failure, "the panicking job never reached the pool");
+        let mut healthy = false;
+        for _ in 0..8 {
+            let computed_before = TICKPAR_COMPUTED.load(Ordering::Relaxed);
+            let mut batch = run_parallel_stage_batch(
+                TickStage::MobFireSnapshot,
+                vec![Some(7u32)],
+                false,
+                |i: &u32| Ok(i + 1),
+            );
+            if batch.resolve(0) == Some(8)
+                && TICKPAR_COMPUTED.load(Ordering::Relaxed) > computed_before
+            {
+                healthy = true;
+                break;
+            }
+        }
+        set_parallel_override(None);
+        assert!(
+            healthy,
+            "the pool must keep computing after a panicking job"
+        );
+    }
+
+    /// The persistence stage's snapshot must be the same values, in the same
+    /// order, as the serial per-mob field copy it replaced.
+    #[test]
+    fn mob_field_snapshots_match_the_inline_copy() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
+        let mobs: Vec<Arc<Mob>> = (0..40)
+            .map(|i| stub_mob(DimId::Overworld, 1_000 + i, i as f64 * 0.25))
+            .collect();
+        let mut off_tick = false;
+        for _ in 0..8 {
+            set_parallel_override(Some(true));
+            let before = TICKPAR_COMPUTED.load(Ordering::Relaxed);
+            let mut batch = mob_field_snapshot_batch(&mobs);
+            for (i, mob) in mobs.iter().enumerate() {
+                let fields = batch.resolve(i).unwrap_or_else(|| mob_fields(mob));
+                assert_eq!(
+                    fields,
+                    mob_fields(mob),
+                    "mob {i} snapshot diverged from the inline copy"
+                );
+            }
+            if TICKPAR_COMPUTED.load(Ordering::Relaxed) > before {
+                off_tick = true;
+                break;
+            }
+        }
+        set_parallel_override(None);
+        assert!(off_tick, "the snapshot stage never ran on the pool");
+    }
+
+    /// Every active dimension's probe batch is dispatched before any of them
+    /// commits — the shape `mob_tick` runs so all dimensions compute
+    /// concurrently — and each commit then lands plans bit-identical to the
+    /// inline probe for the same gate set, in registered dimension order.
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn multi_dimension_probe_batches_commit_in_dimension_order() {
+        crate::test_support::require_vanilla_data();
+        // The world read by `env_probe` must not move mid-comparison; the guard
+        // also serializes against the serial/parallel fixture's override window.
+        let _guard = crate::world_guard();
+
+        let dims = [DimId::Overworld, DimId::Nether, DimId::End];
+        let mobs: Vec<Arc<Mob>> = (0..24usize)
+            .map(|i| stub_mob(dims[i % dims.len()], 20_000 + i as i32, i as f64 * 1.5))
+            .collect();
+        let per_dim: Vec<Vec<Arc<Mob>>> = dims
+            .iter()
+            .map(|dim| mobs.iter().filter(|mob| mob.dim == *dim).cloned().collect())
+            .collect();
+        let dead: Vec<Vec<bool>> = per_dim.iter().map(|m| vec![false; m.len()]).collect();
+        let hot: Vec<Vec<bool>> = per_dim.iter().map(|m| vec![true; m.len()]).collect();
+        // What each commit must land: the inline probe over the same gates.
+        let expected: Vec<Vec<MobPlan>> = dims
+            .iter()
+            .enumerate()
+            .map(|(k, dim)| {
+                per_dim[k]
+                    .iter()
+                    .map(|mob| {
+                        let job = plan_job(mob).expect("a spec'd mob always yields a job");
+                        probe_mob(&job, &[], *dim, true, true)
+                            .expect("the inline probe cannot fail")
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let mut proven = false;
+        for _ in 0..8 {
+            set_parallel_override(Some(true));
+            // Phase 1: dispatch every dimension.
+            let mut sets: Vec<MobPlanSet> = dims
+                .iter()
+                .enumerate()
+                .map(|(k, dim)| {
+                    mob_plans(
+                        *dim,
+                        &per_dim[k],
+                        &[],
+                        &dead[k],
+                        &hot[k],
+                        MobPlanOptions {
+                            day: true,
+                            hostile: true,
+                            activation: i32::MAX,
+                        },
+                    )
+                })
+                .collect();
+            // Phase 2: commit in `DimId::all_registered()` order.
+            let mut committed: Vec<Vec<Option<MobPlan>>> = Vec::with_capacity(dims.len());
+            for (k, mobs_k) in per_dim.iter().enumerate() {
+                let mut row = Vec::with_capacity(mobs_k.len());
+                for (i, mob) in mobs_k.iter().enumerate() {
+                    let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                    row.push(sets[k].take_valid(i, (x, y, z)));
+                }
+                committed.push(row);
+            }
+            if committed.iter().flatten().any(Option::is_none) {
+                // A concurrent serial-mode window; the pool produced nothing.
+                continue;
+            }
+            for (k, row) in committed.iter().enumerate() {
+                for (i, plan) in row.iter().enumerate() {
+                    let plan = plan.as_ref().expect("checked above");
+                    assert!(
+                        plans_equal(plan, &expected[k][i]),
+                        "dimension {} mob {i} diverged from the inline probe",
+                        dims[k].index()
+                    );
+                }
+            }
+            proven = true;
+            break;
+        }
+        set_parallel_override(None);
+        assert!(
+            proven,
+            "the pool never produced plans for every dimension's batch"
+        );
+    }
+
+    #[cfg(megu_vanilla_data)]
+    fn plan_job(mob: &Arc<Mob>) -> Option<MobJobInput> {
+        let spec = entity_spec_by_id(mob.etype)?;
+        let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        Some(MobJobInput {
+            mob: mob.clone(),
+            pos: (x, y, z),
+            hurt_at: *mob.hurt_at.lock().unwrap_or_else(|e| e.into_inner()),
+            eye_height: spec.eye_height,
+        })
     }
 }
