@@ -201,14 +201,27 @@ ratchet_ws_nc "lock/rwlock unwraps (no new poison cascades)" \
 #     per-item gates cannot prune a file another consumer compiles whole;
 #   * `src/brigadier.rs`/`src/brigadier_wire.rs`, partially-live vanilla library ports whose
 #     remaining test-only API has to be enumerated one item at a time;
-#   * three items whose gating would only move the warning: `anticheat_world_tests`
-#     `wire_states` is the last non-vanilla caller of `main::chunk_data_opt`, and
-#     `player_locale`/`player_chat_colors` are what read `ClientInformation.locale`/
-#     `.chat_colors`, so gating them leaves the decoded field unread.
+#   * two items whose gating would only move the warning: `player_locale`/
+#     `player_chat_colors` are what read `ClientInformation.locale`/`.chat_colors`, so gating
+#     them leaves the decoded field unread (rustc ignores derived impls for dead-code
+#     analysis, so `#[derive(Debug)]` does not count as the read).
 # The other 12 were retired down to 4 by LT-DEBT-LOCK-ORDER (8 more removed across
 # combat/save/commands/villager/anvil/mob/spawner).
 # 21 -> 13: central tightening after LT-DEBT-LOCK-ORDER landed cleanly.
-ratchet_ws "allow(dead_code) attributes (workspace)" 'allow\(dead_code\)' 13 \
+# 13 -> 11: two more retired where the silencer was the wrong spelling.
+#   * `anticheat_world_tests` is a `megu_vanilla_data` fixture from its first line to its
+#     last, so it now carries `#![cfg(megu_vanilla_data)]` like `container_tests` and
+#     `explode_owner_tests` do in `main.rs`; `wire_states` lost the conditional allowance it
+#     needed only to stay readable in a strict-public checkout.
+#   * `menus_and_items::dropped_trim_component_count` had exactly one reader, the loot
+#     materializer regression test, so the accessor moved into that test module instead of
+#     being silenced in every production build. `tools/cfg_fork_audit.py` did not see it
+#     either way (it counts `cfg(...)`, not `cfg_attr(...)`), so that baseline is unchanged.
+# The 11 left are the cases below, each argued at its site; the `#[path]`-included four and
+# the two brigadier ports cannot be pruned without editing a file another consumer compiles
+# whole or another lane owns, and `connection_limits::MAX_PRELOGIN_FRAME_BYTES` waits on the
+# one-line wire at `src/play_protocol.rs:1476` (still a literal `64 * 1024` there).
+ratchet_ws "allow(dead_code) attributes (workspace)" 'allow\(dead_code\)' 11 \
   "Dead code should be deleted or wired, not silenced. A new allowance needs an explicit decision."
 
 # SHA-256 keeps being re-implemented per crate (mod-adapter-core, proto,

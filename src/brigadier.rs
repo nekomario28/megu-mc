@@ -51,7 +51,16 @@
 //!   vanilla `execute ... run` flow), `CommandNode.findAmbiguities`, and the Commands tree
 //!   packet builder. They are named here so a later slice does not mistake their absence for
 //!   an oversight.
-#![allow(dead_code)] // no consumer yet: slice 2 wires this into run_command_ctx.
+//
+// The allowance is module-wide because this is a whole library port, not a slice of one.
+// `commands_core` and `commands_execute` drive the tree, the dispatcher and the reader; the
+// surface no live caller reads yet belongs to the remaining argument types and the staged
+// `.mcfunction` / `execute ... run` slices: the integer/long/float/double `get_*` getters,
+// `get_all_usage`/`get_smart_usage`, `execute_reader`, the `*ArgumentBuilder` aliases.
+// Pruning it one item at a time would have to delete the `brigadier_tests.rs` assertions that
+// pin each one, and per-item `#[cfg(test)]` gates are what `tools/cfg_fork_audit.py` forbids
+// here (this file's ceiling is 0). Delete the allowance with the slice that consumes the rest.
+#![allow(dead_code)]
 
 use std::any::Any;
 use std::cmp::Ordering;

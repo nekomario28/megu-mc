@@ -1,4 +1,11 @@
 //! Anti-xray and anti-fullbright against the generated world: what reaches the wire.
+//!
+//! Every fixture here decodes a real chunk and names real vanilla blocks, so the whole module
+//! is a `megu_vanilla_data` fixture - the same gate `main.rs` puts on `container_tests` and
+//! `explode_owner_tests`. A strict-public checkout compiles it out whole. Without that gate the
+//! decode helpers (`rv`, `read_container`, `wire_states`) would need a per-item dead-code
+//! allowance, because no fixture such a build keeps ever reads them.
+#![cfg(megu_vanilla_data)]
 use super::*;
 
 #[cfg(megu_vanilla_data)]
@@ -59,9 +66,6 @@ fn read_container(b: &[u8], i: &mut usize, n: usize, global: bool) -> Vec<u32> {
 }
 
 /// The block states a chunk's section data puts on the wire.
-// Kept compiled without vanilla data: this is the only non-vanilla-test caller
-// of `main::chunk_data_opt`, and dropping it would orphan that helper.
-#[cfg_attr(not(megu_vanilla_data), allow(dead_code))]
 fn wire_states(dim: DimId, cx: i32, cz: i32, gen: &mut GenSources) -> Vec<Vec<u32>> {
     let data = chunk_data_opt(cx, cz, dim, gen, true);
     let mut i = 0;

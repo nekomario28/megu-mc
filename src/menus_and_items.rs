@@ -6394,11 +6394,6 @@ fn loot_trim_payload(
 static DROPPED_TRIM_COMPONENTS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-#[cfg_attr(not(test), allow(dead_code))] // read by the materializer regression test
-pub(crate) fn dropped_trim_component_count() -> u64 {
-    DROPPED_TRIM_COMPONENTS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 fn note_dropped_trim_component(item: &str, err: &LootMaterializeError) {
     use std::sync::atomic::Ordering;
     static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
@@ -7242,6 +7237,13 @@ fn loot_item_to_stack_logged(
 mod loot_materializer_tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    /// Count of trim components a stack had to ship without. The regression test
+    /// is the only reader - [`note_dropped_trim_component`] counts and logs, it
+    /// never reads the total back - so the accessor lives with its one caller.
+    fn dropped_trim_component_count() -> u64 {
+        DROPPED_TRIM_COMPONENTS.load(std::sync::atomic::Ordering::Relaxed)
+    }
 
     fn loot(item: &str, count: i32) -> crate::chest_loot::LootItem {
         crate::chest_loot::LootItem {
