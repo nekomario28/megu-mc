@@ -4,8 +4,8 @@
   <p><strong>Clean-room Rust server &amp; native GPU client for Minecraft: Java Edition 1.21.1 — zero JVM, zero OpenGL.</strong></p>
   <p>
     <a href="https://github.com/nekomario28/megu-mc/releases"><img src="https://img.shields.io/github/v/release/nekomario28/megu-mc?include_prereleases&style=flat-square&label=release&color=e05d44" alt="Latest Release"></a>
-    <a href="https://github.com/nekomario28/megu-mc/actions/workflows/ci.yml"><img src="https://github.com/nekomario28/megu-mc/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-    <a href="https://github.com/nekomario28/megu-mc/actions/workflows/cross-platform.yml"><img src="https://github.com/nekomario28/megu-mc/actions/workflows/cross-platform.yml/badge.svg" alt="Cross-Platform"></a>
+    <a href="https://github.com/nekomario28/megu-mc/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/nekomario28/megu-mc/ci.yml?style=flat-square&label=CI" alt="CI"></a>
+    <a href="https://github.com/nekomario28/megu-mc/actions/workflows/cross-platform.yml"><img src="https://img.shields.io/github/actions/workflow/status/nekomario28/megu-mc/cross-platform.yml?style=flat-square&label=Cross-Platform" alt="Cross-Platform"></a>
     <a href="https://megu.megumin.tech/"><img src="https://img.shields.io/badge/minecraft-1.21.1-2ea44f?style=flat-square" alt="Minecraft 1.21.1"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-LGPL--3.0--or--later-blue?style=flat-square" alt="License: LGPL-3.0-or-later"></a>
     <a href="https://github.com/sponsors/nekomario28"><img src="https://img.shields.io/github/sponsors/nekomario28?label=Sponsors&color=db61a2&style=flat-square" alt="GitHub Sponsors"></a>
@@ -17,15 +17,23 @@
 
 ---
 
-Megu is a free, open-source, clean-room reimplementation of **Minecraft: Java Edition 1.21.1** in Rust — a dedicated server (`megu`) and a pure-`wgpu` native GPU client (`megu-client-gpu`) built for low memory usage, fast startup, and zero OpenGL / JVM dependency.
+Megu is a free, open-source, clean-room reimplementation of **Minecraft: Java Edition 1.21.1** in Rust: a dedicated server (`megu`) and a pure-`wgpu` native GPU client (`megu-client-gpu`) built for low memory usage, fast startup, and zero JVM or OpenGL dependencies.
 
-> **Beta Status (`v0.1.0-beta.2`)**: Early pre-release. Core 1.21.1 gameplay, native Vulkan/DX12/Metal rendering, and data-driven mods work today, while 100% vanilla worldgen/AI coverage and arbitrary Java Mixin execution remain in progress. See the [Roadmap](specs/ROADMAP.md).
+> **Beta Status (`v0.1.0-beta.2`)**: Pre-release software. Core 1.21.1 survival gameplay, native Vulkan / DX12 / Metal rendering, and data-driven mods work today, while 100% general-seed worldgen parity and arbitrary Java Mixin execution remain in progress. See the [Roadmap](specs/ROADMAP.md) and [Operator Guide](docs/operator-guide.md).
 
-> **Start here:** the **[Operator Guide](docs/operator-guide.md)** explains the clean split between the dedicated server (`megu`) and the native GPU client (`megu-client-gpu`), with first-boot, mods, and admin commands.
+## Why Megu
+
+| Dedicated Server (`megu`) | Native GPU Client (`megu-client-gpu`) | Mods &amp; Native SDK |
+| :--- | :--- | :--- |
+| Vanilla 1.21.1 protocol 767 on port **25565** | Pure `wgpu` (Vulkan / DX12 / Metal) — zero OpenGL, zero JVM | Native `.mmod` format + `--compat-jar` for Modrinth / CurseForge JARs |
+| Async chunk delivery + pre-compressed chunk-frame cache | Vanilla-by-default render path + opt-in enhanced visuals &amp; QoL | Tiered JVM-free NeoForge / Fabric compatibility (`Create 6.0.10`, data-driven packs) |
+| Pure-Rust TTY TUI / `--cli`, `systemd` `sd_notify`, Docker | First-launch hardware auto-tune + optional RAM budget slider | JVM-free pre-flight via `megu-mod-check` or [megu.megumin.tech/#checker](https://megu.megumin.tech/#checker) |
+| Hardened auth, DDoS limits &amp; zero-unwrap packet ingress | Reuses Official Launcher, PrismLauncher &amp; Modrinth App assets | Sandboxed WASM runtime (`megu-wasm-mod-runtime`) + [`sdk/megu-mod-sdk`](sdk/megu-mod-sdk) |
+| Reversible Vanilla Anvil world import &amp; export | E2EE Friends &amp; isolated `127.0.0.1:0` LAN hosting | Drop data-driven mods in `mods/` — no Java required |
 
 ## Measured Performance
 
-`WARM=1 bash tools/load_compare.sh 20 0` — a 20-second **moving-viewer** load test (same seed, view distance and movement script, Linux x86_64): Vanilla 1.21.1 `server.jar` vs `megu`.
+`WARM=1 bash tools/load_compare.sh 20 0` — 20-second **moving-viewer** load test (same seed, view distance, and movement script, Linux x86_64): Vanilla 1.21.1 `server.jar` vs `megu`.
 
 | Metric | **Megu** | Vanilla 1.21.1 | Δ |
 | :--- | ---: | ---: | ---: |
@@ -34,37 +42,46 @@ Megu is a free, open-source, clean-room reimplementation of **Minecraft: Java Ed
 | Memory (VmRSS) | **331 MiB** | 1,122 MiB | **−70%** |
 | Threads | **16** | 66 | **−76%** |
 
-<sub>**CPU ms per delivered chunk** is the server process's CPU time over the measured window divided by the chunks the driver actually received (login + moving window) — a whole-server streaming cost, not worldgen CPU time alone. Benchmark conditions, identical on both sides: same seed (0), `level-type=minecraft:normal`, view distance 4 / simulation distance 5, the same movement script, **network compression disabled** (`network-compression-threshold=-1` / `MEGU_COMPRESSION_THRESHOLD=-1`) and **anti-cheat disabled** on `megu` (`MEGU_ANTICHEAT=off`) so neither side pays for a codec or kicks the world-model-free driver. Idle `megu` sits at ~122 MiB. Reproduce with `WARM=1 bash tools/load_compare.sh 20 0`. Honest scope: Megu is a beta implementing fewer vanilla features, so part of the gap is "does less", not "does it cheaper"; general-seed 100% worldgen parity and arbitrary Java Mixin execution remain in progress.</sub>
-
-## Why Megu
-
-| Dedicated Server (`megu`) | Native GPU Client (`megu-client-gpu`) | Mods &amp; Native SDK |
-| :--- | :--- | :--- |
-| Vanilla 1.21.1 on port **25565** | Pure `wgpu` — Vulkan / DX12 / Metal | `.mmod` native format + `--compat-jar` for Modrinth / CurseForge JARs |
-| Async chunk delivery + pre-compressed chunk-frame cache | Zero OpenGL, zero JVM — one native binary | Tiered JVM-free NeoForge / Fabric compatibility (`Create 6.0.10`, 35+ mixed-modpack E2E) |
-| Pure-Rust TTY auto-detect TUI or `--cli`; `systemd` `sd_notify` | Greedy-meshed translucent clouds, 64-light dynamic light cache | `megu-mod-check` pre-flight without a JVM (or in-browser at [megu.megumin.tech/#checker](https://megu.megumin.tech/#checker)) |
-| Hardened auth, DDoS &amp; zero-unwrap ingress | First-launch hardware auto-tune + eye-comfort optics | Typed builders, packaging &amp; test harness in [`sdk/megu-mod-sdk`](sdk/megu-mod-sdk) |
-| Reversible Vanilla Anvil world import/export | Official Launcher, PrismLauncher &amp; Modrinth App compatible | Data-driven mods: drop in `mods/`, no Java required |
+<sub>**CPU ms per delivered chunk** is total server CPU time over the measured window divided by the chunks delivered to the driver (login + moving window). Identical conditions on both sides: seed `0`, `level-type=minecraft:normal`, view distance `4` / simulation distance `5`, identical movement script, network compression disabled (`-1`), and anti-cheat off on `megu` (`MEGU_ANTICHEAT=off`) so neither side pays codec cost or kicks the driver. Idle `megu` sits at ~122 MiB. Honest scope: Megu is a beta implementing fewer vanilla subsystems, so part of the gap reflects less work rather than strictly cheaper work.</sub>
 
 ## Quick Start
 
-**Players** — pick one from the **[Downloads page](https://megu.megumin.tech/#downloads)** or **[GitHub Releases](https://github.com/nekomario28/megu-mc/releases)**:
+### Players
 
-| OS / Launcher | File / Command |
-| :--- | :--- |
-| **Windows (x86_64)** | [`megu-installer-windows-x86_64.exe`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-installer-windows-x86_64.exe) — standalone installer, `gui` arg for GUI mode |
-| **Linux (x86_64)** | `curl -fsSL https://raw.githubusercontent.com/nekomario28/megu-mc/main/tools/install_linux.sh \| sh` (or [`megu-installer-linux-x86_64`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-installer-linux-x86_64)) |
-| **macOS (Apple Silicon)** | [`megu-installer-macos-arm64`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-installer-macos-arm64) |
-| **Prism Launcher** | [`megu-prism-1.21.1.zip`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-prism-1.21.1.zip) (ready-to-use custom-patch instance; requires `megu-client-gpu` from `megu-installer` or an OS archive) or run `megu-installer prism`. Modrinth App instances, worlds, and `mods/` are read directly by `megu-client-gpu`; no `.mrpack` is needed. Optional Fabric/NeoForge bridge mod: [`megu-integrated.jar`](https://github.com/nekomario28/megu-mc/releases/tag/v0.1.0-beta.2) in Releases. |
+Download an installer or universal bundle from **[megu.megumin.tech/#downloads](https://megu.megumin.tech/#downloads)** or **[GitHub Releases](https://github.com/nekomario28/megu-mc/releases)**:
 
-The installer stages `megu-client-gpu` into `<minecraft_dir>/bin/` and registers the **Megu (1.21.1)** launcher profile. On first launch the client reuses an existing 1.21.1 client JAR from the Official Launcher, PrismLauncher or Modrinth App — or fetches and SHA-1-verifies it from Mojang's CDN. It can read existing launcher installs, worlds, and `mods/` directly. No Java, no `-Xmx` tuning: adjust the optional RAM budget slider anytime in **Settings → Video**.
+| Platform | Installer / Quick Command | Universal Bundle |
+| :--- | :--- | :--- |
+| **Windows (x64)** | [`megu-installer-windows-x64.exe`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-installer-windows-x64.exe) (`gui` arg for GUI mode) | [`megu-windows-x64.zip`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-windows-x64.zip) |
+| **macOS (Apple Silicon + Intel)** | [`megu-installer-macos-universal`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-installer-macos-universal) | [`megu-macos-universal.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-macos-universal.tar.gz) |
+| **Linux (x86_64, glibc)** | `curl -fsSL https://raw.githubusercontent.com/nekomario28/megu-mc/main/tools/install_linux.sh \| sh` or [`megu-installer-linux-x64`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-installer-linux-x64) | [`megu-linux-x64.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-linux-x64.tar.gz) |
+| **Linux (ARM64, glibc)** | [`megu-installer-linux-arm64`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-installer-linux-arm64) | [`megu-linux-arm64.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-linux-arm64.tar.gz) |
+| **Prism Launcher** | [`megu-prism-1.21.1.zip`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-prism-1.21.1.zip) (or `megu-installer prism`) | Optional bridge mod: [`megu-integrated.jar`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-integrated.jar) |
 
-**Verify a pinned Linux server archive before installing** — the example pins `v0.1.0-beta.2`; change `TAG` only when intentionally selecting another release. The release publishes `SHA256SUMS-all.txt`; the commands extract the selected archive's entry to `SHA256SUMS.txt` so `sha256sum -c` verifies just the downloaded file:
+- Each universal bundle ships `megu` (dedicated server), `megu-client-gpu` (native GPU client), and `megu-installer`.
+- On first launch, `megu-client-gpu` reuses an existing 1.21.1 client JAR from the Official Launcher, PrismLauncher, or Modrinth App — or downloads and SHA-1-verifies it directly from Mojang's CDN. **Clean-room:** no Mojang code or assets ship in this repository.
+- No Java or `-Xmx` tuning required. Adjust the optional RAM budget anytime in **Settings → Video**.
+- Additional targets (static `*-musl` Linux servers, dynamic `*-musl` GPU clients, FreeBSD x86_64, Linux RISC-V 64, Windows ARM64) are opt-in release lanes; see the [Platform Support Matrix](docs/PLATFORMS.md).
+
+### Server Admins
+
+```sh
+./megu-installer server --dir ./megu-server
+# Review the Minecraft EULA and set eula=true in ./megu-server/eula.txt:
+cd ./megu-server && ./megu                 # defaults to port 25565
+```
+
+Import an existing Vanilla world anytime with `--import-anvil` or `MEGU_ANVIL_WORLD_DIR`.
+
+<details>
+<summary><strong>Verify a pinned Linux bundle with SHA-256 before extracting (v0.1.0-beta.2)</strong></summary>
+
+The release publishes `SHA256SUMS.txt` and `SHA256SUMS-all.txt`. Extract just your target archive's entry before running `sha256sum -c`:
 
 ```sh
 TAG=v0.1.0-beta.2
-TARGET=linux-x86_64
-ARCHIVE="megu-${TAG}-${TARGET}.tar.gz"
+TARGET=linux-x64
+ARCHIVE="megu-${TARGET}.tar.gz"
 BASE="https://github.com/nekomario28/megu-mc/releases/download/${TAG}"
 curl -fLO "${BASE}/${ARCHIVE}"
 curl -fLO "${BASE}/SHA256SUMS-all.txt"
@@ -75,110 +92,68 @@ tar -xzf "${ARCHIVE}"
 "./megu-${TAG}-${TARGET}/megu-installer" server --dir ./megu-server
 ```
 
-**Server admins** — one command from any full platform archive:
-
-```sh
-./megu-installer server --dir ./megu-server
-# Set eula=true in ./megu-server/eula.txt after reviewing the Minecraft EULA:
-cd ./megu-server && ./megu                 # defaults to port 25565
-```
-
-<details>
-<summary><strong>All 12 platform archives (v0.1.0-beta.2)</strong> — desktop archives contain <code>megu</code>, <code>megu-client-gpu</code>, and <code>megu-installer</code>; server-only and musl-client archives differ</summary>
-
-| Target | Full Archive | Included Binaries |
-| :--- | :--- | :--- |
-| **`windows-x86_64`** | **[`megu-v0.1.0-beta.2-windows-x86_64.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-v0.1.0-beta.2-windows-x86_64.tar.gz)** | `megu.exe`, `megu-client-gpu.exe`, `megu-installer.exe` |
-| **`windows-arm64`** | **[`megu-v0.1.0-beta.2-windows-arm64.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-v0.1.0-beta.2-windows-arm64.tar.gz)** | `megu.exe`, `megu-client-gpu.exe`, `megu-installer.exe` |
-| **`linux-x86_64`** | **[`megu-v0.1.0-beta.2-linux-x86_64.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-v0.1.0-beta.2-linux-x86_64.tar.gz)** | `megu`, `megu-client-gpu`, `megu-installer` |
-| **`linux-arm64`** | **[`megu-v0.1.0-beta.2-linux-arm64.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-v0.1.0-beta.2-linux-arm64.tar.gz)** | `megu`, `megu-client-gpu`, `megu-installer` |
-| **`macos-arm64`** | **[`megu-v0.1.0-beta.2-macos-arm64.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-v0.1.0-beta.2-macos-arm64.tar.gz)** | `megu`, `megu-client-gpu`, `megu-installer` |
-| **`macos-x86_64`** | **[`megu-v0.1.0-beta.2-macos-x86_64.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-v0.1.0-beta.2-macos-x86_64.tar.gz)** | `megu`, `megu-client-gpu`, `megu-installer` |
-| **`linux-x86_64-musl`** | **[`megu-v0.1.0-beta.2-linux-x86_64-musl.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-v0.1.0-beta.2-linux-x86_64-musl.tar.gz)** | Server-only (static): `megu`, `megu-installer` |
-| **`linux-arm64-musl`** | **[`megu-v0.1.0-beta.2-linux-arm64-musl.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-v0.1.0-beta.2-linux-arm64-musl.tar.gz)** | Server-only (static): `megu`, `megu-installer` |
-| **`freebsd-x86_64`** | **[`megu-v0.1.0-beta.2-freebsd-x86_64.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-v0.1.0-beta.2-freebsd-x86_64.tar.gz)** | Server-only: `megu`, `megu-installer` |
-| **`linux-riscv64`** | **[`megu-v0.1.0-beta.2-linux-riscv64.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-v0.1.0-beta.2-linux-riscv64.tar.gz)** | Server-only: `megu`, `megu-installer` |
-| **`linux-x86_64-musl-client`** | **[`megu-v0.1.0-beta.2-linux-x86_64-musl-client.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-v0.1.0-beta.2-linux-x86_64-musl-client.tar.gz)** | GPU-client-only (dynamic musl): `megu-client-gpu` |
-| **`linux-arm64-musl-client`** | **[`megu-v0.1.0-beta.2-linux-arm64-musl-client.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-v0.1.0-beta.2-linux-arm64-musl-client.tar.gz)** | GPU-client-only (dynamic musl): `megu-client-gpu` |
-
-> **Which binary do I run?** `megu-client-gpu` is the native GPU game client for playing (`megu-client` is the headless/CLI client and status probe); `megu` runs the dedicated server. `megu-client-gpu` obtains Vanilla 1.21.1 assets by itself on first launch, so `megu-installer` is a convenience for staging the binary and launcher profile, never a prerequisite.
-
 </details>
 
 ## Verified Feature Highlights (v0.1.0-beta.2)
 
-- **Server:** Vanilla 1.21.1 on port **25565** by default, with 51/51 GameRules, 42/42 Enchantments, 39/39 Effects, Vanilla fuels and death messages. Built-in pure-Rust TTY-auto-detect TUI or plain CLI (`--cli`), `systemd` `sd_notify`, Hub `/server`/`/hub`/`/world`, Survival Moderator `/megu mod`, hardened authentication, DDoS and zero-unwrap ingress, and `.mmod` / `.jar` recognition.
-- **Client:** Pure `wgpu` eye-comfort optics (`comfort_exposure`, `indirect_light_bounce`, Snell water refraction, dawn/dusk air-mass optics and three-layer translucent clouds); per-part lit entities, mobs and block entities, mob cascade and contact shadows, universal data-driven dynamic lights (Vanilla, redstone and modded), and 3D enchantment glint — held-item and worn-armor foil plus emissive eye layers, drawn in vanilla's additive lightmap-free entity pass (2D item icons await the icon foil pass). First-launch audio defaults to 50% master / 45% music with a `Loud Sound Limiter` dB display. Installed vs `[+ Browse]` Mod Menu supports in-process Soft Reload; E2EE Friends and LAN use isolated `127.0.0.1:0` hosting. OS locale, clipboard, Japanese IME and a four-line sign editor are supported.
-- **Opt-in extensions (off by default for strict Vanilla parity):** 3D directional shadow-light gameplay (`directional_shadow_light`, `/megu shadowlight on|off`, or the local client Settings toggle); chunk-loader-free O(1) unloaded catch-up (`lazy_catchup`, `/megu lazycatchup on|off`, or the local client Settings toggle); custom-shaped Nether portals (`MEGU_CUSTOM_PORTAL_SHAPES=1`).
+- **Server (`megu`):**
+  - Vanilla 1.21.1 protocol 767 (port **25565**): **58/58** C2S Play packets, **51/51** GameRules, **92/92** Brigadier command roots, **42/42** Enchantments, **39/39** Effects, Vanilla fuels and death messages.
+  - Backed by automated 1.21.1 bytecode specification gates covering redstone/fluid/portal physics, entity physics, combat/survival, and spawning/village rules.
+  - Pure-Rust TTY auto-detect TUI or `--cli`, `systemd` `sd_notify`, Hub (`/server`, `/hub`, `/world`), Survival Moderator (`/megu mod`), hardened auth / DDoS limits / zero-unwrap ingress, and NeoForge / Fabric configuration negotiation.
+- **Native GPU Client (`megu-client-gpu`):**
+  - Pure `wgpu` (Vulkan / DX12 / Metal) with a **strictly vanilla default render path**, first-launch hardware auto-tune, unified keyboard/mouse/container/mod keybinding, per-part lit entities/mobs/block entities, mob shadows, data-driven dynamic lights, and 3D enchantment glint on held items and worn armor (2D item icons await the icon foil pass).
+  - First-launch audio defaults to 50% master / 45% music with a `Loud Sound Limiter` dB meter.
+  - Installed / `[+ Browse]` Mod Menu with in-process Soft Reload, Tier-2 `megu:gui_v1` mod HUD overlay, E2EE Friends, isolated `127.0.0.1:0` LAN hosting, OS locale, clipboard, Japanese IME, and 4-line sign editing.
+- **Opt-in Extensions (all OFF by default for strict Vanilla parity):**
+  - **Seamless Portals** (Mods → Built-in Modules): see-through recursive portal rendering (up to depth 3), End arrival comfort curve, and one-way closing-rift effect.
+  - **Seamless QoL** (Settings → QoL): auto-reconnect, chat scroll lock, status toasts, hunger/saturation preview, shulker tooltip peek, auto-replenish, and quick-stack nearby.
+  - **Enhanced Optics &amp; World Rules:** eye-comfort optics (`comfort_exposure`, `indirect_light_bounce`, Snell water refraction, three-layer translucent clouds), 3D directional shadow-light gameplay (`directional_shadow_light` / `/megu shadowlight`), chunk-loader-free O(1) unloaded catch-up (`lazy_catchup` / `/megu lazycatchup`), and custom-shaped Nether portals (`MEGU_CUSTOM_PORTAL_SHAPES=1`).
 
-These highlights describe wired capabilities, not a promise of full Vanilla worldgen/AI or arbitrary Java Mixin compatibility. See the [Operator Guide](docs/operator-guide.md) for operational limits.
-
-## What You Need
-
-- **No Java, anywhere.** Server and client are pure Rust native binaries — no JVM to install, no `-Xmx` sliders to tune.
-- **Client:** any GPU with Vulkan, DirectX 12 or Metal support; first launch auto-tunes to your hardware. `megu-client-gpu` obtains official 1.21.1 assets itself — reusing your existing launcher JAR or fetching SHA-1-verified files from Mojang's CDN. **Clean-room:** no Mojang code or assets ship in this repository; the client downloads what it needs from Mojang at runtime.
-- **Server:** runs on glibc and static `*-musl` builds alike; import an existing Vanilla world with `--import-anvil` or `MEGU_ANVIL_WORLD_DIR`.
-
-## Platform Support
-
-| Platform | `megu-client-gpu` | `megu` server |
-| :--- | :---: | :---: |
-| Windows x86_64 / arm64 | ✓ | ✓ |
-| macOS arm64 / x86_64 | ✓ | ✓ |
-| Linux x86_64 / arm64 (glibc) | ✓ | ✓ |
-| Linux x86_64 / arm64 (musl, static) | — | ✓ |
+> These highlights describe wired, tested capabilities — not a claim of 100% general-seed Vanilla worldgen/AI parity or arbitrary Java Mixin execution. See the [Operator Guide](docs/operator-guide.md) for current limits.
 
 ## Architecture
 
-13 standalone crates plus the root server — no workspace, each manifest is its own source of truth. Full map: **[Crate Architecture](docs/architecture-crates.md)** · **[Design Principles & De-Hardcoding Blueprint (DESIGN.md)](DESIGN.md)**.
+14 standalone crates plus the root server — no Cargo workspace; each `Cargo.toml` is its own source of truth. See **[Crate Architecture](docs/architecture-crates.md)** and **[DESIGN.md](DESIGN.md)**.
 
 | Crate | Owns |
 | :--- | :--- |
 | `megu` (root) | Dedicated server — protocol 767 gameplay, tick engine, worldgen, saves |
 | `megu-core` | Canonical version constants, `ResourceLocation`, Java-exact RNG, vanilla math |
-| `megu-proto` | Protocol IR & packet tables (767/777), codec, `VCR1` proximity voice relay |
+| `megu-proto` | Protocol IR &amp; packet tables (767/777), codec, `VCR1` voice relay, seamless portal math |
 | `megu-state-store` | 64-shard runtime store, `STV1` snapshots, `1.21.1 ↔ 26.3` DataFixer, Anvil inspector |
-| `megu-server-files` | `server.properties`/eula/ops persistence, `megu-init`/`megu-admin`, claims &amp; parties |
-| `mod-adapter-core` · `create-adapter` · `mod-offload` | Zero-JVM mod classification, Mixin→Event lifting, Create optimizer, factory/combat kernels |
-| `megu-kernel` · `megu-client-mesh` · `megu-client-ui` | Protocol-767 kernel, voxel mesher + `VFX1` engine, client UI screens |
-| `megu-client` · `megu-client-gpu` | Headless/CLI client; windowed `winit` + `wgpu` GPU client |
+| `megu-server-files` | `server.properties`/eula/ops persistence, `megu-installer`/`megu-init`/`megu-admin`, claims &amp; parties |
+| `mod-adapter-core` · `create-adapter` · `mod-offload` | Zero-JVM mod classification, Mixin→Event lifting, Create/orbital offload, factory &amp; combat kernels |
+| `megu-wasm-mod-runtime` | Sandboxed, fuel-metered Tier-2 WebAssembly mod runtime with per-plugin fault quarantine &amp; rollback |
+| `megu-kernel` · `megu-client-mesh` · `megu-client-ui` | Protocol-767 client kernel, voxel mesher + `VFX1` engine, pure-Rust client UI screens |
+| `megu-client` · `megu-client-gpu` | Headless/CLI client; windowed `winit` + `wgpu` native GPU client |
 | `megu-mod-sdk` | Typed builders, `.mmod` packaging, in-memory mod test harness |
-
-## Mod &amp; Shader Authors
-
-- Place data-driven Fabric / NeoForge mods in `mods/`, or pre-flight any modpack without a JVM using `megu-mod-check --scan-mods-dir ./mods` (or in your browser at **[megu.megumin.tech/#checker](https://megu.megumin.tech/#checker)**).
-- Native `.mmod` format and `--compat-jar` for Modrinth/CurseForge: **[Mod SDK guide](docs/mod-sdk-guide.md)** · **[SDK agent guide](sdk/AGENTS.md)**
-- Authoring guide & WGSL shader specifications: **[Mod & Shader Author Guide](docs/mod-author-guide.md)**
-- End-to-end handling of embedded JARs, tag namespaces, mod sync and modded saves: **[Mod Compatibility](docs/mod-compatibility.md)**
 
 ## Building From Source
 
-To compile Megu from source, you need **Rust `1.98.0`** (pinned in [rust-toolchain.toml](rust-toolchain.toml)) and Python 3:
+Requires **Rust `1.98.0`** (pinned in [rust-toolchain.toml](rust-toolchain.toml)) and Python 3:
 
 ```sh
 python3 tools/dev_check.py
 cargo build --locked --release
 ```
 
-- Architecture & local test tiers: **[Development Guide](docs/development.md)** · **[Crate Architecture](docs/architecture-crates.md)**
-- Server configuration & hosting: **[Operator Guide](docs/operator-guide.md)** · **[Security Notes](SECURITY_NOTES.md)** · Docker: `docker build -f docker/Dockerfile .`
-- Friend invites without port forwarding, `FRL3` E2EE and the trust store: **[Friend Play & E2EE](docs/friend-play-e2ee.md)**
+## Documentation
 
-## Community &amp; Contributing
+| Topic | Guide |
+| :--- | :--- |
+| Server setup, config, commands &amp; Docker | **[Operator Guide](docs/operator-guide.md)** · **[Security Notes](SECURITY_NOTES.md)** |
+| Supported OS / architectures &amp; opt-in lanes | **[Platform Support Matrix](docs/PLATFORMS.md)** |
+| Modpacks, JAR pre-flight &amp; compatibility tiers | **[Mod Compatibility](docs/mod-compatibility.md)** |
+| Authoring `.mmod` / WGSL shaders / WASM mods | **[Mod SDK Guide](docs/mod-sdk-guide.md)** · **[Mod &amp; Shader Author Guide](docs/mod-author-guide.md)** · **[Rust/WASM Mods](docs/rust-native-mods.md)** · **[SDK Agent Guide](sdk/AGENTS.md)** |
+| Friend invites without port forwarding (`FRL3` E2EE) | **[Friend Play &amp; E2EE](docs/friend-play-e2ee.md)** |
+| Local test tiers, crate graph &amp; design rules | **[Development Guide](docs/development.md)** · **[Crate Architecture](docs/architecture-crates.md)** · **[DESIGN.md](DESIGN.md)** |
+| Vanilla 1.21.1 survival parity checklist | **[Vanilla Parity Checklist](docs/VANILLA_PARITY_CHECKLIST.md)** |
 
-Questions and ideas → **[GitHub Discussions](https://github.com/nekomario28/megu-mc/discussions)**; bug reports without a GitHub account → **[web report](https://megu.megumin.tech/#report)**.
+## Community, Support &amp; License
 
-See **[Contributing](CONTRIBUTING.md)** and our **[Code of Conduct](CODE_OF_CONDUCT.md)**. All commits require DCO sign-off (`git commit -s`). For security issues, see **[SECURITY.md](SECURITY.md)**.
-
-## Support Us
-
-Megu is 100% free and open-source software under `LGPL-3.0-or-later`. Recurring infrastructure, CI runners, and hardware testing are supported by the community:
-
-- **GitHub Sponsors**: **[github.com/sponsors/nekomario28](https://github.com/sponsors/nekomario28)**
-- **Hosting & Commercial Partnerships**: **[partners@megumin.tech](mailto:partners@megumin.tech)**
-
-## License
-
-Licensed under **[LGPL-3.0-or-later](LICENSE)** (companion GPLv3 text in [docs/COPYING.GPL](docs/COPYING.GPL); see [LICENSING.md](LICENSING.md), [NOTICE](NOTICE), and [THIRD_PARTY.md](THIRD_PARTY.md)). Independent third-party Mod JARs loaded at runtime remain under their own licenses.
+- **Questions &amp; ideas:** [GitHub Discussions](https://github.com/nekomario28/megu-mc/discussions) · **Bug reports (no GitHub account needed):** [megu.megumin.tech/#report](https://megu.megumin.tech/#report)
+- **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). All commits require DCO sign-off (`git commit -s`). Report vulnerabilities privately via [SECURITY.md](SECURITY.md).
+- **Support Us:** Megu is 100% free OSS. Support ongoing CI runners and hardware testing via **[GitHub Sponsors](https://github.com/sponsors/nekomario28)**, or contact **[partners@megumin.tech](mailto:partners@megumin.tech)** for hosting &amp; commercial partnerships.
+- **License:** **[LGPL-3.0-or-later](LICENSE)** (companion GPLv3 text in [docs/COPYING.GPL](docs/COPYING.GPL); see [LICENSING.md](LICENSING.md), [NOTICE](NOTICE), and [THIRD_PARTY.md](THIRD_PARTY.md)). Independent third-party Mod JARs loaded at runtime remain under their own licenses.
 
 *Not an official Minecraft product. Not approved by or associated with Mojang or Microsoft. ([TRADEMARK.md](TRADEMARK.md))*

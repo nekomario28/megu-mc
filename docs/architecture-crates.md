@@ -1,10 +1,10 @@
 # Crate architecture
 
-The tree has 17 `Cargo.toml` manifests: 13 standalone crates (including
-`sdk/megu-mod-sdk`), the root `megu` server, and three tools:
-`tools/offload_ffi_probe`, `tools/palette_bench` and `tools/storage_bench`.
-The map below shows the in-tree dependencies of the server and the 13 crates;
-each package's manifest is the source of truth.
+The tree has 18 `Cargo.toml` manifests: 14 standalone crates (including
+`sdk/megu-mod-sdk` and `wasm-mod-runtime`), the root `megu` server, and three
+tools: `tools/offload_ffi_probe`, `tools/palette_bench` and
+`tools/storage_bench`. The map below shows the in-tree dependencies of the
+server and the 14 crates; each package's manifest is the source of truth.
 
 ## Packages
 
@@ -13,10 +13,11 @@ each package's manifest is the source of truth.
 | [../core](../core/Cargo.toml) | `megu-core` | canonical `1.21.1`/`26.3` version constants, validated `ResourceLocation`, Java-exact `LegacyRandom`/`Xoroshiro128++` RNG, vanilla `Mth` math |
 | [../proto](../proto/Cargo.toml) | `megu-proto` | canonical protocol IR, versioned packet tables (767 and 777), the protocol-767 codec, the `VCR1` UDP proximity voice relay ([src/voice_relay.rs](../proto/src/voice_relay.rs)) |
 | [../state-store](../state-store/Cargo.toml) | `megu-state-store` | 64-shard `DimensionState`/`ServerContext` runtime store, the `STV1` snapshot codec, the declarative `1.21.1 ↔ 26.3` DataFixer pipeline, the pure-`std` vanilla `level.dat`/`.mca` inspector with its own gzip + binary-NBT codecs ([src/anvil_inspect.rs](../state-store/src/anvil_inspect.rs)) |
-| [../server-files](../server-files/Cargo.toml) | `megu-server-files` | Vanilla server files (`server.properties`, `eula.txt`, ops/whitelist/bans, `usercache.json`) with atomic persistence; `megu-init` directory bootstrap and `megu-admin` offline commands; OpenPAC/FTB-Chunks-style claims + parties + forceload engine ([src/claims.rs](../server-files/src/claims.rs)) and `CustomPacketPayload` sync codec ([src/claims_wire.rs](../server-files/src/claims_wire.rs)) |
+| [../server-files](../server-files/Cargo.toml) | `megu-server-files` | Vanilla server files (`server.properties`, `eula.txt`, ops/whitelist/bans, `usercache.json`) with atomic persistence; `megu-installer` standalone setup, `megu-init` directory bootstrap and `megu-admin` offline commands; OpenPAC/FTB-Chunks-style claims + parties + forceload engine ([src/claims.rs](../server-files/src/claims.rs)) and `CustomPacketPayload` sync codec ([src/claims_wire.rs](../server-files/src/claims_wire.rs)) |
 | [../mod-offload](../mod-offload/Cargo.toml) | `mod-offload` | factory simulation kernels and server-authoritative combat/cast timelines, combo windows, four hitbox types, invulnerability frames and `MOT1` wire ([src/combat_motion.rs](../mod-offload/src/combat_motion.rs)); `rlib` + `cdylib` |
 | [../mod-adapter-core](../mod-adapter-core/Cargo.toml) | `mod-adapter-core` | zero-JVM mod classification, declarative offload profiles, 4-tier fallback planner, Mixin-to-Event lifter ([src/mixin_lifter.rs](../mod-adapter-core/src/mixin_lifter.rs)), mana/spell casts/statuses/rituals and `MAG1` wire ([src/magic_primitives.rs](../mod-adapter-core/src/magic_primitives.rs)), declarative magic bundles ([src/unified_bundle.rs](../mod-adapter-core/src/unified_bundle.rs)), and automatic bundle/report generation ([src/auto_adapter.rs](../mod-adapter-core/src/auto_adapter.rs)) via `megu-mod-check --adapt-jar`, `--adapt-mods-dir`, `--scaffold-native` |
 | [../create-adapter](../create-adapter/Cargo.toml) | `create-adapter` | flagship zero-JVM Create-mod special-case optimizer, 6-DOF `aeronautics` rigid-body sub-worlds and altitude-trigger (`Y >= 560`) space/planet dimension transitions with variable gravity ([src/orbital.rs](../create-adapter/src/orbital.rs)) |
+| [../wasm-mod-runtime](../wasm-mod-runtime/Cargo.toml) | `megu-wasm-mod-runtime` | pure-`std`, zero-dependency (`#![forbid(unsafe_code)]`) fuel-metered Tier-2 WebAssembly mod runtime with per-plugin fault quarantine and transactional rollback ([src/supervisor.rs](../wasm-mod-runtime/src/supervisor.rs)) |
 | [../client-kernel](../client-kernel/Cargo.toml) | `megu-kernel` | protocol-767 kernel, versioned C ABI, 128-payload-section multi-word light masks ([src/light.rs](../client-kernel/src/light.rs)), and FK skeletal animation with Step/Linear/CatmullRom interpolation, Bedrock/GeckoLib JSON loading, crossfade layers and `ANM1` wire ([src/skeletal_anim.rs](../client-kernel/src/skeletal_anim.rs)) |
 | [../client-port](../client-port/Cargo.toml) | `megu-client-mesh` | protocol-767 voxel mesher (`rlib` + `cdylib`), shaderpack processing ([src/shaderpack.rs](../client-port/src/shaderpack.rs)), shader binding reflection ([src/shaderpack_reflect.rs](../client-port/src/shaderpack_reflect.rs)), RGBA/scalar VFX curves, particles, beams/ribbons, auras, dynamic colored lights, GPU budget tiers and `VFX1` wire ([src/vfx_engine.rs](../client-port/src/vfx_engine.rs)), and `cull_region_bench` benchmark binary |
 | [../client-ui](../client-ui/Cargo.toml) | `megu-client-ui` | independent pure-Rust client UI drawing/screens, including shaderpack selection ([src/shader_screen.rs](../client-ui/src/shader_screen.rs)) and mana/cast/cooldown/status HUD overlay ([src/magic_hud.rs](../client-ui/src/magic_hud.rs)) |
@@ -47,10 +48,11 @@ Edges point at what a crate depends on; the graph is acyclic.
 megu-core            (no in-tree deps)
 megu-proto           → megu-core                  [bin: megu-voice-relay]
 megu-state-store     → megu-core                  [bin: megu-world-migrate]
-megu-server-files    → megu-core                  [bins: megu-init, megu-admin]
+megu-server-files    → megu-core                  [bins: megu-installer, megu-init, megu-admin]
 mod-offload              (no in-tree deps)
 mod-adapter-core         → megu-core, mod-offload     [bin: megu-mod-check]
 create-adapter           → megu-core, mod-adapter-core, mod-offload
+megu-wasm-mod-runtime    (no in-tree deps)
 megu-mod-sdk             → megu-core
 megu-kernel          → megu-core
 megu-client-mesh     → megu-core                      [bin: cull_region_bench]
@@ -58,8 +60,8 @@ megu-client-ui       → megu-core
 megu-client          → megu-core, megu-kernel, megu-client-mesh, megu-proto
 megu-client-gpu      → megu-client, megu-client-mesh, megu-core, megu-proto,
                            megu-kernel, megu-client-ui   [bin: megu-client-gpu]
-megu (root)          → megu-core, megu-server-files,
-                       mod-adapter-core?, create-adapter?, mod-offload?, megu-state-store?
+megu (root)          → megu-core, megu-server-files, megu-proto, megu-state-store,
+                       mod-adapter-core?, create-adapter?, mod-offload?, megu-wasm-mod-runtime?
 ```
 
 `?` denotes an optional dependency. `create-offload` enables the two adapter

@@ -499,6 +499,7 @@ def check_release_sync_invariants():
         text = path.read_text(encoding="utf-8") if path.is_file() else ""
         for required in ("SHA256SUMS-all.txt", "SHA256SUMS.txt",
                          "sha256sum -c",
+                         'ARCHIVE="megu-${TARGET}.tar.gz"',
                          '"./megu-${TAG}-${TARGET}/megu-installer"'):
             if required not in text:
                 findings.append(
@@ -507,15 +508,6 @@ def check_release_sync_invariants():
         if tag and f"TAG={tag}" not in text:
             findings.append(
                 f"{relpath} verification example must pin site release tag {tag}")
-    # The site's own example must download the published versionless bundle
-    # name. NOTE (debt): README.md / README.ja.md quick-start rows still list
-    # the pre-consolidation per-target archives (megu-${TAG}-${TARGET}.tar.gz);
-    # re-syncing those two files belongs to the docs lane, so the bundle-name
-    # pin is enforced only where the site owns the copy.
-    if 'ARCHIVE="megu-${TARGET}.tar.gz"' not in markup:
-        findings.append(
-            "website/index.html verification example must download the "
-            'published universal bundle (ARCHIVE="megu-${TARGET}.tar.gz")')
 
     app_path = WEBSITE / "app.js"
     latest_path = WEBSITE / "functions" / "api" / "latest.js"

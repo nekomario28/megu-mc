@@ -165,7 +165,7 @@ matches_allowlist() {
     case "$name" in "$pattern"*) return 0 ;; esac
   done
   for pattern in "${CLEAN_GLOBS[@]}"; do
-    # unquoted on purpose: the allowlist entries are globs (`fmt_*.err`)
+    # shellcheck disable=SC2254 # allowlist entries are intentional globs (`fmt_*.err`)
     case "$name" in $pattern) return 0 ;; esac
   done
   return 1
@@ -219,8 +219,8 @@ clean() {
       kept=$((kept + 1))
       continue
     fi
-    kind=file
-    if [ -d "$path" ]; then kind=dir; fi
+    kind="file"
+    if [ -d "$path" ]; then kind="dir"; fi
     if [ "$DRY_RUN" -eq 1 ]; then
       echo "tmp hygiene: would remove $name ($kind, ${age_hours} h)"
     else
