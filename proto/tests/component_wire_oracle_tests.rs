@@ -17,13 +17,13 @@
 //! `assets/**/*_1211*` out of the index) skips with one line naming the
 //! generator, the same contract `src/menus_and_items.rs`'s asset tests use.
 
+use megu_core::json::{parse_json, JsonValue};
 use megu_proto::codec::{
     component_extent, component_type_count, read_component_payload, skip_component_payload,
     RawComponent,
 };
 use megu_proto::item_components::VerifiedComponent;
 use megu_proto::{component_name_by_id, V767_COMPONENT_COUNT};
-use megu_core::json::{parse_json, JsonValue};
 use std::path::PathBuf;
 
 const ARTIFACT: &str = "assets/component_wire_vectors_1211.json";
@@ -35,7 +35,9 @@ const COMPONENT_COUNT: usize = 57;
 const INTANGIBLE_PROJECTILE: u32 = 19;
 
 fn artifact_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join(ARTIFACT)
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join(ARTIFACT)
 }
 
 /// The parsed artifact, or `None` with the skip line in a stripped checkout.
@@ -74,7 +76,8 @@ fn field_bool(row: &JsonValue, key: &str) -> bool {
 }
 
 fn field_usize(row: &JsonValue, key: &str) -> usize {
-    usize::try_from(row.get_i64(key, -1)).unwrap_or_else(|_| panic!("{ARTIFACT} row has no `{key}`"))
+    usize::try_from(row.get_i64(key, -1))
+        .unwrap_or_else(|_| panic!("{ARTIFACT} row has no `{key}`"))
 }
 
 fn hex_bytes(hex: &str) -> Vec<u8> {
@@ -82,7 +85,8 @@ fn hex_bytes(hex: &str) -> Vec<u8> {
     hex.as_bytes()
         .chunks(2)
         .map(|pair| {
-            u8::from_str_radix(std::str::from_utf8(pair).expect("ascii hex"), 16).expect("hex digit")
+            u8::from_str_radix(std::str::from_utf8(pair).expect("ascii hex"), 16)
+                .expect("hex digit")
         })
         .collect()
 }
@@ -107,7 +111,11 @@ fn the_artifact_is_the_pinned_jar_table() {
     assert_eq!(field_str(&doc, "minecraft"), "1.21.1");
     assert_eq!(doc.get_i64("protocol", -1), PROTOCOL, "{ARTIFACT} protocol");
     assert_eq!(field_str(&doc, "extractor"), EXTRACTOR);
-    assert_eq!(field_str(&doc, "jar_sha1"), JAR_SHA1, "{ARTIFACT} jar provenance");
+    assert_eq!(
+        field_str(&doc, "jar_sha1"),
+        JAR_SHA1,
+        "{ARTIFACT} jar provenance"
+    );
     assert_eq!(
         field_usize(&doc, "component_count"),
         COMPONENT_COUNT,
@@ -125,9 +133,17 @@ fn the_artifact_is_the_pinned_jar_table() {
 fn every_registry_id_is_covered_in_registry_order() {
     let Some(doc) = artifact() else { return };
     let components = section(&doc, "components");
-    assert_eq!(components.len(), COMPONENT_COUNT, "{ARTIFACT} component rows");
+    assert_eq!(
+        components.len(),
+        COMPONENT_COUNT,
+        "{ARTIFACT} component rows"
+    );
     for (id, row) in components.iter().enumerate() {
-        assert_eq!(field_usize(row, "id"), id, "{ARTIFACT} row {id} is out of order");
+        assert_eq!(
+            field_usize(row, "id"),
+            id,
+            "{ARTIFACT} row {id} is out of order"
+        );
         let name = field_str(row, "name");
         assert_eq!(
             Some(name.as_str()),
@@ -221,10 +237,7 @@ fn the_jar_refuses_the_payloads_the_artifact_records() {
         let id = field_usize(row, "id") as u32;
         let name = field_str(row, "name");
         let data = hex_bytes(&field_str(row, "rejected_hex"));
-        let raw = RawComponent {
-            type_id: id,
-            data,
-        };
+        let raw = RawComponent { type_id: id, data };
         assert!(
             VerifiedComponent::decode(&raw).is_err(),
             "{name} ({id}) accepted a payload the pinned jar refuses"
@@ -236,9 +249,17 @@ fn the_jar_refuses_the_payloads_the_artifact_records() {
 fn the_repository_table_is_the_jar_table() {
     let Some(doc) = artifact() else { return };
     let pinned = section(&doc, "pinned_payloads");
-    assert_eq!(pinned.len(), COMPONENT_COUNT, "{ARTIFACT} pinned payload rows");
+    assert_eq!(
+        pinned.len(),
+        COMPONENT_COUNT,
+        "{ARTIFACT} pinned payload rows"
+    );
     for (id, row) in pinned.iter().enumerate() {
-        assert_eq!(field_usize(row, "id"), id, "pinned row {id} is out of order");
+        assert_eq!(
+            field_usize(row, "id"),
+            id,
+            "pinned row {id} is out of order"
+        );
         assert!(
             field_bool(row, "accepted"),
             "pinned payload {id} ({}) is not a value the pinned jar decodes",
