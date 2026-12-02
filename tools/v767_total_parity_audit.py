@@ -3,8 +3,20 @@
 """Static Protocol 767 source parity audit, anchored to data_v767.rs.
 
 Coverage means a specific production source-level dispatch, emission, decoder,
-or registry mapping was found. It does not certify wire compatibility or that
-a runtime path is reachable. Missing or ambiguous evidence remains a gap.
+or registry mapping was found. It does not certify wire compatibility or that a
+runtime path is reachable. Missing or ambiguous evidence remains a gap.
+
+The server half is read the way rustc compiles it: `src/main.rs` assembles the
+binary from `include!`d files, so `src/play_protocol.rs` is expanded with its own
+includes before any dispatch is looked for. A serverbound packet counts when a
+function that reads frames dispatches the id the peer chose: a `match` arm over
+the reader's id, an `if id == ..` guard, a `Some((id, ..))` pattern on the
+reader's result, or a poll result naming one frame id. A clientbound packet
+counts when a live function writes it through a socket sink. `_phase_for` names
+the phase from the owning function and `_owner_phase` overrides that name when
+only one phase's table defines the id, because a name is a hint and the table is
+the authority. A menu counts when the server writes its `MenuType` into an
+`open_screen` frame or returns it from a menu provider.
 """
 
 import argparse
@@ -268,6 +280,56 @@ def _read(root, relative):
     return rust_code(path.read_text(encoding="utf-8"), keep_strings=True) if path.exists() else ""
 
 
+INCLUDE = re.compile(r'\binclude!\s*\(\s*(' + STRING + r')\s*\)\s*;')
+
+
+def _read_expanded(root, relative, seen=frozenset()):
+    """One module's source with its `include!`d files spliced in, as rustc sees it.
+
+    `src/main.rs` builds the server from `include!("play_protocol.rs")`, and
+    `src/play_protocol.rs` in turn includes the session, inventory and protocol
+    files. Reading a single file therefore hides the phase dispatch tables that
+    live one include away — the pre-play state machine and the play consume loop
+    both sat in an included file and read as unimplemented.
+    """
+    path = Path(root) / relative
+    if not path.exists():
+        return ""
+    if relative in seen:
+        raise AuditError(f"recursive include! of {relative}")
+    seen = seen | {relative}
+    base = Path(root).resolve()
+
+    def splice(match):
+        target = (path.parent / _literal(match.group(1))).resolve()
+        try:
+            nested = target.relative_to(base).as_posix()
+        except ValueError as exc:
+            raise AuditError(f"include! outside the repository: {match.group(1)}") from exc
+        return _read_expanded(root, nested, seen)
+    return INCLUDE.sub(splice, path.read_text(encoding="utf-8"))
+
+
+def _module_consts(root):
+    """Every integer `const` a production `src/*.rs` file declares, by name."""
+    consts = {}
+    for path in sorted((Path(root) / "src").glob("*.rs")):
+        if not path.is_file() or SRC_TEST_FILE.search(path.name):
+            continue
+        for found in CONST_DECL.finditer(rust_code(path.read_text(encoding="utf-8"))):
+            consts[found.group(1)] = _number(found.group(2))
+    return consts
+
+
+def _clientbound_tables(packets):
+    """Phase → the clientbound packet ids that phase's table defines."""
+    tables = {phase: set() for phase in PHASES}
+    for packet in packets:
+        if packet["direction"] == "Clientbound":
+            tables[packet["phase"]].add(packet["id"])
+    return tables
+
+
 def _function(source, name):
     code = rust_code(source) if '//' in source or '/*' in source else source
     found = re.search(r'\bfn\s+' + re.escape(name) + r'\s*\(', code)
@@ -431,6 +493,11 @@ PRODUCER_RETURN = re.compile(
 TUPLE_ID = re.compile(r'\(\s*(' + INTEGER + r'|[A-Za-z_]\w*(?:::\w+)*)\s*,\s*([^\s,])')
 WRAPPED_TUPLE = re.compile(r'(?:Some|Ok|Err)\s*\(\s*$')
 PATTERN_TAIL = re.compile(r'=(?:>|[^=>])')
+# Every call that hands a finished packet to a socket. A closure over one of
+# these is a send helper, whatever spelling of the sink it uses.
+PACKET_SINK = re.compile(r'\b(?:send_packet|send_broadcast_frame|broadcast_frame'
+                         r'|broadcast_packet|frame_for|write_frame|write_raw_frame'
+                         r'|fanout_packet_in)\s*\(')
 # Names that identify a non-Play phase; anything else defaults to Play.
 NAME_PHASES = (
     ("play", "Play"),
@@ -594,6 +661,22 @@ def _emission_ids(text, phase, consts, producer):
             value = _resolve_id(arguments[1], consts)
             if value is not None:
                 ids.add((phase, value))
+    # `fn broadcast_packet(me_eid, id, packet)` / `broadcast_seen_packet(eid,
+    # id, packet)` / `fanout_packet_in(audience, predicate, id, packet)`: the
+    # crate's fanout helpers put the packet id behind their routing arguments,
+    # so a packet that only reaches the wire through them (the `/title` lane's
+    # clear_titles, the equipment broadcast) read as unemitted.
+    for match in re.finditer(r'\b(?:broadcast_packet|broadcast_seen_packet|'
+                             r'broadcast_seen_ex_packet)\s*\(', text):
+        arguments = _split_arguments(text, match.end() - 1)
+        if len(arguments) >= 3:
+            ids.update(_arg_ids(text, arguments[1], consts, phase))
+    # `send_broadcast_frame(socket, cache, id, payload)` is the per-socket
+    # cached form, so its packet id sits at index 2.
+    for match in re.finditer(r'\bsend_broadcast_frame\s*\(', text):
+        arguments = _split_arguments(text, match.end() - 1)
+        if len(arguments) >= 4:
+            ids.update(_arg_ids(text, arguments[2], consts, phase))
     # The crate's whole-packet framer is `fn frame(packet_id, payload)`; the
     # two-argument form with a resolvable first argument names the packet.
     for match in re.finditer(r'(?<![.\w])frame\s*\(', text):
@@ -650,8 +733,10 @@ def _emission_ids(text, phase, consts, producer):
             value = _resolve_id(arg, consts)
             if value is not None:
                 ids.add((phase, value))
-    # A closure bound here whose body calls send_packet sends its first
-    # argument as the packet id (`let send_to = |packet, payload| ...`).
+    # A closure bound here whose body writes a packet sends its first argument
+    # as the packet id (`let send_to = |packet, payload| ...`). The sink inside
+    # the body may be `send_packet` or one of the cached/broadcast forms, so the
+    # test is the sink family, not one spelling of it.
     for match in re.finditer(r'\b(?:let\s+)?(\w+)\s*=\s*(?:move\s+)?\|[^|]*\|', text):
         name = match.group(1)
         position = match.end()
@@ -663,7 +748,7 @@ def _emission_ids(text, phase, consts, producer):
             body_end = semicolon
         else:
             body_end = len(text)
-        if "send_packet" not in text[match.end():body_end]:
+        if not PACKET_SINK.search(text[match.end():body_end]):
             continue
         for call in re.finditer(r'(?<![.\w])' + re.escape(name) + r'\s*\(', text):
             if match.start() <= call.start() < body_end:
@@ -695,12 +780,24 @@ def _emission_ids(text, phase, consts, producer):
     return ids, names
 
 
-def _scan_region(text, phase, consts):
-    """Emission ids in a handle_inner phase region; always packet-linked."""
-    return _emission_ids(text, phase, consts, producer=False)
+def _owner_phase(hint, number, phase_ids):
+    """The phase whose clientbound table defines `number`, else the hint.
+
+    `_phase_for` reads the owning function's name, and a name is a hint rather
+    than evidence: `disconnect_cleanup_with_login` holds the login guard as a
+    parameter but runs in the play phase, so its `0x3d` player_info_remove was
+    attributed to Login — a phase whose table starts at 0x00 and stops at 0x05 —
+    and the packet read as unemitted. An id the hinted phase does not define but
+    exactly one other phase does can only belong to that phase; an id several
+    tables define (0x00-0x02) keeps the hint, because no table can arbitrate.
+    """
+    if number in phase_ids.get(hint, ()):
+        return hint
+    owners = [name for name, ids in phase_ids.items() if number in ids]
+    return owners[0] if len(owners) == 1 else hint
 
 
-def _crate_emissions(root):
+def _crate_emissions(root, phase_ids):
     """Union of S2C (phase, id) evidence and PlayName calls across src/*.rs."""
     src_dir = Path(root) / "src"
     files = []
@@ -780,7 +877,8 @@ def _crate_emissions(root):
                 continue
             phase = _phase_for(fn["name"], signature, body)
             ids, found_names = _emission_ids(signature + body, phase, consts, producer)
-            sent.update(ids)
+            sent.update((_owner_phase(phase, number, phase_ids), number)
+                        for _, number in ids)
             sent.update(("PlayName", found) for found in found_names)
         # Top-level items (statics, consts, mod bodies) get the same scan when
         # they sit in packet-linked context.
@@ -792,57 +890,335 @@ def _crate_emissions(root):
     return sent
 
 
-def _server_packets(root, source, main_source):
-    code = rust_code(source)
-    handle = _function(source, "handle_inner")
-    play_arms = _literal_arms(handle, r'pid', kind="id")
-    c2s = {("Play", number) for number in play_arms}
-    if re.search(r'\bhandshake_parts\s*\(\s*&hs\s*\)', rust_code(handle)) and re.search(r'\bif\s+id\s*!=\s*0\b', rust_code(handle)):
-        c2s.add(("Handshake", 0))
-    status = handle.split("if next == 1", 1)[-1].split("if next != 2", 1)[0] if "if next == 1" in handle else ""
-    for number in (0, 1):
-        if re.search(r'\b(?:if\s+let|match)\s+Some\s*\(\s*\(\s*' + str(number) + r'\s*,', rust_code(status)):
-            c2s.add(("Status", number))
-    login = handle.split("if next != 2", 1)[-1].split("let cfg = load_config_packets()", 1)[0]
-    if re.search(r'\blid\s*!=\s*0\b', rust_code(login)) and re.search(r'\blogin_identity\s*\(', rust_code(login)):
-        c2s.add(("Login", 0))
-    if re.search(r'\bSome\s*\(\s*\(\s*3\s*,', rust_code(login)):
-        c2s.add(("Login", 3))
-    config = handle.split("let cfg = load_config_packets()", 1)[-1].split("let player_uuid", 1)[0]
-    for number in re.findall(r'\bSome\s*\(\s*\(\s*(' + INTEGER + r')\s*,', rust_code(config)):
-        c2s.add(("Configuration", _number(number)))
+# Readers that hand back one decoded frame. The id they return was chosen by the
+# peer, so an id a function compares it against is a serverbound packet.
+FRAME_READERS = ("read_preplay_frame", "read_login_frame", "read_login_frame_cap",
+                 "read_packet", "next_frame", "config_next_frame", "rx.next")
+FRAME_READER_CALL = "|".join(re.escape(reader) for reader in FRAME_READERS)
+# `let (pid, body) = ... rx.next(..)` / `let (id, hs) = read_preplay_frame(..)`.
+WIRE_ID_BINDING = re.compile(
+    r'let\s*\(\s*(\w+)\s*,[^=;{}]*=\s*(?:match\s+)?[^;{}]{0,200}?'
+    r'(?:' + FRAME_READER_CALL + r')\s*\(')
+# `if let Some((0, _)) = read_preplay_frame(..)` and the arm form
+# `match read_preplay_frame(..) { Some((3, _)) => .. }`.
+FRAME_ID_PATTERN = re.compile(r'Some\s*\(\s*\(\s*(' + INTEGER + r')\s*,[^)]*\)\s*\)')
+# A poll result that names one frame id: `RxOut::Frame(0x0c, _)`,
+# `ConfigPoll::Frame(0x07)`.
+POLL_FRAME = re.compile(r'\b(?:RxOut|ConfigPoll|RxPoll)::Frame\s*\(\s*(' + INTEGER + r')')
+# `fn screen(&self) -> (i64, &'static str)`: the menu provider's return type.
+_MENU_PROVIDER_RETURN = re.compile(r'->\s*\(\s*i64\s*,')
 
-    # Broadened scan: emissions across every production src/*.rs file, keeping
-    # handle_inner's per-phase regions separate so serverbound match arms do
-    # not masquerade as clientbound sends.
-    consts = {}
-    for path in sorted((Path(root) / "src").glob("*.rs")):
-        if path.is_file() and not SRC_TEST_FILE.search(path.name):
-            file_code = rust_code(path.read_text(encoding="utf-8"))
-            for found in CONST_DECL.finditer(file_code):
-                consts[found.group(1)] = _number(found.group(2))
-    sent = set()
-    for number in _send_ids(status):
-        sent.add(("Status", number))
-    for number in _send_ids(login):
-        sent.add(("Login", number))
-    for number in _send_ids(config):
-        sent.add(("Configuration", number))
-    within_play = handle.split("let player_uuid", 1)[-1] if handle else ""
-    for phase, region in (("Status", status), ("Login", login),
-                          ("Configuration", config), ("Play", within_play)):
-        ids, found_names = _scan_region(rust_code(region), phase, consts)
-        sent.update(ids)
+
+def _wire_ids(text):
+    """Names a function binds to a packet id its frame reader returned."""
+    return {match.group(1) for match in WIRE_ID_BINDING.finditer(text)}
+
+
+def _frame_id_patterns(text):
+    """Ids a received frame id is matched against as `Some((id, body))`."""
+    ids = set()
+    for match in FRAME_ID_PATTERN.finditer(text):
+        after = text[match.end():match.end() + 48]
+        before = text[max(0, match.start() - 320):match.start()]
+        if re.match(r'\s*=\s*(?:\w+::)*(?:' + FRAME_READER_CALL + r')\s*\(', after) or \
+                re.search(r'\bmatch\s+[^;{}]{0,240}?(?:' + FRAME_READER_CALL + r')\s*\(',
+                          before):
+            ids.add(_number(match.group(1)))
+    return ids
+
+
+def _id_guards(text, names, consts):
+    """Ids a received frame id is compared against: `if id != 0`."""
+    ids = set()
+    for name in names:
+        for match in re.finditer(
+                r'\b' + re.escape(name) + r'\s*[=!]=\s*([^&|;)\n{]+)', text):
+            value = _resolve_id(match.group(1), consts)
+            if value is not None:
+                ids.add(value)
+    return ids
+
+
+def _pattern_ids(pattern, consts):
+    """Packet ids of one dispatch-arm pattern; guards and consts resolved."""
+    ids = set()
+    pattern = re.sub(r'#\s*\[[^\]]*\]', ' ', pattern).strip()
+    if not pattern or pattern == "_":
+        return ids
+    for alternative in pattern.split("|"):
+        alternative = alternative.strip()
+        literal = re.fullmatch(INTEGER, alternative)
+        if literal:
+            ids.add(_number(literal.group()))
+            continue
+        guarded = re.fullmatch(r'(' + INTEGER + r')\s+if\s+.+', alternative, re.S)
+        if guarded:
+            ids.add(_number(guarded.group(1)))
+            continue
+        # `id if id == 0x0b` / `id if id == i64::from(PACKET_CONST)`.
+        const_guard = re.fullmatch(r'\w+\s+if\s+\w+\s*==\s*(.+)', alternative, re.S)
+        if const_guard:
+            value = _resolve_id(const_guard.group(1), consts)
+            if value is not None:
+                ids.add(value)
+    return ids
+
+
+def _dispatch_ids(text, scrutinee, consts):
+    """Ids of the arms of `match <scrutinee> { .. }` in `text`."""
+    ids = set()
+    for match in re.finditer(r'\bmatch\s+' + re.escape(scrutinee) + r'\s*\{', text):
+        opening = match.end() - 1
+        end = _brace_end(text, opening)
+        depth = 0
+        pattern_start = opening + 1
+        position = opening + 1
+        while position < end - 1:
+            char = text[position]
+            if char in "([{":
+                depth += 1
+            elif char in ")]}":
+                depth -= 1
+            elif depth == 0 and text.startswith("=>", position):
+                ids.update(_pattern_ids(text[pattern_start:position], consts))
+                # A block arm ends at its own closing brace and needs no comma;
+                # an expression arm ends at the first top-level comma.
+                body = position + 2
+                while body < end - 1 and text[body].isspace():
+                    body += 1
+                if body < end - 1 and text[body] == "{":
+                    position = _brace_end(text, body)
+                else:
+                    position = body
+                    inner = 0
+                    while position < end - 1:
+                        token = text[position]
+                        if token in "([{":
+                            inner += 1
+                        elif token in ")]}":
+                            inner -= 1
+                        elif inner == 0 and token == ",":
+                            break
+                        position += 1
+                if position < end - 1 and text[position] == ",":
+                    position += 1
+                pattern_start = position
+                continue
+            position += 1
+    return ids
+
+
+def _serverbound_evidence(code, consts):
+    """(phase, id) serverbound evidence over compiled production code.
+
+    A serverbound packet is implemented when a function that reads frames
+    dispatches the id the peer sent: a `match` arm over the reader's id, an `if
+    id == ..` guard, a `Some((id, ..))` pattern on the reader's result, or a poll
+    result naming one frame id. Nothing is inferred from the packet name, so an
+    id that only appears in a comment or a payload never counts.
+    """
+    found = set()
+    for name, decl, body_start, body_end in _crate_functions(code):
+        body = code[body_start:body_end]
+        bindings = _wire_ids(body)
+        ids = _frame_id_patterns(body)
+        ids.update(_number(match.group(1)) for match in POLL_FRAME.finditer(body))
+        for binding in bindings:
+            ids |= _dispatch_ids(body, binding, consts)
+        if bindings:
+            ids |= _id_guards(body, bindings, consts)
+        if ids:
+            found.update((_phase_for(name, code[decl:body_start], body), number)
+                         for number in ids)
+    return found
+
+
+def _preplay_regions(code, functions):
+    """The pre-play state machine's handshake, status and login regions.
+
+    The three phases share one reader rather than a `match` on an id, so the
+    audit reads the same boundaries the protocol has: the handshake read, the
+    `next == 1` status branch, the `next != 2` login branch, and the point where
+    login hands off to configuration. A boundary that moves is an AuditError
+    instead of a silent 0% for three phases.
+    """
+    login_at = [match.start() for match in re.finditer(r'\bif\s+next\s*!=\s*2\b', code)]
+    if len(login_at) != 1:
+        raise AuditError(f"the `if next != 2` login branch appears {len(login_at)}×; "
+                         "the pre-play pipeline moved")
+    login_at = login_at[0]
+    start = 0
+    for _name, _decl, body_start, body_end in functions:
+        if body_start < login_at < body_end:
+            start = body_start
+            break
+    status_at = [match.start() for match in re.finditer(r'\bif\s+next\s*==\s*1\b', code)
+                 if start < match.start() < login_at]
+    if not status_at:
+        raise AuditError("no status branch between the handshake read and login")
+    config_at = [match.start() for match in
+                 re.finditer(r'\blet\s+cfg\s*=\s*load_config_packets\s*\(\s*\)', code)
+                 if match.start() > login_at]
+    if not config_at:
+        raise AuditError("no `let cfg = load_config_packets()` after the login branch")
+    return (code[start:status_at[-1]], code[status_at[-1]:login_at],
+            code[login_at:config_at[0]])
+
+
+def _server_packets(root, module, consts, phase_ids):
+    """(serverbound, clientbound) evidence across the compiled server module."""
+    code = rust_code(module)
+    c2s = _serverbound_evidence(code, consts)
+    functions = _crate_functions(code)
+    # A module that reads the pre-play pipeline has to expose its boundaries; a
+    # module that does not read pre-play frames makes no claim about those
+    # phases, so the split is skipped rather than invented.
+    if re.search(r'\b(?:read_preplay_frame|read_login_frame|read_login_frame_cap)\s*\(',
+                 code):
+        handshake, status, login = _preplay_regions(code, functions)
+    else:
+        handshake = status = login = ""
+    # The handshake reader rejects anything but id 0 and then parses the
+    # handshake body; both halves are the 0x00 handler.
+    if re.search(r'\bhandshake_parts\s*\(', handshake) and \
+            re.search(r'\bif\s+id\s*!=\s*0\b', handshake):
+        c2s.add(("Handshake", 0))
+    sent = _crate_emissions(root, phase_ids)
+    for region, phase in ((status, "Status"), (login, "Login")):
+        c2s.update((phase, number) for number in _frame_id_patterns(region))
+        # The pipeline's own replies are in-phase even though the function that
+        # sends them spans every phase: the status response and pong leave from
+        # the status region, Login Success from the login region, and the
+        # per-function pass above reads the whole function as one phase.
+        ids, found_names = _emission_ids(region, phase, consts, producer=False)
+        sent.update((_owner_phase(phase, number, phase_ids), number)
+                    for _hint, number in ids)
         sent.update(("PlayName", found) for found in found_names)
-    sent.update(_crate_emissions(root))
-    if re.search(r'\bnegotiate_compression\s*\(', rust_code(handle)) and re.search(r'\bsend_packet\s*\(\s*s\s*,\s*0x03\s*,', code):
-        sent.add(("Login", 3))
-    if re.search(r'\blogin_disconnect\s*\(', rust_code(handle)):
-        sent.add(("Login", 0))
+    # The login branch is chosen by `next`, then the first login frame must be
+    # `login_start` (0x00) and the identity decoder reads it.
+    if re.search(r'\blid\s*!=\s*0\b', login) and re.search(r'\blogin_identity\s*\(', login):
+        c2s.add(("Login", 0))
     return c2s, sent
 
 
-def _registry_evidence(root, registries):
+def _menu_provider_ids(code, consts):
+    """Menu kinds a `fn screen() -> (i64, &'static str)` provider returns.
+
+    The provider is the vanilla `MenuProvider` seam: every kind it hands back is
+    a menu an open-screen frame can carry, so the pair's first element is the
+    menu id whether the title beside it is a literal ("Repair & Name") or an
+    expression (the villager/wandering-trader choice).
+    """
+    ids = set()
+    for name, decl, body_start, body_end in _crate_functions(code):
+        if name != "screen" or not _MENU_PROVIDER_RETURN.search(code[decl:body_start]):
+            continue
+        body = code[body_start:body_end]
+        ids.update(_number(found.group(1))
+                   for found in re.finditer(r'\(\s*(' + INTEGER + r')\s*,', body))
+        for found in re.finditer(r'\(\s*([A-Za-z_]\w*)\s*,\s*', body):
+            value = _resolve_id(found.group(1), consts)
+            if value is not None:
+                ids.add(value)
+    return ids
+
+
+def _menu_type_returns(code, consts):
+    """Ids every `fn menu_type()` in the module returns: `BlockMenu`, `FurnaceKind`."""
+    ids = set()
+    for name, _decl, body_start, body_end in _crate_functions(code):
+        if name != "menu_type":
+            continue
+        for found in re.finditer(r'=>\s*([^,;\n]+)', code[body_start:body_end]):
+            value = _resolve_id(found.group(1), consts)
+            if value is not None:
+                ids.add(value)
+    return ids
+
+
+def _open_screen_ids(code, functions, open_id, consts):
+    """Menu kinds written into an `open_screen` frame body.
+
+    The client picks its screen from the `MenuType` varint, which is the second
+    field the server writes into the frame body (window id first). Reading the
+    write that reaches the frame is evidence about the wire, not about a name:
+    the crafting table writes `12` inline and the container family writes
+    `menu.menu_type()`.
+    """
+    family = _menu_type_returns(code, consts)
+    ids = set()
+    for _name, _decl, body_start, body_end in functions:
+        body = code[body_start:body_end]
+        for match in re.finditer(r'\bsend_packet\s*\(', body):
+            arguments = _split_arguments(body, match.end() - 1)
+            if len(arguments) < 3 or _resolve_id(arguments[1], consts) != open_id:
+                continue
+            buffer = arguments[2].strip()
+            if not re.fullmatch(r'[A-Za-z_]\w*', buffer):
+                continue
+            # The frame body is built after the buffer's own initialisation; one
+            # function reuses `p` for several frames, so the run starts there
+            # rather than at the top of the function.
+            init = None
+            for found in re.finditer(r'\blet\s+mut\s+' + re.escape(buffer)
+                                     + r'\s*(?::[^=]+)?=\s*', body[:match.start()]):
+                init = found.end()
+            if init is None:
+                continue
+            writes = []
+            for found in re.finditer(r'\bwrite_varint\s*\(', body[init:match.start()]):
+                arguments = _split_arguments(body[init:match.start()], found.end() - 1)
+                if len(arguments) < 2:
+                    continue
+                if re.sub(r'^&\s*mut\s+', '', arguments[0].strip()) != buffer:
+                    continue
+                writes.append(arguments[1].strip())
+            if len(writes) < 2:
+                continue
+            kind = writes[1]
+            value = _resolve_id(kind, consts)
+            if value is not None:
+                ids.add(value)
+            elif re.fullmatch(r'\w+\s*\.\s*menu_type\s*\(\s*\)', kind):
+                ids |= family
+    return ids
+
+
+def _server_menus(root, items_code, module, packets, consts):
+    """Menu ids the server can put in an open-screen frame."""
+    open_id = next((packet["id"] for packet in packets
+                    if packet["phase"] == "Play" and packet["direction"] == "Clientbound"
+                    and packet["name"] == "open_screen"), None)
+    if open_id is None:
+        # A table that defines no open_screen makes no menu claim; the real
+        # repository's menu coverage is pinned by the audit's own test, so a
+        # renamed frame fails there instead of silently scoring zero here.
+        return set()
+    ids = _menu_provider_ids(rust_code(items_code), consts)
+    # The open-screen writers live on both sides of the include seam: the
+    # container/furnace windows in menus_and_items.rs, the crafting table in
+    # play_protocol.rs.
+    for text in (rust_code(items_code), rust_code(module)):
+        ids |= _open_screen_ids(text, _crate_functions(text), open_id, consts)
+    workstation_source = _read(root, "src/workstations_and_mounts.rs")
+    workstation_code = rust_code(workstation_source)
+    menu_constants = {match.group(1): _number(match.group(2)) for match in re.finditer(
+        r'\bconst\s+(WM_MENU_[A-Z_]+)\s*:\s*i64\s*=\s*(' + INTEGER + r')\s*;', workstation_code)}
+    # LiveMenu dispatches to workstation screen() methods whose returned kind
+    # is a named constant in the same production module.
+    live = _function(items_code, "screen")
+    for helper in re.findall(r'\bSelf::\w+\s*\([^)]*\)\s*=>\s*(\w+)::screen\s*\(\s*\)', live):
+        implementation = re.search(r'\bimpl\s+' + re.escape(helper) + r'\s*\{', workstation_code)
+        if not implementation:
+            continue
+        body = workstation_source[implementation.start():_brace_end(workstation_code, implementation.end() - 1)]
+        for name in re.findall(r'\(\s*(WM_MENU_[A-Z_]+)\s*,\s*' + STRING, _function(body, "screen")):
+            if name in menu_constants:
+                ids.add(menu_constants[name])
+    return ids
+
+
+def _registry_evidence(root, packets, registries, module, consts):
     evidence = {key: {"server": set(), "client": set()} for key in registries}
     errors = []
     blocks = registries["block"]
@@ -913,34 +1289,11 @@ def _registry_evidence(root, registries):
     except AuditError as exc:
         errors.append(str(exc))
 
-    server_menus = server_items + "\n" + _read(root, "src/play_protocol.rs")
-    # Menu IDs appear as the kind of a live-opened screen or as an explicitly
-    # returned (kind, title) pair in a concrete menu handler.
-    live = _function(server_items, "screen")
-    server_menu_ids = {_number(number) for number in re.findall(r'=>\s*\(\s*(' + INTEGER + r')\s*,\s*' + STRING, live)}
-    for match in re.finditer(r'\bfn\s+screen\s*\([^)]*\)\s*->\s*\(\s*i64\s*,', rust_code(server_items)):
-        opening = rust_code(server_items).find("{", match.end())
-        if opening != -1:
-            section = server_items[opening:_brace_end(rust_code(server_items), opening)]
-            for number in re.findall(r'\(\s*(' + INTEGER + r')\s*,\s*' + STRING, section):
-                server_menu_ids.add(_number(number))
-    workstation_source = _read(root, "src/workstations_and_mounts.rs")
-    workstation_code = rust_code(workstation_source)
-    menu_constants = {match.group(1): _number(match.group(2)) for match in re.finditer(
-        r'\bconst\s+(WM_MENU_[A-Z_]+)\s*:\s*i64\s*=\s*(' + INTEGER + r')\s*;', workstation_code)}
-    # LiveMenu dispatches to workstation screen() methods whose returned kind
-    # is a named constant in the same production module.
-    for helper in re.findall(r'\bSelf::\w+\s*\([^)]*\)\s*=>\s*(\w+)::screen\s*\(\)', live):
-        implementation = re.search(r'\bimpl\s+' + re.escape(helper) + r'\s*\{', workstation_code)
-        if not implementation:
-            continue
-        body = workstation_source[implementation.start():_brace_end(workstation_code, implementation.end() - 1)]
-        screen = _function(body, "screen")
-        for name in re.findall(r'\(\s*(WM_MENU_[A-Z_]+)\s*,\s*' + STRING, screen):
-            if name in menu_constants:
-                server_menu_ids.add(menu_constants[name])
-    # Explicit, production menu-kind writes at the server open-screen boundary.
-    for number in server_menu_ids:
+    server_menus = server_items + "\n" + module
+    # Menu ids appear as the kind of a live-opened screen, as the kind a menu
+    # provider returns beside its title, or as the `MenuType` varint the server
+    # writes into an `open_screen` frame.
+    for number in _server_menus(root, server_items, module, packets, consts):
         if number < len(registries["menu"]):
             evidence["menu"]["server"].add(number)
     ui = _read(root, "client-ui/src/container_screen.rs")
@@ -1003,12 +1356,13 @@ def audit(root=ROOT):
     root = Path(root)
     packets, registries = parse_authority(root)
     integrity = validate_authority(packets, registries)
-    server = _read(root, "src/play_protocol.rs")
-    main = _read(root, "src/main.rs")
+    module = _read_expanded(root, "src/play_protocol.rs")
     client = _read(root, "client-app/src/protocol.rs")
-    server_recv, server_sent = _server_packets(root, server, main)
+    phase_ids = _clientbound_tables(packets)
+    consts = _module_consts(root)
+    server_recv, server_sent = _server_packets(root, module, consts, phase_ids)
     client_sent, client_recv = _client_packets(client)
-    evidence, asset_errors = _registry_evidence(root, registries)
+    evidence, asset_errors = _registry_evidence(root, packets, registries, module, consts)
     tables = {}
     for phase in PHASES:
         for direction in DIRECTIONS:

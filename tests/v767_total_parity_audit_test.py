@@ -88,6 +88,10 @@ def fixture(root, *, duplicate_packet=False, commented_handler=False):
     else:
         server_code = '''
             fn handle_inner() {
+                let (pid, body) = match rx.next(&mut sock) {
+                    RxOut::Frame(pid, body) => (pid, body),
+                    RxOut::Closed => return,
+                };
                 match pid { 0x01 => { handle_chat(); }, _ => {} }
                 emit();
             }
@@ -343,12 +347,19 @@ class AuthorityTests(unittest.TestCase):
             ''')
             write(root, "src/play_protocol.rs", '''
                 fn handle_inner() {
+                    let (pid, body) = match rx.next(&mut sock) {
+                        RxOut::Frame(pid, body) => (pid, body),
+                        RxOut::Closed => return,
+                    };
                     match pid { 0x01 => { handle_chat(); }, _ => {} }
                     caller(&me);
                 }
             ''')
+            packets, _registries = AUDIT.parse_authority(root)
             c2s, sent = AUDIT._server_packets(
-                root, (root / "src/play_protocol.rs").read_text(), "")
+                root, AUDIT._read_expanded(root, "src/play_protocol.rs"),
+                AUDIT._module_consts(root), AUDIT._clientbound_tables(packets))
+            self.assertEqual(c2s, {("Play", 0x01)})
             self.assertIn(("Play", 0x19), sent)
             self.assertNotIn(("Play", 0x18), sent)
 
@@ -368,6 +379,242 @@ class AuthorityTests(unittest.TestCase):
             self.assertTrue(any("unknown entity type" in error for error in report["asset_errors"]))
             with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                 self.assertEqual(AUDIT.main(["--root", str(root), "--verify-registry-integrity"]), 1)
+
+
+CONSUMER = '''
+    fn consume(sock: &mut TcpStream) {
+        let (pid, b) = match rx.next(sock) {
+            RxOut::Frame(pid, b) => (pid, b),
+            RxOut::Closed => return,
+            RxOut::Idle => continue,
+        };
+        match pid {
+            0x01 => handle_chat(&b),
+            0x02 => handle_move(&b),
+            0x0e if b.len() >= 6 => click(&b),
+            id if id == i64::from(SERVERBOUND_COMMAND_SUGGESTION) => suggest(&b),
+            _ => {}
+        }
+    }
+'''
+
+
+class ServerScannerTests(unittest.TestCase):
+    """The serverbound and menu scanners must see the real dispatch, and only it."""
+
+    def serverbound(self, source, consts=None):
+        return {number for _phase, number in
+                AUDIT._serverbound_evidence(AUDIT.rust_code(source), consts or {})}
+
+    def test_dispatch_arms_are_handlers_and_removing_one_drops_it(self):
+        self.assertEqual(self.serverbound(CONSUMER, {"SERVERBOUND_COMMAND_SUGGESTION": 0x0b}),
+                         {0x01, 0x02, 0x0e, 0x0b})
+        # Fail-closed: the arm the audit counted is the arm that has to exist.
+        without = CONSUMER.replace("            0x02 => handle_move(&b),\n", "")
+        self.assertEqual(self.serverbound(without, {"SERVERBOUND_COMMAND_SUGGESTION": 0x0b}),
+                         {0x01, 0x0e, 0x0b})
+
+    def test_an_id_that_no_frame_reader_produced_is_not_a_handler(self):
+        source = '''
+            fn send_status(pid: i64) {
+                match pid { 0x01 => respond(), _ => {} }
+            }
+        '''
+        self.assertEqual(self.serverbound(source), set())
+
+    def test_a_poll_result_that_names_one_frame_is_a_handler(self):
+        source = '''
+            fn exchange(sock: &mut TcpStream) {
+                match config_next_frame(sock) {
+                    ConfigPoll::Frame(0x03) => return true,
+                    ConfigPoll::Frame(0x07) => break,
+                    ConfigPoll::Frame(id) => continue,
+                    ConfigPoll::Abort => return false,
+                }
+            }
+        '''
+        self.assertEqual(self.serverbound(source), {0x03, 0x07})
+
+    def test_the_pre_play_pipeline_fails_loudly_when_it_moves(self):
+        source = '''
+            fn negotiate(mut s: TcpStream) {
+                let (id, hs) = read_preplay_frame(&mut s, deadline, None, &mut rate)?;
+                if id != 0 { return None; }
+            }
+        '''
+        code = AUDIT.rust_code(source)
+        with self.assertRaises(AUDIT.AuditError):
+            AUDIT._preplay_regions(code, AUDIT._crate_functions(code))
+
+    def test_the_pre_play_regions_split_handshake_status_and_login(self):
+        source = '''
+            fn negotiate(mut s: TcpStream) -> Option<Session> {
+                let (id, hs) = read_preplay_frame(&mut s, deadline, None, &mut rate)?;
+                if id != 0 { return None; }
+                let (protocol, next) = handshake_parts(&hs)?;
+                if next == 1 {
+                    if let Some((0, _)) = read_preplay_frame(&mut s, deadline, None, &mut rate) { reply(); }
+                    if let Some((1, ping)) = read_preplay_frame(&mut s, deadline, None, &mut rate) { pong(ping); }
+                    return None;
+                }
+                if next != 2 { return None; }
+                let (lid, lbody) = read_preplay_frame(&mut s, deadline, None, &mut rate)?;
+                if lid != 0 { return None; }
+                match read_preplay_frame(&mut s, deadline, compression, &mut rate) {
+                    Some((3, _)) => {}
+                    _ => return None,
+                }
+                let cfg = load_config_packets();
+                None
+            }
+        '''
+        code = AUDIT.rust_code(source)
+        handshake, status, login = AUDIT._preplay_regions(code, AUDIT._crate_functions(code))
+        self.assertEqual(AUDIT._frame_id_patterns(handshake), set())
+        self.assertRegex(handshake, r'if id != 0')
+        self.assertEqual(AUDIT._frame_id_patterns(status), {0, 1})
+        self.assertEqual(AUDIT._frame_id_patterns(login), {3})
+        self.assertRegex(login, r'lid != 0')
+
+    def test_the_included_session_file_is_read_as_compiled(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write(root, "src/play_protocol.rs", '''
+                include!("play_protocol_session.rs");
+                fn handle_inner(s: TcpStream) { run_play_session(session); }
+            ''')
+            write(root, "src/play_protocol_session.rs", CONSUMER)
+            module = AUDIT._read_expanded(root, "src/play_protocol.rs")
+            self.assertIn("handle_chat", module)
+            found = AUDIT._serverbound_evidence(
+                AUDIT.rust_code(module), {"SERVERBOUND_COMMAND_SUGGESTION": 0x0b})
+            self.assertIn(("Play", 0x01), found)
+            # A file read without its includes sees none of that dispatch.
+            alone = AUDIT.rust_code((root / "src/play_protocol.rs").read_text())
+            self.assertEqual(AUDIT._serverbound_evidence(alone, {}), set())
+
+    def test_an_exclusive_id_lands_in_the_phase_whose_table_defines_it(self):
+        tables = {"Login": {0x00, 0x01, 0x02, 0x03, 0x04, 0x05},
+                  "Play": {0x00, 0x01, 0x02, 0x3d},
+                  "Configuration": {0x00, 0x01}}
+        # `disconnect_cleanup_with_login` is named for the login guard it holds
+        # but runs in play; 0x3d only exists in the play table.
+        self.assertEqual(AUDIT._owner_phase("Login", 0x3d, tables), "Play")
+        # 0x01 exists in every table, so the name's phase stands.
+        self.assertEqual(AUDIT._owner_phase("Login", 0x01, tables), "Login")
+        # An id no table defines keeps the hint rather than inventing a phase.
+        self.assertEqual(AUDIT._owner_phase("Play", 0x7f, tables), "Play")
+
+    def test_the_cached_broadcast_closure_sends_its_first_argument(self):
+        source = '''
+            fn run(mode: &str, targets: &[i32], sock: &mut TcpStream) {
+                let send_to = |packet: i64, payload: &[u8]| -> usize {
+                    let mut n = 0;
+                    for e in targets { let _ = send_broadcast_frame(sock, &mut None, packet, payload); n += 1; }
+                    n
+                };
+                send_to(0x66, &times);
+                let pkt_id: i64 = match mode { "title" => 0x65, "subtitle" => 0x63, _ => 0x4c };
+                send_to(pkt_id, &payload);
+            }
+        '''
+        ids, _names = AUDIT._emission_ids(AUDIT.rust_code(source), "Play", {}, False)
+        self.assertEqual({number for _phase, number in ids}, {0x66, 0x65, 0x63, 0x4c})
+
+    def test_the_fanout_helpers_name_the_packet_behind_their_routing(self):
+        source = '''
+            fn leave(me_eid: i32, uuid: &[u8; 16]) {
+                let p = player_info_remove_pkt(&[uuid]);
+                broadcast_packet(me_eid, 0x3d, &p);
+                broadcast_seen_packet(me_eid, 0x5b, &equipment);
+            }
+        '''
+        ids, _names = AUDIT._emission_ids(AUDIT.rust_code(source), "Play", {}, False)
+        self.assertEqual({number for _phase, number in ids}, {0x3d, 0x5b})
+
+    def menus(self, items, consts=None):
+        """Server menu evidence for one `menus_and_items.rs` body."""
+        code = AUDIT.rust_code(items)
+        return (AUDIT._menu_provider_ids(code, consts or {})
+                | AUDIT._open_screen_ids(code, AUDIT._crate_functions(code),
+                                         0x33, consts or {}))
+
+    def test_the_open_screen_menu_type_varint_is_the_menu_evidence(self):
+        items = '''
+            const MENU_TYPE_GENERIC_9X3: i64 = 2;
+            impl BlockMenu {
+                fn menu_type(self) -> i64 {
+                    match self {
+                        Self::Chest { wide: true } => 5,
+                        Self::Chest { wide: false } => MENU_TYPE_GENERIC_9X3,
+                    }
+                }
+            }
+            fn write_open_chest(s: &mut TcpStream, menu: BlockMenu) {
+                let mut p = Vec::new();
+                write_varint(&mut p, 1);
+                write_varint(&mut p, menu.menu_type());
+                let _ = send_packet(s, 0x33, p);
+            }
+        '''
+        self.assertEqual(self.menus(items, consts={"MENU_TYPE_GENERIC_9X3": 2}), {2, 5})
+        # Fail-closed: without the menu-type write the frame carries no menu.
+        without = items.replace("            write_varint(&mut p, menu.menu_type());\n", "")
+        self.assertEqual(self.menus(without, consts={"MENU_TYPE_GENERIC_9X3": 2}), set())
+
+    def test_an_inline_menu_kind_is_evidence_for_that_menu(self):
+        items = '''
+            fn open_table(s: &mut TcpStream) {
+                let mut p = Vec::new();
+                write_varint(&mut p, 3);
+                write_varint(&mut p, 12);
+                let _ = send_packet(s, 0x33, p);
+            }
+        '''
+        self.assertEqual(self.menus(items), {12})
+        # A varint that is not sent as open_screen is not a menu.
+        self.assertEqual(self.menus(items.replace("send_packet(s, 0x33, p)",
+                                                  "send_packet(s, 0x13, p)")), set())
+
+    def test_a_menu_provider_pair_is_evidence_whatever_its_title_expr(self):
+        items = '''
+            impl LiveMenu {
+                fn screen(&self) -> (i64, &'static str) {
+                    match self {
+                        Self::Anvil(_) => (8, "Repair & Name"),
+                        Self::Merchant(eid, _) => {
+                            let traders = live_traders(eid);
+                            (19, if traders { "Wandering Trader" } else { "Villager" })
+                        }
+                    }
+                }
+            }
+        '''
+        self.assertEqual(self.menus(items), {8, 19})
+
+    def test_the_real_repository_server_gaps_are_the_known_set(self):
+        """Coverage is pinned: closing a gap is a deliberate edit here.
+
+        Every entry below was checked against `src/`: none is a scanner blind
+        spot any more. A gap closing without this list changing means the audit
+        invented evidence; a new gap means production stopped emitting a packet.
+        """
+        report = AUDIT.audit(ROOT)
+        missing = {name: [entry["name"] for entry in table["missing_server"]]
+                   for name, table in report["tables"].items()}
+        self.assertEqual(missing["Play/Serverbound"], [])
+        self.assertEqual(missing["Status/Serverbound"], [])
+        self.assertEqual(missing["Handshake/Serverbound"], ["legacy_server_list_ping"])
+        self.assertEqual(missing["Login/Serverbound"], ["cookie_response"])
+        self.assertEqual(missing["Login/Clientbound"], ["cookie_request"])
+        self.assertEqual(missing["Configuration/Serverbound"], ["custom_payload"])
+        self.assertEqual(missing["Configuration/Clientbound"], ["transfer"])
+        self.assertEqual(missing["Play/Clientbound"], ["player_look_at"])
+        # No vanilla 1.21.1 block, entity or megu path opens these four: they are
+        # the mod/datapack container sizes of the `generic_9xN` family.
+        self.assertEqual(missing["minecraft:menu"], [
+            "minecraft:generic_9x1", "minecraft:generic_9x2",
+            "minecraft:generic_9x4", "minecraft:generic_9x5"])
 
 
 if __name__ == "__main__":
