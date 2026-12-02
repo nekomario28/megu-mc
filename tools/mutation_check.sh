@@ -697,7 +697,7 @@ check "a removed generated emitter stops lighting" \
   '                    if false {' \
   a_removed_generated_emitter_stops_lighting
 check "sky spill loses one level per step" \
-  src/main.rs '            let nl = level.saturating_sub(opacity(qx, qy, qz).max(1));' \
+  src/main.rs '            let nl = from.transmitted(Face::along(dx, dy, dz), lb_at(qx, qy, qz), level);' \
   '            let nl = level;' \
   sky_light_reaches_sideways_through_an_opening
 
@@ -707,7 +707,7 @@ check "sky spill loses one level per step" \
 # (measured 2026-11-16, registry_tests::sky_light_reads_lit_at_the_surface_and_dark_under_it),
 # which is the false green this entry closes.
 check "the light packet assembles spill into its floors" \
-  src/main.rs '    let spill = sky_spill(dim, cx, cz, floor_of, op);' \
+  src/main.rs '    let spill = sky_spill(dim, cx, cz, floor_of, light);' \
   '    let spill = Default::default();' \
   registry_tests::sky_light_assembly_lights_through_an_opening_and_stops_at_a_barrier
 
@@ -1156,37 +1156,25 @@ check "a footer that frames no body is refused by both of its consumers" \
   '    if false {' \
   tick_persistence::tests::a_footer_that_frames_no_body_is_refused_by_both_consumers
 
-# The config session now records the client's view distance at exactly one
-# site (`ConfigLink`), whichever side of the known-packs exchange the client
-# information packet arrives on. The two wire windows share the anchor; each
-# still proves its own gate against the same store.
-check "configuration information before known packs reaches chunk streaming" \
-  src/play_protocol.rs '            Some(v) => {
-                link.client_view = v;
-                ConfigPoll::Serviced' \
-  '            Some(v) => {
-                let _ = v;
-                ConfigPoll::Serviced' \
-  tests/client_settings_wire.py 'client settings wire: FAIL config-early-window'
+# The wire half of this entry is gone. `tests/client_settings_wire.py` moved from set
+# equality to containment (paced delivery, vanilla's +1 bounding ring), and the first chunk
+# window only ever grows: `play_protocol_session.rs` clamps every announced view to
+# `2..=live_view_distance()`, so a dropped record still delivers the requested square and the
+# wire window cannot see it. What a record read before `select_known_packs` must still do is
+# land on the link the play phase reads, and that half is deterministic.
+check "configuration information is recorded on the link" \
+  src/play_protocol.rs '    link.client_view = view;' \
+  '    let _ = view;' \
+  config_client_information_tests::configuration_client_information_is_carried_into_the_play_store
 
-check "configuration information after known packs reaches chunk streaming" \
-  src/play_protocol.rs '            Some(v) => {
-                link.client_view = v;
-                ConfigPoll::Serviced' \
-  '            Some(v) => {
-                let _ = v;
-                ConfigPoll::Serviced' \
-  tests/client_settings_wire.py 'client settings wire: FAIL config-late-window'
+check "the recorded configuration information is installed in the play store" \
+  src/play_protocol.rs $'        client_information_table()\n            .lock()\n            .unwrap_or_else(|e| e.into_inner())\n            .insert(eid, record);' \
+  $'        let _ = (eid, record);' \
+  config_client_information_tests::configuration_client_information_is_carried_into_the_play_store
 
 check "play information reaches the live chunk window" \
-  src/play_protocol_chat_client.rs '    let Some(requested) = client_info_view_distance(b) else {
-        return PlayPacketControl::Break;
-    };
-    let effective = requested.clamp(2, live_view_distance());' \
-  '    let Some(_requested) = client_info_view_distance(b) else {
-        return PlayPacketControl::Break;
-    };
-    let effective = *cx.view;' \
+  src/play_protocol_chat_client.rs $'    let requested = i32::from(announced.view_distance as i8);\n    let effective = requested.clamp(2, live_view_distance());' \
+  $'    let effective = *cx.view;' \
   tests/client_settings_wire.py 'client settings wire: FAIL play-view-3'
 check "breaking changes server state, not only the predicted wire update" \
   src/play_protocol.rs '    #[cfg(not(feature = "neoforge-events"))]
@@ -1326,8 +1314,8 @@ check "a container transfer fills only the room in a matching stack" \
   container_transfers_match_real_1_21_1_classes
 
 check "a chest quick move searches the player inventory in reverse" \
-  src/menus_and_items.rs '            let rem = move_to_slots(inv, (9..=44).rev(), st);' \
-  '            let rem = move_to_slots(inv, 9..=44, st);' \
+  src/menus_and_items.rs '            let rem = move_to_slots_retry(inv, (9..=44).rev(), st);' \
+  '            let rem = move_to_slots_retry(inv, 9..=44, st);' \
   container_transfers_match_real_1_21_1_classes
 
 check "a chest item reaches the placement path" \
@@ -1423,8 +1411,8 @@ check "a block container stops existing when its block does" \
 
 # Inventory pickup: prove the native loop AND its actual tick caller.
 check "pickup drains beyond the first partially filled slot" \
-  src/menus_and_items.rs '        if source.1 == 0 || source.1 == before {' \
-  '        if true {' \
+  src/menus_and_items.rs $'        }\n        if source.1 == 0 || source.1 == before {' \
+  $'        }\n        if true {' \
   pickup_inventory_matches_real_1_21_1_classes
 
 check "the pickup tick forwards the selected hotbar slot" \
@@ -1990,7 +1978,8 @@ check "staged containers reach the live store" \
   staged_container_contents_reach_the_store_and_survive_a_save
 
 check "staged containers are taken from the generator once" \
-  src/worldgen.rs '            std::mem::take(&mut effects.staged_payloads)' '            Vec::new()' \
+  src/worldgen.rs $'                .unwrap_or_else(|e| e.into_inner());\n            std::mem::take(&mut effects.staged_payloads)' \
+  $'                .unwrap_or_else(|e| e.into_inner());\n            Vec::new()' \
   staged_container_contents_reach_the_store_and_survive_a_save
 
 check "the backoff guard holds a visit past the queue cap" \
@@ -2819,7 +2808,8 @@ check "generated chest minecarts reach the actual entity tracker" \
   mineshaft::tests::generated_entities_and_mutated_spawner_nbt_resume_in_a_new_process_once
 
 check "generated spawner packets use the native registry type" \
-  src/main.rs 'Some((pos, 9, bytes))' 'Some((pos, 8, bytes))' \
+  src/main.rs $'            let ty = crate::block_registry::block_entity_facts()\n                .and_then(|facts| facts.type_id_of("minecraft:mob_spawner"))\n                .map(i64::from)\n                .unwrap_or(9);' \
+  $'            let ty = 0i64;' \
   mineshaft::tests::generated_entities_and_mutated_spawner_nbt_resume_in_a_new_process_once
 
 check "block reads cannot take a save lock while holding entity locks" \
@@ -3022,13 +3012,8 @@ check "beardifier kernel's +0.5 belongs to the y offset" \
   feature::pipeline_tests::beardifier_density_and_structure_admission_match_1211_native
 
 check "structure exclusion zone actually forbids the chunk" \
-  src/structure_pipeline.rs '            !mineshaft::exclusion_forbids(count, x, z, |ox, oz| {
-                set_admits(d, g, other, seed, ox, oz, depth + 1)
-            })' \
-  '            {
-                let _ = (count, other);
-                true
-            }' \
+  src/structure_pipeline.rs $'    !mineshaft::exclusion_forbids(count, x, z, |ox, oz| {\n        set_admits(d, g, other, seed, ox, oz, depth + 1)\n    })' \
+  $'    {\n        let _ = (count, other);\n        true\n    }' \
   feature::pipeline_tests::beardifier_density_and_structure_admission_match_1211_native
 
 check "preliminary (structure-free) columns stay out of the column cache" \
@@ -3108,9 +3093,9 @@ check "mansion 2x2 room mirror is the front-back flip only for the west-south en
   structure_template::end_city_mansion_tests::end_city_mansion_match_1211_native_fixture
 
 check "mansion foundation stops at the first solid cell above sea level" \
-  src/end_city_mansion.rs '                if !is_air_state(reg, state) && !reg.is_liquid(state) {' \
-  '                if !is_air_state(reg, state) && reg.is_liquid(state) {' \
-  structure_template::end_city_mansion_tests::mansion_foundation_fills_air_columns_above_sea_level
+  src/end_city_mansion.rs '                if !is_air_state(reg, state) && !reg.is_liquid_block(state) {' \
+  '                if !is_air_state(reg, state) && reg.is_liquid_block(state) {' \
+  structure_template::end_city_mansion_tests::mansion_foundation_fills_through_liquid_and_stops_at_solid
 # The piece stream is `Lcg`, seeded with `seed + attempt`; the chunk-position mix lives
 # in `Lcg::for_large_feature` and is mutated by the "large feature seeding" entry above.
 check "stronghold retry re-seeds the legacy stream with the attempt index" \
@@ -3229,10 +3214,10 @@ check "the tree decorator lists are bucket-ordered, not insertion-ordered" \
   '        let b = (h as usize) & mask;' \
   feature::generation_contract_tests::tree_decorator_lists_use_hash_bucket_order_then_y
 
-check "a trunk keeps a log below it instead of burying it in dirt" \
-  src/tree.rs '        Some(reg) if !force && tree_tables(reg).is_log(reg, ctx.get(p.0, p.1, p.2)) => return,' \
-  '        Some(reg) if !force && false => return,' \
-  feature::generation_contract_tests::trunk_dirt_joins_the_log_list_and_a_log_below_is_kept
+check "a trunk buries a log below it and keeps only a dirt member" \
+  src/tree.rs $'        if reg.in_tag(cur, "minecraft:dirt")\n            && name != "minecraft:grass_block"\n            && name != "minecraft:mycelium"\n        {\n            return;\n        }' \
+  $'        if reg.in_tag(cur, "minecraft:logs")\n            && name != "minecraft:grass_block"\n            && name != "minecraft:mycelium"\n        {\n            return;\n        }' \
+  feature::generation_contract_tests::trunk_dirt_joins_the_log_list_and_only_dirt_members_are_kept
 
 check "the live heightmaps use each type's own predicate" \
   src/generation_context.rs 'if reg.is_some_and(|r| r.heightmap_counts(st, kind)) {' \
@@ -3512,8 +3497,8 @@ check "two equally old xp orbs keep the lower index" \
 # make. Either mutation puts the four Nether residual cells back into the chunk
 # (`evidence/gameplay/feature-parity/haspostprocess-contract-20261118.md`).
 check "only a hasPostProcess state is marked for post-processing" \
-  src/generation_context.rs '        if self.g.pop_active.is_some() && reg.is_some_and(|r| r.has_post_process(st)) {' \
-  '        if self.g.pop_active.is_some() {' \
+  src/generation_context.rs $'        if chunk_update\n            && self.g.pop_active.is_some()\n            && reg.is_some_and(|r| r.has_post_process(st))\n        {' \
+  $'        if chunk_update\n            && self.g.pop_active.is_some()\n        {' \
   generation_contract_tests::a_written_post_process_state_files_a_mark_on_the_owning_chunk
 
 check "the promotion shape pass keeps a mushroom whose raw brightness is under 13" \
