@@ -29360,7 +29360,6 @@ mod voxel_faces;
 /// answer the vanilla collision the orb's `Entity.move` asks for.
 #[cfg(test)]
 mod xp_orb_motion_tests {
-    use super::xp_orbs::OrbTerrain as _;
     use super::*;
 
     /// A feet height above every generated surface and every other world
@@ -29416,6 +29415,10 @@ mod xp_orb_motion_tests {
     #[cfg(megu_vanilla_data)]
     #[test]
     fn the_production_terrain_lands_an_orb_on_a_placed_block() {
+        // The trait is imported by its only user, not at module scope: a
+        // checkout without the block registry compiles this test out, and the
+        // module-scope import was then an unused import there.
+        use crate::xp_orbs::OrbTerrain as _;
         let _guard = world_guard();
         let dim = DimId::Overworld;
         let (x, y, z) = (-701, 70, -701);
@@ -36523,7 +36526,12 @@ mod loot_source_break_tests {
     }
 }
 
-#[cfg(test)]
+/// Every fixture here builds its states out of the block registry, so the
+/// module compiles out in a strict-public export exactly like the other
+/// registry-dependent suites. It must not stay on a bare `#[cfg(test)]`: the
+/// tests then compile against a checkout where `require_vanilla_data()` panics
+/// and half the whole-map test helpers (`ShardsWrite::remove`) do not exist.
+#[cfg(all(test, megu_vanilla_data))]
 mod main_rs_ops_tests {
     use super::*;
     use crate::flowing_fluid::Reader as _;

@@ -2424,15 +2424,27 @@ fn portable_stage(source: &Path, dest: &Path) -> io::Result<()> {
     portable_mark_executable(dest)
 }
 
+/// The file name a portable bundle stages a binary under. Windows keeps the
+/// `.exe` suffix the shell and the launcher resolve, every other OS stages the
+/// bare stem. One owner for the rule: the staging loop and the tests that pin
+/// the bundle's contents derive the names from here instead of each spelling
+/// out their own `cfg!(windows)`.
+fn portable_staged_name(stem: &str) -> String {
+    if cfg!(windows) {
+        format!("{stem}.exe")
+    } else {
+        stem.to_owned()
+    }
+}
+
 /// `InstallMode::Portable`: stage the end-user binaries into the chosen
 /// directory and nothing else — no launcher profiles, no runtime data.
 fn install_portable(dir: &Path, cli: &Cli) -> io::Result<InstallReport> {
     portable_prepare_root(dir)?;
     let mut actions = Vec::new();
-    let exe_suffix = if cfg!(windows) { ".exe" } else { "" };
 
     if let Ok(exe) = std::env::current_exe() {
-        let dest = dir.join(format!("megu-installer{exe_suffix}"));
+        let dest = dir.join(portable_staged_name("megu-installer"));
         portable_stage(&exe, &dest)?;
         actions.push(ReportEntry {
             path: dest,
@@ -2441,11 +2453,11 @@ fn install_portable(dir: &Path, cli: &Cli) -> io::Result<InstallReport> {
     }
 
     let staged = [
-        ("megu", cli.server_bin.clone(), format!("megu{exe_suffix}")),
+        ("megu", cli.server_bin.clone(), portable_staged_name("megu")),
         (
             "megu-client-gpu",
             cli.client_bin.clone(),
-            format!("megu-client-gpu{exe_suffix}"),
+            portable_staged_name("megu-client-gpu"),
         ),
         (
             "megu-bootstrapper.jar",
@@ -4318,17 +4330,23 @@ mod tests {
         ]);
         // current_exe is the test binary, staged as megu-installer.
         let report = install_portable(&dest, &cli).unwrap();
+        // The staged names come from the same owner `install_portable` uses:
+        // Windows stages `megu.exe` / `megu-client-gpu.exe`, so a hand-written
+        // expectation list is wrong there.
         for name in [
-            "megu",
-            "megu-client-gpu",
-            "megu-bootstrapper.jar",
-            "README.txt",
+            portable_staged_name("megu"),
+            portable_staged_name("megu-client-gpu"),
+            "megu-bootstrapper.jar".to_owned(),
+            "README.txt".to_owned(),
         ] {
-            assert!(dest.join(name).is_file(), "missing {name}");
+            assert!(dest.join(&name).is_file(), "missing {name}");
         }
-        let inst = dest.join(format!("megu-installer{}", if cfg!(windows) { ".exe" } else { "" }));
+        let inst = dest.join(portable_staged_name("megu-installer"));
         assert!(inst.is_file(), "installer itself must be staged");
-        assert_eq!(std::fs::read_to_string(dest.join("megu")).unwrap(), "fake megu");
+        assert_eq!(
+            std::fs::read_to_string(dest.join(portable_staged_name("megu"))).unwrap(),
+            "fake megu"
+        );
         // Nothing may be written outside the chosen directory.
         assert!(!base.join("outside-marker").exists());
         assert!(report.actions.iter().any(|a| a.action == "staged"));
@@ -4339,7 +4357,18 @@ mod tests {
     fn portable_rejects_traversal_and_symlink_dest() {
         let base = scratch_dir("portable-safe");
         let cli = parse_cli(&["portable", "--dir", "portable-out"]);
-        let bad = base.join("..").join("escape");
+        // Built as raw text, never with `join`: `PathBuf::push` (what `join`
+        // calls) *resolves* a `..` component instead of appending it once the
+        // base carries a verbatim prefix, and a canonicalized `temp_dir()` is
+        // `\\?\C:\...` on Windows. `base.join("..").join("escape")` therefore
+        // produced a clean sibling directory there and never reached the guard
+        // this assertion claims to test.
+        let mut raw = base.clone().into_os_string();
+        raw.push(std::path::MAIN_SEPARATOR_STR);
+        raw.push("..");
+        raw.push(std::path::MAIN_SEPARATOR_STR);
+        raw.push("escape");
+        let bad = PathBuf::from(raw);
         assert!(portable_prepare_root(&bad).is_err());
         // A symlinked path component must fail closed, never be followed.
         let real = base.join("real");
