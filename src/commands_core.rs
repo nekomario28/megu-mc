@@ -5776,6 +5776,11 @@ struct AdvertisedNode {
     name: &'static str,
     /// `true` when `name` is an argument node, `false` when it is a literal.
     argument: bool,
+    /// `true` for the free-text leaves `run_command_ctx` reads as the rest of
+    /// the line (`/tellraw … <message>`): those advertise a greedy string, so a
+    /// message with spaces still parses and completes. Never set on a node with
+    /// children — a greedy argument consumes the remainder of the line.
+    greedy: bool,
     children: &'static [AdvertisedNode],
 }
 
@@ -5783,6 +5788,7 @@ const fn shape(name: &'static str, children: &'static [AdvertisedNode]) -> Adver
     AdvertisedNode {
         name,
         argument: false,
+        greedy: false,
         children,
     }
 }
@@ -5791,13 +5797,29 @@ const fn shape_arg(name: &'static str, children: &'static [AdvertisedNode]) -> A
     AdvertisedNode {
         name,
         argument: true,
+        greedy: false,
         children,
+    }
+}
+
+/// A leaf argument that runs to the end of the line — see `AdvertisedNode::greedy`.
+const fn shape_greedy(name: &'static str) -> AdvertisedNode {
+    AdvertisedNode {
+        name,
+        argument: true,
+        greedy: true,
+        children: &[],
     }
 }
 
 fn advertised_builder(spec: &AdvertisedNode) -> PlayCommandBuilder {
     let mut builder = if spec.argument {
-        PlayCommandBuilder::argument(spec.name, Box::new(brigadier::StringArgumentType::word()))
+        let parser = if spec.greedy {
+            brigadier::StringArgumentType::greedy_string()
+        } else {
+            brigadier::StringArgumentType::word()
+        };
+        PlayCommandBuilder::argument(spec.name, Box::new(parser))
     } else {
         PlayCommandBuilder::literal(spec.name)
     };
@@ -6085,6 +6107,32 @@ fn advertised_shape(name: &str) -> Option<&'static [AdvertisedNode]> {
         .map(|(_, children)| *children)
 }
 
+/// The advertised node of one root literal `native_command_dispatcher`
+/// registers: `/execute`'s clause grammar, the `COMMAND_SHAPES` row for the
+/// name, or — for an alias — its target's row. A name the table does not
+/// describe is a complete command on its own.
+fn advertised_command_node(name: &str) -> PlayCommandBuilder {
+    if name == "execute" {
+        return execute_command_node();
+    }
+    let alias_target = COMMAND_SHAPE_ALIASES
+        .iter()
+        .find(|(alias, _)| *alias == name)
+        .map(|(_, target)| *target);
+    let children = advertised_shape(name).or_else(|| alias_target.and_then(advertised_shape));
+    let mut node = PlayCommandBuilder::literal(name);
+    let Some(children) = children else {
+        return node.executes(|_| Ok(0));
+    };
+    for child in children {
+        node = node.then(advertised_builder(child));
+    }
+    if children.is_empty() {
+        node = node.executes(|_| Ok(0));
+    }
+    node
+}
+
 /// The advertised sub-tree of every command whose children `run_command_ctx`
 /// already accepts. Provenance: each command class's `register` method reached
 /// from `Commands.<init>` (the extraction the audit lane recorded in
@@ -6166,7 +6214,7 @@ static COMMAND_SHAPES: &[(&str, &[AdvertisedNode])] = &[
     (
         "bossbar",
         &[
-            shape("add", &[shape_arg("id", &[shape_arg("name", &[])])]),
+            shape("add", &[shape_arg("id", &[shape_greedy("name")])]),
             shape("remove", &[shape_arg("id", &[])]),
             shape("list", &[]),
             shape(
@@ -6747,7 +6795,7 @@ static COMMAND_SHAPES: &[(&str, &[AdvertisedNode])] = &[
         "team",
         &[
             shape("list", &[shape_arg("team", &[])]),
-            shape("add", &[shape_arg("team", &[shape_arg("displayName", &[])])]),
+            shape("add", &[shape_arg("team", &[shape_greedy("displayName")])]),
             shape("remove", &[shape_arg("team", &[])]),
             shape("empty", &[shape_arg("team", &[])]),
             shape("join", &[shape_arg("team", &[shape_arg("members", &[])])]),
@@ -6757,14 +6805,14 @@ static COMMAND_SHAPES: &[(&str, &[AdvertisedNode])] = &[
                 &[shape_arg(
                     "team",
                     &[
-                        shape("displayName", &[shape_arg("displayName", &[])]),
+                        shape("displayName", &[shape_greedy("displayName")]),
                         shape("color", &[shape_arg("value", &[])]),
                         shape("friendlyfire", &[shape_arg("allowed", &[])]),
                         shape("collisionRule", &[shape_arg("rule", &[])]),
                         shape("nametagVisibility", &[shape_arg("rule", &[])]),
                         shape("deathMessageVisibility", &[shape_arg("rule", &[])]),
-                        shape("prefix", &[shape_arg("prefix", &[])]),
-                        shape("suffix", &[shape_arg("suffix", &[])]),
+                        shape("prefix", &[shape_greedy("prefix")]),
+                        shape("suffix", &[shape_greedy("suffix")]),
                         shape("members", &[shape_arg("members", &[])]),
                     ],
                 )],
@@ -6789,7 +6837,7 @@ static COMMAND_SHAPES: &[(&str, &[AdvertisedNode])] = &[
     ),
     (
         "tellraw",
-        &[shape_arg("targets", &[shape_arg("message", &[])])],
+        &[shape_arg("targets", &[shape_greedy("message")])],
     ),
     (
         "tick",
@@ -6810,9 +6858,9 @@ static COMMAND_SHAPES: &[(&str, &[AdvertisedNode])] = &[
             &[
                 shape("clear", &[]),
                 shape("reset", &[]),
-                shape("title", &[shape_arg("title", &[])]),
-                shape("subtitle", &[shape_arg("subtitle", &[])]),
-                shape("actionbar", &[shape_arg("actionbar", &[])]),
+                shape("title", &[shape_greedy("title")]),
+                shape("subtitle", &[shape_greedy("subtitle")]),
+                shape("actionbar", &[shape_greedy("actionbar")]),
                 shape(
                     "times",
                     &[shape_arg("fadeIn", &[shape_arg("stay", &[shape_arg("fadeOut", &[])])])],
@@ -7196,8 +7244,12 @@ fn native_command_dispatcher(
     };
     let help = literal("help").executes(|_| Ok(0)).then(completion_argument("command", word(), None));
     // `/list [uuids]` is a level-0 command (`ListPlayersCommand` carries no
-    // `requires`), so its one literal child is advertised at every level.
-    for node in [help, done("list").then(done("uuids")), time] {
+    // `requires`), so its one literal child is advertised at every level. The
+    // node is built outside the loop so `uuids` stays a child literal: a string
+    // inside the loop's array reads as a root registration to
+    // `tools/vanilla_parity_audit.py`.
+    let list = done("list").then(done("uuids"));
+    for node in [help, list, time] {
         register(node);
     }
     register(done("me").then(message()));
@@ -7344,42 +7396,35 @@ fn native_command_dispatcher(
             .then(args("targets, item and count")),
     );
     register(literal("say").then(args("message")));
-    // P0-5/P1-1 — every command whose children `run_command_ctx` already
-    // accepts is advertised with them, from one declarative table, so a vanilla
-    // client gets subcommand completion and red-squiggle validation instead of a
-    // single greedy `arguments` blob. `/execute` is the sharpest case: its
-    // parser (`src/brigadier.rs`, `src/commands_execute.rs`) is complete, so only
-    // the advertisement was wrong.
-    for &(name, children) in COMMAND_SHAPES {
-        if !command_allowed_at_level(name, level) {
-            continue;
-        }
-        let mut node = literal(name);
-        for child in children {
-            node = node.then(advertised_builder(child));
-        }
-        if children.is_empty() {
-            // `reload` and friends are complete commands on their own.
-            node = node.executes(|_| Ok(0));
-        }
-        register(node);
+    // P0-5/P1-1 — every Vanilla 1.21.1 literal whose children `run_command_ctx`
+    // already accepts, alphabetically. `COMMAND_SHAPES` owns each root's
+    // sub-tree; an alias root advertises its target's sub-tree (`/xp` is
+    // `/experience`, `/tp` is `/teleport` — Vanilla registers the alias on the
+    // same node); `/execute`'s recursive clause grammar comes from
+    // `execute_command_node`; a name the table does not describe (`reload`,
+    // `save-all`) is a complete command on its own. A vanilla client therefore
+    // gets subcommand completion and red-squiggle validation for every
+    // implemented command instead of one greedy `arguments` blob per root. The
+    // literals already registered above keep their bespoke completion lists and
+    // merge into the same nodes here.
+    //
+    // This array is also the registered-root inventory
+    // `tools/vanilla_parity_audit.py` reconciles against the `match cmd` arms of
+    // `run_command_ctx_level`: a literal reaches the wire only from here, so a
+    // command can never be advertised without a dispatch arm or dispatched
+    // without being advertised.
+    for name in [
+        "advancement", "attribute", "bossbar", "clear", "clone", "damage", "data",
+        "datapack", "effect", "enchant", "execute", "experience", "fill", "fillbiome",
+        "forceload", "function", "gamerule", "item", "list", "locate", "loot",
+        "particle", "place", "playsound", "random", "recipe", "reload", "return",
+        "ride", "save-all", "schedule", "scoreboard", "setblock", "setworldspawn",
+        "spawnpoint", "spectate", "spreadplayers", "stopsound", "summon", "tag",
+        "team", "teleport", "tellraw", "tick", "title", "tp", "trigger",
+        "worldborder", "xp",
+    ] {
+        register_at_level(name, advertised_command_node(name));
     }
-    // `/xp` is `/experience` and `/tp` is `/teleport`: vanilla registers the
-    // alias on the same node, so the two literals carry one sub-tree.
-    for &(alias, target) in COMMAND_SHAPE_ALIASES {
-        let Some(children) = advertised_shape(target) else {
-            continue;
-        };
-        if !command_allowed_at_level(alias, level) {
-            continue;
-        }
-        let mut node = literal(alias);
-        for child in children {
-            node = node.then(advertised_builder(child));
-        }
-        register(node);
-    }
-    register_at_level("execute", execute_command_node());
     // `/world` is a Megu extension (managed worlds), not a vanilla literal.
     register_at_level("world", done("world").then(args("arguments")));
     // `/player` is the Carpet-style actor driver; its verbs have no vanilla
@@ -13211,6 +13256,169 @@ mod w_brig_tests {
         let pctx = w_brig_ctx(Some(player));
         assert!(w_brig_run(&pctx, "/time set 42").contains("permission"));
         w_brig_drop_player("w_brig_plain");
+    }
+
+    /// Every Vanilla 1.21.1 operator literal `run_command_ctx` dispatches, one
+    /// root per line. This is the set `native_command_dispatcher` advertises and
+    /// `tools/vanilla_parity_audit.py` reconciles against the `match cmd` arms:
+    /// zero `registered_not_dispatched` and zero vanilla
+    /// `dispatched_not_registered`.
+    const VANILLA_OPERATOR_ROOTS: &[&str] = &[
+        "advancement",
+        "attribute",
+        "bossbar",
+        "clear",
+        "clone",
+        "damage",
+        "data",
+        "effect",
+        "enchant",
+        "execute",
+        "experience",
+        "fill",
+        "fillbiome",
+        "forceload",
+        "function",
+        "gamerule",
+        "item",
+        "locate",
+        "loot",
+        "particle",
+        "place",
+        "playsound",
+        "random",
+        "recipe",
+        "return",
+        "ride",
+        "schedule",
+        "scoreboard",
+        "setblock",
+        "setworldspawn",
+        "spawnpoint",
+        "spectate",
+        "spreadplayers",
+        "stopsound",
+        "summon",
+        "tag",
+        "team",
+        "teleport",
+        "tellraw",
+        "tick",
+        "title",
+        "tp",
+        "worldborder",
+        "xp",
+    ];
+
+    #[test]
+    fn native_tree_advertises_every_vanilla_operator_literal_at_its_level() {
+        assert_eq!(VANILLA_OPERATOR_ROOTS.len(), 44);
+
+        // The level-0 tree stays the pinned Vanilla player tree (`help`, `list`,
+        // `time`, `me`, `msg`/`tell`/`w`, `teammsg`/`tm`, `trigger`). None of
+        // the 44 reaches it: 43 are `hasPermission(2)` or higher in
+        // `Commands.<init>`, and `/return` — gate 0 there — is a function-frame
+        // control-flow literal the level-0 player tree keeps out on purpose.
+        let none = command_tree_at_level(0);
+        for &name in VANILLA_OPERATOR_ROOTS {
+            assert!(
+                none.child(name).is_none(),
+                "level 0 must not advertise the operator literal /{name}"
+            );
+        }
+
+        // `/tick` is `TickCommand`'s `hasPermission(3)`; the rest are the
+        // level-2 game-master gate.
+        let two = command_tree_at_level(2);
+        for &name in VANILLA_OPERATOR_ROOTS {
+            if name == "tick" {
+                assert!(
+                    two.child(name).is_none(),
+                    "/tick is `hasPermission(3)` in Vanilla 1.21.1"
+                );
+            } else {
+                assert!(two.child(name).is_some(), "level 2 must advertise /{name}");
+            }
+        }
+
+        // A moderator and the console see the whole set.
+        for level in [3u8, 4] {
+            let tree = command_tree_at_level(level);
+            for &name in VANILLA_OPERATOR_ROOTS {
+                assert!(tree.child(name).is_some(), "level {level} must advertise /{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn vanilla_operator_roots_parse_their_advertised_grammar() {
+        let tree = live_brigadier_tree();
+        // One line per root, walking the advertisement `COMMAND_SHAPES` builds.
+        // That table gives every coordinate, selector and NBT position one word
+        // (see its block comment), so each line takes the deepest literal branch
+        // the row declares rather than the three-word vanilla coordinate form.
+        let invocations: &[(&str, &str)] = &[
+            ("advancement", "/advancement grant @s everything"),
+            ("attribute", "/attribute @s max_health get scale"),
+            ("bossbar", "/bossbar add myid My Bar"),
+            ("clear", "/clear @s stone"),
+            ("clone", "/clone from overworld 0 0 to overworld 0"),
+            ("damage", "/damage @s 1 at 0"),
+            ("data", "/data get entity @s Health 1"),
+            ("effect", "/effect give @s speed infinite 1 true"),
+            ("enchant", "/enchant @s sharpness 5"),
+            ("execute", "/execute as @s run say hi"),
+            ("experience", "/experience add @s 10 points"),
+            ("fill", "/fill 0 0 0 replace dirt"),
+            ("fillbiome", "/fillbiome 0 0 0 replace desert"),
+            ("forceload", "/forceload add 0 0"),
+            ("function", "/function mypack:main with block 0 path"),
+            ("gamerule", "/gamerule doFireTick true"),
+            ("item", "/item replace block 0 0 with stone 1"),
+            ("locate", "/locate structure minecraft:village"),
+            ("loot", "/loot give @s mypack:chest"),
+            ("particle", "/particle flame 0 0 0 0 force @a"),
+            ("place", "/place feature mypack:thing 0"),
+            ("playsound", "/playsound mypack:ping master @a 0 1 1 1"),
+            ("random", "/random value 10"),
+            ("recipe", "/recipe give @s mypack:bread"),
+            ("return", "/return 5"),
+            ("ride", "/ride @s mount boat"),
+            ("schedule", "/schedule function mypack:main 100t append"),
+            ("scoreboard", "/scoreboard objectives add obj dummy Name"),
+            ("setblock", "/setblock 0 0 replace"),
+            ("setworldspawn", "/setworldspawn 0 90"),
+            ("spawnpoint", "/spawnpoint @s 0 90"),
+            ("spectate", "/spectate @e @s"),
+            ("spreadplayers", "/spreadplayers 0 0 1 under 10"),
+            ("stopsound", "/stopsound @s master mypack:ping"),
+            ("summon", "/summon zombie 0 {NoAI:1b}"),
+            ("tag", "/tag @s add foo"),
+            ("team", "/team add red Red Team"),
+            ("teleport", "/teleport @s 0 90"),
+            ("tellraw", "/tellraw @a hello there"),
+            ("tick", "/tick query"),
+            ("title", "/title @s title Hello World"),
+            ("tp", "/tp @s 0 90"),
+            ("worldborder", "/worldborder set 10 5"),
+            ("xp", "/xp add @s 10 points"),
+        ];
+        assert_eq!(invocations.len(), VANILLA_OPERATOR_ROOTS.len());
+        for &(name, line) in invocations {
+            let parsed = tree
+                .parse_command_for_level(line, 4)
+                .unwrap_or_else(|error| panic!("/{name} must parse: {line}: {error}"));
+            assert_eq!(parsed.root_literal(), name);
+        }
+
+        // The same lines are refused below the literal's gate, before the walk.
+        for (line, required) in [("/gamerule doFireTick true", 2u8), ("/tick query", 3)] {
+            let denied = tree
+                .parse_command_for_level(line, required - 1)
+                .expect_err("a source below the literal's gate must be refused");
+            assert_eq!(denied.kind(), brigadier::BrigadierErrorKind::PermissionDenied);
+            assert_eq!(denied.required_level(), Some(required));
+        }
     }
 
     #[test]
