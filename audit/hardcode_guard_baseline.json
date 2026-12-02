@@ -9,7 +9,7 @@
   "vanilla_registry_tables": {
     "client-app/src/spatial_audio.rs": 2,
     "client-app/src/world.rs": 2,
-    "client-gpu/src/live_session.rs": 7,
+    "client-gpu/src/live_session.rs": 1,
     "client-port/src/entity_rig.rs": 1,
     "client-port/src/vanilla_plus_3d.rs": 1,
     "client-port/src/vanilla_plus_nature.rs": 1,
