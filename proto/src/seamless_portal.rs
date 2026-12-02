@@ -70,6 +70,18 @@
 //!   the oblique near-plane projection that turns the gate rectangle into the
 //!   clip plane at the projection's own depth scale, and the one-way
 //!   walk-through detector.
+//! * [`plan_recursive_portal_views`] — the bounded recursion planner: the
+//!   stack of nested destination cameras a root camera sees through portals
+//!   seen through portals, deepest-first so a renderer can draw inner before
+//!   outer.
+//! * [`EndArrivalComfortCurve`] + [`ClosingRiftEffect`] — the one-way End
+//!   arrival settle (a damped, accessibility-aware ease onto the upright
+//!   platform stance) and the closing spatial rift that seals the window
+//!   behind a player who has just been carried through.
+//! * [`raycast_through_portals`] + [`split_straddling_aabb`] — cross-portal
+//!   geometry: a block-break / interact / arrow ray that keeps going through
+//!   gate after gate with its distance preserved, and the two dimension-local
+//!   halves of a box caught in a portal plane.
 //!
 //! Everything is tick/`Instant`-free on the server side: the tracker takes
 //! `now_tick: u64` from the caller, so no `SystemTime` appears anywhere.
@@ -1929,6 +1941,1033 @@ fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 }
 
 // ---------------------------------------------------------------------------
+// Recursive portal views (multi-depth portal-in-portal rendering)
+// ---------------------------------------------------------------------------
+
+/// Hard cap on nested destination renders behind one another. Every extra
+/// level is a whole destination world pass plus a composite pass, so the chain
+/// stops at three: an inner-to-outer stack of `portal → portal → portal` is
+/// already deeper than anything Immersive Portals ships, and the bound is what
+/// makes the recursion terminate on a cyclic gate graph.
+pub const MAX_PORTAL_RECURSION_DEPTH: u8 = 3;
+
+/// Hard cap on the views one [`plan_recursive_portal_views`] call may emit:
+/// three levels of eight gates, matching the client renderer's per-frame gate
+/// staging cap so the planner can never hand it more work than its
+/// pre-allocated destination targets hold.
+pub const MAX_RECURSIVE_PORTAL_VIEWS: usize = 24;
+
+/// Distance, in blocks, under which an observer counts as standing *on* a gate
+/// plane rather than in front of it.
+const GATE_VIEW_PLANE_EPSILON: f64 = 1.0e-3;
+
+/// `dot(forward, normal)` at or above this value means the observer is looking
+/// away from the gate's front face, so the gate shows its back and is skipped.
+const GATE_VIEW_FACING_EPSILON: f32 = 1.0e-4;
+
+/// A rectangle thinner than this in either in-plane axis is a line, not a
+/// window; it can neither be looked through nor have a ray cross it.
+const GATE_MIN_VIEW_EXTENT: f32 = 1.0e-3;
+
+/// How far, in blocks, a candidate gate's own rectangle may sit from the
+/// destination rectangle the observer just emerged through before it stops
+/// counting as the same window seen from behind.
+const GATE_REENTRY_EPSILON: f64 = 1.0e-2;
+
+/// One nested camera the client must render to show a portal seen *through*
+/// another portal, as produced by [`plan_recursive_portal_views`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecursivePortalView {
+    /// [`SeamlessGateSpec::gate_id`] of the gate this view looks through.
+    pub gate_id: u64,
+    /// Chain position: `1` is seen directly from the root camera, `2` through
+    /// one gate, `3` through two — never more than
+    /// [`MAX_PORTAL_RECURSION_DEPTH`].
+    pub depth: u8,
+    /// Index, in the same slice, of the view this one is nested inside;
+    /// `None` for a view seen directly from the root camera. Because the slice
+    /// is deepest-first a parent always appears at a *later* index, so a
+    /// renderer walking the slice backwards always has the child's destination
+    /// image ready before the parent needs it.
+    pub parent_index: Option<usize>,
+    /// Dimension the nested camera lives in.
+    pub dim_id: String,
+    /// Nested eye position in `dim_id`.
+    pub position: [f64; 3],
+    /// Nested unit forward axis in `dim_id`.
+    pub forward: [f32; 3],
+    /// Nested unit up axis in `dim_id`.
+    pub up: [f32; 3],
+    /// The full [`PortalVirtualCamera`] this view was built from — near clip
+    /// plane included, ready for [`oblique_clip_projection`].
+    pub camera: PortalVirtualCamera,
+}
+
+/// An intermediate chain node: the camera plus which gate produced it, so the
+/// observer's own dimension is read back from the gate spec and its stance from
+/// the camera instead of being duplicated per node.
+#[derive(Clone, Copy, Debug)]
+struct PendingPortalView {
+    gate_index: usize,
+    parent: Option<usize>,
+    depth: u8,
+    camera: PortalVirtualCamera,
+}
+
+/// Whether `candidate` is the same window the observer just emerged from,
+/// looking back the way it came.
+///
+/// That rectangle sits exactly on the observer's oblique near plane, so it
+/// clips out of every nested view anyway; refusing it here also stops the
+/// degenerate `A → B → A` mirror ping-pong at its first step instead of
+/// burning the whole depth budget on one window.
+fn is_immediate_re_entry(candidate: &SeamlessGateSpec, emerged_through: &SeamlessGateSpec) -> bool {
+    if candidate.target_dim != emerged_through.source_dim {
+        return false;
+    }
+    let exit = emerged_through.destination_frame();
+    let reentry = candidate.source_frame();
+    let delta = sub_pos(reentry.center, exit.center);
+    delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]
+        <= GATE_REENTRY_EPSILON * GATE_REENTRY_EPSILON
+}
+
+/// Plan the bounded stack of nested destination views a root camera sees
+/// through the active gates.
+///
+/// Breadth-first from the root stance: for every node still inside its depth
+/// budget, each gate sourced in the node's own dimension is tested and, when it
+/// is a real window from there, turned into one child node whose camera is
+/// [`portal_virtual_camera`]'s exact depth-mirroring transform of the node's
+/// camera through that gate. Recursion stops at
+/// `max_depth.min(`[`MAX_PORTAL_RECURSION_DEPTH`]`)`, at the gate's own
+/// `max_recursion` budget (a gate granting `n` nested views may only appear at
+/// chain position `n` or shallower), and at
+/// [`MAX_RECURSIVE_PORTAL_VIEWS`] — so a cyclic gate graph terminates by
+/// construction rather than by luck.
+///
+/// A gate is skipped when:
+///
+/// * it is sourced in another dimension,
+/// * either half extent is degenerate (a line, not a window),
+/// * the observer is not strictly on the gate's front side, or is looking
+///   away from it — the gate shows its back,
+/// * it is the window the observer just emerged from
+///   ([`is_immediate_re_entry`]).
+///
+/// The result is ordered **deepest-first** (inner-to-outer), so a renderer that
+/// walks it in order always has a nested level's destination image finished
+/// before the level that shows it is drawn. Ties keep discovery order. Nothing
+/// here allocates per gate beyond the returned `Vec`'s own bound, and an empty
+/// gate list, a zero depth budget or a degenerate root camera all answer an
+/// empty slice — the default render path never reaches past the first `if`.
+pub fn plan_recursive_portal_views(
+    position: [f64; 3],
+    forward: [f32; 3],
+    up: [f32; 3],
+    dim_id: &str,
+    gates: &[SeamlessGateSpec],
+    max_depth: u8,
+) -> Vec<RecursivePortalView> {
+    let depth_cap = max_depth.min(MAX_PORTAL_RECURSION_DEPTH);
+    if depth_cap == 0 || gates.is_empty() {
+        return Vec::new();
+    }
+    let root_position = sanitize_f64x3(position);
+    let root_forward = normalize3_or(sanitize_f32x3(forward), [0.0, 0.0, -1.0]);
+    let root_up = sanitize_f32x3(up);
+
+    let mut pending: Vec<PendingPortalView> = Vec::new();
+    let mut frontier: Vec<Option<usize>> = Vec::with_capacity(MAX_RECURSIVE_PORTAL_VIEWS + 1);
+    frontier.push(None);
+    let mut cursor = 0;
+    while cursor < frontier.len() {
+        let observer = frontier[cursor];
+        cursor += 1;
+        // Only copies leave this match; the dimension is read back from the
+        // gate spec so `pending` stays free to grow below.
+        let (eye, look, eye_up, depth, dim) = match observer {
+            None => (root_position, root_forward, root_up, 0u8, dim_id),
+            Some(index) => {
+                let view = &pending[index];
+                (
+                    view.camera.pos,
+                    view.camera.forward,
+                    view.camera.up,
+                    view.depth,
+                    gates[view.gate_index].target_dim.as_str(),
+                )
+            }
+        };
+        if depth >= depth_cap || pending.len() >= MAX_RECURSIVE_PORTAL_VIEWS {
+            continue;
+        }
+        let emerged = observer.map(|index| pending[index].gate_index);
+        let view_depth = depth.saturating_add(1);
+        for (gate_index, gate) in gates.iter().enumerate() {
+            if pending.len() >= MAX_RECURSIVE_PORTAL_VIEWS {
+                break;
+            }
+            if gate.source_dim != dim {
+                continue;
+            }
+            // `max_recursion` is the gate's own nested-view budget: a gate
+            // that may render `n` nested views can only appear this deep.
+            if u8::from(gate.max_recursion) < view_depth {
+                continue;
+            }
+            let source = gate.source_frame();
+            if source.half_width <= GATE_MIN_VIEW_EXTENT
+                || source.half_height <= GATE_MIN_VIEW_EXTENT
+            {
+                continue;
+            }
+            if source.signed_distance(eye) <= GATE_VIEW_PLANE_EPSILON {
+                continue;
+            }
+            if dot3(look, source.normal) >= -GATE_VIEW_FACING_EPSILON {
+                continue;
+            }
+            if emerged.is_some_and(|parent_gate| is_immediate_re_entry(gate, &gates[parent_gate])) {
+                continue;
+            }
+            let camera = portal_virtual_camera(eye, look, eye_up, gate);
+            if !all_finite3(camera.forward) || !all_finite3(camera.up) {
+                continue;
+            }
+            pending.push(PendingPortalView {
+                gate_index,
+                parent: observer,
+                depth: view_depth,
+                camera,
+            });
+            frontier.push(Some(pending.len() - 1));
+        }
+    }
+
+    if pending.is_empty() {
+        return Vec::new();
+    }
+    // Deepest first, discovery order preserved inside a level.
+    let mut order: Vec<usize> = (0..pending.len()).collect();
+    order.sort_by(|a, b| pending[*b].depth.cmp(&pending[*a].depth));
+    let mut slot: Vec<usize> = vec![0; pending.len()];
+    for (output, internal) in order.iter().enumerate() {
+        slot[*internal] = output;
+    }
+    let mut views = Vec::with_capacity(pending.len());
+    for internal in &order {
+        let view = &pending[*internal];
+        let gate = &gates[view.gate_index];
+        views.push(RecursivePortalView {
+            gate_id: gate.gate_id,
+            depth: view.depth,
+            parent_index: view.parent.map(|parent| slot[parent]),
+            dim_id: gate.target_dim.clone(),
+            position: view.camera.pos,
+            forward: view.camera.forward,
+            up: view.camera.up,
+            camera: view.camera,
+        });
+    }
+    views
+}
+
+// ---------------------------------------------------------------------------
+// End arrival comfort curve + closing spatial rift
+// ---------------------------------------------------------------------------
+
+/// Duration of the End arrival comfort settle, in seconds.
+///
+/// Vanilla's End teleport snaps the camera from a vertical `-Y` fall straight
+/// to the platform stance in one frame, which reads as a head snap on a large
+/// display. The opt-in comfort curve spreads the *same* final orientation over
+/// roughly a quarter second and never changes where the player ends up.
+pub const END_ARRIVAL_COMFORT_SECS: f32 = 0.40;
+
+/// The upright stance the End arrival settles into: facing West, `yaw = 90°`
+/// under the `0 = -Z` convention, with no pitch and no roll — the view the
+/// obsidian platform at `(100.5, 49.0, 0.5)` presents to a player who has just
+/// fallen in through a horizontal End portal.
+pub const END_ARRIVAL_SETTLED_YAW_DEG: f32 = 90.0;
+
+/// Duration of the one-way End portal seal animation, in seconds.
+pub const CLOSING_RIFT_SECS: f32 = 0.55;
+
+/// Shortest signed difference `to - from`, in degrees, wrapped into
+/// `-180.0..180.0`.
+///
+/// A diametrically opposite target is a true tie — either direction is equally
+/// short — and is broken toward `-180.0` so the result is always an *exact*
+/// rotation: adding it back to `from` reproduces `to` for every input, which is
+/// what lets the arrival curve land on the settled facing instead of on
+/// `settled + 360`.
+fn angle_delta_deg(from: f32, to: f32) -> f32 {
+    let delta = (to - from).rem_euclid(360.0);
+    if delta >= 180.0 {
+        delta - 360.0
+    } else {
+        delta
+    }
+}
+
+/// Damped ease-out used by both one-way effects: fast off the mark, settling
+/// asymptotically. `t` is clamped, so the curve is total on every input.
+fn ease_out(t: f32) -> f32 {
+    let t = if t.is_finite() {
+        t.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let inverse = 1.0 - t;
+    1.0 - inverse * inverse * inverse
+}
+
+/// A sanitized, positive duration in seconds; a non-finite or negative value
+/// falls back to `fallback` instead of poisoning the progress fraction.
+fn sanitize_duration_secs(duration_secs: f32, fallback: f32) -> f32 {
+    if duration_secs.is_finite() && duration_secs > 0.0 {
+        duration_secs
+    } else {
+        fallback
+    }
+}
+
+/// One-way End arrival comfort: the camera settles from the entry stance
+/// (`entry_pitch = -90°` for a vertical fall) onto the upright platform stance
+/// over [`Self::duration_secs`], with an eased, strictly monotonic settle.
+///
+/// Everything is a pure function of elapsed time, so the caller drives it from
+/// its own frame clock (`advance`) and reads the stance back out
+/// (`yaw_deg`/`pitch_deg`/`roll_rad`). `reduced_motion` snaps straight to the
+/// settled stance: [`Self::progress`] is `1.0` from construction, so an
+/// accessibility profile gets the vanilla instant arrival with none of the
+/// curve. The curve never changes the landing position — only the orientation
+/// the player arrives looking.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EndArrivalComfortCurve {
+    duration_secs: f32,
+    elapsed_secs: f32,
+    reduced_motion: bool,
+    start_yaw_deg: f32,
+    start_pitch_deg: f32,
+    start_roll_rad: f32,
+}
+
+impl EndArrivalComfortCurve {
+    /// Start the settle from `entry_yaw_deg`/`entry_pitch_deg`/`entry_roll_rad`
+    /// over `duration_secs` (`< = 0`, non-finite ⇒
+    /// [`END_ARRIVAL_COMFORT_SECS`]). Outside their ranges the entry angles are
+    /// sanitized; `reduced_motion` finishes the curve immediately.
+    pub fn new(
+        entry_yaw_deg: f32,
+        entry_pitch_deg: f32,
+        entry_roll_rad: f32,
+        duration_secs: f32,
+        reduced_motion: bool,
+    ) -> Self {
+        let duration_secs = sanitize_duration_secs(duration_secs, END_ARRIVAL_COMFORT_SECS);
+        Self {
+            duration_secs,
+            elapsed_secs: if reduced_motion { duration_secs } else { 0.0 },
+            reduced_motion,
+            start_yaw_deg: sanitize_f32(entry_yaw_deg),
+            start_pitch_deg: sanitize_f32(entry_pitch_deg).clamp(-90.0, 90.0),
+            start_roll_rad: sanitize_f32(entry_roll_rad),
+        }
+    }
+
+    /// A vertical `-Y` fall through a horizontal End portal: the entry stance
+    /// looks straight down, so the settle levels the pitch to the upright
+    /// platform view.
+    pub fn from_vertical_fall(reduced_motion: bool) -> Self {
+        Self::new(
+            END_ARRIVAL_SETTLED_YAW_DEG,
+            -90.0,
+            0.0,
+            END_ARRIVAL_COMFORT_SECS,
+            reduced_motion,
+        )
+    }
+
+    /// Advance the settle by one frame's `dt_secs`; negative or non-finite
+    /// deltas are ignored and elapsed time stops at `duration_secs`.
+    pub fn advance(&mut self, dt_secs: f32) {
+        if self.reduced_motion {
+            self.elapsed_secs = self.duration_secs;
+            return;
+        }
+        if !dt_secs.is_finite() || dt_secs <= 0.0 {
+            return;
+        }
+        self.elapsed_secs = (self.elapsed_secs + dt_secs).min(self.duration_secs);
+    }
+
+    /// Finish the curve now.
+    pub fn snap(&mut self) {
+        self.elapsed_secs = self.duration_secs;
+    }
+
+    /// Linear fraction of the settle completed, `0.0..=1.0`; always `1.0`
+    /// under `reduced_motion`.
+    pub fn progress(&self) -> f32 {
+        if self.reduced_motion {
+            return 1.0;
+        }
+        if self.duration_secs <= 0.0 {
+            return 1.0;
+        }
+        (self.elapsed_secs / self.duration_secs).clamp(0.0, 1.0)
+    }
+
+    /// [`Self::progress`] through [`ease_out`]: the damped curve the camera
+    /// actually follows.
+    pub fn eased_progress(&self) -> f32 {
+        ease_out(self.progress())
+    }
+
+    /// Whether the settle has reached the upright stance.
+    pub fn is_finished(&self) -> bool {
+        self.progress() >= 1.0
+    }
+
+    /// Current facing, in degrees, taking the shortest angular path to
+    /// [`END_ARRIVAL_SETTLED_YAW_DEG`]. The value is unwrapped, so it may leave
+    /// `±180` mid-curve (per-frame consumers never see a seam) and it lands on
+    /// the settled *orientation* — a whole turn away at most, which every
+    /// consumer of a world-space facing treats as the same direction.
+    pub fn yaw_deg(&self) -> f32 {
+        let t = self.eased_progress();
+        self.start_yaw_deg + angle_delta_deg(self.start_yaw_deg, END_ARRIVAL_SETTLED_YAW_DEG) * t
+    }
+
+    /// Current pitch, in degrees, settling to `0.0`.
+    pub fn pitch_deg(&self) -> f32 {
+        let t = self.eased_progress();
+        self.start_pitch_deg + (0.0 - self.start_pitch_deg) * t
+    }
+
+    /// Current roll, in radians, settling to `0.0`.
+    pub fn roll_rad(&self) -> f32 {
+        let t = self.eased_progress();
+        self.start_roll_rad + (0.0 - self.start_roll_rad) * t
+    }
+
+    pub fn duration_secs(&self) -> f32 {
+        self.duration_secs
+    }
+
+    pub fn reduced_motion(&self) -> bool {
+        self.reduced_motion
+    }
+}
+
+impl Default for EndArrivalComfortCurve {
+    fn default() -> Self {
+        Self::from_vertical_fall(false)
+    }
+}
+
+/// One-way portal seal: the *closing spatial rift* left behind when a player is
+/// carried through an End portal and the window shuts behind them.
+///
+/// The effect owns the world-space rectangle it collapses (centre, orthonormal
+/// axes, half extents) plus a normalized `aperture` that runs `1.0 -> 0.0` over
+/// [`Self::duration_secs`] (default [`CLOSING_RIFT_SECS`]) on an eased curve.
+/// The rectangle is dimension-local exactly like [`GateFrame`]: the caller keeps
+/// the dimension id it created the effect in alongside it.
+///
+/// It is strictly inactive outside a one-way transition —
+/// [`Self::for_gate`] answers `None` for a two-way gate, and an effect that has
+/// run its course reports [`Self::is_finished`] with `aperture() == 0.0`, so a
+/// renderer stages no closing-rift work at all.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClosingRiftEffect {
+    gate_id: u64,
+    duration_secs: f32,
+    elapsed_secs: f32,
+    center: [f64; 3],
+    normal: [f32; 3],
+    right: [f32; 3],
+    up: [f32; 3],
+    half_width: f32,
+    half_height: f32,
+}
+
+impl ClosingRiftEffect {
+    /// Start the seal over `frame` — normally the *source* rectangle of the
+    /// one-way gate, i.e. where the portal was. A non-finite or non-positive
+    /// `duration_secs` falls back to [`CLOSING_RIFT_SECS`].
+    pub fn from_frame(frame: &GateFrame, gate_id: u64, duration_secs: f32) -> Self {
+        Self {
+            gate_id,
+            duration_secs: sanitize_duration_secs(duration_secs, CLOSING_RIFT_SECS),
+            elapsed_secs: 0.0,
+            center: sanitize_f64x3(frame.center),
+            normal: normalize3_or(frame.normal, [0.0, 0.0, 1.0]),
+            right: normalize3_or(frame.right, [1.0, 0.0, 0.0]),
+            up: normalize3_or(frame.up, [0.0, 1.0, 0.0]),
+            half_width: sanitize_half_extent(frame.half_width),
+            half_height: sanitize_half_extent(frame.half_height),
+        }
+    }
+
+    /// The seal for `gate` when the transition is one-way; `None` for a
+    /// two-way gate, which themes its aperture and never seals.
+    pub fn for_gate(gate: &SeamlessGateSpec, one_way: bool, duration_secs: f32) -> Option<Self> {
+        if !one_way {
+            return None;
+        }
+        Some(Self::from_frame(
+            &gate.source_frame(),
+            gate.gate_id,
+            duration_secs,
+        ))
+    }
+
+    pub fn gate_id(&self) -> u64 {
+        self.gate_id
+    }
+
+    /// Advance the seal by one frame; negative or non-finite deltas are
+    /// ignored and elapsed time stops at `duration_secs`.
+    pub fn advance(&mut self, dt_secs: f32) {
+        if !dt_secs.is_finite() || dt_secs <= 0.0 {
+            return;
+        }
+        self.elapsed_secs = (self.elapsed_secs + dt_secs).min(self.duration_secs);
+    }
+
+    /// Linear fraction elapsed, `0.0..=1.0`.
+    pub fn progress(&self) -> f32 {
+        if self.duration_secs <= 0.0 {
+            return 1.0;
+        }
+        (self.elapsed_secs / self.duration_secs).clamp(0.0, 1.0)
+    }
+
+    /// Normalized aperture the GPU pass draws: `1.0` is a fully open window,
+    /// `0.0` a sealed one, monotonically collapsed in between.
+    pub fn aperture(&self) -> f32 {
+        let t = self.progress();
+        1.0 - t * t * (3.0 - 2.0 * t)
+    }
+
+    /// Whether the seal has finished; a finished effect draws nothing.
+    pub fn is_finished(&self) -> bool {
+        self.progress() >= 1.0
+    }
+
+    /// Whether the seal still has work to draw this frame.
+    pub fn is_active(&self) -> bool {
+        !self.is_finished()
+    }
+
+    pub fn duration_secs(&self) -> f32 {
+        self.duration_secs
+    }
+
+    /// World-space rectangle centre, in the dimension the effect was created
+    /// in.
+    pub fn center(&self) -> [f64; 3] {
+        self.center
+    }
+
+    /// World-space unit plane normal (the aperture's facing).
+    pub fn normal(&self) -> [f32; 3] {
+        self.normal
+    }
+
+    /// World-space unit in-plane right axis.
+    pub fn right(&self) -> [f32; 3] {
+        self.right
+    }
+
+    /// World-space unit in-plane up axis.
+    pub fn up(&self) -> [f32; 3] {
+        self.up
+    }
+
+    /// Half extents of the collapsing rectangle, in blocks.
+    pub fn half_extents(&self) -> [f32; 2] {
+        [self.half_width, self.half_height]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cross-portal raycast + straddling-box geometry
+// ---------------------------------------------------------------------------
+
+/// Hard cap on cross-portal raycast hops; a ray may cross at most this many
+/// gates in one trace, so the returned slice holds at most
+/// `MAX_PORTAL_RAY_HOPS + 1` segments.
+pub const MAX_PORTAL_RAY_HOPS: u8 = 3;
+
+/// Blocks the continuation origin is nudged past the destination plane so it
+/// cannot re-intersect the same rectangle at zero distance. Sub-millimetre, and
+/// it never changes the preserved segment lengths.
+const RAY_ORIGIN_NUDGE: f64 = 1.0e-3;
+
+/// One straight piece of a [`raycast_through_portals`] trace.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PortalRaySegment {
+    /// Crossings before this segment: `0` is the source dimension.
+    pub hop: u8,
+    /// Dimension the segment runs in.
+    pub dim_id: String,
+    /// Start of the segment, in `dim_id` coordinates.
+    pub origin: [f64; 3],
+    /// Unit direction inside `dim_id` — rotated through the portal frame at
+    /// every crossing.
+    pub dir: [f32; 3],
+    /// Length of this straight piece, in blocks.
+    pub length: f64,
+    /// Distance from the original ray origin to this segment's `origin`.
+    pub travelled: f64,
+    /// Gate this segment ends on, when it ends on one.
+    pub exit_gate: Option<u64>,
+}
+
+/// Distance along `origin + t·dir` to `gate`'s rectangle, when the ray enters
+/// it from the front.
+///
+/// Front-facing and edge-inclusive, exactly like [`cross_portal_step`]: the ray
+/// must start strictly on the `+normal` side, travel *toward* the plane
+/// (`dot(dir, normal) < 0`) and its in-plane intersection must land inside the
+/// rectangle. A parallel ray, a ray leaving from behind, a degenerate rectangle
+/// and an intersection past `max_dist` all answer `None`.
+fn ray_gate_intersection(
+    origin: [f64; 3],
+    dir: [f32; 3],
+    max_dist: f64,
+    gate: &SeamlessGateSpec,
+) -> Option<(f64, [f64; 3])> {
+    let frame = gate.source_frame();
+    if frame.half_width <= GATE_MIN_VIEW_EXTENT || frame.half_height <= GATE_MIN_VIEW_EXTENT {
+        return None;
+    }
+    let denom = dot3(dir, frame.normal);
+    if !denom.is_finite() || denom >= -GATE_VIEW_FACING_EPSILON {
+        return None;
+    }
+    let start_distance = frame.signed_distance(origin);
+    if !start_distance.is_finite() || start_distance <= GATE_VIEW_PLANE_EPSILON {
+        return None;
+    }
+    let distance = -start_distance / f64::from(denom);
+    if !distance.is_finite() || distance <= GATE_VIEW_PLANE_EPSILON || distance > max_dist {
+        return None;
+    }
+    let hit = [
+        origin[0] + f64::from(dir[0]) * distance,
+        origin[1] + f64::from(dir[1]) * distance,
+        origin[2] + f64::from(dir[2]) * distance,
+    ];
+    let [right_offset, up_offset, _] = frame.local(hit);
+    if !frame.contains_local(right_offset, up_offset) {
+        return None;
+    }
+    Some((distance, hit))
+}
+
+/// Trace a block-break / interact / arrow ray through the active gates,
+/// emitting the transformed continuation segments in each destination
+/// dimension.
+///
+/// Each crossing is the same depth-mirroring map [`portal_virtual_camera`] and
+/// [`cross_portal_step`] use: the in-plane hit point becomes the destination
+/// rectangle's matching point, and the direction is re-expressed in the
+/// destination frame with the depth axis negated, then normalized. So a ray
+/// that enters a Nether portal keeps going the same way *relative to the
+/// window*, which is exactly what a crosshair needs to target the block the
+/// player sees on the other side.
+///
+/// Invariants, all pinned by tests:
+///
+/// * `sum(segment.length) == max_dist.max(0.0)` — the total traced distance is
+///   preserved across every crossing (the sub-millimetre origin nudge never
+///   enters the length bookkeeping);
+/// * `segment.travelled` accumulates exactly those lengths, so a caller can
+///   convert a segment-local hit back to a distance from the original eye;
+/// * at most `max_hops.min(`[`MAX_PORTAL_RAY_HOPS`]`)` crossings, and a gate is
+///   crossed at most once per trace;
+/// * a non-finite origin/direction, a zero-length budget or an empty gate list
+///   degenerates to a single segment (or none for a zero budget) — never a
+///   panic and never an unbounded walk.
+pub fn raycast_through_portals(
+    origin: [f64; 3],
+    dir: [f32; 3],
+    max_dist: f64,
+    start_dim: &str,
+    gates: &[SeamlessGateSpec],
+    max_hops: u8,
+) -> Vec<PortalRaySegment> {
+    let hops = max_hops.min(MAX_PORTAL_RAY_HOPS);
+    let mut segments = Vec::with_capacity(usize::from(hops) + 1);
+    let mut budget = if max_dist.is_finite() {
+        max_dist.max(0.0)
+    } else {
+        0.0
+    };
+    if budget <= 0.0 {
+        return segments;
+    }
+    let mut ray_origin = sanitize_f64x3(origin);
+    let mut ray_dir = normalize3_or(sanitize_f32x3(dir), [0.0, 0.0, -1.0]);
+    let mut volume = start_dim.to_string();
+    let mut travelled = 0.0f64;
+    let mut previous_gate: Option<u64> = None;
+
+    for hop in 0..=hops {
+        // The last hop may not cross anything: it is the straight remainder of
+        // the budget, so a zero hop budget never enters a single gate.
+        let mut nearest: Option<(f64, [f64; 3], usize)> = None;
+        if hop < hops {
+            for (index, gate) in gates.iter().enumerate() {
+                if gate.source_dim != volume || previous_gate == Some(gate.gate_id) {
+                    continue;
+                }
+                if let Some((distance, hit)) =
+                    ray_gate_intersection(ray_origin, ray_dir, budget, gate)
+                {
+                    if nearest.is_none_or(|(best, _, _)| distance < best) {
+                        nearest = Some((distance, hit, index));
+                    }
+                }
+            }
+        }
+        let Some((distance, hit, index)) = nearest else {
+            segments.push(PortalRaySegment {
+                hop,
+                dim_id: volume,
+                origin: ray_origin,
+                dir: ray_dir,
+                length: budget,
+                travelled,
+                exit_gate: None,
+            });
+            return segments;
+        };
+        let gate = &gates[index];
+        segments.push(PortalRaySegment {
+            hop,
+            dim_id: volume,
+            origin: ray_origin,
+            dir: ray_dir,
+            length: distance,
+            travelled,
+            exit_gate: Some(gate.gate_id),
+        });
+        travelled += distance;
+        budget -= distance;
+        let source = gate.source_frame();
+        let destination = gate.destination_frame();
+        let scale = f64::from(sanitize_scale_ratio(gate.scale_ratio));
+        let plane_point = gate_point_to_destination(&source, &destination, hit, scale);
+        let next_dir = normalize3_or(
+            gate_direction_to_destination(&source, &destination, ray_dir),
+            ray_dir,
+        );
+        ray_origin = [
+            plane_point[0] + f64::from(next_dir[0]) * RAY_ORIGIN_NUDGE,
+            plane_point[1] + f64::from(next_dir[1]) * RAY_ORIGIN_NUDGE,
+            plane_point[2] + f64::from(next_dir[2]) * RAY_ORIGIN_NUDGE,
+        ];
+        ray_dir = next_dir;
+        previous_gate = Some(gate.gate_id);
+        volume = gate.target_dim.clone();
+        if budget <= 0.0 {
+            return segments;
+        }
+    }
+    segments
+}
+
+/// The eight corners of an axis-aligned box, indexed by
+/// `x_bit | y_bit << 1 | z_bit << 2`.
+fn aabb_corners(min: [f64; 3], max: [f64; 3]) -> [[f64; 3]; 8] {
+    [
+        [min[0], min[1], min[2]],
+        [max[0], min[1], min[2]],
+        [min[0], max[1], min[2]],
+        [max[0], max[1], min[2]],
+        [min[0], min[1], max[2]],
+        [max[0], min[1], max[2]],
+        [min[0], max[1], max[2]],
+        [max[0], max[1], max[2]],
+    ]
+}
+
+/// The twelve edges of [`aabb_corners`]' box, as corner index pairs that
+/// differ in exactly one bit.
+const AABB_EDGES: [(usize, usize); 12] = [
+    (0, 1),
+    (0, 2),
+    (0, 4),
+    (1, 3),
+    (1, 5),
+    (2, 3),
+    (2, 6),
+    (3, 7),
+    (4, 5),
+    (4, 6),
+    (5, 7),
+    (6, 7),
+];
+
+fn grow_extents(lo: &mut [f64; 3], hi: &mut [f64; 3], point: [f64; 3]) {
+    for axis in 0..3 {
+        if point[axis] < lo[axis] {
+            lo[axis] = point[axis];
+        }
+        if point[axis] > hi[axis] {
+            hi[axis] = point[axis];
+        }
+    }
+}
+
+/// Sanitized `(min, max)` with `min <= max` per axis; a non-finite bound is
+/// collapsed onto the other so a broken AABB cannot poison the split.
+fn sanitize_aabb(min: [f64; 3], max: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let a = sanitize_f64x3(min);
+    let b = sanitize_f64x3(max);
+    let mut lo = [0.0; 3];
+    let mut hi = [0.0; 3];
+    for axis in 0..3 {
+        lo[axis] = a[axis].min(b[axis]);
+        hi[axis] = a[axis].max(b[axis]);
+    }
+    (lo, hi)
+}
+
+/// Bounding box of `[min, max] ∩ {p : (p - center)·normal >= 0}` — the part of
+/// the box on the frame's front side.
+///
+/// Exact for any plane orientation: the clipped solid is convex, so its bounds
+/// are the extremes over the box corners that satisfy the constraint plus the
+/// points where box edges pierce the plane. `None` when nothing survives.
+fn clip_aabb_above_plane(
+    min: [f64; 3],
+    max: [f64; 3],
+    frame: &GateFrame,
+) -> Option<([f64; 3], [f64; 3])> {
+    let corners = aabb_corners(min, max);
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    let mut kept = false;
+    for corner in corners {
+        if frame.signed_distance(corner) >= 0.0 {
+            kept = true;
+            grow_extents(&mut lo, &mut hi, corner);
+        }
+    }
+    for (start, end) in AABB_EDGES {
+        let a = corners[start];
+        let b = corners[end];
+        let da = frame.signed_distance(a);
+        let db = frame.signed_distance(b);
+        if (da >= 0.0) == (db >= 0.0) {
+            continue;
+        }
+        let span = da - db;
+        if span == 0.0 {
+            continue;
+        }
+        let t = da / span;
+        let point = [
+            a[0] + (b[0] - a[0]) * t,
+            a[1] + (b[1] - a[1]) * t,
+            a[2] + (b[2] - a[2]) * t,
+        ];
+        kept = true;
+        grow_extents(&mut lo, &mut hi, point);
+    }
+    if !kept {
+        return None;
+    }
+    Some((lo, hi))
+}
+
+/// Bounding box of `[min, max] ∩ {p : (p - center)·normal <= 0}` — the part of
+/// the box behind the frame's plane. Same exact construction as
+/// [`clip_aabb_above_plane`].
+fn clip_aabb_below_plane(
+    min: [f64; 3],
+    max: [f64; 3],
+    frame: &GateFrame,
+) -> Option<([f64; 3], [f64; 3])> {
+    let corners = aabb_corners(min, max);
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    let mut kept = false;
+    for corner in corners {
+        if frame.signed_distance(corner) <= 0.0 {
+            kept = true;
+            grow_extents(&mut lo, &mut hi, corner);
+        }
+    }
+    for (start, end) in AABB_EDGES {
+        let a = corners[start];
+        let b = corners[end];
+        let da = frame.signed_distance(a);
+        let db = frame.signed_distance(b);
+        if (da <= 0.0) == (db <= 0.0) {
+            continue;
+        }
+        let span = da - db;
+        if span == 0.0 {
+            continue;
+        }
+        let t = da / span;
+        let point = [
+            a[0] + (b[0] - a[0]) * t,
+            a[1] + (b[1] - a[1]) * t,
+            a[2] + (b[2] - a[2]) * t,
+        ];
+        kept = true;
+        grow_extents(&mut lo, &mut hi, point);
+    }
+    if !kept {
+        return None;
+    }
+    Some((lo, hi))
+}
+
+/// Both halves of a box that straddles a portal plane, each expressed in its
+/// own dimension, so collision, culling and split rendering all read one
+/// record.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PortalStraddleSplit {
+    /// Gate the box straddles.
+    pub gate_id: u64,
+    /// Dimension the local (front-side) box lives in.
+    pub source_dim: String,
+    /// Dimension the crossed box lives in.
+    pub target_dim: String,
+    /// Front-side remainder, in `source_dim` coordinates.
+    pub source_min: [f64; 3],
+    pub source_max: [f64; 3],
+    /// Crossed remainder, mapped into `target_dim` coordinates.
+    pub target_min: [f64; 3],
+    pub target_max: [f64; 3],
+    /// Share of the box's plane-normal extent that is on the destination side,
+    /// `0.0..=1.0` — the split-render blend weight.
+    pub crossing_fraction: f32,
+}
+
+/// Split an entity or projectile AABB that straddles an active portal plane.
+///
+/// For the first gate in `gates` (in slice order, so a caller passes them
+/// nearest-first) that satisfies all of:
+///
+/// * `gate.source_dim == dim`,
+/// * a non-degenerate rectangle,
+/// * the box spans the plane strictly (`front-extent > 0` and
+///   `back-extent > 0`), and
+/// * the box's in-plane extent overlaps the rectangle,
+///
+/// returns the front-side remainder clipped by the plane, the crossed remainder
+/// mapped through the same depth-mirroring transform
+/// [`cross_portal_step`] uses, and `crossing_fraction`. Both remainders are the
+/// exact bounding boxes of convex clippings; the mapped side is the usual
+/// axis-aligned bound of a rotated box, which is exact for the axis-aligned
+/// frames every vanilla portal uses.
+///
+/// `None` means "no split": a box fully on one side, a box that grazes the
+/// plane without spanning it, a box that misses the rectangle, or a dimension
+/// with no gate at all.
+pub fn split_straddling_aabb(
+    min: [f64; 3],
+    max: [f64; 3],
+    dim: &str,
+    gates: &[SeamlessGateSpec],
+) -> Option<PortalStraddleSplit> {
+    let (lo, hi) = sanitize_aabb(min, max);
+    let corners = aabb_corners(lo, hi);
+    for gate in gates {
+        if gate.source_dim != dim {
+            continue;
+        }
+        let source = gate.source_frame();
+        if source.half_width <= GATE_MIN_VIEW_EXTENT || source.half_height <= GATE_MIN_VIEW_EXTENT {
+            continue;
+        }
+        let mut depth_lo = f64::INFINITY;
+        let mut depth_hi = f64::NEG_INFINITY;
+        let mut right_lo = f64::INFINITY;
+        let mut right_hi = f64::NEG_INFINITY;
+        let mut up_lo = f64::INFINITY;
+        let mut up_hi = f64::NEG_INFINITY;
+        for corner in corners {
+            let [right, up, depth] = source.local(corner);
+            if depth < depth_lo {
+                depth_lo = depth;
+            }
+            if depth > depth_hi {
+                depth_hi = depth;
+            }
+            if right < right_lo {
+                right_lo = right;
+            }
+            if right > right_hi {
+                right_hi = right;
+            }
+            if up < up_lo {
+                up_lo = up;
+            }
+            if up > up_hi {
+                up_hi = up;
+            }
+        }
+        if !(depth_lo < 0.0 && depth_hi > 0.0) {
+            continue;
+        }
+        let half_width = f64::from(source.half_width);
+        let half_height = f64::from(source.half_height);
+        if right_hi < -half_width || right_lo > half_width {
+            continue;
+        }
+        if up_hi < -half_height || up_lo > half_height {
+            continue;
+        }
+        let Some((source_min, source_max)) = clip_aabb_above_plane(lo, hi, &source) else {
+            continue;
+        };
+        let Some((crossed_min, crossed_max)) = clip_aabb_below_plane(lo, hi, &source) else {
+            continue;
+        };
+        let destination = gate.destination_frame();
+        let scale = f64::from(sanitize_scale_ratio(gate.scale_ratio));
+        let mut target_min = [f64::INFINITY; 3];
+        let mut target_max = [f64::NEG_INFINITY; 3];
+        for corner in aabb_corners(crossed_min, crossed_max) {
+            grow_extents(
+                &mut target_min,
+                &mut target_max,
+                gate_point_to_destination(&source, &destination, corner, scale),
+            );
+        }
+        let span = depth_hi - depth_lo;
+        let crossing_fraction = if span > 0.0 {
+            (-depth_lo / span).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        return Some(PortalStraddleSplit {
+            gate_id: gate.gate_id,
+            source_dim: gate.source_dim.clone(),
+            target_dim: gate.target_dim.clone(),
+            source_min,
+            source_max,
+            target_min,
+            target_max,
+            crossing_fraction,
+        });
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -2957,5 +3996,648 @@ mod tests {
                 .expect("quarter-turn crossing must fire");
         assert_eq!(pos, [500.0, 64.0, -0.5]);
         assert!(close(yaw, 90.0));
+    }
+
+    // ------------------------------------------------------------------
+    // Recursive portal views, End comfort curve, closing rift, cross-portal
+    // raycast and straddling splits
+    // ------------------------------------------------------------------
+
+    /// A gate on its source dimension's `+Z` plane reaching `target_center`
+    /// with `sample_gate`'s 180° facing, half extents `2 × 3`.
+    fn chain_gate(
+        gate_id: u64,
+        source_dim: &str,
+        source_center: [f64; 3],
+        target_dim: &str,
+        target_center: [f64; 3],
+        max_recursion: u8,
+    ) -> SeamlessGateSpec {
+        SeamlessGateSpec {
+            gate_id,
+            source_dim: source_dim.to_string(),
+            target_dim: target_dim.to_string(),
+            source_center,
+            target_center,
+            max_recursion,
+            ..sample_gate()
+        }
+    }
+
+    /// Three gates chained `overworld → nether → the_end → overworld`, each
+    /// destination rectangle six blocks past the previous one so no gate is the
+    /// window its own chain emerged through.
+    fn three_deep_chain() -> Vec<SeamlessGateSpec> {
+        vec![
+            chain_gate(
+                1,
+                "minecraft:overworld",
+                [0.0, 64.0, 0.0],
+                "minecraft:the_nether",
+                [100.0, 64.0, 0.0],
+                3,
+            ),
+            chain_gate(
+                2,
+                "minecraft:the_nether",
+                [100.0, 64.0, -6.0],
+                "minecraft:the_end",
+                [500.0, 64.0, -6.0],
+                3,
+            ),
+            chain_gate(
+                3,
+                "minecraft:the_end",
+                [500.0, 64.0, -12.0],
+                "minecraft:overworld",
+                [700.0, 64.0, -12.0],
+                3,
+            ),
+        ]
+    }
+
+    fn assert_close_d1(a: f64, b: f64) {
+        assert!((a - b).abs() <= 1e-9, "{a} != {b}");
+    }
+
+    #[test]
+    fn recursive_portal_views_reach_two_and_three_depths() {
+        let gates = three_deep_chain();
+        let views = plan_recursive_portal_views(
+            [0.0, 64.0, 2.0],
+            [0.0, 0.0, -1.0],
+            [0.0, 1.0, 0.0],
+            "minecraft:overworld",
+            &gates,
+            9,
+        );
+        // The third-level observer is back in the overworld and can see gate 1
+        // again, so without `MAX_PORTAL_RECURSION_DEPTH` this chain would keep
+        // growing; the cap is what ends it.
+        assert_eq!(views.len(), 3);
+        assert_eq!(views.len(), usize::from(MAX_PORTAL_RECURSION_DEPTH));
+
+        // Deepest-first, inner-to-outer.
+        assert_eq!(
+            views.iter().map(|v| v.depth).collect::<Vec<_>>(),
+            vec![3, 2, 1]
+        );
+        assert_eq!(
+            views.iter().map(|v| v.gate_id).collect::<Vec<_>>(),
+            vec![3, 2, 1]
+        );
+        assert_eq!(
+            views.iter().map(|v| v.dim_id.as_str()).collect::<Vec<_>>(),
+            vec![
+                "minecraft:overworld",
+                "minecraft:the_end",
+                "minecraft:the_nether"
+            ]
+        );
+        // A parent always sits at a *later* index, so a renderer walking the
+        // slice forwards always finishes a child before its parent draws.
+        assert_eq!(views[0].parent_index, Some(1));
+        assert_eq!(views[1].parent_index, Some(2));
+        assert_eq!(views[2].parent_index, None);
+        for view in &views {
+            let parent = view.parent_index.map(|index| views[index].depth);
+            assert!(parent.is_none_or(|depth| depth + 1 == view.depth));
+        }
+
+        // Each nested eye is the exact depth-mirroring transform of the level
+        // above it: six blocks past the chain's previous rectangle.
+        assert_close_d1(views[2].position[2], 2.0);
+        assert_close_d1(views[1].position[2], 2.0);
+        assert_close_d1(views[0].position[2], 2.0);
+        assert_close_d1(views[2].position[0], 100.0);
+        assert_close_d1(views[1].position[0], 500.0);
+        assert_close_d1(views[0].position[0], 700.0);
+        for view in &views {
+            assert_close_d1(view.position[1], 64.0);
+            assert!(close3(view.forward, [0.0, 0.0, -1.0]));
+            assert!(close3(view.up, [0.0, 1.0, 0.0]));
+        }
+
+        // A smaller budget stops the same chain earlier, which proves the
+        // expansion really does continue past depth 3 when it is allowed to.
+        let two = plan_recursive_portal_views(
+            [0.0, 64.0, 2.0],
+            [0.0, 0.0, -1.0],
+            [0.0, 1.0, 0.0],
+            "minecraft:overworld",
+            &gates,
+            2,
+        );
+        assert_eq!(two.len(), 2);
+        assert_eq!(two.iter().map(|v| v.depth).collect::<Vec<_>>(), vec![2, 1]);
+        assert_eq!(two[0].parent_index, Some(1));
+
+        // The gate's own nested-view budget also bounds the chain: gate 2
+        // granting a single nested view means the chain never leaves the
+        // nether.
+        let mut narrow = three_deep_chain();
+        narrow[1].max_recursion = 1;
+        let shallow = plan_recursive_portal_views(
+            [0.0, 64.0, 2.0],
+            [0.0, 0.0, -1.0],
+            [0.0, 1.0, 0.0],
+            "minecraft:overworld",
+            &narrow,
+            9,
+        );
+        assert_eq!(shallow.len(), 1);
+        assert_eq!(shallow[0].depth, 1);
+    }
+
+    #[test]
+    fn recursive_portal_views_reject_the_window_the_chain_emerged_from() {
+        // A coincident two-way pair: gate 2's rectangle is exactly where gate
+        // 1 delivers the observer, so it is the window just walked out of and
+        // is refused instead of mirroring the same portal forever.
+        let gates = vec![
+            chain_gate(
+                1,
+                "minecraft:overworld",
+                [0.0, 64.0, 0.0],
+                "minecraft:the_nether",
+                [100.0, 64.0, 0.0],
+                3,
+            ),
+            chain_gate(
+                2,
+                "minecraft:the_nether",
+                [100.0, 64.0, 0.0],
+                "minecraft:overworld",
+                [200.0, 64.0, 0.0],
+                3,
+            ),
+        ];
+        let views = plan_recursive_portal_views(
+            [0.0, 64.0, 2.0],
+            [0.0, 0.0, -1.0],
+            [0.0, 1.0, 0.0],
+            "minecraft:overworld",
+            &gates,
+            9,
+        );
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].gate_id, 1);
+
+        // Moving the same gate six blocks away makes it a genuine second
+        // window, which is the geometry the rejection must not eat. Gate 1
+        // grants a single nested view, so the chain stops at two even though
+        // the depth-2 observer could see gate 1 again from the overworld.
+        let mut separated = gates.clone();
+        separated[0].max_recursion = 1;
+        separated[1].source_center = [100.0, 64.0, -6.0];
+        let views = plan_recursive_portal_views(
+            [0.0, 64.0, 2.0],
+            [0.0, 0.0, -1.0],
+            [0.0, 1.0, 0.0],
+            "minecraft:overworld",
+            &separated,
+            9,
+        );
+        assert_eq!(views.len(), 2);
+        assert_eq!(
+            views.iter().map(|v| v.gate_id).collect::<Vec<_>>(),
+            vec![2, 1]
+        );
+    }
+
+    #[test]
+    fn recursive_portal_views_skip_back_facing_degenerate_and_foreign_gates() {
+        let root = ([0.0, 64.0, 2.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]);
+        let plan = |gates: &[SeamlessGateSpec], max_depth: u8| {
+            plan_recursive_portal_views(
+                root.0,
+                root.1,
+                root.2,
+                "minecraft:overworld",
+                gates,
+                max_depth,
+            )
+        };
+
+        // Nothing registered, and a zero budget, are both free.
+        assert!(plan(&[], 9).is_empty());
+        assert!(plan(&three_deep_chain(), 0).is_empty());
+
+        // Behind the eye: it looks toward -Z from z = 2, so a gate at z = 5
+        // is behind it *and* on its own back side.
+        let behind = vec![chain_gate(
+            1,
+            "minecraft:overworld",
+            [0.0, 64.0, 5.0],
+            "minecraft:the_nether",
+            [100.0, 64.0, 0.0],
+            3,
+        )];
+        assert!(plan(&behind, 9).is_empty());
+
+        // Showing its back: the viewer is on the `+normal` side but looking
+        // away from the plane.
+        let mut away = behind.clone();
+        away[0].source_center = [0.0, 64.0, 4.0];
+        away[0].source_normal = [0.0, 0.0, -1.0];
+        away[0].target_normal = [0.0, 0.0, 1.0];
+        assert!(plan(&away, 9).is_empty());
+
+        // A zero-area rectangle is a line, not a window.
+        let mut flat = three_deep_chain();
+        flat[0].half_width = 0.0;
+        assert!(plan(&flat, 9).is_empty());
+
+        // A gate sourced in another dimension is invisible from here.
+        let foreign = vec![chain_gate(
+            1,
+            "minecraft:the_end",
+            [0.0, 64.0, 0.0],
+            "minecraft:overworld",
+            [100.0, 64.0, 0.0],
+            3,
+        )];
+        assert!(plan(&foreign, 9).is_empty());
+
+        // Neither cap ever escapes: the view set stays inside the bound.
+        assert!(plan(&three_deep_chain(), 9).len() <= MAX_RECURSIVE_PORTAL_VIEWS);
+    }
+
+    #[test]
+    fn end_arrival_comfort_curve_settles_smoothly_without_reduced_motion() {
+        let mut curve = EndArrivalComfortCurve::new(270.0, -90.0, 0.25, 0.4, false);
+        assert_eq!(curve.duration_secs(), 0.4);
+        assert!(!curve.reduced_motion());
+        assert!(!curve.is_finished());
+        assert_eq!(curve.progress(), 0.0);
+        assert_eq!(curve.eased_progress(), 0.0);
+        // Straight down and rolled, facing 270°.
+        assert_eq!(curve.pitch_deg(), -90.0);
+        assert_eq!(curve.roll_rad(), 0.25);
+        assert_eq!(curve.yaw_deg(), 270.0);
+
+        // Halfway: the eased curve is already 87.5% of the way through.
+        curve.advance(0.2);
+        assert!((curve.progress() - 0.5).abs() <= 1e-6);
+        assert!((curve.eased_progress() - 0.875).abs() <= 1e-6);
+
+        let mut sampled = EndArrivalComfortCurve::new(270.0, -90.0, 0.25, 0.4, false);
+        let mut pitches = vec![sampled.pitch_deg()];
+        let mut yaws = vec![sampled.yaw_deg()];
+        let mut steps = Vec::new();
+        let mut previous = sampled.pitch_deg();
+        for _ in 0..8 {
+            sampled.advance(0.05);
+            pitches.push(sampled.pitch_deg());
+            yaws.push(sampled.yaw_deg());
+            steps.push((sampled.pitch_deg() - previous).abs());
+            previous = sampled.pitch_deg();
+        }
+        // Monotonic: pitch magnitude only shrinks, and the settle is damped —
+        // the first step covers far more than the last.
+        for pair in pitches.windows(2) {
+            assert!(
+                pair[1] >= pair[0],
+                "pitch must settle monotonically: {:?}",
+                pitches
+            );
+        }
+        assert!(steps[0] > steps[7] * 4.0, "settle is not damped: {steps:?}");
+        for pair in yaws.windows(2) {
+            assert!(
+                pair[1] <= pair[0],
+                "yaw must settle monotonically: {yaws:?}"
+            );
+        }
+        // Elapsed time is clamped at the duration, so one more step lands
+        // exactly on the settled stance rather than a float-epsilon short.
+        sampled.advance(0.05);
+        assert!(sampled.is_finished());
+        assert_eq!(sampled.pitch_deg(), 0.0);
+        assert_eq!(sampled.roll_rad(), 0.0);
+        assert!((sampled.yaw_deg() - END_ARRIVAL_SETTLED_YAW_DEG).abs() <= 1e-4);
+    }
+
+    #[test]
+    fn end_arrival_comfort_curve_snaps_under_reduced_motion() {
+        let mut curve = EndArrivalComfortCurve::from_vertical_fall(true);
+        // Reduced motion is *already* upright: no settle to wait for.
+        assert_eq!(curve.progress(), 1.0);
+        assert_eq!(curve.eased_progress(), 1.0);
+        assert!(curve.is_finished());
+        assert_eq!(curve.pitch_deg(), 0.0);
+        assert_eq!(curve.roll_rad(), 0.0);
+        assert_eq!(curve.yaw_deg(), END_ARRIVAL_SETTLED_YAW_DEG);
+        // Advancing cannot un-finish it.
+        curve.advance(1.0);
+        assert!(curve.is_finished());
+        assert_eq!(curve.progress(), 1.0);
+
+        // A hostile duration falls back instead of dividing by zero.
+        let hostile = EndArrivalComfortCurve::new(0.0, -90.0, 0.0, f32::NAN, false);
+        assert_eq!(hostile.duration_secs(), END_ARRIVAL_COMFORT_SECS);
+        // A zero duration is hostile too: it falls back to the comfort
+        // duration rather than reporting a settle that can never advance.
+        let zero = EndArrivalComfortCurve::new(0.0, -90.0, 0.0, 0.0, false);
+        assert_eq!(zero.duration_secs(), END_ARRIVAL_COMFORT_SECS);
+        assert!(!zero.is_finished());
+        assert_eq!(zero.progress(), 0.0);
+        // Non-finite deltas are ignored, negative ones too.
+        let mut idle = EndArrivalComfortCurve::default();
+        idle.advance(f32::NAN);
+        idle.advance(-1.0);
+        assert_eq!(idle.progress(), 0.0);
+        idle.snap();
+        assert!(idle.is_finished());
+    }
+
+    #[test]
+    fn closing_rift_collapses_from_open_to_sealed_and_only_one_way() {
+        let gate = sample_gate();
+        // Two-way: no seal at all.
+        assert!(ClosingRiftEffect::for_gate(&gate, false, CLOSING_RIFT_SECS).is_none());
+
+        let mut rift = ClosingRiftEffect::for_gate(&gate, true, CLOSING_RIFT_SECS)
+            .expect("a one-way gate seals");
+        assert_eq!(rift.gate_id(), gate.gate_id);
+        assert_eq!(rift.duration_secs(), CLOSING_RIFT_SECS);
+        assert_eq!(rift.aperture(), 1.0);
+        assert!(rift.is_active());
+        assert!(!rift.is_finished());
+        // The rectangle is the *source* window the player left through.
+        assert_eq!(rift.center(), [0.0, 64.0, 0.0]);
+        assert!(close3(rift.normal(), [0.0, 0.0, 1.0]));
+        assert!(close3(rift.right(), [1.0, 0.0, 0.0]));
+        assert!(close3(rift.up(), [0.0, 1.0, 0.0]));
+        assert!(close(rift.half_extents()[0], 2.0));
+        assert!(close(rift.half_extents()[1], 3.0));
+
+        // Halfway the smoothstep collapses exactly half the aperture.
+        let mut halfway = rift;
+        halfway.advance(CLOSING_RIFT_SECS * 0.5);
+        assert!((halfway.aperture() - 0.5).abs() <= 1e-5);
+
+        // Strictly monotone all the way to sealed.
+        let mut apertures = vec![rift.aperture()];
+        let mut previous = rift.aperture();
+        for _ in 0..10 {
+            rift.advance(CLOSING_RIFT_SECS / 10.0);
+            let aperture = rift.aperture();
+            assert!(aperture <= previous, "aperture must only shrink");
+            assert!((0.0..=1.0).contains(&aperture));
+            apertures.push(aperture);
+            previous = aperture;
+        }
+        assert!(rift.is_finished());
+        assert!(!rift.is_active());
+        assert_eq!(rift.aperture(), 0.0);
+        assert_eq!(apertures.len(), 11);
+
+        // A hostile duration still produces a usable seal.
+        let fallback = ClosingRiftEffect::from_frame(&sample_gate().source_frame(), 7, -1.0);
+        assert_eq!(fallback.duration_secs(), CLOSING_RIFT_SECS);
+        assert_eq!(fallback.aperture(), 1.0);
+    }
+
+    #[test]
+    fn raycast_through_portals_preserves_distance_and_rotates_direction() {
+        let gates = vec![opposite_gate(1.0)];
+        let segments = raycast_through_portals(
+            [0.0, 64.0, 2.0],
+            [0.0, 0.0, -1.0],
+            10.0,
+            "minecraft:overworld",
+            &gates,
+            4,
+        );
+        assert_eq!(segments.len(), 2);
+        // The first leg reaches the rectangle at z = 0, two blocks along.
+        assert_eq!(segments[0].hop, 0);
+        assert_eq!(segments[0].dim_id, "minecraft:overworld");
+        assert_close_d1(segments[0].length, 2.0);
+        assert_close_d1(segments[0].travelled, 0.0);
+        assert_eq!(segments[0].exit_gate, Some(gates[0].gate_id));
+        // The continuation is in the destination dimension, starts on the
+        // mapped rectangle and keeps the *remaining* distance.
+        assert_eq!(segments[1].hop, 1);
+        assert_eq!(segments[1].dim_id, "minecraft:the_nether");
+        assert_close_d1(segments[1].length, 8.0);
+        assert_close_d1(segments[1].travelled, 2.0);
+        assert_eq!(segments[1].exit_gate, None);
+        assert_close_d1(segments[1].origin[0], 100.0);
+        assert_close_d1(segments[1].origin[2], -RAY_ORIGIN_NUDGE);
+        assert!(close3(segments[1].dir, [0.0, 0.0, -1.0]));
+        // Total traced distance is preserved exactly across the crossing.
+        let total: f64 = segments.iter().map(|s| s.length).sum();
+        assert!((total - 10.0).abs() <= 1e-9);
+
+        // A 90° gate rotates the continuation onto its own axis.
+        let turned = raycast_through_portals(
+            [2.0, 64.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            5.0,
+            "minecraft:overworld",
+            &[quarter_turn_gate()],
+            2,
+        );
+        assert_eq!(turned.len(), 2);
+        assert_close_d1(turned[0].length, 2.0);
+        assert!(close3(turned[1].dir, [0.0, 0.0, -1.0]));
+        assert_close_d1(turned[1].origin[0], 500.0);
+        let total: f64 = turned.iter().map(|s| s.length).sum();
+        assert!((total - 5.0).abs() <= 1e-9);
+
+        // No hop budget, no gates, a gate behind the ray and a zero budget all
+        // degenerate to a single straight segment (or none).
+        let flat = raycast_through_portals(
+            [0.0, 64.0, 2.0],
+            [0.0, 0.0, -1.0],
+            10.0,
+            "minecraft:overworld",
+            &gates,
+            0,
+        );
+        assert_eq!(flat.len(), 1);
+        assert_eq!(flat[0].exit_gate, None);
+        assert_close_d1(flat[0].length, 10.0);
+        assert!(
+            raycast_through_portals(
+                [0.0, 64.0, 2.0],
+                [0.0, 0.0, -1.0],
+                10.0,
+                "minecraft:overworld",
+                &[],
+                3,
+            )
+            .len()
+                == 1
+        );
+        // Walking away from the portal never crosses it.
+        let away = raycast_through_portals(
+            [0.0, 64.0, 2.0],
+            [0.0, 0.0, 1.0],
+            10.0,
+            "minecraft:overworld",
+            &gates,
+            3,
+        );
+        assert_eq!(away.len(), 1);
+        assert_eq!(away[0].exit_gate, None);
+        // Beside the rectangle.
+        let beside = raycast_through_portals(
+            [5.0, 64.0, 2.0],
+            [0.0, 0.0, -1.0],
+            10.0,
+            "minecraft:overworld",
+            &gates,
+            3,
+        );
+        assert_eq!(beside.len(), 1);
+        assert_eq!(beside[0].exit_gate, None);
+        // A zero budget traces nothing at all.
+        assert!(raycast_through_portals(
+            [0.0, 64.0, 2.0],
+            [0.0, 0.0, -1.0],
+            0.0,
+            "minecraft:overworld",
+            &gates,
+            3,
+        )
+        .is_empty());
+        // Hostile input stays total.
+        let hostile = raycast_through_portals(
+            [f64::NAN, 64.0, 2.0],
+            [0.0, 0.0, 0.0],
+            4.0,
+            "minecraft:overworld",
+            &gates,
+            3,
+        );
+        assert!(!hostile.is_empty());
+        assert!(hostile.iter().all(|s| s.length.is_finite()));
+        // The hop cap bounds the trace: a self-feeding gate list cannot grow it.
+        assert!(
+            raycast_through_portals(
+                [0.0, 64.0, 2.0],
+                [0.0, 0.0, -1.0],
+                64.0,
+                "minecraft:overworld",
+                &[opposite_gate(1.0)],
+                9,
+            )
+            .len()
+                <= usize::from(MAX_PORTAL_RAY_HOPS) + 1
+        );
+    }
+
+    #[test]
+    fn straddling_aabb_splits_across_the_portal_plane() {
+        let gates = vec![sample_gate()];
+        let split = split_straddling_aabb(
+            [-0.5, 63.75, -0.25],
+            [0.5, 64.25, 0.25],
+            "minecraft:overworld",
+            &gates,
+        )
+        .expect("a box spanning the plane must split");
+        assert_eq!(split.gate_id, gates[0].gate_id);
+        assert_eq!(split.source_dim, "minecraft:overworld");
+        assert_eq!(split.target_dim, "minecraft:the_nether");
+        // Front-side remainder stops exactly on the plane.
+        assert_eq!(split.source_min, [-0.5, 63.75, 0.0]);
+        assert_eq!(split.source_max, [0.5, 64.25, 0.25]);
+        // Crossed remainder is mirrored into the destination rectangle.
+        assert_eq!(split.target_min, [99.5, 63.75, -0.25]);
+        assert_eq!(split.target_max, [100.5, 64.25, 0.0]);
+        // A symmetric box straddles half and half.
+        assert!((split.crossing_fraction - 0.5).abs() <= 1e-6);
+
+        // An asymmetric box reports the real fraction: 0.25 of 1.0 on the far
+        // side.
+        let lopsided = split_straddling_aabb(
+            [-0.5, 63.75, -0.25],
+            [0.5, 64.25, 0.75],
+            "minecraft:overworld",
+            &gates,
+        )
+        .expect("still straddling");
+        assert!((lopsided.crossing_fraction - 0.25).abs() <= 1e-6);
+        assert_eq!(lopsided.source_min[2], 0.0);
+        assert_eq!(lopsided.source_max[2], 0.75);
+
+        // Fully on the front side, fully behind it, or grazing the plane
+        // without spanning it: no split.
+        assert!(split_straddling_aabb(
+            [-0.5, 63.75, 0.25],
+            [0.5, 64.25, 0.75],
+            "minecraft:overworld",
+            &gates
+        )
+        .is_none());
+        assert!(split_straddling_aabb(
+            [-0.5, 63.75, -0.75],
+            [0.5, 64.25, -0.25],
+            "minecraft:overworld",
+            &gates
+        )
+        .is_none());
+        assert!(split_straddling_aabb(
+            [-0.5, 63.75, 0.0],
+            [0.5, 64.25, 0.25],
+            "minecraft:overworld",
+            &gates
+        )
+        .is_none());
+
+        // Spanning the plane but nowhere near the rectangle: no split.
+        assert!(split_straddling_aabb(
+            [10.0, 63.75, -0.25],
+            [11.0, 64.25, 0.25],
+            "minecraft:overworld",
+            &gates
+        )
+        .is_none());
+        // Above the rectangle's top edge.
+        assert!(split_straddling_aabb(
+            [-0.5, 70.0, -0.25],
+            [0.5, 71.0, 0.25],
+            "minecraft:overworld",
+            &gates
+        )
+        .is_none());
+        // Another dimension has no gate to straddle.
+        assert!(split_straddling_aabb(
+            [-0.5, 63.75, -0.25],
+            [0.5, 64.25, 0.25],
+            "minecraft:the_nether",
+            &gates
+        )
+        .is_none());
+        // Degenerate and hostile input stays total.
+        assert!(split_straddling_aabb(
+            [f64::NAN, 63.75, -0.25],
+            [0.5, 64.25, f64::INFINITY],
+            "minecraft:overworld",
+            &gates
+        )
+        .is_none());
+        let mut line = sample_gate();
+        line.half_height = 0.0;
+        assert!(split_straddling_aabb(
+            [-0.5, 63.75, -0.25],
+            [0.5, 64.25, 0.25],
+            "minecraft:overworld",
+            &[line]
+        )
+        .is_none());
+        // A swapped (max, min) pair still splits like the ordered box.
+        let swapped = split_straddling_aabb(
+            [0.5, 64.25, 0.25],
+            [-0.5, 63.75, -0.25],
+            "minecraft:overworld",
+            &gates,
+        )
+        .expect("argument order must not matter");
+        assert_eq!(swapped.source_max, [0.5, 64.25, 0.25]);
     }
 }
