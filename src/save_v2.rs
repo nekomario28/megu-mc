@@ -4214,8 +4214,10 @@ const SAVE_TARGET_VERSIONS: &[&str] = &["1.21.1", "26.3"];
 
 /// The save schema this build writes natively. The version header records it so
 /// a future build can tell a save's vintage before parsing a byte of content.
-const SAVE_DATA_VERSION_RUNNING: i32 = 3955;
-const SAVE_PROTOCOL_VERSION_RUNNING: i32 = 767;
+/// Both numbers come from the canonical `megu_core::version` registry, so this
+/// pair follows the 1.21.1 target instead of pinning a second copy of it.
+const SAVE_DATA_VERSION_RUNNING: i32 = megu_core::version::TargetVersion::V1_21_1.data_version();
+const SAVE_PROTOCOL_VERSION_RUNNING: i32 = megu_core::version::TargetVersion::V1_21_1.protocol();
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SaveVersionHeader {

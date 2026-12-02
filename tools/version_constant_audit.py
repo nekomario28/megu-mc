@@ -64,20 +64,11 @@ CANONICAL = "core/src/version.rs"
 # value. Removing the constant makes the entry stale (reported, not failed);
 # adding a new one anywhere fails. Reasons name why the literal is still
 # pinned and what would retire it.
-WAIVERS = {
-    ("src/save_v2.rs", "SAVE_DATA_VERSION_RUNNING", 3955):
-        "native save-schema header literal written into VER1 footers; "
-        "pending migration onto megu_core::version",
-    ("src/save_v2.rs", "SAVE_PROTOCOL_VERSION_RUNNING", 767):
-        "native save-schema header literal written into VER1 footers; "
-        "pending migration onto megu_core::version",
-    ("create-adapter/src/aeronautics.rs", "AERO_DATA_VERSION_1_21_1", 3955):
-        "AERO2 envelope DataVersion stamp for the 1.21.1 target; "
-        "pending migration onto megu_core::version",
-    ("create-adapter/src/aeronautics.rs", "AERO_DATA_VERSION_26_3", 5023):
-        "AERO2 envelope DataVersion stamp for the 26.3 target; "
-        "pending migration onto megu_core::version",
-}
+#
+# Empty: every version-axis constant in the tree now reads its value from
+# `megu_core::version`, so there is no tolerated literal left to pin. A new
+# entry here needs a reason that names what still blocks the migration.
+WAIVERS = {}
 
 # ---------------------------------------------------------------------------
 # Rust source masking — mirrors tools/opt_wiring_audit.py so comments,

@@ -12,6 +12,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
+use megu_core::version::TargetVersion;
 use megu_core::world_view::{SubLevelTransform, WorldView};
 use mod_adapter_core::neoforge_wire::{read_mc_string, read_varint, write_mc_string, write_varint};
 use mod_adapter_core::version_compat::{data_version_for, McVersion};
@@ -38,10 +39,12 @@ pub const AERO_VERSION: u8 = 1;
 pub const AERO2_VERSION: u8 = 2;
 /// Mojang `DataVersion` for the `1.21.1` target (`3955`): stamped on `AERO2`
 /// envelopes encoded for that target and reported when decoding a legacy
-/// `AERO` v1 snapshot that carries no version tag of its own.
-pub const AERO_DATA_VERSION_1_21_1: i32 = 3955;
-/// Mojang `DataVersion` for the latest vanilla `26.3` target (`5023`).
-pub const AERO_DATA_VERSION_26_3: i32 = 5023;
+/// `AERO` v1 snapshot that carries no version tag of its own. Read from the
+/// canonical [`TargetVersion`] registry rather than pinned a second time.
+pub const AERO_DATA_VERSION_1_21_1: i32 = TargetVersion::V1_21_1.data_version();
+/// Mojang `DataVersion` for the latest vanilla `26.3` target (`5023`), also
+/// read from the canonical registry.
+pub const AERO_DATA_VERSION_26_3: i32 = TargetVersion::V26_3.data_version();
 /// Default per-block mass (kg) when the caller has no better table. This is
 /// the legacy fallback unit for [`MaterialPolicy`]; when a runtime datapack
 /// physics registry is installed ([`subworld_physics_data::install_global`]),
