@@ -363,7 +363,7 @@ def entity_ids(root):
     """`(declared_count, [ids])` from `ENTITY_IDS` in entity_rig.rs."""
     text = megusrc.source(ENTITY_RIG, root)
     match = re.search(
-        r"const ENTITY_IDS: \[&'static str; (\d+)\] = \[(.*?)\];", text, re.DOTALL
+        r"const ENTITY_IDS: \[&(?:'static )?str; (\d+)\] = \[(.*?)\];", text, re.DOTALL
     )
     if not match:
         raise megusrc.ContractError(f"{ENTITY_RIG}: no `const ENTITY_IDS` array")
@@ -1163,12 +1163,46 @@ class RuntimeDiffCorpus(Corpus):
             problems = []
             if "ENTITY_TEXTURE_PATHS" in vt:
                 problems.append("ENTITY_TEXTURE_PATHS table is back")
+            if "ENTITY_TEXTURE_ALIASES" in vt:
+                problems.append("ENTITY_TEXTURE_ALIASES table is back")
             if "fn resolve_entity_texture_member" not in vt:
                 problems.append("resolve_entity_texture_member is gone")
-            aliases = _pairs(_const_block(vt, "ENTITY_TEXTURE_ALIASES"))
-            for _entity, path in aliases:
-                if path not in texture_members and not jar.has(path):
-                    problems.append(f"alias {path} absent from JAR")
+            if "fn state_gap_sheet_member" not in vt:
+                problems.append("state_gap_sheet_member is gone")
+            const_tok = lambda key: re.search(
+                rf"""const\s+{key}\s*:\s*(?:&str|char)\s*=\s*(?:"([^"]+)"|'([^']+)')""",
+                vt,
+            )
+            token_defs = {}
+            for key in (
+                "PAINTING_DEFAULT_VARIANT",
+                "PLAYER_DEFAULT_SKIN",
+                "FIREBALL_SHEET_ITEM",
+                "EYE_OF_ENDER_SHEET_ITEM",
+                "TROPICAL_FISH_DEFAULT_SHAPE",
+                "MOOSHROOM_SHEET_DIRECTORY",
+                "MOOSHROOM_DEFAULT_VARIANT",
+            ):
+                m = const_tok(key)
+                if m is None:
+                    problems.append(f"missing state-gap token {key}")
+                else:
+                    token_defs[key] = m.group(1) or m.group(2)
+            state_gap_members = []
+            if len(token_defs) == 7:
+                state_gap_members = [
+                    f"assets/minecraft/textures/painting/{token_defs['PAINTING_DEFAULT_VARIANT']}.png",
+                    f"assets/minecraft/textures/entity/player/wide/{token_defs['PLAYER_DEFAULT_SKIN']}.png",
+                    "assets/minecraft/textures/block/tnt_side.png",
+                    "assets/minecraft/textures/item/splash_potion.png",
+                    f"assets/minecraft/textures/item/{token_defs['FIREBALL_SHEET_ITEM']}.png",
+                    f"assets/minecraft/textures/item/{token_defs['EYE_OF_ENDER_SHEET_ITEM']}.png",
+                    f"assets/minecraft/textures/entity/fish/tropical_{token_defs['TROPICAL_FISH_DEFAULT_SHAPE']}.png",
+                    f"assets/minecraft/textures/{token_defs['MOOSHROOM_SHEET_DIRECTORY']}/{token_defs['MOOSHROOM_DEFAULT_VARIANT']}_mooshroom.png",
+                ]
+                for path in state_gap_members:
+                    if path not in texture_members and not jar.has(path):
+                        problems.append(f"state-gap sheet {path} absent from JAR")
             stems = _pairs(_const_block(vt, "ENTITY_TEXTURE_DEFAULT_STEM"))
             for entity, stem in stems:
                 member = ENTITY_STEM_DIR_OVERRIDES.get(
@@ -1181,8 +1215,8 @@ class RuntimeDiffCorpus(Corpus):
                 bad("entity-texture-resolution", "; ".join(problems))
                 if problems
                 else ok("entity-texture-resolution",
-                        f"{len(aliases)} aliases + {len(stems)} default stems "
-                        "verified in JAR")
+                        f"{len(state_gap_members)} state-gap sheets + {len(stems)} "
+                        "default stems verified in JAR")
             )
         except megusrc.ContractError as error:
             checks.append(bad("entity-texture-resolution", str(error)))

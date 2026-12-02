@@ -205,8 +205,10 @@ ratchet_ws_nc "lock/rwlock unwraps (no new poison cascades)" \
 #     `wire_states` is the last non-vanilla caller of `main::chunk_data_opt`, and
 #     `player_locale`/`player_chat_colors` are what read `ClientInformation.locale`/
 #     `.chat_colors`, so gating them leaves the decoded field unread.
-# The other 12 are other lanes' sites on this branch.
-ratchet_ws "allow(dead_code) attributes (workspace)" 'allow\(dead_code\)' 21 \
+# The other 12 were retired down to 4 by LT-DEBT-LOCK-ORDER (8 more removed across
+# combat/save/commands/villager/anvil/mob/spawner).
+# 21 -> 13: central tightening after LT-DEBT-LOCK-ORDER landed cleanly.
+ratchet_ws "allow(dead_code) attributes (workspace)" 'allow\(dead_code\)' 13 \
   "Dead code should be deleted or wired, not silenced. A new allowance needs an explicit decision."
 
 # SHA-256 keeps being re-implemented per crate (mod-adapter-core, proto,

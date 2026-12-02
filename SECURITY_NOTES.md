@@ -12,7 +12,7 @@ The game listener defaults to `127.0.0.1:25565`. Leave it on loopback for local 
 
 | Control | What the server enforces |
 | --- | --- |
-| Concurrent game connections | 64 live handlers globally; `MEGU_MAX_CONN_PER_IP` defaults to 4 for non-loopback peers. An explicit per-IP limit also applies to loopback. Account for clients sharing a trusted proxy's IP. |
+| Concurrent game connections | `MEGU_MAX_CONNECTIONS` defaults to 256 concurrent sockets on a `poll(2)` ingress reactor backed by a bounded worker pool (`MEGU_NET_WORKERS`, clamped to 4..32); `MEGU_MAX_CONN_PER_IP` defaults to 4 for non-loopback peers. An explicit per-IP limit also applies to loopback. Account for clients sharing a trusted proxy's IP. |
 | Timeouts | `MEGU_LOGIN_TIMEOUT_SECS` defaults to 15 seconds for handshake, login and configuration together. In play, `MEGU_IDLE_TIMEOUT_SECS` defaults to 60 seconds without a complete packet. |
 | Gameplay packet rate | A per-connection budget refills at 500 packets/s. Short bursts are tolerated; excess packets are dropped and sustained flooding causes a disconnect. |
 | Framing and parsing | The play frame length is checked **before allocation** (wire maximum: 2 MiB minus one byte). Compressed packets must declare an allowed size; `inflate_exact` bounds the output and rejects length mismatches. NBT compound/list nesting is capped at 512. Ingress validation rejects malformed fields rather than relying on a panic; handler isolation is a backstop. |
