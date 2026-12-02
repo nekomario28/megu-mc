@@ -953,6 +953,19 @@ fn bound_input_event(bound: &BoundInputs, ctrl: bool) -> Option<WindowInputEvent
     if bound.has(VanillaAction::Inventory) {
         return Some(WindowInputEvent::OpenInventory);
     }
+    if bound.has(VanillaAction::Command) {
+        return Some(WindowInputEvent::OpenChat {
+            slash_prefill: true,
+        });
+    }
+    if bound.has(VanillaAction::Chat) {
+        return Some(WindowInputEvent::OpenChat {
+            slash_prefill: false,
+        });
+    }
+    if bound.has(VanillaAction::SortInventory) {
+        return Some(WindowInputEvent::SortInventory);
+    }
     if bound.has(VanillaAction::Advancements) {
         return Some(WindowInputEvent::OpenAdvancements);
     }
@@ -3228,14 +3241,11 @@ fn seamless_portal_pass_configs(
     if !seamless_portals_active(settings) {
         return Vec::new();
     }
-    // `plan_recursive_portal_views` walks slices, so the gates sourced in the
-    // active dimension are collected once per frame (bounded by
-    // `MAX_PORTAL_WORLD_GATES`).
-    let gates: Vec<SeamlessGateSpec> = portal_world
-        .specs()
-        .filter(|spec| spec.source_dim == dim)
-        .cloned()
-        .collect();
+    // `plan_recursive_portal_views` filters `source_dim` at each recursion
+    // depth (the active dimension at depth 1, then each parent gate's
+    // `target_dim` for nested views), so pass every registered gate (bounded
+    // by `MAX_PORTAL_WORLD_GATES`).
+    let gates: Vec<SeamlessGateSpec> = portal_world.specs().cloned().collect();
     if gates.is_empty() {
         return Vec::new();
     }
@@ -15107,27 +15117,6 @@ impl GpuApp {
             self.dispatch_ui_action(&UiAction::SettingsChanged);
         }
         if pressed && !self.paused {
-            // The surfaces this window implements are resolved from the
-            // player's configured `[keys]` slots, exactly like vanilla's
-            // `Minecraft.handleKeybinds` `consumeClick()` loops: rebinding
-            // `key.chat`, `key.command`, `key.togglePerspective` or
-            // `key.sort_inventory` moves the surface, and a slot bound to
-            // `Not Bound` opens nothing. No key is hard-coded here.
-            if configured_key_fires(&self.persisted_settings, VanillaAction::Command, input) {
-                self.apply_window_input(WindowInputEvent::OpenChat {
-                    slash_prefill: true,
-                });
-            } else if configured_key_fires(&self.persisted_settings, VanillaAction::Chat, input) {
-                self.apply_window_input(WindowInputEvent::OpenChat {
-                    slash_prefill: false,
-                });
-            } else if configured_key_fires(
-                &self.persisted_settings,
-                VanillaAction::SortInventory,
-                input,
-            ) {
-                self.apply_window_input(WindowInputEvent::SortInventory);
-            }
             if configured_key_fires(&self.persisted_settings, VanillaAction::CameraToggle, input) {
                 self.camera_controller.cycle_mode();
             }
@@ -21281,6 +21270,14 @@ mod tests {
             !bound.is_empty(),
             "`{input}` must still resolve to an action for this test to mean anything"
         );
+        for event in app
+            .input_router
+            .route_bound_event(&bound, ElementState::Pressed, false)
+        {
+            if !app.paused {
+                app.apply_window_input(event);
+            }
+        }
         app.apply_bound_gameplay(input, &bound, true);
     }
 
@@ -21666,8 +21663,12 @@ mod tests {
         assert_eq!(app.ui.toasts.len(), 1);
         assert_eq!(app.ui.toasts.visible()[0].body, "connected");
 
-        // Ticking the TTL expires the toast instead of pinning it forever.
-        app.tick_toasts(5.0);
+        // Ticking the TTL across frames expires the toast instead of pinning
+        // it forever (`tick_toasts` clamps a single frame to 1 s so a hitch
+        // cannot swallow a fresh toast).
+        for _ in 0..5 {
+            app.tick_toasts(1.0);
+        }
         assert!(app.ui.toasts.is_empty());
     }
 
