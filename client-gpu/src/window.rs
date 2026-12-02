@@ -93,8 +93,10 @@ use megu_kernel::entity_interp::SkyFogOutput;
 use megu_kernel::Aabb;
 use megu_proto::frl_e2ee::{parse_friend_id, FriendAllowlist, Frl3GuestToken, Frl3Identity};
 use megu_proto::seamless_portal::{
-    cross_portal_step, decode_seamless_portal_packet, PortalChunkPayload,
-    SeamlessDimTransitionState, SeamlessGateSpec, SeamlessPortalPacket, SEAMLESS_PORTAL_CHANNEL,
+    cross_portal_step, decode_seamless_portal_packet, plan_recursive_portal_views,
+    ClosingRiftEffect, EndArrivalComfortCurve, PortalChunkPayload, SeamlessDimTransitionState,
+    SeamlessGateSpec, SeamlessPortalPacket, CLOSING_RIFT_SECS, MAX_PORTAL_RECURSION_DEPTH,
+    SEAMLESS_PORTAL_CHANNEL,
 };
 use megu_ui::container_screen::{
     menu_schema_or_generic, ContainerScreenState, ContainerSlotHotkey, DragState, GuiSpace,
@@ -152,8 +154,9 @@ use crate::live_session::{
 };
 use crate::panorama_pass::vanilla_panorama_angles_with_speed;
 use crate::renderer::{
-    build_portal_camera_uniforms, item_frame_map_light, item_frame_map_pose, one_handed_map_pose,
-    request_gpu_device, two_handed_map_pose, EntityOutlineTriangle, FirstPersonUseKind,
+    build_nested_portal_camera_uniforms, build_portal_camera_uniforms, item_frame_map_light,
+    item_frame_map_pose, one_handed_map_pose, request_gpu_device, two_handed_map_pose,
+    EntityOutlineTriangle, FirstPersonUseKind,
     FirstPersonViewmodel, GpuRenderer, LiveMapStageRequest, LiveMapSurfaceKind, MapPoseOp,
     SeamlessPortalPassConfig, StainedCasterVertex, ITEM_FRAME_GLOW_MAP_LIGHT,
 };
@@ -3121,6 +3124,23 @@ pub struct GpuApp {
     portal_world_dim: Option<String>,
     /// Previous frame's eye position for [`PortalWorldView::detect_crossing`].
     portal_prev_eye: Option<[f64; 3]>,
+    /// Last one-way (End-entry) gate this client walked through — the
+    /// source rectangle the closing rift seals, kept until the transfer
+    /// that lands the player on the platform arrives as a
+    /// `CommitTransfer`.
+    seamless_one_way_gate: Option<SeamlessGateSpec>,
+    /// One-way End arrival comfort settle
+    /// (`megu_proto::seamless_portal::EndArrivalComfortCurve`): armed on a
+    /// one-way End crossing and advanced per frame by [`Self::advance_seamless_one_way_effects`],
+    /// consumed by [`Self::prepare_frame_camera`]. `None` — the pure
+    /// vanilla path — while the Seamless Portals module is off or once the
+    /// settle has finished.
+    end_arrival_comfort: Option<EndArrivalComfortCurve>,
+    /// The closing spatial rift the one-way End transfer leaves behind
+    /// (`ClosingRiftEffect`), staged for
+    /// [`GpuRenderer::set_seamless_portal_closing_rift`] while it runs and
+    /// dropped the frame it seals (or the frame the module turns off).
+    closing_rift: Option<ClosingRiftEffect>,
 }
 
 // ---------------------------------------------------------------------------
@@ -3170,12 +3190,34 @@ fn seamless_portals_active(settings: &UiSettings) -> bool {
     settings.qol.seamless_portals
 }
 
-/// This frame's seamless-gate pass configs.
+/// This frame's seamless-gate pass configs, one per *nested* destination
+/// view.
 ///
 /// Empty while [`seamless_portals_active`] is `false` — the renderer is
 /// handed `&[]`, so no gate pass runs and vanilla's portal transition is
-/// untouched. While it is `true`, one config per gate sourced in `dim`
-/// (the renderer caps the list and drops recursion-degenerate entries).
+/// untouched. While it is `true`, [`plan_recursive_portal_views`] lays out
+/// the bounded portal-in-portal chain the frame camera can actually see
+/// through the gates sourced in `dim`
+/// (`max_depth = `[`MAX_PORTAL_RECURSION_DEPTH`]), and each planned view
+/// becomes one [`SeamlessPortalPassConfig`]:
+///
+/// * a view seen straight from the frame camera (`depth 1` in the plan) is
+///   [`build_portal_camera_uniforms`] — destination camera plus the oblique
+///   clip and stencil aperture in the frame camera's own frame;
+/// * a deeper view is [`build_nested_portal_camera_uniforms`] against its
+///   parent's [`SeamlessPortalPassConfig::camera`], so its `view_proj` and
+///   aperture land in the *parent's* frame, which is exactly what the nested
+///   composite needs. Its staged depth is the parent's `+ 1`, the renderer's
+///   own chain-position convention (the plan counts levels from `1`, a staged
+///   config from `0`).
+///
+/// The planner answers deepest-first; the renderer needs every parent staged
+/// before the child nested inside it, so the plan is walked in reverse into a
+/// slot table that records where each plan entry landed. That slot table is
+/// what [`SeamlessPortalPassConfig::parent_index`] must name, because the
+/// plan's own `parent_index` indexes the plan's own ordering. The result
+/// keeps discovery order inside a level, and the two vectors are reserved at
+/// the plan's length up front so a steady frame reallocates nothing.
 fn seamless_portal_pass_configs(
     settings: &UiSettings,
     portal_world: &PortalWorldView,
@@ -3186,13 +3228,59 @@ fn seamless_portal_pass_configs(
     if !seamless_portals_active(settings) {
         return Vec::new();
     }
-    let mut configs = Vec::new();
-    for spec in portal_world.specs() {
-        if spec.source_dim == dim {
-            if let Some(config) = build_portal_camera_uniforms(camera, spec, aspect) {
-                configs.push(config);
+    // `plan_recursive_portal_views` walks slices, so the gates sourced in the
+    // active dimension are collected once per frame (bounded by
+    // `MAX_PORTAL_WORLD_GATES`).
+    let gates: Vec<SeamlessGateSpec> = portal_world
+        .specs()
+        .filter(|spec| spec.source_dim == dim)
+        .cloned()
+        .collect();
+    if gates.is_empty() {
+        return Vec::new();
+    }
+    let views = plan_recursive_portal_views(
+        camera.position.map(f64::from),
+        camera.forward_vector(),
+        camera.up_vector(),
+        dim,
+        &gates,
+        MAX_PORTAL_RECURSION_DEPTH,
+    );
+    if views.is_empty() {
+        return Vec::new();
+    }
+    let mut configs: Vec<SeamlessPortalPassConfig> = Vec::with_capacity(views.len());
+    let mut plan_slot: Vec<Option<usize>> = vec![None; views.len()];
+    for (plan_index, view) in views.iter().enumerate().rev() {
+        let Some(gate) = gates.iter().find(|gate| gate.gate_id == view.gate_id) else {
+            continue;
+        };
+        // Deepest-first ordering guarantees a nested view's parent was
+        // already staged in this walk whenever `plan_slot` holds it.
+        let parent_index = view
+            .parent_index
+            .and_then(|index| plan_slot.get(index).copied().flatten());
+        let config = match parent_index {
+            Some(parent_index) => {
+                let Some(parent) = configs.get(parent_index).copied() else {
+                    continue;
+                };
+                build_nested_portal_camera_uniforms(
+                    &parent.camera,
+                    gate,
+                    aspect,
+                    parent.depth.saturating_add(1),
+                    parent_index,
+                )
             }
-        }
+            None => build_portal_camera_uniforms(camera, gate, aspect),
+        };
+        let Some(config) = config else {
+            continue;
+        };
+        plan_slot[plan_index] = Some(configs.len());
+        configs.push(config);
     }
     configs
 }
@@ -3402,6 +3490,22 @@ impl PortalWorldView {
         prev: [f64; 3],
         next: [f64; 3],
     ) -> Option<SeamlessGateCrossing> {
+        self.detect_crossing_with_gate(dim, prev, next)
+            .map(|(crossing, _)| crossing)
+    }
+
+    /// [`Self::detect_crossing`] plus the crossed gate's own spec.
+    ///
+    /// A one-way End crossing *removes* the gate as it resolves, so the
+    /// source rectangle its closing rift seals only exists between the
+    /// crossing and the removal — the spec is copied out here for consumers
+    /// that need it afterwards (`ClosingRiftEffect::for_gate`).
+    pub fn detect_crossing_with_gate(
+        &mut self,
+        dim: &str,
+        prev: [f64; 3],
+        next: [f64; 3],
+    ) -> Option<(SeamlessGateCrossing, SeamlessGateSpec)> {
         let candidates: Vec<u64> = self
             .gate_order
             .iter()
@@ -3413,9 +3517,10 @@ impl PortalWorldView {
             })
             .collect();
         for gate_id in candidates {
+            let spec = self.gates.get(&gate_id).map(|gate| gate.spec.clone());
             if let Some(crossing) = self.on_cross_seamless_gate(gate_id, prev, next) {
                 self.last_crossing = Some(crossing.clone());
-                return Some(crossing);
+                return spec.map(|spec| (crossing, spec));
             }
         }
         None
@@ -4220,6 +4325,9 @@ impl GpuApp {
             portal_world: PortalWorldView::new(),
             portal_world_dim: None,
             portal_prev_eye: None,
+            seamless_one_way_gate: None,
+            end_arrival_comfort: None,
+            closing_rift: None,
             last_space_press: None,
             last_frame: Instant::now(),
             frame_start: Instant::now(),
@@ -5530,6 +5638,17 @@ impl GpuApp {
             }
             SeamlessPortalPacket::CommitTransfer(commit) => {
                 self.seamless_portal.on_commit_transfer(&commit);
+                // A one-way End entry is the transfer that shut the gate
+                // behind the player, so the arrival comfort settle and the
+                // rift it seals ride this commit. The rift needs the source
+                // rectangle, which only exists once this client watched the
+                // crossing — that pending gate is consumed here, so a stale
+                // rectangle can never seal a later transfer. The settle needs
+                // no geometry and arms either way.
+                if commit.target_dim_id == END_DIM_ID {
+                    let gate = self.seamless_one_way_gate.take();
+                    self.arm_seamless_one_way_arrival(gate);
+                }
             }
             SeamlessPortalPacket::PrefetchAck { .. } => {}
             SeamlessPortalPacket::RegisterGate(spec) => {
@@ -5567,6 +5686,92 @@ impl GpuApp {
             self.seamless_portal
                 .should_suppress_loading_screen(&live.world.dimension.name)
         })
+    }
+
+    /// Arm the one-way End arrival effects: the comfort settle that carries
+    /// the camera from the vertical fall onto the platform stance, and the
+    /// closing spatial rift the shut gate leaves behind.
+    ///
+    /// `gate` is the one-way source gate when this client walked through it —
+    /// [`ClosingRiftEffect::for_gate`] seals that rectangle. A
+    /// `CommitTransfer` that arrives without a local crossing still arms the
+    /// settle, because the arrival is a *camera* comfort and needs no
+    /// geometry. Nothing is armed while [`seamless_portals_active`] is
+    /// `false`: a vanilla client keeps 1.21.1's instant teleport and no rift.
+    ///
+    /// The pending one-way gate itself is owned by the caller that saw the
+    /// crossing ([`Self::seamless_one_way_gate`]); this only builds the
+    /// effects from it.
+    #[doc(hidden)]
+    pub fn arm_seamless_one_way_arrival(&mut self, gate: Option<SeamlessGateSpec>) {
+        if !seamless_portals_active(&self.ui.settings) {
+            return;
+        }
+        // `EndArrivalComfortCurve`'s accessibility half: under
+        // `reduced_motion` it reports `progress() == 1.0` from construction,
+        // i.e. vanilla's instant arrival. `UiSettings` has no reduced-motion
+        // row yet (Settings → Accessibility carries subtitles only), so an
+        // opted-in client gets the smooth curve; this is the single place
+        // that row will be threaded through.
+        let reduced_motion = false;
+        self.end_arrival_comfort = Some(EndArrivalComfortCurve::from_vertical_fall(reduced_motion));
+        if let Some(gate) = gate {
+            self.closing_rift = ClosingRiftEffect::for_gate(&gate, true, CLOSING_RIFT_SECS);
+        }
+    }
+
+    /// Advance the one-way End arrival settle and the closing rift by one
+    /// frame, dropping each the frame it finishes.
+    ///
+    /// Off means off: while the Seamless Portals module is disabled both are
+    /// cleared here, so a module that turns off mid-transition leaves no
+    /// camera stance and no rift behind. A zero, negative or non-finite `dt`
+    /// is ignored by both curves' own `advance`.
+    #[doc(hidden)]
+    pub fn advance_seamless_one_way_effects(&mut self, dt: f32) {
+        if !seamless_portals_active(&self.ui.settings) {
+            self.clear_seamless_one_way_effects();
+            return;
+        }
+        if let Some(curve) = self.end_arrival_comfort.as_mut() {
+            curve.advance(dt);
+            if curve.is_finished() {
+                self.end_arrival_comfort = None;
+            }
+        }
+        if let Some(rift) = self.closing_rift.as_mut() {
+            rift.advance(dt);
+            if rift.is_finished() {
+                self.closing_rift = None;
+            }
+        }
+    }
+
+    /// Drop every one-way End artefact — a module opt-out, a disconnect and
+    /// leaving the world all invalidate the arrival and its rift.
+    #[doc(hidden)]
+    pub fn clear_seamless_one_way_effects(&mut self) {
+        self.end_arrival_comfort = None;
+        self.closing_rift = None;
+        self.seamless_one_way_gate = None;
+    }
+
+    /// This frame's arrival-comfort camera stance, `None` when the settle is
+    /// not armed or has just finished.
+    ///
+    /// The curve is an *absolute* stance: it eases from the vertical-fall
+    /// entry onto the platform stance (`END_ARRIVAL_SETTLED_YAW_DEG`, pitch
+    /// and roll `0`). The frame camera therefore takes the curve's own
+    /// orientation rather than an added offset — a delta added to the live
+    /// look would double-count the entry stance the curve already starts
+    /// from. Once the curve finishes it is dropped and the frame camera falls
+    /// straight back to the server's landing pose, which is that same
+    /// platform stance; `self.camera` is never written, so look input keeps
+    /// accumulating in the player camera throughout the settle.
+    fn end_arrival_camera_stance(&self) -> Option<(f32, f32, f32)> {
+        self.end_arrival_comfort
+            .filter(|curve| !curve.is_finished())
+            .map(|curve| (curve.yaw_deg(), curve.pitch_deg(), curve.roll_rad()))
     }
 
     /// Rebuild the live entity + block-entity draw set: articulated rig
@@ -7381,6 +7586,9 @@ impl GpuApp {
         self.stop_friend_share();
         self.release_world_terrain();
         self.live = None;
+        // The one-way End arrival and its closing rift belong to the world
+        // that armed them.
+        self.clear_seamless_one_way_effects();
         // The Tier-2 mod GUI batch and the inventory-helper memo belong to
         // the session that produced them.
         self.set_gui_bridge_batch(GuiBridgeBatch::default());
@@ -12294,6 +12502,9 @@ impl GpuApp {
         self.spectator_view = None;
         self.release_world_terrain();
         self.live = None;
+        // The one-way End arrival and its closing rift belong to the session
+        // that armed them.
+        self.clear_seamless_one_way_effects();
         // The Tier-2 mod GUI batch belongs to the session that produced it.
         self.set_gui_bridge_batch(GuiBridgeBatch::default());
         self.singleplayer_server = None;
@@ -12717,6 +12928,11 @@ impl GpuApp {
         for bytes in seamless_portal_frames {
             self.apply_seamless_portal_channel(SEAMLESS_PORTAL_CHANNEL, &bytes);
         }
+        // One-way End arrival: the settle and the rift armed above (this
+        // frame's crossing, or this frame's `CommitTransfer`) advance on the
+        // same frame delta, and each is dropped the frame it finishes. While
+        // the module is off this clears both, so nothing survives an opt-out.
+        self.advance_seamless_one_way_effects(dt);
         let rain_level = self.live.as_ref().map_or(0.0, |live| live.world.rain_level);
         let rain_wetness = self.rain_wetness.update(rain_level, dt);
         self.sync_disconnected_screen();
@@ -12818,19 +13034,31 @@ impl GpuApp {
         // tested against every gate registered for the live dimension.
         // A hit resolves through `PortalWorldView` — including the End
         // one-way removal — and lands in `last_crossing` for consumers.
+        // The crossed gate's own spec comes back with it because a one-way
+        // End crossing removes the gate as it resolves, and the closing rift
+        // seals exactly that rectangle.
         {
             let eye = [
                 f64::from(self.camera.position[0]),
                 f64::from(self.camera.position[1]),
                 f64::from(self.camera.position[2]),
             ];
-            if let Some(prev) = self.portal_prev_eye {
-                if !self.portal_world.is_empty() {
-                    self.portal_world
-                        .detect_crossing(&live.world.dimension.name, prev, eye);
+            let crossing = match self.portal_prev_eye {
+                Some(prev) if !self.portal_world.is_empty() => self
+                    .portal_world
+                    .detect_crossing_with_gate(live.world.dimension.name.as_str(), prev, eye),
+                _ => None,
+            };
+            self.portal_prev_eye = Some(eye);
+            if let Some((crossing, gate)) = crossing {
+                if crossing.one_way {
+                    // The transfer that lands the player on the platform
+                    // arrives as its own `CommitTransfer`, which consumes this
+                    // pending rectangle for the closing rift.
+                    self.seamless_one_way_gate = Some(gate.clone());
+                    self.arm_seamless_one_way_arrival(Some(gate));
                 }
             }
-            self.portal_prev_eye = Some(eye);
         }
 
         seamless_portal_frames
@@ -14173,6 +14401,17 @@ impl GpuApp {
             render_camera.roll_rad += micro.roll_rad;
             render_camera.position[1] -= micro.landing_dip_blocks;
         }
+        // One-way End arrival comfort: while the settle is armed the frame
+        // camera takes the curve's stance, which eases the vertical-fall entry
+        // onto the platform orientation and is dropped the frame it settles —
+        // so a client that never enters the End (or never opts into Seamless
+        // Portals) draws exactly the vanilla camera.
+        if let Some((yaw_deg, pitch_deg, roll_rad)) = self.end_arrival_camera_stance() {
+            render_camera.yaw_deg = yaw_deg.rem_euclid(360.0);
+            render_camera.pitch_deg =
+                pitch_deg.clamp(-VANILLA_PITCH_LIMIT_DEG, VANILLA_PITCH_LIMIT_DEG);
+            render_camera.roll_rad = roll_rad;
+        }
         // Environment audio hint: the tactile sim's underwater low-pass
         // doubles as the `submerged` flag on the mix thread's
         // `UpdateListener` command — real underwater acoustics on the
@@ -14374,11 +14613,15 @@ impl GpuApp {
                 let atmosphere = portal_atmosphere
                     .as_ref()
                     .unwrap_or(&live.atmosphere_blender);
-                // Seamless gate portal passes: stage this frame's gate
-                // configs for gates sourced in the live dimension (the
-                // renderer caps at `MAX_SEAMLESS_PORTAL_GATES` and drops
-                // recursion-degenerate entries). A dimension change drops
-                // the whole view — old-dimension gates and their chunk
+                // Seamless gate portal views: stage this frame's *recursive*
+                // view stack for the gates sourced in the live dimension —
+                // `plan_recursive_portal_views` walks the portal-in-portal
+                // chain (`MAX_PORTAL_RECURSION_DEPTH`) and every planned level
+                // becomes one destination pass (the renderer caps the stack at
+                // `MAX_SEAMLESS_PORTAL_VIEWS` and drops recursion-degenerate
+                // entries). While the module is off the helper answers `&[]`,
+                // so the renderer stages nothing at all. A dimension change
+                // drops the whole view — old-dimension gates and their chunk
                 // caches can never render or be crossed again.
                 let dim = live.world.dimension.name.as_str();
                 if self.portal_world_dim.as_deref() != Some(dim) {
@@ -14396,7 +14639,19 @@ impl GpuApp {
                 );
                 active
                     .renderer
-                    .set_seamless_portal_pass_configs(&portal_configs);
+                    .set_seamless_portal_recursive_views(&portal_configs);
+                // The one-way closing rift rides the same gate composite: it
+                // only ever paints over a gate this frame already staged, and
+                // `None` — the module off, no one-way transfer, or a seal that
+                // has run its course — is the plain full-frame composite.
+                let closing_rift = if seamless_portals {
+                    self.closing_rift.filter(ClosingRiftEffect::is_active)
+                } else {
+                    None
+                };
+                active
+                    .renderer
+                    .set_seamless_portal_closing_rift(closing_rift);
                 let empty_fades;
                 let chunk_fades = if seamless_portals
                     && self
@@ -14421,7 +14676,10 @@ impl GpuApp {
                 );
             }
             None => {
-                active.renderer.set_seamless_portal_pass_configs(&[]);
+                // No live world: no gate to render through and no rift to
+                // seal, so the renderer's portal ring is emptied outright.
+                active.renderer.set_seamless_portal_recursive_views(&[]);
+                active.renderer.set_seamless_portal_closing_rift(None);
                 active.renderer.render_to_view(view, w, h, sky);
             }
         }
@@ -28431,6 +28689,249 @@ mod entity_flame_staging_tests {
         assert!(!app.portal_world.contains_gate(7));
         // A foreign channel name never reaches the dispatcher.
         assert!(!app.apply_seamless_portal_channel("other:channel", &register));
+    }
+
+    /// Built-in module #6, recursive half: with `seamless_portals` off the
+    /// client stages `&[]` — no recursive view, no comfort settle, no closing
+    /// rift — even when a one-way End gate is registered and a one-way commit
+    /// arrives. Opting in is what turns each of them on.
+    #[test]
+    fn seamless_one_way_portal_effects_stay_inert_while_module_is_off() {
+        use megu_proto::seamless_portal::{encode_seamless_portal_packet, SeamlessDimCommit};
+        let camera = Camera {
+            position: [0.0, 64.0, 10.0],
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            ..Camera::default()
+        };
+        let aspect = 16.0 / 9.0;
+        let mut app = GpuApp::new(GpuCliConfig::default());
+        assert!(
+            !app.ui.settings.qol.seamless_portals,
+            "the shipped default is pure vanilla"
+        );
+        app.portal_world
+            .register_gate(portal_gate(21, "minecraft:overworld", "minecraft:the_end"));
+
+        // No recursive view: the frame camera is handed an empty stack.
+        assert!(seamless_portal_pass_configs(
+            &app.ui.settings,
+            &app.portal_world,
+            "minecraft:overworld",
+            &camera,
+            aspect,
+        )
+        .is_empty());
+
+        // No arrival comfort and no closing rift, whichever path arms them:
+        // the direct one-way arm, and the one-way `CommitTransfer` the server
+        // sends once the player lands on the platform.
+        app.arm_seamless_one_way_arrival(Some(portal_gate(
+            21,
+            "minecraft:overworld",
+            "minecraft:the_end",
+        )));
+        assert!(app.end_arrival_comfort.is_none());
+        assert!(app.closing_rift.is_none());
+        assert!(app.seamless_one_way_gate.is_none());
+
+        let commit = SeamlessPortalPacket::CommitTransfer(SeamlessDimCommit {
+            transfer_id: 4,
+            target_dim_id: END_DIM_ID.to_string(),
+            landing_pos: END_PORTAL_PLATFORM_LANDING,
+            landing_vel: [0.0; 3],
+            landing_yaw: 90.0,
+            landing_pitch: 0.0,
+            crossfade_ms: 0,
+            keep_momentum: false,
+        });
+        assert!(!app.apply_seamless_portal_channel(
+            SEAMLESS_PORTAL_CHANNEL,
+            &encode_seamless_portal_packet(&commit),
+        ));
+
+        // Advancing never resurrects either effect, and the frame camera keeps
+        // no stance override at all — vanilla's instant teleport exactly.
+        app.advance_seamless_one_way_effects(0.25);
+        assert!(app.end_arrival_comfort.is_none());
+        assert!(app.closing_rift.is_none());
+        assert!(app.end_arrival_camera_stance().is_none());
+    }
+
+    /// Opted in, one frame bills the whole portal-in-portal chain: the
+    /// planner's deepest-first plan is staged parent-first, so the depth-1
+    /// view exists before the view nested inside it names it, and the two
+    /// destination cameras really differ (the nested one is built from its
+    /// parent's own camera, not from the frame camera).
+    #[test]
+    fn seamless_portal_recursion_stages_parent_first_with_valid_indices() {
+        let camera = Camera {
+            position: [0.0, 64.0, 10.0],
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            ..Camera::default()
+        };
+        let aspect = 16.0 / 9.0;
+        let mut app = GpuApp::new(GpuCliConfig::default());
+        app.ui.settings.qol.seamless_portals = true;
+
+        // Overworld → nether gate dead ahead, then a nether → End gate seen
+        // *through* it: the second only exists from the first's destination
+        // camera, so it can only be staged as a nested level. That camera
+        // stands behind the destination rectangle looking back through it
+        // (`portal_virtual_camera` mirrors the depth axis), which is why the
+        // inner gate faces `-Z` a few blocks ahead of it.
+        let mut outer = portal_gate(31, "minecraft:overworld", "minecraft:the_nether");
+        outer.max_recursion = 2;
+        let mut inner = portal_gate(32, "minecraft:the_nether", "minecraft:the_end");
+        inner.source_center = [0.0, 64.0, 4.0];
+        inner.source_normal = [0.0, 0.0, -1.0];
+        inner.max_recursion = 2;
+        app.portal_world.register_gate(outer);
+        app.portal_world.register_gate(inner);
+
+        let configs = seamless_portal_pass_configs(
+            &app.ui.settings,
+            &app.portal_world,
+            "minecraft:overworld",
+            &camera,
+            aspect,
+        );
+        assert_eq!(configs.len(), 2, "one view per planned portal level");
+        // Parent first: the plan is deepest-first, the staging set is not.
+        assert_eq!(configs[0].gate_id, 31);
+        assert_eq!(configs[0].depth, 0, "seen straight from the frame camera");
+        assert!(configs[0].recursion_depth > 0);
+        assert_eq!(configs[1].gate_id, 32);
+        assert_eq!(configs[1].depth, 1, "seen through the staged depth-0 view");
+        assert_eq!(
+            configs[1].parent_index, 0,
+            "the nested view must name the parent it composites into"
+        );
+        assert_ne!(
+            configs[1].view_proj, configs[0].view_proj,
+            "the nested camera is built from its parent's destination camera"
+        );
+        assert!(configs[1].recursion_depth > 0);
+
+        // A camera that sees nothing through the gates stages nothing at all,
+        // even with both registered and the module on.
+        let turned = Camera {
+            yaw_deg: 180.0,
+            ..camera
+        };
+        assert!(seamless_portal_pass_configs(
+            &app.ui.settings,
+            &app.portal_world,
+            "minecraft:overworld",
+            &turned,
+            aspect,
+        )
+        .is_empty());
+    }
+
+    /// Opted in, a one-way End entry arms the arrival comfort settle and the
+    /// closing rift, and both run to completion on their own clocks: the
+    /// 0.40 s settle hands the camera back first, the 0.55 s seal finishes
+    /// after it, and a finished effect is dropped rather than staged.
+    #[test]
+    fn seamless_one_way_end_arrival_arms_and_settles_to_completion() {
+        use megu_proto::seamless_portal::{encode_seamless_portal_packet, SeamlessDimCommit};
+        let mut app = GpuApp::new(GpuCliConfig::default());
+        app.ui.settings.qol.seamless_portals = true;
+        let mut end_gate = portal_gate(41, "minecraft:overworld", "minecraft:the_end");
+        end_gate.half_width = 2.0;
+        end_gate.half_height = 2.0;
+        app.portal_world.register_gate(end_gate);
+
+        // The walk-through resolves as a one-way End crossing and takes the
+        // gate out of the registry as it does.
+        let (crossing, gate) = app
+            .portal_world
+            .detect_crossing_with_gate(
+                "minecraft:overworld",
+                [0.0, 64.0, 0.6],
+                [0.0, 64.0, -0.4],
+            )
+            .expect("the segment crosses the End gate");
+        assert!(crossing.one_way);
+        assert!(!app.portal_world.contains_gate(41));
+        app.arm_seamless_one_way_arrival(Some(gate));
+
+        let rift = app.closing_rift.expect("a one-way entry seals behind you");
+        assert_eq!(rift.gate_id(), 41);
+        assert_eq!(rift.center(), [0.0, 64.0, 0.0]);
+        assert!(rift.is_active());
+        assert!((rift.aperture() - 1.0).abs() <= 1e-6, "a fresh seal is open");
+        // The settle starts from the vertical-fall stance: the platform
+        // facing with the pitch still level -90.
+        let stance = app
+            .end_arrival_camera_stance()
+            .expect("the settle drives the frame camera while it is armed");
+        assert!((stance.0 - 90.0).abs() <= 1e-4);
+        assert!((stance.1 + 90.0).abs() <= 1e-4);
+        assert!(stance.2.abs() <= 1e-6);
+
+        // Four 0.1 s frames finish the 0.40 s settle but leave the 0.55 s
+        // seal still collapsing.
+        for _ in 0..4 {
+            app.advance_seamless_one_way_effects(0.1);
+        }
+        assert!(
+            app.end_arrival_comfort.is_none(),
+            "the arrival settle is over"
+        );
+        assert!(app.end_arrival_camera_stance().is_none());
+        let collapsing = app.closing_rift.expect("the seal is still running");
+        assert!(collapsing.is_active());
+        let aperture = collapsing.aperture();
+        assert!(
+            aperture > 0.0 && aperture < 1.0,
+            "the seal is mid-collapse, not open and not sealed: {aperture}"
+        );
+
+        // Two more frames seal it; a finished rift is dropped rather than
+        // staged.
+        app.advance_seamless_one_way_effects(0.1);
+        app.advance_seamless_one_way_effects(0.1);
+        assert!(app.closing_rift.is_none(), "a sealed rift stages nothing");
+
+        // The server's own arrival commit re-arms both from the pending
+        // one-way rectangle and consumes it, so nothing stale can seal a
+        // later transfer.
+        app.seamless_one_way_gate = Some(portal_gate(43, "minecraft:overworld", "minecraft:the_end"));
+        let commit = SeamlessPortalPacket::CommitTransfer(SeamlessDimCommit {
+            transfer_id: 77,
+            target_dim_id: END_DIM_ID.to_string(),
+            landing_pos: END_PORTAL_PLATFORM_LANDING,
+            landing_vel: [0.0; 3],
+            landing_yaw: 90.0,
+            landing_pitch: 0.0,
+            crossfade_ms: 0,
+            keep_momentum: false,
+        });
+        assert!(app.apply_seamless_portal_channel(
+            SEAMLESS_PORTAL_CHANNEL,
+            &encode_seamless_portal_packet(&commit),
+        ));
+        assert!(
+            app.seamless_one_way_gate.is_none(),
+            "the pending one-way rectangle is consumed by its transfer"
+        );
+        assert!(app.end_arrival_comfort.is_some());
+        assert_eq!(
+            app.closing_rift.map(|rift| rift.gate_id()),
+            Some(43),
+            "the arrival seals the gate the player actually came through"
+        );
+
+        // Turning the module off mid-transition clears whatever is left, so
+        // an opt-out never keeps a camera stance or a rift alive.
+        app.ui.settings.qol.seamless_portals = false;
+        app.advance_seamless_one_way_effects(0.0);
+        assert!(app.end_arrival_comfort.is_none());
+        assert!(app.closing_rift.is_none());
+        assert!(app.seamless_one_way_gate.is_none());
     }
 
     /// Crossing an overworld→nether gate resolves continuously through
