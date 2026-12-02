@@ -191,7 +191,22 @@ ratchet_ws_nc "lock/rwlock unwraps (no new poison cascades)" \
 # evaluate_wind_charge_burst, xp_pending, the boot-config carriers).
 # 49 -> 48: 2026-12-02 14-crate clippy zeroing removed another dead_code allow
 # (and resolved all remaining dead-code warnings without adding any).
-ratchet_ws "allow(dead_code) attributes (workspace)" 'allow\(dead_code\)' 48 \
+# 48 -> 21: the dead-code retirement lane turned 27 silencers into the cfg gate that
+# actually describes the item (`#[cfg(test)]`, `#[cfg(all(test, megu_vanilla_data))]`,
+# `#[cfg(feature = "java-compat")]`) or deleted the item. The 21 left are the cases where
+# a silencer is the honest spelling:
+#   * a `#[path]`-included module or generated file whose canonical source is shared with
+#     another crate and only partly consumed here (create-adapter's `subworld_wire` twice,
+#     the paletted bench's `production_palette.rs`, the proto single-source table test) —
+#     per-item gates cannot prune a file another consumer compiles whole;
+#   * `src/brigadier.rs`/`src/brigadier_wire.rs`, partially-live vanilla library ports whose
+#     remaining test-only API has to be enumerated one item at a time;
+#   * three items whose gating would only move the warning: `anticheat_world_tests`
+#     `wire_states` is the last non-vanilla caller of `main::chunk_data_opt`, and
+#     `player_locale`/`player_chat_colors` are what read `ClientInformation.locale`/
+#     `.chat_colors`, so gating them leaves the decoded field unread.
+# The other 12 are other lanes' sites on this branch.
+ratchet_ws "allow(dead_code) attributes (workspace)" 'allow\(dead_code\)' 21 \
   "Dead code should be deleted or wired, not silenced. A new allowance needs an explicit decision."
 
 # SHA-256 keeps being re-implemented per crate (mod-adapter-core, proto,
@@ -217,6 +232,11 @@ ratchet_ws "duplicate JsonParser/parse_json impls outside core" \
 # column-0 anchor and the */tests/* path filter.
 # 3 -> 2: Wave 3 routed root CRC32 loops to megu_core::hash::crc32.
 # 2 -> 1: offload_ffi_probe calls megu_core::hash::crc32_ieee directly.
+# The one remaining copy is mod-offload's `PRTY` codec table: that crate carries no
+# dependencies at all by design (`Cargo.toml` has no `[dependencies]`), so it cannot
+# route through megu-core. client-gpu's duplicate went to `megu_core::hash::crc32_ieee`
+# in the same pass; this ceiling stays at 1 until mod-offload's zero-dependency
+# contract is revisited, and it is not lowered to 0 because that would be a lie.
 ratchet_ws "duplicate crc32 impls outside core/src/hash.rs" \
   '^(pub(\(crate\)|\(super\))? )?(const )?fn crc32\(' 1 \
   "CRC32 belongs in core/src/hash.rs; a new copy is a new table to keep correct." \

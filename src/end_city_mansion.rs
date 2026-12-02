@@ -1949,6 +1949,7 @@ fn mansion_create_chest<W: TemplateWorld>(
         id: "minecraft:chest",
         loot_table: Some(WOODLAND_MANSION_LOOT.to_string()),
         loot_seed: Some(seed),
+        #[cfg(all(test, megu_vanilla_data))]
         items: None,
         spawner_entity: None,
     }));
@@ -3051,6 +3052,7 @@ mod end_city_mansion_tests {
             id: "minecraft:chest",
             loot_table: None,
             loot_seed: None,
+            #[cfg(all(test, megu_vanilla_data))]
             items: None,
             spawner_entity: None,
         });
@@ -3556,6 +3558,7 @@ mod end_city_mansion_signature_tests {
                 id: "minecraft:chest",
                 loot_table: None,
                 loot_seed: None,
+                #[cfg(all(test, megu_vanilla_data))]
                 items: None,
                 spawner_entity: None,
             })],

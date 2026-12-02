@@ -64,7 +64,6 @@ fn choose_creature<'a>(entries: &'a [CreatureSpawnerData], random: &mut Lcg) -> 
 /// An omitted biome probability uses `MobSpawnSettings`' default of 0.1.
 /// The lookup callback supplies the biome's `creature` category without adding
 /// a dependency from this lower-level module to the feature registry.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn spawn_mobs_for_chunk_generation(
     chunk_x: i32,
     chunk_z: i32,

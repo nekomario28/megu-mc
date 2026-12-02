@@ -1378,17 +1378,21 @@ impl VehicleKind {
 enum WmBoatStatus {
     InWater,
     UnderFlowingWater,
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Only the physics oracles construct a fully submerged hull: the live
+    /// fluid probe is binary, so this arm is compiled into test builds alone.
+    #[cfg(test)]
     UnderWater,
     OnLand,
     InAir,
 }
 
 const WM_BOAT_FRICTION_SURFACE: f64 = 0.9;
+#[cfg(test)] // read by the `UnderWater` oracle arm
 const WM_BOAT_FRICTION_SUBMERGED: f64 = 0.45;
 /// `getDefaultGravity` for boats (cov.aZ); the buoyancy rise scales by it/0.65.
 const WM_BOAT_GRAVITY: f64 = 0.04;
 const WM_BOAT_FLOWING_SINK: f64 = -7.0e-4;
+#[cfg(test)] // read by the `UnderWater` oracle arm
 const WM_BOAT_SUBMERGED_LIFT: f64 = 0.01;
 /// The submerged fraction `d1` at which `floatBoat`'s buoyancy kick cancels
 /// gravity: `-g + d1 * (g / 0.65) = 0`. A hull settles exactly here, so the
@@ -1414,6 +1418,7 @@ fn wm_boat_friction(status: WmBoatStatus, land_friction: f64) -> f64 {
         WmBoatStatus::InWater | WmBoatStatus::UnderFlowingWater | WmBoatStatus::InAir => {
             WM_BOAT_FRICTION_SURFACE
         }
+        #[cfg(test)]
         WmBoatStatus::UnderWater => WM_BOAT_FRICTION_SUBMERGED,
         WmBoatStatus::OnLand => land_friction,
     }
@@ -1435,6 +1440,7 @@ fn wm_boat_terminal_speed(friction: f64) -> f64 {
 fn wm_boat_lift(status: WmBoatStatus, submerged_fraction: f64) -> f64 {
     match status {
         WmBoatStatus::InWater => submerged_fraction.clamp(WM_BOAT_REST_D1, 1.0),
+        #[cfg(test)]
         WmBoatStatus::UnderWater => WM_BOAT_SUBMERGED_LIFT,
         _ => 0.0,
     }

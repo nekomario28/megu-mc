@@ -20428,17 +20428,6 @@ mod tests {
     /// a test can register an arbitrary modded namespace's block without a
     /// compiled-in mod list.
     fn mrs1_frame_rows(rows: &[(u32, &str, &str)]) -> Vec<u8> {
-        fn crc32(bytes: &[u8]) -> u32 {
-            let mut crc = !0u32;
-            for &byte in bytes {
-                crc ^= u32::from(byte);
-                for _ in 0..8 {
-                    let mask = 0u32.wrapping_sub(crc & 1);
-                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-                }
-            }
-            !crc
-        }
         let base_state = rows.first().map_or(MRS1_WATER_WHEEL_STATE_ID, |row| row.0);
         let mut frame = b"MRS1".to_vec();
         frame.extend_from_slice(&1u16.to_be_bytes());
@@ -20460,7 +20449,7 @@ mod tests {
         let item = "create:wrench";
         frame.extend_from_slice(&(item.len() as u16).to_be_bytes());
         frame.extend_from_slice(item.as_bytes());
-        let crc = crc32(&frame);
+        let crc = megu_core::hash::crc32_ieee(&frame);
         frame.extend_from_slice(&crc.to_be_bytes());
         frame
     }

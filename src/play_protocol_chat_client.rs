@@ -245,14 +245,14 @@ pub(crate) fn player_allows_listing(me: &Client) -> bool {
 /// metadata a late viewer needs (`src/play_protocol.rs` `interest_tick`, another
 /// lane's file); this file's own broadcast compares the announced records
 /// directly, so nothing here calls it yet.
-#[allow(dead_code)]
+#[cfg(test)] // the broadcast compares the records directly; tests are the only reader
 pub(crate) fn player_skin_parts(me: &Client) -> u8 {
     player_client_information(me).model_customisation
 }
 
 /// `DATA_PLAYER_MAIN_HAND` as the client announced it (`0` left, `1` right),
 /// on the same seam as [`player_skin_parts`].
-#[allow(dead_code)]
+#[cfg(test)] // the broadcast compares the records directly; tests are the only reader
 pub(crate) fn player_main_hand(me: &Client) -> u8 {
     player_client_information(me).main_hand.wire_id()
 }
@@ -260,6 +260,10 @@ pub(crate) fn player_main_hand(me: &Client) -> u8 {
 /// `ClientInformation.language`. Vanilla keeps it for locale-dependent server
 /// output; Megu has no server-side message catalogue yet, so the accessor is
 /// the seam that lane will read rather than a second copy of the field.
+///
+/// The silencer stays here rather than becoming a `#[cfg(test)]` gate: the
+/// accessor is what reads `ClientInformation.locale`, so gating it would leave
+/// the decoded field unread in a plain build and trade one warning for another.
 #[allow(dead_code)]
 pub(crate) fn player_locale(me: &Client) -> String {
     player_client_information(me).locale
@@ -273,6 +277,9 @@ pub(crate) fn player_chat_visibility(me: &Client) -> ChatVisibility {
 /// `ServerPlayer.canChatInColor()` (`D()`). The relay that strips section-sign
 /// styling on the way out owns the consumer (`src/play_protocol.rs`
 /// `live_chat_relay`, another lane's file); this accessor is the read side.
+///
+/// Like [`player_locale`], the silencer cannot become a `#[cfg(test)]` gate
+/// without leaving `ClientInformation.chat_colors` unread in a plain build.
 #[allow(dead_code)]
 pub(crate) fn player_chat_colors(me: &Client) -> bool {
     player_client_information(me).chat_colors

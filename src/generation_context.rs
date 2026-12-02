@@ -409,8 +409,7 @@ impl FlatChunkWriteMap {
         self.iter().map(|(k, _)| k)
     }
 
-    #[cfg(test)]
-    #[cfg_attr(not(megu_vanilla_data), allow(dead_code))]
+    #[cfg(all(test, megu_vanilla_data))]
     pub(crate) fn values(&self) -> impl Iterator<Item = &u32> + '_ {
         self.iter().map(|(_, v)| v)
     }

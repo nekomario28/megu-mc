@@ -965,7 +965,6 @@ fn server_config_boot() -> ServerConfigDoc {
         eprintln!("[config] {note}");
     }
     eprintln!("[config] {}", ops.summary());
-    let _ = RUNTIME_OPS.set(ops);
     for w in apply_operator_tables(&doc) {
         eprintln!("[config] {}: {w} (skipped)", path.display());
     }
@@ -1644,16 +1643,6 @@ pub(crate) fn lazy_catchup_enabled() -> bool {
 /// and tests flip it directly.
 pub(crate) fn lazy_catchup_set(enabled: bool) {
     LAZY_CATCHUP_ENABLED.store(enabled, Ordering::Relaxed);
-}
-
-static RUNTIME_OPS: OnceLock<RuntimeOpsConfig> = OnceLock::new();
-
-/// The resolved ops knobs, defaulting until `server_config_boot` installs the
-/// values the file and environment produced. U1/U2 wiring reads this instead of
-/// re-parsing so every consumer sees the same clamped choices.
-#[allow(dead_code)]
-pub(crate) fn runtime_ops() -> &'static RuntimeOpsConfig {
-    RUNTIME_OPS.get_or_init(RuntimeOpsConfig::default)
 }
 
 #[cfg(test)]

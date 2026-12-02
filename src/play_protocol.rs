@@ -2281,16 +2281,6 @@ struct Client {
     craft: Mutex<HashMap<i16, Stack>>,
     craft9: Mutex<HashMap<i16, Stack>>,
     open_table: Mutex<bool>,
-    // Legacy fields still initialized by the synthetic client fixtures.
-    #[cfg(test)]
-    #[allow(dead_code)]
-    open_merchant: Mutex<bool>,
-    #[cfg(test)]
-    #[allow(dead_code)]
-    trade_sel: Mutex<i32>,
-    #[cfg(test)]
-    #[allow(dead_code)]
-    merchant_in: Mutex<[Stack; 2]>,
     bow_draw: Mutex<Option<Instant>>,
     dig: Mutex<Option<PendingDig>>,
     eat_start: Mutex<Option<Instant>>,
@@ -26553,9 +26543,6 @@ mod p5c_live_tests {
             craft: Mutex::new(HashMap::new()),
             craft9: Mutex::new(HashMap::new()),
             open_table: Mutex::new(false),
-            open_merchant: Mutex::new(false),
-            trade_sel: Mutex::new(0),
-            merchant_in: Mutex::new([(0, 0, Vec::new()), (0, 0, Vec::new())]),
             bow_draw: Mutex::new(None),
             dig: Mutex::new(None),
             eat_start: Mutex::new(None),
@@ -30692,9 +30679,6 @@ mod p8a_parity_protocol_tests {
             craft: Mutex::new(HashMap::new()),
             craft9: Mutex::new(HashMap::new()),
             open_table: Mutex::new(false),
-            open_merchant: Mutex::new(false),
-            trade_sel: Mutex::new(0),
-            merchant_in: Mutex::new([(0, 0, Vec::new()), (0, 0, Vec::new())]),
             bow_draw: Mutex::new(None),
             dig: Mutex::new(None),
             eat_start: Mutex::new(None),
@@ -31350,9 +31334,6 @@ mod parity_58_c2s_tests {
             craft: Mutex::new(HashMap::new()),
             craft9: Mutex::new(HashMap::new()),
             open_table: Mutex::new(false),
-            open_merchant: Mutex::new(false),
-            trade_sel: Mutex::new(0),
-            merchant_in: Mutex::new([(0, 0, Vec::new()), (0, 0, Vec::new())]),
             bow_draw: Mutex::new(None),
             dig: Mutex::new(None),
             eat_start: Mutex::new(None),

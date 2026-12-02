@@ -314,7 +314,10 @@ pub(crate) struct BlockEntityRecord {
     pub(crate) loot_table: Option<String>,
     pub(crate) loot_seed: Option<i64>,
     /// The container `Items` list as `BlockEntity.saveWithoutMetadata` writes it.
-    #[cfg_attr(any(not(test), not(megu_vanilla_data)), allow(dead_code))]
+    /// The live payload router only carries loot-table requests today
+    /// (`SPIPE_PAYLOAD unrouted`), so the encoded list is built for the oracle
+    /// tests alone.
+    #[cfg(all(test, megu_vanilla_data))]
     pub(crate) items: Option<Tag>,
     /// Entity id inside `SpawnData.entity.id` for `minecraft:mob_spawner`.
     pub(crate) spawner_entity: Option<String>,
@@ -955,6 +958,7 @@ pub(crate) fn place_in_world<W: TemplateWorld>(
                 id,
                 loot_table: None,
                 loot_seed: None,
+                #[cfg(all(test, megu_vanilla_data))]
                 items: None,
                 spawner_entity: None,
             }));
@@ -1092,6 +1096,7 @@ fn record_shape_write(out: &mut PlacementOut, reg: &BReg, pos: Pos, state: u32) 
             id,
             loot_table: None,
             loot_seed: None,
+            #[cfg(all(test, megu_vanilla_data))]
             items: None,
             spawner_entity: None,
         })),
@@ -1126,6 +1131,7 @@ fn block_entity_record(pos: Pos, state_name: &str, tag: &Tag) -> BlockEntityReco
     let id = block_entity_id(state_name).unwrap_or("minecraft:chest");
     let loot_table = nbt_str(tag, "LootTable");
     let loot_seed = nbt_long(tag, "LootTableSeed");
+    #[cfg(all(test, megu_vanilla_data))]
     let items = if loot_table.is_some() {
         None
     } else {
@@ -1143,6 +1149,7 @@ fn block_entity_record(pos: Pos, state_name: &str, tag: &Tag) -> BlockEntityReco
         id,
         loot_table,
         loot_seed,
+        #[cfg(all(test, megu_vanilla_data))]
         items,
         spawner_entity,
     }
@@ -1150,6 +1157,7 @@ fn block_entity_record(pos: Pos, state_name: &str, tag: &Tag) -> BlockEntityReco
 
 /// `ContainerHelper.saveAllItems` + `ItemStack.save`: entries carry exactly
 /// `Slot`, `id`, `count` and (when present) `components`.
+#[cfg(all(test, megu_vanilla_data))]
 fn saved_items(tag: &Tag) -> Option<Tag> {
     let Tag::List(_, entries) = tag.get("Items")? else {
         return None;
@@ -4348,6 +4356,7 @@ impl Piece {
                     id,
                     loot_table: None,
                     loot_seed: None,
+                    #[cfg(all(test, megu_vanilla_data))]
                     items: None,
                     spawner_entity: None,
                 })),
@@ -4413,6 +4422,7 @@ impl Piece {
                         id: "minecraft:chest",
                         loot_table: Some(table.to_string()),
                         loot_seed: Some(seed),
+                        #[cfg(all(test, megu_vanilla_data))]
                         items: None,
                         spawner_entity: None,
                     }));

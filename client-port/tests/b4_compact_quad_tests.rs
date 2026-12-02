@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
 use megu_client_mesh::compact_vertex::{
-    emit_wgsl_quad_pull_unpack, emit_wgsl_unpack_helpers, BitFieldSpec, CompactVoxelVertex,
-    PlanarQuadRecord, COMPACT_VERTEX_SCHEMA,
+    emit_wgsl_quad_pull_unpack, emit_wgsl_unpack_helpers, CompactVoxelVertex, PlanarQuadRecord,
+    COMPACT_VERTEX_SCHEMA,
 };
 
 #[test]
@@ -204,6 +204,3 @@ fn planar_pack_rejects_unrepresentable_values_and_wgsl_uses_schema_offsets() {
         assert!(quad_wgsl.contains(&format!("PQ_{field}_MASK: u32 = 0x{mask:x}u")));
     }
 }
-
-#[allow(dead_code)]
-fn assert_field_spec_is_public(_: BitFieldSpec) {}

@@ -614,6 +614,7 @@ pub fn cow_land(mob: &Arc<Mob>, position: (i32, i32, i32), distance: f32) -> boo
         dim: dim.index() as u8,
         position,
         state,
+        #[cfg(feature = "java-compat")]
         distance,
     }) {
         Ok(true) => {
@@ -699,6 +700,7 @@ pub fn player_move(me: &Arc<Client>, previous_ground: bool) {
                 dim: dim.index() as u8,
                 position,
                 state,
+                #[cfg(feature = "java-compat")]
                 distance: distance as f32,
             }) {
                 Ok(true) => note_block_update_dim(dim, position.0, position.1, position.2, 10),
@@ -1359,6 +1361,7 @@ mod tests {
             dim: DimId::Overworld.index() as u8,
             position: p,
             state: 4286,
+            #[cfg(feature = "java-compat")]
             distance: 4.0,
         })
         .expect("the native commit succeeds");
@@ -1407,6 +1410,7 @@ mod tests {
             dim: DimId::Nether.index() as u8,
             position: p,
             state: 4286,
+            #[cfg(feature = "java-compat")]
             distance: 4.0,
         })
         .expect("nether trample commit");

@@ -46,15 +46,15 @@ struct MapColorFacts {
     /// `MapColor.MATERIAL_COLORS`, `None` for the two unused slots (62, 63). The server reads
     /// the id column above; this and the two fields below are the client texture's half of the
     /// same artifact, validated on load and cross-checked by
-    /// `map_colours_shade_like_calculate_rgb`. `#[allow(dead_code)]` is about the build profile,
-    /// not about being unreferenced data.
-    #[allow(dead_code)]
+    /// `map_colours_shade_like_calculate_rgb` — the only reader, so they are carried in test
+    /// builds alone rather than silenced in production.
+    #[cfg(test)]
     material_rgb: Box<[Option<u32>]>,
     /// `MapColor.Brightness` modifiers in packed-slot order (`LOW`, `NORMAL`, `HIGH`, `LOWEST`).
-    #[allow(dead_code)]
+    #[cfg(test)]
     brightness: [u32; 4],
     /// `MapColor.getColorFromPackedId(packed)`: the ABGR word a map pixel decodes to.
-    #[allow(dead_code)]
+    #[cfg(test)]
     shaded_rgba: Box<[u32]>,
     /// `MapColor.WATER`, the id the water-brightness branch compares.
     water: u8,
@@ -134,6 +134,11 @@ fn parse_map_color_facts(text: &str) -> Result<MapColorFacts, String> {
             _ => return Err(format!("brightness slot {slot} modifier {modifier}")),
         }
     }
+    // Every packed slot must be defined: a zero modifier would make the
+    // brightness column silently fall back to `NONE` in the client texture.
+    if brightness.iter().any(|modifier| *modifier == 0) {
+        return Err("brightness must define all four packed slots".into());
+    }
     let mut shaded_rgba = Vec::with_capacity(256);
     for entry in arr("shaded_rgba")? {
         shaded_rgba.push(entry.num() as u32);
@@ -160,8 +165,11 @@ fn parse_map_color_facts(text: &str) -> Result<MapColorFacts, String> {
     }
     Ok(MapColorFacts {
         state_colors: state_colors.into_boxed_slice(),
+        #[cfg(test)]
         material_rgb: material_rgb.into_boxed_slice(),
+        #[cfg(test)]
         brightness,
+        #[cfg(test)]
         shaded_rgba: shaded_rgba.into_boxed_slice(),
         water,
     })

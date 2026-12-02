@@ -4,7 +4,7 @@
 //! stop, limiter, subtitles), and sink behavior. Synthetic fixtures only —
 //! no Mojang audio.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use megu_client::audio_out::{open_sink, AudioSinkKind};
@@ -475,8 +475,3 @@ fn wav_sink_finish_is_idempotent() {
     assert!(std::fs::metadata(&path).unwrap().len() >= 44 + 6);
     let _ = std::fs::remove_file(&path);
 }
-
-/// `Path` import used by fixture helpers — keeps `cargo test` honest when
-/// the module set changes.
-#[allow(dead_code)]
-fn _unused(_: &Path) {}

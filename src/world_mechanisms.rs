@@ -8940,7 +8940,6 @@ fn wbe_reconcile_at(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExplosionDropKind {
     /// `blockExplosionDropDecay` — beds, respawn anchors, etc.
-    #[allow(dead_code)]
     Block,
     /// `mobExplosionDropDecay` — creepers, ghasts, withers, end crystals.
     Mob,
@@ -11898,9 +11897,6 @@ fn world_mechanism_test_client(name: &str, eid: i32, uuid: [u8; 16], game_mode: 
         craft: Mutex::new(HashMap::new()),
         craft9: Mutex::new(HashMap::new()),
         open_table: Mutex::new(false),
-        open_merchant: Mutex::new(false),
-        trade_sel: Mutex::new(0),
-        merchant_in: Mutex::new([(0, 0, Vec::new()), (0, 0, Vec::new())]),
         bow_draw: Mutex::new(None),
         dig: Mutex::new(None),
         eat_start: Mutex::new(None),

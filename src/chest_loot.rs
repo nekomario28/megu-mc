@@ -1702,7 +1702,7 @@ static LOOT_REFERENCE_CYCLES: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 
 /// Every `reference` id that looped or exceeded [`MAX_REFERENCE_DEPTH`], in
 /// first-seen order.
-#[cfg_attr(not(test), allow(dead_code))] // read by the reference-cycle tests
+#[cfg(test)] // the reference-cycle tests are the only reader
 pub(crate) fn loot_reference_cycles() -> Vec<String> {
     LOOT_REFERENCE_CYCLES
         .get_or_init(|| Mutex::new(Vec::new()))
@@ -3752,7 +3752,7 @@ pub(crate) fn note_unmounted_loot_table(producer: &str, id: &str) {
 
 /// How many producer rolls had to fail closed for a missing table. Always
 /// compiled so the audit surface is a plain accessor, not a test-only fork.
-#[cfg_attr(not(test), allow(dead_code))] // read by the observability tests
+#[cfg(test)] // the observability tests are the only reader
 pub(crate) fn unmounted_loot_table_count() -> u64 {
     UNMOUNTED_LOOT_TABLES.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -3893,6 +3893,7 @@ fn vanilla_loot_max_damage(item: &str) -> i32 {
 /// Fisher-Yates scatter over the 27 container slots, mirroring the chest-fill
 /// path. Unknown item or enchantment ids drop out rather than producing
 /// unregistered names.
+#[cfg(test)] // only the entry-shaped oracle above and its tests read it
 fn loot_items_to_entries(items: Vec<LootItem>, rng: &mut Lcg) -> Vec<LootEntry> {
     loot_items_to_container_entries(items, rng, false)
 }
@@ -3994,7 +3995,7 @@ pub(crate) fn catalogue_rng_seed(seed: i64) -> u64 {
 /// paths evaluate through [`evaluate_loot_table_by_id`] and materialize with the
 /// component-aware converter. It survives as the entry-shaped oracle seam the
 /// built-in table tests drive, so the conversion itself stays covered.
-#[cfg_attr(not(test), allow(dead_code))] // test-only entry oracle; see doc
+#[cfg(test)] // test-only entry oracle; see doc
 pub(crate) fn vanilla_loot_roll_with_context(
     id: &str,
     seed: i64,

@@ -2,42 +2,6 @@
 // feature-size clipping, decorators, mangrove root placer, and leaf-distance
 // propagation.
 
-/// One bee occupant generated with a beehive. The timers are feature-RNG state;
-/// the live block-entity layer drains them when materializing the nest.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct GeneratedBeeOccupant {
-    pub ticks_in_hive: i32,
-    pub min_ticks_in_hive: i32,
-}
-
-/// A bee nest staged by tree decoration plus its vanilla occupant metadata.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct GeneratedBeehive {
-    pub pos: (i32, i32, i32),
-    pub occupants: Vec<GeneratedBeeOccupant>,
-}
-
-static GENERATED_BEEHIVES: std::sync::OnceLock<std::sync::Mutex<Vec<GeneratedBeehive>>> =
-    std::sync::OnceLock::new();
-
-fn stage_generated_beehive(record: GeneratedBeehive) {
-    GENERATED_BEEHIVES
-        .get_or_init(|| std::sync::Mutex::new(Vec::new()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(record);
-}
-
-/// Drain generated beehive occupant records exactly once.
-#[allow(dead_code)]
-pub(crate) fn drain_generated_beehives() -> Vec<GeneratedBeehive> {
-    let mut out = GENERATED_BEEHIVES
-        .get_or_init(|| std::sync::Mutex::new(Vec::new()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    std::mem::take(&mut *out)
-}
-
 use crate::block_registry::BReg;
 use crate::generation_leaf_queue::LeafQueue;
 use crate::generation_math::Xor;
@@ -2524,17 +2488,17 @@ pub(crate) fn gen_tree(ctx: &mut FC, rng: &mut Xor, pos: P3, t: &TreeExtra) -> b
                                     decorations.push(p);
                                     ctx.set(p.0, p.1, p.2, nest);
                                     // Hive creation draws two or three bee occupants on
-                                    // the feature RNG. Keep their initial occupation timers
-                                    // beside the nest; dropping them would make the placed
-                                    // block a permanently empty hive unlike vanilla.
+                                    // the feature RNG. The draws are made here so the
+                                    // decoration stream stays byte-identical to vanilla;
+                                    // the occupant timers are not carried into the live
+                                    // block-entity layer yet, so they are consumed and
+                                    // dropped rather than staged for a drainer that does
+                                    // not exist.
                                     let bees = 2 + rng.next_bound(2);
-                                    let occupants = (0..bees)
-                                        .map(|_| GeneratedBeeOccupant {
-                                            ticks_in_hive: rng.next_bound(20),
-                                            min_ticks_in_hive: 20 + rng.next_bound(20),
-                                        })
-                                        .collect();
-                                    stage_generated_beehive(GeneratedBeehive { pos: p, occupants });
+                                    for _ in 0..bees {
+                                        let _ticks_in_hive = rng.next_bound(20);
+                                        let _min_ticks_in_hive = 20 + rng.next_bound(20);
+                                    }
                                     break;
                                 }
                             }

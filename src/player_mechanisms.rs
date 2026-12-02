@@ -6514,7 +6514,9 @@ const BRUSH_GRAVEL_LOOT: &[&str] = &[
 ];
 
 struct BrushableBlockState {
-    #[allow(dead_code)]
+    /// Sand or gravel: only the brush oracle's loot table reads it, so the
+    /// flag is carried in test builds alone.
+    #[cfg(test)]
     gravel: bool,
     suspicious: bool,
     brush_progress: u8,
@@ -6522,9 +6524,10 @@ struct BrushableBlockState {
 }
 
 impl BrushableBlockState {
-    fn new(gravel: bool) -> Self {
+    fn new(_gravel: bool) -> Self {
         Self {
-            gravel,
+            #[cfg(test)]
+            gravel: _gravel,
             suspicious: true,
             brush_progress: 0,
             idle_ticks: 0,
