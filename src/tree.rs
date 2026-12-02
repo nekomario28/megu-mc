@@ -1100,7 +1100,7 @@ fn gen_square(
     radius: i32,
     y: i32,
     giant: bool,
-    fst: u32,
+    fsp: &Bsp,
 ) {
     let i = giant as i32;
     for x in -radius..=(radius + i) {
@@ -1108,7 +1108,7 @@ fn gen_square(
             if leave_pos_invalid(fp, rng, x, y, z, radius, giant) {
                 continue;
             }
-            put_leaf(ctx, out, (center.0 + x, center.1 + y, center.2 + z), fst);
+            put_leaf(ctx, out, rng, fsp, (center.0 + x, center.1 + y, center.2 + z));
         }
     }
 }
@@ -1127,11 +1127,31 @@ fn gen_square(
 /// `nextFloat` per entry). `TreeFeature$1` itself adds unconditionally *because* this
 /// gate already ran.
 ///
-/// Not modelled here, and not measured in this pass: vanilla resolves the provider state
-/// per leaf cell and rewrites `WATERLOGGED` from the fluid at that cell, while this port
-/// resolves the foliage state once per tree.
-fn put_leaf(ctx: &mut FC, out: &mut Vec<P3>, p: P3, st: u32) {
-    if set_if_can_replace(ctx, p, st) {
+/// The order is the draw: the free-position gate runs **before** the provider, so a cell
+/// the canopy refuses consumes no random value. Resolving the provider once per tree (as
+/// this port used to) shifted every later draw: a `weighted_state_provider` canopy came
+/// out a single leaf kind, and everything placed after the tree - the root column and the
+/// hanging roots of `root_system` - started from a different random state. The
+/// `WATERLOGGED` rewrite is per cell too: it reads the fluid at *that* cell
+/// (`dcx.b(pos, fluidState -> fluidState.is(WATER))`, `efu` bootstrap `#2`).
+fn leaf_write(ctx: &mut FC, rng: &mut Xor, fsp: &Bsp, p: P3) -> bool {
+    let Some(reg) = breg() else { return false };
+    let cur = ctx.get(p.0, p.1, p.2);
+    if !tree_tables(reg).is_replaceable_by_trees(reg, cur) {
+        return false;
+    }
+    let mut st = fsp.get(ctx, rng, p.0, p.1, p.2);
+    if reg.get_prop(st, "waterlogged").is_some() {
+        let fluid = reg.fluid_name(cur);
+        let water = fluid == "minecraft:water" || fluid == "minecraft:flowing_water";
+        st = reg.with_prop(st, "waterlogged", if water { "true" } else { "false" });
+    }
+    ctx.set(p.0, p.1, p.2, st);
+    true
+}
+
+fn put_leaf(ctx: &mut FC, out: &mut Vec<P3>, rng: &mut Xor, fsp: &Bsp, p: P3) {
+    if leaf_write(ctx, rng, fsp, p) {
         out.push(p);
     }
 }
@@ -1152,11 +1172,11 @@ fn hanging_square(
     radius: i32,
     y: i32,
     giant: bool,
-    fst: u32,
+    fsp: &Bsp,
     hang: f32,
     ext: f32,
 ) {
-    gen_square(fp, out, ctx, rng, center, radius, y, giant, fst);
+    gen_square(fp, out, ctx, rng, center, radius, y, giant, fsp);
     let i = giant as i32;
     let log_pos = (center.0, center.1 - 1, center.2);
     for along in [2u8, 3, 5, 4] {
@@ -1184,11 +1204,11 @@ fn hanging_square(
             if is_leaf_set(ctx, above) {
                 let dist =
                     (p.0 - log_pos.0).abs() + (p.1 - log_pos.1).abs() + (p.2 - log_pos.2).abs();
-                if dist < 7 && rng.next_f32() <= hang && set_if_can_replace(ctx, p, fst) {
+                if dist < 7 && rng.next_f32() <= hang && leaf_write(ctx, rng, fsp, p) {
                     out.push(p);
                     let dn = (p.0, p.1 - 1, p.2);
                     let dist2 = dist + 1;
-                    if dist2 < 7 && rng.next_f32() <= ext && set_if_can_replace(ctx, dn, fst) {
+                    if dist2 < 7 && rng.next_f32() <= ext && leaf_write(ctx, rng, fsp, dn) {
                         out.push(dn);
                     }
                 }
@@ -1327,13 +1347,13 @@ impl FP {
         node: &TreeNode,
         fh: i32,
         radius: i32,
-        fst: u32,
+        fsp: &Bsp,
     ) {
         match self {
             FP::Blob { .. } => {
                 for y in (offset - fh..=offset).rev() {
                     let r = (radius + node.foliage_radius - 1 - y / 2).max(0);
-                    gen_square(self, out, ctx, rng, node.center, r, y, node.giant, fst);
+                    gen_square(self, out, ctx, rng, node.center, r, y, node.giant, fsp);
                 }
             }
             FP::Spruce { .. } => {
@@ -1341,7 +1361,7 @@ impl FP {
                 let mut max = 1;
                 let mut next = 0;
                 for y in (-fh..=offset).rev() {
-                    gen_square(self, out, ctx, rng, node.center, r, y, node.giant, fst);
+                    gen_square(self, out, ctx, rng, node.center, r, y, node.giant, fsp);
                     if r >= max {
                         r = next;
                         next = 1;
@@ -1354,7 +1374,7 @@ impl FP {
             FP::Pine { .. } => {
                 let mut r = 0;
                 for y in (offset - fh..=offset).rev() {
-                    gen_square(self, out, ctx, rng, node.center, r, y, node.giant, fst);
+                    gen_square(self, out, ctx, rng, node.center, r, y, node.giant, fsp);
                     if r >= 1 && y == offset - fh + 1 {
                         r -= 1;
                     } else if r < radius + node.foliage_radius {
@@ -1372,7 +1392,7 @@ impl FP {
                     radius + node.foliage_radius,
                     -1,
                     node.giant,
-                    fst,
+                    fsp,
                 );
                 gen_square(
                     self,
@@ -1383,7 +1403,7 @@ impl FP {
                     radius - 1,
                     -fh,
                     node.giant,
-                    fst,
+                    fsp,
                 );
                 gen_square(
                     self,
@@ -1394,19 +1414,19 @@ impl FP {
                     radius + node.foliage_radius - 1,
                     0,
                     node.giant,
-                    fst,
+                    fsp,
                 );
             }
             FP::Bush { .. } => {
                 for y in (offset - fh..=offset).rev() {
                     let r = radius + node.foliage_radius - 1 - y;
-                    gen_square(self, out, ctx, rng, node.center, r, y, node.giant, fst);
+                    gen_square(self, out, ctx, rng, node.center, r, y, node.giant, fsp);
                 }
             }
             FP::Fancy { .. } => {
                 for y in (offset - fh..=offset).rev() {
                     let r = radius + i32::from(!(y == offset || y == offset - fh));
-                    gen_square(self, out, ctx, rng, node.center, r, y, node.giant, fst);
+                    gen_square(self, out, ctx, rng, node.center, r, y, node.giant, fsp);
                 }
             }
             FP::Jungle { .. } | FP::MegaJungle { .. } => {
@@ -1417,7 +1437,7 @@ impl FP {
                 };
                 for y in (offset - h..=offset).rev() {
                     let r = radius + node.foliage_radius + 1 - y;
-                    gen_square(self, out, ctx, rng, node.center, r, y, node.giant, fst);
+                    gen_square(self, out, ctx, rng, node.center, r, y, node.giant, fsp);
                 }
             }
             FP::MegaPine { .. } => {
@@ -1442,22 +1462,22 @@ impl FP {
                         r,
                         0,
                         node.giant,
-                        fst,
+                        fsp,
                     );
                     cur_r = cr;
                 }
             }
             FP::DarkOak => {
                 let pos = (node.center.0, node.center.1 + offset, node.center.2);
-                gen_square(self, out, ctx, rng, pos, radius + 2, -1, node.giant, fst);
+                gen_square(self, out, ctx, rng, pos, radius + 2, -1, node.giant, fsp);
                 if node.giant {
-                    gen_square(self, out, ctx, rng, pos, radius + 3, 0, node.giant, fst);
-                    gen_square(self, out, ctx, rng, pos, radius + 2, 1, node.giant, fst);
+                    gen_square(self, out, ctx, rng, pos, radius + 3, 0, node.giant, fsp);
+                    gen_square(self, out, ctx, rng, pos, radius + 2, 1, node.giant, fsp);
                     if rng.next_bool() {
-                        gen_square(self, out, ctx, rng, pos, radius, 2, node.giant, fst);
+                        gen_square(self, out, ctx, rng, pos, radius, 2, node.giant, fsp);
                     }
                 } else {
-                    gen_square(self, out, ctx, rng, pos, radius + 1, 0, node.giant, fst);
+                    gen_square(self, out, ctx, rng, pos, radius + 1, 0, node.giant, fsp);
                 }
             }
             FP::RandomSpread { attempts, .. } => {
@@ -1467,19 +1487,19 @@ impl FP {
                         node.center.1 + rng.next_bound(fh) - rng.next_bound(fh),
                         node.center.2 + rng.next_bound(radius) - rng.next_bound(radius),
                     );
-                    put_leaf(ctx, out, p, fst);
+                    put_leaf(ctx, out, rng, fsp, p);
                 }
             }
             FP::Cherry { hang, hang_ext, .. } => {
                 let pos = (node.center.0, node.center.1 + offset, node.center.2);
                 let cr = radius + node.foliage_radius - 1;
-                gen_square(self, out, ctx, rng, pos, cr - 2, fh - 3, node.giant, fst);
-                gen_square(self, out, ctx, rng, pos, cr - 1, fh - 4, node.giant, fst);
+                gen_square(self, out, ctx, rng, pos, cr - 2, fh - 3, node.giant, fsp);
+                gen_square(self, out, ctx, rng, pos, cr - 1, fh - 4, node.giant, fsp);
                 for y in (0..=fh - 5).rev() {
-                    gen_square(self, out, ctx, rng, pos, cr, y, node.giant, fst);
+                    gen_square(self, out, ctx, rng, pos, cr, y, node.giant, fsp);
                 }
                 hanging_square(
-                    self, out, ctx, rng, pos, cr, -1, node.giant, fst, *hang, *hang_ext,
+                    self, out, ctx, rng, pos, cr, -1, node.giant, fsp, *hang, *hang_ext,
                 );
                 hanging_square(
                     self,
@@ -1490,7 +1510,7 @@ impl FP {
                     cr - 1,
                     -2,
                     node.giant,
-                    fst,
+                    fsp,
                     *hang,
                     *hang_ext,
                 );
@@ -1501,12 +1521,12 @@ impl FP {
                 let flipped = rng.next_bool();
                 for (r, y) in [(cr - 2, fh - 1), (cr - 1, fh - 2), (cr - 1, fh - 3)] {
                     poplar_rhombus(
-                        out, ctx, rng, pos, r, y, node.giant, fst, fh, flipped, *side_hole,
+                        out, ctx, rng, pos, r, y, node.giant, fsp, fh, flipped, *side_hole,
                     );
                 }
                 for y in (1..=fh - 4).rev() {
                     poplar_rhombus(
-                        out, ctx, rng, pos, cr, y, node.giant, fst, fh, flipped, *side_hole,
+                        out, ctx, rng, pos, cr, y, node.giant, fsp, fh, flipped, *side_hole,
                     );
                 }
                 poplar_rhombus(
@@ -1517,7 +1537,7 @@ impl FP {
                     cr - 1,
                     0,
                     node.giant,
-                    fst,
+                    fsp,
                     fh,
                     flipped,
                     *side_hole,
@@ -1530,7 +1550,7 @@ impl FP {
                     (cr - 2).clamp(1, 2),
                     -1,
                     node.giant,
-                    fst,
+                    fsp,
                     fh,
                     flipped,
                     *side_hole,
@@ -1548,7 +1568,7 @@ fn poplar_rhombus(
     r: i32,
     y: i32,
     giant: bool,
-    fst: u32,
+    fsp: &Bsp,
     fh: i32,
     flipped: bool,
     side_hole: f32,
@@ -1578,7 +1598,7 @@ fn poplar_rhombus(
                 continue;
             }
             let p = (center.0 + x, center.1 + y, center.2 + z);
-            put_leaf(ctx, out, p, fst);
+            put_leaf(ctx, out, rng, fsp, p);
         }
     }
 }
@@ -2409,7 +2429,8 @@ pub(crate) fn gen_tree(ctx: &mut FC, rng: &mut Xor, pos: P3, t: &TreeExtra) -> b
         trunk_st,
         t,
     );
-    let foliage_st = t.foliage_bsp.get(ctx, rng, pos.0, pos.1, pos.2);
+    // The foliage provider is handed down, not resolved here: vanilla draws it per leaf
+    // cell inside `FoliagePlacer.placeLeaf` (`efu.a`), after the free-position gate.
     let mut foliage = Vec::with_capacity(64);
     for node in &nodes {
         let off = t.foliage_offset.get(rng);
@@ -2422,7 +2443,7 @@ pub(crate) fn gen_tree(ctx: &mut FC, rng: &mut Xor, pos: P3, t: &TreeExtra) -> b
             node,
             foliage_h,
             frad,
-            foliage_st,
+            &t.foliage_bsp,
         );
     }
     if logs.is_empty() && foliage.is_empty() {
@@ -4056,7 +4077,7 @@ mod tests {
         // Touches process-global generator/registry state; serialized on the world guard.
         let _guard = crate::world_guard();
         let reg = breg().expect("the block registry must load from assets/");
-        let fst = reg.state_of("minecraft:dark_oak_leaves", None);
+        let fsp = Bsp::Simple(reg.state_of("minecraft:dark_oak_leaves", None));
         let mut g = crate::worldgen::Gen::load(0, crate::name_to_state).unwrap();
         let mut ctx = FC::new(&mut g);
         ctx.test_default_air = true;
@@ -4078,7 +4099,7 @@ mod tests {
             &node,
             4,
             0,
-            fst,
+            &fsp,
         );
         // Lower blob r=2 at y=-1 loses its four `|dx|==|dz|==2` corners
         // (`efs.a` -> `a()`: `y == -1 && !giant` skips `dx == r && dz == r`);
@@ -4091,6 +4112,72 @@ mod tests {
             !out.iter()
                 .any(|p| p.1 == -1 && p.0.abs() > 2 || p.1 == -1 && p.2.abs() > 2),
             "no leaf may sit outside the r=2 lower blob"
+        );
+    }
+
+    /// `FoliagePlacer.placeLeaf` (`efu.a`) resolves the foliage **state provider per
+    /// accepted cell**: `validTreePos` first, then `getState(random, pos)`, then the
+    /// `WATERLOGGED` rewrite from the fluid at that cell. Resolving it once per tree (the
+    /// port's previous shape) put one leaf kind in a whole `weighted_state_provider`
+    /// canopy and, worse, dropped one draw per placed leaf - which moved every value the
+    /// *caller* drew afterwards. `root_system` is the visible case: its root column and
+    /// hanging roots are drawn after the tree, so they landed on different cells.
+    #[test]
+    fn canopy_state_provider_is_drawn_once_per_placed_leaf() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
+        let reg = breg().expect("the block registry must load from assets/");
+        let air = reg.state_of("minecraft:air", None);
+        let leaves = reg.state_of("minecraft:oak_leaves", None);
+        let mut g = crate::worldgen::Gen::load(0, crate::name_to_state).unwrap();
+        let mut ctx = FC::new(&mut g);
+        ctx.test_default_air = true;
+        // Two waterloggable entries, so the drawn state is always a leaves state.
+        let fsp = Bsp::Weighted(vec![(1, leaves), (1, leaves)]);
+        let cell = (5, 100, 7);
+
+        // An accepted cell draws exactly one weighted roll (`nextInt(totalWeight)`).
+        ctx.set(cell.0, cell.1, cell.2, air);
+        let mut rng = Xor::seed(4);
+        assert!(leaf_write(&mut ctx, &mut rng, &fsp, cell));
+        let mut control = Xor::seed(4);
+        control.next_bound(2);
+        assert_eq!(
+            rng.next_bound(1 << 20),
+            control.next_bound(1 << 20),
+            "one provider draw per placed leaf"
+        );
+
+        // A refused cell draws nothing: the free-position gate runs first.
+        ctx.set(cell.0, cell.1, cell.2, reg.state_of("minecraft:stone", None));
+        let mut rng = Xor::seed(4);
+        assert!(!leaf_write(&mut ctx, &mut rng, &fsp, cell));
+        assert_eq!(
+            rng.next_bound(1 << 20),
+            Xor::seed(4).next_bound(1 << 20),
+            "a cell the canopy refuses must not consume a draw"
+        );
+
+        // `water` is in `#minecraft:replaceable_by_trees`, so a canopy cell can hold it and
+        // the state must be written waterlogged.
+        let water = reg.with_prop(reg.state_of("minecraft:water", None), "level", "0");
+        ctx.set(cell.0, cell.1, cell.2, water);
+        let mut rng = Xor::seed(4);
+        assert!(leaf_write(&mut ctx, &mut rng, &fsp, cell));
+        let written = ctx.get(cell.0, cell.1, cell.2);
+        assert_eq!(
+            reg.get_prop(written, "waterlogged").as_deref(),
+            Some("true"),
+            "the WATERLOGGED rewrite reads the fluid at the written cell"
+        );
+
+        // And a dry cell stays dry.
+        ctx.set(cell.0, cell.1, cell.2, air);
+        let mut rng = Xor::seed(4);
+        assert!(leaf_write(&mut ctx, &mut rng, &fsp, cell));
+        assert_eq!(
+            reg.get_prop(ctx.get(cell.0, cell.1, cell.2), "waterlogged").as_deref(),
+            Some("false")
         );
     }
 

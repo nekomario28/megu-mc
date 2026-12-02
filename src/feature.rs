@@ -3527,16 +3527,19 @@ fn spc_decrease_charge(pos: (i32, i32, i32), origin: (i32, i32, i32), charge: i3
     (1).max((charge as f32 * ratio * 0.5) as i32)
 }
 
-/// `SculkBlock.canPlaceGrowth` (`dmq.a(dcx,jd)`): the cell **above** the cursor is air or a
-/// water source - the growth target - and at most two sensor/shrieker cells exist
-/// in the `-4..4 x 0..2 x -4..4` box.
+/// `SculkBlock.canPlaceGrowth` (`dmq.a(dcx,jd)`): the cell **above** the cursor is air -
+/// the growth target - and at most two sensor/shrieker cells exist in the
+/// `-4..4 x 0..2 x -4..4` box.
+///
+/// The bytecode's second arm is `state.is(Blocks.WATER) && !state.getFluidState().is(FluidTags.WATER)`,
+/// which cannot hold for the water block (`dga.G` = `Blocks.WATER`), so a water cell above the
+/// cursor is **not** a growth target. The port used to accept a water source here and grew
+/// sensors/shriekers into standing water.
 fn spc_can_place_growth(ctx: &mut FC, reg: &BReg, pos: (i32, i32, i32)) -> bool {
     // `$$1.d()` is `above()`, and the growth branch writes at `$$7.d()` too: the cell the
     // check inspects is the growth target, not the cell below the cursor.
     let target = ctx.get(pos.0, pos.1 + 1, pos.2);
-    let water_source =
-        reg.name_of(target) == "minecraft:water" && reg.fluid_name(target) == "minecraft:water";
-    if !reg.is_air(target) && !water_source {
+    if !reg.is_air(target) {
         return false;
     }
     let mut seen = 0;
@@ -4055,15 +4058,26 @@ fn spc_vein_has_substrate_access(ctx: &mut FC, reg: &BReg, pos: (i32, i32, i32),
     false
 }
 
-/// `SculkPatchFeature.canSpreadFrom` (`edi.a(dcx,jd)`).
+/// `SculkPatchFeature.canSpreadFrom` (`edi.a(dcx,jd)`):
+///
+/// ```java
+/// if (state.getBlock() instanceof SculkBehaviour) return true;
+/// if (state.isAir() || state.is(Blocks.WATER) && state.getFluidState().isEmpty()) {
+///     return Direction.stream().map(pos::relative).anyMatch(p -> isCollisionShapeFullBlock(level, p));
+/// }
+/// return false;
+/// ```
+///
+/// The water arm is unsatisfiable: `dga.G` is `Blocks.WATER` (pinned 1.21.1 mappings) and a
+/// water block's own fluid state is never empty, so a water origin is *rejected*. The port
+/// used to accept a water **source** here, which ran a patch vanilla skips; the deep dark
+/// has aquifers, so that is reachable.
 fn spc_can_spread_from(ctx: &mut FC, reg: &BReg, pos: (i32, i32, i32)) -> bool {
     let st = ctx.get(pos.0, pos.1, pos.2);
     if spc_kind(reg, st) != SpcKind::Other {
         return true;
     }
-    let water_source =
-        reg.name_of(st) == "minecraft:water" && reg.fluid_name(st) == "minecraft:water";
-    if !reg.is_air(st) && !water_source {
+    if !reg.is_air(st) {
         return false;
     }
     for d in 0..6u8 {
@@ -4106,9 +4120,13 @@ mod sculk_patch_entry_tests {
         assert!(spc_can_spread_from(&mut ctx, reg, origin));
     }
 
+    /// The origin must be **air**: `edi.a` accepts `state.isAir()` and, through the second
+    /// arm, `state.is(Blocks.WATER) && state.getFluidState().isEmpty()` - which no water
+    /// state satisfies, so *both* a water source and flowing water are refused. The port
+    /// accepted a source before this, and the deep dark has aquifers.
     #[test]
     #[cfg(megu_vanilla_data)]
-    fn sculk_patch_entry_rejects_flowing_water() {
+    fn sculk_patch_entry_rejects_water_as_an_origin() {
         // Touches process-global generator/registry state; serialized on the world guard.
         let _guard = crate::world_guard();
         let reg = breg().expect("block registry");
@@ -4116,16 +4134,52 @@ mod sculk_patch_entry_tests {
         let flowing = reg.with_prop(source, "level", "4");
         assert_eq!(reg.fluid_name(source), "minecraft:water");
         assert_eq!(reg.fluid_name(flowing), "minecraft:flowing_water");
+        assert!(reg.fluid_name(source) != "minecraft:empty");
 
         let mut g = Gen::load(0, crate::name_to_state).expect("datapack");
         let mut ctx = FC::new(&mut g);
         ctx.test_default_air = true;
         let origin = (0, 64, 0);
         ctx.set(0, 63, 0, reg.state_of("minecraft:stone", None));
+        ctx.set(0, 65, 0, reg.state_of("minecraft:stone", None));
         ctx.set(0, 64, 0, flowing);
         assert!(!spc_can_spread_from(&mut ctx, reg, origin));
         ctx.set(0, 64, 0, source);
+        assert!(
+            !spc_can_spread_from(&mut ctx, reg, origin),
+            "a water source is not an air origin, even with a full-shape neighbour"
+        );
+        // air is the origin vanilla does accept, with the same neighbours
+        ctx.set(0, 64, 0, reg.state_of("minecraft:air", None));
         assert!(spc_can_spread_from(&mut ctx, reg, origin));
+    }
+
+    /// `dmq.a(dcx,jd)` (`canPlaceGrowth`) reads the cell **above** the cursor and requires
+    /// `isAir()`. Its second arm (`is(Blocks.WATER) && !fluidState.is(WATER)`) is
+    /// unsatisfiable too, so a growth must not be placed into standing water.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn sculk_growth_target_must_be_air() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
+        let reg = breg().expect("block registry");
+        let source = reg.with_prop(reg.state_of("minecraft:water", None), "level", "0");
+        let mut g = Gen::load(0, crate::name_to_state).expect("datapack");
+        let mut ctx = FC::new(&mut g);
+        ctx.test_default_air = true;
+        let cursor = (0, 64, 0);
+        ctx.set(0, 65, 0, source);
+        assert!(!spc_can_place_growth(&mut ctx, reg, cursor));
+        ctx.set(0, 65, 0, reg.state_of("minecraft:air", None));
+        assert!(spc_can_place_growth(&mut ctx, reg, cursor));
+        // the sensor/shrieker budget is still counted in the box around the cursor
+        for dx in 0..3 {
+            ctx.set(dx, 64, 0, reg.state_of("minecraft:sculk_sensor", None));
+        }
+        assert!(
+            !spc_can_place_growth(&mut ctx, reg, cursor),
+            "three sensors in the -4..4 x 0..2 x -4..4 box refuse the growth"
+        );
     }
 }
 

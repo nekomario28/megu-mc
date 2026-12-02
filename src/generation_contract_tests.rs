@@ -4296,7 +4296,7 @@ fn provider_values_and_following_rng_match_pre_extraction() {
             scale: 0.2,
             variety: (1, 3),
             slow_scale: 0.03,
-            slow_variety: (1, 2),
+            slow: noise(),
             states: vec![stone, dirt, water, log, wheat, 0],
         },
         Bsp::Dual {
@@ -4304,7 +4304,7 @@ fn provider_values_and_following_rng_match_pre_extraction() {
             scale: 0.2,
             variety: (1, 3),
             slow_scale: 0.03,
-            slow_variety: (1, 2),
+            slow: noise(),
             states: vec![],
         },
         Bsp::RuleBased {

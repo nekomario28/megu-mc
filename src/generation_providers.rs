@@ -407,10 +407,10 @@ pub(crate) enum Bsp {
     },
     Dual {
         n: Normal,
+        slow: Normal,
         scale: f64,
         variety: (i32, i32),
         slow_scale: f64,
-        slow_variety: (i32, i32),
         states: Vec<u32>,
     },
     RuleBased {
@@ -496,32 +496,48 @@ impl Bsp {
             }
             Bsp::Dual {
                 n,
+                slow,
                 scale,
                 variety,
                 slow_scale,
-                slow_variety: _sv,
                 states,
             } => {
                 if states.is_empty() {
                     return 0;
                 }
-                // vanilla: slow noise picks a sub-range bucket, fast noise picks
-                // within it
-                let sv = n.get(
-                    x as f64 * slow_scale,
-                    y as f64 * slow_scale,
-                    z as f64 * slow_scale,
-                );
-                let span = variety.1 - variety.0 + 1;
-                let bucket =
-                    (((1.0 + sv) / 2.0) * span.max(1) as f64 + variety.0 as f64).floor() as i32;
-                let bucket = bucket.clamp(0, span.max(1) - 1);
-                let per = states.len() as i32 / span.max(1).max(1);
-                let lo = (bucket * per).clamp(0, states.len() as i32 - 1) as usize;
-                let hi = ((bucket + 1) * per).clamp(lo as i32 + 1, states.len() as i32) as usize;
-                let sub = &states[lo..hi];
+                // `DualNoiseProvider.getState` (`egl.a(ayw,jd)`): the **slow** noise sizes a
+                // list of candidates, entry `j` being the state the slow noise picks at
+                // `pos.offset(j * 54545, 0, j * 34234)`, and the **fast** noise picks inside
+                // that list. The `RandomSource` is unused - this provider draws nothing.
+                //
+                // `egl.a(jd)` multiplies in float (`i2f`, `fmul` by the float `slowScale`,
+                // then `f2d`), so the coordinate goes through `f32` before the noise sees it.
+                let slow_at = |p: (i32, i32, i32)| {
+                    let s = *slow_scale as f32;
+                    slow.get(
+                        (p.0 as f32 * s) as f64,
+                        (p.1 as f32 * s) as f64,
+                        (p.2 as f32 * s) as f64,
+                    )
+                };
+                // `(int) Mth.map(slow, -1.0, 1.0, variety.min, variety.max + 1)`
+                let span = f64::from(variety.1 + 1 - variety.0);
+                let count = (f64::from(variety.0) + ((1.0 + slow_at((x, y, z))) / 2.0) * span)
+                    as i32;
+                let mut list = Vec::with_capacity(count.clamp(0, 64) as usize);
+                for j in 0..count {
+                    list.push(noise_state(
+                        states,
+                        slow_at((x + j * 54545, y, z + j * 34234)),
+                    ));
+                }
+                if list.is_empty() {
+                    // `variety.min` is >= 1 in every shipped config, so vanilla never indexes
+                    // an empty list; a hand-written config that maps below 1 would throw there.
+                    return states[0];
+                }
                 let v = n.get(x as f64 * scale, y as f64 * scale, z as f64 * scale);
-                noise_state(sub, v)
+                noise_state(&list, v)
             }
             Bsp::RuleBased { fb, rules } => {
                 if let Some(reg) = breg() {
@@ -538,8 +554,12 @@ impl Bsp {
         }
     }
 }
-fn noise_j(j: &J) -> Option<Normal> {
-    let noise = js(j, "noise")?;
+/// `NoiseParameters` + the sibling `seed`. `key` names the member holding the parameters
+/// (`noise` for a `NoiseProvider`, `slow_noise` for the second one a
+/// `DualNoiseProvider` carries); both noises of a dual provider are built from the *same*
+/// `seed` (`egl.<init>` passes it to `egm.<init>` and to `eoh.b(dzx(new dyz(seed)), ...)`).
+fn noise_j_key(j: &J, key: &str) -> Option<Normal> {
+    let noise = js(j, key)?;
     let fo = jint(noise, "first_octave", -4);
     let mut amps = vec![];
     for v in jarr(noise, "amplitudes")? {
@@ -547,6 +567,9 @@ fn noise_j(j: &J) -> Option<Normal> {
     }
     let seed = jnum(j, "seed").unwrap_or(0.0) as i64 as u64;
     Some(normal_new_l(seed, fo, &amps))
+}
+fn noise_j(j: &J) -> Option<Normal> {
+    noise_j_key(j, "noise")
 }
 fn st_list(j: &J, k: &str) -> Vec<u32> {
     let mut out = vec![];
@@ -645,10 +668,10 @@ pub(crate) fn p_bsp(j: &J) -> Option<Bsp> {
             };
             Bsp::Dual {
                 n: noise_j(j)?,
+                slow: noise_j_key(j, "slow_noise")?,
                 scale: jnum(j, "scale").unwrap_or(1.0),
                 variety: pr("variety"),
-                slow_scale: jnum(j, "slow_noise_scale").unwrap_or(1.0),
-                slow_variety: pr("slow_variety"),
+                slow_scale: jnum(j, "slow_scale").unwrap_or(1.0),
                 states: st_list(j, "states"),
             }
         }
@@ -2014,5 +2037,129 @@ mod tests {
     fn draws_hp_window(hp: &HP, seed: u64, n: usize) -> Vec<i32> {
         let mut r = rng(seed);
         (0..n).map(|_| hp.get(&mut r, -64, 384)).collect()
+    }
+
+    // ---------- DualNoiseProvider ----------
+
+    /// `DualNoiseProvider.getState` (`egl.a(ayw,jd)`): the **slow** noise sizes the
+    /// candidate list and picks every entry from the slow noise at
+    /// `pos.offset(j * 54545, 0, j * 34234)`; the fast noise only indexes inside that list.
+    ///
+    /// With `variety = (1, 1)` the list holds exactly one entry, so the answer is the slow
+    /// noise's slot at the query cell and the fast noise cannot reach it at all. The
+    /// previous port used the *fast* noise for both notes of the pattern (it parsed
+    /// `slow_noise_scale`, a key 1.21.1 does not have, and ignored the `slow_noise`
+    /// parameters) and sliced `states` into `variety` buckets instead of building the list,
+    /// so it answered with the fast noise's slot here.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn dual_noise_provider_takes_its_single_candidate_from_the_slow_noise() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
+        let reg = breg().expect("the block registry must load from assets/");
+        // Eight entries, the size of the one shipped `dual_noise_provider`'s state list
+        // (`data/minecraft/worldgen/configured_feature/flower_meadow.json`); the provider is
+        // content-agnostic, so the entries are arbitrary blocks.
+        let states: Vec<u32> = [
+            "minecraft:stone",
+            "minecraft:dirt",
+            "minecraft:gravel",
+            "minecraft:sand",
+            "minecraft:andesite",
+            "minecraft:diorite",
+            "minecraft:granite",
+            "minecraft:clay",
+        ]
+        .iter()
+        .map(|n| reg.state_of(n, None))
+        .collect();
+        let mut g = crate::worldgen::Gen::load(0, crate::name_to_state).unwrap();
+        let mut ctx = FC::new(&mut g);
+        // flower_meadow's own parameters: seed 2345, fast firstOctave -3, slow -10.
+        let p = Bsp::Dual {
+            n: normal_new_l(2345, -3, &[1.0]),
+            slow: normal_new_l(2345, -10, &[1.0]),
+            scale: 1.0,
+            variety: (1, 1),
+            slow_scale: 1.0,
+            states: states.clone(),
+        };
+        let slow_at = |x: i32, y: i32, z: i32| {
+            normal_new_l(2345, -10, &[1.0]).get(
+                (x as f32 * 1.0f32) as f64,
+                (y as f32 * 1.0f32) as f64,
+                (z as f32 * 1.0f32) as f64,
+            )
+        };
+        let fast_at = |x: i32, y: i32, z: i32| {
+            normal_new_l(2345, -3, &[1.0]).get(x as f64, y as f64, z as f64)
+        };
+        let mut distinguished = 0;
+        for (x, y, z) in [
+            (0, 0, 0),
+            (-526, 104, -239),
+            (-523, 106, -255),
+            (-512, 109, -266),
+            (7, 3, -11),
+            (-33 * 16 + 5, 100, -15 * 16 + 9),
+        ] {
+            let want = noise_state(&states, slow_at(x, y, z));
+            assert_eq!(
+                p.get(&mut ctx, &mut Xor::seed(0), x, y, z),
+                want,
+                "({x},{y},{z}) must answer with the slow noise's slot"
+            );
+            if noise_state(&states, fast_at(x, y, z)) != want {
+                distinguished += 1;
+            }
+        }
+        assert!(
+            distinguished > 0,
+            "the fixture must separate the slow and fast slots, or this test cannot fail \
+             against the old single-noise logic"
+        );
+    }
+
+    /// 1.21.1 spells the dual provider's fields `slow_noise` / `slow_scale` and requires
+    /// both noises to come from the same `seed`. The port read `slow_noise_scale`, so a
+    /// config that carries `slow_scale` silently fell back to 1.0, and it built one noise
+    /// for both roles.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn dual_noise_provider_parses_the_1211_keys() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
+        let p = p_bsp(&j(
+            r#"{"type":"minecraft:dual_noise_provider","variety":[1,3],
+                "slow_noise":{"firstOctave":-10,"amplitudes":[1.0]},"slow_scale":0.5,
+                "seed":2345,"noise":{"firstOctave":-3,"amplitudes":[1.0]},"scale":0.25,
+                "states":[{"Name":"minecraft:allium"},{"Name":"minecraft:poppy"}]}"#,
+        ))
+        .expect("a 1.21.1 dual_noise_provider must parse");
+        match p {
+            Bsp::Dual {
+                scale,
+                slow_scale,
+                variety,
+                states,
+                ..
+            } => {
+                assert_eq!(scale, 0.25);
+                assert_eq!(slow_scale, 0.5, "the key is slow_scale, not slow_noise_scale");
+                assert_eq!(variety, (1, 3));
+                assert_eq!(states.len(), 2);
+            }
+            _ => panic!("expected a dual noise provider"),
+        }
+        // `slow_noise` is required by the 1.21.1 codec: a config without it must not parse.
+        assert!(
+            p_bsp(&j(
+                r#"{"type":"minecraft:dual_noise_provider","variety":[1,1],"slow_scale":1.0,
+                    "seed":1,"noise":{"firstOctave":-3,"amplitudes":[1.0]},"scale":1.0,
+                    "states":[{"Name":"minecraft:allium"}]}"#,
+            ))
+            .is_none(),
+            "slow_noise is a required member"
+        );
     }
 }
