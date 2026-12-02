@@ -38,11 +38,13 @@
 //! [`Sha256`] — no external crates, no `unsafe`.
 //!
 //! Fail-closed invariants every lane enforces: `..` components in
-//! user-supplied paths are rejected, every existing directory component on
-//! the way to a target must be a real directory (a symlink or regular file
-//! errors out), a symlink sitting at a write target is never followed, and
-//! staged inputs (`--bootstrap-jar`, `--client-bin`, `--server-bin`) must
-//! be existing regular files — never symlinks.
+//! user-supplied paths are rejected — as are the components Win32 normalizes
+//! into `.`/`..` (`".. "`, `"..."`, see [`reject_traversal`]) — every
+//! existing directory component on the way to a target must be a real
+//! directory (a symlink or regular file errors out), a symlink sitting at a
+//! write target is never followed, and staged inputs (`--bootstrap-jar`,
+//! `--client-bin`, `--server-bin`) must be existing regular files — never
+//! symlinks.
 
 #![deny(unsafe_code)]
 
@@ -50,6 +52,7 @@ use crate::atomic::write_atomic;
 use crate::directory::{ensure_client_game_dir_layout, ServerDirectory};
 use crate::json::{self, Json};
 use megu_core::version::TargetVersion;
+use std::ffi::OsStr;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
@@ -379,20 +382,38 @@ fn unsafe_target_err(path: &Path) -> io::Error {
     ))
 }
 
-/// A user-supplied path may not climb out of its own root: a `..`
-/// component fails closed (Windows drive prefixes, plain components, `.`
-/// and a leading root are fine).
+/// Win32 resolves a non-verbatim path only after stripping trailing ASCII
+/// spaces and dots from every component, so `".. "`, `".. ."` and `"..."`
+/// all reach the parent directory even though `std::path` parses them as
+/// `Component::Normal`, never as `Component::ParentDir`. A component made of
+/// nothing but spaces and dots is that alias — or collapses to nothing at
+/// all — while a name with a real stem keeps it (`".minecraft"` ->
+/// `".minecraft"`, `"v0.1.0-beta.3"` unchanged, `"foo. "` -> `"foo"`), so
+/// ordinary launcher paths stay accepted. The check is host-independent on
+/// purpose: the Windows matrix must be provable from a Linux test run.
+fn is_win32_dir_alias(name: &OsStr) -> bool {
+    name.as_encoded_bytes()
+        .iter()
+        .all(|byte| *byte == b' ' || *byte == b'.')
+}
+
+fn traversal_err(path: &Path) -> io::Error {
+    invalid_input(format!("refusing path traversal in {}", path.display()))
+}
+
+/// A user-supplied path may not climb out of its own root: a `..` component
+/// fails closed, and so does a component Win32 normalizes into `.` or `..`
+/// (see `is_win32_dir_alias`). Windows drive prefixes, plain components,
+/// `.` and a leading root are fine.
 pub fn reject_traversal(path: &Path) -> io::Result<()> {
     for component in path.components() {
         match component {
-            Component::Normal(_) | Component::CurDir | Component::RootDir => {}
-            Component::Prefix(_) => {}
-            Component::ParentDir => {
-                return Err(invalid_input(format!(
-                    "refusing path traversal in {}",
-                    path.display()
-                )))
-            }
+            Component::ParentDir => return Err(traversal_err(path)),
+            Component::Normal(name) if is_win32_dir_alias(name) => return Err(traversal_err(path)),
+            Component::Normal(_)
+            | Component::CurDir
+            | Component::RootDir
+            | Component::Prefix(_) => {}
         }
     }
     Ok(())
@@ -1352,5 +1373,59 @@ mod tests {
             detect_prism_instances_dir_for_os(OsKind::MacOs, home, None, None),
             home.join("Library/Application Support/PrismLauncher/instances")
         );
+    }
+
+    /// `PathBuf::push` appends a component instead of resolving it, so a raw
+    /// `..` survives the build (`join` on a verbatim Windows base would have
+    /// swallowed it).
+    fn child(name: &str) -> PathBuf {
+        PathBuf::from("root").join(name)
+    }
+
+    #[test]
+    fn reject_traversal_blocks_parent_dir_and_win32_aliases() {
+        // `".."`, `".. "`, `".. ."`, `"..."`: Win32 strips the trailing
+        // spaces and dots of a non-verbatim component, so each one resolves to
+        // the parent directory even though only the first parses as
+        // `Component::ParentDir`. `"   "` trims to nothing at all.
+        for bad in [
+            "..", ".. ", ".. .", "...", " . ", ". .", "..  ", "... .", "   ",
+        ] {
+            for path in [child(bad), child(bad).join("evil")] {
+                let err = reject_traversal(&path).expect_err(bad);
+                assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "kind for {bad}");
+                assert!(
+                    err.to_string().contains("refusing path traversal"),
+                    "message for {bad}: {err}"
+                );
+            }
+        }
+        // The plain spellings that never parse as `Component::Normal`.
+        assert!(reject_traversal(Path::new("..")).is_err());
+        assert!(reject_traversal(Path::new("../evil")).is_err());
+        assert!(reject_traversal(Path::new("root/sub/../../evil")).is_err());
+    }
+
+    #[test]
+    fn reject_traversal_keeps_legitimate_launcher_paths() {
+        for ok in [
+            ".",
+            ".minecraft",
+            ".megu",
+            ".local/share/PrismLauncher/instances",
+            "AppData/Roaming/.minecraft",
+            "C:\\Users\\alice\\AppData\\Roaming\\.minecraft",
+            "/home/alice/.minecraft",
+            "megu-1.21.1",
+            "v0.1.0-beta.3",
+            "server.properties",
+        ] {
+            assert!(reject_traversal(Path::new(ok)).is_ok(), "rejected {ok}");
+        }
+        // A trailing dot or space behind a real stem is what Win32 trims it
+        // to — a directory name, never a `.`/`..` alias, so it stays accepted.
+        for safe in ["foo.", "foo. ", ".minecraft ", "notes with space"] {
+            assert!(reject_traversal(&child(safe)).is_ok(), "rejected {safe}");
+        }
     }
 }
