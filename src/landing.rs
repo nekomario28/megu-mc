@@ -632,9 +632,12 @@ pub fn player_move(me: &Arc<Client>, previous_ground: bool) {
     }
     let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
     let water = name_to_state("water").unwrap_or(u32::MAX);
-    // Block containing a point in the player's current dimension.
+    // Block containing a point in the player's current dimension. Uses the
+    // non-generating loaded-chunk lookup so moving over frontier chunks never
+    // blocks the network worker on `gen_lock_dim`.
     let block_containing = |px: f64, py: f64, pz: f64| {
-        block_at_dim(dim, px.floor() as i32, py.floor() as i32, pz.floor() as i32)
+        block_at_loaded_dim(dim, px.floor() as i32, py.floor() as i32, pz.floor() as i32)
+            .unwrap_or(0)
     };
     let gliding = *me.fall_fly.lock().unwrap_or_else(|e| e.into_inner());
     let mut peak = me.fall_from.lock().unwrap_or_else(|e| e.into_inner());

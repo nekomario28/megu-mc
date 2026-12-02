@@ -15,12 +15,33 @@ static TICK_THREAD_ID: OnceLock<std::thread::ThreadId> = OnceLock::new();
 /// Chunks a `populate` pass decorated *on the tick thread*.
 pub(crate) static TICK_GENERATED_CHUNKS: AtomicU64 = AtomicU64::new(0);
 
+thread_local! {
+    /// Scoped flag set on `tick_workers` threads while they execute a parallel
+    /// stage dispatched from the live 20 TPS tick loop, so off-tick workers
+    /// obey the same non-generating invariant as the tick thread itself.
+    static IN_TICK_STAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) struct TickStageGuard(bool);
+
+impl Drop for TickStageGuard {
+    fn drop(&mut self) {
+        IN_TICK_STAGE.with(|flag| flag.set(self.0));
+    }
+}
+
+pub(crate) fn enter_tick_stage() -> TickStageGuard {
+    let prev = IN_TICK_STAGE.with(|flag| flag.replace(true));
+    TickStageGuard(prev)
+}
+
 pub(crate) fn mark_tick_thread() {
     let _ = TICK_THREAD_ID.set(std::thread::current().id());
 }
 
 pub(crate) fn on_tick_thread() -> bool {
     TICK_THREAD_ID.get() == Some(&std::thread::current().id())
+        || IN_TICK_STAGE.with(std::cell::Cell::get)
 }
 
 use crate::block_registry::{breg, bs_parts, BReg};
@@ -11970,6 +11991,26 @@ pub(crate) fn parse_population_order(
 pub fn with_gen_dim<R>(dimension: DimId, f: impl FnOnce(&mut Gen) -> R) -> Option<R> {
     ensure_dim_generator(dimension);
     gen_lock_dim(dimension).as_mut().map(f)
+}
+
+/// Non-blocking variant of [`with_gen_dim`] for 20 TPS ambient tick work
+/// (such as natural-spawning biome probes): if background chunk streaming
+/// holds the generator lock, returns `None` immediately instead of stalling
+/// the server tick loop behind chunk population.
+pub fn try_with_gen_dim<R>(dimension: DimId, f: impl FnOnce(&mut Gen) -> R) -> Option<R> {
+    let slot = dimension.index();
+    let arc = PER_DIM
+        .gens
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(slot)
+        .and_then(|s| s.clone())?;
+    let mut guard = match arc.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    guard.as_mut().map(f)
 }
 
 /// Install a custom `Noise` dimension's generator on first use, with the seed and

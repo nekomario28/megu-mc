@@ -1228,7 +1228,7 @@ impl OverworldSpawnQueries for LiveNaturalSpawnQueries<'_> {
     }
 
     fn biome_id(&self, pos: NaturalSpawnPos) -> Option<String> {
-        worldgen::with_gen_dim(self.dim, |gen| {
+        worldgen::try_with_gen_dim(self.dim, |gen| {
             let (_, leaf) = gen.biome_blended(pos.x, pos.y, pos.z)?;
             gen.biome_name_of_leaf(leaf)
         })
@@ -1977,7 +1977,7 @@ pub(crate) fn spawn_natural_category_scratch(
         if !spawn_chunks.contains(&chunk) {
             return None;
         }
-        worldgen::with_gen_dim(dim, |gen| gen.biome_name_at(pos.x, pos.y, pos.z)).flatten()
+        worldgen::try_with_gen_dim(dim, |gen| gen.biome_name_at(pos.x, pos.y, pos.z)).flatten()
     });
     // `NaturalSpawner.spawnForChunk` → `spawnCategoryForChunk` →
     // `spawnCategoryForPosition`: every spawnable chunk receives one random
@@ -4913,7 +4913,7 @@ fn spawn_nether_natural_dim_scratch(tick: u64, dim: DimId, scratch: &mut SpawnTi
         if !loaded.contains(&chunk) {
             return None;
         }
-        worldgen::with_gen_dim(dim, |gen| {
+        worldgen::try_with_gen_dim(dim, |gen| {
             gen.biome_name_at(pos.x, pos.y, pos.z)
         })
         .flatten()
@@ -4974,7 +4974,7 @@ fn spawn_nether_natural_dim_scratch(tick: u64, dim: DimId, scratch: &mut SpawnTi
                 {
                     continue;
                 }
-                let Some(biome) = worldgen::with_gen_dim(dim, |gen| {
+                let Some(biome) = worldgen::try_with_gen_dim(dim, |gen| {
                     let (_, leaf) = gen.biome_blended(pos.x, pos.y, pos.z)?;
                     gen.biome_name_of_leaf(leaf)
                 })

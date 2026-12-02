@@ -1012,6 +1012,7 @@ where
     // stay indexed by input position, so resolution order — and therefore every
     // observable output — is unchanged.
     let size = stage_batch_size();
+    let in_live_tick = crate::worldgen::on_tick_thread();
     let mut requested = 0u64;
     let mut start = 0usize;
     while start < len {
@@ -1024,6 +1025,7 @@ where
             requested += pending as u64;
             let range = Arc::clone(&shared);
             let job = Work::Stage(Box::new(move || {
+                let _tick_guard = in_live_tick.then(crate::worldgen::enter_tick_stage);
                 if catch_unwind(AssertUnwindSafe(|| range.resolve_range(start, end))).is_err() {
                     range.fail_range(start, end);
                 }

@@ -5660,6 +5660,87 @@ fn export_anvil_world_with_options(
     Ok(report)
 }
 
+/// Generate and export an explicit `n x n` chunk window (`[ox..ox+n) x [oz..oz+n)`)
+/// in `dim` into a vanilla Anvil world directory (`level.dat` + region `.mca`),
+/// merging into any existing region files at `out_dir` so multi-window captures
+/// (e.g. M2 worldgen parity proof) accumulate cleanly in one world directory.
+fn export_anvil_world_window(
+    out_dir: &std::path::Path,
+    dim: DimId,
+    ox: i32,
+    oz: i32,
+    n: i32,
+) -> Result<AnvilExportReport, String> {
+    if n <= 0 {
+        return Err(format!("window size must be positive, got {n}"));
+    }
+    let Some(rel) = anvil_dim_region_dir(dim) else {
+        return Err(format!("dimension {dim:?} has no anvil region directory"));
+    };
+    let mut report = AnvilExportReport::default();
+    std::fs::create_dir_all(out_dir)
+        .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
+    let level_name = out_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("world");
+    write_level_dat_path(
+        &out_dir.join("level.dat"),
+        &anvil_level_dat_from_state(level_name, ANVIL_DATA_VERSION),
+    )?;
+    report.level_written = true;
+    let region_dir = out_dir.join(rel);
+    std::fs::create_dir_all(&region_dir)
+        .map_err(|e| format!("cannot create {}: {e}", region_dir.display()))?;
+    let mut by_region: std::collections::BTreeMap<(i32, i32), Vec<(i32, i32)>> =
+        std::collections::BTreeMap::new();
+    for dz in 0..n {
+        for dx in 0..n {
+            let (cx, cz) = (ox + dx, oz + dz);
+            by_region
+                .entry((cx.div_euclid(32), cz.div_euclid(32)))
+                .or_default()
+                .push((cx, cz));
+        }
+    }
+    let timestamp = anvil_region_timestamp();
+    let empty_overlay: HashMap<u32, u32> = HashMap::new();
+    let _transaction = anvil_save_transaction_lock();
+    for ((rx, rz), chunks) in by_region {
+        let mut updates: HashMap<(i32, i32), AnvilChunkRecord> = HashMap::new();
+        for (cx, cz) in chunks {
+            // Materialize sections first so `feature::populate` registers any
+            // generated block entities (spawners, loot chests) before snapshotting.
+            let sections = anvil_export_sections(dim, cx, cz, &empty_overlay);
+            let block_entities = snapshot_chunk_block_entities(dim, cx, cz);
+            let chunk = AnvilChunk {
+                cx,
+                cz,
+                data_version: ANVIL_DATA_VERSION,
+                status: "minecraft:full".to_string(),
+                sections,
+                block_entities,
+                unknown_states: 0,
+                dropped_sections: 0,
+            };
+            updates.insert(
+                (cx, cz),
+                AnvilChunkRecord {
+                    timestamp,
+                    compression: 2,
+                    nbt: anvil_chunk_to_nbt(dim, &chunk, dim.min_y() >> 4),
+                },
+            );
+            report.chunks_written += 1;
+        }
+        let region_path = region_dir.join(format!("r.{rx}.{rz}.mca"));
+        let (existing, _on_disk) = read_region_file_selected(&region_path, &HashSet::new())?;
+        update_region_file_raw_with_existing(&region_path, &updates, existing.as_deref())?;
+        report.region_files += 1;
+    }
+    Ok(report)
+}
+
 // ---------- live persistence bridge ----------
 //
 // `--import-anvil`/`--export-anvil` are one-shot helpers; this bridge aims the

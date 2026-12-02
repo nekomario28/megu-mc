@@ -8047,7 +8047,7 @@ fn player_on_climbable_dim(c: &Client, x: f64, y: f64, z: f64) -> bool {
     let Some(reg) = crate::block_registry::breg() else {
         return false;
     };
-    let st = block_at_cached_dim(dim, bx, by, bz);
+    let st = block_at_loaded_dim(dim, bx, by, bz).unwrap_or(0);
     if reg.in_tag(st, "minecraft:climbable") {
         return true;
     }
@@ -8057,7 +8057,7 @@ fn player_on_climbable_dim(c: &Client, x: f64, y: f64, z: f64) -> bool {
         return false;
     }
     let facing = reg.get_prop(st, "facing");
-    let below = block_at_cached_dim(dim, bx, by - 1, bz);
+    let below = block_at_loaded_dim(dim, bx, by - 1, bz).unwrap_or(0);
     reg.name_of(below) == "minecraft:ladder"
         && facing.is_some()
         && reg.get_prop(below, "facing") == facing
@@ -8109,7 +8109,7 @@ fn player_movement_exhaustion(c: &Client, (x, y, z): (f64, f64, f64)) -> f32 {
             z,
             player_eye_height_for_state(sneaking, fall_fly, client_abilities_flying_bit(c.eid)),
             EntityFluidKind::Water,
-            &|bx, by, bz| block_at_cached_dim(dim, bx, by, bz),
+            &|bx, by, bz| block_at_loaded_dim(dim, bx, by, bz).unwrap_or(0),
         ) {
             // isSwimming and isEyeInFluid(WATER) share the 3-D distance arm.
             if cm3 > 0 {

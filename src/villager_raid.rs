@@ -7312,18 +7312,40 @@ pub(crate) fn on_sculk_shrieker_vibration(
 
 /// Whether a `sculk_shrieker` with `can_summon=true` sits within 8 blocks of
 /// the player — vanilla's shrieker pickup range for warning accrual.
+///
+/// Only scans chunks already materialized in `SECTION_STORE` or carrying
+/// `WORLD` edits (matching vanilla's loaded-chunk vibration listeners) so
+/// player movement packets never acquire `gen_lock_dim` or trigger synchronous
+/// worldgen on a network worker thread.
 fn can_summon_shrieker_near(dim: DimId, bx: i32, by: i32, bz: i32) -> bool {
     let Some(reg) = crate::block_registry::breg() else {
         return false;
     };
-    for dx in -8i32..=8 {
-        for dy in -4i32..=4 {
-            for dz in -8i32..=8 {
-                let st = block_at_dim(dim, bx + dx, by + dy, bz + dz);
-                if reg.name_of(st) == "minecraft:sculk_shrieker"
-                    && reg.get_prop(st, "can_summon").as_deref() == Some("true")
-                {
-                    return true;
+    let cx_min = (bx - 8) >> 4;
+    let cx_max = (bx + 8) >> 4;
+    let cz_min = (bz - 8) >> 4;
+    let cz_max = (bz + 8) >> 4;
+    for cx in cx_min..=cx_max {
+        for cz in cz_min..=cz_max {
+            if !chunk_is_materialized_for_tick(dim, cx, cz) {
+                continue;
+            }
+            let x_lo = (bx - 8).max(cx * 16);
+            let x_hi = (bx + 8).min(cx * 16 + 15);
+            let z_lo = (bz - 8).max(cz * 16);
+            let z_hi = (bz + 8).min(cz * 16 + 15);
+            for x in x_lo..=x_hi {
+                for dy in -4i32..=4 {
+                    for z in z_lo..=z_hi {
+                        let Some(st) = block_at_loaded_dim(dim, x, by + dy, z) else {
+                            continue;
+                        };
+                        if reg.name_of(st) == "minecraft:sculk_shrieker"
+                            && reg.get_prop(st, "can_summon").as_deref() == Some("true")
+                        {
+                            return true;
+                        }
+                    }
                 }
             }
         }

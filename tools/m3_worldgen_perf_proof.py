@@ -260,7 +260,7 @@ def measure_arm(binary, binary_env, preset, seed, window, *, cold, workdir, time
     env = dump_env(binary_env, preset, seed, int(window["n"]), window["origin"],
                    aggregate_cache, dump_path, canon_path)
     code, stdout, stderr, wall_ms, peak_mib = run_process(
-        [binary], env, workdir, timeout_s)
+        [binary], env, ROOT, timeout_s)
     if code != 0:
         tail = "\n".join((stdout + stderr).splitlines()[-15:])
         raise PerfError(f"{preset} seed {seed}: dump exited {code}:\n{tail}")
@@ -292,7 +292,7 @@ def measure_arm(binary, binary_env, preset, seed, window, *, cold, workdir, time
         sample_dump = Path(workdir) / f"sample-{index}.bin"
         sample_env = dump_env(binary_env, preset, seed, 1, (cx, cz), sample_cache,
                               sample_dump, Path(workdir) / f"sample-{index}.canon")
-        code, stdout, stderr, _wall, peak = run_process([binary], sample_env, workdir, timeout_s)
+        code, stdout, stderr, _wall, peak = run_process([binary], sample_env, ROOT, timeout_s)
         if code != 0:
             tail = "\n".join((stdout + stderr).splitlines()[-15:])
             raise PerfError(f"{preset} seed {seed} chunk ({cx},{cz}): exited {code}:\n{tail}")

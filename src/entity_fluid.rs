@@ -240,15 +240,19 @@ fn aabb_in_water_with(
 }
 
 fn aabb_in_water(aabb: EntityAabb) -> bool {
-    aabb_in_water_with(aabb, &block_at_cached)
+    aabb_in_water_dim(DimId::Overworld, aabb)
 }
 
 fn aabb_in_water_dim(dim: DimId, aabb: EntityAabb) -> bool {
-    aabb_in_water_with(aabb, &|bx, by, bz| block_at_cached_dim(dim, bx, by, bz))
+    aabb_in_water_with(aabb, &|bx, by, bz| {
+        block_at_loaded_dim(dim, bx, by, bz).unwrap_or(0)
+    })
 }
 
 fn aabb_in_lava_dim(dim: DimId, aabb: EntityAabb) -> bool {
-    aabb_in_lava_with(aabb, &|bx, by, bz| block_at_cached_dim(dim, bx, by, bz))
+    aabb_in_lava_with(aabb, &|bx, by, bz| {
+        block_at_loaded_dim(dim, bx, by, bz).unwrap_or(0)
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -424,14 +428,14 @@ fn player_drowning_submerged(
     dim: DimId, x: f64, y: f64, z: f64, sneaking: bool, fall_fly: bool,
 ) -> bool {
     let eh = player_eye_height(sneaking, fall_fly);
-    let get_block = |bx, by, bz| block_at_cached_dim(dim, bx, by, bz);
+    let get_block = |bx, by, bz| block_at_loaded_dim(dim, bx, by, bz).unwrap_or(0);
     eye_in_fluid_with(x, y, z, eh, EntityFluidKind::Water, &get_block)
         && !eye_in_bubble_column_with(x, y, z, eh, &get_block)
 }
 
 fn player_in_lava(dim: DimId, x: f64, y: f64, z: f64, sneaking: bool, fall_fly: bool) -> bool {
     aabb_in_lava_with(player_bounding_box(x, y, z, sneaking, fall_fly), &|bx, by, bz| {
-        block_at_cached_dim(dim, bx, by, bz)
+        block_at_loaded_dim(dim, bx, by, bz).unwrap_or(0)
     })
 }
 
@@ -455,7 +459,7 @@ fn mob_drowning_submerged(etype: i64, x: f64, y: f64, z: f64) -> bool {
 /// `mob_drowning_submerged` on the dimension's own block view.
 fn mob_drowning_submerged_dim(dim: DimId, etype: i64, x: f64, y: f64, z: f64) -> bool {
     let eh = mob_eye_height(etype);
-    let get_block = |bx, by, bz| block_at_cached_dim(dim, bx, by, bz);
+    let get_block = |bx, by, bz| block_at_loaded_dim(dim, bx, by, bz).unwrap_or(0);
     eye_in_fluid_with(x, y, z, eh, EntityFluidKind::Water, &get_block)
         && !eye_in_bubble_column_with(x, y, z, eh, &get_block)
 }
@@ -789,7 +793,7 @@ fn mob_water_state_vel_dim(
         true,
         false,
         vel,
-        &|bx, by, bz| block_at_cached_dim(dim, bx, by, bz),
+        &|bx, by, bz| block_at_loaded_dim(dim, bx, by, bz).unwrap_or(0),
     )
 }
 
@@ -893,7 +897,9 @@ fn mob_fluid_states_vel_dim(
 ) -> (FluidPushResult, FluidPushResult) {
     let (w, h) = mob_dimensions(etype);
     let aabb = EntityAabb::from_dimensions(pos[0], pos[1], pos[2], w, h);
-    fluid_sweep_states(dim, aabb, vel, &|bx, by, bz| block_at_cached_dim(dim, bx, by, bz))
+    fluid_sweep_states(dim, aabb, vel, &|bx, by, bz| {
+        block_at_loaded_dim(dim, bx, by, bz).unwrap_or(0)
+    })
 }
 
 /// One `LivingEntity.travel` fluid tick for a mob.

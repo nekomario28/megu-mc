@@ -1967,12 +1967,14 @@ fn tick_environment_players(
                 let fst = name_to_state("fire").unwrap_or(u32::MAX);
                 let in_fire = !fire_immune
                     && GR_FIRE_DAMAGE.load(Ordering::Relaxed) != 0
-                    && (block_at_dim(
+                    && (block_at_loaded_dim(
                         player_dim,
                         px.floor() as i32,
                         py.floor() as i32,
                         pz.floor() as i32,
-                    ) == fst);
+                    )
+                    .unwrap_or(0)
+                        == fst);
                 if in_fire && t.is_multiple_of(server_ticks(20)) {
                     drop(h);
                     if live_env_damage(c, 1.0, "in_fire").is_some() {
@@ -1986,12 +1988,14 @@ fn tick_environment_players(
                 // carry no frozen field yet.
                 {
                     let in_powder = name_to_state("powder_snow").is_some_and(|st| {
-                        block_at_dim(
+                        block_at_loaded_dim(
                             player_dim,
                             px.floor() as i32,
                             py.floor() as i32,
                             pz.floor() as i32,
-                        ) == st
+                        )
+                        .unwrap_or(0)
+                            == st
                     });
                     let frozen = {
                         let mut timers =
@@ -2027,11 +2031,13 @@ fn tick_environment_players(
                 }
                 // suffocation: solid block at head height, 1hp/0.5s (vanilla)
                 if t.is_multiple_of(server_ticks(10)) {
-                    let hb = block_at(
+                    let hb = block_at_loaded_dim(
+                        player_dim,
                         px.floor() as i32,
                         (py + 1.62).floor() as i32,
                         pz.floor() as i32,
-                    );
+                    )
+                    .unwrap_or(0);
                     if hb != u32::MAX && !mob_passable(hb) {
                         drop(h);
                         if live_env_damage(c, 1.0, "in_wall").is_some() {
@@ -2047,9 +2053,11 @@ fn tick_environment_players(
                 if t.is_multiple_of(server_ticks(10)) {
                     let cst = name_to_state("cactus").unwrap_or(u32::MAX);
                     let near_cactus = t.is_multiple_of(server_ticks(20))
-                        && [[1, 0], [-1, 0], [0, 1], [0, -1], [0, 0]]
-                            .iter()
-                            .any(|&[dx, dz]| block_at(bx + dx, py.floor() as i32, bz + dz) == cst);
+                        && [[1, 0], [-1, 0], [0, 1], [0, -1], [0, 0]].iter().any(|&[dx, dz]| {
+                            block_at_loaded_dim(player_dim, bx + dx, py.floor() as i32, bz + dz)
+                                .unwrap_or(0)
+                                == cst
+                        });
                     if near_cactus {
                         drop(h);
                         if live_env_damage(c, 1.0, "cactus").is_some() {
@@ -2062,7 +2070,9 @@ fn tick_environment_players(
                     let on_magma = !fire_immune
                         && GR_FIRE_DAMAGE.load(Ordering::Relaxed) != 0
                         && !*c.sneaking.lock().unwrap_or_else(|e| e.into_inner())
-                        && block_at(bx, (py - 0.5).floor() as i32, bz) == mst;
+                        && block_at_loaded_dim(player_dim, bx, (py - 0.5).floor() as i32, bz)
+                            .unwrap_or(0)
+                            == mst;
                     if on_magma {
                         drop(h);
                         if live_env_damage(c, 1.0, "hot_floor").is_some() {
@@ -2073,7 +2083,8 @@ fn tick_environment_players(
                     }
                     let bst = name_to_state("sweet_berry_bush").unwrap_or(u32::MAX);
                     if t.is_multiple_of(server_ticks(20))
-                        && block_at(bx, py.floor() as i32, bz) == bst
+                        && block_at_loaded_dim(player_dim, bx, py.floor() as i32, bz).unwrap_or(0)
+                            == bst
                     {
                         drop(h);
                         if live_env_damage(c, 0.5, "sweet_berry_bush").is_some() {
@@ -3163,10 +3174,13 @@ fn live_passive_spawn_attempt(x: i32, y: i32, z: i32, light: i32, cap: usize, ki
 /// Find a spawn cell above the real ground, even when the world-surface
 /// heightmap points at a tree canopy or a layer of vegetation.
 fn find_passive_ground_y(reg: &BReg, x: i32, z: i32) -> Option<i32> {
-    let surface = surface_y(x, z).floor() as i32;
+    if !chunk_is_materialized_for_tick(DimId::Overworld, x >> 4, z >> 4) {
+        return None;
+    }
+    let surface = height_at_cached_dim(DimId::Overworld, x, z);
     let scan_min = surface.saturating_sub(24).max(DimId::Overworld.min_y());
     for ground_y in (scan_min..surface).rev() {
-        let state = block_at(x, ground_y, z);
+        let state = block_at_cached(x, ground_y, z);
         let ground = matches!(
             reg.name_of(state),
             "minecraft:grass_block"
@@ -3246,13 +3260,14 @@ fn spawn_passive_natural(tick: u64) {
             continue;
         };
         if !live_spawn_position_ok(&players, &spawn_chunks, bx, anchor_y, bz)
-            || reg.name_of(block_at(bx, anchor_y - 1, bz)) != "minecraft:grass_block"
+            || reg.name_of(block_at_cached(bx, anchor_y - 1, bz)) != "minecraft:grass_block"
         {
             continue;
         }
-        let biome = worldgen::with_gen_dim(DimId::Overworld, |g| g.biome_name_at(bx, anchor_y, bz))
-            .flatten()
-            .unwrap_or_else(|| "minecraft:plains".to_string());
+        let biome =
+            worldgen::try_with_gen_dim(DimId::Overworld, |g| g.biome_name_at(bx, anchor_y, bz))
+                .flatten()
+                .unwrap_or_else(|| "minecraft:plains".to_string());
         let entries: Vec<&feature::SpawnerData> = feature::spawners_for(&biome, "creature")
             .unwrap_or_default()
             .iter()
@@ -3422,11 +3437,13 @@ fn spawn_underground_natural(tick: u64) {
             let x = bx + rng.next_bound(9) - 4;
             let z = bz + rng.next_bound(9) - 4;
             let y = min_y + rng.next_bound(max_y - min_y + 1);
-            if !live_spawn_position_ok(&players, &chunks, x, y, z) {
+            if !chunk_is_materialized_for_tick(DimId::Overworld, x >> 4, z >> 4)
+                || !live_spawn_position_ok(&players, &chunks, x, y, z)
+            {
                 continue;
             }
             let Some(biome) =
-                worldgen::with_gen_dim(DimId::Overworld, |gen| gen.biome_name_at(x, y, z))
+                worldgen::try_with_gen_dim(DimId::Overworld, |gen| gen.biome_name_at(x, y, z))
                     .flatten()
             else {
                 continue;
@@ -3634,9 +3651,10 @@ fn live_chunkgen_run(dim: DimId, cx: i32, cz: i32, probability: Option<f32>) -> 
     let anchor_x = cx * 16 + 8;
     let anchor_z = cz * 16 + 8;
     let biome_y = dim.min_y() + dim.height() - 1;
-    let biome = worldgen::with_gen_dim(dim, |g| g.biome_name_at(anchor_x, biome_y, anchor_z))
-        .flatten()
-        .unwrap_or_else(|| "minecraft:plains".to_string());
+    let biome =
+        worldgen::try_with_gen_dim(dim, |g| g.biome_name_at(anchor_x, biome_y, anchor_z))
+            .flatten()
+            .unwrap_or_else(|| "minecraft:plains".to_string());
     let mut world = LiveChunkGenWorld { dim, added: 0 };
     // Vanilla's spawnOriginalMobs uses the chunk's setDecorationSeed result.
     let mut rng = generation_math::Lcg::new(chunk_decoration_seed(
@@ -10409,6 +10427,9 @@ fn height_at(x: i32, z: i32) -> i32 {
         return h;
     }
     if worldgen::enabled() {
+        if worldgen::on_tick_thread() {
+            return height_at_published_dim(DimId::Overworld, x, z).unwrap_or(15);
+        }
         return worldgen::chunk_cols(x >> 4, z >> 4)
             .map(|c| c.surface((x & 15) as usize, (z & 15) as usize))
             .unwrap_or(15);
@@ -10430,6 +10451,9 @@ fn height_at_dim(dim: DimId, x: i32, z: i32) -> i32 {
         return h;
     }
     if worldgen::enabled() {
+        if worldgen::on_tick_thread() {
+            return height_at_published_dim(dim, x, z).unwrap_or_else(|| dim.min_y());
+        }
         return worldgen::chunk_cols_dim(dim, x >> 4, z >> 4)
             .map(|c| c.surface((x & 15) as usize, (z & 15) as usize))
             .unwrap_or_else(|| dim.min_y());
@@ -11060,6 +11084,32 @@ fn scheduled_tick_chunks() -> HashSet<(i32, i32)> {
         tickprof::add("sched/forceload_expand", t.elapsed());
         tickprof::FORCED_N.fetch_add(forced.len() as u64, std::sync::atomic::Ordering::Relaxed);
     }
+    if worldgen::enabled() {
+        // Vanilla `LevelTicks` only ticks chunks at `BLOCK_TICKING` (`ChunkLevel <= 32`),
+        // which requires the chunk and its immediate neighbours to be `FULL` (`SECTION_STORE`
+        // published) before scheduled block ticks run there. Chunks with explicit `WORLD`
+        // overlay edits remain immediately eligible so player/test edits tick without waiting.
+        let store = section_store();
+        let store_current = store_is_current(store);
+        let chunk_published = |cx: i32, cz: i32| -> bool {
+            if !store_current {
+                return false;
+            }
+            let key = (DimId::Overworld, cx, cz);
+            store.map.read(&key).contains_key(&key)
+        };
+        chunks.retain(|&(cx, cz)| {
+            let key = (DimId::Overworld, cx, cz);
+            if world().read(&key).contains_key(&key) {
+                return true;
+            }
+            chunk_published(cx, cz)
+                && chunk_published(cx - 1, cz)
+                && chunk_published(cx + 1, cz)
+                && chunk_published(cx, cz - 1)
+                && chunk_published(cx, cz + 1)
+        });
+    }
     chunks
 }
 fn extend_chunk_square(chunks: &mut HashSet<(i32, i32)>, (cx, cz): (i32, i32), radius: i32) {
@@ -11328,7 +11378,7 @@ fn read_states_batched(positions: &[(i32, i32, i32)]) -> Vec<u32> {
             }
         })
         .collect();
-    if !generated.is_empty() {
+    if !generated.is_empty() && !worldgen::on_tick_thread() {
         crate::worldgen::with_gen(|g| {
             for &i in &generated {
                 let (x, y, z) = positions[i];
@@ -12303,7 +12353,7 @@ fn ticked_sections(dim: DimId, cx: i32, cz: i32) -> Vec<i32> {
     if let Some(sy) = surface_sy {
         out.push(sy - 1);
         out.push(sy);
-    } else {
+    } else if !worldgen::enabled() {
         let surface = height_at_dim(dim, cx * 16 + 8, cz * 16 + 8);
         out.push((surface - 16) >> 4);
         out.push((surface + 4) >> 4);
@@ -12492,18 +12542,10 @@ fn random_tick_pass() {
     // Only random-tick chunks that are already materialized in `SECTION_STORE` or carry
     // player/world edits in `WORLD` (when worldgen is enabled), matching Vanilla's invariant
     // that random ticks never synchronously generate unloaded frontier chunks on the tick thread.
-    let wg_on = worldgen::enabled();
     let quiescent_chunks = quiescent_random_tick_chunks_cached();
     for &(dim, cx, cz) in quiescent_chunks.iter() {
-        if wg_on {
-            let key = (dim, cx, cz);
-            let has_sections = section_store().map.read(&key).contains_key(&key);
-            if !has_sections {
-                let has_edits = world().read(&key).contains_key(&key);
-                if !has_edits {
-                    continue;
-                }
-            }
+        if !chunk_is_materialized_for_tick(dim, cx, cz) {
+            continue;
         }
         for sy in ticked_sections(dim, cx, cz) {
             for _ in 0..speed {
@@ -12541,12 +12583,15 @@ fn precipitation_snow_pass() {
         return;
     };
     for &(dim, cx, cz) in quiescent_random_tick_chunks_cached().iter() {
-        if dim != DimId::Overworld || world_rng::next_below(16) != 0 {
+        if dim != DimId::Overworld
+            || !chunk_is_materialized_for_tick(dim, cx, cz)
+            || world_rng::next_below(16) != 0
+        {
             continue;
         }
         let x = cx * 16 + world_rng::next_below(16) as i32;
         let z = cz * 16 + world_rng::next_below(16) as i32;
-        let y = height_at_dim(dim, x, z);
+        let y = height_at_cached_dim(dim, x, z);
         if !(dim.min_y()..dim.min_y() + dim.height()).contains(&y) {
             continue;
         }
@@ -12967,11 +13012,15 @@ fn cold_biome_at(dim: DimId, x: i32, y: i32, z: i32) -> bool {
     if dim == DimId::Nether || dim == DimId::End {
         return false;
     }
-    worldgen::with_gen_dim(dim, |g| {
+    let query = |g: &mut worldgen::Gen| {
         g.biome_blended(x, y, z)
             .is_some_and(|(_, leaf)| g.biome_cold_at_leaf(leaf, x, y, z))
-    })
-    .unwrap_or(false)
+    };
+    if worldgen::on_tick_thread() {
+        worldgen::try_with_gen_dim(dim, query).unwrap_or(false)
+    } else {
+        worldgen::with_gen_dim(dim, query).unwrap_or(false)
+    }
 }
 
 /// Vanilla grows sugar cane one stage per random tick, from age 0 to 15, and the tick
@@ -14019,6 +14068,13 @@ fn dim_base_state(dim: DimId, x: i32, y: i32, z: i32) -> Option<u32> {
     {
         return Some(0);
     }
+    // Vanilla `ServerLevel.tick`: the 20 TPS game-tick thread never triggers
+    // synchronous worldgen or stalls on the global generator mutex for an
+    // unmaterialized frontier chunk (`getChunkNow == null`). Published chunks
+    // already resolved from `SECTION_STORE`/`op_bands` before reaching here.
+    if worldgen::enabled() && worldgen::on_tick_thread() {
+        return Some(0);
+    }
     if dim == DimId::Overworld {
         return Some(base_state(x, y, z));
     }
@@ -14067,7 +14123,22 @@ fn block_at_dim(dim: DimId, x: i32, y: i32, z: i32) -> u32 {
         }
     }
     drop(w); // Never acquire SAVE_LOCK through generation while holding WORLD.
-    hit.unwrap_or_else(|| dim_base_state(dim, x, y, z).unwrap_or(0))
+    if let Some(st) = hit {
+        return st;
+    }
+    // Published sections and surface bands are immutable caches of `dim_base_state`,
+    // invalidated whenever the generator sequence rotates (`store_is_current`).
+    // Checking them before falling through to `dim_base_state` avoids taking the
+    // global worldgen mutex for already-materialized chunks.
+    if let Some(st) = stored_state(dim, x, y, z) {
+        return st;
+    }
+    if let Some(st) =
+        band_for(dim, x >> 4, z >> 4).and_then(|b| b.get(y, (x & 15) as usize, (z & 15) as usize))
+    {
+        return st;
+    }
+    dim_base_state(dim, x, y, z).unwrap_or(0)
 }
 
 fn block_at(x: i32, y: i32, z: i32) -> u32 {
@@ -14093,6 +14164,102 @@ fn block_at_cached_dim(dim: DimId, x: i32, y: i32, z: i32) -> u32 {
         return st;
     }
     dim_base_state(dim, x, y, z).unwrap_or(0)
+}
+
+/// True when a chunk is already materialized for 20 TPS tick work
+/// (`SECTION_STORE` published or holding `WORLD` overlay edits), or when
+/// datapack worldgen is off. Mirrors vanilla `ChunkHolder.getTickingChunk() != null`
+/// so random ticks and precipitation never trigger synchronous worldgen on the
+/// tick thread for unloaded frontier chunks.
+fn chunk_is_materialized_for_tick(dim: DimId, cx: i32, cz: i32) -> bool {
+    if !worldgen::enabled() {
+        return true;
+    }
+    let key = (dim, cx, cz);
+    if section_store().map.read(&key).contains_key(&key) {
+        return true;
+    }
+    world().read(&key).contains_key(&key)
+}
+
+/// Surface height (`first non-solid cell above the highest solid block`) read
+/// strictly from published `SECTION_STORE` sections + `WORLD` overlay edits.
+/// Returns `None` when the chunk is not yet published in `SECTION_STORE`.
+fn height_at_published_dim(dim: DimId, x: i32, z: i32) -> Option<i32> {
+    let key = (dim, x >> 4, z >> 4);
+    let lx = (x & 15) as usize;
+    let lz = (z & 15) as usize;
+    let min_y = dim.min_y();
+    let reg = crate::block_registry::breg()?;
+    let store = section_store();
+    if !store_is_current(store) {
+        return None;
+    }
+    let mut surface = store.map.read(&key).get(&key).map(|col| {
+        let mut top = min_y;
+        'sections: for (sec_idx, slot) in col.iter().enumerate().rev() {
+            let Some(sec) = slot.as_ref() else {
+                continue;
+            };
+            if sec.non_air() == 0 {
+                continue;
+            }
+            let sy = min_y + (sec_idx as i32) * 16;
+            for ly in (0..16i32).rev() {
+                let st = sec.get(((ly as usize) << 8) | (lz << 4) | lx);
+                if st != 0 && !reg.is_air(st) && !reg.is_liquid(st) {
+                    top = sy + ly + 1;
+                    break 'sections;
+                }
+            }
+        }
+        top
+    })?;
+    let col_mask = (lz << 4) | lx;
+    let w = world().read(&key);
+    if let Some(edits) = w.get(&key) {
+        for (&idx, &st) in edits {
+            if (idx as usize & 0xff) != col_mask {
+                continue;
+            }
+            let y = min_y + (idx >> 8) as i32;
+            if y >= surface && st != 0 && !reg.is_air(st) && !reg.is_liquid(st) {
+                surface = y + 1;
+            }
+        }
+    }
+    Some(surface)
+}
+
+/// Surface height (`first non-solid cell above the highest solid block`) read
+/// from published `SECTION_STORE` sections + `WORLD` overlay edits when the
+/// chunk is already materialized, so the 20 TPS tick thread never stalls on
+/// `worldgen::chunk_cols` / `gen_lock_dim`. Falls back to `height_at_dim` only
+/// when the chunk has no published sections (e.g. flat/test worlds).
+fn height_at_cached_dim(dim: DimId, x: i32, z: i32) -> i32 {
+    height_at_published_dim(dim, x, z).unwrap_or_else(|| height_at_dim(dim, x, z))
+}
+
+/// Non-generating block lookup for hot tick/packet scans (`sculk_shrieker`,
+/// ambient listeners): checks the edit overlay, published `SECTION_STORE`, and
+/// surface band, returning `None` for unmaterialized worldgen chunks instead
+/// of acquiring `gen_lock_dim` synchronously on a network or tick thread.
+fn block_at_loaded_dim(dim: DimId, x: i32, y: i32, z: i32) -> Option<u32> {
+    if let Some(st) = overlay_block_dim(dim, x, y, z) {
+        return Some(st);
+    }
+    if let Some(st) = stored_state(dim, x, y, z) {
+        return Some(st);
+    }
+    if let Some(st) =
+        band_for(dim, x >> 4, z >> 4).and_then(|b| b.get(y, (x & 15) as usize, (z & 15) as usize))
+    {
+        return Some(st);
+    }
+    if !worldgen::enabled() {
+        return Some(dim_base_state(dim, x, y, z).unwrap_or(0));
+    }
+    None
 }
 
 fn block_at_cached(x: i32, y: i32, z: i32) -> u32 {
@@ -14538,22 +14705,44 @@ fn set_block_if_inner_dim(
     if y.checked_sub(MIN_Y).is_none() {
         return false;
     }
+    let idx = local_idx(x, y, z);
     let key = (dim, x >> 4, z >> 4);
+    // Resolve published section/band state *before* acquiring `WORLD` write lock
+    // so `sched/write_loop` leaf writes never stall holding `SAVE_LOCK` + `WORLD`
+    // waiting on the global worldgen mutex.
+    let cached_cur = stored_state(dim, x, y, z).or_else(|| {
+        band_for(dim, x >> 4, z >> 4)
+            .and_then(|b| b.get(y, (x & 15) as usize, (z & 15) as usize))
+    });
+    let fallback_base = if cached_cur.is_none() {
+        dim_base_state(dim, x, y, z).unwrap_or(0)
+    } else {
+        0
+    };
     let mut w = world().write(&key);
     let c = w.entry(key).or_default();
-    let old = c
-        .get(&local_idx(x, y, z))
-        .copied()
-        .unwrap_or_else(|| base_state(x, y, z));
+    let (old, was_edited) = match c.get(&idx).copied() {
+        Some(prev) => (prev, true),
+        None => (cached_cur.unwrap_or(fallback_base), false),
+    };
     if expected.is_some_and(|value| old != value) {
         return false;
     }
-    if st == base_state(x, y, z) {
-        c.remove(&local_idx(x, y, z));
+    if !was_edited && st == old {
+        c.remove(&idx);
     } else {
-        c.insert(local_idx(x, y, z), st);
+        c.insert(idx, st);
     }
     drop(w);
+    if was_edited && !worldgen::on_tick_thread() && st == dim_base_state(dim, x, y, z).unwrap_or(0)
+    {
+        let mut w = world().write(&key);
+        if let Some(c) = w.get_mut(&key) {
+            if c.get(&idx).copied() == Some(st) {
+                c.remove(&idx);
+            }
+        }
+    }
     if Some(st) != name_to_state("spawner") {
         generated_content()
             .lock()
@@ -27659,6 +27848,64 @@ fn main() {
         println!(
             "exported {} chunk(s) into {} region file(s) (level.dat written: {}, playerdata written: {})",
             report.chunks_written, report.region_files, report.level_written, report.players_written
+        );
+        return;
+    }
+    if probe_args
+        .first()
+        .is_some_and(|arg| arg == "--export-anvil-window")
+    {
+        if probe_args.len() != 6 {
+            eprintln!(
+                "usage: --export-anvil-window <overworld|nether|end> <cx> <cz> <n> <out_dir>"
+            );
+            std::process::exit(2);
+        }
+        let (dim, preset) = match probe_args[1].as_str() {
+            "overworld" | "minecraft:overworld" => (DimId::Overworld, worldgen::NoisePreset::Overworld),
+            "nether" | "the_nether" | "minecraft:the_nether" => {
+                (DimId::Nether, worldgen::NoisePreset::Nether)
+            }
+            "end" | "the_end" | "minecraft:the_end" => (DimId::End, worldgen::NoisePreset::End),
+            other => {
+                eprintln!("[anvil] unsupported dimension: {other}");
+                std::process::exit(2);
+            }
+        };
+        let parse_i32 = |raw: &str, label: &str| -> i32 {
+            raw.parse::<i32>().unwrap_or_else(|error| {
+                eprintln!("[anvil] invalid {label} {raw:?}: {error}");
+                std::process::exit(2);
+            })
+        };
+        let cx = parse_i32(&probe_args[2], "cx");
+        let cz = parse_i32(&probe_args[3], "cz");
+        let n = parse_i32(&probe_args[4], "n");
+        let seed = match std::env::var("MEGU_SEED") {
+            Ok(raw) => worldgen::parse_world_seed(&raw).unwrap_or_else(|error| {
+                eprintln!("[anvil] invalid MEGU_SEED {raw:?}: {error}");
+                std::process::exit(2);
+            }),
+            Err(_) => 0,
+        };
+        WORLD_SEED.store(seed, std::sync::atomic::Ordering::Relaxed);
+        if !worldgen::init_preset(seed, name_to_state, preset) {
+            eprintln!(
+                "[anvil] failed to initialize {} worldgen for seed {}",
+                dim.dimension_id(),
+                seed as i64
+            );
+            std::process::exit(2);
+        }
+        let report =
+            export_anvil_world_window(std::path::Path::new(&probe_args[5]), dim, cx, cz, n)
+                .unwrap_or_else(|error| {
+                    eprintln!("[anvil] window export failed: {error}");
+                    std::process::exit(2);
+                });
+        println!(
+            "exported {} chunk(s) into {} region file(s) (level.dat written: {})",
+            report.chunks_written, report.region_files, report.level_written
         );
         return;
     }

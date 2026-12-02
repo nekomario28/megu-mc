@@ -8618,20 +8618,21 @@ fn precipitation_all_water_neighbors(
 ) -> bool {
     [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().all(|&(dx, dz)| {
         matches!(
-            reg.fluid_name(block_at_dim(dim, x + dx, y, z + dz)),
+            reg.fluid_name(block_at_cached_dim(dim, x + dx, y, z + dz)),
             "minecraft:water" | "minecraft:flowing_water"
         )
     })
 }
 
-/// `getHeightmapPos(Heightmap.Types.MOTION_BLOCKING, pos)`: `height_at_dim`
-/// already answers the first non-solid cell; climb through fluid the surface
-/// map does not count so the returned cell is the first cell precipitation
-/// can land on, matching vanilla's motion-blocking semantics.
+/// `getHeightmapPos(Heightmap.Types.MOTION_BLOCKING, pos)`: `height_at_cached_dim`
+/// already answers the first non-solid cell without stalling on `gen_lock_dim`;
+/// climb through fluid the surface map does not count so the returned cell is
+/// the first cell precipitation can land on, matching vanilla's motion-blocking
+/// semantics.
 fn precipitation_surface_y(reg: &crate::block_registry::BReg, dim: DimId, x: i32, z: i32) -> i32 {
     let top = dim.min_y() + dim.height();
-    let mut y = height_at_dim(dim, x, z);
-    while y < top && reg.is_liquid(block_at_dim(dim, x, y, z)) {
+    let mut y = height_at_cached_dim(dim, x, z);
+    while y < top && reg.is_liquid(block_at_cached_dim(dim, x, y, z)) {
         y += 1;
     }
     y
@@ -8650,7 +8651,7 @@ pub(crate) fn precipitation_tick_at(dim: DimId, x: i32, z: i32) {
     if !(dim.min_y()..dim.min_y() + dim.height()).contains(&below_y) {
         return;
     }
-    let st = block_at_dim(dim, x, below_y, z);
+    let st = block_at_cached_dim(dim, x, below_y, z);
     // The freeze inputs (biome noise + block-light read) only matter while
     // the surface cell is a water source; every other column skips them.
     if precipitation_water_source(reg, st)
@@ -16043,8 +16044,9 @@ fn quiescent_chunk_tick() {
     // freeze and cauldron halves of `tickPrecipitation`.
     for &(dim, cx, cz) in quiescent_random_tick_chunks().iter() {
         // Only the overworld level precipitates; `precipitation_snow_pass`
-        // makes the same dimension cut.
-        if dim != DimId::Overworld {
+        // makes the same dimension cut. Skip unmaterialized frontier chunks so
+        // the 20 TPS tick loop never stalls waiting on background worldgen.
+        if dim != DimId::Overworld || !chunk_is_materialized_for_tick(dim, cx, cz) {
             continue;
         }
         // One sample per chunk per sixteen scheduler ticks, staggered by
