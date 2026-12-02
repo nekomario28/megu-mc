@@ -74,14 +74,17 @@ enum LiveProgressionVerdict {
     },
 }
 
-// Performance governors are opt-in and retain one bounded cache and crowd
-// density map for the server. Callers gate only idle AI with the crowd result;
-// movement, gravity, combat and damage remain on the regular tick path.
+// Performance governors are opt-in and retain one bounded crowd density map
+// for the server. Callers gate only idle AI with the crowd result; movement,
+// gravity, combat and damage remain on the regular tick path. Chunk packet
+// memoization deliberately lives in the two owners that already ship it —
+// `play_protocol.rs::chunk_packet_cache` (uncompressed play frames) and
+// `main.rs::state_chunk_packet_cache` (compressed section payloads) — so this
+// bridge keeps no third copy of the same cache.
 #[cfg(feature = "mod-suite")]
 struct LiveServerPerfBridge {
     velocity: megu_core::server_perf_governors::VelocityViewGovernor,
     crowd: megu_core::server_perf_governors::CrowdTickGuard,
-    chunks: megu_core::server_perf_governors::CompressedChunkPacketCache,
 }
 
 #[cfg(feature = "mod-suite")]
@@ -91,7 +94,6 @@ fn live_server_perf_bridge() -> &'static Mutex<LiveServerPerfBridge> {
         Mutex::new(LiveServerPerfBridge {
             velocity: megu_core::server_perf_governors::VelocityViewGovernor::new(10),
             crowd: megu_core::server_perf_governors::CrowdTickGuard::default(),
-            chunks: megu_core::server_perf_governors::CompressedChunkPacketCache::new(1024),
         })
     })
 }
@@ -150,46 +152,6 @@ fn live_should_tick_crowd_mob_ai(
         .decide(class, entity_id, chunk_x, chunk_z, tick);
     debug_assert!(decision.run_physics_and_damage());
     decision.run_idle_ai()
-}
-
-/// Cache the compressed chunk payload across recipients at the same epoch.
-#[cfg(feature = "mod-suite")]
-pub fn live_chunk_packet_cache_get_or_encode<F>(
-    dim: i32,
-    cx: i32,
-    cz: i32,
-    dirty_epoch: u64,
-    antixray_profile: u8,
-    encode_fn: F,
-) -> Arc<[u8]>
-where
-    F: FnOnce() -> Vec<u8>,
-{
-    use megu_core::server_perf_governors::ChunkPacketCacheKey;
-
-    live_server_perf_bridge()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .chunks
-        .get_or_encode(
-            ChunkPacketCacheKey {
-                dim,
-                cx,
-                cz,
-                dirty_epoch,
-                antixray_profile,
-            },
-            encode_fn,
-        )
-}
-
-#[cfg(feature = "mod-suite")]
-pub fn live_chunk_packet_cache_invalidate(dim: i32, cx: i32, cz: i32) -> usize {
-    live_server_perf_bridge()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .chunks
-        .invalidate_chunk(dim, cx, cz)
 }
 
 #[cfg(not(feature = "mod-suite"))]
@@ -3045,13 +3007,6 @@ fn live_mod_eval_damage_event(initial_damage: f32) -> (f32, bool) {
     (damage, cancelled)
 }
 
-/// Damage-only view of [`live_mod_eval_damage_event`] kept for the existing
-/// callers/tests: the rewritten amount, cancel flag dropped.
-#[cfg(feature = "mod-suite")]
-pub fn live_mod_eval_damage_hooks(initial_damage: f32) -> f32 {
-    live_mod_eval_damage_event(initial_damage).0
-}
-
 /// Record a dispatch when a lifted binding subscribes to `hook`. Returns
 /// whether the fast gate was armed, even without lifted bindings (verified
 /// damage bytecode can be armed independently).
@@ -4759,6 +4714,115 @@ pub fn live_mod_neoforge_negotiation(
     neoforge_negotiation::NeoForgeNegotiation::new(live_mod_loader_payload_registrations())
 }
 
+/// `true` when a peer's `minecraft:brand` names a loader that speaks the
+/// `c:version` common-networking handshake NeoForge 20.5+ and Forge 20.5+
+/// introduce — including the Forgified-Fabric/Sinytra connector, which
+/// advertises the NeoForge brand. A vanilla peer announces `vanilla`, so the
+/// configuration phase of a vanilla client never opens the handshake and stays
+/// byte-identical to the default build's.
+fn live_mod_brand_speaks_common_networking(brand: &str) -> bool {
+    let brand = brand.trim().to_ascii_lowercase();
+    brand.contains("neoforge") || brand.contains("forge")
+}
+
+/// One connection's NeoForge loader negotiation, driven by the configuration
+/// phase in `play_protocol_session.rs::config_neoforge_negotiation`.
+///
+/// [`live_mod_neoforge_negotiation`] owns the wire codecs of each step; this
+/// type owns the *order* the live socket has to follow and therefore the only
+/// place that decides which answer a peer's configuration custom payload earns:
+///
+/// 1. server → `c:version` ([`LiveModConfigNegotiation::opening`]),
+/// 2. peer → `c:version` answers, resolved through
+///    [`neoforge_negotiation::NeoForgeNegotiation::accept_common_version`],
+/// 3. server → `c:register` with the optional play channels this build emits,
+/// 4. peer → `neoforge:register` query, resolved through
+///    [`neoforge_negotiation::NeoForgeNegotiation::negotiate`],
+/// 5. server → `neoforge:network` setup, or
+///    `neoforge:modded_network_setup_failed` when a required channel does not
+///    match.
+///
+/// A peer that skips a step simply never reaches the next one: every step is
+/// idempotent on its own channel, so a duplicated or reordered payload cannot
+/// advance the handshake past what the peer actually sent.
+#[cfg(feature = "mod-suite")]
+struct LiveModConfigNegotiation {
+    negotiation: neoforge_negotiation::NeoForgeNegotiation,
+    /// Set once a terminal answer went out (the setup pair) or the peer named a
+    /// common-networking version this build cannot speak, so the pump can hand
+    /// the connection back to the ordinary configuration exchange.
+    done: bool,
+}
+
+#[cfg(feature = "mod-suite")]
+impl LiveModConfigNegotiation {
+    /// The `c:version` announce that opens the handshake, as `(channel, body)`.
+    fn opening(&self) -> Option<(&'static str, Vec<u8>)> {
+        let versions = neoforge_negotiation::CommonVersionPayload::supported()
+            .encode()
+            .ok()?;
+        Some((neoforge_negotiation::COMMON_VERSION_CHANNEL, versions))
+    }
+
+    /// `true` once the handshake can make no further progress.
+    fn is_done(&self) -> bool {
+        self.done
+    }
+
+    /// Handle one configuration-phase custom payload. `Some((channel, body))`
+    /// is the answer to send back on the same phase; `None` means this payload
+    /// was not a step of the handshake (or needed no answer).
+    fn step(&mut self, channel: &str, payload: &[u8]) -> Option<(&'static str, Vec<u8>)> {
+        if channel == neoforge_negotiation::COMMON_VERSION_CHANNEL {
+            let versions = neoforge_negotiation::CommonVersionPayload::decode(payload).ok()?;
+            if self.negotiation.accept_common_version(&versions).is_err() {
+                // No shared networking version: NeoForge disconnects here, and
+                // no query can follow, so the lane ends without an answer.
+                self.done = true;
+                return None;
+            }
+            let register = self
+                .negotiation
+                .register_payload(neoforge_negotiation::ConnectionProtocol::Configuration)
+                .ok()?;
+            return Some((
+                neoforge_negotiation::COMMON_REGISTER_CHANNEL,
+                register.encode().ok()?,
+            ));
+        }
+        if channel == neoforge_negotiation::NEOFORGE_REGISTER_CHANNEL {
+            let query = neoforge_negotiation::ModdedNetworkQueryPayload::decode(payload).ok()?;
+            let result = self.negotiation.negotiate(&query);
+            self.done = true;
+            return match result.failures {
+                None => Some((
+                    neoforge_negotiation::NEOFORGE_NETWORK_CHANNEL,
+                    result.setup.encode().ok()?,
+                )),
+                Some(failures) => Some((
+                    neoforge_negotiation::NEOFORGE_SETUP_FAILED_CHANNEL,
+                    failures.encode().ok()?,
+                )),
+            };
+        }
+        None
+    }
+}
+
+/// Start a NeoForge configuration negotiation for one connection, or `None`
+/// when this build advertises no loader payload table at all — the default
+/// build's answer, and a `mod-suite` build whose registration table fails
+/// validation. `None` keeps the configuration phase byte-identical to vanilla.
+#[cfg(feature = "mod-suite")]
+fn live_mod_config_negotiation_begin() -> Option<LiveModConfigNegotiation> {
+    live_mod_neoforge_negotiation()
+        .ok()
+        .map(|negotiation| LiveModConfigNegotiation {
+            negotiation,
+            done: false,
+        })
+}
+
 #[cfg(feature = "mod-suite")]
 fn live_mod_send_payload(
     socket: &mut TcpStream,
@@ -5538,6 +5602,23 @@ pub fn live_mod_magic_remove_player(uuid: [u8; 16]) -> bool {
         .is_some()
 }
 
+/// The disconnect seam `play_protocol_session.rs` runs from the play session's
+/// teardown guard: drop this connection's magic player state so caster
+/// attributes, pending spells and status effects can never be inherited by the
+/// next session under the same UUID. `false` when the player held no magic
+/// state, which is the vanilla and no-cast path.
+#[cfg(feature = "mod-suite")]
+#[inline]
+fn live_mod_magic_forget_player(uuid: [u8; 16]) -> bool {
+    live_mod_magic_remove_player(uuid)
+}
+
+#[cfg(not(feature = "mod-suite"))]
+#[inline(always)]
+fn live_mod_magic_forget_player(_uuid: [u8; 16]) -> bool {
+    false
+}
+
 /// Feed a pre-framed uncompressed payload through the existing socket layer,
 /// which owns compression and encryption negotiation.
 #[cfg(feature = "mod-suite")]
@@ -5816,6 +5897,11 @@ fn live_mod_tick_has_work() -> bool {
 /// independently of the optional AppleSkin suite and expired on disconnect.
 #[cfg(feature = "mod-suite")]
 fn live_mod_tick() {
+    // Orbital transitions belong to the offload bridge, not the mod suite, so
+    // this drain runs ahead of the mod-work gate: `mod_offload_tick` fired them
+    // earlier in this same tick, and a parked mod gate must not let them
+    // accumulate. Without `create-offload` the call is the inline no-op stub.
+    live_mod_orbital_step();
     if !live_mod_gate_active(&LIVE_MOD_TICK_ACTIVE) {
         return;
     }
@@ -10391,6 +10477,38 @@ fn live_create_load_sidecar(_dir: &std::path::Path) -> Result<(), &'static str> 
     Ok(())
 }
 
+/// Stub counterpart of the `mod-suite` loader negotiation: a build with no
+/// loader payload table has nothing to negotiate, so `begin` answers `None`
+/// and the configuration phase never opens the handshake. The type is still
+/// spelled with the same method surface, so `play_protocol_session.rs` carries
+/// one code path in both builds and the whole handshake folds away here.
+#[cfg(not(feature = "mod-suite"))]
+struct LiveModConfigNegotiation;
+
+#[cfg(not(feature = "mod-suite"))]
+impl LiveModConfigNegotiation {
+    #[inline(always)]
+    fn opening(&self) -> Option<(&'static str, Vec<u8>)> {
+        None
+    }
+
+    #[inline(always)]
+    fn is_done(&self) -> bool {
+        true
+    }
+
+    #[inline(always)]
+    fn step(&mut self, _channel: &str, _payload: &[u8]) -> Option<(&'static str, Vec<u8>)> {
+        None
+    }
+}
+
+#[cfg(not(feature = "mod-suite"))]
+#[inline(always)]
+fn live_mod_config_negotiation_begin() -> Option<LiveModConfigNegotiation> {
+    None
+}
+
 // ===========================================================================
 // Default-build stubs: identical call sites, zero emitted code.
 // ===========================================================================
@@ -10473,6 +10591,7 @@ fn live_mod_registry_sync_on_join(_s: &mut TcpStream) {}
 #[cfg(not(feature = "mod-suite"))]
 #[inline(always)]
 fn live_mod_tick() {
+    live_mod_orbital_step();
     let _ = live_mod_headless_factory_step(1);
     let _: Vec<u8> = live_mod_bulk_drain::<u8>();
     let _ = live_forge_tick::<u8>(DimId::Overworld, 0, 0, 0);
@@ -10587,6 +10706,63 @@ fn live_take_orbital_transitions() -> Vec<create_adapter::orbital::ShipDimension
         .offload
         .take_orbital_transitions()
 }
+
+/// Execute the orbital transitions that fired this tick.
+///
+/// `OffloadBridge`'s router already re-parented each ship when a rule fired;
+/// what still has to reach the world is every onboard rider's
+/// [`create_adapter::orbital::ShipPassengerTransition`], which runs through the
+/// same `switch_client_dimension` lane a vanilla portal uses — chunk window
+/// reset, keep-inventory respawn, position publish — and then pays the
+/// intent's own `ac_grant_grace` window so the hop cannot false-flag movement
+/// checks. The queue is drained unconditionally: a ship whose riders are all
+/// unloaded or headless produces no packet, but must still leave the queue
+/// empty, or fired transitions would accumulate for the life of the process.
+#[cfg(feature = "create-offload")]
+fn live_mod_orbital_step() {
+    let transitions = live_take_orbital_transitions();
+    if transitions.is_empty() {
+        return;
+    }
+    // Snapshot before any socket write: the W12 rule forbids holding the
+    // client registry across a send, and `switch_client_dimension` writes.
+    let clients = client_snapshot();
+    for transition in &transitions {
+        let target_dim = DimId::from_raw(transition.to_dim);
+        for passenger in &transition.passengers {
+            let Some(me) = clients
+                .iter()
+                .find(|client| client.eid == passenger.entity_id)
+            else {
+                continue;
+            };
+            let (_, _, _, yaw, pitch) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let view = *me.view.lock().unwrap_or_else(|e| e.into_inner());
+            let [x, y, z] = passenger.new_pos;
+            switch_client_dimension(me, target_dim, (x, y, z, yaw, pitch), view);
+            ac_grant_grace(
+                me.eid,
+                Duration::from_millis(50 * u64::from(passenger.intent.expect_teleport_grace_ticks)),
+            );
+        }
+        eprintln!(
+            "[live-mods] orbital transition ship {} rule `{}`: dim {} -> {} ({}) at [{:.1}, {:.1}, {:.1}], {} rider(s)",
+            transition.ship_id,
+            transition.rule_name,
+            transition.from_dim,
+            transition.to_dim,
+            transition.to_dim_id,
+            transition.new_pos[0],
+            transition.new_pos[1],
+            transition.new_pos[2],
+            transition.passengers.len(),
+        );
+    }
+}
+
+#[cfg(not(feature = "create-offload"))]
+#[inline(always)]
+fn live_mod_orbital_step() {}
 
 #[cfg(feature = "mod-suite")]
 pub fn live_format_romaji_chat(raw: &str, mode: megu_core::romaji_ime::RomajiChatMode) -> String {
@@ -15009,9 +15185,9 @@ version="3.0.0"
 
         // The exact same bytecode can execute in an admitted Tier 2 JAR.
         lmb_arm_damage_dispatch(&lmb_damage_dispatch_jar(&class));
-        assert_eq!(live_mod_eval_damage_hooks(14.0), 7.0);
-        assert_eq!(live_mod_eval_damage_hooks(6.0), 6.0);
-        assert!(live_mod_eval_damage_hooks(f32::NAN).is_nan());
+        assert_eq!(live_mod_eval_damage_event(14.0), (7.0, false));
+        assert_eq!(live_mod_eval_damage_event(6.0), (6.0, false));
+        assert!(live_mod_eval_damage_event(f32::NAN).0.is_nan());
         fresh_suite();
     }
 
@@ -20768,5 +20944,255 @@ mod live_mod_neoforge_dispatch_seam_tests {
         // No adapter means no census: the read answers None instead of
         // inventing a roster or panicking on the absent JVM.
         assert!(live_mod_install_registration_census().is_none());
+    }
+}
+
+/// The wire relays this bridge now owns end to end: the configuration-phase
+/// NeoForge handshake, the play-session magic teardown and the per-tick orbital
+/// transition drain. Every test pins both halves of the contract — the wired
+/// path executes, and the idle path (default build, vanilla peer, empty queue)
+/// costs nothing and emits nothing.
+#[cfg(test)]
+mod live_wire_relay_tests {
+    use super::*;
+
+    /// Only a loader that speaks common networking opens the handshake. A
+    /// vanilla, megu or Fabric-without-connector brand keeps the plain
+    /// configuration sequence, which is what makes the handshake free for
+    /// every client that does not need it.
+    #[test]
+    fn brand_gate_selects_only_common_networking_loaders() {
+        for brand in ["neoforge", "NeoForge", "forge", "1.21.1-forge-52.0.1"] {
+            assert!(
+                live_mod_brand_speaks_common_networking(brand),
+                "`{brand}` speaks c:version"
+            );
+        }
+        for brand in ["vanilla", "megu", "fabric", "", "  "] {
+            assert!(
+                !live_mod_brand_speaks_common_networking(brand),
+                "`{brand}` must keep the vanilla configuration sequence"
+            );
+        }
+    }
+
+    /// A default build advertises no loader payload table, so the handshake
+    /// never starts and the configuration phase stays byte-identical to
+    /// vanilla.
+    #[cfg(not(feature = "mod-suite"))]
+    #[test]
+    fn config_negotiation_is_absent_without_mod_suite() {
+        assert!(live_mod_config_negotiation_begin().is_none());
+        // The teardown and drain relays are paired no-ops in the same way.
+        assert!(!live_mod_magic_forget_player([0x11; 16]));
+        live_mod_orbital_step();
+    }
+
+    /// The wired handshake: `c:version` opens, the peer's answer earns
+    /// `c:register`, and the peer's query resolves into the setup payload —
+    /// with an unknown channel changing nothing.
+    #[cfg(feature = "mod-suite")]
+    #[test]
+    fn config_negotiation_walks_version_register_and_setup() {
+        use neoforge_negotiation::{
+            CommonRegisterPayload, CommonVersionPayload, ConnectionProtocol,
+            ModdedNetworkPayload, ModdedNetworkQueryComponent, ModdedNetworkQueryGroup,
+            ModdedNetworkQueryPayload,
+        };
+
+        let _guard = crate::world_guard();
+        let mut negotiation =
+            live_mod_config_negotiation_begin().expect("the live payload table validates");
+
+        // Step 1: the server speaks first.
+        let (channel, opening) = negotiation.opening().expect("c:version announce");
+        assert_eq!(channel, neoforge_negotiation::COMMON_VERSION_CHANNEL);
+        assert_eq!(
+            CommonVersionPayload::decode(&opening).expect("a valid c:version body"),
+            CommonVersionPayload::supported()
+        );
+        assert!(!negotiation.is_done());
+
+        // Step 2/3: the peer's version list earns the channel table.
+        let peer_versions = CommonVersionPayload::supported().encode().unwrap();
+        let (channel, answer) = negotiation
+            .step(
+                neoforge_negotiation::COMMON_VERSION_CHANNEL,
+                &peer_versions,
+            )
+            .expect("c:register answer");
+        assert_eq!(channel, neoforge_negotiation::COMMON_REGISTER_CHANNEL);
+        let register = CommonRegisterPayload::decode(&answer).expect("a valid c:register body");
+        assert_eq!(register.protocol, ConnectionProtocol::Configuration.name());
+        assert!(
+            !register
+                .channels
+                .iter()
+                .any(|id| id == neoforge_negotiation::COMMON_VERSION_CHANNEL),
+            "builtin pre-negotiation channels are never advertised"
+        );
+        assert!(!negotiation.is_done());
+
+        // A channel outside the handshake earns nothing and advances nothing.
+        assert!(negotiation.step("minecraft:brand", b"\x03megu").is_none());
+        assert!(!negotiation.is_done());
+
+        // Step 4/5: the peer's query resolves into the setup payload.
+        let query = ModdedNetworkQueryPayload {
+            groups: vec![ModdedNetworkQueryGroup {
+                protocol: ConnectionProtocol::Configuration,
+                components: Vec::new(),
+            }],
+        };
+        let (channel, answer) = negotiation
+            .step(
+                neoforge_negotiation::NEOFORGE_REGISTER_CHANNEL,
+                &query.encode().unwrap(),
+            )
+            .expect("neoforge:network setup answer");
+        assert_eq!(channel, neoforge_negotiation::NEOFORGE_NETWORK_CHANNEL);
+        ModdedNetworkPayload::decode(&answer).expect("a valid setup body");
+        assert!(negotiation.is_done());
+
+        // A required channel this build never registered fails the setup, and
+        // the failure payload — not the setup — is what goes back.
+        let mut rejecting =
+            live_mod_config_negotiation_begin().expect("the live payload table validates");
+        let rejecting_query = ModdedNetworkQueryPayload {
+            groups: vec![ModdedNetworkQueryGroup {
+                protocol: ConnectionProtocol::Configuration,
+                components: vec![ModdedNetworkQueryComponent::new("absent:channel", "1")],
+            }],
+        };
+        let (channel, answer) = rejecting
+            .step(
+                neoforge_negotiation::NEOFORGE_REGISTER_CHANNEL,
+                &rejecting_query.encode().unwrap(),
+            )
+            .expect("modded_network_setup_failed answer");
+        assert_eq!(
+            channel,
+            neoforge_negotiation::NEOFORGE_SETUP_FAILED_CHANNEL
+        );
+        assert!(neoforge_negotiation::ModdedNetworkSetupFailedPayload::decode(&answer)
+            .expect("a valid failure body")
+            .failures
+            .iter()
+            .any(|failure| failure.id == "absent:channel"));
+        assert!(rejecting.is_done());
+
+        // A version list this build cannot speak ends the lane without an
+        // answer instead of inventing one.
+        let mut unsupported =
+            live_mod_config_negotiation_begin().expect("the live payload table validates");
+        let bogus = CommonVersionPayload { versions: vec![99] }
+            .encode()
+            .unwrap();
+        assert!(unsupported
+            .step(neoforge_negotiation::COMMON_VERSION_CHANNEL, &bogus)
+            .is_none());
+        assert!(unsupported.is_done());
+    }
+
+    /// The play-session teardown relay removes the caster state exactly once,
+    /// including for a UUID that never cast.
+    #[cfg(feature = "mod-suite")]
+    #[test]
+    fn magic_forget_player_drops_registered_state_once() {
+        let _guard = crate::world_guard();
+        let uuid = [0x5a; 16];
+        *live_magic_state().lock().unwrap_or_else(|e| e.into_inner()) = LiveMagicState::default();
+        live_mod_magic_set_attributes(uuid, lmb_magic::MagicAttributes::default())
+            .expect("a caster entry is created on demand");
+
+        assert!(live_mod_magic_forget_player(uuid));
+        assert!(
+            !live_mod_magic_forget_player(uuid),
+            "disconnect cleanup is idempotent for a UUID that holds nothing"
+        );
+        assert!(live_magic_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .players
+            .is_empty());
+    }
+
+    /// A fired orbital transition is drained by the tick relay: the queue is
+    /// empty afterwards, so fired crossings can never accumulate in memory.
+    #[cfg(feature = "create-offload")]
+    #[test]
+    fn orbital_step_drains_fired_transitions() {
+        use create_adapter::addon_profile::{createaeronautics_profile, create_registry_with_addons};
+        use create_adapter::aeronautics::RigidBodySubWorld;
+        use create_adapter::blockstates::DEFAULT_BASE_STATE_ID;
+        use create_adapter::orbital::{OrbitalTransitionRule, OrbitalTrigger};
+
+        let _guard = crate::world_guard();
+        // The rule table has no unregister and lives in the process-wide
+        // offload bridge, so this test flies a ship in a slot no other test
+        // names: its own rule can then never fire another test's ship, and no
+        // Overworld rule can fire this one.
+        let test_dim = DimId::from_raw(0x7ff0_0001);
+        let addon = createaeronautics_profile();
+        let registry =
+            create_registry_with_addons(DEFAULT_BASE_STATE_ID, std::slice::from_ref(&addon))
+                .expect("the aeronautics addon registers");
+        let canonical = |id: &str| {
+            registry
+                .encode_canonical(registry.default_state(id).expect("a declared block"))
+                .expect("a canonical name")
+                .to_string()
+        };
+        let hull = [
+            ([0, 0, 0], canonical("createaeronautics:airship_assembler")),
+            ([0, 1, 0], canonical("createaeronautics:balloon_envelope")),
+        ]
+        .into_iter()
+        .collect::<BTreeMap<[i32; 3], String>>();
+        let ship = RigidBodySubWorld::assemble(
+            0x0b17,
+            test_dim.raw(),
+            hull,
+            &registry,
+            Some(&addon),
+            100.0,
+        )
+        .expect("a two-block hull assembles");
+
+        let fired = {
+            let mut bridge = mod_offload_bridge()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            bridge.offload.register_orbital_rule(OrbitalTransitionRule::new(
+                "test-relay",
+                test_dim.raw(),
+                OrbitalTrigger::AscendCeiling { ceiling_y: -1000.0 },
+                DimId::End.raw(),
+            ));
+            bridge
+                .offload
+                .register_orbital_ship(ship)
+                .expect("the ship registers once");
+            // `step_orbital_ships_at` queues every fired crossing for the wire
+            // layer; the relay under test is that consumer.
+            bridge.offload.step_orbital_ships(0.05).len()
+        };
+        assert_eq!(fired, 1, "the rule fires on the first stepped tick");
+
+        live_mod_orbital_step();
+        assert!(
+            live_take_orbital_transitions().is_empty(),
+            "the tick relay drains the crossings the router queued"
+        );
+        live_mod_orbital_step();
+        assert!(
+            live_take_orbital_transitions().is_empty(),
+            "an idle tick drains nothing and leaves the queue empty"
+        );
+        mod_offload_bridge()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .offload
+            .unregister_orbital_ship(0x0b17);
     }
 }

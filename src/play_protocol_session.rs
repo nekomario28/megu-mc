@@ -29,6 +29,10 @@ struct PlaySession {
     /// Drops this connection's `ClientInformation` entry when the play session
     /// ends, whether the loop broke cleanly or unwound through a panic.
     client_information_lease: ClientInformationLease,
+    /// Drops this connection's live magic player state on the same two exits,
+    /// so caster attributes, pending spells and status effects cannot be
+    /// inherited by the next session under this UUID.
+    magic_lease: MagicPlayerLease,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -114,6 +118,252 @@ pub(crate) fn send_commands_tree_to_player(me: &Client) -> bool {
         return false;
     }
     send_commands_tree(&mut socket, level).is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// NeoForge loader negotiation over the configuration phase
+//
+// Vanilla 1.21.1 has no loader handshake: the configuration phase is a fixed
+// packet sequence and the play phase assumes both sides agree on the payload
+// table. NeoForge 20.5+ (and Forge 20.5+, and the Forgified-Fabric connector)
+// inserts a `c:version` exchange before the phase's own tasks, and a client
+// that offers modded channels expects the server's answer before it builds its
+// play-side table. Until now those configuration `custom_payload` (`0x02`)
+// frames were consumed and dropped by `run_config_exchange`, so a NeoForge
+// client silently lost every mod channel it had negotiated.
+//
+// The handshake below runs *ahead* of the exchange, and only for a peer that
+// identified itself as a common-networking loader from its own
+// `minecraft:brand` announce — which every vanilla, Fabric and NeoForge client
+// sends as the first two configuration frames. A vanilla peer therefore pays
+// one decode of a frame the phase would have dropped anyway and receives no
+// extra packet, so `--features mod-suite` builds keep a vanilla join
+// byte-identical to a default build's.
+// ---------------------------------------------------------------------------
+
+/// Configuration clientbound `custom_payload` id in protocol 767: the
+/// `(Configuration, Clientbound, "custom_payload", 0x01)` entry of the shared
+/// protocol table, the same owner the play-phase id comes from.
+const CONFIG_S2C_CUSTOM_PAYLOAD_ID: i64 = 0x01;
+/// Configuration serverbound `custom_payload` id (`0x02`).
+const CONFIG_C2S_CUSTOM_PAYLOAD_ID: i64 = 0x02;
+/// The channel a client identifies itself on when the phase opens.
+const CONFIG_BRAND_CHANNEL: &str = "minecraft:brand";
+/// How long the phase waits for the peer's brand announce. Vanilla, Fabric and
+/// NeoForge clients all send it immediately behind their client information, so
+/// this window is only spent by a proxied or scripted peer — which then keeps
+/// the plain vanilla sequence.
+const CONFIG_BRAND_WAIT_MS: u64 = 250;
+/// Whole-handshake budget once the peer is known to be a common-networking
+/// loader. `c:version` → `c:register` → query → setup is one round trip each,
+/// so the budget bounds a peer that stops answering instead of hanging the
+/// login thread.
+const CONFIG_NEGOTIATION_MS: u64 = 1000;
+
+/// Write one configuration `custom_payload` (`0x01`): `VarInt(len) + channel`
+/// then the raw payload, the body shape every `custom_payload` in this crate
+/// uses. `send_packet` owns the length prefix and compression state, so this
+/// rides the same synchronous writer the rest of the phase does.
+fn send_config_custom_payload(
+    s: &mut TcpStream,
+    compression: Option<usize>,
+    channel: &str,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    let mut frame = Vec::with_capacity(channel.len() + payload.len() + 12);
+    write_varint(&mut frame, CONFIG_S2C_CUSTOM_PAYLOAD_ID);
+    write_str(&mut frame, channel);
+    frame.extend_from_slice(payload);
+    write_frame(s, &frame, compression)
+}
+
+/// Split a `custom_payload` body into `(channel, payload)`. The channel length
+/// is a protocol VarInt bounded by the frame the caller already size-checked,
+/// so a forged length can only reject the frame.
+fn decode_config_custom_payload(body: &[u8]) -> Option<(String, Vec<u8>)> {
+    let mut rest = body;
+    let len = read_protocol_i32(&mut rest).and_then(|n| usize::try_from(n).ok())?;
+    if len > rest.len() {
+        return None;
+    }
+    let (channel, payload) = rest.split_at(len);
+    Some((
+        std::str::from_utf8(channel).ok()?.to_owned(),
+        payload.to_vec(),
+    ))
+}
+
+/// One `minecraft:brand` body: `VarInt(len) + UTF-8`, read lossily because the
+/// answer only selects a handshake, never a privilege.
+fn decode_config_brand(payload: &[u8]) -> String {
+    let mut rest = payload;
+    let Some(len) = read_protocol_i32(&mut rest).and_then(|n| usize::try_from(n).ok()) else {
+        return String::new();
+    };
+    String::from_utf8_lossy(&rest[..len.min(rest.len())]).into_owned()
+}
+
+/// One configuration read for the handshake ahead of the exchange.
+enum ConfigNegotiationRead {
+    /// A `custom_payload` the loader handshake may consume.
+    Custom(String, Vec<u8>),
+    /// A frame the phase serviced inline, or one it cannot act on before its own
+    /// solicitations go out — the caller keeps reading either way.
+    Serviced,
+    /// The poll window elapsed with nothing to read.
+    Idle,
+    /// The connection is over: EOF, an malformed client record or a flood.
+    Abort,
+}
+
+/// Poll one configuration frame for the handshake.
+///
+/// Nothing has been written in this phase when this runs, so the only frames a
+/// conforming client can have in flight are its `0x00` client information and
+/// its `0x02` custom payloads: `select_known_packs` (`0x07`) answers our own
+/// `0x0e`, finish (`0x03`) answers our finish, and keep-alive (`0x04`), pong
+/// (`0x05`) and pack status (`0x06`) all answer packets the exchange has not
+/// sent yet. Those, and anything else, are dropped here rather than trusted;
+/// the exchange re-asks for everything it actually needs.
+fn config_negotiation_read(
+    s: &mut TcpStream,
+    rx: &mut RxBuf,
+    compression: Option<usize>,
+    rate: &mut connection_limits::PacketRateLimit,
+    link: &mut ConfigLink,
+) -> ConfigNegotiationRead {
+    let (pid, body) = match rx.next(s) {
+        RxOut::Closed => return ConfigNegotiationRead::Abort,
+        RxOut::Idle => return ConfigNegotiationRead::Idle,
+        RxOut::Frame(pid, body) => (pid, body),
+    };
+    // Counted exactly like `config_next_frame` does: the handshake must not be a
+    // way around the phase's packet budget.
+    let received_at = Instant::now();
+    if !rate.allow(received_at) {
+        if rate.should_disconnect(received_at) {
+            send_config_disconnect(s, compression, "Packet rate limit exceeded");
+            return ConfigNegotiationRead::Abort;
+        }
+        return ConfigNegotiationRead::Serviced;
+    }
+    match pid {
+        0x00 => {
+            if record_config_client_information(link, &body).is_some() {
+                ConfigNegotiationRead::Serviced
+            } else {
+                send_config_disconnect(s, compression, "Invalid client information");
+                ConfigNegotiationRead::Abort
+            }
+        }
+        0x01 => {
+            if let Some((key, payload)) = decode_cookie_response(&body) {
+                link.cookies.insert(key, payload);
+            }
+            ConfigNegotiationRead::Serviced
+        }
+        CONFIG_C2S_CUSTOM_PAYLOAD_ID => match decode_config_custom_payload(&body) {
+            Some((channel, payload)) => ConfigNegotiationRead::Custom(channel, payload),
+            None => ConfigNegotiationRead::Serviced,
+        },
+        _ => ConfigNegotiationRead::Serviced,
+    }
+}
+
+/// Drive the NeoForge loader handshake for this connection, or return `true`
+/// immediately when the peer is not a common-networking loader.
+///
+/// Returns `false` only when the connection must abort; every non-loader peer —
+/// vanilla, Fabric without the connector, a proxy that strips the brand — keeps
+/// the untouched configuration sequence.
+fn config_neoforge_negotiation(
+    s: &mut TcpStream,
+    rx: &mut RxBuf,
+    compression: Option<usize>,
+    rate: &mut connection_limits::PacketRateLimit,
+    link: &mut ConfigLink,
+) -> bool {
+    // The exchange's own poll cadence; without it a peer that stays silent would
+    // hold the login thread on the preplay read timeout instead.
+    s.set_read_timeout(Some(Duration::from_millis(CONFIG_BRAND_WAIT_MS)))
+        .ok();
+    let brand_deadline = Instant::now() + Duration::from_millis(CONFIG_BRAND_WAIT_MS);
+    let mut brand: Option<String> = None;
+    while brand.is_none() {
+        if Instant::now() >= brand_deadline {
+            return true;
+        }
+        match config_negotiation_read(s, rx, compression, rate, link) {
+            ConfigNegotiationRead::Abort => return false,
+            ConfigNegotiationRead::Idle | ConfigNegotiationRead::Serviced => {}
+            ConfigNegotiationRead::Custom(channel, payload) => {
+                if channel == CONFIG_BRAND_CHANNEL {
+                    brand = Some(decode_config_brand(&payload));
+                }
+            }
+        }
+    }
+    let Some(brand) = brand else {
+        return true;
+    };
+    if !live_mod_brand_speaks_common_networking(&brand) {
+        return true;
+    }
+    // `None` on a default build (no loader payload table exists) and on a
+    // `mod-suite` build whose table failed validation: no packet is sent.
+    let Some(mut negotiation) = live_mod_config_negotiation_begin() else {
+        return true;
+    };
+    let Some((channel, body)) = negotiation.opening() else {
+        return true;
+    };
+    if send_config_custom_payload(s, compression, channel, &body).is_err() {
+        return false;
+    }
+    let handshake_deadline = Instant::now() + Duration::from_millis(CONFIG_NEGOTIATION_MS);
+    while !negotiation.is_done() {
+        if Instant::now() >= handshake_deadline {
+            // The peer stopped answering mid-handshake. What it already agreed
+            // to is armed; the play phase simply advertises the subset.
+            eprintln!(
+                "[spine] NeoForge configuration handshake incomplete; continuing with the negotiated subset"
+            );
+            break;
+        }
+        match config_negotiation_read(s, rx, compression, rate, link) {
+            ConfigNegotiationRead::Abort => return false,
+            ConfigNegotiationRead::Idle | ConfigNegotiationRead::Serviced => {}
+            ConfigNegotiationRead::Custom(channel, payload) => {
+                if let Some((answer_channel, answer)) = negotiation.step(&channel, &payload) {
+                    if send_config_custom_payload(s, compression, answer_channel, &answer).is_err()
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Removes this player's live magic state when the play session ends, whether
+/// the loop broke cleanly or unwound through a panic.
+///
+/// It rides the session struct, so it is bound at registration and released
+/// with the rest of the teardown — the guard's logout save and this removal
+/// therefore cannot straddle a reconnect, whatever order the fields drop in.
+struct MagicPlayerLease([u8; 16]);
+
+impl MagicPlayerLease {
+    fn new(uuid: [u8; 16]) -> Self {
+        Self(uuid)
+    }
+}
+
+impl Drop for MagicPlayerLease {
+    fn drop(&mut self) {
+        live_mod_magic_forget_player(self.0);
+    }
 }
 
 fn negotiate_preplay_session(mut s: TcpStream) -> Option<PreplaySession> {
@@ -325,6 +575,14 @@ fn negotiate_preplay_session(mut s: TcpStream) -> Option<PreplaySession> {
     // bare replay. `rx` buffers partial frames across the poll timeouts.
     let mut rx = RxBuf::new(compression);
     let mut link = ConfigLink::new(client_view);
+    // Loader negotiation runs before the exchange, while nothing has been
+    // written in this phase yet: the only frames in flight are the peer's client
+    // information and its `0x02` custom payloads, which is exactly the window
+    // `config_negotiation_read` documents. A vanilla peer keeps the plain
+    // sequence, so this is one frame decode for it and zero extra packets.
+    if !config_neoforge_negotiation(&mut s, &mut rx, compression, &mut preplay_rate, &mut link) {
+        return None;
+    }
     if !run_config_exchange(
         &mut s,
         &mut rx,
@@ -972,6 +1230,7 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
     // runs the whole disconnect teardown when this function's scope ends —
     // a clean `'conn` break and a panic unwind take the same path. `handle`'s
     // `forget_live_client` then sweeps anything a mid-unwind teardown missed.
+    let magic_lease = MagicPlayerLease::new(player_uuid);
     let disconnect_guard = ConnectionCleanupGuard::new(me.clone(), &peer, login);
     // An operator change can happen during the initial chunk stream, before
     // the client is present in the online list used by /op and /reload.
@@ -1067,6 +1326,7 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
         disconnect_guard,
         cipher_guard,
         compression_registration,
+        magic_lease,
     })
 }
 
@@ -1079,6 +1339,10 @@ fn run_play_session(session: PlaySession) {
         mut retry_chunks,
         mut view,
         initial_held,
+        // Bound before the disconnect guard so the guard's teardown runs first:
+        // drop order is the reverse of this pattern, and the magic state is
+        // removed once the player is off the online list.
+        magic_lease: _magic_lease,
         disconnect_guard: _disconnect_guard,
         cipher_guard: _cipher_guard,
         compression_registration: _compression_registration,
@@ -1503,5 +1767,281 @@ mod set_clientinfo_1_session_tests {
         );
         forget_client_information(me.eid);
         assert_eq!(status_sample_entry(&me), (me.name.clone(), me.uuid));
+    }
+}
+
+/// The configuration-phase loader relay on real sockets: a vanilla brand never
+/// earns a packet, a NeoForge brand walks `c:version` → `c:register` →
+/// `neoforge:network`, and the play-session leases drop exactly what they own.
+#[cfg(test)]
+mod config_negotiation_session_tests {
+    use super::*;
+
+    /// One uncompressed configuration frame: `VarInt(len)` + `VarInt(id)` +
+    /// body, the shape `RxBuf` decodes.
+    fn config_frame(id: i64, body: &[u8]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        write_varint(&mut payload, id);
+        payload.extend_from_slice(body);
+        let mut frame = Vec::new();
+        write_varint(&mut frame, payload.len() as i64);
+        frame.extend_from_slice(&payload);
+        frame
+    }
+
+    /// A `custom_payload` (`0x02`) body for `channel`: `VarInt(len) + channel`
+    /// then the raw payload.
+    fn custom_payload_body(channel: &str, payload: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        write_str(&mut body, channel);
+        body.extend_from_slice(payload);
+        body
+    }
+
+    /// The `0x00` body this file's other tests already use: `en_us`, view
+    /// distance 8, full chat, main hand 1, no filtering, listing on.
+    fn client_information_body() -> Vec<u8> {
+        let mut body = Vec::new();
+        write_str(&mut body, "en_us");
+        body.push(8);
+        write_varint(&mut body, 0);
+        body.push(1);
+        body.push(0x7f);
+        write_varint(&mut body, 1);
+        body.push(0);
+        body.push(0);
+        body
+    }
+
+    /// `minecraft:brand`'s body: one `VarInt(len) + UTF-8` string.
+    fn brand_body(brand: &str) -> Vec<u8> {
+        let mut body = Vec::new();
+        write_str(&mut body, brand);
+        body
+    }
+
+    /// Read one uncompressed frame from `stream` as `(id, body)`.
+    fn read_frame(stream: &mut TcpStream) -> Option<(i64, Vec<u8>)> {
+        let mut length = 0i64;
+        let mut shift = 0;
+        loop {
+            let mut byte = [0u8; 1];
+            stream.read_exact(&mut byte).ok()?;
+            length |= i64::from(byte[0] & 0x7f) << shift;
+            if byte[0] & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+            if shift > 28 {
+                return None;
+            }
+        }
+        let mut body = vec![0u8; usize::try_from(length).ok()?];
+        stream.read_exact(&mut body).ok()?;
+        let mut rest = body.as_slice();
+        let id = read_varint(&mut rest)?;
+        Some((id, rest.to_vec()))
+    }
+
+    /// A connected loopback pair: `(server-side, peer-side)`.
+    fn loopback_pair() -> (TcpStream, TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local address");
+        let peer = TcpStream::connect(addr).expect("connect");
+        let (server, _) = listener.accept().expect("accept");
+        server.set_nodelay(true).ok();
+        peer.set_nodelay(true).ok();
+        (server, peer)
+    }
+
+    /// A vanilla peer keeps the untouched configuration sequence: its record is
+    /// serviced and not one byte goes back on the socket.
+    #[test]
+    fn vanilla_brand_never_opens_a_loader_handshake() {
+        let (mut server, mut peer) = loopback_pair();
+        peer.write_all(&config_frame(0x00, &client_information_body()))
+            .expect("client information");
+        peer.write_all(&config_frame(
+            0x02,
+            &custom_payload_body(CONFIG_BRAND_CHANNEL, &brand_body("vanilla")),
+        ))
+        .expect("brand announce");
+        peer.set_read_timeout(Some(Duration::from_millis(200))).ok();
+
+        let mut rx = RxBuf::new(None);
+        let mut rate = connection_limits::PacketRateLimit::new(Instant::now());
+        let mut link = ConfigLink::new(8);
+        assert!(config_neoforge_negotiation(
+            &mut server,
+            &mut rx,
+            None,
+            &mut rate,
+            &mut link
+        ));
+        assert!(
+            link.client_information.is_some(),
+            "the peer's client information is serviced by the relay"
+        );
+        let mut buf = [0u8; 64];
+        match peer.read(&mut buf) {
+            Err(error) => assert!(
+                matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ),
+                "unexpected read error: {error}"
+            ),
+            Ok(read) => {
+                panic!("a vanilla peer must get no configuration payload, got {read} bytes")
+            }
+        }
+    }
+
+    /// A peer that never announces a brand — a proxy or a scripted client — also
+    /// keeps the vanilla sequence; the relay only spends its bounded window.
+    #[test]
+    fn a_peer_without_a_brand_keeps_the_vanilla_sequence() {
+        let (mut server, mut peer) = loopback_pair();
+        peer.write_all(&config_frame(0x00, &client_information_body()))
+            .expect("client information");
+        peer.set_read_timeout(Some(Duration::from_millis(50))).ok();
+
+        let mut rx = RxBuf::new(None);
+        let mut rate = connection_limits::PacketRateLimit::new(Instant::now());
+        let mut link = ConfigLink::new(8);
+        let started = Instant::now();
+        assert!(config_neoforge_negotiation(
+            &mut server,
+            &mut rx,
+            None,
+            &mut rate,
+            &mut link
+        ));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the relay must give up inside its own window, not the preplay timeout"
+        );
+        let mut buf = [0u8; 64];
+        assert!(
+            peer.read(&mut buf).is_err(),
+            "no configuration payload may be written to a peer without a brand"
+        );
+    }
+
+    /// The wired handshake, end to end over a socket: the peer sees exactly
+    /// `c:version`, `c:register` and the `neoforge:network` setup, and its own
+    /// `c:version` / `neoforge:register` replies drive the state machine.
+    #[cfg(feature = "mod-suite")]
+    #[test]
+    fn neoforge_brand_walks_the_configuration_handshake() {
+        use neoforge_negotiation::{
+            CommonVersionPayload, ConnectionProtocol, ModdedNetworkQueryComponent,
+            ModdedNetworkQueryGroup, ModdedNetworkQueryPayload,
+        };
+
+        let _guard = crate::world_guard();
+        let (mut server, mut peer) = loopback_pair();
+        peer.write_all(&config_frame(0x00, &client_information_body()))
+            .expect("client information");
+        peer.write_all(&config_frame(
+            0x02,
+            &custom_payload_body(CONFIG_BRAND_CHANNEL, &brand_body("neoforge")),
+        ))
+        .expect("brand announce");
+        peer.set_read_timeout(Some(Duration::from_secs(5))).ok();
+
+        let peer_lane = std::thread::spawn(move || {
+            let mut seen: Vec<String> = Vec::new();
+            let (id, body) = read_frame(&mut peer).expect("the c:version opening");
+            assert_eq!(id, CONFIG_S2C_CUSTOM_PAYLOAD_ID);
+            let (channel, payload) = decode_config_custom_payload(&body).expect("a payload body");
+            assert_eq!(channel, neoforge_negotiation::COMMON_VERSION_CHANNEL);
+            assert_eq!(
+                CommonVersionPayload::decode(&payload).expect("a valid c:version"),
+                CommonVersionPayload::supported()
+            );
+            seen.push(channel);
+            peer.write_all(&config_frame(
+                0x02,
+                &custom_payload_body(
+                    neoforge_negotiation::COMMON_VERSION_CHANNEL,
+                    &CommonVersionPayload::supported().encode().unwrap(),
+                ),
+            ))
+            .expect("client c:version");
+
+            let (id, body) = read_frame(&mut peer).expect("the c:register answer");
+            assert_eq!(id, CONFIG_S2C_CUSTOM_PAYLOAD_ID);
+            let (channel, _) = decode_config_custom_payload(&body).expect("a payload body");
+            assert_eq!(channel, neoforge_negotiation::COMMON_REGISTER_CHANNEL);
+            seen.push(channel);
+
+            let query = ModdedNetworkQueryPayload {
+                groups: vec![ModdedNetworkQueryGroup {
+                    protocol: ConnectionProtocol::Configuration,
+                    components: Vec::new(),
+                }],
+            };
+            peer.write_all(&config_frame(
+                0x02,
+                &custom_payload_body(
+                    neoforge_negotiation::NEOFORGE_REGISTER_CHANNEL,
+                    &query.encode().unwrap(),
+                ),
+            ))
+            .expect("client query");
+
+            let (id, body) = read_frame(&mut peer).expect("the setup answer");
+            assert_eq!(id, CONFIG_S2C_CUSTOM_PAYLOAD_ID);
+            let (channel, payload) = decode_config_custom_payload(&body).expect("a payload body");
+            assert_eq!(channel, neoforge_negotiation::NEOFORGE_NETWORK_CHANNEL);
+            neoforge_negotiation::ModdedNetworkPayload::decode(&payload)
+                .expect("a valid setup body");
+            seen.push(channel);
+            seen
+        });
+
+        let mut rx = RxBuf::new(None);
+        let mut rate = connection_limits::PacketRateLimit::new(Instant::now());
+        let mut link = ConfigLink::new(8);
+        assert!(config_neoforge_negotiation(
+            &mut server,
+            &mut rx,
+            None,
+            &mut rate,
+            &mut link
+        ));
+        assert_eq!(
+            peer_lane.join().expect("the peer lane finishes"),
+            vec![
+                neoforge_negotiation::COMMON_VERSION_CHANNEL.to_owned(),
+                neoforge_negotiation::COMMON_REGISTER_CHANNEL.to_owned(),
+                neoforge_negotiation::NEOFORGE_NETWORK_CHANNEL.to_owned(),
+            ]
+        );
+    }
+
+    /// Both leases are one code path in both builds; the magic one drops the
+    /// session's caster state where a magic runtime exists.
+    #[cfg(feature = "mod-suite")]
+    #[test]
+    fn magic_lease_removes_the_sessions_caster_state() {
+        let _guard = crate::world_guard();
+        let has_player = |uuid: [u8; 16]| {
+            live_magic_state()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .players
+                .contains_key(&uuid)
+        };
+        let uuid = [0x44; 16];
+        live_mod_magic_set_attributes(uuid, lmb_magic::MagicAttributes::default())
+            .expect("a caster entry is created on demand");
+        assert!(has_player(uuid));
+        drop(MagicPlayerLease::new(uuid));
+        assert!(
+            !has_player(uuid),
+            "the lease owns the disconnected session's magic state"
+        );
     }
 }
