@@ -5008,6 +5008,26 @@ struct LiveTrialSpawner {
     spawn_potential: Option<String>,
 }
 
+/// Ceiling on each live trial-chamber store below. Both are keyed by block
+/// position and normally bounded by `register_trial_chamber_block` /
+/// `remove_trial_chamber_block` following block set/break, plus the per-tick
+/// sweep that drops positions whose block is gone; this is the defensive
+/// backstop for a world that streams more chambers than one sweep has visited.
+/// An evicted position re-registers on its next block update.
+const MAX_LIVE_TRIAL_CHAMBERS: usize = 65_536;
+
+/// Enforce [`MAX_LIVE_TRIAL_CHAMBERS`] on one trial-chamber store by evicting
+/// arbitrary excess positions (`HashMap` order is unspecified, so which one goes
+/// is not a promise).
+fn evict_excess_trial_chambers<V>(map: &mut HashMap<DimBlockPos, V>) {
+    while map.len() > MAX_LIVE_TRIAL_CHAMBERS {
+        let Some(pos) = map.keys().next().copied() else {
+            break;
+        };
+        map.remove(&pos);
+    }
+}
+
 fn live_trial_vaults(
 ) -> &'static Mutex<HashMap<DimBlockPos, crate::chest_loot::TrialVaultState>> {
     static VAULTS: OnceLock<Mutex<HashMap<DimBlockPos, crate::chest_loot::TrialVaultState>>> =
@@ -5073,13 +5093,15 @@ pub(crate) fn register_trial_chamber_block(
     let state = block_at_dim(dim, x, y, z);
     let name = reg.name_of(state);
     if name == VAULT_BLOCK_ID {
-        live_trial_vaults()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(key)
-            .or_insert_with(|| {
+        {
+            let mut vaults = live_trial_vaults()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            vaults.entry(key).or_insert_with(|| {
                 crate::chest_loot::TrialVaultState::new(trial_chamber_ominous(reg, state))
             });
+            evict_excess_trial_chambers(&mut vaults);
+        }
         return true;
     }
     if name != TRIAL_SPAWNER_BLOCK_ID {
@@ -5096,6 +5118,7 @@ pub(crate) fn register_trial_chamber_block(
     if spawner.spawn_potential.is_none() {
         spawner.spawn_potential = spawn_potential.map(str::to_owned);
     }
+    evict_excess_trial_chambers(&mut spawners);
     true
 }
 

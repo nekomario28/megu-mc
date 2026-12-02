@@ -571,6 +571,14 @@ struct EnchantmentEffectMemo {
     effects: EnchantmentEffects,
 }
 
+/// Ceiling on the parsed-enchantment memo below. Every memo is keyed by the
+/// registry id of an enchantment the enabled packs define, and a `/reload` that
+/// renames its whole set re-parses under a fresh key set, so the ceiling is what
+/// keeps a reload loop from accumulating bodies. Clearing costs one re-parse per
+/// enchantment read afterwards — never a wrong answer, because the body
+/// comparison below is what decides a re-parse.
+const MAX_ENCHANTMENT_EFFECT_MEMOS: usize = 4096;
+
 fn enchantment_effect_memos() -> &'static Mutex<HashMap<i64, EnchantmentEffectMemo>> {
     static MEMOS: OnceLock<Mutex<HashMap<i64, EnchantmentEffectMemo>>> = OnceLock::new();
     MEMOS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -592,6 +600,9 @@ fn loaded_enchantment_effects(enchantment: i64) -> Option<EnchantmentEffects> {
         .get(&enchantment)
         .is_some_and(|memo| memo.body == entry.raw)
     {
+        if memos.len() >= MAX_ENCHANTMENT_EFFECT_MEMOS {
+            memos.clear();
+        }
         memos.insert(
             enchantment,
             EnchantmentEffectMemo {

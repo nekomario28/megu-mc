@@ -1590,6 +1590,30 @@ pub(crate) fn missing_loot_enchantments() -> Vec<String> {
 // evaluator that resolves a reference is the one that must own the store.
 // ---------------------------------------------------------------------------
 
+/// Ceiling on each `data/<ns>/{predicate,item_modifier}/*.json` registry. The
+/// enabled pack set is the real bound (vanilla ships a few dozen documents), so
+/// a pack list past this is malformed or adversarial rather than real: the
+/// excess is dropped by id order — never by `HashMap` order, so two loads of the
+/// same packs keep the same documents — and the drop is reported instead of the
+/// registry growing with the pack list.
+const MAX_LOOT_DOCUMENTS: usize = 4096;
+
+/// Drop every document past [`MAX_LOOT_DOCUMENTS`], by id order, and say so.
+fn bound_loot_documents(kind: &str, bodies: &mut HashMap<String, String>) {
+    if bodies.len() <= MAX_LOOT_DOCUMENTS {
+        return;
+    }
+    let mut ids: Vec<String> = bodies.keys().cloned().collect();
+    ids.sort_unstable();
+    for id in ids.iter().skip(MAX_LOOT_DOCUMENTS) {
+        bodies.remove(id);
+    }
+    eprintln!(
+        "megu-server: loot: the {kind} registry carries more than {MAX_LOOT_DOCUMENTS} \
+         documents; the ids past that ceiling are not published"
+    );
+}
+
 /// `data/<ns>/predicate/*.json` bodies keyed `ns:path`. The datapack loader
 /// publishes this map; every `predicate/*` consumer — the command executor's
 /// `execute if predicate`, a loot table's `reference` — reads the one map.
@@ -1601,7 +1625,8 @@ pub(crate) fn predicate_bodies() -> &'static Mutex<HashMap<String, String>> {
 /// Replace the whole predicate registry. The loader builds a fresh map per pack
 /// set and publishes it once, so a `/reload` that drops a predicate cannot leave
 /// the previous body behind.
-pub(crate) fn publish_predicate_bodies(bodies: HashMap<String, String>) {
+pub(crate) fn publish_predicate_bodies(mut bodies: HashMap<String, String>) {
+    bound_loot_documents("predicate", &mut bodies);
     *predicate_bodies().lock().unwrap_or_else(|e| e.into_inner()) = bodies;
 }
 
@@ -1622,18 +1647,26 @@ fn item_modifier_bodies() -> &'static Mutex<HashMap<String, String>> {
 
 /// Replace the whole item-modifier registry, with the same reload semantics as
 /// [`publish_predicate_bodies`].
-pub(crate) fn publish_item_modifier_bodies(bodies: HashMap<String, String>) {
+pub(crate) fn publish_item_modifier_bodies(mut bodies: HashMap<String, String>) {
+    bound_loot_documents("item_modifier", &mut bodies);
     *item_modifier_bodies().lock().unwrap_or_else(|e| e.into_inner()) = bodies;
 }
 
 /// Record one `data/<ns>/item_modifier/*.json` body. The incremental form exists
 /// for a loader that walks packs file by file; [`publish_item_modifier_bodies`]
 /// is the whole-set form a `/reload` uses.
+///
+/// The store stops taking new ids at [`MAX_LOOT_DOCUMENTS`], which is the same
+/// ceiling the whole-set form enforces, so the two paths publish the same set.
 pub(crate) fn note_item_modifier_body(id: &str, body: &str) {
-    item_modifier_bodies()
+    let id = loot_id(id);
+    let mut bodies = item_modifier_bodies()
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(loot_id(id), body.to_owned());
+        .unwrap_or_else(|e| e.into_inner());
+    if bodies.len() >= MAX_LOOT_DOCUMENTS && !bodies.contains_key(&id) {
+        return;
+    }
+    bodies.insert(id, body.to_owned());
 }
 
 /// The raw JSON body of item modifier `ns:path`.
@@ -2843,7 +2876,11 @@ fn expand_enchantment_tag_members(members: &[String]) -> Vec<String> {
 /// loads its pack later must be able to resolve the same id.
 pub(crate) fn loot_enchantment_fact(id: &str) -> Option<LootEnchantmentFact> {
     static CACHE: OnceLock<Mutex<HashMap<(u64, String), LootEnchantmentFact>>> = OnceLock::new();
-    const CAP: usize = 4096;
+    /// Distinct `(content revision, enchantment id)` facts kept between reloads.
+    /// Truncating a pack set that scales its enchantment count hits the ceiling
+    /// and clears, so the cache follows the published registry instead of
+    /// growing with every revision a `/reload` mints.
+    const MAX_LOOT_ENCHANTMENT_FACTS: usize = 4096;
     let key = (crate::content_revision(), loot_id(id));
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(hit) = cache
@@ -2865,7 +2902,7 @@ pub(crate) fn loot_enchantment_fact(id: &str) -> Option<LootEnchantmentFact> {
         exclusive_set: expand_enchantment_tag_members(&facts.exclusive_set),
     };
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.len() >= CAP {
+    if guard.len() >= MAX_LOOT_ENCHANTMENT_FACTS {
         guard.clear();
     }
     guard.insert(key, fact.clone());

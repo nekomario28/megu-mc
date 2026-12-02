@@ -250,6 +250,13 @@ fn state_from_arg(arg: &str) -> Option<u32> {
     Some(base)
 }
 
+/// Ceiling on the stripped-build default-state table. The version pack names
+/// ~1 100 blocks and a modded pack adds to that through
+/// `block_registry::MAX_DYNAMIC_MOD_BLOCKS`, so this only catches a swapped or
+/// malformed `blocks*.json`: a name past the ceiling is not indexed and answers
+/// `None` exactly as an unknown block does.
+const MAX_STRIPPED_BLOCK_DEFAULTS: usize = 1 << 16;
+
 /// The default state id of a bare block name, read from the version pack the
 /// runtime block registry indexes (`blocks*.json`'s `defaultState` column).
 /// `reg.checked_state(name, &[])` stays the only source whenever `breg()` loaded;
@@ -276,6 +283,7 @@ fn stripped_block_default(name: &str) -> Option<u32> {
                     crate::json::jnum(row, "defaultState")? as u32,
                 ))
             })
+            .take(MAX_STRIPPED_BLOCK_DEFAULTS)
             .collect()
     });
     // `Block.BLOCK_STATE_REGISTRY` id 0 is air in every 1.21.1 world, and a
@@ -300,71 +308,82 @@ pub(crate) fn name_to_state(name: &str) -> Option<u32> {
     }
 }
 
-#[test]
-fn commands_core_name_to_state_keeps_alias_and_namespace_rules() {
-    assert_eq!(name_to_state("growth_lamp"), Some(ST_GROWTH_LAMP));
-    assert_eq!(name_to_state("minecraft:growth_lamp"), Some(ST_GROWTH_LAMP));
-    assert_eq!(name_to_state("minecraft:minecraft:stone"), None);
-    assert_eq!(name_to_state("minecraft:minecraft:growth_lamp"), None);
-    assert_eq!(name_to_state("other:stone"), None);
-}
+#[cfg(test)]
+mod stripped_block_default_tests {
+    use super::*;
 
-/// The stripped-build fallback is the version pack's own `defaultState` column,
-/// not a second copy of it: every block the artifact names answers with the
-/// artifact's value, and a tree without the pack answers only the air id.
-#[test]
-fn commands_core_stripped_block_defaults_read_the_version_pack() {
-    assert_eq!(stripped_block_default("air"), Some(0), "air is state 0 always");
-    let pack = crate::block_registry::VersionAssetPaths::resolve().blocks;
-    let Ok(bytes) = std::fs::read(pack) else {
-        assert_eq!(stripped_block_default("stone"), None, "no pack, no derivation");
-        return;
-    };
-    let rows = jparse(&bytes).expect("valid block metadata");
-    let rows = rows.as_arr().expect("block metadata array");
-    assert!(rows.len() > 1_000, "{} blocks", rows.len());
-    for row in rows {
-        let name = crate::json::jstr(row, "name").expect("block name");
-        let expected = crate::json::jnum(row, "defaultState").expect("default state") as u32;
-        assert_eq!(stripped_block_default(&name), Some(expected), "{name}");
+    #[test]
+    fn commands_core_name_to_state_keeps_alias_and_namespace_rules() {
+        assert_eq!(name_to_state("growth_lamp"), Some(ST_GROWTH_LAMP));
+        assert_eq!(name_to_state("minecraft:growth_lamp"), Some(ST_GROWTH_LAMP));
+        assert_eq!(name_to_state("minecraft:minecraft:stone"), None);
+        assert_eq!(name_to_state("minecraft:minecraft:growth_lamp"), None);
+        assert_eq!(name_to_state("other:stone"), None);
     }
-    assert_eq!(stripped_block_default("not_a_real_block"), None);
-}
 
-#[test]
-#[cfg(megu_vanilla_data)]
-fn commands_core_name_to_state_matches_vanilla_registry() {
-    let _world = world_guard();
-    let reg = breg().expect("complete 1.21.1 block registry");
-    for (name, state) in [
-        ("air", 0),
-        ("stone", 1),
-        ("oak_log", 131),
-        ("water", 80),
-        ("lava", 96),
-        ("chest", 2955),
-        ("furnace", 4295),
-        ("dried_kelp_block", 12787),
-        ("command_block", 7912),
-        ("trial_spawner", 26644),
-        ("vault", 26654),
-    ] {
-        assert_eq!(name_to_state(name), Some(state), "{name}");
+    /// The stripped-build fallback is the version pack's own `defaultState`
+    /// column, not a second copy of it: every block the artifact names answers
+    /// with the artifact's value, and a tree without the pack answers only the
+    /// air id.
+    #[test]
+    fn commands_core_stripped_block_defaults_read_the_version_pack() {
+        assert_eq!(stripped_block_default("air"), Some(0), "air is state 0 always");
+        let pack = crate::block_registry::VersionAssetPaths::resolve().blocks;
+        let Ok(bytes) = std::fs::read(pack) else {
+            assert_eq!(
+                stripped_block_default("stone"),
+                None,
+                "no pack, no derivation"
+            );
+            return;
+        };
+        let rows = jparse(&bytes).expect("valid block metadata");
+        let rows = rows.as_arr().expect("block metadata array");
+        assert!(rows.len() > 1_000, "{} blocks", rows.len());
+        for row in rows {
+            let name = crate::json::jstr(row, "name").expect("block name");
+            let expected = crate::json::jnum(row, "defaultState").expect("default state") as u32;
+            assert_eq!(stripped_block_default(&name), Some(expected), "{name}");
+        }
+        assert_eq!(stripped_block_default("not_a_real_block"), None);
     }
-    assert_eq!(name_to_state("not_a_real_block"), None);
-    assert_eq!(name_to_state("minecraft:not_a_real_block"), None);
 
-    let bytes = std::fs::read("assets/blocks_1211.json").expect("1.21.1 block metadata");
-    let blocks = jparse(&bytes).expect("valid block metadata");
-    let blocks = blocks.as_arr().expect("block metadata array");
-    assert_eq!(blocks.len(), 1060);
-    for block in blocks {
-        let name = crate::json::jstr(block, "name").expect("block name");
-        let expected = crate::json::jnum(block, "defaultState").expect("default state id") as u32;
-        let namespaced = format!("minecraft:{name}");
-        assert_eq!(reg.checked_state(&namespaced, &[]), Some(expected), "{name}");
-        assert_eq!(name_to_state(&name), Some(expected), "{name}");
-        assert_eq!(name_to_state(&namespaced), Some(expected), "{namespaced}");
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn commands_core_name_to_state_matches_vanilla_registry() {
+        let _world = world_guard();
+        let reg = breg().expect("complete 1.21.1 block registry");
+        for (name, state) in [
+            ("air", 0),
+            ("stone", 1),
+            ("oak_log", 131),
+            ("water", 80),
+            ("lava", 96),
+            ("chest", 2955),
+            ("furnace", 4295),
+            ("dried_kelp_block", 12787),
+            ("command_block", 7912),
+            ("trial_spawner", 26644),
+            ("vault", 26654),
+        ] {
+            assert_eq!(name_to_state(name), Some(state), "{name}");
+        }
+        assert_eq!(name_to_state("not_a_real_block"), None);
+        assert_eq!(name_to_state("minecraft:not_a_real_block"), None);
+
+        let bytes = std::fs::read("assets/blocks_1211.json").expect("1.21.1 block metadata");
+        let blocks = jparse(&bytes).expect("valid block metadata");
+        let blocks = blocks.as_arr().expect("block metadata array");
+        assert_eq!(blocks.len(), 1060);
+        for block in blocks {
+            let name = crate::json::jstr(block, "name").expect("block name");
+            let expected =
+                crate::json::jnum(block, "defaultState").expect("default state id") as u32;
+            let namespaced = format!("minecraft:{name}");
+            assert_eq!(reg.checked_state(&namespaced, &[]), Some(expected), "{name}");
+            assert_eq!(name_to_state(&name), Some(expected), "{name}");
+            assert_eq!(name_to_state(&namespaced), Some(expected), "{namespaced}");
+        }
     }
 }
 
@@ -3199,6 +3218,13 @@ fn objective_number_format_wire(name: &str) -> Option<ObjectiveNumberFormatWire>
     }
 }
 
+/// Ceiling on the two command-layer objective override tables
+/// ([`scoreboard_objective_auto_update`], [`scoreboard_objective_number_formats`]).
+/// Both mirror live objectives and are dropped with them, so this bounds a
+/// scoreboard that outgrows any real objective set: the write is then refused
+/// and the command reports why instead of the override going missing silently.
+const MAX_SCOREBOARD_OBJECTIVE_OVERRIDES: usize = 4096;
+
 /// `Objective.displayAutoUpdate`: a command-writable `Objective` field the
 /// scoreboard engine record (`ScoreboardObjective` in `world_mechanisms.rs`)
 /// does not model. Keyed by objective name, dropped with the objective.
@@ -3324,10 +3350,19 @@ fn apply_scoreboard_command(board: &mut ScoreboardEngine, args: &[&str]) -> Resu
             if !board.objectives.contains_key(*name) {
                 return Err(format!("Unknown objective: {name}"));
             }
-            scoreboard_objective_auto_update()
+            let mut overrides = scoreboard_objective_auto_update()
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert((*name).to_owned(), auto_update);
+                .unwrap_or_else(|e| e.into_inner());
+            if overrides.len() >= MAX_SCOREBOARD_OBJECTIVE_OVERRIDES
+                && !overrides.contains_key(*name)
+            {
+                return Err(format!(
+                    "Objective auto-update overrides are capped at \
+                     {MAX_SCOREBOARD_OBJECTIVE_OVERRIDES}; remove an objective before adding \
+                     another"
+                ));
+            }
+            overrides.insert((*name).to_owned(), auto_update);
             format!("Changed auto-update of objective {name}")
         }
         ["objectives", "modify", name, "numberformat", rest @ ..] => {
@@ -3349,6 +3384,14 @@ fn apply_scoreboard_command(board: &mut ScoreboardEngine, args: &[&str]) -> Resu
                 .unwrap_or_else(|e| e.into_inner());
             if matches!(format, ObjectiveNumberFormat::Default) {
                 formats.remove(*name);
+            } else if formats.len() >= MAX_SCOREBOARD_OBJECTIVE_OVERRIDES
+                && !formats.contains_key(*name)
+            {
+                return Err(format!(
+                    "Objective number formats are capped at \
+                     {MAX_SCOREBOARD_OBJECTIVE_OVERRIDES}; remove an objective before adding \
+                     another"
+                ));
             } else {
                 formats.insert((*name).to_owned(), format);
             }
@@ -3408,7 +3451,12 @@ fn apply_scoreboard_command(board: &mut ScoreboardEngine, args: &[&str]) -> Resu
             if !tracked(name) {
                 return Ok(reply);
             }
-            let objective = board.objective(name).unwrap();
+            // `tracked` reads the display slots, so the objective normally
+            // exists here; a slot naming an objective the board has already
+            // dropped has nothing to advertise.
+            let Some(objective) = board.objective(name) else {
+                return Ok(reply);
+            };
             encode_scoreboard_objective(ScoreboardObjectivePacket::Create(objective, None))
         }
         ["objectives", "remove", name] => {
@@ -3431,7 +3479,12 @@ fn apply_scoreboard_command(board: &mut ScoreboardEngine, args: &[&str]) -> Resu
             // broadcast) or stops being tracked (`getStopTrackingPackets`:
             // the remove packet); the new objective then gets a display
             // packet when already tracked, or `getStartTrackingPackets`.
-            let slot = ScoreboardDisplaySlot::parse(slot).unwrap();
+            // The command handler already parsed this slot when it executed, so
+            // an unparsable name here is a slot the board cannot hold: there is
+            // no display packet to broadcast for it.
+            let Some(slot) = ScoreboardDisplaySlot::parse(slot) else {
+                return Ok(reply);
+            };
             let old = prior_display[slot as usize].clone();
             let new = board.display(slot);
             if let Some(old) = old.as_deref().filter(|old| Some(*old) != new) {
@@ -3463,8 +3516,11 @@ fn apply_scoreboard_command(board: &mut ScoreboardEngine, args: &[&str]) -> Resu
             // place (`ClientboundSetObjectivePacket(Objective, METHOD_CHANGE)`
             // reads all three off the `Objective`).
             let wire = objective_number_format_wire(name);
+            let Some(objective) = board.objective(name) else {
+                return Ok(reply);
+            };
             encode_scoreboard_objective(ScoreboardObjectivePacket::Update(
-                board.objective(name).unwrap(),
+                objective,
                 wire.as_ref().map(ObjectiveNumberFormatWire::wire),
             ))
         }
@@ -10001,11 +10057,29 @@ fn register_managed_world_dimension(id: &str, generator: WorldGenerator) -> Resu
     Ok(())
 }
 
+/// Ceiling on the per-world generator-seed memo. A managed world comes from the
+/// save directory, so the real bound is the directory's world count; this is the
+/// defensive backstop for a tree that streams more worlds than one session
+/// installs. An evicted world re-installs its generator on its next entry, which
+/// is the same idempotent path a first entry takes.
+const MAX_MANAGED_WORLD_GENERATOR_SEEDS: usize = 4096;
+
 /// Which seed each managed world's generator was last installed with; see
 /// [`ensure_managed_world_generator`].
 fn managed_world_generator_seeds() -> &'static Mutex<HashMap<String, u64>> {
     static SEEDS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
     SEEDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Enforce [`MAX_MANAGED_WORLD_GENERATOR_SEEDS`] after an install. HashMap
+/// iteration order is arbitrary; an evicted world id simply installs again.
+fn bound_managed_world_generator_seeds(seeds: &mut HashMap<String, u64>) {
+    while seeds.len() > MAX_MANAGED_WORLD_GENERATOR_SEEDS {
+        let Some(id) = seeds.keys().next().cloned() else {
+            break;
+        };
+        seeds.remove(&id);
+    }
 }
 
 /// `true` while every managed generator installed in this process used the
@@ -10060,10 +10134,13 @@ fn ensure_managed_world_generator(
             generator.name()
         ));
     }
-    managed_world_generator_seeds()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(id.to_owned(), seed);
+    {
+        let mut seeds = managed_world_generator_seeds()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        seeds.insert(id.to_owned(), seed);
+        bound_managed_world_generator_seeds(&mut seeds);
+    }
     eprintln!(
         "[world] installed {} generator for megu:{id} with seed {seed}",
         generator.name()

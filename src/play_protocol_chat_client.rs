@@ -186,6 +186,12 @@ fn decode_client_information(body: &[u8]) -> Option<ClientInformation> {
     })
 }
 
+/// Ceiling on the per-connection `ClientInformation` table below. Rows die with
+/// the connection through [`ClientInformationLease`]'s `Drop`, so this is the
+/// defensive backstop for an eid whose lease never ran; an evicted connection
+/// answers [`ClientInformation::unannounced`] until its next announce.
+const MAX_CLIENT_INFORMATION_ENTRIES: usize = 4096;
+
 /// Per-connection `ClientInformation`, keyed by entity id: `ServerPlayer`
 /// carries it as a field, and a `Client` literal is not this lane's to extend.
 fn client_information_table() -> &'static Mutex<HashMap<i32, ClientInformation>> {
@@ -377,10 +383,19 @@ fn play_c2s_client_information(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> Play
     // The full record is stored, not just the view distance, and the two
     // synched-data fields follow it whenever they moved — the same pair of
     // stores `ServerPlayer.updateOptions` performs.
-    let previous = client_information_table()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(me.eid, announced.clone());
+    let previous = {
+        let mut table = client_information_table()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if table.len() >= MAX_CLIENT_INFORMATION_ENTRIES && !table.contains_key(&me.eid) {
+            // Bounded: an eid past the ceiling evicts an arbitrary connection,
+            // which re-announces on its next `0x09`.
+            if let Some(stale) = table.keys().next().copied() {
+                table.remove(&stale);
+            }
+        }
+        table.insert(me.eid, announced.clone())
+    };
     broadcast_client_information_metadata(&me, previous.as_ref(), &announced);
     PlayPacketControl::Handled
 }

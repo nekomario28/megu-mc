@@ -494,6 +494,13 @@ fn conditional_removal_applies(mob: &Mob, raid_raiders: &HashSet<i32>) -> Option
     }
 }
 
+/// Ceiling on the "reported once per entity type" set in
+/// [`warn_unmodelled_removal_override`]. The pinned entity table names ~130
+/// types, so this only catches a pack that registers far past it: the types past
+/// the ceiling keep their existing answer unreported instead of growing the set
+/// with the type list.
+const MAX_UNMODELLED_OVERRIDE_WARNINGS: usize = 1024;
+
 /// The `conditional` overrides whose live state this build does not model fall
 /// back to the pre-extraction answer, once per type, so the gap is observable
 /// rather than silent.
@@ -502,12 +509,14 @@ fn warn_unmodelled_removal_override(mob: &Mob) {
     let Some(spec) = entity_spec_by_id(mob.etype) else {
         return;
     };
-    if WARNED
+    let mut warned = WARNED
         .get_or_init(Mutex::default)
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(spec.name)
-    {
+        .unwrap_or_else(|e| e.into_inner());
+    if warned.len() >= MAX_UNMODELLED_OVERRIDE_WARNINGS {
+        return;
+    }
+    if warned.insert(spec.name) {
         eprintln!(
             "[mob-despawn] {} asks live state this build does not carry for its \
              `removeWhenFarAway` override; it keeps the category-distance removal rule \

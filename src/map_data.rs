@@ -542,6 +542,14 @@ impl Default for MapHolder {
     }
 }
 
+/// Ceiling on the per-holder map state below. Vanilla keeps `holdingPlayerMap`
+/// per `ServerPlayer`, so rows die with the connection; this port keys by
+/// `(player eid, map id)` and has no removal path, so the ceiling is what keeps
+/// a long session's map churn from growing the store. An evicted holder comes
+/// back as the fresh [`MapHolder`] default, which owes the client its decoration
+/// list: the client re-reads the whole map, never a patch of state that is gone.
+const MAX_MAP_HOLDERS: usize = 4096;
+
 /// `MapItemSavedData.holdingPlayerMap`, keyed by `(player eid, map id)` because Megu keeps one
 /// connection per player rather than a `ServerPlayer` object graph.
 fn map_holders() -> &'static Mutex<HashMap<(i32, i64), MapHolder>> {
@@ -614,7 +622,15 @@ fn map_tick_map(
     let carried = selected || offhand_holds(c, stack);
     let (rect, decorations) = {
         let mut holders = map_holders().lock().unwrap_or_else(|e| e.into_inner());
-        let holder = holders.entry((c.eid, map_id)).or_default();
+        let key = (c.eid, map_id);
+        if holders.len() >= MAX_MAP_HOLDERS && !holders.contains_key(&key) {
+            // Bounded: a session carrying more maps than the ceiling drops an
+            // arbitrary holder, which re-creates below with a full refresh.
+            if let Some(stale) = holders.keys().next().copied() {
+                holders.remove(&stale);
+            }
+        }
+        let holder = holders.entry(key).or_default();
         if map_scans(state.locked, carried, state.dim == dim) {
             holder.step = holder.step.wrapping_add(1);
             let colors = Arc::make_mut(&mut state.colors);

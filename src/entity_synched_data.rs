@@ -27,6 +27,28 @@
 //   Llama/Horse           — uniform variant (+markings for horse).
 //   Slime/MagmaCube       — `1 << nextInt(3)` size with difficulty bonus.
 
+/// Drop arbitrary excess rows from one eid-keyed store. `HashMap` order is
+/// unspecified, so which row goes is not a promise; any of them re-seeds on its
+/// next write.
+fn evict_excess_entity_map<V>(map: &mut HashMap<i32, V>, max: usize) {
+    while map.len() > max {
+        let Some(eid) = map.keys().next().copied() else {
+            break;
+        };
+        map.remove(&eid);
+    }
+}
+
+/// The [`HashSet`] half of [`evict_excess_entity_map`].
+fn evict_excess_entity_ids(set: &mut HashSet<i32>, max: usize) {
+    while set.len() > max {
+        let Some(eid) = set.iter().next().copied() else {
+            break;
+        };
+        set.remove(&eid);
+    }
+}
+
 /// Spawn-resolved per-mob rolls. Vanilla rolls these once in
 /// `finalizeSpawn`; the memo keeps the value stable for every tracker that
 /// receives the spawn packet and for later change broadcasts.
@@ -49,6 +71,12 @@ struct MobMetaRolls {
     horse_variant: Option<i32>,
     fox_type: Option<i32>,
 }
+
+/// Ceiling on the two spawn-roll memos below. Live mobs are already bounded by
+/// `MOB_CAP`, and [`forget_mob_meta`] drops both rows when a mob leaves the
+/// world, so this is the defensive backstop for an eid one removal path missed;
+/// an evicted roll re-derives from `roll_mob_meta` on that mob's next read.
+const MAX_SPAWN_ROLL_ROWS: usize = 65_536;
 
 fn mob_meta_rolls() -> &'static Mutex<HashMap<i32, MobMetaRolls>> {
     static ROLLS: OnceLock<Mutex<HashMap<i32, MobMetaRolls>>> = OnceLock::new();
@@ -111,6 +139,62 @@ fn forget_mob_meta(eid: i32) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&eid);
+    evict_excess_synched_entity_rows();
+}
+
+/// Enforce every per-eid ceiling in this file. A mob leaving the world is the
+/// point the stores are already pruned, so it is also the point the defensive
+/// ceilings are applied: each store is locked on its own, never nested, and the
+/// loops run zero times unless a removal path was missed.
+fn evict_excess_synched_entity_rows() {
+    {
+        let mut rolls = mob_meta_rolls().lock().unwrap_or_else(|e| e.into_inner());
+        evict_excess_entity_map(&mut rolls, MAX_SPAWN_ROLL_ROWS);
+    }
+    {
+        let mut rolls = painting_variant_rolls()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        evict_excess_entity_map(&mut rolls, MAX_SPAWN_ROLL_ROWS);
+    }
+    {
+        let mut brown = mooshroom_brown().lock().unwrap_or_else(|e| e.into_inner());
+        evict_excess_entity_ids(&mut brown, MAX_MOOSHROOM_STATE_ROWS);
+    }
+    {
+        let mut last = mooshroom_last_bolt()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        evict_excess_entity_map(&mut last, MAX_MOOSHROOM_STATE_ROWS);
+    }
+    {
+        let mut ignited = creeper_ignited().lock().unwrap_or_else(|e| e.into_inner());
+        evict_excess_entity_ids(&mut ignited, MAX_CREEPER_IGNITED_ROWS);
+    }
+    {
+        let mut sent = villager_meta_sent()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        evict_excess_entity_map(&mut sent, MAX_META_SENT_ROWS);
+    }
+    {
+        let mut sent = shulker_peek_sent()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        evict_excess_entity_map(&mut sent, MAX_META_SENT_ROWS);
+    }
+    {
+        let mut sent = guardian_meta_sent()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        evict_excess_entity_map(&mut sent, MAX_META_SENT_ROWS);
+    }
+    {
+        let mut sent = creeper_swell_sent()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        evict_excess_entity_map(&mut sent, MAX_META_SENT_ROWS);
+    }
 }
 
 // ---------- change-event state (lane W12-ENTITY-STATE-METADATA-2) ----------
@@ -120,6 +204,11 @@ fn forget_mob_meta(eid: i32) {
 // facts in per-eid stores here; each `sync_*` compares against the last value
 // this entity's watchers were sent (seeded by the spawn emission) and
 // broadcasts only the changed `(index, serializer)` pair.
+
+/// Ceiling on the two mooshroom stores below, bounded the same way. An evicted
+/// brown flag reverts that mooshroom's `DATA_TYPE` to `red` on the next read; an
+/// evicted bolt id lets the same bolt toggle it once more.
+const MAX_MOOSHROOM_STATE_ROWS: usize = 65_536;
 
 /// `MushroomCow` brown-variant eids. Vanilla stores the variant on
 /// `DATA_TYPE` (index 17, `String`); a natural mooshroom is always `red` —
@@ -166,6 +255,10 @@ fn is_mooshroom_brown(eid: i32) -> bool {
         .unwrap_or_else(|e| e.into_inner())
         .contains(&eid)
 }
+
+/// Ceiling on the ignition set below: an evicted eid loses its ignition flag,
+/// which only an already-resolved fuse would have read.
+const MAX_CREEPER_IGNITED_ROWS: usize = 65_536;
 
 /// `Creeper` `DATA_IS_IGNITED` (index 18): flint-and-steel ignition is
 /// irrevocable until the fuse resolves, so this is a set, not a flag that
@@ -214,6 +307,11 @@ fn guardian_meta_sent() -> &'static Mutex<HashMap<i32, (bool, i32)>> {
     static SENT: OnceLock<Mutex<HashMap<i32, (bool, i32)>>> = OnceLock::new();
     SENT.get_or_init(Mutex::default)
 }
+
+/// Ceiling on the four "last `SynchedEntityData` value sent" stores above. An
+/// evicted eid re-seeds on its next `sync_*` comparison, which costs one
+/// re-broadcast of the value the client already holds.
+const MAX_META_SENT_ROWS: usize = 65_536;
 
 /// Last `DATA_SWELL_DIR` int sent per creeper eid.
 fn creeper_swell_sent() -> &'static Mutex<HashMap<i32, i32>> {
@@ -513,6 +611,13 @@ fn entity_type_fact_rows() -> Option<&'static [J]> {
     Some(rows.as_slice())
 }
 
+/// Ceiling on the entity-type fact index. The pinned artifact registers ~130
+/// types; a table past this is a malformed or swapped artifact, so the index
+/// stops at the first rows in artifact order (deterministic, never `HashMap`
+/// order) and every type after the ceiling answers `None` like an unregistered
+/// one.
+const MAX_ENTITY_TYPE_FACT_ROWS: usize = 65_536;
+
 /// The `entity_types` rows indexed by their canonical id, built once: the
 /// despawn and pickup paths ask this per mob per tick, so the lookup is a single
 /// map probe rather than a walk over the 130 registrations.
@@ -521,8 +626,11 @@ fn entity_type_fact_index() -> Option<&'static HashMap<&'static str, &'static J>
     INDEX
         .get_or_init(|| {
             let rows = entity_type_fact_rows()?;
-            let mut index = HashMap::with_capacity(rows.len());
+            let mut index = HashMap::with_capacity(rows.len().min(MAX_ENTITY_TYPE_FACT_ROWS));
             for row in rows {
+                if index.len() >= MAX_ENTITY_TYPE_FACT_ROWS {
+                    break;
+                }
                 // A row without an id would make every lookup above it wrong, so
                 // the whole index fails closed instead of skipping it.
                 index.insert(row.get("id")?.str(), row);
