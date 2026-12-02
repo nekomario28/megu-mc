@@ -121,6 +121,58 @@ class RealTree(unittest.TestCase):
                        or gate.check(REPO, invariant.tests))
             self.assertTrue(missing, f"{identifier} is green; drop it from the ledger")
 
+    def test_the_tree_declares_no_gaps(self):
+        """Every pinned rule holds here, so the ledger is empty rather than stale.
+
+        The ledger-shape and stale-entry rules stay under test through the
+        synthetic entries in `StaleLedger`; this one states the fact about the
+        real tree, which is what closing the gaps bought.
+        """
+        result = run("--audit")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(gate.TRACKED_GAPS, {})
+        self.assertNotIn("  GAP  ", result.stdout)
+        self.assertIn(f"{len(gate.SPEC)}/{len(gate.SPEC)} invariants hold", result.stdout)
+
+
+class StaleLedger(unittest.TestCase):
+    """The ledger side of the audit, driven by synthetic entries.
+
+    The real ledger is empty, so these build `Gap`s over invariants the tree does
+    and does not carry rather than editing the shipped table: a ledger that
+    cannot demand its own entry back is a waiver, not a measurement.
+    """
+
+    def setUp(self):
+        self.root = tree_copy()
+        self.addCleanup(shutil.rmtree, self.root, True)
+
+    def test_stale_ledger_entry_is_red(self):
+        """A waived rule that starts holding has to demand its ledger entry back."""
+        gaps = dict(gate.TRACKED_GAPS)
+        gaps["leash.knot.survives"] = gate.Gap(
+            detail="planted: this rule holds, so the entry is stale",
+            kind="implementation",
+        )
+        report, failed = gate.audit(self.root, gaps=gaps)
+        self.assertTrue(failed)
+        stale = [row for row in report["findings"] if row["kind"] == "stale ledger"]
+        self.assertEqual([row["id"] for row in stale], ["leash.knot.survives"])
+        text = gate.render(report, False)
+        self.assertIn("FAIL leash.knot.survives (stale ledger)", text)
+        self.assertIn("remove it from TRACKED_GAPS", text)
+
+    def test_a_declared_gap_is_reported_as_a_gap_not_a_failure(self):
+        """A ledger entry that still names a failing rule passes, as a GAP."""
+        edit(self.root, "src/main.rs", "const TNT_FUSE_GT: u64 = 80;",
+             "const TNT_FUSE_GT: u64 = 60;")
+        gaps = dict(gate.TRACKED_GAPS)
+        gaps["explosion.tnt.fuse"] = gate.Gap(detail="planted", kind="implementation")
+        report, failed = gate.audit(self.root, gaps=gaps)
+        self.assertFalse(failed)
+        self.assertEqual([row["id"] for row in report["gaps"]], ["explosion.tnt.fuse"])
+        self.assertIn("GAP  explosion.tnt.fuse", gate.render(report, False))
+
 
 class PlantedRegressions(unittest.TestCase):
     """A rule that disappears from the tree has to turn the gate red."""
@@ -222,20 +274,19 @@ class PlantedRegressions(unittest.TestCase):
         result = self.assert_red("effects.hunger_exhaustion")
         self.assertIn("regression test", result.stdout)
 
-    def test_stale_ledger_entry_is_red(self):
-        """A waived rule that starts holding has to demand its ledger entry back."""
-        path = Path(self.root) / "src/main.rs"
-        path.write_text(
-            path.read_text(encoding="utf-8")
-            + "\nfn blocks_in_tag(_: i32) -> bool { false }\n"
-            + "\n#[test]\nfn leash_knot_uses_the_fence_tag() {}\n",
-            encoding="utf-8",
-        )
-        result = run("--audit", root=self.root)
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn("stale ledger", result.stdout)
-        self.assertIn("remove it from TRACKED_GAPS", result.stdout)
-        self.assertNotIn("GAP  leash.knot.fence_tag_owner", result.stdout)
+    def test_knot_survival_back_on_a_name_shape_is_red(self):
+        """The knot's fence predicate is the tag, not a block-id name shape."""
+        edit(self.root, "src/main.rs",
+             'if !reg.in_tag(block_at_dim(dim, x, y, z), "minecraft:fences") {',
+             'if !reg.name_of(block_at_dim(dim, x, y, z)).ends_with("_fence") {')
+        self.assert_red("leash.knot.fence_tag_owner")
+
+    def test_knot_tag_regression_anchor_removed_is_red(self):
+        edit(self.root, "src/main.rs",
+             "fn leash_knot_uses_the_fence_tag()",
+             "fn the_fence_tag_test_was_renamed()")
+        result = self.assert_red("leash.knot.fence_tag_owner")
+        self.assertIn("regression test", result.stdout)
 
     def test_unknown_ledger_entry_is_red(self):
         gaps = dict(gate.TRACKED_GAPS)

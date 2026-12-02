@@ -9,6 +9,18 @@
 /// `MushroomCow.shear`'s drop loop: five mushrooms per shear.
 const MOOSHROOM_SHEAR_DROPS: u32 = 5;
 
+/// `Animal.setInLove` writes `600` game ticks of love. `mob_live_tick` counts
+/// the same timer down once per game tick, so the constant is in game ticks.
+const ANIMAL_LOVE_TICKS: i32 = 600;
+
+/// `AgeableMob.getSpeedUpSecondsWhenFeeding(-age)` expressed in ticks:
+/// `(int)((float)(age / 20) * 0.1F)` seconds is one tenth of a baby's remaining
+/// growth, truncated exactly where the `i2f` / `fmul` / `f2i` chain truncates,
+/// and `AgeableMob.ageUp` then multiplies the seconds by 20.
+fn feeding_age_up_ticks(remaining_age: i32) -> i32 {
+    ((remaining_age / 20) as f32 * 0.1) as i32 * 20
+}
+
 /// The items these interactions produce, resolved once from the registry table.
 struct AnimalItems {
     /// `Items.MILK_BUCKET` — the result of milking a cow, mooshroom or goat.
@@ -726,19 +738,40 @@ fn play_c2s_use_entity_interact(
     }
     if matches!(held_it, 853 | 854 | 1097) && !is_merchant {
         // Keep the legacy wheat interaction and accept the GP-1 temptation items.
-        let mut loved = false;
-        {
+        // `Animal.mobInteract` reads the age before the love arm, so a baby eats
+        // the item and ages up while only an adult at age 0 enters love; both
+        // consume one item from the hand.
+        let fed = {
             let ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(m) = ms.iter().find(|m| {
-                m.eid == target
-                    && match m.etype {
-                        19 => matches!(held_it, 853 | 854),
-                        77 => matches!(held_it, 854 | 1097),
-                        22 | 87 => held_it == 854,
-                        _ => false,
+            ms.iter()
+                .find(|m| {
+                    m.eid == target
+                        && match m.etype {
+                            19 => matches!(held_it, 853 | 854),
+                            77 => matches!(held_it, 854 | 1097),
+                            22 | 87 => held_it == 854,
+                            _ => false,
+                        }
+                })
+                .cloned()
+        };
+        let mut consumed = false;
+        if let Some(mob) = fed {
+            // `isBaby()` -> `ageUp(getSpeedUpSecondsWhenFeeding(-age), true)`.
+            let mut grew = false;
+            {
+                let mut ages = live_mob_ages().lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(age) = ages.get_mut(&mob.eid) {
+                    if *age < 0 {
+                        *age += feeding_age_up_ticks(-*age);
+                        grew = true;
                     }
-            }) {
-                let mut love = m.love.lock().unwrap_or_else(|e| e.into_inner());
+                }
+            }
+            if grew {
+                consumed = true;
+            } else {
+                let mut love = mob.love.lock().unwrap_or_else(|e| e.into_inner());
                 // `AnimalMob.canFallInLove`: an animal already
                 // in love (and vanilla's breed/age cooldowns,
                 // which this live model represents by that same
@@ -746,12 +779,12 @@ fn play_c2s_use_entity_interact(
                 // is consumed. This also makes the client's
                 // INTERACT_AT + INTERACT pair idempotent.
                 if *love == 0 {
-                    *love = 80;
-                    loved = true;
+                    *love = ANIMAL_LOVE_TICKS;
+                    consumed = true;
                 }
             }
         }
-        if loved {
+        if consumed {
             if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
                 let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
                 let k = hand_slot;
@@ -2465,5 +2498,103 @@ mod animal_interaction_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|m| m.eid != cow.eid);
+    }
+
+    /// `Animal.setInLove` writes 600 game ticks of love. The live feed path wrote
+    /// 80, so a fed animal lost its window 7.5x early and every breeding attempt
+    /// the timer would have covered was refused.
+    #[test]
+    fn feeding_an_adult_writes_the_vanilla_love_window() {
+        let _guard = world_guard();
+        let slot = held_player_menu_slot(0);
+        let wheat = name_to_item("wheat").unwrap();
+        assert_eq!(wheat, 854, "the live feed arm names wheat by item id");
+        let cow_etype = name_to_etype("cow").unwrap();
+        assert_eq!(cow_etype, 22, "and the cow by entity type id");
+        let me = held_client(934_001, slot, wheat, 2);
+        let cow = test_mob(934_002, cow_etype, DimId::Overworld);
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(cow.clone());
+        assert_eq!(ANIMAL_LOVE_TICKS, 600, "Animal.setInLove's 600 game ticks");
+        let control = play_c2s_use_entity_interact(&me, cow.eid, slot);
+        assert!(matches!(control, PlayPacketControl::Skip));
+        assert_eq!(*lk(&cow.love), ANIMAL_LOVE_TICKS, "600 game ticks of love");
+        assert_eq!(
+            lk(&me.inv).get(&slot).map(|hand| hand.1),
+            Some(1),
+            "the feed consumes exactly one item"
+        );
+        // `canFallInLove` refuses the second feed, so neither the timer nor the
+        // hand moves — the client's INTERACT_AT + INTERACT pair stays idempotent.
+        play_c2s_use_entity_interact(&me, cow.eid, slot);
+        assert_eq!(*lk(&cow.love), ANIMAL_LOVE_TICKS);
+        assert_eq!(lk(&me.inv).get(&slot).map(|hand| hand.1), Some(1));
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|m| m.eid != cow.eid);
+    }
+
+    /// `AgeableMob.getSpeedUpSecondsWhenFeeding(-age)` is
+    /// `(int)((float)(age / 20) * 0.1F)` seconds, which `ageUp` turns into ticks:
+    /// a fed baby closes a tenth of its remaining growth and never enters love.
+    #[test]
+    fn feeding_a_baby_advances_a_tenth_of_its_remaining_growth() {
+        let _guard = world_guard();
+        let slot = held_player_menu_slot(0);
+        let wheat = name_to_item("wheat").unwrap();
+        let me = held_client(934_003, slot, wheat, 4);
+        let calf = test_mob(934_004, name_to_etype("cow").unwrap(), DimId::Overworld);
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(calf.clone());
+        live_mob_ages()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(calf.eid, MOB_BABY_START_AGE);
+        let speed_up = feeding_age_up_ticks(-MOB_BABY_START_AGE);
+        assert_eq!(speed_up, 2_400, "120 seconds of a newborn's -24000 ticks");
+        let control = play_c2s_use_entity_interact(&me, calf.eid, slot);
+        assert!(matches!(control, PlayPacketControl::Skip));
+        let age = live_mob_ages()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&calf.eid)
+            .copied();
+        assert_eq!(
+            age,
+            Some(MOB_BABY_START_AGE + speed_up),
+            "a feed shaves one tenth of the remaining growth"
+        );
+        assert_eq!(*lk(&calf.love), 0, "a baby does not enter love");
+        assert_eq!(
+            lk(&me.inv).get(&slot).map(|hand| hand.1),
+            Some(3),
+            "one item per feed"
+        );
+        // The next feed shaves a tenth of what is left, so the age climbs toward
+        // zero without reaching it.
+        play_c2s_use_entity_interact(&me, calf.eid, slot);
+        let next = live_mob_ages()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&calf.eid)
+            .copied()
+            .unwrap_or(0);
+        assert!(
+            next > MOB_BABY_START_AGE + speed_up && next < 0,
+            "a second feed moves the remaining age toward 0, got {next}"
+        );
+        live_mob_ages()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&calf.eid);
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|m| m.eid != calf.eid);
     }
 }

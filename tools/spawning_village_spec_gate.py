@@ -37,9 +37,9 @@ What the audit treats as a failure:
   a new gap from being added without an explicit decision.
 
 Coverage is reported, not claimed: an invariant with no regression anchor prints
-`TEST ANCHORS 0`, so the audit never implies a test that does not exist. Three
-surfaces are in that state today (`creature_spawn_cycle`, `animal.breeding` and
-`ageable_mob.growth`) and are listed in the report rather than hidden.
+`TEST ANCHORS 0`, so the audit never implies a test that does not exist. One
+surface is in that state today (`creature_spawn_cycle`) and is listed in the
+report rather than hidden.
 
 `--extract` and `--audit` are separate runs; when both flags are given, `--extract`
 wins and only the spec is printed. CI calls `--audit` alone.
@@ -1193,8 +1193,24 @@ INVARIANTS = [
                 r"live_animal_breed_cooldown_tick\(\);",
                 "the lockout pass runs once per game tick",
             ),
+            (
+                INTERACT,
+                rf"const ANIMAL_LOVE_TICKS: i32 = {SPEC['animal_breeding']['love_ticks']};",
+                "the 600 game ticks setInLove writes",
+            ),
+            (
+                INTERACT,
+                r"\*love = ANIMAL_LOVE_TICKS;",
+                "the live feed path writes that window, not 80",
+            ),
         ],
-        "tests": [],
+        "tests": [
+            (
+                INTERACT,
+                r"fn feeding_an_adult_writes_the_vanilla_love_window",
+                "the live love window",
+            ),
+        ],
     },
     {
         "id": "ageable_mob.growth",
@@ -1211,8 +1227,26 @@ INVARIANTS = [
                 r"Some\(age\) if \*age < 0 => \{\s*\*age \+= 1;",
                 "ageUp adds one per tick",
             ),
+            (
+                INTERACT,
+                rf"fn feeding_age_up_ticks\(remaining_age: i32\) -> i32 \{{\s*"
+                rf"\(\(remaining_age / {SPEC['ageable_growth']['feeding_divisor']}\) as f32 \* "
+                rf"{SPEC['ageable_growth']['feeding_fraction']}\) as i32 \* 20",
+                "getSpeedUpSecondsWhenFeeding: (age / 20) * 0.1 seconds of growth",
+            ),
+            (
+                INTERACT,
+                r"\*age \+= feeding_age_up_ticks\(-\*age\);",
+                "a feed ages a baby up by that many ticks",
+            ),
         ],
-        "tests": [],
+        "tests": [
+            (
+                INTERACT,
+                r"fn feeding_a_baby_advances_a_tenth_of_its_remaining_growth",
+                "the feeding speed-up",
+            ),
+        ],
     },
     {
         "id": "villager.restock",
@@ -1343,10 +1377,32 @@ INVARIANTS = [
                 rf"if \*value < {SPEC['gossip']['min_value']} \{{\s*\*value = 0;",
                 "values under 2 collapse to zero",
             ),
+            (
+                VILLAGE,
+                rf"const VILLAGER_GOSSIP_TRANSFER_RUMORS: usize = "
+                rf"{SPEC['villager']['gossip_transfer_rumors']};",
+                "the ten-rumor transfer cap",
+            ),
+            (
+                VILLAGE,
+                r"fn select_gossips_for_transfer\([\s\S]{0,1600}?partition_point\(",
+                "the weighted draw over the cumulative weight table",
+            ),
+            (
+                VILLAGE,
+                r"fn transfer\(&mut self, entry: GossipEntry\)[\s\S]{0,400}?"
+                r"entry\.value - entry\.kind\.rules\(\)\.3",
+                "the crossing rumor loses its type's decayPerTransfer",
+            ),
         ],
         "tests": [
             (VILLAGE, r"fn gossip_type_caps_match_vanilla_gossip_type_clinit", "the clinit table"),
             (VILLAGE, r"fn gossip_table_decays_once_per_24000_tick_day", "the decay cadence"),
+            (
+                VILLAGE,
+                r"fn gossip_transfer_draws_at_most_ten_rumors_weighted_by_type",
+                "the transfer selection",
+            ),
         ],
     },
     {
@@ -1417,53 +1473,14 @@ INVARIANTS = [
 #: Shrink-only ledger. Each entry is a sub-rule the pinned 1.21.1 bytecode states and
 #: Megu does not implement as stated. `markers` is the machine-checkable part: a
 #: `"present"` marker must still match and an `"absent"` marker must still not
-#: match, so closing the gap fails the audit until the entry is deleted.
-TRACKED_GAPS = [
-    {
-        "id": "animal.love_ticks.divergent",
-        "invariant": "animal.breeding",
-        "kind": "divergent",
-        "detail": "Animal.setInLove writes a 600-tick love timer (sipush 600); the live feed path "
-        "writes 80, so a fed animal loses its love window 7.5x early and every breeding "
-        "attempt the timer would have covered is refused",
-        "markers": [
-            (INTERACT, r"\*love = 80;", "present"),
-            (INTERACT, r"\*love = 600;", "absent"),
-        ],
-    },
-    {
-        "id": "ageable_mob.feeding_speedup.unimplemented",
-        "invariant": "ageable_mob.growth",
-        "kind": "unimplemented",
-        "detail": "AgeableMob.getSpeedUpSecondsWhenFeeding is (int) ((remaining_age / 20) * 0.1F); "
-        "no live path shortens a baby's remaining time when it is fed, so feeding a baby heals "
-        "it and nothing more",
-        "markers": [
-            ("src/*.rs", r"speed_up_seconds_when_feeding|speed_up_ticks", "absent"),
-            ("src/*.rs", r"[a-z_]*age[a-z_]*\s*/\s*20\)\s*\*\s*0\.1", "absent"),
-        ],
-    },
-    {
-        "id": "gossip.transfer_selection.divergent",
-        "invariant": "villager.gossip",
-        "kind": "divergent",
-        "detail": "GossipContainer.transferFrom draws at most `max` gossip entries by weighted "
-        "random pick (selectGossipsForTransfer: nextInt over a cumulative table); Megu's "
-        "hear_from copies every entry that survives the transfer decay, so a villager with more "
-        "than ten rumors shares all of them",
-        "markers": [
-            (
-                VILLAGE,
-                r"fn hear_from\(&mut self, other: &Self\) \{\s*for \(&player, values\) in &other\.by_player",
-                "present",
-            ),
-            (VILLAGE, r"fn hear_from[\s\S]{0,900}?next_bound\(", "absent"),
-        ],
-    },
-]
+#: match, so closing the gap fails the audit until the entry is deleted. Empty is
+#: the only honest state for a tree where every audited sub-rule is implemented.
+TRACKED_GAPS = []
 
 #: Ratchet: a new tracked gap needs an explicit edit here, not just a new entry.
-MAX_TRACKED_GAPS = 3
+#: The ledger is empty, so the ceiling is zero and any new divergence has to raise
+#: it in the same edit that adds the entry.
+MAX_TRACKED_GAPS = 0
 
 
 def audited_files():

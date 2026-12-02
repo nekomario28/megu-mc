@@ -738,7 +738,16 @@ SPEC = (
         vanilla="LeashFenceKnotEntity.survives reads BlockTags.FENCES through "
                 "BlockState.is(TagKey)",
         probe=SequenceProbe(KNOT, "survives", (field_token(BLOCK_TAGS, "FENCES"),)),
-        prod=(Evidence("src/main.rs", r"is_tag\(|blocks_in_tag"),),
+        prod=(
+            Evidence(
+                "src/main.rs",
+                r"reg\.in_tag\(block_at_dim\(dim, x, y, z\), \"minecraft:fences\"\)",
+            ),
+            Evidence(
+                "src/block_registry.rs",
+                r"fn in_tag\(&self, st: u32, tag: &str\) -> bool",
+            ),
+        ),
         tests=(Evidence("src/main.rs", r"fn leash_knot_uses_the_fence_tag\(\)"),),
     ),
     Invariant(
@@ -792,22 +801,10 @@ SPEC = (
 
 #: Shrink-only: every entry here is a FAIL today. When its invariant starts
 #: passing the audit reports a stale entry, because a ledger that cannot shrink
-#: is a waiver rather than a measurement.
-TRACKED_GAPS = {
-    "leash.knot.fence_tag_owner": Gap(
-        detail="src/main.rs judges knot survival with "
-               "`!reg.name_of(block).ends_with(\"_fence\")`, a block-id name "
-               "shape, while vanilla's LeashFenceKnotEntity.survives is "
-               "`getBlockState(pos).is(BlockTags.FENCES)`. The two agree on the "
-               "built-in fence blocks, but a pack-added block in the "
-               "`minecraft:fences` tag, or a vanilla block whose id is not a "
-               "fence, moves the predicate. Owning it needs the `minecraft:fences` "
-               "tag exposed through the block registry the way the other tags "
-               "are, so this waits on that accessor rather than on a second "
-               "name check.",
-        kind="implementation",
-    ),
-}
+#: is a waiver rather than a measurement. Empty is the only honest state for a
+#: tree where every invariant holds, and a new entry is a decision, not a side
+#: effect of a rule landing in the source.
+TRACKED_GAPS = {}
 
 
 # ---------- the pinned mappings and the jar ----------

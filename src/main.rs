@@ -4810,6 +4810,11 @@ fn tether_step(tether: &EntityTether) {
 /// `LeashFenceKnotEntity.tick -> survives()`: a knot whose fence block is gone
 /// dies the same tick — `break_leash_knot` detaches every tether it held and
 /// destroys the entity on the wire. Iterated only while knots exist.
+///
+/// Survival is `getBlockState(pos).is(BlockTags.FENCES)`, so the predicate is
+/// the `minecraft:fences` block tag and not a block-id name shape: a pack that
+/// tags its own fence, or a vanilla block whose id does not end in `_fence`,
+/// moves the answer, and the tag is where vanilla reads it.
 fn leash_knot_survival_tick() {
     let knots: Vec<(i32, DimId, BlockPos)> = leash_knots()
         .lock()
@@ -4821,7 +4826,7 @@ fn leash_knot_survival_tick() {
         return;
     };
     for (eid, dim, (x, y, z)) in knots {
-        if !reg.name_of(block_at_dim(dim, x, y, z)).ends_with("_fence") {
+        if !reg.in_tag(block_at_dim(dim, x, y, z), "minecraft:fences") {
             break_leash_knot(eid);
         }
     }
@@ -34527,6 +34532,70 @@ mod vanilla_leash_tests {
         let ds = drops().lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(ds.len(), 1);
         assert_eq!(ds[0].item, name_to_item("lead").unwrap());
+    }
+
+    /// `LeashFenceKnotEntity.survives` is
+    /// `level().getBlockState(blockPosition()).is(BlockTags.FENCES)`. The knot
+    /// therefore reads the `minecraft:fences` tag: a member of the tag holds it
+    /// and any block outside the tag drops it. The block-id name shape is not
+    /// the rule, so a pack's own fence — a tag member whose id need not end in
+    /// `_fence` — survives here while the old suffix check killed it.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn leash_knot_uses_the_fence_tag() {
+        let _world_guard = world_guard();
+        let reg = breg().expect("vanilla block data");
+        let fence = reg.state_of("minecraft:oak_fence", None);
+        let stone = reg.state_of("minecraft:stone", None);
+        assert!(
+            reg.in_tag(fence, "minecraft:fences"),
+            "oak_fence is a member of the fences tag"
+        );
+        assert!(
+            !reg.in_tag(stone, "minecraft:fences"),
+            "stone is outside the fences tag"
+        );
+        let tagged = (8, 70, 8);
+        let untagged = (12, 70, 12);
+        set_block_dim(DimId::Overworld, tagged.0, tagged.1, tagged.2, fence);
+        set_block_dim(DimId::Overworld, untagged.0, untagged.1, untagged.2, stone);
+        let (on_tag, off_tag) = (42_501, 42_502);
+        leash_knots()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend([
+                (on_tag, (DimId::Overworld, tagged)),
+                (off_tag, (DimId::Overworld, untagged)),
+            ]);
+        tether_tick();
+        let surviving = leash_knots()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&on_tag)
+            .copied();
+        assert_eq!(
+            surviving,
+            Some((DimId::Overworld, tagged)),
+            "a knot on a tagged fence survives the tick"
+        );
+        assert!(
+            !leash_knots()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&off_tag),
+            "a knot on a block outside the fences tag dies the same tick"
+        );
+        leash_knots()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        set_block_dim(
+            DimId::Overworld,
+            untagged.0,
+            untagged.1,
+            untagged.2,
+            reg.state_of("minecraft:air", None),
+        );
     }
 
     #[test]

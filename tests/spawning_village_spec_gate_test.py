@@ -86,6 +86,33 @@ def patch(dest, name, old, new):
     path.write_text(text.replace(old, new, 1), encoding="utf-8")
 
 
+class PlantedLedger:
+    """Run a block with `TRACKED_GAPS` replaced by `entries`.
+
+    The shipped ledger is empty, so the ledger half of the audit — a `TRACKED`
+    entry for a fault that still holds, a `FAIL` for one that no longer does — is
+    exercised by planting entries in memory rather than by shipping a divergence
+    the tree no longer carries.
+    """
+
+    def __init__(self, entries):
+        self.entries = entries
+
+    def __enter__(self):
+        self.original = gate.TRACKED_GAPS
+        self.ceiling = gate.MAX_TRACKED_GAPS
+        gate.TRACKED_GAPS = self.entries
+        # The ratchet pairs with the entry: planting one is exactly the "explicit
+        # edit here" the ceiling asks for, so raise it in the same step.
+        gate.MAX_TRACKED_GAPS = max(self.ceiling, len(self.entries))
+        return self.entries
+
+    def __exit__(self, *exc):
+        gate.TRACKED_GAPS = self.original
+        gate.MAX_TRACKED_GAPS = self.ceiling
+        return False
+
+
 # --------------------------------------------------------------------------- #
 # The real tree
 # --------------------------------------------------------------------------- #
@@ -221,28 +248,6 @@ class AuditCatchesRegressions(unittest.TestCase):
             if any(check[0] == "src/villager_raid.rs" for check in invariant["prod"]):
                 self.assertIn(f"[FAIL] {invariant['id']}", result.stdout)
 
-    def test_closed_gap_demands_a_ledger_update(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            copy_audited_tree(tmp)
-            patch(tmp, "src/play_protocol_combat.rs", "*love = 80;", "*love = 600;")
-            result = run_gate("--audit", "--root", tmp)
-        self.assertEqual(result.returncode, 1, result.stdout)
-        self.assertIn("[FAIL] animal.love_ticks.divergent", result.stdout)
-        self.assertIn("CLOSED?", result.stdout)
-
-    def test_implemented_speedup_closes_its_gap(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            copy_audited_tree(tmp)
-            path = Path(tmp) / "src" / "mob_behaviors.rs"
-            path.write_text(
-                path.read_text(encoding="utf-8")
-                + "\nfn speed_up_seconds_when_feeding(age: i32) -> i32 { (age / 20) * 0.1 as i32 }\n",
-                encoding="utf-8",
-            )
-            result = run_gate("--audit", "--root", tmp)
-        self.assertEqual(result.returncode, 1, result.stdout)
-        self.assertIn("[FAIL] ageable_mob.feeding_speedup.unimplemented", result.stdout)
-
     def test_relative_root_works(self):
         # CI copies a tree and cds into it; a relative --root must behave the same.
         with tempfile.TemporaryDirectory() as tmp:
@@ -257,18 +262,43 @@ class AuditCatchesRegressions(unittest.TestCase):
 
 
 class Ledger(unittest.TestCase):
+    """The ledger's shape and its two verdicts, over the shipped table and plants.
+
+    The shipped ledger is empty because every audited sub-rule is implemented, so
+    the shape rules run over `PLANTS` as well — entries written the way the ledger
+    writes them — instead of being vacuous loops.
+    """
+
+    #: A well-formed entry for a rule that still holds in its divergent shape: the
+    #: old 80-tick love write is gone and the 600-tick one is present.
+    PLANTS = [
+        {
+            "id": "planted.divergent",
+            "invariant": "animal.breeding",
+            "kind": "divergent",
+            "detail": "a planted entry in the ledger's own shape",
+            "markers": [
+                (gate.INTERACT, r"\*love = ANIMAL_LOVE_TICKS;", "present"),
+                (gate.INTERACT, r"\*love = 80;", "absent"),
+            ],
+        },
+    ]
+
+    def table(self):
+        return [*gate.TRACKED_GAPS, *self.PLANTS]
+
     def test_every_gap_names_a_known_invariant(self):
         known = {invariant["id"] for invariant in gate.INVARIANTS}
-        for gap in gate.TRACKED_GAPS:
+        for gap in self.table():
             self.assertIn(gap["invariant"], known, gap["id"])
 
     def test_gap_ids_are_unique(self):
-        ids = [gap["id"] for gap in gate.TRACKED_GAPS]
+        ids = [gap["id"] for gap in self.table()]
         self.assertEqual(len(ids), len(set(ids)), ids)
 
     def test_ledger_is_shrink_only(self):
         self.assertLessEqual(len(gate.TRACKED_GAPS), gate.MAX_TRACKED_GAPS)
-        for gap in gate.TRACKED_GAPS:
+        for gap in self.table():
             self.assertTrue(gap["detail"].strip(), gap["id"])
             self.assertIn(gap["kind"], {"divergent", "unimplemented"}, gap["id"])
             self.assertTrue(gap["markers"], gap["id"])
@@ -280,8 +310,9 @@ class Ledger(unittest.TestCase):
         # Every "absent" marker must still be absent on the real tree, which is
         # what the audit itself enforces; assert the same thing here so a stale
         # ledger entry fails in the unit suite too.
-        cache = gate.read_sources(ROOT, gate.audited_files())
-        for gap in gate.TRACKED_GAPS:
+        paths = [*gate.audited_files(), *(p for gap in self.PLANTS for p, _, _ in gap["markers"])]
+        cache = gate.read_sources(ROOT, paths)
+        for gap in self.table():
             for path, pattern, expectation in gap["markers"]:
                 found = gate.matches(cache, path, pattern)
                 self.assertEqual(
@@ -289,6 +320,79 @@ class Ledger(unittest.TestCase):
                     expectation == "present",
                     f"{gap['id']}: {path} {pattern} should be {expectation}",
                 )
+
+    def test_the_shipped_ledger_is_empty(self):
+        """Every audited sub-rule is implemented, so nothing is declared."""
+        self.assertEqual(gate.TRACKED_GAPS, [])
+        self.assertEqual(gate.MAX_TRACKED_GAPS, 0)
+        report = gate.run_audit(ROOT)
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["tracked_gaps"], [])
+        self.assertEqual(report["counts"]["tracked_gaps"], 0)
+
+    def test_a_planted_gap_is_reported_as_tracked(self):
+        with PlantedLedger(self.PLANTS):
+            report = gate.run_audit(ROOT)
+        self.assertTrue(report["ok"])
+        self.assertEqual(
+            [(row["id"], row["status"]) for row in report["tracked_gaps"]],
+            [("planted.divergent", "TRACKED")],
+        )
+        self.assertIn("[TRACKED] planted.divergent", gate.format_audit(report))
+
+    def test_closed_gap_demands_a_ledger_update(self):
+        """The rule the entry waived now holds, so the entry has to go."""
+        closed = [
+            {
+                "id": "planted.stale",
+                "invariant": "animal.breeding",
+                "kind": "divergent",
+                "detail": "a planted entry whose divergent shape is gone",
+                "markers": [(gate.INTERACT, r"\*love = 80;", "present")],
+            }
+        ]
+        with PlantedLedger(closed):
+            report = gate.run_audit(ROOT)
+        self.assertFalse(report["ok"])
+        row = report["tracked_gaps"][0]
+        self.assertEqual(row["status"], "FAIL")
+        self.assertIn("the divergent shape is gone", row["problems"][0])
+        self.assertIn("CLOSED?", gate.format_audit(report))
+
+    def test_implemented_rule_closes_its_gap(self):
+        """An `absent` marker that the tree now carries fails the ledger entry."""
+        implemented = [
+            {
+                "id": "planted.implemented",
+                "invariant": "ageable_mob.growth",
+                "kind": "unimplemented",
+                "detail": "a planted entry for a rule the tree now implements",
+                "markers": [
+                    (gate.INTERACT, r"fn feeding_age_up_ticks\(", "absent"),
+                ],
+            }
+        ]
+        with PlantedLedger(implemented):
+            report = gate.run_audit(ROOT)
+        self.assertFalse(report["ok"])
+        row = report["tracked_gaps"][0]
+        self.assertEqual(row["status"], "FAIL")
+        self.assertIn("the rule now exists", row["problems"][0])
+
+    def test_orphan_gap_names_an_invariant_that_does_not_exist(self):
+        orphan = [
+            {
+                "id": "planted.orphan",
+                "invariant": "nope.not.a.rule",
+                "kind": "divergent",
+                "detail": "a planted entry pointing at no invariant",
+                "markers": [(gate.INTERACT, r"\*love = 80;", "absent")],
+            }
+        ]
+        with PlantedLedger(orphan):
+            report = gate.run_audit(ROOT)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["orphan_gaps"], ["planted.orphan"])
 
 
 # --------------------------------------------------------------------------- #

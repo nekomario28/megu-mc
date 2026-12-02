@@ -11,6 +11,9 @@ const VILLAGER_RESTOCK_COOLDOWN: u64 = 2_400;
 /// restock window again even when the day-time clock has not rolled over.
 const VILLAGER_RESTOCK_WINDOW: u64 = 12_000;
 const VILLAGER_GOSSIP_COOLDOWN: u64 = 1_200;
+/// `Villager.gossip` hands `GossipContainer.transferFrom` a cap of 10 rumors per
+/// exchange, and `selectGossipsForTransfer` draws them by weight.
+const VILLAGER_GOSSIP_TRANSFER_RUMORS: usize = 10;
 
 /// One relaxed atomic load guards every mod-villager seam. While no mod has
 /// registered a profession, workstation, trade or hostile sensor extension the
@@ -1171,6 +1174,26 @@ impl GossipType {
     }
 }
 
+/// One unit a `VillagerGossips` container holds — what one player is remembered
+/// for and how strongly. Vanilla's `GossipContainer.GossipEntry` is the same
+/// `(target, type, value)` triple, and it is a record so two entries about the
+/// same player and type compare equal, which is the identity the transfer set
+/// relies on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GossipEntry {
+    player: VillageUuid,
+    kind: GossipType,
+    value: i32,
+}
+
+impl GossipEntry {
+    /// `GossipEntry.getWeight()`: the stored value times the type's weight,
+    /// absolute because every negative type carries a negative weight.
+    fn weight(self) -> u32 {
+        (self.value * self.kind.rules().0).unsigned_abs()
+    }
+}
+
 #[derive(Clone, Default)]
 struct VillagerGossip {
     by_player: HashMap<VillageUuid, [i32; GossipType::ALL.len()]>,
@@ -1230,15 +1253,76 @@ impl VillagerGossip {
         });
     }
 
-    fn hear_from(&mut self, other: &Self) {
-        for (&player, values) in &other.by_player {
+    fn hear_from(&mut self, other: &Self, max: usize, random: &mut impl FnMut(u32) -> u32) {
+        for entry in other.select_gossips_for_transfer(max, random) {
+            self.transfer(entry);
+        }
+    }
+
+    /// Every rumor this container holds, in a stable order. Vanilla's
+    /// `EntityGossips` map only carries the types a villager actually has, while
+    /// this container keeps a fixed row, so a zero slot is "absent" and not a
+    /// weightless rumor. Vanilla then walks a `HashMap`, whose order is a hash
+    /// artifact; sorting by player and type is what keeps one `world_rng` draw
+    /// landing on the same rumor in two processes.
+    fn entries(&self) -> Vec<GossipEntry> {
+        let mut entries = Vec::with_capacity(self.by_player.len() * GossipType::ALL.len());
+        for (&player, values) in &self.by_player {
             for (kind, &value) in GossipType::ALL.into_iter().zip(values) {
-                let shared = value - kind.rules().3;
-                if shared >= 2 {
-                    let current = &mut self.by_player.entry(player).or_default()[kind as usize];
-                    *current = (*current).max(shared);
+                if value == 0 {
+                    continue;
                 }
+                entries.push(GossipEntry {
+                    player,
+                    kind,
+                    value,
+                });
             }
+        }
+        entries.sort_unstable_by_key(|entry| (entry.player, entry.kind as usize));
+        entries
+    }
+
+    /// `GossipContainer.selectGossipsForTransfer`: `max` draws over one
+    /// cumulative `|value * weight|` table. `Arrays.binarySearch` over the
+    /// inclusive cumulative array lands a draw in the entry whose interval holds
+    /// it, which is the first exclusive end past the roll; the picks are a set,
+    /// so a repeated draw adds nothing and at most `max` rumors leave.
+    fn select_gossips_for_transfer(
+        &self,
+        max: usize,
+        random: &mut impl FnMut(u32) -> u32,
+    ) -> Vec<GossipEntry> {
+        let entries = self.entries();
+        let mut ends = Vec::with_capacity(entries.len());
+        let mut total = 0u32;
+        for &entry in &entries {
+            total += entry.weight();
+            ends.push(total);
+        }
+        if total == 0 {
+            return Vec::new();
+        }
+        let mut picked: Vec<GossipEntry> = Vec::with_capacity(max.min(entries.len()));
+        for _ in 0..max {
+            let roll = random(total).min(total - 1);
+            let at = ends.partition_point(|&end| end <= roll);
+            let entry = entries[at.min(entries.len() - 1)];
+            if !picked.contains(&entry) {
+                picked.push(entry);
+            }
+        }
+        picked
+    }
+
+    /// `VillagerGossips.transfer`: a crossing rumor loses its type's
+    /// `decayPerTransfer`, dies below the discard threshold of 2, and otherwise
+    /// merges with `Integer::max` into the receiver's record of that player.
+    fn transfer(&mut self, entry: GossipEntry) {
+        let shared = entry.value - entry.kind.rules().3;
+        if shared >= 2 {
+            let current = &mut self.by_player.entry(entry.player).or_default()[entry.kind as usize];
+            *current = (*current).max(shared);
         }
     }
 }
@@ -1685,6 +1769,7 @@ impl Villager {
         pois: &PoiRegistry,
         positions: [BlockPos; 2],
         world_time: u64,
+        random: &mut impl FnMut(u32) -> u32,
     ) -> bool {
         let Some(bell) = self.meeting_point else {
             return false;
@@ -1703,8 +1788,13 @@ impl Villager {
         {
             return false;
         }
-        self.gossip.hear_from(&other.gossip);
-        other.gossip.hear_from(&self.gossip);
+        // Both directions are one `GossipContainer.transferFrom`, each capped and
+        // weighted by `selectGossipsForTransfer`.
+        self.gossip
+            .hear_from(&other.gossip, VILLAGER_GOSSIP_TRANSFER_RUMORS, random);
+        other
+            .gossip
+            .hear_from(&self.gossip, VILLAGER_GOSSIP_TRANSFER_RUMORS, random);
         self.last_gossip = Some(world_time);
         other.last_gossip = Some(world_time);
         true
@@ -4030,19 +4120,28 @@ fn exchange_nearby_villager_gossip(
             if !a_due || !b_due {
                 continue;
             }
+            let mut random = |bound: u32| world_rng::next_below(bound);
             let mut shared = VillagerGossip::default();
-            shared.hear_from(&ga);
-            shared.hear_from(&gb);
+            shared.hear_from(&ga, VILLAGER_GOSSIP_TRANSFER_RUMORS, &mut random);
+            shared.hear_from(&gb, VILLAGER_GOSSIP_TRANSFER_RUMORS, &mut random);
             if a_due {
                 if let Some(villager) = villagers.get_mut(&a) {
-                    villager.gossip.hear_from(&shared);
+                    villager.gossip.hear_from(
+                        &shared,
+                        VILLAGER_GOSSIP_TRANSFER_RUMORS,
+                        &mut random,
+                    );
                     villager.last_gossip = Some(world_time);
                     gossiped.insert(a);
                 }
             }
             if b_due {
                 if let Some(villager) = villagers.get_mut(&b) {
-                    villager.gossip.hear_from(&shared);
+                    villager.gossip.hear_from(
+                        &shared,
+                        VILLAGER_GOSSIP_TRANSFER_RUMORS,
+                        &mut random,
+                    );
                     villager.last_gossip = Some(world_time);
                     gossiped.insert(b);
                 }
@@ -8917,13 +9016,27 @@ mod villager_raid_tests {
             .add(OTHER_PLAYER, GossipType::Trading, 1_000);
         assert!(neighbor.gossip.golem_hostile(OTHER_PLAYER));
         assert_eq!(neighbor.gossip.reputation(OTHER_PLAYER), -275);
-        assert!(!villager.gossip_at_bell(&mut neighbor, &pois, [BELL, BELL], 8_999));
-        assert!(!villager.gossip_at_bell(&mut neighbor, &pois, [BELL, (12, 64, 0)], 9_000));
-        assert!(villager.gossip_at_bell(&mut neighbor, &pois, [BELL, BELL], 9_000));
+        // `selectGossipsForTransfer` draws by weight, so one meeting is not
+        // guaranteed to carry every rumor. Sweeping 0%, 50% and 99% of the
+        // cumulative table each pass lands in every one of these intervals, which
+        // is what makes the numbers below exact instead of probabilistic.
+        let mut sweep = [0u32, 50, 99].into_iter().cycle();
+        let mut random = move |bound: u32| {
+            (u64::from(sweep.next().unwrap_or(0)) * u64::from(bound) / 100) as u32
+        };
+        assert!(!villager.gossip_at_bell(&mut neighbor, &pois, [BELL, BELL], 8_999, &mut random));
+        assert!(!villager.gossip_at_bell(
+            &mut neighbor,
+            &pois,
+            [BELL, (12, 64, 0)],
+            9_000,
+            &mut random
+        ));
+        assert!(villager.gossip_at_bell(&mut neighbor, &pois, [BELL, BELL], 9_000, &mut random));
         assert_eq!(neighbor.gossip.reputation(PLAYER), 20);
         assert_eq!(villager.gossip.reputation(OTHER_PLAYER), -225);
-        assert!(!villager.gossip_at_bell(&mut neighbor, &pois, [BELL, BELL], 10_199));
-        assert!(villager.gossip_at_bell(&mut neighbor, &pois, [BELL, BELL], 10_200));
+        assert!(!villager.gossip_at_bell(&mut neighbor, &pois, [BELL, BELL], 10_199, &mut random));
+        assert!(villager.gossip_at_bell(&mut neighbor, &pois, [BELL, BELL], 10_200, &mut random));
 
         villager.tick(&pois, BELL, 10_200);
         villager.tick(&pois, BELL, 24_000);
@@ -8937,6 +9050,84 @@ mod villager_raid_tests {
         assert!(gossip.golem_hostile(PLAYER));
         gossip.add(PLAYER, GossipType::Trading, 2);
         assert!(!gossip.golem_hostile(PLAYER));
+    }
+
+    /// `GossipContainer.selectGossipsForTransfer`: `max` draws over one
+    /// cumulative `|value * weight|` table, deduplicated. A villager with more
+    /// than ten rumors therefore shares ten, and the loud types are the ones the
+    /// draws land on.
+    #[test]
+    fn gossip_transfer_draws_at_most_ten_rumors_weighted_by_type() {
+        assert_eq!(VILLAGER_GOSSIP_TRANSFER_RUMORS, 10);
+        let mut source = VillagerGossip::default();
+        for index in 0..30u8 {
+            source.add([index; 16], GossipType::MajorNegative, 40);
+        }
+        assert_eq!(source.entries().len(), 30, "thirty rumors are on offer");
+        // Ten evenly spaced tenths of the cumulative table land in ten different
+        // rumors; every one of them is the same shape, so the cap is the only
+        // thing this half measures.
+        let mut step = 0u32;
+        let mut random = move |bound: u32| {
+            let tenth = step % 10;
+            step += 1;
+            (u64::from(tenth) * u64::from(bound) / 10) as u32
+        };
+        let cap = VILLAGER_GOSSIP_TRANSFER_RUMORS;
+        let picked = source.select_gossips_for_transfer(cap, &mut random);
+        assert_eq!(
+            picked.len(),
+            cap,
+            "exactly the cap leaves, not the whole table"
+        );
+        assert!(picked
+            .iter()
+            .all(|entry| entry.kind == GossipType::MajorNegative && entry.value == 40));
+        let mut receiver = VillagerGossip::default();
+        receiver.hear_from(&source, VILLAGER_GOSSIP_TRANSFER_RUMORS, &mut random);
+        assert_eq!(
+            receiver.by_player.len(),
+            VILLAGER_GOSSIP_TRANSFER_RUMORS,
+            "no more than ten rumors cross one meeting"
+        );
+        let shared = 40 - GossipType::MajorNegative.rules().3;
+        assert!(
+            receiver
+                .by_player
+                .values()
+                .all(|values| values[GossipType::MajorNegative as usize] == shared),
+            "each crossing rumor lost its type's decayPerTransfer"
+        );
+
+        // The weight is `value * GossipType.weight`, absolute: a major_positive
+        // rumor at 20 outweighs a trading rumor at 4 by 100 to 4.
+        let mut weighted = VillagerGossip::default();
+        weighted.add(PLAYER, GossipType::MajorPositive, 20);
+        weighted.add(OTHER_PLAYER, GossipType::Trading, 4);
+        let mut weights: Vec<u32> = weighted
+            .entries()
+            .iter()
+            .map(|entry| entry.weight())
+            .collect();
+        weights.sort_unstable();
+        assert_eq!(weights, vec![4, 100], "weight is value * type weight");
+        let mut state = 0x2545_f491u32;
+        let mut roll = move |bound: u32| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) % bound
+        };
+        let mut heavy = 0;
+        for _ in 0..400 {
+            for entry in weighted.select_gossips_for_transfer(1, &mut roll) {
+                if entry.kind == GossipType::MajorPositive {
+                    heavy += 1;
+                }
+            }
+        }
+        assert!(
+            heavy > 300,
+            "the 100-weight rumor dominates the 4-weight one, got {heavy}/400"
+        );
     }
 
     #[test]
