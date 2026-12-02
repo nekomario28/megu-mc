@@ -74,6 +74,7 @@
       "chunkprof",
       "lockprof",
       "loopprof",
+      "net_reactor",
       "tickprof"
     ]
   ],
@@ -370,6 +371,10 @@
     [
       "main",
       "nbt"
+    ],
+    [
+      "main",
+      "net_reactor"
     ],
     [
       "main",

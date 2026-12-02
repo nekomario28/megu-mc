@@ -16,6 +16,7 @@ mod cached_lookup;
 mod chunk_ack;
 mod connection_limits;
 mod effects;
+mod net_reactor;
 #[cfg(feature = "java-compat")]
 mod java_compat;
 mod landing;
@@ -23260,10 +23261,6 @@ fn prefetch_terrain_group_dim(
 // ---------- RCON (parity-fixture control plane) ----------
 static RCON_AUTH: connection_limits::AuthThrottle = connection_limits::AuthThrottle::new();
 
-fn peer_label(s: &TcpStream) -> String {
-    s.peer_addr()
-        .map_or_else(|_| "unknown".to_string(), |a| a.ip().to_string())
-}
 fn rcon_conn(mut s: TcpStream, pass: String) {
     use std::io::Write;
     let peer_ip = s.peer_addr().ok().map(|a| a.ip());
@@ -28803,43 +28800,29 @@ fn main() {
         eprintln!("[security] non-loopback bind (MEGU_ALLOW_PUBLIC_BIND set): restrict access with a firewall/private network");
     }
     boot_prof.mark("ready");
-    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
-    for s in l.incoming().flatten() {
-        // connection cap: refuse above 64 live handler threads
-        if ACTIVE.fetch_add(1, Ordering::SeqCst) >= 64 {
-            ACTIVE.fetch_sub(1, Ordering::SeqCst);
-            log_refusal(&peer_label(&s), "server connection cap (64) reached");
-            drop(s);
-            continue;
-        }
-        // ...and above the per-IP cap, so one host cannot take all 64 slots
-        let ip_slot = match s.peer_addr() {
-            Ok(a) => match IP_CONNS.acquire(a.ip(), connection_limits::per_ip_limit(a.ip())) {
-                Some(slot) => Some(slot),
-                None => {
-                    ACTIVE.fetch_sub(1, Ordering::SeqCst);
-                    log_refusal(&a.ip().to_string(), "per-IP connection limit reached");
-                    drop(s);
-                    continue;
-                }
-            },
-            Err(_) => None,
-        };
+    // The listener hands every socket to `net_reactor`: ingress lives in one
+    // poll(2) readiness loop (the total cap, the per-IP gate and the handshake
+    // deadline) and only a socket that actually talks reaches the fixed worker
+    // pool that runs `handle`. An idle or slowloris peer therefore holds no
+    // thread at all, and capacity is `MEGU_MAX_CONNECTIONS` (256) instead of the
+    // OS thread count that used to cap this listener at 64 connections.
+    let net_gate: Arc<dyn net_reactor::PeerAdmission> =
+        Arc::new(|ip: std::net::IpAddr| -> Option<Box<dyn Send>> {
+            IP_CONNS
+                .acquire(ip, connection_limits::per_ip_limit(ip))
+                .map(|slot| Box::new(slot) as Box<dyn Send>)
+        });
+    let net_accept: net_reactor::AcceptHook = Arc::new(|| {
         if lifecycle_wake_on_join() == LifecycleAction::WakeWorld {
             eprintln!("[sleep] woke from sleep on incoming player connection");
         }
-        thread::spawn(move || {
-            let _slot = ConnectionSlot(&ACTIVE);
-            let _ip_slot = ip_slot;
-            // `handle` already isolates a panic through `run_isolated_connection`;
-            // this belt catches anything that escaped before that wrapper armed,
-            // so one connection can never take down the accept loop or leak its
-            // slot bookkeeping.
-            let label = peer_label(&s);
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(s))).is_err() {
-                eprintln!("[spine] connection '{label}' escaped its isolation: handler panicked");
-            }
-        });
+    });
+    let net_refusal: net_reactor::RefusalHook = Arc::new(log_refusal);
+    let net_runtime =
+        net_reactor::Runtime::new(Arc::new(handle), net_gate, net_accept, net_refusal);
+    let net_config = net_reactor::Config::from_env(connection_limits::login_timeout());
+    if let Err(error) = net_reactor::serve(l, net_config, net_runtime, &SHUTDOWN_REQUESTED) {
+        eprintln!("[spine] game listener stopped: {error}");
     }
 }
 
