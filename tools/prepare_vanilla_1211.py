@@ -189,6 +189,21 @@ REGISTRY = (
     # all three in `VillagerType`'s static biome map plus both registries'
     # bootstrap order, so the jar's live objects are the only source; nothing
     # else fixes those ids.
+    # Every `minecraft:data_component_type` id's own `streamCodec()` bytes plus
+    # the `DataComponentPatch` framing, serialized from the jar's live values.
+    # The three component owners (`proto/src/codec.rs`,
+    # `client-app/src/protocol.rs`, `src/menus_and_items.rs`) pin one hand-written
+    # payload per id; this artifact is the jar's answer for that same set, so a
+    # shape that drifts from vanilla is caught by the oracle instead of by a
+    # player's inventory.
+    Entry(id='component_wire_vectors',
+          extractor='tools/component_wire_oracle.py',
+          artifact='assets/component_wire_vectors_1211.json',
+          pin='tools/component_wire_vectors.pin.json',
+          requires=(),
+          depends_on=(),
+          jar=SERVER_JAR,
+          mappings=False),
     Entry(id='villager_type_facts',
           extractor='tools/villager_type_facts.py',
           artifact='assets/villager_type_facts_1211.json',

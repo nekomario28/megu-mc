@@ -52,16 +52,19 @@ python3 tools/vanilla_data/export_block_registry_assets.py \
 
 `export_block_registry_assets.py` は pinned jar の sha1 と blocks json の sha256 を検証し、物理事実 table・per-block/item の behaviour fact（`assets/block_behaviour_facts_1211.json`）・per-state の block-entity wire fact（`assets/block_entity_facts_1211.json`）・villager の type/profession registry id と biome→type 表（`assets/villager_type_facts_1211.json`）を利用者の jar から生成します。installer は明示的な EULA/runtime-data 同意後にこの取得・生成経路を自動実行し、不完全な runtime を fail-closed で拒否します。
 
-同じ behaviour fact は開発ツリーでは `tools/block_behaviour_facts.py` が単体でも生成でき、`tools/prepare_vanilla_1211.py --write` が server jar tier（`behaviour_facts`）として digest pin と一緒に再生成・照合します。block-entity wire fact も同様に `tools/block_entity_facts_from_jar.py` が単体で生成し、prepare の server jar tier（`block_entity_facts`）が `tools/vanilla_block_entity_facts.pin.json` と照合します。villager fact も同様に `tools/villager_type_facts.py` が単体で生成し、prepare の server jar tier（`villager_type_facts`）が `tools/villager_type_facts.pin.json` と照合します。
+同じ behaviour fact は開発ツリーでは `tools/block_behaviour_facts.py` が単体でも生成でき、`tools/prepare_vanilla_1211.py --write` が server jar tier（`behaviour_facts`）として digest pin と一緒に再生成・照合します。block-entity wire fact も同様に `tools/block_entity_facts_from_jar.py` が単体で生成し、prepare の server jar tier（`block_entity_facts`）が `tools/vanilla_block_entity_facts.pin.json` と照合します。villager fact も同様に `tools/villager_type_facts.py` が単体で生成し、prepare の server jar tier（`villager_type_facts`）が `tools/villager_type_facts.pin.json` と照合します。data component の wire bytes も同様に `tools/component_wire_oracle.py` が単体で生成し、prepare の server jar tier（`component_wire_vectors`）が `tools/component_wire_vectors.pin.json` と照合します。
 
 ```sh
 python3 tools/block_behaviour_facts.py --write --jar /path/to/server.jar
 python3 tools/block_entity_facts_from_jar.py --write --jar /path/to/server.jar
 python3 tools/villager_type_facts.py --write --jar /path/to/server.jar
+python3 tools/component_wire_oracle.py --write --jar /path/to/server.jar
 python3 tools/prepare_vanilla_1211.py --status   # artifact と pin の一致
 ```
 
 `assets/block_entity_facts_1211.json` は chunk packet の `BlockEntityInfo` 行、`0x07` の block-entity 更新、piston の `hasBlockEntity` 判定が共有する唯一の表です。パックに無い場合（古い install や生成前の checkout）サーバーは起動時にどのファイルと生成器が欠けているかを 1 行 log し、consumer は registry 既定値へ退避します。`assets/villager_type_facts_1211.json` も同じ扱いで、`VillagerData` の kind/profession は registry id なので登録順を Rust に書きません。無い場合は villager が spawn できなくなるのではなく、`src/entity_synched_data.rs` が 1 行 log（ファイル・生成器・何が plains 既定へ落ちるか）を出して plains で spawn します。
+
+`assets/component_wire_vectors_1211.json` は protocol 767 の 57 `minecraft:data_component_type` すべてについて、pinned jar が実際に書く value bytes（`value_hex`）、1 件の `DataComponentPatch` framing（`patch_hex`）、jar の decoder が拒否する payload（`negative`）を記録します。component value には長さ接頭辞が無いため、形が vanilla と違えば「field が読めない」のではなく次の component のバイトを別の型に渡します。`proto/tests/component_wire_oracle_tests.rs` と `src/menus_and_items.rs` の `component_wire_oracle_vector_tests` が全 57 行を decode → re-encode で byte 一致させ、`minecraft:intangible_projectile` が空 compound `0a 00` であること（`Unit.CODEC` の出力で、手書き値ではない）を pin します。`pinned_payloads` 節は `proto/src/codec.rs` の手書き表を jar に通した結果なので、3 つの owner が同じ vanilla facts を指していることを artifact 単体で確認できます。
 
 ### 2.2.1 描画側の visual fact
 

@@ -81,6 +81,7 @@ python3 tests/block_behaviour_facts_test.py
 python3 tests/item_facts_test.py
 python3 tests/potion_facts_test.py
 python3 tests/sound_facts_test.py
+python3 tests/component_wire_oracle_test.py
 python3 tests/mod_tier_classifier_test.py
 # The two mesh/lightmap oracles read the pinned client jar's bytecode constants
 # and are hermetic: they parse the extracted oracle dumps, never spawn Java.

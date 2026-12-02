@@ -34208,3 +34208,139 @@ mod component_wire_owner_parity_tests {
         assert_eq!(position, container.len());
     }
 }
+
+/// The shipping slot walker against the pinned 1.21.1 jar's own component bytes.
+///
+/// `assets/component_wire_vectors_1211.json` is written by
+/// `tools/component_wire_oracle.py`, which boots the pinned server jar's
+/// `Bootstrap` and serializes a live value per `minecraft:data_component_type`
+/// through the type's real `streamCodec()` (and a one-entry
+/// `DataComponentPatch.STREAM_CODEC`). The corpus below is that artifact, not a
+/// second hand-written table: `component_wire_owner_parity_tests` pins the
+/// shapes this file writes, while this module proves the *reader* accepts what
+/// the jar writes, including the ids whose payload is opaque NBT
+/// (`intangible_projectile`, `map_decorations`, `recipes`, `container_loot`).
+///
+/// A checkout without the generated artifact (`.gitignore` keeps
+/// `assets/**/*_1211*` out of the index) skips with one line naming the
+/// generator, the same contract the potion-facts tests use.
+#[cfg(test)]
+mod component_wire_oracle_vector_tests {
+    use super::*;
+
+    const ASSET: &str = "assets/component_wire_vectors_1211.json";
+    const GENERATOR: &str = "tools/component_wire_oracle.py";
+    const COMPONENT_COUNT: usize = 57;
+    const INTANGIBLE_PROJECTILE: usize = 19;
+
+    struct Vector {
+        id: i64,
+        name: String,
+        value: Vec<u8>,
+    }
+
+    fn hex_bytes(hex: &str) -> Vec<u8> {
+        assert_eq!(hex.len() % 2, 0, "odd hex length in {hex:?}");
+        hex.as_bytes()
+            .chunks(2)
+            .map(|pair| {
+                u8::from_str_radix(std::str::from_utf8(pair).expect("ascii hex"), 16)
+                    .expect("hex digit")
+            })
+            .collect()
+    }
+
+    /// The artifact's component rows, or `None` with the skip line.
+    fn vectors() -> Option<Vec<Vector>> {
+        let Some(bytes) = crate::structure_transform::pinned_data_bytes(ASSET) else {
+            eprintln!(
+                "skipping the component wire oracle vectors: {ASSET} is missing; run \
+                 `/usr/bin/python3 {GENERATOR} --write` against the pinned 1.21.1 server jar"
+            );
+            return None;
+        };
+        let doc = crate::json::jparse(&bytes).unwrap_or_else(|| panic!("{ASSET} is not valid JSON"));
+        assert_eq!(
+            crate::json::jstr(&doc, "minecraft").as_deref(),
+            Some("1.21.1"),
+            "{ASSET} minecraft"
+        );
+        assert_eq!(crate::json::jint(&doc, "protocol", -1), 767, "{ASSET} protocol");
+        assert_eq!(
+            crate::json::jint(&doc, "component_count", -1) as usize,
+            COMPONENT_COUNT,
+            "{ASSET} component count"
+        );
+        let rows = crate::json::jarr(&doc, "components").expect("components");
+        assert_eq!(rows.len(), COMPONENT_COUNT, "{ASSET} component rows");
+        Some(
+            rows.iter()
+                .map(|row| Vector {
+                    id: crate::json::jint(row, "id", -1) as i64,
+                    name: crate::json::jstr(row, "name").expect("name"),
+                    value: hex_bytes(&crate::json::jstr(row, "value_hex").expect("value_hex")),
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn the_shipping_walker_frames_every_pinned_jar_component() {
+        let Some(vectors) = vectors() else { return };
+        assert_eq!(SLOT_COMPONENT_TYPE_COUNT as usize, COMPONENT_COUNT);
+        for (index, vector) in vectors.iter().enumerate() {
+            assert_eq!(
+                vector.id, index as i64,
+                "{} is out of registry order",
+                vector.name
+            );
+            let mut position = 0;
+            let framed = slot_read_component(&vector.value, &mut position, vector.id, 0);
+            assert!(
+                framed.is_some(),
+                "{} ({}) rejected by the shipping walker",
+                vector.name,
+                vector.id
+            );
+            assert_eq!(
+                position,
+                vector.value.len(),
+                "{} ({}) framed {position} of {} bytes",
+                vector.name,
+                vector.id,
+                vector.value.len()
+            );
+
+            // The same payload inside a full `Slot` keeps every byte.
+            let stack: Stack = (1, 1, vec![(vector.id, vector.value.clone())]);
+            let mut packet = 0i16.to_be_bytes().to_vec();
+            packet.extend_from_slice(&slot_wire(&stack));
+            let (_, decoded) = slot_read_wire(&packet).expect("slot decodes");
+            assert_eq!(decoded, stack, "{} ({}) slot round trip", vector.name, vector.id);
+
+            // One byte short is a truncated component, never a shorter one.
+            if let Some(last) = vector.value.len().checked_sub(1) {
+                let mut short = vector.value.clone();
+                short.truncate(last);
+                let mut position = 0;
+                assert!(
+                    slot_read_component(&short, &mut position, vector.id, 0).is_none(),
+                    "{} ({}) accepted a truncated payload",
+                    vector.name,
+                    vector.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_pinned_jar_writes_intangible_projectile_as_the_empty_compound() {
+        let Some(vectors) = vectors() else { return };
+        let vector = &vectors[INTANGIBLE_PROJECTILE];
+        assert_eq!(vector.name, "minecraft:intangible_projectile");
+        // `DataComponents.INTANGIBLE_PROJECTILE` is `persistent(Unit.CODEC)`
+        // with no `networkSynchronized` codec, so the derived stream codec
+        // writes `Unit.CODEC`'s empty compound: `0a 00`, never zero bytes.
+        assert_eq!(vector.value, vec![0x0a, 0x00]);
+    }
+}

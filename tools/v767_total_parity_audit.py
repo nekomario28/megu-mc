@@ -965,7 +965,38 @@ def _registry_evidence(root, registries):
         number = _number(match.group(2))
         if number < len(registries["data_component_type"]) and len(re.findall(r'\b' + re.escape(match.group(1)) + r'\b', server_code)) > 1:
             evidence["data_component_type"]["server"].add(number)
+    errors.extend(_component_wire_vectors(root, registries["data_component_type"]))
     return evidence, errors
+
+
+def _component_wire_vectors(root, entries):
+    """The generated component wire artifact must name the authority's ids.
+
+    `tools/component_wire_oracle.py` records, per `minecraft:data_component_type`
+    id, the bytes the pinned 1.21.1 jar's own stream codec writes. The artifact is
+    a local output, so an absent one is not a finding; a present one whose ids,
+    order or names disagree with `data_v767.rs` is, because then the vector set
+    covers a different registry than the protocol this tree ships.
+    """
+    path = Path(root) / "assets/component_wire_vectors_1211.json"
+    if not path.exists():
+        return []
+    try:
+        artifact = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return [f"assets/component_wire_vectors_1211.json: {exc}"]
+    rows = artifact.get("components") or []
+    if artifact.get("component_count") != len(entries) or len(rows) != len(entries):
+        return [f"assets/component_wire_vectors_1211.json: {len(rows)} component rows, "
+                f"header {artifact.get('component_count')}, expected {len(entries)}"]
+    problems = []
+    for index, row in enumerate(rows):
+        if row.get("id") != index or row.get("name") != entries[index]["name"]:
+            problems.append(f"assets/component_wire_vectors_1211.json: row {index} is "
+                            f"{row.get('id')} {row.get('name')}, expected "
+                            f"{entries[index]['id']} {entries[index]['name']}")
+            break
+    return problems
 
 
 def audit(root=ROOT):

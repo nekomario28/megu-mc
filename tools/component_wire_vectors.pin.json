@@ -1,0 +1,14 @@
+{
+  "artifact": "assets/component_wire_vectors_1211.json",
+  "artifact_bytes": 23871,
+  "artifact_sha256": "a8638697ffa75ae31551673531c741172810456eff7b10cd5433380bf313f3a4",
+  "component_count": 57,
+  "extractor": "tools/component_wire_oracle.py",
+  "extractor_version": 1,
+  "format": 1,
+  "jar_sha1": "59353fb40c36d304f2035d51e7d6e6baa98dc05c",
+  "jar_sha256": "e3bc55693e93cda0188f2e60aea28113fc647c5e85a15fa3d1b347349231b4bb",
+  "minecraft": "1.21.1",
+  "note": "Digests only: the generated artifact itself is a local output that .gitignore keeps out of the index, the same as every other assets/**/*_1211* table. tools/component_wire_oracle.py --write regenerates both files from the pinned jar.",
+  "protocol": 767
+}
