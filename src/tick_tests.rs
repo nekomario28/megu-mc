@@ -917,33 +917,47 @@ struct WorldSnapshot {
 }
 impl WorldSnapshot {
     fn take() -> WorldSnapshot {
+        // One store per statement: a guard written into the struct literal below would live
+        // until the whole snapshot is built, parking every store at once.
+        let world = world().take_all();
+        let falling = std::mem::take(&mut *falling().lock().unwrap_or_else(|e| e.into_inner()));
+        let drops = std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner()));
+        let clients = std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner()));
+        let forced = std::mem::take(&mut *forceloaded().lock().unwrap_or_else(|e| e.into_inner()));
+        let region = {
+            let region = test_region();
+            set_test_region(HashSet::new(), HashSet::new());
+            region
+        };
+        let scheduled_blocks = std::mem::replace(
+            &mut *block_ticks().lock().unwrap_or_else(|e| e.into_inner()),
+            scheduled_ticks::ScheduledTicks::new(),
+        );
+        let generated_fluids = GENERATED_FLUID_OWNER.get().map(|owner| {
+            std::mem::replace(&mut *owner.lock().unwrap_or_else(|e| e.into_inner()), GeneratedFluidOwner::new())
+        });
+        let pending_block_loot = std::mem::take(&mut *pending_block_loot().lock().unwrap_or_else(|e| e.into_inner()));
+        // Park the worldgen leaf backlog alongside `block_ticks`: the next
+        // `scheduled_block_tick` unpacks every pending generated tick, and a backlog
+        // accumulated by earlier tests turns an ordinary falling-booking drain into a
+        // chunk-generation storm. The generator keeps the drained half parked for the
+        // snapshot's lifetime so the test runs against a clean scheduled-tick queue.
+        let generated_leaves = worldgen::take_generated_leaf_ticks();
+        let generation_effects = worldgen::take_generation_effects_for_isolation();
+        let gen_seq = worldgen::generation_seq();
         WorldSnapshot {
-            world: world().take_all(),
-            falling: std::mem::take(&mut *falling().lock().unwrap_or_else(|e| e.into_inner())),
-            drops: std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner())),
-            clients: std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner())),
-            forced: std::mem::take(&mut *forceloaded().lock().unwrap_or_else(|e| e.into_inner())),
-            region: {
-                let region = test_region();
-                set_test_region(HashSet::new(), HashSet::new());
-                region
-            },
-            scheduled_blocks: std::mem::replace(
-                &mut *block_ticks().lock().unwrap_or_else(|e| e.into_inner()),
-                scheduled_ticks::ScheduledTicks::new(),
-            ),
-            generated_fluids: GENERATED_FLUID_OWNER.get().map(|owner| {
-                std::mem::replace(&mut *owner.lock().unwrap_or_else(|e| e.into_inner()), GeneratedFluidOwner::new())
-            }),
-            pending_block_loot: std::mem::take(&mut *pending_block_loot().lock().unwrap_or_else(|e| e.into_inner())),
-            // Park the worldgen leaf backlog alongside `block_ticks`: the next
-            // `scheduled_block_tick` unpacks every pending generated tick, and a backlog
-            // accumulated by earlier tests turns an ordinary falling-booking drain into a
-            // chunk-generation storm. The generator keeps the drained half parked for the
-            // snapshot's lifetime so the test runs against a clean scheduled-tick queue.
-            generated_leaves: worldgen::take_generated_leaf_ticks(),
-            generation_effects: worldgen::take_generation_effects_for_isolation(),
-            gen_seq: worldgen::generation_seq(),
+            world,
+            falling,
+            drops,
+            clients,
+            forced,
+            region,
+            scheduled_blocks,
+            generated_fluids,
+            pending_block_loot,
+            generated_leaves,
+            generation_effects,
+            gen_seq,
         }
     }
 }
@@ -9807,14 +9821,23 @@ struct Travel4dWorld {
 
 impl Travel4dWorld {
     fn take() -> Self {
+        // One store per statement: a guard written into the struct literal below would live
+        // until the whole snapshot is built, parking every store at once.
+        let world = world().take_all();
+        let mobs = std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner()));
+        let region = std::mem::take(&mut *region().lock().unwrap_or_else(|e| e.into_inner()));
+        let clients = std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner()));
+        let tick = TICK.load(Ordering::Relaxed);
+        let world_time = WORLD_TIME.load(Ordering::Relaxed);
+        let ultra_warm = level_ultra_warm();
         Self {
-            world: world().take_all(),
-            mobs: std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner())),
-            region: std::mem::take(&mut *region().lock().unwrap_or_else(|e| e.into_inner())),
-            clients: std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner())),
-            tick: TICK.load(Ordering::Relaxed),
-            world_time: WORLD_TIME.load(Ordering::Relaxed),
-            ultra_warm: level_ultra_warm(),
+            world,
+            mobs,
+            region,
+            clients,
+            tick,
+            world_time,
+            ultra_warm,
         }
     }
 }

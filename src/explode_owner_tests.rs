@@ -31,21 +31,35 @@ use super::*;
             // The blast damage is paid at the normal-difficulty factor, so a
             // fixture never depends on the ambient server difficulty.
             let difficulty = DIFFICULTY.swap(2, Ordering::Relaxed);
+            // One store per statement: each guard is released before the next
+            // store is locked, so the fixture never holds two at once.
+            let world = world().take_all();
+            let primed = std::mem::take(&mut *primed().lock().unwrap_or_else(|e| e.into_inner()));
+            let drops = std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner()));
+            let xps = std::mem::take(&mut *xps().lock().unwrap_or_else(|e| e.into_inner()));
+            let queue =
+                std::mem::take(&mut *mega_blast_queue().lock().unwrap_or_else(|e| e.into_inner()));
+            let clients = std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner()));
+            let mobs = std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner()));
+            let hurt_amounts =
+                std::mem::take(&mut *mob_last_hurt_amount().lock().unwrap_or_else(|e| e.into_inner()));
+            let extras = std::mem::take(
+                &mut *data_entity_extras()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+            let rng = world_rng::saved_state();
             Self {
-                world: world().take_all(),
-                primed: std::mem::take(&mut *lk(primed())),
-                drops: std::mem::take(&mut *lk(drops())),
-                xps: std::mem::take(&mut *lk(xps())),
-                queue: std::mem::take(&mut *lk(mega_blast_queue())),
-                clients: std::mem::take(&mut *lk(clients())),
-                mobs: std::mem::take(&mut *lk(mobs())),
-                hurt_amounts: std::mem::take(&mut *lk(mob_last_hurt_amount())),
-                extras: std::mem::take(
-                    &mut *data_entity_extras()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()),
-                ),
-                rng: world_rng::saved_state(),
+                world,
+                primed,
+                drops,
+                xps,
+                queue,
+                clients,
+                mobs,
+                hurt_amounts,
+                extras,
+                rng,
                 tile_drops,
                 difficulty,
             }

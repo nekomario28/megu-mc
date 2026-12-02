@@ -12815,8 +12815,6 @@ mod wire_mods_stub_tests {
 mod live_mod_bridge_magic_tests {
     use super::*;
 
-    pub(super) static MAGIC_TEST_LOCK: Mutex<()> = Mutex::new(());
-
     pub(super) fn reset_magic() {
         *live_magic_state().lock().unwrap_or_else(|e| e.into_inner()) = LiveMagicState::default();
     }
@@ -12864,7 +12862,6 @@ mod live_mod_bridge_magic_tests {
 
         let _guard = crate::world_guard();
 
-        let _guard = MAGIC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_magic();
         let uuid = [1; 16];
         live_mod_magic_set_attributes(
@@ -12905,7 +12902,6 @@ mod live_mod_bridge_magic_tests {
 
         let _guard = crate::world_guard();
 
-        let _guard = MAGIC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_magic();
         let uuid = [2; 16];
         let mut expensive = spell("test:expensive", lmb_magic::SpellCastState::Instant);
@@ -12971,7 +12967,6 @@ mod live_mod_bridge_magic_tests {
 
         let _guard = crate::world_guard();
 
-        let _guard = MAGIC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_magic();
         let uuid = [3; 16];
         live_mod_magic_set_attributes(
@@ -13042,7 +13037,6 @@ mod live_mod_bridge_magic_tests {
 
         let _guard = crate::world_guard();
 
-        let _guard = MAGIC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_magic();
         let uuid = [4; 16];
         for status in [
@@ -13117,7 +13111,6 @@ mod live_mod_bridge_magic_tests {
 
         let _guard = crate::world_guard();
 
-        let _guard = MAGIC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_magic();
         let uuid = [5; 16];
         let instant = spell("test:instant", lmb_magic::SpellCastState::Instant);
@@ -13152,7 +13145,6 @@ mod live_mod_bridge_magic_tests {
 
         let _guard = crate::world_guard();
 
-        let _guard = MAGIC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_magic();
         let uuid = [6; 16];
         live_mod_magic_set_attributes(uuid, lmb_magic::MagicAttributes::default()).unwrap();
@@ -13198,9 +13190,6 @@ mod wire_mods_tests {
         InjectPoint, MixinAnnotationKind, MixinLiftVerdict, StandardEventHook,
     };
     use std::io::Read;
-
-    /// Several tests reprogram the process-global suite; serialize them.
-    static WIRE_LOCK: Mutex<()> = Mutex::new(());
 
     pub(crate) fn fresh_suite() {
         {
@@ -13748,7 +13737,6 @@ mod wire_mods_tests {
 
         let _guard = crate::world_guard();
 
-        let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
         let dir = lmb_temp_dir("m3c-loot-glm");
         std::fs::write(dir.join("custom-mod-1.jar"), lmb_loot_glm_jar("")).unwrap();
@@ -13803,7 +13791,6 @@ mod wire_mods_tests {
 
         let _guard = crate::world_guard();
 
-        let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
         let dir = lmb_temp_dir("m3c-missing-dep");
         std::fs::write(
@@ -14013,7 +14000,6 @@ mod wire_mods_tests {
     #[test]
     fn live_mod_bridge_auto_registers_native_bundles_on_boot() {
         let _guard = crate::world_guard();
-        let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = lmb_temp_dir("bundle-boot");
         let adapted = dir.join("adapted");
         std::fs::create_dir_all(&adapted).unwrap();
@@ -14054,7 +14040,6 @@ mod wire_mods_tests {
     #[test]
     fn live_mod_bridge_auto_adapts_jars_on_boot() {
         let _guard = crate::world_guard();
-        let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = lmb_temp_dir("jar-boot");
         std::fs::write(
             dir.join("sodium-0.6.jar"),
@@ -14137,7 +14122,6 @@ mod wire_mods_tests {
 
         let _guard = crate::world_guard();
 
-        let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
         let dir = lmb_temp_dir("scan");
         std::fs::write(
@@ -14242,7 +14226,6 @@ mod wire_mods_tests {
 
         let _guard = crate::world_guard();
 
-        let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let options = AutoAdaptOptions {
             target: LIVE_MOD_MC_TARGET,
             ..AutoAdaptOptions::default()
@@ -14295,7 +14278,6 @@ mod wire_mods_tests {
 
         let _guard = crate::world_guard();
 
-        let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
         let dir = lmb_temp_dir("renamed-superseded");
         // The filename infers "harmless-tweaks" — only the manifest-declared
@@ -14345,7 +14327,6 @@ mod wire_mods_tests {
 
         let _guard = crate::world_guard();
 
-        let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
         let dir = lmb_temp_dir("synth-register");
         // A standalone bundle carrying a progression gate + channel, next
@@ -14393,7 +14374,6 @@ mod wire_mods_tests {
     #[test]
     fn live_mod_bridge_dispatch_hook_answers_lifted_bindings_after_boot() {
         let _guard = crate::world_guard();
-        let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
         let dir = lmb_temp_dir("dispatch");
         std::fs::write(
@@ -14434,7 +14414,6 @@ mod wire_mods_tests {
     #[test]
     fn wire_mods_appleskin_emits_767_custom_payload_with_delta_suppression() {
         let _guard = crate::world_guard();
-        let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
         live_mod_suite()
             .lock()
@@ -14503,7 +14482,6 @@ mod wire_mods_tests {
         let _guard = crate::world_guard();
         use mod_adapter_core::season_primitives::{decode_ssn1, SSN1_FRAME_LEN, SSN1_MAGIC};
 
-        let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
         live_mod_suite()
             .lock()
@@ -14660,7 +14638,6 @@ mod wire_mods_tests {
     #[test]
     fn wire_mods_progression_barrier_locks_and_allows() {
         let _guard = crate::world_guard();
-        let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
         live_mod_suite()
             .lock()
@@ -14729,7 +14706,6 @@ mod wire_mods_tests {
     #[test]
     fn wire_mods_progression_denies_break_and_resyncs() {
         let _guard = crate::world_guard();
-        let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
         {
             let mut suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
@@ -14781,7 +14757,6 @@ mod wire_mods_tests {
 
         let _guard = crate::world_guard();
 
-        let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let json = br#"{"rules":[{
             "id":"gate:a","dimension":"twilightforest:twilight_forest",
             "biomes":["twilightforest:naga_courtyard"],
@@ -14814,7 +14789,6 @@ mod wire_mods_tests {
     #[test]
     fn wire_mods_msy1_manifest_served_on_join() {
         let _guard = crate::world_guard();
-        let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
         let dir = lmb_temp_dir("sync");
         let manifest_path = dir.join("manifest.json");
@@ -14858,7 +14832,8 @@ mod wire_mods_tests {
 
     #[test]
     fn wire_mods_msy1_arm_rejects_bad_manifest() {
-        let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Touches process-global server state; serialized on the world guard.
+        let _guard = crate::world_guard();
         fresh_suite();
         let dir = lmb_temp_dir("syncbad");
         // http:// (not https) on a trusted host still fails the URL check.
@@ -14906,7 +14881,6 @@ mod wire_mods_tests {
 
         let _guard = crate::world_guard();
 
-        let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let jar = lmb_inject_jar(
             "com/safemod",
             "net/minecraft/world/entity/LivingEntity",
@@ -14942,7 +14916,6 @@ mod wire_mods_tests {
 
         let _guard = crate::world_guard();
 
-        let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
         let dir = lmb_temp_dir("dual-loader");
         let fabric = br#"{"schemaVersion":1,"id":"fabricharm","version":"1.0.0",
@@ -15000,7 +14973,6 @@ version="3.0.0"
     #[test]
     fn w_mod_live_cafebabe_damage_hook_executes_without_jvm() {
         let _guard = crate::world_guard();
-        let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
         let class = lmb_halve_damage_class();
         assert_eq!(&class[..4], &[0xca, 0xfe, 0xba, 0xbe]);
@@ -15139,7 +15111,6 @@ version="3.0.0"
     #[test]
     fn w_mod_live_damage_pre_passthrough_without_hooks_is_vanilla() {
         let _world = crate::world_guard();
-        let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
         // No suite, no hooks: the fast gate is clear and the amount passes
         // through untouched — identical to a build without mod-suite.
@@ -15160,7 +15131,6 @@ version="3.0.0"
     #[test]
     fn w_mod_live_damage_pre_binding_and_hook_observe_rewrite_cancel() {
         let _world = crate::world_guard();
-        let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
 
         // Rewriting handler + EntityDamagePre binding armed.
@@ -15223,11 +15193,9 @@ version="3.0.0"
 
     #[test]
     fn live_mod_bridge_vanilla_player_has_no_magic_sync() {
-        use super::live_mod_bridge_magic_tests::{reset_magic, MAGIC_TEST_LOCK};
+        use super::live_mod_bridge_magic_tests::reset_magic;
 
         let _world = crate::world_guard();
-        let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _magic = MAGIC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
         reset_magic();
 
@@ -15265,7 +15233,6 @@ version="3.0.0"
     #[test]
     fn w_mod_live_tick_hooks_fire_on_server_tick_path() {
         let _world = crate::world_guard();
-        let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
 
         // Zero hooks: the real tick path dispatches nothing.
@@ -15312,7 +15279,6 @@ version="3.0.0"
 
         let _guard = crate::world_guard();
 
-        let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
         let dir = lmb_temp_dir("pot-cutting");
         std::fs::write(
@@ -15382,7 +15348,6 @@ version="3.0.0"
 
         use mod_adapter_core::ecosystem_compat::{AttributeModifier, ModifierOperation};
 
-        let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
         let attr = "minecraft:generic.armor";
         let ring = AccessoryItem::new("example:ring", ["ring"]).with_modifiers(vec![
@@ -15452,7 +15417,6 @@ version="3.0.0"
         use mod_adapter_core::dimension_mod as dim_mod;
 
         let _guard = crate::world_guard();
-        let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::wire_mods_tests::fresh_suite();
         *live_magic_state().lock().unwrap_or_else(|e| e.into_inner()) = LiveMagicState::default();
         *dimension_mod_bridge()
@@ -15696,7 +15660,6 @@ version="3.0.0"
         // Serializes against `live_create_tests`' world_guard too — this
         // test mutates LIVE_CREATE_TEST_GATE, which the armed runtime reads.
         let _g = world_guard();
-        let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
         let prev_gate = LIVE_CREATE_TEST_GATE.swap(2, Ordering::Relaxed);
         assert!(
@@ -15721,7 +15684,6 @@ version="3.0.0"
         // Serializes against `live_create_tests`' world_guard too — this
         // test mutates LIVE_CREATE_TEST_GATE, which the armed runtime reads.
         let _g = world_guard();
-        let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
         let prev_gate = LIVE_CREATE_TEST_GATE.swap(1, Ordering::Relaxed);
         let frame = live_mod_registry_sync_frame().expect("armed Create must emit MRS1");
@@ -15769,7 +15731,6 @@ version="3.0.0"
         // Serializes against `live_create_tests`' world_guard too — this
         // test mutates LIVE_CREATE_TEST_GATE, which the armed runtime reads.
         let _g = world_guard();
-        let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
         let prev_gate = LIVE_CREATE_TEST_GATE.swap(1, Ordering::Relaxed);
         let first = live_mod_registry_sync_frame().expect("armed Create must emit MRS1");
@@ -15816,7 +15777,6 @@ version="3.0.0"
         // Serializes against `live_create_tests`' world_guard too — this
         // test mutates LIVE_CREATE_TEST_GATE, which the armed runtime reads.
         let _g = world_guard();
-        let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
         let prev_gate = LIVE_CREATE_TEST_GATE.swap(2, Ordering::Relaxed);
         let dir = lmb_temp_dir("mrs1");
@@ -15879,7 +15839,6 @@ version="3.0.0"
         // Serializes against `live_create_tests`' world_guard too — this
         // test mutates LIVE_CREATE_TEST_GATE, which the armed runtime reads.
         let _g = world_guard();
-        let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
         LIVE_CREATE_TEST_GATE.store(1, Ordering::Relaxed);
         let dir = lmb_temp_dir("jar-first-create");
@@ -15978,7 +15937,6 @@ version="3.0.0"
         // Serializes against `live_create_tests`' world_guard too — this
         // test mutates LIVE_CREATE_TEST_GATE, which the armed runtime reads.
         let _g = world_guard();
-        let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
         // Create itself stays unarmed: an arbitrary modpack namespace must not
         // need the flagship adapter's catalog to get a state id.
@@ -16093,7 +16051,6 @@ version="3.0.0"
         // Serializes against `live_create_tests`' world_guard too — this
         // test mutates LIVE_CREATE_TEST_GATE, which the armed runtime reads.
         let _g = world_guard();
-        let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
         let prev_gate = LIVE_CREATE_TEST_GATE.swap(2, Ordering::Relaxed);
         let dir = lmb_temp_dir("generic-blocks");
@@ -16154,7 +16111,6 @@ version="3.0.0"
         // Serializes against `live_create_tests`' world_guard too — this
         // test mutates LIVE_CREATE_TEST_GATE, which the armed runtime reads.
         let _world = crate::world_guard();
-        let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
         LIVE_CREATE_TEST_GATE.store(1, Ordering::Relaxed);
         *live_create_state()
@@ -16234,7 +16190,6 @@ version="3.0.0"
     #[test]
     fn wire_mods_xmod1_unified_tags_nested_cross_mod() {
         let _g = world_guard();
-        let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
         let dir = lmb_temp_dir("xmod1-tags");
         // Mod A: `c:ingots` nested-references the shared
@@ -16345,7 +16300,6 @@ version="3.0.0"
     #[test]
     fn wire_mods_xmod1_cap_bus_item_components_roundtrip() {
         let _g = world_guard();
-        let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
         LIVE_CREATE_TEST_GATE.store(1, Ordering::Relaxed);
         *live_create_state()
@@ -16421,7 +16375,6 @@ version="3.0.0"
     #[test]
     fn wire_mods_xmod1_cap_bus_chute_feeds_cooking_pot() {
         let _g = world_guard();
-        let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
         LIVE_CREATE_TEST_GATE.store(1, Ordering::Relaxed);
         *live_create_state()
@@ -16516,7 +16469,6 @@ version="3.0.0"
     #[test]
     fn wire_mods_xmod1_cap_bus_duct_insert_rides_transport() {
         let _g = world_guard();
-        let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
         LIVE_CREATE_TEST_GATE.store(1, Ordering::Relaxed);
         *live_create_state()
@@ -16597,7 +16549,6 @@ version="3.0.0"
     #[test]
     fn wire_mods_xmod1_cap_bus_fluid_energy_cross_mod() {
         let _g = world_guard();
-        let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
         let dim = DimId::Nether;
         let (ax, ay, az) = (400, 70, 400);
@@ -16662,7 +16613,6 @@ version="3.0.0"
     #[test]
     fn wire_mods_xmod1_cap_bus_profile_endpoint() {
         let _g = world_guard();
-        let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
         // Stage the Mekanism-class reference profile on the shared bridge,
         // restoring whatever was loaded after the test.

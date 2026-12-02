@@ -7523,10 +7523,8 @@ mod template_structures_tests {
         let _guard = crate::world_guard();
 
         let reg = breg().expect("block registry");
-        // The seam is process-global (`register_fluid_ticker`), so the case that installs a
-        // ticker must not overlap another test that runs the pass.
-        static TICKER: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = TICKER.lock().unwrap_or_else(|e| e.into_inner());
+        // The seam is process-global (`register_fluid_ticker`); the world guard above is what
+        // keeps another test from running the pass while this one has a stand-in installed.
         let scene = SceneSpec::parse(None, reg);
         let mut world = TestWorld::new(scene);
         let air = reg.state_of("minecraft:air", None);

@@ -2167,9 +2167,6 @@ mod mod_offload_bridge_tests {
     use super::*;
     use create_adapter::contraption_adapter::{ActorCell, ActorWorldEdit, SuperGlueBox};
 
-    /// Several tests here reprogram the process-global bridge; serialize them.
-    static MOB_LOCK: Mutex<()> = Mutex::new(());
-
     fn fresh_bridge() {
         *mod_offload_bridge().lock().unwrap_or_else(|e| e.into_inner()) = ModOffloadBridge::new();
     }
@@ -2383,7 +2380,6 @@ mod mod_offload_bridge_tests {
 
         let _guard = crate::world_guard();
 
-        let _serial = MOB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_bridge();
         let dim = DimId::from_raw(9);
         let belt_eid = 977_001;
@@ -2493,7 +2489,6 @@ mod mod_offload_bridge_tests {
 
         let _guard = crate::world_guard();
 
-        let _serial = MOB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         {
             let mut b = mod_offload_bridge().lock().unwrap_or_else(|e| e.into_inner());
             *b = ModOffloadBridge::new();
@@ -2585,15 +2580,18 @@ mod mod_offload_bridge_tests {
         // Anti-xray tag sync is wired into the load path: `load_profiles` and
         // `declare_tag` fold tag members and name-heuristic blocks into the
         // hidden set themselves — no manual `sync_antixray_tags` call needed.
-        {
+        //
+        // The bridge and the hidden set are two stores, so each is locked in its
+        // own scope: the bridge guard is released before the hidden set is read.
+        // `quartz_ore` matches the `*_ore` name heuristic, so profile load alone
+        // hides it; `loot_vault` shares no ore/chest/barrel substring, so only
+        // its `#forge:chests` tag membership can hide it.
+        let custom = ModOffloadProfile::from_json(
+            br#"{"mod_id":"testmod","blocks":[{"id":"testmod:quartz_ore","role":"decorative"},{"id":"testmod:loot_vault","role":"decorative"}]}"#,
+        )
+        .unwrap();
+        let (quartz_states, vault_states) = {
             let mut b = mod_offload_bridge().lock().unwrap_or_else(|e| e.into_inner());
-            // `quartz_ore` matches the `*_ore` name heuristic, so profile load
-            // alone hides it; `loot_vault` shares no ore/chest/barrel
-            // substring, so only its `#forge:chests` tag membership can hide it.
-            let custom = ModOffloadProfile::from_json(
-                br#"{"mod_id":"testmod","blocks":[{"id":"testmod:quartz_ore","role":"decorative"},{"id":"testmod:loot_vault","role":"decorative"}]}"#,
-            )
-            .unwrap();
             b.load_profiles(vec![custom]).unwrap();
             let quartz_states = b.mod_state_ids_for_block("testmod:quartz_ore");
             assert!(!quartz_states.is_empty());
@@ -2604,33 +2602,37 @@ mod mod_offload_bridge_tests {
                 vault_states.iter().all(|st| !b.mod_state_ids.contains(st)),
                 "loot_vault must not be hidden before its tag is declared"
             );
-            {
-                let extra = hidden_extra().lock().unwrap_or_else(|e| e.into_inner());
-                for st in &quartz_states {
-                    assert!(extra.contains(st));
-                }
+            (quartz_states, vault_states)
+        };
+        {
+            let extra = hidden_extra().lock().unwrap_or_else(|e| e.into_inner());
+            for st in &quartz_states {
+                assert!(extra.contains(st));
             }
+        }
+        {
+            let mut b = mod_offload_bridge().lock().unwrap_or_else(|e| e.into_inner());
             b.declare_tag("forge:chests", ["testmod:loot_vault", "minecraft:chest"]);
             b.declare_tag("c:ores", ["minecraft:gold_ore"]);
             assert!(vault_states.iter().all(|st| b.mod_state_ids.contains(st)));
-            {
-                let extra = hidden_extra().lock().unwrap_or_else(|e| e.into_inner());
-                for st in quartz_states.iter().chain(&vault_states) {
-                    assert!(extra.contains(st));
-                }
-                if let Some(reg) = breg() {
-                    for st in 0..reg.state_count() as u32 {
-                        if matches!(reg.name_of(st), "minecraft:chest" | "minecraft:gold_ore") {
-                            assert!(extra.contains(&st));
-                        }
-                    }
-                }
-            }
-            assert!(HIDDEN_EXTRA_USED.load(Ordering::Relaxed));
             // The entrypoint stays available for explicit re-syncs and is
             // idempotent once the load path already folded everything in.
             assert_eq!(b.sync_antixray_tags(), 0);
         }
+        {
+            let extra = hidden_extra().lock().unwrap_or_else(|e| e.into_inner());
+            for st in quartz_states.iter().chain(&vault_states) {
+                assert!(extra.contains(st));
+            }
+            if let Some(reg) = breg() {
+                for st in 0..reg.state_count() as u32 {
+                    if matches!(reg.name_of(st), "minecraft:chest" | "minecraft:gold_ore") {
+                        assert!(extra.contains(&st));
+                    }
+                }
+            }
+        }
+        assert!(HIDDEN_EXTRA_USED.load(Ordering::Relaxed));
     }
 
     #[test]
@@ -2639,7 +2641,6 @@ mod mod_offload_bridge_tests {
 
         let _guard = crate::world_guard();
 
-        let _serial = MOB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_bridge();
         assert!(mod_offload_config_payloads().is_empty());
         assert!(!mod_offload_bridge().lock().unwrap_or_else(|e| e.into_inner()).has_work());
@@ -2766,7 +2767,6 @@ mod mod_offload_bridge_tests {
 
         let _guard = crate::world_guard();
 
-        let _serial = MOB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Placement below is the bridge's own factory, so pin cell ownership.
         let _create_owner = MobCreateCellsOwnedByBridge::pinned();
         let mut src = ModOffloadBridge::new();
@@ -3061,7 +3061,6 @@ mod mod_offload_bridge_tests {
 
         let _guard = crate::world_guard();
 
-        let _serial = MOB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let profile = ModOffloadProfile::from_json(
             br#"{
                 "mod_id": "zzzmod",
@@ -3153,7 +3152,6 @@ mod mod_offload_bridge_tests {
 
         let _guard = crate::world_guard();
 
-        let _serial = MOB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let declared = |namespace: &str| {
             ModOffloadProfile::from_json(
                 format!(
@@ -3228,7 +3226,6 @@ mod mod_offload_bridge_tests {
 
         let _guard = crate::world_guard();
 
-        let _serial = MOB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let catalog = core_create_registry(DEFAULT_BASE_STATE_ID);
         let mut defs = create_adapter::blockstates::core_create_block_defs();
         defs.push(create_adapter::blockstates::BlockDef {

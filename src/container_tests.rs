@@ -1494,15 +1494,25 @@ mod block_entity_helpers {
 
     impl LiveWorld {
         fn new() -> Self {
+            // One store per statement: a guard written into the struct literal would live
+            // until the whole fixture is built, parking every store at once.
+            let store = std::mem::take(&mut *live_block_entities().lock().unwrap_or_else(|e| e.into_inner()));
+            let time = TICK_IDX.swap(0, Ordering::Relaxed);
+            let players = std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner()));
+            let sessions = std::mem::take(&mut *player_mechanism_sessions().lock().unwrap_or_else(|e| e.into_inner()));
+            let drops = std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner()));
+            let rng = world_rng::saved_state();
+            let cells = Vec::new();
+            let map_states = std::mem::take(&mut *live_map_states().lock().unwrap_or_else(|e| e.into_inner()));
             Self {
-                store: std::mem::take(&mut *live_block_entities().lock().unwrap_or_else(|e| e.into_inner())),
-                time: TICK_IDX.swap(0, Ordering::Relaxed),
-                players: std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner())),
-                sessions: std::mem::take(&mut *player_mechanism_sessions().lock().unwrap_or_else(|e| e.into_inner())),
-                drops: std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner())),
-                rng: world_rng::saved_state(),
-                cells: Vec::new(),
-                map_states: std::mem::take(&mut *live_map_states().lock().unwrap_or_else(|e| e.into_inner())),
+                store,
+                time,
+                players,
+                sessions,
+                drops,
+                rng,
+                cells,
+                map_states,
             }
         }
 

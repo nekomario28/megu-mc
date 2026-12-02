@@ -2869,11 +2869,6 @@ mod aeronautics_and_dim_bridge_tests {
     use create_adapter::factory::DimBlockPos;
     use create_adapter::orbital::{OrbitalTransitionRule, OrbitalTrigger};
 
-    /// Several tests here reprogram the process-global bridges; serialize them.
-    /// A panicking sibling test must not cascade poison into the next one, so
-    /// both guards recover the inner value.
-    static ADB_LOCK: Mutex<()> = Mutex::new(());
-
     fn adb_lock() -> std::sync::MutexGuard<'static, AeronauticsRuntimeBridge> {
         aeronautics_bridge()
             .lock()
@@ -2892,7 +2887,6 @@ mod aeronautics_and_dim_bridge_tests {
 
         let _guard = crate::world_guard();
 
-        let _serial = ADB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         *adb_lock() = AeronauticsRuntimeBridge::new();
         adb_lock().passengers.insert(77, (999, [0.0; 3]));
         aeronautics_bridge_tick(0.05, 9.81, SEA_LEVEL_AIR_DENSITY);
@@ -3066,7 +3060,6 @@ mod aeronautics_and_dim_bridge_tests {
 
         let _guard = crate::world_guard();
 
-        let _serial = ADB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         *adb_lock() = AeronauticsRuntimeBridge::new();
         let dim = DimId::from_raw(9);
         let pilot_eid = 988_001;
@@ -3178,7 +3171,6 @@ mod aeronautics_and_dim_bridge_tests {
 
         let _guard = crate::world_guard();
 
-        let _serial = ADB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         *dim_lock() = DimensionModRuntimeBridge::new();
         ac_test_set_anti_xray(Some(true));
 
@@ -3259,15 +3251,19 @@ mod aeronautics_and_dim_bridge_tests {
                 .map(|descriptor| descriptor.id.as_str()),
             Some("testdim:crystal_caves")
         );
-        let offload_bridge = mod_offload_bridge()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let live_orbital = offload_bridge
-            .offload
-            .orbital_router()
-            .dimension(crystal.raw())
-            .expect("dimension load registers custom orbital route");
-        assert_eq!(live_orbital.id, "testdim:crystal_caves");
+        {
+            // The bridge guard is scoped to its own assertion so the dimension
+            // bridge locked below is never held at the same time as this one.
+            let offload_bridge = mod_offload_bridge()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let live_orbital = offload_bridge
+                .offload
+                .orbital_router()
+                .dimension(crystal.raw())
+                .expect("dimension load registers custom orbital route");
+            assert_eq!(live_orbital.id, "testdim:crystal_caves");
+        }
 
         // Environment profiles: the builtin Ad Astra physics override lands on
         // the Moon; discovered types derive sane defaults elsewhere.
@@ -3405,7 +3401,6 @@ mod aeronautics_and_dim_bridge_tests {
 
         let _guard = crate::world_guard();
 
-        let _serial = ADB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         *adb_lock() = AeronauticsRuntimeBridge::new();
 
         // Two airships: a powered flyer and an unpowered deck raft.
@@ -3535,7 +3530,6 @@ mod aeronautics_and_dim_bridge_tests {
 
         let _guard = crate::world_guard();
 
-        let _serial = ADB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         *adb_lock() = AeronauticsRuntimeBridge::new();
         let aero = test_stored_zip(&[(
             "assets/aeronautics/blockstates/andesite_propeller.json",
@@ -3718,7 +3712,6 @@ mod aeronautics_and_dim_bridge_tests {
     #[test]
     fn live_airship_assembly_and_disassembly_preserve_vanilla_create_and_block_entities() {
         let _world = world_guard();
-        let _serial = ADB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         *adb_lock() = AeronauticsRuntimeBridge::new();
         let base = [900, 120, 900];
         let sign_pos = [base[0], base[1] + 1, base[2]];
@@ -3790,7 +3783,6 @@ mod aeronautics_and_dim_bridge_tests {
     #[test]
     fn obstructed_live_airship_disassembly_leaves_ship_and_world_untouched() {
         let _world = world_guard();
-        let _serial = ADB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         *adb_lock() = AeronauticsRuntimeBridge::new();
         let base = [920, 120, 900];
         let shaft_pos = [base[0] + 1, base[1], base[2]];
@@ -3819,7 +3811,6 @@ mod aeronautics_and_dim_bridge_tests {
     #[test]
     fn live_world_assembly_helm_flight_and_sync_drain() {
         let _world = world_guard();
-        let _serial = ADB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         *adb_lock() = AeronauticsRuntimeBridge::new();
         let reg = {
             let mut probe = AeronauticsRuntimeBridge::new();
@@ -3940,7 +3931,6 @@ mod aeronautics_and_dim_bridge_tests {
     #[test]
     fn assembly_pos_is_world_com_so_voxels_stay_cell_exact_on_asymmetric_hulls() {
         let _world = world_guard();
-        let _serial = ADB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         *adb_lock() = AeronauticsRuntimeBridge::new();
         // Heavily asymmetric hull: a dense obsidian keel two cells out on
         // +x, a wool fin on +y — the mass-weighted COM sits far off the

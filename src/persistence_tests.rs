@@ -360,16 +360,23 @@ fn round_trip(legacy_tail: Option<&[u8; 4]>, mob_air: i32, drop_age: i32) -> Loa
             .first()
             .map(|d| (d.age, d.item, d.cnt, d.comps.clone()));
         let m = mobs().lock().unwrap_or_else(|e| e.into_inner()).first().cloned();
+        // One store per statement: a guard written into the literal below would live
+        // until the whole observation is built, parking every store at once.
+        let chunks = world().len();
+        let forced = forceloaded().lock().unwrap_or_else(|e| e.into_inner()).len();
+        let world_time = WORLD_TIME.load(Ordering::Relaxed);
+        let drop_count_total = drops().lock().unwrap_or_else(|e| e.into_inner()).len();
+        let mob_count_total = mobs().lock().unwrap_or_else(|e| e.into_inner()).len();
         Loaded {
-            chunks: world().len(),
-            forced: forceloaded().lock().unwrap_or_else(|e| e.into_inner()).len(),
-            world_time: WORLD_TIME.load(Ordering::Relaxed),
-            drops: drops().lock().unwrap_or_else(|e| e.into_inner()).len(),
+            chunks,
+            forced,
+            world_time,
+            drops: drop_count_total,
             drop_age: d.as_ref().map(|d| d.0).unwrap_or(-1),
             drop_item: d.as_ref().map(|d| d.1).unwrap_or(0),
             drop_count: d.as_ref().map(|d| d.2).unwrap_or(0),
             drop_comps: d.map(|d| d.3).unwrap_or_default(),
-            mobs: mobs().lock().unwrap_or_else(|e| e.into_inner()).len(),
+            mobs: mob_count_total,
             mob_etype: m.as_ref().map(|m| m.etype).unwrap_or(0),
             mob_hp: m.as_ref().map(|m| *m.hp.lock().unwrap_or_else(|e| e.into_inner())).unwrap_or(0.0),
             mob_air: m.as_ref().map(|m| *m.air.lock().unwrap_or_else(|e| e.into_inner())).unwrap_or(-1),

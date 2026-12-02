@@ -1330,13 +1330,23 @@ fn environment_time_tick() {
             .unwrap_or_default();
         #[cfg(not(target_os = "linux"))]
         let rss = String::new();
-        eprintln!("[sz] t={} {} | mobs={} drops={} xps={} arrows={} bob={} pearl={} primed={} chests={} furn={} crops={} world={} inv={} clients={}",
-            t, rss.trim(),
-            mobs().lock().unwrap_or_else(|e| e.into_inner()).len(), drops().lock().unwrap_or_else(|e| e.into_inner()).len(), xps().lock().unwrap_or_else(|e| e.into_inner()).len(),
-            arrows().lock().unwrap_or_else(|e| e.into_inner()).len(), bobbers().lock().unwrap_or_else(|e| e.into_inner()).len(), pearls().lock().unwrap_or_else(|e| e.into_inner()).len(),
-            primed().lock().unwrap_or_else(|e| e.into_inner()).len(), chests().lock().unwrap_or_else(|e| e.into_inner()).len(), furnaces().lock().unwrap_or_else(|e| e.into_inner()).len(),
-            crops().lock().unwrap_or_else(|e| e.into_inner()).len(), world().len(), inv_store().lock().unwrap_or_else(|e| e.into_inner()).len(),
-            clients().lock().unwrap_or_else(|e| e.into_inner()).len());
+        // One store per block: the guards of a dozen stores read straight into
+        // one argument list would all be held at once, so each count is taken in
+        // the scope that releases it.
+        let mobs_len = { mobs().lock().unwrap_or_else(|e| e.into_inner()).len() };
+        let drops_len = { drops().lock().unwrap_or_else(|e| e.into_inner()).len() };
+        let xps_len = { xps().lock().unwrap_or_else(|e| e.into_inner()).len() };
+        let arrows_len = { arrows().lock().unwrap_or_else(|e| e.into_inner()).len() };
+        let bobbers_len = { bobbers().lock().unwrap_or_else(|e| e.into_inner()).len() };
+        let pearls_len = { pearls().lock().unwrap_or_else(|e| e.into_inner()).len() };
+        let primed_len = { primed().lock().unwrap_or_else(|e| e.into_inner()).len() };
+        let chests_len = { chests().lock().unwrap_or_else(|e| e.into_inner()).len() };
+        let furnaces_len = { furnaces().lock().unwrap_or_else(|e| e.into_inner()).len() };
+        let crops_len = { crops().lock().unwrap_or_else(|e| e.into_inner()).len() };
+        let world_len = world().len();
+        let inv_len = { inv_store().lock().unwrap_or_else(|e| e.into_inner()).len() };
+        let clients_len = { clients().lock().unwrap_or_else(|e| e.into_inner()).len() };
+        eprintln!("[sz] t={t} {} | mobs={mobs_len} drops={drops_len} xps={xps_len} arrows={arrows_len} bob={bobbers_len} pearl={pearls_len} primed={primed_len} chests={chests_len} furn={furnaces_len} crops={crops_len} world={world_len} inv={inv_len} clients={clients_len}", rss.trim());
     });
     tick_environment_weather(t, __prof, &mut __t);
     tick_environment_players(&env_clients, t, __prof, &mut __t);
@@ -2159,18 +2169,19 @@ fn tick_environment_crops_and_autosave(
         // entities (motion, despawn), projectiles, falling blocks and crop
         // ages. Their mere presence means "the world is not unchanged", so
         // the epoch bumps before the gate inside `autosave_world` reads it.
+        // The census is taken one store at a time: three or more guards alive in
+        // a single condition would overlap, and every answer is a bool anyway.
+        let has_mobs = !mobs().lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        let has_drops = !drops().lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        let has_arrows = !arrows().lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        let has_falling = !falling().lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        let has_crops = !crops().lock().unwrap_or_else(|e| e.into_inner()).is_empty();
         if !env_clients.is_empty()
-            || !mobs().lock().unwrap_or_else(|e| e.into_inner()).is_empty()
-            || !drops().lock().unwrap_or_else(|e| e.into_inner()).is_empty()
-            || !arrows()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_empty()
-            || !falling()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_empty()
-            || !crops().lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            || has_mobs
+            || has_drops
+            || has_arrows
+            || has_falling
+            || has_crops
         {
             note_world_persist_dirty();
         }
@@ -6514,9 +6525,13 @@ fn w1_vehicle_tick() {
             })
             .collect()
     };
+    // One client list for the pass: the registry is snapshotted before the region
+    // and physics guards are taken, so no rider lookup locks it under them.
+    let client_list = client_snapshot();
     let region = region_guard();
     let mut phys = w1_vehicle_phys().lock().unwrap_or_else(|e| e.into_inner());
     let mut occupied_rails: HashSet<(DimId, i32, i32, i32)> = HashSet::new();
+    let mut rider_updates: Vec<(i32, [f64; 3])> = Vec::new();
     for (mob, kind) in &snap {
         let (x, y, z, yaw, pitch, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
         if !region.is_hot(x as i32, z as i32) {
@@ -6526,9 +6541,7 @@ fn w1_vehicle_tick() {
         let dim = mob.dim;
         let (paddle, input, passengers) = seats.get(&mob.eid).cloned().unwrap_or_default();
         let driver = passengers.first().and_then(|eid| {
-            clients()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+            client_list
                 .iter()
                 .find(|c| c.eid == *eid)
                 .cloned()
@@ -6750,13 +6763,7 @@ fn w1_vehicle_tick() {
         // and is credited for the carry.
         for (seat, &passenger) in passengers.iter().enumerate() {
             let off = kind.seat_offset(seat);
-            if let Some(client) = clients()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .find(|c| c.eid == passenger)
-                .cloned()
-            {
+            if let Some(client) = client_list.iter().find(|c| c.eid == passenger).cloned() {
                 let mut p = client.pos.lock().unwrap_or_else(|e| e.into_inner());
                 let delta = [
                     new_pos[0] + off[0] - p.0,
@@ -6776,11 +6783,9 @@ fn w1_vehicle_tick() {
                 ac_note_carried_motion(passenger, delta);
             }
         }
-        mounts()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .registry
-            .register_rider(mob.eid, new_pos);
+        // The rider registry is written after the physics pass releases its
+        // guard, so the two stores are never held together.
+        rider_updates.push((mob.eid, new_pos));
         broadcast_seen(mob.eid, |_| {
             (
                 0x70,
@@ -6791,6 +6796,12 @@ fn w1_vehicle_tick() {
         });
     }
     drop(phys);
+    if !rider_updates.is_empty() {
+        let mut mounts = mounts().lock().unwrap_or_else(|e| e.into_inner());
+        for (eid, pos) in rider_updates {
+            mounts.registry.register_rider(eid, pos);
+        }
+    }
     // Detector rails emit 15 exactly while a live cart stands on them.
     let mut rails = w1_detector_rails()
         .lock()
@@ -7079,6 +7090,42 @@ thread_local! {
         });
 }
 
+/// Prune the per-mob registries to the ids that are still alive and refill the
+/// tick's mob snapshot from the same read.
+///
+/// Each registry is locked in its own scope. They are six independent maps that
+/// all filter on one `alive` set, so the set is computed once and no two of
+/// their guards are ever held together.
+fn prune_dead_mob_registries(snap: &mut Vec<Arc<Mob>>) {
+    let alive: HashSet<i32> = {
+        let mobs = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        snap.clear();
+        snap.extend(mobs.iter().cloned());
+        mobs.iter().map(|mob| mob.eid).collect()
+    };
+    mob_fall_distances()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|eid, _| alive.contains(eid));
+    LIVE_MOB_AI.with(|ai| ai.borrow_mut().retain(|eid, _| alive.contains(eid)));
+    live_mob_states()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|eid, _| alive.contains(eid));
+    w1_live_mob_ai()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|eid, _| alive.contains(eid));
+    w1_wool_colors()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|eid, _| alive.contains(eid));
+    mob_custom_names()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|eid, _| alive.contains(eid));
+}
+
 fn mob_tick() {
     MOB_TICK_SCRATCH.with(|scratch| {
         let MobTickScratch {
@@ -7088,41 +7135,14 @@ fn mob_tick() {
             dims,
         } = &mut *scratch.borrow_mut();
         clients_snap.clear();
-        clients_snap.extend(
-            clients()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .cloned(),
-        );
+        {
+            let clients = clients().lock().unwrap_or_else(|e| e.into_inner());
+            clients_snap.extend(clients.iter().cloned());
+        }
         let players: Vec<_> = clients_snap.iter().map(LiveMobPlayer::new).collect();
         // PR #66: despawn before taking the simulation snapshot.
         tick_natural_hostile_despawn();
-        {
-            let mobs = mobs().lock().unwrap_or_else(|e| e.into_inner());
-            let states = &mut *live_mob_states().lock().unwrap_or_else(|e| e.into_inner());
-            let alive: HashSet<_> = mobs.iter().map(|mob| mob.eid).collect();
-            mob_fall_distances()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|eid, _| alive.contains(eid));
-            LIVE_MOB_AI.with(|ai| ai.borrow_mut().retain(|eid, _| alive.contains(eid)));
-            states.retain(|eid, _| alive.contains(eid));
-            w1_live_mob_ai()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|eid, _| alive.contains(eid));
-            w1_wool_colors()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|eid, _| alive.contains(eid));
-            mob_custom_names()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|eid, _| alive.contains(eid));
-            snap.clear();
-            snap.extend(mobs.iter().cloned());
-        }
+        prune_dead_mob_registries(snap);
         w1_evoker_fangs_tick();
         if players.is_empty() {
             return;
@@ -14836,20 +14856,28 @@ fn wake_hoppers_around((dim, x, y, z): DimBlockPos) {
         (x, y, z + 1),
         (x, y, z - 1),
     ];
-    let mut backoffs = backoff().lock().unwrap_or_else(|e| e.into_inner());
-    for pos in positions {
-        if hopper_state_facing(block_at_dim(dim, pos.0, pos.1, pos.2)).is_none() {
-            continue;
+    // Phase one decides under the backoff store alone: the promote pass below
+    // takes the hopper registries, so the backoff guard is released here.
+    let mut promotable = Vec::new();
+    {
+        let mut backoffs = backoff().lock().unwrap_or_else(|e| e.into_inner());
+        for pos in positions {
+            if hopper_state_facing(block_at_dim(dim, pos.0, pos.1, pos.2)).is_none() {
+                continue;
+            }
+            let key = (dim, pos.0, pos.1, pos.2);
+            let now = TICK_IDX.load(Ordering::Relaxed);
+            if backoffs
+                .get(&key)
+                .is_some_and(|(due, fails)| *fails == 0 && *due > now)
+            {
+                continue;
+            }
+            backoffs.remove(&key);
+            promotable.push(pos);
         }
-        let key = (dim, pos.0, pos.1, pos.2);
-        let now = TICK_IDX.load(Ordering::Relaxed);
-        if backoffs
-            .get(&key)
-            .is_some_and(|(due, fails)| *fails == 0 && *due > now)
-        {
-            continue;
-        }
-        backoffs.remove(&key);
+    }
+    for pos in promotable {
         if dim == DimId::Overworld {
             if hoppers()
                 .lock()
@@ -18083,9 +18111,21 @@ fn gc_backoff() {
     // removed lamp). Positions no longer tracked by any index can never
     // be scheduled again — drop them so the map stays proportional to
     // live work, not to historical exploration.
-    let wtr = waters().lock().unwrap_or_else(|e| e.into_inner());
-    let hh = hoppers().lock().unwrap_or_else(|e| e.into_inner());
-    let cells = plugin_cells().lock().unwrap_or_else(|e| e.into_inner());
+    //
+    // The census is taken one index at a time: the retain below runs under the
+    // backoff guard, and an index guard held with it would be a fourth store.
+    let wtr = {
+        let index = waters().lock().unwrap_or_else(|e| e.into_inner());
+        index.iter().copied().collect::<std::collections::HashSet<_>>()
+    };
+    let hh = {
+        let index = hoppers().lock().unwrap_or_else(|e| e.into_inner());
+        index.iter().copied().collect::<std::collections::HashSet<_>>()
+    };
+    let cells = {
+        let index = plugin_cells().lock().unwrap_or_else(|e| e.into_inner());
+        index.clone()
+    };
     // waters/hoppers are Overworld-only indexes. A non-Overworld backoff stays live only while a
     // plugin cell in that same dimension names its position; neither may answer for another dim.
     backoff()
@@ -29461,47 +29501,64 @@ mod mineshaft_runtime_tests {
 
     impl RuntimeSnapshot {
         fn take() -> Self {
+            // One store per statement: a guard written into the struct literal below would
+            // live until the whole snapshot is built, parking every store at once.
+            let world = world().take_all();
+            let chests = std::mem::take(&mut *chests().lock().unwrap_or_else(|e| e.into_inner()));
+            let pending_block_loot = std::mem::take(
+                &mut *pending_block_loot()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+            let drops = std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner()));
+            let mobs = std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner()));
+            let clients = std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner()));
+            let forced = std::mem::take(
+                &mut *forceloaded().lock().unwrap_or_else(|e| e.into_inner()),
+            );
+            let generated = std::mem::take(
+                &mut *generated_content()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+            let region = test_region();
+            let world_time = WORLD_TIME.load(Ordering::Relaxed);
+            let difficulty = DIFFICULTY.load(Ordering::Relaxed);
+            let tick_idx = TICK_IDX.load(Ordering::Relaxed);
+            let rng = world_rng::saved_state();
+            let spawn = *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+            let special_spawn = {
+                let mut state = special_spawn_state()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let saved = std::mem::take(&mut *state);
+                // `SpecialSpawnState::default()` leaves every timer at 0, so
+                // the first `villager_raid` tick drains `trader_spawn_delay`
+                // straight into a wandering-trader attempt. Park the
+                // process-global timers out of reach for the snapshot's
+                // lifetime; `drop` restores the saved state.
+                state.trader_tick_delay = u32::MAX;
+                state.trader_spawn_delay = u32::MAX;
+                state.patrol_next = u64::MAX;
+                state.insomnia_next = u64::MAX;
+                saved
+            };
             Self {
-                world: world().take_all(),
-                chests: std::mem::take(&mut *chests().lock().unwrap_or_else(|e| e.into_inner())),
-                pending_block_loot: std::mem::take(
-                    &mut *pending_block_loot()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()),
-                ),
-                drops: std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner())),
-                mobs: std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner())),
-                clients: std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner())),
-                forced: std::mem::take(
-                    &mut *forceloaded().lock().unwrap_or_else(|e| e.into_inner()),
-                ),
-                generated: std::mem::take(
-                    &mut *generated_content()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()),
-                ),
-                region: test_region(),
-                world_time: WORLD_TIME.load(Ordering::Relaxed),
-                difficulty: DIFFICULTY.load(Ordering::Relaxed),
-                tick_idx: TICK_IDX.load(Ordering::Relaxed),
-                rng: world_rng::saved_state(),
-                spawn: *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner()),
-                special_spawn: {
-                    let mut state = special_spawn_state()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    let saved = std::mem::take(&mut *state);
-                    // `SpecialSpawnState::default()` leaves every timer at 0, so
-                    // the first `villager_raid` tick drains `trader_spawn_delay`
-                    // straight into a wandering-trader attempt. Park the
-                    // process-global timers out of reach for the snapshot's
-                    // lifetime; `drop` restores the saved state.
-                    state.trader_tick_delay = u32::MAX;
-                    state.trader_spawn_delay = u32::MAX;
-                    state.patrol_next = u64::MAX;
-                    state.insomnia_next = u64::MAX;
-                    saved
-                },
+                world,
+                chests,
+                pending_block_loot,
+                drops,
+                mobs,
+                clients,
+                forced,
+                generated,
+                region,
+                world_time,
+                difficulty,
+                tick_idx,
+                rng,
+                spawn,
+                special_spawn,
             }
         }
     }

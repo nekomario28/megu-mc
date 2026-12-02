@@ -8944,7 +8944,12 @@ mod p5d_parity_tests {
     fn p5d_parity_spawn_commands_store_angle() {
         let _world = world_guard();
         let ctx = p5d_ctx(None);
-        let previous = *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = {
+            // Copy out of the guard in its own scope: the spawn lock is released
+            // before the client and ops stores below are touched.
+            let spawn = WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+            *spawn
+        };
 
         assert_eq!(spawn_yaw(Some("270.5"), None), Some(-89.5));
         assert_eq!(spawn_yaw(None, None), Some(0.0));

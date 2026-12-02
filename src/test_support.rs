@@ -317,56 +317,77 @@ impl WorldStateSnapshot {
         // generation-effect queues and materializes their staged payloads, so a payload
         // captured over live state would both mutate the state it is capturing and
         // serialize a backlog the parked half already owns.
+        // One store per statement: a guard written into the struct literal below would live
+        // until the whole snapshot is built, parking every store at once. Each store is
+        // drained into a local, whose guard is released at the end of that statement.
+        let world = crate::world().take_all();
+        let entities = crate::WorldOwnedEntityState::take();
+        let clients =
+            std::mem::take(&mut *crate::clients().lock().unwrap_or_else(|e| e.into_inner()));
+        let region = {
+            let region = crate::test_region();
+            crate::set_test_region(Default::default(), Default::default());
+            region
+        };
+        let forced = std::mem::take(
+            &mut *crate::forceloaded()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        let scheduled_blocks = std::mem::replace(
+            &mut *crate::block_ticks()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            crate::scheduled_ticks::ScheduledTicks::new(),
+        );
+        let tick_idx = crate::TICK_IDX.swap(0, Ordering::Relaxed);
+        let block_tick_order = crate::BLOCK_TICK_ORDER.swap(0, Ordering::Relaxed);
+        let generated_fluids = crate::GENERATED_FLUID_OWNER.get().map(|owner| {
+            std::mem::replace(
+                &mut *owner.lock().unwrap_or_else(|e| e.into_inner()),
+                crate::GeneratedFluidOwner::new(),
+            )
+        });
+        let dim_generated_fluids = crate::DIM_GENERATED_FLUID_OWNERS.get().map(|owners| {
+            std::mem::take(&mut *owners.lock().unwrap_or_else(|e| e.into_inner()))
+        });
+        let pending_block_loot = std::mem::take(
+            &mut *crate::pending_block_loot()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        let generated_content = std::mem::take(
+            &mut *crate::generated_content()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        let generated_leaves = crate::worldgen::take_generated_leaf_ticks();
+        let generation_effects = crate::worldgen::take_generation_effects_for_isolation();
+        let gen_seq = crate::worldgen::generation_seq();
+        let crops = std::mem::take(&mut *crate::crops().lock().unwrap_or_else(|e| e.into_inner()));
+        let next_eid = crate::NEXT_EID.load(Ordering::SeqCst);
+        let world_time = crate::WORLD_TIME.swap(0, Ordering::Relaxed);
+        let rng = crate::world_rng::saved_state();
         let mut snapshot = WorldStateSnapshot {
-            world: crate::world().take_all(),
-            entities: crate::WorldOwnedEntityState::take(),
-            clients: std::mem::take(
-                &mut *crate::clients().lock().unwrap_or_else(|e| e.into_inner()),
-            ),
-            region: {
-                let region = crate::test_region();
-                crate::set_test_region(Default::default(), Default::default());
-                region
-            },
-            forced: std::mem::take(
-                &mut *crate::forceloaded()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()),
-            ),
-            scheduled_blocks: std::mem::replace(
-                &mut *crate::block_ticks()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()),
-                crate::scheduled_ticks::ScheduledTicks::new(),
-            ),
-            tick_idx: crate::TICK_IDX.swap(0, Ordering::Relaxed),
-            block_tick_order: crate::BLOCK_TICK_ORDER.swap(0, Ordering::Relaxed),
-            generated_fluids: crate::GENERATED_FLUID_OWNER.get().map(|owner| {
-                std::mem::replace(
-                    &mut *owner.lock().unwrap_or_else(|e| e.into_inner()),
-                    crate::GeneratedFluidOwner::new(),
-                )
-            }),
-            dim_generated_fluids: crate::DIM_GENERATED_FLUID_OWNERS.get().map(|owners| {
-                std::mem::take(&mut *owners.lock().unwrap_or_else(|e| e.into_inner()))
-            }),
-            pending_block_loot: std::mem::take(
-                &mut *crate::pending_block_loot()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()),
-            ),
-            generated_content: std::mem::take(
-                &mut *crate::generated_content()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()),
-            ),
-            generated_leaves: crate::worldgen::take_generated_leaf_ticks(),
-            generation_effects: crate::worldgen::take_generation_effects_for_isolation(),
-            gen_seq: crate::worldgen::generation_seq(),
-            crops: std::mem::take(&mut *crate::crops().lock().unwrap_or_else(|e| e.into_inner())),
-            next_eid: crate::NEXT_EID.load(Ordering::SeqCst),
-            world_time: crate::WORLD_TIME.swap(0, Ordering::Relaxed),
-            rng: crate::world_rng::saved_state(),
+            world,
+            entities,
+            clients,
+            region,
+            forced,
+            scheduled_blocks,
+            tick_idx,
+            block_tick_order,
+            generated_fluids,
+            dim_generated_fluids,
+            pending_block_loot,
+            generated_content,
+            generated_leaves,
+            generation_effects,
+            gen_seq,
+            crops,
+            next_eid,
+            world_time,
+            rng,
             baseline: Vec::new(),
             _guard: guard,
         };
