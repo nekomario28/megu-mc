@@ -132,6 +132,7 @@ python3 tests/fixture_suite_test.py
 python3 tests/chunk_triage_test.py
 python3 tests/port_triage_test.py
 python3 tests/structure_capture_test.py
+python3 tests/m2_worldgen_parity_test.py
 python3 tests/p0_2_audit_test.py
 python3 tests/public_export_test.py
 python3 tests/shimcheck_test.py
@@ -165,6 +166,7 @@ python3 tests/mod_fallback_test.py
 python3 tests/culling_perf_gate.py --self-test
 python3 tests/client_fork_e2e.py --self-test
 python3 tests/perf_bench_test.py
+python3 tests/m3_worldgen_perf_test.py
 python3 tests/pgo_build_test.py
 python3 tools/vanilla_data/version_pack.py --self-test
 python3 tools/parity_cache.py --self-test
