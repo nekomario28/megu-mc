@@ -10393,29 +10393,48 @@ fn live_create_load_sidecar(_dir: &std::path::Path) -> Result<(), &'static str> 
 // Default-build stubs: identical call sites, zero emitted code.
 // ===========================================================================
 
-/// Default builds do not emit mod custom payloads.
+/// The hooks a `mod-suite` build answers from the loaded adapters, in their
+/// no-op shape. No `main.rs`/`play_protocol.rs` call site exists without the
+/// feature yet, so they are the default build's contract tests' subject alone
+/// and are collected here instead of forking each signature's production build.
 #[cfg(all(test, not(feature = "mod-suite")))]
-#[inline(always)]
-fn live_mod_custom_payload_frame(_channel: &str, _payload: &[u8]) -> Vec<u8> {
-    Vec::new()
-}
+mod default_build_stubs {
+    use super::*;
 
-#[cfg(all(test, not(feature = "mod-suite")))]
-#[inline(always)]
-fn live_mod_magic_absorb_damage(_uuid: [u8; 16], damage: f32) -> f32 {
-    damage
-}
+    /// Default builds do not emit mod custom payloads.
+    #[inline(always)]
+    pub(crate) fn live_mod_custom_payload_frame(_channel: &str, _payload: &[u8]) -> Vec<u8> {
+        Vec::new()
+    }
 
-#[cfg(all(test, not(feature = "mod-suite")))]
-#[inline(always)]
-fn live_mod_magic_tick_player(_uuid: [u8; 16]) -> Option<()> {
-    None
-}
+    /// No mod damage hook exists, so the hit applies exactly as vanilla computed it.
+    #[inline(always)]
+    pub(crate) fn live_mod_magic_absorb_damage(_uuid: [u8; 16], damage: f32) -> f32 {
+        damage
+    }
 
-#[cfg(all(test, not(feature = "mod-suite")))]
-#[inline(always)]
-fn live_mod_magic_remove_player(_uuid: [u8; 16]) -> bool {
-    false
+    /// No mod magic tick exists to drive.
+    #[inline(always)]
+    pub(crate) fn live_mod_magic_tick_player(_uuid: [u8; 16]) -> Option<()> {
+        None
+    }
+
+    /// No mod magic player is registered, so nothing is removed.
+    #[inline(always)]
+    pub(crate) fn live_mod_magic_remove_player(_uuid: [u8; 16]) -> bool {
+        false
+    }
+
+    /// `Allowed` without `mod-suite`: no barrier engine exists to consult.
+    #[inline(always)]
+    pub(crate) fn live_check_progression_barrier(
+        _dim: &str,
+        _biome: &str,
+        _player_advancements: &BTreeSet<String>,
+        _is_creative_or_spectator: bool,
+    ) -> LiveProgressionVerdict {
+        LiveProgressionVerdict::Allowed
+    }
 }
 
 /// Stub counterpart of `live_auto_optimizer_reset`: no optimizer state
@@ -10465,18 +10484,6 @@ fn live_mod_tick() {
 #[inline(always)]
 fn live_mod_entity_damage_pre(amount: f32) -> Option<f32> {
     Some(amount)
-}
-
-/// `Allowed` without `mod-suite`: no barrier engine exists to consult.
-#[cfg(all(test, not(feature = "mod-suite")))]
-#[inline(always)]
-fn live_check_progression_barrier(
-    _dim: &str,
-    _biome: &str,
-    _player_advancements: &BTreeSet<String>,
-    _is_creative_or_spectator: bool,
-) -> LiveProgressionVerdict {
-    LiveProgressionVerdict::Allowed
 }
 
 /// `false` without `mod-suite`: digs proceed exactly as before.
@@ -12772,11 +12779,15 @@ mod wire_mods_stub_tests {
         let _guard = crate::world_guard();
 
         live_mod_suite_boot();
-        assert!(live_mod_custom_payload_frame("megu:magic_v1", b"MAG1").is_empty());
-        assert_eq!(live_mod_magic_tick_player([1; 16]), None);
-        assert!(!live_mod_magic_remove_player([1; 16]));
-        assert_eq!(live_mod_magic_absorb_damage([1; 16], 3.0), 3.0);
-        let verdict = live_check_progression_barrier(
+        assert!(default_build_stubs::live_mod_custom_payload_frame("megu:magic_v1", b"MAG1")
+            .is_empty());
+        assert_eq!(default_build_stubs::live_mod_magic_tick_player([1; 16]), None);
+        assert!(!default_build_stubs::live_mod_magic_remove_player([1; 16]));
+        assert_eq!(
+            default_build_stubs::live_mod_magic_absorb_damage([1; 16], 3.0),
+            3.0
+        );
+        let verdict = default_build_stubs::live_check_progression_barrier(
             "minecraft:overworld",
             "minecraft:plains",
             &BTreeSet::new(),

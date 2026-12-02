@@ -3764,7 +3764,7 @@ mod execute_predicate_owner_tests {
             r#"{"condition":"minecraft:reference","name":"a9f:loop_a"}"#,
             &source,
         );
-        let cycles = crate::chest_loot::loot_reference_cycles();
+        let cycles = crate::chest_loot::loot_test_support::loot_reference_cycles();
         {
             let mut bodies = predicates().lock().unwrap_or_else(|e| e.into_inner());
             bodies.remove("a9f:loop_a");

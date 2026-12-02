@@ -43,18 +43,15 @@ const BRIGHTNESS_NORMAL: u8 = 1;
 struct MapColorFacts {
     /// `BlockState.getMapColor(level, pos)` id per protocol state id.
     state_colors: Box<[u8]>,
-    /// `MapColor.MATERIAL_COLORS`, `None` for the two unused slots (62, 63). The server reads
-    /// the id column above; this and the two fields below are the client texture's half of the
-    /// same artifact, validated on load and cross-checked by
-    /// `map_colours_shade_like_calculate_rgb` — the only reader, so they are carried in test
-    /// builds alone rather than silenced in production.
-    #[cfg(test)]
+    /// `MapColor.MATERIAL_COLORS`, `None` for the two unused slots (62, 63). The colour walk
+    /// above reads the id column; this and the two fields below are the client texture's half of
+    /// the same artifact. They are parsed and checked with the rest of the file
+    /// ([`MapColorFacts::check_texture_columns`]) so one corrupt artifact is refused whole, and
+    /// the shade oracle cross-checks them against `MapColor.calculateRGBColor`.
     material_rgb: Box<[Option<u32>]>,
     /// `MapColor.Brightness` modifiers in packed-slot order (`LOW`, `NORMAL`, `HIGH`, `LOWEST`).
-    #[cfg(test)]
     brightness: [u32; 4],
     /// `MapColor.getColorFromPackedId(packed)`: the ABGR word a map pixel decodes to.
-    #[cfg(test)]
     shaded_rgba: Box<[u32]>,
     /// `MapColor.WATER`, the id the water-brightness branch compares.
     water: u8,
@@ -66,6 +63,29 @@ impl MapColorFacts {
             .get(st as usize)
             .copied()
             .unwrap_or(MAP_COLOR_NONE)
+    }
+
+    /// The client texture's half of the artifact, checked on the built facts: `material_rgb` is
+    /// the 62 palette colours with `NONE` first, every packed brightness slot is defined, and
+    /// the shaded table is the full 256-entry `getColorFromPackedId` map whose `NONE` entry is
+    /// transparent. A file that fails here is refused whole rather than by its colour column.
+    fn check_texture_columns(&self) -> Result<(), String> {
+        if self.material_rgb.len() != 64
+            || self.material_rgb[..62].iter().any(Option::is_none)
+            || self.material_rgb[62..].iter().any(Option::is_some)
+            || self.material_rgb[0] != Some(0)
+        {
+            return Err("material_rgb must be ids 0..61 with NONE == 0".into());
+        }
+        // Every packed slot must be defined: a zero modifier would make the
+        // brightness column silently fall back to `NONE` in the client texture.
+        if self.brightness.iter().any(|modifier| *modifier == 0) {
+            return Err("brightness must define all four packed slots".into());
+        }
+        if self.shaded_rgba.len() != 256 || self.shaded_rgba[0] != 0 {
+            return Err("shaded_rgba must be 256 entries and NONE must be transparent".into());
+        }
+        Ok(())
     }
 }
 
@@ -115,13 +135,6 @@ fn parse_map_color_facts(text: &str) -> Result<MapColorFacts, String> {
             _ => return Err(format!("material_rgb[{id}]")),
         }
     }
-    if material_rgb.len() != 64
-        || material_rgb[..62].iter().any(Option::is_none)
-        || material_rgb[62..].iter().any(Option::is_some)
-        || material_rgb[0] != Some(0)
-    {
-        return Err("material_rgb must be ids 0..61 with NONE == 0".into());
-    }
     let mut brightness = [0u32; 4];
     if arr("brightness")?.len() != 4 {
         return Err("brightness must have four slots".into());
@@ -134,17 +147,9 @@ fn parse_map_color_facts(text: &str) -> Result<MapColorFacts, String> {
             _ => return Err(format!("brightness slot {slot} modifier {modifier}")),
         }
     }
-    // Every packed slot must be defined: a zero modifier would make the
-    // brightness column silently fall back to `NONE` in the client texture.
-    if brightness.iter().any(|modifier| *modifier == 0) {
-        return Err("brightness must define all four packed slots".into());
-    }
     let mut shaded_rgba = Vec::with_capacity(256);
     for entry in arr("shaded_rgba")? {
         shaded_rgba.push(entry.num() as u32);
-    }
-    if shaded_rgba.len() != 256 || shaded_rgba[0] != 0 {
-        return Err("shaded_rgba must be 256 entries and NONE must be transparent".into());
     }
     let water = root.get("water").map_or(0.0, J::num) as i64;
     let water = u8::try_from(water)
@@ -163,16 +168,15 @@ fn parse_map_color_facts(text: &str) -> Result<MapColorFacts, String> {
     if state_colors.is_empty() {
         return Err("state_colors is empty".into());
     }
-    Ok(MapColorFacts {
+    let facts = MapColorFacts {
         state_colors: state_colors.into_boxed_slice(),
-        #[cfg(test)]
         material_rgb: material_rgb.into_boxed_slice(),
-        #[cfg(test)]
         brightness,
-        #[cfg(test)]
         shaded_rgba: shaded_rgba.into_boxed_slice(),
         water,
-    })
+    };
+    facts.check_texture_columns()?;
+    Ok(facts)
 }
 
 // ---------- dirty tracking ----------
@@ -724,6 +728,12 @@ fn send_map_item_data(
     );
 }
 
-// The pipeline's tests live beside their own `include!` so this file stays the pipeline.
+// The pipeline's tests live beside their own `include!` so this file stays the pipeline. The
+// module carries the vanilla-data gate; the re-export is what the included file's own
+// `use super::*` reaches the pipeline through.
 #[cfg(all(test, megu_vanilla_data))]
-include!("map_data_tests.rs");
+mod vanilla_data_tests {
+    pub(crate) use super::*;
+
+    include!("map_data_tests.rs");
+}

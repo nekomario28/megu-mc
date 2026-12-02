@@ -1733,17 +1733,6 @@ fn note_loot_reference_cycle(key: &str) {
 
 static LOOT_REFERENCE_CYCLES: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 
-/// Every `reference` id that looped or exceeded [`MAX_REFERENCE_DEPTH`], in
-/// first-seen order.
-#[cfg(test)] // the reference-cycle tests are the only reader
-pub(crate) fn loot_reference_cycles() -> Vec<String> {
-    LOOT_REFERENCE_CYCLES
-        .get_or_init(|| Mutex::new(Vec::new()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-}
-
 /// Evaluate the condition document `id` names, one level into a `reference`.
 fn referenced_condition_holds(
     id: &str,
@@ -3559,25 +3548,6 @@ fn produce_candidate(
     }
 }
 
-/// Expand one entry directly into stacks, bypassing pool weighting. This is the
-/// test-facing shape of `expand`; the evaluator itself expands to candidates
-/// first so weights are assigned at the vanilla leaf level.
-#[cfg(test)]
-fn expand_entry(
-    entry: &J,
-    ctx: &LootContext,
-    rng: &mut Lcg,
-    res: &LootResolvers<'_>,
-    out: &mut Vec<LootItem>,
-) -> bool {
-    let mut candidates = Vec::new();
-    let expanded = expand_candidates(entry, ctx, rng, res, &mut candidates);
-    for candidate in candidates {
-        produce_candidate(candidate, ctx, rng, res, out);
-    }
-    expanded
-}
-
 /// `LootPool.addRandomItem`: expand every top-level entry into leaves, keep
 /// positive effective weights, then draw once among those leaves. A single
 /// positive candidate skips the selection draw entirely.
@@ -3787,13 +3757,6 @@ pub(crate) fn note_unmounted_loot_table(producer: &str, id: &str) {
     }
 }
 
-/// How many producer rolls had to fail closed for a missing table. Always
-/// compiled so the audit surface is a plain accessor, not a test-only fork.
-#[cfg(test)] // the observability tests are the only reader
-pub(crate) fn unmounted_loot_table_count() -> u64 {
-    UNMOUNTED_LOOT_TABLES.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 /// The loot-table id a block state rolls: `minecraft:diamond_ore` reads
 /// `data/minecraft/loot_table/blocks/diamond_ore.json`, addressed through the
 /// same resolver as every other table as `minecraft:blocks/diamond_ore`.
@@ -3926,15 +3889,6 @@ fn vanilla_loot_max_damage(item: &str) -> i32 {
     crate::item_max_durability(item).map_or(0, |damage| damage as i32)
 }
 
-/// Convert evaluated stacks into slot-assigned `LootEntry`s: a deterministic
-/// Fisher-Yates scatter over the 27 container slots, mirroring the chest-fill
-/// path. Unknown item or enchantment ids drop out rather than producing
-/// unregistered names.
-#[cfg(test)] // only the entry-shaped oracle above and its tests read it
-fn loot_items_to_entries(items: Vec<LootItem>, rng: &mut Lcg) -> Vec<LootEntry> {
-    loot_items_to_container_entries(items, rng, false)
-}
-
 /// `LootTable.fill`'s item splitting pass, generic over the structured loot
 /// item. Splitting consumes the same RNG stream after slot-order shuffling and
 /// before final placement.
@@ -4023,31 +3977,6 @@ pub(crate) fn catalogue_rng_seed(seed: i64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
-}
-
-/// Roll a resolved vanilla table with caller supplied context into the legacy
-/// [`LootEntry`] slot shape.
-///
-/// No production producer calls this: the live fishing/block/entity/container
-/// paths evaluate through [`evaluate_loot_table_by_id`] and materialize with the
-/// component-aware converter. It survives as the entry-shaped oracle seam the
-/// built-in table tests drive, so the conversion itself stays covered.
-#[cfg(test)] // test-only entry oracle; see doc
-pub(crate) fn vanilla_loot_roll_with_context(
-    id: &str,
-    seed: i64,
-    context: &LootContext,
-) -> Vec<LootEntry> {
-    let Some(json) = loot_table_body(id) else {
-        return Vec::new();
-    };
-    let Some(table) = jparse(json.as_bytes()) else {
-        return Vec::new();
-    };
-    let resolvers = builtin_loot_resolvers();
-    let mut rng = Lcg::new(catalogue_rng_seed(seed));
-    let items = evaluate_loot_table(&table, context, &mut rng, &resolvers);
-    loot_items_to_entries(items, &mut rng)
 }
 
 // ---------------------------------------------------------------------------
@@ -4169,14 +4098,6 @@ impl TrialVaultState {
         self.rewarded_players.contains(&player_uuid)
     }
 
-    /// How many UUIDs this vault currently remembers as rewarded, capped at
-    /// [`TRIAL_VAULT_REWARDED_CAP`]. The cap itself is enforced on every unlock;
-    /// this accessor exists for the registry tests.
-    #[cfg(test)]
-    pub(crate) fn rewarded_count(&self) -> usize {
-        self.rewarded_players.len()
-    }
-
     /// Whether `player_uuid` could unlock right now: not yet rewarded and
     /// holding the key this vault type demands.
     pub(crate) fn can_unlock_for(&self, player_uuid: [u8; 16], key_item: &str) -> bool {
@@ -4217,6 +4138,91 @@ impl TrialVaultState {
         let resolvers = builtin_loot_resolvers();
         let mut rng = Lcg::new(catalogue_rng_seed(seed));
         Some(evaluate_loot_table(&table, &LootContext::default(), &mut rng, &resolvers))
+    }
+}
+
+/// Test-facing seams over the loot pipeline: the reference-cycle ledger, the
+/// entry-shaped oracle and the slot converter the oracles drive. Each one reads
+/// production state or a production conversion, so they are collected in one
+/// `cfg(test)` module instead of forking the production build of every item.
+#[cfg(test)]
+mod loot_test_support {
+    use super::*;
+
+    /// Every `reference` id that looped or exceeded [`MAX_REFERENCE_DEPTH`], in
+    /// first-seen order.
+    pub(crate) fn loot_reference_cycles() -> Vec<String> {
+        LOOT_REFERENCE_CYCLES
+            .get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Expand one entry directly into stacks, bypassing pool weighting. This is
+    /// the test-facing shape of `expand`; the evaluator itself expands to
+    /// candidates first so weights are assigned at the vanilla leaf level.
+    pub(crate) fn expand_entry(
+        entry: &J,
+        ctx: &LootContext,
+        rng: &mut Lcg,
+        res: &LootResolvers<'_>,
+        out: &mut Vec<LootItem>,
+    ) -> bool {
+        let mut candidates = Vec::new();
+        let expanded = expand_candidates(entry, ctx, rng, res, &mut candidates);
+        for candidate in candidates {
+            produce_candidate(candidate, ctx, rng, res, out);
+        }
+        expanded
+    }
+
+    /// How many producer rolls had to fail closed for a missing table. The
+    /// counter is production state; this accessor is what the observability
+    /// tests read it through.
+    pub(crate) fn unmounted_loot_table_count() -> u64 {
+        UNMOUNTED_LOOT_TABLES.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Convert evaluated stacks into slot-assigned `LootEntry`s: a deterministic
+    /// Fisher-Yates scatter over the 27 container slots, mirroring the
+    /// chest-fill path. Unknown item or enchantment ids drop out rather than
+    /// producing unregistered names.
+    pub(crate) fn loot_items_to_entries(items: Vec<LootItem>, rng: &mut Lcg) -> Vec<LootEntry> {
+        loot_items_to_container_entries(items, rng, false)
+    }
+
+    /// Roll a resolved vanilla table with caller supplied context into the legacy
+    /// [`LootEntry`] slot shape.
+    ///
+    /// No production producer calls this: the live fishing/block/entity/container
+    /// paths evaluate through [`evaluate_loot_table_by_id`] and materialize with
+    /// the component-aware converter. It is the entry-shaped oracle seam the
+    /// built-in table tests drive, so the conversion itself stays covered.
+    pub(crate) fn vanilla_loot_roll_with_context(
+        id: &str,
+        seed: i64,
+        context: &LootContext,
+    ) -> Vec<LootEntry> {
+        let Some(json) = loot_table_body(id) else {
+            return Vec::new();
+        };
+        let Some(table) = jparse(json.as_bytes()) else {
+            return Vec::new();
+        };
+        let resolvers = builtin_loot_resolvers();
+        let mut rng = Lcg::new(catalogue_rng_seed(seed));
+        let items = evaluate_loot_table(&table, context, &mut rng, &resolvers);
+        loot_items_to_entries(items, &mut rng)
+    }
+
+    impl TrialVaultState {
+        /// How many UUIDs this vault currently remembers as rewarded, capped at
+        /// [`TRIAL_VAULT_REWARDED_CAP`]. The cap itself is enforced on every
+        /// unlock; this accessor exists for the registry tests.
+        pub(crate) fn rewarded_count(&self) -> usize {
+            self.rewarded_players.len()
+        }
     }
 }
 
@@ -4283,9 +4289,9 @@ mod audit1_loot_tests {
             .remove(&key);
         // Only meaningful when this install has no mount/JAR to fall back on.
         let unmounted = vanilla_loot_table_json(&key).is_none();
-        let before = unmounted_loot_table_count();
+        let before = loot_test_support::unmounted_loot_table_count();
         let entries = abandoned_mineshaft(991);
-        let after = unmounted_loot_table_count();
+        let after = loot_test_support::unmounted_loot_table_count();
         if let Some(previous) = previous {
             crate::raw_loot_tables()
                 .lock()
@@ -5106,7 +5112,7 @@ mod loot_unification_tests {
             r#"{"condition":"minecraft:reference","name":"a9f:cycle_a"}"#,
             &LootContext::default(),
         );
-        let cycles = loot_reference_cycles();
+        let cycles = loot_test_support::loot_reference_cycles();
         {
             let mut bodies = predicate_bodies().lock().unwrap_or_else(|e| e.into_inner());
             bodies.remove("a9f:cycle_a");
@@ -5179,7 +5185,7 @@ mod loot_unification_tests {
             &mut looped,
             &LootContext::default(),
         );
-        let cycles = loot_reference_cycles();
+        let cycles = loot_test_support::loot_reference_cycles();
         assert!(
             cycles.iter().any(|id| id == "item_modifier:a9f:modifier_loop_a"),
             "the cycle is recorded: {cycles:?}"

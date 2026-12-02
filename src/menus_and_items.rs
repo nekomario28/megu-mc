@@ -182,9 +182,9 @@ mod alpha4_fishing_loot_tests {
         // Only meaningful when this install has no jar/mount to fall back on.
         let unmounted = crate::chest_loot::vanilla_loot_table_json(&key).is_none();
         let rod = (name_to_item("fishing_rod").unwrap_or(-1), 1, Vec::new());
-        let before = crate::chest_loot::unmounted_loot_table_count();
+        let before = crate::chest_loot::loot_test_support::unmounted_loot_table_count();
         let catch = fishing_catch(&rod, 0, true);
-        let after = crate::chest_loot::unmounted_loot_table_count();
+        let after = crate::chest_loot::loot_test_support::unmounted_loot_table_count();
         if let Some(body) = previous {
             crate::raw_loot_tables()
                 .lock()

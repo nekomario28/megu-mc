@@ -23809,13 +23809,6 @@ fn current_load_budget() -> LoadBudget {
         .min(LOAD_STAGE_MAX)) as usize]
 }
 
-#[cfg(test)]
-fn reset_live_load_balancer() {
-    *live_balancer().lock().unwrap_or_else(|e| e.into_inner()) = AutoLoadBalancer::new();
-    LIVE_BUDGET_STAGE.store(0, Ordering::Relaxed);
-    *MOB_SPAWN_CREDIT.lock().unwrap_or_else(|e| e.into_inner()) = [0.0; 6];
-}
-
 /// `MEGU_MAX_PLAYERS` (default 20) — the same read the status reply uses.
 fn operator_max_players() -> usize {
     std::env::var("MEGU_MAX_PLAYERS")
@@ -24017,11 +24010,6 @@ static BACKUP_ROTATE_MIN_TICKS: AtomicU64 = AtomicU64::new(6000);
 
 fn backup_rotate_min_ticks() -> u64 {
     BACKUP_ROTATE_MIN_TICKS.load(Ordering::Relaxed)
-}
-
-#[cfg(test)]
-fn set_backup_rotate_min_ticks(ticks: u64) {
-    BACKUP_ROTATE_MIN_TICKS.store(ticks, Ordering::Relaxed);
 }
 
 /// CRC32 of the newest payload each `(backup dir, prefix)` last wrote —
@@ -29012,6 +29000,28 @@ static WORLD_TEST_LOCK: Mutex<()> = Mutex::new(());
 fn world_guard() -> std::sync::MutexGuard<'static, ()> {
     crate::test_support::global_world_test_guard()
 }
+
+/// Knobs the tick oracles drive over process-wide tick state: a fixture resets the
+/// adaptive budget so the next tick starts from a known stage, and pins the backup
+/// rotation interval so a forced rotation is deterministic. No production path
+/// resets or re-tunes either, so both live here instead of forking the items'
+/// production build.
+#[cfg(test)]
+mod live_state_test_support {
+    use super::*;
+
+    /// Back to a fresh balancer: `LoadBudget::FULL` and no smoothed overload stage.
+    pub(crate) fn reset_live_load_balancer() {
+        *live_balancer().lock().unwrap_or_else(|e| e.into_inner()) = AutoLoadBalancer::new();
+        LIVE_BUDGET_STAGE.store(0, Ordering::Relaxed);
+        *MOB_SPAWN_CREDIT.lock().unwrap_or_else(|e| e.into_inner()) = [0.0; 6];
+    }
+
+    /// Minimum server ticks between non-forced backup rotations.
+    pub(crate) fn set_backup_rotate_min_ticks(ticks: u64) {
+        BACKUP_ROTATE_MIN_TICKS.store(ticks, Ordering::Relaxed);
+    }
+}
 #[cfg(test)]
 mod anticheat_world_tests;
 mod brigadier;
@@ -32802,7 +32812,7 @@ mod ultra_disk_5_tests {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         LAST_BACKUP_ROTATE_TICK.store(0, Ordering::Relaxed);
-        set_backup_rotate_min_ticks(6000);
+        live_state_test_support::set_backup_rotate_min_ticks(6000);
         std::env::set_var("MEGU_BACKUP_MAX_KEEP", "3");
         TICK.store(1_000_000, Ordering::Relaxed);
 
@@ -32858,7 +32868,7 @@ mod ultra_disk_5_tests {
             Some(v) => std::env::set_var("MEGU_BACKUP_MAX_KEEP", v),
             None => std::env::remove_var("MEGU_BACKUP_MAX_KEEP"),
         }
-        set_backup_rotate_min_ticks(old_min);
+        live_state_test_support::set_backup_rotate_min_ticks(old_min);
         backup_last_digests()
             .lock()
             .unwrap_or_else(|e| e.into_inner())

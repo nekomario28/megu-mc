@@ -1,3 +1,4 @@
+use super::live_state_test_support::reset_live_load_balancer;
 use super::*;
 
 #[test]

@@ -1,3 +1,4 @@
+use super::loot_test_support::{expand_entry, loot_items_to_entries, vanilla_loot_roll_with_context};
 use super::*;
 use std::collections::BTreeMap;
 

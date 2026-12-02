@@ -411,58 +411,6 @@ impl StonecutterMenu {
     fn screen() -> (i64, &'static str) {
         (WM_MENU_STONECUTTER, "Stonecutter")
     }
-
-    #[cfg(test)]
-    fn set_input(&mut self, st: Stack) {
-        self.input = st;
-        self.selected_recipe = None;
-    }
-
-    // Deterministic order: vanilla sends the client a sorted recipe list;
-    // output item id is a stable order across recipe-table edits.
-    #[cfg(test)]
-    fn available_recipes(&self) -> Vec<(i64, u8)> {
-        if self.input.1 == 0 {
-            return Vec::new();
-        }
-        item_to_name(self.input.0)
-            .map(wm_stonecut_recipes)
-            .unwrap_or_default()
-    }
-
-    // Serverbound `ContainerButtonClick` (0x09) with the recipe index.
-    #[cfg(test)]
-    fn select_button(&mut self, index: usize) -> bool {
-        if index < self.available_recipes().len() {
-            self.selected_recipe = Some(index);
-            true
-        } else {
-            self.selected_recipe = None;
-            false
-        }
-    }
-
-    #[cfg(test)]
-    fn result(&self) -> Stack {
-        self.selected_recipe
-            .and_then(|i| self.available_recipes().get(i).copied())
-            .map(|(item, count)| (item, count, Vec::new()))
-            .unwrap_or_default()
-    }
-
-    #[cfg(test)]
-    fn take_result(&mut self) -> Option<Stack> {
-        let out = self.result();
-        if out.1 == 0 || self.input.1 == 0 {
-            return None;
-        }
-        self.input.1 -= 1;
-        if self.input.1 == 0 {
-            self.input = Stack::default();
-            self.selected_recipe = None;
-        }
-        Some(out)
-    }
 }
 
 // ---------- grindstone ----------
@@ -488,12 +436,6 @@ fn wm_grind_xp_base(st: &Stack) -> i64 {
 impl GrindstoneMenu {
     fn screen() -> (i64, &'static str) {
         (WM_MENU_GRINDSTONE, "Repair & Disenchant")
-    }
-
-    #[cfg(test)]
-    fn set_slots(&mut self, top: Stack, bottom: Stack) {
-        self.top = top;
-        self.bottom = bottom;
     }
 
     // `GrindstoneMenu.computeResult` (1.21.1): a stack of 2+ in either slot is
@@ -679,22 +621,6 @@ impl LoomMenu {
         (WM_MENU_LOOM, "Loom")
     }
 
-    #[cfg(test)]
-    fn set_slots(&mut self, banner: Stack, dye: Stack, pattern_item: Stack) {
-        self.set_banner(banner, Vec::new());
-        self.dye = dye;
-        self.pattern_item = pattern_item;
-        self.selected_pattern = None;
-    }
-
-    // `layers` comes from the banner's banner_patterns component at wiring time.
-    #[cfg(test)]
-    fn set_banner(&mut self, banner: Stack, layers: Vec<BannerLayer>) {
-        self.banner = banner;
-        self.banner_layers = layers;
-        self.selected_pattern = None;
-    }
-
     // `LoomMenu.getSelectablePatterns(ItemStack)` has three arms, and all three
     // read packs: an empty pattern slot offers `#minecraft:no_item_required`, a
     // `BannerPatternItem` offers its own `pattern_item/<x>` tag, and any other
@@ -708,17 +634,6 @@ impl LoomMenu {
                 wm_banner_pattern_tag_members(&format!("minecraft:pattern_item/{stem}"))
             }
             None => Vec::new(),
-        }
-    }
-
-    #[cfg(test)]
-    fn select_pattern(&mut self, pattern: &str) -> bool {
-        if self.selectable_patterns().iter().any(|p| p == pattern) {
-            self.selected_pattern = Some(pattern.to_string());
-            true
-        } else {
-            self.selected_pattern = None;
-            false
         }
     }
 
@@ -834,17 +749,6 @@ struct CartographyMenu {
 impl CartographyMenu {
     fn screen() -> (i64, &'static str) {
         (WM_MENU_CARTOGRAPHY, "Cartography Table")
-    }
-
-    #[cfg(test)]
-    fn set_map(&mut self, st: Stack, state: Option<MapState>) {
-        self.map = st;
-        self.map_state = state;
-    }
-
-    #[cfg(test)]
-    fn set_addition(&mut self, st: Stack) {
-        self.addition = st;
     }
 
     fn map_valid(&self) -> bool {
@@ -1975,6 +1879,108 @@ fn decode_set_passengers(b: &[u8]) -> Option<(i32, Vec<i32>)> {
         out.push(read_protocol_i32(&mut rest)?);
     }
     rest.is_empty().then_some((vehicle, out))
+}
+
+/// The slot mutators the menu oracles drive: production code fills these menus
+/// from the payload router and never writes a slot directly, so the setters and
+/// the result/take accessors they read live in one `cfg(test)` module instead of
+/// forking each method's production build.
+#[cfg(test)]
+mod wm_menu_test_support {
+    use super::*;
+
+    impl StonecutterMenu {
+        pub(crate) fn set_input(&mut self, st: Stack) {
+            self.input = st;
+            self.selected_recipe = None;
+        }
+
+        // Deterministic order: vanilla sends the client a sorted recipe list;
+        // output item id is a stable order across recipe-table edits.
+        pub(crate) fn available_recipes(&self) -> Vec<(i64, u8)> {
+            if self.input.1 == 0 {
+                return Vec::new();
+            }
+            item_to_name(self.input.0)
+                .map(wm_stonecut_recipes)
+                .unwrap_or_default()
+        }
+
+        // Serverbound `ContainerButtonClick` (0x09) with the recipe index.
+        pub(crate) fn select_button(&mut self, index: usize) -> bool {
+            if index < self.available_recipes().len() {
+                self.selected_recipe = Some(index);
+                true
+            } else {
+                self.selected_recipe = None;
+                false
+            }
+        }
+
+        pub(crate) fn result(&self) -> Stack {
+            self.selected_recipe
+                .and_then(|i| self.available_recipes().get(i).copied())
+                .map(|(item, count)| (item, count, Vec::new()))
+                .unwrap_or_default()
+        }
+
+        pub(crate) fn take_result(&mut self) -> Option<Stack> {
+            let out = self.result();
+            if out.1 == 0 || self.input.1 == 0 {
+                return None;
+            }
+            self.input.1 -= 1;
+            if self.input.1 == 0 {
+                self.input = Stack::default();
+                self.selected_recipe = None;
+            }
+            Some(out)
+        }
+    }
+
+    impl GrindstoneMenu {
+        pub(crate) fn set_slots(&mut self, top: Stack, bottom: Stack) {
+            self.top = top;
+            self.bottom = bottom;
+        }
+    }
+
+    impl LoomMenu {
+        pub(crate) fn set_slots(&mut self, banner: Stack, dye: Stack, pattern_item: Stack) {
+            self.set_banner(banner, Vec::new());
+            self.dye = dye;
+            self.pattern_item = pattern_item;
+            self.selected_pattern = None;
+        }
+
+        // `layers` comes from the banner's banner_patterns component at wiring time.
+        pub(crate) fn set_banner(&mut self, banner: Stack, layers: Vec<BannerLayer>) {
+            self.banner = banner;
+            self.banner_layers = layers;
+            self.selected_pattern = None;
+        }
+
+        pub(crate) fn select_pattern(&mut self, pattern: &str) -> bool {
+            if self.selectable_patterns().iter().any(|p| p == pattern) {
+                self.selected_pattern = Some(pattern.to_string());
+                true
+            } else {
+                self.selected_pattern = None;
+                false
+            }
+        }
+    }
+
+    impl CartographyMenu {
+        pub(crate) fn set_map(&mut self, st: Stack, state: Option<MapState>) {
+            self.map = st;
+            self.map_state = state;
+        }
+
+        pub(crate) fn set_addition(&mut self, st: Stack) {
+            self.addition = st;
+        }
+    }
 }
 
 #[cfg(test)]

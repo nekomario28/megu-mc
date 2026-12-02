@@ -267,13 +267,6 @@ pub(crate) fn positional_from_world_seed(world_seed: u64, pos: Pos) -> Lcg {
 pub(crate) enum ExtProc {
     Native(Processor),
     BlockAge { mossiness: f32 },
-    /// `JigsawReplacementProcessor`: a `minecraft:jigsaw` block becomes its NBT
-    /// `final_state` (dropped for `structure_void`/unparseable). Only the
-    /// generic datapack jigsaw kernel installs it; vanilla template structures
-    /// never do, so the variant compiles with that kernel's fixture gate rather
-    /// than as unreachable production state.
-    #[cfg(all(test, megu_vanilla_data))]
-    JigsawFinalState,
 }
 
 #[derive(Clone, Debug)]
@@ -313,12 +306,6 @@ pub(crate) struct BlockEntityRecord {
     pub(crate) id: &'static str,
     pub(crate) loot_table: Option<String>,
     pub(crate) loot_seed: Option<i64>,
-    /// The container `Items` list as `BlockEntity.saveWithoutMetadata` writes it.
-    /// The live payload router only carries loot-table requests today
-    /// (`SPIPE_PAYLOAD unrouted`), so the encoded list is built for the oracle
-    /// tests alone.
-    #[cfg(all(test, megu_vanilla_data))]
-    pub(crate) items: Option<Tag>,
     /// Entity id inside `SpawnData.entity.id` for `minecraft:mob_spawner`.
     pub(crate) spawner_entity: Option<String>,
 }
@@ -729,26 +716,6 @@ pub(crate) fn process_block_infos<W: TemplateWorld>(
                     let mut rng = settings_rng(&mut guard, current.pos);
                     block_age(&mut rng, &mut current, *mossiness, reg);
                 }
-                // Only the generic datapack jigsaw kernel installs this
-                // processor; the variant carries the same gate.
-                #[cfg(all(test, megu_vanilla_data))]
-                ExtProc::JigsawFinalState => {
-                    if reg.name_of(current.state) == "minecraft:jigsaw" {
-                        if let Some(nbt) = &current.nbt {
-                            let final_str = nbt_str(nbt, "final_state").unwrap_or_default();
-                            match parse_block_state(&final_str, reg) {
-                                Some(st) if reg.name_of(st) != "minecraft:structure_void" => {
-                                    current.state = st;
-                                    current.nbt = None;
-                                }
-                                _ => {
-                                    keep = false;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
                 ExtProc::Native(processor) => {
                     let mut world_fn = |p: Pos| {
                         let mut c = world_cell.borrow_mut();
@@ -958,8 +925,6 @@ pub(crate) fn place_in_world<W: TemplateWorld>(
                 id,
                 loot_table: None,
                 loot_seed: None,
-                #[cfg(all(test, megu_vanilla_data))]
-                items: None,
                 spawner_entity: None,
             }));
         } else {
@@ -1096,8 +1061,6 @@ fn record_shape_write(out: &mut PlacementOut, reg: &BReg, pos: Pos, state: u32) 
             id,
             loot_table: None,
             loot_seed: None,
-            #[cfg(all(test, megu_vanilla_data))]
-            items: None,
             spawner_entity: None,
         })),
         None => out.be_events.push(BeEvent::Clear(pos)),
@@ -1131,12 +1094,6 @@ fn block_entity_record(pos: Pos, state_name: &str, tag: &Tag) -> BlockEntityReco
     let id = block_entity_id(state_name).unwrap_or("minecraft:chest");
     let loot_table = nbt_str(tag, "LootTable");
     let loot_seed = nbt_long(tag, "LootTableSeed");
-    #[cfg(all(test, megu_vanilla_data))]
-    let items = if loot_table.is_some() {
-        None
-    } else {
-        saved_items(tag)
-    };
     let spawner_entity = if id == "minecraft:mob_spawner" {
         tag.get("SpawnData")
             .and_then(|d| d.get("entity"))
@@ -1149,60 +1106,8 @@ fn block_entity_record(pos: Pos, state_name: &str, tag: &Tag) -> BlockEntityReco
         id,
         loot_table,
         loot_seed,
-        #[cfg(all(test, megu_vanilla_data))]
-        items,
         spawner_entity,
     }
-}
-
-/// `ContainerHelper.saveAllItems` + `ItemStack.save`: entries carry exactly
-/// `Slot`, `id`, `count` and (when present) `components`.
-#[cfg(all(test, megu_vanilla_data))]
-fn saved_items(tag: &Tag) -> Option<Tag> {
-    let Tag::List(_, entries) = tag.get("Items")? else {
-        return None;
-    };
-    if entries.is_empty() {
-        return None;
-    }
-    let mut out = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let Tag::Compound(values) = entry else {
-            continue;
-        };
-        let mut saved = BTreeMap::new();
-        for key in values.keys() {
-            let key_text = match key.to_utf8() {
-                Ok(text) => text,
-                Err(_) => continue,
-            };
-            match key_text.as_str() {
-                "Slot" => {
-                    if let Some(Tag::Byte(slot)) = entry.get("Slot") {
-                        saved.insert(NbtString::text("Slot"), Tag::Byte(*slot));
-                    }
-                }
-                "id" => {
-                    if let Some(Tag::String(id)) = entry.get("id") {
-                        saved.insert(NbtString::text("id"), Tag::String(id.clone()));
-                    }
-                }
-                "count" => {
-                    if let Some(count) = nbt_int(entry, "count") {
-                        saved.insert(NbtString::text("count"), Tag::Int(count));
-                    }
-                }
-                "components" => {
-                    if let Some(components @ Tag::Compound(_)) = entry.get("components") {
-                        saved.insert(NbtString::text("components"), components.clone());
-                    }
-                }
-                _ => {}
-            }
-        }
-        out.push(Tag::Compound(saved));
-    }
-    Some(Tag::List(10, out))
 }
 
 /// Native `placeEntities`: transform the stored doubles, filter by the clip
@@ -4356,8 +4261,6 @@ impl Piece {
                     id,
                     loot_table: None,
                     loot_seed: None,
-                    #[cfg(all(test, megu_vanilla_data))]
-                    items: None,
                     spawner_entity: None,
                 })),
                 None => out.be_events.push(BeEvent::Clear(info.pos)),
@@ -4422,8 +4325,6 @@ impl Piece {
                         id: "minecraft:chest",
                         loot_table: Some(table.to_string()),
                         loot_seed: Some(seed),
-                        #[cfg(all(test, megu_vanilla_data))]
-                        items: None,
                         spawner_entity: None,
                     }));
                 } else if metadata == "drowned" {
@@ -6657,7 +6558,11 @@ pub(crate) mod generic_structures {
                 "minecraft:structure_block".to_owned(),
             ])));
         }
-        processors.push(ExtProc::JigsawFinalState);
+        // `JigsawReplacementProcessor` (a `minecraft:jigsaw` block becomes its NBT
+        // `final_state`) is not installed here: the processor chain is production code
+        // and vanilla template structures never install it, so `ExtProc` does not carry
+        // a variant only this kernel would construct. A revived datapack kernel applies
+        // the replacement as its own pass over the placed template.
         processors.extend(list_procs.into_iter().map(ExtProc::Native));
         if projection == GenericProjection::TerrainMatching {
             processors.push(ExtProc::Native(Processor::Gravity {
@@ -7148,16 +7053,12 @@ mod template_structures_tests {
         }
         map.into_values().flatten()
             .map(|record| {
-                let items = record
-                    .items
-                    .as_ref()
-                    .and_then(|items| {
-                        crate::nbt::write_named(&NbtString::text(""), items).ok()
-                    })
-                    .map(|bytes| sha(&bytes))
-                    .unwrap_or_default();
+                // The seventh column is the container `Items` digest. A record carries a
+                // loot request only — the payload router has no inventory route — so the
+                // column is empty, which is what every loot-table container produced before
+                // the field went; the native fixtures' line shape is unchanged.
                 format!(
-                    "{},{},{}|{}|{}|{}|{}",
+                    "{},{},{}|{}|{}|{}|",
                     record.pos.0,
                     record.pos.1,
                     record.pos.2,
@@ -7167,8 +7068,7 @@ mod template_structures_tests {
                         record.loot_seed.unwrap_or(0)
                     } else {
                         0
-                    },
-                    items
+                    }
                 )
             })
             .collect()

@@ -246,21 +246,27 @@ pub(crate) fn player_allows_listing(me: &Client) -> bool {
     player_client_information(me).allows_listing
 }
 
-/// `DATA_PLAYER_MODE_CUSTOMISATION` as the client announced it: the seven
-/// `PlayerModelPart` skin-layer bits. The read side for the player-spawn
-/// metadata a late viewer needs (`src/play_protocol.rs` `interest_tick`, another
-/// lane's file); this file's own broadcast compares the announced records
-/// directly, so nothing here calls it yet.
-#[cfg(test)] // the broadcast compares the records directly; tests are the only reader
-pub(crate) fn player_skin_parts(me: &Client) -> u8 {
-    player_client_information(me).model_customisation
-}
+/// The per-field metadata reads over the announced `ClientInformation` record.
+///
+/// The broadcast compares the announced records directly and nothing in
+/// production reads the fields one by one, so the accessors live here rather
+/// than forking each item's production build. A late viewer's player-spawn
+/// metadata (`interest_tick`) is the call site that would make them live.
+#[cfg(test)]
+mod client_information_support {
+    use super::*;
 
-/// `DATA_PLAYER_MAIN_HAND` as the client announced it (`0` left, `1` right),
-/// on the same seam as [`player_skin_parts`].
-#[cfg(test)] // the broadcast compares the records directly; tests are the only reader
-pub(crate) fn player_main_hand(me: &Client) -> u8 {
-    player_client_information(me).main_hand.wire_id()
+    /// `DATA_PLAYER_MODE_CUSTOMISATION` as the client announced it: the seven
+    /// `PlayerModelPart` skin-layer bits.
+    pub(crate) fn player_skin_parts(me: &Client) -> u8 {
+        player_client_information(me).model_customisation
+    }
+
+    /// `DATA_PLAYER_MAIN_HAND` as the client announced it (`0` left, `1` right),
+    /// on the same seam as [`player_skin_parts`].
+    pub(crate) fn player_main_hand(me: &Client) -> u8 {
+        player_client_information(me).main_hand.wire_id()
+    }
 }
 
 /// `ClientInformation.language`. Vanilla keeps it for locale-dependent server
@@ -663,6 +669,7 @@ fn play_c2s_seen_advancements(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayP
 
 #[cfg(test)]
 mod set_clientinfo_1_tests {
+    use super::client_information_support::{player_main_hand, player_skin_parts};
     use super::*;
 
     /// The `ClientInformation` body Megu's own client writes
