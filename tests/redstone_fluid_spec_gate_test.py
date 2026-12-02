@@ -4,13 +4,13 @@
 
 Three kinds of evidence, because the gate has three ways to be wrong:
 
-  AuditTree        the real checkout PASSes, the tracked-gap ledger still lists the
-                   one rule Megu does not implement, and every implemented entry
-                   carries a regression test and a bytecode anchor.
+  AuditTree        the real checkout PASSes, the tracked-gap ledger is empty - every
+                   rule, the portal landing search included, is implemented - and every
+                   entry carries a regression test and a bytecode anchor.
   AuditRegressions a synthetic copy of the audited files with one invariant broken -
                    a drifted literal, a deleted rule, a deleted regression test, a
-                   closed tracked gap. Each must exit 1 and name the invariant, so the
-                   gate fails on the defect class it exists for instead of only
+                   stale tracked-gap entry. Each must exit 1 and name the invariant, so
+                   the gate fails on the defect class it exists for instead of only
                    passing on the tree as it happens to be today.
   PinnedBytecode   the readers over synthetic javap text, plus the real pinned jar
                    when the checkout has it: the pinned numbers may only come from
@@ -24,6 +24,7 @@ interpreter. The code under test is still `main(argv)`, the same entry the CLI u
 Run: python3 tests/redstone_fluid_spec_gate_test.py
 """
 import contextlib
+import dataclasses
 import io
 import json
 from pathlib import Path
@@ -100,10 +101,14 @@ class AuditTree(unittest.TestCase):
             # The gamerule entry reads rule names, not numbers, so it carries no anchor.
             self.assertEqual(invariant.key, "fluid.source_conversion_gamerules")
 
-    def test_tracked_gap_ledger_matches_the_table(self):
+    def test_tracked_gap_ledger_is_empty_and_matches_the_table(self):
         expected = [invariant.key for invariant in gate.INVARIANTS if invariant.gap]
         self.assertEqual(list(gate.TRACKED_GAPS), expected)
-        self.assertIn("portal.collision_free_landing", gate.TRACKED_GAPS)
+        self.assertEqual(list(gate.TRACKED_GAPS), [],
+                         "every rule in the table is implemented; a row that is still "
+                         "missing belongs in the ledger, not silently absent")
+        for invariant in gate.INVARIANTS:
+            self.assertEqual(invariant.gap, "", "%s still records a gap" % invariant.key)
 
     def test_a_missing_source_tree_is_an_input_error(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -178,19 +183,46 @@ class AuditRegressions(unittest.TestCase):
                      "if hi - lo - 1 < 1 || hi - lo - 1 > 21 {")
         self.assert_fails_on("portal.shape_bounds")
 
+    def test_a_drifted_portal_search_cap_fails(self):
+        self.rewrite(PROTOCOL, "const SAFE_TRAVEL_MAX_ENTITY_XY: f32 = 4.0;",
+                     "const SAFE_TRAVEL_MAX_ENTITY_XY: f32 = 5.0;")
+        self.assert_fails_on("portal.collision_free_landing")
+
+    def test_a_deleted_collision_free_landing_test_fails(self):
+        self.rewrite(PROTOCOL, "fn portal_collision_free_search_nudges_an_obstructed_landing() {",
+                     "fn portal_collision_free_search_renamed() {")
+        self.assert_fails_on("portal.collision_free_landing")
+
     def test_a_deleted_source_file_fails(self):
         (self.root / FLUID).unlink()
         self.assert_fails_on("fluid.water_physics")
 
-    def test_an_implemented_tracked_gap_fails_until_the_entry_is_deleted(self):
-        path = self.root / PROTOCOL
-        text = path.read_text(encoding="utf-8")
-        path.write_text(text + "\nconst SAFE_TRAVEL_MAX_ENTITY_XY: f64 = 4.0;\n",
-                        encoding="utf-8")
-        status, out, err = run_audit(self.root)
-        self.assertEqual(status, 1, out + err)
-        self.assertIn("portal.collision_free_landing", out)
-        self.assertIn("delete the ledger entry", out)
+    def test_a_stale_tracked_gap_fails_until_the_entry_is_deleted(self):
+        # The ledger is empty, so the shrink-only rule is proven on a synthetic entry:
+        # a gap row whose absence markers already match the tree has been implemented
+        # and must be deleted rather than kept as a permanent excuse.
+        implemented = next(invariant for invariant in gate.INVARIANTS
+                           if invariant.key == "portal.collision_free_landing")
+        stale = dataclasses.replace(
+            implemented,
+            checks=(gate.check((PROTOCOL,),
+                               (gate.marker("collision-free search",
+                                            r"fn portal_find_collision_free_position\("),),
+                               absent=True),),
+            gap="Megu never runs the collision-free search.",
+        )
+        status, detail = gate.audit_invariant(ROOT, stale)
+        self.assertEqual(status, "fail", detail)
+        self.assertIn("delete the ledger entry", detail)
+        self.assertIn("collision-free search", detail)
+        # And with the markers gone the same entry is a legitimate gap again, so the
+        # FAIL above is the implementation, not the entry's presence.
+        status, detail = gate.audit_invariant(
+            ROOT, dataclasses.replace(stale, checks=(gate.check((PROTOCOL,),
+                                                               (gate.marker("absent rule",
+                                                                            r"fn no_such_rule\("),),
+                                                               absent=True),)))
+        self.assertEqual(status, "gap", detail)
 
 
 class PinnedBytecode(unittest.TestCase):
@@ -333,7 +365,8 @@ class PinnedBytecode(unittest.TestCase):
         self.assertEqual(rows["redstone.torch_burnout"]["bytecode"], [60, 8, 160, 2])
         self.assertEqual(rows["portal.horizontal_scale"]["bytecode"], [8.0])
         self.assertEqual(rows["portal.collision_free_landing"]["bytecode"], [4.0, 1.0])
-        self.assertTrue(rows["portal.collision_free_landing"]["tracked_gap"])
+        self.assertFalse(rows["portal.collision_free_landing"]["tracked_gap"])
+        self.assertEqual(payload["tracked_gaps"], [])
         for key, row in rows.items():
             self.assertTrue(row["match"], "%s bytecode %s, pinned %s"
                             % (key, row["bytecode"], row["pinned"]))

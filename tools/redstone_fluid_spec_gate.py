@@ -23,7 +23,9 @@ carries the vanilla rule at the pinned value and a regression test pins it) or F
 one exception is the explicit TRACKED_GAPS ledger: a vanilla sub-rule Megu genuinely
 does not implement is reported as a tracked gap, never as PASS, and the ledger is
 shrink-only - implementing the rule turns that row into a FAIL telling the author to
-delete the entry, so a closed gap cannot stay recorded as open.
+delete the entry, so a closed gap cannot stay recorded as open. That ledger is empty:
+every rule in the table is implemented, and the portal landing search was the last
+row to leave it.
 
 Why the values are pinned here rather than read from the jar at audit time: the gate
 has to run in a checkout with no jar, and a gate that needs a 51 MiB download before
@@ -488,26 +490,38 @@ INVARIANTS = (
                  Anchor(PORTAL, "field", "SAFE_TRAVEL_MAX_VERTICAL_DELTA")),
         expected=(4.0, 1.0),
         checks=(check(
-            ("src/*.rs",),
+            (PROTOCOL,),
             (
-                marker("SAFE_TRAVEL_MAX_ENTITY_XY", r"SAFE_TRAVEL_MAX_ENTITY_XY"),
-                marker("SAFE_TRAVEL_MAX_VERTICAL_DELTA", r"SAFE_TRAVEL_MAX_VERTICAL_DELTA"),
-                marker("findCollisionFreePosition", r"findCollisionFreePosition"),
-                marker("find_collision_free_position", r"find_collision_free_position"),
+                marker("horizontal search cap",
+                       r"^const SAFE_TRAVEL_MAX_ENTITY_XY: f32 = (\d+(?:\.\d+)?);$", 4.0),
+                marker("vertical search delta",
+                       r"^const SAFE_TRAVEL_MAX_VERTICAL_DELTA: f64 = (\d+(?:\.\d+)?);$", 1.0),
+                marker("the bytecode owner is cited",
+                       r"`PortalShape\.findCollisionFreePosition` \(`eqe\.a\("),
+                marker("the probe grows by the vertical delta",
+                       r"\[0\.0, SAFE_TRAVEL_MAX_VERTICAL_DELTA, 0\.0\]"),
+                marker("the cap short-circuits the search",
+                       r"width as f32 > SAFE_TRAVEL_MAX_ENTITY_XY\s*\|\|\s*"
+                       r"height as f32 > SAFE_TRAVEL_MAX_ENTITY_XY"),
+                marker("each colliding shape grows by half the search radius",
+                       r"radius\[0\] / 2\.0, radius\[1\] / 2\.0, radius\[2\] / 2\.0"),
+                marker("the answer returns to the traveller's feet",
+                       r"Some\(hit\) => \(hit\[0\], hit\[1\] - half, hit\[2\]\),\s*"
+                       r"None => pos,"),
+                marker("the Nether arrival runs the search",
+                       r"let landing = portal_find_collision_free_position\("
+                       r"ndim, landing, PLAYER_ENTITY_DIMENSIONS\);"),
             ),
-            absent=True,
+            tests=("portal_collision_free_search_keeps_an_unobstructed_landing",
+                   "portal_collision_free_search_nudges_an_obstructed_landing"),
         ),),
-        gap="Megu places the traveller with PortalShape.getRelativePosition inside an "
-            "already-found frame (portal_relative_position) and never runs the "
-            "collision-free search, so a landing that intersects a block stays where "
-            "vanilla would have moved it.",
     ),
 )
 
-# The shrink-only ledger: every entry above with a `gap` reason. A gap entry passes
-# only while Megu still lacks the rule; if any of its absence markers starts matching,
+# The shrink-only ledger: every entry above that still carries a `gap` reason. A gap row
+# passes only while Megu lacks the rule; if any of its absence markers starts matching,
 # the row FAILs and the author has to delete the entry instead of leaving a closed gap
-# recorded as open.
+# recorded as open. It is empty: every rule in this table is implemented and guarded.
 TRACKED_GAPS = tuple(invariant.key for invariant in INVARIANTS if invariant.gap)
 
 

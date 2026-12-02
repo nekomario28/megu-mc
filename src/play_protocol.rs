@@ -12644,6 +12644,244 @@ fn portal_rotate_motion(motion: [f64; 3], perpendicular: bool) -> [f64; 3] {
     }
 }
 
+/// `PortalShape.SAFE_TRAVEL_MAX_ENTITY_XY` (`eqe.f`, `float 4.0f`): the widest or
+/// tallest traveller `findCollisionFreePosition` will search for. The bytecode's
+/// guard is a float `fcmpl 4.0f` that returns the candidate position untouched
+/// before any box arithmetic runs, so an oversized entity is never moved.
+const SAFE_TRAVEL_MAX_ENTITY_XY: f32 = 4.0;
+/// `PortalShape.SAFE_TRAVEL_MAX_VERTICAL_DELTA` (`eqe.g`, `double 1.0`): the height
+/// of the probe shape the free-position search hands to `Level.findFreePosition`.
+/// It is the only vertical extent the search may look through, which is why a
+/// landing can be nudged at most one block up or down.
+const SAFE_TRAVEL_MAX_VERTICAL_DELTA: f64 = 1.0;
+/// `findCollisionFreePosition`'s `inflate(1.0E-6)` on the probe shape: the probe is
+/// grown by a hair so a position exactly on a block face still counts as touching.
+const PORTAL_SEARCH_EPSILON: f64 = 1.0e-6;
+
+/// One axis-aligned box as `[min, max]`, the form `BReg::collision_boxes` already
+/// returns, so a block's collision shape and the probe are the same kind of value.
+type PortalBox = ([f64; 3], [f64; 3]);
+
+/// `AABB.ofSize(centre, dx, dy, dz)` (`ewx.a(Lexc;DDD;)`).
+fn portal_box_of_size(centre: [f64; 3], dx: f64, dy: f64, dz: f64) -> PortalBox {
+    (
+        [
+            centre[0] - dx / 2.0,
+            centre[1] - dy / 2.0,
+            centre[2] - dz / 2.0,
+        ],
+        [
+            centre[0] + dx / 2.0,
+            centre[1] + dy / 2.0,
+            centre[2] + dz / 2.0,
+        ],
+    )
+}
+
+/// `AABB.expandTowards(dx, dy, dz)` (`ewx.b(DDD)`): grows only towards the sign of
+/// each delta, so a positive delta moves the max face and leaves the min alone.
+fn portal_box_expand_towards(b: PortalBox, d: [f64; 3]) -> PortalBox {
+    (
+        [
+            b.0[0] + d[0].min(0.0),
+            b.0[1] + d[1].min(0.0),
+            b.0[2] + d[2].min(0.0),
+        ],
+        [
+            b.1[0] + d[0].max(0.0),
+            b.1[1] + d[1].max(0.0),
+            b.1[2] + d[2].max(0.0),
+        ],
+    )
+}
+
+/// `AABB.inflate(dx, dy, dz)` (`ewx.c(DDD)`, and `inflate(D)` for `ewx.g`): grows
+/// both faces of every axis.
+fn portal_box_inflate(b: PortalBox, d: [f64; 3]) -> PortalBox {
+    (
+        [b.0[0] - d[0], b.0[1] - d[1], b.0[2] - d[2]],
+        [b.1[0] + d[0], b.1[1] + d[1], b.1[2] + d[2]],
+    )
+}
+
+/// `AABB.intersects(AABB)` (`ewx.c(Lewx;)`): strict overlap, so two boxes that only
+/// share a face do not collide.
+fn portal_box_overlaps(a: PortalBox, b: PortalBox) -> bool {
+    a.0[0] < b.1[0]
+        && a.1[0] > b.0[0]
+        && a.0[1] < b.1[1]
+        && a.1[1] > b.0[1]
+        && a.0[2] < b.1[2]
+        && a.1[2] > b.0[2]
+}
+
+/// `AABB` minus `cut` as the boxes that survive, which is what
+/// `Shapes.join(probe, obstacles, BooleanOp.ONLY_FIRST)` (`exs.a(Lexv;Lexv;Lexg;`) does
+/// to a shape union: the cut box removes its own volume from `a` and leaves the six
+/// axis slabs around it. A slab thinner than the probe's own `1.0E-6` inflation is
+/// dropped: vanilla builds its shapes on a voxel grid far coarser than that inflation,
+/// so such a sliver collapses there and is not a position vanilla would answer with.
+fn portal_box_subtract(a: PortalBox, cut: PortalBox) -> Vec<PortalBox> {
+    if !portal_box_overlaps(a, cut) {
+        return vec![a];
+    }
+    let clamp = |lo: f64, hi: f64, value: f64| value.max(lo).min(hi);
+    let x0 = clamp(a.0[0], a.1[0], cut.0[0]);
+    let x1 = clamp(a.0[0], a.1[0], cut.1[0]);
+    let y0 = clamp(a.0[1], a.1[1], cut.0[1]);
+    let y1 = clamp(a.0[1], a.1[1], cut.1[1]);
+    let z0 = clamp(a.0[2], a.1[2], cut.0[2]);
+    let z1 = clamp(a.0[2], a.1[2], cut.1[2]);
+    let mut out = Vec::with_capacity(6);
+    let mut keep = |min: [f64; 3], max: [f64; 3]| {
+        let thick = (0..3).all(|axis| max[axis] - min[axis] > PORTAL_SEARCH_EPSILON);
+        if thick {
+            out.push((min, max));
+        }
+    };
+    // Outside the cut on X: full height and depth.
+    keep([a.0[0], a.0[1], a.0[2]], [x0, a.1[1], a.1[2]]);
+    keep([x1, a.0[1], a.0[2]], [a.1[0], a.1[1], a.1[2]]);
+    // Within the cut's X span: the slabs below and above it.
+    keep([x0, a.0[1], a.0[2]], [x1, y0, a.1[2]]);
+    keep([x0, y1, a.0[2]], [x1, a.1[1], a.1[2]]);
+    // Within its X and Y span: the slabs in front of and behind it.
+    keep([x0, y0, a.0[2]], [x1, y1, z0]);
+    keep([x0, y0, z1], [x1, y1, a.1[2]]);
+    out
+}
+
+/// `VoxelShape.closestPointTo(Vec3)` (`exv.a(Lexc;)`) for one box: the query clamped
+/// into it, which is the nearest point of the box when the query is outside and the
+/// query itself when it is inside. `max`/`min` rather than `clamp` so a non-finite query
+/// propagates instead of panicking on a hot arrival path.
+fn portal_box_closest_point(b: PortalBox, p: [f64; 3]) -> [f64; 3] {
+    [
+        p[0].max(b.0[0]).min(b.1[0]),
+        p[1].max(b.0[1]).min(b.1[1]),
+        p[2].max(b.0[2]).min(b.1[2]),
+    ]
+}
+
+/// `CollisionGetter.getBlockCollisions(Entity, AABB)` (`dcg.e(bsr;Lewx;)`) in `dim`:
+/// every block collision box that overlaps `sweep`, in world coordinates. A cell whose
+/// chunk is not loaded contributes nothing, which is `findFreePosition`'s
+/// `getChunkSource().hasChunkAt` filter (`dcg.b(Lexv;)`): an unloaded destination has
+/// no collision data to answer with, and vanilla does not invent any.
+fn portal_block_collision_boxes(dim: DimId, sweep: PortalBox) -> Vec<PortalBox> {
+    let Some(reg) = block_registry::breg() else {
+        return Vec::new();
+    };
+    // One cell of slack on every side: a collision shape (fence, wall, gate) may reach
+    // past its own cell, so the visit window is the floor span grown by one — the same
+    // window the step-collision reader uses.
+    let lo = |axis: usize| sweep.0[axis].floor() as i32 - 1;
+    let hi = |axis: usize| sweep.1[axis].floor() as i32 + 1;
+    let top = dim.min_y() + dim.height() - 1;
+    let mut out = Vec::new();
+    for by in lo(1).max(dim.min_y())..=hi(1).min(top) {
+        for bz in lo(2)..=hi(2) {
+            for bx in lo(0)..=hi(0) {
+                let Some(st) = portal_state_at(dim, (bx, by, bz)) else {
+                    continue;
+                };
+                for (min, max) in reg.collision_boxes(st) {
+                    let world: PortalBox = (
+                        [bx as f64 + min[0], by as f64 + min[1], bz as f64 + min[2]],
+                        [bx as f64 + max[0], by as f64 + max[1], bz as f64 + max[2]],
+                    );
+                    if portal_box_overlaps(sweep, world) {
+                        out.push(world);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `CollisionGetter.findFreePosition` (`dcg.a(bsr;Lexv;Lexc;DDD)`): the point of
+/// `probe` closest to `target` once every colliding block shape is carved out of it.
+/// Each block box is grown by half the search radius on its own axis first (the
+/// `Optional.map(aabb -> aabb.inflate(x / 2, y / 2, z / 2))` in the bytecode), so the
+/// free region is the set of positions where the whole hitbox fits rather than where
+/// its centre point does. `None` is that method's `Optional.empty()`: nothing in the
+/// search box is clear.
+fn portal_find_free_position(
+    dim: DimId,
+    probe: PortalBox,
+    target: [f64; 3],
+    radius: [f64; 3],
+) -> Option<[f64; 3]> {
+    let sweep = portal_box_inflate(probe, radius);
+    let mut free = vec![probe];
+    for obstacle in portal_block_collision_boxes(dim, sweep) {
+        let grown = portal_box_inflate(
+            obstacle,
+            [radius[0] / 2.0, radius[1] / 2.0, radius[2] / 2.0],
+        );
+        let mut remaining = Vec::with_capacity(free.len() + 6);
+        for region in free {
+            remaining.extend(portal_box_subtract(region, grown));
+        }
+        if remaining.is_empty() {
+            return None;
+        }
+        free = remaining;
+    }
+    let mut best: Option<(f64, [f64; 3])> = None;
+    for region in free {
+        let at = portal_box_closest_point(region, target);
+        let dx = at[0] - target[0];
+        let dy = at[1] - target[1];
+        let dz = at[2] - target[2];
+        let distance = dx * dx + dy * dy + dz * dz;
+        // `closestPointTo` keeps the first minimum; the union order is the block scan
+        // order, so ties resolve the same way a re-run does.
+        if best.is_none_or(|(old, _)| distance < old) {
+            best = Some((distance, at));
+        }
+    }
+    best.map(|(_, at)| at)
+}
+
+/// `PortalShape.findCollisionFreePosition` (`eqe.a(Lexc;Laqu;Lbsr;Lbsu;)`), the tail of
+/// `NetherPortalBlock.getExitPortal`: the position a traveller would land on, moved to
+/// the nearest spot its own hitbox fits. The probe is `AABB.ofSize(pos + height / 2,
+/// width, 0, width)` grown one `SAFE_TRAVEL_MAX_VERTICAL_DELTA` upwards, inflated by
+/// `1.0E-6` and searched `width` horizontally and `height` vertically
+/// (`SAFE_TRAVEL_MAX_ENTITY_XY` caps both), and the answer is lowered by `height / 2`
+/// again because the probe is centred on the hitbox while the caller gets its feet.
+/// An entity wider or taller than the cap, or a search box with no clear point, keeps
+/// the candidate position — the bytecode's early `return pos` and its
+/// `Optional.orElse(pos)`.
+fn portal_find_collision_free_position(
+    dim: DimId,
+    pos: (f64, f64, f64),
+    dimensions: (f64, f64),
+) -> (f64, f64, f64) {
+    let (width, height) = dimensions;
+    if !width.is_finite() || !height.is_finite() {
+        return pos;
+    }
+    if width as f32 > SAFE_TRAVEL_MAX_ENTITY_XY || height as f32 > SAFE_TRAVEL_MAX_ENTITY_XY {
+        return pos;
+    }
+    let half = height / 2.0;
+    let centre = [pos.0, pos.1 + half, pos.2];
+    let probe = portal_box_inflate(
+        portal_box_expand_towards(
+            portal_box_of_size(centre, width, 0.0, width),
+            [0.0, SAFE_TRAVEL_MAX_VERTICAL_DELTA, 0.0],
+        ),
+        [PORTAL_SEARCH_EPSILON; 3],
+    );
+    match portal_find_free_position(dim, probe, centre, [width, height, width]) {
+        Some(hit) => (hit[0], hit[1] - half, hit[2]),
+        None => pos,
+    }
+}
+
 /// `BaseFireBlock.onPlace` + `PortalShape.findEmptyPortalShape`: fire appearing
 /// inside a complete obsidian frame ignites the portal — the whole interior
 /// becomes nether_portal blocks whose `axis` matches the frame's horizontal
@@ -13215,6 +13453,12 @@ fn enter_portal(
                     materialize_nether_landing(ndim, nx, ny, nz, portal_policy);
                 ((nx as f64 + 1.0, ny as f64, nz as f64 + 0.5), yaw)
             };
+        // `NetherPortalBlock.getExitPortal`'s tail runs `PortalShape
+        // .findCollisionFreePosition` over whichever position the branch chose — a
+        // reused frame's relative landing or a freshly materialised one — before the
+        // transition is built, so an exit whose hitbox is inside a solid block lands on
+        // the nearest clear spot instead of inside the block.
+        let landing = portal_find_collision_free_position(ndim, landing, PLAYER_ENTITY_DIMENSIONS);
         switch_client_dimension(
             me,
             ndim,
@@ -13480,7 +13724,11 @@ fn non_player_nether_arrival(
         let (nx, ny, nz) = materialize_nether_landing(ndim, nx, ny, nz, policy);
         return Some(NonPlayerPortalArrival {
             dim: ndim,
-            position: (nx as f64 + 1.0, ny as f64, nz as f64 + 0.5),
+            position: portal_find_collision_free_position(
+                ndim,
+                (nx as f64 + 1.0, ny as f64, nz as f64 + 0.5),
+                dimensions,
+            ),
             motion,
         });
     };
@@ -13489,9 +13737,15 @@ fn non_player_nether_arrival(
         .unwrap_or((0.5, 0.0, 0.0));
     let perpendicular =
         source_frame.is_some_and(|frame| frame.axis_x != destination_frame.axis_x);
+    // The same `findCollisionFreePosition` tail as the player path: `getExitPortal`
+    // applies it to the traveller's own dimensions whichever entity crosses.
     Some(NonPlayerPortalArrival {
         dim: ndim,
-        position: portal_position_in_frame(destination_frame, relative, dimensions),
+        position: portal_find_collision_free_position(
+            ndim,
+            portal_position_in_frame(destination_frame, relative, dimensions),
+            dimensions,
+        ),
         motion: portal_rotate_motion(motion, perpendicular),
     })
 }
@@ -35873,6 +36127,196 @@ mod portal_entity_and_sleep_rule_tests {
         // Above 100 the night is never skipped, however many are in bed.
         assert!(!sleep_skip_allowed(4, 4, 101));
         assert!(!sleep_skip_allowed(4, 4, 1_000));
+    }
+}
+
+/// `PortalShape.findCollisionFreePosition` is the last thing that decides where a
+/// traveller lands, so both of its arms are read through the same function the portal
+/// trip calls: a clear exit keeps the relative position, an obstructed one is nudged to
+/// the nearest clear spot inside the search box, and a search box with no clear spot
+/// leaves the candidate where vanilla's `Optional.orElse(pos)` would.
+#[cfg(test)]
+mod portal_collision_free_position_tests {
+    use super::*;
+
+    /// A block region snapshotted when it is built and restored when the test ends, so a
+    /// fixture in the shared world leaves nothing behind. The fixtures and the two tests
+    /// share one gate: a build without the pinned vanilla data compiles neither, rather
+    /// than leaving unused helpers behind.
+    #[cfg(megu_vanilla_data)]
+    struct BlockPatch {
+        dim: DimId,
+        saved: Vec<(i32, i32, i32, u32)>,
+    }
+
+    #[cfg(megu_vanilla_data)]
+    impl BlockPatch {
+        fn new(dim: DimId, min: (i32, i32, i32), max: (i32, i32, i32)) -> Self {
+            let mut saved = Vec::new();
+            for y in min.1..=max.1 {
+                for z in min.2..=max.2 {
+                    for x in min.0..=max.0 {
+                        saved.push((x, y, z, block_at_dim(dim, x, y, z)));
+                    }
+                }
+            }
+            Self { dim, saved }
+        }
+
+        /// Every cell of the region set to air.
+        fn clear(&self) {
+            for &(x, y, z, _) in &self.saved {
+                set_block_dim(self.dim, x, y, z, 0);
+            }
+        }
+
+        fn set(&self, (x, y, z): (i32, i32, i32), state: u32) {
+            set_block_dim(self.dim, x, y, z, state);
+        }
+    }
+
+    #[cfg(megu_vanilla_data)]
+    impl Drop for BlockPatch {
+        fn drop(&mut self) {
+            for &(x, y, z, state) in self.saved.iter().rev() {
+                set_block_dim(self.dim, x, y, z, state);
+            }
+        }
+    }
+
+    /// Whether the traveller's own hitbox at `pos` is clear of every block, read through
+    /// the same `getBlockCollisions` port the search visits the world with: the property
+    /// a nudge has to establish, independent of how the search reached it.
+    #[cfg(megu_vanilla_data)]
+    fn hitbox_is_clear(dim: DimId, pos: (f64, f64, f64), dimensions: (f64, f64)) -> bool {
+        let (width, height) = dimensions;
+        let hitbox: PortalBox = (
+            [pos.0 - width / 2.0, pos.1, pos.2 - width / 2.0],
+            [pos.0 + width / 2.0, pos.1 + height, pos.2 + width / 2.0],
+        );
+        portal_block_collision_boxes(dim, hitbox).is_empty()
+    }
+
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn portal_collision_free_search_keeps_an_unobstructed_landing() {
+        crate::test_support::require_vanilla_data();
+        let _guard = world_guard();
+        let dim = DimId::Overworld;
+        let at = (31_300, 90, 31_300);
+        let patch = BlockPatch::new(
+            dim,
+            (at.0 - 5, at.1 - 2, at.2 - 5),
+            (at.0 + 5, at.1 + 5, at.2 + 5),
+        );
+        patch.clear();
+        let landing = (f64::from(at.0) + 0.5, f64::from(at.1), f64::from(at.2) + 0.5);
+        assert!(
+            hitbox_is_clear(dim, landing, PLAYER_ENTITY_DIMENSIONS),
+            "the fixture must leave the exit clear"
+        );
+        let arrived = portal_find_collision_free_position(dim, landing, PLAYER_ENTITY_DIMENSIONS);
+        // The search moves the position up by `height / 2` to centre the probe and back
+        // down again, so a clear landing answers the position it was given.
+        for (got, want) in [
+            (arrived.0, landing.0),
+            (arrived.1, landing.1),
+            (arrived.2, landing.2),
+        ] {
+            assert!(
+                (got - want).abs() < 1.0e-9,
+                "a clear landing must stay put: {arrived:?} vs {landing:?}"
+            );
+        }
+    }
+
+    /// The obstruction arm against real block shapes. A bottom slab under the traveller
+    /// covers the probe's centre while the top of the probe is still free, so vanilla
+    /// lifts the landing onto the slab's top face — one move no larger than
+    /// `SAFE_TRAVEL_MAX_VERTICAL_DELTA`. A full cube filled over the feet leaves no clear
+    /// point at all, and an oversized traveller is not searched for: both keep the
+    /// candidate position, vanilla's `Optional.orElse(pos)` and its early `return pos`.
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn portal_collision_free_search_nudges_an_obstructed_landing() {
+        crate::test_support::require_vanilla_data();
+        let _guard = world_guard();
+        let reg = crate::block_registry::breg().unwrap();
+        let dim = DimId::Overworld;
+        let at = (31_340, 90, 31_340);
+        let patch = BlockPatch::new(
+            dim,
+            (at.0 - 5, at.1 - 2, at.2 - 5),
+            (at.0 + 5, at.1 + 5, at.2 + 5),
+        );
+        let landing = (f64::from(at.0) + 0.5, f64::from(at.1), f64::from(at.2) + 0.5);
+
+        patch.clear();
+        let props = jparse(br#"{"type":"bottom"}"#).unwrap();
+        let slab = reg.state_of("minecraft:stone_slab", Some(&props));
+        assert!(
+            !reg.is_collision_shape_full_block(slab),
+            "the fixture must be a partial block, not a full cube"
+        );
+        patch.set(at, slab);
+        // The face the traveller has to be lifted onto, read from the same collision
+        // boxes the search subtracts rather than restated here.
+        let top = reg
+            .collision_boxes(slab)
+            .map(|(_, max)| max[1])
+            .fold(f64::MIN, f64::max);
+        assert!((0.0..1.0).contains(&top), "the slab top is {top}");
+        assert!(
+            !hitbox_is_clear(dim, landing, PLAYER_ENTITY_DIMENSIONS),
+            "the slab must obstruct the candidate landing"
+        );
+        let nudged = portal_find_collision_free_position(dim, landing, PLAYER_ENTITY_DIMENSIONS);
+        assert!(
+            (nudged.0 - landing.0).abs() < 1.0e-9 && (nudged.2 - landing.2).abs() < 1.0e-9,
+            "the nearest clear spot is straight up: {nudged:?}"
+        );
+        let rise = nudged.1 - landing.1;
+        assert!(
+            (rise - top).abs() < 1.0e-9,
+            "the traveller stands on the slab's top face at {top}, not {rise} above the candidate"
+        );
+        assert!(rise > 0.0, "the slab lifts the traveller, it does not drop them");
+        assert!(
+            rise <= SAFE_TRAVEL_MAX_VERTICAL_DELTA,
+            "the move stays inside the vertical search delta: {rise}"
+        );
+        assert!(
+            hitbox_is_clear(dim, nudged, PLAYER_ENTITY_DIMENSIONS),
+            "the nudged landing must be clear: {nudged:?}"
+        );
+
+        // A single full cube over the feet has no clear point inside the probe either: the
+        // probe's 1.0E-6 inflation is finer than vanilla's voxel grid, so the sliver above
+        // the block is not a position vanilla answers with.
+        patch.clear();
+        let stone = reg.state_of("minecraft:stone", None);
+        patch.set(at, stone);
+        assert_eq!(
+            portal_find_collision_free_position(dim, landing, PLAYER_ENTITY_DIMENSIONS),
+            landing,
+            "a filled exit keeps the candidate instead of a sliver"
+        );
+
+        // Wider than `SAFE_TRAVEL_MAX_ENTITY_XY`, so the search never runs — even here,
+        // where the slab still obstructs the same cell.
+        patch.clear();
+        patch.set(at, slab);
+        assert_eq!(
+            portal_find_collision_free_position(
+                dim,
+                landing,
+                (
+                    f64::from(SAFE_TRAVEL_MAX_ENTITY_XY) + 0.5,
+                    PLAYER_ENTITY_DIMENSIONS.1,
+                ),
+            ),
+            landing
+        );
     }
 }
 
