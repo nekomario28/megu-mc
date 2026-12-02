@@ -24,7 +24,11 @@ CLASS="${1:-}"
 PATTERN="${2:-}"
 [ -n "$CLASS" ] || { sed -n '2,4p' "$0" >&2; exit 2; }
 
-JAR="${MEGU_VANILLA_JAR:-/tmp/carverfresh/server.jar}"
+# Scratch root: TMPDIR wins, then /data/tmp when the host has it, then /tmp. Only used to
+# locate the fixture base default; a bare /tmp default is a 6 GiB tmpfs on this host.
+TMP_ROOT="${TMPDIR:-$([ -d /data/tmp ] && echo /data/tmp || echo /tmp)}"
+
+JAR="${MEGU_VANILLA_JAR:-$TMP_ROOT/carverfresh/server.jar}"
 MAPS="${MEGU_VANILLA_MAPPINGS:-$HOME/.cache/megu-work/mc121/server.txt}"
 JAR_SHA1=59353fb40c36d304f2035d51e7d6e6baa98dc05c
 

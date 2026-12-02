@@ -18,6 +18,9 @@ PYTHON = sys.executable if Path(sys.executable).name.lower().startswith("python"
 GATES = (
     "tools/provenance_check.py --strict-zero-gl",
     "tests/public_hygiene_test.py",
+    # A script that hardcodes /tmp fills the small tmpfs the fixtures run on; this
+    # proves the guard catches that shape as well as the tree being clean.
+    "tests/tmp_hygiene_test.py",
     "tests/release_workflow_test.py",
     "tests/ci_playability_gate_test.py",
     "tests/megu_tui_test.py",

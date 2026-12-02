@@ -42,6 +42,8 @@ SECONDS_WINDOW="${1:-20}"
 SEED="${2:-0}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WORK="${MEGU_LOAD_WORK:-$HOME/.cache/megu-audit/load}"
+# Scratch root: TMPDIR wins, then /data/tmp when the host has it, then /tmp.
+TMP_ROOT="${TMPDIR:-$([ -d /data/tmp ] && echo /data/tmp || echo /tmp)}"
 VANILLA_DIR="$WORK/vanilla"
 SPINE_DIR="$WORK/spine"
 JAR="$WORK/server.jar"
@@ -160,7 +162,7 @@ mkdir -p "$WORK"
 if ! jar_ok "$JAR"; then
   # Reuse a pinned jar already on the host before reaching for the network: an
   # offline run must measure the same build, not fail because it cannot fetch.
-  for candidate in "${MEGU_VANILLA_JAR_CACHE:-$HOME/tmpx/carverfresh/server.jar}" /tmp/idle-compare/server.jar; do
+  for candidate in "${MEGU_VANILLA_JAR_CACHE:-$HOME/tmpx/carverfresh/server.jar}" "$TMP_ROOT/idle-compare/server.jar"; do
     if jar_ok "$candidate"; then
       echo "reusing the pinned vanilla server jar from $candidate"
       cp "$candidate" "$JAR"

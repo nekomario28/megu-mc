@@ -24,9 +24,11 @@
 # and container).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# Scratch root: TMPDIR wins, then /data/tmp when the host has it, then /tmp.
+TMP_ROOT="${TMPDIR:-$([ -d /data/tmp ] && echo /data/tmp || echo /tmp)}"
 CX="${1:-79}"; CZ="${2:--1}"; N="${3:-6}"; SEED="${4:-0}"
-DIR="${KELP_FIXTURE_DIR:-/tmp/kelpfix-$CX-$CZ}"
-BASE="${CARVER_FIXTURE_BASE:-/tmp/carverfresh}"
+DIR="${KELP_FIXTURE_DIR:-$TMP_ROOT/kelpfix-$CX-$CZ}"
+BASE="${CARVER_FIXTURE_BASE:-$TMP_ROOT/carverfresh}"
 
 "$ROOT/tools/fixture_base.sh" "$BASE" >/dev/null
 

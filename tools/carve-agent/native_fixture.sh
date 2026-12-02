@@ -38,7 +38,9 @@ case "$STAGE" in
     structures) STRUCTURES=true ;;
     *) echo 'unsupported fixture generation stage' >&2; exit 2 ;;
 esac
-BASE="${CARVER_FIXTURE_BASE:-/tmp/carverfresh}"
+# Scratch root: TMPDIR wins, then /data/tmp when the host has it, then /tmp.
+TMP_ROOT="${TMPDIR:-$([ -d /data/tmp ] && echo /data/tmp || echo /tmp)}"
+BASE="${CARVER_FIXTURE_BASE:-$TMP_ROOT/carverfresh}"
 [[ "$CX" =~ ^-?[0-9]+$ && "$CZ" =~ ^-?[0-9]+$ && "$N" =~ ^[1-3]$ ]] || { echo 'invalid region (n must be 1..3)' >&2; exit 2; }
 [[ "$MODE" == frozen || "$MODE" == ticked ]] || { echo 'mode must be frozen or ticked' >&2; exit 2; }
 [[ ! -e "$DIR" ]] || { echo "refusing to overwrite capture: $DIR" >&2; exit 2; }

@@ -9,17 +9,21 @@
 # or "zero" for a probability-0 stub or "-" to leave the file alone.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# Scratch root: TMPDIR wins, then /data/tmp when the host has it, then /tmp. A fixture
+# carries server.jar plus libraries/ and a world, which is more than the 6 GiB /tmp tmpfs
+# comfortably holds. `tools/tmp_hygiene.sh --check` fails on a bare /tmp scratch path.
+TMP_ROOT="${TMPDIR:-$([ -d /data/tmp ] && echo /data/tmp || echo /tmp)}"
 TAG="$1"; CAVE="$2"; EXTRA="$3"; CANYON="$4"; N="${5:-2}"
 # chunk origin (default 0,0). Use a region far from spawn to keep the world's
 # spawn-chunk generation (which runs before any ctl pack is installed) from
 # contaminating the fixture.
 X0="${CARVER_FIXTURE_X0:-0}"; Z0="${CARVER_FIXTURE_Z0:-0}"
-DIR="/tmp/carverfix-$TAG"
+DIR="$TMP_ROOT/carverfix-$TAG"
 REPO_CFG="$ROOT/datapacks/vanilla/data/minecraft/worldgen/configured_carver"
 
 rm -rf "$DIR"
 mkdir -p "$DIR/world/datapacks/ctl/data/minecraft/worldgen/configured_carver"
-BASE="${CARVER_FIXTURE_BASE:-/tmp/carverfresh}"
+BASE="${CARVER_FIXTURE_BASE:-$TMP_ROOT/carverfresh}"
 cp "$BASE/server.jar" "$DIR/"
 cp -r "$BASE/libraries" "$BASE/versions" "$DIR/"
 echo "eula=true" > "$DIR/eula.txt"
@@ -60,8 +64,8 @@ install_cfg canyon "$CANYON"
 # Always put the repo's carver JSONs back: piping this script into `head` used to
 # kill it before the restore line and leave the working tree dirty.
 restore_repo() {
-  if ls /tmp/carver_backup/*.json >/dev/null 2>&1; then
-    cp /tmp/carver_backup/*.json "$REPO_CFG"/
+  if ls "$TMP_ROOT/carver_backup"/*.json >/dev/null 2>&1; then
+    cp "$TMP_ROOT/carver_backup"/*.json "$REPO_CFG"/
   else
     ( cd "$ROOT" && git checkout -- datapacks/ ) 2>/dev/null || true
   fi

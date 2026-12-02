@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Assemble the vanilla 1.21.1 server tree the fixtures start from.
 #
-#   tools/fixture_base.sh [dir]        # default: $CARVER_FIXTURE_BASE or /tmp/carverfresh
+#   tools/fixture_base.sh [dir]        # default: $CARVER_FIXTURE_BASE or $TMP_ROOT/carverfresh
+#                                      # ($TMP_ROOT: $TMPDIR, else /data/tmp, else /tmp)
 #
 # `carver_fixture.sh` and `ore_fixture.sh` read `$CARVER_FIXTURE_BASE` and expect
 # an installed server there (server.jar, libraries/, versions/, server.properties).
@@ -14,7 +15,12 @@
 # affect world generation are written here, one by one, so the fixture conditions
 # are visible rather than inherited.
 set -euo pipefail
-DIR="${1:-${CARVER_FIXTURE_BASE:-/tmp/carverfresh}}"
+# Scratch root: TMPDIR wins, then /data/tmp when the host has it, then /tmp. On the
+# workstation this runs on /tmp is a 6 GiB tmpfs that a single fixture (server.jar plus
+# libraries/ and a world) can fill, while /data/tmp is disk-backed. `tools/tmp_hygiene.sh
+# --check` fails on a new script that hardcodes a bare /tmp scratch path instead.
+TMP_ROOT="${TMPDIR:-$([ -d /data/tmp ] && echo /data/tmp || echo /tmp)}"
+DIR="${1:-${CARVER_FIXTURE_BASE:-$TMP_ROOT/carverfresh}}"
 JAR_SHA1="${MEGU_VANILLA_JAR_SHA1:-59353fb40c36d304f2035d51e7d6e6baa98dc05c}"
 SEED="${MEGU_FIXTURE_SEED:-0}"
 

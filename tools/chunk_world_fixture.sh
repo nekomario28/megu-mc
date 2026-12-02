@@ -19,7 +19,7 @@
 #
 # The reference is always seed 0 from tools/fixture_base.sh. Every chunk is
 # force-loaded after the server is up; the reference must be complete before the
-# diff, and the diff is written to /tmp/chunkfix-<tag>/diff.txt. This is the
+# diff, and the diff is written to <fixture-root>/chunkfix-<tag>/diff.txt. This is the
 # historical forest/R1 saved-world fixture: native ticks run before saving.
 # For a true paused generation boundary use carve-agent/native_fixture.sh.
 # A missing chunk or an empty region is an error, not a zero result.
@@ -28,10 +28,13 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TAG="$1"; CX="$2"; CZ="$3"; N="${4:-3}"; MODE="${5:-features}"
 # Captures are 120-200 MB each (`libraries/` + `versions/` + the world), which is why the
 # fixture root is configurable: /tmp is a 6 GB tmpfs on this host and two runs died with
-# ENOSPC. `FIXTURE_DIR` (default /tmp) moves them to disk-backed storage.
-FIXTURE_DIR="${FIXTURE_DIR:-/tmp}"
+# ENOSPC. Scratch root: TMPDIR wins, then /data/tmp when the host has it, then /tmp;
+# `FIXTURE_DIR` overrides all three. `tools/tmp_hygiene.sh --check` fails on a bare
+# /tmp scratch path.
+TMP_ROOT="${TMPDIR:-$([ -d /data/tmp ] && echo /data/tmp || echo /tmp)}"
+FIXTURE_DIR="${FIXTURE_DIR:-$TMP_ROOT}"
 DIR="$FIXTURE_DIR/chunkfix-$TAG"
-BASE="${CARVER_FIXTURE_BASE:-/tmp/carverfresh}"
+BASE="${CARVER_FIXTURE_BASE:-$TMP_ROOT/carverfresh}"
 "$ROOT/tools/fixture_base.sh" "$BASE" >/dev/null
 rm -rf "$DIR"; mkdir -p "$DIR/world"
 cp "$BASE/server.jar" "$DIR/"

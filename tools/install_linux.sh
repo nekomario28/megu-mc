@@ -119,7 +119,10 @@ JAR="megu-bootstrapper.jar"
 SUMS="SHA256SUMS.txt"
 BASE_URL="${MEGU_RELEASE_BASE_URL:-https://github.com/${REPO}/releases/download/${VERSION}}"
 
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/megu-install.XXXXXXXX")"
+# Scratch root: TMPDIR wins, then /data/tmp when the host has it, then /tmp. The download
+# staging area holds the archive, the bootstrapper and the checksum files.
+TMP_ROOT="${TMPDIR:-$([ -d /data/tmp ] && echo /data/tmp || echo /tmp)}"
+WORK="$(mktemp -d "$TMP_ROOT/megu-install.XXXXXXXX")"
 cleanup() {
     rm -f "$WORK/$ARCHIVE" "$WORK/$CLIENT_ARCHIVE" "$WORK/$JAR" \
         "$WORK/SHA256SUMS.txt" "$WORK/SHA256SUMS-all.txt" "$WORK/check.sums" 2>/dev/null || true

@@ -263,6 +263,13 @@ echo "== debt ratchet"
 bash tools/debt_ratchet.sh || exit 1
 bash tools/clippy_ratchet.sh || exit 1
 
+# Scratch space: a script that hardcodes /tmp fills the 6 GiB tmpfs these fixtures run
+# on, and the failure surfaces as "the server did not become ready" instead of as ENOSPC.
+# The check also fails when /tmp itself is over 75% full.
+echo "== tmp hygiene"
+bash tools/tmp_hygiene.sh --check || exit 1
+python3 tests/tmp_hygiene_test.py
+
 # Keep the cargo message manifest in TMPDIR and report generated artifacts on exit. Build outputs
 # are preserved so a failed standalone crate remains available for inspection or a later run.
 build_manifest=$(mktemp "$TMPDIR/verify-build-manifest.XXXXXX")

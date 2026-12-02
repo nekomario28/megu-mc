@@ -22,7 +22,10 @@ set -euo pipefail
 SECONDS_WINDOW="${1:-12}"
 SEED="${2:-0}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-WORK="${TMPDIR:-/tmp}/idle-compare"
+# Scratch root: TMPDIR wins, then /data/tmp when the host has it, then /tmp. Two extracted
+# server trees plus a world do not fit the small /tmp tmpfs this host has.
+TMP_ROOT="${TMPDIR:-$([ -d /data/tmp ] && echo /data/tmp || echo /tmp)}"
+WORK="$TMP_ROOT/idle-compare"
 VANILLA_DIR="$WORK/vanilla"
 SPINE_DIR="$WORK/spine"
 JAR="$WORK/server.jar"

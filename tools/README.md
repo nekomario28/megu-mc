@@ -14,6 +14,7 @@
 | Python だけで走る検査（jar/JDK/Cargo 不要。`layers_gate_test.py` だけ depsgx 必須） | 正規の一覧は `grep -E '^python3 tests/' tests/verify.sh`。段と前提クラスは [tests/README.md](../tests/README.md) |
 | Rust を絞って回す／全体を回す | `cargo test --offline --locked -j 2 -- --test-threads=1`（絞るときは filter、並列は `--test-threads=8`）。ビルド成果物から実行ファイルを取るのは `cargo_executable.py`（CI と同じ経路）。CI 専用の native×Rust の対を**実行されたことまで**確かめるのは `native_cargo_gate.py`（filter が0件でも cargo は exit 0 を返すため）|
 | 層・依存・負債のゲート | `python3 tests/layers_gate_test.py` と `bash tools/layers_check.sh`（**depsgx 必須**、CI が固定 revision を入れる）、`bash tools/debt_ratchet.sh` |
+| スクラッチ先が tmpfs を埋めていないか | `bash tools/tmp_hygiene.sh --check` — `tools/` 配下の script が `TMPDIR` を無視した `/tmp/...` を直書きしていれば落ちる（`/data/tmp` があればそちらを優先する `TMP_ROOT` の形を要求）。`/tmp` の使用率が `--max-pct`（既定 75%）を超えた場合も落ちる。溜まった自分のスクラッチは `--clean [--dry-run] [--min-age-hours N]`（許可リストの prefix だけ、24時間より新しいものとは socket/fifo/symlink は触らない）|
 | ゲートが本当に落ちられるか | `bash tools/mutation_check.sh` — 実装を壊して赤を要求し、ツリーを元に戻したことまで検査する |
 | jar 側の oracle（参照実装を実行して照合） | `vanilla_java.py` を土台にした `*_oracle.py` 群。既定は**保存済み参照との照合**で、`--output` を明示したときだけ記録を書き換える。固定 jar と JDK が要る |
 | 保存 world / chunk を段ごとに比べる | `chunk_triage.py`（保存 world を直接読む）、`port_triage.py`（port をビルドして dump し triage へ）、`carver_diff.py`（ブロック単位）|
@@ -78,7 +79,7 @@ Python の fixture 段が走る（測った範囲は [tests/README.md](../tests/
 | `nextint_oracle.py` | 固定1.21.1の実 `Xoroshiro128PlusPlusRandom`／`WorldgenRandom`／`LegacyRandomSource` で、コミット済み `nextInt(bound)` 列を全行再計算する。jar認証後に実行し、参照値は変更しない。[範囲](../evidence/foundation/upstream-prs/README.md)を参照 |
 | `weird_sampler_oracle.py` | 固定1.21.1の実mapper・NormalNoise・WeirdScaledSamplerを呼び、入力／raw f64結果／出自を全件照合する。world全体の検証とは分ける。[範囲と再現](../evidence/foundation/weird-sampler/README.md)を参照 |
 | `vanilla_pack_from_jar.sh [dir]` | 同じ固定jarの worldgen JSON・block tag・built-in biome tree をまとめて更新する（JDK必須） |
-| `fixture_base.sh [dir]` | 固定具の基点（`CARVER_FIXTURE_BASE`、既定 `/tmp/carverfresh`）を組む。jar を sha1 で固定し、worldgen に効く設定をここで明示する。基点が無いと固定具は空振りする |
+| `fixture_base.sh [dir]` | 固定具の基点（`CARVER_FIXTURE_BASE`、既定 `$TMP_ROOT/carverfresh`）を組む。`TMP_ROOT` は `TMPDIR` → `/data/tmp`（在れば）→ `/tmp` の順で決まる。jar を sha1 で固定し、worldgen に効く設定をここで明示する。基点が無いと固定具は空振りする |
 | `carver_fixture.sh <tag> <cave> <extra> <canyon> [n]` | carver だけを残した world を作り、port と block 単位で diff。`ctl` pack で carver を差し替え |
 | `vanilla_sculk_pack.py <jar> <world> --variant veins\|one-patch [--count N] [--height MIN:MAX]` | deep-dark の step 7 を片方だけに絞った datapack を書く（`sculk_vein` と `sculk_patch_deep_dark` は 同じ decorator stream を共有するので、全セル比較ではどちらが動いたか言えない）。port 側にも同じ ファイルを入れる必要がある（script は path を印字するだけで port の pack には触らない）。 fixture 側は `sculk_veins` / `sculk_one_patch` / `sculk_cave_patch` モード |
 | `tools/carve-agent/`（`Agent.java` + `CarveLog.java` + `SculkLog.java`、`JAVA_AGENT=` で参照サーバーに載せる） | 固定 jar を ASM で instrument して**native の中間状態**を取る。sculk 用に `SCURSOR r=<round> i=<index> x y z charge decayDelay updateDelay facingMask`（`dmp$a` の `ChargeCursor.update` 入口）と `SCMARK`（呼び出し元）/`SSPREADALL types=<n>`（spread type 数）を出す。`-Dfeaturebox=minX,minY,minZ,maxX,maxY,maxZ` で feature 層の書き込みを `FCELL x y z state=<id> feature=<gi>,<step> chunk=<pop>` としても出る。port 側は対応する `SPC_CURSOR_TRACE` / `SPC_TRACE_ALL` / `FEATURE_WRITE_TRACE`（+`GENERIC_CASE_DUMP`）で同じ形を出せる。[計器と実測](../specs/worldgen-parity/sculk-patch.md) |

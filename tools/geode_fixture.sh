@@ -18,9 +18,11 @@
 #      cell by cell against the port's dump of the same region.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# Scratch root: TMPDIR wins, then /data/tmp when the host has it, then /tmp.
+TMP_ROOT="${TMPDIR:-$([ -d /data/tmp ] && echo /data/tmp || echo /tmp)}"
 CX="${1:-0}"; CZ="${2:-0}"; N="${3:-2}"; SEED="${4:-12}"
-DIR="${GEODE_FIXTURE_DIR:-/tmp/geodefix-$CX-$CZ-$SEED}"
-BASE="${CARVER_FIXTURE_BASE:-/tmp/carverfresh}"
+DIR="${GEODE_FIXTURE_DIR:-$TMP_ROOT/geodefix-$CX-$CZ-$SEED}"
+BASE="${CARVER_FIXTURE_BASE:-$TMP_ROOT/carverfresh}"
 
 "$ROOT/tools/fixture_base.sh" "$BASE" >/dev/null
 

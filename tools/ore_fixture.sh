@@ -13,9 +13,13 @@
 # pack for this port is written to `datapacks/ctlfix` and removed on exit (`trap ... EXIT`).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# Scratch root: TMPDIR wins, then /data/tmp when the host has it, then /tmp. The capture
+# is server.jar plus libraries/ and a world, which is more than the small /tmp tmpfs
+# holds. `tools/tmp_hygiene.sh --check` fails on a bare /tmp scratch path.
+TMP_ROOT="${TMPDIR:-$([ -d /data/tmp ] && echo /data/tmp || echo /tmp)}"
 TAG="$1"; KEEP="$2"; N="${3:-2}"
-DIR="/tmp/orefix-$TAG"
-BASE="${CARVER_FIXTURE_BASE:-/tmp/carverfresh}"
+DIR="$TMP_ROOT/orefix-$TAG"
+BASE="${CARVER_FIXTURE_BASE:-$TMP_ROOT/carverfresh}"
 X0="${CARVER_FIXTURE_X0:-0}"; Z0="${CARVER_FIXTURE_Z0:-0}"
 
 REPO_PF="$ROOT/datapacks/vanilla/data/minecraft/worldgen/placed_feature"

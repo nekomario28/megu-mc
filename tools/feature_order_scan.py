@@ -47,6 +47,19 @@ from pathlib import Path
 JAR_SHA1 = "59353fb40c36d304f2035d51e7d6e6baa98dc05c"
 MAPS_SHA1 = "03f8985492bda0afc0898465341eb0acef35f570"
 
+
+def default_jar() -> Path:
+    """Fixture base for --jar: TMPDIR wins, then /data/tmp, then the platform temp dir.
+
+    A bare /tmp default is a 6 GiB tmpfs on the workstation this runs on, and the pinned
+    server bundle plus its world do not fit there. `tools/tmp_hygiene.sh --check` fails on
+    a new script that hardcodes a bare /tmp scratch path instead.
+    """
+    root = os.environ.get("TMPDIR") or ("/data/tmp" if Path("/data/tmp").is_dir()
+                                        else tempfile.gettempdir())
+    return Path(root) / "carverfresh" / "server.jar"
+
+
 # name -> (regex over javap output, one-line description)
 SIGNATURES = [
     (
@@ -129,7 +142,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--jar",
-        default=os.environ.get("MEGU_VANILLA_JAR", "/tmp/carverfresh/server.jar"),
+        default=os.environ.get("MEGU_VANILLA_JAR") or str(default_jar()),
         help="pinned server.jar (MEGU_VANILLA_JAR)",
     )
     parser.add_argument(

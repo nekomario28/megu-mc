@@ -111,9 +111,12 @@ def main():
     if args.jar.exists() and hashlib.sha1(args.jar.read_bytes()).hexdigest() != JAR_SHA1:
         parser.exit(2, "not the pinned 1.21.1 server jar: %s\n" % args.jar)
     req = request()
-    work_file = Path("/tmp/mc-aquifer-request.json")
-    work_file.write_text(json.dumps(req, sort_keys=True) + "\n")
     with pinned_runtime(args.jar) as (work, classpath, inner):
+        # The request is a scratch input of this run only, so it lives inside the pinned
+        # runtime's own temporary directory and disappears with it. Writing it to a
+        # hardcoded /tmp path left one file behind per run on a small tmpfs.
+        work_file = work / "aquifer-request.json"
+        work_file.write_text(json.dumps(req, sort_keys=True) + "\n")
         out_file = work / "aquifer-result.json"
         run_probe(work, classpath, SOURCE, "dev.megu.tools.AquiferOracle", work_file, out_file)
         result = json.loads(out_file.read_text())
