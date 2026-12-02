@@ -284,6 +284,8 @@ UNWIRED_MODULE_BASELINE = {
     # deliberately not yet wired into the live 1.21.1 listener. Keeping them
     # listed here makes the deferral explicit rather than silently dead.
     'core/nbt_sidecar',  # Unknown-NBT preservation ledger for the save migration lane.
+    'core/sim_graph',  # Fixed-point transport-line / kinetic network kernels with core/tests/sim_graph_tests.rs; awaits Create adapter consolidation.
+    'core/tier25_guard_batch',  # Tier-2.5 zero-JNI-idle guard/coalescer with core/tests/tier25_guard_batch_tests.rs; awaits JVM mixin host wiring.
     'core/vanilla_physics',  # Bytecode-verified physics constants for the movement port.
     'proto/entity_metadata',  # Canonical typed metadata codec for the client/server metadata migration.
     'state-store/saved_data',  # Atomic SavedData store; SaveBatchWorker integration is beta follow-up.
