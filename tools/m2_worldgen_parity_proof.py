@@ -6,6 +6,17 @@
         --jar /path/server.jar --megu-binary target/release/megu --out <receipt.json>
     tools/m2_worldgen_parity_proof.py --verify-receipt <receipt.json> [--datapack <dir>]
 
+Targeted capture of what a fixed window never reaches (see `--locate-missing`):
+
+    tools/m2_worldgen_parity_proof.py --locate-missing --receipt /data/m2/receipt.json \\
+        --jar <pinned server.jar> --plan-out targeted-plan.json \\
+        --native-root /data/m2/targeted/native [--work-dir <dir>] [--locate-seed 0]
+    tools/m2_worldgen_parity_proof.py --capture-megu targeted-plan.json \\
+        --megu-bin target/release/megu --out-dir /data/m2/targeted/megu
+    tools/m2_worldgen_parity_proof.py --compare /data/m2/targeted/native \\
+        /data/m2/targeted/megu --jar <pinned server.jar> --megu-binary <megu> \\
+        --out targeted-receipt.json
+
 Why this exists: "all vanilla biomes and structures, in all three dimensions, on signed
 seeds and negative coordinates" is a claim a single fixture cannot make, and a matrix
 that is written by hand drifts from the pack the moment a biome is added. This harness
@@ -42,6 +53,16 @@ Layout (the plan emits the exact commands that produce it):
 also accepts a world root directly under `seed<SEED>/`, and `--seed N` for a bare world
 root pair.
 
+The matrix is a *breadth* proof: six signed seeds, two windows each. Breadth cannot put a
+chunk on a rare biome or inside a rare structure - a fixed window is a lottery on those,
+and a receipt that covers 24 of 64 biomes says so. `--locate-missing` inverts the search
+for the remainder: the uncovered ids are read from an existing receipt (or from the pack),
+an authentic 1.21.1 server is asked `locate biome <id>` / `locate structure <id>` for each
+of them, and a `n x n` window is captured around every answer on both sides. Nothing about
+which biome or structure exists enters this file; the targets are the receipt's own
+inventory and the positions are the server's own answers. The located windows are written
+to a deterministic `targeted-plan.json` that `--capture-megu` then replays into the port.
+
 Exit codes:
   0  plan written / comparison matched (PASS) / receipt verified
   1  comparison found a mismatch, or the receipt failed a gate (FAIL)
@@ -62,6 +83,9 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
+import threading
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -73,6 +97,7 @@ import chunk_triage  # noqa: E402
 SCHEMA = "megu-m2-worldgen-parity/1"
 PLAN_SCHEMA = "megu-m2-worldgen-coverage-plan/1"
 INVENTORY_SCHEMA = "megu-m2-worldgen-inventory/1"
+TARGETED_CAPTURE_SCHEMA = "megu-m2-worldgen-targeted-capture/1"
 
 # The pinned 1.21.1 server bundler (the same identity every capture recipe checks).
 JAR_SHA1 = "59353fb40c36d304f2035d51e7d6e6baa98dc05c"
@@ -556,6 +581,795 @@ def build_plan(packs=None):
                        "--verify-receipt", "<receipt.json>"],
         },
     }
+
+
+# --------------------------------------------------------------- targeted discovery
+#
+# The matrix plan above proves *breadth*: six signed seeds, two windows each. Breadth
+# cannot put a chunk on a rare biome (`badlands`, `mushroom_fields`) or inside a rare
+# structure (`mansion`, `end_city`); a fixed window is a lottery on those, and a receipt
+# that covers 24 of 64 biomes says exactly that. A targeted pass inverts the search: ask
+# the authentic server *where* each uncovered target is (`/locate`), then capture a
+# `n x n` window there on both sides. Which biomes and structures exist still comes from
+# the pack (or from an existing receipt's verified inventory); only the positions come
+# from the server's own answer.
+
+TARGETED_PLAN_SCHEMA = "megu-m2-worldgen-targeted-plan/1"
+# The capture unit: a 3x3 chunk box centred on the located chunk. 3 is also the widest
+# window `tools/carve-agent/native_fixture.sh` accepts (its `N` is 1..3), so a targeted
+# window can always be captured by the same authenticated fixture recipe as the matrix.
+TARGETED_WINDOW = 3
+# Search origins for a target the first `locate` did not find. `/locate` is bounded by the
+# server's own radius (a biome scan reads 6400 blocks, a structure scan 100 chunks = 1600
+# blocks), so a retry has to come from ground the previous radius could not cover: the
+# biome ladder steps 12800 blocks (> 2 x 6400) and the structure ladder 4096 (> 2 x 1600).
+# Both start at the origin, so a discovery run on a seed is reproducible.
+LOCATE_ORIGINS = {
+    "biome": ((0, 0), (12800, 0), (0, 12800), (-12800, 0), (0, -12800)),
+    "structure": ((0, 0), (4096, 0), (0, 4096), (-4096, 0), (0, -4096),
+                  (8192, 8192), (-8192, -8192)),
+}
+# `[x, ~, z]` is what 1.21.1 prints for a located target: the y is a literal `~` because
+# `/locate` resolves a column, not a block. A numeric y is accepted as well, so a locale
+# pack or a later version that prints one still parses.
+LOCATE_COORD_RE = re.compile(r"is at \[(?P<x>-?\d+), (?P<y>~|-?\d+), (?P<z>-?\d+)\]")
+LOCATE_MISS_RE = re.compile(r"Could not find .*?(?P<id>[a-z0-9_.\-]+:[a-z0-9_./\-]+)")
+# One token per (window, chunk) the server confirmed fully loaded.
+READY_TOKEN_RE = re.compile(r"M2_WINDOW_(\d+)_(\d+)")
+# The line the vanilla server prints once it accepts console commands.
+SERVER_READY = "Done ("
+
+
+def coverage_inventory(receipt, packs=None):
+    """The inventory a discovery run works from: the receipt's own, else the pack's.
+
+    A receipt's inventory is the one the receipt was *verified* against, so a plan built
+    from it names exactly the ids `verify_receipt` will demand. A receipt without an
+    inventory is exit 2 rather than a fresh inventory that could silently disagree with
+    it - a plan that targets a different set than the receipt checks would capture
+    chunks nothing ever reads.
+    """
+    if receipt is None:
+        return build_inventory(resolve_packs(packs))
+    if receipt.get("schema") != SCHEMA:
+        raise ProofError(f"receipt schema {receipt.get('schema')!r} is not {SCHEMA}")
+    inventory = receipt.get("inventory") or {}
+    if not inventory.get("biomes") or not inventory.get("structures"):
+        raise ProofError(
+            "receipt carries no biome/structure inventory; the uncovered set would be a "
+            "guess instead of the set the verifier demands (pass --datapack instead)")
+    return inventory
+
+
+def missing_targets(receipt=None, packs=None):
+    """`{"biomes": [...], "structures": [...]}` the receipt (or a fresh inventory) misses.
+
+    The same two rules `verify_receipt` applies, so a plan cannot ask for less than the
+    verifier demands: a reachable biome with no covered quart cell, and a structure with
+    no positive structure cell. The one exclusion is the inventory's own
+    `unreachable_biomes` declaration - the data-derived `the_void` exemption, never a
+    hand-written skip list.
+    """
+    inventory = coverage_inventory(receipt, packs)
+    coverage = (receipt or {}).get("coverage") or {}
+    covered_biomes = coverage.get("biomes") or {}
+    covered_structures = coverage.get("structures") or {}
+    unreachable = {normalize_id(bid) for bid in inventory.get("unreachable_biomes") or []}
+    biomes = [normalize_id(bid) for bid in sorted(inventory.get("biomes") or {})
+              if normalize_id(bid) not in unreachable
+              and int((covered_biomes.get(bid) or {}).get("quart_cells") or 0) <= 0]
+    structures = [normalize_id(sid) for sid in sorted(inventory.get("structures") or {})
+                  if int((covered_structures.get(sid) or {}).get("cells") or 0) <= 0]
+    return {"biomes": biomes, "structures": structures}
+
+
+def locate_targets(inventory, missing):
+    """`[{kind, id, dimension}]`: one console target per (id, dimension) the pack reaches.
+
+    A biome or structure that a dimension tag does not reach is not asked for: `/locate`
+    cannot answer for content that never generates there, and the inventory already
+    resolves that graph (`build_inventory`).
+    """
+    targets = []
+    for kind, key in (("biome", "biomes"), ("structure", "structures")):
+        for target_id in missing.get(key) or []:
+            normalized = normalize_id(target_id)
+            record = (inventory.get(key) or {}).get(normalized)
+            if record is None:
+                raise ProofError(f"{kind} {normalized} is not in the inventory")
+            dimensions = list(record.get("dimensions") or [])
+            if not dimensions:
+                raise ProofError(
+                    f"{kind} {normalized} names no dimension; it cannot be located")
+            for dimension_id in dimensions:
+                targets.append({"kind": kind, "id": normalized,
+                                "dimension": normalize_id(dimension_id)})
+    return sorted(targets, key=lambda item: (item["dimension"], item["kind"], item["id"]))
+
+
+def parse_locate_line(line):
+    """One `/locate` console line -> a result dict, or `None` for other server output.
+
+    The success line does not carry the requested id (1.21.1 prints the structure or biome
+    *display name*), so the caller pairs responses with the commands it issued, in order;
+    a miss line does carry the quoted id, and that id is returned as `reported` so a
+    desynchronised console aborts instead of being attributed to the wrong target.
+    """
+    text = str(line)
+    if "Could not find" in text:
+        match = LOCATE_MISS_RE.search(text)
+        reported = normalize_id(match.group("id")) if match is not None else None
+        return {"status": "miss", "reported": reported}
+    match = LOCATE_COORD_RE.search(text)
+    if match is None:
+        return None
+    x, z = int(match.group("x")), int(match.group("z"))
+    return {"status": "found", "block": [x, z], "chunk": [x // 16, z // 16]}
+
+
+def attribute_locate_results(lines, targets):
+    """Pair the responses in `lines` with the `targets` that were asked, in issue order.
+
+    The vanilla console answers commands in the order it read them, so the n-th locate
+    response is the n-th locate command. A response that names a different id than the
+    command at that position is a hard error: silently shifting every later answer by one
+    would produce a plan whose windows point at the wrong biome.
+    """
+    results, index = [], 0
+    for line in lines:
+        parsed = parse_locate_line(line)
+        if parsed is None:
+            continue
+        if index >= len(targets):
+            break
+        target = targets[index]
+        index += 1
+        reported = parsed.get("reported")
+        if reported is not None and reported != target["id"]:
+            raise ProofError(
+                f"the server answered for {reported} while {target['kind']} {target['id']} "
+                f"was asked; console responses are out of order")
+        results.append({**parsed, "target": dict(target)})
+    return results
+
+
+def locate_command(target, origin=(0, 0)):
+    """The console line that asks a running server where one target is.
+
+    `execute in <dimension>` is what makes the search dimension-specific (`LocateCommand`
+    reads `source.getLevel()`), and `positioned` is where the radius starts. y is 64: every
+    dimension's window contains it, and the y `/locate` resolves is a column anyway.
+    """
+    return (f"execute in {target['dimension']} positioned {int(origin[0])} 64 "
+            f"{int(origin[1])} run locate {target['kind']} {target['id']}")
+
+
+def window_chunks(window):
+    """The `[cx, cz]` cells a planned window covers (`[ox..ox+n) x [oz..oz+n)`)."""
+    ox, oz = window["origin"]
+    n = int(window["n"])
+    return [[ox + dx, oz + dz] for dz in range(n) for dx in range(n)]
+
+
+def window_origin(chunk, n=TARGETED_WINDOW):
+    """The origin of the `n x n` window centred on a located chunk."""
+    half = n // 2
+    return [int(chunk[0]) - half, int(chunk[1]) - half]
+
+
+def windows_for_results(results, seed, n=TARGETED_WINDOW):
+    """The deduplicated windows a set of locate answers implies, in a stable order.
+
+    Each window is centred on the first located chunk it covers, and a located chunk that
+    already falls inside a window joins that window instead of opening a second box that
+    would re-generate chunks the first one already produces: targets cluster, so a receipt
+    that leaves 40 biomes uncovered usually needs far fewer than 40 windows. The cover is
+    computed over the *sorted* chunk coordinates, which makes the plan a function of the
+    answers and not of the order the server happened to reply in. A miss contributes no
+    window - there is nothing to capture for a target the server cannot place - and stays
+    in the plan's `results`, so the uncovered set is never silently narrowed.
+    """
+    groups = {}
+    for result in results:
+        if result.get("status") != "found" or not result.get("chunk"):
+            continue
+        dimension_id = normalize_id(result["dimension"])
+        chunk = (int(result["chunk"][0]), int(result["chunk"][1]))
+        groups.setdefault(dimension_id, {}).setdefault(chunk, []).append(result)
+    windows = []
+    for dimension_id in sorted(groups):
+        found = groups[dimension_id]
+        boxes = []
+        for chunk in sorted(found):
+            box = None
+            for entry in boxes:
+                ox, oz = entry["origin"]
+                if ox <= chunk[0] < ox + n and oz <= chunk[1] < oz + n:
+                    box = entry
+                    break
+            if box is None:
+                box = {"seed": int(seed), "dimension": dimension_id,
+                       "origin": window_origin(chunk, n), "n": int(n), "targets": []}
+                boxes.append(box)
+            for result in found[chunk]:
+                target = {"kind": result["kind"], "id": normalize_id(result["id"])}
+                if target not in box["targets"]:
+                    box["targets"].append(target)
+        for box in boxes:
+            box["targets"].sort(key=lambda item: (item["kind"], item["id"]))
+        windows.extend(boxes)
+    return sorted(windows, key=lambda item: (item["seed"], item["dimension"],
+                                             item["origin"][0], item["origin"][1]))
+
+
+def plan_totals(windows):
+    """Window/chunk accounting: slots captured versus chunks that are actually distinct."""
+    slots = Counter()
+    unique = {}
+    targets = set()
+    for window in windows:
+        chunks = window_chunks(window)
+        slots[window["dimension"]] += len(chunks)
+        unique.setdefault(window["dimension"], set()).update(tuple(c) for c in chunks)
+        for target in window["targets"]:
+            targets.add((target["kind"], target["id"]))
+    total_slots = sum(slots.values())
+    total_unique = sum(len(cells) for cells in unique.values())
+    return {
+        "windows": len(windows),
+        "targets": len(targets),
+        "chunk_slots": total_slots,
+        "unique_chunks": total_unique,
+        "overlap_chunks": total_slots - total_unique,
+        "by_dimension": {
+            dimension_id: {"slots": slots[dimension_id], "unique": len(cells)}
+            for dimension_id, cells in sorted(unique.items())
+        },
+    }
+
+
+def targeted_plan(results, *, seed, missing, inventory_digest=None, window=TARGETED_WINDOW,
+                  native_root=None, native_chunks=None, megu_root=None, commands=None):
+    """The deterministic discovery document: results, windows and their accounting.
+
+    Sorted on every axis so two runs against the same jar and seed produce byte-identical
+    JSON, which is what makes the plan reviewable and cacheable.
+    """
+    ordered_results = sorted(
+        (dict(result) for result in results),
+        key=lambda item: (normalize_id(item["dimension"]), item["kind"],
+                          normalize_id(item["id"])))
+    windows = windows_for_results(ordered_results, seed, window)
+    plan = {
+        "schema": TARGETED_PLAN_SCHEMA,
+        "seed": int(seed),
+        "window": int(window),
+        "inventory_digest": inventory_digest,
+        "locate_origins": {kind: [list(origin) for origin in origins]
+                           for kind, origins in sorted(LOCATE_ORIGINS.items())},
+        "missing": {"biomes": sorted(normalize_id(bid) for bid in missing.get("biomes") or []),
+                    "structures": sorted(normalize_id(sid)
+                                         for sid in missing.get("structures") or [])},
+        "results": ordered_results,
+        "windows": windows,
+        "totals": plan_totals(windows),
+        "native_root": str(native_root) if native_root is not None else None,
+        "native_chunks": dict(native_chunks or {}),
+        "megu_root": str(megu_root) if megu_root is not None else None,
+        "commands": commands or {},
+    }
+    body = {key: value for key, value in plan.items() if key != "digest"}
+    plan["digest"] = sha256_hex(canonical_json(body).encode())
+    return plan
+
+
+class ConsoleProcess:
+    """A live process console: write one command line, read the lines it answers.
+
+    The vanilla server reads its commands from stdin and echoes command feedback into its
+    log; that pair is how every capture recipe in this tree drives it
+    (`tools/carve-agent/native_fixture.sh`). A discovery run is the same console with
+    `locate`/`forceload` lines instead of the fixture's instrumentation, so nothing here
+    needs a mod, an agent or a patched jar. Every wait is bounded and fails as
+    `ProofError`: a server that stalls or dies is exit 2, never a plan built from a
+    fraction of the answers.
+    """
+
+    def __init__(self, argv, cwd, *, log_path=None, env=None):
+        self.argv = [str(part) for part in argv]
+        self.cwd = Path(cwd)
+        self.log_path = Path(log_path) if log_path is not None else None
+        self.env = dict(os.environ if env is None else env)
+        self.lines = []
+        self.returncode = None
+        self._process = None
+        self._log = None
+        self._thread = None
+
+    def start(self):
+        self.cwd.mkdir(parents=True, exist_ok=True)
+        if self.log_path is not None:
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            self._log = self.log_path.open("w", encoding="utf-8", errors="replace")
+        try:
+            self._process = subprocess.Popen(
+                self.argv, cwd=str(self.cwd), env=self.env, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        except OSError as error:
+            raise ProofError(f"cannot start {self.argv[0]}: {error}") from error
+        self._thread = threading.Thread(target=self._pump, daemon=True)
+        self._thread.start()
+
+    def _pump(self):
+        for line in self._process.stdout:
+            stripped = line.rstrip("\r\n")
+            self.lines.append(stripped)
+            if self._log is not None:
+                self._log.write(stripped + "\n")
+                self._log.flush()
+
+    def mark(self):
+        """The current line count: the boundary of the answers still to come."""
+        return len(self.lines)
+
+    def send(self, command):
+        if self._process is None or self._process.poll() is not None:
+            raise ProofError(f"console is not running; cannot send {command!r}")
+        try:
+            self._process.stdin.write(command + "\n")
+            self._process.stdin.flush()
+        except (BrokenPipeError, ValueError) as error:
+            raise ProofError(f"console closed while sending {command!r} ({error})") from error
+
+    def tail(self, count=8):
+        return " | ".join(self.lines[-count:]) or "<no output>"
+
+    def poll(self, predicate, timeout, *, since=0):
+        """Wait up to `timeout` seconds for `predicate(lines)`; `False` on deadline."""
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            if predicate(self.lines[since:] if since else self.lines):
+                return True
+            if self._process is not None and self._process.poll() is not None:
+                raise ProofError(
+                    f"console exited with {self._process.returncode} before answering; "
+                    f"last lines: {self.tail()}")
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.2)
+
+    def wait(self, predicate, timeout, what, *, since=0):
+        if not self.poll(predicate, timeout, since=since):
+            raise ProofError(f"{what}: no answer within {timeout:g}s; last lines: {self.tail()}")
+        return self.lines
+
+    def close(self, *, command="stop", timeout=180):
+        """Stop the process: send `stop`, then escalate so a wedged JVM cannot leak."""
+        if self._process is None:
+            return self.returncode
+        if command and self._process.poll() is None:
+            try:
+                self.send(command)
+            except ProofError:
+                pass
+        try:
+            self.returncode = self._process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self._process.terminate()
+            try:
+                self.returncode = self._process.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                self._process.kill()
+                self.returncode = self._process.wait(timeout=60)
+        finally:
+            if self._thread is not None:
+                self._thread.join(timeout=10)
+                self._thread = None
+            for stream in (self._process.stdin, self._process.stdout):
+                try:
+                    stream.close()
+                except (OSError, ValueError):
+                    pass
+            if self._log is not None:
+                self._log.close()
+                self._log = None
+        return self.returncode
+
+
+def server_properties(seed, *, level_name="world"):
+    """The properties a discovery server runs with: no listener, no players, no tickets.
+
+    The world still generates its own spawn chunks; `prune_world_chunks` narrows the
+    capture to the planned windows afterwards, so both sides produce the same chunk set.
+    """
+    return "".join(f"{line}\n" for line in (
+        f"level-name={level_name}",
+        f"level-seed={int(seed)}",
+        "generate-structures=true",
+        "server-ip=127.0.0.1",
+        "server-port=0",
+        "online-mode=false",
+        "spawn-protection=0",
+        "max-players=1",
+        "view-distance=2",
+        "simulation-distance=2",
+        "sync-chunk-writes=true",
+    ))
+
+
+def _locate_answer_count(count):
+    """A predicate that holds once `count` locate responses have been seen."""
+    def predicate(lines):
+        return sum(1 for line in lines if parse_locate_line(line) is not None) >= count
+    return predicate
+
+
+def run_locate_rounds(console, targets, *, timeout, ladder=None):
+    """Ask `/locate` for every target, retrying a miss from the next search origin.
+
+    A miss is evidence, not a failure: vanilla prints "Could not find ..." when a target
+    has no placement inside its search radius, and a second origin is how a rare biome or
+    a widely spaced structure is reached without touching the jar. A target that misses
+    from every listed origin stays a miss, which the plan records as an uncovered target
+    instead of quietly dropping it.
+    """
+    ladders = ladder or LOCATE_ORIGINS
+    rounds = max([len(origins) for origins in ladders.values()] or [0])
+    answers = {}
+    pending = list(targets)
+    for round_index in range(rounds):
+        if not pending:
+            break
+        asked = []
+        for target in pending:
+            origins = ladders.get(target["kind"]) or ((0, 0),)
+            if round_index >= len(origins):
+                continue
+            asked.append(target)
+        if not asked:
+            break
+        since = console.mark()
+        for target in asked:
+            origins = ladders.get(target["kind"]) or ((0, 0),)
+            console.send(locate_command(target, origins[round_index]))
+
+        console.wait(_locate_answer_count(len(asked)), timeout,
+                     f"locate round {round_index} ({len(asked)} target(s))", since=since)
+        pending = []
+        for result in attribute_locate_results(console.lines[since:], asked):
+            target = result["target"]
+            key = (target["kind"], target["id"], target["dimension"])
+            if result["status"] == "found":
+                origins = ladders.get(target["kind"]) or ((0, 0),)
+                answers[key] = {
+                    "kind": target["kind"],
+                    "id": target["id"],
+                    "dimension": target["dimension"],
+                    "status": "found",
+                    "chunk": result["chunk"],
+                    "block": result["block"],
+                    "origin": list(origins[round_index]),
+                }
+            else:
+                pending.append(target)
+    return answers
+
+
+def located_results(targets, answers):
+    """One record per asked target: where it is, or that the server could not find it."""
+    results = []
+    for target in targets:
+        key = (target["kind"], target["id"], target["dimension"])
+        answer = answers.get(key)
+        results.append({
+            "kind": target["kind"],
+            "id": target["id"],
+            "dimension": target["dimension"],
+            "status": "found" if answer is not None else "miss",
+            "chunk": answer["chunk"] if answer is not None else None,
+            "block": answer["block"] if answer is not None else None,
+            "origin": answer["origin"] if answer is not None else None,
+        })
+    return results
+
+
+def prune_world_chunks(dimension_world, wanted):
+    """Zero the region headers of chunks outside `wanted` (chunk records stay on disk).
+
+    A vanilla server generates its own spawn chunks and no property turns that off, so a
+    discovery run necessarily holds chunks the plan never asked for. An Anvil chunk exists
+    iff its header slot is non-zero, so zeroing the slot removes it from every reader in
+    this tree (`list_region_chunks`, `chunk_triage`) without rewriting a record. The port
+    exports exactly the planned windows, so narrowing the native side keeps both sides at
+    one chunk set instead of reporting the spawn area as a port-side `missing_chunks`.
+    """
+    region_dir = Path(dimension_world) / "region"
+    if not region_dir.is_dir():
+        return 0
+    keep = {(int(chunk[0]), int(chunk[1])) for chunk in wanted}
+    removed = 0
+    for mca in sorted(region_dir.glob("r.*.*.mca")):
+        match = re.fullmatch(r"r\.(-?\d+)\.(-?\d+)\.mca", mca.name)
+        if match is None:
+            continue
+        rx, rz = int(match.group(1)), int(match.group(2))
+        with mca.open("r+b") as handle:
+            header = bytearray(handle.read(4096))
+            if len(header) < 4096:
+                raise ProofError(f"{mca}: region header is truncated ({len(header)} bytes)")
+            dropped = 0
+            for index in range(1024):
+                entry = int.from_bytes(header[index * 4:index * 4 + 4], "big")
+                if not entry >> 8:
+                    continue
+                cx, cz = rx * 32 + (index & 31), rz * 32 + (index >> 5)
+                if (cx, cz) in keep:
+                    continue
+                header[index * 4:index * 4 + 4] = b"\x00\x00\x00\x00"
+                dropped += 1
+            if dropped:
+                handle.seek(0)
+                handle.write(bytes(header))
+                removed += dropped
+    return removed
+
+
+def captured_chunks(seed_dir, dimension_id):
+    """The chunk coordinates a capture tree holds for one dimension."""
+    world = dimension_world(Path(seed_dir), dimension_id)
+    return {tuple(chunk) for chunk in list_region_chunks(Path(world) / "region")}
+
+
+def megu_window_env(seed, base=None):
+    """The environment of one export: `MEGU_SEED`, and no inherited `MEGU_*` state.
+
+    Every `MEGU_*` variable is dropped before `MEGU_SEED` is written, because an inherited
+    `MEGU_ANVIL_WORLD_DIR` makes the runtime treat a *different* directory as its live
+    world store, and the export would then save over a store it does not own.
+    """
+    env = {key: value for key, value in (os.environ if base is None else base).items()
+           if not key.startswith("MEGU_")}
+    env["MEGU_SEED"] = str(int(seed))
+    return env
+
+
+def megu_window_command(binary, dimension_id, window, out_world):
+    """`megu --export-anvil-window <dim> <cx> <cz> <n> <out>` for one planned window.
+
+    The dimension argument is the inventory's own `key` (`overworld`, `the_nether`,
+    `the_end`), which `src/main.rs` accepts verbatim.
+    `src/anvil_io.rs::export_anvil_world_window` writes `<out>/region`, `<out>/DIM-1/region`
+    or `<out>/DIM1/region` and *merges* into the region files already there
+    (`read_region_file_selected` + `update_region_file_raw_with_existing`), so every window
+    of a `(seed, dimension)` pair accumulates in one world directory and an overlapping
+    window rewrites only the chunks it owns.
+    """
+    return [str(binary), "--export-anvil-window", dimension_key(dimension_id),
+            str(int(window["origin"][0])), str(int(window["origin"][1])),
+            str(int(window["n"])), str(out_world)]
+
+
+def forceload_command(window):
+    """The console line that force-loads one planned window inside its own dimension."""
+    ox, oz = window["origin"]
+    n = int(window["n"])
+    return (f"execute in {window['dimension']} run forceload add "
+            f"{ox * 16} {oz * 16} {(ox + n) * 16 - 1} {(oz + n) * 16 - 1}")
+
+
+def readiness_probes(windows):
+    """One `if loaded` probe per planned chunk, each tagged with the window it belongs to.
+
+    A force-loaded chunk is generated to `minecraft:full` before `if loaded` answers, which
+    is the readiness contract `tools/carve-agent/native_fixture.sh` relies on; the token
+    carries the window index so a partial capture is visible instead of inferred.
+    """
+    probes = []
+    for index, window in enumerate(windows):
+        for chunk_index, (cx, cz) in enumerate(window_chunks(window)):
+            probes.append(
+                f"execute in {window['dimension']} if loaded {cx * 16 + 8} 64 {cz * 16 + 8} "
+                f"run say M2_WINDOW_{index}_{chunk_index}")
+    return probes
+
+
+def ready_tokens(lines):
+    """The `(window, chunk)` pairs a running server has confirmed as fully loaded."""
+    tokens = set()
+    for line in lines:
+        for match in READY_TOKEN_RE.finditer(line):
+            tokens.add((int(match.group(1)), int(match.group(2))))
+    return tokens
+
+
+def _run_export(command, env):
+    return subprocess.run(command, cwd=str(ROOT), env=env, capture_output=True, text=True,
+                          check=False)
+
+
+def capture_megu(plan, megu_binary, out_dir, *, runner=None, verify=True):
+    """Replay a targeted plan into the port: one `--export-anvil-window` per window.
+
+    Every window lands in `out_dir/seed<SEED>/world`, the multi-dimension shape a vanilla
+    server saves (`region/`, `DIM-1/`, `DIM1/`), so `--compare` reads both sides through
+    the same `dimension_world` path. `verify` reads the region headers back afterwards and
+    fails when a planned chunk is absent: a binary that exported nothing must not leave a
+    plan that looks captured.
+    """
+    if plan.get("schema") != TARGETED_PLAN_SCHEMA:
+        raise ProofError(
+            f"targeted plan schema {plan.get('schema')!r} is not {TARGETED_PLAN_SCHEMA}")
+    binary = Path(megu_binary)
+    if not binary.is_file():
+        raise ProofError(f"--megu-bin {megu_binary} does not exist; the port side is unbound")
+    windows = plan.get("windows") or []
+    if not windows:
+        raise ProofError("the targeted plan holds no window; there is nothing to export")
+    root = Path(out_dir)
+    run = runner or _run_export
+    commands = []
+    for window in sorted(windows, key=lambda item: (int(item["seed"]),
+                                                   normalize_id(item["dimension"]),
+                                                   int(item["origin"][0]),
+                                                   int(item["origin"][1]))):
+        seed = int(window["seed"])
+        world = root / f"seed{seed}" / "world"
+        world.mkdir(parents=True, exist_ok=True)
+        command = megu_window_command(binary, window["dimension"], window, world)
+        proc = run(command, megu_window_env(seed))
+        if getattr(proc, "returncode", 0) != 0:
+            output = (getattr(proc, "stdout", "") or "") + (getattr(proc, "stderr", "") or "")
+            tail = " | ".join(output.strip().splitlines()[-5:]) or "<no output>"
+            raise ProofError(f"{' '.join(command)} failed with {proc.returncode}: {tail}")
+        commands.append({"argv": [str(part) for part in command], "seed": seed,
+                         "dimension": normalize_id(window["dimension"]),
+                         "origin": list(window["origin"]), "n": int(window["n"]),
+                         "out_world": str(world)})
+    chunks = {}
+    seeds = sorted({int(window["seed"]) for window in windows})
+    for seed in seeds:
+        seed_dir = root / f"seed{seed}"
+        dimensions = sorted({normalize_id(window["dimension"]) for window in windows
+                             if int(window["seed"]) == seed})
+        for dimension_id in dimensions:
+            planned = {tuple(chunk) for window in windows
+                       if int(window["seed"]) == seed
+                       and normalize_id(window["dimension"]) == dimension_id
+                       for chunk in window_chunks(window)}
+            present = captured_chunks(seed_dir, dimension_id) if verify else set()
+            absent = sorted(planned - present)
+            if verify and absent:
+                raise ProofError(
+                    f"seed {seed} {dimension_id}: {len(absent)} planned chunk(s) absent from "
+                    f"{seed_dir}/world after export: {absent[:8]}")
+            chunks.setdefault(f"seed{seed}", {})[dimension_id] = {
+                "planned": len(planned),
+                "present": len(present) if verify else None,
+            }
+    report = {
+        "schema": TARGETED_CAPTURE_SCHEMA,
+        "plan_digest": plan.get("digest"),
+        "inventory_digest": plan.get("inventory_digest"),
+        "seed": plan.get("seed"),
+        "megu": {"path": str(binary), "sha256": sha256_file(binary)},
+        "out_dir": str(root),
+        "seeds": seeds,
+        "windows": commands,
+        "chunks": chunks,
+    }
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "capture-receipt.json").write_text(
+        json.dumps(report, indent=2, sort_keys=True) + "\n")
+    return report
+
+
+def locate_missing(*, jar_path, plan_out, receipt=None, packs=None, native_root=None,
+                   work_dir=None, seed=0, java_bin="java", java_xmx="1G",
+                   startup_timeout=300, locate_timeout=120, capture_timeout=1800):
+    """Locate a receipt's uncovered targets on an authentic server and plan their capture.
+
+    One server instance per seed serves all three dimensions (`execute in <dimension>`
+    switches the search), so a discovery run is one JVM instead of three; the host is
+    shared with other lanes and a second and third JVM buy nothing. The run has the same
+    shape as `tools/carve-agent/native_fixture.sh`: a fixed `server.properties`, console
+    commands on stdin, a bounded readiness poll, `save-all flush` and `stop`.
+
+    With `native_root` the same run captures the native side too: every located window is
+    force-loaded, the world is saved, and each region header is then narrowed to the
+    planned chunks (`prune_world_chunks`) so the tree holds exactly what the plan asks for
+    and the port's window exports line up with it chunk for chunk.
+    """
+    jar = Path(jar_path)
+    if not jar.is_file():
+        raise ProofError(f"--jar {jar_path} does not exist; the reference side is unbound")
+    inventory = coverage_inventory(receipt, packs)
+    missing = missing_targets(receipt, packs)
+    targets = locate_targets(inventory, missing)
+    if not targets:
+        raise ProofError(
+            "the receipt already covers every reachable biome and structure; there is "
+            "nothing to locate")
+    scratch = (Path(work_dir) if work_dir is not None
+               else Path(tempfile.mkdtemp(prefix="m2-locate-")))
+    seed_dir = (Path(native_root) if native_root is not None else scratch) / f"seed{int(seed)}"
+    seed_dir.mkdir(parents=True, exist_ok=True)
+    # The bundler extracts its libraries next to the running directory; reusing the ones
+    # that ship beside the jar avoids a second extraction pass on a shared host.
+    for name in ("libraries", "versions"):
+        source, target = jar.parent / name, seed_dir / name
+        if source.is_dir() and not target.exists():
+            target.symlink_to(source, target_is_directory=True)
+    (seed_dir / "eula.txt").write_text("eula=true\n")
+    (seed_dir / "server.properties").write_text(server_properties(seed))
+
+    command = [java_bin, "-Xms256M", f"-Xmx{java_xmx}", "-XX:ActiveProcessorCount=2",
+               "-jar", str(jar.resolve()), "nogui"]
+    session = ConsoleProcess(command, seed_dir, log_path=seed_dir / "locate.log")
+    results = []
+    windows = []
+    session.start()
+    try:
+        session.wait(lambda lines: any(SERVER_READY in line for line in lines),
+                     startup_timeout, "server startup (Done)")
+        answers = run_locate_rounds(session, targets, timeout=locate_timeout)
+        results = located_results(targets, answers)
+        windows = windows_for_results(results, seed)
+        if windows and native_root is not None:
+            for window in windows:
+                session.send(forceload_command(window))
+            probes = readiness_probes(windows)
+            deadline = time.monotonic() + float(capture_timeout)
+            while True:
+                for probe in probes:
+                    session.send(probe)
+                if session.poll(lambda lines: len(ready_tokens(lines)) >= len(probes), 2.0):
+                    break
+                if time.monotonic() >= deadline:
+                    raise ProofError(
+                        f"{len(probes) - len(ready_tokens(session.lines))} force-loaded "
+                        f"chunk(s) never reported loaded within {capture_timeout:g}s; last "
+                        f"lines: {session.tail()}")
+            session.send("save-all flush")
+            session.wait(lambda lines: any("Saved the game" in line for line in lines),
+                         capture_timeout, "save-all flush")
+    finally:
+        session.close()
+
+    native_chunks = {}
+    if windows and native_root is not None:
+        for dimension_id in sorted({window["dimension"] for window in windows}):
+            wanted = [chunk for window in windows if window["dimension"] == dimension_id
+                      for chunk in window_chunks(window)]
+            prune_world_chunks(dimension_world(seed_dir, dimension_id), wanted)
+            present = captured_chunks(seed_dir, dimension_id)
+            absent = sorted({tuple(chunk) for chunk in wanted} - present)
+            if absent:
+                raise ProofError(
+                    f"{dimension_id}: {len(absent)} planned chunk(s) absent from the native "
+                    f"capture under {seed_dir}: {absent[:8]}")
+            native_chunks[dimension_id] = len(present)
+
+    native_path = Path(native_root) if native_root is not None else scratch
+    plan = targeted_plan(
+        results, seed=seed, missing=missing, inventory_digest=inventory.get("digest"),
+        native_root=native_path, native_chunks=native_chunks, commands={
+            "locate": [str(part) for part in command],
+            "capture_megu": ["python3", "tools/m2_worldgen_parity_proof.py",
+                             "--capture-megu", str(plan_out), "--megu-bin", "<megu-binary>",
+                             "--out-dir", "<megu-root>"],
+            "compare": ["python3", "tools/m2_worldgen_parity_proof.py", "--compare",
+                        str(native_path), "<megu-root>",
+                        "--jar", str(jar), "--megu-binary", "<megu-binary>",
+                        "--out", "<receipt.json>"],
+            "verify": ["python3", "tools/m2_worldgen_parity_proof.py",
+                       "--verify-receipt", "<receipt.json>"],
+        })
+    destination = Path(plan_out)
+    if destination.is_dir():
+        raise ProofError(f"--plan-out {destination} is a directory")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(json.dumps(plan, indent=2, sort_keys=True) + "\n")
+    return plan
 
 
 # ------------------------------------------------------------------------- world read
@@ -1104,6 +1918,40 @@ def main(argv=None):
                         help="seed of a bare world-root pair (no seed<SEED>/ directories)")
     parser.add_argument("--sample-limit", type=int, default=20,
                         help="mismatch samples recorded in the receipt (default 20)")
+    parser.add_argument("--locate-missing", "--plan-targeted", dest="locate_missing",
+                        action="store_true",
+                        help="locate the uncovered biomes/structures on an authentic server "
+                             "and write a targeted capture plan")
+    parser.add_argument("--receipt", metavar="PATH",
+                        help="existing M2 receipt whose uncovered targets are located "
+                             "(default: every reachable biome/structure of the pack)")
+    parser.add_argument("--plan-out", metavar="PATH",
+                        help="targeted plan JSON written by --locate-missing")
+    parser.add_argument("--native-root", metavar="PATH",
+                        help="capture root for the located windows; the server world lands "
+                             "at <root>/seed<SEED>/world")
+    parser.add_argument("--work-dir", metavar="PATH",
+                        help="scratch directory (default: a tempfile.mkdtemp under TMPDIR)")
+    parser.add_argument("--locate-seed", type=int, default=0,
+                        help="seed the locate/capture run generates with (default 0)")
+    parser.add_argument("--java-bin", default="java", help="java executable (default: java)")
+    parser.add_argument("--java-xmx", default="1G", help="server heap (default: 1G)")
+    parser.add_argument("--startup-timeout", type=int, default=300,
+                        help="seconds to wait for the server's `Done (` line (default 300)")
+    parser.add_argument("--locate-timeout", type=int, default=120,
+                        help="seconds to wait for one locate round's answers (default 120)")
+    parser.add_argument("--capture-timeout", type=int, default=1800,
+                        help="seconds to wait for the located windows to load and save "
+                             "(default 1800)")
+    parser.add_argument("--capture-megu", nargs="?", const="", metavar="TARGETED_PLAN",
+                        help="replay a targeted plan into the port; the value may be omitted "
+                             "when --plan names the plan instead")
+    parser.add_argument("--megu-bin", metavar="PATH",
+                        help="port binary for --capture-megu (--megu-binary also works)")
+    parser.add_argument("--out-dir", metavar="PATH",
+                        help="port capture root for --capture-megu")
+    parser.add_argument("--no-verify-capture", dest="verify_capture", action="store_false",
+                        help="skip reading the exported region headers back")
     args = parser.parse_args(argv)
 
     packs = None
@@ -1113,6 +1961,47 @@ def main(argv=None):
             print(f"m2 proof: {args.datapack} holds no data/<ns>/worldgen tree", file=sys.stderr)
             return 2
     try:
+        if args.capture_megu is not None:
+            plan_path = args.capture_megu or args.plan
+            if not plan_path:
+                raise ProofError(
+                    "--capture-megu needs the targeted plan: --capture-megu <plan.json>, or "
+                    "--capture-megu --plan <plan.json>")
+            binary = args.megu_bin or args.megu_binary
+            if binary is None:
+                raise ProofError("--capture-megu needs --megu-bin <megu binary>")
+            if args.out_dir is None:
+                raise ProofError("--capture-megu needs --out-dir <capture root>")
+            report = capture_megu(read_json(plan_path, "targeted plan"), binary, args.out_dir,
+                                  verify=args.verify_capture)
+            pairs = sum(len(entry) for entry in report["chunks"].values())
+            print(f"m2 capture: {len(report['windows'])} window(s) over {pairs} "
+                  f"(seed, dimension) pair(s) -> {report['out_dir']}")
+            return 0
+        if args.locate_missing:
+            if args.plan_out is None:
+                raise ProofError("--locate-missing needs --plan-out <targeted-plan.json>")
+            if args.jar is None:
+                raise ProofError("--locate-missing needs --jar <pinned server.jar>")
+            receipt = None
+            if args.receipt is not None:
+                receipt = read_json(args.receipt, "M2 receipt")
+            targeted = locate_missing(
+                jar_path=args.jar, plan_out=args.plan_out, receipt=receipt, packs=packs,
+                native_root=args.native_root, work_dir=args.work_dir,
+                seed=args.locate_seed, java_bin=args.java_bin, java_xmx=args.java_xmx,
+                startup_timeout=args.startup_timeout, locate_timeout=args.locate_timeout,
+                capture_timeout=args.capture_timeout)
+            totals = targeted["totals"]
+            found = sum(1 for item in targeted["results"] if item["status"] == "found")
+            print(f"m2 locate: {found}/{len(targeted['results'])} target(s) found, "
+                  f"{totals['windows']} window(s), {totals['unique_chunks']} unique chunk(s) "
+                  f"({totals['overlap_chunks']} overlapping) on seed {targeted['seed']} -> "
+                  f"{args.plan_out}")
+            for item in targeted["results"]:
+                if item["status"] != "found":
+                    print(f"  MISS {item['kind']} {item['id']} ({item['dimension']})")
+            return 0
         if args.plan is not None:
             plan = build_plan(packs)
             destination = Path(args.plan)
@@ -1158,7 +2047,8 @@ def main(argv=None):
             for finding in findings:
                 print(f"  FAIL {finding}")
             return 0 if not findings else 1
-        parser.error("give --plan, --compare NATIVE MEGU or --verify-receipt RECEIPT")
+        parser.error("give --plan, --compare NATIVE MEGU, --verify-receipt RECEIPT, "
+                     "--locate-missing or --capture-megu PLAN")
     except ProofError as error:
         print(f"m2 proof: ERROR: {error}", file=sys.stderr)
         return 2
