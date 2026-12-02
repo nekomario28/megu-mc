@@ -106,6 +106,7 @@ use megu_ui::draw::{text_width, UiColor, UiCommand, UiDrawList, UiRect};
 use megu_ui::gui_bridge::{lower_bridge_batch_to_draw_list, GuiBridgeBatch};
 use megu_ui::hud_widgets::{F3DebugOverlay, ScoreboardEntry};
 use megu_ui::magic_hud::LookingAtBlockState;
+use megu_ui::mod_manager::BuiltinQolFeature;
 use megu_ui::recipe_browser::{
     BrowserTab, DetailMode, ItemEntry, RecipeBrowserAction, RecipeBrowserState,
 };
@@ -6556,6 +6557,11 @@ impl GpuApp {
             }
             Err(err) => self.status_line(format!("Mod profile apply: {err}")),
         }
+        // The installed set just changed: re-arm the mod-overlapping built-in
+        // gates so a sort/drag/HUD built-in yields (or returns) immediately
+        // instead of waiting for the next settings change.
+        let settings = self.ui.settings.clone();
+        self.arm_builtin_qol_gates(&settings);
     }
 
     fn rollback_mod_profile(&mut self) {
@@ -7424,6 +7430,25 @@ impl GpuApp {
         self.render_config.fov_deg = f64::from(self.camera_controller.base_fov_deg());
     }
 
+    /// Latch the built-in inventory-sort gate for `settings`: the player's
+    /// opt-in AND the absence of an installed mod that already owns sorting.
+    /// The installed set is read through the Mod Manager's curated catalog
+    /// classifier, so the client never keeps a second mod list. (Drag controls
+    /// and the looking-at HUD read the same classifier live at their own use
+    /// sites; sorting is latched here because `InventorySortState::enabled` is
+    /// the field its dispatch site reads.)
+    ///
+    /// `apply_settings` calls this for every settings change; the Mod Manager
+    /// calls it after committing an enable/disable, because that changes the
+    /// installed set without going through a settings change.
+    fn arm_builtin_qol_gates(&mut self, settings: &UiSettings) {
+        self.inventory_sort.enabled = settings.builtin_inventory_sort_active(
+            self.ui
+                .mod_manager
+                .defers_to_mod(BuiltinQolFeature::InventorySort),
+        );
+    }
+
     /// Apply settings immediately, including the active swapchain and GPU.
     /// Video/visual presets ride the render config; camera values (FOV,
     /// sensitivity, zoom divisor) and the audio volume sliders apply here
@@ -7467,7 +7492,11 @@ impl GpuApp {
             self.vanilla_ascii_loaded = false;
             self.vanilla_unifont_loaded = false;
         }
-        self.inventory_sort.enabled = settings.builtin_inventory_sort_active(false);
+        // Built-in sorting stays off unless the player opted in *and* no
+        // installed mod already owns the feature: the Mod Manager's deference
+        // classifier is the one place that knows which community mod provides
+        // it, so this read can never drift from what the Mods screen shows.
+        self.arm_builtin_qol_gates(settings);
         // The renderer's frustum and section culler read `camera.far`;
         // updating RenderConfig alone does not alter the active GPU path.
         self.camera.far = effective_camera_far(video.view_distance, video.lod);
@@ -11179,14 +11208,19 @@ impl GpuApp {
 
     /// Inventory Drag Controls style wheel transfer: while a container owns the pointer,
     /// each wheel notch quick-moves the hovered stack. Vanilla grabbed-wheel
-    /// hotbar selection remains the fallback when the feature is disabled.
+    /// hotbar selection remains the fallback when the feature is disabled, and
+    /// an installed drag-controls mod owns the interaction outright (the Mod
+    /// Manager's deference classifier decides, not a list kept here).
     fn container_scroll_tweak(&mut self, steps: i32) -> bool {
-        if steps == 0
-            || !self
-                .ui
-                .settings
-                .builtin_inventory_drag_controls_active(false)
-        {
+        if steps == 0 {
+            return false;
+        }
+        let drag_controls_active = self.ui.settings.builtin_inventory_drag_controls_active(
+            self.ui
+                .mod_manager
+                .defers_to_mod(BuiltinQolFeature::InventoryDragControls),
+        );
+        if !drag_controls_active {
             return false;
         }
         let Some(screen) = &mut self.container_screen else {
@@ -12215,10 +12249,17 @@ impl GpuApp {
     }
 
     fn sync_looking_at_hud(ui: &mut UiState, live: &LiveSession) {
+        // The built-in looking-at HUD yields to Jade (or any other installed
+        // mod the catalog maps to this feature), so the decision comes from
+        // the Mod Manager's deference classifier rather than a literal.
+        let looking_at_hud_active = ui.settings.builtin_looking_at_hud_active(
+            ui.mod_manager
+                .defers_to_mod(BuiltinQolFeature::LookingAtHud),
+        );
         let target = live
             .looking_at_block
             .as_ref()
-            .filter(|_| ui.settings.builtin_looking_at_hud_active(false))
+            .filter(|_| looking_at_hud_active)
             .and_then(|(position, _)| {
                 let registry = live.mod_registry.as_ref()?;
                 let [x, y, z] = *position;
@@ -14691,10 +14732,11 @@ impl GpuApp {
         }
         // recipe browser hover hotkeys while a container/inventory surface is up:
         // `R` shows recipes, `U` uses, `W` the MachineTutorial scene — but only when
-        // a resolvable stack is under the cursor. Otherwise the key keeps
-        // its usual binding (`R` sorts, `W` moves forward).
+        // the overlay is opted in and a resolvable stack sits under the cursor.
+        // Otherwise the key keeps its usual binding (`R` sorts, `W` moves forward).
         if pressed
             && !self.paused
+            && self.ui.settings.qol.recipe_overlay_enabled
             && self.container_screen.is_some()
             && !self.container_suspended_for_recipe
             && matches!(code, KeyCode::KeyR | KeyCode::KeyU | KeyCode::KeyW)
@@ -14964,10 +15006,15 @@ impl GpuApp {
                 // region (container vs player inventory), otherwise the
                 // schema default applies. Local-only — the next server
                 // `container_set_content` refresh owns the truth.
-                if self.live.is_some() && self.container_screen.is_some() {
-                    self.status_line("Sort unavailable: server inventory is authoritative");
-                } else if self.inventory_sort.enabled {
-                    if let Some(screen) = &mut self.container_screen {
+                //
+                // Sorting is an opt-in, so while it is off the key is a
+                // silent no-op: no local mutation and no status line. Vanilla
+                // 1.21.1 has no sort action at all, so an unconfigured client
+                // must not even acknowledge the press.
+                if self.inventory_sort.enabled {
+                    if self.live.is_some() && self.container_screen.is_some() {
+                        self.status_line("Sort unavailable: server inventory is authoritative");
+                    } else if let Some(screen) = &mut self.container_screen {
                         let range = match screen.hovered_slot {
                             Some(index) => self.inventory_sort.slot_range_for(screen, index),
                             None => self.inventory_sort.default_sort_range(screen),
@@ -20599,6 +20646,356 @@ mod tests {
             app.inventory_sort.sort_count, 1,
             "`R` is `key.drop` here, so it must not sort"
         );
+    }
+
+    /// Lane LT-PURE-VANILLA-QOL-DEFAULTS: the persisted `ClientSettings`
+    /// defaults and the settings-page `UiSettings` defaults are the same
+    /// values, entry for entry. The host mirrors one onto the other
+    /// (`apply_client_settings_to_ui` / `ui_to_client_settings`), and any
+    /// drift silently resurrects a non-vanilla default — exactly the old
+    /// `shulker_tooltip_peek` contradiction.
+    #[test]
+    fn client_settings_and_ui_settings_defaults_agree_on_every_qol_toggle() {
+        let client = ClientSettings::default();
+        let mut mirrored = UiSettings::default();
+        apply_client_settings_to_ui(&client, &mut mirrored);
+        let page = UiSettings::default();
+
+        // Every QoL / enhanced-visual toggle, as `(name, client, ui)`.
+        let toggles = [
+            (
+                "builtin_looking_at_hud",
+                client.builtin_looking_at_hud,
+                page.qol_looking_at_hud,
+            ),
+            (
+                "inventory_drag_controls",
+                client.inventory_drag_controls,
+                page.inventory_drag_controls,
+            ),
+            (
+                "builtin_inventory_sort",
+                client.builtin_inventory_sort,
+                page.qol_inventory_sort,
+            ),
+            (
+                "zsh_command_bar",
+                client.zsh_command_bar,
+                page.zsh_command_bar,
+            ),
+            (
+                "shaders_enabled",
+                client.shaders_enabled,
+                page.shader_quick.shaders_enabled,
+            ),
+            ("dynamic_lights", client.dynamic_lights, page.video.dynamic_lights),
+            (
+                "comfort_exposure",
+                client.comfort_exposure,
+                page.video.comfort_exposure,
+            ),
+            (
+                "enchantment_glint",
+                client.enchantment_glint,
+                page.video.enchantment_glint,
+            ),
+            (
+                "indirect_light_bounce",
+                client.indirect_light_bounce,
+                page.video.indirect_light_bounce,
+            ),
+            (
+                "directional_shadow_gameplay",
+                client.directional_shadow_gameplay,
+                page.video.directional_shadow_gameplay,
+            ),
+            (
+                "lazy_catchup_gameplay",
+                client.lazy_catchup_gameplay,
+                page.video.lazy_catchup_gameplay,
+            ),
+            (
+                "lazy_cave_meshing",
+                client.lazy_cave_meshing,
+                page.video.lazy_cave_meshing,
+            ),
+            (
+                "compact_debug_hud_enabled",
+                client.compact_debug_hud_enabled,
+                page.qol.compact_debug_hud.enabled,
+            ),
+            (
+                "prevent_tool_break",
+                client.qol.prevent_tool_break,
+                page.qol.prevent_tool_break,
+            ),
+            (
+                "retain_chat_on_reconnect",
+                client.qol.retain_chat_on_reconnect,
+                page.qol.retain_chat_on_reconnect,
+            ),
+            (
+                "recipe_overlay_enabled",
+                client.seamless_qol.recipe_overlay_enabled,
+                page.qol.recipe_overlay_enabled,
+            ),
+            (
+                "auto_reconnect",
+                client.seamless_qol.auto_reconnect,
+                page.qol.auto_reconnect,
+            ),
+            (
+                "auto_replenish",
+                client.seamless_qol.auto_replenish,
+                page.qol.auto_replenish,
+            ),
+            (
+                "quick_stack_nearby",
+                client.seamless_qol.quick_stack_nearby,
+                page.qol.quick_stack_nearby,
+            ),
+            (
+                "food_saturation_preview",
+                client.seamless_qol.food_saturation_preview,
+                page.qol.food_saturation_preview,
+            ),
+            (
+                "shulker_tooltip_peek",
+                client.seamless_qol.shulker_tooltip_peek,
+                page.qol.shulker_tooltip_peek,
+            ),
+            (
+                "chat_scroll_lock",
+                client.seamless_qol.chat_scroll_lock,
+                page.qol.chat_scroll_lock,
+            ),
+            (
+                "toast_notifications",
+                client.seamless_qol.toast_notifications,
+                page.qol.toast_notifications,
+            ),
+            (
+                "directional_audio",
+                client.directional_audio,
+                page.audio.directional_audio,
+            ),
+            ("fullscreen", client.fullscreen, page.fullscreen),
+            ("mouse_invert_y", client.mouse_invert_y, page.mouse_invert_y),
+            ("smooth_lighting", client.smooth_lighting, page.video.smooth_lighting),
+            ("entity_shadows", client.entity_shadows, page.video.entity_shadows),
+            ("vsync", client.vsync, page.video.vsync),
+        ];
+        for (name, from_client, on_page) in toggles {
+            assert_eq!(
+                from_client, on_page,
+                "`{name}`: ClientSettings::default() and UiSettings::default() disagree"
+            );
+        }
+
+        // Integer/threshold toggles carry the same pair of defaults.
+        assert_eq!(client.qol.tool_warn_percent, page.qol.tool_warn_percent);
+        assert_eq!(client.qol.chat_history_lines, page.qol.chat_history_lines);
+        assert_eq!(client.qol.max_concurrent_same_sound, page.audio.max_concurrent_same_sound);
+        assert_eq!(
+            (client.qol.max_volume_cap * 100.0).round() as u8,
+            page.audio.max_volume_cap
+        );
+        assert_eq!(
+            (client.qol.zoom_divisor * 10.0).round() as u16,
+            page.zoom_divisor_tenths
+        );
+        assert_eq!(client.max_fps.unwrap_or(0), page.video.fps_cap);
+        assert_eq!(u16::from(client.fov), page.fov_deg);
+        assert_eq!(client.mouse_sensitivity_pct, page.mouse_sensitivity_pct);
+        assert_eq!(client.view_distance, page.video.view_distance);
+        assert_eq!(client.background_fps_limit, page.video.background_fps);
+
+        // The whole mirrored struct is identical to a fresh page state, so a
+        // brand-new field cannot silently disagree either.
+        assert_eq!(
+            mirrored, page,
+            "apply_client_settings_to_ui(ClientSettings::default()) must reproduce UiSettings::default()"
+        );
+    }
+
+    /// `key.sort_inventory` is an opt-in feature: while
+    /// `builtin_inventory_sort` is off the press is a silent no-op — no local
+    /// mutation and no status line — even in multiplayer with a container
+    /// open, where the enabled path explains that the server owns the
+    /// inventory.
+    #[test]
+    fn sort_inventory_is_silent_noop_when_disabled_even_in_live_multiplayer() {
+        let mut app = GpuApp::new(GpuCliConfig::default());
+        app.attach_live(LiveSession::offline_with_null_audio());
+        app.container_screen = Some(ContainerScreenState::new(
+            &PLAYER_INVENTORY_SCHEMA,
+            0,
+            0,
+            "Inventory".to_owned(),
+        ));
+        if let Some(screen) = app.container_screen.as_mut() {
+            screen.set_slot(9, UiItemStack::new(9, 5));
+            screen.set_slot(10, UiItemStack::new(3, 64));
+            screen.hovered_slot = Some(9);
+        }
+
+        // The shipped default, straight through the boot path
+        // `ClientSettings -> UiSettings -> apply_settings`.
+        let default_client = ClientSettings::default();
+        assert!(!default_client.builtin_inventory_sort);
+        let mut mirrored = UiSettings::default();
+        apply_client_settings_to_ui(&default_client, &mut mirrored);
+        app.ui.settings = mirrored.clone();
+        app.apply_settings(&mirrored);
+        assert!(
+            !app.inventory_sort.enabled,
+            "the default configuration must not sort"
+        );
+
+        app.ui.title_status = None;
+        let logged = app.debug_messages.len();
+        app.dispatch_input(WindowInputEvent::SortInventory);
+        assert_eq!(
+            app.inventory_sort.sort_count, 0,
+            "a disabled sort must not mutate the open container"
+        );
+        assert!(
+            app.ui.title_status.is_none(),
+            "a disabled sort must stay silent, got {:?}",
+            app.ui.title_status
+        );
+        assert_eq!(
+            app.debug_messages.len(),
+            logged,
+            "a disabled sort must not log a status line"
+        );
+
+        // Opting in restores both halves: the live server-authoritative
+        // message with the container open...
+        let opted_in = ClientSettings {
+            builtin_inventory_sort: true,
+            ..ClientSettings::default()
+        };
+        let mut mirrored = UiSettings::default();
+        apply_client_settings_to_ui(&opted_in, &mut mirrored);
+        app.ui.settings = mirrored.clone();
+        app.apply_settings(&mirrored);
+        assert!(app.inventory_sort.enabled, "the opt-in arms the sort key");
+
+        app.ui.title_status = None;
+        app.dispatch_input(WindowInputEvent::SortInventory);
+        assert_eq!(
+            app.inventory_sort.sort_count, 0,
+            "a live server inventory stays authoritative"
+        );
+        assert!(
+            app.ui
+                .title_status
+                .as_deref()
+                .is_some_and(|line| line.contains("server inventory is authoritative")),
+            "the opted-in live path explains why it refused, got {:?}",
+            app.ui.title_status
+        );
+
+        // ...and local sorting once no session owns the inventory.
+        app.live = None;
+        app.ui.title_status = None;
+        app.dispatch_input(WindowInputEvent::SortInventory);
+        assert_eq!(
+            app.inventory_sort.sort_count, 1,
+            "the opt-in still sorts a local container"
+        );
+    }
+
+    /// The three mod-overlapping built-ins yield to whichever installed mod
+    /// already provides them. The decision comes from the Mod Manager's
+    /// curated catalog classifier — the same one the Mods screen renders —
+    /// never from a list kept beside the renderer.
+    #[test]
+    fn builtin_qol_helpers_yield_to_the_installed_mod() {
+        use megu_ui::mod_manager::ModManagerEntry;
+
+        fn arm(app: &mut GpuApp) {
+            if let Some(screen) = app.container_screen.as_mut() {
+                screen.set_slot(9, UiItemStack::new(9, 5));
+                screen.hovered_slot = Some(9);
+            }
+        }
+        fn looking_at_hud_active(app: &GpuApp) -> bool {
+            app.ui.settings.builtin_looking_at_hud_active(
+                app.ui
+                    .mod_manager
+                    .defers_to_mod(BuiltinQolFeature::LookingAtHud),
+            )
+        }
+
+        let mut app = GpuApp::new(GpuCliConfig::default());
+        app.attach_live(LiveSession::offline_with_null_audio());
+        app.container_screen = Some(ContainerScreenState::new(
+            &PLAYER_INVENTORY_SCHEMA,
+            0,
+            0,
+            "Inventory".to_owned(),
+        ));
+        // Opted in: every built-in wants to run.
+        app.ui.settings.qol_inventory_sort = true;
+        app.ui.settings.inventory_drag_controls = true;
+        app.ui.settings.qol_looking_at_hud = true;
+        let settings = app.ui.settings.clone();
+        app.apply_settings(&settings);
+
+        assert!(
+            app.inventory_sort.enabled,
+            "opted in with no mod installed: the built-in sorts"
+        );
+        arm(&mut app);
+        assert!(
+            app.container_scroll_tweak(1),
+            "opted in with no mod installed: the built-in moves the hovered stack"
+        );
+        assert!(
+            looking_at_hud_active(&app),
+            "opted in with no mod installed: the built-in HUD runs"
+        );
+
+        let baseline = app.ui.mod_manager.entries.len();
+        for (mod_id, name) in [
+            ("inventoryprofilesnext", "Inventory Profiles Next"),
+            ("mousetweaks", "Mouse Tweaks"),
+            ("jade", "Jade"),
+        ] {
+            app.ui
+                .mod_manager
+                .entries
+                .push(ModManagerEntry::new(mod_id, name, "1.21.1"));
+        }
+        app.apply_settings(&settings);
+
+        assert!(
+            !app.inventory_sort.enabled,
+            "Inventory Profiles Next owns sorting"
+        );
+        arm(&mut app);
+        assert!(
+            !app.container_scroll_tweak(1),
+            "Mouse Tweaks owns the wheel transfer"
+        );
+        assert!(
+            !looking_at_hud_active(&app),
+            "Jade owns the looking-at HUD"
+        );
+
+        // The player's own opt-ins are untouched, so removing the mods
+        // restores every built-in instead of resetting the settings.
+        assert!(app.ui.settings.qol_inventory_sort);
+        assert!(app.ui.settings.inventory_drag_controls);
+        assert!(app.ui.settings.qol_looking_at_hud);
+        app.ui.mod_manager.entries.truncate(baseline);
+        app.apply_settings(&settings);
+        assert!(app.inventory_sort.enabled);
+        arm(&mut app);
+        assert!(app.container_scroll_tweak(1));
+        assert!(looking_at_hud_active(&app));
     }
 
     /// The window's typed `[keys]` read is the same mapping

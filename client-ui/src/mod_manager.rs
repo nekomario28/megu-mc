@@ -239,6 +239,14 @@ impl BuiltinQolDeference {
     pub fn use_builtin(&self, feature: BuiltinQolFeature) -> bool {
         self.resolution(feature) == BuiltinQolResolution::UseBuiltin
     }
+
+    /// `true` when an installed, enabled mod already provides `feature`, so
+    /// the built-in implementation must yield to it. This is the value the
+    /// `*_active(installed)` gates on [`UiSettings`](crate::state::UiSettings)
+    /// expect, derived from the same catalog the Mod Manager renders.
+    pub fn defers_to_mod(&self, feature: BuiltinQolFeature) -> bool {
+        !self.use_builtin(feature)
+    }
 }
 
 /// Static catalog metadata. Versions are target Minecraft versions, not mod
@@ -1663,6 +1671,14 @@ impl ModManagerState {
             .map(|entry| entry.mod_id.as_str())
             .collect();
         active_builtin_qol_overrides(&ids)
+    }
+
+    /// `true` when an installed, enabled mod already owns `feature`, so the
+    /// host's built-in implementation must yield. One feature at a time, for
+    /// call sites that gate a single built-in (drag controls, sorting, the
+    /// looking-at HUD) without carrying the whole deference map.
+    pub fn defers_to_mod(&self, feature: BuiltinQolFeature) -> bool {
+        self.active_builtin_qol_deference().defers_to_mod(feature)
     }
 
     /// `true` when at least one enable/disable toggle is staged.

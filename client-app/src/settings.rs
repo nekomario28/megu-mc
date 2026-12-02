@@ -23,10 +23,9 @@ use megu_core::hash::fnv1a64;
 use crate::crash_reporter::{CrashSubmitPolicy, parse_report_url};
 
 use crate::audio_qol::{
-    DEFAULT_MAX_CONCURRENT_SAME_SOUND, DEFAULT_TOOL_WARN_PERCENT, DEFAULT_ZOOM_DIVISOR,
-    MAX_CHAT_HISTORY_LINES, MAX_MAX_CONCURRENT_SAME_SOUND, MAX_TOOL_WARN_PERCENT,
-    MAX_VOLUME_CAP, MAX_ZOOM_DIVISOR, MIN_CHAT_HISTORY_LINES, MIN_MAX_CONCURRENT_SAME_SOUND,
-    MIN_ZOOM_DIVISOR,
+    DEFAULT_MAX_CONCURRENT_SAME_SOUND, DEFAULT_ZOOM_DIVISOR, MAX_CHAT_HISTORY_LINES,
+    MAX_MAX_CONCURRENT_SAME_SOUND, MAX_TOOL_WARN_PERCENT, MAX_VOLUME_CAP, MAX_ZOOM_DIVISOR,
+    MIN_CHAT_HISTORY_LINES, MIN_MAX_CONCURRENT_SAME_SOUND, MIN_ZOOM_DIVISOR,
 };
 use crate::lod::LodConfig;
 
@@ -1149,7 +1148,8 @@ pub struct ClientQolSettings {
     /// Fully-zoomed FOV divisor while the zoom key is held, `1.5..=10.0`.
     pub zoom_divisor: f32,
     /// Warn when a tool's remaining durability drops to this percent of
-    /// max, `0..=100`.
+    /// max, `0..=100`. Defaults to `0` (off): vanilla 1.21.1 has no
+    /// low-durability overlay, so the shipped client must not paint one.
     pub tool_warn_percent: u8,
     /// When `true`, the final swing that would break a tool is blocked.
     /// Defaults to `false` so vanilla breaking behavior is unchanged unless
@@ -1167,7 +1167,10 @@ impl Default for ClientQolSettings {
             max_volume_cap: DEFAULT_MAX_VOLUME_CAP,
             max_concurrent_same_sound: DEFAULT_MAX_CONCURRENT_SAME_SOUND,
             zoom_divisor: DEFAULT_ZOOM_DIVISOR,
-            tool_warn_percent: DEFAULT_TOOL_WARN_PERCENT,
+            // Pure vanilla out of the box: vanilla has no low-durability
+            // warning overlay, so the threshold ships disabled and a player
+            // opts in with any non-zero percent.
+            tool_warn_percent: 0,
             prevent_tool_break: false,
             // Vanilla ships a 100-line chat ring and drops it on
             // reconnect; larger values stay available via config.
@@ -1177,11 +1180,11 @@ impl Default for ClientQolSettings {
     }
 }
 
-/// The "seamless" tiny-annoyance QoL toggles: four opinionated gameplay
-/// helpers that are strictly opt-in (`false` by default) plus three
-/// non-intrusive pure-UX improvements (`true` by default). Persisted
-/// under the `[qol]` TOML table next to [`ClientQolSettings`]; a
-/// separate struct so integrations constructing `ClientQolSettings`
+/// The "seamless" tiny-annoyance QoL toggles: eight opinionated helpers
+/// that are all strictly opt-in (`false` by default), so a player who
+/// never opens the settings file sees vanilla 1.21.1 behavior exactly.
+/// Persisted under the `[qol]` TOML table next to [`ClientQolSettings`];
+/// a separate struct so integrations constructing `ClientQolSettings`
 /// literals keep compiling unchanged.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ClientSeamlessQolSettings {
@@ -1198,13 +1201,16 @@ pub struct ClientSeamlessQolSettings {
     /// bar. `false` by default (yields to a dedicated food-stats mod).
     pub food_saturation_preview: bool,
     /// Show a compact contents summary on Shulker Box / Bundle tooltips.
-    /// `true` by default (pure UX, non-intrusive).
+    /// `false` by default: the tooltip is vanilla's, and the row yields to
+    /// a dedicated shulker-tooltip mod when one is installed.
     pub shulker_tooltip_peek: bool,
     /// Keep the chat view anchored while reading scrollback instead of
-    /// yanking to the newest line. `true` by default.
+    /// yanking to the newest line. `false` by default — vanilla always
+    /// pins the newest line, so the lock is an explicit opt-in.
     pub chat_scroll_lock: bool,
-    /// Show the non-intrusive top-right toast stack (connection status,
-    /// warnings). `true` by default.
+    /// Show the top-right toast stack (connection status, warnings).
+    /// `false` by default: vanilla 1.21.1 has no toast surface outside its
+    /// own advancement/recipe toasts.
     pub toast_notifications: bool,
     /// JEI/EMI-style recipe side-overlay beside open containers
     /// (`Ctrl+O` toggles it in-game). `false` by default — opt-in.
@@ -1218,9 +1224,9 @@ impl Default for ClientSeamlessQolSettings {
             auto_replenish: false,
             quick_stack_nearby: false,
             food_saturation_preview: false,
-            shulker_tooltip_peek: true,
-            chat_scroll_lock: true,
-            toast_notifications: true,
+            shulker_tooltip_peek: false,
+            chat_scroll_lock: false,
+            toast_notifications: false,
             recipe_overlay_enabled: false,
         }
     }
@@ -1244,7 +1250,9 @@ pub struct ClientSettings {
     /// configuration must not invent one.
     pub comfort_exposure: bool,
     /// Dynamic colored lights contributed by Vanilla + Redstone + modded
-    /// blocks, items, and mobs. Default `true`.
+    /// blocks, items, and mobs. Default `false` — vanilla 1.21.1 lights
+    /// the world with the baked lightmap alone, so colored block lights
+    /// stay an explicit opt-in.
     pub dynamic_lights: bool,
     /// 3D & 2D enchanted item/armor shimmer. Default `true`.
     pub enchantment_glint: bool,
@@ -1623,7 +1631,7 @@ impl ClientSettings {
             smooth_lighting: true,
             entity_shadows: true,
             comfort_exposure: false,
-            dynamic_lights: true,
+            dynamic_lights: false,
             enchantment_glint: true,
             indirect_light_bounce: false,
             directional_shadow_gameplay: false,
@@ -1652,9 +1660,9 @@ impl ClientSettings {
             // Pure vanilla out of the box: the built-in Jade-style HUD is
             // opt-in like the other mod-overlapping helpers.
             builtin_looking_at_hud: false,
-            inventory_drag_controls: true,
-            builtin_inventory_sort: true,
-            zsh_command_bar: true,
+            inventory_drag_controls: false,
+            builtin_inventory_sort: false,
+            zsh_command_bar: false,
             compact_debug_hud_enabled: false,
             compact_debug_hud_segments: 0b1_1111,
             shader_profile: None,
@@ -2901,19 +2909,126 @@ mod tests {
     }
 
     #[test]
-    fn seamless_qol_defaults_opt_in_off_and_ux_on() {
+    fn seamless_qol_defaults_are_all_opt_in() {
         let q = ClientSeamlessQolSettings::default();
-        // Opinionated gameplay helpers are strictly opt-in.
+        // Every seamless helper is an explicit opt-in, including the three
+        // that used to ship on: vanilla 1.21.1 has no scroll-locked chat,
+        // no toast surface, and no shulker tooltip preview.
         assert!(!q.auto_reconnect);
         assert!(!q.auto_replenish);
         assert!(!q.quick_stack_nearby);
         assert!(!q.food_saturation_preview);
-        // Non-intrusive pure-UX improvements default on.
-        assert!(q.shulker_tooltip_peek);
-        assert!(q.chat_scroll_lock);
-        assert!(q.toast_notifications);
-        // The recipe side-overlay is a strict opt-in.
+        assert!(!q.shulker_tooltip_peek);
+        assert!(!q.chat_scroll_lock);
+        assert!(!q.toast_notifications);
         assert!(!q.recipe_overlay_enabled);
+    }
+
+    /// `AGENTS.md`: "The default render path is vanilla. Invented/enhanced
+    /// visuals are allowed only behind explicit opt-in settings."
+    ///
+    /// This pins the shipped defaults: every invented QoL/enhanced helper
+    /// is off (`false` / `0`), and every genuine vanilla 1.21.1 option keeps
+    /// its vanilla value. Both directions still reach the file, so the
+    /// helpers stay reachable for a player who asks for them.
+    #[test]
+    fn default_settings_are_pure_vanilla_opt_in() {
+        let s = ClientSettings::default();
+
+        // Invented QoL / enhanced-visual helpers: off out of the box.
+        assert!(!s.builtin_inventory_sort, "built-in sorting is opt-in");
+        assert!(!s.inventory_drag_controls, "drag controls are opt-in");
+        assert!(!s.zsh_command_bar, "the zsh command bar is opt-in");
+        assert!(!s.builtin_looking_at_hud, "the Jade-style HUD is opt-in");
+        assert!(!s.dynamic_lights, "colored dynamic lights are opt-in");
+        assert!(!s.comfort_exposure);
+        assert!(!s.indirect_light_bounce);
+        assert!(!s.directional_shadow_gameplay);
+        assert!(!s.lazy_catchup_gameplay);
+        assert!(!s.lazy_cave_meshing);
+        assert!(!s.compact_debug_hud_enabled);
+        assert!(!s.shaders_enabled);
+        assert_eq!(s.shader_pack, None);
+        assert_eq!(
+            s.qol.tool_warn_percent, 0,
+            "vanilla has no low-durability warning overlay"
+        );
+        assert!(!s.qol.prevent_tool_break);
+        assert_eq!(s.qol.chat_history_lines, MIN_CHAT_HISTORY_LINES);
+        assert!(!s.qol.retain_chat_on_reconnect);
+        assert!(!s.seamless_qol.auto_reconnect);
+        assert!(!s.seamless_qol.auto_replenish);
+        assert!(!s.seamless_qol.quick_stack_nearby);
+        assert!(!s.seamless_qol.food_saturation_preview);
+        assert!(!s.seamless_qol.shulker_tooltip_peek);
+        assert!(!s.seamless_qol.chat_scroll_lock);
+        assert!(!s.seamless_qol.toast_notifications);
+        assert!(!s.seamless_qol.recipe_overlay_enabled);
+
+        // Genuine vanilla 1.21.1 options keep their exact vanilla values.
+        assert_eq!(s.view_distance, DEFAULT_VIEW_DISTANCE);
+        assert_eq!(s.distant_horizon, DistantHorizon::Off);
+        assert_eq!(s.clouds, CloudMode::Fancy);
+        assert_eq!(s.particles, ParticleLevel::All);
+        assert!(s.smooth_lighting);
+        assert!(s.entity_shadows);
+        assert!(s.enchantment_glint);
+        assert_eq!(s.fov, DEFAULT_FOV);
+        assert_eq!(s.mouse_sensitivity_pct, 100);
+        assert_eq!(s.volume_master, 50);
+        assert_eq!(s.volume_music, 45);
+        assert_eq!(s.volume_blocks, 100);
+        assert!(!s.directional_audio);
+        assert!(s.vsync);
+        assert_eq!(s.max_fps, None);
+        assert_eq!(s.background_fps_limit, DEFAULT_BACKGROUND_FPS_LIMIT);
+        assert_eq!(s.gamma_pct, 100);
+        assert_eq!(s.gui_scale, 0);
+        assert!(!s.fullscreen);
+        assert!(!s.mouse_invert_y);
+
+        // The written file states the off defaults and round-trips exactly.
+        let text = s.to_toml();
+        for line in [
+            "builtin_inventory_sort = false",
+            "inventory_drag_controls = false",
+            "zsh_command_bar = false",
+            "dynamic_lights = false",
+            "tool_warn_percent = 0",
+            "shulker_tooltip_peek = false",
+            "chat_scroll_lock = false",
+            "toast_notifications = false",
+        ] {
+            assert!(text.contains(line), "`{line}` must be written: {text}");
+        }
+        let (back, warnings) = ClientSettings::from_toml(&text);
+        assert_eq!(back, s, "the default file round-trips losslessly");
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+
+        // Explicit opt-in round-trips too, so the helpers stay reachable.
+        let opted_in = ClientSettings::from_toml(
+            "builtin_inventory_sort = true\n\
+             inventory_drag_controls = true\n\
+             zsh_command_bar = true\n\
+             dynamic_lights = true\n\
+             [qol]\n\
+             tool_warn_percent = 15\n\
+             shulker_tooltip_peek = true\n\
+             chat_scroll_lock = true\n\
+             toast_notifications = true\n",
+        )
+        .0;
+        assert!(opted_in.builtin_inventory_sort);
+        assert!(opted_in.inventory_drag_controls);
+        assert!(opted_in.zsh_command_bar);
+        assert!(opted_in.dynamic_lights);
+        assert_eq!(opted_in.qol.tool_warn_percent, 15);
+        assert!(opted_in.seamless_qol.shulker_tooltip_peek);
+        assert!(opted_in.seamless_qol.chat_scroll_lock);
+        assert!(opted_in.seamless_qol.toast_notifications);
+        let (back, warnings) = ClientSettings::from_toml(&opted_in.to_toml());
+        assert_eq!(back, opted_in);
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
     }
 
     #[test]
@@ -2949,7 +3064,7 @@ mod tests {
         assert!(s.seamless_qol.auto_reconnect);
         assert!(!s.seamless_qol.toast_notifications);
         assert!(!s.seamless_qol.auto_replenish, "undefined keys keep defaults");
-        assert!(s.seamless_qol.shulker_tooltip_peek);
+        assert!(!s.seamless_qol.shulker_tooltip_peek);
 
         // Files written before the seamless keys existed parse clean.
         let (legacy, warnings) = ClientSettings::from_toml("[qol]\nmax_volume_cap = 0.5\n");
@@ -3022,12 +3137,14 @@ mod tests {
 
     #[test]
     fn lighting_comfort_settings_default_parse_and_round_trip() {
-        // Vanilla defaults: the two invented lighting terms are off, so a
+        // Vanilla defaults: the invented lighting terms are off, so a
         // player who never opened the settings sees vanilla shading. The
         // opt-in shadow-light gameplay toggle is off for the same reason.
+        // `enchantment_glint` is the one true vanilla 1.21.1 lighting
+        // switch here, so it stays on.
         let s = ClientSettings::default();
         assert!(!s.comfort_exposure);
-        assert!(s.dynamic_lights);
+        assert!(!s.dynamic_lights);
         assert!(s.enchantment_glint);
         assert!(!s.indirect_light_bounce);
         assert!(!s.directional_shadow_gameplay);
@@ -3038,7 +3155,7 @@ mod tests {
         let (s, warnings) = ClientSettings::from_toml("view_distance = 20\n");
         assert!(warnings.is_empty());
         assert!(!s.comfort_exposure);
-        assert!(s.dynamic_lights);
+        assert!(!s.dynamic_lights);
         assert!(s.enchantment_glint);
         assert!(!s.indirect_light_bounce);
         assert!(!s.directional_shadow_gameplay);
@@ -3049,7 +3166,7 @@ mod tests {
         // enhancements stay reachable for a player who asked for them.
         let (s, warnings) = ClientSettings::from_toml(
             "comfort_exposure = true\n\
-             dynamic_lights = false\n\
+             dynamic_lights = true\n\
              enchantment_glint = false\n\
              indirect_light_bounce = true\n\
              directional_shadow_gameplay = true\n\
@@ -3058,7 +3175,7 @@ mod tests {
         );
         assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
         assert!(s.comfort_exposure);
-        assert!(!s.dynamic_lights);
+        assert!(s.dynamic_lights);
         assert!(!s.enchantment_glint);
         assert!(s.indirect_light_bounce);
         assert!(s.directional_shadow_gameplay);
@@ -3076,7 +3193,7 @@ mod tests {
         assert!(s.directional_shadow_gameplay);
         assert!(s.lazy_catchup_gameplay);
         assert!(s.comfort_exposure);
-        assert!(s.dynamic_lights);
+        assert!(!s.dynamic_lights);
         assert!(s.enchantment_glint);
         assert!(!s.indirect_light_bounce);
     }

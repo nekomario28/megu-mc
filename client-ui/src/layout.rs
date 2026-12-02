@@ -9554,6 +9554,8 @@ mod tests {
         assert!(!layout_toast_stack(&state, 1280, 720, &mut out));
         assert!(out.commands.is_empty());
 
+        // Toasts are opt-in, so the test arms the feature it exercises.
+        state.settings.qol.toast_notifications = true;
         state.push_toast(ToastKind::Info, "hi", "");
         state.settings.qol.toast_notifications = false;
         assert!(!layout_toast_stack(&state, 1280, 720, &mut out));
@@ -9563,6 +9565,7 @@ mod tests {
     #[test]
     fn toast_stack_draws_top_right_on_menu() {
         let mut state = UiState::default();
+        state.settings.qol.toast_notifications = true;
         state.push_toast(ToastKind::Success, "Connected", "lobby.example.com");
         // Age the toast past the fade-in so its alpha is 1.
         state.toasts.tick(500);
@@ -9584,6 +9587,8 @@ mod tests {
     fn magic_status_does_not_reserve_vanilla_toast_space() {
         let mut state = UiState::default();
         state.screen = Screen::InGameHud;
+        // Toasts are opt-in, so the test arms the feature it exercises.
+        state.settings.qol.toast_notifications = true;
         state.push_toast(ToastKind::Info, "tip", "");
         state.toasts.tick(500);
         let mut baseline = UiDrawList::new();

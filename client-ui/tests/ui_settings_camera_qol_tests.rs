@@ -19,11 +19,15 @@ fn edits() -> [SettingEdit; 7] {
         (SettingKey::QolLookingAtHud, |s| {
             s.qol_looking_at_hud = true
         }),
-        (SettingKey::QolInventoryDragControls, |s| s.inventory_drag_controls = false),
-        (SettingKey::QolInventorySort, |s| {
-            s.qol_inventory_sort = false
+        // The built-in QoL helpers ship off, so each edit below is the
+        // player opting *in* — a no-op edit would not mark the key dirty.
+        (SettingKey::QolInventoryDragControls, |s| {
+            s.inventory_drag_controls = true
         }),
-        (SettingKey::ZshCommandBar, |s| s.zsh_command_bar = false),
+        (SettingKey::QolInventorySort, |s| {
+            s.qol_inventory_sort = true
+        }),
+        (SettingKey::ZshCommandBar, |s| s.zsh_command_bar = true),
     ]
 }
 
@@ -57,24 +61,32 @@ fn defaults_and_effective_values() {
     assert_eq!(s.mouse_sensitivity_f32(), 1.0);
     assert_eq!(s.zoom_divisor_f32(), 4.0);
     assert!(!s.qol_looking_at_hud);
-    assert!(s.inventory_drag_controls);
-    assert!(s.qol_inventory_sort);
-    assert!(s.zsh_command_bar);
+    // Pure vanilla out of the box: the built-in QoL helpers are opt-in.
+    assert!(!s.inventory_drag_controls);
+    assert!(!s.qol_inventory_sort);
+    assert!(!s.zsh_command_bar);
 
     assert!(!s.builtin_looking_at_hud_active(false));
+    assert!(!s.builtin_inventory_drag_controls_active(false));
+    assert!(!s.builtin_inventory_sort_active(false));
+    assert!(!s.builtin_looking_at_hud_active(true));
+    assert!(!s.builtin_inventory_drag_controls_active(true));
+    assert!(!s.builtin_inventory_sort_active(true));
+
+    // Opting in activates each builtin until an overlapping mod shows up.
+    let s = UiSettings {
+        qol_looking_at_hud: true,
+        inventory_drag_controls: true,
+        qol_inventory_sort: true,
+        zsh_command_bar: true,
+        ..UiSettings::default()
+    };
+    assert!(s.builtin_looking_at_hud_active(false));
     assert!(s.builtin_inventory_drag_controls_active(false));
     assert!(s.builtin_inventory_sort_active(false));
     assert!(!s.builtin_looking_at_hud_active(true));
     assert!(!s.builtin_inventory_drag_controls_active(true));
     assert!(!s.builtin_inventory_sort_active(true));
-
-    // Opting in activates the builtin HUD until Jade takes over.
-    let s = UiSettings {
-        qol_looking_at_hud: true,
-        ..UiSettings::default()
-    };
-    assert!(s.builtin_looking_at_hud_active(false));
-    assert!(!s.builtin_looking_at_hud_active(true));
 }
 
 #[test]
@@ -200,6 +212,6 @@ fn no_op_edits_preserve_history_and_a_new_edit_clears_redo() {
     ui.undo_settings();
     assert_eq!(ui.settings.fov_deg, 70);
     assert_eq!(ui.settings_tx.redo_stack.len(), 1);
-    ui.edit_settings(|s| s.inventory_drag_controls = false);
+    ui.edit_settings(|s| s.inventory_drag_controls = true);
     assert!(ui.settings_tx.redo_stack.is_empty());
 }

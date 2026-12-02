@@ -4760,7 +4760,9 @@ impl ContainerScreenState {
 /// as the tie-break and empty slots sink to the end of the range.
 #[derive(Clone, Debug)]
 pub struct InventorySortState {
-    /// Whether the sort keybinding is armed (settings-gated by consumers).
+    /// Whether the sort keybinding is armed. `false` until a consumer turns
+    /// it on from its opt-in setting, so a client that never ran its
+    /// settings pass still sorts nothing — vanilla 1.21.1 has no sort key.
     pub enabled: bool,
     /// Slot the pointer currently hovers, used for region picking.
     pub hovered_slot: Option<usize>,
@@ -4779,7 +4781,7 @@ pub struct InventorySortState {
 impl Default for InventorySortState {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             hovered_slot: None,
             last_sort_tick: None,
             sort_count: 0,

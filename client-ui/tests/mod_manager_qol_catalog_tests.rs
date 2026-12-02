@@ -121,6 +121,12 @@ fn installed_aliases_yield_to_mods_and_unknown_mods_leave_builtins_active() {
         );
         assert!(!active.use_builtin(feature));
     }
+    // `defers_to_mod` is the polarity the `*_active(installed)` gates on
+    // `UiSettings` read, so it must invert `use_builtin` exactly.
+    for feature in [LookingAtHud, InventoryDragControls, InventorySort] {
+        assert!(!disabled.defers_to_mod(feature));
+        assert!(active.defers_to_mod(feature));
+    }
     for unknown in ["notjade", "jadelike", "unrelated-mod", "mouse_tweaks"] {
         assert_eq!(
             active_builtin_qol_overrides(&[unknown]).resolution(LookingAtHud),

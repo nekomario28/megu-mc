@@ -10,7 +10,28 @@ fn state(menu_id: u32) -> ContainerScreenState {
 }
 
 fn sorter() -> InventorySortState {
-    InventorySortState::new()
+    // Sorting is opt-in: the tests below exercise the feature, so they arm
+    // it explicitly instead of relying on the shipped default.
+    let mut state = InventorySortState::new();
+    state.enabled = true;
+    state
+}
+
+#[test]
+fn sorting_is_off_until_a_consumer_opts_in() {
+    let mut screen = state(2);
+    screen.set_slot(0, UiItemStack::new(9, 5));
+    screen.set_slot(1, UiItemStack::new(3, 50));
+
+    let mut s = InventorySortState::default();
+    assert!(
+        !s.enabled,
+        "the shipped default must not sort: vanilla has no sort key"
+    );
+    s.toggle_sort_key(Some(0), &mut screen);
+    assert_eq!(s.sort_count, 0, "a disabled sorter does nothing");
+    assert_eq!(screen.slots[0].item_id, 9);
+    assert_eq!(screen.slots[1].item_id, 3);
 }
 
 #[test]

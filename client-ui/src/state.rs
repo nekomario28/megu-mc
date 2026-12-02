@@ -672,7 +672,8 @@ pub struct VideoSettings {
     /// shoulder, so "no configuration" must mean vanilla.
     pub comfort_exposure: bool,
     /// Dynamic colored lights from Vanilla + Redstone + modded
-    /// blocks/items/mobs. Default `true`.
+    /// blocks/items/mobs. Default `false`: vanilla 1.21.1 lights the world
+    /// with the baked lightmap alone, so colored block lights stay opt-in.
     pub dynamic_lights: bool,
     /// 3D & 2D enchanted item/armor shimmer. Default `true`.
     pub enchantment_glint: bool,
@@ -727,7 +728,7 @@ impl Default for VideoSettings {
             clouds: CloudSetting::Fancy,
             entity_shadows: true,
             comfort_exposure: false,
-            dynamic_lights: true,
+            dynamic_lights: false,
             enchantment_glint: true,
             indirect_light_bounce: false,
             directional_shadow_gameplay: false,
@@ -1096,9 +1097,11 @@ impl CrashReportMode {
 /// Quality-of-life settings page state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QolSettings {
-    /// Smooth scroll-zoom on a held key.
+    /// Smooth scroll-zoom on a held key. `false` by default: vanilla 1.21.1
+    /// has no zoom key at all, so even the eased version is an opt-in.
     pub smooth_zoom: bool,
     /// Warn when tool durability drops below this percent (`0..=100`).
+    /// `0` (off) by default — vanilla paints no durability overlay.
     pub tool_warn_percent: u8,
     /// Opt-in guard blocking the swing that would break a tool.
     pub prevent_tool_break: bool,
@@ -1133,9 +1136,11 @@ pub struct QolSettings {
     /// toggles — the QoL settings tab no longer surfaces it).
     pub shulker_tooltip_peek: bool,
     /// Chat scroll-lock: reading older chat is never yanked to the
-    /// bottom by new messages — pure UX, `true` by default.
+    /// bottom by new messages. `false` by default — vanilla always pins
+    /// the newest line, so the lock is an explicit opt-in.
     pub chat_scroll_lock: bool,
-    /// Non-intrusive top-right toast stack — `true` by default.
+    /// Top-right toast stack. `false` by default: vanilla 1.21.1 has no
+    /// toast surface outside its own advancement/recipe toasts.
     pub toast_notifications: bool,
     /// Recipe browser side panels beside open container
     /// screens — `false` by default (opt-in; `Ctrl+O` toggles it
@@ -1152,8 +1157,8 @@ pub struct QolSettings {
 impl Default for QolSettings {
     fn default() -> Self {
         Self {
-            smooth_zoom: true,
-            tool_warn_percent: 10,
+            smooth_zoom: false,
+            tool_warn_percent: 0,
             prevent_tool_break: false,
             // Vanilla defaults: 100-line chat ring, no cross-reconnect
             // retention, no Support/Contribute chrome.
@@ -1163,18 +1168,18 @@ impl Default for QolSettings {
             show_support_links: false,
             compact_debug_hud: CompactDebugHudConfig::default(),
             show_subtitles: false,
-            // Opinionated gameplay helpers are strictly opt-in; pure-UX
-            // improvements ship on. The four mod-overlapping helpers
-            // (replenish / quick-stack / food preview / shulker peek)
-            // stay defaulted off — Mods > Recommended points players at
-            // the dedicated community mods instead.
+            // Every seamless helper is strictly opt-in. The mod-overlapping
+            // four (replenish / quick-stack / food preview / shulker peek)
+            // yield to the dedicated community mods; chat scroll-lock and
+            // toasts are Megu inventions vanilla never had, so they start
+            // off too and only a player who turned them on ever sees them.
             auto_reconnect: false,
             auto_replenish: false,
             quick_stack_nearby: false,
             food_saturation_preview: false,
             shulker_tooltip_peek: false,
-            chat_scroll_lock: true,
-            toast_notifications: true,
+            chat_scroll_lock: false,
+            toast_notifications: false,
             recipe_overlay_enabled: false,
             blocked_chat_senders: std::collections::BTreeSet::new(),
         }
@@ -1661,11 +1666,15 @@ pub struct UiSettings {
     /// Built-in Jade-style looking-at HUD, yielded when Jade is installed.
     /// `false` by default so the out-of-box HUD is pure vanilla.
     pub qol_looking_at_hud: bool,
-    /// Built-in inventory drag controls, yielded when an external drag-controls mod is installed.
+    /// Built-in inventory drag controls, yielded when an external
+    /// drag-controls mod is installed. `false` by default — Mouse Tweaks
+    /// owns this interaction in vanilla-modded play.
     pub inventory_drag_controls: bool,
-    /// Built-in inventory sorting, yielded when Inventory Sort is installed.
+    /// Built-in inventory sorting, yielded when Inventory Sort is
+    /// installed. `false` by default — vanilla 1.21.1 has no sort key.
     pub qol_inventory_sort: bool,
     /// Zsh-style command bar with ghost completions and 8x8 inline badges.
+    /// `false` by default — vanilla's chat/command field is the default.
     pub zsh_command_bar: bool,
     /// Generated PLaMo 3 auto-translation resource pack enabled.
     pub plamo_auto_translation_pack: bool,
@@ -1701,9 +1710,9 @@ impl Default for UiSettings {
             mouse_sensitivity_pct: 100,
             zoom_divisor_tenths: 40,
             qol_looking_at_hud: false,
-            inventory_drag_controls: true,
-            qol_inventory_sort: true,
-            zsh_command_bar: true,
+            inventory_drag_controls: false,
+            qol_inventory_sort: false,
+            zsh_command_bar: false,
             plamo_auto_translation_pack: false,
             fair_play: FairPlaySettings::default(),
             language: LanguageSetting::Auto,
@@ -8768,17 +8777,81 @@ mod tests {
     #[test]
     fn qol_settings_seamless_defaults() {
         let q = QolSettings::default();
-        // Opinionated gameplay helpers are strictly opt-in.
+        // Every seamless helper is a strict opt-in: vanilla 1.21.1 has no
+        // scroll-locked chat, no toast surface, no shulker tooltip preview
+        // and no smooth zoom.
         assert!(!q.auto_reconnect);
         assert!(!q.auto_replenish);
         assert!(!q.quick_stack_nearby);
         assert!(!q.food_saturation_preview);
-        // Shulker peek yields to dedicated community mods (kept only for
-        // settings-file compat, defaulted off like the other helpers).
         assert!(!q.shulker_tooltip_peek);
-        // Pure-UX improvements ship on.
-        assert!(q.chat_scroll_lock);
-        assert!(q.toast_notifications);
+        assert!(!q.chat_scroll_lock);
+        assert!(!q.toast_notifications);
+        assert!(!q.recipe_overlay_enabled);
+        assert!(!q.smooth_zoom);
+        assert_eq!(q.tool_warn_percent, 0);
+    }
+
+    /// `AGENTS.md`: the default path is vanilla, with every invented helper
+    /// behind an explicit opt-in. `ClientSettings::default()` and this
+    /// page state must agree entry for entry — the host mirrors one onto
+    /// the other, so any drift silently resurrects a non-vanilla default.
+    #[test]
+    fn default_ui_settings_are_pure_vanilla_opt_in() {
+        let s = UiSettings::default();
+
+        assert!(!s.qol_looking_at_hud, "the Jade-style HUD is opt-in");
+        assert!(!s.inventory_drag_controls, "drag controls are opt-in");
+        assert!(!s.qol_inventory_sort, "built-in sorting is opt-in");
+        assert!(!s.zsh_command_bar, "the zsh command bar is opt-in");
+        assert!(!s.video.dynamic_lights, "colored dynamic lights are opt-in");
+        assert!(!s.video.comfort_exposure);
+        assert!(!s.video.indirect_light_bounce);
+        assert!(!s.video.directional_shadow_gameplay);
+        assert!(!s.video.lazy_catchup_gameplay);
+        assert!(!s.video.lazy_cave_meshing);
+        assert!(!s.qol.compact_debug_hud.enabled);
+        assert!(!s.shader_quick.shaders_enabled);
+        assert!(!s.qol.smooth_zoom, "vanilla 1.21.1 has no zoom key");
+        assert_eq!(s.qol.tool_warn_percent, 0);
+        assert!(!s.qol.prevent_tool_break);
+        assert!(!s.qol.retain_chat_on_reconnect);
+        assert!(!s.qol.auto_reconnect);
+        assert!(!s.qol.auto_replenish);
+        assert!(!s.qol.quick_stack_nearby);
+        assert!(!s.qol.food_saturation_preview);
+        assert!(!s.qol.shulker_tooltip_peek);
+        assert!(!s.qol.chat_scroll_lock);
+        assert!(!s.qol.toast_notifications);
+        assert!(!s.qol.recipe_overlay_enabled);
+        assert!(!s.qol.show_subtitles);
+        assert!(!s.qol.show_support_links);
+        assert!(!s.plamo_auto_translation_pack);
+        assert!(!s.visual.blocks_and_skins_3d);
+        assert!(!s.visual.world_effects);
+        assert!(s.visual.external_shader_pack_name.is_none());
+
+        // Genuine vanilla 1.21.1 options keep their vanilla values.
+        assert_eq!(s.fov_deg, 70);
+        assert_eq!(s.mouse_sensitivity_pct, 100);
+        assert_eq!(s.gamma_pct, 100);
+        assert_eq!(s.gui_scale, 0);
+        assert!(!s.fullscreen);
+        assert!(!s.mouse_invert_y);
+        assert_eq!(s.video.view_distance, 12);
+        assert!(s.video.smooth_lighting);
+        assert!(s.video.entity_shadows);
+        assert!(s.video.enchantment_glint);
+        assert!(s.video.vsync);
+        assert_eq!(s.video.fps_cap, 0);
+        assert_eq!(s.audio.master, 50);
+        assert_eq!(s.audio.music, 45);
+        assert!(!s.audio.directional_audio);
+
+        // …and the three mod-overlapping built-ins stay inert while off.
+        assert!(!s.builtin_looking_at_hud_active(false));
+        assert!(!s.builtin_inventory_drag_controls_active(false));
+        assert!(!s.builtin_inventory_sort_active(false));
     }
 
     #[test]
@@ -8851,6 +8924,8 @@ mod tests {
     #[test]
     fn push_toast_respects_the_toggle() {
         let mut ui = UiState::new();
+        // Toasts are opt-in, so the test arms the feature it exercises.
+        ui.settings.qol.toast_notifications = true;
         ui.push_toast(crate::qol_helpers::ToastKind::Info, "hi", "");
         assert_eq!(ui.toasts.len(), 1);
         ui.settings.qol.toast_notifications = false;
@@ -8862,6 +8937,8 @@ mod tests {
     fn chat_scroll_lock_toggle_resets_stale_offset() {
         let mut ui = UiState::new();
         ui.navigate(Screen::Settings(SettingsTab::Qol));
+        // The lock is opt-in, so the test arms the feature it exercises.
+        ui.settings.qol.chat_scroll_lock = true;
         ui.chat_scroll.scroll_by(4);
         ui.on_chat_message();
         assert_eq!(ui.chat_scroll.unread_while_scrolled, 1);
@@ -8878,7 +8955,10 @@ mod tests {
     fn toast_toggle_off_clears_queue() {
         let mut ui = UiState::new();
         ui.navigate(Screen::Settings(SettingsTab::Qol));
+        // Toasts are opt-in, so the test arms the feature it exercises.
+        ui.settings.qol.toast_notifications = true;
         ui.push_toast(crate::qol_helpers::ToastKind::Info, "a", "");
+        assert_eq!(ui.toasts.len(), 1);
         ui.adjust(WidgetId::QolToasts, 1);
         assert!(ui.toasts.is_empty());
     }
