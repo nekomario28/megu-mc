@@ -4758,7 +4758,7 @@ impl ContainerScreenState {
 /// stacks that are fully stack-compatible are merged up to `max_stack`,
 /// then stacks are ordered by count descending with `item_id` ascending
 /// as the tie-break and empty slots sink to the end of the range.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct InventorySortState {
     /// Whether the sort keybinding is armed. `false` until a consumer turns
     /// it on from its opt-in setting, so a client that never ran its
@@ -4776,20 +4776,6 @@ pub struct InventorySortState {
     /// animated sort may hold it via [`Self::begin_sort`]/[`Self::end_sort`].
     pub sort_in_progress: bool,
     tick: u64,
-}
-
-impl Default for InventorySortState {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            hovered_slot: None,
-            last_sort_tick: None,
-            sort_count: 0,
-            last_sorted_range: None,
-            sort_in_progress: false,
-            tick: 0,
-        }
-    }
 }
 
 /// Deterministic ordering key for non-empty stacks: count descending,

@@ -533,15 +533,6 @@ fn nbt_str(tag: &Tag, key: &str) -> Option<String> {
     }
 }
 
-fn nbt_int(tag: &Tag, key: &str) -> Option<i32> {
-    match tag.get(key) {
-        Some(Tag::Int(value)) => Some(*value),
-        Some(Tag::Byte(value)) => Some(i32::from(*value)),
-        Some(Tag::Short(value)) => Some(i32::from(*value)),
-        _ => None,
-    }
-}
-
 fn nbt_long(tag: &Tag, key: &str) -> Option<i64> {
     match tag.get(key) {
         Some(Tag::Long(value)) => Some(*value),
@@ -4604,6 +4595,14 @@ fn set_block_entity_loot(out: &mut PlacementOut, pos: Pos, table: &str, seed: i6
 // that cfg exactly and a clean-room checkout never compiles it.
 #[cfg(all(test, megu_vanilla_data))]
 pub(crate) mod generic_structures {
+    fn nbt_int(tag: &super::Tag, key: &str) -> Option<i32> {
+        match tag.get(key) {
+            Some(super::Tag::Int(value)) => Some(*value),
+            Some(super::Tag::Byte(value)) => Some(i32::from(*value)),
+            Some(super::Tag::Short(value)) => Some(i32::from(*value)),
+            _ => None,
+        }
+    }
     use super::*;
     use crate::json::{jparse, J};
     use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};

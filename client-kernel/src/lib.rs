@@ -69,6 +69,11 @@ pub use ffi::{
 pub use registry::{BlockFacts, Registry};
 pub use section::PalettedSection;
 
+/// No-op world serialization guard for the shared `src/lighting.rs` unit tests
+/// included via `light::owner` (the server binary supplies a real global mutex).
+#[doc(hidden)]
+pub fn world_guard() {}
+
 pub const ABI_VERSION: u32 = 1;
 /// The single vanilla release this kernel implements, sourced from the
 /// `megu-core` target registry every crate shares.

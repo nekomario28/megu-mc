@@ -1186,7 +1186,7 @@ impl Default for ClientQolSettings {
 /// Persisted under the `[qol]` TOML table next to [`ClientQolSettings`];
 /// a separate struct so integrations constructing `ClientQolSettings`
 /// literals keep compiling unchanged.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ClientSeamlessQolSettings {
     /// Opt-in auto-reconnect after an unexpected disconnect (with a
     /// capped exponential backoff; server refusals are never redialed).
@@ -1215,21 +1215,6 @@ pub struct ClientSeamlessQolSettings {
     /// JEI/EMI-style recipe side-overlay beside open containers
     /// (`Ctrl+O` toggles it in-game). `false` by default — opt-in.
     pub recipe_overlay_enabled: bool,
-}
-
-impl Default for ClientSeamlessQolSettings {
-    fn default() -> Self {
-        Self {
-            auto_reconnect: false,
-            auto_replenish: false,
-            quick_stack_nearby: false,
-            food_saturation_preview: false,
-            shulker_tooltip_peek: false,
-            chat_scroll_lock: false,
-            toast_notifications: false,
-            recipe_overlay_enabled: false,
-        }
-    }
 }
 
 /// Everything a player can tune. Fields are self-documenting; the TOML file

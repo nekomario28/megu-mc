@@ -10924,10 +10924,8 @@ mod villager_lod_test_support {
 #[cfg(test)]
 mod perf1_villager_lod_tests {
     use super::villager_lod_test_support::{
-        classify_villager_lod, step_villager_with_lod, is_villager_lod_threat,
-        villager_lod_threat_nearby, VillagerAiLod, VillagerAiLodState,
-        VillagerLodSenses, VillagerLodStats, VILLAGER_LOD_CONFINED_TICKS,
-        VILLAGER_LOD_THREAT_RADIUS,
+        step_villager_with_lod, villager_lod_threat_nearby, VillagerAiLod, VillagerAiLodState,
+        VillagerLodSenses,
     };
     use super::*;
 

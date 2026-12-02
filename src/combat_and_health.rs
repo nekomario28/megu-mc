@@ -10162,6 +10162,14 @@ mod p1_combat_tests {
 /// the Fire Aspect ignition and the sweep movement cap are asserted from tests
 /// only — the live paths inline their own arithmetic — so they are collected in
 /// one `cfg(test)` module instead of forking each item's production build.
+/// The vanilla gate around `sweepingAttack`: any sword (Sweeping Edge not
+/// required), `attackStrengthScale > 0.9`, no crit, not sprinting, on ground.
+/// The horizontal-speed cap (`walkDist - walkDistO < getSpeed()`) is checked
+/// separately by `sweeping_movement_ok` since it needs live movement data.
+fn sweeping_attack_gate(charge: f32, on_ground: bool, sprinting: bool, critical: bool) -> bool {
+    charge > 0.9 && on_ground && !sprinting && !critical
+}
+
 #[cfg(test)]
 mod combat_oracle_support {
     use super::*;
@@ -10169,20 +10177,20 @@ mod combat_oracle_support {
     /// Bane of Arthropods' post-hit rider (vanilla `DamageEnchantment.doPostAttack`):
     /// Slowness IV (amplifier 3) for a random `20 + nextInt(10 * level)` ticks,
     /// i.e. the inclusive window `20..=(20 + 10 * level)`.
-    fn bane_slowness_iv(level: i64) -> Option<(i32, i32, i32)> {
+    pub(super) fn bane_slowness_iv(level: i64) -> Option<(i32, i32, i32)> {
         (level >= 1).then(|| (3, 20, 20 + 10 * level as i32))
     }
 
     /// `instanceof LivingEntity` for the crit predicate: living registry rows are
     /// the ones with health — boats, item frames, minecarts and projectiles carry
     /// none. Armor stands are LivingEntity in vanilla and read true here.
-    fn entity_is_living(etype: i64) -> bool {
+    pub(super) fn entity_is_living(etype: i64) -> bool {
         entity_spec_by_id(etype).is_some_and(|spec| spec.max_health > 0.0)
     }
 
     /// Vanilla `Player.attack`'s `target.igniteForSeconds(4 * fireAspectLevel)`:
     /// Fire Aspect I burns 80 game ticks (4s), Fire Aspect II 160 (8s).
-    fn ignite_mob_fire_aspect(eid: i32, level: i64) {
+    pub(super) fn ignite_mob_fire_aspect(eid: i32, level: i64) {
         if level > 0 {
             ignite_mob(eid, fire_aspect_duration_ticks(level).max(0) as u32);
         }
@@ -10191,18 +10199,11 @@ mod combat_oracle_support {
     // ---------- sword sweeping (issue #80) ----------
 
     /// Vanilla `Player.attack`'s sweep knockback strength (`knockback(0.4F, ...)`).
-    const SWEEP_KNOCKBACK: f64 = 0.4;
-    /// The vanilla gate around `sweepingAttack`: any sword (Sweeping Edge not
-    /// required), `attackStrengthScale > 0.9`, no crit, not sprinting, on ground.
-    /// The horizontal-speed cap (`walkDist - walkDistO < getSpeed()`) is checked
-    /// separately by `sweeping_movement_ok` since it needs live movement data.
-    fn sweeping_attack_gate(charge: f32, on_ground: bool, sprinting: bool, critical: bool) -> bool {
-        charge > 0.9 && on_ground && !sprinting && !critical
-    }
+    pub(super) const SWEEP_KNOCKBACK: f64 = 0.4;
 
     /// Vanilla `Player.attack`: a sweep is refused while the attacker is moving
     /// faster than their own movement speed (e.g. sprint-jumping through the hit).
-    fn sweeping_movement_ok(horizontal_speed: f64, speed_cap: f64) -> bool {
+    pub(super) fn sweeping_movement_ok(horizontal_speed: f64, speed_cap: f64) -> bool {
         horizontal_speed < speed_cap
     }
 
@@ -10226,7 +10227,7 @@ mod combat_vanilla_oracle_support {
     /// (`explosion_knockback_impulse` + `spec.knockback_multiplier`), so this
     /// stand-alone form is the fixture oracle for the wind-charge numbers rather
     /// than a second production path.
-    fn evaluate_wind_charge_burst(
+    pub(super) fn evaluate_wind_charge_burst(
         kind: WindChargeKind,
         impact: [f64; 3],
         target_pos: [f64; 3],
@@ -10265,7 +10266,7 @@ mod combat_vanilla_oracle_support {
     }
 
     /// The spin-attack window a Riptide launch armed for `eid`, in game ticks.
-    fn spin_attack_ticks_left(eid: i32) -> u64 {
+    pub(super) fn spin_attack_ticks_left(eid: i32) -> u64 {
         let now = TICK_IDX.load(Ordering::Relaxed);
         lk(riptide_spin())
             .get(&eid)
@@ -10283,7 +10284,7 @@ mod combat_vanilla_oracle_support {
 
     /// `explode_at` for callers that predate per-entity dimensions: the blast
     /// lands in the Overworld, the dimension they always assumed.
-    fn explode_at(ex: f64, ey: f64, ez: f64, power: f64) {
+    pub(super) fn explode_at(ex: f64, ey: f64, ez: f64, power: f64) {
         explode_at_dim(DimId::Overworld, ex, ey, ez, power);
     }
 

@@ -525,11 +525,11 @@ fn upload_retained_ui(
     cache: &mut UiRetainedCache,
     bus: &mut UiLayerBus,
     list: &UiDrawList,
-    width: u32,
-    height: u32,
+    viewport: [u32; 2],
     icons: &ItemIconAtlas,
     sprites: &GuiSpriteAtlas,
 ) -> usize {
+    let [width, height] = viewport;
     // `window::build_screen_ui` funnels the whole vanilla screen/HUD command
     // stream into the `Screen` layer; the other six layers stay empty for a
     // HUD-only frame.
@@ -572,7 +572,7 @@ const ATLAS_COLS: u32 = 8;
 /// Colour every synthetic cell carries in its core. It is in no UI palette
 /// entry and in no demo-scene material, so a frame that contains it sampled a
 /// packed atlas texel: flat fallback rectangles cannot produce it.
-const ATLAS_SIGNATURE: [u8; 4] = [232, 74, 200];
+const ATLAS_SIGNATURE: [u8; 4] = [232, 74, 200, 255];
 
 /// One deterministic `ATLAS_CELL`² cell: dark frame, key-derived body,
 /// signature core.
@@ -734,7 +734,7 @@ fn gallery_item_icon_atlas(hud: &HudState) -> ItemIconAtlas {
     let mut builder = ItemIconAtlasBuilder::new();
     for (index, id) in ids.iter().enumerate() {
         assert!(
-            builder.add(*id, ATLAS_CELL, ATLAS_CELL, &atlas_cell(index)),
+            builder.add(id, ATLAS_CELL, ATLAS_CELL, &atlas_cell(index)),
             "item icon atlas rejected {id}"
         );
     }
@@ -862,8 +862,7 @@ fn gallery_01_vanilla_title_and_hud_gui() {
         &mut retained,
         &mut bus,
         &list,
-        w,
-        h,
+        [w, h],
         &icon_atlas,
         &sprite_atlas,
     );
@@ -985,8 +984,7 @@ fn gallery_01_vanilla_title_and_hud_gui() {
         &mut retained,
         &mut bus,
         &list,
-        w,
-        h,
+        [w, h],
         &icon_atlas,
         &sprite_atlas,
     );

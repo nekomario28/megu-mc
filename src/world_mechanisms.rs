@@ -16272,33 +16272,25 @@ mod block_overlay {
         RULE.get_or_init(|| Mutex::new(None))
     }
 
-    /// The mod-facing arming surface of the weather/sunlight pass.
-    ///
-    /// Nothing in a plain build arms it: the seasonal lane is `mod-suite`'s and
-    /// the rest is oracle setup, so both entry points live here instead of
-    /// forking each function's production build.
-    #[cfg(any(test, feature = "mod-suite"))]
-    pub(crate) mod weather_sunlight_arming {
-        use super::*;
-
-        /// Arm the pass with the mod's seasonal offset and melt threshold.
-        /// Non-finite values are rejected: they could only produce a rule that
-        /// never melts.
-        pub(crate) fn arm_weather_sunlight_rule(season_temp_offset: f32, melt_temp_threshold: f32) {
-            if !season_temp_offset.is_finite() || !melt_temp_threshold.is_finite() {
-                return;
-            }
-            *weather_sunlight_rule()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some((season_temp_offset, melt_temp_threshold));
+    /// Arm the pass with the mod's seasonal offset and melt threshold.
+    /// Non-finite values are rejected: they could only produce a rule that
+    /// never melts.
+    #[cfg(feature = "mod-suite")]
+    pub(crate) fn arm_weather_sunlight_rule(season_temp_offset: f32, melt_temp_threshold: f32) {
+        if !season_temp_offset.is_finite() || !melt_temp_threshold.is_finite() {
+            return;
         }
+        *weather_sunlight_rule()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((season_temp_offset, melt_temp_threshold));
+    }
 
-        /// Disarm the pass; the next `weather_sunlight_tick` is a no-op again.
-        pub(crate) fn disarm_weather_sunlight_rule() {
-            *weather_sunlight_rule()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = None;
-        }
+    /// Disarm the pass; the next `weather_sunlight_tick` is a no-op again.
+    #[cfg(feature = "mod-suite")]
+    pub(crate) fn disarm_weather_sunlight_rule() {
+        *weather_sunlight_rule()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     pub(crate) fn weather_sunlight_tick_armed() -> bool {
@@ -16664,7 +16656,9 @@ mod block_overlay {
 
             let _guard = crate::world_guard();
 
-            weather_sunlight_arming::disarm_weather_sunlight_rule();
+            *weather_sunlight_rule()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
             assert!(!weather_sunlight_tick_armed());
             // Unarmed: even with overlays present the pass must not touch
             // them.
@@ -16680,12 +16674,15 @@ mod block_overlay {
 
             // Arming with non-finite parameters is rejected rather than
             // stored.
-            weather_sunlight_arming::arm_weather_sunlight_rule(f32::NAN, 0.0);
-            assert!(!weather_sunlight_tick_armed());
-            weather_sunlight_arming::arm_weather_sunlight_rule(-0.2, 0.4);
-            assert!(weather_sunlight_tick_armed());
-            weather_sunlight_arming::disarm_weather_sunlight_rule();
-            assert!(!weather_sunlight_tick_armed());
+            #[cfg(feature = "mod-suite")]
+            {
+                arm_weather_sunlight_rule(f32::NAN, 0.0);
+                assert!(!weather_sunlight_tick_armed());
+                arm_weather_sunlight_rule(-0.2, 0.4);
+                assert!(weather_sunlight_tick_armed());
+                disarm_weather_sunlight_rule();
+                assert!(!weather_sunlight_tick_armed());
+            }
         }
     }
 }

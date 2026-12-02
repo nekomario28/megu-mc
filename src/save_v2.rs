@@ -11511,7 +11511,6 @@ fn sweep_unticketed_regions(
 /// Re-hydrate a chunk parked in `evicted_regions`: the parked overlay and
 /// every drained store record returns to the live world exactly as the unload
 /// left it, with the derived caches left to rebuild on demand.
-#[cfg(test)]
 fn rehydrate_evicted_chunk(dim: DimId, cx: i32, cz: i32) -> bool {
     let archive = {
         let mut regions = evicted_regions()

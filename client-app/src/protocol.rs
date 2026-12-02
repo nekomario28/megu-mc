@@ -8289,16 +8289,6 @@ impl ProtocolClient {
         self.send_named(PacketPhase::Play, name, &payload)
     }
 
-    /// Send one play-phase `custom_payload` on `channel`.
-    pub fn send_play_custom_payload(
-        &mut self,
-        channel: &str,
-        payload: &[u8],
-    ) -> Result<(), String> {
-        let (_, body) = encode_custom_payload(channel, payload)?;
-        self.send_named(PacketPhase::Play, "custom_payload", &body)
-    }
-
     /// `block_entity_tag_query` — `/data get block ...` NBT query.
     pub fn send_block_entity_tag_query(
         &mut self,
@@ -9009,15 +8999,18 @@ impl ProtocolClient {
             // a `PlayEvent` would have to clone on every join.
             Some("commands") if !self.wire_26x() => {
                 let graph = decode_commands(body);
-                let summary = graph.as_ref().map(|graph| {
-                    format!(
-                        "{} nodes, root {}, {} executable, {} top-level",
-                        graph.nodes.len(),
-                        graph.root,
-                        graph.executable_count(),
-                        graph.top_level_literals().len()
-                    )
-                });
+                let summary = graph
+                    .as_ref()
+                    .map(|graph| {
+                        format!(
+                            "{} nodes, root {}, {} executable, {} top-level",
+                            graph.nodes.len(),
+                            graph.root,
+                            graph.executable_count(),
+                            graph.top_level_literals().len()
+                        )
+                    })
+                    .map_err(Clone::clone);
                 if let Ok(graph) = graph {
                     self.command_graph = Some(graph);
                 }
@@ -9026,14 +9019,17 @@ impl ProtocolClient {
             }
             Some("update_recipes") if !self.wire_26x() => {
                 let entries = decode_update_recipes(body);
-                let summary = entries.as_ref().map(|entries| {
-                    let serializers = entries
-                        .iter()
-                        .map(|entry| entry.serializer)
-                        .collect::<BTreeSet<_>>()
-                        .len();
-                    format!("{} recipes across {serializers} serializers", entries.len())
-                });
+                let summary = entries
+                    .as_ref()
+                    .map(|entries| {
+                        let serializers = entries
+                            .iter()
+                            .map(|entry| entry.serializer)
+                            .collect::<BTreeSet<_>>()
+                            .len();
+                        format!("{} recipes across {serializers} serializers", entries.len())
+                    })
+                    .map_err(Clone::clone);
                 if let Ok(entries) = entries {
                     self.recipe_entries = entries;
                 }

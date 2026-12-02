@@ -1471,6 +1471,7 @@ mod effect_test_support {
     }
 }
 
+#[cfg(test)]
 mod tests {
     use super::effect_test_support::{effect_bonus_absorption, effect_bonus_max_health, effect_negates_fire_damage,
         hero_trade_discount};

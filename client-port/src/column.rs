@@ -172,7 +172,7 @@ fn fill_cardinal_missing(
             }
         }
         // Vertical sides own [`fill_vertical_plane`]'s plane, not this one.
-        Direction::Down | Direction::Up => return,
+        Direction::Down | Direction::Up => {}
     }
 }
 

@@ -910,9 +910,7 @@ where
         if self.stalled {
             return None;
         }
-        let Some(shared) = self.shared.as_ref() else {
-            return None;
-        };
+        let shared = self.shared.as_ref()?;
         if i >= self.len || i >= shared.inputs.len() || shared.inputs[i].is_none() {
             return None;
         }

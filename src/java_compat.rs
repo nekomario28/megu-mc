@@ -484,9 +484,8 @@ fn fetch_java_callbacks(env: &mut JNIEnv) -> Result<bool, String> {
     note_jni_dispatch();
     let count = env
         .with_local_frame(4, |env| -> jni::errors::Result<jint> {
-            Ok(env
-                .call_static_method("net/megu/neoforge/Bootstrap", "javaCallbacks", "()I", &[])?
-                .i()?)
+            env.call_static_method("net/megu/neoforge/Bootstrap", "javaCallbacks", "()I", &[])?
+                .i()
         })
         .map_err(|error| java_error(env, error))?;
     if count < 0 {
@@ -945,7 +944,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             if env.exception_check()? {
                 env.exception_describe()?;
             }
-            return Err(error.into());
+            return Err(error);
         }
     };
     let actual = super::block_at(8, 70, 8);

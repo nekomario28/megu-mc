@@ -26084,7 +26084,9 @@ mod bedrock_bench {
             for y in -63..=-60i32 {
                 for z in 0..16 {
                     for x in 0..16 {
-                        acc = acc.wrapping_add(super::deep_state(x, y, z, &cc) as u64);
+                        acc = acc.wrapping_add(
+                            super::worldgen_test_support::deep_state(x, y, z, &cc) as u64,
+                        );
                         n += 1;
                     }
                 }

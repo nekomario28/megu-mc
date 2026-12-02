@@ -790,9 +790,6 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
         craft: Mutex::new(HashMap::new()),
         craft9: Mutex::new(HashMap::new()),
         open_table: Mutex::new(false),
-        #[cfg(test)]
-        #[cfg(test)]
-        #[cfg(test)]
         bow_draw: Mutex::new(None),
         dig: Mutex::new(None),
         eat_start: Mutex::new(None),

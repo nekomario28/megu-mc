@@ -21989,7 +21989,7 @@ fn disconnect_cleanup_with_login(
         #[cfg(feature = "neoforge-events")]
         if java_compat::NEOFORGE.get().is_some() {
             let _ = neoforge_event(
-                &me_cleanup,
+                me_cleanup,
                 java_compat::S1Event::PlayerLogout(me_cleanup.eid, me_cleanup.name.clone()),
             );
         }

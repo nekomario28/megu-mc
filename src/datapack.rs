@@ -3742,7 +3742,7 @@ fn dynamic_registries() -> &'static Mutex<DynamicDataRegistries> {
 /// it is not duplicated as a field.
 #[cfg(any(test, feature = "mod-suite"))]
 #[derive(Clone, Debug)]
-pub(crate) struct DatapackCustomBiome {
+pub struct DatapackCustomBiome {
     /// The winning file body verbatim — a `0x07` sync emits pack bytes, not a
     /// reserialization.
     pub raw: String,
@@ -3763,16 +3763,17 @@ pub(crate) struct DatapackCustomBiome {
     pub grass_color_modifier: String,
 }
 
-/// The `worldgen/biome` file reading the custom-biome table is built from:
-/// the color/body parsers, the pack walk and the `ns:path` id shape. Compiled
-/// for a `mod-suite` build (the live-mod boot report reads the table) and for
-/// the fixtures that pin the parse.
-#[cfg(any(feature = "mod-suite", test))]
-mod datapack_biome_files {
-    use super::*;
-
-    /// One biome JSON color: a decimal/hex `J::Num` or a `"#RRGGBB"` string.
-    pub(super) fn dpj_color(j: &J, key: &str) -> Option<u32> {
+/// Every custom-namespace `worldgen/biome` entry the enabled datapacks
+/// contribute, keyed by canonical `ns:path` id in deterministic order. Later
+/// packs override earlier ones (the same low→high merge `reload_datapacks`
+/// applies); the extracted `vanilla` pack and disabled packs are skipped —
+/// vanilla biome ids are not "custom" and already ride the `0x07` merge.
+///
+/// This is the parsed table a configuration-sync lane publishes inside `0x07`
+/// RegistryData and the region overlay validates override targets against.
+#[cfg(any(test, feature = "mod-suite"))]
+pub(crate) fn datapack_custom_biomes() -> std::collections::BTreeMap<String, DatapackCustomBiome> {
+    fn dpj_color(j: &J, key: &str) -> Option<u32> {
         match j.get(key) {
             Some(J::Num(n)) if n.is_finite() && *n >= 0.0 && *n <= u32::MAX as f64 => {
                 Some(*n as u32)
@@ -3782,10 +3783,18 @@ mod datapack_biome_files {
         }
     }
 
-    /// Parse one `worldgen/biome` file body into [`DatapackCustomBiome`]. `None`
-    /// for a body that is not a JSON object — the entry is then skipped like every
-    /// other malformed optional datapack file.
-    pub(super) fn datapack_biome_parse(body: &str) -> Option<DatapackCustomBiome> {
+    fn datapack_biome_path_id(path: &str) -> Option<String> {
+        let (ns, rest) = path.strip_prefix("data/")?.split_once('/')?;
+        let rel = rest
+            .strip_prefix("worldgen/biome/")?
+            .strip_suffix(".json")?;
+        if ns.is_empty() || rel.is_empty() {
+            return None;
+        }
+        Some(format!("{ns}:{rel}"))
+    }
+
+    fn datapack_biome_parse(body: &str) -> Option<DatapackCustomBiome> {
         let j = jparse(body.as_bytes())?;
         if !matches!(j, J::Obj(_)) {
             return None;
@@ -3809,15 +3818,12 @@ mod datapack_biome_files {
             water_fog_color: color("water_fog_color"),
             grass_color: color("grass_color"),
             foliage_color: color("foliage_color"),
-            grass_color_modifier: effects.map_or_else(String::new, |e| dpj_str(e, "grass_color_modifier")),
+            grass_color_modifier: effects
+                .map_or_else(String::new, |e| dpj_str(e, "grass_color_modifier")),
         })
     }
 
-    /// `(id, body)` for every `data/<ns>/worldgen/biome/**/*.json` one enabled pack
-    /// source carries — directory walk for dir packs, the bounded ZIP reader for
-    /// `.zip` packs. Paths come back pack-relative (`data/...`) like
-    /// `directory_datapack_entries`.
-    pub(super) fn datapack_biome_entries(pack: &std::path::Path, zip: bool) -> Vec<(String, String)> {
+    fn datapack_biome_entries(pack: &std::path::Path, zip: bool) -> Vec<(String, String)> {
         if zip {
             let Ok(raw) = std::fs::read(pack) else {
                 return Vec::new();
@@ -3832,8 +3838,6 @@ mod datapack_biome_files {
                 .filter(|(path, _)| datapack_biome_path_id(path).is_some())
                 .collect();
         }
-        // Walk only the `data/<ns>/worldgen/biome` subtrees — the rest of `data/`
-        // cannot hold a biome file.
         let mut files = Vec::new();
         let data = pack.join("data");
         let Ok(namespaces) = std::fs::read_dir(&data) else {
@@ -3872,30 +3876,6 @@ mod datapack_biome_files {
             .collect()
     }
 
-    /// `data/<ns>/worldgen/biome/<path>.json` → the canonical `ns:path` registry
-    /// id, or `None` for any other pack path (fail closed).
-    pub(super) fn datapack_biome_path_id(path: &str) -> Option<String> {
-        let (ns, rest) = path.strip_prefix("data/")?.split_once('/')?;
-        let rel = rest
-            .strip_prefix("worldgen/biome/")?
-            .strip_suffix(".json")?;
-        if ns.is_empty() || rel.is_empty() {
-            return None;
-        }
-        Some(format!("{ns}:{rel}"))
-    }
-}
-
-/// Every custom-namespace `worldgen/biome` entry the enabled datapacks
-/// contribute, keyed by canonical `ns:path` id in deterministic order. Later
-/// packs override earlier ones (the same low→high merge `reload_datapacks`
-/// applies); the extracted `vanilla` pack and disabled packs are skipped —
-/// vanilla biome ids are not "custom" and already ride the `0x07` merge.
-///
-/// This is the parsed table a configuration-sync lane publishes inside `0x07`
-/// RegistryData and the region overlay validates override targets against.
-#[cfg(any(test, feature = "mod-suite"))]
-pub(crate) fn datapack_custom_biomes() -> std::collections::BTreeMap<String, DatapackCustomBiome> {
     let mut out = std::collections::BTreeMap::new();
     let base = std::path::Path::new(DATAPACK_DIRECTORY);
     let disabled = disabled_datapacks()
@@ -3922,8 +3902,8 @@ pub(crate) fn datapack_custom_biomes() -> std::collections::BTreeMap<String, Dat
         if name == "vanilla" || disabled.contains(&name) {
             continue;
         }
-        for (path, body) in datapack_biome_files::datapack_biome_entries(&path, zip) {
-            let Some(id) = datapack_biome_files::datapack_biome_path_id(&path) else {
+        for (path, body) in datapack_biome_entries(&path, zip) {
+            let Some(id) = datapack_biome_path_id(&path) else {
                 continue;
             };
             // Vanilla `minecraft:` biome ids are not custom registrations; a
@@ -3934,7 +3914,7 @@ pub(crate) fn datapack_custom_biomes() -> std::collections::BTreeMap<String, Dat
             if vanilla_id {
                 continue;
             }
-            if let Some(biome) = datapack_biome_files::datapack_biome_parse(&body) {
+            if let Some(biome) = datapack_biome_parse(&body) {
                 out.insert(id, biome);
             }
         }

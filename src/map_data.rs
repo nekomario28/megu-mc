@@ -79,7 +79,7 @@ impl MapColorFacts {
         }
         // Every packed slot must be defined: a zero modifier would make the
         // brightness column silently fall back to `NONE` in the client texture.
-        if self.brightness.iter().any(|modifier| *modifier == 0) {
+        if self.brightness.contains(&0) {
             return Err("brightness must define all four packed slots".into());
         }
         if self.shaded_rgba.len() != 256 || self.shaded_rgba[0] != 0 {

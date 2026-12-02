@@ -4146,7 +4146,7 @@ impl TrialVaultState {
 /// production state or a production conversion, so they are collected in one
 /// `cfg(test)` module instead of forking the production build of every item.
 #[cfg(test)]
-mod loot_test_support {
+pub(crate) mod loot_test_support {
     use super::*;
 
     /// Every `reference` id that looped or exceeded [`MAX_REFERENCE_DEPTH`], in

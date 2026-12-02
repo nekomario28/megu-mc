@@ -5079,8 +5079,6 @@ mod pipeline_tests {
 #[cfg(test)]
 mod window_tests {
     #[cfg(megu_vanilla_data)]
-    use super::pipeline_test_support::{synthetic_defs, SYNTHETIC_STRUCTURE};
-    #[cfg(megu_vanilla_data)]
     use super::*;
 
     /// `height_range` samples the **generator** window, not the world window.
@@ -5166,8 +5164,6 @@ mod window_tests {
 
 #[cfg(test)]
 mod defs_loader_tests {
-    #[cfg(megu_vanilla_data)]
-    use super::pipeline_test_support::synthetic_defs;
     use super::pipeline_test_support::SYNTHETIC_STRUCTURE;
     use super::*;
 
@@ -5485,6 +5481,7 @@ mod defs_loader_tests {
 /// parse the field at all (the pre-fix `StructureDef` had nowhere to put it).
 #[cfg(all(test, megu_vanilla_data))]
 mod spawn_override_tests {
+    use super::pipeline_test_support::synthetic_defs;
     use super::*;
 
     fn spawner(kind: &str, weight: i32, min_count: i32, max_count: i32) -> SpawnerData {

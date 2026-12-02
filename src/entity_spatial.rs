@@ -548,7 +548,7 @@ impl ChunkSendBudget {
             (i64::from(x) - i64::from(center.0)).abs() <= radius &&
             (i64::from(z) - i64::from(center.1)).abs() <= radius
         });
-        prioritize_chunks(&mut self.queued, center, look);
+        chunk_scheduling_test_support::prioritize_chunks(&mut self.queued, center, look);
         let count = self.max_chunks_per_tick.min(self.queued.len());
         self.queued.drain(..count).collect()
     }

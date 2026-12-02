@@ -1119,7 +1119,6 @@ pub fn humanoid_skin_layer_parts(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crop_archetype::CropTagFlags;
 
     fn enabled_cfg() -> VanillaPlusPipelineConfig {
         let mut cfg = VanillaPlusPipelineConfig::default();
@@ -1459,6 +1458,12 @@ mod mesh_shadow_oracle {
         assert_eq!(corners[2].shade, 0);
         assert_eq!(corners[3].shade, 1);
     }
+}
+
+#[cfg(test)]
+mod crop_cross_layout_tests {
+    use super::*;
+    use crate::crop_archetype::CropTagFlags;
 
     // -----------------------------------------------------------------------
     // Crop cross layout: registry tags first, id attributes second

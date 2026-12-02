@@ -5166,8 +5166,6 @@ static ANVIL_ENTITY_TOMBSTONES: OnceLock<Mutex<HashSet<[u8; 16]>>> = OnceLock::n
 fn anvil_entity_tombstones() -> &'static Mutex<HashSet<[u8; 16]>> {
     ANVIL_ENTITY_TOMBSTONES.get_or_init(|| Mutex::new(HashSet::new()))
 }
-/// Bound on retained tombstones, for the same reason as the record cap.
-const ANVIL_MAX_ENTITY_TOMBSTONES: usize = 65_536;
 
 /// `ANVIL_ENTITIES` records materialised into live `mobs()`, keyed by dimension
 /// and UUID.
@@ -5720,6 +5718,8 @@ mod anvil_vanilla_data_test_support {
     /// for the deaths nobody reports. The tombstone fixtures are its only caller
     /// until a kill lane reports here.
     pub(super) fn anvil_record_entity_death(uuid: [u8; 16]) {
+        /// Bound on retained tombstones, for the same reason as the record cap.
+        const ANVIL_MAX_ENTITY_TOMBSTONES: usize = 65_536;
         let mut tombstones = anvil_lock(anvil_entity_tombstones());
         if tombstones.len() >= ANVIL_MAX_ENTITY_TOMBSTONES || tombstones.contains(&uuid) {
             return;

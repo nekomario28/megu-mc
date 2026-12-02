@@ -21156,7 +21156,7 @@ impl GpuRenderer {
         let mut sprite_quads = 0u32;
         let mut icon_quads = 0u32;
         let mut solid_quads = 0u32;
-        for quad in vertices.chunks_exact(4) {
+        for quad in vertices.as_chunks::<4>().0 {
             let u = quad[0].uv[0];
             if u < -3.0 {
                 sprite_quads += 1;

@@ -4879,7 +4879,7 @@ pub fn live_mod_arm_seasonal_weather_rules(world_ticks: i64, melt_temp_threshold
         melt_temp_threshold,
         armed_temp_offset: signal.temp_offset,
     });
-    crate::block_overlay::weather_sunlight_arming::arm_weather_sunlight_rule(
+    crate::block_overlay::arm_weather_sunlight_rule(
         signal.temp_offset,
         melt_temp_threshold,
     );
@@ -4902,7 +4902,7 @@ pub fn live_mod_disarm_seasonal_weather_rules() -> bool {
         .is_some();
     // Unconditional: the overlay pass is a process-global rule, and a test or
     // an earlier suite lifetime could have armed it without this state.
-    crate::block_overlay::weather_sunlight_arming::disarm_weather_sunlight_rule();
+    crate::block_overlay::disarm_weather_sunlight_rule();
     was_armed
 }
 
@@ -5782,12 +5782,13 @@ fn live_mod_tick_has_work() -> bool {
     if live_cap_bus_has_work() || live_create_tick_has_work() {
         return true;
     }
-    if {
+    let lazy_has_work = {
         let lazy = live_lazy_catchup_state()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         lazy.limits.enabled && !lazy.factories.is_empty()
-    } {
+    };
+    if lazy_has_work {
         return true;
     }
     if !live_auto_optimizer()
@@ -6810,9 +6811,7 @@ fn live_recipe_operand_ingredient(
             }
             None
         }
-        JsonValue::Array(items) => items
-            .iter()
-            .find_map(|item| live_recipe_operand_ingredient(item)),
+        JsonValue::Array(items) => items.iter().find_map(live_recipe_operand_ingredient),
         _ => None,
     }
 }
@@ -8776,9 +8775,9 @@ fn live_create_load_sidecar(dir: &std::path::Path) -> Result<(), &'static str> {
 // AUTO-OPT: generic mod auto-optimizer + lazy catch-up + colossal/forge
 // ===========================================================================
 
-/// Memoizer machine kinds are derived from the machine's own recipe-type set
-/// ([`live_machine_kind_key`]), so two machines with different bindings never
-/// share a `(kind, fingerprint)` cache entry.
+// Memoizer machine kinds are derived from the machine's own recipe-type set
+// (`live_machine_kind_key`), so two machines with different bindings never
+// share a `(kind, fingerprint)` cache entry.
 
 /// Process-wide auto-optimizer state backing live mod machine work:
 /// recipe lookups memoized per `(kind, input-fingerprint)`, per-machine

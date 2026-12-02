@@ -765,8 +765,8 @@ fn play_sign_update_encoder_caps_each_line() {
 #[test]
 fn brand_payload_is_one_utf_string_under_the_brand_channel() {
     assert_eq!(brand_payload(), utf(CLIENT_BRAND));
-    let frame = decode_play_custom_payload(&cat(&[&utf("minecraft:brand"), &brand_payload()]))
-        .expect("own brand announce decodes");
+    let raw = cat(&[&utf("minecraft:brand"), &brand_payload()]);
+    let frame = decode_play_custom_payload(&raw).expect("own brand announce decodes");
     assert_eq!(frame.brand.as_deref(), Some(CLIENT_BRAND));
 }
 

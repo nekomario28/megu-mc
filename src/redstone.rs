@@ -2200,7 +2200,7 @@ mod redstone_sim_test_support {
             self.wire_count = self.wire_count + usize::from(is_wire) - usize::from(was_wire);
         }
 
-        fn set_block(&mut self, pos: RsPos, block: RsBlock) {
+        pub(super) fn set_block(&mut self, pos: RsPos, block: RsBlock) {
             // A new placement is a fresh `neighborChanged` pass: consumed piston
             // events re-arm, exactly like vanilla re-checking `checkIfExtend`.
             self.consumed_piston_events.clear();
@@ -2213,7 +2213,7 @@ mod redstone_sim_test_support {
             self.settle();
         }
 
-        fn advance(&mut self, ticks: u64) {
+        pub(super) fn advance(&mut self, ticks: u64) {
             let target = self.now + ticks;
             while let Some(&Reverse((due, _, sequence, pos))) = self.ticks.peek() {
                 if due > target {
@@ -2253,7 +2253,7 @@ mod redstone_sim_test_support {
             });
         }
 
-        fn take_dispense_events(&mut self) -> Vec<RsPos> {
+        pub(super) fn take_dispense_events(&mut self) -> Vec<RsPos> {
             std::mem::take(&mut self.dispense_events)
         }
 

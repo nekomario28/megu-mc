@@ -7082,12 +7082,14 @@ struct MobTickScratch {
 
 thread_local! {
     static MOB_TICK_SCRATCH: std::cell::RefCell<MobTickScratch> =
-        std::cell::RefCell::new(MobTickScratch {
-            clients: Vec::new(),
-            snap: Vec::new(),
-            breed_cands: Vec::new(),
-            dims: Vec::new(),
-        });
+        const {
+            std::cell::RefCell::new(MobTickScratch {
+                clients: Vec::new(),
+                snap: Vec::new(),
+                breed_cands: Vec::new(),
+                dims: Vec::new(),
+            })
+        };
 }
 
 /// Prune the per-mob registries to the ids that are still alive and refill the
@@ -8254,10 +8256,11 @@ fn commit_live_mob_dimension(
             // `clone_from` reuses the previous tick's buffer: the usual case is
             // an unchanged player list, which then costs one comparison.
             if profile.perception.nearby_players != observed_players {
+                profile.perception.nearby_players.clear();
                 profile
                     .perception
                     .nearby_players
-                    .clone_from(&observed_players);
+                    .extend_from_slice(observed_players);
             }
             let result = tick_mob_ai_step(profile, &goal_ctx);
             (
@@ -24972,6 +24975,21 @@ fn auto_unload_tick() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
+    // Restore any chunk that was previously parked in `evicted_regions` when a
+    // client's view window or `/forceload` re-enters it.
+    let has_parked = !evicted_regions()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty();
+    if has_parked {
+        for (dim, cx, cz) in active
+            .iter()
+            .copied()
+            .chain(forced.iter().map(|&(cx, cz)| (DimId::Overworld, cx, cz)))
+        {
+            let _ = rehydrate_evicted_chunk(dim, cx, cz);
+        }
+    }
     let dir = anvil_world_dir_from_env();
     let policy = LiveChunkUnloadPolicy {
         max_unticketed_chunks: 256,
