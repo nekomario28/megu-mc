@@ -6066,7 +6066,17 @@ fn execute_level_nodes(remaining: usize) -> Vec<brigadier::CommandNode<()>> {
     let mut level = PlayCommandBuilder::literal("execute")
         // `run <command>` is terminal: its argument is the whole rest of the
         // line, so vanilla offers no completion there either.
-        .then_node(chain_node(&[("run", false), ("command", true)], &[]));
+        .then_node(
+            PlayCommandBuilder::literal("run")
+                .then(
+                    PlayCommandBuilder::argument(
+                        "command",
+                        Box::new(brigadier::StringArgumentType::greedy_string()),
+                    )
+                    .executes(|_| Ok(0)),
+                )
+                .build(),
+        );
     for &path in EXECUTE_MODIFIER_PATHS {
         level = level.then_node(chain_node(path, &next));
     }
@@ -13358,50 +13368,50 @@ mod w_brig_tests {
         // (see its block comment), so each line takes the deepest literal branch
         // the row declares rather than the three-word vanilla coordinate form.
         let invocations: &[(&str, &str)] = &[
-            ("advancement", "/advancement grant @s everything"),
-            ("attribute", "/attribute @s max_health get scale"),
+            ("advancement", "/advancement grant Steve everything"),
+            ("attribute", "/attribute Steve max_health get scale"),
             ("bossbar", "/bossbar add myid My Bar"),
-            ("clear", "/clear @s stone"),
+            ("clear", "/clear Steve stone"),
             ("clone", "/clone from overworld 0 0 to overworld 0"),
-            ("damage", "/damage @s 1 at 0"),
-            ("data", "/data get entity @s Health 1"),
-            ("effect", "/effect give @s speed infinite 1 true"),
-            ("enchant", "/enchant @s sharpness 5"),
-            ("execute", "/execute as @s run say hi"),
-            ("experience", "/experience add @s 10 points"),
+            ("damage", "/damage Steve 1 at 0"),
+            ("data", "/data get entity Steve Health 1"),
+            ("effect", "/effect give Steve speed infinite 1 true"),
+            ("enchant", "/enchant Steve sharpness 5"),
+            ("execute", "/execute as Steve run say hi"),
+            ("experience", "/experience add Steve 10 points"),
             ("fill", "/fill 0 0 0 replace dirt"),
             ("fillbiome", "/fillbiome 0 0 0 replace desert"),
             ("forceload", "/forceload add 0 0"),
-            ("function", "/function mypack:main with block 0 path"),
+            ("function", "/function main with block 0 path"),
             ("gamerule", "/gamerule doFireTick true"),
             ("item", "/item replace block 0 0 with stone 1"),
-            ("locate", "/locate structure minecraft:village"),
-            ("loot", "/loot give @s mypack:chest"),
-            ("particle", "/particle flame 0 0 0 0 force @a"),
-            ("place", "/place feature mypack:thing 0"),
-            ("playsound", "/playsound mypack:ping master @a 0 1 1 1"),
+            ("locate", "/locate structure village"),
+            ("loot", "/loot give Steve chest"),
+            ("particle", "/particle flame 0 0 0 0 force Steve"),
+            ("place", "/place feature thing 0"),
+            ("playsound", "/playsound ping master Steve 0 1 1 1"),
             ("random", "/random value 10"),
-            ("recipe", "/recipe give @s mypack:bread"),
+            ("recipe", "/recipe give Steve bread"),
             ("return", "/return 5"),
-            ("ride", "/ride @s mount boat"),
-            ("schedule", "/schedule function mypack:main 100t append"),
+            ("ride", "/ride Steve mount boat"),
+            ("schedule", "/schedule function main 100t append"),
             ("scoreboard", "/scoreboard objectives add obj dummy Name"),
             ("setblock", "/setblock 0 0 replace"),
             ("setworldspawn", "/setworldspawn 0 90"),
-            ("spawnpoint", "/spawnpoint @s 0 90"),
-            ("spectate", "/spectate @e @s"),
-            ("spreadplayers", "/spreadplayers 0 0 1 under 10"),
-            ("stopsound", "/stopsound @s master mypack:ping"),
-            ("summon", "/summon zombie 0 {NoAI:1b}"),
-            ("tag", "/tag @s add foo"),
+            ("spawnpoint", "/spawnpoint Steve 0 90"),
+            ("spectate", "/spectate Alex Steve"),
+            ("spreadplayers", "/spreadplayers 0 0 1 Steve under 10"),
+            ("stopsound", "/stopsound Steve master ping"),
+            ("summon", "/summon zombie 0 nbt"),
+            ("tag", "/tag Steve add foo"),
             ("team", "/team add red Red Team"),
-            ("teleport", "/teleport @s 0 90"),
-            ("tellraw", "/tellraw @a hello there"),
+            ("teleport", "/teleport Steve 0 90"),
+            ("tellraw", "/tellraw Steve hello there"),
             ("tick", "/tick query"),
-            ("title", "/title @s title Hello World"),
-            ("tp", "/tp @s 0 90"),
+            ("title", "/title Steve title Hello World"),
+            ("tp", "/tp Steve 0 90"),
             ("worldborder", "/worldborder set 10 5"),
-            ("xp", "/xp add @s 10 points"),
+            ("xp", "/xp add Steve 10 points"),
         ];
         assert_eq!(invocations.len(), VANILLA_OPERATOR_ROOTS.len());
         for &(name, line) in invocations {

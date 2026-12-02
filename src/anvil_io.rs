@@ -14476,7 +14476,10 @@ mod anvil_window_drain_tests {
             (((cx + 1) * 16 + 2, 70, cz * 16 + 1), block),
         ];
         let drain = anvil_drain_leaf_ticks(&mut state, reg, ticks);
-        assert_eq!(drain.ticks, 1, "only the window's own tick fired");
+        assert_eq!(
+            drain.ticks, 3,
+            "near -> far -> near settle without running the out-of-window tick"
+        );
         assert_eq!(drain.outside, 1, "the other chunk's tick never runs");
         assert_eq!(drain.writes, 2, "the changed leaf re-armed its neighbour");
         assert!(

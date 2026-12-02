@@ -37421,7 +37421,7 @@ mod gamemaster_editor_packet_tests {
             "megu:probe",
             [100, -100, 7],
             [100, -1, 5],
-            1, // FrontBack
+            1, // LeftRight (`Mirror.values()[1] == LEFT_RIGHT`)
             2, // Clockwise180
             "author=megu",
             2.5,
@@ -37450,7 +37450,7 @@ mod gamemaster_editor_packet_tests {
         assert_eq!(record.metadata, "author=megu");
         assert_eq!(
             (record.mirror.as_str(), record.rotation.as_str()),
-            ("FRONT_BACK", "CLOCKWISE_180"),
+            ("LEFT_RIGHT", "CLOCKWISE_180"),
             "mirror ordinal 1 and rotation ordinal 2 in saveAdditional spellings"
         );
         assert_eq!(record.mode, "SAVE", "StructureMode ordinal 0");

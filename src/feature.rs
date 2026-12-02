@@ -3536,10 +3536,13 @@ fn spc_decrease_charge(pos: (i32, i32, i32), origin: (i32, i32, i32), charge: i3
 /// cursor is **not** a growth target. The port used to accept a water source here and grew
 /// sensors/shriekers into standing water.
 fn spc_can_place_growth(ctx: &mut FC, reg: &BReg, pos: (i32, i32, i32)) -> bool {
-    // `$$1.d()` is `above()`, and the growth branch writes at `$$7.d()` too: the cell the
-    // check inspects is the growth target, not the cell below the cursor.
+    // `SculkBlock.canPlaceGrowth` (`dmq.a(dcx,jd)`): `$$1.d()` is `above()`, and the cell
+    // accepts `state.isAir() || (state.is(Blocks.WATER) && state.getFluidState().is(Fluids.WATER))`
+    // (source water only — `Fluids.WATER`, not `FLOWING_WATER`).
     let target = ctx.get(pos.0, pos.1 + 1, pos.2);
-    if !reg.is_air(target) {
+    let is_source_water =
+        reg.name_of(target) == "minecraft:water" && reg.fluid_name(target) == "minecraft:water";
+    if !reg.is_air(target) && !is_source_water {
         return false;
     }
     let mut seen = 0;

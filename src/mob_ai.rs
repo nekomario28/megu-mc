@@ -5313,7 +5313,10 @@ mod mob_ai_tests {
         // it occupies is passable and unsupported, and the cell above it is
         // `WALKABLE` with a floor half a block too high to be a step.
         let mut world = GridWorld::default();
-        world.set(1, 1, 0, BlockPathType::Walkable);
+        for y in -4..=0 {
+            world.set(1, y, 0, BlockPathType::Open);
+        }
+        world.set(1, 1, 0, BlockPathType::Open);
         world.heights.insert((1, 1, 0), 1.5);
         assert_eq!(evaluator.floor_level(&world, (0, 1, 0)), 1.0);
         assert_eq!(evaluator.floor_level(&world, (1, 2, 0)), 2.5);

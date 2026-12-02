@@ -306,6 +306,9 @@ pub(crate) struct BlockEntityRecord {
     pub(crate) id: &'static str,
     pub(crate) loot_table: Option<String>,
     pub(crate) loot_seed: Option<i64>,
+    /// The container `Items` list as `BlockEntity.saveWithoutMetadata` writes it
+    /// (for example the igloo basement brewing stand's splash potion).
+    pub(crate) items: Option<Tag>,
     /// Entity id inside `SpawnData.entity.id` for `minecraft:mob_spawner`.
     pub(crate) spawner_entity: Option<String>,
 }
@@ -410,8 +413,10 @@ pub(crate) fn stage_payloads(
         let Some(table) = record.loot_table else {
             if crate::trace_env::env_flag!("SPIPE_PAYLOAD") {
                 eprintln!(
-                    "SPIPE_PAYLOAD unrouted {} at {:?}",
-                    record.id, record.pos
+                    "SPIPE_PAYLOAD unrouted {} at {:?} (items={})",
+                    record.id,
+                    record.pos,
+                    record.items.is_some()
                 );
             }
             continue;
@@ -916,6 +921,7 @@ pub(crate) fn place_in_world<W: TemplateWorld>(
                 id,
                 loot_table: None,
                 loot_seed: None,
+                items: None,
                 spawner_entity: None,
             }));
         } else {
@@ -1052,6 +1058,7 @@ fn record_shape_write(out: &mut PlacementOut, reg: &BReg, pos: Pos, state: u32) 
             id,
             loot_table: None,
             loot_seed: None,
+            items: None,
             spawner_entity: None,
         })),
         None => out.be_events.push(BeEvent::Clear(pos)),
@@ -1085,6 +1092,11 @@ fn block_entity_record(pos: Pos, state_name: &str, tag: &Tag) -> BlockEntityReco
     let id = block_entity_id(state_name).unwrap_or("minecraft:chest");
     let loot_table = nbt_str(tag, "LootTable");
     let loot_seed = nbt_long(tag, "LootTableSeed");
+    let items = if loot_table.is_some() {
+        None
+    } else {
+        saved_items(tag)
+    };
     let spawner_entity = if id == "minecraft:mob_spawner" {
         tag.get("SpawnData")
             .and_then(|d| d.get("entity"))
@@ -1097,8 +1109,64 @@ fn block_entity_record(pos: Pos, state_name: &str, tag: &Tag) -> BlockEntityReco
         id,
         loot_table,
         loot_seed,
+        items,
         spawner_entity,
     }
+}
+
+/// `ContainerHelper.saveAllItems` + `ItemStack.save`: entries carry exactly
+/// `Slot`, `id`, `count` and (when present) `components`.
+fn saved_items(tag: &Tag) -> Option<Tag> {
+    let Tag::List(_, entries) = tag.get("Items")? else {
+        return None;
+    };
+    if entries.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Tag::Compound(values) = entry else {
+            continue;
+        };
+        let mut saved = BTreeMap::new();
+        for key in values.keys() {
+            let key_text = match key.to_utf8() {
+                Ok(text) => text,
+                Err(_) => continue,
+            };
+            match key_text.as_str() {
+                "Slot" => {
+                    if let Some(Tag::Byte(slot)) = entry.get("Slot") {
+                        saved.insert(NbtString::text("Slot"), Tag::Byte(*slot));
+                    }
+                }
+                "id" => {
+                    if let Some(Tag::String(id)) = entry.get("id") {
+                        saved.insert(NbtString::text("id"), Tag::String(id.clone()));
+                    }
+                }
+                "count" => {
+                    let count = match entry.get("count") {
+                        Some(Tag::Int(value)) => Some(*value),
+                        Some(Tag::Byte(value)) => Some(i32::from(*value)),
+                        Some(Tag::Short(value)) => Some(i32::from(*value)),
+                        _ => None,
+                    };
+                    if let Some(count) = count {
+                        saved.insert(NbtString::text("count"), Tag::Int(count));
+                    }
+                }
+                "components" => {
+                    if let Some(components @ Tag::Compound(_)) = entry.get("components") {
+                        saved.insert(NbtString::text("components"), components.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push(Tag::Compound(saved));
+    }
+    Some(Tag::List(10, out))
 }
 
 /// Native `placeEntities`: transform the stored doubles, filter by the clip
@@ -4252,6 +4320,7 @@ impl Piece {
                     id,
                     loot_table: None,
                     loot_seed: None,
+                    items: None,
                     spawner_entity: None,
                 })),
                 None => out.be_events.push(BeEvent::Clear(info.pos)),
@@ -4316,6 +4385,7 @@ impl Piece {
                         id: "minecraft:chest",
                         loot_table: Some(table.to_string()),
                         loot_seed: Some(seed),
+                        items: None,
                         spawner_entity: None,
                     }));
                 } else if metadata == "drowned" {
@@ -6581,8 +6651,43 @@ pub(crate) mod generic_structures {
         settings.processors = processors;
         // Position predicates measure from the structure's start center, the
         // same pivot the jigsaw `apply_processor` passes.
-        let out = place_in_world(world, &tpl, piece_pos, start_center, &settings, rng, world_seed, reg)
-            .map_err(|e| e.to_string())?;
+        let mut out = place_in_world(
+            world,
+            &tpl,
+            piece_pos,
+            start_center,
+            &settings,
+            rng,
+            world_seed,
+            reg,
+        )
+        .map_err(|e| e.to_string())?;
+        // `JigsawReplacementProcessor` pass over placed jigsaw blocks so
+        // production `ExtProc` stays free of a test-only variant.
+        let jigsaws = filter_blocks(&tpl, piece_pos, &settings, "minecraft:jigsaw", reg);
+        for info in jigsaws {
+            let Some(nbt) = &info.nbt else {
+                continue;
+            };
+            let final_str = nbt_str(nbt, "final_state").unwrap_or_default();
+            match parse_block_state(&final_str, reg) {
+                Some(st) if reg.name_of(st) != "minecraft:structure_void" => {
+                    world.set(info.pos.0, info.pos.1, info.pos.2, st);
+                    match block_entity_id(reg.name_of(st)) {
+                        Some(id) => out.be_events.push(BeEvent::Set(BlockEntityRecord {
+                            pos: info.pos,
+                            id,
+                            loot_table: None,
+                            loot_seed: None,
+                            items: None,
+                            spawner_entity: None,
+                        })),
+                        None => out.be_events.push(BeEvent::Clear(info.pos)),
+                    }
+                }
+                _ => {}
+            }
+        }
         Ok(vec![out])
     }
 
@@ -7050,14 +7155,17 @@ mod template_structures_tests {
                 }
             }
         }
-        map.into_values().flatten()
+        map.into_values()
+            .flatten()
             .map(|record| {
-                // The seventh column is the container `Items` digest. A record carries a
-                // loot request only — the payload router has no inventory route — so the
-                // column is empty, which is what every loot-table container produced before
-                // the field went; the native fixtures' line shape is unchanged.
+                let items = record
+                    .items
+                    .as_ref()
+                    .and_then(|items| crate::nbt::write_named(&NbtString::text(""), items).ok())
+                    .map(|bytes| sha(&bytes))
+                    .unwrap_or_default();
                 format!(
-                    "{},{},{}|{}|{}|{}|",
+                    "{},{},{}|{}|{}|{}|{}",
                     record.pos.0,
                     record.pos.1,
                     record.pos.2,
@@ -7067,7 +7175,8 @@ mod template_structures_tests {
                         record.loot_seed.unwrap_or(0)
                     } else {
                         0
-                    }
+                    },
+                    items
                 )
             })
             .collect()
