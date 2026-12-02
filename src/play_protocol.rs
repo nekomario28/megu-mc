@@ -4865,13 +4865,14 @@ impl AdventureTarget {
 /// `BlockPredicate.nbt` used to be denied with no evidence anywhere; the bound
 /// keeps a client that spams digs from turning that into a log flood.
 fn log_unevaluable_adventure_predicate(block: &str, reason: &str) {
+    const MAX_LOGGED_ADVENTURE_PREDICATES: usize = 64;
     static LOGGED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     let mut seen = LOGGED
         .get_or_init(|| Mutex::new(HashSet::new()))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let key = format!("{block}\u{1}{reason}");
-    if seen.len() < 64 && seen.insert(key) {
+    if seen.len() < MAX_LOGGED_ADVENTURE_PREDICATES && seen.insert(key) {
         eprintln!(
             "[adventure] {block}: can_break/can_place_on predicate denied \
              (cannot be evaluated: {reason})"
@@ -16841,6 +16842,7 @@ fn placeable_recipe_from_json(json: &J) -> Option<PlaceableRecipe> {
 /// recipe id. Rebuilt only when a datapack publish bumps `CONTENT_REVISION`, the
 /// same cache edge `update_recipes_body` uses.
 fn placeable_recipe(id: &str) -> Option<PlaceableRecipe> {
+    const MAX_PLACEABLE_RECIPES: usize = 16_384;
     static CACHE: OnceLock<Mutex<(u64, HashMap<String, PlaceableRecipe>)>> = OnceLock::new();
     let revision = CONTENT_REVISION.load(Ordering::Acquire);
     let mut cache = CACHE
@@ -16850,6 +16852,9 @@ fn placeable_recipe(id: &str) -> Option<PlaceableRecipe> {
     if cache.0 != revision {
         let mut recipes = HashMap::new();
         for (path, body) in update_recipe_files() {
+            if recipes.len() >= MAX_PLACEABLE_RECIPES {
+                break;
+            }
             let Some(id) = rbs_recipe_id(&path) else {
                 continue;
             };
@@ -36456,14 +36461,15 @@ mod gamemaster_editor_packet_tests {
     impl EditorWorld {
         fn take() -> Self {
             let ops = ops_registry().lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let clients =
+                std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner()));
+            let block_entities = std::mem::take(
+                &mut *live_block_entities().lock().unwrap_or_else(|e| e.into_inner()),
+            );
             Self {
-                clients: std::mem::take(
-                    &mut *clients().lock().unwrap_or_else(|e| e.into_inner()),
-                ),
+                clients,
                 ops,
-                block_entities: std::mem::take(
-                    &mut *live_block_entities().lock().unwrap_or_else(|e| e.into_inner()),
-                ),
+                block_entities,
             }
         }
     }

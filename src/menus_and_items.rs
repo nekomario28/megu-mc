@@ -2671,6 +2671,8 @@ struct HopperMark {
     last_tick: u64,
 }
 
+const MAX_HOPPER_MARKS: usize = 65_536;
+
 fn hopper_marks() -> &'static Mutex<HashMap<(DimId, BlockPos), HopperMark>> {
     static MARKS: OnceLock<Mutex<HashMap<(DimId, BlockPos), HopperMark>>> = OnceLock::new();
     MARKS.get_or_init(Mutex::default)
@@ -2680,12 +2682,14 @@ fn hopper_marks() -> &'static Mutex<HashMap<(DimId, BlockPos), HopperMark>> {
 /// and cooldown-waiting hoppers — vanilla refreshes `tickedGameTime` on each
 /// block-entity tick regardless of the transfer outcome.
 fn hopper_note_visit(dim: DimId, pos: BlockPos) {
-    hopper_marks()
+    let now = TICK_IDX.load(Ordering::Relaxed);
+    let mut marks = hopper_marks()
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .entry((dim, pos))
-        .or_default()
-        .last_tick = TICK_IDX.load(Ordering::Relaxed);
+        .unwrap_or_else(|e| e.into_inner());
+    if marks.len() >= MAX_HOPPER_MARKS && !marks.contains_key(&(dim, pos)) {
+        marks.retain(|_, m| now.saturating_sub(m.last_tick) < 1_200);
+    }
+    marks.entry((dim, pos)).or_default().last_tick = now;
 }
 
 /// `drh.u()`: `cooldownTime > 0` gates the whole `tryMoveItems` — no eject,
