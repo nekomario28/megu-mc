@@ -19,7 +19,7 @@
 
 Megu is a free, open-source, clean-room reimplementation of **Minecraft: Java Edition 1.21.1** in Rust: a dedicated server (`megu`) and a pure-`wgpu` native GPU client (`megu-client-gpu`) built for low memory usage, fast startup, and zero JVM or OpenGL dependencies.
 
-> **Beta Status (`v0.1.0-beta.2`)**: Pre-release software. Core 1.21.1 survival gameplay, native Vulkan / DX12 / Metal rendering, and data-driven mods work today, while 100% general-seed worldgen parity and arbitrary Java Mixin execution remain in progress. See the [Roadmap](specs/ROADMAP.md) and [Operator Guide](docs/operator-guide.md).
+> **Beta Status (`v0.1.0-beta.3`)**: Pre-release software. Core 1.21.1 survival gameplay, native Vulkan / DX12 / Metal rendering, and data-driven mods work today, while 100% general-seed worldgen parity and arbitrary Java Mixin execution remain in progress. See the [Roadmap](specs/ROADMAP.md) and [Operator Guide](docs/operator-guide.md).
 
 ## Why Megu
 
@@ -52,11 +52,11 @@ Download an installer or universal bundle from **[megu.megumin.tech/#downloads](
 
 | Platform | Installer / Quick Command | Universal Bundle |
 | :--- | :--- | :--- |
-| **Windows (x64)** | [`megu-installer-windows-x64.exe`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-installer-windows-x64.exe) (`gui` arg for GUI mode) | [`megu-windows-x64.zip`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-windows-x64.zip) |
-| **macOS (Apple Silicon + Intel)** | [`megu-installer-macos-universal`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-installer-macos-universal) | [`megu-macos-universal.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-macos-universal.tar.gz) |
-| **Linux (x86_64, glibc)** | `curl -fsSL https://raw.githubusercontent.com/nekomario28/megu-mc/main/tools/install_linux.sh \| sh` or [`megu-installer-linux-x64`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-installer-linux-x64) | [`megu-linux-x64.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-linux-x64.tar.gz) |
-| **Linux (ARM64, glibc)** | [`megu-installer-linux-arm64`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-installer-linux-arm64) | [`megu-linux-arm64.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-linux-arm64.tar.gz) |
-| **Prism Launcher** | [`megu-prism-1.21.1.zip`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-prism-1.21.1.zip) (or `megu-installer prism`) | Optional bridge mod: [`megu-integrated.jar`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-integrated.jar) |
+| **Windows (x64)** | [`megu-installer-windows-x64.exe`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.3/megu-installer-windows-x64.exe) (`gui` arg for GUI mode) | [`megu-windows-x64.zip`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.3/megu-windows-x64.zip) |
+| **macOS (Apple Silicon + Intel)** | [`megu-installer-macos-universal`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.3/megu-installer-macos-universal) | [`megu-macos-universal.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.3/megu-macos-universal.tar.gz) |
+| **Linux (x86_64, glibc)** | `curl -fsSL https://raw.githubusercontent.com/nekomario28/megu-mc/main/tools/install_linux.sh \| sh` or [`megu-installer-linux-x64`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.3/megu-installer-linux-x64) | [`megu-linux-x64.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.3/megu-linux-x64.tar.gz) |
+| **Linux (ARM64, glibc)** | [`megu-installer-linux-arm64`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.3/megu-installer-linux-arm64) | [`megu-linux-arm64.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.3/megu-linux-arm64.tar.gz) |
+| **Prism Launcher** | [`megu-prism-1.21.1.zip`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.3/megu-prism-1.21.1.zip) (or `megu-installer prism`) | Optional bridge mod: [`megu-integrated.jar`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.3/megu-integrated.jar) |
 
 - Each universal bundle ships `megu` (dedicated server), `megu-client-gpu` (native GPU client), and `megu-installer`.
 - On first launch, `megu-client-gpu` reuses an existing 1.21.1 client JAR from the Official Launcher, PrismLauncher, or Modrinth App — or downloads and SHA-1-verifies it directly from Mojang's CDN. **Clean-room:** no Mojang code or assets ship in this repository.
@@ -74,12 +74,12 @@ cd ./megu-server && ./megu                 # defaults to port 25565
 Import an existing Vanilla world anytime with `--import-anvil` or `MEGU_ANVIL_WORLD_DIR`.
 
 <details>
-<summary><strong>Verify a pinned Linux bundle with SHA-256 before extracting (v0.1.0-beta.2)</strong></summary>
+<summary><strong>Verify a pinned Linux bundle with SHA-256 before extracting (v0.1.0-beta.3)</strong></summary>
 
 The release publishes `SHA256SUMS.txt` and `SHA256SUMS-all.txt`. Extract just your target archive's entry before running `sha256sum -c`:
 
 ```sh
-TAG=v0.1.0-beta.2
+TAG=v0.1.0-beta.3
 TARGET=linux-x64
 ARCHIVE="megu-${TARGET}.tar.gz"
 BASE="https://github.com/nekomario28/megu-mc/releases/download/${TAG}"
@@ -94,7 +94,7 @@ tar -xzf "${ARCHIVE}"
 
 </details>
 
-## Verified Feature Highlights (v0.1.0-beta.2)
+## Verified Feature Highlights (v0.1.0-beta.3)
 
 - **Server (`megu`):**
   - Vanilla 1.21.1 protocol 767 (port **25565**): **58/58** C2S Play packets, **51/51** GameRules, **92/92** Brigadier command roots, **42/42** Enchantments, **39/39** Effects, Vanilla fuels and death messages.

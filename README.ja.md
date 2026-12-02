@@ -19,7 +19,7 @@
 
 Megu は、**Minecraft: Java Edition 1.21.1** のクリーンルーム再実装です。専用サーバー（`megu`）と純 `wgpu` ネイティブ GPU クライアント（`megu-client-gpu`）を純 Rust で構築し、省メモリ・高速起動・JVM / OpenGL 依存ゼロを実現しています。
 
-> **Beta 版（`v0.1.0-beta.2`）**: プレリリース版です。1.21.1 の基本サバイバルゲームプレイ、純 Vulkan / DX12 / Metal 描画、データ駆動 Mod が動作します。全シードでの完全ワールド生成一致や任意の Java Mixin 実行は開発進行中です（詳細: [ロードマップ](specs/ROADMAP.md) · [運用ガイド](docs/operator-guide.md)）。
+> **Beta 版（`v0.1.0-beta.3`）**: プレリリース版です。1.21.1 の基本サバイバルゲームプレイ、純 Vulkan / DX12 / Metal 描画、データ駆動 Mod が動作します。全シードでの完全ワールド生成一致や任意の Java Mixin 実行は開発進行中です（詳細: [ロードマップ](specs/ROADMAP.md) · [運用ガイド](docs/operator-guide.md)）。
 
 ## Megu の特長
 
@@ -52,11 +52,11 @@ Megu は、**Minecraft: Java Edition 1.21.1** のクリーンルーム再実装�
 
 | プラットフォーム | インストーラ / クイックコマンド | ユニバーサルバンドル |
 | :--- | :--- | :--- |
-| **Windows (x64)** | [`megu-installer-windows-x64.exe`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-installer-windows-x64.exe)（`gui` 引数で GUI 起動） | [`megu-windows-x64.zip`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-windows-x64.zip) |
-| **macOS (Apple Silicon + Intel)** | [`megu-installer-macos-universal`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-installer-macos-universal) | [`megu-macos-universal.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-macos-universal.tar.gz) |
-| **Linux (x86_64, glibc)** | `curl -fsSL https://raw.githubusercontent.com/nekomario28/megu-mc/main/tools/install_linux.sh \| sh` または [`megu-installer-linux-x64`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-installer-linux-x64) | [`megu-linux-x64.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-linux-x64.tar.gz) |
-| **Linux (ARM64, glibc)** | [`megu-installer-linux-arm64`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-installer-linux-arm64) | [`megu-linux-arm64.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-linux-arm64.tar.gz) |
-| **Prism Launcher** | [`megu-prism-1.21.1.zip`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-prism-1.21.1.zip)（または `megu-installer prism`） | 任意ブリッジ Mod: [`megu-integrated.jar`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-integrated.jar) |
+| **Windows (x64)** | [`megu-installer-windows-x64.exe`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.3/megu-installer-windows-x64.exe)（`gui` 引数で GUI 起動） | [`megu-windows-x64.zip`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.3/megu-windows-x64.zip) |
+| **macOS (Apple Silicon + Intel)** | [`megu-installer-macos-universal`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.3/megu-installer-macos-universal) | [`megu-macos-universal.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.3/megu-macos-universal.tar.gz) |
+| **Linux (x86_64, glibc)** | `curl -fsSL https://raw.githubusercontent.com/nekomario28/megu-mc/main/tools/install_linux.sh \| sh` または [`megu-installer-linux-x64`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.3/megu-installer-linux-x64) | [`megu-linux-x64.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.3/megu-linux-x64.tar.gz) |
+| **Linux (ARM64, glibc)** | [`megu-installer-linux-arm64`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.3/megu-installer-linux-arm64) | [`megu-linux-arm64.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.3/megu-linux-arm64.tar.gz) |
+| **Prism Launcher** | [`megu-prism-1.21.1.zip`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.3/megu-prism-1.21.1.zip)（または `megu-installer prism`） | 任意ブリッジ Mod: [`megu-integrated.jar`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.3/megu-integrated.jar) |
 
 - 各ユニバーサルバンドルには `megu`（専用サーバー）・`megu-client-gpu`（ネイティブ GPU クライアント）・`megu-installer` の 3 バイナリを同梱しています。
 - 初回起動時、`megu-client-gpu` は公式ランチャー / PrismLauncher / Modrinth App の既存 1.21.1 クライアント JAR を再利用するか、Mojang CDN から SHA-1 検証付きで取得します。**クリーンルーム:** 本リポジトリに Mojang のコードやアセットは一切含まれません。
@@ -74,12 +74,12 @@ cd ./megu-server && ./megu                 # 既定ポート 25565
 既存のバニラワールドは `--import-anvil` または `MEGU_ANVIL_WORLD_DIR` でいつでも取り込めます。
 
 <details>
-<summary><strong>展開前に Linux バンドルの SHA-256 を検証する手順（v0.1.0-beta.2）</strong></summary>
+<summary><strong>展開前に Linux バンドルの SHA-256 を検証する手順（v0.1.0-beta.3）</strong></summary>
 
 リリースには `SHA256SUMS.txt` および `SHA256SUMS-all.txt` が公開されます。対象アーカイブの行だけを取り出して `sha256sum -c` で検証します：
 
 ```sh
-TAG=v0.1.0-beta.2
+TAG=v0.1.0-beta.3
 TARGET=linux-x64
 ARCHIVE="megu-${TARGET}.tar.gz"
 BASE="https://github.com/nekomario28/megu-mc/releases/download/${TAG}"
@@ -94,7 +94,7 @@ tar -xzf "${ARCHIVE}"
 
 </details>
 
-## 検証済み機能のハイライト（v0.1.0-beta.2）
+## 検証済み機能のハイライト（v0.1.0-beta.3）
 
 - **サーバー（`megu`）:**
   - Vanilla 1.21.1 プロトコル 767（既定ポート **25565**）: C2S Play パケット **58/58**、GameRule **51/51**、Brigadier コマンドルート **92/92**、エンチャント **42/42**、エフェクト **39/39**、バニラ燃料・死亡メッセージに対応。

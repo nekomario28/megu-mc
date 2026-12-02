@@ -56,6 +56,7 @@ REQUIRED_RUNTIME_ASSETS = (
     "structure_state_transforms_1211.bin",
     "template_solid_1211.bin",
     "feature_order_1211.json",
+    "vanilla_graphics_facts_1211.json",
 )
 
 

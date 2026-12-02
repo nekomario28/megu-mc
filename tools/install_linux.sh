@@ -12,14 +12,14 @@
 #   MEGU_TARGET         Override the detected release target: linux-x64 or
 #                       linux-arm64 for the universal bundles, or an opt-in
 #                       extra lane such as linux-x86_64-musl
-#   MEGU_VERSION        Release tag to install (default: v0.1.0-beta.2)
+#   MEGU_VERSION        Release tag to install (default: v0.1.0-beta.3)
 #   MEGU_GITHUB_REPO    owner/repo override (default: nekomario28/megu-mc)
 #   MEGU_RELEASE_BASE_URL  Full base URL override for mirrors
 
 set -eu
 
 REPO="${MEGU_GITHUB_REPO:-nekomario28/megu-mc}"
-VERSION="${MEGU_VERSION:-v0.1.0-beta.2}"
+VERSION="${MEGU_VERSION:-v0.1.0-beta.3}"
 INSTALL_ROOT="${MEGU_INSTALL_DIR:-$HOME/.local/share/megu}"
 BIN_DIR="${MEGU_BIN_DIR:-$HOME/.local/bin}"
 

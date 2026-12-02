@@ -294,7 +294,7 @@ with socket.socket() as listener:
         return data.getvalue()
 
     @contextmanager
-    def local_release(self, archive=None, *, checksums=None, tag="v0.1.0-beta.2", archive_redirect=None):
+    def local_release(self, archive=None, *, checksums=None, tag="v0.1.0-beta.3", archive_redirect=None):
         arch = {"x86_64": "x86_64", "amd64": "x86_64", "arm64": "arm64",
                 "aarch64": "arm64"}.get(platform.machine().lower())
         target = {"Linux": "linux", "Darwin": "macos"}.get(platform.system())
@@ -1221,6 +1221,7 @@ RUNTIME_ASSETS_1211 = (
     "structure_state_transforms_1211.bin",
     "template_solid_1211.bin",
     "feature_order_1211.json",
+    "vanilla_graphics_facts_1211.json",
 )
 PAYLOAD_PREFIX = ".minecraft/megu-runtime/megu-1.21.1-local"
 
@@ -1404,7 +1405,7 @@ class PrismLocalRuntimeTest(unittest.TestCase):
 
     def test_required_runtime_assets_match_native_client(self):
         source = (ROOT / "client-app/src/integrated.rs").read_text(encoding="utf-8")
-        pieces = source.split("const REQUIRED_RUNTIME_ASSETS: [&str; 10] = [", 1)
+        pieces = source.split("const REQUIRED_RUNTIME_ASSETS: [&str; 11] = [", 1)
         self.assertEqual(len(pieces), 2, "native client runtime asset list moved")
         listed = pieces[1].split("];", 1)[0]
         names = tuple(line.strip().removesuffix(",").strip('"')
