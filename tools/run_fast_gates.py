@@ -107,6 +107,11 @@ GATES = (
     "tests/xplat_packaging_test.py",
     "tests/install_linux_test.py",
     "tests/startup_bench_test.py",
+    "tests/cf5_pixel_proof_test.py",
+    "tests/entity_physics_oracle_test.py",
+    "tests/redstone_fluid_spec_gate_test.py",
+    "tests/combat_survival_spec_gate_test.py",
+    "tests/spawning_village_spec_gate_test.py",
 )
 
 

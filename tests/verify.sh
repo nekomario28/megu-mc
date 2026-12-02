@@ -95,6 +95,13 @@ python3 tests/pixel_parity_gate.py --self-test
 # cases are hermetic: `--capture` is exercised through an injected runner, so
 # this gate never invokes Cargo.
 python3 tests/cf5_pixel_proof_test.py
+# Bytecode-grounded 1.21.1 gameplay specification gates: hermetic `--audit`
+# plus planted-regression tests (entity physics, redstone/piston/fluid/portal,
+# combat/explosion/food/leash, spawning/slime/breeding/villager/raid).
+python3 tests/entity_physics_oracle_test.py
+python3 tests/redstone_fluid_spec_gate_test.py
+python3 tests/combat_survival_spec_gate_test.py
+python3 tests/spawning_village_spec_gate_test.py
 python3 tests/prepare_vanilla_1211_test.py
 python3 tests/parity_corpus_test.py
 python3 tests/port_ledger_test.py
