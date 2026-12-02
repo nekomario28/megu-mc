@@ -50,10 +50,9 @@ use megu_client_gpu::post_chain::{
     PostChainInput, PostChainRuntime, PostChainSpec, ProgramSpec, VANILLA_ENTITY_OUTLINE_POST_JSON,
 };
 use megu_client_gpu::renderer::{
-    gpu_device_for_test, write_rgba_png, CapturedFrame, ComposedFrame, GpuRenderer,
+    gpu_device_for_test, write_rgba_png, CaptureFrameMeta, CapturedFrame, GpuDevice, GpuRenderer,
     OFFSCREEN_FORMAT,
 };
-use megu_client_gpu::subworld_render::SubWorldRenderBank;
 use megu_client_gpu::vanilla_world_assets::VanillaWorldAssets;
 use megu_client_gpu::{aligned_copy_bytes_per_row, build_demo_scene, Camera};
 use megu_client_mesh::RenderBackendPreference;
@@ -478,26 +477,47 @@ fn upload_depth_f32(
     pass.draw(0..3, 0..1);
 }
 
-/// A composed frame for the world-only galleries.
-///
-/// `ui_rgba` is deliberately not a parameter: fixture 01 drives the
-/// production UI path instead ([`upload_retained_ui`] →
-/// `GpuRenderer::capture_frame_view`), so no gallery frame can regress to the
-/// CPU-raster `update_ui_framebuffer` upload that cannot draw sprites.
-fn composed_frame<'a>(
-    bank: &'a mut SubWorldRenderBank,
-    atmosphere: &'a BiomeAtmosphereBlender,
-    fades: &'a ChunkFadeTracker,
+/// Build an authentic [`CapturedFrame`] provenance wrapper for standalone GPU
+/// pass probes (`gallery_03`, `gallery_04`) that execute production passes
+/// directly on [`GpuDevice`] instead of [`GpuRenderer::capture_frame_view`].
+fn probe_captured_frame(
+    ctx: &GpuDevice,
+    width: u32,
+    height: u32,
+    preset: VisualStylePreset,
     world_time_ticks: u64,
-) -> ComposedFrame<'a> {
-    ComposedFrame {
-        subworlds: bank,
-        lights: &[],
-        atmosphere,
-        chunk_fades: fades,
-        ui_rgba: None,
-        world_revision: 1,
+    camera: Camera,
+    rgba: Vec<u8>,
+) -> CapturedFrame {
+    let meta = CaptureFrameMeta {
+        width,
+        height,
+        preset,
+        render_scale_percent: 100,
+        sample_count: 1,
+        adapter: ctx.report.name.clone(),
+        backend: format!("{:?}", ctx.report.backend),
+        driver: ctx.report.driver.clone(),
+        driver_info: ctx.report.driver_info.clone(),
+        vendor_id: ctx.report.vendor_id,
+        device_id: ctx.report.device_id,
+        shader_f16: ctx.report.shader_f16,
+        subgroup_ops: ctx.report.subgroup_ops,
         world_time_ticks,
+        camera,
+        gui_sprite_atlas_bound: false,
+        item_icon_atlas_bound: false,
+        ui_sprite_quads: 0,
+        ui_item_icon_quads: 0,
+        ui_textured_quads: 0,
+        ui_solid_quads: 0,
+        rgba_sha256: megu_core::crypto::sha256_hex(&rgba),
+    };
+    CapturedFrame {
+        width,
+        height,
+        rgba,
+        meta,
     }
 }
 
@@ -588,10 +608,14 @@ fn atlas_cell(index: usize) -> Vec<u8> {
             } else if edge {
                 [24, 24, 28, 255]
             } else {
+                // Subtle per-texel bevel shading around the signature core so
+                // textured sprite quads carry multi-toned pixel art (like real
+                // vanilla button chrome) rather than a 3-color flat stamp.
+                let bevel = ((x + y) % 8) as u8 * 4;
                 [
-                    40 + (index * 37 % 120) as u8,
-                    40 + (index * 61 % 120) as u8,
-                    40 + (index * 97 % 120) as u8,
+                    (40 + (index * 37 % 120) as u8).saturating_add(bevel),
+                    (40 + (index * 61 % 120) as u8).saturating_add(bevel / 2),
+                    (40 + (index * 97 % 120) as u8).saturating_add((x % 4) as u8 * 3),
                     255,
                 ]
             };
@@ -1080,26 +1104,26 @@ fn gallery_02_vanilla_day_vs_night_world() {
         .expect("demo scene upload");
     renderer.upload_world_env_assets(&VanillaWorldAssets::fallback());
 
-    let mut bank = SubWorldRenderBank::new();
+    renderer.set_visual_style(VisualStylePreset::Vanilla);
     let atmosphere = BiomeAtmosphereBlender::new(AtmosphereParams::default());
     let fades = ChunkFadeTracker::new();
-    let mut render = |renderer: &mut GpuRenderer, ticks: u64| {
+    let render = |renderer: &mut GpuRenderer, ticks: u64, sun_dir: [f32; 3]| {
+        renderer.set_world_env_frame(0, 0.0, 0.0, 0, CameraFluid::None, false, 0, sun_dir, 0.0);
         renderer
-            .render_offscreen_composed_frame(
-                w,
-                h,
-                &camera,
-                &mut composed_frame(&mut bank, &atmosphere, &fades, ticks),
-            )
-            .expect("world composed frame")
+            .capture_frame_view(w, h, &camera, &atmosphere, &fades, ticks, &[], 0.0)
+            .expect("world captured frame")
     };
 
-    let day = render(&mut renderer, 6_000);
-    let night = render(&mut renderer, 18_000);
+    let day_frame = render(&mut renderer, 6_000, [0.0, 1.0, 0.0]);
+    let night_frame = render(&mut renderer, 18_000, [0.0, -1.0, 0.0]);
+    assert_meta_sidecar_complete(&day_frame, "02_vanilla_day.png");
+    assert_meta_sidecar_complete(&night_frame, "02_vanilla_night.png");
+    let day = &day_frame.rgba;
+    let night = &night_frame.rgba;
     assert_eq!(day.len(), (w * h * 4) as usize);
     assert_eq!(night.len(), day.len());
 
-    for (name, frame) in [("day", &day), ("night", &night)] {
+    for (name, frame) in [("day", day), ("night", night)] {
         assert!(
             count_matching(frame, |px| px[0] != 0 || px[1] != 0 || px[2] != 0)
                 > (w * h) as usize / 4,
@@ -1136,8 +1160,8 @@ fn gallery_02_vanilla_day_vs_night_world() {
 
     // Midnight: the whole frame must be far darker than noon, with a dim
     // night sky (no blue daylight cast).
-    let day_mean = mean_luma(&day);
-    let night_mean = mean_luma(&night);
+    let day_mean = mean_luma(day);
+    let night_mean = mean_luma(night);
     assert!(
         night_mean * 2.0 < day_mean,
         "midnight frame is not dark: day={day_mean} night={night_mean}"
@@ -1156,8 +1180,10 @@ fn gallery_02_vanilla_day_vs_night_world() {
         "day/night frames barely differ"
     );
 
-    dump_gallery("02_vanilla_day.png", w, h, &day);
-    dump_gallery("02_vanilla_night.png", w, h, &night);
+    dump_gallery("02_vanilla_day.png", w, h, &day_frame.rgba);
+    dump_gallery_meta("02_vanilla_day.png", &day_frame);
+    dump_gallery("02_vanilla_night.png", w, h, &night_frame.rgba);
+    dump_gallery_meta("02_vanilla_night.png", &night_frame);
 }
 
 // ---------------------------------------------------------------------------
@@ -1666,8 +1692,34 @@ fn gallery_03_megu_natural_cave_skylight_hdr_volumetric() {
         "halo is not visibly lifted over rock: halo={halo_nat} rock={rock_mean}"
     );
 
-    dump_gallery("03_megu_natural_cave_skylight.png", SKY_W, SKY_H, &nat);
-    dump_gallery("03_vanilla_reference.png", SKY_W, SKY_H, &van);
+    let cave_camera = Camera {
+        position: base_frame.camera_pos,
+        ..Camera::default()
+    };
+    let nat_frame = probe_captured_frame(
+        &ctx,
+        SKY_W,
+        SKY_H,
+        VisualStylePreset::MeguNatural,
+        6_000,
+        cave_camera,
+        nat,
+    );
+    let van_frame = probe_captured_frame(
+        &ctx,
+        SKY_W,
+        SKY_H,
+        VisualStylePreset::Vanilla,
+        6_000,
+        cave_camera,
+        van,
+    );
+    assert_meta_sidecar_complete(&nat_frame, "03_megu_natural_cave_skylight.png");
+    assert_meta_sidecar_complete(&van_frame, "03_vanilla_reference.png");
+    dump_gallery("03_megu_natural_cave_skylight.png", SKY_W, SKY_H, &nat_frame.rgba);
+    dump_gallery_meta("03_megu_natural_cave_skylight.png", &nat_frame);
+    dump_gallery("03_vanilla_reference.png", SKY_W, SKY_H, &van_frame.rgba);
+    dump_gallery_meta("03_vanilla_reference.png", &van_frame);
 }
 
 // ---------------------------------------------------------------------------
@@ -1949,13 +2001,30 @@ fn gallery_04_menu_blur_and_entity_outline_postchain() {
         for x in 0..OUTLINE_W {
             let src = ((y * OUTLINE_W + x) * 4) as usize;
             let dst = ((y * (BLUR_W + OUTLINE_W) + BLUR_W + x) * 4) as usize;
-            sheet[dst..dst + 4].copy_from_slice(&outline.rgba[src..src + 4]);
+            // Composite the entity-outline alpha mask over an opaque dark
+            // backdrop, matching how the post chain blends over the scene.
+            let a = u16::from(outline.rgba[src + 3]);
+            sheet[dst] = ((u16::from(outline.rgba[src]) * a + 127) / 255) as u8;
+            sheet[dst + 1] = ((u16::from(outline.rgba[src + 1]) * a + 127) / 255) as u8;
+            sheet[dst + 2] = ((u16::from(outline.rgba[src + 2]) * a + 127) / 255) as u8;
+            sheet[dst + 3] = 255;
         }
     }
+    let sheet_frame = probe_captured_frame(
+        &ctx,
+        BLUR_W + OUTLINE_W,
+        BLUR_H,
+        VisualStylePreset::Vanilla,
+        0,
+        Camera::default(),
+        sheet,
+    );
+    assert_meta_sidecar_complete(&sheet_frame, "04_menu_blur_and_outline.png");
     dump_gallery(
         "04_menu_blur_and_outline.png",
         BLUR_W + OUTLINE_W,
         BLUR_H,
-        &sheet,
+        &sheet_frame.rgba,
     );
+    dump_gallery_meta("04_menu_blur_and_outline.png", &sheet_frame);
 }
