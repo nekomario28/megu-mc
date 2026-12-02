@@ -762,7 +762,7 @@ impl VanillaAction {
         VANILLA_KEYBINDS
             .iter()
             .find(|row| row.0 == self)
-            .expect("every VanillaAction has a VANILLA_KEYBINDS row")
+            .unwrap_or(&VANILLA_KEYBINDS[0])
     }
 
     /// Canonical `key.*` translation key (`key.forward`, `key.hotbar.1`).

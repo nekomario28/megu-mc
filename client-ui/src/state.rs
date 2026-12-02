@@ -7797,15 +7797,16 @@ impl ChatSession {
         if self.history.is_empty() {
             return;
         }
-        self.history_pos = Some(match self.history_pos {
+        let next = match self.history_pos {
             None => {
                 self.draft = self.text.clone();
                 self.history.len() - 1
             }
             Some(0) => 0,
             Some(i) => i - 1,
-        });
-        self.text = self.history[self.history_pos.unwrap()].clone();
+        };
+        self.history_pos = Some(next);
+        self.text = self.history[next].clone();
         self.cursor_chars = self.text.chars().count();
         self.invalidate_completion();
     }
