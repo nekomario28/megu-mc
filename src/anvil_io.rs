@@ -5730,13 +5730,7 @@ fn anvil_append_fresh_block_entities(
 ) {
     let mut claimed: HashSet<(i32, i32, i32)> = records
         .iter()
-        .filter_map(|entity| {
-            Some((
-                anvil_i32(entity, "x")?,
-                anvil_i32(entity, "y")?,
-                anvil_i32(entity, "z")?,
-            ))
-        })
+        .filter_map(anvil_block_entity_pos)
         .collect();
     // One resolution per distinct state: a chunk's palette is small and the two
     // artifact lookups behind it are not.
@@ -5772,10 +5766,479 @@ fn anvil_append_fresh_block_entities(
     records.extend(fresh.into_values());
 }
 
+// ---------- the ticks and payloads a generated window still owes ----------
+//
+// A generated chunk is not finished when its feature pass returns. `TreeFeature
+// .updateLeaves` schedules a one-tick `LeavesBlock.updateShape` for the leaves its
+// placement changed at a tree's edge (`tree::schedule_leaf_edge_fast`), and every
+// structure-authored container, spawner, trial spawner and vault is *staged* as a
+// payload (`worldgen::take_generation_payloads_for_dim`) rather than written. A
+// native server has run those ticks and materialized those payloads by the time it
+// saves, so its chunk carries the updated `distance` field and the authored block
+// entity; a window serialized straight out of the generator carries neither — the
+// M2 `*_leaves[distance=...]` delta and the missing authored block entities.
+//
+// The export drains both. The leaf half runs the live tick's own rule
+// (`leaf_distance_update`, then the `LeavesBlock.updateShape` re-schedule
+// `schedule_leaf_neighbors` performs) over the window's generated sections, which
+// are held for the length of the drain so the chunk that gets serialized is the
+// chunk the ticks ran on — native's own order: generate, tick, save. The
+// block-entity half converts each staged payload into the record vanilla's
+// `saveAdditional` writes and lands it at the position worldgen staged it.
+
+/// One chunk's block cells per section index (`0` is `min_y`'s section): what a leaf
+/// tick reads a neighbouring cell out of.
+type AnvilLeafChunk = Vec<Option<Box<[u32; 4096]>>>;
+
+/// The block cells one chunk outside the exported window answers, generated on the
+/// dimension's own window.
+///
+/// A drained tick reads its six neighbours, so the leaves at a window edge look
+/// into the next chunk. Native answers that read by loading it
+/// (`Level.getBlockState` -> `getChunk(x, z, ChunkStatus.FULL, true)`), so the same
+/// generation runs here; these chunks are read-only and never serialized.
+fn anvil_leaf_border_chunk(dim: DimId, cx: i32, cz: i32) -> AnvilLeafChunk {
+    let min_y = worldgen::min_y_dim(dim);
+    (0..worldgen::height_dim(dim) / 16)
+        .map(|sec| {
+            worldgen::terrain_section_dim(dim, cx, min_y + sec * 16, cz, crate::feature::populate)
+        })
+        .collect()
+}
+
+/// One exported window held while its scheduled leaf ticks run: the window's own
+/// generated sections, the cells outside it a neighbour read reaches, and the writes
+/// the drain lands on top.
+struct AnvilWindowLeafState {
+    dim: DimId,
+    /// `(ox, oz, n)`: the chunk window this export writes.
+    window: (i32, i32, i32),
+    min_y: i32,
+    height: i32,
+    /// The window's generated sections, keyed by chunk.
+    sections: std::collections::BTreeMap<(i32, i32), Vec<AnvilSection>>,
+    /// Chunks outside the window, generated only to answer a neighbour read.
+    border: HashMap<(i32, i32), AnvilLeafChunk>,
+    /// The cells the drain rewrote, applied over the generated section.
+    writes: HashMap<(i32, i32, i32), u32>,
+}
+
+impl AnvilWindowLeafState {
+    fn new(
+        dim: DimId,
+        window: (i32, i32, i32),
+        sections: std::collections::BTreeMap<(i32, i32), Vec<AnvilSection>>,
+    ) -> Self {
+        Self {
+            dim,
+            window,
+            min_y: worldgen::min_y_dim(dim),
+            height: worldgen::height_dim(dim),
+            sections,
+            border: HashMap::new(),
+            writes: HashMap::new(),
+        }
+    }
+
+    /// Does this window write the chunk a cell belongs to? A tick scheduled for any
+    /// other chunk never runs: native's scheduled-tick queue skips unloaded chunks,
+    /// and a capture keeps only the planned window.
+    fn owns(&self, x: i32, z: i32) -> bool {
+        let (ox, oz, n) = self.window;
+        (ox..ox + n).contains(&(x >> 4)) && (oz..oz + n).contains(&(z >> 4))
+    }
+
+    /// The state at one cell, or `None` outside the dimension's build height, where
+    /// `Level.getBlockState` answers void air — a state no leaf reads as a source.
+    fn state_at(&mut self, x: i32, y: i32, z: i32) -> Option<u32> {
+        if let Some(&state) = self.writes.get(&(x, y, z)) {
+            return Some(state);
+        }
+        let offset = y.checked_sub(self.min_y)?;
+        if offset < 0 || offset >= self.height {
+            return None;
+        }
+        let cell = (((offset & 15) << 8) | ((z & 15) << 4) | (x & 15)) as usize;
+        let index = (offset >> 4) as usize;
+        let key = (x >> 4, z >> 4);
+        if let Some(sections) = self.sections.get(&key) {
+            return sections.get(index).map(|section| section.blocks[cell]);
+        }
+        let dim = self.dim;
+        self.border
+            .entry(key)
+            .or_insert_with(|| anvil_leaf_border_chunk(dim, key.0, key.1))
+            .get(index)
+            .and_then(|cells| cells.as_ref())
+            .map(|cells| cells[cell])
+    }
+
+    /// Land every drained write in the section it belongs to, so the serialized chunk
+    /// is the generated one plus the ticks that fired on it.
+    fn apply_writes(&mut self) {
+        for (&(x, y, z), &state) in &self.writes {
+            let Some(offset) = y.checked_sub(self.min_y) else {
+                continue;
+            };
+            let Some(sections) = self.sections.get_mut(&(x >> 4, z >> 4)) else {
+                continue;
+            };
+            let Some(section) = sections.get_mut((offset >> 4) as usize) else {
+                continue;
+            };
+            let cell = (((offset & 15) << 8) | ((z & 15) << 4) | (x & 15)) as usize;
+            section.blocks[cell] = state;
+        }
+    }
+}
+
+/// What the leaf drain did, so the export reports it instead of approximating
+/// quietly: a cascade that hits the round bound and ticks this window cannot run are
+/// both facts worth seeing.
+#[derive(Default)]
+struct AnvilLeafDrain {
+    /// Ticks that fired: the cell was still a leaf of the scheduled block.
+    ticks: usize,
+    /// Distance writes that changed a leaf.
+    writes: usize,
+    /// Tick rounds the cascade took; one round is one game tick.
+    rounds: usize,
+    /// Ticks scheduled for a chunk this window does not write.
+    outside: usize,
+    /// Ticks the drain's own border generation scheduled, which no window chunk owns.
+    border: usize,
+    /// Ticks the cascade still held when the round bound ran out.
+    unfinished: usize,
+}
+
+/// Vanilla's leaf cascade is one tick per step: a `LeavesBlock` whose `distance`
+/// changed re-schedules its leaf neighbours, which fire on the next tick. Each round
+/// here is one game tick, and a generated leaf's distance only ever falls, so the
+/// cascade cannot outlast the field's own 1..=7 range.
+const ANVIL_LEAF_TICK_ROUNDS: usize = 7;
+
+/// Drain the scheduled `LeavesBlock` ticks worldgen queued for this window into the
+/// window's own block states.
+fn anvil_drain_leaf_ticks(
+    state: &mut AnvilWindowLeafState,
+    reg: &crate::block_registry::BReg,
+    pending: Vec<worldgen::GeneratedTick>,
+) -> AnvilLeafDrain {
+    // A cell outside the build height is void air to vanilla: no `distance` property
+    // and not a log, so `leaf_distance_update` reads it as the 7 floor.
+    let air = reg.state_of("minecraft:air", None);
+    let mut drain = AnvilLeafDrain::default();
+    let mut pending = pending;
+    let mut scheduled: HashSet<(i32, i32, i32)> = HashSet::new();
+    for round in 0..ANVIL_LEAF_TICK_ROUNDS {
+        if pending.is_empty() {
+            break;
+        }
+        drain.rounds = round + 1;
+        let mut next: Vec<worldgen::GeneratedTick> = Vec::new();
+        // One round is one tick, so the dedup set is per round: a position re-armed on
+        // a later tick must still run.
+        scheduled.clear();
+        for (pos, block) in std::mem::take(&mut pending) {
+            let (x, y, z) = pos;
+            if !state.owns(x, z) {
+                drain.outside += 1;
+                continue;
+            }
+            // The scheduled tick holds a `Block` identity, not a state: replacing the
+            // block cancels the callback, exactly as the live pass checks it.
+            let Some(current) = state.state_at(x, y, z) else {
+                continue;
+            };
+            if leaf_block(reg, current) != Some(block) {
+                continue;
+            }
+            drain.ticks += 1;
+            let neighbors: [u32; 6] = std::array::from_fn(|i| {
+                let (dx, dy, dz) = LEAF_NEIGHBORS[i];
+                state.state_at(x + dx, y + dy, z + dz).unwrap_or(air)
+            });
+            let updated = leaf_distance_update(reg, current, neighbors);
+            if updated == current {
+                continue;
+            }
+            state.writes.insert(pos, updated);
+            drain.writes += 1;
+            // `LeavesBlock.updateShape`, the neighbour half: the leaf whose distance
+            // changed re-schedules its own leaf neighbours for the next tick.
+            let distance = reg.distance_from_log(updated).unwrap_or(7) + 1;
+            for (dx, dy, dz) in LEAF_NEIGHBORS {
+                let neighbor = (x + dx, y + dy, z + dz);
+                if !state.owns(neighbor.0, neighbor.2) {
+                    continue;
+                }
+                let Some(neighbor_state) = state.state_at(neighbor.0, neighbor.1, neighbor.2) else {
+                    continue;
+                };
+                let Some(neighbor_block) = leaf_block(reg, neighbor_state) else {
+                    continue;
+                };
+                // The live pass' own guard: a neighbour already at distance 1 under a
+                // distance-1 leaf has nothing to update.
+                let at_floor = reg.get_prop(neighbor_state, "distance").as_deref() == Some("1");
+                if distance == 1 && at_floor {
+                    continue;
+                }
+                if scheduled.insert(neighbor) {
+                    next.push((neighbor, neighbor_block));
+                }
+            }
+        }
+        pending = next;
+    }
+    drain.unfinished = pending.len();
+    drain
+}
+
+/// One cell of an exported section list, or `None` outside its window.
+fn anvil_exported_state(
+    sections: &[AnvilSection],
+    min_y: i32,
+    pos: (i32, i32, i32),
+) -> Option<u32> {
+    let offset = pos.1.checked_sub(min_y)?;
+    if offset < 0 {
+        return None;
+    }
+    let cell = (((offset & 15) << 8) | ((pos.2 & 15) << 4) | (pos.0 & 15)) as usize;
+    sections
+        .get((offset >> 4) as usize)
+        .map(|section| section.blocks[cell])
+}
+
+/// The `id`+coordinates fields vanilla saves for a block entity, ready for more.
+fn anvil_block_entity_record(
+    id: &str,
+    pos: (i32, i32, i32),
+) -> std::collections::BTreeMap<crate::nbt::NbtString, AnvilNbt> {
+    let mut fields = std::collections::BTreeMap::new();
+    anvil_put(&mut fields, "id", anvil_s(id));
+    anvil_put(&mut fields, "x", AnvilNbt::Int(pos.0));
+    anvil_put(&mut fields, "y", AnvilNbt::Int(pos.1));
+    anvil_put(&mut fields, "z", AnvilNbt::Int(pos.2));
+    fields
+}
+
+/// The `id` a container block at `pos` saves: the block's own registry name while the
+/// crate's container kinds still own it there (`minecraft:dispenser`,
+/// `minecraft:trapped_chest`). `None` once the block is no longer a container — the
+/// payload then describes a block this chunk does not hold.
+fn anvil_authored_container_id(
+    sections: &[AnvilSection],
+    min_y: i32,
+    pos: (i32, i32, i32),
+) -> Option<String> {
+    let state = anvil_exported_state(sections, min_y, pos)?;
+    let name = breg()?.name_of(state);
+    crate::generation_payload::ContainerKind::for_block(name).map(|_| name.to_string())
+}
+
+/// The `BlockEntityType` id the block at `pos` saves, read from the pinned behaviour
+/// facts — the same owner `anvil_fresh_block_entity_fields` asks.
+fn anvil_exported_block_entity_id(
+    sections: &[AnvilSection],
+    min_y: i32,
+    pos: (i32, i32, i32),
+) -> Option<&'static str> {
+    let state = anvil_exported_state(sections, min_y, pos)?;
+    block_entity_type_of(breg()?.name_of(state))
+}
+
+/// The record one staged generation payload authors at `pos`, or `None` when the
+/// payload is not block-entity state.
+///
+/// The shapes are vanilla's own `saveAdditional` for each type; which block owns the
+/// record is read back from the exported section rather than from a list of names.
+fn anvil_authored_block_entity(
+    sections: &[AnvilSection],
+    min_y: i32,
+    pos: (i32, i32, i32),
+    payload: &crate::generation_payload::GenerationPayload,
+) -> Option<AnvilNbt> {
+    use crate::generation_payload::GenerationPayload;
+    let (x, y, z) = pos;
+    match payload {
+        // `RandomizableContainerBlockEntity.saveAdditional`: the table stays until the
+        // container is first opened, with the seed that drives its roll.
+        GenerationPayload::LootContainer {
+            loot_table,
+            loot_seed,
+            ..
+        } => {
+            let id = anvil_authored_container_id(sections, min_y, pos)?;
+            let mut fields = anvil_block_entity_record(&id, pos);
+            anvil_put(&mut fields, "LootTable", anvil_s(loot_table));
+            if let Some(seed) = loot_seed {
+                anvil_put(&mut fields, "LootTableSeed", AnvilNbt::Long(*seed));
+            }
+            Some(AnvilNbt::Compound(fields))
+        }
+        // The template's authored contents: `Items` in slot order, through the same
+        // encoder every live container save uses.
+        GenerationPayload::Container { slots, .. } => {
+            let id = anvil_authored_container_id(sections, min_y, pos)?;
+            let mut fields = anvil_block_entity_record(&id, pos);
+            let stacks: HashMap<i16, Stack> = slots
+                .iter()
+                .map(|&(slot, item, count)| (slot, (item, count, Vec::new())))
+                .collect();
+            anvil_put(&mut fields, "Items", stacks_to_items_nbt(&stacks));
+            Some(AnvilNbt::Compound(fields))
+        }
+        // A configured spawner is the record the live store already saves.
+        GenerationPayload::Spawner => Some(crate::generated_content::spawner_nbt(pos)),
+        GenerationPayload::SpawnerEntity(entity) => {
+            Some(crate::generated_content::spawner_nbt_for(pos, entity))
+        }
+        // A trial spawner or a vault carries its whole configuration as the template's
+        // verbatim compound, so those bytes are the authored state native loads and
+        // saves back; only the position is this chunk's.
+        GenerationPayload::BlockEntityNbt(bytes) => {
+            let Ok((_, AnvilNbt::Compound(mut fields))) = crate::nbt::read_named(bytes) else {
+                return None;
+            };
+            for key in ["x", "y", "z"] {
+                fields.remove(&crate::nbt::NbtString::text(key));
+            }
+            // An authored compound names its own type; the block's own
+            // `BlockEntityType` answers for one that does not.
+            let names_itself = fields.contains_key(&crate::nbt::NbtString::text("id"));
+            let fallback = if names_itself {
+                None
+            } else {
+                anvil_exported_block_entity_id(sections, min_y, pos)
+            };
+            if let Some(id) = fallback {
+                anvil_put(&mut fields, "id", anvil_s(id));
+            }
+            anvil_put(&mut fields, "x", AnvilNbt::Int(x));
+            anvil_put(&mut fields, "y", AnvilNbt::Int(y));
+            anvil_put(&mut fields, "z", AnvilNbt::Int(z));
+            Some(AnvilNbt::Compound(fields))
+        }
+        // A template sign's four front lines. The record's own shape stays the pinned
+        // `getUpdateTag` payload a fresh sign saves — the same
+        // `front_text`/`back_text`/`is_waxed` triple `saveAdditional` writes — so only
+        // the authored messages replace its defaults.
+        GenerationPayload::Sign(lines) => {
+            let state = anvil_exported_state(sections, min_y, pos)?;
+            let AnvilNbt::Compound(mut fields) = anvil_fresh_block_entity_fields(state)? else {
+                return None;
+            };
+            let side = anvil_sign_side(lines, true, "", false);
+            let messages = side.get("messages").cloned()?;
+            match fields.get_mut(&crate::nbt::NbtString::text("front_text")) {
+                Some(AnvilNbt::Compound(front)) => anvil_put(front, "messages", messages),
+                _ => return None,
+            }
+            anvil_put(&mut fields, "x", AnvilNbt::Int(x));
+            anvil_put(&mut fields, "y", AnvilNbt::Int(y));
+            anvil_put(&mut fields, "z", AnvilNbt::Int(z));
+            Some(AnvilNbt::Compound(fields))
+        }
+        // Not block-entity state: a living entity, a hanging frame, a chest minecart
+        // and brushable loot all describe something other than this chunk's
+        // `block_entities` list.
+        GenerationPayload::Entity { .. }
+        | GenerationPayload::ItemFrame { .. }
+        | GenerationPayload::ChestMinecart { .. }
+        | GenerationPayload::Brushable { .. } => None,
+    }
+}
+
+/// What a window export drained before it serialized the window.
+struct AnvilWindowDrain {
+    leaf: AnvilLeafDrain,
+    /// The authored block-entity records this window writes, keyed by chunk.
+    authored: HashMap<(i32, i32), Vec<AnvilNbt>>,
+    /// Staged payloads for a position this window does not write.
+    payloads_outside: usize,
+}
+
+/// Drain the ticks and payloads worldgen staged while this window's chunks were
+/// generated, landing the leaf half in the window's own sections.
+fn anvil_window_drain(
+    dim: DimId,
+    window: (i32, i32, i32),
+    sections: &mut std::collections::BTreeMap<(i32, i32), Vec<AnvilSection>>,
+) -> AnvilWindowDrain {
+    let mut state = AnvilWindowLeafState::new(dim, window, std::mem::take(sections));
+    let ticks = worldgen::take_generated_leaf_ticks();
+    let mut staged = worldgen::take_generation_payloads_for_dim(dim);
+    let mut leaf = AnvilLeafDrain::default();
+    if let Some(reg) = crate::block_registry::breg() {
+        leaf = anvil_drain_leaf_ticks(&mut state, reg, ticks);
+    } else {
+        // Without the registry no leaf state resolves and no tick can run. Drain them
+        // anyway so a later export in this process does not inherit the backlog.
+        leaf.outside = ticks.len();
+    }
+    state.apply_writes();
+    // Answering a neighbour read generated a border chunk, and generation stages that
+    // chunk's own effects: drain them too so both queues end empty. They belong to a
+    // chunk this capture drops, so they are counted, not run.
+    leaf.border = worldgen::take_generated_leaf_ticks().len();
+    staged.extend(worldgen::take_generation_payloads_for_dim(dim));
+    let min_y = worldgen::min_y_dim(dim);
+    let mut authored: HashMap<(i32, i32), Vec<AnvilNbt>> = HashMap::new();
+    let mut payloads_outside = 0;
+    for (pos, payload) in &staged {
+        let key = (pos.0 >> 4, pos.2 >> 4);
+        let Some(chunk_sections) = state.sections.get(&key) else {
+            payloads_outside += 1;
+            continue;
+        };
+        if let Some(record) = anvil_authored_block_entity(chunk_sections, min_y, *pos, payload) {
+            authored.entry(key).or_default().push(record);
+        }
+    }
+    *sections = state.sections;
+    AnvilWindowDrain {
+        leaf,
+        authored,
+        payloads_outside,
+    }
+}
+
+/// A block-entity record's own `x`/`y`/`z`: the position the codec files it under.
+fn anvil_block_entity_pos(record: &AnvilNbt) -> Option<(i32, i32, i32)> {
+    Some((
+        anvil_i32(record, "x")?,
+        anvil_i32(record, "y")?,
+        anvil_i32(record, "z")?,
+    ))
+}
+
+/// Land this window's authored block-entity records in one chunk's list.
+///
+/// A staged payload is what worldgen authored for that position, so it shadows the
+/// record the snapshot would write there and keeps the fresh default off the same
+/// position — the precedence a staged container's `LootTable` needs.
+fn anvil_merge_authored_block_entities(authored: &[AnvilNbt], records: &mut Vec<AnvilNbt>) {
+    for record in authored {
+        let Some(pos) = anvil_block_entity_pos(record) else {
+            continue;
+        };
+        records.retain(|existing| anvil_block_entity_pos(existing) != Some(pos));
+        records.push(record.clone());
+    }
+}
+
 /// Generate and export an explicit `n x n` chunk window (`[ox..ox+n) x [oz..oz+n)`)
 /// in `dim` into a vanilla Anvil world directory (`level.dat` + region `.mca`),
 /// merging into any existing region files at `out_dir` so multi-window captures
 /// (e.g. M2 worldgen parity proof) accumulate cleanly in one world directory.
+///
+/// The window is generated in full before anything is serialized, because a chunk's
+/// feature pass is what queues the leaf ticks and stages the authored block-entity
+/// payloads `anvil_window_drain` then drains: a captured chunk is the generated one
+/// after its queued ticks ran and its payloads materialized, exactly as a native
+/// server saves it.
 fn export_anvil_world_window(
     out_dir: &std::path::Path,
     dim: DimId,
@@ -5818,13 +6281,55 @@ fn export_anvil_world_window(
     let timestamp = anvil_region_timestamp();
     let empty_overlay: HashMap<u32, u32> = HashMap::new();
     let _transaction = anvil_save_transaction_lock();
+    // Every window chunk's sections, generated first and serialized below: the drain
+    // between the two passes reads and rewrites exactly the sections that get
+    // written, so a chunk is never exported from a state its ticks did not see.
+    let mut generated: std::collections::BTreeMap<(i32, i32), Vec<AnvilSection>> =
+        std::collections::BTreeMap::new();
+    for chunks in by_region.values() {
+        for &(cx, cz) in chunks {
+            generated.insert((cx, cz), anvil_export_sections(dim, cx, cz, &empty_overlay));
+        }
+    }
+    let drain = anvil_window_drain(dim, (ox, oz, n), &mut generated);
+    if drain.leaf.ticks > 0
+        || drain.leaf.outside > 0
+        || drain.leaf.unfinished > 0
+        || drain.leaf.writes > 0
+    {
+        eprintln!(
+            "anvil: window leaf drain: {} tick(s) over {} round(s) -> {} distance write(s), \
+             {} outside the window, {} from border generation, {} unfinished",
+            drain.leaf.ticks,
+            drain.leaf.rounds,
+            drain.leaf.writes,
+            drain.leaf.outside,
+            drain.leaf.border,
+            drain.leaf.unfinished
+        );
+    }
+    if !drain.authored.is_empty() || drain.payloads_outside > 0 {
+        eprintln!(
+            "anvil: window payload drain: {} authored block entity record(s), \
+             {} payload(s) outside the window",
+            drain.authored.values().map(Vec::len).sum::<usize>(),
+            drain.payloads_outside
+        );
+    }
     for ((rx, rz), chunks) in by_region {
         let mut updates: HashMap<(i32, i32), AnvilChunkRecord> = HashMap::new();
         for (cx, cz) in chunks {
-            // Materialize sections first so `feature::populate` registers any
-            // generated block entities (spawners, loot chests) before snapshotting.
-            let sections = anvil_export_sections(dim, cx, cz, &empty_overlay);
+            let Some(sections) = generated.remove(&(cx, cz)) else {
+                // Unreachable: the generation pass above covers exactly this window.
+                eprintln!("anvil: window chunk ({cx},{cz}) was never generated; skipping it");
+                continue;
+            };
             let mut block_entities = snapshot_chunk_block_entities(dim, cx, cz);
+            // A staged payload is authored state for its position: it replaces the
+            // snapshot's record there and keeps the fresh default off that position.
+            if let Some(authored) = drain.authored.get(&(cx, cz)) {
+                anvil_merge_authored_block_entities(authored, &mut block_entities);
+            }
             // The authored payloads above are only half of a generated chunk's
             // records: every other block that creates a block entity carries the
             // fresh vanilla one, which nothing in this build materializes.
@@ -13816,6 +14321,257 @@ mod anvil_fresh_block_entity_tests {
         assert_eq!(
             anvil_i32(&decoded.block_entities[1], "z"),
             Some(cz * 16 + 15)
+        );
+    }
+}
+
+#[cfg(all(test, megu_vanilla_data))]
+mod anvil_window_drain_tests {
+    use super::*;
+
+    /// One chunk's section list for `dim` with `placements` written into it, given in
+    /// world coordinates; every other cell is air.
+    fn sections_with(dim: DimId, placements: &[((i32, i32, i32), u32)]) -> Vec<AnvilSection> {
+        let min_y = dim.min_y();
+        let mut sections: Vec<AnvilSection> = (0..dim.height() / 16)
+            .map(|sec| AnvilSection {
+                y: ((min_y + sec * 16) >> 4) as i8,
+                blocks: Box::new([0u32; 4096]),
+                tombstones: HashMap::new(),
+                biomes: None,
+                block_light: None,
+                sky_light: None,
+            })
+            .collect();
+        for &((x, y, z), state) in placements {
+            let section = ((y - min_y) >> 4) as usize;
+            let cell = (((y - min_y) & 15) << 8 | ((z & 15) << 4) | (x & 15)) as usize;
+            sections[section].blocks[cell] = state;
+        }
+        sections
+    }
+
+    fn one_chunk_window(
+        cx: i32,
+        cz: i32,
+        sections: Vec<AnvilSection>,
+    ) -> std::collections::BTreeMap<(i32, i32), Vec<AnvilSection>> {
+        let mut window = std::collections::BTreeMap::new();
+        window.insert((cx, cz), sections);
+        window
+    }
+
+    /// The chunk this export writes, decoded back through the codec: the records a
+    /// vanilla server would read out of the region file.
+    fn saved_state(
+        dim: DimId,
+        sections: Vec<AnvilSection>,
+        block_entities: Vec<AnvilNbt>,
+        cx: i32,
+        cz: i32,
+    ) -> AnvilChunk {
+        let chunk = AnvilChunk {
+            cx,
+            cz,
+            data_version: ANVIL_DATA_VERSION,
+            status: "minecraft:full".to_string(),
+            sections,
+            block_entities,
+            unknown_states: 0,
+            dropped_sections: 0,
+        };
+        let nbt = anvil_chunk_to_nbt(dim, &chunk, dim.min_y() >> 4);
+        anvil_chunk_from_nbt(&nbt, (cx, cz)).expect("the exported chunk decodes")
+    }
+
+    fn cell_state(decoded: &AnvilChunk, dim: DimId, pos: (i32, i32, i32)) -> u32 {
+        anvil_exported_state(&decoded.sections, worldgen::min_y_dim(dim), pos)
+            .expect("the cell is inside the exported chunk")
+    }
+
+    /// The one-tick `LeavesBlock.updateShape` a tree's edge placement scheduled is what
+    /// closes the M2 `*_leaves[distance=...]` delta, so the drain has to land in the
+    /// serialized chunk: the ticked leaf takes its new `distance`, and the leaf that
+    /// change re-arms ticks on the next game tick with its own.
+    #[test]
+    fn a_drained_leaf_tick_updates_the_exported_distance() {
+        let reg = breg().expect("vanilla block data");
+        let log = reg.state_of("minecraft:oak_log", None);
+        let leaves = reg.state_of("minecraft:oak_leaves", None);
+        assert_eq!(
+            reg.get_prop(leaves, "distance").as_deref(),
+            Some("7"),
+            "a placed leaf starts at the vanilla 7 floor"
+        );
+        let dim = DimId::Overworld;
+        let (cx, cz) = (5, -6);
+        // A log, the leaf beside it and one more leaf one cell further out: the first
+        // ticks now, the second on the next game tick.
+        let near = (cx * 16 + 2, 70, cz * 16 + 1);
+        let far = (cx * 16 + 3, 70, cz * 16 + 1);
+        let sections = sections_with(
+            dim,
+            &[((cx * 16 + 1, 70, cz * 16 + 1), log), (near, leaves), (far, leaves)],
+        );
+        let window = one_chunk_window(cx, cz, sections);
+        let mut state = AnvilWindowLeafState::new(dim, (cx, cz, 1), window);
+        let block = leaf_block(reg, leaves).expect("a leaf schedules as its block");
+        let ticks = vec![
+            (near, block),
+            // A tick for a chunk this window does not write: the capture drops that
+            // chunk, so neither its tick nor its result belongs to this window.
+            (((cx + 1) * 16 + 2, 70, cz * 16 + 1), block),
+        ];
+        let drain = anvil_drain_leaf_ticks(&mut state, reg, ticks);
+        assert_eq!(drain.ticks, 1, "only the window's own tick fired");
+        assert_eq!(drain.outside, 1, "the other chunk's tick never runs");
+        assert_eq!(drain.writes, 2, "the changed leaf re-armed its neighbour");
+        assert!(
+            drain.rounds >= 2,
+            "the cascade needs one game tick per step, got {}",
+            drain.rounds
+        );
+        assert_eq!(drain.unfinished, 0, "the cascade settled inside the bound");
+        state.apply_writes();
+        let sections = state.sections.remove(&(cx, cz)).expect("the window chunk");
+        let decoded = saved_state(dim, sections, Vec::new(), cx, cz);
+        assert_eq!(
+            reg.get_prop(cell_state(&decoded, dim, near), "distance")
+                .as_deref(),
+            Some("1"),
+            "a leaf beside a log saves at distance 1, not the placed 7"
+        );
+        assert_eq!(
+            reg.get_prop(cell_state(&decoded, dim, far), "distance")
+                .as_deref(),
+            Some("2"),
+            "the second round lands on the next cell out"
+        );
+    }
+
+    /// A staged loot container reaches the exported `block_entities` as vanilla's own
+    /// record, and it keeps its position against the fresh default record the same
+    /// block would otherwise get.
+    #[test]
+    fn a_staged_loot_container_reaches_the_exported_block_entities() {
+        let reg = breg().expect("vanilla block data");
+        let chest = reg
+            .checked_state("minecraft:chest", &[])
+            .expect("chest resolves");
+        let dim = DimId::Overworld;
+        let (cx, cz) = (2, 3);
+        let pos = (cx * 16 + 4, 40, cz * 16 + 5);
+        let sections = sections_with(dim, &[(pos, chest)]);
+        let payload = crate::generation_payload::GenerationPayload::LootContainer {
+            kind: crate::generation_payload::ContainerKind::Chest,
+            loot_table: "minecraft:chests/simple_dungeon".to_string(),
+            loot_seed: Some(0x51ED),
+        };
+        let record = anvil_authored_block_entity(&sections, dim.min_y(), pos, &payload)
+            .expect("a chest payload authors a record");
+        assert_eq!(anvil_str(&record, "id").as_deref(), Some("minecraft:chest"));
+        assert_eq!(
+            anvil_str(&record, "LootTable").as_deref(),
+            Some("minecraft:chests/simple_dungeon")
+        );
+        assert_eq!(anvil_i64(&record, "LootTableSeed"), Some(0x51ED));
+        // The fresh default is what the position would carry without the payload...
+        let mut defaults = Vec::new();
+        anvil_append_fresh_block_entities(cx, cz, &sections, &mut defaults);
+        assert_eq!(defaults.len(), 1);
+        assert_eq!(
+            anvil_str(&defaults[0], "LootTable"),
+            None,
+            "the default record carries no table"
+        );
+        // ...and the authored payload wins once the drain feeds it in.
+        let mut records = Vec::new();
+        anvil_merge_authored_block_entities(&[record], &mut records);
+        anvil_append_fresh_block_entities(cx, cz, &sections, &mut records);
+        assert_eq!(records.len(), 1, "one record for the position, not two");
+        let decoded = saved_state(dim, sections, records, cx, cz);
+        assert_eq!(decoded.block_entities.len(), 1);
+        let staged = &decoded.block_entities[0];
+        assert_eq!(
+            anvil_block_entity_pos(staged),
+            Some(pos),
+            "the record keeps its own position"
+        );
+        assert_eq!(
+            anvil_str(staged, "LootTable").as_deref(),
+            Some("minecraft:chests/simple_dungeon"),
+            "the table survives the chunk round trip"
+        );
+        assert_eq!(anvil_i64(staged, "LootTableSeed"), Some(0x51ED));
+    }
+
+    /// The configured-spawner and verbatim-compound payloads: a spawner keeps its
+    /// entity id, and a trial spawner or vault's own compound is carried through with
+    /// only the position replaced.
+    #[test]
+    fn staged_spawners_keep_their_authored_configuration() {
+        let reg = breg().expect("vanilla block data");
+        let spawner = reg.state_of("minecraft:spawner", None);
+        let vault = reg.state_of("minecraft:vault", None);
+        let dim = DimId::Overworld;
+        let (cx, cz) = (-1, -2);
+        let spawner_pos = (cx * 16 + 6, 30, cz * 16 + 7);
+        let vault_pos = (cx * 16 + 8, 30, cz * 16 + 9);
+        let sections = sections_with(dim, &[(spawner_pos, spawner), (vault_pos, vault)]);
+        let spawner_record = anvil_authored_block_entity(
+            &sections,
+            dim.min_y(),
+            spawner_pos,
+            &crate::generation_payload::GenerationPayload::SpawnerEntity(
+                "minecraft:blaze".to_string(),
+            ),
+        )
+        .expect("a configured spawner authors a record");
+        assert_eq!(
+            anvil_str(&spawner_record, "id").as_deref(),
+            Some("minecraft:mob_spawner")
+        );
+        let spawn_data = spawner_record.get("SpawnData").expect("SpawnData");
+        let entity = spawn_data.get("entity").expect("SpawnData.entity");
+        assert_eq!(
+            anvil_str(entity, "id").as_deref(),
+            Some("minecraft:blaze"),
+            "the spawner keeps the entity it was configured for"
+        );
+        // A trial spawner/vault payload is the template's whole compound: the authored
+        // keys survive and the position becomes this chunk's.
+        let authored = anvil_obj(&[
+            ("id", anvil_s("minecraft:vault")),
+            ("x", AnvilNbt::Int(0)),
+            ("y", AnvilNbt::Int(0)),
+            ("z", AnvilNbt::Int(0)),
+            (
+                "config",
+                anvil_obj(&[(
+                    "loot_table",
+                    anvil_s("minecraft:chests/trial_chambers/reward"),
+                )]),
+            ),
+        ]);
+        let bytes = crate::nbt::write_named(&crate::nbt::NbtString::text(""), &authored)
+            .expect("serialize the payload");
+        let vault_record = anvil_authored_block_entity(
+            &sections,
+            dim.min_y(),
+            vault_pos,
+            &crate::generation_payload::GenerationPayload::BlockEntityNbt(bytes),
+        )
+        .expect("a vault payload authors a record");
+        assert_eq!(
+            anvil_str(&vault_record, "id").as_deref(),
+            Some("minecraft:vault")
+        );
+        assert_eq!(anvil_block_entity_pos(&vault_record), Some(vault_pos));
+        let config = vault_record.get("config").expect("config");
+        assert_eq!(
+            anvil_str(config, "loot_table").as_deref(),
+            Some("minecraft:chests/trial_chambers/reward"),
+            "the configuration is carried verbatim"
         );
     }
 }
