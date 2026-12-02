@@ -2607,6 +2607,30 @@ impl LeafShape {
     }
 }
 
+/// `TreeFeature.updateLeaves` (`edq.a(dcx,ejj,Set,Set,Set)`), replayed against the pinned jar.
+///
+/// Contract verified by invoking the real method through
+/// `tools/leaf-distance-oracle/LeafDistanceOracle.java` (117 native vectors: this port reproduces
+/// 110 exactly, and the 7 that differ are the vectors whose bucket bin reaches Java's
+/// `TREEIFY_THRESHOLD`, which `generation_leaf_queue::LeafQueue` models and a plain bin emulation
+/// cannot), and by driving per-tree scene probes over the M2 reference worlds: the real method
+/// returns *this port's* field, not the reference world's.
+///
+/// Two consequences worth stating because both are easy to "fix" into a regression:
+///
+/// * `seed=logs`, prefilled=`decorations ∪ roots`, box=`logs ∪ roots ∪ foliage ∪ decorations`.
+///   `foliage` only widens the box; it never seeds and is never prefilled.
+/// * `LeavesBlock.getOptionalDistanceAt` is `empty` for a state without the leaf `distance`
+///   property but `OptionalInt.of(0)` for anything in `minecraft:logs`, so a foreign log reached
+///   from any depth re-enters bucket 0 and resets the cursor. `BReg::distance_from_log` mirrors
+///   that on purpose; do not "correct" it to `empty`.
+///
+/// The remaining M2 `*_leaves[distance=...]` parity delta is not this walk. The dominant `±1`
+/// cells are exactly the cells where the reference world's value equals `min(neighbour)+1`
+/// (95% against a 65-74% baseline for the rest): those are the leaves `StructureTemplate
+/// .updateShapeAtEdge` scheduled a one-tick `LeavesBlock.updateShape`/`updateDistance` fix for
+/// after the tree was placed. This function records them (`schedule_leaf_edge_fast`), and a chunk
+/// export taken before the runtime drains them carries the pre-tick field.
 fn update_leaves(
     ctx: &mut FC,
     logs: &[P3],
@@ -3375,6 +3399,76 @@ mod tests {
             117,
             "native leaf vectors must not be empty/truncated"
         );
+    }
+
+    /// A leaf that shares a trunk *column* settles one bucket deeper than its distance to the
+    /// nearest log, and only the ring of one level survives at 1.
+    ///
+    /// This is the counter-intuitive shape of the 1.21.1 bucket walk, not a port artefact: the
+    /// first leaf of a level popped out of bucket 1 re-queues its unfilled vertical sibling into
+    /// bucket 2 (the sibling's state is still `distance=7`, so `min(7, depth+1)` is 2), the
+    /// sibling is written 1 when bucket 1 reaches it, and then written 2 when bucket 2 does.
+    /// Which level keeps 1 is decided by the `HashSet` bin order of the two rings.
+    ///
+    /// Every expected value below was produced by the pinned `TreeFeature.updateLeaves`
+    /// (`edq.a(dcx,ejj,Set,Set,Set)`) itself, invoked through the repository's own
+    /// `tools/leaf-distance-oracle/LeafDistanceOracle.java` harness on exactly this scene, not by
+    /// this port. It is the guard for the M2 `*_leaves[distance=...]` class: those diffs are the
+    /// suspended `Block{minecraft:*_leaves}:1` edge ticks, so "make every leaf its BFS distance"
+    /// here would break native fidelity instead of restoring it.
+    #[test]
+    fn trunk_column_ring_settles_at_the_native_bucket_depth() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
+        let reg = breg().unwrap();
+        // Two-log trunk at x=1,z=1 with a full four-leaf ring at each level, plus the two
+        // corners; a 3x3x3 box is the whole scene.
+        let logs = [(1, 0, 1), (1, 1, 1)];
+        let min = (0, 0, 0);
+        let max = (2, 2, 2);
+        let cells: [((i32, i32, i32), &str); 14] = [
+            ((1, 0, 0), "2"),
+            ((1, 0, 2), "2"),
+            ((0, 0, 1), "2"),
+            ((2, 0, 1), "2"),
+            ((1, 1, 0), "1"),
+            ((1, 1, 2), "1"),
+            ((0, 1, 1), "1"),
+            ((2, 1, 1), "1"),
+            ((1, 2, 0), "2"),
+            ((1, 2, 2), "2"),
+            ((0, 2, 1), "2"),
+            ((2, 2, 1), "2"),
+            ((0, 0, 0), "2"),
+            ((2, 2, 2), "3"),
+        ];
+        let mut g = crate::worldgen::Gen::load(0, crate::name_to_state).unwrap();
+        for x in min.0..=max.0 {
+            for y in min.1..=max.1 {
+                for z in min.2..=max.2 {
+                    g.feat_write(x, y, z, 0);
+                }
+            }
+        }
+        let log_state = reg.state_of("minecraft:oak_log", None);
+        for (x, y, z) in logs {
+            g.feat_write(x, y, z, log_state);
+        }
+        let leaf_state = reg.state_of("minecraft:oak_leaves", None);
+        for ((x, y, z), _) in cells {
+            g.feat_write(x, y, z, leaf_state);
+        }
+        let mut ctx = FC::new(&mut g);
+        // `min`/`max` are only the box extent; tree leaves seed no bucket and are not prefilled.
+        let _ = update_leaves(&mut ctx, &logs, &[], &[min, max], &[]);
+        for ((x, y, z), want) in cells {
+            let st = ctx.get(x, y, z);
+            assert_eq!(
+                reg.get_prop(st, "distance").as_deref(),
+                Some(want),
+                "native bucket depth at {x},{y},{z}"
+            );
+        }
     }
 
     #[test]
