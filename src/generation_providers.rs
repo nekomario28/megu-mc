@@ -854,7 +854,8 @@ pub(crate) enum PM {
     Biome,
     BlockPred(Pr),
     Rarity(i32),
-    Fixed,
+    /// `eip` (`FixedPlacement`): the listed positions, and nothing else.
+    Fixed(Vec<(i32, i32, i32)>),
     SurfaceRel(HeightmapKind, i32, i32), // inclusive offsets; i32::MIN/MAX when absent
     SurfWaterDepth(i32),
     NoiseCount(i32, f64, f64),
@@ -889,9 +890,22 @@ pub(crate) fn p_mod(j: &J) -> Option<PM> {
         "height_range" => PM::HeightRange(p_hp(js(j, "height")?)?),
         "heightmap" => PM::Heightmap(p_heightmap(j)?),
         "biome" => PM::Biome,
-        // keeps the position (used by the end platform); unparsed it was dropped,
-        // which silently changed the modifier count for that feature
-        "fixed_placement" => PM::Fixed,
+        // `eip` (`FixedPlacement`) owns its `positions` list: `eip.a_(eiw,ayw,jd)` yields
+        // exactly the listed positions whose chunk (`x` and `z`) is the origin's, and an empty
+        // stream in every other chunk - so the feature is not placed there at all. Keeping the
+        // incoming position instead (the old reading) placed `minecraft:end_platform` in *every*
+        // `the_end` chunk at its chunk corner: its 5x5 air box at `y = 0..2` then erased the
+        // obsidian rim of a neighbouring spike (42 End cells, M2 capture).
+        "fixed_placement" => {
+            let mut positions = Vec::new();
+            for p in jarr(j, "positions")? {
+                let [J::Num(x), J::Num(y), J::Num(z)] = p.as_arr()?.as_slice() else {
+                    return None;
+                };
+                positions.push((*x as i32, *y as i32, *z as i32));
+            }
+            PM::Fixed(positions)
+        }
         "block_predicate_filter" => PM::BlockPred(p_pred(js(j, "predicate")?)?),
         "rarity_filter" => PM::Rarity(jint(j, "chance", 1)),
         "surface_relative_threshold_filter" => PM::SurfaceRel(
@@ -1869,7 +1883,10 @@ mod tests {
                 "heightmap",
             ),
             (r#"{"type":"biome"}"#, "biome"),
-            (r#"{"type":"fixed_placement"}"#, "fixed"),
+            (
+                r#"{"type":"fixed_placement","positions":[[100,49,0]]}"#,
+                "fixed",
+            ),
             (
                 r#"{"type":"block_predicate_filter","predicate":{"type":"solid"}}"#,
                 "blockpred",
@@ -1897,8 +1914,8 @@ mod tests {
             matches!(p_mod(&j(r#"{"type":"random_chance","chance":0.25}"#)), Some(PM::RandomChance(c)) if (c - 0.25).abs() < 1e-6)
         );
         assert!(matches!(
-            p_mod(&j(r#"{"type":"fixed_placement"}"#)),
-            Some(PM::Fixed)
+            p_mod(&j(r#"{"type":"fixed_placement","positions":[[100,49,0]]}"#)),
+            Some(PM::Fixed(p)) if p == vec![(100, 49, 0)]
         ));
         assert!(matches!(
             p_mod(&j(r#"{"type":"carving_mask"}"#)),
@@ -1907,6 +1924,9 @@ mod tests {
         // Missing required provider fails closed; unknown type fails closed.
         assert!(p_mod(&j(r#"{"type":"count"}"#)).is_none());
         assert!(p_mod(&j(r#"{"type":"height_range"}"#)).is_none());
+        // `positions` is a required `fixed_placement` field (`eip`'s codec), so a modifier
+        // without it fails closed instead of silently keeping the placement origin.
+        assert!(p_mod(&j(r#"{"type":"fixed_placement"}"#)).is_none());
         assert!(p_mod(&j(r#"{"type":"bogus_modifier"}"#)).is_none());
         // `random_offset` is the 1.21.1 spelling of `offset`.
         assert!(matches!(

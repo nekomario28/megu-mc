@@ -2777,10 +2777,16 @@ fn gen_huge_fungus(ctx: &mut FC, rng: &mut Xor, pos: (i32, i32, i32), c: &HugeFu
     if rng.next_bound(12) == 0 {
         height *= 2;
     }
-    // A `LevelHeightAccessor` question (build height), not `ChunkGenerator.getGenDepth()`:
-    // 1.21.1 gives the Nether 0/128 in `noise_settings` and 0/256 in
-    // `dimension_type/the_nether.json`, and this bound is the level's.
-    if !c.planted && y + height + 1 >= ctx.g.world_min_y + ctx.g.world_height {
+    // `eco.a(ecg)` 112..135 asks the **chunk generator**, not the level:
+    // `ctx.c()` is a `ChunkGenerator` (`duz`) and `duz.e()` is `getGenDepth()`, which
+    // `NoiseBasedChunkGenerator` (`dzb.e`) answers from `NoiseSettings.height()` (`dzg.d`).
+    // That is the generator window `Gen::min_y`/`Gen::height` (0/128 for the Nether), while
+    // `dimension_type/the_nether.json` gives the *world* window `Gen::world_height` 256 - the
+    // two differ by 2x for both non-overworld dimensions. Using the world window here made
+    // the abort unreachable in the Nether, so a fungus vanilla rejects after its two draws
+    // ran the whole stem/hat/`nextFloat` sequence here and shifted every later draw of the
+    // chunk (`ecn`'s `planted` skips the test entirely).
+    if !c.planted && y + height + 1 >= ctx.g.height {
         return;
     }
     let huge = !c.planted && rng.next_f32() < 0.06;
@@ -6701,7 +6707,19 @@ fn apply_modifiers(
             }
             return;
         }
-        PM::Fixed => true,
+        PM::Fixed(positions) => {
+            // `FixedPlacement.getPositions` (`eip.a_(eiw,ayw,jd)`): only the listed positions
+            // whose chunk - `SectionPos.blockToSectionCoord` of `x` and `z`, the y is ignored -
+            // is the placement origin's chunk are yielded, and the stream is empty in every
+            // other chunk, so the feature is not placed there at all. The listed position
+            // *replaces* the origin, `y` included.
+            for &p in positions {
+                if (p.0 >> 4, p.2 >> 4) == (pos.0 >> 4, pos.2 >> 4) {
+                    apply_modifiers(rest, pf, pf_mask, fr, ctx, rng, p);
+                }
+            }
+            return;
+        }
         PM::Biome => {
             let trace_spec = env_str!("BIOMEF_TRACE");
             let fast = fr.bit_ok
@@ -6967,7 +6985,15 @@ fn mod_positions(
                 out.push((pos.0, top, pos.2));
             }
         }
-        PM::Fixed => out.push(pos),
+        PM::Fixed(positions) => {
+            // Same stream as the incremental path above: the listed positions in the origin's
+            // own chunk, nothing elsewhere.
+            for &p in positions {
+                if (p.0 >> 4, p.2 >> 4) == (pos.0 >> 4, pos.2 >> 4) {
+                    out.push(p);
+                }
+            }
+        }
         PM::Biome => {
             if let Some(b) = ctx.biome(pos.0, pos.1, pos.2) {
                 if fr
@@ -14277,6 +14303,153 @@ mod audit1_feature_tests {
         stage_end_crystal(row);
         assert_eq!(take_staged_end_crystals(), vec![row]);
         assert!(drain_generated_end_crystals().is_empty());
+    }
+}
+
+/// The two placement/origin facts the 1.21.1 bytecode pins and the M2 re-capture measured:
+/// `FixedPlacement` owns its positions (the End's 42 obsidian cells) and `HugeFungusFeature`
+/// bounds its own height by `ChunkGenerator.getGenDepth()`, not by the level's build height.
+#[cfg(test)]
+mod end_platform_and_huge_fungus_origin_tests {
+    #[cfg(megu_vanilla_data)]
+    use super::{freg, gen_pf, gen_huge_fungus, p_pf, FC, Gen, HugeFungusCfg, PM, Pr, Xor};
+    #[cfg(megu_vanilla_data)]
+    use crate::block_registry::breg;
+    #[cfg(megu_vanilla_data)]
+    use crate::json::jparse;
+
+    /// `eip` (`FixedPlacement`) `.a_(eiw, ayw, jd)`: the stream is the listed positions whose
+    /// chunk - `SectionPos.blockToSectionCoord` of `x` and `z`, never `y` - is the placement
+    /// origin's chunk, and it is **empty** in every other chunk. The listed position replaces
+    /// the origin, `y` included.
+    ///
+    /// So `minecraft:end_platform` lands once, at (100, 49, 0) in chunk (6, 0). The previous
+    /// reading kept the incoming origin for every chunk, which put the platform's 5x5 air box
+    /// at `y = 0..2` on each `the_end` chunk corner; the box of chunk (3, 0) (x 46..50,
+    /// z -2..2) then erased the obsidian rim of the spike centred on (42, 0) inside chunk
+    /// (2, 0) - exactly the 42 `obsidian -> air` cells of the M2 capture. This test fails
+    /// against the old reading: the chunk-(2, 0) pass would write instead of staying empty.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn fixed_placement_yields_only_its_own_chunk_at_the_listed_position() {
+        // Touches process-global server state; serialized on the world guard.
+        let _guard = crate::world_guard();
+        let reg = breg().expect("block registry");
+        let fr = freg();
+        // The vanilla `placed_feature/end_platform.json` body without its trailing `biome`
+        // modifier, so the assertion does not depend on the biome at (100, 49, 0); the
+        // `fixed_placement` modifier itself is verbatim.
+        let json = jparse(
+            br#"{
+                "feature": { "type": "minecraft:end_platform", "config": {} },
+                "placement": [
+                    { "type": "minecraft:fixed_placement", "positions": [[100, 49, 0]] }
+                ]
+            }"#,
+        )
+        .expect("parse end_platform placed feature");
+        let pf = p_pf(&json).expect("end_platform placed feature");
+
+        let mut g = Gen::load(0, crate::name_to_state).expect("gen");
+        let mut ctx = FC::new(&mut g);
+        ctx.test_default_air = true;
+        let mut rng = Xor::seed_worldgen(1);
+
+        // Chunk (2, 0) - the chunk of the M2 divergence - does not hold the fixed position.
+        gen_pf(&pf, fr, &mut ctx, &mut rng, (2 << 4, 0, 0));
+        assert!(
+            ctx.wr.is_empty(),
+            "a chunk without a fixed position must place nothing, got {} writes",
+            ctx.wr.len()
+        );
+
+        // Chunk (6, 0) does: obsidian at `origin.y - 1` over a 5x5 box, no `y = 0..2` box.
+        gen_pf(&pf, fr, &mut ctx, &mut rng, (6 << 4, 0, 0));
+        let obsidian = reg.state_of("minecraft:obsidian", None);
+        assert_eq!(
+            ctx.wr.len(),
+            25,
+            "the platform writes the one obsidian layer only (air cells already hold air)"
+        );
+        for dx in -2i32..=2 {
+            for dz in -2i32..=2 {
+                assert_eq!(
+                    ctx.get(100 + dx, 48, dz),
+                    obsidian,
+                    "obsidian at (100 + {dx}, 48, {dz})"
+                );
+                assert!(
+                    !ctx.wr.contains_key(&(100 + dx, 49, dz))
+                        && !ctx.wr.contains_key(&(100 + dx, 50, dz))
+                        && !ctx.wr.contains_key(&(100 + dx, 51, dz)),
+                    "the air layers above the platform must sit at 49..51, never on a corner"
+                );
+            }
+        }
+
+        // The pinned datapack is the production source for that modifier, so when this tree has
+        // the vanilla pack unpacked the live placed feature must carry exactly that position.
+        // (The pack is a runtime asset, not vendored here, so the assertion cannot be
+        // unconditional; the parse path above already runs through `p_pf`.)
+        if let Some(live) = fr.placed.get("minecraft:end_platform") {
+            assert!(
+                live.mods
+                    .iter()
+                    .any(|m| matches!(m, PM::Fixed(p) if p == &vec![(100, 49, 0)])),
+                "the pinned end_platform placed feature must carry its fixed position"
+            );
+        }
+    }
+
+    /// `eco.a(ecg)` (112..135) compares `origin.y + height + 1` against
+    /// `ctx.c().e()` = `ChunkGenerator.getGenDepth()`; `dzb.e()` reads
+    /// `NoiseSettings.height()` (`dzg.d`). That is the **generator** window, which
+    /// `dimension_type` doubles for the Nether: `noise_settings/nether.json` gives
+    /// `{min_y: 0, height: 128}` while `dimension_type/the_nether.json` gives `{0, 256}`.
+    /// The port used the world window, so the abort was unreachable in the Nether and a
+    /// fungus vanilla drops after its two draws ran the whole stem/hat/`nextFloat` sequence
+    /// here instead - one extra draw set shifts every later placement of the chunk.
+    ///
+    /// The cell above the base is netherrack, so the old path is visible: it clears the
+    /// origin to air before placing the stem.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn huge_fungus_bounds_its_height_by_the_generator_depth() {
+        let _guard = crate::world_guard();
+        let reg = breg().expect("block registry");
+        let mut g = Gen::load(0, crate::name_to_state).expect("gen");
+        // Nether-shaped windows: the generator's 0/128 and `dimension_type`'s 0/256.
+        g.min_y = 0;
+        g.height = 128;
+        g.world_min_y = 0;
+        g.world_height = 256;
+        let mut ctx = FC::new(&mut g);
+        ctx.test_default_air = true;
+
+        let nylium = reg.state_of("minecraft:crimson_nylium", None);
+        let netherrack = reg.state_of("minecraft:netherrack", None);
+        let cfg = HugeFungusCfg {
+            base: nylium,
+            stem: reg.state_of("minecraft:crimson_stem", None),
+            hat: reg.state_of("minecraft:nether_wart_block", None),
+            decor: reg.state_of("minecraft:shroomlight", None),
+            replaceable: Pr::True,
+            planted: false,
+        };
+        // Any `height` in 4..=26 clears the generator depth here (`126 + 4 + 1 = 131 >= 128`)
+        // while staying inside the world window (`126 + 26 + 1 = 153 < 256`), so the two
+        // bounds disagree for every draw.
+        let (x, y, z) = (0, 126, 0);
+        ctx.set(x, y - 1, z, nylium);
+        ctx.set(x, y, z, netherrack);
+        let mut rng = Xor::seed_worldgen(7);
+        gen_huge_fungus(&mut ctx, &mut rng, (x, y, z), &cfg);
+        assert_eq!(
+            ctx.get(x, y, z),
+            netherrack,
+            "an aborted fungus must not clear its origin, and must not place a stem"
+        );
+        assert_eq!(ctx.wr.len(), 2, "only the two seeded cells are written");
     }
 }
 
