@@ -29,6 +29,13 @@
 //!   radius 5 vs radius 0 step-edge smoothness plus the vanilla
 //!   `entity_outline` post chain's glowing silhouette border, composited
 //!   side-by-side (`04_menu_blur_and_outline.png`).
+//! * `gallery_05_vanilla_client_jar_textured_sky_frame` — the same capture
+//!   path with `VanillaWorldAssets` decoded from the user's own client JAR
+//!   instead of the procedural fallback: it proves the JAR's texels reach the
+//!   GPU (the celestial billboards, the biome-tint sampler and the block-break
+//!   strip) and dumps `05_vanilla_jar_sun.png`. Without a local client JAR the
+//!   fixture captures nothing and asserts nothing, so a clean-room checkout
+//!   stays green.
 //!
 //! Every GPU test acquires its device through
 //! [`megu_client_gpu::renderer::gpu_device_for_test`], the single skip
@@ -40,11 +47,13 @@ use megu_client_gpu::atmosphere::{
     AtmosphereParams, BiomeAtmosphereBlender, CameraFluid, ChunkFadeTracker, VolumetricCaustics,
     VolumetricFrame, VolumetricLightConfig, VolumetricLightPass,
 };
+use megu_client_gpu::crack_overlay_pass::pack_destroy_stage_strip;
 use megu_client_gpu::gpu_texture::shadow_compare_sampler;
 use megu_client_gpu::hdr_tonemap::{
     compute_target_exposure_from_histogram, histogram_bin, scene_log_luminance, HdrPostPipeline,
     HdrTonemapConfig, TonemapMode, HDR_OUTPUT_FORMAT, TONEMAP_HISTOGRAM_BINS,
 };
+use megu_client_gpu::live_session::SessionPaths;
 use megu_client_gpu::menu_blur::MenuBlur;
 use megu_client_gpu::post_chain::{
     PostChainInput, PostChainRuntime, PostChainSpec, ProgramSpec, VANILLA_ENTITY_OUTLINE_POST_JSON,
@@ -53,7 +62,10 @@ use megu_client_gpu::renderer::{
     gpu_device_for_test, write_rgba_png, CaptureFrameMeta, CapturedFrame, GpuDevice, GpuRenderer,
     OFFSCREEN_FORMAT,
 };
-use megu_client_gpu::vanilla_world_assets::VanillaWorldAssets;
+use megu_client_gpu::vanilla_bootstrap::{is_valid_jar_candidate, VanillaAssetResolver};
+use megu_client_gpu::vanilla_world_assets::{
+    VanillaColormap, VanillaEnvTexture, VanillaMiscOverlay, VanillaWorldAssets,
+};
 use megu_client_gpu::{aligned_copy_bytes_per_row, build_demo_scene, Camera};
 use megu_client_mesh::RenderBackendPreference;
 use megu_core::rev::{UiLayer, UiLayerBus};
@@ -2027,4 +2039,211 @@ fn gallery_04_menu_blur_and_entity_outline_postchain() {
         &sheet_frame.rgba,
     );
     dump_gallery_meta("04_menu_blur_and_outline.png", &sheet_frame);
+}
+
+// ---------------------------------------------------------------------------
+// gallery_05 — the client JAR's own texels behind the same capture path
+// ---------------------------------------------------------------------------
+//
+// Frames 01-04 render from `VanillaWorldAssets::fallback()`: deterministic
+// procedural art that proves the composite path, the UI atlas seam and the post
+// chain, never that a decoded vanilla texture reached the GPU. This frame
+// closes that gap where the host can answer it — a local client JAR — and
+// asserts nothing about pixels when there is no JAR to sample, so a clean-room
+// checkout stays green.
+
+/// The client JAR this host can prove the textured path with, if any.
+///
+/// `MEGU_VANILLA_CLIENT_JAR` is checked first because the Python corpus oracles
+/// (`tools/parity_corpus/jar.py`) read that name, so one export serves both
+/// toolchains. An exported JAR that is not readable is a broken environment
+/// rather than an absent one: failing here keeps a fixture that silently
+/// measured nothing from reading as green.
+fn gallery_client_jar() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("MEGU_VANILLA_CLIENT_JAR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+    {
+        assert!(
+            is_valid_jar_candidate(&path),
+            "MEGU_VANILLA_CLIENT_JAR={} is not a readable client JAR",
+            path.display()
+        );
+        return Some(path);
+    }
+    // The production chain: launcher `versions/<id>/<id>.jar` and metadata
+    // library slots, then Megu's own bootstrap cache.
+    VanillaAssetResolver::for_session(&SessionPaths::default()).resolve_jar()
+}
+
+#[test]
+fn gallery_05_vanilla_client_jar_textured_sky_frame() {
+    let Some(ctx) = gpu_device_for_test(RenderBackendPreference::Auto) else {
+        return;
+    };
+    // A client JAR is a user-supplied local input, not repository data, so its
+    // absence is an ordinary precondition of this fixture and not a GPU skip.
+    let Some(jar) = gallery_client_jar() else {
+        eprintln!(
+            "gallery 05: no vanilla client JAR (MEGU_VANILLA_CLIENT_JAR or a launcher cache); \
+             the jar-backed textured frame was not captured"
+        );
+        return;
+    };
+
+    let jar_assets = VanillaWorldAssets::load_from_jar_and_packs(Some(&jar), &[]);
+    let fallback_assets = VanillaWorldAssets::fallback();
+
+    // Premise 1: the loader decoded the archive. A catalogued texture that still
+    // reports `from_jar == false` is a procedural stand-in where vanilla art
+    // belongs, and every pixel drawn from it would be approximate.
+    let mut approximate: Vec<String> = Vec::new();
+    for id in VanillaEnvTexture::ALL {
+        if !jar_assets.env_texture(id).from_jar {
+            approximate.push(id.path().to_owned());
+        }
+    }
+    for id in VanillaColormap::ALL {
+        if !jar_assets.colormap(id).from_jar {
+            approximate.push(id.path().to_owned());
+        }
+    }
+    for id in VanillaMiscOverlay::ALL {
+        if !jar_assets.misc_overlay(id).from_jar {
+            approximate.push(id.path().to_owned());
+        }
+    }
+    for (stage, texture) in jar_assets.destroy_stages.iter().enumerate() {
+        if !texture.from_jar {
+            approximate.push(format!("destroy stage {stage}"));
+        }
+    }
+    assert!(
+        approximate.is_empty(),
+        "the client JAR {} did not supply {}; loader notes: {:?}",
+        jar.display(),
+        approximate.join(", "),
+        jar_assets.notes
+    );
+
+    // Premise 2: the production tint sampler returns the JAR's texels. Vanilla
+    // indexes `grass.png` at `(1 - temperature, 1 - downfall * temperature)`;
+    // reading the loaded sheet at that coordinate is what separates "the seam
+    // samples the decoded art" from "the seam computes a plausible green".
+    let grass = jar_assets.colormap(VanillaColormap::Grass);
+    assert_eq!(
+        (grass.width, grass.height),
+        (256, 256),
+        "a vanilla colormap sheet is 256x256 texels"
+    );
+    let mut sampled = 0usize;
+    let mut differing = 0usize;
+    for temperature_step in 0..16u32 {
+        for downfall_step in 0..16u32 {
+            let (temperature, downfall) =
+                (temperature_step as f32 / 15.0, downfall_step as f32 / 15.0);
+            let x = ((1.0 - temperature) * 255.0) as u32;
+            let y = ((1.0 - downfall * temperature) * 255.0) as u32;
+            let at = (y as usize * grass.width as usize + x as usize) * 4;
+            let texel = [grass.rgba[at], grass.rgba[at + 1], grass.rgba[at + 2]];
+            assert_eq!(
+                jar_assets.sample_biome_tint(temperature, downfall),
+                texel,
+                "biome tint at ({temperature}, {downfall}) is not the JAR texel"
+            );
+            sampled += 1;
+            if fallback_assets.sample_biome_tint(temperature, downfall) != texel {
+                differing += 1;
+            }
+        }
+    }
+    assert!(
+        differing * 2 > sampled,
+        "the procedural colormap agrees with the JAR sheet at {differing}/{sampled} samples, \
+         so this comparison cannot tell decoded art from the fallback"
+    );
+
+    // Premise 3: the RGBA strip the block-break pass samples carries the JAR's
+    // ten crack sheets instead of this module's fracture fallback.
+    let strip = pack_destroy_stage_strip(&jar_assets);
+    assert!(
+        !strip.fallback_stages.iter().any(|fallback| *fallback),
+        "a destroy stage in the GPU strip is procedural, not the JAR sheet"
+    );
+    let (tile_width, tile_height) = (strip.tile_width as usize, strip.height as usize);
+    for (stage, source) in jar_assets.destroy_stages.iter().enumerate() {
+        assert_eq!(
+            (source.width as usize, source.height as usize),
+            (tile_width, tile_height),
+            "stage {stage} does not match the strip's packed tile size"
+        );
+        for row in 0..tile_height {
+            let src = row * tile_width * 4;
+            let dst = (row * strip.width as usize + stage * tile_width) * 4;
+            assert_eq!(
+                &strip.rgba[dst..dst + tile_width * 4],
+                &source.rgba[src..src + tile_width * 4],
+                "destroy stage {stage} row {row} in the GPU strip is not the JAR texel"
+            );
+        }
+    }
+
+    // Noon puts the sun overhead (`compute_sun_direction(6_000)` is `[0, 1, 0]`)
+    // and the camera is pitched up at it, so the sun's 33.4° billboard covers a
+    // fifth of the frame: the frame's pixels are the uploaded
+    // `environment/sun.png` texels, magnified across the screen.
+    let (w, h) = (160u32, 90u32);
+    let camera = Camera {
+        position: [8.0, 15.0, 26.0],
+        yaw_deg: 0.0,
+        pitch_deg: 75.0,
+        ..Camera::default()
+    };
+    let atmosphere = BiomeAtmosphereBlender::new(AtmosphereParams::default());
+    let fades = ChunkFadeTracker::new();
+    let mut renderer = GpuRenderer::new(ctx, OFFSCREEN_FORMAT);
+    renderer
+        .upload_scene(&build_demo_scene(camera.position))
+        .expect("demo scene upload");
+    renderer.set_visual_style(VisualStylePreset::Vanilla);
+    let capture = |renderer: &mut GpuRenderer, assets: &VanillaWorldAssets| {
+        renderer.upload_world_env_assets(assets);
+        renderer.set_world_env_frame(
+            0,
+            0.0,
+            0.0,
+            0,
+            CameraFluid::None,
+            false,
+            0,
+            [0.0, 1.0, 0.0],
+            0.0,
+        );
+        renderer
+            .capture_frame_view(w, h, &camera, &atmosphere, &fades, 6_000, &[], 0.0)
+            .expect("sky captured frame")
+    };
+    let fallback_frame = capture(&mut renderer, &fallback_assets);
+    let jar_frame = capture(&mut renderer, &jar_assets);
+    for (label, frame) in [("fallback", &fallback_frame), ("jar", &jar_frame)] {
+        assert_eq!(frame.meta.preset, VisualStylePreset::Vanilla);
+        assert_eq!(frame.rgba.len(), (w * h * 4) as usize);
+        assert!(
+            frame.rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255),
+            "{label} sky frame must stay opaque"
+        );
+    }
+    // The celestial billboards sample the uploaded textures directly, so the
+    // same scene carrying the JAR's texels cannot render the same pixels as the
+    // procedural ones. Identical pixels would mean the upload never reached the
+    // pass — exactly the defect this frame exists to catch.
+    let differ = count_differing(&jar_frame.rgba, &fallback_frame.rgba);
+    assert!(
+        differ > 100,
+        "the jar-backed frame differs from the fallback frame in only {differ} pixels: the \
+         uploaded environment texels never reached the celestial pass"
+    );
+    assert_meta_sidecar_complete(&jar_frame, "05_vanilla_jar_sun.png");
+    dump_gallery("05_vanilla_jar_sun.png", w, h, &jar_frame.rgba);
+    dump_gallery_meta("05_vanilla_jar_sun.png", &jar_frame);
 }

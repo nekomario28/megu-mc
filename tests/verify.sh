@@ -90,6 +90,11 @@ python3 tests/vanilla_lightmap_sky_oracle_test.py
 # The pixel-parity comparator is only trustworthy if a broken one cannot read as
 # green, so its fail-closed self-test is a gate and not a manual check.
 python3 tests/pixel_parity_gate.py --self-test
+# The CF-5 proof runner turns that comparator into a receipt (repeat parity,
+# baseline parity, sidecars, GUI atlas evidence, hardware adapter). Its own
+# cases are hermetic: `--capture` is exercised through an injected runner, so
+# this gate never invokes Cargo.
+python3 tests/cf5_pixel_proof_test.py
 python3 tests/prepare_vanilla_1211_test.py
 python3 tests/parity_corpus_test.py
 python3 tests/port_ledger_test.py
