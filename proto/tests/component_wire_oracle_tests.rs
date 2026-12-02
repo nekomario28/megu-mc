@@ -239,12 +239,11 @@ fn the_repository_table_is_the_jar_table() {
     assert_eq!(pinned.len(), COMPONENT_COUNT, "{ARTIFACT} pinned payload rows");
     for (id, row) in pinned.iter().enumerate() {
         assert_eq!(field_usize(row, "id"), id, "pinned row {id} is out of order");
-        if !field_bool(row, "accepted") {
-            // `lock` and `container_loot` are opaque NBT here: the empty compound
-            // is not a value vanilla's own codec can decode, which is exactly why
-            // this lane records the jar's answer instead of a hand-written one.
-            continue;
-        }
+        assert!(
+            field_bool(row, "accepted"),
+            "pinned payload {id} ({}) is not a value the pinned jar decodes",
+            field_str(row, "name")
+        );
         assert!(
             field_bool(row, "canonical"),
             "pinned payload {id} ({}) is not canonical: vanilla re-encodes it differently",

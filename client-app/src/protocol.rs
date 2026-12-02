@@ -10821,8 +10821,8 @@ mod tests {
         "020001010000", // 52 container
         "0106666163696e67056e6f727468", // 53 block_state
         "010a000102", // 54 bees
-        "0a00", // 55 lock
-        "0a00", // 56 container_loot
+        "0800046c6f636b", // 55 lock
+        "0a08000a6c6f6f745f7461626c65001f6d696e6563726166743a6368657374732f73696d706c655f64756e67656f6e00", // 56 container_loot
     ];
 
     fn hex_payload(hex: &str) -> Vec<u8> {

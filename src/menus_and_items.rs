@@ -14162,6 +14162,15 @@ fn slot_read_optional_nbt(b: &[u8], p: &mut usize) -> Option<()> {
     }
 }
 
+/// An anonymous text-component root: the three roots
+/// `ComponentSerialization.CODEC` serializes to.
+fn slot_read_text_root(b: &[u8], p: &mut usize) -> Option<()> {
+    if !(8..=10).contains(b.get(*p)?) {
+        return None;
+    }
+    slot_read_text(b, p)
+}
+
 fn slot_read_text(b: &[u8], p: &mut usize) -> Option<()> {
     // Text components are unnamed NBT values, commonly strings or compounds.
     slot_read_nbt(b, p)
@@ -14370,8 +14379,13 @@ fn slot_read_component(b: &[u8], p: &mut usize, ty: i64, depth: usize) -> Option
         14 | 15 | 17 | 21 => {} // Unit components have zero-byte payloads.
         // Opaque `TAG_Compound` values (`custom_data`, `intangible_projectile`,
         // `map_decorations`, `debug_stick_state`, `entity_data`,
-        // `bucket_entity_data`, `block_entity_data`, `lock`, `container_loot`).
-        19 | 27 | 36..=39 | 55 | 56 => slot_read_nbt_root(b, p, 10)?,
+        // `bucket_entity_data`, `block_entity_data`, `container_loot`).
+        19 | 27 | 36..=39 | 56 => slot_read_nbt_root(b, p, 10)?,
+        // `lock` carries the key text, so the jar writes a text component: a
+        // `TAG_String` for plain text, `TAG_List` for an `extra` array and
+        // `TAG_Compound` for a structured one. A compound-only root would
+        // refuse the plain string the jar writes for `lock="Megu"`.
+        55 => slot_read_text_root(b, p)?,
         // `recipes` has no network codec: the value is the anonymous tag
         // `Codec.list(ResourceLocation.CODEC)` writes, whose root is `TAG_List`.
         43 => slot_read_nbt_root(b, p, 9)?,
@@ -34082,8 +34096,8 @@ mod component_wire_owner_parity_tests {
         "020001010000", // 52 container
         "0106666163696e67056e6f727468", // 53 block_state
         "010a000102", // 54 bees
-        "0a00", // 55 lock
-        "0a00", // 56 container_loot
+        "0800046c6f636b", // 55 lock
+        "0a08000a6c6f6f745f7461626c65001f6d696e6563726166743a6368657374732f73696d706c655f64756e67656f6e00", // 56 container_loot
     ];
 
     fn hex_payload(hex: &str) -> Vec<u8> {

@@ -1071,6 +1071,19 @@ fn write_block_predicate(w: &mut WireWriter, value: &BlockPredicate) {
     }
 }
 
+/// An anonymous text-component root (`TAG_String`, `TAG_List`, `TAG_Compound`)
+/// keeping the bytes verbatim: the three roots a text component serializes to.
+fn read_text_root(r: &mut WireReader<'_>) -> Result<Vec<u8>, ProtoError> {
+    let root = *r.rest().first().ok_or(ProtoError::UnexpectedEof {
+        needed: 1,
+        remaining: 0,
+    })?;
+    if !(8..=10).contains(&root) {
+        return Err(invalid("invalid text component root tag"));
+    }
+    read_opaque_nbt(r, root)
+}
+
 /// `VarInt` holder tag of Vanilla `ByteBufCodecs.holder(registry, direct)`:
 /// zero means inline data, `id + 1` means the zero-based registry `id`.
 fn read_holder_tag(r: &mut WireReader<'_>) -> Result<Option<u32>, ProtoError> {
@@ -2797,7 +2810,14 @@ fn decode_from_reader(
                 min_ticks_in_hive: positive_id(r)?,
             })
         })?),
-        "minecraft:lock" => VerifiedComponent::Lock(read_opaque_nbt(r, 10)?),
+        // `DataComponents.LOCK` carries the key text, so the jar writes a text
+        // component: a `TAG_String` for plain text, `TAG_List` for an `extra`
+        // array and `TAG_Compound` for a structured one. The payload stays
+        // opaque here (it is re-emitted verbatim), so all three roots are
+        // accepted instead of only the compound one — the jar writes
+        // `08 00 04 "Megu"` for a plain `lock`, which a compound-only reader
+        // would refuse even though vanilla produced it.
+        "minecraft:lock" => VerifiedComponent::Lock(read_text_root(r)?),
         "minecraft:container_loot" => VerifiedComponent::ContainerLoot(read_opaque_nbt(r, 10)?),
         "minecraft:custom_name" => VerifiedComponent::CustomName(read_text(r)?),
         "minecraft:item_name" => VerifiedComponent::ItemName(read_text(r)?),

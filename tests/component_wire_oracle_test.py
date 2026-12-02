@@ -110,14 +110,15 @@ class ArtifactFacts(unittest.TestCase):
         self.assertIn(INTANGIBLE, ids, "intangible_projectile must refuse zero bytes")
 
     def test_the_repository_table_is_accepted_and_canonical(self):
+        # `proto/src/codec.rs`'s hand-written table is the single source the other
+        # two owners mirror; the jar must decode every entry and re-encode it to
+        # the same bytes, or the table spells a shape vanilla never writes.
         pinned = self.doc["pinned_payloads"]
         self.assertEqual(len(pinned), 57)
         for index, row in enumerate(pinned):
             self.assertEqual(row["id"], index, row["name"])
-            if row["accepted"]:
-                self.assertTrue(row["canonical"], row["name"])
-            else:
-                self.assertIn(row["name"], {"minecraft:lock", "minecraft:container_loot"})
+            self.assertTrue(row["accepted"], row["name"])
+            self.assertTrue(row["canonical"], row["name"])
 
 
 def _varint(value):

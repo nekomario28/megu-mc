@@ -1,7 +1,7 @@
 {
   "artifact": "assets/component_wire_vectors_1211.json",
-  "artifact_bytes": 23871,
-  "artifact_sha256": "a8638697ffa75ae31551673531c741172810456eff7b10cd5433380bf313f3a4",
+  "artifact_bytes": 23873,
+  "artifact_sha256": "eb0ddbc62026e1e18e833225bb8885b8ce64401d4ba7f511e2fc216de9e76cad",
   "component_count": 57,
   "extractor": "tools/component_wire_oracle.py",
   "extractor_version": 1,
