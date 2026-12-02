@@ -17,7 +17,11 @@ the two shapes it must accept:
 * fails an empty baseline/current directory and an unmatched frame,
 * fails blank, white-out and non-opaque frames,
 * fails `shader_f16`, `MeguNatural` and mismatched camera/clock frames under
-  `adapter`, because those are different renders, not adapter drift.
+  `adapter`, because those are different renders, not adapter drift,
+* fails a GUI/HUD frame whose UI sampled no atlas — an unbound sprite atlas or
+  zero textured quads — and a sidecar whose textured count contradicts its own
+  sprite/icon census, while still passing a world-only frame that legitimately
+  drew no textured UI.
 
 Usage:
     python3 tests/pixel_parity_gate.py --self-test
@@ -29,6 +33,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -90,6 +95,12 @@ def meta_for(name, rgba, **overrides):
         "shader_f16": False,
         "subgroup_ops": False,
         "world_time_ticks": 6000,
+        "gui_sprite_atlas_bound": True,
+        "item_icon_atlas_bound": True,
+        "ui_sprite_quads": 6,
+        "ui_item_icon_quads": 2,
+        "ui_textured_quads": 8,
+        "ui_solid_quads": 14,
         "camera": {
             "position": [8.0, 16.0, 26.0],
             "yaw_deg": 0.0,
@@ -315,7 +326,7 @@ def self_test_main():
         stale_schema = write_frame(
             test.directory("stale-schema"),
             rgba=base_rgba,
-            meta=meta_for(FRAME, base_rgba, schema="megu-pixel-parity-frame/0"),
+            meta=meta_for(FRAME, base_rgba, schema="megu-pixel-parity-frame/1"),
         )
         test.check(
             "stale metadata schema",
@@ -323,6 +334,186 @@ def self_test_main():
             stale_schema,
             want_ok=False,
             needle="stale metadata schema",
+        )
+
+        # --- UI provenance failures ---------------------------------------
+        #
+        # The false green this gate exists for: a frame named like GUI evidence
+        # whose chrome was flat rectangles, because no sprite atlas was bound
+        # and no quad sampled one. Its pixels look plausible, so only the
+        # sidecar can refuse it.
+        gui_reference = write_frame(
+            test.directory("gui-reference"), name="01_vanilla_gui.png", rgba=base_rgba
+        )
+        unbound_gui = write_frame(
+            test.directory("gui-unbound"),
+            name="01_vanilla_gui.png",
+            rgba=base_rgba,
+            meta=meta_for(
+                "01_vanilla_gui.png",
+                base_rgba,
+                gui_sprite_atlas_bound=False,
+                item_icon_atlas_bound=False,
+                ui_sprite_quads=0,
+                ui_item_icon_quads=0,
+                ui_textured_quads=0,
+                ui_solid_quads=20,
+            ),
+        )
+        test.check(
+            "GUI frame with no bound sprite atlas",
+            gui_reference,
+            unbound_gui,
+            want_ok=False,
+            needle="must report gui_sprite_atlas_bound",
+        )
+        test.check(
+            "GUI frame that drew only untextured quads",
+            gui_reference,
+            unbound_gui,
+            want_ok=False,
+            needle="flat rectangles are not GUI evidence",
+        )
+        hud_reference = write_frame(
+            test.directory("hud-reference"), name="01_vanilla_hud.png", rgba=base_rgba
+        )
+        untextured_hud = write_frame(
+            test.directory("hud-untextured"),
+            name="01_vanilla_hud.png",
+            rgba=base_rgba,
+            meta=meta_for(
+                "01_vanilla_hud.png",
+                base_rgba,
+                ui_sprite_quads=0,
+                ui_item_icon_quads=0,
+                ui_textured_quads=0,
+                ui_solid_quads=37,
+            ),
+        )
+        test.check(
+            "HUD frame with a bound atlas but zero textured quads",
+            hud_reference,
+            untextured_hud,
+            want_ok=False,
+            needle="flat rectangles are not GUI evidence",
+        )
+        test.check(
+            "textured GUI frame passes",
+            gui_reference,
+            write_frame(test.directory("gui-ok"), name="01_vanilla_gui.png", rgba=base_rgba),
+        )
+
+        # A world-only capture legitimately draws no UI: it must keep passing,
+        # or the rule would force every frame to claim GUI evidence.
+        world_reference = write_frame(
+            test.directory("world-reference"), name="02_vanilla_day.png", rgba=base_rgba
+        )
+        test.check(
+            "world frame with no UI quads passes",
+            world_reference,
+            write_frame(
+                test.directory("world-only"),
+                name="02_vanilla_day.png",
+                rgba=base_rgba,
+                meta=meta_for(
+                    "02_vanilla_day.png",
+                    base_rgba,
+                    gui_sprite_atlas_bound=False,
+                    item_icon_atlas_bound=False,
+                    ui_sprite_quads=0,
+                    ui_item_icon_quads=0,
+                    ui_textured_quads=0,
+                    ui_solid_quads=0,
+                ),
+            ),
+        )
+
+        # A sidecar that contradicts its own census is refused whatever the
+        # frame's name: the numbers are the claim, so they have to agree.
+        census_lie = write_frame(
+            test.directory("census-lie"),
+            rgba=base_rgba,
+            meta=meta_for(
+                FRAME,
+                base_rgba,
+                ui_sprite_quads=0,
+                ui_item_icon_quads=0,
+                ui_textured_quads=3,
+            ),
+        )
+        test.check(
+            "sidecar whose textured count contradicts its census",
+            reference,
+            census_lie,
+            want_ok=False,
+            needle="own census",
+        )
+
+        # Quads that sampled an atlas must say which atlas was bound.
+        unbound_sprite = write_frame(
+            test.directory("sprite-unbound"),
+            rgba=base_rgba,
+            meta=meta_for(
+                FRAME,
+                base_rgba,
+                gui_sprite_atlas_bound=False,
+                ui_sprite_quads=6,
+                ui_item_icon_quads=0,
+                ui_textured_quads=6,
+            ),
+        )
+        test.check(
+            "sprite quads drawn with no bound sprite atlas",
+            reference,
+            unbound_sprite,
+            want_ok=False,
+            needle="with no bound sprite atlas",
+        )
+        unbound_icon = write_frame(
+            test.directory("icon-unbound"),
+            rgba=base_rgba,
+            meta=meta_for(
+                FRAME,
+                base_rgba,
+                item_icon_atlas_bound=False,
+                ui_sprite_quads=0,
+                ui_item_icon_quads=2,
+                ui_textured_quads=2,
+            ),
+        )
+        test.check(
+            "item-icon quads drawn with no bound icon atlas",
+            reference,
+            unbound_icon,
+            want_ok=False,
+            needle="with no bound icon atlas",
+        )
+
+        # Types: a count that is a boolean, or a binding flag that is a count,
+        # is a sidecar no reader can trust.
+        boolean_count = write_frame(
+            test.directory("boolean-count"),
+            rgba=base_rgba,
+            meta=meta_for(FRAME, base_rgba, ui_textured_quads=True),
+        )
+        test.check(
+            "boolean where a quad count belongs",
+            reference,
+            boolean_count,
+            want_ok=False,
+            needle="must be a non-negative integer quad count",
+        )
+        count_flag = write_frame(
+            test.directory("count-flag"),
+            rgba=base_rgba,
+            meta=meta_for(FRAME, base_rgba, gui_sprite_atlas_bound=1),
+        )
+        test.check(
+            "count where a binding flag belongs",
+            reference,
+            count_flag,
+            want_ok=False,
+            needle="must be a boolean",
         )
 
         # --- corpus failures ----------------------------------------------
@@ -440,6 +631,81 @@ def main(argv=None):
     if "--self-test" in argv:
         return self_test_main()
     return pp.main(argv)
+
+
+class UiProvenanceGate(unittest.TestCase):
+    """`python3 -m unittest tests.pixel_parity_gate` entry point.
+
+    The script self-test is the full matrix; this class exists so the unittest
+    run of this file is not a silent zero-test pass, and it pins the GUI
+    false-green rule on its own: a frame the corpus declares GUI evidence must
+    prove it sampled bound atlases, whatever its pixels look like.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="megu-pixel-parity-")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def gui_pair(self, label, overrides):
+        """A `01_vanilla_gui.png` baseline and a variant carrying `overrides`."""
+        baseline = write_frame(self.root / f"{label}-baseline",
+                               name="01_vanilla_gui.png")
+        current = write_frame(
+            self.root / f"{label}-current",
+            name="01_vanilla_gui.png",
+            meta=meta_for("01_vanilla_gui.png", gradient_rgba(), **overrides),
+        )
+        return baseline, current
+
+    def test_a_textured_gui_frame_passes(self):
+        passed, failures, _ = pp.compare(*self.gui_pair("ok", {}), "exact")
+        self.assertTrue(passed, failures)
+
+    def test_an_unbound_sprite_atlas_rejects_a_gui_frame(self):
+        baseline, current = self.gui_pair(
+            "unbound",
+            {
+                "gui_sprite_atlas_bound": False,
+                "item_icon_atlas_bound": False,
+                "ui_sprite_quads": 0,
+                "ui_item_icon_quads": 0,
+                "ui_textured_quads": 0,
+                "ui_solid_quads": 20,
+            },
+        )
+        passed, failures, _ = pp.compare(baseline, current, "exact")
+        self.assertFalse(passed)
+        self.assertTrue(
+            any("must report gui_sprite_atlas_bound" in failure for failure in failures),
+            failures,
+        )
+        self.assertTrue(
+            any("flat rectangles are not GUI evidence" in failure for failure in failures),
+            failures,
+        )
+
+    def test_a_world_frame_without_ui_quads_still_passes(self):
+        baseline = write_frame(self.root / "world-baseline", name="02_vanilla_day.png")
+        current = write_frame(
+            self.root / "world-current",
+            name="02_vanilla_day.png",
+            meta=meta_for(
+                "02_vanilla_day.png",
+                gradient_rgba(),
+                gui_sprite_atlas_bound=False,
+                item_icon_atlas_bound=False,
+                ui_sprite_quads=0,
+                ui_item_icon_quads=0,
+                ui_textured_quads=0,
+                ui_solid_quads=0,
+            ),
+        )
+        passed, failures, _ = pp.compare(baseline, current, "exact")
+        self.assertTrue(passed, failures)
+
+    def test_the_script_self_test_passes(self):
+        self.assertEqual(self_test_main(), 0)
 
 
 if __name__ == "__main__":

@@ -494,6 +494,14 @@ fn headless_probe_does_not_panic() {
     // On a GPU-less VM this must return an empty vec, not crash; on a box
     // with llvmpipe/lavapipe (or real hardware) it reports real adapters.
     let reports = probe_adapters(RenderBackendPreference::Auto);
+    if reports.is_empty() {
+        // The no-panic property is proven at any adapter count, but a probe
+        // that found nothing is not GPU evidence: route the absence through
+        // the skip owner so `MEGU_REQUIRE_GPU=1` fails instead of passing on
+        // an adapter list nobody asserted against.
+        skip_without_gpu("headless probe: no wgpu adapter");
+        return;
+    }
     for report in &reports {
         eprintln!(
             "probe: {:?} {:?} {} -> {}",

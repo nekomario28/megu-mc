@@ -8,8 +8,11 @@
 //!
 //! * `gallery_01_vanilla_title_and_hud_gui` — `UiState` title screen and
 //!   the populated in-game HUD composited by `GpuRenderer`'s offscreen
-//!   pass; checks non-blank frames, alpha coverage, and text/widget edge
-//!   contrast (`01_vanilla_gui.png`, `01_vanilla_hud.png`).
+//!   pass; checks non-blank frames, alpha coverage, text/widget edge
+//!   contrast (`01_vanilla_gui.png`, `01_vanilla_hud.png`) **and** that those
+//!   frames drew their chrome through real uploaded GUI-sprite / item-icon
+//!   atlases (`gui_sprite_atlas_bound`, `item_icon_atlas_bound`,
+//!   `ui_textured_quads`), not through flat fallback rectangles.
 //! * `gallery_02_vanilla_day_vs_night_world` — the demo chunk scene
 //!   (terrain, grass, water, trees, sky) at vanilla noon (`t=6000`) and
 //!   midnight (`t=18000`); checks blue daylight vs dark night
@@ -55,7 +58,11 @@ use megu_client_gpu::vanilla_world_assets::VanillaWorldAssets;
 use megu_client_gpu::{aligned_copy_bytes_per_row, build_demo_scene, Camera};
 use megu_client_mesh::RenderBackendPreference;
 use megu_core::rev::{UiLayer, UiLayerBus};
-use megu_ui::draw::{GuiSpriteAtlas, ItemIconAtlas, UiDrawList};
+use megu_core::ui_contract::SpriteId;
+use megu_ui::draw::{
+    hud_sprite_ids, GuiSpriteAtlas, GuiSpriteEntry, ItemIconAtlas, ItemIconAtlasBuilder, UiDrawList,
+};
+use megu_ui::hud_sprite_catalog;
 use megu_ui::retained_cache::UiRetainedCache;
 use megu_ui::state::{HudState, Screen, UiState, VisualStylePreset};
 use wgpu::TextureFormat;
@@ -505,6 +512,12 @@ fn composed_frame<'a>(
 /// has no `UiCommand::Sprite` rasterizer), so a frame produced through it
 /// proved nothing about the GUI the window shows.
 ///
+/// `icons`/`sprites` are the atlases the window passes here
+/// (`window::upload_retained_ui` forwards its resident `item_icon_atlas` and
+/// `gui_sprite_atlas`). Empty atlases silently degrade the mesh — sprite
+/// commands emit no geometry at all and item icons emit a swatch fallback — so
+/// the caller owns proving they are the real packed atlases.
+///
 /// Returns the uploaded index count: `0` means the tessellator produced no
 /// geometry, and the caller must fail instead of dumping a world-only frame.
 fn upload_retained_ui(
@@ -514,6 +527,8 @@ fn upload_retained_ui(
     list: &UiDrawList,
     width: u32,
     height: u32,
+    icons: &ItemIconAtlas,
+    sprites: &GuiSpriteAtlas,
 ) -> usize {
     // `window::build_screen_ui` funnels the whole vanilla screen/HUD command
     // stream into the `Screen` layer; the other six layers stay empty for a
@@ -525,14 +540,7 @@ fn upload_retained_ui(
         dirty.contains(layer.index()),
         "retained UI layer was not dirty after its bus bump"
     );
-    cache.update_layer(
-        layer,
-        list,
-        width,
-        height,
-        &ItemIconAtlas::default(),
-        &GuiSpriteAtlas::default(),
-    );
+    cache.update_layer(layer, list, width, height, icons, sprites);
     let (vertices, indices) = cache.composite();
     let index_count = indices.len();
     assert!(
@@ -544,10 +552,214 @@ fn upload_retained_ui(
     index_count
 }
 
+// ---------------------------------------------------------------------------
+// Deterministic GUI-sprite / item-icon atlases
+// ---------------------------------------------------------------------------
+//
+// The gallery runs without a client JAR, so it cannot use the decoded vanilla
+// `widget/*` art. What fixture 01 has to prove is that the production seam
+// *uploads and samples* a packed atlas for the sprites the title screen and the
+// HUD emit — the property that was silently absent while the fixture passed
+// empty atlases and the HUD drew vector chrome. The pixels below are therefore
+// synthetic but deterministic, and the key set is derived from
+// `megu_core::ui_contract::SpriteId::ALL` and `client-ui`'s HUD sprite catalog
+// rather than re-typed here.
+
+/// Edge of one packed atlas cell, in texels.
+const ATLAS_CELL: u32 = 16;
+/// Columns in the synthetic atlas grid.
+const ATLAS_COLS: u32 = 8;
+/// Colour every synthetic cell carries in its core. It is in no UI palette
+/// entry and in no demo-scene material, so a frame that contains it sampled a
+/// packed atlas texel: flat fallback rectangles cannot produce it.
+const ATLAS_SIGNATURE: [u8; 4] = [232, 74, 200];
+
+/// One deterministic `ATLAS_CELL`² cell: dark frame, key-derived body,
+/// signature core.
+fn atlas_cell(index: usize) -> Vec<u8> {
+    let mut cell = vec![0u8; (ATLAS_CELL * ATLAS_CELL * 4) as usize];
+    for y in 0..ATLAS_CELL {
+        for x in 0..ATLAS_CELL {
+            let at = ((y * ATLAS_CELL + x) * 4) as usize;
+            let edge = x == 0 || y == 0 || x + 1 == ATLAS_CELL || y + 1 == ATLAS_CELL;
+            let core = (4..ATLAS_CELL - 4).contains(&x) && (4..ATLAS_CELL - 4).contains(&y);
+            let px = if core {
+                ATLAS_SIGNATURE
+            } else if edge {
+                [24, 24, 28, 255]
+            } else {
+                [
+                    40 + (index * 37 % 120) as u8,
+                    40 + (index * 61 % 120) as u8,
+                    40 + (index * 97 % 120) as u8,
+                    255,
+                ]
+            };
+            cell[at..at + 4].copy_from_slice(&px);
+        }
+    }
+    cell
+}
+
+/// Shelf-pack `count` deterministic cells and return the image plus each cell's
+/// placement in grid order.
+fn pack_cells(count: usize) -> (u32, u32, Vec<u8>, Vec<GuiSpriteEntry>) {
+    let rows = (count as u32).div_ceil(ATLAS_COLS).max(1);
+    let (width, height) = (ATLAS_COLS * ATLAS_CELL, rows * ATLAS_CELL);
+    let mut rgba = vec![0u8; (width * height * 4) as usize];
+    let mut entries = Vec::with_capacity(count);
+    for index in 0..count {
+        let (cx, cy) = (
+            (index as u32 % ATLAS_COLS) * ATLAS_CELL,
+            (index as u32 / ATLAS_COLS) * ATLAS_CELL,
+        );
+        let cell = atlas_cell(index);
+        for row in 0..ATLAS_CELL {
+            let src = (row * ATLAS_CELL * 4) as usize;
+            let dst = (((cy + row) * width + cx) * 4) as usize;
+            let span = (ATLAS_CELL * 4) as usize;
+            rgba[dst..dst + span].copy_from_slice(&cell[src..src + span]);
+        }
+        // Half-texel inset so the 9-slice/crop consumers never sample a
+        // neighbouring cell's edge.
+        entries.push(GuiSpriteEntry {
+            uv_min: [
+                (cx as f32 + 0.5) / width as f32,
+                (cy as f32 + 0.5) / height as f32,
+            ],
+            uv_max: [
+                (cx as f32 + ATLAS_CELL as f32 - 0.5) / width as f32,
+                (cy as f32 + ATLAS_CELL as f32 - 0.5) / height as f32,
+            ],
+            width: ATLAS_CELL,
+            height: ATLAS_CELL,
+            nine_slice_border: [0; 4],
+        });
+    }
+    (width, height, rgba, entries)
+}
+
+/// Every stable HUD sprite key `client-ui` can ask for: the `hud_sprite_ids`
+/// constants the HUD painters gate on, the full heart-key inventory the archive
+/// ships, the hunger mob-effect trio and the attack-indicator gauges.
+fn hud_sprite_keys() -> Vec<String> {
+    let mut keys: Vec<String> = [
+        hud_sprite_ids::HOTBAR,
+        hud_sprite_ids::HOTBAR_SELECTION,
+        hud_sprite_ids::CROSSHAIR,
+        hud_sprite_ids::EXPERIENCE_BAR_BACKGROUND,
+        hud_sprite_ids::EXPERIENCE_BAR_PROGRESS,
+        hud_sprite_ids::HEART_CONTAINER,
+        hud_sprite_ids::HEART_FULL,
+        hud_sprite_ids::HEART_HALF,
+        hud_sprite_ids::FOOD_EMPTY,
+        hud_sprite_ids::FOOD_FULL,
+        hud_sprite_ids::FOOD_HALF,
+        hud_sprite_ids::ARMOR_EMPTY,
+        hud_sprite_ids::ARMOR_FULL,
+        hud_sprite_ids::ARMOR_HALF,
+        hud_sprite_ids::AIR,
+        hud_sprite_ids::EFFECT_BACKGROUND,
+        hud_sprite_catalog::HUD_AIR_BURSTING,
+        hud_sprite_catalog::CROSSHAIR_ATTACK_INDICATOR_BACKGROUND,
+        hud_sprite_catalog::CROSSHAIR_ATTACK_INDICATOR_PROGRESS,
+        hud_sprite_catalog::HOTBAR_ATTACK_INDICATOR_BACKGROUND,
+        hud_sprite_catalog::HOTBAR_ATTACK_INDICATOR_PROGRESS,
+    ]
+    .iter()
+    .map(|key| (*key).to_string())
+    .collect();
+    keys.extend(
+        hud_sprite_catalog::HEART_SPRITE_KEYS
+            .iter()
+            .map(|key| (*key).to_string()),
+    );
+    keys.extend(hud_sprite_catalog::hunger_food_keys());
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+/// The packed GUI-sprite atlas the title screen and HUD draw from: every
+/// `SpriteId` in the control-plane contract (the widget kit's
+/// `atlas.has(sprite)` gate) plus every HUD sprite key, one cell each.
+fn gallery_sprite_atlas() -> GuiSpriteAtlas {
+    let typed: Vec<SpriteId> = SpriteId::ALL.to_vec();
+    let keys = hud_sprite_keys();
+    let (width, height, rgba, entries) = pack_cells(typed.len() + keys.len());
+    assert_eq!(
+        entries.len(),
+        typed.len() + keys.len(),
+        "every typed sprite and HUD key needs its own cell"
+    );
+    let mut atlas = GuiSpriteAtlas::from_packed(
+        width,
+        height,
+        rgba,
+        typed.iter().copied().zip(entries.iter().copied()).collect(),
+    );
+    for (key, entry) in keys.into_iter().zip(entries[typed.len()..].iter().copied()) {
+        atlas.insert_named_sprite(key, entry);
+    }
+    assert_eq!(
+        atlas.len(),
+        typed.len(),
+        "every SpriteId in the contract must pack, or a widget silently falls back"
+    );
+    atlas
+}
+
+/// The packed item-icon atlas for the item ids the session HUD carries. The
+/// production window uploads the JAR-packed atlas through the same
+/// `ItemIconAtlasBuilder` → `GpuRenderer::upload_item_icon_atlas` seam.
+///
+/// Today's HUD paints hotbar/offhand slot items as text glyphs
+/// (`layout::slot_cell` → `hud_text`), so this fixture's ids emit no
+/// `UiCommand::ItemIcon` and the HUD frame reports `ui_item_icon_quads == 0`.
+/// The atlas is still uploaded — a JAR-less client binds it exactly like a
+/// loader host — so a future icon-bearing HUD frame proves its binding instead
+/// of silently sampling the transparent placeholder.
+fn gallery_item_icon_atlas(hud: &HudState) -> ItemIconAtlas {
+    let ids: Vec<&str> = hud
+        .hotbar
+        .iter()
+        .flatten()
+        .chain(hud.offhand.iter())
+        .map(String::as_str)
+        .collect();
+    assert!(
+        !ids.is_empty(),
+        "the demo HUD must carry hotbar items, or the icon coverage is vacuous"
+    );
+    let mut builder = ItemIconAtlasBuilder::new();
+    for (index, id) in ids.iter().enumerate() {
+        assert!(
+            builder.add(*id, ATLAS_CELL, ATLAS_CELL, &atlas_cell(index)),
+            "item icon atlas rejected {id}"
+        );
+    }
+    let atlas = builder.finish();
+    assert_eq!(atlas.len(), ids.len(), "every carried item id must pack");
+    atlas
+}
+
+/// Pixels that differ between two same-extent frames.
+fn count_differing(a: &[u8], b: &[u8]) -> usize {
+    assert_eq!(a.len(), b.len(), "frames must share an extent");
+    a.as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<4>().0.iter())
+        .filter(|(left, right)| left != right)
+        .count()
+}
+
 /// Keys `tools/pixel_parity.py` requires before it will trust a frame; a
 /// sidecar that loses one must fail the gallery, not silently degrade the
-/// gate to a pixel-only comparison.
-const PIXEL_PARITY_META_KEYS: [&str; 10] = [
+/// gate to a pixel-only comparison. The `ui_*` keys are the GUI-evidence half
+/// of the contract: a frame whose chrome sampled nothing reports zero textured
+/// quads, and the comparator fails a GUI frame on exactly that.
+const PIXEL_PARITY_META_KEYS: [&str; 16] = [
     "schema",
     "frame",
     "width",
@@ -558,6 +770,12 @@ const PIXEL_PARITY_META_KEYS: [&str; 10] = [
     "subgroup_ops",
     "render_scale_percent",
     "rgba_sha256",
+    "gui_sprite_atlas_bound",
+    "item_icon_atlas_bound",
+    "ui_sprite_quads",
+    "ui_item_icon_quads",
+    "ui_textured_quads",
+    "ui_solid_quads",
 ];
 
 fn assert_meta_sidecar_complete(frame: &CapturedFrame, name: &str) {
@@ -622,12 +840,59 @@ fn gallery_01_vanilla_title_and_hud_gui() {
     let mut retained = UiRetainedCache::new();
     let mut bus = UiLayerBus::new();
 
+    // The atlases the window binds before it draws any chrome: the GUI-sprite
+    // atlas every `UiCommand::Sprite` / `@gui_uv` blit samples, and the
+    // item-icon atlas `UiCommand::ItemIcon` samples. Both are session state in
+    // the window — uploaded once, not per screen — so they come from the HUD
+    // state whose item ids the session carries.
+    let sprite_atlas = gallery_sprite_atlas();
+    let demo_hud = HudState::demo();
+    let icon_atlas = gallery_item_icon_atlas(&demo_hud);
+
     // Title screen (Screen::Title is the UiState default).
     let mut ui = UiState::new();
     assert_eq!(ui.screen, Screen::Title);
-    let list = ui.render(w, h);
-    let title_quads = upload_retained_ui(&mut renderer, &mut retained, &mut bus, &list, w, h);
+    // `window::build_screen_ui` renders with the resident atlas so the widget
+    // kit takes its textured branch; rendering with `None` is the vector-chrome
+    // path that made the old fixture's pixels meaningless.
+    let mut list = UiDrawList::new();
+    ui.render_into_with_gui_atlas(w, h, &mut list, Some(&sprite_atlas));
+    let title_quads = upload_retained_ui(
+        &mut renderer,
+        &mut retained,
+        &mut bus,
+        &list,
+        w,
+        h,
+        &icon_atlas,
+        &sprite_atlas,
+    );
     assert!(title_quads > 0, "title UI tessellated no GPU quad geometry");
+
+    // Control frame: the same tessellated draw list with only the 1×1
+    // transparent placeholders bound, which is what the old fixture's empty
+    // atlases produced. It must NOT claim GUI-sprite provenance, and it must
+    // differ from the textured frame or the upload proved nothing.
+    let control = renderer
+        .capture_frame_view(w, h, &camera, &atmosphere, &fades, 6_000, &[], 0.0)
+        .expect("title control frame");
+    assert!(
+        !control.meta.gui_sprite_atlas_bound && !control.meta.item_icon_atlas_bound,
+        "no atlas was uploaded yet, so the capture must not report one: sprite={} icon={}",
+        control.meta.gui_sprite_atlas_bound,
+        control.meta.item_icon_atlas_bound
+    );
+    assert!(
+        control.meta.ui_sprite_quads > 0 && control.meta.ui_textured_quads > 0,
+        "the tessellated draw list must contain sprite quads, got sprite={} textured={}",
+        control.meta.ui_sprite_quads,
+        control.meta.ui_textured_quads
+    );
+
+    // Upload both atlases through the production upload seam, exactly like
+    // `window::upload_runtime_assets_to_renderer` / the item-icon upload.
+    renderer.upload_gui_sprite_atlas(&sprite_atlas);
+    renderer.upload_item_icon_atlas(&icon_atlas);
     let quads_before = renderer.ui_gpu_quad_frames;
     let title = renderer
         .capture_frame_view(w, h, &camera, &atmosphere, &fades, 6_000, &[], 0.0)
@@ -641,6 +906,48 @@ fn gallery_01_vanilla_title_and_hud_gui() {
         "capture used the CPU-raster UI seam instead of the quad overlay"
     );
     assert_eq!(title.meta.preset, VisualStylePreset::Vanilla);
+    // GUI-sprite provenance: a real packed atlas is bound and this frame drew
+    // textured quads through it.
+    assert!(
+        title.meta.gui_sprite_atlas_bound,
+        "the uploaded GUI-sprite atlas is not reported as bound"
+    );
+    assert!(
+        title.meta.item_icon_atlas_bound,
+        "the uploaded item-icon atlas is not reported as bound"
+    );
+    assert!(
+        title.meta.ui_textured_quads > 0,
+        "title frame drew no atlas-sampled quad: sprite={} icon={} solid={}",
+        title.meta.ui_sprite_quads,
+        title.meta.ui_item_icon_quads,
+        title.meta.ui_solid_quads
+    );
+    assert_eq!(
+        title.meta.ui_textured_quads,
+        title.meta.ui_sprite_quads + title.meta.ui_item_icon_quads,
+        "textured quads must be the sprite + item-icon census"
+    );
+    // The bound atlas has to change pixels: the control frame sampled
+    // transparent texels, so every sprite quad's area differs once the real
+    // atlas is bound. A frame that merely drew the same rectangles twice
+    // (vector chrome, or untextured fallback fills) cannot pass this.
+    let differ = count_differing(&title.rgba, &control.rgba);
+    let signature = count_matching(&title.rgba, |px| px == ATLAS_SIGNATURE);
+    assert_eq!(
+        count_matching(&control.rgba, |px| px == ATLAS_SIGNATURE),
+        0,
+        "the control frame cannot contain atlas texels"
+    );
+    assert!(
+        differ > 200,
+        "binding the sprite atlas changed only {differ} pixels — the UI did not sample it"
+    );
+    assert!(
+        signature > 20,
+        "the textured frame carries only {signature} atlas texels — sprite quads sampled \
+         something else"
+    );
     assert_meta_sidecar_complete(&title, "01_vanilla_gui.png");
     dump_gallery("01_vanilla_gui.png", w, h, &title.rgba);
     dump_gallery_meta("01_vanilla_gui.png", &title);
@@ -670,9 +977,19 @@ fn gallery_01_vanilla_title_and_hud_gui() {
     // Populated in-game HUD over the demo world at noon.
     let mut ui = UiState::new();
     ui.screen = Screen::InGameHud;
-    ui.hud = HudState::demo();
-    let list = ui.render(w, h);
-    let hud_quads = upload_retained_ui(&mut renderer, &mut retained, &mut bus, &list, w, h);
+    ui.hud = demo_hud.clone();
+    let mut list = UiDrawList::new();
+    ui.render_into_with_gui_atlas(w, h, &mut list, Some(&sprite_atlas));
+    let hud_quads = upload_retained_ui(
+        &mut renderer,
+        &mut retained,
+        &mut bus,
+        &list,
+        w,
+        h,
+        &icon_atlas,
+        &sprite_atlas,
+    );
     assert!(hud_quads > 0, "HUD UI tessellated no GPU quad geometry");
     let quads_before = renderer.ui_gpu_quad_frames;
     let hud = renderer
@@ -685,6 +1002,32 @@ fn gallery_01_vanilla_title_and_hud_gui() {
     assert_eq!(
         renderer.ui_cpu_raster_uploads, 0,
         "HUD capture used the CPU-raster UI seam instead of the quad overlay"
+    );
+    // The HUD's hotbar, hearts, hunger/armour/air rows and XP gauge all resolve
+    // through `GuiSpriteAtlas::named_sprite`, so they draw only when that atlas
+    // is bound and populated — the failure mode that let a vector-chrome HUD
+    // pass as GUI proof.
+    assert!(
+        hud.meta.gui_sprite_atlas_bound && hud.meta.item_icon_atlas_bound,
+        "the HUD frame does not report both bound atlases: sprite={} icon={}",
+        hud.meta.gui_sprite_atlas_bound,
+        hud.meta.item_icon_atlas_bound
+    );
+    assert!(
+        hud.meta.ui_sprite_quads > 0,
+        "HUD drew no GUI-sprite quad: solid={} icon={}",
+        hud.meta.ui_solid_quads,
+        hud.meta.ui_item_icon_quads
+    );
+    assert!(
+        hud.meta.ui_textured_quads > 0,
+        "HUD drew no atlas-sampled quad at all"
+    );
+    let hud_signature = count_matching(&hud.rgba, |px| px == ATLAS_SIGNATURE);
+    assert!(
+        hud_signature > 20,
+        "HUD frame carries only {hud_signature} atlas texels — hotbar/vitals sampled \
+         something else"
     );
     assert_meta_sidecar_complete(&hud, "01_vanilla_hud.png");
     assert_eq!(hud.rgba.len(), (w * h * 4) as usize);

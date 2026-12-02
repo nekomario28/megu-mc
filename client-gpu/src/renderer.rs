@@ -4639,6 +4639,11 @@ struct UiQuadGpu {
     /// the new texture; branding bind groups bind this view too (they
     /// never emit icon quads, so sampling it is harmless).
     icon_view: wgpu::TextureView,
+    /// A real packed [`megu_ui::draw::ItemIconAtlas`] replaced the 1×1
+    /// placeholder above. Captured frames report it as
+    /// [`CaptureFrameMeta::item_icon_atlas_bound`], so a frame that drew icon
+    /// quads cannot claim provenance it does not have.
+    icon_atlas_bound: bool,
     /// The packed vanilla GUI-sprite atlas (`binding 5` in
     /// `UI_QUAD_WGSL`); starts as a 1×1 transparent placeholder and is
     /// replaced once by [`GpuRenderer::upload_gui_sprite_atlas`].
@@ -4646,6 +4651,10 @@ struct UiQuadGpu {
     /// View of the sprite atlas — like `icon_view`, shared by every
     /// bind group on this layout.
     sprite_view: wgpu::TextureView,
+    /// A real packed [`megu_ui::draw::GuiSpriteAtlas`] replaced the 1×1
+    /// placeholder above — the provenance
+    /// [`CaptureFrameMeta::gui_sprite_atlas_bound`] reports.
+    sprite_atlas_bound: bool,
     font_view: wgpu::TextureView,
     font_sampler: wgpu::Sampler,
     vertices: wgpu::Buffer,
@@ -4653,6 +4662,17 @@ struct UiQuadGpu {
     vertex_capacity: u64,
     index_capacity: u64,
     index_count: u32,
+    /// Quad census of the uploaded mesh, classified by the `u` range that
+    /// selects a texture in `UI_QUAD_WGSL`: `[-4,-3]` samples the GUI-sprite
+    /// atlas, `[-2,-1]` the item-icon atlas, `>= -1` the font sheet/white
+    /// tile. These come from the vertices [`GpuRenderer::update_ui_mesh_parts`]
+    /// received, never from a configured flag, so an untextured mesh reports
+    /// zero textured quads.
+    sprite_quads: u32,
+    /// Item-icon-atlas quads in the uploaded mesh.
+    icon_quads: u32,
+    /// Font-sheet/white-tile quads in the uploaded mesh (text, fills, borders).
+    solid_quads: u32,
 }
 
 /// One uploaded title-branding texture (wordmark or patched
@@ -4850,6 +4870,15 @@ pub struct GpuRenderer {
     /// ([`Self::update_ui_framebuffer`]); the live window path keeps this
     /// at zero once the quad pipeline carries the UI.
     pub ui_cpu_raster_uploads: u64,
+    /// GUI-sprite-atlas quads the most recent UI overlay draw submitted. Zero
+    /// when the frame drew no overlay, and zero when every quad it drew
+    /// sampled the font sheet instead — the difference between "textured GUI
+    /// chrome" and "flat fallback rectangles" a capture has to report.
+    pub ui_frame_sprite_quads: u32,
+    /// Item-icon-atlas quads the same draw submitted.
+    pub ui_frame_item_icon_quads: u32,
+    /// Font-sheet/white-tile quads the same draw submitted.
+    pub ui_frame_solid_quads: u32,
     depth_texture: Option<wgpu::Texture>,
     depth_view: Option<wgpu::TextureView>,
     depth_size: (u32, u32),
@@ -12817,7 +12846,13 @@ pub struct F3SectionStats {
 /// Schema tag of the `frame.meta.json` sidecar a [`CapturedFrame`] carries.
 /// `tools/pixel_parity.py` refuses a sidecar whose `schema` does not match, so
 /// a metadata format change can never be mistaken for a fresh frame.
-const PIXEL_PARITY_META_SCHEMA: &str = "megu-pixel-parity-frame/1";
+///
+/// `/2` added the UI provenance block (`gui_sprite_atlas_bound`,
+/// `item_icon_atlas_bound`, `ui_sprite_quads`, `ui_item_icon_quads`,
+/// `ui_textured_quads`, `ui_solid_quads`). A `/1` sidecar predates the fact
+/// that its UI quads sampled nothing, so the comparator must treat it as stale
+/// rather than fill the new keys with a guess.
+const PIXEL_PARITY_META_SCHEMA: &str = "megu-pixel-parity-frame/2";
 
 /// Deterministic pins behind one [`CapturedFrame`] — the provenance
 /// `tools/pixel_parity.py` validates before it will compare a pixel.
@@ -12863,6 +12898,27 @@ pub struct CaptureFrameMeta {
     /// Camera actually used; [`GpuRenderer::set_camera`] resolves the vanilla
     /// clip planes before the world pass, so this is the resolved value.
     pub camera: Camera,
+    /// A real packed [`megu_ui::draw::GuiSpriteAtlas`] was bound to the UI
+    /// pipeline when this frame drew, so [`megu_ui::draw::UiCommand::Sprite`]
+    /// (and every `@gui_uv` HUD blit) sampled packed pixel art instead of the
+    /// 1×1 transparent placeholder. `false` means the UI fell back to vector
+    /// chrome — a frame that claims to prove GUI pixels must not report it.
+    pub gui_sprite_atlas_bound: bool,
+    /// A real packed [`megu_ui::draw::ItemIconAtlas`] was bound, so
+    /// [`megu_ui::draw::UiCommand::ItemIcon`] sampled real item sprites.
+    pub item_icon_atlas_bound: bool,
+    /// GUI-sprite-atlas quads this frame drew (`UiCommand::Sprite` and
+    /// `@gui_uv` blits).
+    pub ui_sprite_quads: u32,
+    /// Item-icon-atlas quads this frame drew.
+    pub ui_item_icon_quads: u32,
+    /// `ui_sprite_quads + ui_item_icon_quads` — every quad that sampled a
+    /// sprite or icon atlas instead of the font sheet. Zero on a frame whose
+    /// UI was flat rectangles and text, however many quads it drew.
+    pub ui_textured_quads: u32,
+    /// Font-sheet/white-tile quads this frame drew (text, fills, borders,
+    /// progress bars).
+    pub ui_solid_quads: u32,
     /// SHA-256 of the tight RGBA bytes this metadata describes.
     pub rgba_sha256: String,
 }
@@ -12921,6 +12977,21 @@ impl CaptureFrameMeta {
             self.camera.roll_rad,
             self.camera.near,
             self.camera.far
+        ));
+        // UI provenance: which atlases the draw could sample, and how many
+        // quads it actually drew from each. `tools/pixel_parity.py` fails a GUI
+        // frame that reports no bound sprite atlas or no textured quad, so a
+        // frame whose UI degraded to flat rectangles cannot pass as GUI proof.
+        out.push_str(&format!(
+            ",\"gui_sprite_atlas_bound\":{},\"item_icon_atlas_bound\":{},\
+             \"ui_sprite_quads\":{},\"ui_item_icon_quads\":{},\
+             \"ui_textured_quads\":{},\"ui_solid_quads\":{}",
+            self.gui_sprite_atlas_bound,
+            self.item_icon_atlas_bound,
+            self.ui_sprite_quads,
+            self.ui_item_icon_quads,
+            self.ui_textured_quads,
+            self.ui_solid_quads
         ));
         out.push_str(",\"rgba_sha256\":");
         megu_core::json::write_json_string(&mut out, &self.rgba_sha256);
@@ -13938,8 +14009,10 @@ impl GpuRenderer {
             _font_texture: ui_font_texture,
             _icon_texture: ui_icon_texture,
             icon_view: ui_icon_view,
+            icon_atlas_bound: false,
             _sprite_texture: ui_sprite_texture,
             sprite_view: ui_sprite_view,
+            sprite_atlas_bound: false,
             font_view: ui_font_view,
             font_sampler: ui_font_sampler,
             vertices: ui_quad_vertices,
@@ -13947,6 +14020,9 @@ impl GpuRenderer {
             vertex_capacity: 4096,
             index_capacity: 4096,
             index_count: 0,
+            sprite_quads: 0,
+            icon_quads: 0,
+            solid_quads: 0,
         };
         // Runtime `MEGU EDITION` title branding: two quads (wordmark +
         // edition strip) reusing the `ui_quad` pipeline with their own
@@ -14260,6 +14336,9 @@ impl GpuRenderer {
             ui_gpu_quad_frames: 0,
             title_branding_frames: 0,
             ui_cpu_raster_uploads: 0,
+            ui_frame_sprite_quads: 0,
+            ui_frame_item_icon_quads: 0,
+            ui_frame_solid_quads: 0,
             depth_texture: None,
             depth_view: None,
             depth_size: (0, 0),
@@ -21029,6 +21108,7 @@ impl GpuRenderer {
         );
         self.ui_quad.icon_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         self.ui_quad._icon_texture = texture;
+        self.ui_quad.icon_atlas_bound = true;
         self.rebuild_ui_quad_bind_group();
     }
 
@@ -21090,6 +21170,7 @@ impl GpuRenderer {
         );
         self.ui_quad.sprite_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         self.ui_quad._sprite_texture = texture;
+        self.ui_quad.sprite_atlas_bound = true;
         self.rebuild_ui_quad_bind_group();
     }
 
@@ -21158,6 +21239,29 @@ impl GpuRenderer {
             .queue
             .write_buffer(&self.ui_quad.uniform, 0, bytemuck::cast_slice(&uniforms));
         self.ui_quad.index_count = indices.len() as u32;
+        // Classify the mesh by the `u` range that picks a texture in
+        // `UI_QUAD_WGSL` — the tessellator biases sprite uvs into `[-4,-3]`
+        // (`push_sprite_quad`) and item-icon uvs into `[-2,-1]`
+        // (`push_icon_quad`), while font/fill quads never leave `[0,1]`. The
+        // census therefore describes the geometry this call actually received:
+        // an all-fallback mesh counts zero textured quads, which is the fact a
+        // capture has to be able to report.
+        let mut sprite_quads = 0u32;
+        let mut icon_quads = 0u32;
+        let mut solid_quads = 0u32;
+        for quad in vertices.chunks_exact(4) {
+            let u = quad[0].uv[0];
+            if u < -3.0 {
+                sprite_quads += 1;
+            } else if u < -1.0 {
+                icon_quads += 1;
+            } else {
+                solid_quads += 1;
+            }
+        }
+        self.ui_quad.sprite_quads = sprite_quads;
+        self.ui_quad.icon_quads = icon_quads;
+        self.ui_quad.solid_quads = solid_quads;
         if self.ui_quad.index_count == 0 {
             return;
         }
@@ -21709,6 +21813,14 @@ impl GpuRenderer {
             subgroup_ops: self.ctx.report.subgroup_ops,
             world_time_ticks,
             camera: resolved_camera,
+            gui_sprite_atlas_bound: self.ui_quad.sprite_atlas_bound,
+            item_icon_atlas_bound: self.ui_quad.icon_atlas_bound,
+            ui_sprite_quads: self.ui_frame_sprite_quads,
+            ui_item_icon_quads: self.ui_frame_item_icon_quads,
+            ui_textured_quads: self
+                .ui_frame_sprite_quads
+                .saturating_add(self.ui_frame_item_icon_quads),
+            ui_solid_quads: self.ui_frame_solid_quads,
             rgba_sha256: megu_core::crypto::sha256_hex(&rgba),
         };
         Ok(CapturedFrame {
@@ -21836,6 +21948,12 @@ impl GpuRenderer {
         height: u32,
     ) {
         let draw_quads = self.ui_quad.index_count > 0;
+        // This frame's textured-quad census starts at zero:
+        // [`Self::update_ui_mesh_parts`] classifies whatever mesh it was handed,
+        // and only this draw may claim those quads reached the target.
+        self.ui_frame_sprite_quads = 0;
+        self.ui_frame_item_icon_quads = 0;
+        self.ui_frame_solid_quads = 0;
         let draw_branding = self.title_branding_pending();
         let map = self
             .held_map_texture
@@ -21887,6 +22005,12 @@ impl GpuRenderer {
             if draw_quads {
                 self.draw_ui_quads(&mut pass);
                 self.ui_gpu_quad_frames += 1;
+                // The mesh census becomes this frame's census only here: the
+                // quads are now in the target, sampled through whatever atlas
+                // the bind group holds.
+                self.ui_frame_sprite_quads = self.ui_quad.sprite_quads;
+                self.ui_frame_item_icon_quads = self.ui_quad.icon_quads;
+                self.ui_frame_solid_quads = self.ui_quad.solid_quads;
             }
             if draw_branding {
                 self.draw_title_branding(&mut pass);
@@ -25333,11 +25457,17 @@ mod tests {
             subgroup_ops: false,
             world_time_ticks: 6_000,
             camera: Camera::default().with_vanilla_clip_planes(),
+            gui_sprite_atlas_bound: true,
+            item_icon_atlas_bound: true,
+            ui_sprite_quads: 3,
+            ui_item_icon_quads: 2,
+            ui_textured_quads: 5,
+            ui_solid_quads: 11,
             rgba_sha256: megu_core::crypto::sha256_hex(&rgba),
         };
         let json = meta.to_json("01_vanilla_gui.png");
         assert!(
-            json.starts_with("{\"schema\":\"megu-pixel-parity-frame/1\""),
+            json.starts_with("{\"schema\":\"megu-pixel-parity-frame/2\""),
             "sidecar schema drifted: {json}"
         );
         for key in [
@@ -25351,6 +25481,12 @@ mod tests {
             "subgroup_ops",
             "render_scale_percent",
             "rgba_sha256",
+            "gui_sprite_atlas_bound",
+            "item_icon_atlas_bound",
+            "ui_sprite_quads",
+            "ui_item_icon_quads",
+            "ui_textured_quads",
+            "ui_solid_quads",
         ] {
             assert!(
                 json.contains(&format!("\"{key}\":")),
@@ -25360,6 +25496,18 @@ mod tests {
         assert!(json.contains("\"frame\":\"01_vanilla_gui.png\""), "{json}");
         assert!(json.contains("\"preset\":\"Vanilla\""), "{json}");
         assert!(json.contains("\"world_time_ticks\":6000"), "{json}");
+        // The UI provenance block must carry this frame's own numbers: a
+        // hardcoded `true`/`0` here would let an untextured GUI frame claim
+        // textured evidence, which is exactly what `tools/pixel_parity.py`
+        // rejects.
+        assert!(
+            json.contains(
+                "\"gui_sprite_atlas_bound\":true,\"item_icon_atlas_bound\":true,\
+                           \"ui_sprite_quads\":3,\"ui_item_icon_quads\":2,\
+                           \"ui_textured_quads\":5,\"ui_solid_quads\":11"
+            ),
+            "the UI provenance block drifted from the captured frame: {json}"
+        );
         assert!(
             json.contains(&format!("\"far\":{:.6}", meta.camera.far)),
             "the resolved clip planes must travel with the frame: {json}"

@@ -4,28 +4,18 @@
 //! migration depends on. Both are skipped (not failed) when the build has no
 //! adapter, exactly like `renderer pipeline tests`.
 
+use megu_client_gpu::renderer::{gpu_device_for_test, GpuDevice};
+use megu_client_mesh::RenderBackendPreference;
 use wgpu::util::DeviceExt;
-use megu_client_gpu::renderer::skip_without_gpu;
 
 const LINEAR_MID: f64 = 0.5;
 
-fn request_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let backends = wgpu::Backends::VULKAN & wgpu::Instance::enabled_backend_features();
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends,
-        ..wgpu::InstanceDescriptor::new_without_display_handle()
-    });
-    let adapters = pollster::block_on(instance.enumerate_adapters(backends));
-    let adapter = adapters.into_iter().min_by_key(|adapter| {
-        match adapter.get_info().device_type {
-            wgpu::DeviceType::DiscreteGpu => 0,
-            wgpu::DeviceType::IntegratedGpu => 1,
-            wgpu::DeviceType::Cpu => 3,
-            _ => 2,
-        }
-    })?;
-    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).ok()?;
-    Some((device, queue))
+/// The one device seam these probes may use: `gpu_device_for_test` decides
+/// whether an absent adapter is a loud skip (`MEGU_REQUIRE_GPU=1` fails) or an
+/// ordinary host. Building an `Instance` here instead would let both probes
+/// return without ever reaching that decision.
+fn probe_device() -> Option<GpuDevice> {
+    gpu_device_for_test(RenderBackendPreference::Auto)
 }
 
 /// Read one texel back as raw bytes.
@@ -100,12 +90,12 @@ fn target_texture(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::T
 /// observation the audit asked for, and it is why the fix decodes the clear.
 #[test]
 fn srgb_clear_values_are_linear_and_converted_on_store() {
-    let Some((device, _queue)) = request_device() else {
-        skip_without_gpu("no Vulkan adapter");
+    let Some(ctx) = probe_device() else {
         return;
     };
-    let srgb = target_texture(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
-    let linear = target_texture(&device, wgpu::TextureFormat::Rgba8Unorm);
+    let (device, queue) = (&ctx.device, &ctx.queue);
+    let srgb = target_texture(device, wgpu::TextureFormat::Rgba8UnormSrgb);
+    let linear = target_texture(device, wgpu::TextureFormat::Rgba8Unorm);
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("clear-probe"),
     });
@@ -133,9 +123,9 @@ fn srgb_clear_values_are_linear_and_converted_on_store() {
             multiview_mask: None,
         });
     }
-    _queue.submit([encoder.finish()]);
-    let srgb_pixel = read_pixel(&device, &_queue, &srgb);
-    let linear_pixel = read_pixel(&device, &_queue, &linear);
+    queue.submit([encoder.finish()]);
+    let srgb_pixel = read_pixel(device, queue, &srgb);
+    let linear_pixel = read_pixel(device, queue, &linear);
     eprintln!("clear 0.5 -> srgb {srgb_pixel:?}, unorm {linear_pixel:?}");
     // The non-sRGB attachment stores the clear value verbatim.
     assert_eq!(linear_pixel[0], 128);
@@ -151,10 +141,10 @@ fn srgb_clear_values_are_linear_and_converted_on_store() {
 /// `149`.
 #[test]
 fn an_unorm_lightmap_byte_reaches_the_screen_through_one_encode() {
-    let Some((device, queue)) = request_device() else {
-        skip_without_gpu("no Vulkan adapter");
+    let Some(ctx) = probe_device() else {
         return;
     };
+    let (device, queue) = (&ctx.device, &ctx.queue);
     const SHADER: &str = r#"
 @group(0) @binding(0) var lightmap_tex: texture_2d<f32>;
 @group(0) @binding(1) var lightmap_sampler: sampler;
@@ -191,7 +181,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // vanilla's gamma byte 51.
     let stored = 8u8;
     let lightmap = device.create_texture_with_data(
-        &queue,
+        queue,
         &wgpu::TextureDescriptor {
             label: Some("lightmap"),
             size: wgpu::Extent3d {
@@ -283,7 +273,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         cache: None,
     });
 
-    let target = target_texture(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+    let target = target_texture(device, wgpu::TextureFormat::Rgba8UnormSrgb);
     let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("lightmap-probe"),
@@ -310,7 +300,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         pass.draw(0..3, 0..1);
     }
     queue.submit([encoder.finish()]);
-    let pixel = read_pixel(&device, &queue, &target);
+    let pixel = read_pixel(device, queue, &target);
     eprintln!("lightmap byte {stored} -> displayed {pixel:?}");
     // `encode(8/255) * 255` = 51: vanilla's gamma byte, not the old 149.
     assert!(

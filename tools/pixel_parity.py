@@ -25,6 +25,18 @@ flat colour), an opaque frame, no white-out, the same camera and the same
 world clock on both sides. A frame that fails those is not a frame the
 capture path should have written, so its pixels are never compared.
 
+The UI is evidence of its own, because pixels can look like a vanilla screen
+while every quad behind them was a flat fill. Each sidecar therefore carries
+what the renderer actually bound and drew — `gui_sprite_atlas_bound`,
+`item_icon_atlas_bound`, `ui_sprite_quads`, `ui_item_icon_quads`,
+`ui_textured_quads`, `ui_solid_quads` — and this comparator fails:
+
+* a sidecar whose textured count disagrees with its own sprite + icon census,
+* a frame that drew sprite/icon quads without the matching atlas bound,
+* a GUI/HUD frame (`*_gui.png` / `*_hud.png`, the corpus's declaration of what
+  the probe proves) that reports no bound sprite atlas or drew no
+  atlas-sampled quad at all.
+
 Usage:
     python3 tools/pixel_parity.py --baseline DIR --current DIR \
         [--profile exact|adapter] [--strict]
@@ -48,7 +60,7 @@ import zlib
 # Must match `PIXEL_PARITY_META_SCHEMA` and `CaptureFrameMeta::to_json` in
 # client-gpu/src/renderer.rs. A sidecar from another schema is stale tooling,
 # not evidence about these pixels.
-SCHEMA = "megu-pixel-parity-frame/1"
+SCHEMA = "megu-pixel-parity-frame/2"
 META_SUFFIX = ".meta.json"
 REQUIRED_META = (
     "schema",
@@ -61,7 +73,25 @@ REQUIRED_META = (
     "subgroup_ops",
     "render_scale_percent",
     "rgba_sha256",
+    "gui_sprite_atlas_bound",
+    "item_icon_atlas_bound",
+    "ui_sprite_quads",
+    "ui_item_icon_quads",
+    "ui_textured_quads",
+    "ui_solid_quads",
 )
+UI_ATLAS_KEYS = ("gui_sprite_atlas_bound", "item_icon_atlas_bound")
+UI_QUAD_KEYS = (
+    "ui_sprite_quads",
+    "ui_item_icon_quads",
+    "ui_textured_quads",
+    "ui_solid_quads",
+)
+# Frame stems that declare "this probe proves GUI/HUD pixels". Pixels cannot
+# say what a frame was captured to prove, so the corpus says it in the name it
+# gives the frame; the comparator then holds that frame to the texture
+# evidence instead of accepting an untextured UI as GUI proof.
+GUI_FRAME_SUFFIXES = ("_gui", "_hud")
 
 # --- adapter-profile tolerance --------------------------------------------
 #
@@ -325,6 +355,19 @@ def load_frame(directory, name):
         and not isinstance(meta["render_scale_percent"], bool),
         f"{meta_path}: render_scale_percent must be an integer",
     )
+    for key in UI_ATLAS_KEYS:
+        _require(
+            isinstance(meta[key], bool),
+            f"{meta_path}: {key} must be a boolean (a bound/unbound atlas, not a "
+            "count or a string)",
+        )
+    for key in UI_QUAD_KEYS:
+        _require(
+            isinstance(meta[key], int)
+            and not isinstance(meta[key], bool)
+            and meta[key] >= 0,
+            f"{meta_path}: {key} must be a non-negative integer quad count",
+        )
     _require(
         isinstance(meta["rgba_sha256"], str) and len(meta["rgba_sha256"]) == 64,
         f"{meta_path}: rgba_sha256 must be a 64-character hex digest",
@@ -394,6 +437,55 @@ def _health_failures(frame):
             )
     if whiteout / frame.pixels > MAX_WHITEOUT_FRACTION:
         failures.append(f"{frame.name}: white-out ({whiteout} blown-out pixels)")
+    return failures
+
+
+def _is_gui_frame(name):
+    """`true` when the corpus declares this frame as GUI/HUD evidence."""
+    return Path(name).stem.endswith(GUI_FRAME_SUFFIXES)
+
+
+def _ui_failures(frame):
+    """Fail-closed checks on what the frame's UI actually sampled.
+
+    The metadata is a claim; these rules make it answer to itself. A sidecar
+    whose textured count is not its own sprite + icon census is refused, a
+    frame that drew atlas quads without the atlas bound is refused, and a frame
+    the corpus declares GUI/HUD evidence is refused unless it can show packed
+    sprite texels behind the chrome it drew.
+    """
+    meta = frame.meta
+    sprite = meta["ui_sprite_quads"]
+    icons = meta["ui_item_icon_quads"]
+    textured = meta["ui_textured_quads"]
+    solid = meta["ui_solid_quads"]
+    failures = []
+    if textured != sprite + icons:
+        failures.append(
+            f"{frame.name}: ui_textured_quads is {textured} but the frame's own "
+            f"census is {sprite} sprite + {icons} item-icon quads"
+        )
+    if sprite and not meta["gui_sprite_atlas_bound"]:
+        failures.append(
+            f"{frame.name}: drew {sprite} GUI-sprite quads with no bound sprite "
+            "atlas — they sampled the transparent placeholder"
+        )
+    if icons and not meta["item_icon_atlas_bound"]:
+        failures.append(
+            f"{frame.name}: drew {icons} item-icon quads with no bound icon atlas "
+            "— they sampled the transparent placeholder"
+        )
+    if _is_gui_frame(frame.name):
+        if not meta["gui_sprite_atlas_bound"]:
+            failures.append(
+                f"{frame.name}: a GUI/HUD frame must report gui_sprite_atlas_bound; "
+                "an unbound atlas is chrome that degraded to vector fallbacks"
+            )
+        if textured == 0:
+            failures.append(
+                f"{frame.name}: a GUI/HUD frame drew {solid} untextured quads and no "
+                "atlas-sampled quad — flat rectangles are not GUI evidence"
+            )
     return failures
 
 
@@ -541,6 +633,8 @@ def compare(baseline_dir, current_dir, profile, strict=False):
             continue
         failures.extend(_health_failures(base))
         failures.extend(_health_failures(current))
+        failures.extend(_ui_failures(base))
+        failures.extend(_ui_failures(current))
         if base.meta["adapter"] != current.meta["adapter"]:
             warnings.append(
                 f"{name}: cross-adapter comparison "
