@@ -36,8 +36,9 @@ use megu_client::render::{FrameBudgetGovernor, RenderConfig, ThrottleStage};
 use megu_client::server_list::{ServerEntry, ServerListStore};
 use megu_client::settings::CloudMode;
 use megu_client::settings::{
-    BoundAction, ClientSettings, CrashReportMode as ClientCrashReportMode, DistantHorizon,
-    HostMinimapMode, HostPlayerRadarScope, KeyContext, ParticleLevel, QualityPreset, VanillaAction,
+    normalize_input_name, BoundAction, ClientSettings, CrashReportMode as ClientCrashReportMode,
+    DistantHorizon, HostMinimapMode, HostPlayerRadarScope, KeyContext, ParticleLevel,
+    QualityPreset, VanillaAction,
 };
 use megu_client::spatial_audio::{AcousticEnvironment, SpatialAudioPreset, TerrainEchoProbe};
 use megu_client::visual_facts;
@@ -831,6 +832,65 @@ fn control_held(gui_modifiers: u8, modifiers: ModifiersState) -> bool {
         || (cfg!(target_os = "macos") && modifiers.super_key())
 }
 
+/// The configured `[keys]` input of `action`, read from the player's settings.
+///
+/// [`ClientSettings::action_binding`] owns the same mapping for the model's
+/// callers (the Controls list, `options.txt`, `actions_for_physical_input`);
+/// this is the window's own read of the slot, because the window owns the
+/// physical input name and the surfaces these actions open — the chat bar
+/// (`key.chat`, `key.command`), the camera controller (`key.togglePerspective`)
+/// and the inventory sorter (`key.sort_inventory`). `None` for an action newer
+/// than the `[keys]` struct: those live in `extra_keybinds` and stay on the
+/// [`BoundInputs`] model.
+///
+/// The `every_legacy_keys_slot_agrees_with_the_model` test pins this read to
+/// `ClientSettings::action_binding`, so the two can never drift.
+fn configured_key(settings: &ClientSettings, action: VanillaAction) -> Option<&str> {
+    let keys = &settings.keys;
+    Some(match action {
+        VanillaAction::Forward => keys.forward.as_str(),
+        VanillaAction::Back => keys.back.as_str(),
+        VanillaAction::Left => keys.left.as_str(),
+        VanillaAction::Right => keys.right.as_str(),
+        VanillaAction::Jump => keys.jump.as_str(),
+        VanillaAction::Sneak => keys.sneak.as_str(),
+        VanillaAction::Sprint => keys.sprint.as_str(),
+        VanillaAction::Inventory => keys.inventory.as_str(),
+        VanillaAction::Drop => keys.drop.as_str(),
+        VanillaAction::SwapOffhand => keys.swap_offhand.as_str(),
+        VanillaAction::Chat => keys.chat.as_str(),
+        VanillaAction::Command => keys.command.as_str(),
+        VanillaAction::Zoom => keys.zoom.as_str(),
+        VanillaAction::CameraToggle => keys.camera_toggle.as_str(),
+        VanillaAction::Fullscreen => keys.fullscreen.as_str(),
+        VanillaAction::Advancements => keys.advancements.as_str(),
+        VanillaAction::SortInventory => keys.sort_inventory.as_str(),
+        VanillaAction::Attack
+        | VanillaAction::UseItem
+        | VanillaAction::PickBlock
+        | VanillaAction::Hotbar1
+        | VanillaAction::Hotbar2
+        | VanillaAction::Hotbar3
+        | VanillaAction::Hotbar4
+        | VanillaAction::Hotbar5
+        | VanillaAction::Hotbar6
+        | VanillaAction::Hotbar7
+        | VanillaAction::Hotbar8
+        | VanillaAction::Hotbar9
+        | VanillaAction::PlayerList
+        | VanillaAction::Screenshot
+        | VanillaAction::SmoothCamera
+        | VanillaAction::SpectatorOutlines => return None,
+    })
+}
+
+/// Whether the player's configured binding of `action` names the physical
+/// `input` — vanilla `KeyMapping.key` compared to `KeyboardHandler`'s key.
+fn configured_key_fires(settings: &ClientSettings, action: VanillaAction, input: &str) -> bool {
+    configured_key(settings, action)
+        .is_some_and(|binding| normalize_input_name(binding) == normalize_input_name(input))
+}
+
 /// Seed the declared default of every registered mod `KeyMapping` into the
 /// binding model.
 ///
@@ -869,6 +929,13 @@ fn mouse_button_input_name(button: MouseButton) -> &'static str {
 /// Priority order matters only for a conflicting binding (one input bound to
 /// two actions); vanilla consumes both, so this order is the tie-break and is
 /// documented here rather than repeated at each call site.
+///
+/// The surfaces the host window implements itself — the chat bar
+/// (`key.chat` / `key.command`), the camera controller
+/// (`key.togglePerspective`) and the inventory sorter (`key.sort_inventory`) —
+/// are dispatched by [`GpuApp::apply_bound_gameplay`] straight from the
+/// player's configured `[keys]` slots, so they are not events this pure router
+/// can answer without the settings.
 fn bound_input_event(bound: &BoundInputs, ctrl: bool) -> Option<WindowInputEvent> {
     if let Some(slot) = bound.hotbar_slot() {
         return Some(WindowInputEvent::SelectHotbar(slot));
@@ -881,19 +948,6 @@ fn bound_input_event(bound: &BoundInputs, ctrl: bool) -> Option<WindowInputEvent
     }
     if bound.has(VanillaAction::Inventory) {
         return Some(WindowInputEvent::OpenInventory);
-    }
-    if bound.has(VanillaAction::Chat) {
-        return Some(WindowInputEvent::OpenChat {
-            slash_prefill: false,
-        });
-    }
-    if bound.has(VanillaAction::Command) {
-        return Some(WindowInputEvent::OpenChat {
-            slash_prefill: true,
-        });
-    }
-    if bound.has(VanillaAction::SortInventory) {
-        return Some(WindowInputEvent::SortInventory);
     }
     if bound.has(VanillaAction::Advancements) {
         return Some(WindowInputEvent::OpenAdvancements);
@@ -14352,8 +14406,31 @@ impl GpuApp {
             toggle_fullscreen_setting(&mut self.ui.settings);
             self.dispatch_ui_action(&UiAction::SettingsChanged);
         }
-        if pressed && !self.paused && bound.has(VanillaAction::CameraToggle) {
-            self.camera_controller.cycle_mode();
+        if pressed && !self.paused {
+            // The surfaces this window implements are resolved from the
+            // player's configured `[keys]` slots, exactly like vanilla's
+            // `Minecraft.handleKeybinds` `consumeClick()` loops: rebinding
+            // `key.chat`, `key.command`, `key.togglePerspective` or
+            // `key.sort_inventory` moves the surface, and a slot bound to
+            // `Not Bound` opens nothing. No key is hard-coded here.
+            if configured_key_fires(&self.persisted_settings, VanillaAction::Command, input) {
+                self.apply_window_input(WindowInputEvent::OpenChat {
+                    slash_prefill: true,
+                });
+            } else if configured_key_fires(&self.persisted_settings, VanillaAction::Chat, input) {
+                self.apply_window_input(WindowInputEvent::OpenChat {
+                    slash_prefill: false,
+                });
+            } else if configured_key_fires(
+                &self.persisted_settings,
+                VanillaAction::SortInventory,
+                input,
+            ) {
+                self.apply_window_input(WindowInputEvent::SortInventory);
+            }
+            if configured_key_fires(&self.persisted_settings, VanillaAction::CameraToggle, input) {
+                self.camera_controller.cycle_mode();
+            }
         }
         if pressed {
             for (translation_key, mod_id) in bound.mod_actions() {
@@ -20403,6 +20480,153 @@ mod tests {
         assert!(app.own_inventory_open);
         app.apply_window_input(WindowInputEvent::OpenInventory);
         assert!(!app.own_inventory_open);
+    }
+
+    /// A headless app whose live bindings are exactly `settings`.
+    fn surface_app(settings: ClientSettings) -> GpuApp {
+        let mut app = GpuApp::new(GpuCliConfig::default());
+        app.persisted_settings = settings;
+        app.paused = false;
+        app
+    }
+
+    /// Press `input` through the live bound-input seam.
+    ///
+    /// The `is_empty` guard is the point of the tests below: the dead default
+    /// key still resolves *another* action, so the surface really is decided by
+    /// the configured slot and not by an early return for an unbound key.
+    fn press_surface(app: &mut GpuApp, input: &str) {
+        let bound = BoundInputs::resolve_interactive(&app.persisted_settings, input);
+        assert!(
+            !bound.is_empty(),
+            "`{input}` must still resolve to an action for this test to mean anything"
+        );
+        app.apply_bound_gameplay(input, &bound, true);
+    }
+
+    /// `key.chat` is the player's slot, not a hard-coded `T`.
+    #[test]
+    fn rebinding_chat_moves_the_chat_bar_off_its_default_key() {
+        let mut settings = ClientSettings::default();
+        settings.set_action_binding(VanillaAction::Chat, "KeyG");
+        // Keep `T` alive on another action so the old default is genuinely
+        // resolved and only the *surface* decision can keep chat closed.
+        settings.set_action_binding(VanillaAction::Zoom, "KeyT");
+
+        let mut app = surface_app(settings);
+        press_surface(&mut app, "KeyG");
+        assert_eq!(
+            app.chat_bar.as_ref().map(|bar| bar.text()),
+            Some(""),
+            "the rebound `key.chat` opens the chat bar with no prefill"
+        );
+
+        app.chat_bar = None;
+        press_surface(&mut app, "KeyT");
+        assert!(app.chat_bar.is_none(), "`T` is no longer `key.chat`");
+    }
+
+    /// `key.command` is the player's slot, not a hard-coded `/`, and it is the
+    /// only one of the two chat surfaces that prefills the slash.
+    #[test]
+    fn rebinding_command_moves_the_slash_prefill_off_its_default_key() {
+        let mut settings = ClientSettings::default();
+        settings.set_action_binding(VanillaAction::Command, "KeyH");
+        settings.set_action_binding(VanillaAction::Zoom, "Slash");
+
+        let mut app = surface_app(settings);
+        press_surface(&mut app, "KeyH");
+        assert_eq!(
+            app.chat_bar.as_ref().map(|bar| bar.text()),
+            Some("/"),
+            "the rebound `key.command` pre-fills the command prefix"
+        );
+
+        app.chat_bar = None;
+        press_surface(&mut app, "Slash");
+        assert!(app.chat_bar.is_none(), "`/` is no longer `key.command`");
+    }
+
+    /// `key.togglePerspective` is the player's slot, not a hard-coded `F5`.
+    #[test]
+    fn rebinding_camera_toggle_moves_the_perspective_cycle_off_f5() {
+        let mut settings = ClientSettings::default();
+        settings.set_action_binding(VanillaAction::CameraToggle, "KeyJ");
+        settings.set_action_binding(VanillaAction::Advancements, "F5");
+
+        let mut app = surface_app(settings);
+        assert_eq!(app.camera_controller.mode(), CameraMode::FirstPerson);
+        press_surface(&mut app, "KeyJ");
+        assert_eq!(
+            app.camera_controller.mode(),
+            CameraMode::ThirdPersonBack,
+            "the rebound `key.togglePerspective` cycles the camera"
+        );
+
+        press_surface(&mut app, "F5");
+        assert_eq!(
+            app.camera_controller.mode(),
+            CameraMode::ThirdPersonBack,
+            "`F5` no longer cycles the camera"
+        );
+    }
+
+    /// `key.sort_inventory` is the player's slot, not a hard-coded `R`.
+    #[test]
+    fn rebinding_sort_inventory_moves_the_sort_off_its_default_key() {
+        let mut settings = ClientSettings::default();
+        settings.set_action_binding(VanillaAction::SortInventory, "KeyK");
+        settings.set_action_binding(VanillaAction::Drop, "KeyR");
+
+        let mut app = surface_app(settings);
+        app.inventory_sort.enabled = true;
+        let title = "Inventory".to_owned();
+        app.container_screen = Some(ContainerScreenState::new(
+            &PLAYER_INVENTORY_SCHEMA,
+            0,
+            0,
+            title,
+        ));
+
+        press_surface(&mut app, "KeyK");
+        assert_eq!(
+            app.inventory_sort.sort_count, 1,
+            "the rebound `key.sort_inventory` sorts the open container"
+        );
+
+        press_surface(&mut app, "KeyR");
+        assert_eq!(
+            app.inventory_sort.sort_count, 1,
+            "`R` is `key.drop` here, so it must not sort"
+        );
+    }
+
+    /// The window's typed `[keys]` read is the same mapping
+    /// [`ClientSettings::action_binding`] owns: every action older than the
+    /// generic model resolves to its own slot, and every newer action stays on
+    /// `extra_keybinds`.
+    #[test]
+    fn every_legacy_keys_slot_agrees_with_the_model() {
+        let settings = ClientSettings::default();
+        let legacy = VanillaAction::all()
+            .filter(|action| action.legacy_field().is_some())
+            .count();
+        assert_eq!(legacy, 17, "the `[keys]` struct owns seventeen slots");
+        for action in VanillaAction::all() {
+            match configured_key(&settings, action) {
+                Some(binding) => assert_eq!(
+                    binding,
+                    settings.action_binding(action).as_str(),
+                    "{} must read its own `[keys]` slot",
+                    action.id()
+                ),
+                None => assert!(
+                    action.legacy_field().is_none(),
+                    "{} owns a `[keys]` slot the window cannot read",
+                    action.id()
+                ),
+            }
+        }
     }
 
     /// Mouse buttons name an `InputBinding` exactly like keys do, so

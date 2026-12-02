@@ -2020,6 +2020,12 @@ impl MediaStreamScheduler {
     }
 
     /// One tick with the configured [`Self::max_bytes_per_tick`] ceiling.
+    ///
+    /// DEBT(media-server-tick): nothing in the workspace drives a media tick
+    /// yet — no server-side [`MediaStreamScheduler`] owner exists, so the only
+    /// call sites are this module's tests. The live caller is the server player
+    /// tick, which should call [`Self::poll_tick_chunks`] with its own wire
+    /// budget once that owner lands.
     pub fn poll_tick(
         &mut self,
         registry: &CustomMediaRegistry,
