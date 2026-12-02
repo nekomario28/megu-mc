@@ -3077,15 +3077,16 @@ impl VanillaParticleSpec {
                     [1.0, 0.45, 0.08, 1.0]
                 };
             }
-            // Legacy compatibility variants canonicalize before reaching this
-            // match, so they are intentionally unreachable here.
+            // Legacy compatibility variants canonicalize before this match, so
+            // no arm here can select them: they keep the spec `base` already
+            // set and are listed only for exhaustiveness.
             P::BlockBreak
             | P::BlockDig
             | P::WaterSplash
             | P::RainDrop
             | P::SnowFlake
             | P::LightningFlash
-            | P::PotionSwirl => unreachable!("legacy particle kinds canonicalize"),
+            | P::PotionSwirl => {}
         }
         s
     }
@@ -3583,13 +3584,16 @@ impl VanillaParticleKind {
             Self::OminousSpawning => "ominous_spawning",
             Self::RaidOmen => "raid_omen",
             Self::TrialOmen => "trial_omen",
+            // `canonical()` above already mapped every legacy variant onto an
+            // exact registry entry, so these arms cannot be selected; asking
+            // the canonical kind keeps the answer correct if that ever changes.
             Self::BlockBreak
             | Self::BlockDig
             | Self::WaterSplash
             | Self::RainDrop
             | Self::SnowFlake
             | Self::LightningFlash
-            | Self::PotionSwirl => unreachable!("legacy particle kinds canonicalize"),
+            | Self::PotionSwirl => self.canonical().registry_name(),
         }
     }
 
@@ -4804,8 +4808,18 @@ impl VanillaParticleWorld {
                     terrain,
                     ..
                 } = particle;
-                let terrain = terrain.as_mut().expect("checked above");
-                return advance_terrain_particle(pos, vel, age_secs, *elapsed, terrain, &mut blocks);
+                // The guard above already proved the payload exists; a missing
+                // one falls through to the ordinary particle path.
+                if let Some(terrain) = terrain.as_mut() {
+                    return advance_terrain_particle(
+                        pos,
+                        vel,
+                        age_secs,
+                        *elapsed,
+                        terrain,
+                        &mut blocks,
+                    );
+                }
             }
             let t = particle.elapsed - particle.start_delay_secs();
             if t < 0.0 {

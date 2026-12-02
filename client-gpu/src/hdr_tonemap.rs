@@ -724,6 +724,10 @@ pub enum HdrTonemapError {
     InvalidSize,
     /// The histogram readback could not be produced.
     HistogramReadback(String),
+    /// The internal bloom targets were missing after [`HdrTonemap::apply`]
+    /// rebuilt them. Reported rather than asserted so a driver-side allocation
+    /// failure skips one frame instead of taking the client down.
+    TargetsMissing,
 }
 
 impl std::fmt::Display for HdrTonemapError {
@@ -733,6 +737,7 @@ impl std::fmt::Display for HdrTonemapError {
             Self::HistogramReadback(reason) => {
                 write!(f, "hdr histogram readback failed: {reason}")
             }
+            Self::TargetsMissing => write!(f, "hdr tonemap bloom targets were not built"),
         }
     }
 }
@@ -1064,7 +1069,9 @@ impl HdrPostPipeline {
             return Err(HdrTonemapError::InvalidSize);
         }
         self.ensure_targets(device, output_size.0, output_size.1);
-        let frame = self.build_frame_bindings(device, input);
+        let frame = self
+            .build_frame_bindings(device, input)
+            .ok_or(HdrTonemapError::TargetsMissing)?;
 
         if self.config.hdr_path_active() {
             // 1. Histogram + eye adaptation (own submit: CPU needs the bins).
@@ -1092,8 +1099,9 @@ impl HdrPostPipeline {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("hdr-tonemap-encoder"),
         });
-        if self.config.hdr_path_active() {
-            self.encode_bloom(&mut encoder, &frame.down0);
+        if self.config.hdr_path_active() && self.encode_bloom(&mut encoder, &frame.down0).is_none()
+        {
+            return Err(HdrTonemapError::TargetsMissing);
         }
         self.encode_composite(&mut encoder, output, &frame.composite);
         queue.submit([encoder.finish()]);
@@ -1303,8 +1311,8 @@ impl HdrPostPipeline {
         &self,
         device: &wgpu::Device,
         input: &wgpu::TextureView,
-    ) -> FrameBindings {
-        let targets = self.targets.as_ref().expect("targets ensured");
+    ) -> Option<FrameBindings> {
+        let targets = self.targets.as_ref()?;
 
         let histogram = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("hdr-histogram-bind-group"),
@@ -1350,11 +1358,11 @@ impl HdrPostPipeline {
             ],
         });
 
-        FrameBindings {
+        Some(FrameBindings {
             histogram,
             down0,
             composite,
-        }
+        })
     }
 
     fn encode_pass(
@@ -1385,8 +1393,12 @@ impl HdrPostPipeline {
         pass.draw(0..3, 0..1);
     }
 
-    fn encode_bloom(&self, encoder: &mut wgpu::CommandEncoder, down0: &wgpu::BindGroup) {
-        let targets = self.targets.as_ref().expect("targets ensured");
+    fn encode_bloom(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        down0: &wgpu::BindGroup,
+    ) -> Option<()> {
+        let targets = self.targets.as_ref()?;
         // Downsample: pass 0 binds the caller's input; passes 1..5 reuse the
         // resize-stable groups (pass i writes mip i).
         self.encode_pass(
@@ -1442,6 +1454,7 @@ impl HdrPostPipeline {
                 );
             }
         }
+        Some(())
     }
 
     fn encode_composite(

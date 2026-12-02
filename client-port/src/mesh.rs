@@ -1307,6 +1307,9 @@ struct PadStrides {
 /// SAFETY invariant for callers: `pad_idx` must address an interior cell with
 /// padded coordinates `(px, py, pz)` each in `1..=16`, and `gate` must be the
 /// four [`face_gate_bits`] of that face cell.
+// SAFETY: every `get_unchecked` below reads one of the nine stride-derived
+// neighbour indices of an interior padded cell, which the caller contract
+// bounds to `0..PAD_CELLS`.
 #[inline(always)]
 unsafe fn shade_fast(
     occ: &[u8; PAD_CELLS],
@@ -2206,11 +2209,11 @@ fn fluid_level(block: Block) -> u8 {
 /// Height shared by the four cells meeting at this horizontal corner. Integer
 /// accumulation keeps the interpolation order independent across section seams.
 ///
-/// SAFETY invariant: `base_idx` corresponds to `(px, py, pz)` with `px, pz in 1..=17`
+/// Bounds invariant: `base_idx` corresponds to `(px, py, pz)` with `px, pz in 1..=17`
 /// and `py in 1..=16`, so `idx` in `{base_idx - 19, base_idx - 1, base_idx - 18, base_idx}`
 /// and `idx + PAD_SLICE` are all strictly less than `PAD_CELLS`.
 #[inline(always)]
-unsafe fn fluid_corner_fast(fluid: &[u8; PAD_CELLS], base_idx: usize, kind: u8) -> f32 {
+fn fluid_corner_fast(fluid: &[u8; PAD_CELLS], base_idx: usize, kind: u8) -> f32 {
     let mut amount_sum = 0u32;
     let mut weight_sum = 0u32;
     let offsets = [
@@ -2221,11 +2224,9 @@ unsafe fn fluid_corner_fast(fluid: &[u8; PAD_CELLS], base_idx: usize, kind: u8) 
     ];
     for idx in offsets {
         debug_assert!(idx + PAD_SLICE < PAD_CELLS);
-        // SAFETY: caller guarantees base_idx bounds.
-        let f = unsafe { *fluid.get_unchecked(idx) };
+        let f = fluid[idx];
         if (f & 3) == kind {
-            // SAFETY: caller guarantees idx + PAD_SLICE < PAD_CELLS.
-            if (unsafe { *fluid.get_unchecked(idx + PAD_SLICE) } & 3) == kind {
+            if (fluid[idx + PAD_SLICE] & 3) == kind {
                 return 1.0;
             }
             let amount = u32::from((f >> 2) & 0xf);
@@ -2341,43 +2342,37 @@ const FLUID_SIDE_DIRS: [(isize, u8, u8, u8); 5] = [
 
 /// Neighbor visibility mask and same-above flag for one fluid cell.
 ///
-/// SAFETY: `pad_idx` is an interior padded cell (1..=16)^3 so all six face
-/// neighbors are in `0..PAD_CELLS`.
+/// Bounds invariant: `pad_idx` is an interior padded cell (1..=16)^3 so all six
+/// face neighbors are in `0..PAD_CELLS`.
 #[inline(always)]
-unsafe fn fluid_vis_mask(
+fn fluid_vis_mask(
     occ: &[u8; PAD_CELLS],
     fluid: &[u8; PAD_CELLS],
     pad_idx: usize,
     kind: u8,
     b_occ: u8,
 ) -> (u8, bool) {
-    // SAFETY: guaranteed by the caller contract on `pad_idx`.
-    unsafe {
-        let up_same = (*fluid.get_unchecked(pad_idx + PAD_SLICE) & 3) == kind;
-        let mut m = 0u8;
-        if !up_same && (b_occ & (1 << 1)) == 0 {
-            m |= 1 << 1;
-        }
-        for &(off, own, nbr, bit) in &FLUID_SIDE_DIRS {
-            let n = (pad_idx as isize + off) as usize;
-            if (*fluid.get_unchecked(n) & 3) != kind
-                && (b_occ & own) == 0
-                && (*occ.get_unchecked(n) & nbr) == 0
-            {
-                m |= bit;
-            }
-        }
-        (m, up_same)
+    let up_same = (fluid[pad_idx + PAD_SLICE] & 3) == kind;
+    let mut m = 0u8;
+    if !up_same && (b_occ & (1 << 1)) == 0 {
+        m |= 1 << 1;
     }
+    for &(off, own, nbr, bit) in &FLUID_SIDE_DIRS {
+        let n = (pad_idx as isize + off) as usize;
+        if (fluid[n] & 3) != kind && (b_occ & own) == 0 && (occ[n] & nbr) == 0 {
+            m |= bit;
+        }
+    }
+    (m, up_same)
 }
 
 /// Corner heights, flow vector, and flat-top flag for a fluid cell. Clears the
 /// Up bit of `vis_mask` when a flat full-height top is covered by a solid
 /// above; returns `None` when nothing remains visible.
 ///
-/// SAFETY: `pad_idx` is an interior padded cell (1..=16)^3.
+/// Bounds invariant: `pad_idx` is an interior padded cell (1..=16)^3.
 #[inline(always)]
-unsafe fn fluid_surface(
+fn fluid_surface(
     occ: &[u8; PAD_CELLS],
     fluid: &[u8; PAD_CELLS],
     pad_idx: usize,
@@ -2385,13 +2380,11 @@ unsafe fn fluid_surface(
     same_above: bool,
     vis_mask: &mut u8,
 ) -> Option<([[f32; 2]; 2], [f32; 2], bool)> {
-    // SAFETY: guaranteed by the caller contract on `pad_idx`.
-    unsafe {
     let (h, flow) = if same_above {
         ([[1.0f32; 2]; 2], [0.0f32; 2])
     } else {
-        // SAFETY: pad_idx has (px, py, pz) in (1..=16)^3 so the four corner
-        // probes and the up neighbor stay inside the padded grid.
+        // `pad_idx` has (px, py, pz) in (1..=16)^3 so the four corner probes
+        // and the up neighbor stay inside the padded grid.
         let h = [
             [
                 fluid_corner_fast(fluid, pad_idx, kind),
@@ -2406,7 +2399,7 @@ unsafe fn fluid_surface(
             && h[0][1] == 1.0
             && h[1][0] == 1.0
             && h[1][1] == 1.0
-            && (*occ.get_unchecked(pad_idx + PAD_SLICE) & (1 << 0)) != 0
+            && (occ[pad_idx + PAD_SLICE] & (1 << 0)) != 0
         {
             *vis_mask &= !(1 << 1);
             if *vis_mask == 0 {
@@ -2423,7 +2416,6 @@ unsafe fn fluid_surface(
     // bottom face can never share a coplanar quad.
     let flat_top = h[0][0] == h[0][1] && h[0][0] == h[1][0] && h[0][0] == h[1][1];
     Some((h, flow, flat_top))
-    }
 }
 
 /// Vanilla `LiquidBlockRenderer.getLightColor(level, pos)`: the one
@@ -2435,19 +2427,17 @@ unsafe fn fluid_surface(
 /// it passes a single `light` to every `vertex(...)` call of a face, so a
 /// fluid corner keeps the open level and never darkens against a neighbour.
 ///
-/// SAFETY: `pad_idx` is an interior padded cell `(1..=16)^3`, so the probe on
-/// either vertical side is inside `0..PAD_CELLS`.
+/// Bounds invariant: `pad_idx` is an interior padded cell `(1..=16)^3`, so the
+/// probe on either vertical side is inside `0..PAD_CELLS`.
 #[inline(always)]
-unsafe fn fluid_face_light(light: &[u8; PAD_CELLS], pad_idx: usize, direction: Direction) -> Light {
-    // SAFETY: guaranteed by the caller contract on `pad_idx`.
-    let own = unsafe { *light.get_unchecked(pad_idx) };
+fn fluid_face_light(light: &[u8; PAD_CELLS], pad_idx: usize, direction: Direction) -> Light {
+    let own = light[pad_idx];
     let other_idx = if direction == Direction::Down {
         pad_idx - PAD_SLICE
     } else {
         pad_idx + PAD_SLICE
     };
-    // SAFETY: the offset stays inside the padded grid for an interior cell.
-    let other = unsafe { *light.get_unchecked(other_idx) };
+    let other = light[other_idx];
     Light((own & 15).max(other & 15) | (((own >> 4).max(other >> 4)) << 4))
 }
 
@@ -2455,11 +2445,10 @@ unsafe fn fluid_face_light(light: &[u8; PAD_CELLS], pad_idx: usize, direction: D
 /// every corner and no diagonal split, in the packed layout [`shade_fields`]
 /// decodes.
 ///
-/// SAFETY: `pad_idx` is an interior padded cell `(1..=16)^3`.
+/// Bounds invariant: `pad_idx` is an interior padded cell `(1..=16)^3`.
 #[inline(always)]
-unsafe fn fluid_face_shade(light: &[u8; PAD_CELLS], pad_idx: usize, direction: Direction) -> u64 {
-    // SAFETY: guaranteed by the caller contract on `pad_idx`.
-    let l = unsafe { fluid_face_light(light, pad_idx, direction) }.0;
+fn fluid_face_shade(light: &[u8; PAD_CELLS], pad_idx: usize, direction: Direction) -> u64 {
+    let l = fluid_face_light(light, pad_idx, direction).0;
     let corner = u64::from(l) | (u64::from(AO_LEVEL_OPEN) << 8);
     corner | (corner << 12) | (corner << 24) | (corner << 36) | (u64::from(l) << 48)
 }
@@ -2482,8 +2471,7 @@ impl FluidCell {
             let d = vm.trailing_zeros() as usize;
             vm &= vm - 1;
             let direction = Direction::ALL[d];
-            // SAFETY: pad_idx is an interior padded cell (1..=16)^3.
-            let s = unsafe { fluid_face_shade(light, self.pad_idx, direction) };
+            let s = fluid_face_shade(light, self.pad_idx, direction);
             // The merge is compiled out of `cfg(test)` builds: the scalar
             // oracle in tests.rs emits per-cell faces and the parity asserts
             // compare bit-identical quad streams, so unit-test builds keep the
@@ -2583,15 +2571,21 @@ fn mesh_fluids_fast<S: QuadSink>(
                     )
                 };
 
-                // SAFETY: pad_idx is an interior padded cell (1..=16)^3.
+                // `pad_idx` is an interior padded cell (1..=16)^3, so every
+                // neighbor probe in the fluid helpers stays in `PAD_CELLS`.
                 let (mut vis_mask, same_above) =
-                    unsafe { fluid_vis_mask(occ, fluid, pad_idx, kind, b_occ) };
+                    fluid_vis_mask(occ, fluid, pad_idx, kind, b_occ);
                 if vis_mask == 0 {
                     continue;
                 }
-                let Some((h, flow, flat_top)) = (unsafe {
-                    fluid_surface(occ, fluid, pad_idx, kind, same_above, &mut vis_mask)
-                }) else {
+                let Some((h, flow, flat_top)) = fluid_surface(
+                    occ,
+                    fluid,
+                    pad_idx,
+                    kind,
+                    same_above,
+                    &mut vis_mask,
+                ) else {
                     continue;
                 };
 
@@ -3360,6 +3354,8 @@ mod tests {
     /// The uniform fast path is not special-cased: when the ring and the front
     /// light all equal the face light and nothing occludes, the per-corner
     /// arithmetic here produces exactly the single field that path writes.
+    // SAFETY: `shade_ref` repeats `shade_fast`'s indexing contract, and the
+    // parity test below only hands it interior padded cells.
     unsafe fn shade_ref(
         occ: &[u8; PAD_CELLS],
         light: &[u8; PAD_CELLS],

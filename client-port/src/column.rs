@@ -82,7 +82,8 @@ fn fill_vertical_plane(
     let (y, py) = match side {
         Direction::Down => (EDGE - 1, 0),
         Direction::Up => (0, PAD_EDGE - 1),
-        Direction::North | Direction::South | Direction::West | Direction::East => unreachable!(),
+        // Horizontal sides own a carded plane, not this one.
+        Direction::North | Direction::South | Direction::West | Direction::East => return,
     };
     let plane_base = py * PAD_SLICE;
     match section {
@@ -170,7 +171,8 @@ fn fill_cardinal_missing(
                 }
             }
         }
-        Direction::Down | Direction::Up => unreachable!(),
+        // Vertical sides own [`fill_vertical_plane`]'s plane, not this one.
+        Direction::Down | Direction::Up => return,
     }
 }
 

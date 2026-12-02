@@ -1120,7 +1120,13 @@ fn parse_manifest_tables(text: &str) -> (Vec<ManifestTable>, Vec<String>) {
                 diagnostics.push(format!("line {}: incomplete `key = value`", index + 1));
                 continue;
             }
-            let table = tables.last_mut().expect("root table always exists");
+            // The root table is pushed before the loop, so this only trips on a
+            // future rewrite that drops it; report it as a diagnostic instead
+            // of panicking the manifest reader.
+            let Some(table) = tables.last_mut() else {
+                diagnostics.push(format!("line {}: no table for `{key}`", index + 1));
+                continue;
+            };
             if table
                 .values
                 .insert(key.to_string(), value.to_string())

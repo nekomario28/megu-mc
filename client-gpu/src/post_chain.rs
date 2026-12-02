@@ -1075,13 +1075,21 @@ impl PostChainRuntime {
             });
         }
         spec.validate()?;
+        let document = format!("post/{}.json", spec.name);
+        // `validate` proved the shapes below, but every lookup still reports a
+        // broken document instead of asserting: a hand-edited chain must fail
+        // loudly, never take the render thread down.
+        let malformed = |reason: String| PostChainError::Malformed {
+            document: document.clone(),
+            reason,
+        };
 
         let mut kinds_used = std::collections::BTreeSet::new();
         for pass in &spec.passes {
-            // `validate` proved every pass name maps to a kind.
-            kinds_used.insert(
-                PassKind::for_pass_name(&pass.name).expect("pass kinds validated"),
-            );
+            let kind = PassKind::for_pass_name(&pass.name).ok_or_else(|| {
+                malformed(format!("pass {:?} has no WGSL stand-in", pass.name))
+            })?;
+            kinds_used.insert(kind);
         }
 
         let target_names: Vec<String> = std::iter::once("minecraft:main".to_owned())
@@ -1138,8 +1146,9 @@ impl PostChainRuntime {
         let size = [width as f32, height as f32];
         let mut passes = Vec::with_capacity(spec.passes.len());
         for pass in &spec.passes {
-            let kind = PassKind::for_pass_name(&pass.name)
-                .expect("pass kinds validated above");
+            let kind = PassKind::for_pass_name(&pass.name).ok_or_else(|| {
+                malformed(format!("pass {:?} has no WGSL stand-in", pass.name))
+            })?;
             let uniforms = resolve_uniforms(pass, programs);
             let bytes = uniform_bytes(kind, &uniforms, size);
             let uniform = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1150,22 +1159,32 @@ impl PostChainRuntime {
             });
             queue.write_buffer(&uniform, 0, &bytes);
 
-            let resources = kinds.get(&kind).expect("kind resources built");
+            let resources = kinds.get(&kind).ok_or_else(|| {
+                malformed(format!("pass {:?} kind resources were not built", pass.name))
+            })?;
             let sampler = if pass.use_linear_filter {
                 &sampler_linear
             } else {
                 &sampler_nearest
             };
-            let intarget_view = views
-                .get(&pass.intarget)
-                .expect("intarget validated");
+            let intarget_view = views.get(&pass.intarget).ok_or_else(|| {
+                malformed(format!(
+                    "pass {:?} reads undeclared target {:?}",
+                    pass.name, pass.intarget
+                ))
+            })?;
             let bind_group = if kind.has_aux_sampler() {
                 // `spider`: binding 2 is the first `auxtargets` texture.
                 let aux_view = pass
                     .auxtargets
                     .first()
                     .and_then(|aux| views.get(&aux.id))
-                    .expect("spider BlurSampler target validated");
+                    .ok_or_else(|| {
+                        malformed(format!(
+                            "pass {:?} declares no usable auxtarget",
+                            pass.name
+                        ))
+                    })?;
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("post-chain-spider-bind-group"),
                     layout: &resources.layout,
@@ -1218,7 +1237,7 @@ impl PostChainRuntime {
 
         let last_outtarget = spec
             .final_outtarget()
-            .expect("nonempty chain checked above")
+            .ok_or_else(|| malformed("chain declares no passes".to_owned()))?
             .to_owned();
 
         Ok(Self {
@@ -1314,7 +1333,12 @@ impl PostChainRuntime {
         }
 
         for input in inputs {
-            let texture = self.textures.get(input.target).expect("validated");
+            let texture = self.textures.get(input.target).ok_or_else(|| {
+                PostChainError::UnknownTarget {
+                    chain: self.spec_name.clone(),
+                    target: input.target.to_owned(),
+                }
+            })?;
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture,
@@ -1337,8 +1361,18 @@ impl PostChainRuntime {
         }
 
         for compiled in &self.passes {
-            let resources = self.kinds.get(&compiled.kind).expect("kind resources");
-            let out_view = self.views.get(&compiled.outtarget).expect("outtarget view");
+            let resources = self.kinds.get(&compiled.kind).ok_or_else(|| {
+                PostChainError::Malformed {
+                    document: format!("post/{}.json", self.spec_name),
+                    reason: format!("pass kind {:?} has no resources", compiled.kind),
+                }
+            })?;
+            let out_view = self.views.get(&compiled.outtarget).ok_or_else(|| {
+                PostChainError::UnknownTarget {
+                    chain: self.spec_name.clone(),
+                    target: compiled.outtarget.clone(),
+                }
+            })?;
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("post-chain-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1364,7 +1398,10 @@ impl PostChainRuntime {
         let out_texture = self
             .textures
             .get(&self.last_outtarget)
-            .expect("last outtarget texture");
+            .ok_or_else(|| PostChainError::UnknownTarget {
+                chain: self.spec_name.clone(),
+                target: self.last_outtarget.clone(),
+            })?;
         let padded_bpr = crate::aligned_copy_bytes_per_row(self.width);
         let readback = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("post-chain-readback"),

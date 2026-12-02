@@ -1257,7 +1257,9 @@ impl VanillaOpt {
             VanillaOpt::NotificationDisplayTime => &mut v.notifications_display_time,
             _ => return false,
         };
-        let (min, max, _) = slider_domain(self).unwrap();
+        let Some((min, max, _)) = slider_domain(self) else {
+            return false;
+        };
         // `chatDelay`/`notificationDisplayTime` ride `0.1` stops
         // (`fgr.f` int range mapped `/10`); the rest are continuous.
         let quantized = if matches!(

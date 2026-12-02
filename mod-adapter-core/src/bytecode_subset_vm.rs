@@ -4816,7 +4816,9 @@ fn verify_with_profile(
     let mut worklist: Vec<usize> = vec![0];
     depth[0] = Some(0);
     while let Some(pc) = worklist.pop() {
-        let entry = depth[pc].expect("worklist only holds assigned depths");
+        let entry = depth[pc].ok_or(VmError::Malformed(
+            "stack depth proof reached an unassigned offset",
+        ))?;
         let (need, delta) = insns[pc].stack_effect();
         if entry < need {
             return Err(VmError::VerifyStackUnderflow {
@@ -7439,13 +7441,13 @@ fn dup_x(stack: &mut Vec<WideValue>, op: DupX) -> Result<(), VmError> {
                     "dup_x1 below-value must be category 1",
                 ));
             }
-            let value = stack.pop().expect("checked non-empty");
+            let value = stack.pop().ok_or(VmError::StackUnderflow)?;
             vec![value]
         }
         DupX::X2 | DupX::Dup2X2 => {
             let last = stack.last().ok_or(VmError::StackUnderflow)?;
             if last.ty().slot_width() == 2 {
-                let value = stack.pop().expect("checked non-empty");
+                let value = stack.pop().ok_or(VmError::StackUnderflow)?;
                 vec![value]
             } else {
                 if stack.len() < 2 {
@@ -7456,10 +7458,9 @@ fn dup_x(stack: &mut Vec<WideValue>, op: DupX) -> Result<(), VmError> {
                         "dup_x2 below-values must be one category-2 or two category-1 values",
                     ));
                 }
-                vec![
-                    stack.remove(stack.len() - 2),
-                    stack.pop().expect("checked non-empty"),
-                ]
+                let lower = stack.remove(stack.len() - 2);
+                let upper = stack.pop().ok_or(VmError::StackUnderflow)?;
+                vec![lower, upper]
             }
         }
     };

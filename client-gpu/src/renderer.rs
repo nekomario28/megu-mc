@@ -516,16 +516,12 @@ pub fn request_gpu_device(
                     eprintln!("pipeline cache: miss — compiling cold");
                 }
             }
-            // SAFETY: `data` is `None` or bytes `PipelineCacheStore::load`
-            // verified came from an earlier `PipelineCache::get_data` on
-            // this same key (adapter+driver+version+shader identity).
-            let cache = unsafe {
-                device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
-                    label: Some("megu-pipeline-cache"),
-                    data: data.as_deref(),
-                    fallback: true,
-                })
-            };
+            // `PipelineCacheStore::load` is fail-closed: it only returns bytes
+            // an earlier `PipelineCache::get_data` produced for this exact key,
+            // which is the precondition the crate's `create_pipeline_cache`
+            // wrapper documents and checks.
+            let cache =
+                crate::create_pipeline_cache(&device, "megu-pipeline-cache", data.as_deref());
             pipeline_cache = Some(cache);
             pipeline_cache_store = Some((store, key));
         } else {
@@ -7002,13 +6998,6 @@ pub fn map_decoration_facts() -> Option<&'static MapDecorationFacts> {
     }
 }
 
-/// Test hook: parse facts from in-memory JSON without touching the
-/// process-wide slot.
-#[cfg(test)]
-fn map_decoration_facts_from_json(text: &str) -> Result<MapDecorationFacts, String> {
-    MapDecorationFacts::parse(text)
-}
-
 impl MapDecorationFacts {
     fn load(path: &Path) -> Result<Self, String> {
         let text = std::fs::read_to_string(path)
@@ -8991,17 +8980,6 @@ fn build_entity_ber_geometry_mapped_into<'a>(
     }
 }
 
-/// Test-only view of the lit stream — production consumes the combined
-/// [`build_entity_ber_geometry`] pass.
-#[cfg(test)]
-fn build_lit_entity_ber_geometry(
-    meshes: &[(&ExtrudedMesh, [f32; 3], [f32; 3])],
-    sample_light: &mut impl FnMut(f32, f32, f32) -> (u8, u8),
-) -> (Vec<LitTerrainVertex>, Vec<u32>) {
-    let geometry = build_entity_ber_geometry(meshes, sample_light, 1.0);
-    (geometry.lit_vertices, geometry.lit_indices)
-}
-
 /// Bake one sub-world's model-space `TerrainVertex` mesh into a
 /// world-space `LitTerrainVertex` stream stamped with `(block_light,
 /// sky_light)` — the `LitSubWorldMesh` payload a caller can hand to
@@ -9080,12 +9058,21 @@ pub(crate) fn entity_quad_tint(tint_index: i32, base_tint: [f32; 3]) -> [f32; 3]
 #[cfg(test)]
 mod entity_lighting_tests {
     use super::{
-        build_entity_ber_geometry, build_entity_ber_geometry_mapped_into,
-        build_lit_entity_ber_geometry, entity_quad_tint, lit_subworld_mesh,
-        vanilla_light_brightness, EntityBerGeometry,
+        build_entity_ber_geometry, build_entity_ber_geometry_mapped_into, entity_quad_tint,
+        lit_subworld_mesh, vanilla_light_brightness, EntityBerGeometry, LitTerrainVertex,
     };
     use crate::subworld_render::{box_mesh, SubWorldTransform};
     use megu_client_mesh::vanilla_plus_3d::{BoxUv, ExtrudedMesh, ExtrudedQuad};
+
+    /// Test-only view of the lit stream — production consumes the combined
+    /// [`build_entity_ber_geometry`] pass.
+    fn build_lit_entity_ber_geometry(
+        meshes: &[(&ExtrudedMesh, [f32; 3], [f32; 3])],
+        sample_light: &mut impl FnMut(f32, f32, f32) -> (u8, u8),
+    ) -> (Vec<LitTerrainVertex>, Vec<u32>) {
+        let geometry = build_entity_ber_geometry(meshes, sample_light, 1.0);
+        (geometry.lit_vertices, geometry.lit_indices)
+    }
 
     fn quad(y: f32, normal: [f32; 3], tint_index: i32) -> ExtrudedQuad {
         ExtrudedQuad {
@@ -10060,7 +10047,6 @@ struct AnimatedSprite {
 /// table (a `rect` vec4 plus the `anim` aux vec4).
 const ATLAS_SPRITE_FRAME_BYTES: u64 = 32;
 
-#[cfg(test)]
 #[test]
 fn packed_grass_tint_is_top_only_and_atlas_magnification_is_nearest() {
     let sampler = block_atlas_sampler();
@@ -17188,9 +17174,11 @@ impl GpuRenderer {
         packed: &[PackedVertex],
         order: &[u32],
     ) -> bool {
-        let packed_digest = world
-            .packed_mesh_digest(coord)
-            .expect("packed mesh digest accompanies every packed section");
+        let Some(packed_digest) = world.packed_mesh_digest(coord) else {
+            // Without a packed digest the payload cannot be queued: report it
+            // as not queued instead of ending the frame.
+            return false;
+        };
         let order_digest = translucent_order_digest(order);
         let up_to_date = match self.pending_uploads.get(&coord) {
             Some(pending) => pending.matches(packed, packed_digest, order),
@@ -17769,10 +17757,9 @@ impl GpuRenderer {
             &streams.translucent,
             self.smooth_lighting,
         );
-        let section = self
-            .live_sections
-            .get_mut(&coord)
-            .expect("section checked above");
+        let Some(section) = self.live_sections.get_mut(&coord) else {
+            return false;
+        };
         let queue = &self.ctx.queue;
         if translucent_count != 0 {
             queue.write_buffer(&section.terrain.translucent_vertices, 0, &bytes);
@@ -18282,10 +18269,9 @@ impl GpuRenderer {
                     .push(self.upload_priority(coord), bytes, key, ());
                 continue;
             }
-            let pending = self
-                .pending_uploads
-                .remove(&coord)
-                .expect("pending checked");
+            let Some(pending) = self.pending_uploads.remove(&coord) else {
+                continue;
+            };
             self.admitted_uploads += 1;
             self.install_pending_upload(coord, pending);
             admitted += 1;
@@ -19067,11 +19053,10 @@ impl GpuRenderer {
         view_proj: &Mat4,
         camera_position: [f32; 3],
     ) {
-        let count = self
-            .gpu_indirect
-            .as_ref()
-            .expect("packed indirect records")
-            .cached_count;
+        let Some(indirect) = self.gpu_indirect.as_ref() else {
+            return;
+        };
+        let count = indirect.cached_count;
         // Arm occlusion only when the pyramid is fresh for this exact
         // view; the WGSL early-outs `hiz_occluded` on `params.z == 0`.
         let occlusion_armed = self.gpu_hiz.as_ref().is_some_and(|hiz| hiz.pyramid_ready())
@@ -19105,14 +19090,18 @@ impl GpuRenderer {
                 count as f32,
             ],
         };
-        let buffers = self.gpu_indirect.as_ref().expect("packed indirect records");
+        let Some(buffers) = self.gpu_indirect.as_ref() else {
+            return;
+        };
         self.ctx
             .queue
             .write_buffer(&buffers.uniforms, 0, bytemuck::bytes_of(&uniforms));
         self.ctx
             .queue
             .write_buffer(&buffers.stats, 0, bytemuck::bytes_of(&CullStats::default()));
-        let culler = self.gpu_hiz.as_mut().expect("created above");
+        let Some(culler) = self.gpu_hiz.as_mut() else {
+            return;
+        };
         culler.cull_sections_into_indirect_buffer(
             &self.ctx.device,
             encoder,
@@ -19137,8 +19126,12 @@ impl GpuRenderer {
         {
             let _ = self.gpu_hiz_culler(width, height);
         }
-        let culler = self.gpu_hiz.as_mut().expect("created above");
-        let view = self.depth_view.as_ref().expect("checked above");
+        let Some(culler) = self.gpu_hiz.as_mut() else {
+            return false;
+        };
+        let Some(view) = self.depth_view.as_ref() else {
+            return false;
+        };
         culler.build_from_depth(&self.ctx.device, encoder, view);
         self.gpu_hiz_pyramid_builds += 1;
         true
@@ -19605,12 +19598,9 @@ impl GpuRenderer {
         let count = self.seamless_portal_configs.len();
         let size = (width.max(1), height.max(1));
         self.portal_targets.truncate(count);
-        let (layout, sampler) = {
-            let pass = self
-                .seamless_portal_pass
-                .as_ref()
-                .expect("portal pass ensured by caller");
-            (pass.composite_layout.clone(), pass.sampler.clone())
+        let (layout, sampler) = match self.seamless_portal_pass.as_ref() {
+            Some(pass) => (pass.composite_layout.clone(), pass.sampler.clone()),
+            None => return,
         };
         for index in 0..count {
             if self
@@ -19781,10 +19771,9 @@ impl GpuRenderer {
             gate.params = [f32::from(config.recursion_depth), 0.0, 0.0, 0.0];
         }
         {
-            let pass = self
-                .seamless_portal_pass
-                .as_ref()
-                .expect("portal pass ensured");
+            let Some(pass) = self.seamless_portal_pass.as_ref() else {
+                return;
+            };
             self.ctx
                 .queue
                 .write_buffer(&pass.stencil_uniforms, 0, bytemuck::bytes_of(&block));
@@ -19811,10 +19800,9 @@ impl GpuRenderer {
             }
         }
         {
-            let pass = self
-                .seamless_portal_pass
-                .as_ref()
-                .expect("portal pass ensured");
+            let Some(pass) = self.seamless_portal_pass.as_ref() else {
+                return;
+            };
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("portal-composite"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -20661,20 +20649,20 @@ impl GpuRenderer {
         }
         let outline_ready = plan.outline && self.ensure_entity_outline(width, height);
         self.ensure_post_fx(width, height);
+        if self.post_fx.is_none() {
+            // `ensure_post_fx` just built the stages; a frame without them
+            // is reported instead of asserted.
+            self.notice = Some("post stages unavailable for this frame".to_owned());
+            return;
+        }
+        let Some(post_fx) = self.post_fx.as_ref() else {
+            return;
+        };
 
         // Stage 1: world -> HDR ingest (+ volumetric shafts) under
         // MeguNatural, else world -> LDR copy.
-        let src_view = self
-            .post_fx
-            .as_ref()
-            .expect("post fx ensured")
-            .src_view
-            .clone();
-        let src_bg = self
-            .post_fx
-            .as_ref()
-            .expect("post fx ensured")
-            .bind_group(&self.ctx.device, &src_view);
+        let src_view = post_fx.src_view.clone();
+        let src_bg = post_fx.bind_group(&self.ctx.device, &src_view);
         {
             let mut encoder =
                 self.ctx
@@ -20683,12 +20671,7 @@ impl GpuRenderer {
                         label: Some("post-fx-ingest"),
                     });
             if plan.hdr {
-                let hdr_view = self
-                    .post_fx
-                    .as_ref()
-                    .expect("post fx ensured")
-                    .hdr_view
-                    .clone();
+                let hdr_view = post_fx.hdr_view.clone();
                 {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("post-fx-to-hdr"),
@@ -20706,13 +20689,7 @@ impl GpuRenderer {
                         occlusion_query_set: None,
                         multiview_mask: None,
                     });
-                    pass.set_pipeline(
-                        &self
-                            .post_fx
-                            .as_ref()
-                            .expect("post fx ensured")
-                            .to_hdr_pipeline,
-                    );
+                    pass.set_pipeline(&post_fx.to_hdr_pipeline);
                     pass.set_bind_group(0, &src_bg, &[]);
                     pass.draw(0..3, 0..1);
                 }
@@ -20739,12 +20716,7 @@ impl GpuRenderer {
                     );
                 }
             } else {
-                let ldr_a_view = self
-                    .post_fx
-                    .as_ref()
-                    .expect("post fx ensured")
-                    .ldr_a_view
-                    .clone();
+                let ldr_a_view = post_fx.ldr_a_view.clone();
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("post-fx-to-ldr"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -20761,13 +20733,7 @@ impl GpuRenderer {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                pass.set_pipeline(
-                    &self
-                        .post_fx
-                        .as_ref()
-                        .expect("post fx ensured")
-                        .to_ldr_pipeline,
-                );
+                pass.set_pipeline(&post_fx.to_ldr_pipeline);
                 pass.set_bind_group(0, &src_bg, &[]);
                 pass.draw(0..3, 0..1);
             }
@@ -20778,18 +20744,8 @@ impl GpuRenderer {
         // HDR -> LDR. `apply` submits internally (the histogram readback
         // needs the CPU), which is why this stage sits between submits.
         if plan.hdr {
-            let hdr_view = self
-                .post_fx
-                .as_ref()
-                .expect("post fx ensured")
-                .hdr_view
-                .clone();
-            let ldr_a_view = self
-                .post_fx
-                .as_ref()
-                .expect("post fx ensured")
-                .ldr_a_view
-                .clone();
+            let hdr_view = post_fx.hdr_view.clone();
+            let ldr_a_view = post_fx.ldr_a_view.clone();
             let dt = self
                 .last_render_instant
                 .map(|t| t.elapsed().as_secs_f32())
@@ -20850,11 +20806,7 @@ impl GpuRenderer {
                         };
                         self.ctx.queue.write_texture(
                             wgpu::TexelCopyTextureInfo {
-                                texture: &self
-                                    .post_fx
-                                    .as_ref()
-                                    .expect("post fx ensured")
-                                    .outline_texture,
+                                texture: &post_fx.outline_texture,
                                 mip_level: 0,
                                 origin: wgpu::Origin3d::ZERO,
                                 aspect: wgpu::TextureAspect::All,
@@ -20867,23 +20819,9 @@ impl GpuRenderer {
                             },
                             extent,
                         );
-                        let ldr_a_view = self
-                            .post_fx
-                            .as_ref()
-                            .expect("post fx ensured")
-                            .ldr_a_view
-                            .clone();
-                        let outline_view = self
-                            .post_fx
-                            .as_ref()
-                            .expect("post fx ensured")
-                            .outline_view
-                            .clone();
-                        let outline_bg = self
-                            .post_fx
-                            .as_ref()
-                            .expect("post fx ensured")
-                            .bind_group(&self.ctx.device, &outline_view);
+                        let ldr_a_view = post_fx.ldr_a_view.clone();
+                        let outline_view = post_fx.outline_view.clone();
+                        let outline_bg = post_fx.bind_group(&self.ctx.device, &outline_view);
                         let mut encoder = self.ctx.device.create_command_encoder(
                             &wgpu::CommandEncoderDescriptor {
                                 label: Some("post-fx-outline"),
@@ -20905,13 +20843,7 @@ impl GpuRenderer {
                             occlusion_query_set: None,
                             multiview_mask: None,
                         });
-                        pass.set_pipeline(
-                            &self
-                                .post_fx
-                                .as_ref()
-                                .expect("post fx ensured")
-                                .overlay_pipeline,
-                        );
+                        pass.set_pipeline(&post_fx.overlay_pipeline);
                         pass.set_bind_group(0, &outline_bg, &[]);
                         pass.draw(0..3, 0..1);
                         drop(pass);
@@ -20925,27 +20857,12 @@ impl GpuRenderer {
         }
 
         // Stage 4: SCR-BG-1 menu blur, LDR A -> LDR B (its own submit).
-        let mut present_view = self
-            .post_fx
-            .as_ref()
-            .expect("post fx ensured")
-            .ldr_a_view
-            .clone();
+        let mut present_view = post_fx.ldr_a_view.clone();
         if plan.blur {
             if let Some(blur) = self.menu_blur.as_mut() {
                 blur.set_blurriness(self.menu_blur_radius as f32);
-                let input = self
-                    .post_fx
-                    .as_ref()
-                    .expect("post fx ensured")
-                    .ldr_a_view
-                    .clone();
-                let output = self
-                    .post_fx
-                    .as_ref()
-                    .expect("post fx ensured")
-                    .ldr_b_view
-                    .clone();
+                let input = post_fx.ldr_a_view.clone();
+                let output = post_fx.ldr_b_view.clone();
                 if let Err(err) = blur.apply(
                     &self.ctx.device,
                     &self.ctx.queue,
@@ -20962,11 +20879,7 @@ impl GpuRenderer {
         }
 
         // Stage 5: present LDR -> surface.
-        let present_bg = self
-            .post_fx
-            .as_ref()
-            .expect("post fx ensured")
-            .bind_group(&self.ctx.device, &present_view);
+        let present_bg = post_fx.bind_group(&self.ctx.device, &present_view);
         let mut encoder = self
             .ctx
             .device
@@ -20990,13 +20903,7 @@ impl GpuRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(
-                &self
-                    .post_fx
-                    .as_ref()
-                    .expect("post fx ensured")
-                    .present_pipeline,
-            );
+            pass.set_pipeline(&post_fx.present_pipeline);
             pass.set_bind_group(0, &present_bg, &[]);
             pass.draw(0..3, 0..1);
         }
@@ -21676,8 +21583,7 @@ impl GpuRenderer {
                 // after this encoder is submitted.
                 self.ensure_post_fx(width, height);
                 let src_view = self
-                    .post_fx
-                    .as_ref()
+                    .post_fx.as_ref()
                     .expect("post fx ensured")
                     .src_view
                     .clone();
@@ -22674,15 +22580,16 @@ impl GpuRenderer {
     /// light volume and counted draws go through cached `RenderBundle`s
     /// keyed on the true recorded inputs.
     fn encode_shadow_map(&mut self, encoder: &mut wgpu::CommandEncoder, mask: u8) {
-        let stable = *self
-            .frame_stable_shadow
-            .as_ref()
-            .expect("prepare_shadow builds the frame state");
+        let Some(stable) = self.frame_stable_shadow.as_ref().copied() else {
+            return;
+        };
         let count = self
             .shadow
             .as_ref()
             .map_or(0, |s| s.config.cascade_count.min(3) as usize);
-        let shadow = self.shadow.as_mut().expect("shadow resources prepared");
+        let Some(shadow) = self.shadow.as_mut() else {
+            return;
+        };
         for (layer, buffer) in shadow.caster_uniforms.iter().enumerate() {
             if mask & (1 << layer) == 0 {
                 continue;
@@ -23508,8 +23415,12 @@ impl GpuRenderer {
         scaled_size: (u32, u32),
     ) {
         self.ensure_sharpen();
-        let sharpen = self.sharpen.as_ref().expect("ensured");
-        let target = self.scaled_target.as_mut().expect("scaled target ensured");
+        let Some(sharpen) = self.sharpen.as_ref() else {
+            return;
+        };
+        let Some(target) = self.scaled_target.as_mut() else {
+            return;
+        };
         if target.sharpen_bg.is_none() {
             target.sharpen_bg = Some(self.ctx.device.create_bind_group(
                 &wgpu::BindGroupDescriptor {
@@ -23541,8 +23452,9 @@ impl GpuRenderer {
         self.ctx
             .queue
             .write_buffer(&sharpen.uniform, 0, bytemuck::cast_slice(&texel));
-        let sharpen = self.sharpen.as_ref().expect("ensured");
-        let bg = target.sharpen_bg.as_ref().expect("created");
+        let Some(bg) = target.sharpen_bg.as_ref() else {
+            return;
+        };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("spatial-sharpen-upscale"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -25430,6 +25342,12 @@ fn index_buffer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Test hook: parse facts from in-memory JSON without touching the
+    /// process-wide slot.
+    fn map_decoration_facts_from_json(text: &str) -> Result<MapDecorationFacts, String> {
+        MapDecorationFacts::parse(text)
+    }
 
     /// The `frame.meta.json` sidecar is a cross-language contract, so it is
     /// proven without a GPU.

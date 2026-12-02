@@ -710,7 +710,7 @@ impl VisualFacts {
             .get("derivation")
             .and_then(JsonValue::as_object)
             .ok_or_else(|| FactsError::new("no derivation map"))?;
-        for section in [
+        for section_name in [
             "dyes",
             "mob_effects",
             "dyed_entity_textures",
@@ -721,64 +721,56 @@ impl VisualFacts {
             "model_materials",
             "firework",
         ] {
-            let named = derivation.iter().any(|(name, value)| {
-                name == section && value.as_str().is_some_and(|tier| !tier.is_empty())
-            });
-            if !named {
-                return Err(FactsError::new(format!(
-                    "section {section} names no derivation"
-                )));
-            }
-            if root.get(section).is_none() {
-                return Err(FactsError::new(format!("section {section} is missing")));
-            }
+            section(&root, derivation, section_name)?;
         }
 
-        let (dyes, dye_by_name) = parse_dyes(root.get("dyes").unwrap())?;
-        let (effects, effect_by_name) = parse_effects(root.get("mob_effects").unwrap())?;
-        let dyed_entity_textures = parse_dyed_textures(root.get("dyed_entity_textures").unwrap())?;
-        let wire_rgb = parse_wire(root.get("redstone_wire_tint").unwrap())?;
+        let (dyes, dye_by_name) = parse_dyes(section(&root, derivation, "dyes")?)?;
+        let (effects, effect_by_name) = parse_effects(section(&root, derivation, "mob_effects")?)?;
+        let dyed_entity_textures =
+            parse_dyed_textures(section(&root, derivation, "dyed_entity_textures")?)?;
+        let wire_rgb = parse_wire(section(&root, derivation, "redstone_wire_tint")?)?;
         let (tint_providers, tint_by_block) =
-            parse_tint_providers(root.get("block_tint_providers").unwrap())?;
+            parse_tint_providers(section(&root, derivation, "block_tint_providers")?)?;
         let item_use = parse_item_use(
-            root.get("item_use").unwrap(),
-            root.get("crossbow_charge_enchantments").unwrap(),
+            section(&root, derivation, "item_use")?,
+            section(&root, derivation, "crossbow_charge_enchantments")?,
         )?;
-        let model_materials = parse_model_materials(root.get("model_materials").unwrap())?;
+        let model_materials =
+            parse_model_materials(section(&root, derivation, "model_materials")?)?;
         let atlases = match root.get("atlas_sources") {
-            Some(section) => {
+            Some(value) => {
                 // Present, so it has to be as provenance-checked as the rest:
                 // the artifact names the derivation tier for it.
-                let named = derivation.iter().any(|(name, value)| {
-                    name == "atlas_sources" && value.as_str().is_some_and(|tier| !tier.is_empty())
+                let named = derivation.iter().any(|(name, tier)| {
+                    name == "atlas_sources" && tier.as_str().is_some_and(|text| !text.is_empty())
                 });
                 if !named {
                     return Err(FactsError::new("section atlas_sources names no derivation"));
                 }
-                parse_atlas_sources(section)?
+                parse_atlas_sources(value)?
             }
             // Absent in an artifact generated before the section existed: the
             // document stays readable, and [`atlas`](VisualFacts::atlas) answers
             // `None` so a consumer reports the gap instead of inventing ids.
             None => BTreeMap::new(),
         };
-        let firework = parse_firework(root.get("firework").unwrap())?;
+        let firework = parse_firework(section(&root, derivation, "firework")?)?;
         // `item_color_providers` is additive: an artifact written before the
         // section existed stays readable, and `item_color_providers_present`
         // makes the gap observable instead of leaving untinted item icons that
         // look like vanilla's.
         let (item_colors, item_colors_present) = match root.get("item_color_providers") {
-            Some(section) => {
-                let named = derivation.iter().any(|(name, value)| {
+            Some(value) => {
+                let named = derivation.iter().any(|(name, tier)| {
                     name == "item_color_providers"
-                        && value.as_str().is_some_and(|tier| !tier.is_empty())
+                        && tier.as_str().is_some_and(|text| !text.is_empty())
                 });
                 if !named {
                     return Err(FactsError::new(
                         "section item_color_providers names no derivation",
                     ));
                 }
-                (parse_item_colors(section)?, true)
+                (parse_item_colors(value)?, true)
             }
             None => (ItemColorProviders::default(), false),
         };
@@ -1013,6 +1005,28 @@ fn string<'a>(root: &'a JsonValue, key: &str) -> Result<&'a str, FactsError> {
     root.get(key)
         .and_then(JsonValue::as_str)
         .ok_or_else(|| FactsError::new(format!("{key} is not a string")))
+}
+
+/// One artifact section, refused unless its derivation map names a tier.
+///
+/// The tier check and the read happen in one place so a section can never be
+/// parsed without proving how it was derived, and a missing section is a
+/// reported [`FactsError`] instead of a panic on a hand-edited artifact.
+fn section<'a>(
+    root: &'a JsonValue,
+    derivation: &[(String, JsonValue)],
+    name: &str,
+) -> Result<&'a JsonValue, FactsError> {
+    let named = derivation
+        .iter()
+        .any(|(key, value)| key == name && value.as_str().is_some_and(|tier| !tier.is_empty()));
+    if !named {
+        return Err(FactsError::new(format!(
+            "section {name} names no derivation"
+        )));
+    }
+    root.get(name)
+        .ok_or_else(|| FactsError::new(format!("section {name} is missing")))
 }
 
 fn float(root: &JsonValue, key: &str) -> Result<f32, FactsError> {
@@ -2128,25 +2142,15 @@ impl WorldFacts {
             .get("derivation")
             .and_then(JsonValue::as_object)
             .ok_or_else(|| FactsError::new("no derivation map"))?;
-        for section in WORLD_SECTIONS {
-            let named = derivation.iter().any(|(name, value)| {
-                name == section && value.as_str().is_some_and(|tier| !tier.is_empty())
-            });
-            if !named {
-                return Err(FactsError::new(format!(
-                    "section {section} names no derivation"
-                )));
-            }
-            if root.get(section).is_none() {
-                return Err(FactsError::new(format!("section {section} is missing")));
-            }
+        for section_name in WORLD_SECTIONS {
+            section(&root, derivation, section_name)?;
         }
 
-        let biomes = parse_biome_visuals(root.get("biome_visuals").unwrap())?;
+        let biomes = parse_biome_visuals(section(&root, derivation, "biome_visuals")?)?;
         let (map_decorations, decoration_by_id) =
-            parse_map_decorations(root.get("map_decorations").unwrap())?;
-        let entity_types = parse_entity_types(root.get("entity_types").unwrap())?;
-        let mob_variants = parse_mob_variants(root.get("mob_variants").unwrap())?;
+            parse_map_decorations(section(&root, derivation, "map_decorations")?)?;
+        let entity_types = parse_entity_types(section(&root, derivation, "entity_types")?)?;
+        let mob_variants = parse_mob_variants(section(&root, derivation, "mob_variants")?)?;
         Ok(Self {
             source,
             biomes,

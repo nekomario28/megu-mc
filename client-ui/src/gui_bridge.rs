@@ -641,28 +641,35 @@ impl<'a> Reader<'a> {
         Ok(self.take(1)?[0])
     }
 
+    /// Exactly `N` bytes as a fixed array, for the integer/float decoders.
+    fn take_array<const N: usize>(&mut self) -> Result<[u8; N], GuiBridgeCodecError> {
+        self.take(N)?
+            .try_into()
+            .map_err(|_| GuiBridgeCodecError::Truncated)
+    }
+
     fn u16(&mut self) -> Result<u16, GuiBridgeCodecError> {
-        Ok(u16::from_le_bytes(self.take(2)?.try_into().expect("2 bytes")))
+        Ok(u16::from_le_bytes(self.take_array()?))
     }
 
     fn u32(&mut self) -> Result<u32, GuiBridgeCodecError> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().expect("4 bytes")))
+        Ok(u32::from_le_bytes(self.take_array()?))
     }
 
     fn i32(&mut self) -> Result<i32, GuiBridgeCodecError> {
-        Ok(i32::from_le_bytes(self.take(4)?.try_into().expect("4 bytes")))
+        Ok(i32::from_le_bytes(self.take_array()?))
     }
 
     fn i16(&mut self) -> Result<i16, GuiBridgeCodecError> {
-        Ok(i16::from_le_bytes(self.take(2)?.try_into().expect("2 bytes")))
+        Ok(i16::from_le_bytes(self.take_array()?))
     }
 
     fn f32(&mut self) -> Result<f32, GuiBridgeCodecError> {
-        Ok(f32::from_le_bytes(self.take(4)?.try_into().expect("4 bytes")))
+        Ok(f32::from_le_bytes(self.take_array()?))
     }
 
     fn rgba(&mut self) -> Result<[u8; 4], GuiBridgeCodecError> {
-        Ok(self.take(4)?.try_into().expect("4 bytes"))
+        self.take_array()
     }
 
     /// Length-prefixed UTF-8 string, bounded to [`MAX_BRIDGE_STRING`].

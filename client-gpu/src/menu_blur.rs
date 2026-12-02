@@ -85,12 +85,17 @@ pub fn blur_active(blurriness: f32, software_adapter: bool) -> bool {
 pub enum MenuBlurError {
     /// A texture dimension was zero.
     InvalidSize,
+    /// The ping-pong scratch pair was missing after it was ensured. Reported
+    /// instead of asserted so a driver-side allocation failure leaves the
+    /// frame unblurred rather than aborting the client.
+    ScratchMissing,
 }
 
 impl std::fmt::Display for MenuBlurError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidSize => write!(f, "menu blur requires nonzero texture dimensions"),
+            Self::ScratchMissing => write!(f, "menu blur scratch textures were not built"),
         }
     }
 }
@@ -399,7 +404,10 @@ impl MenuBlur {
 
         let (work_w, work_h) = self.work_size(output_size);
         self.ensure_scratch(device, work_w, work_h);
-        let scratch = self.scratch.as_ref().expect("scratch ensured");
+        let scratch = self
+            .scratch
+            .as_ref()
+            .ok_or(MenuBlurError::ScratchMissing)?;
         let view_a = scratch.a.create_view(&wgpu::TextureViewDescriptor::default());
         let view_b = scratch.b.create_view(&wgpu::TextureViewDescriptor::default());
         let work_size = [work_w as f32, work_h as f32];

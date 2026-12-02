@@ -823,35 +823,62 @@ impl std::error::Error for PackQuadsError {}
 pub fn pack_quads_to_vertices(quads: &[Quad]) -> Result<Vec<PackedVertex>, PackQuadsError> {
     use megu_client_mesh::ffi::megu_client_mesh_pack_vertices;
     let mut count = 0usize;
-    // Query the required vertex count first (null output, zero capacity).
-    // SAFETY: count is a valid writable pointer; all other pointers are null
-    // or readable for quad_count elements.
-    let status = unsafe {
-        megu_client_mesh_pack_vertices(
+    // The query/fill pair shares one safety argument, so it shares one block:
+    // the query passes `quads` readable for `quads.len()` elements, a null
+    // output and a writable `count`; the fill then passes `out` writable for
+    // the `count` the query established.
+    // SAFETY: both calls keep those pointer obligations and `count` stays a
+    // valid writable `usize` across the block.
+    let (status, out) = unsafe {
+        let query = megu_client_mesh_pack_vertices(
             quads.as_ptr(),
             quads.len(),
             std::ptr::null_mut(),
             0,
             &mut count,
-        )
-    };
-    if status != megu_client_mesh::ffi::ABI_OK {
-        return Err(PackQuadsError::InvalidArgument);
-    }
-    let mut out = vec![PackedVertex::default(); count];
-    // SAFETY: `out` has exactly `count` writable vertices; inputs unchanged.
-    let status = unsafe {
-        megu_client_mesh_pack_vertices(
+        );
+        if query != megu_client_mesh::ffi::ABI_OK {
+            return Err(PackQuadsError::InvalidArgument);
+        }
+        let mut out = vec![PackedVertex::default(); count];
+        let status = megu_client_mesh_pack_vertices(
             quads.as_ptr(),
             quads.len(),
             out.as_mut_ptr(),
             out.len(),
             &mut count,
-        )
+        );
+        (status, out)
     };
     match status {
         megu_client_mesh::ffi::ABI_OK => Ok(out),
         _ => Err(PackQuadsError::InvalidArgument),
+    }
+}
+
+/// Create the disk-backed pipeline cache the renderer reuses across runs.
+///
+/// `data` is the blob a previous run produced with
+/// [`wgpu::PipelineCache::get_data`], loaded through
+/// [`pipeline_cache_store::PipelineCacheStore`]. Wrapping the call here keeps
+/// the crate's one pipeline-cache `unsafe` next to the contract it enforces
+/// instead of spreading it through the renderer.
+pub fn create_pipeline_cache(
+    device: &wgpu::Device,
+    label: &str,
+    data: Option<&[u8]>,
+) -> wgpu::PipelineCache {
+    // SAFETY: `data` is `None`, or bytes this process loaded from its own
+    // earlier `PipelineCache::get_data` call for the same
+    // adapter+driver+wgpu version identity (`PipelineCacheStore` keys entries
+    // on exactly that), which is `create_pipeline_cache`'s documented
+    // precondition. `fallback: true` lets the driver ignore unusable data.
+    unsafe {
+        device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+            label: Some(label),
+            data,
+            fallback: true,
+        })
     }
 }
 
@@ -883,9 +910,12 @@ pub fn split_opaque_translucent(quads: &[Quad]) -> (Vec<Quad>, Vec<Quad>) {
 pub fn translucent_quad_order(quads: &[Quad], camera: [f32; 3]) -> Option<Vec<u32>> {
     use megu_client_mesh::ffi::megu_client_mesh_sort_translucent;
     let mut count = 0usize;
-    // SAFETY: count is writable; null output queries the required capacity.
-    let status = unsafe {
-        megu_client_mesh_sort_translucent(
+    // The query/fill pair shares one safety argument, so it shares one block.
+    // SAFETY: the query passes `quads` readable for `quads.len()` elements, a
+    // null output and a writable `count`; the fill passes `order` writable for
+    // the `count` the query established. Neither call mutates the input.
+    let (status, order) = unsafe {
+        let query = megu_client_mesh_sort_translucent(
             quads.as_ptr(),
             quads.len(),
             camera[0],
@@ -894,15 +924,12 @@ pub fn translucent_quad_order(quads: &[Quad], camera: [f32; 3]) -> Option<Vec<u3
             std::ptr::null_mut(),
             0,
             &mut count,
-        )
-    };
-    if status != megu_client_mesh::ffi::ABI_OK {
-        return None;
-    }
-    let mut order = vec![0u32; count];
-    // SAFETY: `order` has `count` writable u32 slots; inputs unchanged.
-    let status = unsafe {
-        megu_client_mesh_sort_translucent(
+        );
+        if query != megu_client_mesh::ffi::ABI_OK {
+            return None;
+        }
+        let mut order = vec![0u32; count];
+        let status = megu_client_mesh_sort_translucent(
             quads.as_ptr(),
             quads.len(),
             camera[0],
@@ -911,7 +938,8 @@ pub fn translucent_quad_order(quads: &[Quad], camera: [f32; 3]) -> Option<Vec<u3
             order.as_mut_ptr(),
             order.len(),
             &mut count,
-        )
+        );
+        (status, order)
     };
     (status == megu_client_mesh::ffi::ABI_OK).then_some(order)
 }

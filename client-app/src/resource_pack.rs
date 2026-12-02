@@ -1034,16 +1034,16 @@ impl<'a> ReParser<'a> {
     }
 
     fn parse_alt(&mut self) -> Result<Ast, String> {
-        let mut branches = vec![self.parse_seq()?];
+        let first = self.parse_seq()?;
+        if self.peek() != Some(b'|') {
+            return Ok(first);
+        }
+        let mut branches = vec![first];
         while self.peek() == Some(b'|') {
             self.i += 1;
             branches.push(self.parse_seq()?);
         }
-        Ok(if branches.len() == 1 {
-            branches.pop().unwrap()
-        } else {
-            Ast::Alt(branches)
-        })
+        Ok(Ast::Alt(branches))
     }
 
     fn parse_seq(&mut self) -> Result<Ast, String> {
@@ -1054,11 +1054,15 @@ impl<'a> ReParser<'a> {
             }
             items.push(self.parse_repeat()?);
         }
-        Ok(match items.len() {
-            0 => Ast::Empty,
-            1 => items.pop().unwrap(),
-            _ => Ast::Seq(items),
-        })
+        if items.is_empty() {
+            return Ok(Ast::Empty);
+        }
+        if items.len() == 1 {
+            if let Some(only) = items.pop() {
+                return Ok(only);
+            }
+        }
+        Ok(Ast::Seq(items))
     }
 
     fn parse_repeat(&mut self) -> Result<Ast, String> {

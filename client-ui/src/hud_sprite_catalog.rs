@@ -67,8 +67,16 @@ impl HeartKey {
 
     /// The sprite id, as the atlas binds it.
     pub fn as_str(&self) -> &str {
-        // Only ASCII fragments from this module are ever pushed.
-        std::str::from_utf8(&self.buf[..self.len]).expect("heart sprite keys are ASCII")
+        let bytes = &self.buf[..self.len];
+        // `push` copies whole `&str` fragments, so the buffer holds their
+        // concatenation and is valid UTF-8 by construction. The error branch
+        // keeps the longest valid prefix, so a fragment that broke that
+        // invariant reads as a missing atlas sprite (see
+        // [`HeartRow::present`]) instead of ending the frame.
+        match std::str::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(error) => std::str::from_utf8(&bytes[..error.valid_up_to()]).unwrap_or_default(),
+        }
     }
 }
 
