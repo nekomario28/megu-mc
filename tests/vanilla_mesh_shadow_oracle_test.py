@@ -219,7 +219,7 @@ class Pins(unittest.TestCase):
             names = [(offset, name) for offset, _opcode, _text, name in pins]
             self.assertEqual(len(names), len(set(names)),
                              f"{scope} pins one name twice")
-            for offset, _opcode, text, name in pins:
+            for offset, _opcode, _text, name in pins:
                 same = {row[2] for row in pins if row[0] == offset}
                 self.assertEqual(len(same), 1,
                                  f"{scope}/{name} shares offset {offset} with a "
@@ -229,7 +229,7 @@ class Pins(unittest.TestCase):
             offsets = [offset for offset, *_rest in pins]
             self.assertEqual(len(offsets), len(set(offsets)),
                              f"{scope} pins an offset twice")
-        for offset, _opcode, _slot, name in oracle.LOCAL_PINS:
+        for _offset, _opcode, _slot, name in oracle.LOCAL_PINS:
             self.assertTrue(name)
 
     def test_every_local_slot_and_name_is_unique(self):

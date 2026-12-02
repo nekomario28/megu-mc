@@ -192,12 +192,12 @@ def run_process(argv, env, cwd, timeout_s):
     sampler.start()
     try:
         stdout, stderr = proc.communicate(timeout=timeout_s)
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
         proc.kill()
         stdout, stderr = proc.communicate()
         stop.set()
         sampler.join(timeout=1)
-        raise PerfError(f"measurement exceeded {timeout_s}s: {' '.join(argv)}")
+        raise PerfError(f"measurement exceeded {timeout_s}s: {' '.join(argv)}") from exc
     stop.set()
     sampler.join(timeout=1)
     wall_ms = (time.monotonic() - started) * 1000.0

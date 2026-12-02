@@ -1112,7 +1112,7 @@ def next_offset(body, offset):
 def merged_values(scopes):
     """One name -> value table, refusing two different values under one name."""
     values = {}
-    for scope, rows in scopes.items():
+    for rows in scopes.values():
         for name, row in rows.items():
             if name in values and f32_bits(values[name]) != f32_bits(row["value"]):
                 fail(f"constant {name} means {values[name]} in one method and "

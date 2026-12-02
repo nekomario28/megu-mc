@@ -171,7 +171,7 @@ def write_pack(root, *, structures=STRUCTURES, dimensions=None, include_unreacha
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(document, indent=2) + "\n")
 
-    for dimension_id, biomes in dimensions.items():
+    for biomes in dimensions.values():
         for biome in biomes:
             write(f"worldgen/biome/{biome}.json",
                   {"temperature": 0.5, "has_precipitation": True, "effects": {}})
@@ -183,7 +183,7 @@ def write_pack(root, *, structures=STRUCTURES, dimensions=None, include_unreacha
         write(f"tags/worldgen/biome/{tag}.json",
               {"values": [f"minecraft:{biome}" for biome in biomes]})
 
-    for structure_id, dimension_id, biome in structures:
+    for structure_id, _dimension_id, biome in structures:
         write(f"worldgen/structure/{structure_id}.json",
               {"type": "minecraft:jigsaw", "biomes": f"#minecraft:has_structure/{structure_id}",
                "step": "surface_structures", "spawn_overrides": {}})

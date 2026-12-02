@@ -745,7 +745,7 @@ def compare_roots(native_root, megu_root, *, packs=None, jar_path=None, jar_sha2
     totals["extra_seeds"] = len(extra_seeds)
     samples = []
     unknown_biomes = 0
-    for dimension_id, record in sorted(inventory["dimensions"].items()):
+    for dimension_id in sorted(inventory["dimensions"]):
         row = {
             "dimension": dimension_id,
             "chunks": [],

@@ -1659,7 +1659,7 @@ def potion_empty_colour(bytecode):
     owner = OBF["PotionContents"]
     found = []
     for signature, body in bytecode.methods(owner).items():
-        for index, (opcode, operand) in enumerate(body):
+        for index, (_opcode, operand) in enumerate(body):
             if "OptionalInt.orElse:" not in operand:
                 continue
             value = int_operand(body[index - 1]) if index else None
@@ -2003,7 +2003,7 @@ def item_color_providers(bytecode, mappings, block_registry, item_registry):
         source = f"ItemColors.createDefault {OBF['ItemColors']}.{lambda_name}: {note}"
         key = (kind, gate, default, highlight, source)
         rows.setdefault(key, []).extend(item for _owner, item in names)
-    for (kind, gate, default, _highlight, _source), items in rows.items():
+    for kind, _gate, default, _highlight, _source in rows:
         if default is None:
             fail(f"ItemColors {kind} registration carries no default colour")
     out = []
