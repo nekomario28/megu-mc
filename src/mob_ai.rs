@@ -307,6 +307,11 @@ impl<'a> LiveWorldPathAdapter<'a> {
 }
 
 impl PathWorld for LiveWorldPathAdapter<'_> {
+    /// Vanilla `WalkNodeEvaluator.getPathTypeStatic`: the state's own path type,
+    /// and only for `OPEN` cells the answer derived from the block below. The
+    /// wildcard arm is vanilla's own default — `checkNeighbourBlocks(..., WALKABLE)`
+    /// — so the air above a fence is `WALKABLE`, not `FENCE`. What keeps a mob
+    /// off that cell is `findAcceptedNode`'s floor test, not this type.
     fn path_type(&self, x: i32, y: i32, z: i32) -> BlockPathType {
         use BlockPathType::*;
         let here = self.raw_path_type(x, y, z);
@@ -404,13 +409,25 @@ impl Default for WalkNodeEvaluator {
     }
 }
 
+/// `WalkNodeEvaluator.DEFAULT_MOB_JUMP_HEIGHT`: vanilla raises every mob's
+/// `LivingEntity.maxUpStep()` to this before it compares a candidate's floor
+/// with the search start's floor. No 1.21.1 land mob's `generic.step_height`
+/// (0.6 by default, 1.0 at most) reaches it, so the constant is the whole
+/// answer until the attribute is carried into the path context.
+const DEFAULT_MOB_JUMP_HEIGHT: f64 = 1.125;
+
 impl WalkNodeEvaluator {
     fn height_in_blocks(&self) -> i32 {
         self.mob_height.ceil().max(1.0) as i32
     }
 
-    // A clear body requires each occupied block to be passable. The node's
-    // path type comes from the feet position.
+    // A clear body requires each occupied cell to be passable, and vanilla takes
+    // that from the path types alone: `getPathTypeWithinMobBB` collects
+    // `getPathTypeStatic` over the mob's box and `getPathTypeOfMob` refuses the
+    // node when any of them has a negative malus. Collision geometry is not a
+    // second test there, which is why a carpet or a candle (`isPathfindable`, so
+    // `OPEN`) is walkable while a solid block already answers `BLOCKED`. The
+    // node's own path type comes from the feet position.
     fn clear_body(&self, world: &dyn PathWorld, pos: (i32, i32, i32)) -> bool {
         let (x, y, z) = pos;
         let Some(top) = y.checked_add(self.height_in_blocks() - 1) else {
@@ -428,10 +445,7 @@ impl WalkNodeEvaluator {
             {
                 continue;
             }
-            if default_malus(path_type) < 0.0
-                || world.is_solid(x, block_y, z)
-                || world.collision_height(x, block_y, z) > 0.0
-            {
+            if default_malus(path_type) < 0.0 {
                 return false;
             }
         }
@@ -453,6 +467,40 @@ impl WalkNodeEvaluator {
         self.clear_body(world, pos) && self.has_support(world, pos)
     }
 
+    /// Vanilla `WalkNodeEvaluator.getFloorLevel(BlockPos)`: the cell below the
+    /// feet plus that support's collision top. An empty shape answers the cell
+    /// below, so a node standing on a fence, wall or closed fence gate (`1.5`)
+    /// floors at `y + 0.5` and one standing on a carpet at `y + 0.0625`.
+    fn floor_level(&self, world: &dyn PathWorld, pos: (i32, i32, i32)) -> f64 {
+        let Some(below) = pos.1.checked_sub(1) else {
+            return f64::from(pos.1);
+        };
+        f64::from(below) + world.collision_height(pos.0, below, pos.2)
+    }
+
+    /// Vanilla `findAcceptedNode`'s first test: a candidate whose floor sits
+    /// more than `getMobJumpHeight()` above the search start's floor is not a
+    /// step, so a mob cannot climb a support taller than its jump.
+    fn within_mob_jump(
+        &self,
+        world: &dyn PathWorld,
+        from_floor: f64,
+        pos: (i32, i32, i32),
+    ) -> bool {
+        self.floor_level(world, pos) - from_floor <= DEFAULT_MOB_JUMP_HEIGHT
+    }
+
+    /// `findAcceptedNode` also refuses the one-block climb when the cell beside
+    /// the mob is `FENCE`, `TRAPDOOR` or `POWDER_SNOW`. Vanilla's list carries
+    /// `UNPASSABLE_RAIL` too, which this evaluator cannot produce: it comes from
+    /// `getPathTypeOfMob`'s bounding-box scan, not from a block state.
+    fn climb_forbidden(path_type: BlockPathType) -> bool {
+        matches!(
+            path_type,
+            BlockPathType::Fence | BlockPathType::Trapdoor | BlockPathType::PowderSnow
+        )
+    }
+
     fn accepted_node(&self, world: &dyn PathWorld, pos: (i32, i32, i32)) -> PathNode {
         let path_type = world.path_type(pos.0, pos.1, pos.2);
         PathNode {
@@ -467,6 +515,8 @@ impl WalkNodeEvaluator {
     // Find one legal horizontal step, one-block climb, or bounded safe fall.
     // Checking clearance at each descent level prevents falling through a
     // wall, and checking the source headroom prevents climbing through roofs.
+    // Both reachable levels also have to clear `findAcceptedNode`'s floor test,
+    // which is what keeps a mob off the air above a fence.
     fn neighbor(
         &self,
         world: &dyn PathWorld,
@@ -476,12 +526,19 @@ impl WalkNodeEvaluator {
     ) -> Option<PathNode> {
         let x = from.0.checked_add(dx)?;
         let z = from.2.checked_add(dz)?;
-        if self.standable(world, (x, from.1, z)) {
+        let from_floor = self.floor_level(world, from);
+        if self.standable(world, (x, from.1, z))
+            && self.within_mob_jump(world, from_floor, (x, from.1, z))
+        {
             return Some(self.accepted_node(world, (x, from.1, z)));
         }
 
         let up = from.1.checked_add(1)?;
-        if self.clear_body(world, (from.0, up, from.2)) && self.standable(world, (x, up, z)) {
+        if !Self::climb_forbidden(world.path_type(x, from.1, z))
+            && self.clear_body(world, (from.0, up, from.2))
+            && self.standable(world, (x, up, z))
+            && self.within_mob_jump(world, from_floor, (x, up, z))
+        {
             return Some(self.accepted_node(world, (x, up, z)));
         }
 
@@ -4708,6 +4765,123 @@ mod mob_ai_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
+    fn real_fence_wall_gate_and_carpet_floor_levels_hold_the_ground_mob() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
+        let reg = crate::block_registry::breg().expect("1.21.1 block registry");
+        let stone = state("stone", &[]);
+        let air = state("air", &[]);
+        // A one-wide corridor: stone under everything, solid walls at z = +-1,
+        // and the case's block in the middle cell with its own cell above. The
+        // middle obstacle is the only difference between the scenes, so no
+        // detour exists and the mob's only options are through or over it.
+        let corridor = |obstacle: u32, above: u32| {
+            LiveWorldPathAdapter::with_bounds(reg, -8, 16, move |x, y, z| match (x, y, z) {
+                (1, 1, 0) => obstacle,
+                (1, 2, 0) => above,
+                (_, 0, _) => stone,
+                (_, 1..=3, -1 | 1) => stone,
+                _ => air,
+            })
+        };
+        let evaluator = WalkNodeEvaluator::default();
+        let from = (0, 1, 0);
+        let target = (2, 1, 0);
+        let blocked = |world: &LiveWorldPathAdapter<'_>| {
+            assert!(
+                evaluator.neighbor(world, from, 1, 0).is_none(),
+                "a step or climb crossed the obstacle"
+            );
+            let path = PathFinder::default().find_path(world, from, target);
+            assert!(!path.reached, "a mob reached past the obstacle: {path:?}");
+            assert!(path.nodes.iter().all(|node| node.x != 1), "{path:?}");
+        };
+        // `getFloorLevel` of the cell above the obstacle, relative to the mob's
+        // own cell: the number the jump test compares against 1.125.
+        let lift = |world: &LiveWorldPathAdapter<'_>| {
+            evaluator.floor_level(world, (1, 2, 0)) - evaluator.floor_level(world, from)
+        };
+
+        // A bare fence, wall and closed fence gate are `FENCE` at their own cell
+        // and 1.5 tall, so the air above one floors at `y + 0.5`. That air is
+        // `WALKABLE` — vanilla says so too — and only the floor test refuses it,
+        // which is why a ground mob cannot step over any of the three.
+        for (name, block) in [
+            ("oak_fence", state("oak_fence", &[])),
+            ("cobblestone_wall", state("cobblestone_wall", &[])),
+            (
+                "oak_fence_gate open=false",
+                state("oak_fence_gate", &[("open", "false")]),
+            ),
+        ] {
+            let world = corridor(block, air);
+            assert_eq!(world.path_type(1, 1, 0), BlockPathType::Fence, "{name}");
+            assert_eq!(world.path_type(1, 2, 0), BlockPathType::Walkable, "{name}");
+            assert!(world.collision_height(1, 1, 0) > 1.0, "{name}");
+            assert_eq!(lift(&world), 1.5, "{name}");
+            blocked(&world);
+        }
+
+        // A carpet keeps the cell passable — `isPathfindable`, so `OPEN` above
+        // stone answers `WALKABLE` — and its collision top is well inside the
+        // mob's jump, so the same mob walks across one on solid ground.
+        for name in ["white_carpet", "moss_carpet"] {
+            let world = corridor(state(name, &[]), air);
+            assert_eq!(world.path_type(1, 1, 0), BlockPathType::Walkable, "{name}");
+            assert!(world.collision_height(1, 1, 0) > 0.0, "{name}");
+            assert!(lift(&world) < DEFAULT_MOB_JUMP_HEIGHT, "{name}");
+            let step = evaluator
+                .neighbor(&world, from, 1, 0)
+                .unwrap_or_else(|| panic!("{name} on stone blocked the step"));
+            assert_eq!((step.x, step.y, step.z), (1, 1, 0), "{name}");
+            assert!(
+                PathFinder::default().find_path(&world, from, target).reached,
+                "{name} on stone"
+            );
+        }
+        // The carpet's own support height, the number the rule reads: 1/16.
+        let carpet = corridor(state("white_carpet", &[]), air);
+        assert_eq!(carpet.collision_height(1, 1, 0), 0.0625);
+        assert_eq!(lift(&carpet), 0.0625);
+
+        // ...but a carpet on a fence, wall or closed gate is still a fence: the
+        // carpet does not lift the support's 1.5 top, so the cell above it floors
+        // half a block too high and the climb is refused however passable the
+        // carpet itself is.
+        for (name, support) in [
+            ("white_carpet on oak_fence", state("oak_fence", &[])),
+            (
+                "white_carpet on cobblestone_wall",
+                state("cobblestone_wall", &[]),
+            ),
+            (
+                "white_carpet on a closed gate",
+                state("oak_fence_gate", &[("open", "false")]),
+            ),
+        ] {
+            let world = corridor(support, state("white_carpet", &[]));
+            assert_eq!(world.path_type(1, 2, 0), BlockPathType::Walkable, "{name}");
+            assert!(world.collision_height(1, 1, 0) > 1.0, "{name}");
+            assert_eq!(lift(&world), 1.5, "{name}");
+            blocked(&world);
+        }
+
+        // An open gate is `OPEN` and has no 1.5 support under the walking level,
+        // so it is the one fence-family state a ground mob passes through.
+        let open_gate = corridor(state("oak_fence_gate", &[("open", "true")]), air);
+        assert_eq!(open_gate.path_type(1, 1, 0), BlockPathType::Walkable);
+        assert_eq!(open_gate.collision_height(1, 1, 0), 0.0);
+        let through = evaluator
+            .neighbor(&open_gate, from, 1, 0)
+            .expect("an open gate is passable");
+        assert_eq!((through.x, through.y, through.z), (1, 1, 0));
+        assert!(PathFinder::default().find_path(&open_gate, from, target).reached);
+    }
+
+    #[test]
     fn mob_goal_factory_preserves_vanilla_priorities_and_tie_order() {
         use MobGoalKind::*;
         let cases: [(_, &[_], &[_], &[_]); 4] = [
@@ -5130,6 +5304,39 @@ mod mob_ai_tests {
         world.set(1, 2, 0, BlockPathType::Open);
         world.set(0, 3, 0, BlockPathType::Blocked);
         assert!(evaluator.neighbor(&world, (0, 1, 0), 1, 0).is_none());
+    }
+
+    #[test]
+    fn a_support_taller_than_the_mob_jump_is_not_a_step() {
+        let evaluator = WalkNodeEvaluator::default();
+        // A 1.5-tall support over a gap is vanilla's fence over a hole: the cell
+        // it occupies is passable and unsupported, and the cell above it is
+        // `WALKABLE` with a floor half a block too high to be a step.
+        let mut world = GridWorld::default();
+        world.set(1, 1, 0, BlockPathType::Walkable);
+        world.heights.insert((1, 1, 0), 1.5);
+        assert_eq!(evaluator.floor_level(&world, (0, 1, 0)), 1.0);
+        assert_eq!(evaluator.floor_level(&world, (1, 2, 0)), 2.5);
+        assert!(evaluator.standable(&world, (1, 2, 0)));
+        assert!(evaluator.neighbor(&world, (0, 1, 0), 1, 0).is_none());
+
+        // The same support at a full block's top, and at a carpet's 1/16, are
+        // ordinary one-block steps.
+        for top in [1.0_f64, 0.0625] {
+            world.heights.insert((1, 1, 0), top);
+            let step = evaluator
+                .neighbor(&world, (0, 1, 0), 1, 0)
+                .unwrap_or_else(|| panic!("a {top} support was not a step"));
+            assert_eq!((step.x, step.y, step.z), (1, 2, 0), "support top {top}");
+        }
+
+        // `findAcceptedNode` also refuses the climb on the obstacle's own type.
+        // A fence standing on a full block is inside the jump range, so the type
+        // is the guard that holds there.
+        let mut fence = GridWorld::default();
+        fence.set(1, 1, 0, BlockPathType::Fence);
+        assert_eq!(evaluator.floor_level(&fence, (1, 2, 0)), 2.0);
+        assert!(evaluator.neighbor(&fence, (0, 1, 0), 1, 0).is_none());
     }
 
     #[test]
