@@ -6,12 +6,22 @@ set, in the `assets/blocks_1211.json` state-id numbering:
 
     {"types": [...registry names in wire-id order...],
      "tags":  [...deduplicated getUpdateTag wire bytes, base64...],
-     "states": {"<state id>": [type index, tag index]}}
+     "states": {"<state id>": [type index, tag index]},
+     "save_tags":  [...deduplicated saveWithFullMetadata bytes, base64...],
+     "save_states": {"<state id>": save tag index}}
 
 `tag index` -1 is the empty `getUpdateTag` compound, which
 `ClientboundLevelChunkPacketData` encodes as a single `TAG_End` byte; any other
 index names the exact `NbtIo.writeTag` bytes (type byte + payload) the pinned
 jar produced for a freshly created block entity at that state.
+
+`save_states` is the record an Anvil chunk stores for the same freshly created
+block entity: `BlockEntity.saveWithFullMetadata` with `x`/`y`/`z`, `id` and
+`keepPacked` stripped, because the chunk writer's caller owns the position and
+the type id. A type whose `getUpdateTag` syncs nothing (`sculk_sensor`,
+`sculk_shrieker`, `sculk_catalyst`, a bed, a chest) has an empty `tag` and a
+full `save` payload here, which is exactly the M2 delta those fresh entities
+carried.
 
 Rows come from `tools/block-entity-facts-oracle/BlockEntityFactsOracle.java`,
 which instantiates every `BlockEntityType` factory on every state of every
@@ -55,7 +65,7 @@ def artifact_bytes(doc):
 def encode(rows_text, blocks):
     types = []
     refused = []  # (state text, type index) the factory could not build
-    native = {}  # native_key -> (type index, tag bytes or None)
+    native = {}  # native_key -> (type index, update tag bytes or None, save bytes)
     for line in rows_text.splitlines():
         fields = line.split("\t")
         if not fields:
@@ -68,9 +78,9 @@ def encode(rows_text, blocks):
                 raise ValueError("type index out of order: " + line)
             types.append(name)
             continue
-        if len(fields) != 3:
+        if len(fields) != 4:
             raise ValueError("invalid state row: " + line)
-        text, tidx, tag = fields
+        text, tidx, tag, save = fields
         if not tidx.isdigit() or int(tidx) >= len(types):
             raise ValueError("state row names unknown type: " + line)
         # `!` marks a state whose type factory refuses to instantiate — e.g.
@@ -79,21 +89,21 @@ def encode(rows_text, blocks):
         # auto-created block entity there either. Those states are recorded
         # for audit and carry no entry.
         if tag == "!":
+            if save != "!":
+                raise ValueError("half-refused state row: " + line)
             refused.append((text, int(tidx)))
             continue
         if tag == "-":
             data = None
         else:
-            try:
-                data = base64.b64decode(tag, validate=True)
-            except ValueError:
-                raise ValueError("invalid tag base64: " + line) from None
-            if not data or data[0] != 10:
-                raise ValueError("tag is not a compound writeTag payload: " + line)
+            data = decode_tag(tag, line)
+        # The full-save column is always a payload: it is what the chunk writer
+        # stores, so it has no empty marker of its own.
+        save_data = decode_tag(save, line)
         key = native_key(text)
         if key in native:
             raise ValueError("duplicate native state: " + text)
-        native[key] = (int(tidx), data)
+        native[key] = (int(tidx), data, save_data)
 
     # Every wire state of a BE-bearing block must have exactly one native row;
     # a wire state the oracle never emitted would silently drop its block
@@ -110,8 +120,7 @@ def encode(rows_text, blocks):
             uncovered.append((state, key))
             continue
         covered.add(key)
-        tidx, data = native[key]
-        states[state] = (tidx, data)
+        states[state] = native[key]
     if uncovered:
         raise ValueError(f"{len(uncovered)} wire states of BE blocks have no native row: "
                          f"{uncovered[:3]}")
@@ -122,8 +131,11 @@ def encode(rows_text, blocks):
     tags = []
     tag_ids = {}
     out_states = {}
+    save_tags = []
+    save_ids = {}
+    out_save_states = {}
     for state in sorted(states):
-        tidx, data = states[state]
+        tidx, data, save_data = states[state]
         if data is None:
             tag_idx = -1
         else:
@@ -132,6 +144,10 @@ def encode(rows_text, blocks):
                 tags.append(base64.b64encode(data).decode())
             tag_idx = tag_ids[data]
         out_states[str(state)] = [tidx, tag_idx]
+        if save_data not in save_ids:
+            save_ids[save_data] = len(save_tags)
+            save_tags.append(base64.b64encode(save_data).decode())
+        out_save_states[str(state)] = save_ids[save_data]
 
     return {
         "minecraft": "1.21.1",
@@ -141,6 +157,13 @@ def encode(rows_text, blocks):
         "types": types,
         "tags": tags,
         "states": out_states,
+        # The chunk writer's per-state record, parallel to `states`: dedup'd
+        # `saveWithFullMetadata` bytes without the position and type id the
+        # caller fills in. A consumer that finds no `save_states` reads the
+        # `getUpdateTag` column instead (an artifact written before this column
+        # existed), which is what a syncing-nothing type would then lose.
+        "save_tags": save_tags,
+        "save_states": out_save_states,
         # States whose type factory cannot instantiate a block entity (the
         # block does not implement EntityBlock on the vanilla path either).
         # Kept so a future coverage check can tell "no BE" from "missed row".
@@ -151,6 +174,17 @@ def encode(rows_text, blocks):
         # membership list the redstone pushability predicate asks for.
         "blocks": sorted(be_blocks | {native_key(text)[0] for text, _ in refused}),
     }
+
+
+def decode_tag(text, line):
+    """One column of an oracle row as compound `writeTag` bytes."""
+    try:
+        data = base64.b64decode(text, validate=True)
+    except ValueError:
+        raise ValueError("invalid tag base64: " + line) from None
+    if not data or data[0] != 10:
+        raise ValueError("tag is not a compound writeTag payload: " + line)
+    return data
 
 
 def read_blocks(path=None):

@@ -3711,6 +3711,15 @@ pub(crate) struct BlockEntityFacts {
     /// Sorted bare block names appearing in some type's `validBlocks` — the
     /// membership answer for callers holding a name rather than a state id.
     blocks: Vec<String>,
+    /// Dedup'd `saveWithFullMetadata` payloads (type byte + compound body) with
+    /// `x`/`y`/`z`/`id`/`keepPacked` already stripped: the record an Anvil chunk
+    /// stores for the same fresh entity, minus the position and type id the
+    /// writer fills in.
+    save_tags: Vec<Vec<u8>>,
+    /// Per protocol state id, `save_tags` index plus one; `0` is "no row". Empty
+    /// when the artifact predates the full-save column, which is why
+    /// `save_tag_for_state` falls back to the `getUpdateTag` column.
+    save_states: Vec<u32>,
 }
 
 /// RFC 4648 base64 decode for the `tags` table; `None` on any invalid input.
@@ -3772,7 +3781,24 @@ fn load_block_entity_facts(paths: &VersionAssetPaths) -> Option<BlockEntityFacts
         }
     };
     match parse_block_entity_facts(&bytes) {
-        Ok(facts) => Some(facts),
+        Ok(facts) => {
+            // The full-save column is what a fresh entity's Anvil record is
+            // built from; an artifact from before it existed only carries
+            // `getUpdateTag`, which a syncing-nothing type (a sculk sensor, a
+            // bed, a chest) answers with nothing at all. Name the regeneration
+            // instead of silently saving the older, thinner shape.
+            if facts.save_states.is_empty() {
+                eprintln!(
+                    "megu-server: block entity facts: {}: no saveWithFullMetadata column \
+                     (artifact predates it: run `python3 {} --write`); fresh block entities fall \
+                     back to their getUpdateTag fields, so types that sync nothing save only \
+                     their id and position",
+                    path.display(),
+                    BLOCK_ENTITY_FACTS_GENERATOR,
+                );
+            }
+            Some(facts)
+        }
         Err(error) => {
             eprintln!(
                 "megu-server: block entity facts: {}: {error}; chunk block-entity rows, \
@@ -3871,6 +3897,46 @@ fn parse_block_entity_facts(bytes: &[u8]) -> Result<BlockEntityFacts, String> {
         // `as u32` cast would saturate -1 to 0 and alias tag table entry 0.
         states[sid] = (((type_id as u32) + 1) << 8) | ((tag_idx + 1.0) as u32);
     }
+    // The full-save column is additive: an artifact written before it existed
+    // carries no `save_tags`, and every consumer then reads `getUpdateTag`.
+    let mut save_tags = Vec::new();
+    let mut save_states = Vec::new();
+    if let Some(list) = jarr(&doc, "save_tags") {
+        for t in list {
+            let text = match t {
+                J::Str(s) => s,
+                _ => return Err("save_tags carries a non-string entry".to_string()),
+            };
+            save_tags.push(b64_decode(text).ok_or("save_tags carries invalid base64")?);
+        }
+        let save_obj = match js(&doc, "save_states") {
+            Some(J::Obj(entries)) => entries,
+            _ => return Err("save_states is not an object".to_string()),
+        };
+        let mut max_save_state = 0usize;
+        for (k, _) in save_obj {
+            let sid = k
+                .parse::<usize>()
+                .map_err(|_| format!("save state key {k:?} is not a state id"))?;
+            max_save_state = max_save_state.max(sid);
+        }
+        save_states = vec![0u32; max_save_state + 1];
+        for (k, v) in save_obj {
+            let sid = k
+                .parse::<usize>()
+                .map_err(|_| format!("save state key {k:?} is not a state id"))?;
+            let idx = v.num();
+            if !(idx >= 0.0 && idx < save_tags.len() as f64) {
+                return Err(format!(
+                    "save state {sid} names save tag {idx} of {}",
+                    save_tags.len()
+                ));
+            }
+            // `+ 1` keeps slot 0 for "no row": a bare cast would let index 0
+            // alias the absent marker.
+            save_states[sid] = idx as u32 + 1;
+        }
+    }
     let mut blocks = Vec::new();
     for b in jarr(&doc, "blocks").ok_or("no blocks array")? {
         match b {
@@ -3886,6 +3952,8 @@ fn parse_block_entity_facts(bytes: &[u8]) -> Result<BlockEntityFacts, String> {
         tags,
         states,
         blocks,
+        save_tags,
+        save_states,
     })
 }
 
@@ -3956,6 +4024,27 @@ impl BlockEntityFacts {
         self.blocks
             .binary_search_by(|b| b.as_str().cmp(name))
             .is_ok()
+    }
+
+    /// The `saveWithFullMetadata` payload vanilla's chunk writer stores for a
+    /// freshly created block entity at `st`: `saveAdditional`'s output plus the
+    /// defaults a type that syncs nothing never sends, with `x`/`y`/`z`, `id`
+    /// and `keepPacked` already stripped (the writer owns the position and the
+    /// type id). `Some` is the full `NbtIo.writeTag` payload; `None` when the
+    /// state has no row.
+    ///
+    /// An artifact that predates the column answers the `getUpdateTag` payload
+    /// instead — the loader logged the regeneration — which is the thinner
+    /// record this replaces, never a dropped block entity.
+    pub(crate) fn save_tag_for_state(&self, st: u32) -> Option<&[u8]> {
+        if self.save_states.is_empty() {
+            return self.state_entry(st).and_then(|(_, tag)| tag);
+        }
+        let slot = *self.save_states.get(st as usize)?;
+        if slot == 0 {
+            return None;
+        }
+        self.save_tags.get((slot - 1) as usize).map(Vec::as_slice)
     }
 
     /// The `BLOCK_ENTITY_TYPE` wire id for a registry name such as
@@ -4049,6 +4138,56 @@ mod block_entity_facts_tests {
             "states":{"3":[0,-1],"9":[1,0]},
             "blocks":["chest","oak_sign"]}"#
             .to_string()
+    }
+
+    /// The same document with the full-save column the oracle now emits: one
+    /// dedup'd payload per state, the chest's empty `Items` list and the empty
+    /// compound a type that saves nothing beyond its identity reduces to.
+    fn fixture_with_save() -> String {
+        fixture().replace(
+            r#""blocks":["chest","oak_sign"]}"#,
+            r#""blocks":["chest","oak_sign"],
+            "save_tags":["CgkABUl0ZW1zAAAAAAAA","CgA="],
+            "save_states":{"3":0,"9":1}}"#,
+        )
+    }
+
+    /// The full-save column is optional and preferred: an artifact that carries
+    /// it answers `save_tag_for_state` from it, and one that predates it answers
+    /// the `getUpdateTag` payload instead of dropping the block entity.
+    #[test]
+    fn facts_save_column_is_optional_and_preferred() {
+        let older =
+            super::parse_block_entity_facts(fixture().as_bytes()).expect("fixture parses");
+        assert!(
+            older.save_states.is_empty(),
+            "a document without save_states carries no full-save rows"
+        );
+        // A sign's update tag is what an older artifact has for it; a chest's is
+        // the empty compound, so that older artifact saves only id and position.
+        assert_eq!(older.save_tag_for_state(9), Some(&[10, 0][..]));
+        assert_eq!(older.save_tag_for_state(3), None);
+
+        let facts = super::parse_block_entity_facts(fixture_with_save().as_bytes())
+            .expect("fixture with the save column parses");
+        assert_eq!(
+            facts.save_tag_for_state(3),
+            Some(&b"\n\t\x00\x05Items\x00\x00\x00\x00\x00\x00"[..])
+        );
+        assert_eq!(facts.save_tag_for_state(9), Some(&[10, 0][..]));
+        assert!(facts.save_tag_for_state(4).is_none(), "state without a row");
+        assert!(facts.save_tag_for_state(u32::MAX).is_none());
+
+        // A save index past the table is a broken row, not slot 0.
+        for broken in [
+            fixture_with_save().replace(r#""3":0"#, r#""3":2"#),
+            fixture_with_save().replace(r#""save_states""#, r#""save_state""#),
+        ] {
+            assert!(
+                super::parse_block_entity_facts(broken.as_bytes()).is_err(),
+                "accepted a broken save column: {broken}"
+            );
+        }
     }
 
     /// The header is what makes the table data: a document from another

@@ -5676,27 +5676,28 @@ fn export_anvil_world_with_options(
 // block names: `assets/block_behaviour_facts_1211.json`'s `blockEntityType`
 // column answers "does this block create one, and under which id" (through
 // `block_entity_type_of`, the fact's existing owner), and
-// `assets/block_entity_facts_1211.json`'s per-state `getUpdateTag` payload
-// answers which fields a freshly created entity serializes.
+// `assets/block_entity_facts_1211.json`'s per-state `saveWithFullMetadata`
+// payload answers which fields a freshly created entity saves.
 
 /// The fields a freshly created block entity at `state` saves, without its
-/// coordinates: the `BlockEntityType` id of the block plus whatever the pinned
-/// per-state payload carries. `None` for a block that creates no block entity.
+/// coordinates: the `BlockEntityType` id of the block plus everything the pinned
+/// full-save payload carries. `None` for a block that creates no block entity.
 ///
-/// Only the fields vanilla itself syncs are taken from the payload, so a type
-/// that syncs nothing (a bed, a chest, a sculk sensor) contributes no field here.
-/// The load result is still vanilla's: every field such a type's
-/// `saveAdditional` writes for a fresh entity holds its default, and a tag that
-/// omits it decodes to exactly that default. What differs is only serialization —
-/// vanilla spells those defaults out, this record leaves them implicit.
+/// The payload is `BlockEntity.saveWithFullMetadata`, which is what
+/// `ChunkSerializer` writes for every block entity in a chunk: `saveAdditional`
+/// plus the `x`/`y`/`z` and `id` this record fills from its own position and
+/// type. It is the only place the defaults of a type that syncs nothing exist —
+/// `sculk_sensor`'s `last_vibration_frequency` and idle `listener`,
+/// `sculk_shrieker`'s `warning_level`, `sculk_catalyst`'s `cursors`, a chest's
+/// empty `Items` — which is why the `getUpdateTag` column alone left those 53 M2
+/// block entities saving nothing but `id` and their coordinates.
 fn anvil_fresh_block_entity_fields(state: u32) -> Option<AnvilNbt> {
     let reg = breg()?;
     let id = block_entity_type_of(reg.name_of(state))?;
-    // The pinned bytes are the `getUpdateTag` network root (`TAG_Compound` with no
-    // name), so the codec's network reader is the one that decodes them.
+    // The pinned bytes are a nameless `TAG_Compound` root (`NbtIo.writeTag`), so
+    // the codec's network reader is the one that decodes them.
     let payload = crate::block_registry::block_entity_facts()
-        .and_then(|facts| facts.state_entry(state))
-        .and_then(|(_, tag)| tag);
+        .and_then(|facts| facts.save_tag_for_state(state));
     let mut fields = match payload.map(|bytes| {
         let mut input = bytes;
         crate::nbt::read_network_nbt(&mut input)
@@ -14271,6 +14272,58 @@ mod anvil_fresh_block_entity_tests {
                 fields.get(key).is_some(),
                 "the pinned payload carries {key}"
             );
+        }
+    }
+
+    /// The M2 sculk set: the sensor, shrieker and catalyst sync nothing, so their
+    /// `getUpdateTag` is the empty compound and the full-save column is the only
+    /// place the defaults their `saveAdditional` writes exist. Vanilla's own
+    /// window carries `last_vibration_frequency` and an idle listener on every
+    /// fresh sensor, `warning_level` and the listener on every shrieker, and
+    /// `cursors` on every catalyst.
+    #[test]
+    fn a_type_that_syncs_nothing_still_saves_its_defaults() {
+        let reg = breg().expect("vanilla block data");
+        if crate::block_registry::block_entity_facts().is_none() {
+            eprintln!("skipping the save assertion: no block_entity_facts artifact");
+            return;
+        }
+        for (name, keys) in [
+            (
+                "minecraft:sculk_sensor",
+                &["last_vibration_frequency", "listener"][..],
+            ),
+            ("minecraft:sculk_shrieker", &["warning_level", "listener"][..]),
+            ("minecraft:sculk_catalyst", &["cursors"][..]),
+        ] {
+            let state = reg.state_of(name, None);
+            let fields = anvil_fresh_block_entity_fields(state)
+                .expect("a sculk block creates a block entity");
+            assert_eq!(anvil_str(&fields, "id").as_deref(), Some(name));
+            for key in keys {
+                assert!(fields.get(key).is_some(), "{name} saves {key}");
+            }
+        }
+        // The listener a fresh sensor and shrieker carry is the idle one:
+        // `{selector: {tick: -1L}, event_delay: 0}`.
+        for name in ["minecraft:sculk_sensor", "minecraft:sculk_shrieker"] {
+            let fields = anvil_fresh_block_entity_fields(reg.state_of(name, None))
+                .expect("the sculk block creates a block entity");
+            let listener = fields.get("listener").expect("listener");
+            assert_eq!(anvil_i32(listener, "event_delay"), Some(0), "{name}");
+            let selector = listener.get("selector").expect("listener.selector");
+            assert_eq!(anvil_i64(selector, "tick"), Some(-1), "{name}");
+        }
+        // The position and the type id stay the caller's: the record carries one
+        // of each, from the chunk writer rather than from the payload.
+        let sensor = anvil_fresh_block_entity_fields(reg.state_of("minecraft:sculk_sensor", None))
+            .expect("the sensor creates a block entity");
+        assert_eq!(
+            anvil_str(&sensor, "id").as_deref(),
+            Some("minecraft:sculk_sensor")
+        );
+        for key in ["x", "y", "z"] {
+            assert!(sensor.get(key).is_none(), "the caller owns {key}");
         }
     }
 
