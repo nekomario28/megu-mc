@@ -463,40 +463,6 @@ impl AeronauticsRuntimeBridge {
         true
     }
 
-    /// Update a walking rider's local deck offset. Seated riders reject the
-    /// move because their authoritative position belongs to the seat.
-#[cfg(test)]
-    fn move_walking_rider(&mut self, eid: i32, local_offset: [f64; 3]) -> bool {
-        if self.rider_kinds.get(&eid) != Some(&RiderAttachmentKind::Walking)
-            || !local_offset.iter().all(|v| v.is_finite())
-            || local_offset.iter().any(|v| v.abs() > 256.0)
-        {
-            return false;
-        }
-        let Some((_, offset)) = self.passengers.get_mut(&eid) else {
-            return false;
-        };
-        *offset = local_offset;
-        true
-    }
-
-    /// Player left the airship (dismount, disassembly, logout).
-#[cfg(test)]
-    fn detach_passenger(&mut self, eid: i32) -> bool {
-        self.detach_rider(eid)
-    }
-
-    /// Detach a seat or walking rider; helm authority is revoked as well when
-    /// the same entity held it, so a departing pilot cannot retain control.
-#[cfg(test)]
-    fn detach_rider(&mut self, eid: i32) -> bool {
-        self.rider_kinds.remove(&eid);
-        if let Ok(player) = u32::try_from(eid) {
-            self.detach_helm_player(player);
-        }
-        self.passengers.remove(&eid).is_some()
-    }
-
     /// The exact world displacement the last step applied to passenger `eid`'s
     /// attached point — the same value `step` just granted to anti-cheat.
 #[cfg(test)]
@@ -1013,8 +979,8 @@ impl AeronauticsRuntimeBridge {
 
     /// Record a client join/dimension change and return the baseline frame
     /// that must precede any incremental pose delta for that client.
-#[cfg(test)]
-    fn client_join_baseline(&mut self, client_id: u32, dim: u32) -> Vec<Vec<u8>> {
+    #[cfg(test)]
+    fn client_join_baseline(&mut self, _client_id: u32, dim: u32) -> Vec<Vec<u8>> {
         self.sw6d_baseline_frame(dim).into_iter().collect()
     }
 
@@ -1251,6 +1217,7 @@ struct DimModLoadReport {
 struct DimensionModRuntimeBridge {
     /// Ordered declarative portal rules: every builtin profile's rules plus
     /// any rules registered for custom dims.
+    #[cfg(test)]
     portals: dim_mod::PortalRegistry,
     /// `dimension_type` id -> descriptor (builtin defaults; discovered JSON
     /// wins when it disagrees, per the mod-adapter contract).
@@ -1268,6 +1235,7 @@ struct DimensionModRuntimeBridge {
 impl DimensionModRuntimeBridge {
     fn new() -> Self {
         let mut bridge = Self {
+            #[cfg(test)]
             portals: dim_mod::PortalRegistry::with_builtin_rules(),
             dim_types: BTreeMap::new(),
             dim_to_type: BTreeMap::new(),
@@ -1294,6 +1262,7 @@ impl DimensionModRuntimeBridge {
 
     /// Register an extra portal rule (a mod manifest, a datapack, an operator
     /// config). The transition detector names rules by `rule.name`.
+    #[cfg(test)]
     fn register_portal_rule(&mut self, rule: dim_mod::PortalRule) {
         self.portals.register(rule);
     }
@@ -1377,6 +1346,7 @@ impl DimensionModRuntimeBridge {
 
     /// `dimension_type.coordinate_scale` for a live `DimId` (8.0 for the
     /// Nether, 1.0 when nothing declares otherwise).
+    #[cfg(test)]
     fn coordinate_scale(&self, dim: DimId) -> f64 {
         self.type_desc_for_dim(dim)
             .map(|t| t.coordinate_scale)
@@ -1474,8 +1444,6 @@ impl DimensionModRuntimeBridge {
         // Anti-xray: `#c:ores`/`#forge:ores`/`#c:chests` tag members, exactly
         // like the datapack tag walker folds them in.
         let hidden = data.anti_xray_hidden_blocks();
-        for name in &hidden {
-        }
         report.hidden_states_added = register_hidden_block_names(hidden.iter().map(String::as_str));
 
         // Discovered `dimension_type`/`dimension` tables win over builtins.
@@ -1554,6 +1522,7 @@ impl DimensionModRuntimeBridge {
     /// false-flag movement checks. `None` when the transition names an unknown
     /// rule, targets a different dimension than `target_dim`, or the target
     /// has no known `dimension_type`.
+    #[cfg(test)]
     fn try_mod_portal_teleport(
         &self,
         eid: i32,
@@ -2586,26 +2555,6 @@ fn aeronautics_bridge_permit_ship_disassembly(player_eid: u32, ship_id: u64) -> 
         .unwrap_or(false)
 }
 
-/// Disconnect/dismount cleanup: revoke the helm lease and neutralize any
-/// latched controls on the ship the player used to control.
-#[cfg(test)]
-fn detach_helm_player(player_id: u32) -> bool {
-    aeronautics_bridge()
-        .lock()
-        .map(|mut bridge| bridge.detach_helm_player(player_id))
-        .unwrap_or(false)
-}
-
-/// Late-join/dimension-change entry point: record the client's dimension and
-/// return the revisioned full SW6D v2 baseline that must precede pose deltas.
-#[cfg(test)]
-fn aeronautics_client_join_baseline(client_id: u32, dim_id: DimId) -> Vec<Vec<u8>> {
-    aeronautics_bridge()
-        .lock()
-        .map(|mut bridge| bridge.client_join_baseline(client_id, dim_id.raw()))
-        .unwrap_or_default()
-}
-
 /// Absolute-server-tick entry point ready for `main.rs` tick wiring.
 fn aeronautics_tick_once_for_server(server_tick: u64) {
     if !SUBWORLD_BRIDGE_ACTIVE.load(Ordering::Acquire) {
@@ -3274,9 +3223,6 @@ mod aeronautics_and_dim_bridge_tests {
 
         // Anti-xray: the mod ore is recorded, and the vanilla tag member that
         // was not already hidden is now in the hidden set.
-        {
-            let b = dim_lock();
-        }
         let calcite = name_to_state("calcite").expect("vanilla block");
         assert!(
             is_hidden(calcite),

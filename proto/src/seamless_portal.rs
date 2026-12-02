@@ -2113,7 +2113,7 @@ pub fn plan_recursive_portal_views(
             }
             // `max_recursion` is the gate's own nested-view budget: a gate
             // that may render `n` nested views can only appear this deep.
-            if u8::from(gate.max_recursion) < view_depth {
+            if gate.max_recursion < view_depth {
                 continue;
             }
             let source = gate.source_frame();

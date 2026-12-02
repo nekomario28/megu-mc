@@ -37,11 +37,6 @@ use create_adapter::offload_bridge::{AssemblyStress, OffloadBridge, OffloadBudge
 use create_adapter::offload_bridge::OffloadError;
 use create_adapter::rail_network::TransitEvent as RailTransitEvent;
 #[cfg(test)]
-use create_adapter::rail_network::{
-    ChunkKey as RailChunkKey, EdgeId as RailEdgeId, NodeId as RailNodeId,
-    TrainReplicationPayload,
-};
-#[cfg(test)]
 use create_adapter::neoforge_wire as create_wire;
 use mod_adapter_core::block_behavior::{
     kinetic_from_properties, BehaviorProvenance, BlockBehaviorProfile, BlockBehaviorProfileSet,
@@ -1039,13 +1034,6 @@ impl ModOffloadBridge {
         self.belt_riders.insert(eid, delta);
     }
 
-    /// Player left every modded carrier (dismount, disassembly, logout).
-#[cfg(test)]
-    fn stop_carry(&mut self, eid: i32) {
-        self.contraption_riders.remove(&eid);
-        self.belt_riders.remove(&eid);
-    }
-
     /// Declare a mod block tag's members, e.g. parsed from a loaded jar's
     /// `data/<ns>/tags/block/*.json`. `#` prefixes are normalized away.
 #[cfg(test)]
@@ -1205,54 +1193,6 @@ impl ModOffloadBridge {
             }
         }
         out
-    }
-
-    /// Dimension-aware rail edit/lifecycle facade forwarded to the offload
-    /// engine. Events are drained through `step_tick`; these helpers mutate
-    /// topology only through the network's occupancy-safe methods.
-#[cfg(test)]
-    fn rail_add_node(&mut self, dim: String, pos: [f64; 3]) -> RailNodeId {
-        self.offload
-            .rail_add_node(create_adapter::rail_network::DimId::new(dim), pos)
-    }
-
-#[cfg(test)]
-    fn rail_add_edge(
-        &mut self,
-        from: RailNodeId,
-        to: RailNodeId,
-        gauge: create_adapter::rail_network::TrackGauge,
-        control: [[f64; 3]; 4],
-    ) -> Result<RailEdgeId, create_adapter::rail_network::RailError> {
-        self.offload.rail_add_edge(from, to, gauge, control)
-    }
-
-#[cfg(test)]
-    fn rail_remove_edge(&mut self, edge: RailEdgeId) -> bool {
-        self.offload.rail_remove_edge(edge)
-    }
-
-#[cfg(test)]
-    fn rail_chunk_loaded(&mut self, dim: String, cx: i32, cz: i32) {
-        self.offload.rail_chunk_loaded(RailChunkKey::new(
-            create_adapter::rail_network::DimId::new(dim),
-            cx,
-            cz,
-        ));
-    }
-
-#[cfg(test)]
-    fn rail_chunk_unloaded(&mut self, dim: String, cx: i32, cz: i32) {
-        self.offload.rail_chunk_unloaded(&RailChunkKey::new(
-            create_adapter::rail_network::DimId::new(dim),
-            cx,
-            cz,
-        ));
-    }
-
-#[cfg(test)]
-    fn rail_replication_payloads(&self) -> Vec<TrainReplicationPayload> {
-        self.offload.rail_replication_payloads()
     }
 
     /// Advance the whole bridge by one server tick and return every output the
@@ -1437,22 +1377,6 @@ impl ModOffloadBridge {
 #[cfg(test)]
     fn drain_committed_actor_drops(&mut self) -> Vec<WorldItemDrop> {
         std::mem::take(&mut self.committed_actor_drops)
-    }
-
-    /// Transactional contraption entry helper for bearings/pistons/glue
-    /// workflows: assemble through the normal checked path and return the
-    /// caller-visible world edits without hiding actor drops or partial
-    /// failures behind a fire-and-forget interaction result.
-#[cfg(test)]
-    fn interact_contraption_trigger(
-        &mut self,
-        dim: DimId,
-        anchor: [i32; 3],
-        seed: [i32; 3],
-        attached_blocks: &BTreeMap<[i32; 3], u32>,
-        kind: ContraptionKind,
-    ) -> Result<(u32, Vec<WorldBlockEdit>), ContraptionError> {
-        self.assemble_contraption(dim, anchor, seed, attached_blocks, kind)
     }
 
     /// Deterministic Save v2 binary snapshot: placed Create blocks as canonical
@@ -2124,16 +2048,6 @@ fn mod_offload_config_payloads() -> Vec<(u8, Vec<u8>)> {
         .lock()
         .map(|b| b.config_payloads())
         .unwrap_or_default()
-}
-
-/// Forward loaded mod ore/chest blocks into the anti-xray hidden set.
-/// Returns how many state IDs were newly hidden.
-#[cfg(test)]
-fn mod_offload_sync_antixray_tags() -> usize {
-    mod_offload_bridge()
-        .lock()
-        .map(|mut b| b.sync_antixray_tags())
-        .unwrap_or(0)
 }
 
 /// Whether the bridge holds state Save v2 must persist — the `MOF1` trailer is

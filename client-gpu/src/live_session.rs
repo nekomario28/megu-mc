@@ -15069,11 +15069,12 @@ impl LiveSession {
                 self.player_inventory
                     .get(&slot)
                     .filter(|stack| stack.count > 0)
-                    .map(|stack| {
-                        (
-                            crate::recipe_ingest::item_name_for_id(stack.item_id),
+                    .and_then(|stack| {
+                        let item_id = u32::try_from(stack.item_id).ok()?;
+                        Some((
+                            crate::recipe_ingest::item_name_for_id(item_id),
                             stack.count.clamp(0, 255) as u8,
-                        )
+                        ))
                     })
             })
             .collect();
@@ -15113,23 +15114,25 @@ impl LiveSession {
                 self.player_inventory
                     .get(&i32::from(*slot))
                     .filter(|stack| stack.count > 0)
-                    .map(|stack| {
-                        (
-                            crate::recipe_ingest::item_name_for_id(stack.item_id),
+                    .and_then(|stack| {
+                        let item_id = u32::try_from(stack.item_id).ok()?;
+                        Some((
+                            crate::recipe_ingest::item_name_for_id(item_id),
                             stack.count.clamp(0, 255) as u8,
-                        )
+                        ))
                     })
             })
             .collect();
-        let container_names: Vec<Option<(String, u8)>> = screen
+        let container_names: Vec<(String, u8)> = screen
             .slots
             .values()
             .filter(|stack| stack.count > 0)
-            .map(|stack| {
-                (
-                    crate::recipe_ingest::item_name_for_id(stack.item_id),
+            .filter_map(|stack| {
+                let item_id = u32::try_from(stack.item_id).ok()?;
+                Some((
+                    crate::recipe_ingest::item_name_for_id(item_id),
                     stack.count.clamp(0, 255) as u8,
-                )
+                ))
             })
             .collect();
         let player_view: Vec<Option<(&str, u8)>> = player_names
@@ -19036,7 +19039,7 @@ mod tests {
         let bread = item_id("minecraft:bread");
         let apple = item_id("minecraft:apple");
         let entry = |item_id: i32, count: u8| ItemStackComponents {
-            count,
+            count: i32::from(count),
             item_id,
             added: Vec::new(),
             removed: Vec::new(),

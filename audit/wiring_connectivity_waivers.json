@@ -40,15 +40,6 @@
     },
     {
       "check": "dead_tick_or_bridge",
-      "symbol": "live_attach_orbital_passenger",
-      "file": "src/live_mod_bridge.rs",
-      "line": 9102,
-      "reason": "Passenger attach staged for orbital ship boarding; no seat/ride path reaches it.",
-      "lane": "MOD-SUITE-ORBITAL",
-      "date": "2026-11-24"
-    },
-    {
-      "check": "dead_tick_or_bridge",
       "symbol": "live_format_romaji_chat",
       "file": "src/live_mod_bridge.rs",
       "line": 3968,
@@ -207,33 +198,6 @@
       "line": 2283,
       "reason": "Progression grant staged for advancement/criteria mod hooks; never invoked.",
       "lane": "MOD-SUITE-WIRE",
-      "date": "2026-11-24"
-    },
-    {
-      "check": "dead_tick_or_bridge",
-      "symbol": "live_register_orbital_dimension",
-      "file": "src/live_mod_bridge.rs",
-      "line": 9063,
-      "reason": "Orbital dimension registration staged for the aeronautics space lane; the live path registers descriptors straight into the offload router from `dimension_mod_ensure_orbital_dimension`, so this wrapper is a caller-less duplicate.",
-      "lane": "MOD-SUITE-ORBITAL",
-      "date": "2026-11-24"
-    },
-    {
-      "check": "dead_tick_or_bridge",
-      "symbol": "live_register_orbital_rule",
-      "file": "src/live_mod_bridge.rs",
-      "line": 9078,
-      "reason": "Orbital portal rule registration staged beside the dimension hook; never invoked.",
-      "lane": "MOD-SUITE-ORBITAL",
-      "date": "2026-11-24"
-    },
-    {
-      "check": "dead_tick_or_bridge",
-      "symbol": "live_register_orbital_ship",
-      "file": "src/live_mod_bridge.rs",
-      "line": 9089,
-      "reason": "Orbital ship registration staged for subworld transitions; never called.",
-      "lane": "MOD-SUITE-ORBITAL",
       "date": "2026-11-24"
     },
     {

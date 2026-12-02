@@ -8866,15 +8866,16 @@ mod tests {
         assert!(!BUILTIN_MODULE_DESCRIPTIONS_EN[5].is_empty());
         assert!(!ui.settings.qol.seamless_portals, "pure vanilla default");
 
+        let zero = UiRect::new(0, 0, 0, 0);
         let toggle = WidgetId::ModManager(ModManagerWidgetId::BuiltinToggle(5));
         assert_eq!(
-            ui.activate(toggle, 0, 0, ZERO),
+            ui.activate(toggle, 0, 0, zero),
             vec![UiAction::SettingsChanged],
             "the sixth row's ON/OFF button writes the settings flag"
         );
         assert!(ui.settings.qol.seamless_portals);
         assert_eq!(
-            ui.activate(toggle, 0, 0, ZERO),
+            ui.activate(toggle, 0, 0, zero),
             vec![UiAction::SettingsChanged]
         );
         assert!(!ui.settings.qol.seamless_portals, "OFF returns to vanilla");
@@ -8907,7 +8908,7 @@ mod tests {
         // other seamless opt-in lives.
         let open = WidgetId::ModManager(ModManagerWidgetId::BuiltinOpenSettings(5));
         assert_eq!(
-            ui.activate(open, 0, 0, ZERO),
+            ui.activate(open, 0, 0, zero),
             vec![UiAction::OpenScreen(Screen::Settings(SettingsTab::Qol))]
         );
         assert_eq!(ui.screen, Screen::Settings(SettingsTab::Qol));
@@ -9100,11 +9101,13 @@ mod tests {
     fn hud_food_saturation_preview_is_opt_in_only() {
         assert!(HudState::default().food_saturation_preview.is_none());
         assert!(HudState::demo().food_saturation_preview.is_none());
-        let mut hud = HudState::default();
-        hud.food_saturation_preview = Some(FoodSaturationPreview {
-            food_level: 17,
-            saturation: 4.5,
-        });
+        let hud = HudState {
+            food_saturation_preview: Some(FoodSaturationPreview {
+                food_level: 17,
+                saturation: 4.5,
+            }),
+            ..HudState::default()
+        };
         let preview = hud.food_saturation_preview.expect("opted-in preview data");
         assert_eq!(preview.food_level, 17);
         assert!((preview.saturation - 4.5).abs() < 1e-6);

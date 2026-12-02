@@ -36176,7 +36176,7 @@ mod portal_collision_free_position_tests {
     }
 
     #[cfg(megu_vanilla_data)]
-    impl Drop for BlockPatch {
+    impl std::ops::Drop for BlockPatch {
         fn drop(&mut self) {
             for &(x, y, z, state) in self.saved.iter().rev() {
                 set_block_dim(self.dim, x, y, z, state);

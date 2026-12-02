@@ -45,7 +45,7 @@
     "src/mineshaft_layout.rs": 7,
     "src/mob_ai.rs": 15,
     "src/mob_behaviors.rs": 94,
-    "src/mod_offload_bridge.rs": 27,
+    "src/mod_offload_bridge.rs": 17,
     "src/natural_spawner.rs": 8,
     "src/nether_spawn_rules.rs": 1,
     "src/operator_ux.rs": 29,

@@ -20111,22 +20111,19 @@ impl GpuRenderer {
             }),
         };
         let mut rift = PortalRiftUniformGpu::default();
-        let mut slot = 0usize;
-        for config in self
+        for (slot, config) in self
             .seamless_portal_configs
             .iter()
             .filter(|config| portal_group_matches(select, config))
+            .take(count)
+            .enumerate()
         {
-            if slot >= count {
-                break;
-            }
             block.gates[slot] = portal_gate_uniform(config);
             if let Some(effect) = self.seamless_portal_closing_rift.as_ref() {
                 if effect.gate_id() == config.gate_id {
                     rift = pack_portal_rift_uniform(Some(effect), &config.aperture_ndc);
                 }
             }
-            slot += 1;
         }
         self.ctx
             .queue
@@ -27119,7 +27116,7 @@ mod tests {
     #[test]
     fn closing_rift_uniform_packs_aperture_and_aperture_rect() {
         use megu_proto::seamless_portal::CLOSING_RIFT_SECS;
-        let gate = portal_test_gate(9, "minecraft:the_end");
+        let gate = color_space_boundary_tests::portal_test_gate(9, "minecraft:the_end");
         let aperture = [[-0.5, -0.25], [0.5, -0.25], [0.5, 0.25], [-0.5, 0.25]];
 
         let inactive = pack_portal_rift_uniform(None, &aperture);
@@ -27171,14 +27168,18 @@ mod tests {
             ..Camera::default()
         };
         let aspect = 16.0 / 9.0;
-        let base = build_portal_camera_uniforms(&camera, &portal_test_gate(1, "minecraft:the_nether"), aspect)
-            .expect("finite gate in front of the camera");
+        let base = build_portal_camera_uniforms(
+            &camera,
+            &color_space_boundary_tests::portal_test_gate(1, "minecraft:the_nether"),
+            aspect,
+        )
+        .expect("finite gate in front of the camera");
         // A view seen straight from the frame camera is the root of its chain.
         assert_eq!(base.depth, 0);
         assert_eq!(base.parent_index, 0);
 
         // One deeper view, built from the base view's own destination camera.
-        let mut nested_gate = portal_test_gate(2, "minecraft:the_end");
+        let mut nested_gate = color_space_boundary_tests::portal_test_gate(2, "minecraft:the_end");
         nested_gate.source_dim = "minecraft:the_nether".to_string();
         let child = build_nested_portal_camera_uniforms(&base.camera, &nested_gate, aspect, 1, 0)
             .expect("finite nested gate");
@@ -27727,7 +27728,7 @@ mod color_space_boundary_tests {
 
     /// A gate spec on the `+Z` source frame dead ahead of the camera —
     /// the same canonical shape `SeamlessGateSpec::new` produces.
-    fn portal_test_gate(
+    pub(super) fn portal_test_gate(
         gate_id: u64,
         target_dim: &str,
     ) -> megu_proto::seamless_portal::SeamlessGateSpec {

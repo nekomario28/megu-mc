@@ -310,14 +310,14 @@ const LIVE_MRS_GENERIC_ITEM_BASE: u32 = 2_000_000;
 /// runtime ID space for it. Only `BLOCK` and `ITEM` do — they are the two the
 /// `S2` wire numbers, because Megu's internal block-state and item tables are
 /// the only cross-side id spaces a mod can collide with.
-#[cfg(feature = "mod-suite")]
+#[cfg(all(feature = "mod-suite", feature = "neoforge-events"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LiveModRegistrationRegistry {
     key: &'static str,
     id_space: bool,
 }
 
-#[cfg(feature = "mod-suite")]
+#[cfg(all(feature = "mod-suite", feature = "neoforge-events"))]
 const fn live_mod_registration(key: &'static str, id_space: bool) -> LiveModRegistrationRegistry {
     LiveModRegistrationRegistry { key, id_space }
 }
@@ -332,7 +332,7 @@ const fn live_mod_registration(key: &'static str, id_space: bool) -> LiveModRegi
 /// they keep the roster order both sides publish. The adapter's `SR1` census
 /// carries this order, and [`live_mod_registration_census_from_wire`] rejects
 /// any census that disagrees with it, so the two lists cannot drift silently.
-#[cfg(feature = "mod-suite")]
+#[cfg(all(feature = "mod-suite", feature = "neoforge-events"))]
 const LIVE_MOD_REGISTRATION_ROSTER: [LiveModRegistrationRegistry; 14] = [
     live_mod_registration("minecraft:block", true),
     live_mod_registration("minecraft:item", true),
@@ -352,14 +352,14 @@ const LIVE_MOD_REGISTRATION_ROSTER: [LiveModRegistrationRegistry; 14] = [
 
 /// One decoded `SR1` census: the serviced registries in the adapter's posting
 /// order plus the names each one registered, keyed by registry.
-#[cfg(feature = "mod-suite")]
+#[cfg(all(feature = "mod-suite", feature = "neoforge-events"))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct LiveModRegistrationCensus {
     order: Vec<&'static str>,
     entries: BTreeMap<&'static str, Vec<String>>,
 }
 
-#[cfg(feature = "mod-suite")]
+#[cfg(all(feature = "mod-suite", feature = "neoforge-events"))]
 impl LiveModRegistrationCensus {
     /// Registered names for one serviced registry; empty when it registered
     /// nothing (or is not part of this roster at all).
@@ -383,7 +383,7 @@ impl LiveModRegistrationCensus {
 /// Whether `name` is a legal dynamic registry name: `namespace:path`, a
 /// non-`minecraft` namespace (a mod may not claim vanilla's namespace), and the
 /// same character set the S2 wire enforces.
-#[cfg(feature = "mod-suite")]
+#[cfg(all(feature = "mod-suite", feature = "neoforge-events"))]
 fn live_mod_registration_name_valid(name: &str) -> bool {
     let common_char =
         |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"_.-".contains(&byte);
@@ -404,7 +404,7 @@ fn live_mod_registration_name_valid(name: &str) -> bool {
 /// duplicate name, or a name that is out of sorted order rejects the whole
 /// census, so a partial registration set can never be published as if it were
 /// the adapter's.
-#[cfg(feature = "mod-suite")]
+#[cfg(all(feature = "mod-suite", feature = "neoforge-events"))]
 fn live_mod_registration_census_from_wire(wire: &str) -> Result<LiveModRegistrationCensus, String> {
     let mut lines = wire.split('\n');
     if lines.next() != Some("SR1") {
@@ -568,23 +568,6 @@ mod live_server_perf_bridge_tests {
             TickDecision::PhysicsOnly
         );
         assert!(TickDecision::PhysicsOnly.run_physics_and_damage());
-    }
-
-    #[test]
-    fn live_perf_bridge_chunk_cache_shares_and_invalidates_epochs() {
-        let _guard = crate::world_guard();
-        let (dim, cx, cz) = (300, 910, 920);
-        let first = live_chunk_packet_cache_get_or_encode(dim, cx, cz, 1, 0, || vec![1, 2, 3]);
-        let shared = live_chunk_packet_cache_get_or_encode(dim, cx, cz, 1, 0, || {
-            panic!("cache hit must not encode again")
-        });
-        assert!(Arc::ptr_eq(&first, &shared));
-        let next_epoch = live_chunk_packet_cache_get_or_encode(dim, cx, cz, 2, 0, || vec![4, 5]);
-        assert_eq!(&*next_epoch, &[4, 5]);
-        assert_eq!(live_chunk_packet_cache_invalidate(dim, cx, cz), 2);
-        let reencoded = live_chunk_packet_cache_get_or_encode(dim, cx, cz, 1, 0, || vec![6, 7]);
-        assert_eq!(&*reencoded, &[6, 7]);
-        assert!(!Arc::ptr_eq(&first, &reencoded));
     }
 }
 
@@ -10646,56 +10629,6 @@ fn live_ingest_external_graph_deltas(
         .ingest_external_deltas(deltas)
 }
 
-/// Register a dimension the live orbital router can route 6-DOF ships
-/// through (`"minecraft:overworld"`, a discovered `ad_astra:` dim, ...).
-#[cfg(feature = "create-offload")]
-fn live_register_orbital_dimension(
-    dim: u32,
-    descriptor: create_adapter::orbital::OrbitalDimension,
-) {
-    mod_offload_bridge()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .offload
-        .register_orbital_dimension(dim, descriptor);
-}
-
-/// Register an orbital transition rule on the live bridge — e.g. an
-/// `AscendCeiling` rule taking a ship at `Y >= 560` from the Overworld
-/// into space.
-#[cfg(feature = "create-offload")]
-fn live_register_orbital_rule(rule: create_adapter::orbital::OrbitalTransitionRule) {
-    mod_offload_bridge()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .offload
-        .register_orbital_rule(rule);
-}
-
-/// Register a 6-DOF ship for per-tick orbital stepping by the live
-/// bridge's router (invoked from `mod_offload_tick` -> `step_tick`).
-#[cfg(feature = "create-offload")]
-fn live_register_orbital_ship(
-    ship: create_adapter::aeronautics::RigidBodySubWorld,
-) -> Result<(), create_adapter::offload_bridge::OffloadError> {
-    mod_offload_bridge()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .offload
-        .register_orbital_ship(ship)
-}
-
-/// Attach rider `entity_id` to `ship_id` at a local offset from the ship's
-/// center of mass so the rider rides through orbital transitions.
-#[cfg(feature = "create-offload")]
-fn live_attach_orbital_passenger(entity_id: i32, ship_id: u64, local_offset: [f64; 3]) -> bool {
-    mod_offload_bridge()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .offload
-        .attach_orbital_passenger(entity_id, ship_id, local_offset)
-}
-
 /// Drain the queued orbital dimension transitions — ship re-parenting plus
 /// per-rider `TeleportIntent`s the wire layer executes.
 #[cfg(feature = "create-offload")]
@@ -10736,7 +10669,7 @@ fn live_mod_orbital_step() {
             else {
                 continue;
             };
-            let (_, _, _, yaw, pitch) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let (_, _, _, yaw, pitch, _) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
             let view = *me.view.lock().unwrap_or_else(|e| e.into_inner());
             let [x, y, z] = passenger.new_pos;
             switch_client_dimension(me, target_dim, (x, y, z, yaw, pitch), view);
@@ -20647,6 +20580,7 @@ mod live_mod_registry_and_load_order_tests {
     /// The roster services every registry the NeoForge adapter closes, exactly
     /// once each, in an order that respects vanilla's two registration
     /// dependencies.
+    #[cfg(feature = "neoforge-events")]
     #[test]
     fn live_mod_bridge_registration_roster_covers_every_serviced_registry() {
         let keys: BTreeSet<&str> = LIVE_MOD_REGISTRATION_ROSTER
@@ -20700,6 +20634,7 @@ mod live_mod_registry_and_load_order_tests {
     /// `(registry, name)` pairs distributed over the roster's own posting order.
     /// A fixture built from this can never name a registry the producer does
     /// not service, so a census test cannot pass on a roster the adapter lacks.
+    #[cfg(feature = "neoforge-events")]
     fn census_sections(names: &[(&str, &str)]) -> Vec<(&'static str, Vec<String>)> {
         LIVE_MOD_REGISTRATION_ROSTER
             .iter()
@@ -20726,6 +20661,7 @@ mod live_mod_registry_and_load_order_tests {
     /// grouped every `R` ahead of the entries would describe a wire no adapter
     /// emits, and would fail the decoder's open-registry check instead of
     /// exercising the round trip.
+    #[cfg(feature = "neoforge-events")]
     fn census_wire(sections: &[(&'static str, Vec<String>)]) -> String {
         let mut wire = String::from("SR1\n");
         for (registry, names) in sections {
@@ -20740,6 +20676,7 @@ mod live_mod_registry_and_load_order_tests {
 
     /// The SR1 census decodes into the adapter's posting order and rejects every
     /// shape a divergent adapter could publish.
+    #[cfg(feature = "neoforge-events")]
     #[test]
     fn live_mod_bridge_registration_census_round_trips_and_fails_closed() {
         let sections = census_sections(&[

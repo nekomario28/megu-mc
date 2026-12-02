@@ -360,7 +360,7 @@ impl MagicPlayerLease {
     }
 }
 
-impl Drop for MagicPlayerLease {
+impl std::ops::Drop for MagicPlayerLease {
     fn drop(&mut self) {
         live_mod_magic_forget_player(self.0);
     }
@@ -1821,6 +1821,7 @@ mod config_negotiation_session_tests {
     }
 
     /// Read one uncompressed frame from `stream` as `(id, body)`.
+    #[cfg(feature = "mod-suite")]
     fn read_frame(stream: &mut TcpStream) -> Option<(i64, Vec<u8>)> {
         let mut length = 0i64;
         let mut shift = 0;
@@ -1935,8 +1936,8 @@ mod config_negotiation_session_tests {
     #[test]
     fn neoforge_brand_walks_the_configuration_handshake() {
         use neoforge_negotiation::{
-            CommonVersionPayload, ConnectionProtocol, ModdedNetworkQueryComponent,
-            ModdedNetworkQueryGroup, ModdedNetworkQueryPayload,
+            CommonVersionPayload, ConnectionProtocol, ModdedNetworkQueryGroup,
+            ModdedNetworkQueryPayload,
         };
 
         let _guard = crate::world_guard();

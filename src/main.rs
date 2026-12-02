@@ -37201,7 +37201,7 @@ mod entity_ticking_window_tests {
         }
     }
 
-    impl Drop for WindowFixture {
+    impl std::ops::Drop for WindowFixture {
         fn drop(&mut self) {
             *clients().lock().unwrap_or_else(|e| e.into_inner()) =
                 std::mem::take(&mut self.clients);

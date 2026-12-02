@@ -703,13 +703,6 @@ static TIER2_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// tally is the observable proof that an unarmed bridge stays lock-free.
 static TIER2_SLOW_PATH_ENTRIES: AtomicU64 = AtomicU64::new(0);
 
-/// Dispatches so far that took the bridge lock. `0` on a server with no
-/// zero-JVM module loaded: nothing may reach the dispatch body, not even to
-/// allocate.
-pub fn tier2_slow_path_entries() -> u64 {
-    TIER2_SLOW_PATH_ENTRIES.load(Ordering::Relaxed)
-}
-
 thread_local! {
     /// Live dispatch nesting on *this* thread. Re-entrancy is a per-thread
     /// property: two threads dispatching at once is ordinary (the tick thread
@@ -1709,6 +1702,13 @@ mod tests {
         assert!(supervisor.quarantined("seedprotect").is_none());
 
         let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    /// Dispatches so far that took the bridge lock. `0` on a server with no
+    /// zero-JVM module loaded: nothing may reach the dispatch body, not even to
+    /// allocate.
+    fn tier2_slow_path_entries() -> u64 {
+        TIER2_SLOW_PATH_ENTRIES.load(Ordering::Relaxed)
     }
 
     /// The O(1) fast path: an unloaded bridge never takes the lock, never mints
