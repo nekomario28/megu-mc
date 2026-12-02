@@ -222,8 +222,11 @@ pub fn vanilla_plus_decision(
 /// the path component is matched. Vanilla ids map to their category; a modded
 /// `is_cross_model` block with no exact or pattern match falls back
 /// generically to [`VanillaPlusCategory::CropsAndFlora`]. The strings `"sun"`
-/// and `"moon"` classify as [`VanillaPlusCategory::Celestial3d`]. Any id
-/// ending in `_ore` (plus `ancient_debris`) classifies as
+/// and `"moon"` classify as [`VanillaPlusCategory::Celestial3d`]. The torch and
+/// lantern *families* are matched as id attributes (`is_torch_or_lantern_fixture`)
+/// rather than as a list of vanilla names, so a modded `*_torch` and a modded
+/// `*_lantern` take the same fixture geometry their vanilla relatives do. Any
+/// id ending in `_ore` (plus `ancient_debris`) classifies as
 /// [`VanillaPlusCategory::Ores3dRelief`].
 pub fn classify_vanilla_plus_block(
     block_id: &str,
@@ -241,27 +244,36 @@ pub fn classify_vanilla_plus_block(
         | "large_amethyst_bud" | "pointed_dripstone" | "sea_pickle" => {
             return Some(CrystalsAndClusters)
         }
-        "chain" | "iron_bars" | "torch" | "soul_torch" | "redstone_torch" | "wall_torch"
-        | "soul_wall_torch" | "redstone_wall_torch" | "lantern" | "soul_lantern" => {
-            return Some(FixturesAndChains)
-        }
         _ => {}
     }
 
+    if is_torch_or_lantern_fixture(id) {
+        return Some(FixturesAndChains);
+    }
+
+    // Crop ids whose name carries no `_stem`/`_crop` attribute: the stems and
+    // the `*_crop` blocks are matched by those suffixes below and are not
+    // repeated here. This residue is the one group vanilla gives no
+    // name-derivable shape — `CropBlock`/`NetherWartBlock` accept any id, so
+    // membership only comes from `#minecraft:crops` or a `block/crop` model
+    // parent, and this signature (id + cross flag) receives neither. Retiring
+    // it needs an extracted per-block crop/render-shape fact (a `tags/block`
+    // membership export or a model-parent export); no current extractor emits
+    // one, so the residue stays named here instead of being guessed.
     const CROPS: &[&str] = &[
         "wheat",
         "carrots",
         "potatoes",
         "beetroots",
         "nether_wart",
-        "melon_stem",
-        "pumpkin_stem",
-        "attached_melon_stem",
-        "attached_pumpkin_stem",
         "sweet_berry_bush",
-        "torchflower_crop",
-        "pitcher_crop",
     ];
+    // Flowers, grass and ground cover, same problem: `dandelion`, `poppy`,
+    // `fern` and friends are `BushBlock`/`FlowerBlock` instances whose ids say
+    // nothing, and `#minecraft:small_flowers`/`tall_flowers`/`flowers` are the
+    // only authority. The `_fungus`/`_roots`/`_sapling` families (and anything
+    // the caller already resolved as a cross model) are matched by attribute
+    // below; the named residue needs the same `tags/block` export CROPS needs.
     const FLORA: &[&str] = &[
         "dandelion",
         "poppy",
@@ -289,14 +301,9 @@ pub fn classify_vanilla_plus_block(
         "fern",
         "large_fern",
         "dead_bush",
-        "crimson_fungus",
-        "warped_fungus",
-        "crimson_roots",
-        "warped_roots",
         "nether_sprouts",
         "brown_mushroom",
         "red_mushroom",
-        "hanging_roots",
         "spore_blossom",
         "small_dripleaf",
         "big_dripleaf",
@@ -321,6 +328,26 @@ pub fn classify_vanilla_plus_block(
         return Some(CropsAndFlora);
     }
     None
+}
+
+/// Whether a bare block path is a torch or hanging-lantern fixture.
+///
+/// Both families are identifiable from the id alone, because every vanilla
+/// torch (`torch`, `wall_torch`, `soul_torch`, `redstone_wall_torch`, ...) ends
+/// in `torch` and every hanging lantern (`lantern`, `soul_lantern`) ends in
+/// `lantern` — and vanilla keeps that convention for modded siblings, so the
+/// rule generalises without a per-id table. Two vanilla cubes carry the
+/// `lantern` suffix without being fixtures — `sea_lantern` and
+/// `jack_o_lantern` — and stay flat, the same veto
+/// [`crate::vanilla_plus_nature::classify_wind_sway_block`] applies to them.
+fn is_torch_or_lantern_fixture(path: &str) -> bool {
+    if path == "chain" || path == "iron_bars" {
+        return true;
+    }
+    if path.ends_with("torch") {
+        return true;
+    }
+    path.ends_with("lantern") && path != "sea_lantern" && path != "jack_o_lantern"
 }
 
 // ---------------------------------------------------------------------------
@@ -3887,4 +3914,66 @@ pub fn mesh_fingerprint(mesh: &ExtrudedMesh) -> u64 {
         buf.extend_from_slice(&q.tint_index.to_ne_bytes());
     }
     megu_core::perf_kit::fnv1a64(&buf)
+}
+
+// ---------------------------------------------------------------------------
+// Fixture-family classification
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod fixture_family_tests {
+    use super::*;
+
+    /// The torch and lantern families the classifier used to spell out as a
+    /// table. The attribute rule must keep every one of them a fixture.
+    #[test]
+    fn every_vanilla_torch_and_lantern_stays_a_fixture() {
+        for id in [
+            "torch",
+            "wall_torch",
+            "soul_torch",
+            "soul_wall_torch",
+            "redstone_torch",
+            "redstone_wall_torch",
+            "lantern",
+            "soul_lantern",
+            "chain",
+            "iron_bars",
+        ] {
+            assert_eq!(
+                classify_vanilla_plus_block(id, false),
+                Some(VanillaPlusCategory::FixturesAndChains),
+                "{id} must classify as a fixture"
+            );
+        }
+    }
+
+    /// The same families in any namespace, which is what the attribute rule
+    /// buys: a modded torch takes the fixture geometry instead of the generic
+    /// cross-plane fallback.
+    #[test]
+    fn modded_torch_and_lantern_siblings_join_the_family() {
+        for id in ["mymod:glow_torch", "mymod:wall_glow_torch", "mymod:spirit_lantern"] {
+            assert_eq!(
+                classify_vanilla_plus_block(id, false),
+                Some(VanillaPlusCategory::FixturesAndChains),
+                "{id} must join the fixture family its suffix names"
+            );
+        }
+        // `lamp` is not the fixture suffix, so a non-cross id still stays flat.
+        assert_eq!(classify_vanilla_plus_block("mymod:spirit_lamp", false), None);
+    }
+
+    /// The two full cubes whose ids merely end in `lantern` keep the vanilla
+    /// cube, so the attribute rule cannot swallow a pumpkin or a sea lantern.
+    #[test]
+    fn lantern_suffixed_cubes_stay_flat() {
+        for id in ["sea_lantern", "jack_o_lantern"] {
+            assert_eq!(
+                classify_vanilla_plus_block(id, false),
+                None,
+                "{id} is a cube, not a hanging fixture"
+            );
+        }
+    }
 }

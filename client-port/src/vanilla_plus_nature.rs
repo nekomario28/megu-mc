@@ -2361,6 +2361,19 @@ const PLANT_SUFFIX_TOKENS: &[&str] = &[
 /// classification — the hard fail-closed layer. A block that is tagged as a
 /// crop but clearly named `*_ore` or `*_planks` stays silent rather than
 /// swaying. Exact names (`"stone"`, `"dirt"`) match too.
+///
+/// TODO(hardcode-guard): the two classifiers below are handed an id, a tag
+/// slice and the mod registry — no block *shape* — so a cube can only be
+/// recognised by the words in its id, which is why this vocabulary doubles as a
+/// list of vanilla block names. The fact that would retire it exists but does
+/// not reach here: `assets/blocks_1211.json` carries `boundingBox`
+/// (`"block"`/`"empty"`) and `assets/block_states_1211.json` carries
+/// `collision_shapes`, and every one of these names reports a full collision
+/// box there. Retiring this needs either a block-shape parameter on
+/// [`classify_leaf_block`]/[`classify_wind_sway_block`] (callers today pass
+/// three arguments) or a crate-local block-shape fact loaded from those
+/// artifacts; neither exists yet, so the vocabulary stays as the clean-room
+/// fallback.
 const SOLID_NAME_HINTS: &[&str] = &[
     "stone",
     "deepslate",

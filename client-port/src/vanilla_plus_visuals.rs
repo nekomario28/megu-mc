@@ -445,6 +445,16 @@ pub struct BetterSnowResult {
 /// short/tall grass, ferns, dead bush, common flowers, `*_fence`,
 /// `*_fence_gate`, `*_wall`, torches, levers, buttons and pressure plates.
 /// Bottom slabs are passed separately via `is_bottom_slab`.
+///
+/// TODO(hardcode-guard): the flower and ground-cover names below have no
+/// derivable attribute — `dandelion`, `poppy`, `fern` and friends are
+/// `FlowerBlock`/`BushBlock` instances whose ids are arbitrary, and the only
+/// authorities are `#minecraft:small_flowers` / `#minecraft:tall_flowers` or
+/// the block's non-full-cube shape. Neither reaches this function: it takes an
+/// id and nothing else, and `client-port` loads no block-tag or block-shape
+/// fact. Retiring the list needs a tag set (or the `assets/blocks_1211.json`
+/// `boundingBox`/`block_states_1211.json` `collision_shapes` fact) threaded
+/// into [`evaluate_better_snow`], which is a caller-contract change.
 pub fn is_better_snow_partial_block(block_id: &str) -> bool {
     let id = block_path(block_id);
     const LIST: &[&str] = &[

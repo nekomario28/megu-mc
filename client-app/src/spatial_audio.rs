@@ -482,6 +482,17 @@ impl AcousticMaterial {
         ]) {
             MaterialClass::Metal
         } else if has(&[
+            // TODO(hardcode-guard): the family keywords (`plank`, `log`,
+            // `sign`, `door`, ...) are attributes every wood id carries, but
+            // `bookshelf`…`smithing_table` are vanilla names no keyword
+            // reaches — vanilla decides them by harvest material
+            // (`mineable/axe` in `assets/blocks_1211.json`). That fact cannot
+            // reach `from_block_name`, which takes a bare name and whose
+            // name-only answers `spatial_audio_tests` pins. Retiring the names
+            // needs a material-aware `AcousticMaterialLut` constructor plus a
+            // `blocks_1211.json` material consumer in `world.rs` (the
+            // `decode_block_registry_names` visit hook is already there), after
+            // which this branch is the clean-room fallback for modded ids.
             "plank",
             "log",
             "stem",
@@ -510,6 +521,13 @@ impl AcousticMaterial {
         ]) {
             MaterialClass::Wood
         } else if has(&[
+            // TODO(hardcode-guard): same gap as the wood family above — every
+            // one of these is a `mineable/shovel` block in
+            // `assets/blocks_1211.json` (`snow` included), so the earth fact
+            // exists and only its consumer is missing. The keywords are also
+            // genuine attributes (`coarse_dirt`, `soul_soil`, `grass_block`
+            // all contain one), so what survives here is the modded-name
+            // fallback.
             "dirt",
             "grass",
             "gravel",

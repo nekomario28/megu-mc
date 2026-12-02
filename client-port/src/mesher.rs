@@ -577,29 +577,74 @@ fn auto_crop_spec(input: &BlockVisualInput) -> Option<Crop3dSpec> {
 
 /// Crop-field `#` grid for farmed crops, the diagonal flower cross for
 /// everything else; `input.cross_layout` always wins.
+///
+/// "Is a crop" is a registry fact, not a name list: `#minecraft:crops` (and
+/// the `c:`/`forge:` loader spellings) plus the corroborating
+/// `#minecraft:maintains_farmland` / `#minecraft:bee_growables` tags classify a
+/// block as a farmland crop — the same gate [`crop_archetype::classify`] uses,
+/// read from the tags the caller resolved into [`BlockVisualInput::tags`] or
+/// [`CropInput::tags`]. Names are consulted only for the attributes vanilla
+/// guarantees: every stem and every `*_crop` block carries that suffix, and
+/// `nether_wart` is the sole `_wart`. A modded crop whose id carries neither
+/// attribute is classified from its registry tags alone, never from a guess
+/// about its name.
 fn cross_layout_for(path: &str, input: &BlockVisualInput) -> CrossLayout {
     if let Some(layout) = input.cross_layout {
         return layout;
     }
-    const CROPS: &[&str] = &[
-        "wheat",
-        "carrots",
-        "potatoes",
-        "beetroots",
-        "nether_wart",
-        "melon_stem",
-        "pumpkin_stem",
-        "attached_melon_stem",
-        "attached_pumpkin_stem",
-        "sweet_berry_bush",
-        "torchflower_crop",
-        "pitcher_crop",
-    ];
-    if CROPS.contains(&path) || path.ends_with("_stem") || path.ends_with("_crop") {
+    if path.ends_with("_stem")
+        || path.ends_with("_crop")
+        || path.ends_with("_wart")
+        || is_crop_tagged_block(input)
+    {
         CrossLayout::HashGrid
     } else {
         CrossLayout::Diagonal
     }
+}
+
+/// Whether the caller's resolved registry tags say this block is a crop.
+///
+/// Tag paths are compared after the last `:` (and with any `#` stripped), so
+/// `minecraft:crops`, `c:crops`, `forge:crops` and a bare `crops` all match —
+/// the loader-agnostic convention [`crop_archetype`] already applies. The two
+/// supporting tags corroborate rather than stand in: `sweet_berry_bush` is a
+/// growable crop under `#minecraft:bee_growables` without carrying
+/// `#minecraft:crops` itself, and `#minecraft:maintains_farmland` covers the
+/// attached stems.
+fn is_crop_tagged_block(input: &BlockVisualInput) -> bool {
+    if let Some(crop) = input.crop_auto_input.as_ref() {
+        let flags = crop.tag_flags;
+        if flags.minecraft_crops
+            || flags.c_crops
+            || flags.maintains_farmland
+            || flags.bee_growables
+        {
+            return true;
+        }
+    }
+    input
+        .tags
+        .iter()
+        .copied()
+        .chain(
+            input
+                .crop_auto_input
+                .iter()
+                .flat_map(|crop| crop.tags.iter().copied()),
+        )
+        .any(is_crop_family_tag)
+}
+
+/// `true` when one tag names a crop family: any namespace's `crop`/`crops`, or
+/// a supporting farmland/growable tag.
+fn is_crop_family_tag(tag: &str) -> bool {
+    let path = tag.trim().trim_start_matches('#');
+    let path = path.rsplit(':').next().unwrap_or(path);
+    path.eq_ignore_ascii_case("crop")
+        || path.eq_ignore_ascii_case("crops")
+        || path.eq_ignore_ascii_case("maintains_farmland")
+        || path.eq_ignore_ascii_case("bee_growables")
 }
 
 /// Crystal stage derived from the id when the caller supplies none:
@@ -1074,6 +1119,7 @@ pub fn humanoid_skin_layer_parts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crop_archetype::CropTagFlags;
 
     fn enabled_cfg() -> VanillaPlusPipelineConfig {
         let mut cfg = VanillaPlusPipelineConfig::default();
@@ -1412,5 +1458,154 @@ mod mesh_shadow_oracle {
         assert_eq!(corners[1].shade, 0);
         assert_eq!(corners[2].shade, 0);
         assert_eq!(corners[3].shade, 1);
+    }
+
+    // -----------------------------------------------------------------------
+    // Crop cross layout: registry tags first, id attributes second
+    // -----------------------------------------------------------------------
+
+    /// The farmland crops vanilla registers, i.e. `#minecraft:crops` members
+    /// plus the two attached stems that tag does not carry. Every one of them
+    /// takes the crop-field grid once the registry reports the tag.
+    const CROP_TAG_MEMBERS: &[&str] = &[
+        "wheat",
+        "carrots",
+        "potatoes",
+        "beetroots",
+        "melon_stem",
+        "pumpkin_stem",
+        "attached_melon_stem",
+        "attached_pumpkin_stem",
+        "torchflower_crop",
+        "pitcher_crop",
+    ];
+
+    fn layout(block_id: &str, tags: &[&str]) -> CrossLayout {
+        let input = BlockVisualInput {
+            block_id,
+            tags,
+            ..Default::default()
+        };
+        cross_layout_for(block_path(block_id), &input)
+    }
+
+    #[test]
+    fn registry_crops_tag_selects_the_crop_grid() {
+        for &id in CROP_TAG_MEMBERS {
+            for tag in ["minecraft:crops", "c:crops", "forge:crops", "#minecraft:crops"] {
+                assert_eq!(
+                    layout(id, &[tag]),
+                    CrossLayout::HashGrid,
+                    "{id} under {tag} must take the crop grid"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cropping_tags_stay_loader_and_namespace_agnostic() {
+        for tag in ["#c:crops", "forge:crops", "crops", "mymod:crops"] {
+            assert_eq!(
+                layout("mymod:motherwort", &[tag]),
+                CrossLayout::HashGrid,
+                "{tag} must classify an attribute-free modded crop"
+            );
+        }
+        // A flower tag is not a crop tag: the diagonal cross stays.
+        for tag in ["minecraft:flowers", "minecraft:small_flowers", "c:ores"] {
+            assert_eq!(layout("mymod:motherwort", &[tag]), CrossLayout::Diagonal);
+        }
+    }
+
+    #[test]
+    fn stem_crop_and_wart_attributes_hold_without_tags() {
+        for id in [
+            "melon_stem",
+            "pumpkin_stem",
+            "attached_melon_stem",
+            "attached_pumpkin_stem",
+            "torchflower_crop",
+            "pitcher_crop",
+            "nether_wart",
+        ] {
+            assert_eq!(
+                layout(id, &[]),
+                CrossLayout::HashGrid,
+                "{id} carries a crop/stem/wart attribute"
+            );
+        }
+        // Flowers and ground cover keep the diagonal cross with no tags.
+        for id in ["dandelion", "poppy", "short_grass", "fern", "sweet_berry_bush"] {
+            assert_eq!(layout(id, &[]), CrossLayout::Diagonal, "{id}");
+        }
+    }
+
+    #[test]
+    fn bee_growables_corroborates_a_bush_without_the_crops_tag() {
+        // Vanilla `#minecraft:bee_growables` carries `sweet_berry_bush` and
+        // `#minecraft:crops`; the supporting tag alone is enough here.
+        assert_eq!(
+            layout("sweet_berry_bush", &["minecraft:bee_growables"]),
+            CrossLayout::HashGrid
+        );
+        assert_eq!(
+            layout("attached_melon_stem", &["minecraft:maintains_farmland"]),
+            CrossLayout::HashGrid
+        );
+    }
+
+    #[test]
+    fn crop_auto_input_facts_also_drive_the_layout() {
+        let crop = CropInput {
+            block_id: "mymod:motherwort",
+            states: &[("age", "4")],
+            tags: &["c:crops"],
+            tag_flags: CropTagFlags::default(),
+            parents: &["mymod:block/crop"],
+            rgba: None,
+        };
+        let input = BlockVisualInput {
+            block_id: "mymod:motherwort",
+            crop_auto_input: Some(crop),
+            ..Default::default()
+        };
+        assert_eq!(
+            cross_layout_for("motherwort", &input),
+            CrossLayout::HashGrid,
+            "the crop facts the classifier reads must drive the layout too"
+        );
+
+        // The pre-resolved flags answer the same way when the tag slice is empty.
+        let flagged = CropInput {
+            tag_flags: CropTagFlags {
+                minecraft_crops: true,
+                ..CropTagFlags::default()
+            },
+            ..crop
+        };
+        let input = BlockVisualInput {
+            block_id: "mymod:motherwort",
+            crop_auto_input: Some(flagged),
+            ..Default::default()
+        };
+        assert_eq!(
+            cross_layout_for("motherwort", &input),
+            CrossLayout::HashGrid
+        );
+    }
+
+    #[test]
+    fn explicit_cross_layout_still_wins_over_every_derivation() {
+        let input = BlockVisualInput {
+            block_id: "minecraft:wheat",
+            tags: &["minecraft:crops"],
+            cross_layout: Some(CrossLayout::Diagonal),
+            ..Default::default()
+        };
+        assert_eq!(
+            cross_layout_for("wheat", &input),
+            CrossLayout::Diagonal,
+            "the caller override is absolute"
+        );
     }
 }

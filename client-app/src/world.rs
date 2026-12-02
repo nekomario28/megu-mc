@@ -1255,6 +1255,20 @@ fn is_vanilla_solid(shapes: &[LocalBox], collision_shapes: &[u16]) -> bool {
     min_y.is_finite() && (max_y - min_y >= 0.7291666666666666 || max_y >= 1.0)
 }
 
+/// The mesh shape class one block state renders as.
+///
+/// TODO(hardcode-guard): the `CrossPlant` list below is the last hand-written
+/// vanilla table in the world loader. The *collision* half of the question is
+/// already data here — all thirty-six names report an empty `collision_shapes`
+/// entry in `assets/block_states_1211.json`, and `assets/blocks_1211.json`
+/// reports `boundingBox: "empty"` for each — but empty collision is not
+/// sufficient: torches, rails, levers, signs, buttons, pressure plates,
+/// tripwire and redstone wire are empty too, and telling a cross-plane plant
+/// from those needs the block's *render* shape, which is the resolved model
+/// (`block/cross` vs `block/torch` vs a flat plane), not a collision fact.
+/// Retiring this needs a per-block render-shape/model-kind export in `assets/`
+/// (a `block_models_1211.json` carrying each block's resolved parent chain);
+/// no current extractor emits one, so the names stay.
 fn classify_render_shape(name: &str, shapes: &[LocalBox], collision_shapes: &[u16]) -> BlockShape {
     if matches!(
         name,
@@ -3367,6 +3381,18 @@ fn nbt_text_lines(value: &NbtValue, key: &str) -> [String; 4] {
 }
 
 /// Visual block-entity types in vanilla 1.21.1 registry order.
+///
+/// TODO(hardcode-guard): the *ids* here are loaded data one artifact away —
+/// `assets/block_entity_facts_1211.json`'s `types` array is the
+/// `BlockEntityType` registry in raw-id order, so `types[kind]` names every one
+/// of these rows exactly. What is still hand-written is the membership: which
+/// of the 44 types belong to the client-only *visual* lane (a furnace, jukebox
+/// or hopper registers a block entity but carries no renderer state this lane
+/// transports), and that subset is a renderer fact no current extractor emits —
+/// it would take a `BlockEntityRenderers` registration export alongside
+/// `types`. Loading `types` without it would widen the lane to every block
+/// entity and change which visual states the snapshot builds, so the table
+/// stays named here until that export exists.
 fn protocol_767_visual_block_entity(kind: i32) -> Option<&'static str> {
     Some(match kind {
         1 => "chest",

@@ -511,6 +511,17 @@ impl ShulkerPeekSummary {
 /// internal half-point units. Accepts the
 /// namespaced form (`minecraft:cooked_beef`) and common aliases
 /// (`steak`); returns `None` for non-foods.
+///
+/// TODO(hardcode-guard): the table below is the food-property oracle missing
+/// from `assets/`. `assets/item_facts_1211.json` carries the item registry, the
+/// stack/damage/enchantability row, `food_effects()` and the tool rules, but not
+/// `FoodProperties.nutrition()` / `saturationModifier()` — the two numbers this
+/// preview renders. Retiring the table therefore needs that pair added to the
+/// item extractor (`tools/vanilla_data/gen_vanilla_data.sh`'s item facts step,
+/// one `[nutrition, saturation_modifier]` entry per `FoodProperties` item);
+/// the nine aliases (`steak`, `beef`, `raw_beef`, ...) stay as name aliases
+/// because vanilla registers `cooked_beef` and the legacy spellings collide
+/// only after the `raw_`/`cooked_` prefix is stripped.
 pub fn food_preview_stats(item_name: &str) -> Option<(u8, f32)> {
     let name = item_name
         .trim()

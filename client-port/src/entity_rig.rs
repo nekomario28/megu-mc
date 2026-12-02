@@ -112,6 +112,17 @@ pub struct EntityRigSpec {
 /// one of them. The dimensions are not repeated here — see
 /// [`FALLBACK_ENTITY_SIZES`] for the clean-room table and [`EntityRigFacts`] for
 /// the jar-extracted authority.
+///
+/// TODO(hardcode-guard): this is the one table in the file the guard still
+/// flags, and it cannot be retired without a new extractor, because
+/// `EntityRigFacts::parse` matches artifact rows *to this array by registry id*
+/// — the id list is the bootstrap key the artifact is validated against, so
+/// loading it from the artifact would be circular. `vanilla_world_facts_1211`
+/// already carries the rows in protocol order; the missing piece is an emitter
+/// that writes the bare protocol-767 `EntityType` id order as its own artifact
+/// key (e.g. `entity_type_order` in `vanilla_world_facts_1211.json`), which
+/// would let this array be loaded and leave only the clean-room fallback named
+/// here.
 const ENTITY_IDS: [&str; 130] = [
     "minecraft:allay",                  // 0
     "minecraft:area_effect_cloud",      // 1
