@@ -579,64 +579,70 @@ fn compute_tracking_diff(previous: &[i32], eligible: &[i32]) -> (Vec<i32>, Vec<i
      old.difference(&new).copied().collect())
 }
 
-/// A square Chebyshev window. This is a scheduling primitive, not Vanilla's
-/// chunk-tracking shape; callers must supply the appropriate actual tracked set.
+/// The scheduling shapes the chunk-tracking fixtures build expectations from:
+/// a Chebyshev window diff, the look-direction queue order and the section
+/// emptiness masks. Test-only: production order is `ChunkFeedback::select_batch`.
 #[cfg(test)]
-fn chunk_view_diff(old: (i32, i32), new: (i32, i32), radius: u32)
-    -> ChunkViewDelta
-{
-    fn window(center: (i32, i32), radius: u32) -> std::collections::BTreeSet<(i32, i32)> {
-        let r = i64::from(radius);
-        let (x, z) = (i64::from(center.0), i64::from(center.1));
-        let lo = i64::from(i32::MIN);
-        let hi = i64::from(i32::MAX);
-        (x.saturating_sub(r).max(lo)..=x.saturating_add(r).min(hi))
-            .flat_map(|cx| (z.saturating_sub(r).max(lo)..=z.saturating_add(r).min(hi))
-                .map(move |cz| (cx as i32, cz as i32)))
-            .collect()
+mod chunk_scheduling_test_support {
+    use super::*;
+
+    /// A square Chebyshev window. This is a scheduling primitive, not Vanilla's
+    /// chunk-tracking shape; callers must supply the appropriate actual tracked set.
+    pub(super) fn chunk_view_diff(old: (i32, i32), new: (i32, i32), radius: u32)
+        -> ChunkViewDelta
+    {
+        fn window(center: (i32, i32), radius: u32) -> std::collections::BTreeSet<(i32, i32)> {
+            let r = i64::from(radius);
+            let (x, z) = (i64::from(center.0), i64::from(center.1));
+            let lo = i64::from(i32::MIN);
+            let hi = i64::from(i32::MAX);
+            (x.saturating_sub(r).max(lo)..=x.saturating_add(r).min(hi))
+                .flat_map(|cx| (z.saturating_sub(r).max(lo)..=z.saturating_add(r).min(hi))
+                    .map(move |cz| (cx as i32, cz as i32)))
+                .collect()
+        }
+        if old == new { return (Vec::new(), Vec::new()); }
+        let before = window(old, radius);
+        let after = window(new, radius);
+        (after.difference(&before).copied().collect(), before.difference(&after).copied().collect())
     }
-    if old == new { return (Vec::new(), Vec::new()); }
-    let before = window(old, radius);
-    let after = window(new, radius);
-    (after.difference(&before).copied().collect(), before.difference(&after).copied().collect())
-}
 
-/// Reorder the complete queue by horizontal look direction, keeping every entry.
-/// Center first, then forward/side/behind; ties use distance and coordinates.
-/// Test-only: production chunk order is vanilla's nearest-by-distance pick in
-/// `ChunkFeedback::select_batch`.
-#[cfg(test)]
-fn prioritize_chunks(chunks: &mut [(i32, i32)], center: (i32, i32), look: (f64, f64)) {
-    let valid = look.0.is_finite() && look.1.is_finite();
-    // Scale first to avoid overflow with large finite look vectors.
-    let scale = if valid { look.0.abs().max(look.1.abs()) } else { 0.0 };
-    let direction = if scale > 0.0 { (look.0 / scale, look.1 / scale) } else { (0.0, 0.0) };
-    chunks.sort_by(|a, b| {
-        let key = |&(x, z): &(i32, i32)| {
-            let dx = i64::from(x) - i64::from(center.0);
-            let dz = i64::from(z) - i64::from(center.1);
-            let dot = dx as f64 * direction.0 + dz as f64 * direction.1;
-            let rank = if dx == 0 && dz == 0 { 0 } else if dot > 0.0 { 1 }
-                else if dot == 0.0 { 2 } else { 3 };
-            let distance = i128::from(dx) * i128::from(dx) + i128::from(dz) * i128::from(dz);
-            (rank, distance, x, z)
-        };
-        key(a).cmp(&key(b))
-    });
-}
+    /// Reorder the complete queue by horizontal look direction, keeping every entry.
+    /// Center first, then forward/side/behind; ties use distance and coordinates.
+    /// Test-only: production chunk order is vanilla's nearest-by-distance pick in
+    /// `ChunkFeedback::select_batch`.
+    pub(super) fn prioritize_chunks(chunks: &mut [(i32, i32)], center: (i32, i32), look: (f64, f64)) {
+        let valid = look.0.is_finite() && look.1.is_finite();
+        // Scale first to avoid overflow with large finite look vectors.
+        let scale = if valid { look.0.abs().max(look.1.abs()) } else { 0.0 };
+        let direction = if scale > 0.0 { (look.0 / scale, look.1 / scale) } else { (0.0, 0.0) };
+        chunks.sort_by(|a, b| {
+            let key = |&(x, z): &(i32, i32)| {
+                let dx = i64::from(x) - i64::from(center.0);
+                let dz = i64::from(z) - i64::from(center.1);
+                let dot = dx as f64 * direction.0 + dz as f64 * direction.1;
+                let rank = if dx == 0 && dz == 0 { 0 } else if dot > 0.0 { 1 }
+                    else if dot == 0.0 { 2 } else { 3 };
+                let distance = i128::from(dx) * i128::from(dx) + i128::from(dz) * i128::from(dz);
+                (rank, distance, x, z)
+            };
+            key(a).cmp(&key(b))
+        });
+    }
 
-/// Block emptiness and light emptiness are independent. `air` must describe all
-/// 4096 block states (including cave/void air); each light array is 2048 bytes.
-/// The returned booleans mark sections requiring block data and light arrays,
-/// respectively. A false light bit means a known all-zero array, not absent data.
-#[cfg(test)]
-fn section_nonempty_masks(air: &[[bool; 4096]], light: &[[u8; 2048]]) -> (Vec<bool>, Vec<bool>) {
-    (air.iter().map(|section| section.iter().any(|&is_air| !is_air)).collect(),
-     light.iter().map(|section| section.iter().any(|&byte| byte != 0)).collect())
+    /// Block emptiness and light emptiness are independent. `air` must describe all
+    /// 4096 block states (including cave/void air); each light array is 2048 bytes.
+    /// The returned booleans mark sections requiring block data and light arrays,
+    /// respectively. A false light bit means a known all-zero array, not absent data.
+    pub(super) fn section_nonempty_masks(air: &[[bool; 4096]], light: &[[u8; 2048]]) -> (Vec<bool>, Vec<bool>) {
+        (air.iter().map(|section| section.iter().any(|&is_air| !is_air)).collect(),
+         light.iter().map(|section| section.iter().any(|&byte| byte != 0)).collect())
+    }
 }
 
 #[cfg(test)]
 mod entity_spatial_tests {
+    use super::chunk_scheduling_test_support::{chunk_view_diff, prioritize_chunks, section_nonempty_masks};
     use super::*;
 
     #[test]

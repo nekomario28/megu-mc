@@ -987,43 +987,49 @@ impl OverworldSpawnRules {
     }
 }
 
-/// Selected biome spawner entry, with type-specific darkness and cluster rules.
-#[derive(Clone, Debug)]
+/// The spawn-probe vocabulary the chunk-spawn fixtures implement: the selected
+/// spawner entry and the world view `try_spawn_mob_group` reads. Test-only —
+/// production drives the same decisions through `NaturalSpawnState`.
 #[cfg(test)]
-pub(crate) struct NaturalSpawnCandidate {
-    pub entity_id: String,
-    pub placement: SpawnPlacementType,
-    pub cost: Option<MobSpawnCost>,
-    pub min_group_size: u8,
-    pub max_group_size: u8,
-    pub max_cluster_size: u32,
-    pub requires_darkness: bool,
-}
+mod spawn_world_test_support {
+    use super::*;
 
-#[cfg(test)]
-pub(crate) trait SpawnWorld {
-    fn can_start_group(&self, origin: NaturalSpawnPos) -> bool;
-    fn spawnable_chunk_at(&self, pos: NaturalSpawnPos) -> bool;
-    fn within_world_spawn_exclusion(&self, pos: NaturalSpawnPos) -> bool;
-    fn nearest_non_spectator_dist_sq(&self, pos: NaturalSpawnPos) -> Option<f64>;
-    fn players_close_to_chunk(&self, chunk: (i32, i32)) -> Vec<u64>;
-    fn choose_candidate(
-        &mut self,
-        category: MobCategory,
-        pos: NaturalSpawnPos,
-        rng: &mut Lcg,
-    ) -> Option<NaturalSpawnCandidate>;
-    fn placement_context(&self, pos: NaturalSpawnPos) -> SpawnPlacementContext;
-    fn monster_light_sample(&self, pos: NaturalSpawnPos) -> Option<MonsterLightSample>;
-    fn spawn_rules_allow(&self, candidate: &NaturalSpawnCandidate, pos: NaturalSpawnPos) -> bool;
-    fn no_collision(&self, candidate: &NaturalSpawnCandidate, pos: NaturalSpawnPos) -> bool;
-    /// True only when the entity was added successfully.
-    fn spawn(
-        &mut self,
-        candidate: &NaturalSpawnCandidate,
-        pos: NaturalSpawnPos,
-        rng: &mut Lcg,
-    ) -> bool;
+    /// Selected biome spawner entry, with type-specific darkness and cluster rules.
+    #[derive(Clone, Debug)]
+    pub(crate) struct NaturalSpawnCandidate {
+        pub entity_id: String,
+        pub placement: SpawnPlacementType,
+        pub cost: Option<MobSpawnCost>,
+        pub min_group_size: u8,
+        pub max_group_size: u8,
+        pub max_cluster_size: u32,
+        pub requires_darkness: bool,
+    }
+
+    pub(crate) trait SpawnWorld {
+        fn can_start_group(&self, origin: NaturalSpawnPos) -> bool;
+        fn spawnable_chunk_at(&self, pos: NaturalSpawnPos) -> bool;
+        fn within_world_spawn_exclusion(&self, pos: NaturalSpawnPos) -> bool;
+        fn nearest_non_spectator_dist_sq(&self, pos: NaturalSpawnPos) -> Option<f64>;
+        fn players_close_to_chunk(&self, chunk: (i32, i32)) -> Vec<u64>;
+        fn choose_candidate(
+            &mut self,
+            category: MobCategory,
+            pos: NaturalSpawnPos,
+            rng: &mut Lcg,
+        ) -> Option<NaturalSpawnCandidate>;
+        fn placement_context(&self, pos: NaturalSpawnPos) -> SpawnPlacementContext;
+        fn monster_light_sample(&self, pos: NaturalSpawnPos) -> Option<MonsterLightSample>;
+        fn spawn_rules_allow(&self, candidate: &NaturalSpawnCandidate, pos: NaturalSpawnPos) -> bool;
+        fn no_collision(&self, candidate: &NaturalSpawnCandidate, pos: NaturalSpawnPos) -> bool;
+        /// True only when the entity was added successfully.
+        fn spawn(
+            &mut self,
+            candidate: &NaturalSpawnCandidate,
+            pos: NaturalSpawnPos,
+            rng: &mut Lcg,
+        ) -> bool;
+    }
 }
 
 struct SpawnPack {
@@ -2691,6 +2697,7 @@ pub(crate) fn live_all_mob_despawn_tick() {
 
 #[cfg(test)]
 mod natural_spawner_tests {
+    use super::spawn_world_test_support::{NaturalSpawnCandidate, SpawnWorld};
     use super::*;
 
 /// `spawnCategoryForChunk` for one chunk: the category gate is read once, then up to

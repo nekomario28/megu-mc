@@ -301,11 +301,22 @@ impl<K: Eq + Hash + Copy + Send + 'static, J: Send + 'static, R: Send + Sync + '
             let _ = h.join();
         }
     }
+}
 
-    /// Live in-flight count, for tests.
-    #[cfg(test)]
-    fn in_flight_len(&self) -> usize {
-        self.shared.lock().in_flight.len()
+#[cfg(test)]
+mod pool_test_support {
+    use super::*;
+
+    impl<K, J, R> Pool<K, J, R>
+    where
+        K: Eq + Hash + Copy + Send + 'static,
+        J: Send + 'static,
+        R: Send + Sync + 'static,
+    {
+        /// Live in-flight count, for the fixtures that assert a job drained.
+        pub(super) fn in_flight_len(&self) -> usize {
+            self.shared.lock().in_flight.len()
+        }
     }
 }
 

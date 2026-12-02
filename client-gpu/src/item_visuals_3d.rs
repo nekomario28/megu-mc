@@ -476,18 +476,6 @@ impl IsoFace {
     }
 }
 
-/// Forward projection of a block-local point (`0..=1` per axis) into the
-/// normalised icon cell — the inverse of [`iso_face_uv`]. Test-only: it exists
-/// so the round-trip tests pin both halves of the mapping.
-#[cfg(test)]
-fn iso_project(x: f32, y: f32, z: f32) -> (f32, f32) {
-    let (a, b, c) = (x - 0.5, y - 0.5, z - 0.5);
-    (
-        0.5 - ISO_HALF_DIAGONAL * (a + c),
-        0.5 - ISO_VERTICAL_EDGE * b + ISO_HALF_DIAMOND_HEIGHT * (a - c),
-    )
-}
-
 /// Classify a point in the unit-square icon projection and return the face's
 /// local UV. The two visible vertical faces are vanilla's EAST (`+x`) and
 /// NORTH (`-z`), whose UVs follow `FaceBakery`'s `u = 1 - z` / `u = 1 - x`
@@ -821,7 +809,7 @@ pub fn merged_end_credits_lines(
 /// `assets/minecraft/models/block/block.json`'s `display.gui`, inherited by
 /// every block item and `block/*` model: `ItemRenderer.render` applies it for
 /// `ItemDisplayContext.GUI` inside `GuiGraphics.renderItem`'s
-/// `scale(16, -16, 16)`, which is the projection [`iso_project`] inverts.
+/// `scale(16, -16, 16)`, which is the projection the icon round-trip tests invert.
 pub const GUI_BLOCK_DISPLAY: ItemDisplayTransform = ItemDisplayTransform {
     rotation_degrees: [30.0, 225.0, 0.0],
     translation_blocks: [0.0; 3],
@@ -1848,6 +1836,17 @@ mod tests {
 
     fn close(actual: f32, expected: f32) -> bool {
         (actual - expected).abs() < 1.0e-4
+    }
+
+    /// Forward projection of a block-local point (`0..=1` per axis) into the
+    /// normalised icon cell — the inverse of [`iso_face_uv`]. Test-only: it
+    /// exists so the round-trip tests pin both halves of the mapping.
+    fn iso_project(x: f32, y: f32, z: f32) -> (f32, f32) {
+        let (a, b, c) = (x - 0.5, y - 0.5, z - 0.5);
+        (
+            0.5 - ISO_HALF_DIAGONAL * (a + c),
+            0.5 - ISO_VERTICAL_EDGE * b + ISO_HALF_DIAMOND_HEIGHT * (a - c),
+        )
     }
 
     /// GUI-ICON-2: the icon projection is vanilla's `display.gui` transform

@@ -40,12 +40,17 @@ pub(crate) struct Start {
     entry: usize,
     pub(crate) pieces: Vec<Piece>,
 }
-/// A `worldgen/structure` payload a caller cannot unwrap out of; test fixtures read
-/// their oracle rows through it.
+/// A `worldgen/structure` payload a caller cannot unwrap out of: the oracle
+/// fixtures in `mineshaft_tests` read their rows through it.
 #[cfg(all(test, megu_vanilla_data))]
-fn field<'a>(j: &'a J, name: &str) -> &'a J {
-    j.get(name)
-        .unwrap_or_else(|| panic!("mineshafts: missing {name}"))
+mod mineshaft_test_support {
+    use super::*;
+
+    /// The named member, never `None`: a missing oracle row is a fixture bug.
+    pub(crate) fn field<'a>(j: &'a J, name: &str) -> &'a J {
+        j.get(name)
+            .unwrap_or_else(|| panic!("mineshafts: missing {name}"))
+    }
 }
 fn ns(s: &str) -> String {
     if s.contains(':') {

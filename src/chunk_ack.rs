@@ -220,25 +220,32 @@ impl ChunkFeedback {
         self.last_progress = now;
     }
 
-    /// Whether the sender is currently gated: every allowed unacknowledged
-    /// batch slot is in flight. Vanilla's `unacknowledgedBatches <
-    /// maxUnacknowledgedBatches` check; `select_batch` takes that decision
-    /// itself, so this spelling exists for the fixtures that assert the gate.
-    #[cfg(test)]
-    pub(crate) fn awaiting(&self) -> bool {
-        self.unacked >= self.max_unacked
-    }
-
-    /// Batches sent whose Finished the client has not answered.
-    #[cfg(test)]
-    pub(crate) fn in_flight(&self) -> bool {
-        self.unacked > 0
-    }
-
     /// No send or acknowledgement progress for `ACK_TIMEOUT` while batches
     /// are outstanding.
     pub(crate) fn timed_out(&self, now: Instant) -> bool {
         self.unacked > 0 && now.saturating_duration_since(self.last_progress) > ACK_TIMEOUT
+    }
+}
+
+/// The gate and in-flight readings the fixtures assert on. Both restate state
+/// `select_batch` already decides, so they only exist for a test build.
+#[cfg(test)]
+mod chunk_feedback_test_support {
+    use super::*;
+
+    impl ChunkFeedback {
+        /// Whether the sender is currently gated: every allowed unacknowledged
+        /// batch slot is in flight. Vanilla's `unacknowledgedBatches <
+        /// maxUnacknowledgedBatches` check; `select_batch` takes that decision
+        /// itself, so this spelling exists for the fixtures that assert the gate.
+        pub(crate) fn awaiting(&self) -> bool {
+            self.unacked >= self.max_unacked
+        }
+
+        /// Batches sent whose Finished the client has not answered.
+        pub(crate) fn in_flight(&self) -> bool {
+            self.unacked > 0
+        }
     }
 }
 

@@ -1,3 +1,5 @@
+#[cfg(megu_vanilla_data)]
+use super::mineshaft_test_support::field;
 use super::*;
 use crate::block_registry::{breg, HeightmapKind};
 use crate::worldgen::DimId;

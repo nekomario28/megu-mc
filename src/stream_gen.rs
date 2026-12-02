@@ -402,11 +402,24 @@ impl<J: StreamJob> Queue<J> {
             "a lane outlived its join: the stop flag or notify_all did not reach it"
         );
     }
+}
 
-    /// The queue's shared half, for tests that assert the lanes really exited.
-    #[cfg(test)]
-    fn shared_handle(&self) -> Arc<QueueShared<J>> {
-        Arc::clone(&self.shared)
+#[cfg(test)]
+mod stream_gen_test_support {
+    use super::*;
+
+    impl<J: StreamJob> Queue<J> {
+        /// The queue's shared half, for tests that assert the lanes really exited.
+        pub(super) fn shared_handle(&self) -> Arc<QueueShared<J>> {
+            Arc::clone(&self.shared)
+        }
+    }
+
+    impl SectionPool {
+        /// The pool's shared half, for tests that assert the workers really exited.
+        pub(super) fn shared_handle(&self) -> Arc<SectionShared> {
+            Arc::clone(&self.shared)
+        }
     }
 }
 
@@ -755,12 +768,6 @@ impl SectionPool {
             skipped_self || self.shared.live.load(Ordering::Relaxed) == 0,
             "a section worker outlived its join: the stop flag or notify_all did not reach it"
         );
-    }
-
-    /// The pool's shared half, for tests that assert the workers really exited.
-    #[cfg(test)]
-    fn shared_handle(&self) -> Arc<SectionShared> {
-        Arc::clone(&self.shared)
     }
 }
 

@@ -69,9 +69,6 @@ pub use ffi::{
 pub use registry::{BlockFacts, Registry};
 pub use section::PalettedSection;
 
-#[cfg(test)]
-pub(crate) fn world_guard() {}
-
 pub const ABI_VERSION: u32 = 1;
 /// The single vanilla release this kernel implements, sourced from the
 /// `megu-core` target registry every crate shares.

@@ -2142,225 +2142,229 @@ struct RedstoneSimGrid {
     moving_pistons: BTreeMap<RsPos, RsMovingPiston>,
 }
 
+/// The world/update traits the redstone fixtures drive the engine through.
+/// Production reaches a real world host instead, so these impls are test-only.
 #[cfg(test)]
-impl RedstoneWorld for RedstoneSimGrid {
-    fn redstone_block(&self, pos: RsPos) -> RsBlock {
-        self.blocks.get(&pos).copied().unwrap_or_default()
-    }
+mod redstone_sim_test_support {
+    use super::*;
 
-    fn is_redstone_conductor(&self, pos: RsPos) -> bool {
-        matches!(
-            self.redstone_block(pos),
-            RsBlock::Solid | RsBlock::Lamp { .. } | RsBlock::Dispenser { .. } | RsBlock::Dropper { .. }
-        )
-    }
-
-    fn is_face_sturdy(&self, pos: RsPos, _face: RsDir) -> bool {
-        self.is_redstone_conductor(pos)
-            || matches!(self.redstone_block(pos), RsBlock::Glass | RsBlock::RedstoneBlock)
-    }
-
-    fn analog_source(&self, pos: RsPos) -> Option<RsAnalogSource> {
-        self.analog_sources.get(&pos).cloned()
-    }
-
-    fn moving_piston_at(&self, pos: RsPos, _now: u64) -> Option<RsMovingPiston> {
-        self.moving_pistons.get(&pos).copied()
-    }
-
-    fn daylight_env(&self, pos: RsPos) -> Option<(u8, i64, bool, bool)> {
-        self.daylight_envs.get(&pos).copied()
-    }
-
-    fn tripwire_line(&self, pos: RsPos, _facing: RsDir) -> Option<RsTripwireResult> {
-        self.tripwire_lines.get(&pos).cloned()
-    }
-
-    fn sculk_vibration(&self, pos: RsPos) -> Option<RsSculkVibration> {
-        self.vibrations.get(&pos).cloned()
-    }
-}
-
-#[cfg(test)]
-impl RedstoneSimGrid {
-    /// The single writer for `blocks`: air removes the cell, anything else
-    /// stores it, and `wire_count` tracks dust for the settle fast path.
-    fn write_block(&mut self, pos: RsPos, block: RsBlock) {
-        let was_wire = matches!(self.blocks.get(&pos), Some(RsBlock::Wire(_)));
-        let is_wire = matches!(block, RsBlock::Wire(_));
-        if block == RsBlock::Air {
-            self.blocks.remove(&pos);
-        } else {
-            self.blocks.insert(pos, block);
+    impl RedstoneWorld for RedstoneSimGrid {
+        fn redstone_block(&self, pos: RsPos) -> RsBlock {
+            self.blocks.get(&pos).copied().unwrap_or_default()
         }
-        self.wire_count = self.wire_count + usize::from(is_wire) - usize::from(was_wire);
-    }
 
-    fn set_block(&mut self, pos: RsPos, block: RsBlock) {
-        // A new placement is a fresh `neighborChanged` pass: consumed piston
-        // events re-arm, exactly like vanilla re-checking `checkIfExtend`.
-        self.consumed_piston_events.clear();
-        if std::mem::discriminant(&self.redstone_block(pos)) != std::mem::discriminant(&block) {
-            self.pending.remove(&pos);
-            self.torches.remove(&pos);
+        fn is_redstone_conductor(&self, pos: RsPos) -> bool {
+            matches!(
+                self.redstone_block(pos),
+                RsBlock::Solid | RsBlock::Lamp { .. } | RsBlock::Dispenser { .. } | RsBlock::Dropper { .. }
+            )
         }
-        self.write_block(pos, block);
-        rs_notify_block_update(self, pos);
-        self.settle();
+
+        fn is_face_sturdy(&self, pos: RsPos, _face: RsDir) -> bool {
+            self.is_redstone_conductor(pos)
+                || matches!(self.redstone_block(pos), RsBlock::Glass | RsBlock::RedstoneBlock)
+        }
+
+        fn analog_source(&self, pos: RsPos) -> Option<RsAnalogSource> {
+            self.analog_sources.get(&pos).cloned()
+        }
+
+        fn moving_piston_at(&self, pos: RsPos, _now: u64) -> Option<RsMovingPiston> {
+            self.moving_pistons.get(&pos).copied()
+        }
+
+        fn daylight_env(&self, pos: RsPos) -> Option<(u8, i64, bool, bool)> {
+            self.daylight_envs.get(&pos).copied()
+        }
+
+        fn tripwire_line(&self, pos: RsPos, _facing: RsDir) -> Option<RsTripwireResult> {
+            self.tripwire_lines.get(&pos).cloned()
+        }
+
+        fn sculk_vibration(&self, pos: RsPos) -> Option<RsSculkVibration> {
+            self.vibrations.get(&pos).cloned()
+        }
     }
 
-    fn advance(&mut self, ticks: u64) {
-        let target = self.now + ticks;
-        while let Some(&Reverse((due, _, sequence, pos))) = self.ticks.peek() {
-            if due > target {
-                break;
+    impl RedstoneSimGrid {
+        /// The single writer for `blocks`: air removes the cell, anything else
+        /// stores it, and `wire_count` tracks dust for the settle fast path.
+        fn write_block(&mut self, pos: RsPos, block: RsBlock) {
+            let was_wire = matches!(self.blocks.get(&pos), Some(RsBlock::Wire(_)));
+            let is_wire = matches!(block, RsBlock::Wire(_));
+            if block == RsBlock::Air {
+                self.blocks.remove(&pos);
+            } else {
+                self.blocks.insert(pos, block);
             }
-            self.ticks.pop();
-            if self.pending.get(&pos) != Some(&sequence) {
-                continue;
+            self.wire_count = self.wire_count + usize::from(is_wire) - usize::from(was_wire);
+        }
+
+        fn set_block(&mut self, pos: RsPos, block: RsBlock) {
+            // A new placement is a fresh `neighborChanged` pass: consumed piston
+            // events re-arm, exactly like vanilla re-checking `checkIfExtend`.
+            self.consumed_piston_events.clear();
+            if std::mem::discriminant(&self.redstone_block(pos)) != std::mem::discriminant(&block) {
+                self.pending.remove(&pos);
+                self.torches.remove(&pos);
             }
-            self.pending.remove(&pos);
-            if due > self.now {
-                self.consumed_piston_events.clear();
-            }
-            self.now = due;
-            self.tick_moving_pistons();
-            rs_run_tick(self, pos, due);
+            self.write_block(pos, block);
+            rs_notify_block_update(self, pos);
             self.settle();
         }
-        if target > self.now {
-            self.consumed_piston_events.clear();
-        }
-        self.now = target;
-        self.tick_moving_pistons();
-    }
 
-    /// `PistonMovingBlockEntity.tick`: `progress += 0.5` per game tick and the
-    /// moved block lands as a real block at 1.0 — keeping `last_ticked` and
-    /// `progress` honest for the sticky retraction drop check.
-    fn tick_moving_pistons(&mut self) {
-        let now = self.now;
-        self.moving_pistons.retain(|_, moving| {
-            if moving.last_ticked < now {
-                moving.progress += 0.5 * (now - moving.last_ticked) as f32;
-                moving.last_ticked = now;
+        fn advance(&mut self, ticks: u64) {
+            let target = self.now + ticks;
+            while let Some(&Reverse((due, _, sequence, pos))) = self.ticks.peek() {
+                if due > target {
+                    break;
+                }
+                self.ticks.pop();
+                if self.pending.get(&pos) != Some(&sequence) {
+                    continue;
+                }
+                self.pending.remove(&pos);
+                if due > self.now {
+                    self.consumed_piston_events.clear();
+                }
+                self.now = due;
+                self.tick_moving_pistons();
+                rs_run_tick(self, pos, due);
+                self.settle();
             }
-            moving.progress < 1.0
-        });
-    }
-
-    fn take_dispense_events(&mut self) -> Vec<RsPos> {
-        std::mem::take(&mut self.dispense_events)
-    }
-
-    fn settle(&mut self) {
-        let positions: Vec<_> = self.blocks.keys().copied().collect();
-        // With no dust stored the relaxation pass cannot change anything.
-        if self.wire_count > 0 {
-            rs_settle_wires(self, positions.iter().copied());
-        }
-        for pos in positions {
-            let block = self.redstone_block(pos);
-            rs_update_device(self, pos, block);
-        }
-    }
-}
-
-#[cfg(test)]
-impl RedstoneUpdates for RedstoneSimGrid {
-    fn set_component(&mut self, pos: RsPos, block: RsBlock) {
-        self.write_block(pos, block);
-        // An engine write is a block update too: observers facing the cell
-        // pulse even when the change came from another device's tick.
-        rs_notify_block_update(self, pos);
-    }
-
-    fn schedule(&mut self, pos: RsPos, delay: u64, priority: RsTickPriority) {
-        if let std::collections::btree_map::Entry::Vacant(entry) = self.pending.entry(pos) {
-            let sequence = self.next_sequence;
-            self.next_sequence += 1;
-            entry.insert(sequence);
-            self.ticks
-                .push(Reverse((self.now + delay, priority, sequence, pos)));
-        }
-    }
-
-    fn torch_histories(&mut self) -> &mut BTreeMap<RsPos, RsTorchHistory> {
-        &mut self.torches
-    }
-
-    fn dispense(&mut self, pos: RsPos) {
-        self.dispense_events.push(pos);
-    }
-
-    fn update_tripwire_cell(&mut self, pos: RsPos, wire: RsTripwireWireResult) {
-        self.tripwire_cells.insert(pos, wire);
-    }
-
-    fn piston_event_consumed(&self, pos: RsPos) -> bool {
-        self.consumed_piston_events.contains(&pos)
-    }
-
-    fn consume_piston_event(&mut self, pos: RsPos) {
-        self.consumed_piston_events.insert(pos);
-    }
-
-    fn apply_piston_plan(
-        &mut self,
-        pos: RsPos,
-        facing: RsDir,
-        extending: bool,
-        plan: &RsPistonPlan,
-        drop_pulled: bool,
-        now: u64,
-    ) -> bool {
-        let push_dir = if extending { facing } else { facing.opposite() };
-        // Read the pre-move world first so a contiguous line cannot clobber
-        // itself: every target is collected before any origin clears.
-        let moved: Vec<(RsPos, RsBlock)> = if drop_pulled {
-            Vec::new()
-        } else {
-            plan.to_move
-                .iter()
-                .map(|&cell| (cell.steps(push_dir, 1), self.redstone_block(cell)))
-                .collect()
-        };
-        // The head cell vacates either way: extension leaves `moving_piston`
-        // there, retraction removes it. The sim has no head state, so the cell
-        // reads as air — a real host writes `piston_head` here.
-        self.write_block(pos.relative(facing), RsBlock::Air);
-        for &cell in &plan.to_destroy {
-            self.write_block(cell, RsBlock::Air);
-        }
-        if drop_pulled {
-            // Event 2 leaves the pushed block where it landed: the cells stay
-            // put and the mid-flight marker is consumed, so a short-pulsed
-            // sticky piston can never delete the block it pushed.
-            for &cell in &plan.to_move {
-                self.moving_pistons.remove(&cell);
+            if target > self.now {
+                self.consumed_piston_events.clear();
             }
-        } else {
-            for &cell in &plan.to_move {
+            self.now = target;
+            self.tick_moving_pistons();
+        }
+
+        /// `PistonMovingBlockEntity.tick`: `progress += 0.5` per game tick and the
+        /// moved block lands as a real block at 1.0 — keeping `last_ticked` and
+        /// `progress` honest for the sticky retraction drop check.
+        fn tick_moving_pistons(&mut self) {
+            let now = self.now;
+            self.moving_pistons.retain(|_, moving| {
+                if moving.last_ticked < now {
+                    moving.progress += 0.5 * (now - moving.last_ticked) as f32;
+                    moving.last_ticked = now;
+                }
+                moving.progress < 1.0
+            });
+        }
+
+        fn take_dispense_events(&mut self) -> Vec<RsPos> {
+            std::mem::take(&mut self.dispense_events)
+        }
+
+        fn settle(&mut self) {
+            let positions: Vec<_> = self.blocks.keys().copied().collect();
+            // With no dust stored the relaxation pass cannot change anything.
+            if self.wire_count > 0 {
+                rs_settle_wires(self, positions.iter().copied());
+            }
+            for pos in positions {
+                let block = self.redstone_block(pos);
+                rs_update_device(self, pos, block);
+            }
+        }
+    }
+
+    impl RedstoneUpdates for RedstoneSimGrid {
+        fn set_component(&mut self, pos: RsPos, block: RsBlock) {
+            self.write_block(pos, block);
+            // An engine write is a block update too: observers facing the cell
+            // pulse even when the change came from another device's tick.
+            rs_notify_block_update(self, pos);
+        }
+
+        fn schedule(&mut self, pos: RsPos, delay: u64, priority: RsTickPriority) {
+            if let std::collections::btree_map::Entry::Vacant(entry) = self.pending.entry(pos) {
+                let sequence = self.next_sequence;
+                self.next_sequence += 1;
+                entry.insert(sequence);
+                self.ticks
+                    .push(Reverse((self.now + delay, priority, sequence, pos)));
+            }
+        }
+
+        fn torch_histories(&mut self) -> &mut BTreeMap<RsPos, RsTorchHistory> {
+            &mut self.torches
+        }
+
+        fn dispense(&mut self, pos: RsPos) {
+            self.dispense_events.push(pos);
+        }
+
+        fn update_tripwire_cell(&mut self, pos: RsPos, wire: RsTripwireWireResult) {
+            self.tripwire_cells.insert(pos, wire);
+        }
+
+        fn piston_event_consumed(&self, pos: RsPos) -> bool {
+            self.consumed_piston_events.contains(&pos)
+        }
+
+        fn consume_piston_event(&mut self, pos: RsPos) {
+            self.consumed_piston_events.insert(pos);
+        }
+
+        fn apply_piston_plan(
+            &mut self,
+            pos: RsPos,
+            facing: RsDir,
+            extending: bool,
+            plan: &RsPistonPlan,
+            drop_pulled: bool,
+            now: u64,
+        ) -> bool {
+            let push_dir = if extending { facing } else { facing.opposite() };
+            // Read the pre-move world first so a contiguous line cannot clobber
+            // itself: every target is collected before any origin clears.
+            let moved: Vec<(RsPos, RsBlock)> = if drop_pulled {
+                Vec::new()
+            } else {
+                plan.to_move
+                    .iter()
+                    .map(|&cell| (cell.steps(push_dir, 1), self.redstone_block(cell)))
+                    .collect()
+            };
+            // The head cell vacates either way: extension leaves `moving_piston`
+            // there, retraction removes it. The sim has no head state, so the cell
+            // reads as air — a real host writes `piston_head` here.
+            self.write_block(pos.relative(facing), RsBlock::Air);
+            for &cell in &plan.to_destroy {
                 self.write_block(cell, RsBlock::Air);
             }
-            for (dst, block) in moved {
-                self.write_block(dst, block);
-                if extending {
-                    // Vanilla moves every pushed cell as a `moving_piston`
-                    // block entity: `progress` 0.0 and `last_ticked` now —
-                    // the exact state the sticky-drop check reads on a
-                    // same-tick or next-tick retraction.
-                    self.moving_pistons.insert(
-                        dst,
-                        RsMovingPiston {
-                            progress: 0.0,
-                            last_ticked: now,
-                        },
-                    );
+            if drop_pulled {
+                // Event 2 leaves the pushed block where it landed: the cells stay
+                // put and the mid-flight marker is consumed, so a short-pulsed
+                // sticky piston can never delete the block it pushed.
+                for &cell in &plan.to_move {
+                    self.moving_pistons.remove(&cell);
+                }
+            } else {
+                for &cell in &plan.to_move {
+                    self.write_block(cell, RsBlock::Air);
+                }
+                for (dst, block) in moved {
+                    self.write_block(dst, block);
+                    if extending {
+                        // Vanilla moves every pushed cell as a `moving_piston`
+                        // block entity: `progress` 0.0 and `last_ticked` now —
+                        // the exact state the sticky-drop check reads on a
+                        // same-tick or next-tick retraction.
+                        self.moving_pistons.insert(
+                            dst,
+                            RsMovingPiston {
+                                progress: 0.0,
+                                last_ticked: now,
+                            },
+                        );
+                    }
                 }
             }
+            true
         }
-        true
     }
 }
 
@@ -5666,7 +5670,7 @@ mod redstone_tests {
     #[test]
     #[cfg(megu_vanilla_data)]
     fn block_entity_flag_agrees_with_pinned_facts_per_state() {
-        if !crate::block_registry::block_entity_facts_test_ready() {
+        if !crate::block_registry::block_facts_test_support::block_entity_facts_test_ready() {
             return;
         }
         let _guard = crate::world_guard();

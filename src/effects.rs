@@ -658,12 +658,6 @@ pub(super) fn effect_gravity_scale(registry_ids: &[i32]) -> f32 {
     slow_falling_gravity_multiplier(effect_negates_fall_damage(registry_ids))
 }
 
-/// `MobEffects.FIRE_RESISTANCE` empties the fire and lava damage arms.
-#[cfg(test)]
-pub(super) fn effect_negates_fire_damage(registry_ids: &[i32]) -> bool {
-    effect_named_present(registry_ids, "fire_resistance")
-}
-
 /// The `max_absorption`/`max_health` attribute total over `effects`, which
 /// carries `(registry id, amplifier)` pairs: +4.0 per effect level.
 fn effect_attribute_bonus(effects: &[(i32, i32)], name: &str) -> f32 {
@@ -672,16 +666,6 @@ fn effect_attribute_bonus(effects: &[(i32, i32)], name: &str) -> f32 {
         .filter(|&&(id, _)| effect_registry_name(id) == Some(name))
         .map(|&(_, amplifier)| 4.0 * (amplifier as f32 + 1.0))
         .sum()
-}
-
-#[cfg(test)]
-pub(super) fn effect_bonus_absorption(effects: &[(i32, i32)]) -> f32 {
-    effect_attribute_bonus(effects, "absorption")
-}
-
-#[cfg(test)]
-pub(super) fn effect_bonus_max_health(effects: &[(i32, i32)]) -> f32 {
-    effect_attribute_bonus(effects, "health_boost")
 }
 
 /// Night vision brightens the client's view; the server side of the contract
@@ -721,14 +705,6 @@ pub(super) fn effect_swim_slow_down(registry_ids: &[i32]) -> f32 {
 /// `0.05 * (amplifier + 1)` every tick.
 pub(super) fn levitation_upward_velocity(amplifier: i32) -> f64 {
     0.05 * (amplifier as f64 + 1.0)
-}
-
-/// `Villager.updateSpecialPrices`: Hero of the Village discounts the base
-/// cost by `0.3 + 0.0625 * (level - 1)`, `level` being the 1-based effect
-/// level (amplifier + 1).
-#[cfg(test)]
-pub(super) fn hero_trade_discount(level: i32) -> f32 {
-    0.3 + 0.0625 * (level - 1).max(0) as f32
 }
 
 /// The inverse of [`effect_internal_id`]: the legacy `Eff.id` is the zero-based
@@ -1464,7 +1440,40 @@ pub(super) fn tick_effects(c: &Client) {
 }
 
 #[cfg(test)]
+/// The named-effect readings the fixtures assert on: fire resistance as a
+/// damage-arm switch, the `max_absorption`/`max_health` totals and Hero of the
+/// Village's trade discount. Test-only: production reads the same registry
+/// names through the flags it applies.
+#[cfg(test)]
+mod effect_test_support {
+    use super::*;
+
+    /// `MobEffects.FIRE_RESISTANCE` empties the fire and lava damage arms.
+    pub(super) fn effect_negates_fire_damage(registry_ids: &[i32]) -> bool {
+        effect_named_present(registry_ids, "fire_resistance")
+    }
+
+    /// The `max_absorption` attribute total over `effects`: +4.0 per level.
+    pub(super) fn effect_bonus_absorption(effects: &[(i32, i32)]) -> f32 {
+        effect_attribute_bonus(effects, "absorption")
+    }
+
+    /// The `max_health` attribute total over `effects`: +4.0 per level.
+    pub(super) fn effect_bonus_max_health(effects: &[(i32, i32)]) -> f32 {
+        effect_attribute_bonus(effects, "health_boost")
+    }
+
+    /// `Villager.updateSpecialPrices`: Hero of the Village discounts the base
+    /// cost by `0.3 + 0.0625 * (level - 1)`, `level` being the 1-based effect
+    /// level (amplifier + 1).
+    pub(super) fn hero_trade_discount(level: i32) -> f32 {
+        0.3 + 0.0625 * (level - 1).max(0) as f32
+    }
+}
+
 mod tests {
+    use super::effect_test_support::{effect_bonus_absorption, effect_bonus_max_health, effect_negates_fire_damage,
+        hero_trade_discount};
     use super::*;
     use crate::Eff;
 

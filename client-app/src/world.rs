@@ -2866,30 +2866,29 @@ fn map_color_candidates() -> Vec<PathBuf> {
     paths
 }
 
+/// Vanilla `MapItemSavedData.updateColor`: a `columns`-wide patch of packed
+/// colour bytes written into the 128x128 pixel buffer at `(x, z)`. `facts`
+/// carries the palette ([`map_color_facts`] in production) so the conversion and
+/// its placement can be pinned without the process-wide cache.
+fn write_map_pixels(
+    pixels: &mut [[u8; 4]],
+    x: usize,
+    z: usize,
+    width: usize,
+    colors: &[u8],
+    facts: Option<&MapColorFacts>,
+) {
+    for (row, row_colors) in colors.chunks_exact(width).enumerate() {
+        let start = (z + row) * MAP_SIDE + x;
+        for (pixel, &color) in pixels[start..start + width].iter_mut().zip(row_colors) {
+            *pixel = map_pixel_with(facts, color);
+        }
+    }
+}
+
 /// `MapColor.getColorFromPackedId(packed)` for one map pixel: the palette
 /// colour scaled by the brightness slot's modifier, `NONE`/unused ids and a
 /// missing artifact all answering the observable transparent pixel.
-fn map_pixel(packed: u8) -> [u8; 4] {
-    #[cfg(test)]
-    {
-        // Tests pin a fixture palette so pixel assertions do not depend on
-        // the gitignored `assets/` pack being generated on this host.
-        let facts = MAP_COLOR_TEST_FACTS
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .copied();
-        if let Some(facts) = facts {
-            return map_pixel_with(Some(facts), packed);
-        }
-    }
-    map_pixel_with(map_color_facts(), packed)
-}
-
-#[cfg(test)]
-static MAP_COLOR_TEST_FACTS: std::sync::RwLock<Option<&'static MapColorFacts>> =
-    std::sync::RwLock::new(None);
-
 fn map_pixel_with(facts: Option<&MapColorFacts>, packed: u8) -> [u8; 4] {
     let Some(facts) = facts else {
         return [0; 4];
@@ -6858,12 +6857,7 @@ impl WorldState {
                 }
                 if width != 0 {
                     let pixels = Arc::make_mut(&mut map.pixels);
-                    for (row, colors) in colors.chunks_exact(width).enumerate() {
-                        let start = (z + row) * MAP_SIDE + x;
-                        for (pixel, &color) in pixels[start..start + width].iter_mut().zip(colors) {
-                            *pixel = map_pixel(color);
-                        }
-                    }
+                    write_map_pixels(pixels, x, z, width, colors, map_color_facts());
                 }
             }
             _ => return Ok(false),
@@ -7631,7 +7625,6 @@ mod tests {
 
     #[test]
     fn map_patches_preserve_pixels_and_optional_decorations() {
-        *MAP_COLOR_TEST_FACTS.write().unwrap_or_else(|e| e.into_inner()) = Some(map_color_fixture_facts());
         let mut world = WorldState::new(DimensionMeta::default(), BlockTable::load(None));
         world
             .apply_play_event(&PlayEvent::MapItemData {
@@ -7654,10 +7647,14 @@ mod tests {
             .unwrap();
         let before = world.maps[&19].pixels.clone();
         let p = |x, z| z * MAP_SIDE + x;
-        assert_eq!(before[p(126, 126)], [89, 125, 39, 255]);
-        assert_eq!(before[p(127, 126)], [109, 153, 48, 255]);
-        assert_eq!(before[p(126, 127)], [127, 178, 56, 255]);
-        assert_eq!(before[p(127, 127)], [67, 94, 29, 255]);
+        // The geometry is pinned here; the palette value each byte converts to
+        // is pinned by `map_patch_pixels_carry_the_palette_brightness_slot`.
+        let palette = map_color_facts();
+        assert_eq!(before[p(126, 126)], map_pixel_with(palette, 4));
+        assert_eq!(before[p(127, 126)], map_pixel_with(palette, 5));
+        assert_eq!(before[p(126, 127)], map_pixel_with(palette, 6));
+        assert_eq!(before[p(127, 127)], map_pixel_with(palette, 7));
+        assert_eq!(before[0], [0; 4], "no pixel outside the patch is written");
         let patch = |columns, colors, icons| PlayEvent::MapItemData {
             map_id: 19,
             scale: 3,
@@ -7684,7 +7681,7 @@ mod tests {
         assert_eq!(updated.scale, 3);
         assert!(updated.locked);
         assert_eq!(updated.icons[0].direction, 12);
-        assert_eq!(updated.pixels[p(127, 126)], [255, 0, 0, 255]);
+        assert_eq!(updated.pixels[p(127, 126)], map_pixel_with(palette, 18));
         assert_eq!(updated.pixels[p(126, 126)], before[p(126, 126)]);
         assert_eq!(updated.pixels[p(127, 127)], before[p(127, 127)]);
         assert_eq!(updated.pixels[0], [0; 4]);
@@ -7692,8 +7689,34 @@ mod tests {
             .apply_play_event(&patch(0, vec![], Some(vec![])))
             .unwrap();
         assert!(world.maps[&19].icons.is_empty());
-        assert_eq!(world.maps[&19].pixels[p(127, 126)], [255, 0, 0, 255]);
-        assert_eq!(map_pixel(255), [0; 4]);
+        assert_eq!(world.maps[&19].pixels[p(127, 126)], map_pixel_with(palette, 18));
+        assert_eq!(map_pixel_with(palette, 255), [0; 4]);
+    }
+
+    /// The palette conversion and a patch's geometry together: brightness slots
+    /// `LOW/NORMAL/HIGH/LOWEST` shade palette id 1, id 4 is pure red at HIGH
+    /// brightness, and no byte outside the patch reaches the buffer.
+    #[test]
+    fn map_patch_pixels_carry_the_palette_brightness_slot() {
+        let facts = Some(map_color_fixture_facts());
+        let mut pixels = vec![[0u8; 4]; MAP_SIDE * MAP_SIDE];
+        let p = |x, z| z * MAP_SIDE + x;
+        write_map_pixels(&mut pixels, 126, 126, 2, &[4, 5, 6, 7], facts);
+        assert_eq!(pixels[p(126, 126)], [89, 125, 39, 255]);
+        assert_eq!(pixels[p(127, 126)], [109, 153, 48, 255]);
+        assert_eq!(pixels[p(126, 127)], [127, 178, 56, 255]);
+        assert_eq!(pixels[p(127, 127)], [67, 94, 29, 255]);
+        write_map_pixels(&mut pixels, 127, 126, 1, &[18], facts);
+        assert_eq!(pixels[p(127, 126)], [255, 0, 0, 255], "id 4 at HIGH");
+        assert_eq!(pixels[0], [0; 4], "row 0 is outside the patch");
+        assert_eq!(pixels[p(125, 126)], [0; 4], "column 125 is outside it");
+        write_map_pixels(&mut pixels, 0, 0, 2, &[0, 4 | 3], facts);
+        assert_eq!(pixels[0], [0; 4], "NONE stays transparent");
+        assert_eq!(
+            pixels[1],
+            [67, 94, 29, 255],
+            "LOWEST (135) shades the same palette id"
+        );
     }
 
     /// The smallest document `MapColorFacts::parse` accepts, with sentinel

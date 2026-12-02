@@ -620,12 +620,19 @@ impl PackMcmeta {
             .map(|overlay| overlay.directory.clone())
             .collect()
     }
+}
 
-    /// `true` when `namespace:path` is hidden by `filter.block` — vanilla
-    /// `ResourceFilterSection` semantics via [`filter_hides`].
-    #[cfg(test)]
-    pub(crate) fn blocks(&self, namespace: &str, path: &str) -> bool {
-        filter_hides(&self.filter, namespace, path)
+/// The `filter.block` reading the pack fixtures assert on: `true` when
+/// `namespace:path` is hidden, vanilla `ResourceFilterSection` semantics via
+/// [`filter_hides`]. Test-only, so it lives with the fixtures.
+#[cfg(test)]
+mod pack_source_test_support {
+    use super::*;
+
+    impl PackMcmeta {
+        pub(crate) fn blocks(&self, namespace: &str, path: &str) -> bool {
+            filter_hides(&self.filter, namespace, path)
+        }
     }
 }
 

@@ -22,12 +22,6 @@ pub fn jvm_boot_count() -> u64 {
     JVM_BOOTS.load(Ordering::Relaxed)
 }
 
-/// Callbacks that never crossed JNI because no Java owner was configured.
-#[cfg(test)]
-pub fn jvm_dormant_shortcuts() -> u64 {
-    JVM_DORMANT.load(Ordering::Relaxed)
-}
-
 /// Whether a Java owner thread is up and has completed its bootstrap.
 pub fn is_jvm_running() -> bool {
     JVM_RUNNING.load(Ordering::Relaxed)
@@ -46,93 +40,95 @@ pub(crate) fn note_dormant_shortcut() {
     }
 }
 
-/// The `MEGU_*` boolean spelling the config surface already uses
-/// (`src/play_protocol.rs::env_flag`, `src/live_mod_bridge.rs`): only an explicit
-/// affirmative arms a knob; anything else — including unset — stays off.
+/// On-demand JVM arming: the `MEGU_LAZY_JVM` knob, the validated classpath,
+/// the armed/spawned state machine and the two transitions the boot paths
+/// drive. Compiled for a `java-compat` build (the only production reader)
+/// and for the fixtures that pin the transitions.
 #[cfg(any(feature = "java-compat", test))]
-pub(crate) fn flag_set(raw: Option<&str>) -> bool {
-    raw.is_some_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
-}
+mod lazy_jvm {
+    use super::*;
 
-/// A validated lazy config: the classpath file the owner thread reads and the
-/// single loader adapter it serves.
-#[cfg(any(feature = "java-compat", test))]
-#[derive(Debug)]
-struct LazyJvmConfig {
-    classpath: String,
-    loader: Loader,
-}
-
-#[cfg(any(feature = "java-compat", test))]
-impl LazyJvmConfig {
-    /// Fail closed on a classpath the owner thread could never read: empty, an
-    /// embedded NUL, or not an existing file. The eager path discovers the same
-    /// problem inside the owner thread and reports it through `ready`; an armed
-    /// config has no thread yet, so the check has to happen while arming.
-    fn validate(classpath: String, loader: Loader) -> Result<Self, String> {
-        if classpath.trim().is_empty() {
-            return Err("Lazy JVM classpath must not be empty".into());
-        }
-        if classpath.contains('\0') {
-            return Err("Invalid classpath path".into());
-        }
-        if !std::path::Path::new(&classpath).is_file() {
-            return Err(format!("Lazy JVM classpath file not found: {classpath}"));
-        }
-        Ok(Self { classpath, loader })
+    /// The `MEGU_*` boolean spelling the config surface already uses
+    /// (`src/play_protocol.rs::env_flag`, `src/live_mod_bridge.rs`): only an explicit
+    /// affirmative arms a knob; anything else — including unset — stays off.
+    pub(super) fn flag_set(raw: Option<&str>) -> bool {
+        raw.is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
     }
-}
 
-/// On-demand boot state machine: no adapter configured, an armed config whose
-/// owner thread has not been spawned, or a spawned owner.
-#[cfg(any(feature = "java-compat", test))]
-#[derive(Debug)]
-enum LazyJvmState {
-    Unconfigured,
-    Armed(LazyJvmConfig),
-    Started,
-}
+    /// A validated lazy config: the classpath file the owner thread reads and the
+    /// single loader adapter it serves.
+    #[derive(Debug)]
+    pub(super) struct LazyJvmConfig {
+        pub(super) classpath: String,
+        pub(super) loader: Loader,
+    }
 
-#[cfg(any(feature = "java-compat", test))]
-static LAZY: Mutex<LazyJvmState> = Mutex::new(LazyJvmState::Unconfigured);
+    impl LazyJvmConfig {
+        /// Fail closed on a classpath the owner thread could never read: empty, an
+        /// embedded NUL, or not an existing file. The eager path discovers the same
+        /// problem inside the owner thread and reports it through `ready`; an armed
+        /// config has no thread yet, so the check has to happen while arming.
+        pub(super) fn validate(classpath: String, loader: Loader) -> Result<Self, String> {
+            if classpath.trim().is_empty() {
+                return Err("Lazy JVM classpath must not be empty".into());
+            }
+            if classpath.contains('\0') {
+                return Err("Invalid classpath path".into());
+            }
+            if !std::path::Path::new(&classpath).is_file() {
+                return Err(format!("Lazy JVM classpath file not found: {classpath}"));
+            }
+            Ok(Self { classpath, loader })
+        }
+    }
 
-/// Arm the lazy boot: store the validated config and stay dormant until a hook
-/// needs the JVM.
-#[cfg(any(feature = "java-compat", test))]
-fn arm_lazy_jvm(config: LazyJvmConfig) -> Result<(), String> {
-    {
+    /// On-demand boot state machine: no adapter configured, an armed config whose
+    /// owner thread has not been spawned, or a spawned owner.
+    #[derive(Debug)]
+    pub(super) enum LazyJvmState {
+        Unconfigured,
+        Armed(LazyJvmConfig),
+        Started,
+    }
+
+    pub(super) static LAZY: Mutex<LazyJvmState> = Mutex::new(LazyJvmState::Unconfigured);
+
+    /// Arm the lazy boot: store the validated config and stay dormant until a hook
+    /// needs the JVM.
+    pub(super) fn arm_lazy_jvm(config: LazyJvmConfig) -> Result<(), String> {
+        {
+            let mut state = lk(&LAZY);
+            if !matches!(&*state, LazyJvmState::Unconfigured) {
+                return Err("Java owner already initialized".into());
+            }
+            *state = LazyJvmState::Armed(config);
+        }
+        eprintln!("[java-compat] lazy JVM armed (0 MB JVM overhead until first Tier-3 hook)");
+        Ok(())
+    }
+
+    /// Take the armed config out of the state machine, leaving it `Started`.
+    /// `None` when nothing is armed (no adapter, or already booted).
+    pub(super) fn take_armed() -> Option<LazyJvmConfig> {
         let mut state = lk(&LAZY);
-        if !matches!(&*state, LazyJvmState::Unconfigured) {
-            return Err("Java owner already initialized".into());
+        if !matches!(&*state, LazyJvmState::Armed(_)) {
+            return None;
         }
-        *state = LazyJvmState::Armed(config);
-    }
-    eprintln!("[java-compat] lazy JVM armed (0 MB JVM overhead until first Tier-3 hook)");
-    Ok(())
-}
-
-/// Take the armed config out of the state machine, leaving it `Started`.
-/// `None` when nothing is armed (no adapter, or already booted).
-#[cfg(any(feature = "java-compat", test))]
-fn take_armed() -> Option<LazyJvmConfig> {
-    let mut state = lk(&LAZY);
-    if !matches!(&*state, LazyJvmState::Armed(_)) {
-        return None;
-    }
-    match std::mem::replace(&mut *state, LazyJvmState::Started) {
-        LazyJvmState::Armed(config) => Some(config),
-        _ => None,
+        match std::mem::replace(&mut *state, LazyJvmState::Started) {
+            LazyJvmState::Armed(config) => Some(config),
+            _ => None,
+        }
     }
 }
 
 /// Spawn the single Java owner thread and wait for its `ready` handshake.
 #[cfg(feature = "java-compat")]
-fn boot_owner(config: &LazyJvmConfig) -> Result<(), String> {
+fn boot_owner(config: &lazy_jvm::LazyJvmConfig) -> Result<(), String> {
     let (send, receive) = mpsc::sync_channel(64);
     let (ready_send, ready_receive) = mpsc::channel();
     let classpath = config.classpath.clone();
@@ -159,6 +155,7 @@ fn boot_owner(config: &LazyJvmConfig) -> Result<(), String> {
 /// commit; the owner thread never takes this lock, so the wait cannot deadlock.
 #[cfg(feature = "java-compat")]
 fn ensure_jvm_started() -> Result<(), String> {
+    use lazy_jvm::{LazyJvmState, LAZY};
     if CALLBACKS.get().is_some() {
         return Ok(());
     }
@@ -221,6 +218,7 @@ pub fn initialize() -> Result<(), String> {
     }
     #[cfg(feature = "java-compat")]
     {
+        use lazy_jvm::{arm_lazy_jvm, flag_set, LazyJvmConfig, LazyJvmState, LAZY};
         let classpath = classpath
             .into_string()
             .map_err(|_| "Invalid classpath path")?;
@@ -760,7 +758,13 @@ pub fn player_move(me: &Arc<Client>, previous_ground: bool) {
 
 #[cfg(test)]
 mod tests {
+    use super::lazy_jvm::{arm_lazy_jvm, flag_set, take_armed, LazyJvmConfig, LazyJvmState, LAZY};
     use super::*;
+
+    /// Callbacks that never crossed JNI because no Java owner was configured.
+    fn jvm_dormant_shortcuts() -> u64 {
+        JVM_DORMANT.load(Ordering::Relaxed)
+    }
     /// P1-11: a spectator has `Entity.noPhysics`, so vanilla never runs their
     /// `checkFallDamage`/`FarmBlock.fallOn`. The landing bookkeeping is the
     /// observable proxy: the fall peak is consumed only when a landing is

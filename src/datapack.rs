@@ -2899,7 +2899,7 @@ fn loot_candidate_generate(
             }
         }
         LootEntryKind::Table => {
-            for drop in evaluate_loot_table(&node.name, ctx) {
+            for drop in loot_table_cross_check::evaluate_loot_table(&node.name, ctx) {
                 loot_emit(drop, node, ctx, out);
             }
         }
@@ -2966,38 +2966,42 @@ fn loot_eval_table_def(def: &LootTableDef, ctx: &mut LootEvalContext) -> Vec<Loo
     out
 }
 
-/// The nesting/cycle guard for `minecraft:loot_table` entries: the context's
-/// visited set mirrors vanilla's "Detected infinite loop" skip, and the depth
-/// cap stops non-cyclic runaway nesting.
+/// The `loot_table` cross-check: a second, dependency-free evaluator the
+/// fixtures run beside `chest_loot` to pin the same drops. Test-only.
 #[cfg(test)]
-const LOOT_EVAL_MAX_DEPTH: usize = 64;
+mod loot_table_cross_check {
+    use super::*;
 
-/// Evaluate the loot table `id` (a datapack `loot_table` JSON looked up via
-/// `loot_table_json`; a bare path reads as `minecraft:`). Unknown tables and
-/// cyclic references evaluate to nothing — never panics.
-#[cfg(test)]
-fn evaluate_loot_table(id: &str, ctx: &mut LootEvalContext) -> Vec<LootDrop> {
-    let id = dp_norm_id(id);
-    if ctx.depth >= LOOT_EVAL_MAX_DEPTH || !ctx.visiting.insert(id.clone()) {
-        return Vec::new();
+    /// The nesting/cycle guard for `minecraft:loot_table` entries: the context's
+    /// visited set mirrors vanilla's "Detected infinite loop" skip, and the depth
+    /// cap stops non-cyclic runaway nesting.
+    pub(super) const LOOT_EVAL_MAX_DEPTH: usize = 64;
+
+    /// Evaluate the loot table `id` (a datapack `loot_table` JSON looked up via
+    /// `loot_table_json`; a bare path reads as `minecraft:`). Unknown tables and
+    /// cyclic references evaluate to nothing — never panics.
+    pub(super) fn evaluate_loot_table(id: &str, ctx: &mut LootEvalContext) -> Vec<LootDrop> {
+        let id = dp_norm_id(id);
+        if ctx.depth >= LOOT_EVAL_MAX_DEPTH || !ctx.visiting.insert(id.clone()) {
+            return Vec::new();
+        }
+        ctx.depth += 1;
+        let out = loot_table_json(&id)
+            .and_then(|body| jparse(body.as_bytes()))
+            .map(|j| loot_eval_table_def(&loot_table_def(&j), ctx))
+            .unwrap_or_default();
+        ctx.depth -= 1;
+        ctx.visiting.remove(&id);
+        out
     }
-    ctx.depth += 1;
-    let out = loot_table_json(&id)
-        .and_then(|body| jparse(body.as_bytes()))
-        .map(|j| loot_eval_table_def(&loot_table_def(&j), ctx))
-        .unwrap_or_default();
-    ctx.depth -= 1;
-    ctx.visiting.remove(&id);
-    out
-}
 
-/// Evaluate a loot-table JSON body directly (same pipeline as
-/// `evaluate_loot_table`, but the table need not come from a datapack).
-#[cfg(test)]
-fn evaluate_loot_table_json(json_str: &str, ctx: &mut LootEvalContext) -> Vec<LootDrop> {
-    jparse(json_str.as_bytes())
-        .map(|j| loot_eval_table_def(&loot_table_def(&j), ctx))
-        .unwrap_or_default()
+    /// Evaluate a loot-table JSON body directly (same pipeline as
+    /// `evaluate_loot_table`, but the table need not come from a datapack).
+    pub(super) fn evaluate_loot_table_json(json_str: &str, ctx: &mut LootEvalContext) -> Vec<LootDrop> {
+        jparse(json_str.as_bytes())
+            .map(|j| loot_eval_table_def(&loot_table_def(&j), ctx))
+            .unwrap_or_default()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3759,122 +3763,127 @@ pub(crate) struct DatapackCustomBiome {
     pub grass_color_modifier: String,
 }
 
-/// One biome JSON color: a decimal/hex `J::Num` or a `"#RRGGBB"` string.
-#[cfg(any(test, feature = "mod-suite"))]
-fn dpj_color(j: &J, key: &str) -> Option<u32> {
-    match j.get(key) {
-        Some(J::Num(n)) if n.is_finite() && *n >= 0.0 && *n <= u32::MAX as f64 => {
-            Some(*n as u32)
+/// The `worldgen/biome` file reading the custom-biome table is built from:
+/// the color/body parsers, the pack walk and the `ns:path` id shape. Compiled
+/// for a `mod-suite` build (the live-mod boot report reads the table) and for
+/// the fixtures that pin the parse.
+#[cfg(any(feature = "mod-suite", test))]
+mod datapack_biome_files {
+    use super::*;
+
+    /// One biome JSON color: a decimal/hex `J::Num` or a `"#RRGGBB"` string.
+    pub(super) fn dpj_color(j: &J, key: &str) -> Option<u32> {
+        match j.get(key) {
+            Some(J::Num(n)) if n.is_finite() && *n >= 0.0 && *n <= u32::MAX as f64 => {
+                Some(*n as u32)
+            }
+            Some(J::Str(s)) => u32::from_str_radix(s.trim_start_matches('#'), 16).ok(),
+            _ => None,
         }
-        Some(J::Str(s)) => u32::from_str_radix(s.trim_start_matches('#'), 16).ok(),
-        _ => None,
     }
-}
 
-/// Parse one `worldgen/biome` file body into [`DatapackCustomBiome`]. `None`
-/// for a body that is not a JSON object — the entry is then skipped like every
-/// other malformed optional datapack file.
-#[cfg(any(test, feature = "mod-suite"))]
-fn datapack_biome_parse(body: &str) -> Option<DatapackCustomBiome> {
-    let j = jparse(body.as_bytes())?;
-    if !matches!(j, J::Obj(_)) {
-        return None;
+    /// Parse one `worldgen/biome` file body into [`DatapackCustomBiome`]. `None`
+    /// for a body that is not a JSON object — the entry is then skipped like every
+    /// other malformed optional datapack file.
+    pub(super) fn datapack_biome_parse(body: &str) -> Option<DatapackCustomBiome> {
+        let j = jparse(body.as_bytes())?;
+        if !matches!(j, J::Obj(_)) {
+            return None;
+        }
+        let effects = j.get("effects");
+        let color = |key: &str| effects.and_then(|e| dpj_color(e, key));
+        Some(DatapackCustomBiome {
+            raw: body.to_owned(),
+            temperature: dpj_f64(&j, "temperature"),
+            downfall: dpj_f64(&j, "downfall"),
+            precipitation: dpj_str(&j, "precipitation"),
+            temperature_modifier: dpj_str(&j, "temperature_modifier"),
+            has_precipitation: match j.get("has_precipitation") {
+                Some(J::Num(n)) => *n != 0.0,
+                Some(J::Str(s)) => s == "true",
+                _ => false,
+            },
+            sky_color: color("sky_color"),
+            fog_color: color("fog_color"),
+            water_color: color("water_color"),
+            water_fog_color: color("water_fog_color"),
+            grass_color: color("grass_color"),
+            foliage_color: color("foliage_color"),
+            grass_color_modifier: effects.map_or_else(String::new, |e| dpj_str(e, "grass_color_modifier")),
+        })
     }
-    let effects = j.get("effects");
-    let color = |key: &str| effects.and_then(|e| dpj_color(e, key));
-    Some(DatapackCustomBiome {
-        raw: body.to_owned(),
-        temperature: dpj_f64(&j, "temperature"),
-        downfall: dpj_f64(&j, "downfall"),
-        precipitation: dpj_str(&j, "precipitation"),
-        temperature_modifier: dpj_str(&j, "temperature_modifier"),
-        has_precipitation: match j.get("has_precipitation") {
-            Some(J::Num(n)) => *n != 0.0,
-            Some(J::Str(s)) => s == "true",
-            _ => false,
-        },
-        sky_color: color("sky_color"),
-        fog_color: color("fog_color"),
-        water_color: color("water_color"),
-        water_fog_color: color("water_fog_color"),
-        grass_color: color("grass_color"),
-        foliage_color: color("foliage_color"),
-        grass_color_modifier: effects.map_or_else(String::new, |e| dpj_str(e, "grass_color_modifier")),
-    })
-}
 
-/// `(id, body)` for every `data/<ns>/worldgen/biome/**/*.json` one enabled pack
-/// source carries — directory walk for dir packs, the bounded ZIP reader for
-/// `.zip` packs. Paths come back pack-relative (`data/...`) like
-/// `directory_datapack_entries`.
-#[cfg(any(test, feature = "mod-suite"))]
-fn datapack_biome_entries(pack: &std::path::Path, zip: bool) -> Vec<(String, String)> {
-    if zip {
-        let Ok(raw) = std::fs::read(pack) else {
+    /// `(id, body)` for every `data/<ns>/worldgen/biome/**/*.json` one enabled pack
+    /// source carries — directory walk for dir packs, the bounded ZIP reader for
+    /// `.zip` packs. Paths come back pack-relative (`data/...`) like
+    /// `directory_datapack_entries`.
+    pub(super) fn datapack_biome_entries(pack: &std::path::Path, zip: bool) -> Vec<(String, String)> {
+        if zip {
+            let Ok(raw) = std::fs::read(pack) else {
+                return Vec::new();
+            };
+            return zip_datapack_entries(&raw)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|(path, body)| {
+                    let body = std::str::from_utf8(&body).ok()?.to_owned();
+                    Some((path, body))
+                })
+                .filter(|(path, _)| datapack_biome_path_id(path).is_some())
+                .collect();
+        }
+        // Walk only the `data/<ns>/worldgen/biome` subtrees — the rest of `data/`
+        // cannot hold a biome file.
+        let mut files = Vec::new();
+        let data = pack.join("data");
+        let Ok(namespaces) = std::fs::read_dir(&data) else {
             return Vec::new();
         };
-        return zip_datapack_entries(&raw)
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|(path, body)| {
-                let body = std::str::from_utf8(&body).ok()?.to_owned();
-                Some((path, body))
-            })
-            .filter(|(path, _)| datapack_biome_path_id(path).is_some())
-            .collect();
-    }
-    // Walk only the `data/<ns>/worldgen/biome` subtrees — the rest of `data/`
-    // cannot hold a biome file.
-    let mut files = Vec::new();
-    let data = pack.join("data");
-    let Ok(namespaces) = std::fs::read_dir(&data) else {
-        return Vec::new();
-    };
-    for namespace in namespaces.flatten() {
-        let biome_dir = namespace.path().join("worldgen/biome");
-        let mut stack = vec![biome_dir];
-        while let Some(dir) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let Ok(kind) = entry.file_type() else {
+        for namespace in namespaces.flatten() {
+            let biome_dir = namespace.path().join("worldgen/biome");
+            let mut stack = vec![biome_dir];
+            while let Some(dir) = stack.pop() {
+                let Ok(entries) = std::fs::read_dir(&dir) else {
                     continue;
                 };
-                if kind.is_dir() {
-                    stack.push(path);
-                } else if kind.is_file()
-                    && path.extension().is_some_and(|ext| ext == "json")
-                {
-                    files.push(path);
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let Ok(kind) = entry.file_type() else {
+                        continue;
+                    };
+                    if kind.is_dir() {
+                        stack.push(path);
+                    } else if kind.is_file()
+                        && path.extension().is_some_and(|ext| ext == "json")
+                    {
+                        files.push(path);
+                    }
                 }
             }
         }
+        files.sort_unstable();
+        files
+            .into_iter()
+            .filter_map(|file| {
+                let rel = file.strip_prefix(pack).ok()?.to_str()?.replace('\\', "/");
+                let body = std::fs::read_to_string(&file).ok()?;
+                Some((rel, body))
+            })
+            .collect()
     }
-    files.sort_unstable();
-    files
-        .into_iter()
-        .filter_map(|file| {
-            let rel = file.strip_prefix(pack).ok()?.to_str()?.replace('\\', "/");
-            let body = std::fs::read_to_string(&file).ok()?;
-            Some((rel, body))
-        })
-        .collect()
-}
 
-/// `data/<ns>/worldgen/biome/<path>.json` → the canonical `ns:path` registry
-/// id, or `None` for any other pack path (fail closed).
-#[cfg(any(test, feature = "mod-suite"))]
-fn datapack_biome_path_id(path: &str) -> Option<String> {
-    let (ns, rest) = path.strip_prefix("data/")?.split_once('/')?;
-    let rel = rest
-        .strip_prefix("worldgen/biome/")?
-        .strip_suffix(".json")?;
-    if ns.is_empty() || rel.is_empty() {
-        return None;
+    /// `data/<ns>/worldgen/biome/<path>.json` → the canonical `ns:path` registry
+    /// id, or `None` for any other pack path (fail closed).
+    pub(super) fn datapack_biome_path_id(path: &str) -> Option<String> {
+        let (ns, rest) = path.strip_prefix("data/")?.split_once('/')?;
+        let rel = rest
+            .strip_prefix("worldgen/biome/")?
+            .strip_suffix(".json")?;
+        if ns.is_empty() || rel.is_empty() {
+            return None;
+        }
+        Some(format!("{ns}:{rel}"))
     }
-    Some(format!("{ns}:{rel}"))
 }
 
 /// Every custom-namespace `worldgen/biome` entry the enabled datapacks
@@ -3913,8 +3922,8 @@ pub(crate) fn datapack_custom_biomes() -> std::collections::BTreeMap<String, Dat
         if name == "vanilla" || disabled.contains(&name) {
             continue;
         }
-        for (path, body) in datapack_biome_entries(&path, zip) {
-            let Some(id) = datapack_biome_path_id(&path) else {
+        for (path, body) in datapack_biome_files::datapack_biome_entries(&path, zip) {
+            let Some(id) = datapack_biome_files::datapack_biome_path_id(&path) else {
                 continue;
             };
             // Vanilla `minecraft:` biome ids are not custom registrations; a
@@ -3925,7 +3934,7 @@ pub(crate) fn datapack_custom_biomes() -> std::collections::BTreeMap<String, Dat
             if vanilla_id {
                 continue;
             }
-            if let Some(biome) = datapack_biome_parse(&body) {
+            if let Some(biome) = datapack_biome_files::datapack_biome_parse(&body) {
                 out.insert(id, biome);
             }
         }
@@ -4514,7 +4523,7 @@ mod p5g_datapack_tests {
         let mut ctx = LootEvalContext::seeded(7);
         ctx.tool = Some(tool("minecraft:diamond_pickaxe", &[("silk_touch", 1)]));
         assert_eq!(
-            evaluate_loot_table_json(ORE_TABLE, &mut ctx),
+            loot_table_cross_check::evaluate_loot_table_json(ORE_TABLE, &mut ctx),
             vec![drop_at("minecraft:diamond_ore", 1)]
         );
         // Fortune III: the silk arm fails, the gem arm multiplies.
@@ -4523,7 +4532,7 @@ mod p5g_datapack_tests {
             "minecraft:diamond_pickaxe",
             &[("minecraft:fortune", 3)],
         ));
-        let drops = evaluate_loot_table_json(ORE_TABLE, &mut ctx);
+        let drops = loot_table_cross_check::evaluate_loot_table_json(ORE_TABLE, &mut ctx);
         assert_eq!(drops.len(), 1);
         assert_eq!(drops[0].item, "minecraft:diamond");
         // ore_drops at level 3: count * (max(0, nextInt(5) - 1) + 1) ∈ 1..=4.
@@ -4534,13 +4543,13 @@ mod p5g_datapack_tests {
             "minecraft:diamond_pickaxe",
             &[("minecraft:fortune", 3)],
         ));
-        assert_eq!(evaluate_loot_table_json(ORE_TABLE, &mut again), drops);
+        assert_eq!(loot_table_cross_check::evaluate_loot_table_json(ORE_TABLE, &mut again), drops);
         // Unenchanted tool: ore_drops still draws nextInt(2) but can only
         // produce multiplier 1 — the gem count stays 1.
         let mut ctx = LootEvalContext::seeded(9);
         ctx.tool = Some(tool("minecraft:iron_pickaxe", &[]));
         assert_eq!(
-            evaluate_loot_table_json(ORE_TABLE, &mut ctx),
+            loot_table_cross_check::evaluate_loot_table_json(ORE_TABLE, &mut ctx),
             vec![drop_at("minecraft:diamond", 1)]
         );
     }
@@ -4693,7 +4702,7 @@ mod p5g_datapack_tests {
         // first draws correlate across consecutive seeds.
         for i in 0..30u64 {
             let mut ctx = LootEvalContext::seeded(i.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-            let drops = evaluate_loot_table_json(table, &mut ctx);
+            let drops = loot_table_cross_check::evaluate_loot_table_json(table, &mut ctx);
             assert_eq!(drops.len(), 1);
             assert!((2..=3).contains(&drops[0].count), "{drops:?}");
             seen_min = seen_min.min(drops[0].count);
@@ -4706,7 +4715,7 @@ mod p5g_datapack_tests {
         ]}]}]}"#;
         let mut ctx = LootEvalContext::seeded(1);
         assert_eq!(
-            evaluate_loot_table_json(add, &mut ctx),
+            loot_table_cross_check::evaluate_loot_table_json(add, &mut ctx),
             vec![drop_at("minecraft:coal", 3)]
         );
         // explosion_decay keeps each item with 1/radius — a 64-stack under
@@ -4717,22 +4726,22 @@ mod p5g_datapack_tests {
         ]}]}]}"#;
         let mut ctx = LootEvalContext::seeded(3);
         ctx.explosion_radius = Some(8.0);
-        let drops = evaluate_loot_table_json(decay, &mut ctx);
+        let drops = loot_table_cross_check::evaluate_loot_table_json(decay, &mut ctx);
         assert_eq!(drops[0].item, "minecraft:tnt");
         assert!((1..=24).contains(&drops[0].count), "{drops:?}");
         let mut ctx2 = LootEvalContext::seeded(3);
         ctx2.explosion_radius = Some(8.0);
-        assert_eq!(evaluate_loot_table_json(decay, &mut ctx2), drops);
+        assert_eq!(loot_table_cross_check::evaluate_loot_table_json(decay, &mut ctx2), drops);
         // Without an explosion radius the function is a no-op.
         let mut ctx = LootEvalContext::seeded(3);
         assert_eq!(
-            evaluate_loot_table_json(decay, &mut ctx),
+            loot_table_cross_check::evaluate_loot_table_json(decay, &mut ctx),
             vec![drop_at("minecraft:tnt", 64)]
         );
         // A stack that decays to zero drops out entirely.
         let mut ctx = LootEvalContext::seeded(3);
         ctx.explosion_radius = Some(1.0e9);
-        assert!(evaluate_loot_table_json(decay, &mut ctx).is_empty());
+        assert!(loot_table_cross_check::evaluate_loot_table_json(decay, &mut ctx).is_empty());
     }
 
     #[test]
@@ -4770,7 +4779,7 @@ mod p5g_datapack_tests {
         for i in 0..40u64 {
             let mut ctx = LootEvalContext::seeded(i.wrapping_mul(0x9E37_79B9_7F4A_7C15));
             ctx.tool = Some(tool("minecraft:diamond_pickaxe", &[("fortune", 3)]));
-            let drops = evaluate_loot_table_json(table, &mut ctx);
+            let drops = loot_table_cross_check::evaluate_loot_table_json(table, &mut ctx);
             assert_eq!(drops.len(), 1);
             assert!((1..=7).contains(&drops[0].count), "{drops:?}");
             counts.insert(drops[0].count);
@@ -4784,7 +4793,7 @@ mod p5g_datapack_tests {
         ctx.tool = Some(tool("minecraft:diamond_pickaxe", &[("fortune", 3)]));
         // p = 0 → the count never grows past the base 1.
         assert_eq!(
-            evaluate_loot_table_json(table, &mut ctx),
+            loot_table_cross_check::evaluate_loot_table_json(table, &mut ctx),
             vec![drop_at("minecraft:coal", 1)]
         );
     }
@@ -4852,7 +4861,7 @@ mod p5g_datapack_tests {
         let mut ctx = LootEvalContext::seeded(4);
         // expand:false — one candidate producing every tag member.
         assert_eq!(
-            evaluate_loot_table("test:tagmode", &mut ctx),
+            loot_table_cross_check::evaluate_loot_table("test:tagmode", &mut ctx),
             vec![
                 drop_at("minecraft:coal_ore", 1),
                 drop_at("minecraft:iron_ore", 1)
@@ -4860,7 +4869,7 @@ mod p5g_datapack_tests {
         );
         // expand:true — each member is an equal-weight sibling candidate;
         // the single roll picks exactly one.
-        let expanded = evaluate_loot_table("test:tagexpand", &mut ctx);
+        let expanded = loot_table_cross_check::evaluate_loot_table("test:tagexpand", &mut ctx);
         assert_eq!(expanded.len(), 1);
         assert!(
             ["minecraft:coal_ore", "minecraft:iron_ore"].contains(&expanded[0].item.as_str()),
@@ -4868,19 +4877,19 @@ mod p5g_datapack_tests {
         );
         // Nested loot_table delegates to the referenced table.
         assert_eq!(
-            evaluate_loot_table("test:outer", &mut ctx),
+            loot_table_cross_check::evaluate_loot_table("test:outer", &mut ctx),
             vec![drop_at("minecraft:dirt", 1)]
         );
         // The visited-table set cuts direct and two-hop cycles (would hang or
         // overflow without the guard) and leaves valid output intact.
-        assert!(evaluate_loot_table("test:loop", &mut ctx).is_empty());
+        assert!(loot_table_cross_check::evaluate_loot_table("test:loop", &mut ctx).is_empty());
         assert_eq!(
-            evaluate_loot_table("test:cycle_a", &mut ctx),
+            loot_table_cross_check::evaluate_loot_table("test:cycle_a", &mut ctx),
             vec![drop_at("minecraft:coal", 1)]
         );
         // furnace_smelt transmutes through the loaded smelting recipe.
         assert_eq!(
-            evaluate_loot_table("test:smelt", &mut ctx),
+            loot_table_cross_check::evaluate_loot_table("test:smelt", &mut ctx),
             vec![drop_at("minecraft:smooth_stone", 1)]
         );
     }

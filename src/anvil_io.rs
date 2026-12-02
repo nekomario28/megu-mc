@@ -5169,23 +5169,6 @@ fn anvil_entity_tombstones() -> &'static Mutex<HashSet<[u8; 16]>> {
 /// Bound on retained tombstones, for the same reason as the record cap.
 const ANVIL_MAX_ENTITY_TOMBSTONES: usize = 65_536;
 
-/// Retire one imported entity: its `ANVIL_ENTITIES` record is skipped by every
-/// later export instead of being written back as a resurrected mob.
-///
-/// A death that reaches this store is authoritative, so it is also the hook a kill
-/// path calls; the spawn ledger below is the second, self-deriving signal for the
-/// deaths nobody reports. Nothing in this file calls it — the kill lanes live
-/// outside the Anvil codec, so the tombstone fixtures are its only caller until
-/// a kill lane reports here.
-#[cfg(all(test, megu_vanilla_data))]
-fn anvil_record_entity_death(uuid: [u8; 16]) {
-    let mut tombstones = anvil_lock(anvil_entity_tombstones());
-    if tombstones.len() >= ANVIL_MAX_ENTITY_TOMBSTONES || tombstones.contains(&uuid) {
-        return;
-    }
-    tombstones.insert(uuid);
-}
-
 /// `ANVIL_ENTITIES` records materialised into live `mobs()`, keyed by dimension
 /// and UUID.
 ///
@@ -5690,17 +5673,6 @@ fn export_anvil_world_with_options(
 // a half-written region, and region files merge with the on-disk contents so
 // chunks with no edits are never rewritten — or lost.
 
-/// Whether native Anvil storage is armed for this run.
-#[cfg(all(test, megu_vanilla_data))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AnvilStorageMode {
-    /// No `MEGU_ANVIL_WORLD_DIR`: saves stay on the v2 overlay files.
-    Disabled,
-    /// A world directory is configured: load it at startup, flush to it on
-    /// every save.
-    Live,
-}
-
 /// `MEGU_ANVIL_WORLD_DIR`: when set to a non-empty path the runtime treats
 /// it as the live world store — loaded at startup, flushed on every autosave.
 fn anvil_world_dir_from_env() -> Option<std::path::PathBuf> {
@@ -5713,13 +5685,46 @@ fn anvil_world_dir_from_env() -> Option<std::path::PathBuf> {
     }
 }
 
-/// The storage mode the environment selects.
+/// The tombstone hook and the storage-mode reading the Anvil fixtures drive.
+/// Nothing in production reads either: a kill lane would report through the
+/// tombstone hook, and the storage mode is only observable through the
+/// `MEGU_ANVIL_WORLD_DIR` parse the live loader already acts on.
 #[cfg(all(test, megu_vanilla_data))]
-fn anvil_storage_mode() -> AnvilStorageMode {
-    if anvil_world_dir_from_env().is_some() {
-        AnvilStorageMode::Live
-    } else {
-        AnvilStorageMode::Disabled
+mod anvil_vanilla_data_test_support {
+    use super::*;
+
+    /// Whether native Anvil storage is armed for this run.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum AnvilStorageMode {
+        /// No `MEGU_ANVIL_WORLD_DIR`: saves stay on the v2 overlay files.
+        Disabled,
+        /// A world directory is configured: load it at startup, flush to it on
+        /// every save.
+        Live,
+    }
+
+    /// The storage mode the environment selects.
+    pub(super) fn anvil_storage_mode() -> AnvilStorageMode {
+        if anvil_world_dir_from_env().is_some() {
+            AnvilStorageMode::Live
+        } else {
+            AnvilStorageMode::Disabled
+        }
+    }
+
+    /// Retire one imported entity: its `ANVIL_ENTITIES` record is skipped by
+    /// every later export instead of being written back as a resurrected mob.
+    ///
+    /// A death that reaches this store is authoritative, so it is also the hook
+    /// a kill path calls; the spawn ledger is the second, self-deriving signal
+    /// for the deaths nobody reports. The tombstone fixtures are its only caller
+    /// until a kill lane reports here.
+    pub(super) fn anvil_record_entity_death(uuid: [u8; 16]) {
+        let mut tombstones = anvil_lock(anvil_entity_tombstones());
+        if tombstones.len() >= ANVIL_MAX_ENTITY_TOMBSTONES || tombstones.contains(&uuid) {
+            return;
+        }
+        tombstones.insert(uuid);
     }
 }
 
@@ -8052,6 +8057,7 @@ let dir = anvil_tmp_dir("a04-level-race");
 
 #[cfg(all(test, megu_vanilla_data))]
 mod anvil_io_tests {
+    use super::anvil_vanilla_data_test_support::{anvil_storage_mode, AnvilStorageMode};
     use super::*;
 
     fn anvil_tmp_dir(tag: &str) -> std::path::PathBuf {

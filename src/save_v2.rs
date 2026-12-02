@@ -3267,11 +3267,33 @@ impl SaveBatchWorker {
         }
     }
 
-    #[cfg(test)]
-    fn set_paused(&self, paused: bool) {
-        let (lock, cv) = &*self.state;
-        lock.lock().unwrap_or_else(|e| e.into_inner()).paused = paused;
-        cv.notify_all();
+}
+
+/// The batch-queue seams the persistence fixtures drive: hold the worker paused
+/// and post an explicit batch. Only a test build queues its own batches or parks
+/// the worker — production always goes through `submit_all`/`flush_all`.
+#[cfg(test)]
+mod save_batch_test_support {
+    use super::*;
+
+    impl SaveBatchWorker {
+        pub(crate) fn set_paused(&self, paused: bool) {
+            let (lock, cv) = &*self.state;
+            lock.lock().unwrap_or_else(|e| e.into_inner()).paused = paused;
+            cv.notify_all();
+        }
+    }
+
+    impl AsyncSaveWorker {
+        /// Queue `(path, bytes)` writes as one coalesced batch.
+        pub(crate) fn submit_batch(&self, files: Vec<(std::path::PathBuf, Vec<u8>)>) -> u64 {
+            save_batch_worker().submit_ops(
+                files
+                    .into_iter()
+                    .map(|(path, bytes)| SaveBatchOp::Write { path, bytes })
+                    .collect(),
+            )
+        }
     }
 }
 
@@ -3282,19 +3304,6 @@ fn save_batch_worker() -> &'static SaveBatchWorker {
 }
 
 impl AsyncSaveWorker {
-    /// Queue `(path, bytes)` writes as one coalesced batch. Each file still gets
-    /// the `write_world_file` treatment on the worker: fsync, `.bak` rotation
-    /// and atomic rename — just not on the tick thread.
-    #[cfg(test)]
-    pub(crate) fn submit_batch(&self, files: Vec<(std::path::PathBuf, Vec<u8>)>) -> u64 {
-        save_batch_worker().submit_ops(
-            files
-                .into_iter()
-                .map(|(path, bytes)| SaveBatchOp::Write { path, bytes })
-                .collect(),
-        )
-    }
-
     /// Queue a whole `WorldSaveSnapshot` — Overworld, companion overlays (or
     /// their removals) and the Create sidecar — as one batch. Returns the
     /// sequence `flush_all` waits for; a batch the queue refused returns the
@@ -4321,11 +4330,6 @@ fn classify_save_v2_version(
 
 /// The version record of the most recently decoded snapshot, for diagnostics.
 static LOADED_SAVE_VERSION: Mutex<Option<SaveVersionHeader>> = Mutex::new(None);
-
-#[cfg(test)]
-fn loaded_save_version_header() -> Option<SaveVersionHeader> {
-    LOADED_SAVE_VERSION.lock().unwrap_or_else(|e| e.into_inner()).clone()
-}
 
 /// `[schema u8][varint name len][name utf8][data_version i32][protocol i32]`,
 /// framed `[body][body size u64][VER1]` like the other save-state footers.
@@ -10520,7 +10524,7 @@ mod save_v2_version_tests {
             // 1.21.1 defaults.
             assert_eq!(read_save_version_header(&payload).unwrap(), None);
             load_world_from(&payload).unwrap();
-            let loaded = loaded_save_version_header().unwrap();
+            let loaded = save_v2_test_support::loaded_save_version_header().unwrap();
             assert!(loaded.inferred_legacy_header);
             assert_eq!(loaded.mc_version, "1.21.1");
             assert_eq!(loaded.data_version, SAVE_DATA_VERSION_RUNNING);
@@ -10546,7 +10550,7 @@ mod save_v2_version_tests {
                 ("26.3", 5023, 777)
             );
             load_world_from(&payload).unwrap();
-            let loaded = loaded_save_version_header().unwrap();
+            let loaded = save_v2_test_support::loaded_save_version_header().unwrap();
             assert!(!loaded.inferred_legacy_header);
             assert_eq!(loaded.mc_version, "26.3");
             assert_eq!(loaded.data_version, 5023);
@@ -11637,19 +11641,32 @@ fn rehydrate_evicted_chunk(dim: DimId, cx: i32, cz: i32) -> bool {
     true
 }
 
-/// Re-hydrate a chunk the unloader evicted: with a `flush_dir` the merged
-/// `.mca` record answers, without one the parked `evicted_regions` archive
-/// does — either way edited blocks and containers come back byte-for-byte.
+/// The decode-side readings the snapshot fixtures assert on: the last loaded
+/// version header, and the reload of a chunk the unloader evicted.
 #[cfg(test)]
-fn reload_unticketed_chunk_overlay(
-    dim: DimId,
-    cx: i32,
-    cz: i32,
-    flush_dir: Option<&std::path::Path>,
-) -> Result<bool, String> {
-    match flush_dir {
-        Some(dir) => anvil_chunk_reload_testsupport::reload_single_chunk_from_anvil_dir(dir, dim, cx, cz),
-        None => Ok(rehydrate_evicted_chunk(dim, cx, cz)),
+mod save_v2_test_support {
+    use super::*;
+
+    /// The version record of the most recently decoded snapshot.
+    pub(super) fn loaded_save_version_header() -> Option<SaveVersionHeader> {
+        LOADED_SAVE_VERSION.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Re-hydrate a chunk the unloader evicted: with a `flush_dir` the merged
+    /// `.mca` record answers, without one the parked `evicted_regions` archive
+    /// does — either way edited blocks and containers come back byte-for-byte.
+    pub(super) fn reload_unticketed_chunk_overlay(
+        dim: DimId,
+        cx: i32,
+        cz: i32,
+        flush_dir: Option<&std::path::Path>,
+    ) -> Result<bool, String> {
+        match flush_dir {
+            Some(dir) => anvil_chunk_reload_testsupport::reload_single_chunk_from_anvil_dir(
+                dir, dim, cx, cz,
+            ),
+            None => Ok(rehydrate_evicted_chunk(dim, cx, cz)),
+        }
     }
 }
 
@@ -11840,7 +11857,7 @@ mod p8b4_issue105_tests {
             .is_some_and(|region| region.contains_key(&(40, 40))));
 
         assert!(
-            reload_unticketed_chunk_overlay(DimId::Overworld, 40, 40, None).unwrap(),
+            save_v2_test_support::reload_unticketed_chunk_overlay(DimId::Overworld, 40, 40, None).unwrap(),
             "archive re-hydrates the chunk"
         );
         assert_eq!(block_at_dim(DimId::Overworld, 640, 64, 640), stone);
@@ -12010,7 +12027,7 @@ mod fix_save_tests {
             .is_empty());
 
         assert!(
-            reload_unticketed_chunk_overlay(DimId::Overworld, 40, 40, None).unwrap(),
+            save_v2_test_support::reload_unticketed_chunk_overlay(DimId::Overworld, 40, 40, None).unwrap(),
             "the parked archive re-hydrates"
         );
         // The same records return under the same eids: an archive parks the

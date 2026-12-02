@@ -4288,14 +4288,24 @@ fn perf_session() -> &'static Mutex<Option<Instant>> {
 #[derive(Clone, Copy)]
 struct PublishState {
     port: u16,
-    /// Recorded for the tests until a listener lane binds the socket and reads
-    /// the resolved metadata; the parse below is the production contract.
-    #[cfg(test)]
+    /// `allowCommands` as the argument parse validated it.
     allow_commands: bool,
     /// `DEFAULT_GAME_MODE` value: 0 survival, 1 creative, 2 adventure,
     /// 3 spectator.
-    #[cfg(test)]
     gamemode: u8,
+}
+
+/// The one reader of the whole record: `/publish` logs what it stored, so the
+/// resolved metadata is observable without a listener lane. Written out rather
+/// than derived — a derived impl is invisible to dead-code analysis.
+impl std::fmt::Debug for PublishState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "port={} allowCommands={} gamemode={}",
+            self.port, self.allow_commands, self.gamemode
+        )
+    }
 }
 
 fn publish_state() -> &'static Mutex<Option<PublishState>> {
@@ -4574,16 +4584,15 @@ fn run_publish_command(level: u8, args: &[&str]) -> String {
         return format!("Local game already hosted on port {}", active.port);
     }
     let gamemode = gamemode.unwrap_or_else(|| DEFAULT_GAME_MODE.load(Ordering::Relaxed));
-    // Validated for production, recorded for the tests: no listener reads the
-    // resolved metadata yet, so it is not stored outside a test build.
-    let _ = (allow_commands, gamemode);
-    *state = Some(PublishState {
+    let published = PublishState {
         port,
-        #[cfg(test)]
         allow_commands,
-        #[cfg(test)]
         gamemode,
-    });
+    };
+    // The record is the report: nothing binds a socket yet, so the line below
+    // is where the resolved metadata becomes observable.
+    eprintln!("[spine] published local game: {published:?}");
+    *state = Some(published);
     format!("Local game hosted on port {port}")
 }
 

@@ -3032,28 +3032,35 @@ pub(crate) fn register_beard_resolver() {
 
 // ---------------------------------------------------------------- tests
 
+/// The synthetic pack the placement, window and defs-loader fixtures share: one
+/// `worldgen/structure` payload and the production loader admission path.
 #[cfg(test)]
-/// A `worldgen/structure` payload the placement tests hang a synthetic set off.
-const SYNTHETIC_STRUCTURE: &str =
-    r#"{"type":"minecraft:buried_treasure","step":"surface_structures","biomes":["minecraft:plains"]}"#;
+mod pipeline_test_support {
+    use super::*;
 
-#[cfg(all(test, megu_vanilla_data))]
-/// A synthetic pack loaded through the production loader, so a placement test exercises
-/// the same parse and admission path a datapack does.
-fn synthetic_defs(structures: &[(&str, &str)], sets: &[(&str, &str)]) -> Defs {
-    let structures: Vec<(String, Vec<u8>)> = structures
-        .iter()
-        .map(|(id, json)| ((*id).to_owned(), json.as_bytes().to_vec()))
-        .collect();
-    let sets: Vec<(String, Vec<u8>)> = sets
-        .iter()
-        .map(|(id, json)| ((*id).to_owned(), json.as_bytes().to_vec()))
-        .collect();
-    load_defs_from_files(&structures, &sets).expect("synthetic defs load")
+    /// A `worldgen/structure` payload the placement tests hang a synthetic set off.
+    pub(super) const SYNTHETIC_STRUCTURE: &str =
+        r#"{"type":"minecraft:buried_treasure","step":"surface_structures","biomes":["minecraft:plains"]}"#;
+
+    /// A synthetic pack loaded through the production loader, so a placement test
+    /// exercises the same parse and admission path a datapack does.
+    #[cfg(megu_vanilla_data)]
+    pub(super) fn synthetic_defs(structures: &[(&str, &str)], sets: &[(&str, &str)]) -> Defs {
+        let structures: Vec<(String, Vec<u8>)> = structures
+            .iter()
+            .map(|(id, json)| ((*id).to_owned(), json.as_bytes().to_vec()))
+            .collect();
+        let sets: Vec<(String, Vec<u8>)> = sets
+            .iter()
+            .map(|(id, json)| ((*id).to_owned(), json.as_bytes().to_vec()))
+            .collect();
+        load_defs_from_files(&structures, &sets).expect("synthetic defs load")
+    }
 }
 
 #[cfg(all(test, megu_vanilla_data))]
 mod pipeline_tests {
+    use super::pipeline_test_support::{synthetic_defs, SYNTHETIC_STRUCTURE};
     use super::*;
 
     #[test]
@@ -5072,6 +5079,8 @@ mod pipeline_tests {
 #[cfg(test)]
 mod window_tests {
     #[cfg(megu_vanilla_data)]
+    use super::pipeline_test_support::{synthetic_defs, SYNTHETIC_STRUCTURE};
+    #[cfg(megu_vanilla_data)]
     use super::*;
 
     /// `height_range` samples the **generator** window, not the world window.
@@ -5157,6 +5166,9 @@ mod window_tests {
 
 #[cfg(test)]
 mod defs_loader_tests {
+    #[cfg(megu_vanilla_data)]
+    use super::pipeline_test_support::synthetic_defs;
+    use super::pipeline_test_support::SYNTHETIC_STRUCTURE;
     use super::*;
 
     #[cfg(megu_vanilla_data)]

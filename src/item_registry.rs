@@ -22,10 +22,23 @@
 // names the `items` rows carry, and every section is optional on parse, so a
 // fixture or an older artifact without them still loads.
 
-/// Registry item id -> item name, through the loaded registry table.
+/// Registry-name ↔ id lookups for the fixtures that pin facts by name; the
+/// numeric spelling resolves through the loaded registry table.
 #[cfg(test)]
-fn item_name(id: i32) -> Option<&'static str> {
-    item_to_name(i64::from(id))
+mod item_registry_test_support {
+    use super::*;
+
+    /// Registry item id -> item name, through the loaded registry table.
+    pub(super) fn item_name(id: i32) -> Option<&'static str> {
+        item_to_name(i64::from(id))
+    }
+
+    /// Durability by numeric registry id. Resolving through the name is the
+    /// whole point: the same item keeps its durability when a registry rev
+    /// shifts ids.
+    pub(super) fn max_durability_for_item_id(id: i32) -> Option<u16> {
+        item_name(id).and_then(max_durability_by_name)
+    }
 }
 
 /// Item name -> registry id; an optional `minecraft:` prefix is stripped the
@@ -901,13 +914,6 @@ pub(crate) fn sound_event_names() -> Option<&'static [String]> {
 
 const _: fn() -> Option<&'static [String]> = sound_event_names;
 
-/// Durability by numeric registry id. Resolving through the name is the whole
-/// point: the same item keeps its durability when a registry rev shifts ids.
-#[cfg(test)]
-fn max_durability_for_item_id(id: i32) -> Option<u16> {
-    item_name(id).and_then(max_durability_by_name)
-}
-
 /// Test hook: `true` when the pinned artifact loaded, `false` (with one line
 /// naming the generator) in a checkout that has not run the extractor. Tests
 /// that assert vanilla item facts read them through the production loader, so
@@ -929,6 +935,7 @@ const _: fn() -> bool = item_facts_test_ready;
 
 #[cfg(test)]
 mod p5e_parity_item_tests {
+    use super::item_registry_test_support::{item_name, max_durability_for_item_id};
     use super::*;
 
     #[test]

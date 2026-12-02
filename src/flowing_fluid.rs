@@ -226,15 +226,20 @@ pub(crate) fn fluid_spread_delay(
     }
 }
 
-/// [`fluid_spread_delay`] from the protocol index, i.e. from the built-in rows only.
+/// [`fluid_spread_delay`] from the protocol index, i.e. from the built-in rows
+/// only. Test-only: the fixtures pin the per-dimension delay table.
 #[cfg(test)]
-pub(crate) fn fluid_spread_delay_for_dim(
-    kind: Kind,
-    dim: i32,
-    rising: bool,
-    roll: impl FnOnce() -> u32,
-) -> u64 {
-    fluid_spread_delay(kind, lava_spreads_fast_in_dim(dim), rising, roll)
+mod flowing_fluid_test_support {
+    use super::*;
+
+    pub(crate) fn fluid_spread_delay_for_dim(
+        kind: Kind,
+        dim: i32,
+        rising: bool,
+        roll: impl FnOnce() -> u32,
+    ) -> u64 {
+        fluid_spread_delay(kind, lava_spreads_fast_in_dim(dim), rising, roll)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -490,7 +495,7 @@ pub(crate) struct Plan {
     pub solidifications: Vec<(Pos, Solidification)>,
     pub updated_self: Option<Fluid>,
     /// Whether this tick's own re-liquify rises, i.e. whether the caller's
-    /// [`fluid_spread_delay_for_dim`] has to draw for lava's quadrupled delay. Always
+    /// `fluid_spread_delay_for_dim` (test-only) has to draw for lava's quadrupled delay. Always
     /// `false` for a tick that committed no self-update.
     pub rising_lava_step: bool,
 }
@@ -1853,6 +1858,7 @@ pub(crate) fn bubble_column_update<W: Reader + ?Sized>(
 
 #[cfg(test)]
 mod tests {
+    use super::flowing_fluid_test_support::fluid_spread_delay_for_dim;
     use super::*;
     use std::collections::HashMap;
     struct Fixture(HashMap<Pos, Option<Cell>>);

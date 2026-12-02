@@ -3976,27 +3976,27 @@ fn lod_v1_wire_matches_client_app_codec_and_vanilla_unaffected() {
     assert_eq!(&frame[20..24], &0x7cbd6bu32.to_le_bytes(), "cell 0 tint");
     assert_eq!(&frame[24..26], &64i16.to_le_bytes(), "cell 0 top_y");
     assert_eq!(frame[26], 0xf0, "cell 0 light");
-    let decoded = decode_lod_v1_frame(&frame).unwrap();
+    let decoded = lod_protocol_test_support::decode_lod_v1_frame(&frame).unwrap();
     assert_eq!((decoded.cx, decoded.cz, decoded.resolution), (-3, 8, 4));
     assert_eq!(decoded.cells, cells);
     // The client decoder's rejections: any truncation, trailing bytes, wrong
     // magic/version/resolution, and a cell count off the resolution square.
     for cut in 0..frame.len() {
-        assert!(decode_lod_v1_frame(&frame[..cut]).is_none(), "truncated at {cut}");
+        assert!(lod_protocol_test_support::decode_lod_v1_frame(&frame[..cut]).is_none(), "truncated at {cut}");
     }
-    assert!(decode_lod_v1_frame(&[frame.as_slice(), &[0]].concat()).is_none());
+    assert!(lod_protocol_test_support::decode_lod_v1_frame(&[frame.as_slice(), &[0]].concat()).is_none());
     let mut bad = frame.clone();
     bad[0] = b'X';
-    assert!(decode_lod_v1_frame(&bad).is_none(), "bad magic");
+    assert!(lod_protocol_test_support::decode_lod_v1_frame(&bad).is_none(), "bad magic");
     let mut bad = frame.clone();
     bad[4] = 2;
-    assert!(decode_lod_v1_frame(&bad).is_none(), "bad version");
+    assert!(lod_protocol_test_support::decode_lod_v1_frame(&bad).is_none(), "bad version");
     let mut bad = frame.clone();
     bad[5] = 8;
-    assert!(decode_lod_v1_frame(&bad).is_none(), "bad resolution");
+    assert!(lod_protocol_test_support::decode_lod_v1_frame(&bad).is_none(), "bad resolution");
     let mut bad = frame.clone();
     bad[6] = 15;
-    assert!(decode_lod_v1_frame(&bad).is_none(), "count off the square");
+    assert!(lod_protocol_test_support::decode_lod_v1_frame(&bad).is_none(), "count off the square");
     assert!(encode_lod_v1(0, 0, 8, &cells).is_none());
     assert!(encode_lod_v1(0, 0, LOD_RES_COARSE, &cells[..15]).is_none());
 
@@ -4040,7 +4040,7 @@ fn lod_v1_wire_matches_client_app_codec_and_vanilla_unaffected() {
     let (channel, data) = lod_test_channel(&frames[0].1);
     assert_eq!(channel, LOD_V1_CHANNEL);
     assert_eq!(data.len(), 16 + 256 * 11, "fine frame is header + 256 cells");
-    let fine = decode_lod_v1_frame(data).expect("server frame decodes");
+    let fine = lod_protocol_test_support::decode_lod_v1_frame(data).expect("server frame decodes");
     assert_eq!((fine.cx, fine.cz, fine.resolution), (0, 0, 16));
     assert!(
         fine.cells.iter().all(|c| c.top_y > i16::MIN && c.state_id != 0),
@@ -4053,7 +4053,7 @@ fn lod_v1_wire_matches_client_app_codec_and_vanilla_unaffected() {
     let (channel, data) = lod_test_channel(&frames[0].1);
     assert_eq!(channel, LOD_V1_CHANNEL);
     assert_eq!(data.len(), 16 + 16 * 11, "coarse frame is header + 16 cells");
-    let coarse = decode_lod_v1_frame(data).expect("server frame decodes");
+    let coarse = lod_protocol_test_support::decode_lod_v1_frame(data).expect("server frame decodes");
     assert_eq!((coarse.cx, coarse.cz, coarse.resolution), (0, 0, 4));
     assert!(
         coarse.cells.iter().all(|c| c.top_y > i16::MIN && c.state_id != 0),
@@ -4108,7 +4108,7 @@ fn lod_v1_wire_matches_client_app_codec_and_vanilla_unaffected() {
         (custom, LOD_RES_COARSE),
     ] {
         let frame = encode_lod_v1_column(dim, 0, 0, want_resolution).expect("column frame");
-        let decoded = decode_lod_v1_frame(&frame).expect("round trip");
+        let decoded = lod_protocol_test_support::decode_lod_v1_frame(&frame).expect("round trip");
         assert_eq!((decoded.cx, decoded.cz, decoded.resolution), (0, 0, want_resolution));
         assert!(
             decoded.cells.iter().all(|c| c.top_y > i16::MIN && c.state_id != 0),
@@ -4118,7 +4118,7 @@ fn lod_v1_wire_matches_client_app_codec_and_vanilla_unaffected() {
     }
     // The flat dimension's top is its layer stack, not the Overworld's hills:
     // bedrock + 10 stone over min_y -32 puts the first air at -21.
-    let flat = decode_lod_v1_frame(
+    let flat = lod_protocol_test_support::decode_lod_v1_frame(
         &encode_lod_v1_column(custom, 0, 0, LOD_RES_FINE).expect("flat column"),
     )
     .unwrap();

@@ -3901,30 +3901,33 @@ pub(crate) fn block_entity_facts() -> Option<&'static BlockEntityFacts> {
         .as_ref()
 }
 
-/// Test hook: `true` when the pinned artifact loaded, `false` (with one line
-/// naming the generator) when this checkout has no generated data. Tests that
-/// assert vanilla block-entity rows read the artifact through the production
-/// loader, so they skip instead of failing in a checkout that carries the
-/// committed pack but has not run this extractor.
+/// The artifact probe the block-entity fixtures gate on. Test-only: it reads
+/// the same loader production does, so a checkout without the generated pack
+/// skips instead of failing.
 #[cfg(test)]
-pub(crate) fn block_entity_facts_test_ready() -> bool {
-    if block_entity_facts().is_some() {
-        return true;
-    }
-    eprintln!(
-        "skipping a block-entity-facts assertion: run `python3 {} --write` to generate \
-         the pinned artifact",
-        BLOCK_ENTITY_FACTS_GENERATOR
-    );
-    false
-}
+pub(crate) mod block_facts_test_support {
+    use super::*;
 
-/// The probe is only reachable from `#[cfg(megu_vanilla_data)]` tests, so a
-/// test build without the committed pack would otherwise report it as dead
-/// code. One signature pin, the same idiom the loader-only entry points above
-/// use, keeps the build warning-free in every configuration.
-#[cfg(test)]
-const _: fn() -> bool = block_entity_facts_test_ready;
+    /// `true` when the pinned artifact loaded, `false` (with one line naming
+    /// the generator) when this checkout has no generated data.
+    pub(crate) fn block_entity_facts_test_ready() -> bool {
+        if block_entity_facts().is_some() {
+            return true;
+        }
+        eprintln!(
+            "skipping a block-entity-facts assertion: run `python3 {} --write` to generate \
+             the pinned artifact",
+            BLOCK_ENTITY_FACTS_GENERATOR
+        );
+        false
+    }
+
+    /// The probe is only reachable from `#[cfg(megu_vanilla_data)]` tests, so a
+    /// test build without the committed pack would otherwise report it as dead
+    /// code. One signature pin, the same idiom the loader-only entry points use,
+    /// keeps the build warning-free in every configuration.
+    const _: fn() -> bool = block_entity_facts_test_ready;
+}
 
 impl BlockEntityFacts {
     /// The `BLOCK_ENTITY_TYPE` wire id and `getUpdateTag` bytes a fresh block
@@ -4083,7 +4086,7 @@ mod block_entity_facts_tests {
     #[test]
     #[cfg(megu_vanilla_data)]
     fn facts_pin_registry_ids_membership_and_update_tags() {
-        if !super::block_entity_facts_test_ready() {
+        if !super::block_facts_test_support::block_entity_facts_test_ready() {
             return;
         }
         let facts = super::block_entity_facts().expect("block entity facts");
@@ -4195,7 +4198,7 @@ mod version_asset_tests {
         // `block_entity_facts` is a generated local output like the behaviour
         // facts, not a committed pack file: the resolver still names its path,
         // and only a checkout that ran the extractor can claim the file.
-        if super::block_entity_facts_test_ready() {
+        if super::block_facts_test_support::block_entity_facts_test_ready() {
             assert!(
                 paths.block_entity_facts.is_file(),
                 "bundled pack missing {}",

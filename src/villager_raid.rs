@@ -10761,170 +10761,174 @@ mod p2_parity_village_tests {
 // and any wake condition (threat, opening wall, damage) restores full AI on
 // the very same tick.
 
-/// Stationarity that counts as confinement even without a wall probe: a
-/// villager that has not moved for this many ticks is not going anywhere.
+/// The villager AI level-of-detail state machine the fixtures pin: the
+/// confinement/threat constants, the classifier and one LOD tick. Test-only —
+/// production still runs `Villager::tick` for every villager.
 #[cfg(test)]
-const VILLAGER_LOD_CONFINED_TICKS: u32 = 40;
+mod villager_lod_test_support {
+    use super::*;
 
-/// A hostile inside this radius is a wake-up threat. Vanilla villagers flee
-/// zombies/pillagers/vexes/ravagers within a comparable range.
-#[cfg(test)]
-const VILLAGER_LOD_THREAT_RADIUS: u16 = 12;
+    /// Stationarity that counts as confinement even without a wall probe: a
+    /// villager that has not moved for this many ticks is not going anywhere.
+    pub(crate) const VILLAGER_LOD_CONFINED_TICKS: u32 = 40;
 
-/// The mob types `villager_lod_threat_nearby` counts — the vanilla panic list
-/// a trading-hall villager must still react to instantly.
-#[cfg(test)]
-fn is_villager_lod_threat(etype_name: &str) -> bool {
-    matches!(
-        villager_raid_vanilla_name(etype_name),
-        "zombie" | "pillager" | "vex" | "ravager"
-    )
-}
+    /// A hostile inside this radius is a wake-up threat. Vanilla villagers flee
+    /// zombies/pillagers/vexes/ravagers within a comparable range.
+    pub(crate) const VILLAGER_LOD_THREAT_RADIUS: u16 = 12;
 
-/// Is a panic-capable hostile within [`VILLAGER_LOD_THREAT_RADIUS`] of
-/// `position`? `hostiles` yields `(position, etype_name)` pairs; the caller
-/// gathers them from the mob registry, so the LOD step itself never scans.
-#[cfg(test)]
-fn villager_lod_threat_nearby<'a>(
-    position: BlockPos,
-    hostiles: impl IntoIterator<Item = (BlockPos, &'a str)>,
-) -> bool {
-    hostiles
-        .into_iter()
-        .any(|(pos, name)| is_villager_lod_threat(name) && villager_within(position, pos, VILLAGER_LOD_THREAT_RADIUS))
-}
-
-/// AI level-of-detail for one villager.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg(test)]
-enum VillagerAiLodState {
-    /// Full per-tick AI: schedule, movement target, pathfinding, POI rescans.
-    #[default]
-    Active,
-    /// Confined trading-hall villager: restock/trade/bookkeeping only — zero
-    /// pathfinding and zero POI scans while the state holds.
-    TradingHallSleep,
-}
-
-/// World facts the LOD classifier needs for this tick, gathered by the caller
-/// (the wall probe and the hostile scan are world queries, not villager
-/// state). `took_damage` forces an instant wake like vanilla panic does.
-#[derive(Clone, Copy, Debug, Default)]
-#[cfg(test)]
-struct VillagerLodSenses {
-    /// All four horizontal neighbours of the villager's cell are blocked.
-    exits_blocked: bool,
-    /// A zombie/pillager/vex/ravager is within `VILLAGER_LOD_THREAT_RADIUS`.
-    threat_nearby: bool,
-    /// The villager took damage since the previous step.
-    took_damage: bool,
-}
-
-/// Aggregate accounting the operator surface reads: how many ticks ran full
-/// AI, how many slept, how many pathfind calls were skipped, and how many
-/// work-station restocks happened (in either state — sleep does not starve
-/// the trading hall).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg(test)]
-struct VillagerLodStats {
-    active_ticks: u64,
-    sleeping_ticks: u64,
-    pathfinds_skipped: u64,
-    restocks_performed: u64,
-}
-
-/// Per-villager LOD record: current state, the stationarity counter feeding
-/// the 40-tick confinement rule, the last seen position that counter
-/// derives from, and the counters.
-#[derive(Clone, Debug, Default)]
-#[cfg(test)]
-struct VillagerAiLod {
-    state: VillagerAiLodState,
-    confined_ticks: u32,
-    last_position: Option<BlockPos>,
-    stats: VillagerLodStats,
-}
-
-/// Classify this tick: `Active` unless the villager is confined (all four
-/// horizontal exits blocked, or stationary for [`VILLAGER_LOD_CONFINED_TICKS`]
-/// ticks) with a settled profession and no hostile in range. Threats and
-/// damage are instant-wake conditions checked before anything else.
-#[cfg(test)]
-fn classify_villager_lod(
-    villager: &Villager,
-    lod: &VillagerAiLod,
-    senses: &VillagerLodSenses,
-) -> VillagerAiLodState {
-    if senses.took_damage || senses.threat_nearby {
-        return VillagerAiLodState::Active;
+    /// The mob types `villager_lod_threat_nearby` counts — the vanilla panic list
+    /// a trading-hall villager must still react to instantly.
+    pub(crate) fn is_villager_lod_threat(etype_name: &str) -> bool {
+        matches!(
+            villager_raid_vanilla_name(etype_name),
+            "zombie" | "pillager" | "vex" | "ravager"
+        )
     }
-    let confined =
-        senses.exits_blocked || lod.confined_ticks >= VILLAGER_LOD_CONFINED_TICKS;
-    if confined && villager.profession != VillagerProfession::None {
-        VillagerAiLodState::TradingHallSleep
-    } else {
-        VillagerAiLodState::Active
-    }
-}
 
-/// One game tick of villager AI under LOD. Returns the state that ran and the
-/// movement target — `None` in `TradingHallSleep`, where the caller must not
-/// pathfind at all.
-///
-/// Wake semantics are instant: damage or a nearby hostile puts the villager on
-/// the full [`Villager::tick`] path this same tick. A wall opening while
-/// asleep is also a real wake — `exits_blocked` clearing resets the
-/// stationarity counter so the villager gets `VILLAGER_LOD_CONFINED_TICKS`
-/// ticks of full AI to exploit the opening; if it still cannot leave, it
-/// settles back to sleep instead of freezing forever.
-#[cfg(test)]
-fn step_villager_with_lod(
-    villager: &mut Villager,
-    lod: &mut VillagerAiLod,
-    pois: &PoiRegistry,
-    position: BlockPos,
-    world_time: u64,
-    senses: VillagerLodSenses,
-) -> (VillagerAiLodState, Option<BlockPos>) {
-    let moved = lod.last_position.is_some_and(|last| last != position);
-    lod.last_position = Some(position);
-    if moved {
-        lod.confined_ticks = 0;
-    } else {
-        lod.confined_ticks = lod.confined_ticks.saturating_add(1);
+    /// Is a panic-capable hostile within [`VILLAGER_LOD_THREAT_RADIUS`] of
+    /// `position`? `hostiles` yields `(position, etype_name)` pairs; the caller
+    /// gathers them from the mob registry, so the LOD step itself never scans.
+    pub(crate) fn villager_lod_threat_nearby<'a>(
+        position: BlockPos,
+        hostiles: impl IntoIterator<Item = (BlockPos, &'a str)>,
+    ) -> bool {
+        hostiles
+            .into_iter()
+            .any(|(pos, name)| is_villager_lod_threat(name) && villager_within(position, pos, VILLAGER_LOD_THREAT_RADIUS))
     }
-    if lod.state == VillagerAiLodState::TradingHallSleep && !senses.exits_blocked {
-        // A surrounding block opened: reset the counter so stationarity has to
-        // be re-proven rather than pinning the villager asleep forever.
-        lod.confined_ticks = 0;
+
+    /// AI level-of-detail for one villager.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) enum VillagerAiLodState {
+        /// Full per-tick AI: schedule, movement target, pathfinding, POI rescans.
+        #[default]
+        Active,
+        /// Confined trading-hall villager: restock/trade/bookkeeping only — zero
+        /// pathfinding and zero POI scans while the state holds.
+        TradingHallSleep,
     }
-    lod.state = classify_villager_lod(villager, lod, &senses);
-    match lod.state {
-        VillagerAiLodState::Active => {
-            lod.stats.active_ticks += 1;
-            let (_, target) = villager.tick(pois, position, world_time);
-            // A restock both stamps this tick's time and spends budget;
-            // `shouldRestock` opening a window also stamps the time but leaves
-            // the count at zero. A `restocks_today` delta alone would miss the
-            // restock that resets the count and then spends it in one tick.
-            if villager.last_restock == Some(world_time) && villager.restocks_today > 0 {
-                lod.stats.restocks_performed += 1;
-            }
-            (lod.state, target)
+
+    /// World facts the LOD classifier needs for this tick, gathered by the caller
+    /// (the wall probe and the hostile scan are world queries, not villager
+    /// state). `took_damage` forces an instant wake like vanilla panic does.
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) struct VillagerLodSenses {
+        /// All four horizontal neighbours of the villager's cell are blocked.
+        pub(crate) exits_blocked: bool,
+        /// A zombie/pillager/vex/ravager is within `VILLAGER_LOD_THREAT_RADIUS`.
+        pub(crate) threat_nearby: bool,
+        /// The villager took damage since the previous step.
+        pub(crate) took_damage: bool,
+    }
+
+    /// Aggregate accounting the operator surface reads: how many ticks ran full
+    /// AI, how many slept, how many pathfind calls were skipped, and how many
+    /// work-station restocks happened (in either state — sleep does not starve
+    /// the trading hall).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct VillagerLodStats {
+        pub(crate) active_ticks: u64,
+        pub(crate) sleeping_ticks: u64,
+        pub(crate) pathfinds_skipped: u64,
+        pub(crate) restocks_performed: u64,
+    }
+
+    /// Per-villager LOD record: current state, the stationarity counter feeding
+    /// the 40-tick confinement rule, the last seen position that counter
+    /// derives from, and the counters.
+    #[derive(Clone, Debug, Default)]
+    pub(crate) struct VillagerAiLod {
+        pub(crate) state: VillagerAiLodState,
+        pub(crate) confined_ticks: u32,
+        pub(crate) last_position: Option<BlockPos>,
+        pub(crate) stats: VillagerLodStats,
+    }
+
+    /// Classify this tick: `Active` unless the villager is confined (all four
+    /// horizontal exits blocked, or stationary for [`VILLAGER_LOD_CONFINED_TICKS`]
+    /// ticks) with a settled profession and no hostile in range. Threats and
+    /// damage are instant-wake conditions checked before anything else.
+    pub(crate) fn classify_villager_lod(
+        villager: &Villager,
+        lod: &VillagerAiLod,
+        senses: &VillagerLodSenses,
+    ) -> VillagerAiLodState {
+        if senses.took_damage || senses.threat_nearby {
+            return VillagerAiLodState::Active;
         }
-        VillagerAiLodState::TradingHallSleep => {
-            lod.stats.sleeping_ticks += 1;
-            lod.stats.pathfinds_skipped += 1;
-            if villager.lod_sleep_tick(pois, position, world_time) {
-                lod.stats.restocks_performed += 1;
+        let confined =
+            senses.exits_blocked || lod.confined_ticks >= VILLAGER_LOD_CONFINED_TICKS;
+        if confined && villager.profession != VillagerProfession::None {
+            VillagerAiLodState::TradingHallSleep
+        } else {
+            VillagerAiLodState::Active
+        }
+    }
+
+    /// One game tick of villager AI under LOD. Returns the state that ran and the
+    /// movement target — `None` in `TradingHallSleep`, where the caller must not
+    /// pathfind at all.
+    ///
+    /// Wake semantics are instant: damage or a nearby hostile puts the villager on
+    /// the full [`Villager::tick`] path this same tick. A wall opening while
+    /// asleep is also a real wake — `exits_blocked` clearing resets the
+    /// stationarity counter so the villager gets `VILLAGER_LOD_CONFINED_TICKS`
+    /// ticks of full AI to exploit the opening; if it still cannot leave, it
+    /// settles back to sleep instead of freezing forever.
+    pub(crate) fn step_villager_with_lod(
+        villager: &mut Villager,
+        lod: &mut VillagerAiLod,
+        pois: &PoiRegistry,
+        position: BlockPos,
+        world_time: u64,
+        senses: VillagerLodSenses,
+    ) -> (VillagerAiLodState, Option<BlockPos>) {
+        let moved = lod.last_position.is_some_and(|last| last != position);
+        lod.last_position = Some(position);
+        if moved {
+            lod.confined_ticks = 0;
+        } else {
+            lod.confined_ticks = lod.confined_ticks.saturating_add(1);
+        }
+        if lod.state == VillagerAiLodState::TradingHallSleep && !senses.exits_blocked {
+            // A surrounding block opened: reset the counter so stationarity has to
+            // be re-proven rather than pinning the villager asleep forever.
+            lod.confined_ticks = 0;
+        }
+        lod.state = classify_villager_lod(villager, lod, &senses);
+        match lod.state {
+            VillagerAiLodState::Active => {
+                lod.stats.active_ticks += 1;
+                let (_, target) = villager.tick(pois, position, world_time);
+                // A restock both stamps this tick's time and spends budget;
+                // `shouldRestock` opening a window also stamps the time but leaves
+                // the count at zero. A `restocks_today` delta alone would miss the
+                // restock that resets the count and then spends it in one tick.
+                if villager.last_restock == Some(world_time) && villager.restocks_today > 0 {
+                    lod.stats.restocks_performed += 1;
+                }
+                (lod.state, target)
             }
-            (lod.state, None)
+            VillagerAiLodState::TradingHallSleep => {
+                lod.stats.sleeping_ticks += 1;
+                lod.stats.pathfinds_skipped += 1;
+                if villager.lod_sleep_tick(pois, position, world_time) {
+                    lod.stats.restocks_performed += 1;
+                }
+                (lod.state, None)
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod perf1_villager_lod_tests {
+    use super::villager_lod_test_support::{
+        classify_villager_lod, step_villager_with_lod, is_villager_lod_threat,
+        villager_lod_threat_nearby, VillagerAiLod, VillagerAiLodState,
+        VillagerLodSenses, VillagerLodStats, VILLAGER_LOD_CONFINED_TICKS,
+        VILLAGER_LOD_THREAT_RADIUS,
+    };
     use super::*;
 
     const PLAYER: VillageUuid = [7; 16];

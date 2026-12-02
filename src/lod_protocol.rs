@@ -76,18 +76,6 @@ const LOD_CELL_EMPTY: LodCellV1 = LodCellV1 {
     light: 0,
 };
 
-/// A decoded `LOD1` frame, for round-trip verification against the client
-/// codec's layout. Only the decode direction needs it, and only the round-trip
-/// tests drive that direction.
-#[cfg(test)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct LodFrameV1 {
-    cx: i32,
-    cz: i32,
-    resolution: u8,
-    cells: Vec<LodCellV1>,
-}
-
 /// Encode one column summary as a `LOD1` frame; `cells` must hold exactly
 /// `resolution * resolution` entries in x-fastest, z-major order, matching
 /// `client-app/src/lod.rs::encode_lod_v1` byte for byte.
@@ -114,49 +102,64 @@ fn encode_lod_v1(cx: i32, cz: i32, resolution: u8, cells: &[LodCellV1]) -> Optio
     Some(frame)
 }
 
-/// Decode a `LOD1` frame with the same rejections as the client codec:
-/// truncated, trailing bytes, wrong magic/version, bad resolution or a cell
-/// count that does not match `resolution * resolution`.
+/// The decode direction of `LOD1`, for round-trip verification against the
+/// client codec's layout. Only the round-trip tests drive it.
 #[cfg(test)]
-fn decode_lod_v1_frame(frame: &[u8]) -> Option<LodFrameV1> {
-    if frame.len() < LOD_V1_HEADER || !frame.starts_with(LOD_V1_MAGIC) {
-        return None;
+mod lod_protocol_test_support {
+    use super::*;
+
+    /// A decoded `LOD1` frame.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct LodFrameV1 {
+        pub(crate) cx: i32,
+        pub(crate) cz: i32,
+        pub(crate) resolution: u8,
+        pub(crate) cells: Vec<LodCellV1>,
     }
-    if frame[4] != LOD_V1_VERSION {
-        return None;
+
+    /// Decode a `LOD1` frame with the same rejections as the client codec:
+    /// truncated, trailing bytes, wrong magic/version, bad resolution or a cell
+    /// count that does not match `resolution * resolution`.
+    pub(crate) fn decode_lod_v1_frame(frame: &[u8]) -> Option<LodFrameV1> {
+        if frame.len() < LOD_V1_HEADER || !frame.starts_with(LOD_V1_MAGIC) {
+            return None;
+        }
+        if frame[4] != LOD_V1_VERSION {
+            return None;
+        }
+        let resolution = frame[5];
+        if !matches!(resolution, LOD_RES_COARSE | LOD_RES_FINE) {
+            return None;
+        }
+        let count = u16::from_le_bytes([frame[6], frame[7]]) as usize;
+        if count != usize::from(resolution) * usize::from(resolution) {
+            return None;
+        }
+        if frame.len() != LOD_V1_HEADER + count * LOD_V1_CELL_BYTES {
+            return None;
+        }
+        let cx = i32::from_le_bytes(frame[8..12].try_into().expect("header cx"));
+        let cz = i32::from_le_bytes(frame[12..16].try_into().expect("header cz"));
+        let mut cells = Vec::with_capacity(count);
+        let mut cursor = LOD_V1_HEADER;
+        for _ in 0..count {
+            cells.push(LodCellV1 {
+                state_id: u32::from_le_bytes(frame[cursor..cursor + 4].try_into().expect("state_id")),
+                tint: u32::from_le_bytes(frame[cursor + 4..cursor + 8].try_into().expect("tint")),
+                top_y: i16::from_le_bytes(
+                    frame[cursor + 8..cursor + 10].try_into().expect("top_y"),
+                ),
+                light: frame[cursor + 10],
+            });
+            cursor += LOD_V1_CELL_BYTES;
+        }
+        Some(LodFrameV1 {
+            cx,
+            cz,
+            resolution,
+            cells,
+        })
     }
-    let resolution = frame[5];
-    if !matches!(resolution, LOD_RES_COARSE | LOD_RES_FINE) {
-        return None;
-    }
-    let count = u16::from_le_bytes([frame[6], frame[7]]) as usize;
-    if count != usize::from(resolution) * usize::from(resolution) {
-        return None;
-    }
-    if frame.len() != LOD_V1_HEADER + count * LOD_V1_CELL_BYTES {
-        return None;
-    }
-    let cx = i32::from_le_bytes(frame[8..12].try_into().expect("header cx"));
-    let cz = i32::from_le_bytes(frame[12..16].try_into().expect("header cz"));
-    let mut cells = Vec::with_capacity(count);
-    let mut cursor = LOD_V1_HEADER;
-    for _ in 0..count {
-        cells.push(LodCellV1 {
-            state_id: u32::from_le_bytes(frame[cursor..cursor + 4].try_into().expect("state_id")),
-            tint: u32::from_le_bytes(frame[cursor + 4..cursor + 8].try_into().expect("tint")),
-            top_y: i16::from_le_bytes(
-                frame[cursor + 8..cursor + 10].try_into().expect("top_y"),
-            ),
-            light: frame[cursor + 10],
-        });
-        cursor += LOD_V1_CELL_BYTES;
-    }
-    Some(LodFrameV1 {
-        cx,
-        cz,
-        resolution,
-        cells,
-    })
 }
 
 /// `true` when `state` occupies the column top for LOD purposes: every non-air
@@ -496,6 +499,7 @@ fn custom_payload_c2s(client: &Client, body: &[u8]) {
 
 #[cfg(test)]
 mod lod_protocol_tests {
+    use super::lod_protocol_test_support::decode_lod_v1_frame;
     use super::*;
 
     fn cells_filled(n: usize, top_y: i16) -> Vec<LodCellV1> {

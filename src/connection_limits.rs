@@ -1280,76 +1280,78 @@ impl TeleportSync {
 }
 
 #[cfg(test)]
-#[test]
-fn teleport_only_accepts_the_current_sent_id() {
-    let mut sync = TeleportSync::default();
-    assert!(sync.movement_allowed());
-    let first = sync.begin();
-    sync.publish((0.5, 65.0, 0.5), 1);
-    let current = sync.begin();
-    assert_ne!(first, current);
-    assert!(sync.preparing(current));
-    sync.publish((0.5, 65.0, 0.5), 2);
-    assert_eq!(sync.confirm(first), TeleportConfirm::Ignored);
-    assert!(
-        !sync.movement_allowed(),
-        "a stale teleport id must not unblock movement"
-    );
-    assert_eq!(sync.confirm(current), TeleportConfirm::Accepted);
-    assert!(sync.movement_allowed(), "the current sent id confirms");
-    sync.id = i32::MAX - 1;
-    assert_eq!(sync.begin(), 0);
-}
+mod teleport_sync_tests {
+    use super::*;
 
-#[cfg(test)]
-#[test]
-fn teleport_confirm_without_an_awaited_position_is_invalid_movement() {
-    // Vanilla `handleAcceptTeleportPacket`: a matching id with
-    // `awaitingPositionFromClient == null` disconnects
-    // `multiplayer.disconnect.invalid_player_movement` instead of no-opping.
-    let mut sync = TeleportSync::default();
-    let initial = sync.id;
-    assert_eq!(
-        sync.confirm(initial),
-        TeleportConfirm::InvalidMovement,
-        "the initial awaitingTeleport has no position behind it"
-    );
-    let id = sync.begin();
-    assert_eq!(
-        sync.confirm(id),
-        TeleportConfirm::InvalidMovement,
-        "an id assigned before the position is published has no position yet"
-    );
-    sync.publish((0.5, 65.0, 0.5), 1);
-    assert_eq!(sync.confirm(id), TeleportConfirm::Accepted);
-    assert_eq!(
-        sync.confirm(id),
-        TeleportConfirm::InvalidMovement,
-        "a repeated confirm reuses the retained id with no awaited position"
-    );
-}
+    #[test]
+    fn teleport_only_accepts_the_current_sent_id() {
+        let mut sync = TeleportSync::default();
+        assert!(sync.movement_allowed());
+        let first = sync.begin();
+        sync.publish((0.5, 65.0, 0.5), 1);
+        let current = sync.begin();
+        assert_ne!(first, current);
+        assert!(sync.preparing(current));
+        sync.publish((0.5, 65.0, 0.5), 2);
+        assert_eq!(sync.confirm(first), TeleportConfirm::Ignored);
+        assert!(
+            !sync.movement_allowed(),
+            "a stale teleport id must not unblock movement"
+        );
+        assert_eq!(sync.confirm(current), TeleportConfirm::Accepted);
+        assert!(sync.movement_allowed(), "the current sent id confirms");
+        sync.id = i32::MAX - 1;
+        assert_eq!(sync.begin(), 0);
+    }
 
-#[cfg(test)]
-#[test]
-fn an_unconfirmed_teleport_is_resent_past_the_retry_window() {
-    // `updateAwaitingTeleport`: inside the window the frame is swallowed and
-    // nothing is re-sent; past it the same transform goes out again with a
-    // fresh id and the window restarts.
-    let mut sync = TeleportSync::default();
-    let at = (0.5, 65.0, 0.5);
-    let first = sync.begin();
-    sync.publish(at, 100);
-    assert_eq!(sync.resend_due(100), None);
-    assert_eq!(sync.resend_due(100 + TELEPORT_RESEND_TICKS), None);
-    assert_eq!(sync.resend_due(100 + TELEPORT_RESEND_TICKS + 1), Some(at));
-    let retry = sync.begin();
-    assert_ne!(retry, first, "the retry carries a fresh teleport id");
-    assert_eq!(sync.resend_due(121), None, "a fresh id starts a new window");
-    sync.publish(at, 121);
-    assert_eq!(sync.resend_due(121 + TELEPORT_RESEND_TICKS + 1), Some(at));
-    // A confirmed teleport is no longer awaiting anything.
-    assert_eq!(sync.confirm(retry), TeleportConfirm::Accepted);
-    assert_eq!(sync.resend_due(1000), None);
+    #[test]
+    fn teleport_confirm_without_an_awaited_position_is_invalid_movement() {
+        // Vanilla `handleAcceptTeleportPacket`: a matching id with
+        // `awaitingPositionFromClient == null` disconnects
+        // `multiplayer.disconnect.invalid_player_movement` instead of no-opping.
+        let mut sync = TeleportSync::default();
+        let initial = sync.id;
+        assert_eq!(
+            sync.confirm(initial),
+            TeleportConfirm::InvalidMovement,
+            "the initial awaitingTeleport has no position behind it"
+        );
+        let id = sync.begin();
+        assert_eq!(
+            sync.confirm(id),
+            TeleportConfirm::InvalidMovement,
+            "an id assigned before the position is published has no position yet"
+        );
+        sync.publish((0.5, 65.0, 0.5), 1);
+        assert_eq!(sync.confirm(id), TeleportConfirm::Accepted);
+        assert_eq!(
+            sync.confirm(id),
+            TeleportConfirm::InvalidMovement,
+            "a repeated confirm reuses the retained id with no awaited position"
+        );
+    }
+
+    #[test]
+    fn an_unconfirmed_teleport_is_resent_past_the_retry_window() {
+        // `updateAwaitingTeleport`: inside the window the frame is swallowed and
+        // nothing is re-sent; past it the same transform goes out again with a
+        // fresh id and the window restarts.
+        let mut sync = TeleportSync::default();
+        let at = (0.5, 65.0, 0.5);
+        let first = sync.begin();
+        sync.publish(at, 100);
+        assert_eq!(sync.resend_due(100), None);
+        assert_eq!(sync.resend_due(100 + TELEPORT_RESEND_TICKS), None);
+        assert_eq!(sync.resend_due(100 + TELEPORT_RESEND_TICKS + 1), Some(at));
+        let retry = sync.begin();
+        assert_ne!(retry, first, "the retry carries a fresh teleport id");
+        assert_eq!(sync.resend_due(121), None, "a fresh id starts a new window");
+        sync.publish(at, 121);
+        assert_eq!(sync.resend_due(121 + TELEPORT_RESEND_TICKS + 1), Some(at));
+        // A confirmed teleport is no longer awaiting anything.
+        assert_eq!(sync.confirm(retry), TeleportConfirm::Accepted);
+        assert_eq!(sync.resend_due(1000), None);
+    }
 }
 
 fn env_parse<T: std::str::FromStr>(name: &str) -> Option<T> {
@@ -1470,13 +1472,20 @@ impl IpConnections {
         *n += 1;
         Some(IpSlot { table: self, ip })
     }
+}
 
-    #[cfg(test)]
-    fn count(&self, ip: IpAddr) -> usize {
-        lock(&self.counts)
-            .get(&ip.to_canonical())
-            .copied()
-            .unwrap_or(0)
+#[cfg(test)]
+mod ip_connections_test_support {
+    use super::*;
+
+    impl IpConnections {
+        /// Live count for `ip`, for the fixtures that assert slot release.
+        pub(super) fn count(&self, ip: IpAddr) -> usize {
+            lock(&self.counts)
+                .get(&ip.to_canonical())
+                .copied()
+                .unwrap_or(0)
+        }
     }
 }
 

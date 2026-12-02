@@ -1534,22 +1534,6 @@ const FIREBALL_SHEET_ITEM: &str = "fire_charge";
 const EYE_OF_ENDER_SHEET_ITEM: &str = "ender_eye";
 const TROPICAL_FISH_DEFAULT_SHAPE: char = 'a';
 
-/// Entities whose sheet vanilla resolves from state (see
-/// [`state_gap_sheet_member`]); the artifact marks each row `state`. Test-only:
-/// the oracle row test is the only reader.
-#[cfg(test)]
-const STATE_GAP_ENTITIES: &[&str] = &[
-    "eye_of_ender",
-    "fireball",
-    "mooshroom",
-    "painting",
-    "player",
-    "potion",
-    "small_fireball",
-    "tnt",
-    "tropical_fish",
-];
-
 /// Entities whose vanilla renderer binds no entity sheet at all: dropped and
 /// displayed items draw their item model, the display/marker/interaction
 /// entities are logical only, lightning and the area-effect cloud are
@@ -3751,6 +3735,21 @@ mod tests {
             "the killer-bunny sheet is not every rabbit's texture"
         );
     }
+
+    /// Entities whose sheet vanilla resolves from state (see
+    /// [`state_gap_sheet_member`]); the artifact marks each row `state`, so the
+    /// oracle row test is the only reader.
+    const STATE_GAP_ENTITIES: &[&str] = &[
+        "eye_of_ender",
+        "fireball",
+        "mooshroom",
+        "painting",
+        "player",
+        "potion",
+        "small_fireball",
+        "tnt",
+        "tropical_fish",
+    ];
 
     /// The hand tables may only name entities the artifact leaves
     /// state-driven. A row the artifact starts covering must be deleted from

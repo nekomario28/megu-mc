@@ -181,15 +181,7 @@ impl WorldgenParseReport {
 static WG_PARSE_REPORT: Mutex<WorldgenParseReport> =
     Mutex::new(WorldgenParseReport { errors: Vec::new() });
 
-/// The process-wide worldgen parse diagnostics: every failure any registry or
-/// generator load has recorded, in the order it happened.
-#[cfg(all(test, megu_vanilla_data))]
-pub fn last_worldgen_parse_report() -> WorldgenParseReport {
-    WG_PARSE_REPORT
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-}
+
 
 /// Merge one loader's findings into the process-wide report.
 pub(crate) fn publish_worldgen_parse_report(rep: &WorldgenParseReport) {
@@ -4488,7 +4480,7 @@ pub(crate) fn terrain_share(round: u64) -> Option<std::sync::Arc<TerrainShare>> 
 // modules that need these counters (`worldgen`, `feature`, `generation_context`) already
 // depend on this one.
 
-/// Number of M3 counters. Keep `M3_NAMES` in step with the indices below.
+/// Number of M3 counters. Keep `M3_NAMES` (in `worldgen_test_support`) in step with the indices below.
 pub(crate) const M3_N: usize = 43;
 
 // M1 - chunk starts, column builds and beardifier resolutions, owner against worker.
@@ -4542,66 +4534,9 @@ pub(crate) const M3_FEATURE_N: usize = 40;
 pub(crate) const M3_DF4_VEC: usize = 41;
 pub(crate) const M3_DF4_BAIL: usize = 42;
 
-/// Counter names, in index order. The determinism test reports them, so this is a test
-/// helper: the run report groups them by metric instead of dumping the flat list.
-#[cfg(all(test, megu_vanilla_data))]
-pub(crate) const M3_NAMES: [&str; M3_N] = [
-    "m1_chunk_starts_owner",
-    "m1_chunk_starts_worker",
-    "m1_cols_built_owner",
-    "m1_cols_built_worker",
-    "m1_cols_hit_owner",
-    "m1_cols_hit_worker",
-    "m1_beard_resolved_owner",
-    "m1_beard_resolved_worker",
-    "m2_terr_hit",
-    "m2_terr_miss",
-    "m2_terr_evict",
-    "m2_terr_install",
-    "m2_terr_install_dup",
-    "m3_rc_hit",
-    "m3_prefetch_hit",
-    "m3_prefetch_miss",
-    "m3_fallback_density",
-    "m3_fallback_deep",
-    "m3_fallback_aquifer",
-    "m3_fallback_surface",
-    "m3_deep_hit",
-    "m3_deep_miss",
-    "m3_aqlv_hit",
-    "m3_aqlv_miss",
-    "m3_prelim_hit",
-    "m3_prelim_miss",
-    "m4_worker_sections",
-    "m4_owner_sections",
-    "m4_evicted_unconsumed",
-    "m5_cols_ns",
-    "m5_cols_n",
-    "m5_beard_ns",
-    "m5_beard_n",
-    "m5_fill_ns",
-    "m5_fill_n",
-    "m5_aquifer_cells",
-    "m5_surface_cells",
-    "m5_carver_ns",
-    "m5_carver_n",
-    "m5_feature_ns",
-    "m5_feature_n",
-    "m6_df4_vec",
-    "m6_df4_bail",
-];
 
-/// The counters that are durations rather than counts. Everything else counts deterministic
-/// work and is repeatable across runs; these move with the host's load by construction, which
-/// is why the P1a conclusions are drawn from the counts and these only split the remainder.
-#[cfg(all(test, megu_vanilla_data))]
-pub(crate) const M3_DURATION_COUNTERS: [usize; 5] = [
-    M3_COLS_NS,
-    M3_BEARD_NS,
-    M3_FILL_NS,
-    M3_CARVER_NS,
-    M3_FEATURE_NS,
-];
+
+
 
 /// One thread's counter block. Plain `u64`s: a counter is read only after the thread that
 /// owns it has finished with it, so nothing here needs to be atomic.
@@ -5226,69 +5161,13 @@ impl Gen {
         Some(entries)
     }
 
-    /// Test-cache fingerprint of [`Gen::wg_packs`]: pack identity plus the zip
-    /// content stamp and the disabled set, so a datapack edit between two
-    /// `Gen::load` calls in one test process cannot serve a stale generator.
-    #[cfg(test)]
-    fn wg_pack_cache_key() -> Vec<String> {
-        let mut disabled: Vec<String> = crate::pack_source::disabled_datapacks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .cloned()
-            .collect();
-        disabled.sort();
-        let mut key = vec![format!("disabled:{disabled:?}")];
-        for pack in Gen::wg_packs() {
-            // The `pack.mcmeta` overlays are part of the fingerprint: editing
-            // one changes which `data/` tree wins, with no pack path change.
-            let overlays = pack.rules().overlays().join(",");
-            key.push(match pack {
-                WgPack::Dir(path, _) => format!("dir:{}@{overlays}", path.display()),
-                WgPack::Zip { path, .. } => {
-                    let stamp = std::fs::metadata(&path)
-                        .map(|m| {
-                            let modified = m
-                                .modified()
-                                .ok()
-                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                .map(|d| d.as_nanos())
-                                .unwrap_or(0);
-                            format!("{}@{}@{modified}", m.len(), path.display())
-                        })
-                        .unwrap_or_else(|_| path.display().to_string());
-                    format!("zip:{stamp}@{overlays}")
-                }
-            });
-        }
-        key
-    }
+
 
     /// Read one resource with the same later-pack-wins ordering as JSON inventories.
     pub(crate) fn dp_resource(kind: &str, id: &str, extension: &str) -> Option<Vec<u8>> {
         Self::dp_resource_wg(&Self::wg_packs(), kind, id, extension)
     }
-    #[cfg(test)]
-    fn dp_resource_in(
-        packs: &[std::path::PathBuf],
-        kind: &str,
-        id: &str,
-        extension: &str,
-    ) -> Option<Vec<u8>> {
-        let packs: Vec<WgPack> = packs
-            .iter()
-            .map(|p| {
-                // A bare root carries no metadata: the caller handed the reader
-                // directories, not datapack sources, so no overlays or filter
-                // can be attributed to them.
-                WgPack::Dir(
-                    p.clone(),
-                    std::sync::Arc::new(crate::pack_source::PackResourceRules::default()),
-                )
-            })
-            .collect();
-        Self::dp_resource_wg(&packs, kind, id, extension)
-    }
+
     fn dp_resource_wg(
         packs: &[WgPack],
         kind: &str,
@@ -11555,15 +11434,7 @@ pub(crate) struct GenFacts {
     pub bedrock_st: u32,
 }
 
-/// `Arc<GenData>` of the active dimension, without waiting for a generation step to finish.
-/// A job can keep the snapshot for its lifetime; the caches it must not share live on `Gen`,
-/// not here. The snapshot itself is [`PerDimGen::data`]: a worker takes a clone of the `Arc`
-/// once and then reads that dimension's inputs without the generator lock, which is held for a
-/// clone and not for a generation step.
-#[cfg(all(test, megu_vanilla_data))]
-pub fn data_snapshot() -> Option<std::sync::Arc<GenData>> {
-    data_snapshot_dim(active_dim())
-}
+
 
 /// One dimension's immutable half, published at init.
 pub(crate) fn data_snapshot_dim(dimension: DimId) -> Option<std::sync::Arc<GenData>> {
@@ -12141,52 +12012,7 @@ pub fn with_gen<R>(f: impl FnOnce(&mut Gen) -> R) -> Option<R> {
     with_gen_dim(active_dim(), f)
 }
 
-/// A stable fingerprint of one chunk's generated columns, for determinism tests.
-/// Every field is part of the terrain answer, including the interpolated grids.
-#[cfg(all(test, megu_vanilla_data))]
-pub(crate) fn cols_fingerprint(g: &mut Gen, cc: &ChunkCols) -> u64 {
-    fn mix(h: &mut u64, v: u64) {
-        *h ^= v;
-        *h = h.wrapping_mul(megu_core::hash::FNV1A64_PRIME);
-    }
-    let mut h = megu_core::hash::FNV1A64_OFFSET_BASIS;
-    for &s in &cc.surf {
-        mix(&mut h, s as u64);
-    }
-    for &s in &cc.wtop {
-        mix(&mut h, s as u64);
-    }
-    let sm = cc.surface_mats(g);
-    for &s in &sm.rd {
-        mix(&mut h, s as u64);
-    }
-    for m in &sm.mats {
-        match m {
-            None => mix(&mut h, u64::MAX),
-            Some(m) => {
-                mix(&mut h, m.lo as u64);
-                for v in &m.vals {
-                    mix(&mut h, *v as u64);
-                }
-            }
-        }
-    }
-    for grid in &cc.grids {
-        match grid {
-            None => mix(&mut h, u64::MAX - 1),
-            Some(cells) => {
-                for v in cells.iter() {
-                    mix(&mut h, v.to_bits());
-                }
-            }
-        }
-    }
-    mix(&mut h, cc.ny as u64);
-    mix(&mut h, cc.cell_w as u64);
-    mix(&mut h, cc.cell_h as u64);
-    mix(&mut h, cc.min_y as u64);
-    h
-}
+
 
 /// Generate one chunk's columns on a scratch generator, without the world lock.
 ///
@@ -12202,8 +12028,7 @@ pub fn chunk_cols_scratch(
     Gen::fresh_scratch(data.clone()).cols(cx, cz)
 }
 
-#[cfg(all(test, megu_vanilla_data))]
-type PrefetchedCols = Vec<((i32, i32), Option<std::sync::Arc<ChunkCols>>)>;
+
 
 /// The resident background task pool every scoped worldgen/feature batch shares
 /// (§1.1/§1.2 of
@@ -12269,20 +12094,7 @@ mod bg_pool_tests {
     }
 }
 
-/// Compute `keys` with up to `workers` scratch generators, returned in the caller's order.
-/// `workers <= 1` runs inline, which is the reference path; every worker count must give
-/// the same `ChunkCols` because `cols` is pure (the determinism test pins that).
-#[cfg(all(test, megu_vanilla_data))]
-pub fn prefetch_cols(
-    data: &std::sync::Arc<GenData>,
-    keys: &[(i32, i32)],
-    workers: usize,
-) -> PrefetchedCols {
-    keys.iter()
-        .copied()
-        .zip(prefetch_cols_with(data, None, keys, workers, None))
-        .collect()
-}
+
 
 /// [`prefetch_cols`] with the owner's per-generator beardifier resolver, for a world whose
 /// columns must resolve structures the way the owner generator would.
@@ -16077,11 +15889,7 @@ impl ChunkCols {
     pub(crate) fn surface_mats(&self, g: &mut Gen) -> &SurfaceMats {
         self.mats.get_or_compute(g, self)
     }
-    /// Diagnostic used by the lazy-material unit test.
-    #[cfg(all(test, megu_vanilla_data))]
-    fn surface_mats_computed(&self) -> bool {
-        self.mats.cell.get().is_some()
-    }
+
     /// material-rule result inside the surface window.
     /// Some(u32::MAX) = scanned but no rule matched -> default block.
     /// None = outside the scanned window -> caller runs deep_state.
@@ -16291,18 +16099,7 @@ pub fn sea_level() -> i32 {
     facts().map(|f| f.sea).unwrap_or(63)
 }
 
-/// material-rule result for blocks below the surface window (bedrock,
-/// ore veins, deepslate gradient, underground fallback -> default block).
-/// stone_depth/fluid context is pinned "deep" — vanilla underground rules
-/// do not read them.
-#[cfg(test)]
-pub fn deep_state(x: i32, y: i32, z: i32, cc: &ChunkCols) -> u32 {
-    let mut gg = gen_lock();
-    match gg.as_mut() {
-        Some(g) => g.deep_state_cached(x, y, z, cc),
-        None => 1,
-    }
-}
+
 
 /// `MEGU_BEDROCK=flat` replaces the per-cell vanilla bedrock gradient with a solid
 /// five-block floor. It is a deliberate parity/cheapness option for players who prefer the
@@ -17173,12 +16970,7 @@ impl Gen {
     }
 }
 
-/// Vanilla aquifer: fluid state at a non-solid position.
-/// Some(state) = air/water/lava; None = barrier pushed it solid (material rules).
-#[cfg(all(test, megu_vanilla_data))]
-pub fn aquifer_state(x: i32, y: i32, z: i32, density: f64) -> Option<u32> {
-    gen_lock().as_mut()?.aq_state(x, y, z, density)
-}
+
 
 /// The block state at a world position, taking the generator lock once.
 /// One cell. Payloads stay generator-owned until a safe runtime boundary or
@@ -18722,11 +18514,7 @@ pub fn biome_debug(qx: i32, qy: i32, qz: i32) -> Option<(i64, [i64; 7])> {
     Some((biome_id(&g.biome_names[best.1 as usize].clone()), t))
 }
 
-/// Block-space biome name through the same quart lookup as the feature layer.
-#[cfg(all(test, megu_vanilla_data))]
-pub fn biome_name_at_block(x: i32, y: i32, z: i32) -> Option<String> {
-    gen_lock().as_mut()?.biome_name_at(x, y, z)
-}
+
 
 /// quart-space biome id (public for debug/tests)
 pub fn biome_at(qx: i32, qy: i32, qz: i32) -> Option<i64> {
@@ -18979,7 +18767,7 @@ mod wg_tests {
         crate::test_support::require_vanilla_data();
         let mut g = Gen::load(0, crate::name_to_state).expect("pinned pack");
         let empty = HashMap::default();
-        let before = last_worldgen_parse_report().errors.len();
+        let before = worldgen_test_support::last_worldgen_parse_report().errors.len();
 
         // An unknown rule type: the deepest failure names the type.
         let rule = jparse(br#"{"type":"minecraft:bogus_rule"}"#).unwrap();
@@ -18993,7 +18781,7 @@ mod wg_tests {
             e.reason.contains("unknown surface rule type") && e.reason.contains("bogus_rule"),
             "the reason must name the refused type: {e}"
         );
-        let after = last_worldgen_parse_report();
+        let after = worldgen_test_support::last_worldgen_parse_report();
         assert_eq!(after.errors.len(), before + 1);
         assert_eq!(after.errors[before], e, "the report is queryable");
 
@@ -19024,11 +18812,11 @@ mod wg_tests {
         let _guard = crate::world_guard();
 
         crate::test_support::require_vanilla_data();
-        let before = last_worldgen_parse_report().of_kind("surface_rule").count();
+        let before = worldgen_test_support::last_worldgen_parse_report().of_kind("surface_rule").count();
         let g = Gen::load(0, crate::name_to_state).expect("pinned pack loads");
         assert!(g.surface_rule.is_some());
         assert!(g.rule_diag.is_none(), "a clean load leaves no pending diag");
-        let after = last_worldgen_parse_report().of_kind("surface_rule").count();
+        let after = worldgen_test_support::last_worldgen_parse_report().of_kind("surface_rule").count();
         assert_eq!(after, before, "a clean vanilla load records nothing");
     }
 
@@ -19902,7 +19690,7 @@ mod wg_tests {
 
         let _guard = lock_gen();
         assert!(init(4242, crate::name_to_state));
-        let Some(data) = data_snapshot() else {
+        let Some(data) = worldgen_test_support::data_snapshot() else {
             return;
         };
         let mut g = Gen::fresh_scratch(data);
@@ -22649,7 +22437,7 @@ mod wg_tests {
                             let d = density_at(cx * 16 + lx, y, cz * 16 + lz).unwrap_or(0.0);
                             if d <= 0.0 {
                                 cave += 1;
-                                match aquifer_state(cx * 16 + lx, y, cz * 16 + lz, d) {
+                                match worldgen_test_support::aquifer_state(cx * 16 + lx, y, cz * 16 + lz, d) {
                                     Some(0) => air += 1,
                                     Some(80) => wat += 1,
                                     Some(96) => lav += 1,
@@ -22695,7 +22483,7 @@ mod wg_tests {
                 for y in (-64..64).step_by(2) {
                     for lx in 0..16 {
                         for lz in 0..16 {
-                            deep_state(cx * 16 + lx, y, cz * 16 + lz, &cc);
+                            worldgen_test_support::deep_state(cx * 16 + lx, y, cz * 16 + lz, &cc);
                             m += 1;
                         }
                     }
@@ -23125,7 +22913,7 @@ mod wg_tests {
 
         let _guard = lock_gen();
         assert!(init(0, crate::name_to_state));
-        let data = data_snapshot().expect("data published");
+        let data = worldgen_test_support::data_snapshot().expect("data published");
         let keys: Vec<(i32, i32)> = (-1..=2)
             .flat_map(|x| (-1..=2).map(move |z| (x * 3, z * 3)))
             .collect();
@@ -23134,18 +22922,18 @@ mod wg_tests {
             .iter()
             .map(|&(cx, cz)| {
                 let cc = chunk_cols(cx, cz).expect("cols");
-                with_gen(|g| cols_fingerprint(g, &cc)).expect("the generator for the fingerprint")
+                with_gen(|g| worldgen_test_support::cols_fingerprint(g, &cc)).expect("the generator for the fingerprint")
             })
             .collect();
         let mut fp_gen = Gen::fresh_scratch(data.clone());
         for workers in [1usize, 2, 4, 8] {
-            let got = prefetch_cols(&data, &keys, workers);
+            let got = worldgen_test_support::prefetch_cols(&data, &keys, workers);
             assert_eq!(got.len(), keys.len());
             for (i, (key, cols)) in got.iter().enumerate() {
                 assert_eq!(key, &keys[i]);
                 let cc = cols.as_ref().expect("prefetched cols");
                 assert_eq!(
-                    cols_fingerprint(&mut fp_gen, cc),
+                    worldgen_test_support::cols_fingerprint(&mut fp_gen, cc),
                     reference[i],
                     "worker count {workers} diverged at {key:?}"
                 );
@@ -23153,14 +22941,14 @@ mod wg_tests {
         }
         // installing them must not change what the shared cache answers
         let mut fresh = Gen::fresh_scratch(data.clone());
-        let installed = prefetch_cols(&data, &keys, 4)
+        let installed = worldgen_test_support::prefetch_cols(&data, &keys, 4)
             .into_iter()
             .filter_map(|(k, c)| c.map(|c| (k, c)))
             .collect();
         fresh.install_cols(installed);
         for (i, &(cx, cz)) in keys.iter().enumerate() {
             let cc = fresh.cols(cx, cz).expect("cached cols");
-            assert_eq!(cols_fingerprint(&mut fresh, &cc), reference[i]);
+            assert_eq!(worldgen_test_support::cols_fingerprint(&mut fresh, &cc), reference[i]);
         }
     }
 
@@ -23192,7 +22980,7 @@ mod wg_tests {
             let (cc, rows) = reference
                 .build_terrain_rows(cx, cz, lo, hi, None)
                 .expect("reference rows");
-            want_cols.push(cols_fingerprint(&mut reference, &cc));
+            want_cols.push(worldgen_test_support::cols_fingerprint(&mut reference, &cc));
             want_rows.push(rows);
         }
         let mut fp_gen = Gen::fresh_scratch(data.clone());
@@ -23206,7 +22994,7 @@ mod wg_tests {
                     .unwrap_or_else(|| panic!("jobs {jobs}: no rows for {:?}", keys[i]));
                 assert_eq!(chunk.key, keys[i]);
                 assert_eq!(
-                    cols_fingerprint(&mut fp_gen, &chunk.cols),
+                    worldgen_test_support::cols_fingerprint(&mut fp_gen, &chunk.cols),
                     want_cols[i],
                     "jobs {jobs}: columns diverged at {:?}",
                     keys[i]
@@ -23261,7 +23049,7 @@ mod wg_tests {
             let (cc, rows) = reference
                 .build_terrain_rows(cx, cz, lo, hi, None)
                 .expect("reference rows");
-            want_cols.push(cols_fingerprint(&mut reference, &cc));
+            want_cols.push(worldgen_test_support::cols_fingerprint(&mut reference, &cc));
             want_rows.push(rows);
         }
         // `jobs = 4` keeps the batch above the serial fallback.
@@ -23283,7 +23071,7 @@ mod wg_tests {
                 .unwrap_or_else(|| panic!("no rows for {:?}", keys[i]));
             assert_eq!(chunk.key, keys[i]);
             assert_eq!(
-                cols_fingerprint(&mut fp_gen, &chunk.cols),
+                worldgen_test_support::cols_fingerprint(&mut fp_gen, &chunk.cols),
                 want_cols[i],
                 "columns diverged at {:?}",
                 keys[i]
@@ -23426,8 +23214,8 @@ mod wg_tests {
                         .unwrap_or_else(|| panic!("{preset:?} jobs={jobs}: no rows for {key:?}"));
                     assert_eq!(chunk.key, key, "{preset:?} jobs={jobs}: chunk order");
                     assert_eq!(
-                        cols_fingerprint(&mut fp_gen, &chunk.cols),
-                        cols_fingerprint(&mut fp_gen, &want_chunk.cols),
+                        worldgen_test_support::cols_fingerprint(&mut fp_gen, &chunk.cols),
+                        worldgen_test_support::cols_fingerprint(&mut fp_gen, &want_chunk.cols),
                         "{preset:?} jobs={jobs}: columns diverged at {key:?}; the round's share \
                          must not change what a column contains"
                     );
@@ -23580,7 +23368,7 @@ mod wg_tests {
                     fingers
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .push(cols_fingerprint(&mut g, &cc));
+                        .push(worldgen_test_support::cols_fingerprint(&mut g, &cc));
                 });
             }
         });
@@ -23711,10 +23499,10 @@ mod wg_tests {
         for worker in [false, true] {
             let a = run(worker);
             let b = run(worker);
-            let drift: Vec<String> = M3_NAMES
+            let drift: Vec<String> = worldgen_test_support::M3_NAMES
                 .iter()
                 .enumerate()
-                .filter(|(i, _)| !M3_DURATION_COUNTERS.contains(i))
+                .filter(|(i, _)| !worldgen_test_support::M3_DURATION_COUNTERS.contains(i))
                 .filter(|(i, _)| a.get(*i) != b.get(*i))
                 .map(|(i, name)| format!("{name}: {} vs {}", a.get(i), b.get(i)))
                 .collect();
@@ -23798,13 +23586,13 @@ mod wg_tests {
             return;
         }
         assert!(init(0, crate::name_to_state));
-        let data = data_snapshot().expect("data published");
+        let data = worldgen_test_support::data_snapshot().expect("data published");
         let keys: Vec<(i32, i32)> = (0..6)
             .flat_map(|x| (0..6).map(move |z| (x * 5 - 10, z * 5 - 10)))
             .collect();
         for workers in [1usize, 2, 4, 8] {
             let t = std::time::Instant::now();
-            let got = prefetch_cols(&data, &keys, workers);
+            let got = worldgen_test_support::prefetch_cols(&data, &keys, workers);
             let ms = t.elapsed().as_secs_f64() * 1e3;
             assert!(got.iter().all(|(_, c)| c.is_some()));
             eprintln!(
@@ -23822,7 +23610,7 @@ mod wg_tests {
     fn immutable_inputs_do_not_queue_on_the_world_lock() {
         let _guard = lock_gen();
         assert!(init(0, crate::name_to_state));
-        let snap = data_snapshot().expect("data published at init");
+        let snap = worldgen_test_support::data_snapshot().expect("data published at init");
         let held = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         std::thread::scope(|s| {
@@ -23841,7 +23629,7 @@ mod wg_tests {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             let t = std::time::Instant::now();
-            let again = data_snapshot().expect("snapshot");
+            let again = worldgen_test_support::data_snapshot().expect("snapshot");
             let sea = again.sea;
             let elapsed = t.elapsed();
             released.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -23887,7 +23675,7 @@ mod wg_tests {
             });
             s.spawn(|| {
                 for i in 0..200 {
-                    let _ = biome_name_at_block(i % 64, 64, (i / 64) % 64);
+                    let _ = worldgen_test_support::biome_name_at_block(i % 64, 64, (i / 64) % 64);
                 }
             });
         });
@@ -27565,5 +27353,254 @@ mod world_preset_tests {
         };
         assert_eq!(flat.layer_blocks, ["minecraft:stone"]);
         assert_eq!(flat.layers[0].1, 9);
+    }
+}
+
+/// The worldgen readings the determinism, prefetch and surface fixtures pin:
+/// counter names, fingerprints, prefetch helpers and the generator-locked state
+/// accessors. Test-only — production reads the same values through its own paths.
+#[cfg(test)]
+mod worldgen_test_support {
+    use super::*;
+
+    impl Gen {
+        /// Test-cache fingerprint of [`Gen::wg_packs`]: pack identity plus the zip
+        /// content stamp and the disabled set, so a datapack edit between two
+        /// `Gen::load` calls in one test process cannot serve a stale generator.
+        pub(super) fn wg_pack_cache_key() -> Vec<String> {
+            let mut disabled: Vec<String> = crate::pack_source::disabled_datapacks()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .cloned()
+                .collect();
+            disabled.sort();
+            let mut key = vec![format!("disabled:{disabled:?}")];
+            for pack in Gen::wg_packs() {
+                // The `pack.mcmeta` overlays are part of the fingerprint: editing
+                // one changes which `data/` tree wins, with no pack path change.
+                let overlays = pack.rules().overlays().join(",");
+                key.push(match pack {
+                    WgPack::Dir(path, _) => format!("dir:{}@{overlays}", path.display()),
+                    WgPack::Zip { path, .. } => {
+                        let stamp = std::fs::metadata(&path)
+                            .map(|m| {
+                                let modified = m
+                                    .modified()
+                                    .ok()
+                                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                    .map(|d| d.as_nanos())
+                                    .unwrap_or(0);
+                                format!("{}@{}@{modified}", m.len(), path.display())
+                            })
+                            .unwrap_or_else(|_| path.display().to_string());
+                        format!("zip:{stamp}@{overlays}")
+                    }
+                });
+            }
+            key
+        }
+
+        pub(super) fn dp_resource_in(
+            packs: &[std::path::PathBuf],
+            kind: &str,
+            id: &str,
+            extension: &str,
+        ) -> Option<Vec<u8>> {
+            let packs: Vec<WgPack> = packs
+                .iter()
+                .map(|p| {
+                    // A bare root carries no metadata: the caller handed the reader
+                    // directories, not datapack sources, so no overlays or filter
+                    // can be attributed to them.
+                    WgPack::Dir(
+                        p.clone(),
+                        std::sync::Arc::new(crate::pack_source::PackResourceRules::default()),
+                    )
+                })
+                .collect();
+            Self::dp_resource_wg(&packs, kind, id, extension)
+        }
+
+    }
+
+    impl ChunkCols {
+        /// Diagnostic used by the lazy-material unit test.
+        #[cfg(megu_vanilla_data)]
+        pub(super) fn surface_mats_computed(&self) -> bool {
+            self.mats.cell.get().is_some()
+        }
+
+    }
+
+    /// The process-wide worldgen parse diagnostics: every failure any registry or
+    /// generator load has recorded, in the order it happened.
+    #[cfg(megu_vanilla_data)]
+    pub fn last_worldgen_parse_report() -> WorldgenParseReport {
+        WG_PARSE_REPORT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Counter names, in index order. The determinism test reports them, so this is a test
+    /// helper: the run report groups them by metric instead of dumping the flat list.
+    #[cfg(megu_vanilla_data)]
+    pub(crate) const M3_NAMES: [&str; M3_N] = [
+        "m1_chunk_starts_owner",
+        "m1_chunk_starts_worker",
+        "m1_cols_built_owner",
+        "m1_cols_built_worker",
+        "m1_cols_hit_owner",
+        "m1_cols_hit_worker",
+        "m1_beard_resolved_owner",
+        "m1_beard_resolved_worker",
+        "m2_terr_hit",
+        "m2_terr_miss",
+        "m2_terr_evict",
+        "m2_terr_install",
+        "m2_terr_install_dup",
+        "m3_rc_hit",
+        "m3_prefetch_hit",
+        "m3_prefetch_miss",
+        "m3_fallback_density",
+        "m3_fallback_deep",
+        "m3_fallback_aquifer",
+        "m3_fallback_surface",
+        "m3_deep_hit",
+        "m3_deep_miss",
+        "m3_aqlv_hit",
+        "m3_aqlv_miss",
+        "m3_prelim_hit",
+        "m3_prelim_miss",
+        "m4_worker_sections",
+        "m4_owner_sections",
+        "m4_evicted_unconsumed",
+        "m5_cols_ns",
+        "m5_cols_n",
+        "m5_beard_ns",
+        "m5_beard_n",
+        "m5_fill_ns",
+        "m5_fill_n",
+        "m5_aquifer_cells",
+        "m5_surface_cells",
+        "m5_carver_ns",
+        "m5_carver_n",
+        "m5_feature_ns",
+        "m5_feature_n",
+        "m6_df4_vec",
+        "m6_df4_bail",
+    ];
+
+    /// The counters that are durations rather than counts. Everything else counts deterministic
+    /// work and is repeatable across runs; these move with the host's load by construction, which
+    /// is why the P1a conclusions are drawn from the counts and these only split the remainder.
+    #[cfg(megu_vanilla_data)]
+    pub(crate) const M3_DURATION_COUNTERS: [usize; 5] = [
+        M3_COLS_NS,
+        M3_BEARD_NS,
+        M3_FILL_NS,
+        M3_CARVER_NS,
+        M3_FEATURE_NS,
+    ];
+
+    /// `Arc<GenData>` of the active dimension, without waiting for a generation step to finish.
+    /// A job can keep the snapshot for its lifetime; the caches it must not share live on `Gen`,
+    /// not here. The snapshot itself is [`PerDimGen::data`]: a worker takes a clone of the `Arc`
+    /// once and then reads that dimension's inputs without the generator lock, which is held for a
+    /// clone and not for a generation step.
+    #[cfg(megu_vanilla_data)]
+    pub fn data_snapshot() -> Option<std::sync::Arc<GenData>> {
+        data_snapshot_dim(active_dim())
+    }
+
+    /// A stable fingerprint of one chunk's generated columns, for determinism tests.
+    /// Every field is part of the terrain answer, including the interpolated grids.
+    #[cfg(megu_vanilla_data)]
+    pub(crate) fn cols_fingerprint(g: &mut Gen, cc: &ChunkCols) -> u64 {
+        fn mix(h: &mut u64, v: u64) {
+            *h ^= v;
+            *h = h.wrapping_mul(megu_core::hash::FNV1A64_PRIME);
+        }
+        let mut h = megu_core::hash::FNV1A64_OFFSET_BASIS;
+        for &s in &cc.surf {
+            mix(&mut h, s as u64);
+        }
+        for &s in &cc.wtop {
+            mix(&mut h, s as u64);
+        }
+        let sm = cc.surface_mats(g);
+        for &s in &sm.rd {
+            mix(&mut h, s as u64);
+        }
+        for m in &sm.mats {
+            match m {
+                None => mix(&mut h, u64::MAX),
+                Some(m) => {
+                    mix(&mut h, m.lo as u64);
+                    for v in &m.vals {
+                        mix(&mut h, *v as u64);
+                    }
+                }
+            }
+        }
+        for grid in &cc.grids {
+            match grid {
+                None => mix(&mut h, u64::MAX - 1),
+                Some(cells) => {
+                    for v in cells.iter() {
+                        mix(&mut h, v.to_bits());
+                    }
+                }
+            }
+        }
+        mix(&mut h, cc.ny as u64);
+        mix(&mut h, cc.cell_w as u64);
+        mix(&mut h, cc.cell_h as u64);
+        mix(&mut h, cc.min_y as u64);
+        h
+    }
+
+    #[cfg(megu_vanilla_data)]
+    type PrefetchedCols = Vec<((i32, i32), Option<std::sync::Arc<ChunkCols>>)>;
+
+    /// Compute `keys` with up to `workers` scratch generators, returned in the caller's order.
+    /// `workers <= 1` runs inline, which is the reference path; every worker count must give
+    /// the same `ChunkCols` because `cols` is pure (the determinism test pins that).
+    #[cfg(megu_vanilla_data)]
+    pub fn prefetch_cols(
+        data: &std::sync::Arc<GenData>,
+        keys: &[(i32, i32)],
+        workers: usize,
+    ) -> PrefetchedCols {
+        keys.iter()
+            .copied()
+            .zip(prefetch_cols_with(data, None, keys, workers, None))
+            .collect()
+    }
+
+    /// material-rule result for blocks below the surface window (bedrock,
+    /// ore veins, deepslate gradient, underground fallback -> default block).
+    /// stone_depth/fluid context is pinned "deep" — vanilla underground rules
+    /// do not read them.
+    pub fn deep_state(x: i32, y: i32, z: i32, cc: &ChunkCols) -> u32 {
+        let mut gg = gen_lock();
+        match gg.as_mut() {
+            Some(g) => g.deep_state_cached(x, y, z, cc),
+            None => 1,
+        }
+    }
+
+    /// Vanilla aquifer: fluid state at a non-solid position.
+    /// Some(state) = air/water/lava; None = barrier pushed it solid (material rules).
+    #[cfg(megu_vanilla_data)]
+    pub fn aquifer_state(x: i32, y: i32, z: i32, density: f64) -> Option<u32> {
+        gen_lock().as_mut()?.aq_state(x, y, z, density)
+    }
+
+    /// Block-space biome name through the same quart lookup as the feature layer.
+    #[cfg(megu_vanilla_data)]
+    pub fn biome_name_at_block(x: i32, y: i32, z: i32) -> Option<String> {
+        gen_lock().as_mut()?.biome_name_at(x, y, z)
     }
 }

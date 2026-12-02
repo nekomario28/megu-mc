@@ -4021,8 +4021,8 @@ fn anvil_killed_imported_mob_is_not_resurrected_by_the_next_entity_export() {
     // The pig is killed and reported, and so is the cat in the sheep's chunk; the cow
     // dies without a report and is simply gone from `mobs()`, which is all the export
     // needs to know.
-    anvil_record_entity_death([1u8; 16]);
-    anvil_record_entity_death([4u8; 16]);
+    anvil_vanilla_data_test_support::anvil_record_entity_death([1u8; 16]);
+    anvil_vanilla_data_test_support::anvil_record_entity_death([4u8; 16]);
     mobs()
         .lock()
         .unwrap_or_else(|e| e.into_inner())

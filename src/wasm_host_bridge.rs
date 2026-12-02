@@ -64,9 +64,7 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-#[cfg(test)]
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use megu_core::coords::{ChunkKey, DimIndex, SectionKey};
@@ -700,11 +698,17 @@ static TIER2: OnceLock<Mutex<Option<Tier2Runtime>>> = OnceLock::new();
 /// `true` while at least one zero-JVM module is loaded. The one gate every
 /// dispatch seam reads first, so a vanilla server pays a single relaxed load.
 static TIER2_ACTIVE: AtomicBool = AtomicBool::new(false);
-/// Slow-path entries (i.e. dispatches that took the bridge lock). Test-only:
-/// the fast-path test pins it to prove an unarmed bridge never reaches the
-/// dispatch body, not even to allocate.
-#[cfg(test)]
-static TIER2_LOCK_ENTRIES: AtomicU64 = AtomicU64::new(0);
+/// Slow-path entries: how many dispatches took the bridge lock. A vanilla
+/// server pays one relaxed load on the fast path and never reaches this, so the
+/// tally is the observable proof that an unarmed bridge stays lock-free.
+static TIER2_SLOW_PATH_ENTRIES: AtomicU64 = AtomicU64::new(0);
+
+/// Dispatches so far that took the bridge lock. `0` on a server with no
+/// zero-JVM module loaded: nothing may reach the dispatch body, not even to
+/// allocate.
+pub fn tier2_slow_path_entries() -> u64 {
+    TIER2_SLOW_PATH_ENTRIES.load(Ordering::Relaxed)
+}
 
 thread_local! {
     /// Live dispatch nesting on *this* thread. Re-entrancy is a per-thread
@@ -1055,8 +1059,7 @@ pub fn dispatch_server_tick(tick: i64) {
     let Some(_dispatch) = enter_dispatch() else {
         return;
     };
-    #[cfg(test)]
-    TIER2_LOCK_ENTRIES.fetch_add(1, Ordering::Relaxed);
+    TIER2_SLOW_PATH_ENTRIES.fetch_add(1, Ordering::Relaxed);
     let chat = {
         let mut guard = tier2_slot()
             .lock()
@@ -1103,8 +1106,7 @@ pub fn dispatch_event(kind: StandardEventHook, ctx: Tier2EventCtx) -> bool {
     let Some(_dispatch) = enter_dispatch() else {
         return false;
     };
-    #[cfg(test)]
-    TIER2_LOCK_ENTRIES.fetch_add(1, Ordering::Relaxed);
+    TIER2_SLOW_PATH_ENTRIES.fetch_add(1, Ordering::Relaxed);
     let (cancelled, chat) = {
         let mut guard = tier2_slot()
             .lock()
@@ -1716,7 +1718,7 @@ mod tests {
         let _serial = serialize();
         TIER2_ACTIVE.store(false, Ordering::Release);
         assert!(!is_active());
-        let entries = TIER2_LOCK_ENTRIES.load(Ordering::Relaxed);
+        let entries = tier2_slow_path_entries();
         // The whole tick stage, the direct server-tick seam and an event
         // dispatch, all on an unarmed bridge.
         tick();
@@ -1727,7 +1729,7 @@ mod tests {
         ));
         assert!(!is_active(), "nothing armed the bridge");
         assert_eq!(
-            TIER2_LOCK_ENTRIES.load(Ordering::Relaxed),
+            tier2_slow_path_entries(),
             entries,
             "an unarmed bridge must never enter the slow path (no lock, no context)"
         );
