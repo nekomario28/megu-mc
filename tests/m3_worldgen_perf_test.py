@@ -64,6 +64,31 @@ canon.write_text("\\n".join(lines) + "\\n")
 print(f"[wgdump] {n * n} chunks -> {dump} ({n * n * 32} bytes) in 2.5ms", file=sys.stderr)
 '''
 
+# Records which cache directory each process was handed, and how full it already was, so
+# the cold/warm pair can be checked from the outside.
+CACHE_STUB = '''#!/usr/bin/env python3
+"""Stand-in that logs the datapack cache directory it was given and its prior contents."""
+import os
+from pathlib import Path
+
+cache = Path(os.environ["MEGU_DATAPACK_CACHE_DIR"])
+dump = Path(os.environ["MEGU_WG_DUMP"])
+canon = Path(os.environ["MEGU_WG_DUMP_CANON"])
+n = int(os.environ["MEGU_WG_DUMP_N"])
+before = ",".join(sorted(p.name for p in cache.iterdir()))
+with Path(os.environ["STUB_LOG"]).open("a", encoding="utf-8") as log:
+    log.write("n=" + str(n) + " cache=" + str(cache) + " before=" + before + "\\n")
+(cache / "pack-cache.bin").write_text("pack")
+dump.write_bytes(b"\\x00" * (n * n * 32))
+lines = []
+for dz in range(n):
+    for dx in range(n):
+        lines.append(f"# chunk {dx},{dz} min_y -64 height 384 cells 1")
+        lines.append(f"{dx}\\t-64\\t{dz}\\tminecraft:stone")
+canon.write_text("\\n".join(lines) + "\\n")
+print(f"[wgdump] {n * n} chunks -> {dump} ({n * n * 32} bytes) in 2.5ms")
+'''
+
 
 def make_arm(phase_ms, chunks, non_air, samples, *, rss=512.0):
     arm = {
@@ -109,6 +134,10 @@ def make_receipt(*, engine="megu", cold_phase=100.0, warm_phase=80.0, chunks=27,
         "ticks": m3.tick_metrics(list(tick_lines) if tick_lines else []),
         "totals": {"chunks": chunks * len(m3.PRESETS), "non_air_blocks": non_air * len(m3.PRESETS)},
     }
+    if engine == "vanilla":
+        # A baseline has to declare how it was measured; a copy, so a test that edits the
+        # runner cannot leak into the module's canonical recipe.
+        receipt["config"]["runner"] = json.loads(json.dumps(m3.VANILLA_RUNNER_RECIPE))
     return receipt
 
 
@@ -170,6 +199,87 @@ class PerfProofContracts(unittest.TestCase):
         findings = m3.verify_receipt(make_receipt(), None)
         self.assertTrue(any("no vanilla receipt" in finding for finding in findings), findings)
 
+    # ----------------------------------------------------------- baseline hygiene
+
+    def test_vanilla_baseline_cannot_disagree_with_itself(self):
+        """The 177-block drift: cold 294463, warm 294286 on seed 0 Overworld.
+
+        The baseline is the side that is not reproducible, and the finding has to say so
+        instead of reading as the port having generated 177 fewer blocks.
+        """
+        receipt = make_receipt()
+        vanilla = make_receipt(engine="vanilla")
+        row = vanilla["dimensions"]["minecraft:overworld"]
+        row["cold"]["non_air_blocks"] = 294463
+        row["warm"]["non_air_blocks"] = 294286
+        row["work"]["non_air_blocks"] = 294463
+        row["per_seed"] = {"0": {"cold": {"non_air_blocks": 294463},
+                                 "warm": {"non_air_blocks": 294286}}}
+        findings = m3.verify_receipt(receipt, vanilla)
+        self.assertTrue(any("the vanilla baseline disagrees with itself on non-air blocks" in
+                            finding for finding in findings), findings)
+        pooled = [finding for finding in findings
+                  if "minecraft:overworld/pooled:" in finding]
+        self.assertTrue(pooled, findings)
+        self.assertIn("cold exceeds warm by 177", pooled[0])
+        self.assertTrue(any("/seed 0:" in finding for finding in findings), findings)
+        # The equal-work gate is untouched (it still refuses the comparison), but it now
+        # names the baseline as the unreproducible side rather than the port.
+        self.assertTrue(any("unequal work" in finding
+                            and "the baseline - not the port - is the side" in finding
+                            for finding in findings), findings)
+        # The dimensions the baseline reproduced against itself keep a plain finding.
+        self.assertFalse(any("minecraft:the_nether/pooled:" in finding for finding in findings))
+
+    def test_port_side_drift_is_its_own_finding(self):
+        receipt = make_receipt()
+        receipt["dimensions"]["minecraft:the_nether"]["warm"]["non_air_blocks"] = 49999
+        findings = m3.verify_receipt(receipt)
+        self.assertTrue(any("the port (megu) disagrees with itself" in finding
+                            for finding in findings), findings)
+        self.assertFalse(any("the vanilla baseline disagrees with itself" in finding
+                             for finding in findings), findings)
+
+    def test_work_identity_must_be_both_measured_arms(self):
+        receipt = make_receipt()
+        receipt["dimensions"]["minecraft:the_end"]["warm"]["non_air_blocks"] = 49998
+        findings = m3.verify_receipt(receipt)
+        self.assertTrue(any("is not the measured warm 49998" in finding
+                            for finding in findings), findings)
+
+    def test_vanilla_runner_contract_is_required(self):
+        receipt = make_receipt()
+        vanilla = make_receipt(engine="vanilla")
+        vanilla["config"].pop("runner")
+        findings = m3.verify_receipt(receipt, vanilla)
+        self.assertTrue(any("declares no `config.runner`" in finding for finding in findings),
+                        findings)
+
+    def test_vanilla_runner_rejects_a_live_world(self):
+        receipt = make_receipt()
+        vanilla = make_receipt(engine="vanilla")
+        runner = vanilla["config"]["runner"]
+        runner["gamerules"]["randomTickSpeed"] = 3
+        runner["post_generation_ticks"] = 20
+        runner["players"] = 1
+        runner["world_policy"] = "reuse-cold-world"
+        findings = m3.verify_receipt(receipt, vanilla)
+        for needle in ("sets randomTickSpeed=3", "post-generation tick(s)",
+                       "1 player(s)", "world_policy is 'reuse-cold-world'"):
+            self.assertTrue(any(needle in finding for finding in findings), (needle, findings))
+
+    def test_print_vanilla_runner_prints_a_recipe_that_verifies(self):
+        code, stdout, _err = run_cli(["--print-vanilla-runner"])
+        self.assertEqual(code, 0)
+        recipe = json.loads(stdout)
+        self.assertEqual(recipe["gamerules"]["randomTickSpeed"], 0)
+        self.assertEqual(recipe["post_generation_ticks"], 0)
+        self.assertEqual(recipe["players"], 0)
+        receipt = make_receipt()
+        vanilla = make_receipt(engine="vanilla")
+        vanilla["config"]["runner"] = recipe
+        self.assertEqual(m3.verify_receipt(receipt, vanilla), [])
+
     def test_vanilla_receipt_must_name_the_reference_engine(self):
         vanilla = make_receipt(engine="megu")
         findings = m3.verify_receipt(make_receipt(), vanilla)
@@ -195,6 +305,18 @@ class PerfProofContracts(unittest.TestCase):
         self.assertEqual(m3.verify_receipt(receipt, vanilla), [])
         summary = m3.comparison_summary(receipt, vanilla, 1.0)
         self.assertAlmostEqual(summary["minecraft:overworld"]["cold"]["ratio"], 0.5)
+
+    def test_summary_reports_no_ratio_over_unequal_work(self):
+        receipt = make_receipt(cold_phase=50.0, warm_phase=40.0)
+        vanilla = make_receipt(engine="vanilla", cold_phase=100.0, warm_phase=80.0)
+        vanilla["dimensions"]["minecraft:overworld"]["cold"]["non_air_blocks"] = 49999
+        summary = m3.comparison_summary(receipt, vanilla, 1.0)
+        arm = summary["minecraft:overworld"]["cold"]
+        self.assertNotIn("ratio", arm, "a ratio over unequal work is the defect this gate prevents")
+        self.assertIn("unequal work", arm["skipped"])
+        self.assertEqual(arm["vanilla_non_air_blocks"], 49999)
+        # The arm that still matches keeps its ratio.
+        self.assertAlmostEqual(summary["minecraft:overworld"]["warm"]["ratio"], 0.5)
 
     # ------------------------------------------------------------------ tick budget
 
@@ -319,6 +441,44 @@ class PerfProofContracts(unittest.TestCase):
         code, _out, err = run_cli(["--run", "--out", str(self.tmp / "r.json")])
         self.assertEqual(code, 2, err)
         self.assertIn("--binary", err)
+
+    def test_warm_arm_reuses_the_cache_the_cold_arm_populated(self):
+        """A "warm" pass reading a different, empty cache is a second cold run."""
+        binary = self.tmp / "stub-cache"
+        binary.write_text(CACHE_STUB)
+        binary.chmod(binary.stat().st_mode | stat.S_IEXEC)
+        log = self.tmp / "cache.log"
+        m3.build_receipt(binary, seeds=(0,), window={"origin": [0, 0], "n": 1},
+                         binary_env={"STUB_LOG": str(log)},
+                         workdir_parent=str(self.tmp))
+        runs = [line for line in log.read_text().splitlines() if "cache-sample" not in line]
+        self.assertEqual(len(runs), 2 * len(m3.PRESETS), runs)
+        by_cache = {}
+        for line in runs:
+            cache = line.split("cache=", 1)[1].split(" before=", 1)[0]
+            by_cache.setdefault(cache, []).append(line.split("before=", 1)[1])
+        self.assertEqual(len(by_cache), len(m3.PRESETS),
+                         "one cache directory per (preset, seed) window")
+        for cache, before in by_cache.items():
+            self.assertEqual(before, ["", "pack-cache.bin"],
+                             f"{cache}: the cold pass must fill it and the warm pass read it")
+
+    def test_canonical_dump_must_match_its_own_cell_count(self):
+        path = self.tmp / "canon"
+        path.write_text("# chunk 0,0 min_y -64 height 384 cells 2\n"
+                        "0\t-64\t0\tminecraft:stone\n"
+                        "1\t-64\t0\tminecraft:dirt\n")
+        self.assertEqual(m3.count_canon_cells(path), {"chunks": 1, "non_air_blocks": 2})
+        self.assertFalse(path.exists(), "a counted dump is removed, not left to be recounted")
+        path.write_text("# chunk 0,0 min_y -64 height 384 cells 3\n"
+                        "0\t-64\t0\tminecraft:stone\n")
+        with self.assertRaises(m3.PerfError) as raised:
+            m3.count_canon_cells(path)
+        self.assertIn("declares 3 cell(s) and holds 1", str(raised.exception))
+        path.write_text("# world seed 0\n# chunk 0,0 min_y -64 height 384 cells 0\n")
+        with self.assertRaises(m3.PerfError) as raised:
+            m3.count_canon_cells(path)
+        self.assertIn("unrecognized header row", str(raised.exception))
 
     def test_missing_phase_line_is_not_a_measurement(self):
         binary = self.tmp / "silent"

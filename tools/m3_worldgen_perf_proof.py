@@ -5,6 +5,7 @@
         --tick-log <live-streaming-server.log> --out <megu-receipt.json>
     tools/m3_worldgen_perf_proof.py --verify-receipt <megu.json> --vanilla <vanilla.json> \
         [--max-ratio 1.0] [--max-p99-tick-ms 50.0]
+    tools/m3_worldgen_perf_proof.py --print-vanilla-runner
 
 Why this exists: "the port generates as fast as vanilla" is a comparison, and a
 comparison is only a measurement when both sides did the same work. This harness
@@ -25,9 +26,26 @@ seed set:
 * **cold**: a fresh, empty `MEGU_DATAPACK_CACHE_DIR` per process (pack data is
   first-touch) and one process per chunk (`MEGU_WG_DUMP_N=1`), which is what gives a
   real per-chunk distribution instead of one average;
-* **warm**: the same per-chunk runs against a cache directory the cold pass populated;
+* **warm**: the same per-chunk runs against the one cache directory the cold pass
+  populated (the two arms differ in cache state and in nothing else);
 * **peak RSS**: sampled from `/proc/<pid>/status` `VmHWM` while each process runs, so
   the number is that process's high-water mark and not a host-wide maximum.
+
+Nothing in between the two arms is allowed to change the measured world, so the pair must
+report the *same* non-air total and the harness treats a difference as a failed
+measurement rather than as evidence (`self_consistency_findings`). That gate is applied to
+both receipts, because the port and the baseline can each break it:
+
+* the port's dump is generated from (seed, dimension, window) and saves nothing in between,
+  so its cold and warm passes agree by construction;
+* a vanilla baseline is a *saved world*, and a running server mutates a saved world. If the
+  runner leaves a player in, keeps `randomTickSpeed` on, lets weather precipitation run, or
+  reuses the world directory the cold pass wrote, then the counted window holds worldgen
+  **plus** live simulation, and two passes disagree — vanilla's tick RNG is not derived from
+  the world seed, so the drift is not even reproducible. `VANILLA_RUNNER_RECIPE` (printed by
+  `--print-vanilla-runner`) is the recipe the harness requires the baseline to declare in
+  `config.runner`; a baseline that does not declare it cannot show its window was pure
+  worldgen.
 
 `p99_ms` in the tick section needs one explanation. The working server reports rolling
 tick health once per 100 ticks (`[tick] observed_tps=... avg_work_ms=... max_work_ms=...
@@ -40,7 +58,9 @@ gate then checks the single worst window.
 binary through the environment variables the binary already reads (`MEGU_WG_DUMP*`,
 `MEGU_WG_PRESET`, `MEGU_SEED`, `MEGU_DATAPACK_CACHE_DIR`). The vanilla receipt is
 produced once by the central measurement (schema in
-`specs/worldgen-parity/m2-m3-proof-contract.md`) and passed to the verifier.
+`specs/worldgen-parity/m2-m3-proof-contract.md`) and passed to the verifier; that
+measurement has to follow `VANILLA_RUNNER_RECIPE` and record it in `config.runner`, or
+the verifier rejects the baseline as impure worldgen.
 
 Exit codes:
   0  receipt written and PASS, or verification passed
@@ -85,6 +105,10 @@ DEFAULT_MAX_OVERRUN_RATE = 0.01
 MIN_SAMPLES = 3
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 GIT_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
+# `# chunk <cx>,<cz> min_y <y> height <h> cells <n>` — the header the binary's own
+# canonical dump writer emits (`src/main.rs`, `MEGU_WG_DUMP_CANON`).
+CANON_HEADER_RE = re.compile(
+    r"^# chunk (-?\d+),(-?\d+) min_y (-?\d+) height (\d+) cells (\d+)$")
 
 
 class PerfError(Exception):
@@ -152,14 +176,194 @@ def work_identity(dimension, seeds, window, total_chunks, non_air_blocks):
     }
 
 
-def equal_work_findings(left, right, label):
+def equal_work_findings(left, right, label, hint=""):
     """Compare two work identities field by field; any difference is a finding."""
     findings = []
     for field in ("seeds", "chunk_window", "total_chunks", "non_air_blocks"):
         if left.get(field) != right.get(field):
             findings.append(
                 f"{label}: unequal work on `{field}`: megu={left.get(field)!r} "
-                f"vanilla={right.get(field)!r}")
+                f"vanilla={right.get(field)!r}{hint}")
+    return findings
+
+
+# ------------------------------------------------------------- baseline self-consistency
+
+# A baseline measured with a live server is a baseline measured against a moving world.
+# These are the settings that keep vanilla's own simulation away from the counted window,
+# and the harness requires the vanilla receipt to declare them in `config.runner`.
+VANILLA_RUNNER_RECIPE = {
+    "world_policy": "fresh-per-arm",
+    "post_generation_ticks": 0,
+    "players": 0,
+    "gamerules": {
+        "randomTickSpeed": 0,
+        "doFireTick": False,
+        "doWeatherCycle": False,
+        "doMobSpawning": False,
+        "mobGriefing": False,
+        "doTraderSpawning": False,
+        "doPatrolSpawning": False,
+        "doWardenSpawning": False,
+        "doInsomnia": False,
+        "naturalRegeneration": False,
+        "waterSourceConversion": False,
+        "lavaSourceConversion": False,
+        "doVinesSpread": False,
+    },
+    "server_properties": {
+        "level-type": "minecraft:normal",
+        "generate-structures": True,
+        "spawn-protection": 0,
+        "view-distance": 10,
+        "simulation-distance": 10,
+    },
+}
+# A world directory may be reused *within* a pass (per-chunk processes need the same world
+# to be loadable) but never *between* the two passes: a warm pass that finds the chunks
+# already generated is not measuring chunk generation at all.
+WORLD_POLICIES = ("fresh-per-arm", "fresh-per-process")
+
+
+def pass_drift_pairs(row):
+    """`(label, cold, warm)` for every non-air total the arm pair reports.
+
+    The pooled pair is always checked; `per_seed` pairs are checked too when the receipt
+    carries them, because the drift is what names the seed that moved (`0` in the failure
+    that motivated this gate).
+    """
+    cold = row.get("cold") or {}
+    warm = row.get("warm") or {}
+    pairs = [("pooled", cold.get("non_air_blocks"), warm.get("non_air_blocks"))]
+    per_seed = row.get("per_seed") or {}
+    for seed in sorted(per_seed, key=str):
+        entry = per_seed[seed] or {}
+        pairs.append((f"seed {seed}",
+                      (entry.get("cold") or {}).get("non_air_blocks"),
+                      (entry.get("warm") or {}).get("non_air_blocks")))
+    return pairs
+
+
+def drifting_dimensions(dimensions):
+    """Dimensions whose own cold and warm passes disagree (chunk count or non-air)."""
+    drifting = set()
+    for dimension_id, row in (dimensions or {}).items():
+        if not isinstance(row, dict):
+            continue
+        cold = row.get("cold") or {}
+        warm = row.get("warm") or {}
+        if cold.get("chunks") != warm.get("chunks"):
+            drifting.add(dimension_id)
+            continue
+        for _label, left, right in pass_drift_pairs(row):
+            if left is not None and right is not None and int(left) != int(right):
+                drifting.add(dimension_id)
+                break
+    return drifting
+
+
+def work_identity_findings(dimension_id, row):
+    """`work` is what the comparison is keyed on, so it must be both measured arms."""
+    findings = []
+    work = row.get("work") or {}
+    if work.get("total_chunks") is None:
+        return findings
+    for arm_name in ("cold", "warm"):
+        arm = row.get(arm_name) or {}
+        if not arm:
+            continue
+        measured_chunks = int(arm.get("chunks") or 0)
+        if int(work["total_chunks"]) != measured_chunks:
+            findings.append(
+                f"{dimension_id}: work.total_chunks {work.get('total_chunks')} is not the "
+                f"measured {arm_name} {arm.get('chunks')} chunk(s)")
+        if work.get("non_air_blocks") is None:
+            continue
+        measured_non_air = int(arm.get("non_air_blocks") or 0)
+        if int(work["non_air_blocks"]) != measured_non_air:
+            findings.append(
+                f"{dimension_id}: work.non_air_blocks {work.get('non_air_blocks')} is not the "
+                f"measured {arm_name} {arm.get('non_air_blocks')}")
+    return findings
+
+
+def self_consistency_findings(engine, dimensions):
+    """Both passes of one engine must report the same work on the same window.
+
+    Worldgen is a pure function of (seed, dimension, window), so a difference here is not
+    "unequal work between engines" - it is that engine's own measurement being
+    irreproducible, and there is nothing left to compare a ratio against.
+    """
+    who = "the vanilla baseline" if engine == "vanilla" else "the port (megu)"
+    remedy = ("re-measure the baseline with the recipe `--print-vanilla-runner` prints"
+              if engine == "vanilla"
+              else "the port's dump must be a pure function of (seed, dimension, window)")
+    findings = []
+    for dimension_id in sorted(dimensions or {}):
+        row = dimensions[dimension_id]
+        if not isinstance(row, dict):
+            continue
+        findings.extend(work_identity_findings(dimension_id, row))
+        cold = row.get("cold") or {}
+        warm = row.get("warm") or {}
+        if cold.get("chunks") != warm.get("chunks"):
+            findings.append(
+                f"{dimension_id}: {who} measured a different chunk count in its own two "
+                f"passes (cold {cold.get('chunks')}, warm {warm.get('chunks')}); the pair is "
+                "not the same work")
+        for label, left, right in pass_drift_pairs(row):
+            if left is None or right is None or int(left) == int(right):
+                continue
+            delta = int(left) - int(right)
+            direction = (f"cold exceeds warm by {delta}" if delta > 0
+                         else f"cold is {-delta} below warm")
+            findings.append(
+                f"{dimension_id}/{label}: {who} disagrees with itself on non-air blocks: "
+                f"cold {int(left)}, warm {int(right)} ({direction}). Worldgen "
+                "is a pure function of (seed, dimension, window), so two passes over the same "
+                "window cannot differ: the measured world was mutated after generation (live "
+                "ticks, weather precipitation, fluid or mob activity) or a pass reused the "
+                f"other's world directory. No ratio is claimed for this work; {remedy}.")
+    return findings
+
+
+def vanilla_runner_findings(vanilla):
+    """A baseline that cannot prove its window was pure worldgen is not a baseline."""
+    findings = []
+    runner = (vanilla.get("config") or {}).get("runner")
+    if not isinstance(runner, dict):
+        findings.append(
+            "the vanilla baseline declares no `config.runner`, so the receipt cannot show its "
+            "measured window was pure worldgen; a running server mutates the window between "
+            "generation and save, which makes the baseline's own cold and warm passes disagree. "
+            "Re-measure it with the recipe `--print-vanilla-runner` prints.")
+        return findings
+    policy = str(runner.get("world_policy") or "").strip().lower()
+    if policy not in WORLD_POLICIES:
+        findings.append(
+            f"the vanilla baseline's runner world_policy is {runner.get('world_policy')!r}, not "
+            f"one of {list(WORLD_POLICIES)}; a warm pass over a world directory the cold pass "
+            "already generated is not chunk generation")
+    ticks = runner.get("post_generation_ticks")
+    if ticks != 0:
+        findings.append(
+            f"the vanilla baseline declares {ticks!r} post-generation tick(s); the window has to "
+            "be saved the moment it is full, or the count includes live simulation")
+    if runner.get("players") != 0:
+        findings.append(
+            f"the vanilla baseline declares {runner.get('players')!r} player(s) in the world; a "
+            "joined player loads, spawns and ticks the measured window")
+    gamerules = runner.get("gamerules")
+    if not isinstance(gamerules, dict):
+        findings.append("the vanilla baseline's runner declares no gamerules; the mutation "
+                        "switches (at least `randomTickSpeed`) must be recorded")
+        return findings
+    speed = gamerules.get("randomTickSpeed")
+    if speed != 0:
+        findings.append(
+            f"the vanilla baseline's runner sets randomTickSpeed={speed!r}, not 0; random ticks "
+            "grow crops, spread grass, decay leaves, melt snow and flow fluids inside the "
+            "counted window")
     return findings
 
 
@@ -224,20 +428,45 @@ def dump_env(binary_env, preset, seed, dump_n, origin, cache_dir, dump_path, can
 
 
 def count_canon_cells(path):
-    """Non-air cells and chunk count of one canonical dump (`# chunk` header rows)."""
+    """Non-air cells and chunk count of one canonical dump (`# chunk` header rows).
+
+    Each chunk header declares its own `cells N`, and the count is cross-checked against
+    it: a truncated or hand-edited dump would otherwise turn into a smaller non-air total
+    and then into a fake "unequal work" finding instead of an unreadable measurement.
+    """
     non_air = 0
     chunks = 0
+    open_chunk = None
+    declared = 0
+    held = 0
     try:
         with Path(path).open("r", encoding="utf-8", errors="replace") as handle:
             for line in handle:
-                if line.startswith("# chunk"):
+                if line.startswith("#"):
+                    match = CANON_HEADER_RE.match(line.rstrip("\n"))
+                    if match is None:
+                        raise PerfError(
+                            f"canonical dump {path} holds an unrecognized header row "
+                            f"{line.strip()!r}")
+                    if open_chunk is not None and held != declared:
+                        raise PerfError(
+                            f"canonical dump {path} chunk {open_chunk} declares {declared} "
+                            f"cell(s) and holds {held}; the dump is truncated")
+                    open_chunk = (int(match.group(1)), int(match.group(2)))
+                    declared = int(match.group(5))
+                    held = 0
                     chunks += 1
                 elif line.split("\t", 1)[0].strip():
                     non_air += 1
+                    held += 1
     except OSError as error:
         raise PerfError(f"canonical dump {path} is unreadable ({error})") from error
     finally:
         Path(path).unlink(missing_ok=True)
+    if open_chunk is not None and held != declared:
+        raise PerfError(
+            f"canonical dump {path} chunk {open_chunk} declares {declared} cell(s) and holds "
+            f"{held}; the dump is truncated")
     return {"chunks": chunks, "non_air_blocks": non_air}
 
 
@@ -249,7 +478,11 @@ def measure_arm(binary, binary_env, preset, seed, window, *, cold, workdir, time
     state - which is exactly the cold/warm question.
     """
     chunks = window_chunks(window)
-    aggregate_cache = Path(workdir) / ("cache-cold" if cold else "cache-warm")
+    # One directory per (preset, seed) window. The cold pass empties it and the warm pass
+    # reads what the cold pass left; pointing the warm pass at a *different* directory
+    # (as this did) left it reading an empty cache, i.e. the "warm" arm was a second cold
+    # run and the cold/warm pair measured nothing.
+    aggregate_cache = Path(workdir) / "cache"
     aggregate_cache.mkdir(parents=True, exist_ok=True)
     if cold:
         for stale in aggregate_cache.rglob("*"):
@@ -580,18 +813,9 @@ def verify_receipt(receipt, vanilla=None, *, max_ratio=DEFAULT_MAX_RATIO,
             findings.append(f"{dimension_id}: work identity carries no seed")
         for arm_name in ("cold", "warm"):
             _verify_arm(row.get(arm_name), f"{dimension_id}/{arm_name}", findings)
-        cold = row.get("cold") or {}
-        warm = row.get("warm") or {}
-        if cold.get("chunks") and int(work.get("total_chunks") or 0) != int(cold["chunks"]):
-            findings.append(
-                f"{dimension_id}: work.total_chunks {work.get('total_chunks')} is not the "
-                f"measured {cold.get('chunks')} chunk(s)")
-        if cold.get("chunks") != warm.get("chunks"):
-            findings.append(f"{dimension_id}: cold/warm measured different chunk counts")
-        if int(cold.get("non_air_blocks") or 0) != int(work.get("non_air_blocks") or 0):
-            findings.append(
-                f"{dimension_id}: work.non_air_blocks {work.get('non_air_blocks')} is not the "
-                f"measured {cold.get('non_air_blocks')}")
+    # The two passes of one receipt must be the same measurement before either can be
+    # compared against another engine (see `self_consistency_findings`).
+    findings.extend(self_consistency_findings("megu", dimensions))
 
     _verify_ticks(receipt.get("ticks") or {}, findings, max_p99_tick_ms, max_overrun_rate)
 
@@ -607,7 +831,12 @@ def verify_receipt(receipt, vanilla=None, *, max_ratio=DEFAULT_MAX_RATIO,
                 f"vanilla receipt engine {vanilla.get('engine')!r} is not 'vanilla'; a receipt "
                 "that does not name the reference engine cannot be the baseline")
         else:
+            findings.extend(vanilla_runner_findings(vanilla))
             vanilla_dimensions = vanilla.get("dimensions") or {}
+            findings.extend(self_consistency_findings("vanilla", vanilla_dimensions))
+            # Which dimension the baseline failed to reproduce against itself, so an
+            # unequal-arm finding does not read as the port having generated less.
+            baseline_drift = drifting_dimensions(vanilla_dimensions)
             if sorted(vanilla_dimensions) != sorted(dimensions):
                 findings.append(
                     f"dimension sets differ: megu={sorted(dimensions)} "
@@ -616,8 +845,14 @@ def verify_receipt(receipt, vanilla=None, *, max_ratio=DEFAULT_MAX_RATIO,
                 mine = dimensions[dimension_id]
                 reference = vanilla_dimensions[dimension_id]
                 label = f"{dimension_id}"
+                hint = ""
+                if dimension_id in baseline_drift:
+                    hint = (" (the vanilla baseline's own cold and warm passes disagree on this "
+                            "dimension, so the baseline - not the port - is the side that is not "
+                            "reproducible; re-measure it before reading this as a port "
+                            "difference)")
                 findings.extend(equal_work_findings(
-                    mine.get("work") or {}, reference.get("work") or {}, label))
+                    mine.get("work") or {}, reference.get("work") or {}, label, hint))
                 for arm_name in ("cold", "warm"):
                     left = mine.get(arm_name) or {}
                     right = reference.get(arm_name) or {}
@@ -630,7 +865,7 @@ def verify_receipt(receipt, vanilla=None, *, max_ratio=DEFAULT_MAX_RATIO,
                             f"{label}/{arm_name}: unequal work — chunks "
                             f"{left.get('chunks')} vs {right.get('chunks')}, non-air "
                             f"{left.get('non_air_blocks')} vs {right.get('non_air_blocks')}; "
-                            "timings are not comparable")
+                            f"timings are not comparable{hint}")
                         continue
                     ratio = (float(left["phase_ms"]) / float(right["phase_ms"])
                              if right.get("phase_ms") else None)
@@ -650,7 +885,12 @@ def verify_receipt(receipt, vanilla=None, *, max_ratio=DEFAULT_MAX_RATIO,
 
 
 def comparison_summary(receipt, vanilla, max_ratio):
-    """Per-dimension ratios for the receipt (evidence, not just a verdict)."""
+    """Per-dimension ratios for the receipt (evidence, not just a verdict).
+
+    An arm whose measured work differs from the baseline reports no ratio at all: the number
+    would be a speedup claim over a different amount of work, which is the one thing this
+    harness exists to prevent.
+    """
     summary = {}
     for dimension_id, row in sorted((receipt.get("dimensions") or {}).items()):
         reference = ((vanilla or {}).get("dimensions") or {}).get(dimension_id) or {}
@@ -658,6 +898,16 @@ def comparison_summary(receipt, vanilla, max_ratio):
         for arm_name in ("cold", "warm"):
             mine = row.get(arm_name) or {}
             theirs = reference.get(arm_name) or {}
+            if ((mine.get("chunks"), mine.get("non_air_blocks"))
+                    != (theirs.get("chunks"), theirs.get("non_air_blocks"))):
+                entry[arm_name] = {
+                    "skipped": "unequal work: chunk count or non-air blocks differ",
+                    "megu_chunks": mine.get("chunks"),
+                    "vanilla_chunks": theirs.get("chunks"),
+                    "megu_non_air_blocks": mine.get("non_air_blocks"),
+                    "vanilla_non_air_blocks": theirs.get("non_air_blocks"),
+                }
+                continue
             if mine.get("phase_ms") and theirs.get("phase_ms"):
                 entry[arm_name] = {
                     "megu_phase_ms": mine["phase_ms"],
@@ -692,9 +942,15 @@ def main(argv=None):
                         help="per-process timeout in seconds (default 900)")
     parser.add_argument("--workdir", metavar="PATH",
                         help="parent directory for scratch dumps (default: system temp)")
+    parser.add_argument("--print-vanilla-runner", action="store_true",
+                        help="print the recipe the vanilla baseline must declare in "
+                             "config.runner, then exit")
     args = parser.parse_args(argv)
 
     try:
+        if args.print_vanilla_runner:
+            print(json.dumps(VANILLA_RUNNER_RECIPE, indent=2, sort_keys=True))
+            return 0
         if args.run:
             if not args.binary:
                 raise PerfError("--run needs --binary <path> (the built binary to measure)")
@@ -745,7 +1001,8 @@ def main(argv=None):
             for finding in findings:
                 print(f"  FAIL {finding}")
             return 0 if not findings else 1
-        parser.error("give --run --binary ... or --verify-receipt RECEIPT")
+        parser.error("give --run --binary ... , --verify-receipt RECEIPT, or "
+                     "--print-vanilla-runner")
     except PerfError as error:
         print(f"m3 proof: ERROR: {error}", file=sys.stderr)
         return 2
