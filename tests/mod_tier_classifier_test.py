@@ -579,11 +579,17 @@ class ModTierClassifierTest(unittest.TestCase):
         self.assertIn("0xAB", delegated)
         for arm in delegated:
             for part in arm.split("|"):
-                opcode = int(part.strip(), 16)
-                self.assertTrue(
-                    opcode in mod_tier_classifier.OPCODE_OPERAND_LEN or opcode in (0xAA, 0xAB, 0xC4),
-                    f"0x{opcode:02x} has no width for the bytecode walker",
-                )
+                token = part.strip()
+                if "..=" in token:
+                    lo_s, hi_s = token.split("..=", 1)
+                    opcodes = range(int(lo_s.strip(), 16), int(hi_s.strip(), 16) + 1)
+                else:
+                    opcodes = (int(token, 16),)
+                for opcode in opcodes:
+                    self.assertTrue(
+                        opcode in mod_tier_classifier.OPCODE_OPERAND_LEN or opcode in (0xAA, 0xAB, 0xC4),
+                        f"0x{opcode:02x} has no width for the bytecode walker",
+                    )
         self.assertGreater(sync["tier2_safe_owner_count"], 0)
 
         rc, out = _run_main(mod_tier_classifier, ["--check-vm-sync"])

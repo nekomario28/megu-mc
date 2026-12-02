@@ -120,6 +120,7 @@ UNSAFE_EXPLICIT_ALLOWLIST = {
     "server-files/src/landlock_sandbox.rs",
     "core/src/landlock_sandbox.rs",
     "sdk/megu-mod-sdk/src/native_abi.rs",
+    "src/net_reactor.rs",
 }
 
 REMOVE_ZERO_BASELINE_COUNT = 5

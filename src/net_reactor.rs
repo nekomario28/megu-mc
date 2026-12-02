@@ -470,6 +470,10 @@ fn wait_ready(
         });
     }
     let millis = timeout.as_millis().clamp(1, MAX_WAIT_MS) as c_int;
+    // SAFETY: `fds` is a valid contiguous buffer of `fds.len()` initialized
+    // `PollFd` entries owned by this stack frame for the duration of the
+    // `poll(2)` syscall, and every raw fd comes from a live `TcpListener` or
+    // `TcpStream` borrowed for the entire call.
     let ready = unsafe { poll(fds.as_mut_ptr(), fds.len() as PollNfds, millis) };
     flags.clear();
     flags.resize(pending.len(), false);
