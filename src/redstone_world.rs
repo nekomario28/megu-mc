@@ -203,12 +203,13 @@ fn rs_block_from_state(reg: &BReg, state: u32) -> RsBlock {
             _ if path == "detector_rail" || path.ends_with("_detector_rail") => {
                 Some(RsBlock::DetectorRail { powered: powered() })
             }
-            // `LightningRodBlock` is a single vanilla block with no tag; both
-            // the name and `FACING`/`POWERED` are registry properties.
+            // `LightningRodBlock` is a single vanilla block with no tag;
+            // `FACING`/`POWERED`/`WATERLOGGED` are its registry properties.
             _ if path == "lightning_rod" || path.ends_with("_lightning_rod") => {
                 Some(RsBlock::LightningRod {
                     powered: powered(),
                     facing: facing()?,
+                    waterlogged: read("waterlogged").as_deref() == Some("true"),
                 })
             }
             _ => None,
@@ -397,11 +398,16 @@ fn state_from_rs_block(reg: &BReg, block: &RsBlock) -> Option<u32> {
         // `DetectorRailBlock.checkPressed` write their own properties in their
         // host tick, and `RsBlock` is the read side of that state.
         RsBlock::PressurePlate { .. } | RsBlock::DetectorRail { .. } => return None,
-        // `LightningRodBlock` is the one fully determined source: its only
-        // properties are `FACING` and `POWERED`.
-        RsBlock::LightningRod { powered, facing } => {
+        // `LightningRodBlock` is fully determined by `FACING`, `POWERED`,
+        // and `WATERLOGGED`.
+        RsBlock::LightningRod {
+            powered,
+            facing,
+            waterlogged,
+        } => {
             prop("facing", facing.property().into());
             prop("powered", powered.to_string());
+            prop("waterlogged", waterlogged.to_string());
             "minecraft:lightning_rod"
         }
     };

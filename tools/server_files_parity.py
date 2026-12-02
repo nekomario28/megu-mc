@@ -6,17 +6,19 @@ Two drift classes this gate pins, both pure source parsing — no build, no
 JAR, no ``assets/``:
 
 1. **Key-table parity.** ``src/server_config.rs::SERVER_PROPERTIES_KEYS``
-   maps the Vanilla ``server.properties`` keys the runtime honours to their
-   ``MEGU_*`` environment variables. ``server-files/src/properties.rs``'s
-   typed ``ServerProperties`` accessors name the keys the dedicated-server
-   file layer reads and writes. The two sets legitimately differ today —
-   server-files supports more Vanilla keys than the runtime maps, and the
-   runtime maps a few keys server-files does not type — so the gate does
-   not demand equality. It demands the *documented* delta: the exact
-   intersection, the exact root-only set and the exact server-files-only
-   set are ratcheted against ``EXPECTED_ROOT_ONLY``/``EXPECTED_SERVER_FILES_ONLY``.
-   Any NEW divergence in either direction fails immediately instead of
-   silently appearing.
+   maps the Vanilla ``server.properties`` keys a launcher may override to
+   their ``MEGU_*`` environment variables. ``server-files/src/properties.rs``
+   types Vanilla 1.21.1's whole ``server.properties`` schema
+   (``VANILLA_PROPERTY_SPECS``), and its ``ServerProperties`` accessors name
+   the keys the dedicated-server file layer reads and writes. The two sets
+   legitimately differ — one is the runtime's override surface, the other is
+   the file's schema — so the gate does not demand equality. It demands the
+   *documented* delta: the exact intersection, the exact root-only set and
+   the exact server-files-only set are ratcheted against
+   ``EXPECTED_ROOT_ONLY``/``EXPECTED_SERVER_FILES_ONLY``. Any NEW divergence
+   in either direction fails immediately instead of silently appearing, and
+   a key the extraction cannot read fails rather than vanishing from the
+   table.
 
 2. **Canonical JSON escaper.** ``server-files/src/json.rs`` is the crate's
    JSON string escaper: since ``ac6f73bb`` it delegates to the
@@ -49,35 +51,74 @@ PROPERTIES_FILE = "server-files/src/properties.rs"
 JSON_FILE = "server-files/src/json.rs"
 SERVER_FILES_SRC = "server-files/src"
 
-# The ratcheted known delta, measured on the tree this gate was added to.
+# The ratcheted known delta, measured on the tree this gate runs on.
 # `root-only`: keys SERVER_PROPERTIES_KEYS maps that server-files does not
 # type. `server-files-only`: keys the typed ServerProperties surface reads
 # or writes that the runtime's env-var table does not map.
-# `enable-command-block`/`resource-pack`/`require-resource-pack` joined the
-# root table when MEGU_* runtime consumers were wired (CFG-SERVER-1);
-# `enforce-secure-profile` moved to the shared set for the same reason.
-EXPECTED_ROOT_ONLY = frozenset(
-    {
-        "server-ip",
-        "player-idle-timeout",
-        "op-permission-level",
-        "allow-flight",
-        "enable-command-block",
-        "resource-pack",
-        "require-resource-pack",
-    }
-)
+#
+# Why the delta has this shape — the two tables own different things:
+#
+# * server-files types Vanilla 1.21.1's whole `server.properties` schema
+#   (`VANILLA_PROPERTY_SPECS`), so a Vanilla file loads, validates and
+#   round-trips; `SERVER_PROPERTIES_KEYS` only maps the keys a launcher may
+#   override through `MEGU_*`. The schema tail is therefore server-files-only,
+#   while the keys both layers name (`view-distance`, `max-players`, `pvp`,
+#   `allow-flight`, `enable-command-block`, `op-permission-level`,
+#   `player-idle-timeout`, `generator-settings`, `resource-pack`,
+#   `require-resource-pack`, `network-compression-threshold`, …) are shared.
+# * `announce-player-achievements` is the schema's `PropertyKind::Removed`
+#   marker: 1.21.1 still reads it into a field, honours nothing, and never
+#   writes it back.
+# * `resource-pack-hash` is 1.21.1's deprecated alias of `resource-pack-sha1`.
+# * `server-ip` is the only root-only key: the bind address is a runtime
+#   listener concern (`MEGU_BIND_ADDR`), and the typed layer reaches the key
+#   through the generic schema loop with no dedicated accessor.
+EXPECTED_ROOT_ONLY = frozenset({"server-ip"})
 EXPECTED_SERVER_FILES_ONLY = frozenset(
     {
-        "level-name",
-        "enable-rcon",
-        "enable-query",
-        "query.port",
-        "minimap-mode",
+        "accepts-transfers",
         "allow-cave-map",
         "allow-mob-radar",
-        "player-radar-scope",
+        "allow-nether",
         "allow-waypoint-teleport",
+        "announce-player-achievements",
+        "broadcast-console-to-ops",
+        "broadcast-rcon-to-ops",
+        "bug-report-link",
+        "enable-jmx-monitoring",
+        "enable-query",
+        "enable-rcon",
+        "enable-status",
+        "entity-broadcast-range-percentage",
+        "force-gamemode",
+        "function-permission-level",
+        "generate-structures",
+        "hardcore",
+        "hide-online-players",
+        "initial-disabled-packs",
+        "initial-enabled-packs",
+        "level-name",
+        "log-ips",
+        "max-chained-neighbor-updates",
+        "max-tick-time",
+        "max-world-size",
+        "minimap-mode",
+        "player-radar-scope",
+        "prevent-proxy-connections",
+        "query.port",
+        "rate-limit",
+        "region-file-compression",
+        "resource-pack-hash",
+        "resource-pack-id",
+        "resource-pack-prompt",
+        "resource-pack-sha1",
+        "spawn-animals",
+        "spawn-monsters",
+        "spawn-npcs",
+        "spawn-protection",
+        "sync-chunk-writes",
+        "text-filtering-config",
+        "use-native-transport",
     }
 )
 
@@ -354,18 +395,37 @@ def _unescape_key(content):
 # ---------------------------------------------------------------------------
 
 KEY_TABLE_DECL = re.compile(r"\bSERVER_PROPERTIES_KEYS\b")
+# One `("key", "ENV")` entry. The trailing comma a multi-line tuple carries
+# (`("network-compression-threshold",\n "MEGU_…",\n),`) is optional, so a
+# reformatted table cannot drop an entry from the parsed set.
 KEY_TUPLE = re.compile(
-    r'\(\s*"((?:[^"\\\n]|\\.)*)"\s*,\s*"((?:[^"\\\n]|\\.)*)"\s*\)'
+    r'\(\s*"((?:[^"\\\n]|\\.)*)"\s*,\s*"((?:[^"\\\n]|\\.)*)"\s*,?\s*\)'
 )
+# Every `("key",` head in the table span, parsed or not — see `config_keys`.
+KEY_HEAD = re.compile(r'\(\s*"((?:[^"\\\n]|\\.)*)"\s*,')
 
 # Typed-key call sites in properties.rs, located on masked code (strings are
 # blanked there) and read back from raw: doc.get("k"), doc.set("k", …) —
-# including the `self\n.doc\n.get(` chain style — and the prop_* helpers whose
-# first argument after `&self.doc,` is the key literal.
+# including the `self\n.doc\n.get(` chain style — and the `prop_*` helpers,
+# whose first argument after `&self.doc,` is the key literal.
 DOC_ACCESS = re.compile(r"(?<!\w)doc\s*\.\s*(?:get|set)\s*\(")
-PROP_ACCESS = re.compile(
-    r"\bprop_(?:bool|str|u16|i64)\s*\(\s*&\s*self\s*\.\s*doc\s*,\s*"
-)
+PROP_FN_DECL = re.compile(r"\bfn\s+(prop_[A-Za-z0-9_]+)\s*\(")
+
+
+def prop_access(raw):
+    """`prop_*(&self.doc,` call sites, helper names taken from the file.
+
+    The helper set is read from ``fn prop_*`` declarations rather than pinned
+    here, so a new helper (`prop_text`) is covered the day it is added. The
+    pattern stops at the comma on purpose: `production_code` blanks string
+    literals, so a trailing `\\s*` would swallow the masked key and the site
+    would resolve to no key at all.
+    """
+    helpers = sorted(set(PROP_FN_DECL.findall(raw)))
+    if not helpers:
+        return None
+    alternation = "|".join(re.escape(name[len("prop_") :]) for name in helpers)
+    return re.compile(rf"\bprop_(?:{alternation})\s*\(\s*&\s*self\s*\.\s*doc\s*,")
 
 
 def config_keys(root):
@@ -382,10 +442,21 @@ def config_keys(root):
         raise ValueError(f"SERVER_PROPERTIES_KEYS has no table in {CONFIG_FILE}")
     end = _balanced_end(code, bracket, "[", "]")
     keys = []
-    for key, _env in KEY_TUPLE.findall(raw[bracket:end]):
+    span = raw[bracket:end]
+    for key, _env in KEY_TUPLE.findall(span):
         key = _unescape_key(key)
         if key not in keys:
             keys.append(key)
+    # A tuple KEY_TUPLE cannot read would silently vanish from the table (a
+    # trailing comma did exactly that for `network-compression-threshold`),
+    # so every `("key",` head in the span must have been captured.
+    for head in KEY_HEAD.findall(span):
+        head = _unescape_key(head)
+        if head not in keys:
+            raise ValueError(
+                f"SERVER_PROPERTIES_KEYS entry {head!r} in {CONFIG_FILE} was "
+                f"not parsed — extend KEY_TUPLE instead of dropping the key"
+            )
     return keys
 
 
@@ -394,8 +465,12 @@ def typed_keys(root):
     path = root / PROPERTIES_FILE
     raw = path.read_text(errors="replace")
     code = production_code(raw)
+    regexes = [DOC_ACCESS]
+    access = prop_access(raw)
+    if access is not None:
+        regexes.append(access)
     keys = []
-    for regex in (DOC_ACCESS, PROP_ACCESS):
+    for regex in regexes:
         for match in regex.finditer(code):
             key = rust_string_at(raw, match.end())
             if key is not None and key not in keys:

@@ -2682,14 +2682,10 @@
   // -- Latest release pill + OS-aware download links -----------------------
 
   var DOWNLOAD_TARGET_LABEL = {
-    "windows-x86_64": "Windows x64",
-    "windows-arm64": "Windows ARM64",
-    "macos-arm64": "macOS Apple Silicon",
-    "macos-x86_64": "macOS Intel",
-    "linux-x86_64": "Linux x86_64 (glibc)",
+    "windows-x64": "Windows x64",
+    "macos-universal": "macOS (universal)",
+    "linux-x64": "Linux x86_64 (glibc)",
     "linux-arm64": "Linux ARM64 (glibc)",
-    "linux-x86_64-musl": "Linux x86_64 (musl)",
-    "linux-arm64-musl": "Linux ARM64 (musl)",
   };
 
   // Client-side OS detection from the least-spoofable hints available —
@@ -2709,15 +2705,18 @@
       "").toLowerCase();
     var arm = /arm|aarch64/.test(arch);
     if (probe.indexOf("win") !== -1) {
-      return arm ? "windows-arm64" : "windows-x86_64";
+      // The universal bundles ship one x64 Windows build; Windows ARM64 is an
+      // opt-in lane that only exists on include_extra_targets releases.
+      return "windows-x64";
     }
     if (probe.indexOf("mac") !== -1 || probe.indexOf("darwin") !== -1) {
-      return arm ? "macos-arm64" : "macos-x86_64";
+      // The macOS bundle is lipo'd universal, so no architecture split.
+      return "macos-universal";
     }
     if (probe.indexOf("linux") !== -1 || probe.indexOf("x11") !== -1) {
-      // Browser APIs cannot reliably identify glibc versus musl. Default to
-      // glibc and keep both musl builds visible as explicit choices.
-      return arm ? "linux-arm64" : "linux-x86_64";
+      // The universal Linux bundles are glibc builds; musl remains an opt-in
+      // lane and is never silently substituted.
+      return arm ? "linux-arm64" : "linux-x64";
     }
     return "";
   }
@@ -2731,22 +2730,28 @@
       (target.indexOf("windows-") === 0 ? ".exe" : "");
   }
 
-  // Exact per-target installer asset only — never a coarse OS fallback, so a
-  // row for a different CPU architecture is never silently rewritten.
-  function exactTargetAsset(assets, target) {
-    if (!Array.isArray(assets) || !target) {
+  // Look up one published asset by its exact name. index.html spells the
+  // published file name out on every static download row, so the page never
+  // re-derives a bundle or installer filename from a rule that could drift
+  // from the release workflow.
+  function assetByName(assets, name) {
+    if (!Array.isArray(assets) || !name) {
       return null;
     }
-    var expectedName = installerAssetName(target);
-    for (var e = 0; e < assets.length; e++) {
-      var exact = assets[e];
-      if (exact && exact.name === expectedName &&
-          typeof exact.url === "string" &&
-          exact.url.indexOf("https://github.com/") === 0) {
-        return exact;
+    for (var i = 0; i < assets.length; i++) {
+      var asset = assets[i];
+      if (asset && asset.name === name && typeof asset.url === "string" &&
+          asset.url.indexOf("https://github.com/") === 0) {
+        return asset;
       }
     }
     return null;
+  }
+
+  // Exact per-target installer asset only — never a coarse OS fallback, so a
+  // row for a different CPU architecture is never silently rewritten.
+  function exactTargetAsset(assets, target) {
+    return assetByName(assets, installerAssetName(target));
   }
 
   // Pick the best download asset for this visitor's OS and architecture. The cross-platform
@@ -2856,50 +2861,25 @@
         prismBtn.setAttribute("hidden", "");
       }
     }
-    // Dynamic release rows must point into this exact release. Remove the
-    // pinned fallback when a newer tag lacks that target, so the older asset
-    // cannot appear to belong to the newer release.
+    // Dynamic download rows must point into this exact release. Each row
+    // carries the published asset name it links to, so the row is hidden —
+    // never left pointing at an older tag — when this release lacks it.
     if (Array.isArray(st.assets) && document.querySelectorAll) {
       Array.prototype.forEach.call(
-        document.querySelectorAll("[data-release-target]"),
+        document.querySelectorAll("[data-download-asset]"),
         function (row) {
-          var rowAsset = exactTargetAsset(
-            st.assets, row.getAttribute("data-release-target"));
+          var asset = assetByName(
+            st.assets, row.getAttribute("data-download-asset"));
           var parentRow = row.closest ? row.closest("tr") : null;
-          if (rowAsset) {
-            row.setAttribute("href", rowAsset.url);
+          if (asset) {
+            row.setAttribute("href", asset.url);
             row.removeAttribute("hidden");
+            row.removeAttribute("aria-disabled");
             if (parentRow) parentRow.removeAttribute("hidden");
           } else {
             row.removeAttribute("href");
             row.setAttribute("hidden", "");
             row.setAttribute("aria-disabled", "true");
-            if (parentRow) parentRow.setAttribute("hidden", "");
-          }
-        });
-      Array.prototype.forEach.call(
-        document.querySelectorAll("[data-server-archive]"),
-        function (link) {
-          var target = link.getAttribute("data-server-archive");
-          var name = "megu-" + st.version + "-" + target + ".tar.gz";
-          var archive = null;
-          for (var a = 0; a < st.assets.length; a++) {
-            if (st.assets[a] && st.assets[a].name === name &&
-                typeof st.assets[a].url === "string" &&
-                st.assets[a].url.indexOf("https://github.com/") === 0) {
-              archive = st.assets[a];
-              break;
-            }
-          }
-          var parentRow = link.closest ? link.closest("tr") : null;
-          if (archive) {
-            link.setAttribute("href", archive.url);
-            link.removeAttribute("hidden");
-            if (parentRow) parentRow.removeAttribute("hidden");
-          } else {
-            link.removeAttribute("href");
-            link.setAttribute("hidden", "");
-            link.setAttribute("aria-disabled", "true");
             if (parentRow) parentRow.setAttribute("hidden", "");
           }
         });

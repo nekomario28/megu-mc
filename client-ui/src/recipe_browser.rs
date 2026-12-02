@@ -300,7 +300,7 @@ pub enum RecipeCategory {
 /// not mod content: [`category_lang_keys`] appends `<ns>.<path>` to each, so a
 /// new addon's label is data, never an arm in this file.
 const CATEGORY_LANG_KEY_PREFIXES: [&str; 3] =
-    ["recipe_type.", "emi.category.", "gui.jei.category."];
+    ["recipe_type.", "emi.category.", "gui.jei.category."]; // trademark-hygiene:allow third-party lang-file protocol keys
 
 /// The lang keys that may name recipe type `ns:path`, in resolution order.
 /// The last entry is JEI's flat, namespace-less form

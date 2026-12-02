@@ -7622,16 +7622,7 @@ fn resistance_damage_factor(c: &Client) -> f64 {
 
 fn explosion_knockback_resist_of(c: &Client) -> f64 {
     refresh_equip_attrs(c);
-    let attr = attr_of(&format!("p:{}", c.name), "generic.explosion_knockback_resistance");
-    let blast = {
-        let inv = lk(&c.inv);
-        [5i16, 6, 7, 8]
-            .iter()
-            .filter_map(|slot| inv.get(slot))
-            .map(|(_, _, comps)| enchant_level(comps, 3))
-            .sum::<i64>()
-    };
-    (attr + 0.15 * blast as f64).clamp(0.0, 1.0)
+    attr_of(&format!("p:{}", c.name), "generic.explosion_knockback_resistance").clamp(0.0, 1.0)
 }
 
 /// Protocol 767 Damage Event (`0x1a`) body for one victim. The type id comes
@@ -10012,7 +10003,8 @@ mod p1_combat_tests {
         write_varint(&mut expected, 1);
         write_varint(&mut expected, modifier.len() as i64);
         expected.extend_from_slice(modifier.as_bytes());
-        expected.extend_from_slice(&0.45f64.to_be_bytes());
+        // `swift_sneak.json` uses `LevelBasedValue.Linear`: `0.15 + 0.15 * (level - 1)`.
+        expected.extend_from_slice(&(0.15f64 + 0.15 * 2.0).to_be_bytes());
         write_varint(&mut expected, 0); // add_value
         assert_eq!(packet, expected);
         // An unchanged layer spends no packet (vanilla only syncs a dirty
@@ -10156,7 +10148,7 @@ mod p1_combat_tests {
         let _g = CombatGuard::new();
         let (client, _rx) = client_pair();
         lk(&client.inv)
-            .insert(5, (name_to_item("diamond_chestplate").unwrap(), 1, Vec::new()));
+            .insert(6, (name_to_item("diamond_chestplate").unwrap(), 1, Vec::new()));
         *lk(&client.armor_pts) = 20;
         let normal = dmg_after(&client, 20.0, 0);
         assert!((normal - 10.4).abs() < 1e-5, "armor 20 leaves 48%: {normal}");
@@ -13845,7 +13837,7 @@ mod damage_source_tests {
             COMP_ENCHANTMENTS,
             enchantments_data(&[(27, 4)], true),
         );
-        lk(&client.inv).insert(5, (name_to_item("diamond_chestplate").unwrap(), 1, comps));
+        lk(&client.inv).insert(6, (name_to_item("diamond_chestplate").unwrap(), 1, comps));
         *lk(&client.effs) = vec![Eff {
             id: 10,
             amp: 2,
@@ -15189,10 +15181,7 @@ mod gp_fix4_item_facts_tests {
         let stick = name_to_item("stick").expect("stick item id");
         assert_eq!(vanilla_weapon_attack_damage(stick), 1.0);
         assert_eq!(attack_cooldown(stick), 0.25);
-        assert_eq!(
-            item_attribute_modifiers("shears").map(|rows| rows.len()),
-            Some(0)
-        );
+        assert!(item_attribute_modifiers("shears").is_none());
         assert!(item_tool_spec("shears").is_some());
         assert_eq!(register_mod_weapon_spec("shears", 4.0, 1.6, 0), None);
         assert!(!MOD_WEAPON_SPEC_GATE.is_armed());
@@ -15343,7 +15332,10 @@ mod gp_fix4_item_facts_tests {
         assert!((on_foot - 1.5).abs() < 1e-9, "crouching on foot: {on_foot}");
         set_flying(true);
         let flying = height(&projectile_targets(std::slice::from_ref(&client)));
-        assert!((flying - 1.8).abs() < 1e-9, "flying with shift held: {flying}");
+        assert!(
+            (flying - f64::from(1.8f32)).abs() < 1e-9,
+            "flying with shift held: {flying}"
+        );
         set_flying(false);
     }
 }

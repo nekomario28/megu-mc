@@ -126,6 +126,8 @@ fn err(message: impl Into<String>) -> String {
 /// second implementation in this module would be a second authority for one
 /// byte layout, while every frame that *is* here is a big-endian
 /// registry/manifest frame and the GUI ABI is little-endian.
+///
+/// trademark-hygiene:allow Megu's own `megu:mod_menu_open_v1` wire channel name
 pub const MOD_MENU_OPEN_CHANNEL: &str = "megu:mod_menu_open_v1";
 
 // ---------------------------------------------------------------------------

@@ -61,22 +61,148 @@ PUBLIC_DECL = re.compile(
 )
 STRING_LITERAL = re.compile(r'"(?:\\.|[^"\\])*"')
 ENUM_VARIANT = re.compile(r"^\s*([A-Z][A-Za-z0-9_]*)\s*(?:[,=({]|$)")
+INLINE_TEST_MOD = re.compile(
+    r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*\{"
+)
 
 
 def production_lines(text: str) -> list[str]:
-    """Return lines before an inline `#[cfg(test)] mod tests` module.
+    """Return `text`'s lines with every inline `#[cfg(test)]` module blanked.
 
     External integration tests are outside this audit's source scope.  Inline
     unit tests often pin compatibility-parser behavior using real third-party
-    IDs; those parser inputs are not built-in UI/public API names either.
+    IDs; those parser inputs are not built-in UI/public API names either.  That
+    exemption belongs to the `#[cfg(test)]` *attribute*, not to one module
+    name: `mod tests`, `mod recipe_browser_loot_chance_tests` and
+    `mod category_lang_tests` are all masked.
+
+    Masked lines are emptied rather than dropped, so a reported line number
+    stays the file's own, and scanning continues past the module: truncating
+    the file at the first test module would silently stop auditing every
+    production line that follows one.
     """
     lines = text.splitlines()
-    for index, line in enumerate(lines):
-        if "#[cfg(test)]" in line:
-            tail = "\n".join(lines[index:index + 4])
-            if re.search(r"\bmod\s+(tests|test)\b", tail):
-                return lines[:index]
-    return lines
+    code = strip_literals(text).splitlines()
+    masked = list(lines)
+    index = 0
+    while index < len(code):
+        if "#[cfg(test)]" not in code[index]:
+            index += 1
+            continue
+        header = next(
+            (
+                lookahead
+                for lookahead in range(index, min(len(code), index + 4))
+                if INLINE_TEST_MOD.match(code[lookahead])
+            ),
+            None,
+        )
+        end = None if header is None else item_end(code, header)
+        if end is None:
+            # A `#[cfg(test)]` item that is not an inline braced module (a
+            # `mod foo;` file reference, a `use`, a helper `fn`) stays scanned.
+            index += 1
+            continue
+        for line in range(index, end + 1):
+            masked[line] = ""
+        index = end + 1
+    return masked
+
+
+def strip_literals(text: str) -> str:
+    """Blank Rust comments and string/char literals, preserving line breaks.
+
+    Brace counting needs code only: a test fixture may hold a raw string whose
+    own lines start with `}`, and a `//` comment may hold an unbalanced brace.
+    """
+    out: list[str] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        ch = text[index]
+        if ch == "/" and text.startswith("//", index):
+            while index < length and text[index] != "\n":
+                out.append(" ")
+                index += 1
+            continue
+        if ch == "/" and text.startswith("/*", index):
+            depth = 0
+            while index < length:
+                if text.startswith("/*", index):
+                    depth += 1
+                    out.extend((" ", " "))
+                    index += 2
+                    continue
+                if text.startswith("*/", index):
+                    depth -= 1
+                    out.extend((" ", " "))
+                    index += 2
+                    if depth <= 0:
+                        break
+                    continue
+                out.append("\n" if text[index] == "\n" else " ")
+                index += 1
+            continue
+        if ch == "r" and text.startswith(("#", '"'), index + 1):
+            hashes = 0
+            probe = index + 1
+            while probe < length and text[probe] == "#":
+                hashes += 1
+                probe += 1
+            if probe < length and text[probe] == '"':
+                terminator = '"' + "#" * hashes
+                stop = text.find(terminator, probe + 1)
+                stop = length if stop < 0 else stop + len(terminator)
+                while index < stop:
+                    out.append("\n" if text[index] == "\n" else " ")
+                    index += 1
+                continue
+        if ch == '"':
+            index += 1
+            while index < length:
+                if text[index] == "\\":
+                    # Escape, or a line continuation: keep the line break so
+                    # blanked literals stay aligned with the original lines.
+                    for _ in range(2):
+                        if index < length:
+                            out.append("\n" if text[index] == "\n" else " ")
+                            index += 1
+                    continue
+                if text[index] == '"':
+                    out.append(" ")
+                    index += 1
+                    break
+                out.append("\n" if text[index] == "\n" else " ")
+                index += 1
+            continue
+        if ch == "'":
+            # A char literal is closed by its own quote; a lifetime is not.
+            probe = index + 2
+            if text.startswith("\\", index + 1):
+                probe = index + 3
+                while probe < length and text[probe] != "'":
+                    probe += 1
+            if probe < length and text[probe] == "'":
+                while index <= probe:
+                    out.append("\n" if text[index] == "\n" else " ")
+                    index += 1
+                continue
+        out.append(ch)
+        index += 1
+    return "".join(out)
+
+
+def item_end(code: list[str], header: int) -> int | None:
+    """Index of the line holding the `}` that closes the item opened at `header`."""
+    depth = 0
+    opened = False
+    for index in range(header, len(code)):
+        line = code[index]
+        depth += line.count("{") - line.count("}")
+        opened = opened or "{" in line
+        if opened and depth <= 0:
+            return index
+    return None
 
 
 def strip_line_comment(line: str) -> str:
@@ -314,6 +440,7 @@ def scan_file(root: Path, rel: str) -> list[dict[str, object]]:
 
 def scan(root: Path) -> list[dict[str, object]]:
     findings: list[dict[str, object]] = []
+    scanned: set[str] = set()
     # client-ui and proto were the original surface; client-gpu, client-kernel,
     # state-store, mod-offload and wasm-mod-runtime measure clean and are now
     # held to the same standard. client-port, client-app, core and
@@ -327,10 +454,18 @@ def scan(root: Path) -> list[dict[str, object]]:
         src_dir = root / subdir
         if src_dir.is_dir():
             for path in sorted(src_dir.rglob("*.rs")):
-                findings.extend(scan_file(root, path.relative_to(root).as_posix()))
+                rel = path.relative_to(root).as_posix()
+                if rel in scanned:
+                    continue
+                scanned.add(rel)
+                findings.extend(scan_file(root, rel))
+    # `SCAN_FILES` extends the covered surface with individual files; a file
+    # already reached through a scanned crate must not be reported twice.
     for rel in SCAN_FILES:
-        if (root / rel).is_file():
-            findings.extend(scan_file(root, rel))
+        if rel in scanned or not (root / rel).is_file():
+            continue
+        scanned.add(rel)
+        findings.extend(scan_file(root, rel))
     return findings
 
 

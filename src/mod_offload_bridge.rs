@@ -2174,6 +2174,53 @@ mod mod_offload_bridge_tests {
         *mod_offload_bridge().lock().unwrap_or_else(|e| e.into_inner()) = ModOffloadBridge::new();
     }
 
+    /// Pin this process to "the offload bridge owns Create cells" for the
+    /// duration of one test.
+    ///
+    /// [`ModOffloadBridge::live_factory_owns_create_cells`] reads the
+    /// process-global `block_registry::live_create_enabled` flag, and while it
+    /// is set, `place_create_block` refuses every world cell (one position, one
+    /// kinetic owner) instead of mirroring it into the bridge's factory. That
+    /// flag lives for the whole test binary, so a sibling test that arms the
+    /// Create adapter would silently turn every placement here into a no-op —
+    /// the assertions would then measure test ordering, not bridge behaviour.
+    /// `block_registry::LIVE_CREATE_TEST_GATE` is the sanctioned override
+    /// (2 = force off); the previous value is restored on drop so this module
+    /// never decides process-wide ownership for anyone else.
+    #[cfg(feature = "mod-suite")]
+    struct MobCreateCellsOwnedByBridge(u8);
+
+    #[cfg(feature = "mod-suite")]
+    impl MobCreateCellsOwnedByBridge {
+        fn pinned() -> Self {
+            Self(crate::block_registry::LIVE_CREATE_TEST_GATE.swap(
+                2,
+                std::sync::atomic::Ordering::Relaxed,
+            ))
+        }
+    }
+
+    #[cfg(feature = "mod-suite")]
+    impl std::ops::Drop for MobCreateCellsOwnedByBridge {
+        fn drop(&mut self) {
+            crate::block_registry::LIVE_CREATE_TEST_GATE
+                .store(self.0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Without `mod-suite` there is no live Create runtime that could own world
+    /// cells: `live_factory_owns_create_cells` is a constant `false`, so the
+    /// pin has nothing to override.
+    #[cfg(not(feature = "mod-suite"))]
+    struct MobCreateCellsOwnedByBridge;
+
+    #[cfg(not(feature = "mod-suite"))]
+    impl MobCreateCellsOwnedByBridge {
+        fn pinned() -> Self {
+            Self
+        }
+    }
+
     #[test]
     fn mod_offload_bridge_glue_actors_and_checked_disassembly() {
         // Touches process-global server state; serialized on the world guard.
@@ -2618,6 +2665,8 @@ mod mod_offload_bridge_tests {
         // Touches process-global server state; serialized on the world guard.
 
         let _guard = crate::world_guard();
+        // Placement below is the bridge's own factory, so pin cell ownership.
+        let _create_owner = MobCreateCellsOwnedByBridge::pinned();
 
         let mut bridge = ModOffloadBridge::new();
         let shaft = create_shaft_state(&mut bridge);
@@ -2645,6 +2694,8 @@ mod mod_offload_bridge_tests {
         // Touches process-global server state; serialized on the world guard.
 
         let _guard = crate::world_guard();
+        // Placement below is the bridge's own factory, so pin cell ownership.
+        let _create_owner = MobCreateCellsOwnedByBridge::pinned();
 
         let mut bridge = ModOffloadBridge::new();
         let shaft = create_shaft_state(&mut bridge);
@@ -2690,6 +2741,8 @@ mod mod_offload_bridge_tests {
         // Touches process-global server state; serialized on the world guard.
 
         let _guard = crate::world_guard();
+        // Placement below is the bridge's own factory, so pin cell ownership.
+        let _create_owner = MobCreateCellsOwnedByBridge::pinned();
 
         let mut saved = ModOffloadBridge::new();
         let shaft = create_shaft_state(&mut saved);
@@ -2717,6 +2770,8 @@ mod mod_offload_bridge_tests {
         let _guard = crate::world_guard();
 
         let _serial = MOB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Placement below is the bridge's own factory, so pin cell ownership.
+        let _create_owner = MobCreateCellsOwnedByBridge::pinned();
         let mut src = ModOffloadBridge::new();
         src.enable_create();
         let wheel_x = src
@@ -2824,6 +2879,9 @@ mod mod_offload_bridge_tests {
         }
 
         let _w = world_guard();
+        // The placed Create block below only reaches the factory tier while the
+        // bridge is the Create cell owner, so pin ownership for both passes.
+        let _create_owner = MobCreateCellsOwnedByBridge::pinned();
         let reg = core_create_registry(DEFAULT_BASE_STATE_ID);
         let shaft = reg.default_state("create:shaft").unwrap();
         let wheel = reg.default_state("create:water_wheel").unwrap();

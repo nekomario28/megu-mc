@@ -8029,12 +8029,7 @@ impl ConfigLink {
     /// link.seed_play_client_information(me.eid);
     /// ```
     ///
-    /// `ClientInformationLease` then releases the entry with the session. That
-    /// one line lives in a file this lane does not own (SET-CLIENTINFO-1 and the
-    /// session lane do), so the seam is complete and named here while the call
-    /// site lands there; the alternative — writing the table from this file with
-    /// no entity id — cannot key the record.
-    #[allow(dead_code)]
+    /// `ClientInformationLease` then releases the entry with the session.
     fn seed_play_client_information(&self, eid: i32) {
         let Some(record) = self.client_information.clone() else {
             return;
@@ -24535,6 +24530,7 @@ mod w3_tests {
         let mut attack = Vec::new();
         write_varint(&mut attack, i64::from(vic.eid));
         write_varint(&mut attack, 1);
+        attack.push(0); // sneaking: bool (Protocol 767 ServerboundInteractPacket)
 
         apply_runtime_server_config(None, None, None, Some(false), None, None);
         send_packet(&mut atk_cli, 0x16, attack.clone()).unwrap();

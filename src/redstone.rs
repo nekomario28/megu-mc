@@ -445,10 +445,12 @@ enum RsBlock {
         powered: bool,
     },
     /// `LightningRodBlock`: a struck rod is `POWERED` for the 8 game ticks its
-    /// own tick counts down, and `FACING` is the side it is attached to.
+    /// own tick counts down, `FACING` is the side it is attached to, and
+    /// `WATERLOGGED` tracks fluid occupancy for full registry round-trips.
     LightningRod {
         powered: bool,
         facing: RsDir,
+        waterlogged: bool,
     },
 }
 
@@ -587,6 +589,7 @@ impl RsBlock {
             Self::LightningRod {
                 powered: true,
                 facing,
+                ..
             } if toward == facing.opposite() => 15,
             _ => 0,
         }
@@ -979,12 +982,16 @@ fn rs_sculk_sensor_evaluate(
         0
     };
     let active_ticks = rs_sculk_active_ticks(calibrated);
-    let phase = match elapsed_ticks {
-        Some(ticks) if u64::from(ticks) < active_ticks => RsSculkPhase::Active,
-        Some(ticks) if u64::from(ticks) < active_ticks + RS_SCULK_COOLDOWN_TICKS => {
-            RsSculkPhase::Cooldown
+    let phase = if emitter_no_physics {
+        RsSculkPhase::Inactive
+    } else {
+        match elapsed_ticks {
+            Some(ticks) if u64::from(ticks) < active_ticks => RsSculkPhase::Active,
+            Some(ticks) if u64::from(ticks) < active_ticks + RS_SCULK_COOLDOWN_TICKS => {
+                RsSculkPhase::Cooldown
+            }
+            _ => RsSculkPhase::Inactive,
         }
-        _ => RsSculkPhase::Inactive,
     };
     RsSculkEvaluation {
         phase,
@@ -2968,6 +2975,7 @@ mod redstone_tests {
                 RsBlock::LightningRod {
                     powered: true,
                     facing: RsDir::from_property(facing).unwrap(),
+                    waterlogged: false,
                 }
             );
             assert_eq!(state_from_rs_block(reg, &block), Some(state), "{facing}");
@@ -4520,6 +4528,7 @@ mod redstone_tests {
             let rod = RsBlock::LightningRod {
                 powered: true,
                 facing,
+                waterlogged: false,
             };
             assert!(rod.is_signal_source());
             for dir in RsDir::ALL {
@@ -4532,7 +4541,8 @@ mod redstone_tests {
             assert_eq!(
                 RsBlock::LightningRod {
                     powered: false,
-                    facing
+                    facing,
+                    waterlogged: false,
                 }
                 .weak_signal(RsDir::Up),
                 0
@@ -4552,7 +4562,8 @@ mod redstone_tests {
         assert!(rs_should_connect_to(
             RsBlock::LightningRod {
                 powered: false,
-                facing: RsDir::Up
+                facing: RsDir::Up,
+                waterlogged: false,
             },
             Some(RsDir::Down)
         ));
@@ -4722,6 +4733,7 @@ mod redstone_tests {
             RsBlock::LightningRod {
                 powered: false,
                 facing: RsDir::Up,
+                waterlogged: false,
             },
         );
         assert_eq!(dust(&grid, dust_pos).power, 0);
@@ -4731,6 +4743,7 @@ mod redstone_tests {
             RsBlock::LightningRod {
                 powered: true,
                 facing: RsDir::Up,
+                waterlogged: false,
             },
         );
         assert_eq!(dust(&grid, dust_pos).power, 15);

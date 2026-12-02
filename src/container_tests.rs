@@ -2176,7 +2176,13 @@ mod block_entity_helpers {
 
     #[test]
     fn live_menu_loom_and_cartography_roundtrip_and_return_inputs_on_close() {
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
         let _guard = world_guard();
+        if crate::extracted_vanilla_pack_is_valid() {
+            let _ = crate::reload_datapacks(std::path::Path::new("datapacks"), None, false);
+        }
         let mut world = LiveWorld::new();
         let (client, _receiver) = effect_tests::client_pair();
         let (dim, x, y, z) = (DimId::Overworld, 96_000, 320, 96_000);

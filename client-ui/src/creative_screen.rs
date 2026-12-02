@@ -1369,12 +1369,16 @@ pub fn creative_catalog() -> Arc<CreativeCatalog> {
 
 /// The artifact section that carries vanilla's own tab split.
 const CREATIVE_TABS_SECTION: &str = "creative_tabs";
-/// Generated artifacts that may carry [`CREATIVE_TABS_SECTION`].
-const CREATIVE_TABS_ARTIFACTS: &[&str] = &[
-    "vanilla_world_facts_1211.json",
-    "vanilla_graphics_facts_1211.json",
-    "blocks_1211.json",
-];
+/// The generated artifact [`CreativeCatalog::from_assets_dir`] probes for
+/// [`CREATIVE_TABS_SECTION`].
+///
+/// `tools/vanilla_world_facts.py` owns the section and emits it into that one
+/// artifact; the graphics and block-state artifacts carry no tab split, so they
+/// are not probed. This crate sits below `client-app` and stays zero-dependency,
+/// so it cannot route the read through `megu_client::visual_facts` — an
+/// embedding host that holds that loader passes its catalog in through
+/// [`set_creative_catalog`] instead.
+const CREATIVE_TABS_ARTIFACTS: &[&str] = &["vanilla_world_facts_1211.json"];
 
 /// Standalone fallback entries: `(name, item id, is_block)`. See
 /// [`CreativeCatalog::builtin`] for why the ids are pinned here and nowhere else.

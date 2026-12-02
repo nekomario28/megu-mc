@@ -1195,7 +1195,7 @@ fn mob_spawn_main_hand(name: &str, difficulty: u8, roll: u64) -> Option<(Option<
             // 0.01F on EASY/NORMAL, 0.05F on HARD, in 1/10000 steps.
             let gate = if hard { 50 } else { 10 };
             if (roll >> 32) % 10_000 < gate {
-                if roll % 3 == 0 {
+                if (roll as u32) % 3 == 0 {
                     arm("iron_sword", true)
                 } else {
                     arm("iron_shovel", true)

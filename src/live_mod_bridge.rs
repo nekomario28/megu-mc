@@ -15789,7 +15789,7 @@ version="3.0.0"
         let _g = world_guard();
         let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
-        LIVE_CREATE_TEST_GATE.store(2, Ordering::Relaxed);
+        let prev_gate = LIVE_CREATE_TEST_GATE.swap(2, Ordering::Relaxed);
         assert!(
             live_mod_registry_sync_frame().is_none(),
             "unarmed server must not emit an MRS1 frame"
@@ -15800,7 +15800,7 @@ version="3.0.0"
             lmb_silent(&mut peer),
             "vanilla join must emit no MRS1 packet"
         );
-        LIVE_CREATE_TEST_GATE.store(1, Ordering::Relaxed);
+        LIVE_CREATE_TEST_GATE.store(prev_gate, Ordering::Relaxed);
     }
 
     /// Create armed: the frame decodes under the client contract — `MRS1`
@@ -15814,7 +15814,7 @@ version="3.0.0"
         let _g = world_guard();
         let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
-        LIVE_CREATE_TEST_GATE.store(1, Ordering::Relaxed);
+        let prev_gate = LIVE_CREATE_TEST_GATE.swap(1, Ordering::Relaxed);
         let frame = live_mod_registry_sync_frame().expect("armed Create must emit MRS1");
         assert!(frame.starts_with(b"MRS1"));
         let synced = mod_adapter_core::live_registry_bridge::decode_registry_sync_frame(&frame)
@@ -15848,6 +15848,7 @@ version="3.0.0"
         let (channel, payload) = lmb_decode_payload(&body);
         assert_eq!(channel, MOD_REGISTRY_SYNC_CHANNEL);
         assert_eq!(payload.as_slice(), &frame[..]);
+        LIVE_CREATE_TEST_GATE.store(prev_gate, Ordering::Relaxed);
     }
 
     /// The encoded `MRS1` frame is cached per registry revision: repeated
@@ -15861,7 +15862,7 @@ version="3.0.0"
         let _g = world_guard();
         let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
-        LIVE_CREATE_TEST_GATE.store(1, Ordering::Relaxed);
+        let prev_gate = LIVE_CREATE_TEST_GATE.swap(1, Ordering::Relaxed);
         let first = live_mod_registry_sync_frame().expect("armed Create must emit MRS1");
         let second = live_mod_registry_sync_frame().expect("cache hit must emit MRS1");
         assert!(
@@ -15894,7 +15895,7 @@ version="3.0.0"
 
         let _ = std::fs::remove_dir_all(&dir);
         fresh_suite();
-        LIVE_CREATE_TEST_GATE.store(1, Ordering::Relaxed);
+        LIVE_CREATE_TEST_GATE.store(prev_gate, Ordering::Relaxed);
     }
 
     /// `MEGU_MODS_DIR` content: a scanned JAR's declared blockstates/items
@@ -15908,7 +15909,7 @@ version="3.0.0"
         let _g = world_guard();
         let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
-        LIVE_CREATE_TEST_GATE.store(2, Ordering::Relaxed);
+        let prev_gate = LIVE_CREATE_TEST_GATE.swap(2, Ordering::Relaxed);
         let dir = lmb_temp_dir("mrs1");
         let blockstates = br#"{"variants":{"axis=x,waterlogged=false":{"model":"testmod:block/rock"},"axis=y,waterlogged=false":{"model":"testmod:block/rock"}}}"#;
         let item_model = br#"{"parent":"minecraft:item/generated"}"#;
@@ -15953,7 +15954,7 @@ version="3.0.0"
 
         let _ = std::fs::remove_dir_all(&dir);
         fresh_suite();
-        LIVE_CREATE_TEST_GATE.store(1, Ordering::Relaxed);
+        LIVE_CREATE_TEST_GATE.store(prev_gate, Ordering::Relaxed);
     }
 
     /// P2 regression — one id space, JAR-first (fails on the pre-wave shape,
@@ -16185,7 +16186,7 @@ version="3.0.0"
         let _g = world_guard();
         let _serial = WIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh_suite();
-        LIVE_CREATE_TEST_GATE.store(2, Ordering::Relaxed);
+        let prev_gate = LIVE_CREATE_TEST_GATE.swap(2, Ordering::Relaxed);
         let dir = lmb_temp_dir("generic-blocks");
         let blockstates = br#"{"variants":{"axis=x,waterlogged=false":{"model":"testmod:block/rock"},"axis=y,waterlogged=false":{"model":"testmod:block/rock"},"axis=x,waterlogged=true":{"model":"testmod:block/rock"},"axis=y,waterlogged=true":{"model":"testmod:block/rock"}}}"#;
         let manifest = lmb_fabric_manifest("testmod");
@@ -16231,7 +16232,7 @@ version="3.0.0"
 
         let _ = std::fs::remove_dir_all(&dir);
         fresh_suite();
-        LIVE_CREATE_TEST_GATE.store(1, Ordering::Relaxed);
+        LIVE_CREATE_TEST_GATE.store(prev_gate, Ordering::Relaxed);
     }
 
     /// MCF2 must serialize a plan-table (non-core-catalog) state under a
@@ -17648,7 +17649,7 @@ mod live_create_tests {
     #[test]
     fn create_disabled_gate_is_inert() {
         let _g = world_guard();
-        LIVE_CREATE_TEST_GATE.store(2, Ordering::Relaxed);
+        let prev_gate = LIVE_CREATE_TEST_GATE.swap(2, Ordering::Relaxed);
         assert!(!live_create_enabled());
         assert!(live_create_resolve_item("create:shaft").is_none());
         assert_eq!(live_create_item_name(LIVE_CREATE_ITEM_BASE), None);
@@ -17657,7 +17658,7 @@ mod live_create_tests {
         live_create_on_block_set(DimId::Overworld, W5.0, W5.1, W5.2, 0, 26_684);
         live_create_with(|_rt| panic!("runtime must not arm while disabled"));
         // Restoring the gate for later tests.
-        LIVE_CREATE_TEST_GATE.store(1, Ordering::Relaxed);
+        LIVE_CREATE_TEST_GATE.store(prev_gate, Ordering::Relaxed);
     }
 
     /// `breg()`-dependent coverage: only meaningful when the vanilla assets
@@ -17908,7 +17909,14 @@ mod live_create_tests {
     const W10: (i32, i32, i32) = (9_000_000, 80, 1_200);
     /// Cells the synthetic-mod machine/transport tests own: no other test writes
     /// here, so their kinetic neighbourhood is exactly what they place.
-    const W11: (i32, i32, i32) = (9_000_000, 80, 1_300);
+    ///
+    /// `W11`'s x origin sits mid-cell (`mod_offload::region_scheduler::REGION_SIDE_BLOCKS`
+    /// wide, here offset 8 of 0..32) because its train spreads west from the
+    /// origin, exactly like `W1`. The factory's kinetic graph is region-local, so
+    /// a machine test whose generator and machine land in different cells would
+    /// solve a component with no generator in it. `W12` only spreads vertically,
+    /// which never changes the column region.
+    const W11: (i32, i32, i32) = (9_000_008, 80, 1_300);
     const W12: (i32, i32, i32) = (9_000_000, 80, 1_400);
 
     /// End-to-end: a gzipped `.nbt` Create factory — creative motor ->
@@ -19071,6 +19079,19 @@ mod live_create_tests {
         let hatch = (wx - 2, wy - 2, wz);
         for c in [water, wheel, shaft, compactor, hatch] {
             clear(c.0, c.1, c.2);
+        }
+        // `CreateFactory::place_block` links kinetic edges only between cells of
+        // one `mod_offload::region_scheduler` region, so the whole train must sit
+        // inside one region: a wheel in the neighbouring cell would leave the
+        // machine's component solved with no generator in it. Assert the layout
+        // invariant instead of letting it show up as an unexplained `Unpowered`.
+        let region = pos_of(wheel).region_key();
+        for c in [water, wheel, shaft, compactor, hatch] {
+            assert_eq!(
+                pos_of(c).region_key(),
+                region,
+                "synthetic train straddles a kinetic region boundary at {c:?}"
+            );
         }
         put(DimId::Overworld, water.0, water.1, water.2, test_water());
         put(
@@ -20628,18 +20649,57 @@ mod live_mod_registry_and_load_order_tests {
         assert!(position("minecraft:mob_effect") < position("minecraft:potion"));
     }
 
+    /// `(registry, name)` pairs distributed over the roster's own posting order.
+    /// A fixture built from this can never name a registry the producer does
+    /// not service, so a census test cannot pass on a roster the adapter lacks.
+    fn census_sections(names: &[(&str, &str)]) -> Vec<(&'static str, Vec<String>)> {
+        LIVE_MOD_REGISTRATION_ROSTER
+            .iter()
+            .map(|registry| {
+                (
+                    registry.key,
+                    names
+                        .iter()
+                        .filter(|(key, _)| *key == registry.key)
+                        .map(|(_, name)| (*name).to_string())
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    /// Render an SR1 census exactly as `Bootstrap.freezeRegistries` freezes it:
+    /// one `R` record per serviced registry in the roster's posting order, each
+    /// immediately followed by that registry's own `E` records, then `end`.
+    ///
+    /// The producer interleaves the two record kinds because it closes one
+    /// registry before opening the next; the decoder therefore reads an `E`
+    /// record against the registry that is open on that line. A fixture that
+    /// grouped every `R` ahead of the entries would describe a wire no adapter
+    /// emits, and would fail the decoder's open-registry check instead of
+    /// exercising the round trip.
+    fn census_wire(sections: &[(&'static str, Vec<String>)]) -> String {
+        let mut wire = String::from("SR1\n");
+        for (registry, names) in sections {
+            wire.push_str(&format!("R\t{registry}\n"));
+            for name in names {
+                wire.push_str(&format!("E\t{registry}\t{name}\n"));
+            }
+        }
+        wire.push_str("end");
+        wire
+    }
+
     /// The SR1 census decodes into the adapter's posting order and rejects every
     /// shape a divergent adapter could publish.
     #[test]
     fn live_mod_bridge_registration_census_round_trips_and_fails_closed() {
-        let mut wire = String::from("SR1\n");
-        for registry in LIVE_MOD_REGISTRATION_ROSTER {
-            wire.push_str(&format!("R\t{}\n", registry.key));
-        }
-        wire.push_str("E\tminecraft:block\tfirst:stone\n");
-        wire.push_str("E\tminecraft:block\tfirst:zeta\n");
-        wire.push_str("E\tminecraft:sound_event\tfirst:ping\n");
-        wire.push_str("end");
+        let sections = census_sections(&[
+            ("minecraft:block", "first:stone"),
+            ("minecraft:block", "first:zeta"),
+            ("minecraft:sound_event", "first:ping"),
+        ]);
+        let wire = census_wire(&sections);
         let census = live_mod_registration_census_from_wire(&wire).expect("census rejected");
         assert_eq!(census.registry_count(), LIVE_MOD_REGISTRATION_ROSTER.len());
         assert_eq!(census.entry_count(), 3);
@@ -20652,40 +20712,53 @@ mod live_mod_registry_and_load_order_tests {
             vec!["first:ping".to_string()]
         );
         assert!(census.entries_for("minecraft:potion").is_empty());
-        // An empty but complete census is the zero-mod boot.
-        let empty = format!(
-            "SR1\n{}end",
-            LIVE_MOD_REGISTRATION_ROSTER
-                .iter()
-                .map(|registry| format!("R\t{}\n", registry.key))
-                .collect::<String>()
-        );
-        let empty = live_mod_registration_census_from_wire(&empty).expect("empty census rejected");
+        // An empty but complete census is the zero-mod boot: every registry
+        // opens and closes with nothing registered under it.
+        let empty = live_mod_registration_census_from_wire(&census_wire(&census_sections(&[])))
+            .expect("empty census rejected");
         assert_eq!(empty.entry_count(), 0);
 
-        let reordered = wire.replacen(
-            "R\tminecraft:block\nR\tminecraft:item\n",
-            "R\tminecraft:item\nR\tminecraft:block\n",
-            1,
-        );
-        let partial = wire.replacen("R\tminecraft:potion\n", "", 1);
-        let unknown = wire.replacen("R\tminecraft:potion", "R\tminecraft:jukebox_song", 1);
-        let unsorted = wire.replacen(
-            "E\tminecraft:block\tfirst:stone\nE\tminecraft:block\tfirst:zeta\n",
-            "E\tminecraft:block\tfirst:zeta\nE\tminecraft:block\tfirst:stone\n",
-            1,
-        );
+        let mut reordered = sections.clone();
+        reordered.swap(0, 1);
+        let mut partial = sections.clone();
+        partial.retain(|(registry, _)| *registry != "minecraft:potion");
+        let mut unknown = sections.clone();
+        unknown.last_mut().expect("roster ends with a registry").0 = "minecraft:jukebox_song";
+        let unsorted = census_wire(&census_sections(&[
+            ("minecraft:block", "first:zeta"),
+            ("minecraft:block", "first:stone"),
+            ("minecraft:sound_event", "first:ping"),
+        ]));
         let vanilla_name = wire.replacen("first:stone", "minecraft:stone", 1);
-        let detached = wire.replacen("E\tminecraft:sound_event", "E\tminecraft:block", 1);
+        // An `E` record posted after the last registry closed names a registry
+        // that is not open at that line, which is what a reordered or
+        // prematurely-posted adapter registration looks like.
+        let detached = wire.replacen("end", "E\tminecraft:block\tfirst:late\nend", 1);
+        // A census whose records simply stop: no `end` terminator, so the
+        // decoder has no proof the adapter finished posting and cannot tell a
+        // truncated roster from a complete one.
+        let unterminated = wire
+            .strip_suffix("end")
+            .expect("census wire ends with the terminator")
+            .trim_end_matches('\n')
+            .to_string();
         for (label, malformed, expected) in [
             ("header", wire.replacen("SR1", "S2", 1), "invalid SR1"),
-            ("reordered", reordered, "out of canonical order"),
-            ("partial", partial, "closed 13 of 14"),
-            ("unknown", unknown, "out of canonical order"),
+            (
+                "reordered",
+                census_wire(&reordered),
+                "out of canonical order",
+            ),
+            ("partial", census_wire(&partial), "closed 13 of 14"),
+            ("unknown", census_wire(&unknown), "out of canonical order"),
             ("unsorted", unsorted, "duplicate or out-of-order"),
-            ("vanilla namespace", vanilla_name, "invalid dynamic registry name"),
+            (
+                "vanilla namespace",
+                vanilla_name,
+                "invalid dynamic registry name",
+            ),
             ("detached", detached, "not open"),
-            ("open", wire.replacen("end", "", 1), "missing SR1"),
+            ("open", unterminated, "missing SR1"),
             ("trailing", format!("{wire}\nextra"), "trailing records"),
         ] {
             let error = live_mod_registration_census_from_wire(&malformed)

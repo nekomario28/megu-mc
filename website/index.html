@@ -232,7 +232,7 @@
         </p>
 
         <details class="fold">
-          <summary data-i18n="dl_targets_title">All 8 native installer targets</summary>
+          <summary data-i18n="dl_targets_title">All 4 universal installer targets</summary>
           <div class="table-wrap">
             <table class="minimal-table" id="release-targets">
               <thead>
@@ -243,19 +243,15 @@
                 </tr>
               </thead>
               <tbody>
-                <tr><td>Linux x86_64 (glibc)</td><td data-i18n="dl_linux_glibc_note">Debian, Ubuntu, Fedora, Arch, NixOS, Void</td><td><a href="https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-installer-linux-x86_64" data-release-target="linux-x86_64" target="_blank" rel="noopener noreferrer">Download</a></td></tr>
-                <tr><td>Linux ARM64 (glibc)</td><td data-i18n="dl_linux_arm_glibc_note">64-bit ARM Linux</td><td><a href="https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-installer-linux-arm64" data-release-target="linux-arm64" target="_blank" rel="noopener noreferrer">Download</a></td></tr>
-                <tr><td>Linux x86_64 (musl)</td><td data-i18n="dl_linux_musl_note">Alpine and other musl Linux</td><td><a href="https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-installer-linux-x86_64-musl" data-release-target="linux-x86_64-musl" target="_blank" rel="noopener noreferrer">Download</a></td></tr>
-                <tr><td>Linux ARM64 (musl)</td><td data-i18n="dl_linux_arm_musl_note">64-bit ARM musl Linux</td><td><a href="https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-installer-linux-arm64-musl" data-release-target="linux-arm64-musl" target="_blank" rel="noopener noreferrer">Download</a></td></tr>
-                <tr><td>macOS Apple Silicon (arm64)</td><td data-i18n="dl_macos_note">macOS 11 or later</td><td><a href="https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-installer-macos-arm64" data-release-target="macos-arm64" target="_blank" rel="noopener noreferrer">Download</a></td></tr>
-                <tr><td>macOS Intel (x86_64)</td><td data-i18n="dl_macos_note">macOS 11 or later</td><td><a href="https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-installer-macos-x86_64" data-release-target="macos-x86_64" target="_blank" rel="noopener noreferrer">Download</a></td></tr>
-                <tr><td>Windows x64</td><td data-i18n="dl_windows_note">Windows 10/11 · Intel/AMD 64-bit</td><td><a href="https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-installer-windows-x86_64.exe" data-release-target="windows-x86_64" target="_blank" rel="noopener noreferrer">Download (.exe)</a></td></tr>
-                <tr><td>Windows ARM64</td><td data-i18n="dl_windows_arm_note">Windows 11 · Snapdragon ARM64</td><td><a href="https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-installer-windows-arm64.exe" data-release-target="windows-arm64" target="_blank" rel="noopener noreferrer">Download (.exe)</a></td></tr>
+                <tr><td>Linux x86_64 (glibc)</td><td data-i18n="dl_linux_glibc_note">Debian, Ubuntu, Fedora, Arch, NixOS, Void</td><td><a href="https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-installer-linux-x64" data-release-target="linux-x64" data-download-asset="megu-installer-linux-x64" target="_blank" rel="noopener noreferrer">Download</a></td></tr>
+                <tr><td>Linux ARM64 (glibc)</td><td data-i18n="dl_linux_arm_glibc_note">64-bit ARM Linux</td><td><a href="https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-installer-linux-arm64" data-release-target="linux-arm64" data-download-asset="megu-installer-linux-arm64" target="_blank" rel="noopener noreferrer">Download</a></td></tr>
+                <tr><td>Windows x64</td><td data-i18n="dl_windows_note">Windows 10/11 · Intel/AMD 64-bit</td><td><a href="https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-installer-windows-x64.exe" data-release-target="windows-x64" data-download-asset="megu-installer-windows-x64.exe" target="_blank" rel="noopener noreferrer">Download (.exe)</a></td></tr>
+                <tr><td>macOS (universal)</td><td data-i18n="dl_macos_note">macOS 11 or later · Apple Silicon + Intel</td><td><a href="https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-installer-macos-universal" data-release-target="macos-universal" data-download-asset="megu-installer-macos-universal" target="_blank" rel="noopener noreferrer">Download</a></td></tr>
               </tbody>
             </table>
           </div>
           <p class="footnote" data-i18n="dl_targets_caveat">
-            Choose musl on Alpine/musl systems. Distribution names indicate likely libc families and are not a compatibility guarantee.
+            Each installer ships inside the same universal bundle and also stages megu + megu-client-gpu. Opt-in lanes — Alpine and other musl Linux, FreeBSD, RISC-V, and Windows ARM64 — are built only by a workflow_dispatch run with include_extra_targets and keep versioned per-target assets such as megu-installer-linux-x86_64-musl.
           </p>
         </details>
       </div>
@@ -278,7 +274,7 @@
         </div>
 
         <details class="fold">
-          <summary data-i18n="dl_server_archive_title">All 8 platform archives (.tar.gz)</summary>
+          <summary data-i18n="dl_server_archive_title">All 4 universal platform bundles</summary>
           <div class="table-wrap">
             <table class="minimal-table" id="server-archives">
               <thead>
@@ -289,19 +285,15 @@
                 </tr>
               </thead>
               <tbody>
-                <tr><td>Linux x86_64 (glibc)</td><td data-i18n="dl_linux_glibc_note">Debian, Ubuntu, Fedora, Arch, NixOS, Void</td><td><a href="https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-v0.1.0-beta.2-linux-x86_64.tar.gz" data-server-archive="linux-x86_64" target="_blank" rel="noopener noreferrer">.tar.gz</a></td></tr>
-                <tr><td>Linux ARM64 (glibc)</td><td data-i18n="dl_linux_arm_glibc_note">64-bit ARM Linux</td><td><a href="https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-v0.1.0-beta.2-linux-arm64.tar.gz" data-server-archive="linux-arm64" target="_blank" rel="noopener noreferrer">.tar.gz</a></td></tr>
-                <tr><td>Linux x86_64 (musl)</td><td data-i18n="dl_server_only_note">Static · server-only (megu + megu-installer)</td><td><a href="https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-v0.1.0-beta.2-linux-x86_64-musl.tar.gz" data-server-archive="linux-x86_64-musl" target="_blank" rel="noopener noreferrer">.tar.gz</a></td></tr>
-                <tr><td>Linux ARM64 (musl)</td><td data-i18n="dl_server_only_note">Static · server-only (megu + megu-installer)</td><td><a href="https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-v0.1.0-beta.2-linux-arm64-musl.tar.gz" data-server-archive="linux-arm64-musl" target="_blank" rel="noopener noreferrer">.tar.gz</a></td></tr>
-                <tr><td>macOS Apple Silicon (arm64)</td><td data-i18n="dl_macos_note">macOS 11 or later</td><td><a href="https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-v0.1.0-beta.2-macos-arm64.tar.gz" data-server-archive="macos-arm64" target="_blank" rel="noopener noreferrer">.tar.gz</a></td></tr>
-                <tr><td>macOS Intel (x86_64)</td><td data-i18n="dl_macos_note">macOS 11 or later</td><td><a href="https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-v0.1.0-beta.2-macos-x86_64.tar.gz" data-server-archive="macos-x86_64" target="_blank" rel="noopener noreferrer">.tar.gz</a></td></tr>
-                <tr><td>Windows x64</td><td data-i18n="dl_windows_note">Windows 10/11 · Intel/AMD 64-bit</td><td><a href="https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-v0.1.0-beta.2-windows-x86_64.tar.gz" data-server-archive="windows-x86_64" target="_blank" rel="noopener noreferrer">.tar.gz</a></td></tr>
-                <tr><td>Windows ARM64</td><td data-i18n="dl_windows_arm_note">Windows 11 · Snapdragon ARM64</td><td><a href="https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-v0.1.0-beta.2-windows-arm64.tar.gz" data-server-archive="windows-arm64" target="_blank" rel="noopener noreferrer">.tar.gz</a></td></tr>
+                <tr><td>Linux x86_64 (glibc)</td><td data-i18n="dl_linux_glibc_note">Debian, Ubuntu, Fedora, Arch, NixOS, Void</td><td><a href="https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-linux-x64.tar.gz" data-server-archive="linux-x64" data-download-asset="megu-linux-x64.tar.gz" target="_blank" rel="noopener noreferrer">.tar.gz</a></td></tr>
+                <tr><td>Linux ARM64 (glibc)</td><td data-i18n="dl_linux_arm_glibc_note">64-bit ARM Linux</td><td><a href="https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-linux-arm64.tar.gz" data-server-archive="linux-arm64" data-download-asset="megu-linux-arm64.tar.gz" target="_blank" rel="noopener noreferrer">.tar.gz</a></td></tr>
+                <tr><td>Windows x64</td><td data-i18n="dl_windows_note">Windows 10/11 · Intel/AMD 64-bit</td><td><a href="https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-windows-x64.zip" data-server-archive="windows-x64" data-download-asset="megu-windows-x64.zip" target="_blank" rel="noopener noreferrer">.zip</a></td></tr>
+                <tr><td>macOS (universal)</td><td data-i18n="dl_macos_note">macOS 11 or later · Apple Silicon + Intel</td><td><a href="https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.2/megu-macos-universal.tar.gz" data-server-archive="macos-universal" data-download-asset="megu-macos-universal.tar.gz" target="_blank" rel="noopener noreferrer">.tar.gz</a></td></tr>
               </tbody>
             </table>
           </div>
           <p class="footnote" data-i18n="dl_server_archive_note">
-            Desktop archives bundle megu, megu-client-gpu, and megu-installer. Static musl, FreeBSD, and RISC-V archives are server-only.
+            Every bundle contains megu, megu-client-gpu, and megu-installer; SHA256SUMS.txt covers all published assets. Opt-in musl, FreeBSD, RISC-V, and Windows ARM64 archives keep their versioned per-target names.
           </p>
         </details>
 
@@ -311,8 +303,8 @@
             Pinned tag: v0.1.0-beta.2. Verify against SHA256SUMS-all.txt before extracting, or query /api/latest for automation.
           </p>
           <pre class="code"><button type="button" class="copy-btn">copy</button><code>TAG=v0.1.0-beta.2
-TARGET=linux-x86_64
-ARCHIVE="megu-${TAG}-${TARGET}.tar.gz"
+TARGET=linux-x64
+ARCHIVE="megu-${TARGET}.tar.gz"
 BASE="https://github.com/nekomario28/megu-mc/releases/download/${TAG}"
 curl -fLO "${BASE}/${ARCHIVE}"
 curl -fLO "${BASE}/SHA256SUMS-all.txt"
@@ -622,24 +614,20 @@ tar -xzf "${ARCHIVE}"
       dl_prism_zip_btn: "Prism Launcher (.zip)",
       dl_all_releases_btn: "全リリース一覧 ↗",
       dl_prism_note: "Prism Launcher は megu-prism-1.21.1.zip をインポートするか megu-installer prism を実行してください。Modrinth App は .mrpack 不要で megu-client-gpu を直接起動できます。",
-      dl_targets_title: "ネイティブインストーラー全 8 種",
+      dl_targets_title: "ユニバーサルインストーラー全 4 種",
       dl_target_platform: "プラットフォーム",
       dl_target_notes: "補足",
       dl_target_download: "取得",
       dl_linux_glibc_note: "Debian、Ubuntu、Fedora、Arch、NixOS、Void",
       dl_linux_arm_glibc_note: "64-bit ARM Linux",
-      dl_linux_musl_note: "Alpine など musl Linux",
-      dl_linux_arm_musl_note: "64-bit ARM musl Linux",
-      dl_macos_note: "macOS 11 以降",
+      dl_macos_note: "macOS 11 以降 · Apple Silicon + Intel",
       dl_windows_note: "Windows 10/11 · Intel/AMD 64-bit",
-      dl_windows_arm_note: "Windows 11 · Snapdragon ARM64",
-      dl_targets_caveat: "Alpine/musl 環境では musl 版を選択してください。ディストリビューション名は libc 系統の目安であり保証ではありません。",
+      dl_targets_caveat: "各インストーラーは同一のユニバーサルバンドル由来で、megu と megu-client-gpu も配置します。追加レーン（Alpine など musl Linux、FreeBSD、RISC-V、Windows ARM64）は include_extra_targets を指定した workflow_dispatch 実行でのみビルドされ、megu-installer-linux-x86_64-musl のようなバージョン付き名になります。",
       server_intro: "megu-installer で 1.21.1 サーバーを構築し、eula.txt に同意して起動します。online-mode 認証、Velocity 転送、RCON、Docker・systemd に JVM 不要で対応。",
       step_1: "1. サーバーディレクトリを作成",
       step_2: "2. eula.txt に同意して起動",
-      dl_server_archive_title: "プラットフォーム別アーカイブ全 8 種 (.tar.gz)",
-      dl_server_only_note: "静的リンク · サーバー専用（megu + megu-installer）",
-      dl_server_archive_note: "デスクトップ版には megu・megu-client-gpu・megu-installer を同梱。静的 musl・FreeBSD・RISC-V はサーバー専用です。",
+      dl_server_archive_title: "ユニバーサルバンドル全 4 種",
+      dl_server_archive_note: "各バンドルに megu・megu-client-gpu・megu-installer を同梱し、SHA256SUMS.txt が公開アセット全体を網羅します。追加レーン（musl・FreeBSD・RISC-V・Windows ARM64）はバージョン付きのターゲット別名のままです。",
       dl_verify_summary: "SHA-256 検証コマンド & リリース JSON API",
       dl_verify_note: "固定タグ: v0.1.0-beta.2。展開前に SHA256SUMS-all.txt で検証できます。自動取得には /api/latest を利用してください。",
       mod_intro: "Fabric / NeoForge JAR の Mixin/.class 互換性を Java なしで検査したり、ネイティブ megu-mod-bundle/1 雛形を生成できます。",

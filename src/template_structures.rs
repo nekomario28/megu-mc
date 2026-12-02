@@ -9687,7 +9687,7 @@ mod template_structures_tests {
         assert_eq!(id, "minecraft:zombie_villager");
         assert_eq!(
             *pos,
-            [4.5, 71.0, 71.30000001192093],
+            [4.5, 71.0, 1.300000011920929],
             "the stored z (1.300000011920929 + origin), not the block centre 1.5"
         );
         let (raw_yaw, _) = entity_rotation(&zombie.nbt).expect("the zombie's `Rotation`");

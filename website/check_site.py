@@ -21,6 +21,14 @@ Checks, all fail-closed:
      release tag. GitHub's /releases/latest redirect only points at a *stable* release, so while
      only prereleases exist that URL (and each asset below it) answers
      404 — this check makes the pinned-vs-latest regression fail closed.
+     The download tables must also match the release workflow itself: the
+     published bundle map, standalone installer names and build-matrix
+     target labels are parsed out of .github/workflows/release.yml, every
+     row must carry the exact published asset name it links to, and no
+     opt-in-lane (include_extra_targets) asset may be advertised as a
+     primary download. Keeping no second copy of that list here is what
+     makes a release-workflow rename fail this check instead of silently
+     leaving 404 download links on the page.
   5. When `node` is on PATH, a unit harness exercises the modpack checker,
      bounded ZIP extraction, and the feedback report builder, client-side
      redaction, 4 KiB cap, and pre-filled GitHub fallback links.
@@ -69,23 +77,18 @@ REQUIRED_CONFIG_KEYS = (
     "customDomain",
 )
 
-RELEASE_TARGETS = {
-    "linux-x86_64": "megu-installer-linux-x86_64",
-    "linux-arm64": "megu-installer-linux-arm64",
-    "linux-x86_64-musl": "megu-installer-linux-x86_64-musl",
-    "linux-arm64-musl": "megu-installer-linux-arm64-musl",
-    "macos-arm64": "megu-installer-macos-arm64",
-    "macos-x86_64": "megu-installer-macos-x86_64",
-    "windows-x86_64": "megu-installer-windows-x86_64.exe",
-    "windows-arm64": "megu-installer-windows-arm64.exe",
-}
+PRISM_BUNDLE = "megu-prism-1.21.1.zip"
 
-EXTRA_RELEASE_TARGETS = frozenset({
-    "linux-x86_64-musl-client",
-    "linux-arm64-musl-client",
-    "freebsd-x86_64",
-    "linux-riscv64",
-})
+# The release workflow's `publish-release` job publishes one universal bundle
+# per desktop lane and extracts a standalone installer out of each of them.
+# That map — not a second copy kept here — is the site's download contract, so
+# the published target labels and asset names are parsed out of release.yml
+# and compared against the page's static links.
+PRIMARY_MAP_RE = re.compile(r"(?ms)\bprimary = \{(.*?)\}")
+MATRIX_PRIMARY_RE = re.compile(r"(?ms)\n\s*primary = \[(.*?)\n\s*\]")
+MATRIX_EXTRAS_RE = re.compile(r"(?ms)\n\s*extras = \[(.*?)\n\s*\]")
+MATRIX_TARGET_RE = re.compile(r'"target": "([^"]+)"')
+
 
 # Removed-asset names that must never reappear anywhere in website/. Built
 # piecewise so this scanner does not trip over its own source.
@@ -267,6 +270,37 @@ def static_download_release_tag(markup):
 RELEASE_TAG_RE = re.compile(r"^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?$")
 
 
+def published_release_assets(workflow_text):
+    """The bundles and standalone installers the release workflow publishes
+    for every tag, parsed from release.yml's own `primary` map.
+
+    Returns ({target: bundle asset}, {target: installer asset}). Empty dicts
+    mean the workflow shape moved, so the caller must fail closed instead of
+    falling back to a stale copy of the list.
+    """
+    match = PRIMARY_MAP_RE.search(workflow_text)
+    bundles = dict(
+        re.findall(r"'([^']+)': '([^']+)'", match.group(1))) if match else {}
+    return bundles, {target: installer_asset(target) for target in bundles}
+
+
+def installer_asset(target):
+    """The standalone installer the workflow extracts from one bundle
+    (release.yml: megu-installer-{target}{suffix})."""
+    return f"megu-installer-{target}" + (
+        ".exe" if target.startswith("windows-") else "")
+
+
+def workflow_matrix_targets(workflow_text):
+    """(always-on, opt-in) build-matrix target labels from the plan job."""
+    primary = MATRIX_PRIMARY_RE.search(workflow_text)
+    extras = MATRIX_EXTRAS_RE.search(workflow_text)
+    return (
+        MATRIX_TARGET_RE.findall(primary.group(1)) if primary else [],
+        MATRIX_TARGET_RE.findall(extras.group(1)) if extras else [],
+    )
+
+
 def check_site_config_keys():
     """Check 4: site configuration, EN/JA copies, pinned download links."""
     cfg = WEBSITE / "site-config.js"
@@ -303,6 +337,44 @@ def check_site_config_keys():
         fallback_tag = release_tag
     base = (f"https://github.com/nekomario28/megu-mc/releases/download/"
             f"{fallback_tag}/")
+
+    workflow = ROOT / ".github/workflows/release.yml"
+    if not workflow.is_file():
+        return findings + [
+            "release workflow is missing; cannot validate download targets"]
+    release_workflow = workflow.read_text(encoding="utf-8")
+    bundles, installers = published_release_assets(release_workflow)
+    matrix_primary, matrix_extras = workflow_matrix_targets(release_workflow)
+    if not bundles or not installers or not matrix_primary:
+        findings.append(
+            "could not parse the published bundle map or build matrix from "
+            ".github/workflows/release.yml")
+    else:
+        # A bundle exists only for a lane the matrix actually builds; the
+        # lipo'd macOS bundle is the one post-build target with no lane of
+        # its own.
+        unmapped = set(bundles) - set(matrix_primary) - {"macos-universal"}
+        if unmapped:
+            findings.append(
+                "release workflow publishes bundles for targets its build "
+                f"matrix never builds: {', '.join(sorted(unmapped))}")
+        opt_in = set(bundles) & set(matrix_extras)
+        if opt_in:
+            findings.append(
+                "release workflow maps an always-published bundle onto an "
+                f"opt-in matrix lane: {', '.join(sorted(opt_in))}")
+    if "megu-installer-{target}{suffix}" not in release_workflow:
+        findings.append(
+            "release workflow no longer extracts standalone installers "
+            "(megu-installer-{target}{suffix})")
+    if ("f'megu-{version}-{target}.tar.gz'" not in release_workflow
+            or "megu-$RELEASE_VERSION-$RELEASE_TARGET.tar.gz"
+            not in release_workflow):
+        findings.append(
+            "release workflow per-target archive naming changed (expected "
+            "megu-<version>-<target>.tar.gz before the public bundles are "
+            "renamed)")
+
     client_start = markup.find('id="panel-client"')
     client_end = markup.find('id="panel-server"')
     dev_start = markup.find('id="panel-dev"')
@@ -310,8 +382,7 @@ def check_site_config_keys():
         findings.append("index.html is missing the player download panel")
     else:
         client_panel = markup[client_start:client_end]
-        for filename in (*RELEASE_TARGETS.values(),
-                         "megu-prism-1.21.1.zip"):
+        for filename in (*installers.values(), PRISM_BUNDLE):
             if f'href="{base}{filename}"' not in client_panel:
                 findings.append(
                     f"player downloads must link {filename} from the pinned "
@@ -320,15 +391,19 @@ def check_site_config_keys():
             findings.append("player client downloads must not offer a Modrinth mrpack")
         if 'id="dl-prism-btn"' not in client_panel:
             findings.append("player downloads must include the Prism Launcher bundle")
-        for target, filename in RELEASE_TARGETS.items():
-            expected = (f'href="{base}{filename}" data-release-target="{target}"')
+        for target, filename in installers.items():
+            expected = (f'href="{base}{filename}" data-release-target="{target}" '
+                        f'data-download-asset="{filename}"')
             if expected not in client_panel:
                 findings.append(
                     f"player download mapping for {target} must link to {filename}")
         target_attrs = re.findall(r'data-release-target="([^"]+)"', client_panel)
-        if len(target_attrs) != len(RELEASE_TARGETS) or set(target_attrs) != set(RELEASE_TARGETS):
+        if (len(target_attrs) != len(installers)
+                or set(target_attrs) != set(installers)):
             findings.append(
-                "player downloads must expose each of the 8 release targets exactly once")
+                "player downloads must expose each published installer target "
+                "exactly once (release workflow publishes: "
+                f"{', '.join(sorted(installers))})")
         for requirement in (
             "Windows requires Windows 10/11",
             "macOS requires macOS 11 or later",
@@ -339,38 +414,41 @@ def check_site_config_keys():
                 findings.append(f"player downloads are missing platform requirement: {requirement}")
         if "curl -fsSL https://raw.githubusercontent.com/nekomario28/megu-mc/main/tools/install_linux.sh | sh" not in client_panel:
             findings.append("player downloads are missing the Linux one-line installer")
-        workflow = (ROOT / ".github/workflows/release.yml")
-        if not workflow.is_file():
-            findings.append("release workflow is missing; cannot validate target names")
-        else:
-            release_workflow = workflow.read_text(encoding="utf-8")
-            if "megu-installer-{target}{suffix}" not in release_workflow:
-                findings.append(
-                    "release workflow no longer builds the standalone installer names")
-            if "megu-{os.environ[\"RELEASE_VERSION\"]}-{target}.tar.gz" not in release_workflow:
-                findings.append("release workflow archive naming contract changed")
-            workflow_targets = set(re.findall(r"^\s+target: (linux-[^\s]+|macos-[^\s]+|windows-[^\s]+|freebsd-[^\s]+)$",
-                                              release_workflow, re.M))
-            if workflow_targets != set(RELEASE_TARGETS) | EXTRA_RELEASE_TARGETS:
-                findings.append(
-                    "website release target list does not match .github/workflows/release.yml")
+        # Opt-in lanes are not part of a tag release, so the page must say how
+        # they are published instead of linking them as primary downloads.
+        if "include_extra_targets" not in client_panel:
+            findings.append(
+                "player downloads must point opt-in musl/FreeBSD/RISC-V/"
+                "Windows ARM64 lanes at the workflow_dispatch "
+                "include_extra_targets switch")
 
     if client_end == -1 or dev_start <= client_end:
         findings.append("index.html is missing the server download panel")
     else:
         server_panel = markup[client_end:dev_start]
-        for target in RELEASE_TARGETS:
-            archive = f"megu-{fallback_tag}-{target}.tar.gz"
+        for target, archive in bundles.items():
             expected = (f'href="{base}{archive}" '
-                        f'data-server-archive="{target}"')
+                        f'data-server-archive="{target}" '
+                        f'data-download-asset="{archive}"')
             if expected not in server_panel:
                 findings.append(
                     f"server download mapping for {target} must link to {archive}")
         archive_attrs = re.findall(r'data-server-archive="([^"]+)"', server_panel)
-        if (len(archive_attrs) != len(RELEASE_TARGETS)
-                or set(archive_attrs) != set(RELEASE_TARGETS)):
+        if (len(archive_attrs) != len(bundles)
+                or set(archive_attrs) != set(bundles)):
             findings.append(
-                "server downloads must expose each of the 8 release targets exactly once")
+                "server downloads must expose each published bundle target "
+                "exactly once (release workflow publishes: "
+                f"{', '.join(sorted(bundles))})")
+
+    # Every static download link must name an asset a tag release actually
+    # publishes; an opt-in-lane filename would 404 on a normal release.
+    published = set(bundles.values()) | set(installers.values()) | {PRISM_BUNDLE}
+    for name in re.findall(r"releases/download/[^/\"\s]+/([^\"\s]+)", markup):
+        if name.startswith("megu-") and name not in published:
+            findings.append(
+                f"index.html links {name}, which the release workflow does not "
+                "publish for every tag")
 
     # GitHub 404s /releases/latest (and therefore every asset URL under
     # that redirect) while the repository publishes only
@@ -410,13 +488,18 @@ def check_site_config_keys():
 def check_release_sync_invariants():
     """Check pinned verification guidance and exact-tag dynamic targets."""
     findings = []
-    tag = static_download_release_tag(
-        (WEBSITE / "index.html").read_text(encoding="utf-8"))
+    index = WEBSITE / "index.html"
+    markup = index.read_text(encoding="utf-8")
+    tag = static_download_release_tag(markup)
+    # The inner directory of a release archive is always
+    # megu-<version>-<target>/ even though the public bundle filenames drop
+    # the version, so this extract step holds for every lane.
     for relpath in ("README.md", "README.ja.md", "website/index.html"):
         path = ROOT / relpath
         text = path.read_text(encoding="utf-8") if path.is_file() else ""
         for required in ("SHA256SUMS-all.txt", "SHA256SUMS.txt",
-                         "sha256sum -c", "megu-${TAG}-${TARGET}.tar.gz"):
+                         "sha256sum -c",
+                         '"./megu-${TAG}-${TARGET}/megu-installer"'):
             if required not in text:
                 findings.append(
                     f"{relpath} is missing pinned archive verification step: "
@@ -424,22 +507,34 @@ def check_release_sync_invariants():
         if tag and f"TAG={tag}" not in text:
             findings.append(
                 f"{relpath} verification example must pin site release tag {tag}")
+    # The site's own example must download the published versionless bundle
+    # name. NOTE (debt): README.md / README.ja.md quick-start rows still list
+    # the pre-consolidation per-target archives (megu-${TAG}-${TARGET}.tar.gz);
+    # re-syncing those two files belongs to the docs lane, so the bundle-name
+    # pin is enforced only where the site owns the copy.
+    if 'ARCHIVE="megu-${TARGET}.tar.gz"' not in markup:
+        findings.append(
+            "website/index.html verification example must download the "
+            'published universal bundle (ARCHIVE="megu-${TARGET}.tar.gz")')
 
     app_path = WEBSITE / "app.js"
     latest_path = WEBSITE / "functions" / "api" / "latest.js"
     app = app_path.read_text(encoding="utf-8") if app_path.is_file() else ""
     latest = latest_path.read_text(encoding="utf-8") if latest_path.is_file() else ""
     for required in (
+        '[data-download-asset]',
+        'st.assets, row.getAttribute("data-download-asset"))',
         'row.removeAttribute("href")',
         'row.setAttribute("hidden", "")',
-        'link.removeAttribute("href")',
-        'link.setAttribute("hidden", "")',
-        '"megu-" + st.version + "-" + target + ".tar.gz"',
     ):
         if required not in app:
             findings.append(
-                "app.js must hide missing exact-tag download targets "
-                f"(missing {required})")
+                "app.js must resolve each static download row by its exact "
+                f"published asset name (missing {required})")
+    if '"megu-" + st.version' in app:
+        findings.append(
+            "app.js must not rebuild a bundle filename from the release tag; "
+            "the published asset names live in index.html")
     if "body.assets = assets;" not in latest:
         findings.append(
             "/api/latest must always return the fetched release's asset list")

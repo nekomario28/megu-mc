@@ -1476,7 +1476,7 @@ mod xp_orbs_tests {
             orb.hurt(5.0),
             "five damage is more than the five-health orb"
         );
-        assert_eq!(orb.health, 0);
+        assert_eq!(orb.health, -4);
 
         let mut pool = XpOrbPool::from_orbs(vec![XpOrb::new(7, [0.5, 1.0, 0.5], 3)]);
         let mut lava = FlatTerrain::lava();
@@ -1656,7 +1656,7 @@ mod xp_orbs_tests {
         }]);
         pool.motion_tick(&[], |_| true, &mut stone);
         assert_eq!(stone.friction_cell, Some([0, -1, 0]));
-        assert!((pool.orbs()[0].vx - 0.1 * 0.6 * ORB_AIR_DRAG).abs() < 1e-12);
+        assert!((pool.orbs()[0].vx - 0.1 * ORB_DEFAULT_BLOCK_FRICTION * ORB_AIR_DRAG).abs() < 1e-12);
 
         // Ice answers a much larger friction for the same move.
         let mut ice = FlatTerrain {

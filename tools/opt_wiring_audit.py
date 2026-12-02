@@ -579,12 +579,28 @@ CHECKS = [
      "file": MAIN_RS,
      "requirements": [_c(r"\btick_workers\s*::")]},
     # -- Wave 4/5 client rendering ---------------------------------------
-    {"id": "opt-ao-lut-branchless-shading",
-     "summary": "branchless L1 AO LUT (AO_LUT) live in mesh shading",
+    {"id": "opt-ao-vanilla-five-level-shading",
+     "summary": "vanilla five-level AO corner (two sides + gated diagonal + "
+                "centre) feeds the live mesh shading path",
      "file": MESH_RS,
      "requirements": [
-         _c(r"\bAO_LUT\s*\["),
+         # The hot path itself must still have production callers.
          _call("shade_fast"),
+         _call("shade_fields"),
+         # The corner level is the vanilla `AmbientOcclusionFace` sum: it reads
+         # `getShadeBrightness` of both in-plane sides, the diagonal (gated) and
+         # the centre sample, so it needs `ambient_occlusion`'s five levels and
+         # its diagonal gate rather than a local occupancy ramp.
+         _c(r"ambient_occlusion::gate_open\s*\("),
+         _c(r"\bAO_LEVEL_OPEN\b", r"\bAO_LEVEL_CLOSED\b"),
+         _c(r"CORNER_SAMPLES\s*\.\s*iter\s*\(\s*\)"),
+         _c(r"\+\s*centre_full\b"),
+         # Three bits per 12-bit corner field — the five levels the old two-bit
+         # count ramp could not represent.
+         _c(r"<<\s*\(\s*12\s*\*\s*corner\s*\+\s*8\s*\)"),
+         # ...and the packed level is read back and quantized onto the four-slot
+         # terrain wire, so the level cannot be computed and dropped.
+         _c(r"ao_slot\s*\(\s*\(\s*\(\s*s\s*>>\s*8\s*\)\s*&\s*7\s*\)"),
      ]},
     {"id": "opt-subworld-lit-wgsl-f16",
      "summary": "f16 64-light lit shader variant (lit_wgsl_f16) wired",

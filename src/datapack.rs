@@ -6668,8 +6668,8 @@ mod d2_d3_pack_layer_tests {
             let mcmeta = pack_mcmeta(body);
             PackResourceRules::for_data_pack(Some(mcmeta.as_str()), DATAPACK_TARGET_PACK_FORMAT)
         };
-        // Unanchored: `data/` hits inside a longer path.
-        let rules = filter(r#","filter":{"block":[{"path":"data/"}]}"#);
+        // Unanchored: `recipe/` hits inside a longer path.
+        let rules = filter(r#","filter":{"block":[{"path":"recipe/"}]}"#);
         assert!(rules.hides_data_path("data/minecraft/recipe/x.json"));
         assert!(!rules.hides_data_path("data/minecraft/advancement/y.json"));
         // Anchors still bind to the text ends.

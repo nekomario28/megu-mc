@@ -10246,7 +10246,7 @@ impl GpuApp {
             let open = match megu_ui::gui_bridge::decode_dynamic_menu_open(&payload) {
                 Ok(open) => open,
                 Err(err) => {
-                    self.status_line(format!("Mod menu open rejected: {err:?}"));
+                    self.status_line(format!("Dynamic menu open rejected: {err:?}"));
                     continue;
                 }
             };
@@ -10259,7 +10259,7 @@ impl GpuApp {
             let screen = open.to_screen();
             if let Some(unresolved) = screen.unresolved_panel_texture(&self.gui_sprite_atlas) {
                 self.status_line(format!(
-                    "Mod menu {menu_id}: panel texture {unresolved:?} is not in the GUI sprite atlas"
+                    "Dynamic menu {menu_id}: panel texture {unresolved:?} is not in the GUI sprite atlas"
                 ));
             }
             self.container_screen = Some(screen);

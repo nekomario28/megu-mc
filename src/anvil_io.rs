@@ -9353,12 +9353,17 @@ let mut rules = Vec::new();
         let Some(respawn) = restored.respawn else {
             panic!("respawn target restored");
         };
-        // The live form comes back as vanilla's record — the same bed, now with
-        // the block position beside the stand position — so the target compares
-        // equal even though the representation upgraded.
-        assert_eq!(respawn, save.respawn.unwrap());
-        assert_eq!(respawn.kind, SpawnTargetKind::Bed);
-        assert_eq!(respawn.kind.role(), Some(SpawnBlockRole::Bed));
+        // Vanilla 1.21.1 playerdata stores only `SpawnX/Y/Z`, `SpawnDimension`,
+        // `SpawnAngle`, and `SpawnForced` (no non-vanilla `SpawnKind` tag), so
+        // the round-trip restores `SpawnTargetKind::Block { role: None, pos }`.
+        assert!(matches!(
+            respawn.kind,
+            SpawnTargetKind::Block {
+                role: None,
+                pos: (10, 64, 10)
+            }
+        ));
+        assert_eq!(respawn.kind.role(), None);
         assert_eq!(respawn.block_pos(), (10, 64, 10), "the bed head block");
         assert_eq!(respawn.dim, DimId::Overworld);
         assert_eq!(respawn.position, (10.5, 65.0, 10.5));
@@ -9584,9 +9589,21 @@ let mut rules = Vec::new();
         assert_eq!(recorded, Some(uuid));
         assert_eq!(restored.inventory.get(&36), save.inventory.get(&36));
         assert_eq!(restored.ender_chest.get(&0), save.ender_chest.get(&0));
-        assert_eq!(restored.respawn, save.respawn);
+        let restored_respawn = restored.respawn.expect("respawn restored");
+        let saved_respawn = save.respawn.unwrap();
+        assert!(matches!(
+            restored_respawn.kind,
+            SpawnTargetKind::Block {
+                role: None,
+                pos: (-4, 69, 12)
+            }
+        ));
+        assert_eq!(restored_respawn.dim, saved_respawn.dim);
+        assert_eq!(restored_respawn.position, saved_respawn.position);
+        assert_eq!(restored_respawn.angle, saved_respawn.angle);
+        assert_eq!(restored_respawn.forced, saved_respawn.forced);
         assert_eq!(
-            restored.respawn.unwrap().block_pos(),
+            restored_respawn.block_pos(),
             (-4, 69, 12),
             "the anchor block, one below the stand point"
         );

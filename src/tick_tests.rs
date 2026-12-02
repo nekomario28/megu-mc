@@ -5871,7 +5871,9 @@ fn primitives_arrow_tick_hits_between_the_old_samples() {
 fn arrow_sweep_outcome(target_x: f64, velocity: f64) -> (Option<f32>, Option<f64>) {
     let old_arrows = std::mem::take(&mut *arrows().lock().unwrap_or_else(|e| e.into_inner()));
     let old_mobs = std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner()));
+    let old_clients = std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner()));
     let old_forced = std::mem::take(&mut *forceloaded().lock().unwrap_or_else(|e| e.into_inner()));
+    let old_diff = DIFFICULTY.swap(2, Ordering::Relaxed);
     let old_tick = TICK.swap(1, Ordering::Relaxed);
     let old_index = TICK_IDX.swap(0, Ordering::Relaxed);
     let (old_hot, old_warm) = test_region();
@@ -5935,7 +5937,9 @@ fn arrow_sweep_outcome(target_x: f64, velocity: f64) -> (Option<f32>, Option<f64
         .map(|a| a.x);
     *arrows().lock().unwrap_or_else(|e| e.into_inner()) = old_arrows;
     *mobs().lock().unwrap_or_else(|e| e.into_inner()) = old_mobs;
+    *clients().lock().unwrap_or_else(|e| e.into_inner()) = old_clients;
     *forceloaded().lock().unwrap_or_else(|e| e.into_inner()) = old_forced;
+    DIFFICULTY.store(old_diff, Ordering::Relaxed);
     TICK.store(old_tick, Ordering::Relaxed);
     TICK_IDX.store(old_index, Ordering::Relaxed);
     set_test_region(old_hot, old_warm);
@@ -9220,7 +9224,10 @@ fn the_tick_preserves_the_saved_world_payload_byte_for_byte() {
     let (before_dim2, _) = read_dim2_footer(before_brewing).unwrap();
     let (before_dim, _, _) = read_dim_footer(before_dim2).unwrap();
     let (before_loot, _) = read_block_loot_footer(before_dim).unwrap();
-    let (before_owners, _) = read_drop_owners_footer(before_loot).unwrap();
+    let (before_cbe, _) = read_command_block_footer(before_loot).unwrap();
+    let (before_fex, _) = read_furnace_extras_footer(before_cbe).unwrap();
+    let (before_xpo, _) = read_xp_orb_model_footer(before_fex).unwrap();
+    let (before_owners, _) = read_drop_owners_footer(before_xpo).unwrap();
     let (before_raid, _) = read_raid_totals_footer(before_owners).unwrap();
     let (before_fluids, _) = read_dim_fluid_footer(before_raid).unwrap();
     let before_ticks = tick_persistence::prefix(before_fluids).unwrap();
@@ -9239,8 +9246,8 @@ fn the_tick_preserves_the_saved_world_payload_byte_for_byte() {
     let (legacy_prefix, _) = split_save_footer(before_advancements, BLOCK_ENTITIES_MAGIC).unwrap();
     let mut legacy = legacy_prefix.to_vec();
     legacy.extend_from_slice(&before_seed[before_generated.len()..]);
-    assert_eq!(payload_digest(&legacy), "939daf77c983d6140d4068d5e164a982");
-    assert_eq!(first, "a6fb72f8f032ed435a41680fd0ab30e5");
+    assert_eq!(payload_digest(&legacy), "31be573d7f41eb27996d6417da282dba");
+    assert_eq!(first, "22e8cf6fe8e56c6221f865995fa63443");
 }
 
 // ---------- chest world-side contract remainder (M2 slice 3d) ----------

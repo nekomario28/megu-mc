@@ -2580,9 +2580,12 @@ fn native_pick_directory(prompt: &str, default: &Path) -> Option<PathBuf> {
     }
     #[cfg(target_os = "macos")]
     {
+        // An AppleScript string literal escapes exactly what a JSON string
+        // does (`\"`, `\\`, the short control forms), so the prompt is quoted
+        // with the crate's canonical escaper instead of a local one.
         let script = format!(
-            "POSIX path of (choose folder with prompt \"{}\")",
-            prompt.replace('"', "\\\"")
+            "POSIX path of (choose folder with prompt {})",
+            megu_server_files::json::quote(prompt)
         );
         if let Ok(out) = std::process::Command::new("osascript")
             .args(["-e", &script])

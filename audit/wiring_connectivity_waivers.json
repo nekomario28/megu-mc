@@ -510,15 +510,6 @@
     },
     {
       "check": "dead_server_config_field",
-      "symbol": "MEGU_DIFFICULTY",
-      "file": "src/server_config.rs",
-      "line": 296,
-      "reason": "server.properties difficulty exports here but nothing reads the variable — no difficulty application exists at runtime.",
-      "lane": "SERVER-CONFIG",
-      "date": "2026-11-24"
-    },
-    {
-      "check": "dead_server_config_field",
       "symbol": "MEGU_RCON_PASSWORD",
       "file": "src/server_config.rs",
       "line": 301,

@@ -33,6 +33,9 @@ fn full_state_frame(payload: &[u8]) -> std::ops::Range<usize> {
     let (legacy, _) = read_dim2_footer(legacy).unwrap();
     let (legacy, _, _) = read_dim_footer(legacy).unwrap();
     let (legacy, _) = read_block_loot_footer(legacy).unwrap();
+    let (legacy, _) = read_command_block_footer(legacy).unwrap();
+    let (legacy, _) = read_furnace_extras_footer(legacy).unwrap();
+    let (legacy, _) = read_xp_orb_model_footer(legacy).unwrap();
     let (legacy, _) = read_drop_owners_footer(legacy).unwrap();
     let (legacy, _) = read_raid_totals_footer(legacy).unwrap();
     let (legacy, _) = read_dim_fluid_footer(legacy).unwrap();

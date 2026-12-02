@@ -8609,7 +8609,7 @@ fn block_menu(name: &str, wide: bool) -> Option<BlockMenu> {
         // Every dyed shulker box block carries the same block entity type.
         "minecraft:shulker_box" => BlockMenu::ShulkerBox,
         "minecraft:hopper" => BlockMenu::Hopper,
-        "minecraft:dispenser" => BlockMenu::Dispenser,
+        "minecraft:dispenser" | "minecraft:dropper" => BlockMenu::Dispenser,
         _ => return None,
     })
 }
@@ -22085,6 +22085,7 @@ mod w2_live_wire_tests {
         recipes: Vec<JsonRecipe>,
         smelts: Vec<SmeltRecipe>,
         entities: LiveBlockEntityStore,
+        vanilla_recipe_sources: bool,
     }
 
     impl DatapackWorld {
@@ -22105,6 +22106,7 @@ mod w2_live_wire_tests {
                 entities: std::mem::take(
                     &mut *live_block_entities().lock().unwrap_or_else(|e| e.into_inner()),
                 ),
+                vanilla_recipe_sources: VANILLA_RECIPE_SOURCES.swap(false, Ordering::Relaxed),
             }
         }
 
@@ -22141,6 +22143,7 @@ mod w2_live_wire_tests {
                 std::mem::take(&mut self.smelts);
             *live_block_entities().lock().unwrap_or_else(|e| e.into_inner()) =
                 std::mem::take(&mut self.entities);
+            VANILLA_RECIPE_SOURCES.store(self.vanilla_recipe_sources, Ordering::Relaxed);
         }
     }
 
@@ -32059,8 +32062,10 @@ mod container_window_tests {
     fn menu_type_ids_match_the_protocol_registry() {
         let source = include_str!("../proto/src/data_v767.rs");
         let start = source.find("static V767_MENUS").expect("V767_MENUS table");
-        let table = &source[start..];
-        let table = &table[..table.find(']').expect("menu table end")];
+        let after = &source[start..];
+        let body_start = after.find("= [").expect("menu table opening bracket") + 3;
+        let table = &after[body_start..];
+        let table = &table[..table.find("];").expect("menu table end")];
         let names: Vec<&str> = table.split(',').filter_map(|e| e.split('"').nth(1)).collect();
         assert_eq!(names.len(), 25, "protocol 767 registers 25 menus");
         let id = |name: &str| {
@@ -33592,6 +33597,8 @@ mod vp5b_component_wire_tests {
         let (id, body) = next_frame(&mut rx);
         assert_eq!(id, 0x15, "container_set_slot");
         let mut p = 0;
+        assert_eq!(body[p], 0, "player inventory window id");
+        p += 1;
         slot_read_varint(&body, &mut p).expect("window state id");
         let slot = body.get(p..p + 2).expect("the slot index is a short");
         assert_eq!(i16::from_be_bytes([slot[0], slot[1]]), 9);

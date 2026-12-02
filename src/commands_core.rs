@@ -4848,7 +4848,13 @@ mod perf_adv_tick_tests {
             assert!(prog[pname][id].contains("seen"));
             assert!(!prog[pname][id].contains("placed"));
         }
-        assert!(!adv_done().lock().unwrap_or_else(|e| e.into_inner()).contains_key(pname));
+        assert!(
+            !adv_done()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(pname)
+                .is_some_and(|done| done.contains(id))
+        );
         assert!(tick_adv_settled(pname));
         adv_prog()
             .lock()
@@ -13186,9 +13192,15 @@ mod w_brig_tests {
         assert_eq!(bare.root_literal(), "time");
 
         // Alias literals resolve to themselves — the tree does not canonicalize.
-        for alias in ["tp", "teleport", "xp", "experience"] {
+        for alias in ["tp", "teleport"] {
             let parsed = tree
-                .parse_command_for_level(&format!("/{alias} @a 1 2 3"), 4)
+                .parse_command_for_level(&format!("/{alias} Steve Alex"), 4)
+                .unwrap_or_else(|error| panic!("/{alias}: {error}"));
+            assert_eq!(parsed.root_literal(), alias);
+        }
+        for alias in ["xp", "experience"] {
+            let parsed = tree
+                .parse_command_for_level(&format!("/{alias} add Steve 10 points"), 4)
                 .unwrap_or_else(|error| panic!("/{alias}: {error}"));
             assert_eq!(parsed.root_literal(), alias);
         }
@@ -15239,7 +15251,13 @@ mod audit1_advancement_tests {
             },
         );
         adv_event(pname, "tick", None);
-        assert!(!adv_done().lock().unwrap_or_else(|e| e.into_inner()).contains_key(pname));
+        assert!(
+            !adv_done()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(pname)
+                .is_some_and(|done| done.contains(id))
+        );
         adv_event(pname, "inventory_changed", None);
         assert!(adv_done().lock().unwrap_or_else(|e| e.into_inner())[pname].contains(id));
         cleanup(id, pname);
@@ -16035,6 +16053,7 @@ mod gcmd2a_tests {
             ("particle", &["name"]),
             ("damage", &["target"]),
             ("clear", &["targets"]),
+            ("advancement", &["grant", "revoke"]),
         ];
         for &(command, children) in shapes {
             let node = tree
@@ -16056,7 +16075,6 @@ mod gcmd2a_tests {
         for (command, children) in [
             ("title", &["clear", "reset", "title", "subtitle", "actionbar", "times"][..]),
             ("tag", &["add", "remove", "list"][..]),
-            ("advancement", &["grant", "revoke"][..]),
         ] {
             let node = tree
                 .child(command)

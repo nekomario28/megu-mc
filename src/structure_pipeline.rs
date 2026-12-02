@@ -4036,7 +4036,7 @@ mod pipeline_tests {
         let seed = 4242u64;
         let rings = |base: &str| {
             format!(
-                r#"{{"placement":{{"type":"minecraft:concentric_rings","distance":1,"spread":3,"count":4,"salt":0{base}}},"structures":[{{"structure":"zzzmod:tower","weight":1}}]}}"#
+                r#"{{"placement":{{"type":"minecraft:concentric_rings","distance":1,"spread":3,"count":4,"salt":0,"preferred_biomes":"minecraft:plains"{base}}},"structures":[{{"structure":"zzzmod:tower","weight":1}}]}}"#
             )
         };
         // `spacing` 1 with no separation makes every chunk this set's candidate chunk, so
@@ -5522,13 +5522,13 @@ mod spawn_override_tests {
     #[test]
     fn monument_swamp_hut_and_outpost_overrides_match_the_datapack() {
         let d = load_defs_inner().expect("structure definitions load");
-        // Ocean monument: guardians inside the whole start box.
-        let monument = override_of(&d, "minecraft:ocean_monument", "monster");
+        // Ocean monument (`monument.json`): guardians inside the whole start box.
+        let monument = override_of(&d, "minecraft:monument", "monster");
         assert_eq!(monument.bounding_box, OverrideBoundingBox::Full);
         assert_eq!(monument.spawns, vec![spawner("minecraft:guardian", 1, 2, 4)]);
         // ... and no axolotls/underground water creatures at all.
         for category in ["axolotls", "underground_water_creature"] {
-            assert!(override_of(&d, "minecraft:ocean_monument", category)
+            assert!(override_of(&d, "minecraft:monument", category)
                 .spawns
                 .is_empty());
         }
@@ -5662,7 +5662,7 @@ mod spawn_override_tests {
             "above the city is not covered"
         );
         // Monument: the guardian list replaces the biome table inside the box.
-        let monument = fabricated("minecraft:ocean_monument", bbox, piece);
+        let monument = fabricated("minecraft:monument", bbox, piece);
         let index = vec![spawn_override_entry(&d, &monument).expect("monument has overrides")];
         assert_eq!(
             spawn_override_from_index(&d, &index, (24, 66, 24), "monster"),
@@ -5689,7 +5689,7 @@ mod spawn_override_tests {
         )
         .expect("ancient_city has overrides");
         let second =
-            spawn_override_entry(&d, &fabricated("minecraft:ocean_monument", bbox, bbox))
+            spawn_override_entry(&d, &fabricated("minecraft:monument", bbox, bbox))
                 .expect("monument has overrides");
         assert_ne!(first.idx, second.idx);
         let mut index = vec![first.clone(), second.clone()];

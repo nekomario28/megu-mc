@@ -6316,10 +6316,21 @@ mod trial_chamber_tests {
             "the reward table rolls at least one pool when it is mounted"
         );
         if let Some(table) = table {
+            let mut tables = vec![table];
+            for sub in [
+                "minecraft:chests/trial_chambers/reward_common",
+                "minecraft:chests/trial_chambers/reward_rare",
+                "minecraft:chests/trial_chambers/reward_unique",
+            ] {
+                if let Some(body) = crate::chest_loot::loot_table_body_json(sub) {
+                    tables.push(body);
+                }
+            }
             for item in &items {
+                let needle = format!("\"{}\"", item.item);
                 assert!(
-                    table.contains(&format!("\"{}\"", item.item)),
-                    "`{}` is not in the reward table",
+                    tables.iter().any(|body| body.contains(&needle)),
+                    "`{}` is not in the reward table or its nested sub-tables",
                     item.item
                 );
             }
@@ -6398,10 +6409,21 @@ mod trial_chamber_tests {
             crate::chest_loot::loot_table_body_json("minecraft:chests/trial_chambers/reward_ominous");
         assert_eq!(items.is_empty(), table.is_none());
         if let Some(table) = table {
+            let mut tables = vec![table];
+            for sub in [
+                "minecraft:chests/trial_chambers/reward_ominous_common",
+                "minecraft:chests/trial_chambers/reward_ominous_rare",
+                "minecraft:chests/trial_chambers/reward_ominous_unique",
+            ] {
+                if let Some(body) = crate::chest_loot::loot_table_body_json(sub) {
+                    tables.push(body);
+                }
+            }
             for item in &items {
+                let needle = format!("\"{}\"", item.item);
                 assert!(
-                    table.contains(&format!("\"{}\"", item.item)),
-                    "`{}` is not in the ominous reward table",
+                    tables.iter().any(|body| body.contains(&needle)),
+                    "`{}` is not in the ominous reward table or its nested sub-tables",
                     item.item
                 );
             }

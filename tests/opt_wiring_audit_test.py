@@ -39,6 +39,12 @@ fn drive(live: &mut Live, r: &mut R, u: &mut U) {
     r.set_entity_and_ber_meshes(vec![]);
     r.set_particle_billboards(&[]);
 }
+fn publish_upload_p95(active: &Active, live: &mut Live) {
+    let mesh_p95_us = active.renderer.last_upload_frame_p95_us();
+    if let Some(mesh_p95_us) = mesh_p95_us {
+        live.world.mesh_cache.report_frame_time_p95_us(mesh_p95_us);
+    }
+}
 """
 
 RENDERER = """\
@@ -46,6 +52,76 @@ use megu_client_mesh::compact_vertex::CompactVoxelVertex;
 
 struct UploadStats {
     cpu_mesh_bytes_freed: u64,
+}
+
+struct GpuRenderer {
+    cull_result: HashSet<SectionCoord>,
+    cull_world_revision: u64,
+    pipeline_cache: Option<wgpu::PipelineCache>,
+}
+
+impl GpuRenderer {
+    fn cull_live_sections(&mut self, view_proj: &Mat4, camera: &Camera) {
+        let _ = bfs_visible_sections(view_proj, camera, &mut self.bfs, &mut self.visible);
+    }
+    fn frame(&mut self, view_proj: &Mat4, camera: &Camera) {
+        self.cull_live_sections(view_proj, camera);
+    }
+    fn shadow(&self, camera: &Camera) -> ShadowDecision {
+        self.shadow_decision(&camera, self.cull_world_revision, 0)
+    }
+    fn opaque(&self, coords: &[SectionCoord], culled_sections: &HashSet<SectionCoord>) -> usize {
+        let mut drawn = 0;
+        for coord in coords {
+            let culled = culled_sections.contains(coord);
+            if culled {
+                continue;
+            }
+            drawn += 1;
+        }
+        drawn
+    }
+    fn shaped(&self, skip: bool, culled_sections: &HashSet<SectionCoord>, coord: SectionCoord) -> Option<Draw> {
+        if skip
+            || culled_sections.contains(coord)
+        {
+            return None;
+        }
+        None
+    }
+    fn fallback(&self, coord: SectionCoord) -> Option<Draw> {
+        if self.cull_result.contains(&coord) {
+            return None;
+        }
+        None
+    }
+    fn persist(&self) {
+        self.save_pipeline_cache();
+    }
+    fn descriptor(&self, pipeline_cache: &wgpu::PipelineCache) -> Desc {
+        Desc {
+            cache: pipeline_cache.as_ref(),
+        }
+    }
+}
+
+fn negotiate(device: &wgpu::Device, required_features: wgpu::Features) -> Option<wgpu::PipelineCache> {
+    if required_features.contains(wgpu::Features::PIPELINE_CACHE) {
+        let store = crate::pipeline_cache_store::PipelineCacheStore::open(dir);
+        let data = store.load(&key);
+        if let Some(data) = data {
+            let _ = device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor { data: Some(data) });
+        }
+    }
+    None
+}
+
+fn store_round_trip(store: &PipelineCacheStore, key: &Key, data: &[u8]) {
+    let _ = store.save_atomic(key, data);
+}
+
+fn shutdown(renderer: &GpuRenderer) {
+    renderer.save_pipeline_cache();
 }
 
 fn cull() {
@@ -77,6 +153,46 @@ fn poll() {
     let _ = select_arm();
     let _ = prefetch_boost_map();
     push_tick();
+}
+fn arm(renderer: &mut Renderer, caps: Caps) {
+    renderer.set_gpu_indirect_enabled(caps.indirect_execution);
+}
+"""
+
+CACHE = """\
+struct MeshCache {
+    content_meshes: ContentMeshes,
+    frame_p95_us: u32,
+}
+
+impl MeshCache {
+    fn baked_mesh_fingerprint(&self, coord: SectionCoord, epoch: u64) -> [u32; 6] {
+        baked_mesh_fingerprint_key(epoch, coord)
+    }
+    fn rebuild(&mut self, coord: SectionCoord, epoch: u64, baked: &mut Vec<(SectionCoord, u8)>) {
+        let fp = self.baked_mesh_fingerprint(coord, epoch);
+        let (payload, _hit) = self.content_meshes.get_or_build(fp, || payload_for(coord));
+        baked.push((coord, payload.faces()));
+    }
+    fn report_frame_time_p95_us(&mut self, p95_us: u32) {
+        self.frame_p95_us = p95_us;
+    }
+}
+"""
+
+MESH_POOL = """\
+fn worker_mesh_fingerprint(input: &MeshInput, epoch: u64) -> u64 {
+    hash_input(input, epoch)
+}
+
+fn run_lane(input: MeshInput, epoch: u64, dedupe: &mut HashMap<u64, MeshPayload>) -> MeshPayload {
+    let fp = worker_mesh_fingerprint(&input, epoch);
+    if let Some(entry) = dedupe.get(fp) {
+        return entry.clone();
+    }
+    let payload = build(&input);
+    dedupe.insert(fp, payload.clone());
+    payload
 }
 """
 
@@ -117,9 +233,38 @@ MESH = """\
 fn pack_strips4(rows: &[u16], base: usize) -> u64 {
     base as u64
 }
-const AO_LUT: [u16; 256] = [0; 256];
-unsafe fn shade_fast(idx: usize) -> u16 {
-    AO_LUT[idx]
+const CORNER_SAMPLES: [(usize, usize, usize); 4] = [(0, 2, 4), (1, 2, 5), (1, 3, 6), (0, 3, 7)];
+const AO_LEVEL_OPEN: u8 = 0;
+const AO_LEVEL_CLOSED: u8 = 4;
+const fn ao_slot(level: u8) -> u8 {
+    (AO_LEVEL_CLOSED - 1).saturating_sub(level)
+}
+fn shade_fields(s: u64) -> [u8; 4] {
+    let ao0 = ao_slot(((s >> 8) & 7) as u8);
+    let ao1 = ao_slot(((s >> 20) & 7) as u8);
+    let ao2 = ao_slot(((s >> 32) & 7) as u8);
+    let ao3 = ao_slot(((s >> 44) & 7) as u8);
+    [ao0, ao1, ao2, ao3]
+}
+unsafe fn shade_fast(gate: u8, full: u8, centre_full: u8) -> u64 {
+    let mut levels = [AO_LEVEL_OPEN; 4];
+    for (corner, &(side_a, side_b, diagonal)) in CORNER_SAMPLES.iter().enumerate() {
+        let open = ((gate >> side_a) | (gate >> side_b)) & 1 != 0;
+        let diagonal = if open { diagonal } else { 0 };
+        levels[corner] = ((full >> side_a) & 1)
+            + ((full >> side_b) & 1)
+            + ((full >> diagonal) & 1)
+            + centre_full;
+    }
+    let mut level_fields = 0u64;
+    for (corner, level) in levels.iter().enumerate() {
+        level_fields |= u64::from(*level) << (12 * corner + 8);
+    }
+    level_fields
+}
+fn cell_shade(beyond: u8, full: u8) -> [u8; 4] {
+    let gate = u8::from(crate::ambient_occlusion::gate_open(beyond != 0, 0));
+    shade_fields(unsafe { shade_fast(gate, full, 0) })
 }
 fn fill_light_rows(
     block_light: &[u8; 4096],
@@ -133,8 +278,8 @@ fn fill_light_rows(
     )
     .len()
 }
-fn mesher(rows: &[u16]) -> u64 {
-    pack_strips4(rows, 0) + unsafe { shade_fast(0) } as u64
+fn mesher(rows: &[u16], full: u8) -> u64 {
+    pack_strips4(rows, 0) + u64::from(cell_shade(0, full)[0])
 }
 """
 
@@ -523,6 +668,8 @@ def make_root(root):
     put(root, "client-gpu/src/live_session.rs", LIVE_SESSION)
     put(root, "client-gpu/src/subworld_render.rs", SUBWORLD_RENDER)
     put(root, "client-port/src/mesh.rs", MESH)
+    put(root, "client-port/src/cache.rs", CACHE)
+    put(root, "client-gpu/src/mesh_pool.rs", MESH_POOL)
     put(root, "client-port/src/visibility.rs", VISIBILITY)
     put(root, "client-port/src/png_decode.rs", PNG_DECODE)
     put(root, "client-port/src/inflate.rs", INFLATE_CALLER)
@@ -562,7 +709,11 @@ class FixtureTests(unittest.TestCase):
             make_root(root)
             result = run(root)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn("55/55 invariants wired", result.stdout)
+            # Self-consistent count: the fixture covers every registered
+            # invariant, and a new invariant lands only together with its
+            # fixture, so the summary can never claim a stale total.
+            self.assertRegex(
+                result.stdout, r"opt_wiring_audit: (\d+)/\1 invariants wired")
 
     def test_call_moved_into_cfg_test_fails(self):
         """apply_compute_strategy surviving only under #[cfg(test)] must FAIL."""
@@ -843,6 +994,79 @@ fn wire_consumer(body: &[u8]) {
             self.assertFalse(ok)
             self.assertEqual(result.returncode, 1)
 
+    def test_occupancy_ramp_instead_of_vanilla_ao_fails(self):
+        """A local occupancy-count AO ramp (the deleted AO_LUT shape) must FAIL.
+
+        The invariant has to pin the vanilla `AmbientOcclusionFace` corner —
+        two side samples, the gated diagonal and the centre sample over
+        `ambient_occlusion`'s five levels — not merely "some AO lookup ran".
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            make_root(root)
+            put(root, "client-port/src/mesh.rs", """\
+fn pack_strips4(rows: &[u16], base: usize) -> u64 {
+    base as u64
+}
+const AO_LUT: [u16; 256] = [0; 256];
+unsafe fn shade_fast(idx: usize) -> u16 {
+    AO_LUT[idx]
+}
+fn shade_fields(s: u16) -> [u8; 4] {
+    [(s >> 8) as u8, 0, 0, 0]
+}
+fn cube_shade(idx: usize) -> u64 {
+    let levels = shade_fields(unsafe { shade_fast(idx) });
+    u64::from(levels[0])
+}
+fn fill_light_rows(
+    block_light: &[u8; 4096],
+    sky_light: &[u8; 4096],
+    strategy: &megu_core::hw_adaptive_engine::ComputeStrategy,
+) -> usize {
+    megu_core::hw_adaptive_engine::max_nibble_arrays_adaptive(
+        block_light,
+        sky_light,
+        strategy,
+    )
+    .len()
+}
+fn mesher(rows: &[u16]) -> u64 {
+    pack_strips4(rows, 0) + cube_shade(0)
+}
+""")
+            ok, result = check_status(root, "opt-ao-vanilla-five-level-shading")
+            self.assertFalse(ok)
+            self.assertEqual(result.returncode, 1)
+            detail = json.loads(result.stdout)["checks"][
+                "opt-ao-vanilla-five-level-shading"]["detail"]
+            for missing in ("gate_open", "CORNER_SAMPLES", "centre_full"):
+                self.assertIn(missing, detail)
+
+    def test_ao_level_computed_but_not_wired_to_the_wire_fails(self):
+        """A five-level corner whose level never reaches `ao_slot` must FAIL.
+
+        Computing the vanilla level and dropping it before the four-slot
+        `AO_SHADE` quantization is the "result not consumed" defect this
+        invariant closes.
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            make_root(root)
+            put(
+                root,
+                "client-port/src/mesh.rs",
+                MESH.replace(
+                    "ao_slot(((s >> 8) & 7) as u8)", "((s >> 8) & 7) as u8"
+                ),
+            )
+            ok, result = check_status(root, "opt-ao-vanilla-five-level-shading")
+            self.assertFalse(ok)
+            self.assertEqual(result.returncode, 1)
+            detail = json.loads(result.stdout)["checks"][
+                "opt-ao-vanilla-five-level-shading"]["detail"]
+            self.assertIn("ao_slot", detail)
+
     def test_compact_voxel_vertex_removed_fails(self):
         """Dropping CompactVoxelVertex/cpu_mesh_bytes_freed must FAIL Wave 6."""
         with tempfile.TemporaryDirectory() as directory:
@@ -867,7 +1091,8 @@ class RealRepoTests(unittest.TestCase):
             text=True, capture_output=True, check=False, timeout=120,
             cwd=ROOT)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("55/55 invariants wired", result.stdout)
+        self.assertRegex(
+            result.stdout, r"opt_wiring_audit: (\d+)/\1 invariants wired")
 
     def test_json_report_covers_every_check(self):
         result = subprocess.run(
@@ -877,7 +1102,7 @@ class RealRepoTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         data = json.loads(result.stdout)
         self.assertEqual(data["failed"], 0)
-        self.assertEqual(data["passed"], 55)
+        self.assertEqual(data["passed"], len(data["checks"]))
         for check_id, entry in data["checks"].items():
             with self.subTest(check=check_id):
                 self.assertTrue(entry["ok"], entry["detail"])

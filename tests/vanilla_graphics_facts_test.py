@@ -58,6 +58,14 @@ def mappings_available():
     return JAR.is_file() and MAPPINGS.is_file()
 
 
+def load_module(name, path):
+    """Import a `tools/` script by path, so the suite pins the shipped one."""
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 class ArtifactFacts(unittest.TestCase):
     """The tracked artifact must be self-consistent and carry the pinned facts."""
 
@@ -627,13 +635,8 @@ class VanillaTableGuard(unittest.TestCase):
         and fails on a machine that has the jar but never generated the
         artifact. This test pins the content when the rule is live.
         """
-        spec = importlib.util.spec_from_file_location("hardcode_guard", GUARD_SCRIPT)
-        guard = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(guard)
-        gate_spec = importlib.util.spec_from_file_location(
-            "facts_gate", ROOT / "tools/vanilla_graphics_facts_gate.py")
-        gate = importlib.util.module_from_spec(gate_spec)
-        gate_spec.loader.exec_module(gate)
+        guard = load_module("hardcode_guard", GUARD_SCRIPT)
+        gate = load_module("facts_gate", ROOT / "tools/vanilla_graphics_facts_gate.py")
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
             code = gate.main([])
@@ -701,9 +704,30 @@ class ConsumerWiring(unittest.TestCase):
                           f"{section} must stay a generated section")
 
     def test_no_second_production_reader(self):
-        # `integrated.rs` names it in REQUIRED_RUNTIME_ASSETS: an existence
-        # check for the install diagnostics, not a reader. Every other mention
-        # has to be the loader.
+        """Only `visual_facts.rs` opens the artifact; prose and tests may name it.
+
+        A raw substring search over the sources cannot tell the three shapes
+        apart, so the scan runs on the hardcode guard's own Rust lexer
+        (`production`, which masks comments, `#[cfg(test)]` modules and
+        `#[test]` bodies and leaves production literals visible): a `///` note
+        about extractor debt and a `#[cfg(test)]` cross-check are statements
+        about this artifact, not second reads of it. `integrated.rs` names the
+        file in REQUIRED_RUNTIME_ASSETS, an existence check for the install
+        diagnostics rather than a reader.
+        """
+        guard = load_module("hardcode_guard", GUARD_SCRIPT)
+        # The classifier is the whole defence, so prove both shapes before
+        # trusting it on the tree: a comment and a test-only read must drop out,
+        # a production literal must not.
+        prose = f"/// `assets/{ASSET.name}` carries it, when it is extracted.\n"
+        test_only = (f"#[cfg(test)]\nmod tests {{\n    fn read() {{\n"
+                     f'        let _ = std::fs::read_to_string("{ASSET.name}");\n'
+                     f"    }}\n}}\n")
+        opened = f'let path = format!("{{}}/{ASSET.name}", dir);\n'
+        self.assertNotIn(ASSET.name, guard.production(prose)[0])
+        self.assertNotIn(ASSET.name, guard.production(test_only)[0])
+        self.assertIn(ASSET.name, guard.production(opened)[0])
+
         manifest = "client-app/src/integrated.rs"
         readers = []
         for directory in self.PRODUCTION_DIRS:
@@ -717,6 +741,9 @@ class ConsumerWiring(unittest.TestCase):
                 if relative == manifest:
                     self.assertIn(f'    "{ASSET.name}",\n', text,
                                   f"{manifest} may only list the asset name")
+                    continue
+                visible, _ = guard.production(text)
+                if ASSET.name not in visible and "visual_facts_1211" not in visible:
                     continue
                 readers.append(relative)
         self.assertEqual(readers, [], "route through megu_client::visual_facts instead")

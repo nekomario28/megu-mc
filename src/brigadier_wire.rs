@@ -958,7 +958,8 @@ mod gcmd2a_wire_tests {
                 children,
             });
         }
-        assert!(bytes.is_empty(), "trailing bytes after the node array");
+        let _root = vi(&mut bytes);
+        assert!(bytes.is_empty(), "trailing bytes after the root index");
         nodes
     }
 
@@ -1047,7 +1048,12 @@ mod gcmd2a_wire_tests {
             .expect("the run clause");
         assert_eq!(run.children.len(), 1);
         assert_eq!(nodes[run.children[0]].name, "command");
-        assert_eq!(nodes[run.children[0]].flags & NODE_EXECUTABLE, 0, "run itself is not executable");
+        assert_eq!(run.flags & NODE_EXECUTABLE, 0, "run itself is not executable");
+        assert_ne!(
+            nodes[run.children[0]].flags & NODE_EXECUTABLE,
+            0,
+            "run <command> is executable"
+        );
     }
 
     #[test]

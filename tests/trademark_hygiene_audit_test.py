@@ -72,6 +72,41 @@ class TrademarkHygieneTest(unittest.TestCase):
                     "fn label() -> &str { \"overlay\" }\n")
         self.assertEqual([], self.scan())
 
+    def test_cfg_test_module_with_custom_name_cannot_trip_gate(self):
+        # Inline test modules are named for what they pin. The exemption
+        # belongs to the `#[cfg(test)]` attribute, not to one module name.
+        self.source("client-ui/src/recipe_browser.rs",
+                    "#[cfg(test)]\nmod category_lang_tests {\n"
+                    "    fn fixture() { let _ = \"gui.jei.category.distilling\"; }\n}\n"
+                    "fn label() -> &str { \"overlay\" }\n")
+        self.assertEqual([], self.scan())
+
+    def test_production_code_after_a_cfg_test_module_is_still_scanned(self):
+        # Masking must not become truncation: a mark below an inline test
+        # module is still production surface.
+        self.source("client-gpu/src/widget.rs",
+                    "#[cfg(test)]\nmod tests {\n"
+                    "    fn fixture() { let _ = \"optifine\"; }\n}\n"
+                    "fn label() -> &str { \"Sodium\" }\n")
+        findings = self.scan()
+        self.assertEqual(["string-literal"], self.kinds(findings))
+        self.assertIn("Sodium", findings[0]["text"])
+
+    def test_brace_in_a_test_fixture_string_does_not_end_the_mask(self):
+        # A JSON fixture inside a test module can hold a `}` at column zero;
+        # that is not the module's closing brace, so the rest of the module
+        # stays masked.
+        self.source("client-gpu/src/widget.rs",
+                    "#[cfg(test)]\n"
+                    "mod fixture_tests {\n"
+                    '    const DOC: &str = r#"{\n'
+                    "}\n"
+                    '}"#;\n'
+                    '    fn helper() { let _ = "jei"; }\n'
+                    "}\n"
+                    'fn label() -> &str { "overlay" }\n')
+        self.assertEqual([], self.scan())
+
     def test_documented_compat_crates_stay_out_of_scope(self):
         # client-port carries reviewed Iris/OptiFine compatibility code; it is
         # deliberately unscanned until those uses carry allow markers. A mark

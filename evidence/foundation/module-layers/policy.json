@@ -10,6 +10,7 @@
       "seamless_portal"
     ],
     [
+      "block_overlay",
       "chest_loot",
       "java_compat",
       "landing",
@@ -19,7 +20,9 @@
       "spawner",
       "tick_persistence",
       "stream_gen",
-      "tick_workers"
+      "tick_workers",
+      "wasm_host_bridge",
+      "xp_orbs"
     ],
     [
       "cached_lookup",
@@ -100,6 +103,10 @@
     ]
   ],
   "allowed_edges": [
+    [
+      "block_overlay",
+      "worldgen"
+    ],
     [
       "block_registry",
       "json"
@@ -235,6 +242,10 @@
     [
       "main",
       "async_chunk_delivery"
+    ],
+    [
+      "main",
+      "block_overlay"
     ],
     [
       "main",
@@ -422,6 +433,10 @@
     ],
     [
       "main",
+      "wasm_host_bridge"
+    ],
+    [
+      "main",
       "wire"
     ],
     [
@@ -431,6 +446,10 @@
     [
       "main",
       "worldgen"
+    ],
+    [
+      "main",
+      "xp_orbs"
     ],
     [
       "mineshaft",
@@ -591,6 +610,10 @@
     [
       "tree",
       "voxel_faces"
+    ],
+    [
+      "wasm_host_bridge",
+      "worldgen"
     ],
     [
       "worldgen",

@@ -248,6 +248,21 @@ impl MeshJobPool {
     /// spawn failure is non-fatal: submissions report failure so callers
     /// keep their synchronous fallback.
     pub fn new(threads: u32) -> Self {
+        Self::with_mesh_dedupe(
+            threads,
+            Arc::new(Mutex::new(ContentHashMeshCache::new(
+                WORKER_MESH_CACHE_CAPACITY,
+            ))),
+        )
+    }
+
+    /// [`Self::new`] over an existing content-hash dedupe.
+    ///
+    /// [`Self::set_threads`] reuses the live cache here so a worker-count
+    /// resize keeps every resident entry: the fingerprint is a pure function
+    /// of the mesher input (plus the catalog epoch folded into the key), so a
+    /// new generation of workers can serve hits the old one produced.
+    fn with_mesh_dedupe(threads: u32, mesh_dedupe: WorkerMeshDedupe) -> Self {
         let threads = (threads.max(1) as usize).min(MAX_WORKERS);
         let (job_tx, job_rx) = sync_channel::<MeshJob>(JOB_QUEUE_BOUND);
         let (result_tx, result_rx) = sync_channel::<MeshResult>(JOB_QUEUE_BOUND * 2);
@@ -256,9 +271,6 @@ impl MeshJobPool {
         let job_rx = Arc::new(Mutex::new(job_rx));
         let shutdown = Arc::new(AtomicBool::new(false));
         let baked_config = Arc::new(RwLock::new(None));
-        let mesh_dedupe: WorkerMeshDedupe = Arc::new(Mutex::new(ContentHashMeshCache::new(
-            WORKER_MESH_CACHE_CAPACITY,
-        )));
         let workers = (0..threads)
             .filter_map(|index| {
                 let rx = Arc::clone(&job_rx);
@@ -369,8 +381,13 @@ impl MeshJobPool {
             // buffer, and only the receiver drop wakes them.
             let baked_config = Arc::clone(&self.baked_config);
             let baked_config_epoch = self.baked_config_epoch;
+            // The content-hash dedupe is a pure function of the mesher input
+            // plus the catalog epoch already folded into each fingerprint, so
+            // a resize hands the warm cache to the new generation instead of
+            // dropping entries whose sections are still resident.
+            let mesh_dedupe = Arc::clone(&self.mesh_dedupe);
             self.shutdown();
-            *self = Self::new(threads as u32);
+            *self = Self::with_mesh_dedupe(threads as u32, mesh_dedupe);
             self.baked_config = baked_config;
             self.baked_config_epoch = baked_config_epoch;
         }
@@ -1908,6 +1925,57 @@ mod tests {
         let dedupe = pool.mesh_dedupe.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(dedupe.misses(), 1);
         assert_eq!(dedupe.hits(), 1);
+    }
+
+    /// A worker-count resize hands the warm content-hash dedupe to the new
+    /// generation. Against the old architecture (fresh cache per generation)
+    /// every resident section remeshed after a compute-strategy change.
+    #[test]
+    fn set_threads_keeps_the_content_hash_dedupe() {
+        use megu_client_mesh::{Block, Light, MeshCache, MissingNeighbor, Section};
+
+        let mut world = MeshCache::new(MissingNeighbor::Air);
+        let a = SectionCoord(0, 0, 0);
+        let b = SectionCoord(4, 0, 0);
+        let make = || Section::filled(Block::opaque_cube(1), Light::new(0, 15));
+        world.insert(a, make());
+        world.insert(b, make());
+        let mut pool = MeshJobPool::new(1);
+        for coord in [a, b] {
+            let input = world
+                .snapshot_section_input(coord, 1)
+                .expect("center loaded");
+            assert!(pool.try_submit(MeshJob::SectionMesh { input }));
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut finished = 0_usize;
+        while finished < 2 {
+            pool.drain(|result| {
+                if matches!(result, MeshResult::SectionMesh { .. }) {
+                    finished += 1;
+                }
+            });
+            assert!(
+                std::time::Instant::now() < deadline,
+                "dedupe results timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        {
+            let dedupe = pool.mesh_dedupe.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!((dedupe.misses(), dedupe.hits()), (1, 1));
+            assert_eq!(dedupe.len(), 1, "one distinct content, one entry");
+        }
+
+        pool.set_threads(2);
+
+        let dedupe = pool.mesh_dedupe.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            (dedupe.misses(), dedupe.hits()),
+            (1, 1),
+            "the resize must carry the warm cache, not drop it"
+        );
+        assert_eq!(dedupe.len(), 1);
     }
 
     /// Cross-dimension safety: a worker completion produced before a

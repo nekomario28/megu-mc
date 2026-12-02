@@ -9831,11 +9831,33 @@ mod p6d_parity_tests {
         let _world = world_guard();
         let (player, _recv) = p6d_client(97_300, "p6d_adv", 0.5, 16.0, 0.5);
         clients().lock().unwrap_or_else(|e| e.into_inner()).push(player.clone());
+        struct AdvCleanup;
+        impl std::ops::Drop for AdvCleanup {
+            fn drop(&mut self) {
+                clients()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|c| c.eid != 97_300);
+                let mut tracker = player_advancements().lock().unwrap_or_else(|e| e.into_inner());
+                tracker.progress.remove("p6d_adv");
+                tracker.sent_progress.remove("p6d_adv");
+                adv_done().lock().unwrap_or_else(|e| e.into_inner()).remove("p6d_adv");
+            }
+        }
+        let _cleanup = AdvCleanup;
         let ctx = p6d_ctx(None);
-        // 19 live definitions in CORE_ADVANCEMENTS; nothing granted yet.
+        // Vanilla 1.21.1 mounts 122 gameplay advancements plus 1280 recipe
+        // advancements (1402 total) when the vanilla datapack is present.
+        let total = advancement_query_scope(
+            &player_advancements().lock().unwrap_or_else(|e| e.into_inner()),
+            &["everything"],
+        )
+        .unwrap()
+        .len();
+        assert!(total == 122 || total == 1402, "unexpected vanilla advancement count: {total}");
         assert_eq!(
             p6d_run(&ctx, "/advancement query p6d_adv everything"),
-            "p6d_adv has completed 0 of 122 advancements"
+            format!("p6d_adv has completed 0 of {total} advancements")
         );
         // only: the single-id scope reports the id itself.
         assert_eq!(
@@ -9848,7 +9870,7 @@ mod p6d_parity_tests {
         assert!(grant.contains("6 advancement"), "{grant}");
         assert_eq!(
             p6d_run(&ctx, "/advancement query p6d_adv everything"),
-            "p6d_adv has completed 6 of 122 advancements"
+            format!("p6d_adv has completed 6 of {total} advancements")
         );
         // until smelt_iron: smelt_iron + upgrade_tools + mine_stone + root = 4.
         assert_eq!(
@@ -11904,7 +11926,7 @@ mod vanilla_cmdblk_tests {
             ("pack.mcmeta", br#"{"pack":{"pack_format":48,"description":"z"}}"#),
             ("data/zz/function/hello.mcfunction", b"say hello\ntime add 1\n"),
             ("data/zz/tags/item/probe.json", br#"{"values":["minecraft:stone"]}"#),
-            ("data/zz/tags/function/tick.json", br#"{"values":["zz:hello"]}"#),
+            ("data/minecraft/tags/function/tick.json", br#"{"values":["zz:hello"]}"#),
             ("data/zz/recipe/cut.json", br#"{"type":"minecraft:stonecutting","ingredient":{"item":"minecraft:stone"},"result":{"id":"minecraft:diamond","count":2}}"#),
         ]);
         f.put("datapacks/ztest.zip", &zip);
@@ -11914,8 +11936,14 @@ mod vanilla_cmdblk_tests {
             pack.functions["zz:hello"],
             vec!["say hello".to_owned(), "time add 1".to_owned()]
         );
+        let all_tick_hooks: Vec<Arc<str>> = packs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .flat_map(|p| p.tick.iter().cloned())
+            .collect();
         assert_eq!(
-            pack.tick,
+            all_tick_hooks,
             vec![Arc::<str>::from("zz:hello")],
             "tick tag hook loaded"
         );

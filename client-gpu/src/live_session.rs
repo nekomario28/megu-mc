@@ -1433,12 +1433,6 @@ impl KineticMeshFamily {
 /// a fallback family template can never share a resident batch.
 const KINETIC_FIRST_JAR_MESH_KIND: u32 = 32;
 
-/// `true` when `mesh_kind` names a procedural [`KineticMeshFamily`] template
-/// rather than a JAR-baked block model.
-fn kinetic_family_mesh_kind(mesh_kind: u32) -> bool {
-    mesh_kind < KINETIC_FIRST_JAR_MESH_KIND
-}
-
 /// Dominant cardinal the part spins around — the axis the template is
 /// reoriented onto after being authored along +Y.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15021,6 +15015,8 @@ impl LiveSession {
     /// arrival order; the window decodes each into a runtime container screen
     /// (`decode_dynamic_menu_open` → `ContainerScreenState::from_dynamic_schema`)
     /// and keeps its `DataSlot` bars live through `apply_dynamic_data_slot`.
+    ///
+    /// trademark-hygiene:allow Megu's own DMO1 container-screen frame name
     pub fn drain_mod_menu_frames(&mut self) -> Vec<Vec<u8>> {
         self.mod_menu_frames.drain(..).collect()
     }
@@ -20854,6 +20850,16 @@ mod tests {
             "rot about Z: {:?} vs {expected}",
             record.rot_uv_frame
         );
+    }
+
+    /// `true` when `mesh_kind` names a procedural [`KineticMeshFamily`] template
+    /// rather than a JAR-baked block model.
+    ///
+    /// Test-only predicate: the production path never needs to re-derive the
+    /// range boundary, because `next_kinetic_jar_kind` mints every JAR kind
+    /// from [`KINETIC_FIRST_JAR_MESH_KIND`] upward in one place.
+    fn kinetic_family_mesh_kind(mesh_kind: u32) -> bool {
+        mesh_kind < KINETIC_FIRST_JAR_MESH_KIND
     }
 
     /// The same arbitrary modded block without a JAR model still draws — through

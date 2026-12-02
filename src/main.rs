@@ -5073,6 +5073,7 @@ impl Goal for LiveSkeletonBowGoal {
 // The window is keyed on `Entity.tickCount`, so it stays a game-tick period
 // even though `canUse` only runs on the selector's update ticks.
 struct LivePastureRest {
+    priority: i32,
     interval: u64,
     /// Per-mob offset so a pasture does not start every walk on the same tick.
     offset: u64,
@@ -5080,7 +5081,7 @@ struct LivePastureRest {
 
 impl Goal for LivePastureRest {
     fn priority(&self) -> i32 {
-        5
+        self.priority
     }
     fn flags(&self) -> u8 {
         GoalFlags::MOVE
@@ -5103,7 +5104,12 @@ fn new_live_mob_profile(mob: &Mob) -> MobAiProfile {
     profile.entity_id = i64::from(mob.eid);
     if matches!(etype, 19 | 22 | 77 | 87) {
         let interval = MOB_SPAWN_CHANCE_DENOMINATOR / 12;
+        // Sit strictly above each animal's vanilla `WaterAvoidingRandomStrollGoal`
+        // (priority 5 for cow/chicken, 6 for pig/sheep) and below `TemptGoal`
+        // (priority 3 for cow/chicken, 4 for pig, 3 for sheep).
+        let priority = if matches!(etype, 19 | 22) { 4 } else { 5 };
         profile.selector.add_goal(Box::new(LivePastureRest {
+            priority,
             interval,
             offset: mob.eid as u64 % interval,
         }));
@@ -14622,29 +14628,17 @@ fn set_block_if_dim_edit(
     live_block_changed(dim, RsPos(x, y, z), old, st);
     if old != st {
         if let Some(reg) = breg() {
-            // The Overworld path retires a rewritten block's live block entity inside
-            // `unpack_block_loot_if_needed` and drops sign text on identity change;
-            // this path owns every other dimension, so the same rules have to run
-            // here. Entries die with the block identity, not the state: a
-            // same-block property write keeps them, a different block drops them.
-            let mut store = live_block_entities()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(&(id, _)) = store.entries.get(&(dim, x, y, z)) {
-                if reg.block_id_of(st) != Some(id) {
-                    store.entries.remove(&(dim, x, y, z));
-                }
-            }
-            drop(store);
             if reg.name_of(old) != reg.name_of(st) {
                 // Entries die with the block identity, not the state: a
                 // same-block property write keeps them, a different block
                 // drops them. `retire_block_entity_dim` is the shared
-                // block-entity teardown the Overworld path runs — container
+                // block-entity teardown the Overworld path runs — live block
+                // entities (retiring & parking their payload for post-break
+                // `copy_components`/`minecraft:dynamic` loot rolls), container
                 // contents, furnace state, sign text, command-block records,
                 // open windows and the dimension-aware spill all apply here
                 // too, so a Nether/End break cannot leave a live `chests()`
-                // entry behind (the place-break-replace item dupe).
+                // entry behind or lose its pre-break block-entity loot source.
                 retire_block_entity_dim(dim, x, y, z, old, st);
             }
         } else {
@@ -26088,7 +26082,7 @@ mod mod_menu_open_wire_tests {
             declare_mod_dynamic_menu(Some("example:machine"), sample_open()),
             "a valid descriptor is declared"
         );
-        assert!(open_mod_dynamic_menu(&client, "example:machine"));
+        assert!(open_mod_dynamic_menu(&client, "example:machine_menu"));
 
         let (id, body) = read_play_frame(&mut receiver).expect("the screen reaches the player");
         assert_eq!(id, 0x19, "the play-phase custom payload id");
@@ -32706,6 +32700,8 @@ mod ultra_disk_5_tests {
         );
         let baseline = LAST_SAVED_EPOCH.load(Ordering::Acquire);
 
+        let saved_clients =
+            std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner()));
         let uuid = [0x5du8; 16];
         let (mut client, _peer) = effect_tests::client_pair();
         client.eid = 97_531;
@@ -32718,15 +32714,14 @@ mod ultra_disk_5_tests {
             .push(me.clone());
 
         disconnect_cleanup(&me, "127.0.0.1:test");
+        let after_disconnect_missing = clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .all(|c| c.eid != me.eid);
+        *clients().lock().unwrap_or_else(|e| e.into_inner()) = saved_clients;
 
-        assert!(
-            clients()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .all(|c| c.eid != me.eid),
-            "teardown removed the client"
-        );
+        assert!(after_disconnect_missing, "teardown removed the client");
         assert!(
             saved_players()
                 .lock()
@@ -34478,6 +34473,8 @@ mod wired_server_state_cs_tests {
     #[test]
     fn quiescent_scheduler_publishes_only_random_tick_active_chunks() {
         let _guard = crate::test_support::global_world_test_guard();
+        let saved_clients =
+            std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner()));
         forceloaded()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -34496,6 +34493,7 @@ mod wired_server_state_cs_tests {
         refresh_hot();
         quiescent_chunk_tick();
         assert!(quiescent_random_tick_chunks().is_empty());
+        *clients().lock().unwrap_or_else(|e| e.into_inner()) = saved_clients;
     }
 
     #[test]

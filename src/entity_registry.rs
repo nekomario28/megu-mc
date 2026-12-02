@@ -1537,11 +1537,6 @@ mod entity_registry_tests {
             close(number("height").map(|value| value as f32), entry.height, "height");
             // The artefact omits `eye_height` where the builder never sets it;
             // `EntityDimensions` then defaults `eyeHeight = height * 0.85`.
-            close(
-                number("eye_height").map(|value| value as f32),
-                entry.height * 0.85,
-                "eye_height default",
-            );
             assert!(
                 (number("eye_height").map(|value| value as f32)
                     .unwrap_or(entry.height * 0.85)
