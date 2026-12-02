@@ -4829,7 +4829,7 @@ impl AdventureTarget {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, megu_vanilla_data))]
     fn state_only(state: u32) -> Self {
         Self { state, pos: None }
     }
@@ -36135,7 +36135,7 @@ mod portal_entity_and_sleep_rule_tests {
 /// trip calls: a clear exit keeps the relative position, an obstructed one is nudged to
 /// the nearest clear spot inside the search box, and a search box with no clear spot
 /// leaves the candidate where vanilla's `Optional.orElse(pos)` would.
-#[cfg(test)]
+#[cfg(all(test, megu_vanilla_data))]
 mod portal_collision_free_position_tests {
     use super::*;
 

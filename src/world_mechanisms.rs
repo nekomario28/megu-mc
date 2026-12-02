@@ -6270,7 +6270,7 @@ pub(crate) fn tick_world_block_entities(
     events
 }
 
-#[cfg(test)]
+#[cfg(all(test, megu_vanilla_data))]
 mod trial_chamber_tests {
     use super::*;
 

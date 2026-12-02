@@ -456,7 +456,7 @@ impl DimId {
     /// (18 bits). Dimensions with more than 63 light sections need the word list in
     /// [`DimId::light_mask_longs`]; this saturates to `i64::MAX` rather than shifting
     /// past the word.
-    #[cfg(test)]
+    #[cfg(all(test, megu_vanilla_data))]
     pub(crate) fn light_mask(self) -> i64 {
         (1i64 << self.light_sections().min(63)) - 1
     }
@@ -3841,7 +3841,7 @@ impl BiomeRegionOverlay {
     }
 
     /// Registered regions in deterministic sorted order.
-    #[cfg(test)]
+    #[cfg(all(test, megu_vanilla_data))]
     pub fn regions(&self) -> &std::collections::BTreeMap<String, WorldgenBiomeRegion> {
         &self.regions
     }
@@ -6015,13 +6015,13 @@ impl Gen {
     /// Install (or replace) the whole region overlay — the programmatic entry
     /// point mods and tests use when no `worldgen/biome_region` files exist.
     /// `Arc::make_mut` keeps the change on this generator only.
-    #[cfg(test)]
+    #[cfg(all(test, megu_vanilla_data))]
     pub fn install_biome_region_overlay(&mut self, overlay: BiomeRegionOverlay) {
         std::sync::Arc::make_mut(&mut self.data).biome_regions = overlay;
     }
 
     /// The overlay this generator consults, for tests and mod adapters.
-    #[cfg(test)]
+    #[cfg(all(test, megu_vanilla_data))]
     pub fn biome_region_overlay(&self) -> &BiomeRegionOverlay {
         &self.data.biome_regions
     }
@@ -11045,7 +11045,7 @@ pub(crate) type GenerationEffectsSaveSnapshot = (
     HashSet<(i32, i32, usize)>,
 );
 
-#[cfg(test)]
+#[cfg(all(test, megu_vanilla_data))]
 type GenerationEffectsIsolationEntry = (
     DimId,
     GenerationPayloads,
@@ -11054,12 +11054,12 @@ type GenerationEffectsIsolationEntry = (
     HashSet<(i32, i32)>,
 );
 
-#[cfg(test)]
+#[cfg(all(test, megu_vanilla_data))]
 pub(crate) struct GenerationEffectsIsolationSnapshot {
     entries: Vec<GenerationEffectsIsolationEntry>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, megu_vanilla_data))]
 impl GenerationEffectsIsolationSnapshot {
     pub(crate) fn empty() -> Self {
         Self { entries: Vec::new() }
@@ -11069,7 +11069,7 @@ impl GenerationEffectsIsolationSnapshot {
 /// Park every runtime-bound generation effect for a world test. Save capture drains and
 /// materializes `staged_payloads`; leaving a prior test's backlog here lets the next save
 /// test inherit a structure-generation storm inside what should be an empty world.
-#[cfg(test)]
+#[cfg(all(test, megu_vanilla_data))]
 pub(crate) fn take_generation_effects_for_isolation() -> GenerationEffectsIsolationSnapshot {
     let handles: Vec<_> = PER_DIM_EFFECT_QUEUES
         .lock()
@@ -11096,7 +11096,7 @@ pub(crate) fn take_generation_effects_for_isolation() -> GenerationEffectsIsolat
 /// Restore parked generation effects and clear any effect state produced by the isolated
 /// test itself. The world snapshot restores the matching blocks/entities, so retaining
 /// test-produced payloads here would re-apply a world that no longer exists.
-#[cfg(test)]
+#[cfg(all(test, megu_vanilla_data))]
 pub(crate) fn restore_generation_effects_for_isolation(
     snapshot: GenerationEffectsIsolationSnapshot,
 ) {
@@ -27444,6 +27444,7 @@ mod worldgen_test_support {
             key
         }
 
+        #[cfg(megu_vanilla_data)]
         pub(super) fn dp_resource_in(
             packs: &[std::path::PathBuf],
             kind: &str,

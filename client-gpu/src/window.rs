@@ -15116,10 +15116,11 @@ impl GpuApp {
             toggle_fullscreen_setting(&mut self.ui.settings);
             self.dispatch_ui_action(&UiAction::SettingsChanged);
         }
-        if pressed && !self.paused {
-            if configured_key_fires(&self.persisted_settings, VanillaAction::CameraToggle, input) {
-                self.camera_controller.cycle_mode();
-            }
+        if pressed
+            && !self.paused
+            && configured_key_fires(&self.persisted_settings, VanillaAction::CameraToggle, input)
+        {
+            self.camera_controller.cycle_mode();
         }
         if pressed {
             for (translation_key, mod_id) in bound.mod_actions() {

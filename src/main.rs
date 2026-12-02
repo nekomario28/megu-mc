@@ -21157,7 +21157,7 @@ fn chunk_prefetch_enabled() -> bool {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, megu_vanilla_data))]
 fn chunk_data_opt(cx: i32, cz: i32, dim: DimId, gen: &mut GenSources, prefetch: bool) -> Vec<u8> {
     chunk_data_lane(cx, cz, dim, gen, prefetch, false)
 }
@@ -21244,7 +21244,7 @@ fn be_rows_for_states(
 /// The `0x27` lane without the caller's block-entity collector: the digest and
 /// anti-xray fixtures compare the section encode alone, and the production
 /// `0x27` path reaches [`chunk_data_lane_inner`] with its own row sink.
-#[cfg(test)]
+#[cfg(all(test, megu_vanilla_data))]
 fn chunk_data_lane(
     cx: i32,
     cz: i32,

@@ -333,7 +333,7 @@ fn xp_orb_model() -> &'static Mutex<HashMap<i32, xp_orbs::XpOrb>> {
     XP_ORB_MODEL.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, megu_vanilla_data))]
 pub(crate) fn xp_orb_model_for_tests() -> &'static Mutex<HashMap<i32, xp_orbs::XpOrb>> {
     xp_orb_model()
 }
