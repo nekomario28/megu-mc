@@ -11147,11 +11147,6 @@ impl Jukebox {
             .map_or(0, |song| song.comparator_output.min(15))
     }
 
-    #[cfg(all(test, megu_vanilla_data))]
-    pub(crate) fn playing_ticks(&self) -> Option<i64> {
-        self.playback.map(|(ticks, _)| ticks)
-    }
-
     pub(crate) fn tick(&mut self) -> Option<JukeboxTick> {
         let (ticks, song) = self.playback.as_mut()?;
         if *ticks >= song.playback_end() {
@@ -11266,10 +11261,36 @@ impl Banner {
         Tag::Compound(fields)
     }
 
-    /// Washing removes the last layer.
-    #[cfg(all(test, megu_vanilla_data))]
-    pub(crate) fn remove_last_pattern(&mut self) -> Option<BannerPattern> {
-        self.patterns.pop()
+}
+
+/// The block-entity oracle's read-only accessors: nothing in production asks a
+/// jukebox how long the song has run, whether a banner lost its last layer, or
+/// whether a profile is half-resolved — the facts are asserted from tests — so
+/// they sit in one `cfg(test)` module instead of forking each type's impl.
+#[cfg(all(test, megu_vanilla_data))]
+mod block_entity_oracle_accessors {
+    use super::*;
+
+    impl Jukebox {
+        /// How far the current song has played, `None` when idle.
+        pub(crate) fn playing_ticks(&self) -> Option<i64> {
+            self.playback.map(|(ticks, _)| ticks)
+        }
+    }
+
+    impl Banner {
+        /// Washing removes the last layer.
+        pub(crate) fn remove_last_pattern(&mut self) -> Option<BannerPattern> {
+            self.patterns.pop()
+        }
+    }
+
+    impl SkullProfile {
+        /// `SkullProfile` is unresolved when it carries a name or an id but not
+        /// both, and no `Properties` block to resolve either from.
+        pub(crate) fn needs_resolution(&self) -> bool {
+            self.properties.is_empty() && self.name.is_some() != self.id.is_some()
+        }
     }
 }
 
@@ -11380,10 +11401,6 @@ impl SkullProfile {
         Tag::Compound(fields)
     }
 
-    #[cfg(all(test, megu_vanilla_data))]
-    pub(crate) fn needs_resolution(&self) -> bool {
-        self.properties.is_empty() && self.name.is_some() != self.id.is_some()
-    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]

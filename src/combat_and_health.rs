@@ -1477,13 +1477,6 @@ fn typed_damage_bonus(comps: &Comps, etype: i64) -> f32 {
     .map(|(enchant, _)| TYPED_ENCHANT_DAMAGE_PER_LEVEL * enchant_level(comps, enchant) as f32)
     .sum()
 }
-/// Bane of Arthropods' post-hit rider (vanilla `DamageEnchantment.doPostAttack`):
-/// Slowness IV (amplifier 3) for a random `20 + nextInt(10 * level)` ticks,
-/// i.e. the inclusive window `20..=(20 + 10 * level)`.
-#[cfg(test)]
-fn bane_slowness_iv(level: i64) -> Option<(i32, i32, i32)> {
-    (level >= 1).then(|| (3, 20, 20 + 10 * level as i32))
-}
 /// Facts `Player.attack` (1.21.1) evaluates for its critical-hit flag, captured
 /// at swing time so the packet handler stays stateless.
 #[derive(Clone, Copy, Debug, Default)]
@@ -1500,14 +1493,6 @@ struct CritContext {
     /// and other non-living entities never take a critical hit. (Armor stands
     /// *are* LivingEntity in vanilla and therefore can be.)
     target_is_living: bool,
-}
-
-/// `instanceof LivingEntity` for the crit predicate: living registry rows are
-/// the ones with health — boats, item frames, minecarts and projectiles carry
-/// none. Armor stands are LivingEntity in vanilla and read true here.
-#[cfg(test)]
-fn entity_is_living(etype: i64) -> bool {
-    entity_spec_by_id(etype).is_some_and(|spec| spec.max_health > 0.0)
 }
 
 /// Vanilla 1.21.1 `Player.attack` crit predicate (`cmx.e` offsets 264..335): a
@@ -1600,14 +1585,6 @@ fn mob_fire_ticks() -> &'static Mutex<HashMap<i32, u32>> {
 fn ignite_mob(eid: i32, ticks: u32) {
     lk(mob_fire_ticks()).insert(eid, ticks);
 }
-/// Vanilla `Player.attack`'s `target.igniteForSeconds(4 * fireAspectLevel)`:
-/// Fire Aspect I burns 80 game ticks (4s), Fire Aspect II 160 (8s).
-#[cfg(test)]
-fn ignite_mob_fire_aspect(eid: i32, level: i64) {
-    if level > 0 {
-        ignite_mob(eid, fire_aspect_duration_ticks(level).max(0) as u32);
-    }
-}
 /// The mob's remaining weapon/environmental burn, in server ticks.
 #[cfg(test)]
 fn mob_fire_ticks_of(eid: i32) -> u32 {
@@ -1640,24 +1617,6 @@ pub(crate) fn tick_mob_fire(eid: i32, tick: u64, fire_immune: bool, wet: bool) -
         map.remove(&eid);
     }
     damage
-}
-
-// ---------- sword sweeping (issue #80) ----------
-/// Vanilla `Player.attack`'s sweep knockback strength (`knockback(0.4F, ...)`).
-#[cfg(test)]
-const SWEEP_KNOCKBACK: f64 = 0.4;
-/// The vanilla gate around `sweepingAttack`: any sword (Sweeping Edge not
-/// required), `attackStrengthScale > 0.9`, no crit, not sprinting, on ground.
-/// The horizontal-speed cap (`walkDist - walkDistO < getSpeed()`) is checked
-/// separately by `sweeping_movement_ok` since it needs live movement data.
-fn sweeping_attack_gate(charge: f32, on_ground: bool, sprinting: bool, critical: bool) -> bool {
-    charge > 0.9 && on_ground && !sprinting && !critical
-}
-/// Vanilla `Player.attack`: a sweep is refused while the attacker is moving
-/// faster than their own movement speed (e.g. sprint-jumping through the hit).
-#[cfg(test)]
-fn sweeping_movement_ok(horizontal_speed: f64, speed_cap: f64) -> bool {
-    horizontal_speed < speed_cap
 }
 
 /// Vanilla `LivingEntity.hurtCurrentlyUsedShield`: `1 + floor(amount)`
@@ -1755,55 +1714,6 @@ fn wind_charge_profile(kind: WindChargeKind) -> WindChargeProfile {
             direct_hit_damage: WIND_CHARGE_DIRECT_HIT_DAMAGE,
         },
     }
-}
-
-/// `Explosion.hurtEntities`' knockback arm: `(1 - dist/(power*2))` falloff,
-/// `seenPercent`, the charge's `knockbackMultiplier` and the target's
-/// knockback resistance, applied along the normalized direction to the
-/// target's eye as an additive delta velocity. Vanilla skips entities at the
-/// exact burst center; non-finite inputs scrub to `None`.
-///
-/// The live burst now reaches this arithmetic through the blast owner
-/// (`explosion_knockback_impulse` + `spec.knockback_multiplier`), so this
-/// stand-alone form is the fixture oracle for the wind-charge numbers rather
-/// than a second production path.
-#[cfg(all(test, megu_vanilla_data))]
-fn evaluate_wind_charge_burst(
-    kind: WindChargeKind,
-    impact: [f64; 3],
-    target_pos: [f64; 3],
-    target_eye_y: f64,
-    seen_percent: f64,
-    knockback_resist: f64,
-) -> Option<[f64; 3]> {
-    let profile = wind_charge_profile(kind);
-    if !impact.iter().all(|v| v.is_finite())
-        || !target_pos.iter().all(|v| v.is_finite())
-        || !target_eye_y.is_finite()
-        || !seen_percent.is_finite()
-        || !knockback_resist.is_finite()
-    {
-        return None;
-    }
-    let d = [
-        target_pos[0] - impact[0],
-        target_eye_y - impact[1],
-        target_pos[2] - impact[2],
-    ];
-    let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-    let reach = profile.radius * 2.0;
-    if dist <= 1e-9 || dist / reach > 1.0 || seen_percent <= 0.0 {
-        return None;
-    }
-    let strength = (1.0 - dist / reach)
-        * seen_percent.clamp(0.0, 1.0)
-        * profile.knockback_multiplier
-        * (1.0 - knockback_resist.clamp(0.0, 1.0));
-    Some([
-        d[0] / dist * strength,
-        d[1] / dist * strength,
-        d[2] / dist * strength,
-    ])
 }
 
 /// The wind-burst fall-distance reset: vanilla records the burst's Y so the
@@ -2788,17 +2698,6 @@ fn wind_charge_projectile_step() {
     for (dim, kind, impact) in bursts {
         wind_charge_burst(dim, kind, impact, -1);
     }
-}
-
-/// The spin-attack window a Riptide launch armed for `eid`, in game ticks.
-#[cfg(all(test, megu_vanilla_data))]
-fn spin_attack_ticks_left(eid: i32) -> u64 {
-    let now = TICK_IDX.load(Ordering::Relaxed);
-    lk(riptide_spin())
-        .get(&eid)
-        .map_or(0, |until| {
-            until.saturating_sub(now) * u64::from(GAME_TICKS_PER_TICK)
-        })
 }
 
 /// The attack a shield may block: blocker's cooldown, the damage-source gate,
@@ -4127,14 +4026,6 @@ fn mob_loot_context(
 /// install mounts no table for that entity (or a mod shipped none), not a
 /// normal answer; `MOB_LOOT_TRACE` prints the id.
 static MOB_LOOT_FALLBACKS: AtomicU64 = AtomicU64::new(0);
-
-/// How many entity rolls had to use the data-less fallback. The fallback fixture
-/// reads it to prove the data-less path stayed reachable; a status surface reads
-/// [`MOB_LOOT_FALLBACKS`] directly.
-#[cfg(all(test, megu_vanilla_data))]
-pub(crate) fn mob_loot_fallback_count() -> u64 {
-    MOB_LOOT_FALLBACKS.load(Ordering::Relaxed)
-}
 
 /// Last resort only: drops for an entity whose table this install does not
 /// mount at all. The first occurrence always prints (an install with no tables
@@ -7333,20 +7224,12 @@ fn explode_creeper(dim: DimId, pos: [f64; 3], eid: i32) {
     ));
 }
 
-/// `explode_at` for callers that predate per-entity dimensions: the blast
-/// lands in the Overworld, the dimension they always assumed.
-#[cfg(all(test, megu_vanilla_data))]
-fn explode_at(ex: f64, ey: f64, ez: f64, power: f64) {
-    explode_at_dim(DimId::Overworld, ex, ey, ez, power);
-}
-
 /// TNT-shaped blast in `dim`: the raycast reads that dimension's blocks, the
 /// removals write that dimension's overlay, chained TNT keeps the dimension,
 /// and only that dimension's entities take blast damage.
 fn explode_at_dim(dim: DimId, ex: f64, ey: f64, ez: f64, power: f64) {
     explode_tnt(dim, [ex, ey, ez], power);
 }
-
 
 fn primed_tick() {
     // Continuations first: one bounded slice from the oldest queued
@@ -7961,7 +7844,6 @@ fn explode_mob_projectile(
         &ExplosionSpec::new(dim, pos, power, ExplosionInteraction::Mob, source).with_fire(fire),
     );
 }
-
 
 fn live_witch_effect_id(potion: WitchPotion) -> i32 {
     match potion {
@@ -10276,8 +10158,140 @@ mod p1_combat_tests {
     }
 }
 
+/// Combat oracles the parity tests drive: a post-hit rider, a registry predicate,
+/// the Fire Aspect ignition and the sweep movement cap are asserted from tests
+/// only — the live paths inline their own arithmetic — so they are collected in
+/// one `cfg(test)` module instead of forking each item's production build.
+#[cfg(test)]
+mod combat_oracle_support {
+    use super::*;
+
+    /// Bane of Arthropods' post-hit rider (vanilla `DamageEnchantment.doPostAttack`):
+    /// Slowness IV (amplifier 3) for a random `20 + nextInt(10 * level)` ticks,
+    /// i.e. the inclusive window `20..=(20 + 10 * level)`.
+    fn bane_slowness_iv(level: i64) -> Option<(i32, i32, i32)> {
+        (level >= 1).then(|| (3, 20, 20 + 10 * level as i32))
+    }
+
+    /// `instanceof LivingEntity` for the crit predicate: living registry rows are
+    /// the ones with health — boats, item frames, minecarts and projectiles carry
+    /// none. Armor stands are LivingEntity in vanilla and read true here.
+    fn entity_is_living(etype: i64) -> bool {
+        entity_spec_by_id(etype).is_some_and(|spec| spec.max_health > 0.0)
+    }
+
+    /// Vanilla `Player.attack`'s `target.igniteForSeconds(4 * fireAspectLevel)`:
+    /// Fire Aspect I burns 80 game ticks (4s), Fire Aspect II 160 (8s).
+    fn ignite_mob_fire_aspect(eid: i32, level: i64) {
+        if level > 0 {
+            ignite_mob(eid, fire_aspect_duration_ticks(level).max(0) as u32);
+        }
+    }
+
+    // ---------- sword sweeping (issue #80) ----------
+
+    /// Vanilla `Player.attack`'s sweep knockback strength (`knockback(0.4F, ...)`).
+    const SWEEP_KNOCKBACK: f64 = 0.4;
+    /// The vanilla gate around `sweepingAttack`: any sword (Sweeping Edge not
+    /// required), `attackStrengthScale > 0.9`, no crit, not sprinting, on ground.
+    /// The horizontal-speed cap (`walkDist - walkDistO < getSpeed()`) is checked
+    /// separately by `sweeping_movement_ok` since it needs live movement data.
+    fn sweeping_attack_gate(charge: f32, on_ground: bool, sprinting: bool, critical: bool) -> bool {
+        charge > 0.9 && on_ground && !sprinting && !critical
+    }
+
+    /// Vanilla `Player.attack`: a sweep is refused while the attacker is moving
+    /// faster than their own movement speed (e.g. sprint-jumping through the hit).
+    fn sweeping_movement_ok(horizontal_speed: f64, speed_cap: f64) -> bool {
+        horizontal_speed < speed_cap
+    }
+
+}
+
+/// The vanilla-data combat oracles: the wind-charge burst fixture, the Riptide
+/// spin window reader, the mob-loot fallback counter and the Overworld
+/// `explode_at` shim. Their only callers are the catalog-backed parity tests, so
+/// they carry that gate in one module rather than one item at a time.
+#[cfg(all(test, megu_vanilla_data))]
+mod combat_vanilla_oracle_support {
+    use super::*;
+
+    /// `Explosion.hurtEntities`' knockback arm: `(1 - dist/(power*2))` falloff,
+    /// `seenPercent`, the charge's `knockbackMultiplier` and the target's
+    /// knockback resistance, applied along the normalized direction to the
+    /// target's eye as an additive delta velocity. Vanilla skips entities at the
+    /// exact burst center; non-finite inputs scrub to `None`.
+    ///
+    /// The live burst now reaches this arithmetic through the blast owner
+    /// (`explosion_knockback_impulse` + `spec.knockback_multiplier`), so this
+    /// stand-alone form is the fixture oracle for the wind-charge numbers rather
+    /// than a second production path.
+    fn evaluate_wind_charge_burst(
+        kind: WindChargeKind,
+        impact: [f64; 3],
+        target_pos: [f64; 3],
+        target_eye_y: f64,
+        seen_percent: f64,
+        knockback_resist: f64,
+    ) -> Option<[f64; 3]> {
+        let profile = wind_charge_profile(kind);
+        if !impact.iter().all(|v| v.is_finite())
+            || !target_pos.iter().all(|v| v.is_finite())
+            || !target_eye_y.is_finite()
+            || !seen_percent.is_finite()
+            || !knockback_resist.is_finite()
+        {
+            return None;
+        }
+        let d = [
+            target_pos[0] - impact[0],
+            target_eye_y - impact[1],
+            target_pos[2] - impact[2],
+        ];
+        let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        let reach = profile.radius * 2.0;
+        if dist <= 1e-9 || dist / reach > 1.0 || seen_percent <= 0.0 {
+            return None;
+        }
+        let strength = (1.0 - dist / reach)
+            * seen_percent.clamp(0.0, 1.0)
+            * profile.knockback_multiplier
+            * (1.0 - knockback_resist.clamp(0.0, 1.0));
+        Some([
+            d[0] / dist * strength,
+            d[1] / dist * strength,
+            d[2] / dist * strength,
+        ])
+    }
+
+    /// The spin-attack window a Riptide launch armed for `eid`, in game ticks.
+    fn spin_attack_ticks_left(eid: i32) -> u64 {
+        let now = TICK_IDX.load(Ordering::Relaxed);
+        lk(riptide_spin())
+            .get(&eid)
+            .map_or(0, |until| {
+                until.saturating_sub(now) * u64::from(GAME_TICKS_PER_TICK)
+            })
+    }
+
+    /// How many entity rolls had to use the data-less fallback. The fallback fixture
+    /// reads it to prove the data-less path stayed reachable; a status surface reads
+    /// [`MOB_LOOT_FALLBACKS`] directly.
+    pub(crate) fn mob_loot_fallback_count() -> u64 {
+        MOB_LOOT_FALLBACKS.load(Ordering::Relaxed)
+    }
+
+    /// `explode_at` for callers that predate per-entity dimensions: the blast
+    /// lands in the Overworld, the dimension they always assumed.
+    fn explode_at(ex: f64, ey: f64, ez: f64, power: f64) {
+        explode_at_dim(DimId::Overworld, ex, ey, ez, power);
+    }
+
+}
+
 #[cfg(test)]
 mod p5a_parity_tests {
+    use super::combat_oracle_support::*;
     use super::*;
 
     /// Restores the fire map and tick clock around a test so eids and tick
@@ -10696,6 +10710,7 @@ mod p5a_parity_tests {
 mod vanilla_combat2_tests {
     use super::effect_tests::client_pair;
     use super::*;
+    use super::combat_vanilla_oracle_support::*;
 
     /// Restores every global a test in this lane can touch.
     struct LaneGuard {
@@ -12029,6 +12044,7 @@ mod vanilla_combat2_tests {
 #[cfg(all(test, megu_vanilla_data))]
 mod mega_scale_t1t3_tests {
     use super::*;
+    use super::combat_vanilla_oracle_support::*;
 
     /// Save/restore for every shared store the blast and primed-TNT fixtures
     /// touch. Restored on `Drop`, so a failed assertion still leaves the next
@@ -12362,6 +12378,7 @@ mod mega_scale_t1t3_tests {
 mod dim_entity_tests {
     use super::effect_tests::client_pair;
     use super::*;
+    use super::combat_vanilla_oracle_support::*;
 
     /// Save/restore every shared store a dim-scoped entity test can touch.
     /// Restored on `Drop`, so a failed assertion still leaves the next test a
@@ -13390,7 +13407,6 @@ mod dim_entity_tests {
         assert_eq!(ow_hp, 20.0, "a Nether blast cannot hurt an Overworld player");
     }
 }
-
 
 // ---------- explosion parity regressions ----------
 #[cfg(test)]

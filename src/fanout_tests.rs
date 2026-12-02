@@ -79,7 +79,7 @@ fn the_broadcast_helpers_still_select_the_same_clients() {
     );
 
     // broadcast_chunk: only clients streaming that chunk.
-    broadcast_chunk_in(&audience, 4, 5, payload);
+    play_wire_test_support::broadcast_chunk_in(&audience, 4, 5, payload);
     assert!(
         drained(&mut r_peer) > 0,
         "a client holding the chunk must receive it"
@@ -90,6 +90,6 @@ fn the_broadcast_helpers_still_select_the_same_clients() {
         "a client without the chunk must not receive it"
     );
 
-    broadcast_chunk_in(&audience, 9, 9, payload);
+    play_wire_test_support::broadcast_chunk_in(&audience, 9, 9, payload);
     assert_eq!(drained(&mut r_peer), 0, "nobody holds chunk (9,9)");
 }

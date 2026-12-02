@@ -17,7 +17,7 @@ fn spawn_packet_uses_wrapped_command_yaw() {
     assert_eq!(spawn_yaw(Some("~45"), None), Some(45.0));
     assert_eq!(spawn_yaw(Some("NaN"), None), None);
     let payload = spawn_position_packet((4.0, 64.0, -3.0, angle));
-    assert_eq!(read_pos(&payload[..8]), (4, 64, -3));
+    assert_eq!(play_wire_test_support::read_pos(&payload[..8]), (4, 64, -3));
     assert_eq!(&payload[8..], &(-89.5f32).to_be_bytes());
 }
 

@@ -30650,7 +30650,7 @@ mod mineshaft_runtime_tests {
         let mut dropped_counts = Vec::new();
         for _ in 0..2 {
             let ev = wait_packet(&mut sock_b, 0x08);
-            let pos = read_pos(&ev[..8]);
+            let pos = play_wire_test_support::read_pos(&ev[..8]);
             dropped_counts.push((pos, ev[8], ev[9]));
         }
         assert!(dropped_counts.contains(&(open_right, 1, 1)));
@@ -30800,7 +30800,7 @@ mod mineshaft_runtime_tests {
             let body = wait_packet(&mut sock_b, 0x09);
             let mut sl = &body[8..];
             let st = read_varint(&mut sl).unwrap() as u32;
-            bob_open_upd.push((read_pos(&body[..8]), st));
+            bob_open_upd.push((play_wire_test_support::read_pos(&body[..8]), st));
             if bob_open_upd.contains(&(barrel_pos, barrel_open)) {
                 break;
             }
@@ -30812,7 +30812,7 @@ mod mineshaft_runtime_tests {
             let body = wait_packet(&mut sock_b, 0x09);
             let mut sl = &body[8..];
             let st = read_varint(&mut sl).unwrap() as u32;
-            bob_close_upd.push((read_pos(&body[..8]), st));
+            bob_close_upd.push((play_wire_test_support::read_pos(&body[..8]), st));
             if bob_close_upd.contains(&(barrel_pos, barrel_closed)) {
                 break;
             }
@@ -30830,7 +30830,7 @@ mod mineshaft_runtime_tests {
         *alice.pos.lock().unwrap_or_else(|e| e.into_inner()) = (2.5, 70.0, 7.5, 0.0, 0.0, true);
         let _ = use_until_ack(&mut sock_a, ender_pos, 4);
         let ev = wait_packet(&mut sock_b, 0x08);
-        assert_eq!(read_pos(&ev[..8]), ender_pos);
+        assert_eq!(play_wire_test_support::read_pos(&ev[..8]), ender_pos);
         assert_eq!((ev[8], ev[9]), (1, 1));
         let mut ev_sl = &ev[10..];
         assert_eq!(read_varint(&mut ev_sl), Some(ender_id));
@@ -32912,7 +32912,7 @@ mod ultra_disk_5_tests {
             .unwrap_or_else(|e| e.into_inner())
             .push(me.clone());
 
-        disconnect_cleanup(&me, "127.0.0.1:test");
+        play_wire_test_support::disconnect_cleanup(&me, "127.0.0.1:test");
         let after_disconnect_missing = clients()
             .lock()
             .unwrap_or_else(|e| e.into_inner())

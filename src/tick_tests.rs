@@ -8013,7 +8013,7 @@ fn block_events(frames: Vec<(i64, Vec<u8>)>) -> Vec<(BlockPos, u8, u8, i64)> {
         .into_iter()
         .filter(|(pid, _)| *pid == 0x08)
         .map(|(_, body)| {
-            let at = read_pos(&body[..8]);
+            let at = play_wire_test_support::read_pos(&body[..8]);
             let mut rest = &body[10..];
             (
                 at,
@@ -9274,7 +9274,7 @@ fn decode_block_updates(frames: Vec<(i64, Vec<u8>)>) -> Vec<(BlockPos, u32)> {
             if body.len() < 9 {
                 return None;
             }
-            let pos = read_pos(&body[..8]);
+            let pos = play_wire_test_support::read_pos(&body[..8]);
             let mut sl = &body[8..];
             let state = read_varint(&mut sl)? as u32;
             Some((pos, state))

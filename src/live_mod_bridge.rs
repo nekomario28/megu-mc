@@ -4879,7 +4879,10 @@ pub fn live_mod_arm_seasonal_weather_rules(world_ticks: i64, melt_temp_threshold
         melt_temp_threshold,
         armed_temp_offset: signal.temp_offset,
     });
-    crate::block_overlay::arm_weather_sunlight_rule(signal.temp_offset, melt_temp_threshold);
+    crate::block_overlay::weather_sunlight_arming::arm_weather_sunlight_rule(
+        signal.temp_offset,
+        melt_temp_threshold,
+    );
     live_mod_tick_arm();
     true
 }
@@ -4899,7 +4902,7 @@ pub fn live_mod_disarm_seasonal_weather_rules() -> bool {
         .is_some();
     // Unconditional: the overlay pass is a process-global rule, and a test or
     // an earlier suite lifetime could have armed it without this state.
-    crate::block_overlay::disarm_weather_sunlight_rule();
+    crate::block_overlay::weather_sunlight_arming::disarm_weather_sunlight_rule();
     was_armed
 }
 

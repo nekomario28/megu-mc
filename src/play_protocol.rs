@@ -759,9 +759,10 @@ fn encode_play_server_data(motd: &str, favicon_png: Option<&[u8]>) -> (i64, Vec<
 }
 
 enum PlaySound<'a> {
-    #[cfg(test)]
-    Registered(u32),
-    Custom { identifier: &'a str, fixed_range: Option<f32> },
+    Custom {
+        identifier: &'a str,
+        fixed_range: Option<f32>,
+    },
 }
 
 fn encode_play_sound_entity(
@@ -774,8 +775,6 @@ fn encode_play_sound_entity(
 ) -> Option<(i64, Vec<u8>)> {
     let mut out = Vec::new();
     match sound {
-        #[cfg(test)]
-        PlaySound::Registered(id) => write_varint(&mut out, i64::from(id) + 1),
         PlaySound::Custom { identifier, fixed_range } => {
             if fixed_range.is_some_and(|range| !range.is_finite() || range < 0.0) {
                 return None;
@@ -1418,11 +1417,6 @@ fn decode_block_pos(b: &[u8]) -> Option<(i32, i32, i32)> {
     let z = ((v >> 12) & 0x3ffffff) as i32;
     let y = (v & 0xfff) as i32;
     Some(((x << 6) >> 6, (y << 20) >> 20, (z << 6) >> 6))
-}
-
-#[cfg(test)]
-fn read_pos(b: &[u8]) -> (i32, i32, i32) {
-    decode_block_pos(b).expect("packed block position")
 }
 
 // A single wall-clock deadline covers every byte of pre-play handshaking.
@@ -2101,11 +2095,6 @@ fn write_raw_frame_arc(s: &mut TcpStream, frame: Arc<[u8]>) -> std::io::Result<(
         let _ = s.shutdown(std::net::Shutdown::Both);
     }
     result
-}
-
-#[cfg(test)]
-fn write_raw_frame(s: &mut TcpStream, frame: &[u8]) -> std::io::Result<()> {
-    write_raw_frame_arc(s, Arc::from(frame))
 }
 
 /// One broadcast's reusable wire form. The first `(id, payload)` `mk` produces
@@ -3613,19 +3602,6 @@ fn respawn_target_block(dim: DimId, target: &SpawnTarget) -> (i32, i32, i32) {
     (x, y, z)
 }
 
-/// `ServerPlayer.findRespawnAndUseSpawnBlock`: resolve the stored target against
-/// the block that is really there.
-///
-/// The branch order is vanilla's — anchor, bed, forced fallback — and a branch
-/// that matches but finds no stand cell yields `None` instead of falling through
-/// to the next one, because vanilla's `Optional::map` on a matched block decides
-/// the respawn already. `None` is `Optional.empty()`: the caller respawns at the
-/// world spawn and sends `NO_RESPAWN_BLOCK_AVAILABLE`.
-#[cfg(all(test, megu_vanilla_data))]
-fn resolve_respawn_stand(target: &SpawnTarget) -> Option<RespawnStand> {
-    resolve_respawn_stand_for(target, 0)
-}
-
 /// [`resolve_respawn_stand`] with the respawning player's entity id, which the
 /// `RespawnPoint` hooks record in their dispatch context.
 fn resolve_respawn_stand_for(target: &SpawnTarget, player_eid: i32) -> Option<RespawnStand> {
@@ -3954,7 +3930,6 @@ enum SpawnDescriptor {
 
 impl SpawnDescriptor {
     fn packets(&self) -> Vec<(i64, Vec<u8>)> {
-        #[cfg(test)]
         SPAWN_DESCRIPTOR_MATERIALIZATIONS.with(|count| count.set(count.get() + 1));
         match self {
             Self::Cart(cart) => vec![(0x01, spawn_generated_cart(cart))],
@@ -4104,9 +4079,9 @@ thread_local! {
         std::cell::RefCell::new(InterestSyncScratch::default());
 }
 
-// Test-only count of `SpawnDescriptor::packets` materializations, proving the
-// steady-state path encodes no spawn packets.
-#[cfg(test)]
+// Count of `SpawnDescriptor::packets` materializations. The steady-state test
+// asserts it stays flat over a no-change tick, so the count lives in every build
+// instead of forking the materialization path on the test cfg.
 thread_local! {
     static SPAWN_DESCRIPTOR_MATERIALIZATIONS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
@@ -5721,12 +5696,6 @@ fn sync_entity_interest_indexed_inner(
     }
 }
 
-#[cfg(test)]
-fn sync_entity_interest(client: &Client, entities: &[TrackedSpawn]) {
-    let index = InterestChunkIndex::new(entities);
-    sync_entity_interest_indexed(client, entities, &index);
-}
-
 fn remove_entities_payload(entities: &[i32]) -> Vec<u8> {
     let mut p = Vec::new();
     write_varint(&mut p, entities.len() as i64);
@@ -5736,28 +5705,6 @@ fn remove_entities_payload(entities: &[i32]) -> Vec<u8> {
     p
 }
 
-// entity-scoped broadcast: only clients currently tracking <eid> —
-// the tightest possible audience for per-entity update packets.
-// chunk-scoped broadcast: only clients currently holding the chunk —
-// block updates to an unloaded chunk would create phantom state.
-/// The test-facing chunk broadcast has no dimension argument, so the audience's
-/// own dimension is the dimension the call means: an empty audience emits
-/// nothing, and a mixed one keeps the same-dimension rejection production's
-/// [`broadcast_chunk_dim`] applies instead of an ambient Overworld.
-#[cfg(test)]
-fn broadcast_chunk_in<F: Fn(&Client) -> (i64, Vec<u8>)>(
-    audience: &[Arc<Client>],
-    cx: i32,
-    cz: i32,
-    mk: F,
-) {
-    if let Some(dim) = audience
-        .first()
-        .map(|client| *client.dim.lock().unwrap_or_else(|e| e.into_inner()))
-    {
-        broadcast_chunk_dim_in(dim, audience, cx, cz, mk);
-    }
-}
 /// The dimension-scoped chunk audience: a client only receives a block delta if it is in the
 /// same dimension AND holds that column. Two players standing at the same `(cx, cz)` in
 /// different dimensions must never see each other's edits.
@@ -6021,6 +5968,125 @@ fn crafting_remainder_stack(stack: &Stack) -> Option<Stack> {
             Some((stack.0, 1, comps))
         }
         None => crafting_remainder(stack.0),
+    }
+}
+
+
+/// The wire-level test seams: the packed-position reader, the interest and chunk
+/// broadcast drivers the fan-out oracles call, and the disconnect teardown entry
+/// point. Each one is a thin front door to a production function, so they are
+/// collected in one `cfg(test)` module instead of forking their own builds.
+#[cfg(test)]
+mod play_wire_test_support {
+    use super::*;
+
+    pub(crate) fn read_pos(b: &[u8]) -> (i32, i32, i32) {
+        decode_block_pos(b).expect("packed block position")
+    }
+
+    pub(crate) fn sync_entity_interest(client: &Client, entities: &[TrackedSpawn]) {
+        let index = InterestChunkIndex::new(entities);
+        sync_entity_interest_indexed(client, entities, &index);
+    }
+
+    // entity-scoped broadcast: only clients currently tracking <eid> —
+    // the tightest possible audience for per-entity update packets.
+    // chunk-scoped broadcast: only clients currently holding the chunk —
+    // block updates to an unloaded chunk would create phantom state.
+    /// The test-facing chunk broadcast has no dimension argument, so the audience's
+    /// own dimension is the dimension the call means: an empty audience emits
+    /// nothing, and a mixed one keeps the same-dimension rejection production's
+    /// [`broadcast_chunk_dim`] applies instead of an ambient Overworld.
+    pub(crate) fn broadcast_chunk_in<F: Fn(&Client) -> (i64, Vec<u8>)>(
+        audience: &[Arc<Client>],
+        cx: i32,
+        cz: i32,
+        mk: F,
+    ) {
+        if let Some(dim) = audience
+            .first()
+            .map(|client| *client.dim.lock().unwrap_or_else(|e| e.into_inner()))
+        {
+            broadcast_chunk_dim_in(dim, audience, cx, cz, mk);
+        }
+    }
+
+    /// The whole `ServerPlayer.disconnect` teardown for one registered client:
+    /// owned projectiles, dropped-item flush, menu close, inventory/position
+    /// persistence, open-window release, the client list and every per-eid
+    /// session map, mount/lead detach, then the destroy and tab-list-remove
+    /// broadcasts. Runs exactly once per connection through
+    /// `ConnectionCleanupGuard`; `forget_live_client` covers the residual client
+    /// list/maps when a panic interrupted it partway.
+    pub(crate) fn disconnect_cleanup(me_cleanup: &Arc<Client>, peer: &str) {
+        disconnect_cleanup_with_login(me_cleanup, peer, &mut None);
+    }
+}
+
+/// The vanilla-data test seams: the respawn-stand resolver, the sign-text
+/// sanitizer and the gamerule guard. Their oracles need the catalog-backed
+/// registries, so they carry that gate in one module rather than one item at a
+/// time.
+#[cfg(all(test, megu_vanilla_data))]
+mod play_vanilla_test_support {
+    use super::*;
+
+    /// `ServerPlayer.findRespawnAndUseSpawnBlock`: resolve the stored target against
+    /// the block that is really there.
+    ///
+    /// The branch order is vanilla's — anchor, bed, forced fallback — and a branch
+    /// that matches but finds no stand cell yields `None` instead of falling through
+    /// to the next one, because vanilla's `Optional::map` on a matched block decides
+    /// the respawn already. `None` is `Optional.empty()`: the caller respawns at the
+    /// world spawn and sends `NO_RESPAWN_BLOCK_AVAILABLE`.
+    pub(crate) fn resolve_respawn_stand(target: &SpawnTarget) -> Option<RespawnStand> {
+        resolve_respawn_stand_for(target, 0)
+    }
+
+    /// Remove legacy formatting sequences and C0/C1 controls before any sign text
+    /// reaches persistent state or a block-entity broadcast. Retain normal Unicode.
+    pub(crate) fn sanitize_sign_line(input: &str) -> String {
+        let mut clean = String::with_capacity(input.len());
+        let mut chars = input.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '§' {
+                // A legacy formatting code consists of the section sign and one
+                // colour/style byte. Removing both avoids retaining stray "4red".
+                if chars.peek().is_some_and(|next| next.is_ascii_hexdigit()
+                    || matches!(next.to_ascii_lowercase(), 'k'..='o' | 'r' | 'x')) {
+                    chars.next();
+                }
+                continue;
+            }
+            if !matches!(ch as u32, 0..=0x1f | 0x7f..=0x9f) {
+                clean.push(ch);
+            }
+        }
+        clean
+    }
+
+    /// Restores an `AtomicU8`-backed gamerule (`doTileDrops`, ...) on every exit
+    /// path. `Rules` only covers the `command_gamerules` map; rules with a live
+    /// runtime atomic must be swapped through this guard so a panicking test
+    /// cannot leak the override into later tests.
+    pub(crate) struct AtomicRuleGuard {
+        atomic: &'static AtomicU8,
+        old: u8,
+    }
+
+    impl AtomicRuleGuard {
+        pub(crate) fn store(atomic: &'static AtomicU8, value: u8) -> Self {
+            AtomicRuleGuard {
+                atomic,
+                old: atomic.swap(value, Ordering::Relaxed),
+            }
+        }
+    }
+
+    impl std::ops::Drop for AtomicRuleGuard {
+        fn drop(&mut self) {
+            self.atomic.store(self.old, Ordering::Relaxed);
+        }
     }
 }
 
@@ -8852,15 +8918,6 @@ fn socket_compression(s: &TcpStream) -> Option<usize> {
     let state = wire_state(socket_key(s))?;
     let compression = state.lock().unwrap_or_else(|e| e.into_inner()).compression;
     compression
-}
-
-/// Write an already-framed packet (bytes shared from `ChunkPacketCache`) with
-/// `write_frame`'s failure contract: a partial write kills the socket.
-#[cfg(test)]
-fn write_shared_frame(s: &mut TcpStream, frame: &[u8]) -> std::io::Result<()> {
-    // Cached chunks share the exact same producer order and encryption path
-    // as tracker broadcasts. The writer receives opaque, fully encoded bytes.
-    write_raw_frame(s, frame)
 }
 
 fn write_shared_frame_arc(s: &mut TcpStream, frame: Arc<[u8]>) -> std::io::Result<()> {
@@ -14514,28 +14571,6 @@ fn restore_sign_block_entity(dim: DimId, x: i32, y: i32, z: i32, state: u32, tag
         sign_meta_update(dim, x, y, z, |block| block.is_waxed = waxed != 0);
     }
     true
-}
-/// Remove legacy formatting sequences and C0/C1 controls before any sign text
-/// reaches persistent state or a block-entity broadcast. Retain normal Unicode.
-#[cfg(all(test, megu_vanilla_data))]
-fn sanitize_sign_line(input: &str) -> String {
-    let mut clean = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '§' {
-            // A legacy formatting code consists of the section sign and one
-            // colour/style byte. Removing both avoids retaining stray "4red".
-            if chars.peek().is_some_and(|next| next.is_ascii_hexdigit()
-                || matches!(next.to_ascii_lowercase(), 'k'..='o' | 'r' | 'x')) {
-                chars.next();
-            }
-            continue;
-        }
-        if !matches!(ch as u32, 0..=0x1f | 0x7f..=0x9f) {
-            clean.push(ch);
-        }
-    }
-    clean
 }
 
 fn sign_edit_in_range(pos: (f64, f64, f64), x: i32, y: i32, z: i32) -> bool {
@@ -21795,18 +21830,6 @@ mod play_protocol_opt_s2_tests {
     }
 }
 
-/// The whole `ServerPlayer.disconnect` teardown for one registered client:
-/// owned projectiles, dropped-item flush, menu close, inventory/position
-/// persistence, open-window release, the client list and every per-eid
-/// session map, mount/lead detach, then the destroy and tab-list-remove
-/// broadcasts. Runs exactly once per connection through
-/// `ConnectionCleanupGuard`; `forget_live_client` covers the residual client
-/// list/maps when a panic interrupted it partway.
-#[cfg(test)]
-fn disconnect_cleanup(me_cleanup: &Arc<Client>, peer: &str) {
-    disconnect_cleanup_with_login(me_cleanup, peer, &mut None);
-}
-
 fn disconnect_cleanup_with_login(
     me_cleanup: &Arc<Client>,
     peer: &str,
@@ -23204,14 +23227,6 @@ mod handshake_security_tests {
 
     #[test]
     fn protocol767_play_sound_and_tags_wire_bytes() {
-        let mut registered = vec![3, 2, 4];
-        registered.extend_from_slice(&1f32.to_be_bytes());
-        registered.extend_from_slice(&0.5f32.to_be_bytes());
-        registered.extend_from_slice(&(-2i64).to_be_bytes());
-        assert_eq!(
-            encode_play_sound_entity(PlaySound::Registered(2), 2, 4, 1.0, 0.5, -2),
-            Some((0x67, registered))
-        );
         let mut custom = vec![0, 1, b'a', 1];
         custom.extend_from_slice(&8f32.to_be_bytes());
         custom.extend_from_slice(&[2, 4]);
@@ -23487,10 +23502,10 @@ mod connection_limits_wire_tests {
             },
         };
         let entities = [arrow];
-        sync_entity_interest(&client, &entities);
+        play_wire_test_support::sync_entity_interest(&client, &entities);
         assert!(!client.seen.lock().unwrap_or_else(|e| e.into_inner()).contains(&eid));
         client.chunks.lock().unwrap_or_else(|e| e.into_inner()).insert((1, 0));
-        sync_entity_interest(&client, &entities);
+        play_wire_test_support::sync_entity_interest(&client, &entities);
         assert_eq!(
             read_packet(&mut peer, deadline()),
             Some((0x01, spawn_typed_pkt(eid, 4, x, y, z)))
@@ -23528,7 +23543,7 @@ mod connection_limits_wire_tests {
         assert!(!entity_in_tracking_range((0.0, 0.0), (64.01, 0.0), 4, 8));
         assert!(!entity_in_tracking_range((0.0, 0.0), (33.0, 0.0), 4, 2));
         client.chunks.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        sync_entity_interest(&client, &entities);
+        play_wire_test_support::sync_entity_interest(&client, &entities);
         assert_eq!(
             read_packet(&mut peer, deadline()),
             Some((0x42, vec![1, 77]))
@@ -26384,31 +26399,6 @@ mod w4_tests {
 
 // ---------------- Lane P5c: live-path wiring tests ----------------
 
-/// Restores an `AtomicU8`-backed gamerule (`doTileDrops`, ...) on every exit
-/// path. `Rules` only covers the `command_gamerules` map; rules with a live
-/// runtime atomic must be swapped through this guard so a panicking test
-/// cannot leak the override into later tests.
-#[cfg(all(test, megu_vanilla_data))]
-struct AtomicRuleGuard {
-    atomic: &'static AtomicU8,
-    old: u8,
-}
-#[cfg(all(test, megu_vanilla_data))]
-impl AtomicRuleGuard {
-    fn store(atomic: &'static AtomicU8, value: u8) -> Self {
-        AtomicRuleGuard {
-            atomic,
-            old: atomic.swap(value, Ordering::Relaxed),
-        }
-    }
-}
-#[cfg(all(test, megu_vanilla_data))]
-impl std::ops::Drop for AtomicRuleGuard {
-    fn drop(&mut self) {
-        self.atomic.store(self.old, Ordering::Relaxed);
-    }
-}
-
 #[cfg(all(test, megu_vanilla_data))]
 mod p5c_live_tests {
     use super::*;
@@ -26417,10 +26407,10 @@ mod p5c_live_tests {
 
     #[test]
     fn sign_text_strips_formatting_and_controls_but_preserves_unicode() {
-        assert_eq!(sanitize_sign_line("§4red"), "red");
-        assert_eq!(sanitize_sign_line("a\nb\x07c\u{0085}d"), "abcd");
-        assert_eq!(sanitize_sign_line("Hello 世界 🌸"), "Hello 世界 🌸");
-        assert_eq!(sanitize_sign_line("a§qb"), "aqb");
+        assert_eq!(play_vanilla_test_support::sanitize_sign_line("§4red"), "red");
+        assert_eq!(play_vanilla_test_support::sanitize_sign_line("a\nb\x07c\u{0085}d"), "abcd");
+        assert_eq!(play_vanilla_test_support::sanitize_sign_line("Hello 世界 🌸"), "Hello 世界 🌸");
+        assert_eq!(play_vanilla_test_support::sanitize_sign_line("a§qb"), "aqb");
     }
 
     #[test]
@@ -28692,7 +28682,7 @@ mod p5c_live_tests {
         // `doTileDrops` is an atomic, not a `command_gamerules` entry: pin it
         // through the RAII guard so the live TNT phase always reaches the
         // drop-decay gate and a panic can never leak the override.
-        let _tile_drops = AtomicRuleGuard::store(&GR_DO_TILE_DROPS, 1);
+        let _tile_drops = play_vanilla_test_support::AtomicRuleGuard::store(&GR_DO_TILE_DROPS, 1);
         let (me, _peer) = loopback_client("w1boom", 0x7402);
         clients().lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
         let _clean = LiveCleanup {
@@ -29615,7 +29605,7 @@ mod p5c_live_tests {
                 forced: false,
             };
             // The bed use path records the head's stand cell: (head + 0.5, y + 1).
-            let head = resolve_respawn_stand(&target((
+            let head = play_vanilla_test_support::resolve_respawn_stand(&target((
                 f64::from(x) + 0.5,
                 f64::from(y) + 1.0,
                 f64::from(z) - 1.0 + 0.5,
@@ -29630,7 +29620,7 @@ mod p5c_live_tests {
             );
             // A target that names the foot block resolves the same bed, from the
             // foot: vanilla never requires the head.
-            let foot = resolve_respawn_stand(&target((
+            let foot = play_vanilla_test_support::resolve_respawn_stand(&target((
                 f64::from(x),
                 f64::from(y),
                 f64::from(z),
@@ -29691,13 +29681,13 @@ mod p5c_live_tests {
             cells.set(DimId::Overworld, x, y + 1, z, bed);
             cells.set(DimId::Overworld, x, y + 1, z - 1, head_state);
             assert_eq!(
-                resolve_respawn_stand(&target),
+                play_vanilla_test_support::resolve_respawn_stand(&target),
                 None,
                 "the upper bed alone has no floor under any ring cell"
             );
             cells.set(DimId::Overworld, x, y, z, bed);
             cells.set(DimId::Overworld, x, y, z - 1, head_state);
-            let stand = resolve_respawn_stand(&target).expect("the lower bed answers");
+            let stand = play_vanilla_test_support::resolve_respawn_stand(&target).expect("the lower bed answers");
             assert_eq!(stand.role, RespawnRole::Bed);
             assert_eq!(stand.block, (x, y + 1, z - 1));
             assert_eq!(
@@ -29757,20 +29747,20 @@ mod p5c_live_tests {
                 forced: false,
             };
             let (me, mut peer) = loopback_client("b31banchor", 0x7b02);
-            let stand = resolve_respawn_stand(&target).expect("the anchor resolves");
+            let stand = play_vanilla_test_support::resolve_respawn_stand(&target).expect("the anchor resolves");
             assert_eq!(stand.role, RespawnRole::Anchor);
             assert_eq!(stand.charges, 2);
             assert_eq!(stand.angle, 90.0);
             spend_respawn_anchor_charge(stand, false);
             assert_eq!(charges(), Some(1), "a death respawn spends one charge");
-            let stand = resolve_respawn_stand(&target).expect("the anchor still resolves");
+            let stand = play_vanilla_test_support::resolve_respawn_stand(&target).expect("the anchor still resolves");
             spend_respawn_anchor_charge(stand, true);
             assert_eq!(charges(), Some(1), "keepAllPlayerData spends nothing");
             let forced = SpawnTarget {
                 forced: true,
                 ..target
             };
-            let stand = resolve_respawn_stand(&forced).expect("a forced target resolves");
+            let stand = play_vanilla_test_support::resolve_respawn_stand(&forced).expect("a forced target resolves");
             spend_respawn_anchor_charge(stand, false);
             assert_eq!(charges(), Some(1), "a forced target spends nothing");
             // The deplete sound is the tail of the respawn, and its rule is the
@@ -29838,7 +29828,7 @@ mod p5c_live_tests {
                 forced: false,
             };
             assert_eq!(
-                resolve_respawn_stand(&anchor),
+                play_vanilla_test_support::resolve_respawn_stand(&anchor),
                 None,
                 "an empty anchor only works for a forced target"
             );
@@ -29846,7 +29836,7 @@ mod p5c_live_tests {
                 forced: true,
                 ..anchor
             };
-            let stand = resolve_respawn_stand(&forced_anchor).expect("forced anchors work");
+            let stand = play_vanilla_test_support::resolve_respawn_stand(&forced_anchor).expect("forced anchors work");
             assert_eq!(stand.role, RespawnRole::Anchor);
             assert_eq!(
                 stand.position,
@@ -29862,14 +29852,14 @@ mod p5c_live_tests {
                 angle: 0.0,
                 forced: true,
             };
-            let stand = resolve_respawn_stand(&air).expect("a forced air cell works");
+            let stand = play_vanilla_test_support::resolve_respawn_stand(&air).expect("a forced air cell works");
             assert_eq!(stand.role, RespawnRole::Forced);
             assert_eq!(
                 stand.position,
                 (f64::from(x) + 2.5, f64::from(y) + 1.1, f64::from(z) + 2.5)
             );
             assert_eq!(
-                resolve_respawn_stand(&SpawnTarget {
+                play_vanilla_test_support::resolve_respawn_stand(&SpawnTarget {
                     forced: false,
                     ..air
                 }),
@@ -31017,7 +31007,8 @@ mod bot_net2_tests {
             let mut body = Vec::new();
             write_varint(&mut body, packets[1].0);
             body.extend_from_slice(&packets[1].1);
-            write_shared_frame(&mut socket, &encoded_frame(&body, Some(256))).unwrap();
+            write_raw_frame_arc(&mut socket, Arc::from(encoded_frame(&body, Some(256))))
+                .unwrap();
             send_broadcast_frame(&mut socket, &mut None, packets[2].0, &packets[2].1).unwrap();
         }
 
@@ -32970,10 +32961,6 @@ mod gap_s2c_18_tests {
         want.extend_from_slice(&1.0f32.to_be_bytes());
         want.extend_from_slice(&7i64.to_be_bytes());
         assert_eq!(payload, want);
-        // The registered form writes registry id + 1.
-        let (_, payload) =
-            encode_play_sound_entity(PlaySound::Registered(4), 6, 1, 1.0, 1.0, 0).unwrap();
-        assert_eq!(payload[0], 5);
     }
 
     #[test]
@@ -33228,7 +33215,7 @@ mod interest_sync_tests {
         *watcher.gm.lock().unwrap_or_else(|e| e.into_inner()) = 3;
         let entities = [player_entity(DimId::Overworld, &watcher, 16.0, 0.0)];
 
-        sync_entity_interest(&viewer, &entities);
+        play_wire_test_support::sync_entity_interest(&viewer, &entities);
         assert!(
             !viewer
                 .seen
@@ -33247,7 +33234,7 @@ mod interest_sync_tests {
         // `this.getCamera() == this` arm accepts another spectator whose
         // camera is itself.
         *viewer.gm.lock().unwrap_or_else(|e| e.into_inner()) = 3;
-        sync_entity_interest(&viewer, &entities);
+        play_wire_test_support::sync_entity_interest(&viewer, &entities);
         assert!(
             viewer
                 .seen
@@ -33270,7 +33257,7 @@ mod interest_sync_tests {
         let (viewer, mut viewer_peer) = tracked_client();
         let (watcher, _watcher_peer) = peer_client(991_338);
         let entities = [player_entity(DimId::Overworld, &watcher, 16.0, 0.0)];
-        sync_entity_interest(&viewer, &entities);
+        play_wire_test_support::sync_entity_interest(&viewer, &entities);
         assert!(
             viewer
                 .seen
@@ -33286,7 +33273,7 @@ mod interest_sync_tests {
         while read_packet(&mut viewer_peer, drain_until).is_some() {}
 
         *watcher.gm.lock().unwrap_or_else(|e| e.into_inner()) = 3;
-        sync_entity_interest(&viewer, &entities);
+        play_wire_test_support::sync_entity_interest(&viewer, &entities);
         assert!(
             !viewer
                 .seen
@@ -33307,7 +33294,7 @@ mod interest_sync_tests {
     fn steady_state_tracking_materializes_no_spawn_packets() {
         let (client, mut peer) = tracked_client();
         let entities = [typed_entity(DimId::Overworld, 77, 16.0, 0.0)];
-        sync_entity_interest(&client, &entities);
+        play_wire_test_support::sync_entity_interest(&client, &entities);
         assert_eq!(
             read_packet(&mut peer, deadline()),
             Some((0x01, spawn_typed_pkt(77, 4, 16.0, 70.0, 0.0)))
@@ -33320,8 +33307,8 @@ mod interest_sync_tests {
         let built = materializations();
         assert_eq!(built, 1, "the entering entity materializes once");
 
-        sync_entity_interest(&client, &entities);
-        sync_entity_interest(&client, &entities);
+        play_wire_test_support::sync_entity_interest(&client, &entities);
+        play_wire_test_support::sync_entity_interest(&client, &entities);
         assert_eq!(
             materializations(),
             built,
@@ -33339,14 +33326,14 @@ mod interest_sync_tests {
     fn departing_entity_emits_exactly_one_despawn() {
         let (client, mut peer) = tracked_client();
         let entities = [typed_entity(DimId::Overworld, 77, 16.0, 0.0)];
-        sync_entity_interest(&client, &entities);
+        play_wire_test_support::sync_entity_interest(&client, &entities);
         assert_eq!(
             read_packet(&mut peer, deadline()),
             Some((0x01, spawn_typed_pkt(77, 4, 16.0, 70.0, 0.0)))
         );
 
         let gone: [TrackedSpawn; 0] = [];
-        sync_entity_interest(&client, &gone);
+        play_wire_test_support::sync_entity_interest(&client, &gone);
         assert_eq!(
             read_packet(&mut peer, deadline()),
             Some((0x42, vec![1, 77]))
@@ -33383,7 +33370,7 @@ mod interest_sync_tests {
             .unwrap_or_else(|e| e.into_inner())
             .insert((2, 1));
         let entities = [typed_entity(DimId::Overworld, 77, 32.1, 16.1)];
-        sync_entity_interest(&client, &entities);
+        play_wire_test_support::sync_entity_interest(&client, &entities);
         assert_eq!(
             read_packet(&mut peer, deadline()),
             Some((0x01, spawn_typed_pkt(77, 4, 32.1, 70.0, 16.1))),
@@ -33395,14 +33382,14 @@ mod interest_sync_tests {
     fn dimension_switch_despawns_and_retracks_in_the_new_dimension() {
         let (client, mut peer) = tracked_client();
         let overworld = [typed_entity(DimId::Overworld, 77, 16.0, 0.0)];
-        sync_entity_interest(&client, &overworld);
+        play_wire_test_support::sync_entity_interest(&client, &overworld);
         assert_eq!(
             read_packet(&mut peer, deadline()),
             Some((0x01, spawn_typed_pkt(77, 4, 16.0, 70.0, 0.0)))
         );
 
         *client.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Nether;
-        sync_entity_interest(&client, &overworld);
+        play_wire_test_support::sync_entity_interest(&client, &overworld);
         assert_eq!(
             read_packet(&mut peer, deadline()),
             Some((0x42, vec![1, 77])),
@@ -33415,7 +33402,7 @@ mod interest_sync_tests {
             .contains(&77));
 
         let nether = [typed_entity(DimId::Nether, 77, 16.0, 0.0)];
-        sync_entity_interest(&client, &nether);
+        play_wire_test_support::sync_entity_interest(&client, &nether);
         assert_eq!(
             read_packet(&mut peer, deadline()),
             Some((0x01, spawn_typed_pkt(77, 4, 16.0, 70.0, 0.0))),
@@ -33928,7 +33915,7 @@ mod audit1_finish_tests {
         let dim = DimId::Nether;
         let reg = block_registry::breg().unwrap();
         let (x, y, z) = (32_600, 200, 32_600);
-        let _tile_drops = AtomicRuleGuard::store(&GR_DO_TILE_DROPS, 0);
+        let _tile_drops = play_vanilla_test_support::AtomicRuleGuard::store(&GR_DO_TILE_DROPS, 0);
 
         let bed = reg.state_of("minecraft:red_bed", None);
         let stone = reg.state_of("minecraft:stone", None);

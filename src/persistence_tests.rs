@@ -2470,7 +2470,7 @@ fn save_v2_world_spawn_keeps_packet_angle_and_old_footer_order() {
         assert_eq!(board.display(ScoreboardDisplaySlot::Sidebar), Some("saved"));
         drop(board);
         let packet = spawn_position_packet(saved_value(&WORLD_SPAWN));
-        assert_eq!(read_pos(&packet[..8]), (-11, 72, 5));
+        assert_eq!(play_wire_test_support::read_pos(&packet[..8]), (-11, 72, 5));
         assert_eq!(&packet[8..], &world_spawn.3.to_be_bytes());
         let players = saved_players().lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(
