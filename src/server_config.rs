@@ -57,7 +57,10 @@ static LIVE_SIMULATION_DISTANCE: std::sync::atomic::AtomicI32 =
     std::sync::atomic::AtomicI32::new(LIVE_SIMULATION_DISTANCE_DEFAULT);
 static LIVE_MAX_PLAYERS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(LIVE_MAX_PLAYERS_DEFAULT);
-static LIVE_PVP_ENABLED: std::sync::atomic::AtomicBool =
+// Named after the variable it is installed from (`MEGU_PVP`, and
+// `server.properties pvp`) so a reader of the atomic and a reader of the
+// exported variable name the same switch.
+static LIVE_PVP: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(LIVE_PVP_DEFAULT);
 static LIVE_ALLOW_FLIGHT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(LIVE_ALLOW_FLIGHT_DEFAULT);
@@ -88,7 +91,7 @@ pub(crate) fn apply_runtime_server_config(
         max_players.unwrap_or(LIVE_MAX_PLAYERS_DEFAULT).clamp(1, 1000),
         std::sync::atomic::Ordering::Relaxed,
     );
-    LIVE_PVP_ENABLED.store(
+    LIVE_PVP.store(
         pvp.unwrap_or(LIVE_PVP_DEFAULT),
         std::sync::atomic::Ordering::Relaxed,
     );
@@ -118,9 +121,11 @@ pub(crate) fn live_max_players() -> usize {
     LIVE_MAX_PLAYERS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Vanilla `pvp` (`MEGU_PVP`): `false` cancels player-vs-player damage.
+/// Vanilla `pvp` (`MEGU_PVP`): `false` cancels player-vs-player damage. The
+/// melee that reaches it is `play_c2s_use_entity_attack` and the sweep through
+/// `effective_pvp_enabled`, which resolves this switch per dimension.
 pub(crate) fn live_pvp_enabled() -> bool {
-    LIVE_PVP_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+    LIVE_PVP.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Vanilla `allow-flight` (`MEGU_ALLOW_FLIGHT`): `false` kicks survival and
@@ -969,16 +974,11 @@ fn server_config_boot() -> ServerConfigDoc {
         eprintln!("[config] {}", vanilla_properties().summary());
     }
     // `MEGU_WHITELIST` is the historical variable; `MEGU_WHITELIST_ENABLED` is
-    // the canonical name `white-list`/`enforce-whitelist` export into. Both
-    // stay supported, the explicit legacy variable winning when both are set.
-    let whitelist_enforced = std::env::var("MEGU_WHITELIST")
-        .ok()
-        .and_then(|value| ops_bool_str(&value))
-        .or_else(|| {
-            std::env::var("MEGU_WHITELIST_ENABLED")
-                .ok()
-                .and_then(|value| ops_bool_str(&value))
-        });
+    // the canonical name `white-list`/`enforce-whitelist` export into. Both are
+    // resolved next to the login gate that enforces them
+    // (`whitelist_switch_from_config`), so the switch and its file layer are
+    // never read through two different rules.
+    let whitelist_enforced = whitelist_switch_from_config();
     apply_runtime_server_config(
         std::env::var("MEGU_VIEW_DISTANCE")
             .ok()
@@ -1412,7 +1412,7 @@ impl std::fmt::Debug for RuntimeOpsConfig {
 /// Strict boolean reading of an env-var string: the same spellings `truthy`
 /// accepts, plus the explicit-off set, so a mistyped value is a note rather
 /// than a silent `false`.
-fn ops_bool_str(v: &str) -> Option<bool> {
+pub(crate) fn ops_bool_str(v: &str) -> Option<bool> {
     match v.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Some(true),
         "0" | "false" | "no" | "off" => Some(false),

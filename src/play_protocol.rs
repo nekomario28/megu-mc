@@ -5463,6 +5463,38 @@ fn live_scaled_tick_budget(base: usize, scale: f32) -> usize {
     ((base as f64 * f64::from(scale)).ceil() as usize).clamp(1, base)
 }
 
+/// `[server] auto_load_balance` (`MEGU_AUTO_LOAD_BALANCE`, on unless an
+/// operator turns it off): whether the PID load-shed factor may cut the live
+/// per-tick budgets at all. `server_config_boot` exports the file value into
+/// the variable and `RuntimeOpsConfig` resolves the same knob into its ops line,
+/// so one owner parses it — this only reads the exported value back, the way
+/// `MEGU_MAX_CONN_PER_IP` and `MEGU_RESOURCE_PACK_REQUIRED` are read where they
+/// are enforced.
+///
+/// Unset (no `[server]` key, no variable) keeps Vanilla-free default behaviour:
+/// load balancing on. A set but unreadable value is a boot note from
+/// `RuntimeOpsConfig`, not a silent `false` here.
+fn live_auto_load_balance_enabled() -> bool {
+    std::env::var("MEGU_AUTO_LOAD_BALANCE")
+        .ok()
+        .as_deref()
+        .and_then(ops_bool_str)
+        .unwrap_or(true)
+}
+
+/// The scale the live per-tick budgets read: the PID factor
+/// (`live_server_budget_scale`) while `[server] auto_load_balance` is on, the
+/// full budget (`1.0`) when an operator turned adaptive shedding off. A server
+/// that opted out keeps its complete interest-burst and streaming budget even
+/// when the controller would shed.
+fn live_tick_budget_scale() -> f32 {
+    if live_auto_load_balance_enabled() {
+        live_server_budget_scale()
+    } else {
+        1.0
+    }
+}
+
 /// `ServerPlayer.broadcastToPlayer(ServerPlayer)` (`aqv.a(aqv)`, protocol 767):
 ///
 /// ```text
@@ -5649,8 +5681,10 @@ fn sync_entity_interest_indexed_inner(
     // PID load shedding: under CPU pressure each client ingests only a
     // fraction of the new-entity burst per tick. The deferred spawns stay
     // unseen, so they re-enter `added` on the next tick — the cap throttles
-    // wire work without dropping tracking state.
-    let add_cap = live_scaled_tick_budget(scratch.added.len(), live_server_budget_scale());
+    // wire work without dropping tracking state. `live_tick_budget_scale` is
+    // `1.0` while `[server] auto_load_balance` is off, so an operator who
+    // opted out keeps the whole burst.
+    let add_cap = live_scaled_tick_budget(scratch.added.len(), live_tick_budget_scale());
     scratch.added.truncate(add_cap);
     if scratch.added.is_empty() && scratch.removed.is_empty() {
         return;
@@ -15362,6 +15396,28 @@ fn save_live_player_snapshot(
 
 // ---------- W3 live protocol wiring ----------
 
+/// Vanilla `white-list` / `enforce-whitelist` (exported as
+/// `MEGU_WHITELIST_ENABLED`; the historical `MEGU_WHITELIST` spelling still
+/// works and wins when both are set): the file layer's value for the run-time
+/// whitelist switch. `server_config_boot` resolves it once, while the process
+/// is still single-threaded and before any session can exist, and seeds the
+/// switch `/whitelist on|off` owns from then on — so a `white-list=true` in a
+/// dropped-in `server.properties` really gates `whitelist.json` at login, and a
+/// live `off` is never undone by the file.
+///
+/// `None` when neither is set: Vanilla's `white-list` default is `false`. A set
+/// but unreadable value reads as `None` too — `RuntimeOpsConfig`'s notes and the
+/// `server.properties` diagnostics already reported it, so this is not a silent
+/// fallback.
+pub(crate) fn whitelist_switch_from_config() -> Option<bool> {
+    let legacy = std::env::var("MEGU_WHITELIST").ok();
+    let canonical = std::env::var("MEGU_WHITELIST_ENABLED").ok();
+    legacy
+        .as_deref()
+        .and_then(ops_bool_str)
+        .or_else(|| canonical.as_deref().and_then(ops_bool_str))
+}
+
 /// The live copies of the Vanilla ops/ban/whitelist files, loaded lazily from
 /// `dir` (the server working directory) on the first login. `None` means "not
 /// loaded yet". Each registry carries the file stamp it was read at, so
@@ -15371,7 +15427,8 @@ fn save_live_player_snapshot(
 /// player cap and the whitelist enforcement switch are not file state at all:
 /// `live_max_players()` seeds the cap at load (the atomic only moves at
 /// boot), and `whitelist.enabled` mirrors `live_whitelist_enforced()`
-/// (`MEGU_WHITELIST` / `MEGU_WHITELIST_ENABLED` at boot, `/whitelist on|off`
+/// (`whitelist_switch_from_config()` seeds it from the `white-list` /
+/// `enforce-whitelist` variables at boot, `/whitelist on|off` flips it
 /// afterwards) because Vanilla keeps that flag in `server.properties`, not
 /// in `whitelist.json`.
 struct LiveAdmission {
@@ -24687,6 +24744,157 @@ mod w3_tests {
         let _ = vic_server.join();
     }
 
+    /// `pvp=false` cancels player-vs-player damage only. A swing at a mob still
+    /// lands, and a mob hit on a player still lands: the gate lives in
+    /// `play_c2s_use_entity_attack` / `sweep_players_for_melee`, both keyed on
+    /// the target being a player, so neither mob path consults the switch.
+    #[test]
+    fn w3_pvp_off_leaves_player_and_mob_damage_paths_alone() {
+        let _guard = world_guard();
+        apply_runtime_server_config(None, None, None, Some(false), None, None);
+        assert!(!live_pvp_enabled(), "pvp=false is what this test pins");
+        let me = crate::animal_interaction_tests::held_client(
+            941_001,
+            held_player_menu_slot(0),
+            name_to_item("diamond_sword").expect("diamond_sword item id"),
+            1,
+        );
+        let cow = crate::animal_interaction_tests::test_mob(
+            941_002,
+            name_to_etype("cow").expect("cow entity type"),
+            DimId::Overworld,
+        );
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(cow.clone());
+        let cow_hp = *cow.hp.lock().unwrap_or_else(|e| e.into_inner());
+        play_c2s_use_entity_attack(&me, cow.eid, 0);
+        assert!(
+            *cow.hp.lock().unwrap_or_else(|e| e.into_inner()) < cow_hp,
+            "player-vs-mob damage ignores the pvp switch"
+        );
+
+        // Mob -> player: `live_mob_melee` reaches the same hurt pipeline and
+        // never asks about pvp either.
+        let (victim, _sock) = effect_tests::client_pair();
+        let victim = Arc::new(victim);
+        let hp = *victim.hp.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            live_mob_damage_player_typed(
+                &victim,
+                [0.0, 70.0, 0.0],
+                4.0,
+                &DamageSource::new("mob_attack").with_cause(cow.eid),
+                Some(0.4),
+            ),
+            "a mob hit on a player still lands while pvp is off"
+        );
+        assert!(
+            *victim.hp.lock().unwrap_or_else(|e| e.into_inner()) < hp,
+            "mob-vs-player damage ignores the pvp switch"
+        );
+
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|m| m.eid != cow.eid);
+        apply_runtime_server_config(None, None, None, None, None, None);
+    }
+
+    /// `white-list` / `enforce-whitelist` in `server.properties` reach the login
+    /// gate: both exported spellings resolve, the historical `MEGU_WHITELIST`
+    /// wins over the canonical `MEGU_WHITELIST_ENABLED`, and the resolved value
+    /// seeds the run-time switch `LiveAdmission` enforces.
+    #[test]
+    fn w3_whitelist_switch_reads_both_white_list_variables() {
+        let _guard = world_guard();
+        let dir = w3_tmp_dir("whitelist-switch");
+        let previous_legacy = std::env::var("MEGU_WHITELIST").ok();
+        let previous_canonical = std::env::var("MEGU_WHITELIST_ENABLED").ok();
+        std::env::remove_var("MEGU_WHITELIST");
+        std::env::set_var("MEGU_WHITELIST_ENABLED", "true");
+        assert_eq!(whitelist_switch_from_config(), Some(true));
+        // The boot installation: the resolved value seeds the shared switch.
+        apply_runtime_server_config(
+            None,
+            None,
+            None,
+            None,
+            None,
+            whitelist_switch_from_config(),
+        );
+        assert!(live_whitelist_enforced(), "white-list=true arms the gate");
+        let admission = LiveAdmission::load(&dir);
+        assert!(admission.whitelist.enabled);
+        assert_eq!(
+            check_login_admission_verified(
+                "W3NotWhiteListed",
+                "",
+                "9.9.9.9",
+                0,
+                20,
+                &admission.ops,
+                &admission.bans,
+                &admission.whitelist,
+                false,
+            ),
+            Err("You are not white-listed on this server!".to_owned()),
+            "an empty whitelist.json refuses the login"
+        );
+
+        // The historical spelling still wins when both are set.
+        std::env::set_var("MEGU_WHITELIST", "false");
+        assert_eq!(whitelist_switch_from_config(), Some(false));
+        apply_runtime_server_config(
+            None,
+            None,
+            None,
+            None,
+            None,
+            whitelist_switch_from_config(),
+        );
+        assert!(!live_whitelist_enforced());
+        let admission = LiveAdmission::load(&dir);
+        assert_eq!(
+            check_login_admission_verified(
+                "W3NotWhiteListed",
+                "",
+                "9.9.9.9",
+                0,
+                20,
+                &admission.ops,
+                &admission.bans,
+                &admission.whitelist,
+                false,
+            ),
+            Ok(()),
+            "white-list off lets an unlisted login through"
+        );
+
+        // Neither variable set: Vanilla's `white-list` default is off.
+        std::env::remove_var("MEGU_WHITELIST");
+        std::env::remove_var("MEGU_WHITELIST_ENABLED");
+        assert_eq!(whitelist_switch_from_config(), None);
+        // A value the strict reader cannot parse is reported by the boot layer
+        // (`RuntimeOpsConfig`/properties diagnostics) and never arms the gate.
+        std::env::set_var("MEGU_WHITELIST_ENABLED", "maybe");
+        assert_eq!(whitelist_switch_from_config(), None);
+
+        std::env::remove_var("MEGU_WHITELIST_ENABLED");
+        for (name, value) in [
+            ("MEGU_WHITELIST", previous_legacy),
+            ("MEGU_WHITELIST_ENABLED", previous_canonical),
+        ] {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+        set_whitelist_enforced(false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     #[cfg(megu_vanilla_data)]
     fn w3_vehicle_move_0x1e_and_dismount_0x26_and_stats_0x09_live() {
@@ -32662,6 +32870,45 @@ mod security_hardening_tests {
         assert_eq!(live_scaled_tick_budget(3, live_server_budget_scale()), 1);
         LIVE_SERVER_BUDGET_SCALE.store(1.0f32.to_bits(), Ordering::Relaxed);
         assert_eq!(live_scaled_tick_budget(100, live_server_budget_scale()), 100);
+    }
+
+    /// `[server] auto_load_balance` (`MEGU_AUTO_LOAD_BALANCE`) decides whether
+    /// the PID factor is allowed to shed the live tick budget at all: on (and
+    /// unset, the default) the burst cap follows the controller, off keeps the
+    /// whole budget. The knob is read from the variable `server_config_boot`
+    /// exports, so `auto_load_balance = false` in `megu.toml` actually lands.
+    #[test]
+    fn auto_load_balance_off_keeps_the_full_tick_budget() {
+        let _guard = world_guard();
+        let previous = std::env::var("MEGU_AUTO_LOAD_BALANCE").ok();
+        // The controller asks for half the burst.
+        LIVE_SERVER_BUDGET_SCALE.store(0.5f32.to_bits(), Ordering::Relaxed);
+        std::env::set_var("MEGU_AUTO_LOAD_BALANCE", "true");
+        assert!(
+            live_auto_load_balance_enabled(),
+            "on: the PID factor is live"
+        );
+        assert_eq!(live_tick_budget_scale(), 0.5);
+        assert_eq!(live_scaled_tick_budget(100, live_tick_budget_scale()), 50);
+        // `auto_load_balance = false`: no adaptive shedding, full budget.
+        std::env::set_var("MEGU_AUTO_LOAD_BALANCE", "false");
+        assert!(!live_auto_load_balance_enabled());
+        assert_eq!(live_tick_budget_scale(), 1.0, "off means no shedding");
+        assert_eq!(live_scaled_tick_budget(100, live_tick_budget_scale()), 100);
+        // `0`, `no` and `off` are the same explicit off the boot reader takes.
+        for spelling in ["0", "no", "off"] {
+            std::env::set_var("MEGU_AUTO_LOAD_BALANCE", spelling);
+            assert!(!live_auto_load_balance_enabled(), "{spelling} turns it off");
+        }
+        // Unset is the default: load balancing on, the PID factor applies.
+        std::env::remove_var("MEGU_AUTO_LOAD_BALANCE");
+        assert!(live_auto_load_balance_enabled());
+        assert_eq!(live_scaled_tick_budget(100, live_tick_budget_scale()), 50);
+        LIVE_SERVER_BUDGET_SCALE.store(1.0f32.to_bits(), Ordering::Relaxed);
+        match previous {
+            Some(value) => std::env::set_var("MEGU_AUTO_LOAD_BALANCE", value),
+            None => std::env::remove_var("MEGU_AUTO_LOAD_BALANCE"),
+        }
     }
 }
 
