@@ -1461,6 +1461,7 @@ mod tests {
     /// missing artefact makes the lookup answer `None` rather than pretend the
     /// type has no facts, so this test names the generator when it fails.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn entity_type_fact_rows_are_keyed_by_normalized_id() {
         let row = entity_type_fact_row("cow").unwrap_or_else(|| {
             panic!(

@@ -1428,6 +1428,7 @@ mod entity_registry_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn entity_removal_policy_is_read_from_the_jar_hierarchy() {
         // `Animal`, `AbstractGolem`, `Villager`, `WanderingTrader`, `Allay` and
         // the warden override `Mob.removeWhenFarAway(double)` with `return
@@ -1464,6 +1465,7 @@ mod entity_registry_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn entity_peaceful_despawn_is_read_from_the_jar_hierarchy() {
         // `Monster.shouldDespawnInPeaceful()` answers true, and `Ghast` declares
         // its own override even though it is only a `FlyingMob`.
@@ -1489,6 +1491,7 @@ mod entity_registry_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn entity_loot_pickup_is_read_from_the_jar_hierarchy() {
         for name in ["dolphin", "panda", "pillager", "piglin_brute", "villager",
                      "fox", "piglin", "skeleton", "zombie"] {
@@ -1500,6 +1503,7 @@ mod entity_registry_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn entity_bucket_persistence_is_read_from_the_jar_hierarchy() {
         // `AbstractFish` and `Axolotl` answer `fromBucket()` from
         // `requiresCustomPersistence`, so a mob out of a bucket is kept.
@@ -1516,6 +1520,7 @@ mod entity_registry_tests {
     /// test is the drift guard that keeps the compiled table honest until the
     /// last consumer moves onto the artefact.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn compiled_spec_columns_agree_with_the_pinned_artifact() {
         for entry in ENTITY_REGISTRY_1211.iter() {
             let name = entry.name;

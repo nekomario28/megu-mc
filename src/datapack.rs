@@ -4725,6 +4725,7 @@ mod p5g_datapack_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn p5g_parity_loot_functions_set_damage_and_bonus() {
         // Touches process-global server state; serialized on the world guard.
 
@@ -5185,6 +5186,7 @@ mod p5g_datapack_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn p19_real_vanilla_enchantment_holders_expand_to_concrete_items() {
         crate::test_support::require_vanilla_data();
         if crate::test_support::isolated_world_test() {

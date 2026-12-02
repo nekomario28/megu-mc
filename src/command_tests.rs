@@ -1115,8 +1115,20 @@ fn particle_validates_ids_and_encodes_viewer_scoped_packets() {
 }
 
 #[test]
+#[cfg(megu_vanilla_data)]
 fn playsound_validates_arguments_and_encodes_sound_packets() {
     let _world = world_guard();
+    struct Cleanup;
+    impl std::ops::Drop for Cleanup {
+        fn drop(&mut self) {
+            clients()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|c| c.eid != 8331);
+            std::env::remove_var("MEGU_ALLOW_PLAYER_ADMIN_COMMANDS");
+        }
+    }
+    let _cleanup = Cleanup;
     let (a, mut ra) = packet_client(8331, "sound-a", 0.5, 16.0, 0.5);
     clients().lock().unwrap_or_else(|e| e.into_inner()).push(a.clone());
     std::env::set_var("MEGU_ALLOW_PLAYER_ADMIN_COMMANDS", "1");

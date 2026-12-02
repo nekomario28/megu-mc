@@ -616,6 +616,19 @@ class ServerScannerTests(unittest.TestCase):
             "minecraft:generic_9x1", "minecraft:generic_9x2",
             "minecraft:generic_9x4", "minecraft:generic_9x5"])
 
+    def test_absent_block_assets_skip_clean_room_while_half_pair_fails_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixture(root)
+            (root / "assets/blocks_1211.json").unlink()
+            # Half-generated pair must still fail closed.
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(AUDIT.main(["--root", str(root), "--verify-registry-integrity"]), 1)
+            # Clean-room checkout with neither gitignored local output passes.
+            (root / "assets/block_states_1211.json").unlink()
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(AUDIT.main(["--root", str(root), "--verify-registry-integrity"]), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

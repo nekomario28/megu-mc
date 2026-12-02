@@ -83,7 +83,7 @@ jobs:
       # os_fill_random (urandom / BCryptGenRandom). The crate is a single
       # binary (src/main.rs), so the target is --bin megu, not --lib.
       - name: Root binary tests (locked)
-        run: cargo test --bin megu --locked -- --test-threads=2
+        run: cargo test --bin megu --locked -- --test-threads=1
       - name: Python & 3-OS installer/TUI gates
         shell: bash
         run: |

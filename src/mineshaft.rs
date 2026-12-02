@@ -722,6 +722,7 @@ mod set_loader_tests {
     /// Pre-fix, `assert!(p.get("exclusion_zone").is_none())` panicked here and the
     /// `spread_type` arm had no `triangular` case at all.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn a_zone_and_a_non_default_spread_load_instead_of_panicking() {
         let set = structure_set(
             r#"{"type":"minecraft:random_spread","spacing":32,"separation":8,"salt":3,
@@ -770,6 +771,7 @@ mod set_loader_tests {
     /// One bad member must not cost the others, and a set left with no members is a
     /// refusal (there is nothing to place) rather than a panic.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn a_bad_member_is_skipped_and_the_rest_still_load() {
         let placement = r#"{"type":"minecraft:random_spread","spacing":32,"separation":8,"salt":1}"#;
         let set = structure_set(

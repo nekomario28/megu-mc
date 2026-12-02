@@ -2019,6 +2019,7 @@ mod animal_interaction_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn bowl_fills_stew_and_shears_convert_a_mooshroom_to_a_cow() {
         let _guard = world_guard();
         let slot = held_player_menu_slot(0);

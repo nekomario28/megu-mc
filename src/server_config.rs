@@ -2489,6 +2489,7 @@ mod admin_wire_config_tests {
     /// dotted tables and `[lifecycle]`/`[remote_control]` parse, and the
     /// unknown-key check accepts them.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn operator_tables_parse_without_unknown_key_warnings() {
         let _guard = world_guard();
         let text = r#"

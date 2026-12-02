@@ -22693,7 +22693,7 @@ fn block_light_update(chunk: Chunk, block: &[[u8; 2048]]) -> Vec<u8> {
 
 /// The light half of a chunk packet, shared with `update_light_packet`: four section masks, then
 /// sky and block light as two counted lists of 2048-byte arrays.
-#[cfg(test)]
+#[cfg(all(test, megu_vanilla_data))]
 fn write_light_arrays(p: &mut Vec<u8>, cx: i32, cz: i32, dim: DimId, gen: &GenSources) {
     write_light_arrays_lane(p, cx, cz, dim, gen, None)
 }
@@ -29811,6 +29811,7 @@ mod sky_tower_parity_tests {
         }
     }
 
+    #[cfg(megu_vanilla_data)]
     fn sky_mob(eid: i32, etype: i64, x: f64, y: f64, z: f64, hp: f32) -> Arc<Mob> {
         let mut uuid = [0u8; 16];
         uuid[..4].copy_from_slice(&eid.to_be_bytes());
@@ -29832,6 +29833,7 @@ mod sky_tower_parity_tests {
         })
     }
 
+    #[cfg(megu_vanilla_data)]
     fn test_stone_state() -> u32 {
         breg().map_or_else(
             || name_to_state("stone").expect("stone state"),
@@ -29839,6 +29841,7 @@ mod sky_tower_parity_tests {
         )
     }
 
+    #[cfg(megu_vanilla_data)]
     fn test_water_state() -> u32 {
         breg().map_or_else(
             || name_to_state("water").expect("water state"),
@@ -29847,6 +29850,7 @@ mod sky_tower_parity_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn world_surface_sky_platform_is_live_and_invalidates() {
         let _guard = world_guard();
         let _fixture = SkyFixture::take();
@@ -29903,6 +29907,7 @@ mod sky_tower_parity_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn mob_fall_twenty_two_softens_twenty_four_kills_and_immunities() {
         let _guard = world_guard();
         let _fixture = SkyFixture::take();
@@ -29949,6 +29954,7 @@ mod sky_tower_parity_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn hopper_minecart_sucks_through_full_block_and_respects_activator_disable() {
         let _guard = world_guard();
         let _fixture = SkyFixture::take();

@@ -19495,6 +19495,7 @@ mod live_mod_block_lifecycle_tests {
     use megu_core::ext_gate::{ExtSeam, VANILLA_PRIORITY};
 
     /// The seams this section owns, in the order the dispatch points use them.
+    #[cfg(megu_vanilla_data)]
     const LIFECYCLE_SEAMS: [ExtSeam; 5] = [
         ExtSeam::BlockBreak,
         ExtSeam::BlockPlace,
@@ -19556,6 +19557,7 @@ mod live_mod_block_lifecycle_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn idle_gate_is_parked_on_every_lifecycle_seam_and_follows_registration() {
         let _guard = world_guard();
         let _scope = registry_scope();
@@ -19768,6 +19770,7 @@ mod live_mod_block_lifecycle_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn selector_vocabulary_matches_blocks_items_tags_and_namespaces() {
         let _guard = world_guard();
         let stone = name_to_state("stone").unwrap();
@@ -19852,6 +19855,7 @@ mod live_mod_block_lifecycle_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn priority_orders_below_vanilla_first_whatever_the_load_order() {
         let _guard = world_guard();
         let _scope = registry_scope();
@@ -19989,6 +19993,7 @@ mod live_mod_block_lifecycle_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn fire_counters_and_the_recorded_payload_name_the_seam() {
         let _guard = world_guard();
         let _scope = registry_scope();
@@ -20070,10 +20075,12 @@ mod live_mod_block_lifecycle_tests {
 #[cfg(test)]
 mod live_mod_respawn_tests {
     use super::*;
-    use megu_core::ext_gate::{ExtSeam, VANILLA_PRIORITY};
-    use megu_core::world_cycle::{
-        HorizontalFacing, RespawnBlockRole, StandUpOffset, StandUpSafety,
-    };
+    use megu_core::ext_gate::ExtSeam;
+    #[cfg(megu_vanilla_data)]
+    use megu_core::ext_gate::VANILLA_PRIORITY;
+    use megu_core::world_cycle::{HorizontalFacing, RespawnBlockRole, StandUpSafety};
+    #[cfg(megu_vanilla_data)]
+    use megu_core::world_cycle::StandUpOffset;
 
     /// Restores the process-wide registry, so one test's rows can never reach
     /// another test's vanilla path.
@@ -20092,6 +20099,7 @@ mod live_mod_respawn_tests {
 
     /// Install a block tag row, returning the row it replaced so the test can
     /// restore the process-wide store on the way out.
+    #[cfg(megu_vanilla_data)]
     fn install_tag(tag: &str, members: &[&str]) -> Option<Vec<String>> {
         block_tags()
             .lock()
@@ -20102,6 +20110,7 @@ mod live_mod_respawn_tests {
             )
     }
 
+    #[cfg(megu_vanilla_data)]
     fn restore_tag(tag: &str, previous: Option<Vec<String>>) {
         let mut tags = block_tags().lock().unwrap_or_else(|e| e.into_inner());
         match previous {
@@ -20114,6 +20123,7 @@ mod live_mod_respawn_tests {
         }
     }
 
+    #[cfg(megu_vanilla_data)]
     fn role_rule(target: &str, role: RespawnBlockRole, priority: i32) -> ModRespawnBlockRoleRule {
         ModRespawnBlockRoleRule {
             target: target.to_string(),
@@ -20176,6 +20186,7 @@ mod live_mod_respawn_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn respawn_block_roles_register_by_id_and_tag_through_one_data_map() {
         let _guard = world_guard();
         let _scope = respawn_scope();
@@ -20315,6 +20326,7 @@ mod live_mod_respawn_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn respawn_point_hooks_keep_deny_and_replace_in_priority_order() {
         let _guard = world_guard();
         let _scope = respawn_scope();
@@ -20397,6 +20409,7 @@ mod live_mod_respawn_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn the_composed_entry_point_runs_the_role_search_then_the_point_hook() {
         let _guard = world_guard();
         let _scope = respawn_scope();
@@ -20458,6 +20471,7 @@ mod live_mod_respawn_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn respawn_hooks_observe_move_and_a_reload_parks_every_seam() {
         let _guard = world_guard();
         let _scope = respawn_scope();

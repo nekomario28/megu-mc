@@ -24,6 +24,7 @@ fn respawn_reset_clears_transient_state_and_retains_inventory() {
 }
 
 #[test]
+#[cfg(megu_vanilla_data)]
 fn attack_speed_effects_change_live_melee_charge() {
     let (client, _receiver) = client_pair();
     let client = Arc::new(client);

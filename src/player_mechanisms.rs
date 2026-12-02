@@ -2062,7 +2062,7 @@ fn instant_mining_break(speed: f32, block_hardness: f32, can_harvest: bool) -> b
 /// so the evaluator stays pure: the held item's `minecraft:tool` component
 /// answers the base speed, then Efficiency, the dig-speed effect, Mining
 /// Fatigue, the water penalty and the airborne penalty apply in that order.
-#[cfg(test)]
+#[cfg(all(test, megu_vanilla_data))]
 #[derive(Clone, Copy, Debug, Default)]
 struct MiningSpeedContext<'a> {
     /// Held item name, e.g. "diamond_pickaxe"; anything without a tool
@@ -2088,7 +2088,7 @@ struct MiningSpeedContext<'a> {
 /// item's speed against `block`, through the same `Tool.getSpeed` walk production uses
 /// (`tool_speed_for_block`). An item with no tool component, or a block name the palette
 /// does not carry, mines at the bare-hand speed.
-#[cfg(test)]
+#[cfg(all(test, megu_vanilla_data))]
 fn mining_tool_speed(item: &str, block: &str) -> f32 {
     name_to_state(block)
         .and_then(|state| tool_speed_for_block(item, state))
@@ -2100,7 +2100,7 @@ fn mining_tool_speed(item: &str, block: &str) -> f32 {
 /// `MobEffectUtil.getDigSpeedAmplification` (the stronger of Haste and Conduit
 /// Power), the Mining Fatigue switch table, the /5 water penalty without Aqua
 /// Affinity, and the /5 airborne penalty.
-#[cfg(test)]
+#[cfg(all(test, megu_vanilla_data))]
 fn vanilla_destroy_speed(ctx: &MiningSpeedContext) -> f32 {
     evaluate_break_profile(&MiningInputs {
         base_speed: mining_tool_speed(ctx.held_item, ctx.block),
@@ -2137,7 +2137,7 @@ fn vanilla_mining_ticks(hardness: f32, can_harvest: bool, speed: f32) -> u32 {
 /// The block state's `mineable/<kind>` tag through the loaded 1.21.1 registry,
 /// in `BReg::tool_kind_of`'s encoding (sword 0, shovel 1, pickaxe 2, axe 3, hoe 4);
 /// -1 when the registry is not loaded or the block has no preferred tool.
-#[cfg(test)]
+#[cfg(all(test, megu_vanilla_data))]
 fn preferred_mining_tool(state: u32) -> i8 {
     breg().map_or(-1, |reg| reg.tool_kind_of(state))
 }
@@ -2307,6 +2307,7 @@ mod player_mechanisms_combat_mining_durability_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn mining_speed_applies_tool_enchantments_effects_and_break_threshold() {
         // The tier speeds are each tool's own `#minecraft:mineable/<kind>` rule.
         assert_eq!(tool_base_mining_speed("wooden_pickaxe"), 2.0);
@@ -2404,6 +2405,7 @@ mod player_mechanisms_combat_mining_durability_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn swift_sneak_leggings_feed_the_sneaking_speed_attribute() {
         if crate::test_support::isolated_world_test() {
             return;
@@ -3968,6 +3970,7 @@ mod player_mechanisms_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn anvil_no_operation_still_reports_the_prior_work_sum() {
         // `createResult` writes the clamped `prior + operation` sum to the
         // window property before `if (i <= 0) result = EMPTY` empties the
@@ -4065,6 +4068,7 @@ mod player_mechanisms_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn anvil_material_repair_progression_reaches_the_survival_limit() {
         let mut sword = stack("diamond_sword", 1);
         let diamonds = stack("diamond", 2);
@@ -4616,6 +4620,7 @@ mod player_mechanisms_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn window_properties_encode_protocol_767_menu_slots() {
         
         if crate::test_support::isolated_world_test() {
@@ -4690,6 +4695,7 @@ mod player_mechanisms_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn anvil_take_checks_costs_and_damage_chance() {
         let repair = || {
             let mut left = stack("diamond_sword", 1);
@@ -5031,6 +5037,7 @@ mod player_mechanisms_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn enchanting_menu_uses_displayed_offer_and_charges_the_selected_price() {
         
         if crate::test_support::isolated_world_test() {
@@ -5090,6 +5097,7 @@ mod player_mechanisms_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn enchanting_menu_creative_uses_no_lapis_and_resets_xp_below_the_price() {
         
         if crate::test_support::isolated_world_test() {
@@ -5123,6 +5131,7 @@ mod player_mechanisms_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn enchanting_menu_converts_a_book_and_preserves_its_custom_name() {
         
         if crate::test_support::isolated_world_test() {
@@ -5226,6 +5235,7 @@ mod player_mechanisms_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn anvil_menu_takes_only_material_used_and_advances_the_repair_cost() {
         let mut menu = AnvilMenu {
             left: stack("diamond_sword", 1),
@@ -5509,6 +5519,7 @@ mod p2_parity_player_tests {
     /// Install `body` as the raw datapack document for `id` and return an undo
     /// closure, mirroring what `/reload` publishes. The content revision is
     /// bumped on both edges so the parsed-table cache re-reads.
+    #[cfg(megu_vanilla_data)]
     fn reward_install_loot_json(id: &str, body: &str) -> impl FnOnce() {
         let key = id.to_string();
         let previous = raw_loot_tables()
@@ -5536,6 +5547,7 @@ mod p2_parity_player_tests {
     /// player. The bounded pool model this replaced could not express entry
     /// weights or component functions, so the reward's components never landed.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn advancement_reward_loot_rolls_the_table_through_the_shared_materializer() {
         let _guard = crate::world_guard();
         let (client, _rx) = crate::effect_tests::client_pair();
@@ -5632,6 +5644,7 @@ mod p2_parity_player_tests {
 mod p5e_parity_mining_tests {
     use super::*;
 
+    #[cfg(megu_vanilla_data)]
     fn ctx<'a>(item: &'a str, block: &'a str) -> MiningSpeedContext<'a> {
         MiningSpeedContext {
             held_item: item,
@@ -5649,6 +5662,7 @@ mod p5e_parity_mining_tests {
     /// The tier speeds come from each tool's own `minecraft:tool` rule now: the rule whose
     /// selector is `#minecraft:mineable/pickaxe`, matched through the loaded block tag.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn p5e_parity_tool_speed_matches_the_pickaxe_rule() {
         for (tier, speed) in [
             ("wooden", 2.0_f32),
@@ -5682,6 +5696,7 @@ mod p5e_parity_mining_tests {
     /// `#minecraft:wool`, `#minecraft:sword_efficient`). Both selector forms resolve
     /// through the loaded registry, so a pack-extended tag answers without a code change.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn p5e_parity_shears_and_sword_have_their_component_speeds() {
         // Shears: cobweb/leaves 15, wool 5, vine & glow lichen 2, else the default.
         assert_eq!(mining_tool_speed("shears", "cobweb"), 15.0);
@@ -5704,6 +5719,7 @@ mod p5e_parity_mining_tests {
     /// A sword's `#minecraft:sword_efficient` rule carries none, so leaves take the
     /// `false` default, while its `minecraft:cobweb` rule says `true`.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn p5e_parity_correct_for_drops_reads_the_tool_component() {
         let cobweb = name_to_state("cobweb").expect("cobweb state");
         let stone = name_to_state("stone").expect("stone state");
@@ -5729,6 +5745,7 @@ mod p5e_parity_mining_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn p5e_parity_efficiency_only_applies_above_speed_one() {
         // Diamond pickaxe + Efficiency V: 8 + 26 = 34.
         let mut c = ctx("diamond_pickaxe", "stone");
@@ -5748,6 +5765,7 @@ mod p5e_parity_mining_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn p5e_parity_haste_conduit_and_the_fatigue_switch_table() {
         // Diamond pickaxe + Efficiency V + Haste II: 34 * 1.4 = 47.6.
         let mut c = ctx("diamond_pickaxe", "stone");
@@ -5781,6 +5799,7 @@ mod p5e_parity_mining_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn p5e_parity_water_and_airborne_penalties() {
         let base = ctx("diamond_pickaxe", "stone");
         assert_eq!(vanilla_destroy_speed(&base), 8.0);
@@ -5822,6 +5841,7 @@ mod p5e_parity_mining_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn mining_inputs_break_profile_covers_hand_and_every_tool_tier() {
         for (item, speed, expected_ticks) in [
             ("", 1.0_f32, 45),
@@ -5851,6 +5871,7 @@ mod p5e_parity_mining_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn mining_inputs_break_profile_applies_effects_penalties_and_harvest() {
         let inputs = MiningInputs {
             base_speed: mining_tool_speed("diamond_pickaxe", "stone"),
@@ -6436,7 +6457,7 @@ impl TrialSpawnerState {
 
     /// The ticks left in the post-wave cooldown; [`Self::tick`] returns the same
     /// value for the live path, so this is the read-only fixture form.
-    #[cfg(test)]
+    #[cfg(all(test, megu_vanilla_data))]
     fn cooldown_remaining(&self) -> u32 {
         self.cooldown_remaining
     }
@@ -7023,6 +7044,7 @@ mod vanilla_trials_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn vanilla_trials_spawner_wave_lifecycle_and_cooldown() {
         let mut spawner = TrialSpawnerState::new();
         spawner.detect_player(false);

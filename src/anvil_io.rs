@@ -6162,7 +6162,15 @@ struct AnvilWindowDrain {
 }
 
 /// Drain the ticks and payloads worldgen staged while this window's chunks were
-/// generated, landing the leaf half in the window's own sections.
+/// generated.
+///
+/// Authored generation payloads (loot containers, spawners, trial spawners, vaults)
+/// are always landed into the exported `block_entities`. Scheduled leaf distance
+/// ticks are always drained from the queue so nothing leaks into a later export,
+/// but are only executed into `section.blocks` when `MEGU_EXPORT_DRAIN_LEAF_TICKS`
+/// is set: native 1.21.1 saves freshly generated `InhabitedTime: 0` chunks with
+/// those `LeavesBlock` ticks still pending in `block_ticks`, not yet applied to
+/// the section palette.
 fn anvil_window_drain(
     dim: DimId,
     window: (i32, i32, i32),
@@ -6172,19 +6180,21 @@ fn anvil_window_drain(
     let ticks = worldgen::take_generated_leaf_ticks();
     let mut staged = worldgen::take_generation_payloads_for_dim(dim);
     let mut leaf = AnvilLeafDrain::default();
-    if let Some(reg) = crate::block_registry::breg() {
-        leaf = anvil_drain_leaf_ticks(&mut state, reg, ticks);
-    } else {
-        // Without the registry no leaf state resolves and no tick can run. Drain them
-        // anyway so a later export in this process does not inherit the backlog.
-        leaf.outside = ticks.len();
+    if std::env::var_os("MEGU_EXPORT_DRAIN_LEAF_TICKS").is_some() {
+        if let Some(reg) = crate::block_registry::breg() {
+            leaf = anvil_drain_leaf_ticks(&mut state, reg, ticks);
+        } else {
+            // Without the registry no leaf state resolves and no tick can run. Drain them
+            // anyway so a later export in this process does not inherit the backlog.
+            leaf.outside = ticks.len();
+        }
+        state.apply_writes();
+        // Answering a neighbour read generated a border chunk, and generation stages that
+        // chunk's own effects: drain them too so both queues end empty. They belong to a
+        // chunk this capture drops, so they are counted, not run.
+        leaf.border = worldgen::take_generated_leaf_ticks().len();
+        staged.extend(worldgen::take_generation_payloads_for_dim(dim));
     }
-    state.apply_writes();
-    // Answering a neighbour read generated a border chunk, and generation stages that
-    // chunk's own effects: drain them too so both queues end empty. They belong to a
-    // chunk this capture drops, so they are counted, not run.
-    leaf.border = worldgen::take_generated_leaf_ticks().len();
-    staged.extend(worldgen::take_generation_payloads_for_dim(dim));
     let min_y = worldgen::min_y_dim(dim);
     let mut authored: HashMap<(i32, i32), Vec<AnvilNbt>> = HashMap::new();
     let mut payloads_outside = 0;
@@ -11358,6 +11368,7 @@ mod anvil_lossless_tests {
 
     /// The palette compound `cell` indexes into inside one section NBT's
     /// `block_states`.
+    #[cfg(megu_vanilla_data)]
     fn cell_palette_entry(section: &AnvilNbt, cell: usize) -> AnvilNbt {
         let bs = section.get("block_states").unwrap();
         let palette = bs.get("palette").and_then(AnvilNbt::list).unwrap();
@@ -11497,6 +11508,7 @@ mod anvil_lossless_tests {
     /// import -> edit -> save cycle, and the codec's own keys are emitted
     /// exactly once, with the codec's values.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn chunk_roundtrip_preserves_unknown_root_nbt_and_block_entities() {
         let _f = LosslessFixture::new();
         let dir = tmp_dir("chunk-extras");
@@ -11711,6 +11723,7 @@ mod anvil_lossless_tests {
     /// mod block filled restores its `{Name, Properties}` verbatim, while a
     /// cell gameplay genuinely edited keeps the edit.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn mod_block_palette_entry_survives_chunk_roundtrip() {
         let _f = LosslessFixture::new();
         let dir = tmp_dir("mod-block");

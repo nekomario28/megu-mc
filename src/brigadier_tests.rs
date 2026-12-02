@@ -2351,6 +2351,7 @@ fn execute_console(command: &str) -> String {
 }
 
 #[test]
+#[cfg(megu_vanilla_data)]
 fn execute_pipeline_forks_and_carries_each_entity_position_and_rotation() {
     if crate::test_support::isolated_world_test() {
         return;
@@ -2549,6 +2550,7 @@ fn execute_pipeline_runs_nested_commands_and_stores_result_and_success_separatel
 }
 
 #[test]
+#[cfg(megu_vanilla_data)]
 fn execute_pipeline_summons_and_stores_in_live_entity_and_block_data() {
     if crate::test_support::isolated_world_test() {
         return;

@@ -1099,6 +1099,7 @@ mod mob_despawn_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn named_pickup_and_leashed_mobs_survive_the_instant_despawn_radius() {
         // Touches process-global server state; serialized on the world guard.
 
@@ -1181,6 +1182,7 @@ mod mob_despawn_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn item_pickup_gates_on_type_and_clears_with_the_mob() {
         // Touches process-global server state; serialized on the world guard.
 
@@ -1317,6 +1319,7 @@ mod mob_despawn_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn tick_item_pickup_claims_the_nearest_drop_for_one_mob_only() {
         // Two pickup-capable zombies share one spot; only the first in tick
         // order can take the single dropped sword. Creeper and cow types never
@@ -1366,6 +1369,7 @@ mod mob_despawn_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn tick_item_pickup_rejects_bad_reach_non_finite_items_and_full_hands() {
         let mut mobs = vec![mob_at(78_010, (0.0, 70.0, 0.0), DimId::Overworld, "zombie")];
         let item = DroppedItemCandidate {
@@ -1497,6 +1501,7 @@ mod mob_despawn_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn tick_entry_runs_pickup_and_johnny_sweep_deterministically() {
         mob_custom_names()
             .lock()
@@ -1542,6 +1547,7 @@ mod mob_despawn_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn item_pickup_and_johnny_sweep_never_cross_dimensions() {
         // A drop in the Nether is invisible to an Overworld mob at the same
         // coordinates, and vice versa.
@@ -1594,6 +1600,7 @@ mod mob_despawn_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn fire_and_persistence_step_burns_extinguishes_and_sweeps() {
         let burn_interval = server_ticks(MOB_BURN_TICK_GT);
         let zombie_t = name_to_etype("zombie").unwrap();
@@ -1756,6 +1763,7 @@ mod mob_despawn_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn named_and_bucket_fish_survive_past_every_radius() {
         if crate::test_support::isolated_world_test() {
             return;
@@ -1801,6 +1809,7 @@ mod mob_despawn_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn live_spawn_registration_routes_each_type_to_its_despawn_owner() {
         if crate::test_support::isolated_world_test() {
             return;
@@ -1861,6 +1870,7 @@ mod mob_despawn_tests {
     /// iron golem or allay 200 blocks from the only player survives any number
     /// of idle ticks.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn passives_never_remove_themselves_from_the_only_player() {
         let _guard = crate::world_guard();
         let far = Some(200.0_f64.powi(2));
@@ -1902,6 +1912,7 @@ mod mob_despawn_tests {
     /// base, and warden/wither inherit `Monster`'s `iconst_1` — while the
     /// classes that override it to false stay.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn peaceful_discards_ghast_warden_and_wither_within_one_check() {
         let _guard = crate::world_guard();
         for (index, name) in ["ghast", "warden", "wither", "zombie", "phantom"]
@@ -1970,6 +1981,7 @@ mod mob_despawn_tests {
     /// class arms `setCanPickUpLoot` takes one dropped item and then survives
     /// the distance rules.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn vanilla_pickup_types_take_a_dropped_item_and_become_persistent() {
         let _guard = crate::world_guard();
         for (index, name) in ["dolphin", "panda", "pillager", "piglin_brute", "villager"]
@@ -2034,6 +2046,7 @@ mod mob_despawn_tests {
     /// A `conditional` `removeWhenFarAway` override is answered from its own
     /// extracted predicate list, not from the spawn-table category.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn conditional_removal_overrides_follow_their_extracted_predicates() {
         let _guard = crate::world_guard();
         // `Chicken.removeWhenFarAway` is `isChickenJockey()`: a plain chicken

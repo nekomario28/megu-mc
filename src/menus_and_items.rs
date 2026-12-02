@@ -58,6 +58,7 @@ mod alpha4_fishing_loot_tests {
     /// lived only in the table: the old path read the bounded pool model, which
     /// drops conditions and functions alike.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn fishing_catch_reads_the_hook_context_and_materializes_the_table_components() {
         let _guard = crate::world_guard();
         let undo_fishing = fishing_install_loot_json(
@@ -7338,6 +7339,7 @@ mod loot_materializer_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn materializer_encodes_potion_instrument_damage_and_stack_cap() {
         // Touches process-global server state; serialized on the world guard.
 
@@ -21698,6 +21700,7 @@ mod p6c_hopper_parity_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn p6c_parity_hopper_pushes_and_pulls_in_one_activation() {
         let _guard = world_guard();
         let saved = save_world();
@@ -22562,6 +22565,7 @@ mod qol_death_restore_tests {
     /// was scattered from — hotbar, the four armor slots, the offhand and the
     /// main grid — with nothing left on the ground.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn qol_death_restore_empty_inventory_returns_full_kit_to_original_slots() {
         // Touches process-global server state; serialized on the world guard.
 
@@ -22615,6 +22619,7 @@ mod qol_death_restore_tests {
     /// relocate into a free storage slot (never another armor slot) and the
     /// netherite boots equip into slot 8.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn qol_death_restore_occupied_armor_slot_relocates_and_equips() {
         let netherite = item("netherite_boots");
         let leather = item("leather_boots");
@@ -22709,6 +22714,7 @@ mod qol_death_restore_tests {
     /// Case D: a hint that names a crafting-grid index, an out-of-range index
     /// or the wrong armor slot falls back to the normal insert (hotbar first).
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn qol_death_restore_bad_slot_and_wrong_armor_fall_back_to_normal_insert() {
         // Touches process-global server state; serialized on the world guard.
 
@@ -22801,6 +22807,7 @@ mod qol_death_restore_tests {
     /// Live path, enabled: armor slots resync and armor points follow an
     /// equipped piece, not just the storage grid.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn qol_death_restore_drop_tick_equips_armor_and_updates_armor_points() {
         let _guard = world_guard();
         let _snapshot = DeathDropWorld::take();
@@ -23694,6 +23701,7 @@ mod xpoll_be_sleep_tests {
     /// Save/restore for every shared fixture `furnace_tick` and
     /// `live_brewing_tick` can read, including the sleep caches and counters
     /// this lane adds.
+    #[cfg(megu_vanilla_data)]
     struct SavedBe {
         furnaces: HashMap<DimBlockPos, Furnace>,
         stands: HashMap<DimBlockPos, LiveBrewingStand>,
@@ -23704,6 +23712,7 @@ mod xpoll_be_sleep_tests {
         region: TestChunkRegion,
     }
 
+    #[cfg(megu_vanilla_data)]
     fn save_be() -> SavedBe {
         furnace_due_queue()
             .lock()
@@ -23724,6 +23733,7 @@ mod xpoll_be_sleep_tests {
         }
     }
 
+    #[cfg(megu_vanilla_data)]
     fn restore_be(saved: SavedBe) {
         *furnaces().lock().unwrap_or_else(|e| e.into_inner()) = saved.furnaces;
         // The restored store is authoritative: deadlines the test's removed
@@ -23740,6 +23750,7 @@ mod xpoll_be_sleep_tests {
         set_test_region(saved.region.0, saved.region.1);
     }
 
+    #[cfg(megu_vanilla_data)]
     fn warm_block_range(x0: i32, z0: i32, x1: i32, z1: i32) -> HashSet<(i32, i32)> {
         let mut set = HashSet::new();
         for cx in x0.div_euclid(16)..=x1.div_euclid(16) {
@@ -23750,6 +23761,7 @@ mod xpoll_be_sleep_tests {
         set
     }
 
+    #[cfg(megu_vanilla_data)]
     fn blank_furnace() -> Furnace {
         Furnace {
             input: (0, 0, Vec::new()),
@@ -23766,11 +23778,13 @@ mod xpoll_be_sleep_tests {
         }
     }
 
+    #[cfg(megu_vanilla_data)]
     fn furnace_visits() -> u64 {
         FURNACE_TICK_VISITS.load(Ordering::Relaxed)
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn datapack_furnace_and_campfire_use_typed_recipes_on_cold_and_warm_reload() {
         if crate::test_support::isolated_world_test() {
             return;
@@ -23891,6 +23905,7 @@ mod xpoll_be_sleep_tests {
         assert_eq!(live_banner_layers(&banner), layers);
     }
 
+    #[cfg(megu_vanilla_data)]
     fn brewing_counters() -> (u64, u64) {
         (
             BREWING_ACTIVE_STEPS.load(Ordering::Relaxed),
@@ -23902,6 +23917,7 @@ mod xpoll_be_sleep_tests {
     /// each once, then 50 ticks visit ONLY the cooker — the idle farm is
     /// drained zero times, so it costs zero per tick.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn xpoll_be_sleep_1000_idle_furnaces_zero_visits_while_one_cooks() {
         let _guard = world_guard();
         let saved = save_be();
@@ -23984,6 +24000,7 @@ mod xpoll_be_sleep_tests {
     /// `wake_furnace_at` (the hook every slot writer calls) ignites on the
     /// next tick and completes the smelt at exactly the vanilla cook time.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn xpoll_be_sleep_furnace_wake_on_event_smelts_vanilla() {
         let _guard = world_guard();
         let saved = save_be();
@@ -24071,6 +24088,7 @@ mod xpoll_be_sleep_tests {
     /// Remove-on-break: cancelling the deadline along with the store entry
     /// leaves nothing queued — later ticks never visit the ghost.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn xpoll_be_sleep_furnace_remove_on_break_cancels_deadline() {
         let _guard = world_guard();
         let saved = save_be();
@@ -24129,6 +24147,7 @@ mod xpoll_be_sleep_tests {
     /// and wakes on the exact same tick when an ingredient or blaze powder
     /// lands in its slots.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn xpoll_be_sleep_brewing_stand_skips_idle_and_wakes_on_ingredient() {
         let _guard = world_guard();
         let saved = save_be();
@@ -27095,6 +27114,7 @@ mod v1211_comp_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn v1211_comp_unbreakable_skips_durability() {
         // Touches process-global server state; serialized on the world guard.
 
@@ -27886,12 +27906,16 @@ mod mega_scale_xp_tests {
 #[cfg(test)]
 mod s5_multidim_tests {
     use super::*;
+    #[cfg(megu_vanilla_data)]
     use std::io::Read;
+    #[cfg(megu_vanilla_data)]
     use std::net::TcpStream;
 
     /// A `DimCells` twin for tests that run without the vanilla data fixture:
     /// writes a raw state into the overlay and restores the cell on drop.
+    #[cfg(megu_vanilla_data)]
     struct OverlayCells(Vec<(DimId, i32, i32, i32, Option<u32>)>);
+    #[cfg(megu_vanilla_data)]
     impl OverlayCells {
         fn new() -> Self {
             Self(Vec::new())
@@ -27909,6 +27933,7 @@ mod s5_multidim_tests {
             self.0.push((dim, x, y, z, prev));
         }
     }
+    #[cfg(megu_vanilla_data)]
     impl std::ops::Drop for OverlayCells {
         fn drop(&mut self) {
             let mut w = world().write_all();
@@ -27929,6 +27954,7 @@ mod s5_multidim_tests {
 
     /// Drain every frame the socket received; `read` hits the fixture's 1s
     /// timeout once the batch is exhausted.
+    #[cfg(megu_vanilla_data)]
     fn read_frames(rx: &mut TcpStream) -> Vec<(i64, Vec<u8>)> {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 8192];
@@ -27997,6 +28023,7 @@ mod s5_multidim_tests {
     /// dimension: a chest placed in the Overworld backs the Overworld window
     /// and no other.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn window_live_checks_the_keys_own_dimension() {
         let _guard = world_guard();
         let pos = (8_700_003, 64, -8_700_003);
@@ -28017,6 +28044,7 @@ mod s5_multidim_tests {
     /// a Nether hopper above a Nether chest moves items between the two
     /// Nether keys and never materialises the Overworld keys.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn hopper_push_dim_moves_between_dim_keyed_containers() {
         let _guard = world_guard();
         let (hx, hy, hz) = (8_700_005, 64, -8_700_005);
@@ -28196,6 +28224,7 @@ mod s5_multidim_tests {
     /// a single-slot change produces exactly one, and removing a stack
     /// produces the empty-slot update for just that slot.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn chest_viewer_tick_sends_only_changed_slots() {
         let _guard = world_guard();
         let pos = (8_700_011, 64, -8_700_011);
@@ -28829,6 +28858,7 @@ mod audit1_s3_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn audit_special_recipes_maps_repair_fireworks_and_shapeless_cases() {
         // Touches process-global server state; serialized on the world guard.
 
@@ -29734,6 +29764,7 @@ mod jukebox_song_table_and_potion_anvil_wiring_tests {
     /// passes it to window property 0 so the client can draw
     /// "Too Expensive!" instead of a 0-level cost.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn refused_anvil_repair_syncs_its_level_cost_to_property_zero() {
         // Touches process-global server state; serialized on the world guard.
 
@@ -30095,6 +30126,7 @@ mod vanilla_1211_parity_tests {
     /// the cook step, so an expiring furnace neither loses the tick nor double-bills
     /// the fresh fuel.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn vanilla_1211_furnace_relights_and_cooks_on_the_burn_expiry_tick() {
         let _guard = world_guard();
         let coal = name_to_item("coal").unwrap();
@@ -30610,6 +30642,7 @@ mod vanilla_1211_parity_tests {
     /// `h(1)` leaves the fuel item's crafting remainder: `lava_bucket` burns
     /// 20000 ticks and returns a `bucket`; `coal` has no remainder.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn vanilla_1211_furnace_ignition_stamps_lit_duration_and_leaves_fuel_remainder() {
         let _guard = world_guard();
         let lava = name_to_item("lava_bucket").expect("lava_bucket");
@@ -30673,6 +30706,7 @@ mod vanilla_1211_parity_tests {
     /// `burn()`'s wet-sponge branch: a `wet_sponge` input smelts to `sponge`
     /// and a plain `bucket` in the fuel slot becomes a `water_bucket`.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn vanilla_1211_furnace_wet_sponge_smelts_a_bucket_fuel_into_water_bucket() {
         let _guard = world_guard();
         let wet = name_to_item("wet_sponge").expect("wet_sponge");
@@ -30750,6 +30784,7 @@ mod vanilla_1211_parity_tests {
     /// slot, and the fuel slot obeys the fuel-or-bucket rule — including the
     /// inverted bucket check the old code had backwards.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn vanilla_1211_furnace_hopper_faces_pick_sided_slots() {
         let _guard = world_guard();
         let pos = ow_block((0, 70, 0));
@@ -31912,7 +31947,7 @@ mod stage12_lane2_wiring_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, megu_vanilla_data))]
 mod repair_item_tests {
     use super::*;
 
@@ -31977,6 +32012,7 @@ mod repair_item_tests {
     /// `EnchantmentTags.CURSE` enchantment, so a curse carried only by the
     /// second input is not lost. The old arm copied the first input's set only.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn repair_keeps_a_curse_carried_only_by_the_second_input() {
         let _guard = world_guard();
         let _tag = CurseTag::install();
@@ -32009,6 +32045,7 @@ mod repair_item_tests {
 
     /// The same curse on both inputs takes the higher level, never the sum.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn repair_takes_the_higher_curse_level() {
         let _guard = world_guard();
         let _tag = CurseTag::install();
@@ -32031,6 +32068,7 @@ mod repair_item_tests {
     /// `canCombine` requires `count == 1` on both inputs: a stack of two does
     /// not combine with itself.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn repair_rejects_stacks_larger_than_one() {
         let _guard = world_guard();
         let _tag = CurseTag::install();
@@ -32108,6 +32146,7 @@ mod container_window_tests {
     /// `generic_3x3` (9), a hopper is `hopper` (5), a shulker box is
     /// `shulker_box` (27).
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn block_menus_are_the_blocks_own_menu_type() {
         assert_eq!(
             block_menu("minecraft:dispenser", false),
@@ -33004,6 +33043,7 @@ mod vp2_potion_and_entity_item_tests {
     /// `custom_effects` must encode instead of being rejected, and every field
     /// must survive the round trip through the wire decoder.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn loot_potion_payload_encodes_custom_color_and_effects() {
         let _guard = crate::world_guard();
         let item = with_component(
@@ -33062,6 +33102,7 @@ mod vp2_potion_and_entity_item_tests {
     /// `Details` record — it carries no effect id of its own — and encoding /
     /// re-decoding keeps the chain.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn potion_contents_hidden_effect_chain_nests() {
         let _guard = crate::world_guard();
         let item = with_component(

@@ -2799,6 +2799,7 @@ fn try_spawn_mob_group(
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn peaceful_despawn_follows_the_jar_class_hierarchy() {
         // `Mob.shouldDespawnInPeaceful` comes from the class hierarchy, not
         // from the spawn table: `Monster` answers true, the classes that
@@ -2846,6 +2847,7 @@ fn try_spawn_mob_group(
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn despawn_policy_resolves_every_check_despawn_type() {
         let policy = |name: &str| {
             despawn_policy_1211(name_to_etype(name).unwrap()).unwrap_or_else(|| panic!("{name}"))
@@ -4248,6 +4250,7 @@ fn try_spawn_mob_group(
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn slime_surface_roll_consumes_draws_in_vanilla_order() {
         let p = pos(0, 60, 0);
         let mut w = dark_world();
@@ -4473,6 +4476,7 @@ fn try_spawn_mob_group(
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn tropical_fish_lush_caves_bypass_the_height_band() {
         let mut w = dark_world();
         w.sea = 63;
@@ -5210,7 +5214,7 @@ mod natural_spawner_alpha5_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, megu_vanilla_data))]
 mod natural_spawner_sky_surface_tests {
     use super::*;
 
@@ -5237,6 +5241,7 @@ mod natural_spawner_sky_surface_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn natural_spawner_world_surface_reaches_dark_cell_over_sky_platform() {
         let _guard = world_guard();
         let _fixture = SurfaceFixture::take();

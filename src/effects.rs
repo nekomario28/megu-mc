@@ -1808,6 +1808,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn v1211_tick_effects_death_edge_runs_oozing_and_weaving_live() {
                 // Writes the shared live world; the guard keeps concurrent tests out.
         let _guard = crate::world_guard();

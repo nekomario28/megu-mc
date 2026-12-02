@@ -4264,7 +4264,7 @@ fn enchant_epf(c: &Client, kind: u8) -> i64 {
     }
     epf.min(20)
 }
-#[cfg(test)]
+#[cfg(all(test, megu_vanilla_data))]
 fn dmg_after(c: &Client, raw: f32, kind: u8) -> f32 {
     dmg_after_breach(c, raw, kind, 0)
 }
@@ -9383,6 +9383,7 @@ mod p1_combat_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn p1_combat_explosion_knockback_resistance_reads_blast_protection() {
         let _guard = crate::world_guard();
         let (client, _rx) = client_pair();
@@ -9451,6 +9452,7 @@ mod p1_combat_tests {
     /// second charge multiply. The old `(base + sharp + typed) * charge` paid
     /// 6.40 here against vanilla's 5.74, so both assertions below fail on it.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn p1_combat_sweep_damage_is_one_plus_ratio_times_the_charge_scaled_base() {
         let _guard = crate::world_guard();
         let _g = CombatGuard::new();
@@ -9510,6 +9512,7 @@ mod p1_combat_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn p1_combat_attack_speed_table_matches_vanilla_defaults() {
         // `generic.attack_speed` is a float attribute, so the artifact carries the widened
         // `-2.4F` (`-2.4000000953674316`) and `4.0 + delta` is not exactly `1.6`. Vanilla's
@@ -9539,6 +9542,7 @@ mod p1_combat_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn p1_combat_attack_cooldown_counts_game_ticks() {
         let _guard = crate::world_guard();
         let _g = CombatGuard::new();
@@ -9562,6 +9566,7 @@ mod p1_combat_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn p1_combat_attack_cooldown_ignores_wall_clock() {
         let _guard = crate::world_guard();
         let _g = CombatGuard::new();
@@ -9579,6 +9584,7 @@ mod p1_combat_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn p1_combat_held_item_switch_resets_charge() {
         let _guard = crate::world_guard();
         let _g = CombatGuard::new();
@@ -9638,6 +9644,7 @@ mod p1_combat_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn p1_combat_mob_armor_epf_breach_and_resistance_pipeline() {
         let _guard = crate::world_guard();
         let _g = CombatGuard::new();
@@ -9695,6 +9702,7 @@ mod p1_combat_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn p1_combat_apply_item_attribute_modifiers_vanilla_order() {
         // Touches process-global server state; serialized on the world guard.
 
@@ -9748,6 +9756,7 @@ mod p1_combat_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn p1_combat_armor_group_and_piece_defaults() {
         // Touches process-global server state; serialized on the world guard.
 
@@ -9838,6 +9847,7 @@ mod p1_combat_tests {
     /// floor: 10.5 points cut like 10. The removed `.round()` made it 11 and
     /// skewed `CombatRules.getDamageAfterAbsorb` by 1/25 of the hit.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn p1_combat_armor_points_floor_instead_of_rounding() {
         let _guard = crate::world_guard();
         let _g = CombatGuard::new();
@@ -9904,6 +9914,7 @@ mod p1_combat_tests {
     /// folded from item components only) both assertions below see 0.3 and the
     /// attribute sync never fires.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn p1_combat_swift_sneak_leggings_sync_the_sneaking_speed_attribute() {
         if crate::test_support::isolated_world_test() {
             return;
@@ -10077,6 +10088,7 @@ mod p1_combat_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn p1_combat_mace_v1211_tiered_smash_density_breach_and_fall_reset() {
         assert_eq!(mace_smash_bonus_damage(1.4), 5.6);
         assert_eq!(mace_smash_bonus_damage(3.0), 12.0);
@@ -13918,6 +13930,7 @@ mod damage_source_tests {
     /// live: armor 20 leaves 48% of the hit, Resistance III leaves 40% of that,
     /// and Protection IV's EPF 4 leaves 84% of the rest.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn damage_source_magic_absorb_applies_resistance_then_epf_unless_bypassed() {
         let _guard = crate::world_guard();
         let (client, _receiver) = client_pair();
@@ -14554,6 +14567,7 @@ mod mod_extension_registry_tests {
 
     /// The vanilla 1.21.1 rows a weapon registration must never shadow: total melee
     /// damage and `generic.attack_speed` in attacks per second.
+    #[cfg(megu_vanilla_data)]
     const VANILLA_WEAPON_ROWS: [(&str, f32, f64); 25] = [
         ("wooden_sword", 4.0, 1.6),
         ("stone_sword", 5.0, 1.6),
@@ -14583,6 +14597,7 @@ mod mod_extension_registry_tests {
     ];
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn mod_weapon_rows_leave_every_vanilla_tool_row_untouched() {
         let _guard = crate::world_guard();
         // Unarmed: every vanilla row answers from the dense table and the extension
@@ -14999,6 +15014,7 @@ mod player_mechanics_parity_tests {
     /// remainder pays it. The pack has to be mounted: the deleted 47-row table
     /// is what used to answer these numbers without one.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn damage_type_exhaustion_charges_only_the_hp_remainder() {
         let _guard = crate::world_guard();
         load_datapacks();
@@ -15042,6 +15058,7 @@ mod player_mechanics_parity_tests {
     /// for. A source no loaded entry names reports the documented default
     /// instead, so the fallback cannot pass for data.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn damage_type_exhaustion_reads_the_loaded_damage_type_entries() {
         let _guard = crate::world_guard();
         load_datapacks();
@@ -15216,6 +15233,7 @@ mod gp_fix4_item_facts_tests {
     /// *contract* (damage is base + amount, cooldown is `1 / attack speed`), while the
     /// concrete numbers are pinned by `mod_weapon_rows_leave_every_vanilla_tool_row_untouched`.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn vanilla_weapon_rows_are_the_item_facts_rows() {
         let _guard = crate::world_guard();
         assert_eq!(clear_mod_weapon_specs(), 0);
@@ -15283,6 +15301,7 @@ mod gp_fix4_item_facts_tests {
     /// netherite knockback row is the widened `0.1F` — an exact `0.1` total would be a
     /// table answer, not the artifact's.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn vanilla_armor_rows_are_the_item_facts_rows() {
         let _guard = crate::world_guard();
         let piece = |name: &str| {
@@ -15338,6 +15357,7 @@ mod gp_fix4_item_facts_tests {
     /// durations transposed and omitted the poisonous potato entirely, so these rows are the
     /// ones the data path fixed.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn vanilla_food_effects_are_the_item_food_component_rows() {
         let _guard = crate::world_guard();
         let rows = |item: &str| -> Vec<(String, i32, i32, u64)> {

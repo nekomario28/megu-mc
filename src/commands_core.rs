@@ -12375,6 +12375,7 @@ mod p5f_parity_tests {
         (Arc::new(client), receiver)
     }
 
+    #[cfg(megu_vanilla_data)]
     fn p5f_loot_table(item: i64) -> Vec<LootPool> {
         vec![LootPool {
             rolls: 1,
@@ -12392,6 +12393,7 @@ mod p5f_parity_tests {
     /// Install `body` as the raw datapack document for `id` — the channel
     /// `/reload` publishes — and return an undo closure. The content revision is
     /// bumped on both edges so the parsed-table cache re-reads.
+    #[cfg(megu_vanilla_data)]
     fn p5f_install_loot_json(id: &str, body: &str) -> impl FnOnce() {
         let key = id.to_string();
         let previous = raw_loot_tables()
@@ -12803,6 +12805,7 @@ mod p5f_parity_tests {
 
     // #176 — every target mode x every source mode parses and dispatches.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn p5f_parity_loot_spawn_give_replace_entity_sources() {
         let _world = world_guard();
         let ctx = p5f_ctx(None);
@@ -12913,6 +12916,7 @@ mod p5f_parity_tests {
     /// potion patch. A producer still reading the pool model drops the diamond;
     /// one that converts entries by hand drops the potion.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn p5f_parity_loot_source_uses_the_datapack_document_and_materializer() {
         let _world = world_guard();
         let ctx = p5f_ctx(None);
@@ -14588,6 +14592,7 @@ mod issue225_parity_tests {
 
     // #225.10 — `/playsound` explicit volume/pitch/minVolume land on the wire.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn playsound_writes_volume_pitch_min_volume() {
         let _guard = crate::world_guard();
         let ctx = c225_ctx(None);
@@ -14927,6 +14932,7 @@ mod admin_wire_tests {
     /// `/server`, `/hub` and `/world` on the console path: directory resolve,
     /// fallback transfer target and managed-world create/list/tp/setspawn.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn hub_directory_and_world_commands() {
         let _guard = world_guard();
         let ctx = aw_ctx(None);
@@ -15012,6 +15018,7 @@ mod admin_wire_tests {
     /// (explicit value, else the live world seed); entering a managed world
     /// applies that world's `default_gamemode` before the dimension switch.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn managed_world_seed_and_default_gamemode_propagate() {
         let _guard = world_guard();
         let (doc, warnings) = server_config_parse(

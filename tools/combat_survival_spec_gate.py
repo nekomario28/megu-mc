@@ -920,20 +920,24 @@ def find_mappings(explicit):
     )
 
 
+def verify_jar(jar):
+    jar = Path(jar)
+    if not jar.is_file():
+        raise SpecError(f"pinned jar absent: {jar}")
+    digest = sha1_of(jar)
+    if digest != JAR_SHA1:
+        raise SpecError(
+            f"{jar} is not the pinned 1.21.1 server jar: sha1 {digest}, "
+            f"expected {JAR_SHA1}"
+        )
+    return jar, digest
+
+
 class Oracle:
     """`javap` over the pinned jar's nested server jar, read-only."""
 
     def __init__(self, jar, mappings):
-        self.jar = Path(jar)
-        if not self.jar.is_file():
-            raise SpecError(f"pinned jar absent: {self.jar}")
-        digest = sha1_of(self.jar)
-        if digest != JAR_SHA1:
-            raise SpecError(
-                f"{self.jar} is not the pinned 1.21.1 server jar: sha1 {digest}, "
-                f"expected {JAR_SHA1}"
-            )
-        self.sha1 = digest
+        self.jar, self.sha1 = verify_jar(jar)
         self.mappings = mappings
         if shutil.which("javap") is None:
             raise SpecError("javap is not on PATH; the bytecode probes need a JDK")
@@ -1248,6 +1252,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.extract:
+            verify_jar(args.jar)
             report = extract(args.jar, find_mappings(args.mappings))
         else:
             report, failed = audit(args.root)

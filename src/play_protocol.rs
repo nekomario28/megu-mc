@@ -6236,6 +6236,7 @@ mod mod_lifecycle_wire_tests {
 
     /// One `block_dig` (`0x24`) body: status, position, the face byte and the
     /// sequence the ack must echo.
+    #[cfg(megu_vanilla_data)]
     fn dig(me: &Arc<Client>, held_slot: i16, status: i64, pos: (i32, i32, i32), seq: i64) {
         let mut packet = Vec::new();
         write_varint(&mut packet, status);
@@ -6249,6 +6250,7 @@ mod mod_lifecycle_wire_tests {
 
     /// One `use_item_on` (`0x38`) body: hand, clicked block, face, cursor, inside
     /// flag and sequence.
+    #[cfg(megu_vanilla_data)]
     pub(crate) fn use_on(me: &Arc<Client>, held_slot: i16, pos: (i32, i32, i32), face: i64) {
         let mut packet = Vec::new();
         write_varint(&mut packet, 0);
@@ -6398,6 +6400,7 @@ mod mod_lifecycle_wire_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn a_break_hook_cancel_keeps_the_block_until_the_registry_clears() {
         let _guard = crate::world_guard();
         let _scope = hook_scope();
@@ -6441,6 +6444,7 @@ mod mod_lifecycle_wire_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn a_place_hook_cancel_keeps_the_target_empty() {
         let _guard = crate::world_guard();
         let _scope = hook_scope();
@@ -6476,6 +6480,7 @@ mod mod_lifecycle_wire_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn a_block_use_hook_answers_before_every_vanilla_use_family() {
         let _guard = crate::world_guard();
         let _scope = hook_scope();
@@ -21045,6 +21050,7 @@ mod gamemode_interaction_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn spectator_cannot_break_blocks() {
         let _guard = world_guard();
         let (me, _peer) = crate::effect_tests::client_pair();
@@ -21228,6 +21234,7 @@ mod decoration_placement_tests {
 
     /// One `use_item_on` (0x38) body: hand, clicked block, face, cursor, inside
     /// flag and the sequence the ack must echo.
+    #[cfg(megu_vanilla_data)]
     fn use_item_on_body(hand: i64, pos: (i32, i32, i32), face: i64, seq: i64) -> Vec<u8> {
         let mut p = Vec::new();
         write_varint(&mut p, hand);
@@ -21241,6 +21248,7 @@ mod decoration_placement_tests {
         p
     }
 
+    #[cfg(megu_vanilla_data)]
     fn use_on(me: &Arc<Client>, held_slot: &mut i16, pos: (i32, i32, i32), face: i64) {
         let body = use_item_on_body(0, pos, face, 7);
         let now = Instant::now();
@@ -21263,11 +21271,13 @@ mod decoration_placement_tests {
         play_c2s_world_interaction(&mut cx, 0x38, &body);
     }
 
+    #[cfg(megu_vanilla_data)]
     fn hold(me: &Client, slot: i16, item: &str) {
         *me.inv.lock().unwrap_or_else(|e| e.into_inner()) =
             HashMap::from([(held_player_menu_slot(slot), (name_to_item(item).unwrap(), 2, Vec::new()))]);
     }
 
+    #[cfg(megu_vanilla_data)]
     fn held_count(me: &Client, slot: i16) -> Option<u8> {
         me.inv
             .lock()
@@ -21302,6 +21312,7 @@ mod decoration_placement_tests {
         }
     }
 
+    #[cfg(megu_vanilla_data)]
     fn live_mob(etype: i64, at: (i32, i32, i32)) -> Option<Arc<Mob>> {
         mobs()
             .lock()
@@ -21323,12 +21334,14 @@ mod decoration_placement_tests {
 
     /// The `mobs()`/frame spot in the `Vec`s and the cells a test touches, all
     /// restored on drop so the guard-serialized world stays clean.
+    #[cfg(megu_vanilla_data)]
     struct DecoWorld {
         mobs_before: usize,
         frames_before: usize,
         cells: Vec<(i32, i32, i32)>,
     }
 
+    #[cfg(megu_vanilla_data)]
     impl DecoWorld {
         fn new(cells: &[(i32, i32, i32)]) -> Self {
             let mobs_before = mobs().lock().unwrap_or_else(|e| e.into_inner()).len();
@@ -21355,6 +21368,7 @@ mod decoration_placement_tests {
         }
     }
 
+    #[cfg(megu_vanilla_data)]
     impl std::ops::Drop for DecoWorld {
         fn drop(&mut self) {
             self.clear();
@@ -21369,6 +21383,7 @@ mod decoration_placement_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn every_live_sound_name_is_a_1211_registry_event() {
         // The names the live server emits, with the wire holder value
         // (`Registry.getId` + 1) the pinned jar produced. The id itself is read
@@ -21413,6 +21428,7 @@ mod decoration_placement_tests {
     /// `minecraft:` name the pinned registry does not carry (vanilla's
     /// `SoundEventArgumentType` refuses it too).
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn sound_holder_writes_the_registry_id_once_and_inlines_modded_names() {
         // Verified 1.21.1 zero-based `minecraft:sound_event` id of
         // `block.stone.break` is 1361, so the wire holder is 1362 — not 1363,
@@ -21806,6 +21822,7 @@ mod decoration_placement_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn sneaking_with_an_item_skips_the_decoration_placement() {
         let _guard = world_guard();
         let (me, _peer) = crate::effect_tests::client_pair();
@@ -24671,6 +24688,7 @@ mod w3_tests {
     /// A VarInt-counted `long[]` bitset off the wire, like `readProtocol.i` in
     /// vanilla's `FriendlyByteBuf`. `None` on truncation — a declared word
     /// count larger than the bytes left fails closed instead of panicking.
+    #[cfg(megu_vanilla_data)]
     fn w3_read_bitset(b: &mut &[u8]) -> Option<Vec<u64>> {
         let count = usize::try_from(read_protocol_i32(b)?).ok()?;
         let mut words = Vec::with_capacity(count.min(b.len() / 8));
@@ -25243,6 +25261,7 @@ mod w3_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn w3_tall_custom_dim_over_64_sections_encodes_multiword_light_mask() {
         // The dimension registry is process-global: resetting and registering
         // beside `bughunt_net_dim_wire_ids_*` (which takes both locks) made
@@ -31486,11 +31505,13 @@ mod bot_net2_tests {
 
     /// The world/globals the pet-follow and auto-unload fixtures replace, put
     /// back on drop so a failed assert cannot leak state into the next test.
+    #[cfg(megu_vanilla_data)]
     type EvictedChunkSnapshot = HashMap<
         (DimId, i32, i32),
         std::collections::BTreeMap<(i32, i32), EvictedChunkArchive>,
     >;
 
+    #[cfg(megu_vanilla_data)]
     struct BotNet2World {
         clients: Vec<Arc<Client>>,
         mobs: Vec<Arc<Mob>>,
@@ -31506,6 +31527,7 @@ mod bot_net2_tests {
         env_anvil: Option<String>,
     }
 
+    #[cfg(megu_vanilla_data)]
     impl BotNet2World {
         fn take() -> Self {
             Self {
@@ -31545,6 +31567,7 @@ mod bot_net2_tests {
         }
     }
 
+    #[cfg(megu_vanilla_data)]
     impl std::ops::Drop for BotNet2World {
         fn drop(&mut self) {
             *clients().lock().unwrap_or_else(|e| e.into_inner()) =
@@ -31581,6 +31604,7 @@ mod bot_net2_tests {
 
     /// A wolf mob at `pos` whose live behavior state is a pet owned by
     /// `owner`, `sitting` flag applied, inserted into the live mob set.
+    #[cfg(megu_vanilla_data)]
     fn tamed_wolf(
         pos: (f64, f64, f64),
         owner: [u8; 16],
@@ -31616,6 +31640,7 @@ mod bot_net2_tests {
     /// Stone floor at y=63 with air above across the columns the follow scan
     /// visits, so the teleport lands deterministically at (-2.5, 64.0, -2.5)
     /// for an owner at (0.5, 64.0, 0.5).
+    #[cfg(megu_vanilla_data)]
     fn lay_pet_floor(stone: u32) {
         for x in -6..=6 {
             for z in -6..=6 {
@@ -31657,6 +31682,7 @@ mod bot_net2_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn bot_net2_live_tick_keeps_sitting_wolf_put() {
         if crate::test_support::isolated_world_test() {
             return;
@@ -31694,6 +31720,7 @@ mod bot_net2_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn bot_net2_auto_unload_respects_env_and_parks_evicted_region() {
         if crate::test_support::isolated_world_test() {
             return;
@@ -34724,6 +34751,7 @@ mod claims_portals_blast_tests {
     /// The blast slice itself honours the claim verdict: a claimed target
     /// cell survives while an unclaimed neighbour in the same slice breaks.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn blast_slice_leaves_claimed_cells_intact() {
         let _world_guard = world_guard();
         let dim = DimId::Overworld;

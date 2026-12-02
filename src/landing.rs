@@ -815,6 +815,7 @@ mod tests {
         .damage
     }
 
+    #[cfg(megu_vanilla_data)]
     fn jump_boost_effect(amplifier: i32) -> Eff {
         Eff {
             id: 7,
@@ -924,6 +925,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn jump_boost_raises_the_safe_fall_distance_by_one_block_per_level() {
         // `MobEffects.JUMP_BOOST` adds an ADD_VALUE modifier of +1.0 per level
         // on generic.safe_fall_distance, so it behaves exactly like a larger
@@ -1007,6 +1009,7 @@ mod tests {
     /// can be free even though the same numbers read as a 0.5 damage multiplier
     /// are a hurt.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn fall_on_reshapes_the_distance_before_the_safe_distance_comes_off() {
         // 5 -> 2.5 - 3.0 never reaches a hurt.
         assert_eq!(

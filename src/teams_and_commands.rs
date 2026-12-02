@@ -9848,6 +9848,7 @@ mod p6d_parity_tests {
 
     // /advancement query: exact granted/total counts against the live tracker.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn p6d_parity_advancement_query_exact_counts() {
         let _world = world_guard();
         let (player, _recv) = p6d_client(97_300, "p6d_adv", 0.5, 16.0, 0.5);
@@ -12469,6 +12470,7 @@ mod ops_admin_builtin_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn ops_admin_builtin_audit_records_and_rollback_restores_reverse_order() {
         let _world = world_guard();
         let _serial = ops_admin_lock().lock().unwrap_or_else(|e| e.into_inner());
@@ -12541,6 +12543,7 @@ mod ops_admin_builtin_tests {
     /// target, radius, matched/restored/skipped and the truncation flag. The
     /// pass itself is capped at one block so the trail carries `truncated`.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn ops_admin_builtin_rollback_status_surfaces_the_audit_trail() {
         let _world = world_guard();
         let _serial = ops_admin_lock().lock().unwrap_or_else(|e| e.into_inner());

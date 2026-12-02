@@ -3028,6 +3028,7 @@ mod execute_dimension_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn execute_in_nether_and_end_if_block_reads_dimension_state() {
         if crate::test_support::isolated_world_test() {
             return;
@@ -3130,6 +3131,7 @@ mod execute_store_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn execute_store_records_the_typed_command_result() {
         let _world = crate::world_guard();
         assert_eq!(

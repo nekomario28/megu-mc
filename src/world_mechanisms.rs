@@ -16538,6 +16538,7 @@ mod block_overlay {
         }
 
         #[test]
+        #[cfg(megu_vanilla_data)]
         fn block_overlay_coexists_with_the_underlying_block_state() {
             let _guard = crate::world_guard();
             crate::test_support::require_vanilla_data();

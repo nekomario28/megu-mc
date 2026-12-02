@@ -1253,7 +1253,10 @@ def _registry_evidence(root, packets, registries, module, consts):
                     evidence["block"]["server"].add(index)
         except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:
             errors.append(f"invalid block assets: {exc}")
-    else:
+    elif asset_path.exists() or state_path.exists():
+        # Both files are gitignored local outputs from the pinned 1.21.1 jar:
+        # on a clean-room checkout where neither exists, skip (matching
+        # `_component_wire_vectors`); a half-generated pair still fails closed.
         errors.append("missing block assets/blocks_1211.json or assets/block_states_1211.json")
     try:
         names = _entries(server_items, "ITEM_NAMES", STRING, lambda m: _literal(m.group()))

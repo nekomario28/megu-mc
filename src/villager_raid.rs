@@ -11807,11 +11807,13 @@ mod villager_raid_interact_dispatch_tests {
         );
     }
 
+    #[cfg(megu_vanilla_data)]
     fn trade_result_component(offer: &MerchantOffer, ty: i64) -> &[u8] {
         comp_get(&offer.result.2, ty).expect("trade result component")
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn trade_factories_emit_real_special_item_components() {
         let tool = instantiate_trade_blueprint(tb_enchanted("diamond_sword", 8, 3, 30, 0.2), 137)
             .expect("enchanted tool offer");

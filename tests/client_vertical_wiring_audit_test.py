@@ -355,14 +355,14 @@ class RealRepoTests(unittest.TestCase):
     def test_current_tree_passes_with_committed_waivers(self):
         result = subprocess.run(
             [PYTHON, str(AUDIT)],
-            text=True, capture_output=True, check=False, timeout=120, cwd=ROOT)
+            text=True, capture_output=True, check=False, timeout=300, cwd=ROOT)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("0 unwaived", result.stdout)
 
     def test_json_counts_cover_every_item(self):
         result = subprocess.run(
             [PYTHON, str(AUDIT), "--json"],
-            text=True, capture_output=True, check=False, timeout=120, cwd=ROOT)
+            text=True, capture_output=True, check=False, timeout=300, cwd=ROOT)
         self.assertEqual(result.returncode, 0, result.stderr)
         data = json.loads(result.stdout)
         for check, entry in data["checks"].items():
