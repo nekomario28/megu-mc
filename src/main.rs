@@ -5166,6 +5166,185 @@ fn new_live_mob_profile(mob: &Mob) -> MobAiProfile {
     profile
 }
 
+/// `LivingEntity.getJumpPower()` (`btn.fd()`): `getJumpPower(1.0F)`, i.e.
+/// `JUMP_STRENGTH` (0.42) times the block jump factor. Every mob launches at this
+/// speed unless its own class overrides `getJumpPower`.
+const LIVING_ENTITY_JUMP_POWER: f64 = 0.42;
+
+/// `Rabbit.getJumpPower` (`cfy.fd()`, pinned 1.21.1 server jar `59353fb4`).
+///
+/// The override picks a factor and returns `super.getJumpPower(factor / 0.42F)`,
+/// and `LivingEntity.getJumpPower(float)` (`btn.y(F)`) is
+/// `JUMP_STRENGTH * factor * blockJumpFactor + jumpBoostPower`; with the default
+/// `JUMP_STRENGTH` of 0.42 the launch speed is exactly the factor.
+///
+/// Bytecode order matters: the flat hop is `0.3f`, a horizontal collision or a
+/// target more than half a block up raises it to `0.5f` (twice, once for
+/// `horizontalCollision`/`moveControl.getWantedY()` and once for the path's next
+/// position), and the `moveControl.getSpeedModifier() <= 0.6` arm overwrites both
+/// with `0.2f` — a slowly moving rabbit cannot hop a fence.
+fn rabbit_jump_power(
+    horizontal_collision: bool,
+    wanted_y: f64,
+    current_y: f64,
+    speed_modifier: f64,
+) -> f64 {
+    let mut power = 0.3_f64;
+    if horizontal_collision || wanted_y > current_y + 0.5 {
+        power = 0.5;
+    }
+    if speed_modifier <= 0.6 {
+        power = 0.2;
+    }
+    power
+}
+
+/// `Rabbit`'s protocol id, read from the entity registry so the number is never
+/// restated at the physics call site.
+fn rabbit_etype() -> i64 {
+    static RABBIT: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *RABBIT.get_or_init(|| entity_spec_by_name("rabbit").map_or(-1, |spec| spec.id))
+}
+
+/// The vertical launch speed a mob jumps with: its own `getJumpPower` override
+/// when it has one, `LivingEntity`'s flat 0.42 otherwise.
+fn mob_jump_power(
+    etype: i64,
+    horizontal_collision: bool,
+    wanted_y: f64,
+    current_y: f64,
+    speed_modifier: f64,
+) -> f64 {
+    if etype == rabbit_etype() {
+        return rabbit_jump_power(horizontal_collision, wanted_y, current_y, speed_modifier);
+    }
+    LIVING_ENTITY_JUMP_POWER
+}
+
+/// Ballistic apex of a vertical launch: `LivingEntity.travel` moves by the launch
+/// speed on the first tick, then applies `vy = (vy - 0.08) * 0.98` each tick until
+/// the velocity turns negative.
+///
+/// This is what decides whether a step-up can clear a cell, which is why the live
+/// step-up gate reads it instead of a round constant: 0.42 reaches ~1.25 blocks (a
+/// 1-block fence stops it) and a rabbit's 0.5 reaches ~1.71 (it clears the fence).
+fn vanilla_jump_apex(jump_power: f64) -> f64 {
+    let mut vy = jump_power;
+    let mut apex = 0.0;
+    let mut ticks = 0;
+    while vy > 0.0 && ticks < 64 {
+        apex += vy;
+        vy = (vy - 0.08) * 0.98;
+        ticks += 1;
+    }
+    apex
+}
+
+/// `MoveControl.speedModifier` as the live tick can observe it: the stride the AI
+/// asked for this tick over the mob's `MOVEMENT_SPEED`.
+///
+/// `stride` clamps the wanted speed to the distance left, so a mob already on its
+/// waypoint reports 0. That is "no stride", not "slow walk", and vanilla's `<= 0.6`
+/// arm only distinguishes a slow walk.
+fn live_mob_speed_modifier(etype: i64, dx: f64, dz: f64) -> f64 {
+    let stride = dx.hypot(dz);
+    if stride <= 0.0 {
+        return 1.0;
+    }
+    let base = entity_spec_by_id(etype).map_or(0.25, |spec| animal_movement_speed(spec.name));
+    if base <= 0.0 {
+        return 1.0;
+    }
+    stride / base
+}
+
+#[cfg(test)]
+mod rabbit_jump_power_tests {
+    use super::*;
+
+    /// Integrate `vy = (vy - 0.08) * 0.98` independently of `vanilla_jump_apex`, so
+    /// the model is checked against the vanilla per-tick rule rather than against
+    /// itself.
+    fn integrated_apex(jump_power: f64) -> f64 {
+        let mut vy = jump_power;
+        let mut apex = 0.0;
+        let mut ticks = 0;
+        while vy > 0.0 && ticks < 64 {
+            apex += vy;
+            vy = (vy - 0.08) * 0.98;
+            ticks += 1;
+        }
+        apex
+    }
+
+    #[test]
+    fn rabbit_jump_power_matches_vanilla_bytecode() {
+        // `cfy.fd()`: `float f = 0.3F;`
+        assert_eq!(rabbit_jump_power(false, 0.0, 0.0, 1.0), 0.3);
+        assert_eq!(rabbit_jump_power(false, 0.4, 0.0, 1.0), 0.3);
+        // `if (horizontalCollision || ...getWantedY() > getY() + 0.5) f = 0.5F;`
+        assert_eq!(rabbit_jump_power(true, 0.0, 0.0, 1.0), 0.5);
+        assert_eq!(rabbit_jump_power(false, 1.0, 0.0, 1.0), 0.5);
+        assert_eq!(rabbit_jump_power(false, 0.6, 0.0, 1.0), 0.5);
+        // `if (moveControl.getSpeedModifier() <= 0.6) f = 0.2F;` overrides both.
+        assert_eq!(rabbit_jump_power(false, 0.0, 0.0, 0.6), 0.2);
+        assert_eq!(rabbit_jump_power(true, 2.0, 0.0, 0.2), 0.2);
+        assert_eq!(rabbit_jump_power(true, 0.0, 0.0, 0.61), 0.5);
+        // `super.getJumpPower(f / 0.42F)` with the default JUMP_STRENGTH is `f`.
+        assert_eq!(mob_jump_power(rabbit_etype(), true, 0.0, 0.0, 1.0), 0.5);
+        assert_eq!(mob_jump_power(rabbit_etype(), false, 0.0, 0.0, 1.0), 0.3);
+        let cow = name_to_etype("cow").expect("cow is a registry entity");
+        assert_eq!(mob_jump_power(cow, true, 2.0, 0.0, 1.0), 0.42);
+    }
+
+    #[test]
+    fn rabbit_clears_a_one_block_fence_that_stops_a_default_mob() {
+        // A fence's collision box tops out at 1.5 blocks; a mob must rise past it.
+        let fence_clear = 1.5;
+        let rabbit = integrated_apex(rabbit_jump_power(true, 0.0, 0.0, 1.0));
+        assert!(
+            rabbit > fence_clear,
+            "rabbit apex {rabbit} must clear a 1-block fence"
+        );
+        let default = integrated_apex(LIVING_ENTITY_JUMP_POWER);
+        assert!(
+            default < fence_clear,
+            "the flat 0.42 launch speed ({default}) must stay below a 1-block fence"
+        );
+        assert!((default - 1.25).abs() < 0.01, "0.42 reaches ~1.25, not {default}");
+        // A slow rabbit's 0.2 arm is the fence-clearing defect in reverse: it hops
+        // lower than the flat launch speed.
+        let slow = integrated_apex(rabbit_jump_power(false, 0.0, 0.0, 0.6));
+        assert!(slow < default, "a slow rabbit ({slow}) must hop below {default}");
+    }
+
+    #[test]
+    fn vanilla_jump_apex_matches_the_integrated_travel_model() {
+        assert_eq!(LIVING_ENTITY_JUMP_POWER, 0.42);
+        let fence_clear = 1.5;
+        for power in [0.2, 0.3, 0.42, 0.5] {
+            assert!(
+                (vanilla_jump_apex(power) - integrated_apex(power)).abs() < 1e-12,
+                "apex for {power} disagrees with the per-tick gravity integration"
+            );
+        }
+        assert!((vanilla_jump_apex(0.5) - 1.708834).abs() < 1e-5);
+        assert!((vanilla_jump_apex(0.42) - 1.252203).abs() < 1e-5);
+        assert!(vanilla_jump_apex(0.5) > fence_clear);
+        assert!(vanilla_jump_apex(0.42) < fence_clear);
+    }
+
+    #[test]
+    fn live_mob_speed_modifier_reads_the_stride_over_movement_speed() {
+        let rabbit = rabbit_etype();
+        // The default stroll modifier (1.0) is not the slow-walk arm.
+        assert_eq!(live_mob_speed_modifier(rabbit, 0.25, 0.0), 1.0);
+        assert_eq!(live_mob_speed_modifier(rabbit, 0.15, 0.0), 0.6);
+        // A mob parked on its waypoint has no stride; that is not a slow walk.
+        assert_eq!(live_mob_speed_modifier(rabbit, 0.0, 0.0), 1.0);
+    }
+}
+
 fn live_mob_move(
     mob: &Arc<Mob>,
     waypoint_y: Option<f64>,
@@ -5189,7 +5368,22 @@ fn live_mob_move(
         let mut jumped = false;
         if let Some(next_y) = waypoint_y.filter(|_| result.jump) {
             let rise = next_y - pos.1;
-            if rise > 0.5 && rise <= 1.25 {
+            // The path asks for a jump; how far that jump can carry the mob is the
+            // ballistic apex of its own `getJumpPower`, not a round cap. A rabbit
+            // clears a 1-block fence (0.5 -> 1.71 blocks) that the flat
+            // `LivingEntity` 0.42 (1.25) leaves every other mob short of.
+            //
+            // `horizontal_collision` is false here on purpose: this arm is the
+            // step-up, and `rise > 0.5` is the same `wanted_y > y + 0.5` condition
+            // that supplies the 0.5 boost inside `rabbit_jump_power`.
+            let jump_power = mob_jump_power(
+                mob.etype,
+                false,
+                next_y,
+                pos.1,
+                live_mob_speed_modifier(mob.etype, dx, dz),
+            );
+            if rise > 0.5 && rise <= vanilla_jump_apex(jump_power) {
                 let start = [pos.0, pos.1, pos.2];
                 let step = collides(start, [dx, -1e-4, dz], rise as f32 + 1e-4);
                 if step.stepped_up && step.delta[1] > 0.5 {
