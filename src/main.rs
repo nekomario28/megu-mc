@@ -28971,6 +28971,18 @@ fn main() {
     if let Err(error) = net_reactor::serve(l, net_config, net_runtime, &SHUTDOWN_REQUESTED) {
         eprintln!("[spine] game listener stopped: {error}");
     }
+    // When `SHUTDOWN_REQUESTED` ended the reactor (SIGTERM/SIGINT or
+    // `/restart`), the shutdown owner thread is still running
+    // `shutdown_world_save()` and will terminate the process via
+    // `std::process::exit(code)`. Returning from `main()` immediately would
+    // tear down the process mid-save and lose `world_overlay.bin` (or clobber
+    // `/restart`'s exit code with 0). Hold `main` until that exit lands.
+    if shutdown_requested() {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
 }
 
 /// Test-only access to the region snapshot. The production code reads it through

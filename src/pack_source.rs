@@ -199,12 +199,16 @@ pub(crate) fn datapack_sources(base: &std::path::Path) -> Vec<(String, std::path
             continue;
         };
         let path = entry.path();
-        let Ok(kind) = entry.file_type() else {
+        // Follow top-level pack symlinks (e.g. integrated singleplayer and E2E
+        // worlds link `datapacks/vanilla` to the shared runtime datapack);
+        // per-file symlink escapes *inside* a pack remain rejected by the
+        // datapack tree digest walk.
+        let Ok(meta) = std::fs::metadata(&path) else {
             continue;
         };
-        let zip = kind.is_file() && path.extension().is_some_and(|ext| ext == "zip");
+        let zip = meta.is_file() && path.extension().is_some_and(|ext| ext == "zip");
         if zip
-            || (kind.is_dir() && (path.join("pack.mcmeta").is_file() || path.join("data").is_dir()))
+            || (meta.is_dir() && (path.join("pack.mcmeta").is_file() || path.join("data").is_dir()))
         {
             sources.push((name, path, zip));
         }

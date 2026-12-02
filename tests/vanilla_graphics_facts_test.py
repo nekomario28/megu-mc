@@ -692,7 +692,7 @@ class ConsumerWiring(unittest.TestCase):
                          facts_module.EXTRACTOR_VERSION)
 
     def test_sections_the_reader_requires_are_the_generated_ones(self):
-        required = re.search(r"for section in \[(.*?)\]", self.text, re.S)
+        required = re.search(r"for section(?:_name)? in \[(.*?)\]", self.text, re.S)
         self.assertIsNotNone(required, "the reader names the sections it requires")
         named = set(re.findall(r'"([a-z_]+)"', required.group(1)))
         self.assertEqual(named, {"dyes", "mob_effects", "dyed_entity_textures",
