@@ -253,6 +253,8 @@ fn protocol767_compressed_handshake_mock_server() {
         assert_eq!(pid, 0x03);
         let (pid, _) = read_pkt(&mut sock, comp);
         assert_eq!(pid, 0x00); // client_information
+        let (pid, _) = read_pkt(&mut sock, comp);
+        assert_eq!(pid, 0x02); // custom_payload (minecraft:brand)
 
         // Configuration: KeepAlive (0x04), Known Packs (0x0E), Finish Config (0x03)
         sock.write_all(&encode_packet(0x04, &42i64.to_be_bytes(), comp))
@@ -1304,6 +1306,9 @@ fn protocol777_login_config_play_keepalive_mock_server() {
         let _listings = r.read_u8().unwrap();
         assert_eq!(r.read_varint().unwrap(), 0, "particle_status present");
 
+        let (pid, _) = read_mock_frame(&mut sock);
+        assert_eq!(pid, 0x02, "custom_payload (minecraft:brand)");
+
         sock.write_all(&encode_packet(0x04, &42i64.to_be_bytes(), None))
             .unwrap();
         let (pid, ka) = read_mock_frame(&mut sock);
@@ -1644,6 +1649,8 @@ fn protocol777_chunk_blockupdate_chat_disconnect_render_e2e() {
         // select_known_packs -> response, then finish_configuration -> ack.
         let (pid, _info) = read_mock_frame(&mut sock);
         assert_eq!(pid, c2s_cfg("client_information"));
+        let (pid, _brand) = read_mock_frame(&mut sock);
+        assert_eq!(pid, c2s_cfg("custom_payload"));
 
         send(&mut sock, s2c_cfg("keep_alive"), &42i64.to_be_bytes());
         let (pid, ka) = read_mock_frame(&mut sock);
@@ -2333,6 +2340,8 @@ fn protocol767_death_respawn_loop_mock_server() {
         // finish ack.
         let (pid, _) = read_mock_frame(&mut sock);
         assert_eq!(pid, 0x00); // client_information
+        let (pid, _) = read_mock_frame(&mut sock);
+        assert_eq!(pid, 0x02); // custom_payload (minecraft:brand)
         send(&mut sock, 0x04, &42i64.to_be_bytes());
         let (pid, ka) = read_mock_frame(&mut sock);
         assert_eq!(pid, 0x04);
@@ -2570,6 +2579,9 @@ fn configuration_client_information_carries_ui_options() {
         assert_eq!(r.read_varint().unwrap(), 0, "main hand: left");
         assert_eq!(r.read_u8().unwrap(), 0, "text filtering off");
         assert_eq!(r.read_u8().unwrap(), 0, "server listings off");
+
+        let (pid, _) = read_pkt(&mut sock);
+        assert_eq!(pid, 0x02, "custom_payload (minecraft:brand)");
 
         // Finish the configuration phase so connect() returns.
         let mut kp = Vec::new();

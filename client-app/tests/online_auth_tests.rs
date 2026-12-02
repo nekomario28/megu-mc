@@ -620,10 +620,12 @@ fn encrypted_online_mode_login_end_to_end_loopback() {
         let (pid, _) = mock_read_packet(&mut sock, rx.as_mut(), comp);
         assert_eq!(pid, 0x03, "login_acknowledged");
 
-        // Encrypted Finish Configuration -> client_information + ack.
+        // Encrypted Finish Configuration -> client_information + brand + ack.
         mock_write_packet(&mut sock, tx.as_mut(), comp, 0x03, &[]);
         let (pid, _) = mock_read_packet(&mut sock, rx.as_mut(), comp);
         assert_eq!(pid, 0x00, "client_information");
+        let (pid, _) = mock_read_packet(&mut sock, rx.as_mut(), comp);
+        assert_eq!(pid, 0x02, "custom_payload (minecraft:brand)");
         let (pid, _) = mock_read_packet(&mut sock, rx.as_mut(), comp);
         assert_eq!(pid, 0x03, "finish_configuration ack");
 

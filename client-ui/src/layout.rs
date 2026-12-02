@@ -9727,6 +9727,7 @@ mod tests {
     #[test]
     fn hud_scroll_lock_shows_unread_badge() {
         let mut state = UiState::default();
+        state.settings.qol.chat_scroll_lock = true;
         state.screen = Screen::InGameHud;
         for i in 0..12 {
             state.hud.chat_lines.push(format!("line{i}"));

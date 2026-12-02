@@ -866,6 +866,14 @@ fn validate_opaque_nbt(bytes: &[u8], root: u8) -> Result<usize, ProtoError> {
     Ok(bytes.len())
 }
 
+fn validate_text_root(bytes: &[u8]) -> Result<usize, ProtoError> {
+    bound(bytes.len(), MAX_COMPONENT_BYTES)?;
+    let mut r = WireReader::new(bytes);
+    read_text_root(&mut r)?;
+    r.finish()?;
+    Ok(bytes.len())
+}
+
 /// Vanilla 1.21.1 `minecraft:map_decorations` value shape.
 ///
 /// The vanilla owner is `MapDecorations.CODEC`, obfuscated
@@ -1870,8 +1878,9 @@ fn verified_size(value: &VerifiedComponent) -> Result<usize, ProtoError> {
         | VerifiedComponent::EntityData(data)
         | VerifiedComponent::BucketEntityData(data)
         | VerifiedComponent::BlockEntityData(data)
-        | VerifiedComponent::Lock(data)
         | VerifiedComponent::ContainerLoot(data) => size = validate_opaque_nbt(data, 10)?,
+        // `minecraft:lock` is a text component (`TAG_String` / `TAG_List` / `TAG_Compound`).
+        VerifiedComponent::Lock(data) => size = validate_text_root(data)?,
         // `minecraft:recipes` is `Codec.list(ResourceLocation.CODEC)` with no
         // `networkSynchronized` codec, so the derived
         // `fromCodecWithRegistries` value is an anonymous NBT tag whose root is

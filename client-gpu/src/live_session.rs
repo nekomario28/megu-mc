@@ -20039,6 +20039,7 @@ mod tests {
 
             send_loopback_frame(&mut socket, 0x03, &[]); // finish_configuration
             assert_eq!(read_loopback_frame(&mut socket).0, 0x00); // client_information
+            assert_eq!(read_loopback_frame(&mut socket).0, 0x02); // custom_payload (minecraft:brand)
             assert_eq!(read_loopback_frame(&mut socket).0, 0x03); // finish ack
 
             send_loopback_frame(&mut socket, 0x26, &29i64.to_be_bytes());
