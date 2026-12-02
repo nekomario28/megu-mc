@@ -1152,6 +1152,11 @@ pub struct QolSettings {
     /// screens — `false` by default (opt-in; `Ctrl+O` toggles it
     /// in-game too).
     pub recipe_overlay_enabled: bool,
+    /// See-through Seamless Portals dimension gates — built-in module #6
+    /// in the Mods screen. `false` by default: vanilla 1.21.1 hard-cuts at
+    /// a portal, so the see-through gate passes stay off until a player
+    /// asks for them.
+    pub seamless_portals: bool,
     /// Player names the client hides, feeding vanilla
     /// `options.hideMatchedNames` (`ChatListener.handleSystemMessage`).
     /// Empty until the Social Interactions screen exists (audited P2 gap);
@@ -1187,6 +1192,9 @@ impl Default for QolSettings {
             chat_scroll_lock: false,
             toast_notifications: false,
             recipe_overlay_enabled: false,
+            // Vanilla 1.21.1 hard-cuts at a portal; the see-through gates
+            // are an explicit opt-in built-in module.
+            seamless_portals: false,
             blocked_chat_senders: std::collections::BTreeSet::new(),
         }
     }
@@ -5137,6 +5145,7 @@ impl UiState {
             self.settings.qol.compact_debug_hud.enabled,
             self.settings.qol.quick_stack_nearby && self.settings.qol.auto_replenish,
             self.mod_manager.plamo_panel.auto_pack_enabled,
+            self.settings.qol.seamless_portals,
         );
         self.recipe_browser.lang = lang;
         self.recipe_browser.ui_scale = self.ui_scale;
@@ -7131,6 +7140,12 @@ impl UiState {
                             UiAction::SettingsChanged,
                         ]);
                     }
+                    5 => {
+                        // See-through dimension gates: one settings flag, no
+                        // paired helper, so the toggle is a plain flip.
+                        self.settings.qol.seamless_portals = !self.settings.qol.seamless_portals;
+                        true
+                    }
                     _ => false,
                 };
                 Some(if changed {
@@ -7143,7 +7158,9 @@ impl UiState {
                 index,
             )) => {
                 let tab = match index {
-                    0 | 1 | 3 => SettingsTab::Qol,
+                    // Every seamless opt-in lives on the QoL tab, including
+                    // the Seamless Portals module (index 5).
+                    0 | 1 | 3 | 5 => SettingsTab::Qol,
                     2 => SettingsTab::Video,
                     4 => SettingsTab::Language,
                     _ => SettingsTab::Qol,
@@ -8827,8 +8844,73 @@ mod tests {
         assert!(!q.chat_scroll_lock);
         assert!(!q.toast_notifications);
         assert!(!q.recipe_overlay_enabled);
+        assert!(!q.seamless_portals);
         assert!(!q.smooth_zoom);
         assert_eq!(q.tool_warn_percent, 0);
+    }
+
+    /// Built-in module #6 (`Seamless Portals`) is the sixth row of the
+    /// Mods screen; its ON/OFF button is the single `qol.seamless_portals`
+    /// flag, and the row's live mirror follows that flag through
+    /// `sync_builtin_modules`' sixth argument.
+    #[test]
+    fn builtin_module_six_toggles_seamless_portals() {
+        use crate::mod_manager::{
+            ModManagerWidgetId, BUILTIN_MODULE_COUNT, BUILTIN_MODULE_DESCRIPTIONS_EN,
+            BUILTIN_MODULE_NAMES_EN,
+        };
+
+        let mut ui = UiState::new();
+        assert_eq!(BUILTIN_MODULE_COUNT, 6);
+        assert_eq!(BUILTIN_MODULE_NAMES_EN[5], "Seamless Portals");
+        assert!(!BUILTIN_MODULE_DESCRIPTIONS_EN[5].is_empty());
+        assert!(!ui.settings.qol.seamless_portals, "pure vanilla default");
+
+        let toggle = WidgetId::ModManager(ModManagerWidgetId::BuiltinToggle(5));
+        assert_eq!(
+            ui.activate(toggle, 0, 0, ZERO),
+            vec![UiAction::SettingsChanged],
+            "the sixth row's ON/OFF button writes the settings flag"
+        );
+        assert!(ui.settings.qol.seamless_portals);
+        assert_eq!(
+            ui.activate(toggle, 0, 0, ZERO),
+            vec![UiAction::SettingsChanged]
+        );
+        assert!(!ui.settings.qol.seamless_portals, "OFF returns to vanilla");
+
+        // The Mods screen paints the row and mirrors the live flag
+        // through the sixth `sync_builtin_modules` argument. The module
+        // list scrolls, so walk it to the last page first.
+        ui.settings.qol.seamless_portals = true;
+        ui.open_mod_manager();
+        ui.mod_manager
+            .activate(ModManagerWidgetId::FilterBuiltinModules);
+        for _ in 0..BUILTIN_MODULE_COUNT {
+            ui.mod_manager.activate(ModManagerWidgetId::ListScrollDown);
+        }
+        let draw = ui.render(1280, 720);
+        assert!(
+            ui.mod_manager.builtin_module_enabled(5),
+            "the render-path mirror must reflect qol.seamless_portals"
+        );
+        assert!(ui
+            .hit_regions
+            .iter()
+            .any(|region| region.id == toggle));
+        assert!(draw.commands.iter().any(|cmd| matches!(
+            cmd,
+            crate::draw::UiCommand::Text { text, .. } if text == "Seamless Portals"
+        )));
+
+        // The row's Configure shortcut lands on the QoL tab, where every
+        // other seamless opt-in lives.
+        let open = WidgetId::ModManager(ModManagerWidgetId::BuiltinOpenSettings(5));
+        assert_eq!(
+            ui.activate(open, 0, 0, ZERO),
+            vec![UiAction::OpenScreen(Screen::Settings(SettingsTab::Qol))]
+        );
+        assert_eq!(ui.screen, Screen::Settings(SettingsTab::Qol));
     }
 
     /// `AGENTS.md`: the default path is vanilla, with every invented helper
@@ -8863,6 +8945,10 @@ mod tests {
         assert!(!s.qol.chat_scroll_lock);
         assert!(!s.qol.toast_notifications);
         assert!(!s.qol.recipe_overlay_enabled);
+        assert!(
+            !s.qol.seamless_portals,
+            "see-through dimension gates are opt-in; vanilla hard-cuts"
+        );
         assert!(!s.qol.show_subtitles);
         assert!(!s.qol.show_support_links);
         assert!(!s.plamo_auto_translation_pack);

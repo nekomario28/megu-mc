@@ -1180,7 +1180,7 @@ impl Default for ClientQolSettings {
     }
 }
 
-/// The "seamless" tiny-annoyance QoL toggles: eight opinionated helpers
+/// The "seamless" tiny-annoyance QoL toggles: nine opinionated helpers
 /// that are all strictly opt-in (`false` by default), so a player who
 /// never opens the settings file sees vanilla 1.21.1 behavior exactly.
 /// Persisted under the `[qol]` TOML table next to [`ClientQolSettings`];
@@ -1215,6 +1215,12 @@ pub struct ClientSeamlessQolSettings {
     /// JEI/EMI-style recipe side-overlay beside open containers
     /// (`Ctrl+O` toggles it in-game). `false` by default — opt-in.
     pub recipe_overlay_enabled: bool,
+    /// Immersive-Portals-style see-through dimension gates (built-in module
+    /// #6 in the Mods screen). `false` by default: vanilla 1.21.1 hard-cuts
+    /// at a portal, and the see-through gate passes only run while a player
+    /// explicitly asks for them, so a client that never opens this file
+    /// keeps 1.21.1's own transition exactly.
+    pub seamless_portals: bool,
 }
 
 /// Everything a player can tune. Fields are self-documenting; the TOML file
@@ -1331,7 +1337,8 @@ pub struct ClientSettings {
     pub qol: ClientQolSettings,
     /// Seamless tiny-annoyance QoL helpers (auto-reconnect, replenish,
     /// quick stack, food preview, shulker peek, chat scroll-lock,
-    /// toasts), persisted in the same `[qol]` table.
+    /// toasts) plus the see-through Seamless Portals gate, persisted in
+    /// the same `[qol]` table.
     pub seamless_qol: ClientSeamlessQolSettings,
     /// Crash-report consent policy (`crash_report_mode`): `ask` (the
     /// default) writes reports locally and asks before transmitting,
@@ -1567,6 +1574,7 @@ define_setting_key_handlers! {
         ("chat_scroll_lock", seamless_qol.chat_scroll_lock),
         ("toast_notifications", seamless_qol.toast_notifications),
         ("recipe_overlay_enabled", seamless_qol.recipe_overlay_enabled),
+        ("seamless_portals", seamless_qol.seamless_portals),
     }
     bool_aliases {
         ("inventory_drag_controls", "builtin_mouse_tweaks", inventory_drag_controls),
@@ -1831,7 +1839,8 @@ impl ClientSettings {
              shulker_tooltip_peek = {}\n\
              chat_scroll_lock = {}\n\
              toast_notifications = {}\n\
-             recipe_overlay_enabled = {}\n",
+             recipe_overlay_enabled = {}\n\
+             seamless_portals = {}\n",
             self.preset.as_str(),
             self.view_distance,
             self.distant_horizon.as_str(),
@@ -1891,6 +1900,7 @@ impl ClientSettings {
             self.seamless_qol.chat_scroll_lock,
             self.seamless_qol.toast_notifications,
             self.seamless_qol.recipe_overlay_enabled,
+            self.seamless_qol.seamless_portals,
         ) + &format!(
             "\n[keys]\nforward = \"{}\"\nback = \"{}\"\nleft = \"{}\"\nright = \"{}\"\njump = \"{}\"\nsneak = \"{}\"\nsprint = \"{}\"\ninventory = \"{}\"\ndrop = \"{}\"\nswap_offhand = \"{}\"\nchat = \"{}\"\ncommand = \"{}\"\nzoom = \"{}\"\ncamera_toggle = \"{}\"\nfullscreen = \"{}\"\nadvancements = \"{}\"\nsort_inventory = \"{}\"\n",
             self.keys.forward,
@@ -2831,6 +2841,7 @@ mod tests {
                 chat_scroll_lock: false,
                 toast_notifications: false,
                 recipe_overlay_enabled: true,
+                seamless_portals: true,
             },
             crash_report_mode: CrashReportMode::AutoCrashOnly,
             report_endpoint: Some("https://reports.example.com/api/report".to_owned()),
@@ -2907,6 +2918,7 @@ mod tests {
         assert!(!q.chat_scroll_lock);
         assert!(!q.toast_notifications);
         assert!(!q.recipe_overlay_enabled);
+        assert!(!q.seamless_portals);
     }
 
     /// `AGENTS.md`: "The default render path is vanilla. Invented/enhanced
@@ -2949,6 +2961,10 @@ mod tests {
         assert!(!s.seamless_qol.chat_scroll_lock);
         assert!(!s.seamless_qol.toast_notifications);
         assert!(!s.seamless_qol.recipe_overlay_enabled);
+        assert!(
+            !s.seamless_qol.seamless_portals,
+            "see-through dimension gates are opt-in; vanilla hard-cuts"
+        );
 
         // Genuine vanilla 1.21.1 options keep their exact vanilla values.
         assert_eq!(s.view_distance, DEFAULT_VIEW_DISTANCE);
@@ -2983,6 +2999,7 @@ mod tests {
             "shulker_tooltip_peek = false",
             "chat_scroll_lock = false",
             "toast_notifications = false",
+            "seamless_portals = false",
         ] {
             assert!(text.contains(line), "`{line}` must be written: {text}");
         }
@@ -3028,6 +3045,7 @@ mod tests {
                 chat_scroll_lock: false,
                 toast_notifications: false,
                 recipe_overlay_enabled: true,
+                seamless_portals: true,
             },
             ..ClientSettings::default()
         };
@@ -3059,6 +3077,45 @@ mod tests {
         // Non-boolean junk warns and falls back to the default.
         let (parsed, warnings) = ClientSettings::from_toml("[qol]\nauto_reconnect = \"yes\"\n");
         assert!(!parsed.seamless_qol.auto_reconnect);
+        assert!(!warnings.is_empty());
+    }
+
+    /// Built-in module #6 (Seamless Portals) is an explicit opt-in: the
+    /// shipped default keeps vanilla 1.21.1's own hard-cut portal
+    /// transition, the key round-trips through TOML both ways, and a file
+    /// written before the key existed keeps reading `false`.
+    #[test]
+    fn seamless_portals_is_opt_in_and_round_trips_through_toml() {
+        assert!(!ClientSeamlessQolSettings::default().seamless_portals);
+        assert!(!ClientSettings::default().seamless_qol.seamless_portals);
+
+        // The written `[qol]` table states the vanilla default explicitly.
+        assert!(ClientSettings::default()
+            .to_toml()
+            .contains("seamless_portals = false"));
+
+        // Opting in parses and survives a write/read cycle.
+        let (opted_in, warnings) = ClientSettings::from_toml("[qol]\nseamless_portals = true\n");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(opted_in.seamless_qol.seamless_portals);
+        let (back, warnings) = ClientSettings::from_toml(&opted_in.to_toml());
+        assert_eq!(back, opted_in);
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        // `apply_toml` overlays the key without touching its neighbours,
+        // and a pre-existing file that never mentions it stays vanilla.
+        let mut s = ClientSettings::default();
+        assert!(s.apply_toml("[qol]\nseamless_portals = true\n").is_empty());
+        assert!(s.seamless_qol.seamless_portals);
+        let mut untouched = ClientSettings::default();
+        assert!(untouched
+            .apply_toml("[qol]\nrecipe_overlay_enabled = true\n")
+            .is_empty());
+        assert!(!untouched.seamless_qol.seamless_portals);
+
+        // Non-boolean junk warns and falls back to the vanilla default.
+        let (parsed, warnings) = ClientSettings::from_toml("[qol]\nseamless_portals = \"yes\"\n");
+        assert!(!parsed.seamless_qol.seamless_portals);
         assert!(!warnings.is_empty());
     }
 

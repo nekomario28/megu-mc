@@ -796,14 +796,17 @@ enum CatalogMeta<'a> {
 }
 
 /// Stable ordering and labels of Megu's settings-backed built-in modules.
-/// Index 4 intentionally mirrors the PLaMo translator pack toggle.
-pub const BUILTIN_MODULE_COUNT: usize = 5;
+/// Index 4 intentionally mirrors the PLaMo translator pack toggle; index 5
+/// is the opt-in Seamless Portals gate, kept last so its single sprite-free
+/// row stays cleanly separable into a standalone mod.
+pub const BUILTIN_MODULE_COUNT: usize = 6;
 pub const BUILTIN_MODULE_NAMES_EN: [&str; BUILTIN_MODULE_COUNT] = [
     "Recipe Overlay",
     "Inventory Drag Controls",
     "Compact Debug HUD",
     "Quick Stack & Auto-Replenish",
     "PLaMo 3 Auto-Translation Pack",
+    "Seamless Portals",
 ];
 pub const BUILTIN_MODULE_NAMES_JA: [&str; BUILTIN_MODULE_COUNT] = [
     "レシピオーバーレイ",
@@ -811,6 +814,7 @@ pub const BUILTIN_MODULE_NAMES_JA: [&str; BUILTIN_MODULE_COUNT] = [
     "コンパクトデバッグHUD",
     "クイックスタック＆自動補充",
     "PLaMo 3 自動翻訳パック",
+    "シームレスポータル",
 ];
 pub const BUILTIN_MODULE_DESCRIPTIONS_EN: [&str; BUILTIN_MODULE_COUNT] = [
     "Recipe side panels beside container screens.",
@@ -818,6 +822,7 @@ pub const BUILTIN_MODULE_DESCRIPTIONS_EN: [&str; BUILTIN_MODULE_COUNT] = [
     "Small opt-in FPS/coordinates debug overlay.",
     "Quick-stack to chests and refill the hotbar from inventory.",
     "Generated Japanese pack translated locally by PLaMo 3.",
+    "See-through dimension gates; opt-in, vanilla hard-cuts when off.",
 ];
 pub const BUILTIN_MODULE_DESCRIPTIONS_JA: [&str; BUILTIN_MODULE_COUNT] = [
     "コンテナ画面の横にレシピ側面パネルを表示します。",
@@ -825,6 +830,7 @@ pub const BUILTIN_MODULE_DESCRIPTIONS_JA: [&str; BUILTIN_MODULE_COUNT] = [
     "FPS・座標などの小型デバッグHUDを表示します。",
     "近くのチェストへ素早く収納し、ホットバーを自動補充します。",
     "PLaMo 3 がローカル翻訳した日本語パックを適用します。",
+    "ディメンションのゲートを透かして表示します（既定はバニラ）。",
 ];
 
 // ---------------------------------------------------------------------------
@@ -1375,8 +1381,8 @@ pub struct ModManagerState {
     pub plamo_panel: PlamoTranslatorPanel,
     /// Structured missing-dependency consent plan awaiting a decision.
     pub missing_dependency_consent: Option<MissingDependencyConsentUiState>,
-    /// Live ON/OFF mirrors for the five settings-backed built-in modules,
-    /// in [`BUILTIN_MODULE_NAMES_EN`] order. `UiState` refreshes these every
+    /// Live ON/OFF mirrors for the settings-backed built-in modules, in
+    /// [`BUILTIN_MODULE_NAMES_EN`] order. `UiState` refreshes these every
     /// frame; standalone use toggles them locally.
     pub builtin_enabled: [bool; BUILTIN_MODULE_COUNT],
     /// Extracted `MenuType` surfaces by community slug. When a slug is
@@ -1437,7 +1443,7 @@ impl Default for ModManagerState {
             pending: BTreeMap::new(),
             plamo_panel: PlamoTranslatorPanel::default(),
             missing_dependency_consent: None,
-            builtin_enabled: [false, true, false, false, false],
+            builtin_enabled: [false, true, false, false, false, false],
             extracted_menus: BTreeMap::new(),
         }
     }
@@ -1485,7 +1491,9 @@ impl ModManagerState {
     }
 
     /// Refresh the built-in module mirrors from the authoritative settings
-    /// owner (`UiState` in the integrated client).
+    /// owner (`UiState` in the integrated client). Arguments follow
+    /// [`BUILTIN_MODULE_NAMES_EN`] order; the last one is the opt-in
+    /// Seamless Portals gate.
     pub fn sync_builtin_modules(
         &mut self,
         recipe_overlay: bool,
@@ -1493,6 +1501,7 @@ impl ModManagerState {
         compact_debug_hud: bool,
         quick_stack_auto_replenish: bool,
         plamo_auto_translation_pack: bool,
+        seamless_portals: bool,
     ) {
         self.builtin_enabled = [
             recipe_overlay,
@@ -1500,6 +1509,7 @@ impl ModManagerState {
             compact_debug_hud,
             quick_stack_auto_replenish,
             plamo_auto_translation_pack,
+            seamless_portals,
         ];
     }
 
@@ -4330,5 +4340,100 @@ mod tests {
         assert!(hits
             .iter()
             .any(|h| h.id == ModManagerWidgetId::FilterBrowse));
+    }
+
+    /// Collect every text payload a draw list emitted — the Mods screen's
+    /// literal labels, so a row assertion never depends on layout.
+    fn rendered_texts(draw: &UiDrawList) -> Vec<String> {
+        draw.commands
+            .iter()
+            .filter_map(|c| match c {
+                crate::draw::UiCommand::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Built-in module #6: `Seamless Portals` is the sixth settings-backed
+    /// row. `sync_builtin_modules` maps all six owners in index order, the
+    /// row paints (EN + JA) with its ON/OFF button, and standalone
+    /// activation flips only its own mirror.
+    #[test]
+    fn builtin_module_row_six_is_seamless_portals() {
+        assert_eq!(BUILTIN_MODULE_COUNT, 6);
+        assert_eq!(BUILTIN_MODULE_NAMES_EN[5], "Seamless Portals");
+        assert_eq!(BUILTIN_MODULE_NAMES_JA[5], "シームレスポータル");
+        assert!(BUILTIN_MODULE_DESCRIPTIONS_EN[5].contains("See-through"));
+        assert!(BUILTIN_MODULE_DESCRIPTIONS_EN[5].contains("vanilla hard-cuts"));
+        assert!(BUILTIN_MODULE_DESCRIPTIONS_JA[5].contains("ゲート"));
+
+        let mut menu = ModManagerState::new(vec![]);
+        // Every row starts at its vanilla default except index 1; the new
+        // gate ships OFF so vanilla portal transitions stay untouched.
+        assert_eq!(
+            menu.builtin_enabled,
+            [false, true, false, false, false, false]
+        );
+
+        // The sixth argument lands on row 5 and nothing else.
+        menu.sync_builtin_modules(true, false, true, false, true, false);
+        assert_eq!(
+            menu.builtin_enabled,
+            [true, false, true, false, true, false]
+        );
+        assert!(!menu.builtin_module_enabled(5));
+        menu.sync_builtin_modules(false, false, false, false, false, true);
+        assert_eq!(
+            menu.builtin_enabled,
+            [false, false, false, false, false, true]
+        );
+        assert!(
+            menu.builtin_module_enabled(5),
+            "the row mirrors the setting"
+        );
+
+        // Standalone activation toggles the local mirror ON then OFF.
+        menu.activate(ModManagerWidgetId::BuiltinToggle(5));
+        assert!(!menu.builtin_module_enabled(5));
+        menu.activate(ModManagerWidgetId::BuiltinToggle(5));
+        assert!(menu.builtin_module_enabled(5));
+
+        // Both chrome languages paint the row with its toggle + shortcut.
+        // The list scrolls, so drive it to the last page first — the sixth
+        // row is the only one a player reaches by scrolling.
+        menu.activate(ModManagerWidgetId::FilterBuiltinModules);
+        for _ in 0..BUILTIN_MODULE_COUNT {
+            menu.activate(ModManagerWidgetId::ListScrollDown);
+        }
+        for (lang, name, description_prefix) in [
+            (
+                UiLang::En,
+                BUILTIN_MODULE_NAMES_EN[5],
+                "See-through dimension gates",
+            ),
+            (
+                UiLang::Ja,
+                BUILTIN_MODULE_NAMES_JA[5],
+                "ディメンションのゲート",
+            ),
+        ] {
+            menu.lang = lang;
+            let (draw, hits) = menu.render(1280, 720);
+            let texts = rendered_texts(&draw);
+            assert!(
+                texts.iter().any(|t| t == name),
+                "{name:?} missing: {texts:?}"
+            );
+            assert!(
+                texts.iter().any(|t| t.starts_with(description_prefix)),
+                "{description_prefix:?} missing: {texts:?}"
+            );
+            assert!(hits
+                .iter()
+                .any(|h| h.id == ModManagerWidgetId::BuiltinToggle(5)));
+            assert!(hits
+                .iter()
+                .any(|h| h.id == ModManagerWidgetId::BuiltinOpenSettings(5)));
+        }
     }
 }

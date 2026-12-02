@@ -3150,6 +3150,53 @@ fn is_end_one_way_gate(spec: &SeamlessGateSpec) -> bool {
     spec.target_dim == END_DIM_ID
 }
 
+// ---------------------------------------------------------------------------
+// Seamless Portals toggle seam (built-in module #6)
+// ---------------------------------------------------------------------------
+
+/// The single Seamless Portals opt-in seam.
+///
+/// `qol.seamless_portals` — the built-in module #6 row in the Mods screen —
+/// is resolved here and nowhere else: the `megu:portal_seamless_v1` channel
+/// ingest, the eased crossfade atmosphere, the loading-screen suppression
+/// and the per-gate pass configs all ask this one function. While it answers
+/// `false` (the shipped default) the client stages zero portal passes and
+/// suppresses nothing, so a player who never opts in sees 1.21.1's own
+/// hard-cut portal transition exactly.
+///
+/// Separating the module into a standalone mod means replacing this body
+/// with that mod's own enable flag; no other call site has to change.
+fn seamless_portals_active(settings: &UiSettings) -> bool {
+    settings.qol.seamless_portals
+}
+
+/// This frame's seamless-gate pass configs.
+///
+/// Empty while [`seamless_portals_active`] is `false` — the renderer is
+/// handed `&[]`, so no gate pass runs and vanilla's portal transition is
+/// untouched. While it is `true`, one config per gate sourced in `dim`
+/// (the renderer caps the list and drops recursion-degenerate entries).
+fn seamless_portal_pass_configs(
+    settings: &UiSettings,
+    portal_world: &PortalWorldView,
+    dim: &str,
+    camera: &Camera,
+    aspect: f32,
+) -> Vec<SeamlessPortalPassConfig> {
+    if !seamless_portals_active(settings) {
+        return Vec::new();
+    }
+    let mut configs = Vec::new();
+    for spec in portal_world.specs() {
+        if spec.source_dim == dim {
+            if let Some(config) = build_portal_camera_uniforms(camera, spec, aspect) {
+                configs.push(config);
+            }
+        }
+    }
+    configs
+}
+
 /// One detected gate crossing: where the player lands in the target
 /// dimension, the yaw the camera gains, and whether the crossing closed
 /// a one-way End-entry gate.
@@ -5462,9 +5509,13 @@ impl GpuApp {
     /// rejects — the caller keeps handling those as ordinary unknown
     /// channels. S2C variants drive standby-prefetch/commit bookkeeping;
     /// a `PrefetchAck` seen in-band is ignored (acks flow C2S only).
+    ///
+    /// While the Seamless Portals module is off ([`seamless_portals_active`])
+    /// the whole family is `false` too: nothing is absorbed, so the vanilla
+    /// transition is all that can happen.
     #[doc(hidden)]
     pub fn apply_seamless_portal_channel(&mut self, channel: &str, payload: &[u8]) -> bool {
-        if channel != SEAMLESS_PORTAL_CHANNEL {
+        if channel != SEAMLESS_PORTAL_CHANNEL || !seamless_portals_active(&self.ui.settings) {
             return false;
         }
         let Ok(packet) = decode_seamless_portal_packet(payload) else {
@@ -5504,9 +5555,14 @@ impl GpuApp {
     /// `true` while the Phase-1 seamless transfer committed the live
     /// session's current dimension — a blocking "Loading Terrain" overlay
     /// (and the per-chunk arrival dissolve) must stay suppressed so the
-    /// swap lands in one frame with zero black screen.
+    /// swap lands in one frame with zero black screen. Always `false` while
+    /// the Seamless Portals module is off: vanilla's own loading screen is
+    /// not something an opt-out client may suppress.
     #[doc(hidden)]
     pub fn seamless_loading_suppressed(&self) -> bool {
+        if !seamless_portals_active(&self.ui.settings) {
+            return false;
+        }
         self.live.as_ref().is_some_and(|live| {
             self.seamless_portal
                 .should_suppress_loading_screen(&live.world.dimension.name)
@@ -14294,16 +14350,27 @@ impl GpuApp {
                 // resolved in `set_camera` before this point), so a
                 // crossfade cannot tint it without reintroducing the second
                 // write the sky/fog audit removed.
-                let portal_atmosphere = self.seamless_portal.blended_sky_and_fog().map(
-                    |(sky_rgb, fog_rgb, progress)| {
-                        let from = live.atmosphere_blender.current();
-                        let mut to = from;
-                        to.sky_zenith_rgb = sky_rgb;
-                        to.sky_horizon_rgb = sky_rgb;
-                        to.fog_rgb = fog_rgb;
-                        BiomeAtmosphereBlender::new(blend_dimension_crossfade(&from, &to, progress))
-                    },
-                );
+                //
+                // Off means off: with the Seamless Portals module disabled
+                // the live biome blender is the whole atmosphere, exactly
+                // like vanilla.
+                let seamless_portals = seamless_portals_active(&self.ui.settings);
+                let portal_atmosphere = if seamless_portals {
+                    self.seamless_portal.blended_sky_and_fog().map(
+                        |(sky_rgb, fog_rgb, progress)| {
+                            let from = live.atmosphere_blender.current();
+                            let mut to = from;
+                            to.sky_zenith_rgb = sky_rgb;
+                            to.sky_horizon_rgb = sky_rgb;
+                            to.fog_rgb = fog_rgb;
+                            BiomeAtmosphereBlender::new(blend_dimension_crossfade(
+                                &from, &to, progress,
+                            ))
+                        },
+                    )
+                } else {
+                    None
+                };
                 let atmosphere = portal_atmosphere
                     .as_ref()
                     .unwrap_or(&live.atmosphere_blender);
@@ -14320,23 +14387,21 @@ impl GpuApp {
                     self.portal_prev_eye = None;
                 }
                 let aspect = w as f32 / h.max(1) as f32;
-                let mut portal_configs: Vec<SeamlessPortalPassConfig> = Vec::new();
-                for spec in self.portal_world.specs() {
-                    if spec.source_dim == dim {
-                        if let Some(config) =
-                            build_portal_camera_uniforms(render_camera, spec, aspect)
-                        {
-                            portal_configs.push(config);
-                        }
-                    }
-                }
+                let portal_configs = seamless_portal_pass_configs(
+                    &self.ui.settings,
+                    &self.portal_world,
+                    dim,
+                    render_camera,
+                    aspect,
+                );
                 active
                     .renderer
                     .set_seamless_portal_pass_configs(&portal_configs);
                 let empty_fades;
-                let chunk_fades = if self
-                    .seamless_portal
-                    .should_suppress_loading_screen(&live.world.dimension.name)
+                let chunk_fades = if seamless_portals
+                    && self
+                        .seamless_portal
+                        .should_suppress_loading_screen(&live.world.dimension.name)
                 {
                     empty_fades = ChunkFadeTracker::new();
                     &empty_fades
@@ -17092,6 +17157,9 @@ fn apply_client_settings_to_ui(src: &ClientSettings, ui: &mut UiSettings) {
     ui.qol.shulker_tooltip_peek = src.seamless_qol.shulker_tooltip_peek;
     ui.qol.chat_scroll_lock = src.seamless_qol.chat_scroll_lock;
     ui.qol.toast_notifications = src.seamless_qol.toast_notifications;
+    // Built-in module #6: the Seamless Portals gate is one settings flag,
+    // mirrored here so the Mods-screen toggle reaches the render gate.
+    ui.qol.seamless_portals = src.seamless_qol.seamless_portals;
     ui.qol.crash_report_mode = match src.crash_report_mode {
         ClientCrashReportMode::Ask => UiCrashReportMode::Ask,
         ClientCrashReportMode::AutoCrashOnly => UiCrashReportMode::AutoCrashOnly,
@@ -17299,6 +17367,9 @@ fn ui_to_client_settings(ui: &UiSettings, base: &ClientSettings) -> ClientSettin
     out.seamless_qol.shulker_tooltip_peek = ui.qol.shulker_tooltip_peek;
     out.seamless_qol.chat_scroll_lock = ui.qol.chat_scroll_lock;
     out.seamless_qol.toast_notifications = ui.qol.toast_notifications;
+    // …and the Seamless Portals gate the other way, so flipping module #6 on
+    // the Mods screen persists to `megu-client.toml`.
+    out.seamless_qol.seamless_portals = ui.qol.seamless_portals;
     out.crash_report_mode = match ui.qol.crash_report_mode {
         UiCrashReportMode::Ask => ClientCrashReportMode::Ask,
         UiCrashReportMode::AutoCrashOnly => ClientCrashReportMode::AutoCrashOnly,
@@ -21142,6 +21213,11 @@ mod tests {
                 "recipe_overlay_enabled",
                 client.seamless_qol.recipe_overlay_enabled,
                 page.qol.recipe_overlay_enabled,
+            ),
+            (
+                "seamless_portals",
+                client.seamless_qol.seamless_portals,
+                page.qol.seamless_portals,
             ),
             (
                 "auto_reconnect",
@@ -26565,6 +26641,10 @@ mod tests {
             encode_seamless_portal_packet, PortalPrefetchHint, SeamlessDimCommit,
         };
         let mut app = GpuApp::new(GpuCliConfig::default());
+        // The module ships off (pure vanilla), so this test opts in — the
+        // gate itself is pinned by
+        // `seamless_portals_off_stages_no_portal_passes`.
+        app.ui.settings.qol.seamless_portals = true;
         app.attach_live(LiveSession::offline_with_null_audio());
         assert_eq!(
             app.live.as_ref().unwrap().world.dimension.name,
@@ -28239,12 +28319,92 @@ mod entity_flame_staging_tests {
         assert!(!view.remove_gate(8));
     }
 
+    /// Built-in module #6 gate: while `seamless_portals` is off the client
+    /// stages **no** portal pass configs (the renderer is handed `&[]`) and
+    /// absorbs no `MSP1` frames, so vanilla 1.21.1's own portal transition
+    /// is untouched; turning the module on yields one config per gate
+    /// sourced in the live dimension.
+    #[test]
+    fn seamless_portals_off_stages_no_portal_passes() {
+        let camera = Camera {
+            position: [0.0, 64.0, 10.0],
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            ..Camera::default()
+        };
+        let aspect = 16.0 / 9.0;
+        let register = megu_proto::seamless_portal::encode_seamless_portal_packet(
+            &SeamlessPortalPacket::RegisterGate(portal_gate(
+                11,
+                "minecraft:overworld",
+                "minecraft:the_nether",
+            )),
+        );
+
+        let mut app = GpuApp::new(GpuCliConfig::default());
+        assert!(
+            !app.ui.settings.qol.seamless_portals,
+            "the shipped default is pure vanilla"
+        );
+        // Off: the channel is handed back as an unknown family and nothing
+        // is registered, so no pass can ever be staged.
+        assert!(!app.apply_seamless_portal_channel(SEAMLESS_PORTAL_CHANNEL, &register));
+        assert!(app.portal_world.is_empty());
+        assert!(seamless_portal_pass_configs(
+            &app.ui.settings,
+            &app.portal_world,
+            "minecraft:overworld",
+            &camera,
+            aspect,
+        )
+        .is_empty());
+        assert!(!app.seamless_loading_suppressed());
+
+        // On: the same frame yields exactly one pass for the live dimension.
+        app.ui.settings.qol.seamless_portals = true;
+        assert!(app.apply_seamless_portal_channel(SEAMLESS_PORTAL_CHANNEL, &register));
+        assert!(app.portal_world.contains_gate(11));
+        let configs = seamless_portal_pass_configs(
+            &app.ui.settings,
+            &app.portal_world,
+            "minecraft:overworld",
+            &camera,
+            aspect,
+        );
+        assert_eq!(configs.len(), 1, "one staged pass for the overworld gate");
+        assert_eq!(configs[0].gate_id, 11);
+        // A gate sourced in another dimension is never staged.
+        assert!(seamless_portal_pass_configs(
+            &app.ui.settings,
+            &app.portal_world,
+            "minecraft:the_nether",
+            &camera,
+            aspect,
+        )
+        .is_empty());
+
+        // …and switching the module off again drops every pass on the next
+        // frame while the registered gate itself survives for return trips.
+        app.ui.settings.qol.seamless_portals = false;
+        assert!(seamless_portal_pass_configs(
+            &app.ui.settings,
+            &app.portal_world,
+            "minecraft:overworld",
+            &camera,
+            aspect,
+        )
+        .is_empty());
+        assert!(app.portal_world.contains_gate(11));
+    }
+
     /// The MSP1 channel arms feed the registry end-to-end: encoded
     /// `RegisterGate`/`PortalChunkSlice`/`RemoveGate` packets round-trip
     /// into `portal_world` exactly like a live session's frames.
     #[test]
     fn seamless_portal_channel_packets_drive_portal_world() {
         let mut app = GpuApp::new(GpuCliConfig::default());
+        // `seamless_portals` is opt-in; arm the module this test exercises.
+        app.ui.settings.qol.seamless_portals = true;
         let spec = portal_gate(7, "minecraft:overworld", "minecraft:the_end");
         let register = megu_proto::seamless_portal::encode_seamless_portal_packet(
             &SeamlessPortalPacket::RegisterGate(spec),
