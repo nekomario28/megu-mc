@@ -1110,7 +1110,13 @@ pub struct QolSettings {
     /// Keep chat history across disconnects/reconnects.
     pub retain_chat_on_reconnect: bool,
     pub crash_report_mode: CrashReportMode,
-    /// Whether optional Support/Contribute links appear on the title screen.
+    /// Whether the Support button is clickable from the Title screen.
+    ///
+    /// Vanilla 1.21.1 renders no support/contribute links on its title
+    /// screen at all, so this flag cannot add any: it only gates the
+    /// click-through of a button the About/Pause surface paints, and the
+    /// project's own links live there. `UiState::link_action` reads it for
+    /// the title-gated variant.
     pub show_support_links: bool,
     /// Opt-in Compact Debug HUD overlay; `enabled` stays `false` by default so the
     /// vanilla-style HUD is untouched until the player turns it on.
@@ -2748,6 +2754,22 @@ pub struct HudNametag {
     pub color: Option<[u8; 3]>,
 }
 
+/// Opt-in hunger/saturation preview the vanilla HUD never paints
+/// (`QolSettings::food_saturation_preview`).
+///
+/// Vanilla draws the drumstick bar alone, so the exact food level and the
+/// hidden saturation behind it are carried here and drawn only after the
+/// player opts in. The host fills it from the authoritative
+/// `set_health` packet; while the toggle is off the field stays `None`
+/// and the vanilla bar is untouched.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FoodSaturationPreview {
+    /// Vanilla `FoodData.getFoodLevel()`, half-drumstick points (`0..=20`).
+    pub food_level: u8,
+    /// Vanilla `FoodData.getSaturationLevel()`, food-scale points.
+    pub saturation: f32,
+}
+
 /// Everything the in-game HUD draws. `health`/`hunger`/`armor` are in
 /// vanilla half-icon units (20 = full bar); `air` is in bubbles×30
 /// (300 = full). Pure data — the game fills it, the HUD draws it.
@@ -2786,6 +2808,10 @@ pub struct HudState {
     pub absorption: f32,
     pub armor: u8,
     pub hunger: u8,
+    /// Opt-in hunger/saturation preview ([`FoodSaturationPreview`]) —
+    /// `None` (the default) means the vanilla drumstick bar is drawn alone,
+    /// exactly as vanilla 1.21.1 does it.
+    pub food_saturation_preview: Option<FoodSaturationPreview>,
     pub xp_level: u32,
     /// `0.0..=1.0` toward the next level.
     pub xp_progress: f32,
@@ -3168,6 +3194,9 @@ impl Default for HudState {
             absorption: 0.0,
             armor: 0,
             hunger: 20,
+            // Pure vanilla out of the box: the hunger/saturation preview is
+            // an opt-in, so the untouched HUD carries no preview data.
+            food_saturation_preview: None,
             xp_level: 0,
             xp_progress: 0.0,
             air: 300,
@@ -3239,6 +3268,7 @@ impl HudState {
             absorption: 4.0,
             armor: 15,
             hunger: 19,
+            food_saturation_preview: None,
             xp_level: 12,
             xp_progress: 0.6,
             air: 210,
@@ -5054,11 +5084,19 @@ impl UiState {
         }
     }
 
-    /// Record a newly arrived chat line under the scroll-lock contract:
-    /// locked readers keep their place (the unread badge ticks up),
-    /// bottom-pinned readers are untouched.
-    pub fn on_chat_message(&mut self) {
-        if self.settings.qol.chat_scroll_lock {
+    /// Record `lines` newly arrived chat lines under the scroll-lock
+    /// contract: locked readers keep their place (the unread badge ticks
+    /// up), bottom-pinned readers are untouched.
+    ///
+    /// The host calls this only while
+    /// [`QolSettings::chat_scroll_lock`] is on; the gate is repeated here so
+    /// an unconfigured host can never unpin a vanilla chat view — with the
+    /// flag off a vanilla client always shows the newest line.
+    pub fn on_chat_message(&mut self, lines: usize) {
+        if !self.settings.qol.chat_scroll_lock {
+            return;
+        }
+        for _ in 0..lines {
             self.chat_scroll.on_new_message();
         }
     }
@@ -8941,15 +8979,49 @@ mod tests {
         // The lock is opt-in, so the test arms the feature it exercises.
         ui.settings.qol.chat_scroll_lock = true;
         ui.chat_scroll.scroll_by(4);
-        ui.on_chat_message();
+        ui.on_chat_message(1);
         assert_eq!(ui.chat_scroll.unread_while_scrolled, 1);
         ui.adjust(WidgetId::QolChatScrollLock, 1);
         assert!(!ui.settings.qol.chat_scroll_lock);
         assert!(!ui.chat_scroll.scrolled_up);
         assert_eq!(ui.chat_scroll.scroll_offset, 0);
         // With the lock off, new messages no longer count unread.
-        ui.on_chat_message();
+        ui.on_chat_message(1);
         assert_eq!(ui.chat_scroll.unread_while_scrolled, 0);
+    }
+
+    /// The live host hands the scroll lock the number of lines that arrived
+    /// this frame: vanilla (lock off) moves nothing, opted in it anchors the
+    /// view and counts every line.
+    #[test]
+    fn chat_scroll_lock_anchors_every_arriving_line_only_when_opted_in() {
+        let mut ui = UiState::new();
+        ui.chat_scroll.scroll_by(3);
+        // Vanilla: the newest line always wins, so arrivals move nothing.
+        ui.on_chat_message(4);
+        assert_eq!(ui.chat_scroll.scroll_offset, 3);
+        assert_eq!(ui.chat_scroll.unread_while_scrolled, 0);
+        // Opted in: the reader keeps their place and the badge counts up.
+        ui.settings.qol.chat_scroll_lock = true;
+        ui.on_chat_message(4);
+        assert_eq!(ui.chat_scroll.scroll_offset, 7);
+        assert_eq!(ui.chat_scroll.unread_while_scrolled, 4);
+    }
+
+    /// The hunger/saturation preview is opt-in data: the untouched HUD carries
+    /// none, so a vanilla hunger bar has nothing to draw over it.
+    #[test]
+    fn hud_food_saturation_preview_is_opt_in_only() {
+        assert!(HudState::default().food_saturation_preview.is_none());
+        assert!(HudState::demo().food_saturation_preview.is_none());
+        let mut hud = HudState::default();
+        hud.food_saturation_preview = Some(FoodSaturationPreview {
+            food_level: 17,
+            saturation: 4.5,
+        });
+        let preview = hud.food_saturation_preview.expect("opted-in preview data");
+        assert_eq!(preview.food_level, 17);
+        assert!((preview.saturation - 4.5).abs() < 1e-6);
     }
 
     #[test]

@@ -3635,6 +3635,19 @@ pub struct LiveSession {
     /// `DMO1` frames dropped because [`Self::mod_menu_frames`] was full — the
     /// observable half of that bound.
     pub mod_menu_frames_dropped: u64,
+    /// Newest decoded `megu:gui_v1` (`GGB1`) Tier-2 mod GUI batch. Decoded
+    /// in [`Self::apply_custom`] the frame it arrives and taken by the
+    /// window through [`Self::take_gui_bridge_batch`]; `None` — the vanilla
+    /// default — keeps the HUD's lowering hook free.
+    gui_bridge_batch: Option<megu_ui::gui_bridge::GuiBridgeBatch>,
+    /// `megu:gui_v1` frames the codec refused (over caps, unbalanced
+    /// scissors, truncated). The observable half of the fail-closed path:
+    /// a rejected batch never reaches the draw list.
+    pub gui_bridge_frames_rejected: u64,
+    /// `FoodData.getSaturationLevel()` from the authoritative
+    /// `set_health` packet, food-scale points. Vanilla's HUD never draws
+    /// it; the opt-in hunger/saturation preview is the only consumer.
+    pub food_saturation: f32,
     /// `megu:media_v1` (`MMV1`) wall-canvas lane: the chunk reassembler, the
     /// decoded texture cache and the resident placements.
     pub media: MediaLane,
@@ -4775,6 +4788,9 @@ impl LiveSession {
             seamless_portal_frames: VecDeque::new(),
             mod_menu_frames: VecDeque::new(),
             mod_menu_frames_dropped: 0,
+            gui_bridge_batch: None,
+            gui_bridge_frames_rejected: 0,
+            food_saturation: 0.0,
             media: MediaLane::default(),
             world_is_flat: false,
             subworld_sync_received_at: None,
@@ -13342,12 +13358,20 @@ impl LiveSession {
 
     fn apply_play_vitals_chat_event(&mut self, event: PlayEvent) {
         match event {
-            PlayEvent::SetHealth { health, food, .. } => {
+            PlayEvent::SetHealth { health, food, saturation } => {
                 if health < self.hud.health {
                     self.hurt_flash_alpha = 1.0;
                 }
                 self.hud.health = health;
                 self.hud.hunger = food.clamp(0, 20) as u8;
+                // Vanilla's HUD never draws saturation; carrying the
+                // authoritative value lets the opt-in preview read it
+                // instead of re-deriving it from the drumstick count.
+                self.food_saturation = if saturation.is_finite() {
+                    saturation.max(0.0)
+                } else {
+                    0.0
+                };
                 self.bump_hud_revision();
             }
             PlayEvent::SetExperience { bar, level, .. } => {
@@ -14959,6 +14983,19 @@ impl LiveSession {
                 self.apply_media_frame(&payload);
             }
             ClientCustomChannelEvent::Unknown { channel, payload }
+                if channel.as_str() == GUI_BRIDGE_CHANNEL =>
+            {
+                // Tier-2 mod GUI widget batch (`GGB1`): decode once here so a
+                // malformed frame is counted instead of reaching the draw
+                // list, and the window installs the newest batch on its next
+                // frame (`take_gui_bridge_batch`).
+                match megu_ui::gui_bridge::decode_batch(&payload) {
+                    Ok(batch) => self.gui_bridge_batch = Some(batch),
+                    Err(_) => self.gui_bridge_frames_rejected =
+                        self.gui_bridge_frames_rejected.saturating_add(1),
+                }
+            }
+            ClientCustomChannelEvent::Unknown { channel, payload }
                 if channel.as_str() == megu_proto::mod_wire::MOD_MANIFEST_CHANNEL =>
             {
                 if megu_proto::mod_wire::decode_mod_manifest(&payload).is_ok() {
@@ -14992,6 +15029,132 @@ impl LiveSession {
     /// trademark-hygiene:allow Megu's own DMO1 container-screen frame name
     pub fn drain_mod_menu_frames(&mut self) -> Vec<Vec<u8>> {
         self.mod_menu_frames.drain(..).collect()
+    }
+
+    /// Take the newest decoded `megu:gui_v1` (`GGB1`) Tier-2 mod GUI batch;
+    /// the window installs it with `GpuApp::set_gui_bridge_batch`, whose HUD
+    /// pass lowers the ops into the mod-overlay layer. `None` while no mod
+    /// has published a batch — the vanilla path then never touches the
+    /// layer's draw list.
+    pub fn take_gui_bridge_batch(&mut self) -> Option<megu_ui::gui_bridge::GuiBridgeBatch> {
+        self.gui_bridge_batch.take()
+    }
+
+    /// Opt-in auto-replenish plan (`seamless_qol.auto_replenish`): the
+    /// player-inventory slot that can refill the selected hotbar slot after
+    /// it ran out of `depleted_item`, plus the hotbar index to swap it into.
+    ///
+    /// `None` while the toggle is off — a vanilla session never touches the
+    /// inventory — and whenever nothing carried matches. The window applies
+    /// the plan through the container screen's vanilla hotbar-swap mode, so
+    /// the server stays the inventory's owner.
+    pub fn plan_auto_replenish(
+        &self,
+        auto_replenish: bool,
+        depleted_item: Option<&str>,
+    ) -> Option<(i16, u8)> {
+        if !auto_replenish {
+            return None;
+        }
+        let depleted = depleted_item?.trim();
+        if depleted.is_empty() {
+            return None;
+        }
+        let hotbar_index = u8::try_from(self.hud.selected_slot.min(8)).ok()?;
+        // The main inventory (vanilla `Inventory` slots 9..=35) refills the
+        // hotbar; the hotbar row itself is never shuffled, so the helper
+        // cannot move a stack the player is already holding.
+        let names: Vec<Option<(String, u8)>> = (9..36)
+            .map(|slot| {
+                self.player_inventory
+                    .get(&slot)
+                    .filter(|stack| stack.count > 0)
+                    .map(|stack| {
+                        (
+                            crate::recipe_ingest::item_name_for_id(stack.item_id),
+                            stack.count.clamp(0, 255) as u8,
+                        )
+                    })
+            })
+            .collect();
+        let candidates: Vec<Option<(&str, u8)>> = names
+            .iter()
+            .map(|entry| entry.as_ref().map(|(name, count)| (name.as_str(), *count)))
+            .collect();
+        let picked = megu_ui::qol_helpers::plan_auto_replenish(
+            depleted,
+            usize::from(hotbar_index),
+            &candidates,
+        )?;
+        let slot = 9i16.checked_add(i16::try_from(picked).ok()?)?;
+        Some((slot, hotbar_index))
+    }
+
+    /// Opt-in quick-stack plan (`seamless_qol.quick_stack_nearby`): the
+    /// player-inventory slots whose item the open container already holds,
+    /// so a vanilla quick-move (shift-click) deposits them.
+    ///
+    /// Empty while the toggle is off — a vanilla session never deposits
+    /// anything — and while no container screen is open.
+    pub fn plan_quick_stack(&self, quick_stack_nearby: bool) -> Vec<i16> {
+        if !quick_stack_nearby {
+            return Vec::new();
+        }
+        let Some(screen) = &self.open_screen else {
+            return Vec::new();
+        };
+        // Player slots in `Inventory` order: the hotbar first (36..=44) so
+        // the shared planner's `0..=8 == hotbar` contract holds, then the
+        // main inventory (9..=35).
+        let player_slots: Vec<i16> = (36..=44).chain(9..=35).collect();
+        let player_names: Vec<Option<(String, u8)>> = player_slots
+            .iter()
+            .map(|slot| {
+                self.player_inventory
+                    .get(&i32::from(*slot))
+                    .filter(|stack| stack.count > 0)
+                    .map(|stack| {
+                        (
+                            crate::recipe_ingest::item_name_for_id(stack.item_id),
+                            stack.count.clamp(0, 255) as u8,
+                        )
+                    })
+            })
+            .collect();
+        let container_names: Vec<Option<(String, u8)>> = screen
+            .slots
+            .values()
+            .filter(|stack| stack.count > 0)
+            .map(|stack| {
+                (
+                    crate::recipe_ingest::item_name_for_id(stack.item_id),
+                    stack.count.clamp(0, 255) as u8,
+                )
+            })
+            .collect();
+        let player_view: Vec<Option<(&str, u8)>> = player_names
+            .iter()
+            .map(|entry| entry.as_ref().map(|(name, count)| (name.as_str(), *count)))
+            .collect();
+        let container_view: Vec<Option<(&str, u8)>> = container_names
+            .iter()
+            .map(|(name, count)| Some((name.as_str(), *count)))
+            .collect();
+        // Any positive amount means "this stack belongs in the container":
+        // the vanilla quick-move decides where it lands, so the plan only
+        // names the source slots and never invents a destination.
+        let mut slots: Vec<i16> = megu_ui::qol_helpers::plan_quick_stack(
+            &player_view,
+            &container_view,
+            64,
+        )
+        .into_iter()
+        .filter(|(_from, _to, amount)| *amount > 0)
+        .filter_map(|(from, _to, _amount)| player_slots.get(from).copied())
+        .collect();
+        slots.sort_unstable();
+        slots.dedup();
+        slots
     }
 
     /// Route one decoded `SSN1` frame into the live season state: update
@@ -17970,6 +18133,12 @@ impl WorldBorderStatus {
 /// painting/photo lane any namespace can publish on.
 pub const MEDIA_CHANNEL: &str = "megu:media_v1";
 
+/// `megu:gui_v1` (`GGB1`) channel name — the Tier-2 mod GUI widget-batch
+/// lane. The producer is the server's `live_mod_bridge::live_mod_gui_v1_encode`;
+/// the decoder here is `megu_ui::gui_bridge::decode_batch`, so the client
+/// renders exactly the batch the server encoded.
+pub const GUI_BRIDGE_CHANNEL: &str = "megu:gui_v1";
+
 // ---------------------------------------------------------------------------
 // Vanilla `OverlayTexture` (P0-7 — the entity body hurt/creeper flash)
 // ---------------------------------------------------------------------------
@@ -18756,6 +18925,146 @@ mod tests {
         let (tx, incoming) = mpsc::sync_channel(8);
         let (outgoing, _rx) = mpsc::sync_channel(8);
         (LiveSession::with_channels(incoming, outgoing), tx)
+    }
+
+    /// `megu:gui_v1` (`GGB1`) is the Tier-2 mod GUI lane: a valid batch is
+    /// decoded and handed to the window, a malformed one is counted and never
+    /// reaches the draw list, and a vanilla session holds no batch at all.
+    #[test]
+    fn gui_bridge_batch_decodes_the_g1_widget_wire_on_the_live_session() {
+        use megu_ui::gui_bridge::GuiBridgeDrawOp;
+
+        let (mut live, _tx) = session();
+        // Vanilla: nothing published, nothing to lower.
+        assert!(live.take_gui_bridge_batch().is_none());
+
+        let batch = megu_ui::gui_bridge::GuiBridgeBatch::new(vec![
+            GuiBridgeDrawOp::FillRect {
+                x: 4,
+                y: 6,
+                w: 32,
+                h: 18,
+                rgba: [10, 20, 30, 255],
+            },
+            GuiBridgeDrawOp::DrawText {
+                x: 8,
+                y: 8,
+                scale: 1,
+                rgba: [255; 4],
+                text: "furnace".to_owned(),
+            },
+        ]);
+        let payload =
+            megu_ui::gui_bridge::encode_batch(&batch).expect("a well-formed batch encodes");
+        live.ingest_custom_channel_payload_for_test(GUI_BRIDGE_CHANNEL, &payload);
+        let decoded = live
+            .take_gui_bridge_batch()
+            .expect("the session hands the batch to the window");
+        assert_eq!(decoded.ops, batch.ops);
+        // Taken once: the window installs it, the session does not replay it.
+        assert!(live.take_gui_bridge_batch().is_none());
+        assert_eq!(live.gui_bridge_frames_rejected, 0);
+
+        // A truncated frame is refused by the codec and counted, never queued.
+        live.ingest_custom_channel_payload_for_test(GUI_BRIDGE_CHANNEL, b"GGB1\x01");
+        assert!(live.take_gui_bridge_batch().is_none());
+        assert_eq!(live.gui_bridge_frames_rejected, 1);
+    }
+
+    /// `set_health` carries the hidden saturation; the session transports it
+    /// verbatim for the opt-in preview instead of re-deriving it from hunger.
+    #[test]
+    fn set_health_transports_the_hidden_saturation_food_scale() {
+        let (mut live, _tx) = session();
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::SetHealth {
+            health: 20.0,
+            food: 17,
+            saturation: 4.5,
+        }))
+        .unwrap();
+        assert_eq!(live.hud.hunger, 17);
+        assert!((live.food_saturation - 4.5).abs() < 1e-6);
+        // A non-finite value would poison the preview arithmetic.
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::SetHealth {
+            health: 20.0,
+            food: 17,
+            saturation: f32::NAN,
+        }))
+        .unwrap();
+        assert_eq!(live.food_saturation, 0.0);
+    }
+
+    /// Opt-in auto-replenish: inert while the toggle is off (vanilla), and a
+    /// hotbar swap plan naming the carried stack once the player opts in.
+    #[test]
+    fn auto_replenish_plans_only_while_opted_in() {
+        let (mut live, _tx) = session();
+        let bread = item_id("minecraft:bread");
+        live.player_inventory.insert(
+            12,
+            ItemStackComponents {
+                count: 6,
+                item_id: bread,
+                added: Vec::new(),
+                removed: Vec::new(),
+            },
+        );
+        live.hud.selected_slot = 3;
+
+        // Vanilla (`false`): no plan, no click.
+        assert!(live
+            .plan_auto_replenish(false, Some("minecraft:bread"))
+            .is_none());
+        // Opted in with nothing depleted: still no plan.
+        assert!(live.plan_auto_replenish(true, None).is_none());
+        // Opted in with a depleted stack: the inventory slot + hotbar index.
+        assert_eq!(
+            live.plan_auto_replenish(true, Some("minecraft:bread")),
+            Some((12, 3))
+        );
+        // A different item is never substituted.
+        assert!(live
+            .plan_auto_replenish(true, Some("minecraft:apple"))
+            .is_none());
+    }
+
+    /// Opt-in Quick Stack: inert while the toggle is off, and it only names
+    /// the player slots whose item the open container already holds.
+    #[test]
+    fn quick_stack_plans_only_the_stacks_the_container_already_holds() {
+        let (mut live, _tx) = session();
+        let bread = item_id("minecraft:bread");
+        let apple = item_id("minecraft:apple");
+        let entry = |item_id: i32, count: u8| ItemStackComponents {
+            count,
+            item_id,
+            added: Vec::new(),
+            removed: Vec::new(),
+        };
+        // Main-inventory slot 12 holds bread, slot 30 holds apples; the hotbar
+        // row (36..=44) is never deposited, so its bread stack stays held.
+        live.player_inventory.insert(12, entry(bread, 5));
+        live.player_inventory.insert(30, entry(apple, 3));
+        live.player_inventory.insert(36, entry(bread, 4));
+        live.open_screen = Some(LiveOpenScreen {
+            window_id: 1,
+            menu_type: 0,
+            content_slot_count: Some(27),
+            title_nbt: Vec::new(),
+            title_text: None,
+            state_id: 1,
+            slots: std::collections::BTreeMap::from([(0, entry(bread, 1))]),
+            carried: None,
+            properties: std::collections::BTreeMap::new(),
+        });
+
+        // Vanilla (`false`): nothing is planned, nothing is deposited.
+        assert!(live.plan_quick_stack(false).is_empty());
+        // Opted in: only the main-inventory bread stack matches the container.
+        assert_eq!(live.plan_quick_stack(true), vec![12]);
+        // No container open: nothing to deposit into.
+        live.open_screen = None;
+        assert!(live.plan_quick_stack(true).is_empty());
     }
 
     /// The classifier this replaced was a hand-written `match` of vanilla

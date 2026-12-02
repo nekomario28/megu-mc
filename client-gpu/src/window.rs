@@ -2240,6 +2240,22 @@ pub fn profile_activation_diff_line(
     }
 }
 
+/// The two opt-in inventory helpers (`seamless_qol.auto_replenish` /
+/// `seamless_qol.quick_stack_nearby`), latched by
+/// [`GpuApp::arm_builtin_qol_gates`] from the `client-ui` accessors that
+/// already fold in the Mod Manager's deference classifier.
+///
+/// Both flags default to `false`: with them off the host sends exactly the
+/// clicks the player made and mutates nothing, which is vanilla 1.21.1.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct InventoryHelperGates {
+    /// Refill the selected hotbar slot from the inventory once it runs out.
+    auto_replenish: bool,
+    /// Deposit every carried stack the open container already holds, on the
+    /// inventory key's quick-stack pass.
+    quick_stack_nearby: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PlamoWorkKind {
     Install,
@@ -2804,6 +2820,21 @@ pub struct GpuApp {
     last_dropped_file: Option<std::path::PathBuf>,
     /// QoL container sorter armed by the `SortInventory` keybind.
     inventory_sort: InventorySortState,
+    /// Opt-in inventory helpers (`seamless_qol.auto_replenish` /
+    /// `seamless_qol.quick_stack_nearby`) latched by
+    /// [`Self::arm_builtin_qol_gates`]. Both stay `false` until the player
+    /// opts in, so a vanilla session never sends an extra click.
+    inventory_helpers: InventoryHelperGates,
+    /// Item name of the selected hotbar stack on the frame it ran out —
+    /// the depletion signal [`LiveSession::plan_auto_replenish`] refills.
+    /// `None` while nothing waits for a refill.
+    depleted_hotbar_item: Option<String>,
+    /// Last non-empty selected hotbar stack, so the frame it disappears is
+    /// observable. Only maintained while the auto-replenish gate is armed.
+    last_hotbar_item: Option<String>,
+    /// Latch for the opt-in Shulker/Bundle tooltip peek so toggling it
+    /// refreshes the open container's tooltips on the same frame.
+    container_tooltip_peek: bool,
     /// Launcher filesystem paths handed to every `LiveSession` this app
     /// spawns (`--gameDir`/`--assetsDir`/`--assetIndex`/`--version`/
     /// `--resourcePackDir`).
@@ -4041,6 +4072,10 @@ impl GpuApp {
             ),
             last_dropped_file: None,
             inventory_sort: InventorySortState::default(),
+            inventory_helpers: InventoryHelperGates::default(),
+            depleted_hotbar_item: None,
+            last_hotbar_item: None,
+            container_tooltip_peek: false,
             session_paths,
             mod_sync_worker: None,
             mod_sync_generation: 0,
@@ -6097,7 +6132,13 @@ impl GpuApp {
                     self.status_line("Respawn: request not available");
                 }
             }
-            UiAction::LeaveWorld => self.leave_world_for_title(),
+            UiAction::LeaveWorld => {
+                // A player-initiated exit is never re-dialed: the opt-in
+                // auto-reconnect controller stays inert until the next
+                // *unexpected* drop.
+                self.ui.auto_reconnect.on_intentional_disconnect();
+                self.leave_world_for_title();
+            }
             UiAction::ModManager(action) => self.dispatch_mod_manager_action(action),
             UiAction::RecipeBrowser(action) => self.dispatch_recipe_browser_action(action),
             // Copy buttons on friend rows/guest links — same honest
@@ -7284,6 +7325,11 @@ impl GpuApp {
         self.stop_friend_share();
         self.release_world_terrain();
         self.live = None;
+        // The Tier-2 mod GUI batch and the inventory-helper memo belong to
+        // the session that produced them.
+        self.set_gui_bridge_batch(GuiBridgeBatch::default());
+        self.depleted_hotbar_item = None;
+        self.last_hotbar_item = None;
         self.singleplayer_server = None;
         self.active_singleplayer_world = None;
         self.container_screen = None;
@@ -7442,11 +7488,31 @@ impl GpuApp {
     /// calls it after committing an enable/disable, because that changes the
     /// installed set without going through a settings change.
     fn arm_builtin_qol_gates(&mut self, settings: &UiSettings) {
-        self.inventory_sort.enabled = settings.builtin_inventory_sort_active(
-            self.ui
-                .mod_manager
-                .defers_to_mod(BuiltinQolFeature::InventorySort),
-        );
+        // One classifier read arms every built-in inventory helper: an
+        // installed inventory-management mod owns sorting, refilling and quick
+        // stacking, so the built-ins stay disarmed instead of double-managing
+        // the inventory.
+        let inventory_mod_installed = self
+            .ui
+            .mod_manager
+            .defers_to_mod(BuiltinQolFeature::InventorySort);
+        self.inventory_sort.enabled =
+            settings.builtin_inventory_sort_active(inventory_mod_installed);
+        // The joined server's strict fair-play policy has no channel into this
+        // host yet (the fair-play screen configures *hosted* worlds), so the
+        // host passes `false` rather than inventing a strictness signal the
+        // session never negotiated; the flags are opt-in regardless, so a
+        // vanilla client never arms them at all.
+        let fair_play_strict = false;
+        self.inventory_helpers = InventoryHelperGates {
+            auto_replenish: settings
+                .builtin_auto_replenish_active(inventory_mod_installed, fair_play_strict),
+            quick_stack_nearby: settings
+                .builtin_quick_stack_active(inventory_mod_installed, fair_play_strict),
+        };
+        if !self.inventory_helpers.auto_replenish {
+            self.depleted_hotbar_item = None;
+        }
     }
 
     /// Apply settings immediately, including the active swapchain and GPU.
@@ -7523,6 +7589,21 @@ impl GpuApp {
                     .map(|pack| resolve_shaderpack_path(self.config.game_dir.as_deref(), pack))
             })
             .flatten();
+        // Record the pack that owns the frame on the settings state every
+        // built-in visual producer reads through
+        // `VisualStyleSettings::builtin_shaders_yielded`: the shader screen's
+        // status line names it, and the enhanced built-in stages stand down
+        // instead of double-drawing over the pack. `None` — no pack, the
+        // vanilla default — leaves every built-in stage armed.
+        let external_pack_name = desired_shaderpack.as_deref().and_then(|path| {
+            std::path::Path::new(path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+        });
+        self.ui.settings.visual.external_shader_pack_name = external_pack_name.clone();
+        self.ui.active_shaderpack_name = external_pack_name.unwrap_or_default();
+        let builtin_shaders_yielded = self.ui.settings.visual.builtin_shaders_yielded();
         if let Some(active) = &mut self.active {
             active.renderer.set_gamma_pct(settings.gamma_pct);
             active.renderer.set_smooth_lighting(video.smooth_lighting);
@@ -7575,12 +7656,19 @@ impl GpuApp {
             // sky and the hybrid cubic-cloud ground shadows are
             // independent of the preset — `Vanilla` + both toggles off
             // stays pixel-pure (zero allocations, bit-identical sky).
+            //
+            // An external shader pack owns the frame
+            // (`builtin_shaders_yielded`), so every built-in enhanced
+            // producer stands down rather than drawing over it. No pack —
+            // the vanilla default — keeps the toggles exactly as set.
+            active.renderer.set_stellar_night_sky(
+                settings.visual.stellar_night_sky && !builtin_shaders_yielded,
+            );
             active
                 .renderer
-                .set_stellar_night_sky(settings.visual.stellar_night_sky);
-            active
-                .renderer
-                .set_hybrid_cubic_clouds(settings.visual.hybrid_cubic_clouds);
+                .set_hybrid_cubic_clouds(
+                    settings.visual.hybrid_cubic_clouds && !builtin_shaders_yielded,
+                );
             stage_live_held_map(
                 &self.ui,
                 self.live.as_ref(),
@@ -8535,6 +8623,14 @@ impl GpuApp {
         if self.debug_messages.len() > 100 {
             let excess = self.debug_messages.len() - 100;
             self.debug_messages.drain(..excess);
+        }
+        // Opt-in status toasts: the same line mirrors into the top-right toast
+        // stack, which is a non-vanilla surface — vanilla 1.21.1 has none — so
+        // the mirror only exists while `qol.toast_notifications` is on.
+        if self.ui.settings.qol.toast_notifications {
+            let title = tr(self.ui.lang(), "Status", "ステータス");
+            self.ui
+                .push_toast(megu_ui::qol_helpers::ToastKind::Info, title, &message);
         }
     }
 
@@ -10443,6 +10539,16 @@ impl GpuApp {
         // `F3 + H` advanced tooltips decorate the slot stacks below; the
         // client-ui tooltip renders lore, so the debug suffix rides there.
         let advanced_tooltips = self.input_router.debug_chords.advanced_tooltips;
+        // Opt-in Shulker Box / Bundle tooltip peek: the container contents the
+        // stack carries become tooltip rows — only while the player opted in
+        // *and* no installed tooltip mod owns the feature, so a vanilla
+        // tooltip stays bare.
+        let container_tooltip_peek = self.ui.settings.qol.shulker_tooltip_peek
+            && !self
+                .ui
+                .mod_manager
+                .defers_to_mod(BuiltinQolFeature::ContainerTooltipPreview);
+        let tooltip_lang = self.ui.lang();
         // Phase 1: resolve the schema + snapshot the shared state under an
         // immutable borrow of `self.live`.
         struct Snapshot {
@@ -10592,9 +10698,11 @@ impl GpuApp {
                     || std::mem::take(&mut self.dynamic_menu_needs_content)
                     || screen.state_id != state_id
                     || self.container_tooltip_advanced != advanced_tooltips
+                    || self.container_tooltip_peek != container_tooltip_peek
                 {
                     screen.state_id = state_id;
                     self.container_tooltip_advanced = advanced_tooltips;
+                    self.container_tooltip_peek = container_tooltip_peek;
                     if let Some(open) = self
                         .live
                         .as_ref()
@@ -10609,6 +10717,13 @@ impl GpuApp {
                                 );
                                 if advanced_tooltips {
                                     localized = apply_advanced_tooltips(localized, Some(stack));
+                                }
+                                if container_tooltip_peek {
+                                    localized.lore.extend(shulker_peek_lines(
+                                        Some(stack),
+                                        runtime_assets,
+                                        tooltip_lang,
+                                    ));
                                 }
                                 screen.set_slot(index, localized);
                             }
@@ -10647,9 +10762,11 @@ impl GpuApp {
                     if let (Some(live), Some(screen)) = (&self.live, &mut self.container_screen) {
                         if screen.state_id != live.player_inventory_state_id
                             || self.container_tooltip_advanced != advanced_tooltips
+                            || self.container_tooltip_peek != container_tooltip_peek
                         {
                             screen.state_id = live.player_inventory_state_id;
                             self.container_tooltip_advanced = advanced_tooltips;
+                            self.container_tooltip_peek = container_tooltip_peek;
                             for (index, stack) in &live.player_inventory {
                                 if let Ok(index) = usize::try_from(*index) {
                                     let mut localized = Self::localized_item_stack(
@@ -10659,6 +10776,13 @@ impl GpuApp {
                                     );
                                     if advanced_tooltips {
                                         localized = apply_advanced_tooltips(localized, Some(stack));
+                                    }
+                                    if container_tooltip_peek {
+                                        localized.lore.extend(shulker_peek_lines(
+                                            Some(stack),
+                                            runtime_assets,
+                                            tooltip_lang,
+                                        ));
                                     }
                                     screen.set_slot(index, localized);
                                 }
@@ -12094,9 +12218,28 @@ impl GpuApp {
             _ => return,
         };
         let missing_mods = parse_missing_mod_disconnect(&reason);
+        // Opt-in auto-reconnect: an unexpected drop schedules the bounded
+        // backoff ladder for the server we just lost. While the toggle is off
+        // (vanilla) nothing is scheduled and the vanilla disconnect screen is
+        // the whole response; server refusals (bans, kicks, whitelist,
+        // version/login refusals) are refused by the controller itself.
+        if self.ui.settings.qol.auto_reconnect {
+            self.ui.auto_reconnect.enabled = true;
+            if let Some((host, port)) = self
+                .last_server_address
+                .as_deref()
+                .and_then(megu_ui::state::parse_server_address)
+            {
+                self.ui
+                    .auto_reconnect
+                    .on_unexpected_disconnect(&host, port, &reason);
+            }
+        }
         self.spectator_view = None;
         self.release_world_terrain();
         self.live = None;
+        // The Tier-2 mod GUI batch belongs to the session that produced it.
+        self.set_gui_bridge_batch(GuiBridgeBatch::default());
         self.singleplayer_server = None;
         self.container_screen = None;
         self.close_runtime_menu();
@@ -12119,6 +12262,139 @@ impl GpuApp {
             debug_assert_eq!(self.ui.screen, Screen::Disconnected);
         }
         self.maybe_regrab();
+    }
+
+    /// Install the newest Tier-2 mod GUI widget batch (`megu:gui_v1`) the
+    /// session decoded. `None` — no mod published a batch, the vanilla
+    /// case — leaves the HUD's batch untouched, so `refresh_mod_overlay`
+    /// never even looks at the lowering hook.
+    fn sync_gui_bridge_batch(&mut self) {
+        let batch = self
+            .live
+            .as_mut()
+            .and_then(LiveSession::take_gui_bridge_batch);
+        if let Some(batch) = batch {
+            self.set_gui_bridge_batch(batch);
+        }
+    }
+
+    /// Opt-in toast stack TTL. The queue only ever holds entries while
+    /// `qol.toast_notifications` is on (layout gates the drawing the same
+    /// way), so a vanilla client ticks nothing.
+    fn tick_toasts(&mut self, dt: f32) {
+        if !self.ui.settings.qol.toast_notifications {
+            return;
+        }
+        let dt_ms = (dt * 1000.0).clamp(0.0, 1_000.0).round() as u32;
+        self.ui.toasts.tick(dt_ms);
+    }
+
+    /// Opt-in auto-reconnect countdown (`qol.auto_reconnect`).
+    ///
+    /// The controller mirrors the toggle every frame — flipping it off
+    /// mid-countdown cancels the dial — and its own ladder caps the attempts
+    /// at `MAX_RECONNECT_ATTEMPTS`. Off (the default) the controller stays
+    /// inert, so a vanilla disconnect shows the vanilla screen and dials
+    /// nothing.
+    fn tick_auto_reconnect(&mut self, dt: f32) {
+        self.ui.auto_reconnect.enabled = self.ui.settings.qol.auto_reconnect;
+        if !self.ui.auto_reconnect.enabled {
+            if self.ui.auto_reconnect.is_reconnecting() {
+                self.ui.auto_reconnect.cancel();
+            }
+            return;
+        }
+        let dt_ms = (dt * 1000.0).clamp(0.0, 1_000.0).round() as u32;
+        if !self.ui.auto_reconnect.tick(dt_ms) {
+            return;
+        }
+        let Some((host, port)) = self
+            .ui
+            .auto_reconnect
+            .dial_target()
+            .map(|(host, port)| (host.to_owned(), port))
+        else {
+            return;
+        };
+        // A dial that fails lands back on the disconnect path, which
+        // schedules the next rung of the same ladder.
+        self.connect_to(host, port);
+        self.ui.auto_reconnect.state = megu_ui::qol_helpers::AutoReconnectState::Idle;
+    }
+
+    /// Opt-in inventory helpers (`seamless_qol.auto_replenish` /
+    /// `seamless_qol.quick_stack_nearby`).
+    ///
+    /// `auto_replenish` refills the selected hotbar slot the frame its stack
+    /// runs out, through the container screen's vanilla hotbar-swap mode so
+    /// the server stays the inventory's owner. `quick_stack_nearby` runs from
+    /// the inventory key's quick-stack pass (see `WindowInputEvent::SortInventory`).
+    ///
+    /// Both are guarded twice: the latched gate here, and an early return
+    /// before any click is built, so a vanilla session sends nothing.
+    fn run_inventory_helpers(&mut self) {
+        let gates = self.inventory_helpers;
+        if !gates.auto_replenish && !gates.quick_stack_nearby {
+            return;
+        }
+        // The refill rides the hotbar-swap click, which needs the open
+        // inventory surface the click model belongs to.
+        if self.container_screen.is_none() {
+            return;
+        }
+        let plan = match self.live.as_ref() {
+            Some(live) => {
+                live.plan_auto_replenish(gates.auto_replenish, self.depleted_hotbar_item.as_deref())
+            }
+            None => None,
+        };
+        let Some((from_slot, hotbar_index)) = plan else {
+            return;
+        };
+        self.depleted_hotbar_item = None;
+        let Some(live) = self.live.as_mut() else {
+            return;
+        };
+        let Some(screen) = self.container_screen.as_mut() else {
+            return;
+        };
+        if let Some(action) = screen.click_mode(from_slot, hotbar_index as i8, 2) {
+            Self::forward_click_action(live, action);
+        }
+    }
+
+    /// Opt-in Quick Stack pass over the open container: every player stack
+    /// whose item the container already holds is quick-moved into it through
+    /// the vanilla shift-click mode. Returns the number of stacks deposited
+    /// (`0` while the gate is off or nothing matches).
+    fn quick_stack_open_container(&mut self) -> usize {
+        if !self.inventory_helpers.quick_stack_nearby {
+            return 0;
+        }
+        if self.container_screen.is_none() {
+            return 0;
+        }
+        let slots = match self.live.as_ref() {
+            Some(live) => live.plan_quick_stack(self.inventory_helpers.quick_stack_nearby),
+            None => Vec::new(),
+        };
+        if slots.is_empty() {
+            return 0;
+        }
+        let Some(live) = self.live.as_mut() else {
+            return 0;
+        };
+        let Some(screen) = self.container_screen.as_mut() else {
+            return 0;
+        };
+        let mut deposited = 0usize;
+        for slot in slots {
+            if let Some(action) = screen.click_mode(slot, 0, 1) {
+                Self::forward_click_action(live, action);
+                deposited += 1;
+            }
+        }
+        deposited
     }
 
     fn sync_live_scoreboard(ui: &mut UiState, live: &LiveSession) {
@@ -12393,6 +12669,15 @@ impl GpuApp {
         self.sync_chat_completion_state(dt);
         self.sync_sign_editor();
         self.sync_open_book_events();
+        // Opt-in QoL seams, each inert on a vanilla configuration: the Tier-2
+        // mod GUI batch (nothing while no mod published one), the bounded
+        // auto-reconnect countdown (disarmed while the toggle is off), the
+        // toast TTL (no queue while toasts are off) and the inventory helpers
+        // (no click while both gates are off).
+        self.sync_gui_bridge_batch();
+        self.tick_auto_reconnect(dt);
+        self.tick_toasts(dt);
+        self.run_inventory_helpers();
 
         self.advance_frame_movement(dt, gameplay_modal_open);
         // Interaction ticks run after the physics/look update so the
@@ -12883,9 +13168,60 @@ impl GpuApp {
 
     fn sync_live_hud(&mut self, dt: f32) -> Option<LiveHudMetadata> {
         let live = self.live.as_mut()?;
+        // Chat rows before the clone, so the opt-in scroll lock can tell how
+        // many lines actually arrived this frame.
+        let chat_before = self.ui.hud.chat_lines.len();
         // Revision-gated HUD sync: unchanged server state skips the
         // `HudState` clone entirely (`live.hud_sync_skips` counts hits).
         let hud_replaced = live.sync_hud_to(&mut self.ui.hud);
+        if hud_replaced {
+            // Opt-in chat scroll lock: a reader scrolled up keeps their place
+            // while new lines land. Vanilla pins the newest line, so with the
+            // toggle off this branch never runs.
+            if self.ui.settings.qol.chat_scroll_lock {
+                let appended = self.ui.hud.chat_lines.len().saturating_sub(chat_before);
+                if appended > 0 {
+                    self.ui.on_chat_message(appended);
+                }
+            }
+        }
+        // Opt-in hunger/saturation preview: vanilla's drumstick bar never draws
+        // the hidden saturation, so the preview data is published only while
+        // the player opted in (and no food-stats mod owns it). Refreshed every
+        // frame rather than per HUD revision, so flipping the toggle off drops
+        // the stale preview on the same frame.
+        let food_preview_active = self.ui.settings.builtin_food_preview_active(
+            self.ui
+                .mod_manager
+                .defers_to_mod(BuiltinQolFeature::HungerSaturationPreview),
+        );
+        self.ui.hud.food_saturation_preview =
+            food_preview_active.then_some(megu_ui::state::FoodSaturationPreview {
+                food_level: self.ui.hud.hunger,
+                saturation: live.food_saturation,
+            });
+        // Depletion signal for the opt-in auto-replenish helper: remember the
+        // selected hotbar stack the frame it disappears so the helper can name
+        // the item to refill. Skipped entirely while the gate is off, so a
+        // vanilla session keeps no inventory memo at all.
+        if self.inventory_helpers.auto_replenish {
+            let selected = self
+                .ui
+                .hud
+                .hotbar
+                .get(self.ui.hud.selected_slot)
+                .cloned()
+                .flatten();
+            if selected.is_none() {
+                if let Some(previous) = self.last_hotbar_item.take() {
+                    self.depleted_hotbar_item = Some(previous);
+                }
+            } else {
+                self.last_hotbar_item = selected;
+            }
+        } else {
+            self.last_hotbar_item = None;
+        }
         let compact_debug_hud = &mut self.ui.settings.qol.compact_debug_hud;
         let compact_debug_hud_segments = self.persisted_settings.compact_debug_hud_segments;
         compact_debug_hud.enabled = self.persisted_settings.compact_debug_hud_enabled;
@@ -15002,6 +15338,12 @@ impl GpuApp {
                 self.set_cursor_grab(false);
             }
             WindowInputEvent::SortInventory => {
+                // Opt-in Quick Stack runs on the same inventory key, before
+                // the sort: every player stack whose item the open container
+                // already holds is quick-moved into it through the vanilla
+                // shift-click mode, so the server applies the move. While the
+                // gate is off — vanilla — nothing is planned or sent.
+                self.quick_stack_open_container();
                 // InventoryTweaks-style QoL sort: hovered slot picks its
                 // region (container vs player inventory), otherwise the
                 // schema default applies. Local-only — the next server
@@ -16571,6 +16913,49 @@ fn apply_advanced_tooltips(
     stack
 }
 
+/// Tooltip rows of the container contents a Shulker Box / Bundle stack
+/// carries (`minecraft:container`).
+///
+/// The peek is opt-in (`qol.shulker_tooltip_peek`); the authority for the
+/// contents is the stack's own component patch, never a re-derivation from
+/// the item id, and the summary rows come from the shared
+/// [`megu_ui::qol_helpers::ShulkerPeekSummary`] the mod-owned peek mods use.
+/// An empty container — or a stack that carries no container component —
+/// yields no rows, so a vanilla tooltip is never padded.
+fn shulker_peek_lines(
+    components: Option<&ItemStackComponents>,
+    assets: Option<&crate::vanilla_assets_bridge::VanillaRuntimeAssets>,
+    lang: megu_ui::state::UiLang,
+) -> Vec<String> {
+    let Some(stack) = components.filter(|stack| stack.count > 0) else {
+        return Vec::new();
+    };
+    let contents: Vec<(String, u32)> =
+        match decode_stack_component(stack, "minecraft:container") {
+            Some(megu_proto::item_components::VerifiedComponent::Container(stacks)) => stacks
+                .iter()
+                .filter(|entry| !entry.is_empty())
+                .map(|entry| {
+                    let namespaced = crate::recipe_ingest::item_name_for_id(entry.item_id);
+                    let display = assets
+                        .map(|assets| assets.i18n.language.item_display_name(&namespaced))
+                        .unwrap_or_else(|| namespaced.clone());
+                    (display, u32::from(entry.count))
+                })
+                .collect(),
+            _ => return Vec::new(),
+        };
+    if contents.is_empty() {
+        return Vec::new();
+    }
+    megu_ui::qol_helpers::ShulkerPeekSummary::from_contents(&contents, SHULKER_PEEK_ROWS)
+        .lines(lang)
+}
+
+/// Distinct container stacks the opt-in peek lists before it collapses the
+/// remainder into `+K more`.
+const SHULKER_PEEK_ROWS: usize = 5;
+
 fn parse_component_varint(bytes: &[u8]) -> Option<u32> {
     let mut result = 0u32;
     for (index, byte) in bytes.iter().copied().enumerate().take(5) {
@@ -16697,6 +17082,16 @@ fn apply_client_settings_to_ui(src: &ClientSettings, ui: &mut UiSettings) {
     ui.qol.chat_history_lines = src.qol.chat_history_lines;
     ui.qol.retain_chat_on_reconnect = src.qol.retain_chat_on_reconnect;
     ui.qol.recipe_overlay_enabled = src.seamless_qol.recipe_overlay_enabled;
+    // The remaining opt-in "seamless" helpers, one line each: the settings
+    // file owns them and the page mirrors them, so a toggle survives a save
+    // instead of round-tripping through TOML unchanged.
+    ui.qol.auto_reconnect = src.seamless_qol.auto_reconnect;
+    ui.qol.auto_replenish = src.seamless_qol.auto_replenish;
+    ui.qol.quick_stack_nearby = src.seamless_qol.quick_stack_nearby;
+    ui.qol.food_saturation_preview = src.seamless_qol.food_saturation_preview;
+    ui.qol.shulker_tooltip_peek = src.seamless_qol.shulker_tooltip_peek;
+    ui.qol.chat_scroll_lock = src.seamless_qol.chat_scroll_lock;
+    ui.qol.toast_notifications = src.seamless_qol.toast_notifications;
     ui.qol.crash_report_mode = match src.crash_report_mode {
         ClientCrashReportMode::Ask => UiCrashReportMode::Ask,
         ClientCrashReportMode::AutoCrashOnly => UiCrashReportMode::AutoCrashOnly,
@@ -16895,6 +17290,15 @@ fn ui_to_client_settings(ui: &UiSettings, base: &ClientSettings) -> ClientSettin
     out.qol.chat_history_lines = ui.qol.chat_history_lines;
     out.qol.retain_chat_on_reconnect = ui.qol.retain_chat_on_reconnect;
     out.seamless_qol.recipe_overlay_enabled = ui.qol.recipe_overlay_enabled;
+    // Same seven opt-in helpers in the other direction, so flipping them on
+    // the QoL page reaches `megu-client.toml` instead of staying UI-local.
+    out.seamless_qol.auto_reconnect = ui.qol.auto_reconnect;
+    out.seamless_qol.auto_replenish = ui.qol.auto_replenish;
+    out.seamless_qol.quick_stack_nearby = ui.qol.quick_stack_nearby;
+    out.seamless_qol.food_saturation_preview = ui.qol.food_saturation_preview;
+    out.seamless_qol.shulker_tooltip_peek = ui.qol.shulker_tooltip_peek;
+    out.seamless_qol.chat_scroll_lock = ui.qol.chat_scroll_lock;
+    out.seamless_qol.toast_notifications = ui.qol.toast_notifications;
     out.crash_report_mode = match ui.qol.crash_report_mode {
         UiCrashReportMode::Ask => ClientCrashReportMode::Ask,
         UiCrashReportMode::AutoCrashOnly => ClientCrashReportMode::AutoCrashOnly,
@@ -20816,6 +21220,258 @@ mod tests {
             mirrored, page,
             "apply_client_settings_to_ui(ClientSettings::default()) must reproduce UiSettings::default()"
         );
+    }
+
+    /// The Tier-2 mod GUI lane is opt-in by nature: while no mod publishes a
+    /// `megu:gui_v1` batch the mod-overlay layer stays empty, and one batch
+    /// published by a mod reaches the HUD pass through
+    /// [`GpuApp::set_gui_bridge_batch`].
+    #[test]
+    fn tier2_mod_gui_batch_reaches_the_mod_overlay_only_when_a_mod_publishes_one() {
+        use megu_ui::gui_bridge::{encode_batch, GuiBridgeBatch, GuiBridgeDrawOp};
+
+        let mut app = GpuApp::new(GpuCliConfig::default());
+        app.attach_live(LiveSession::offline_with_null_audio());
+        // Vanilla: no batch, so the lowering hook is never consulted.
+        app.sync_gui_bridge_batch();
+        app.refresh_mod_overlay([160, 160], 1);
+        assert!(app.ui_modoverlay_list.commands.is_empty());
+
+        let batch = GuiBridgeBatch::new(vec![GuiBridgeDrawOp::FillRect {
+            x: 0,
+            y: 0,
+            w: 160,
+            h: 160,
+            rgba: [255; 4],
+        }]);
+        let payload = encode_batch(&batch).expect("a well-formed batch encodes");
+        app.live
+            .as_mut()
+            .expect("live session")
+            .ingest_custom_channel_payload_for_test(
+                crate::live_session::GUI_BRIDGE_CHANNEL,
+                &payload,
+            );
+        app.sync_gui_bridge_batch();
+        app.refresh_mod_overlay([160, 160], 1);
+        assert!(
+            !app.ui_modoverlay_list.commands.is_empty(),
+            "the published batch must reach the mod-overlay layer"
+        );
+
+        // Leaving the world drops the batch with the session that produced it.
+        app.leave_world_for_title();
+        app.refresh_mod_overlay([160, 160], 1);
+        assert!(app.ui_modoverlay_list.commands.is_empty());
+    }
+
+    /// `seamless_qol.auto_reconnect` is opt-in: the vanilla disconnect screen
+    /// is the whole response by default, and only an opted-in *unexpected*
+    /// drop schedules the bounded backoff ladder.
+    #[test]
+    fn auto_reconnect_schedules_only_for_unexpected_drops_when_opted_in() {
+        let mut app = GpuApp::new(GpuCliConfig::default());
+        let (_tx, incoming) = std::sync::mpsc::sync_channel(8);
+        let (outgoing, _rx) = std::sync::mpsc::sync_channel(8);
+        let mut live = LiveSession::with_channels(incoming, outgoing);
+        live.status = SessionStatus::Disconnected("Connection reset".to_string());
+        app.attach_live(live);
+        app.last_server_address = Some("example.test:25565".into());
+
+        // Vanilla (`false`): no countdown, the vanilla screen stands.
+        app.sync_disconnected_screen();
+        assert!(!app.ui.auto_reconnect.is_reconnecting());
+        assert_eq!(app.ui.screen, Screen::Disconnected);
+
+        // Opted in: the ladder targets the server that just dropped us.
+        app.ui.settings.qol.auto_reconnect = true;
+        let (_tx, incoming) = std::sync::mpsc::sync_channel(8);
+        let (outgoing, _rx) = std::sync::mpsc::sync_channel(8);
+        let mut live = LiveSession::with_channels(incoming, outgoing);
+        live.status = SessionStatus::Disconnected("Connection reset".to_string());
+        app.attach_live(live);
+        app.sync_disconnected_screen();
+        assert!(app.ui.auto_reconnect.is_reconnecting());
+        assert_eq!(
+            app.ui.auto_reconnect.dial_target(),
+            Some(("example.test", 25565))
+        );
+
+        // A server refusal is never redialed, opt-in or not.
+        let (_tx, incoming) = std::sync::mpsc::sync_channel(8);
+        let (outgoing, _rx) = std::sync::mpsc::sync_channel(8);
+        let mut live = LiveSession::with_channels(incoming, outgoing);
+        live.status = SessionStatus::Disconnected("You are banned from this server".to_string());
+        app.attach_live(live);
+        app.ui.auto_reconnect.cancel();
+        app.sync_disconnected_screen();
+        assert!(!app.ui.auto_reconnect.is_reconnecting());
+
+        // A player-initiated exit cancels the countdown for good.
+        app.ui.auto_reconnect.on_unexpected_disconnect(
+            "example.test",
+            25565,
+            "Connection reset",
+        );
+        assert!(app.ui.auto_reconnect.is_reconnecting());
+        app.ui.auto_reconnect.on_intentional_disconnect();
+        assert!(!app.ui.auto_reconnect.is_reconnecting());
+    }
+
+    /// Status toasts are a non-vanilla surface: the top-right stack only
+    /// receives the status line while `seamless_qol.toast_notifications` is on.
+    #[test]
+    fn status_line_mirrors_the_opt_in_toast_stack() {
+        let mut app = GpuApp::new(GpuCliConfig::default());
+        app.status_line("shader options saved");
+        assert!(app.ui.toasts.is_empty(), "vanilla paints no toast stack");
+        assert_eq!(app.ui.title_status.as_deref(), Some("shader options saved"));
+
+        app.ui.settings.qol.toast_notifications = true;
+        app.status_line("connected");
+        assert_eq!(app.ui.toasts.len(), 1);
+        assert_eq!(app.ui.toasts.visible()[0].body, "connected");
+
+        // Ticking the TTL expires the toast instead of pinning it forever.
+        app.tick_toasts(5.0);
+        assert!(app.ui.toasts.is_empty());
+    }
+
+    /// Opt-in chat scroll lock: a reader scrolled up keeps their place while
+    /// live messages land, and vanilla (lock off) stays pinned to the newest
+    /// line.
+    #[test]
+    fn live_chat_arrivals_keep_a_scroll_locked_reader_in_place() {
+        let mut app = GpuApp::new(GpuCliConfig::default());
+        let mut live = LiveSession::offline_with_null_audio();
+        live.push_chat_line("<Steve> one".to_string());
+        app.attach_live(live);
+        app.sync_live_hud(0.05);
+        app.ui.chat_scroll.scroll_by(2);
+
+        // Vanilla: the newest line wins, so the offset never moves.
+        app.live
+            .as_mut()
+            .expect("live session")
+            .push_chat_line("<Alex> two".to_string());
+        app.sync_live_hud(0.05);
+        assert_eq!(app.ui.chat_scroll.scroll_offset, 2);
+        assert_eq!(app.ui.chat_scroll.unread_while_scrolled, 0);
+
+        // Opted in: the reader keeps their place and the badge counts up.
+        app.ui.settings.qol.chat_scroll_lock = true;
+        app.live
+            .as_mut()
+            .expect("live session")
+            .push_chat_line("<Steve> three".to_string());
+        app.sync_live_hud(0.05);
+        assert!(app.ui.chat_scroll.unread_while_scrolled >= 1);
+        assert!(app.ui.chat_scroll.scroll_offset > 2);
+    }
+
+    /// The opt-in Shulker/Bundle peek reads the container contents the stack
+    /// carries; an empty stack or a stack with no `minecraft:container`
+    /// component yields no rows, so a vanilla tooltip is never padded.
+    #[test]
+    fn shulker_peek_rows_come_from_the_carried_container_component() {
+        use megu_proto::item_components::VerifiedComponent;
+
+        let bread = protocol_767_table()
+            .registry_id("minecraft:item", "minecraft:bread")
+            .expect("pinned item registry");
+        let apple = protocol_767_table()
+            .registry_id("minecraft:item", "minecraft:apple")
+            .expect("pinned item registry");
+
+        // No container component: nothing to peek.
+        let plain = ItemStackComponents {
+            count: 1,
+            item_id: i32::try_from(bread).expect("id fits"),
+            added: Vec::new(),
+            removed: Vec::new(),
+        };
+        assert!(shulker_peek_lines(Some(&plain), None, megu_ui::state::UiLang::En).is_empty());
+        assert!(shulker_peek_lines(None, None, megu_ui::state::UiLang::En).is_empty());
+
+        let raw = VerifiedComponent::Container(vec![
+            megu_proto::ItemStack {
+                count: 5,
+                item_id: bread,
+                added: Vec::new(),
+                removed: Vec::new(),
+            },
+            megu_proto::ItemStack {
+                count: 2,
+                item_id: apple,
+                added: Vec::new(),
+                removed: Vec::new(),
+            },
+        ])
+        .to_raw()
+        .expect("the container component encodes canonically");
+        let carried = ItemStackComponents {
+            count: 1,
+            item_id: i32::try_from(bread).expect("id fits"),
+            added: vec![megu_client::protocol::ItemComponentPatch {
+                type_id: i32::try_from(raw.type_id).expect("component id fits"),
+                data: raw.data,
+            }],
+            removed: Vec::new(),
+        };
+        let rows = shulker_peek_lines(Some(&carried), None, megu_ui::state::UiLang::En);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].ends_with("x5"), "rows carry the stack counts: {rows:?}");
+    }
+
+    /// Opt-in auto-replenish: no click leaves the client while the gate is
+    /// off (vanilla), and the hotbar swap reaches the worker once armed.
+    #[test]
+    fn auto_replenish_sends_no_click_in_vanilla_and_a_hotbar_swap_when_armed() {
+        let mut app = GpuApp::new(GpuCliConfig::default());
+        let (_tx, incoming) = std::sync::mpsc::sync_channel(8);
+        let (outgoing, out_rx) = std::sync::mpsc::sync_channel(8);
+        let mut live = LiveSession::with_channels(incoming, outgoing);
+        let bread = protocol_767_table()
+            .registry_id("minecraft:item", "minecraft:bread")
+            .expect("pinned item registry");
+        live.player_inventory.insert(
+            12,
+            ItemStackComponents {
+                count: 6,
+                item_id: i32::try_from(bread).expect("id fits"),
+                added: Vec::new(),
+                removed: Vec::new(),
+            },
+        );
+        app.attach_live(live);
+        if let Some(live) = app.live.as_mut() {
+            live.hud.selected_slot = 3;
+        }
+        app.container_screen = Some(ContainerScreenState::new(
+            &PLAYER_INVENTORY_SCHEMA,
+            0,
+            0,
+            "Inventory".to_owned(),
+        ));
+        if let Some(screen) = app.container_screen.as_mut() {
+            screen.set_slot(12, UiItemStack::new(bread, 6));
+            screen.set_slot(39, UiItemStack::empty());
+        }
+        app.depleted_hotbar_item = Some("minecraft:bread".to_owned());
+        // Attaching a session may already queue setup commands; only the
+        // helper's own click matters below.
+        while out_rx.try_recv().is_ok() {}
+
+        // Vanilla: the plan never runs, so no click is queued.
+        app.run_inventory_helpers();
+        assert!(out_rx.try_recv().is_err(), "no click in vanilla");
+        assert_eq!(app.depleted_hotbar_item.as_deref(), Some("minecraft:bread"));
+
+        // Armed: the refill rides the vanilla hotbar-swap click.
+        app.inventory_helpers.auto_replenish = true;
+        app.run_inventory_helpers();
+        assert!(out_rx.try_recv().is_ok(), "the armed helper sends its click");
+        assert!(app.depleted_hotbar_item.is_none());
     }
 
     /// `key.sort_inventory` is an opt-in feature: while
