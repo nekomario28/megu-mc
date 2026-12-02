@@ -387,9 +387,7 @@ impl BlockBehaviorProfileSet {
     /// verdict for the same fact and records [`BehaviorProvenance::Bytecode`].
     pub fn extend_from_jar_facts(&mut self, facts: &JarBehaviorFacts) {
         for block in &facts.blocks {
-            let id = if block.block_id.contains(':') {
-                block.block_id.clone()
-            } else if facts.namespace.is_empty() {
+            let id = if block.block_id.contains(':') || facts.namespace.is_empty() {
                 block.block_id.clone()
             } else {
                 format!("{}:{}", facts.namespace, block.block_id)
@@ -444,9 +442,7 @@ impl BlockBehaviorProfileSet {
             if recipe.recipe_type.is_empty() {
                 continue;
             }
-            let recipe_type = if recipe.recipe_type.contains(':') {
-                recipe.recipe_type.clone()
-            } else if facts.namespace.is_empty() {
+            let recipe_type = if recipe.recipe_type.contains(':') || facts.namespace.is_empty() {
                 recipe.recipe_type.clone()
             } else {
                 format!("{}:{}", facts.namespace, recipe.recipe_type)
@@ -622,7 +618,7 @@ impl BlockBehaviorProfileSet {
             let Some((namespace, recipe_path)) = recipe.recipe_type.split_once(':') else {
                 continue;
             };
-            for (block_id, _) in &data.blockstates {
+            for block_id in data.blockstates.keys() {
                 let Some((block_namespace, block_path)) = block_id.split_once(':') else {
                     continue;
                 };

@@ -545,7 +545,9 @@ fn xp_merge_pending() {}
 /// The retired seam's marker set. Nothing inserts into it any more — the award
 /// joins in place instead — but the MEGA-SCALE fixture in `menus_and_items.rs`
 /// saves and restores it, so it goes with that fixture.
+#[cfg(test)]
 static XP_PENDING: OnceLock<Mutex<HashSet<i32>>> = OnceLock::new();
+#[cfg(test)]
 fn xp_pending() -> &'static Mutex<HashSet<i32>> {
     XP_PENDING.get_or_init(|| Mutex::new(HashSet::new()))
 }
@@ -860,12 +862,6 @@ pub(crate) fn mod_weapon_attack_profile(item_name: &str) -> Option<(f32, f64, i6
 const ATTR_ATTACK_DAMAGE_NAME: &str = "minecraft:generic.attack_damage";
 /// `Attributes.ATTACK_SPEED` as the artifact spells it.
 const ATTR_ATTACK_SPEED_NAME: &str = "minecraft:generic.attack_speed";
-/// `Attributes.ARMOR` as the artifact spells it.
-const ATTR_ARMOR_NAME: &str = "minecraft:generic.armor";
-/// `Attributes.ARMOR_TOUGHNESS` as the artifact spells it.
-const ATTR_ARMOR_TOUGHNESS_NAME: &str = "minecraft:generic.armor_toughness";
-/// `Attributes.KNOCKBACK_RESISTANCE` as the artifact spells it.
-const ATTR_KNOCKBACK_RESISTANCE_NAME: &str = "minecraft:generic.knockback_resistance";
 
 /// `Player.createAttributes`' bare-handed `generic.attack_damage` base.
 const BARE_HAND_ATTACK_DAMAGE: f32 = 1.0;
@@ -985,7 +981,7 @@ fn item_attribute_value(
     let attribute_id = attr_key_id(attribute)? as i32;
     let mut folded = (0.0, 0.0, 1.0);
     fold_default_item_modifiers(name, attribute_id, equipped_in, &mut folded)
-        .then(|| (base + folded.0) * (1.0 + folded.1) * folded.2)
+        .then_some((base + folded.0) * (1.0 + folded.1) * folded.2)
 }
 
 /// The item's own `generic.attack_speed` contribution: the bare-handed `4.0` folded with
@@ -1108,9 +1104,11 @@ fn vanilla_weapon_attack_damage(item: i64) -> f32 {
 // `attr_key_id` encodes on the wire.
 const ATTR_ARMOR: i32 = 0;
 const ATTR_ARMOR_TOUGHNESS: i32 = 1;
+#[cfg(test)]
 const ATTR_ATTACK_DAMAGE: i32 = 2;
 const ATTR_ATTACK_SPEED: i32 = 4;
 const ATTR_KNOCKBACK_RESISTANCE: i32 = 15;
+#[cfg(test)]
 const ATTR_MAX_HEALTH: i32 = 18;
 
 /// Vanilla `AttributeInstance.calculateValue` order: `(base + Σadd_value) *
@@ -1749,6 +1747,7 @@ fn wind_charge_profile(kind: WindChargeKind) -> WindChargeProfile {
 /// (`explosion_knockback_impulse` + `spec.knockback_multiplier`), so this
 /// stand-alone form is the fixture oracle for the wind-charge numbers rather
 /// than a second production path.
+#[cfg(all(test, megu_vanilla_data))]
 fn evaluate_wind_charge_burst(
     kind: WindChargeKind,
     impact: [f64; 3],
@@ -3498,6 +3497,7 @@ const EXPLOSION_PRESENTATION_GUST: ExplosionPresentation = ExplosionPresentation
 /// `knockback` is the vanilla per-viewer impulse: `ClientLevel.handleExplosion`
 /// *adds* it to the player's delta movement, so it is a displacement the client
 /// applies once, never a velocity replacement.
+#[allow(clippy::too_many_arguments)]
 fn explosion_pkt(
     x: f64,
     y: f64,
@@ -5644,7 +5644,7 @@ fn arrow_tick() {
                 // `AbstractArrow.a(Lewz;)`: the hit set grows before `hurt`
                 // runs; a contact beyond `pierceLevel + 1` entries discards
                 // the arrow without touching the victim.
-                if a.pierce > 0 && flight.pierced.len() >= a.pierce as usize + 1 {
+                if a.pierce > 0 && flight.pierced.len() > a.pierce as usize {
                     dead.push(eid);
                     break;
                 }
@@ -7189,7 +7189,7 @@ fn explosion_place_fire(dim: DimId, removed: &[[i32; 3]]) {
     let mut cells = removed.to_vec();
     cells.sort_unstable();
     for [x, y, z] in cells {
-        if world_rng::next_u64() % 3 != 0 {
+        if !world_rng::next_u64().is_multiple_of(3) {
             continue;
         }
         if block_at_dim(dim, x, y, z) != 0 {

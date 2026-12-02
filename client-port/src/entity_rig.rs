@@ -10,7 +10,7 @@
 //! `FALLBACK_ENTITY_SIZES` is the reported clean-room fallback for a checkout
 //! that has no generated artifact.
 
-use std::f32::consts::{FRAC_PI_2, PI, TAU};
+use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -112,7 +112,7 @@ pub struct EntityRigSpec {
 /// one of them. The dimensions are not repeated here — see
 /// [`FALLBACK_ENTITY_SIZES`] for the clean-room table and [`EntityRigFacts`] for
 /// the jar-extracted authority.
-const ENTITY_IDS: [&'static str; 130] = [
+const ENTITY_IDS: [&str; 130] = [
     "minecraft:allay",                  // 0
     "minecraft:area_effect_cloud",      // 1
     "minecraft:armadillo",              // 2
@@ -2708,7 +2708,7 @@ pub fn elytra_wing_transform(side: f32, pose: EntityRigPose, height: f32) -> Par
     } else if base.sneaking {
         x = 0.6981317;
         y = 0.08726646 * mirror;
-        z = -0.7853982 * mirror;
+        z = -FRAC_PI_4 * mirror;
         drop = 3.0;
     }
     ([-x, -y, z], [0.0, -drop * height / 32.0, 0.0])

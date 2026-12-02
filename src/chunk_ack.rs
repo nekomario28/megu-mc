@@ -303,7 +303,7 @@ mod tests {
         for tick in 3..20 {
             // refill pending each tick; ack nothing
             let chunks: Vec<(i32, i32)> =
-                (0..40).map(|i| (i as i32 - 20, tick as i32 - 10)).collect();
+                (0..40).map(|i| (i - 20, tick as i32 - 10)).collect();
             feed(&mut f, &chunks);
             let b = f.select_batch((0, 0), tick, all_ready);
             sent += b.len();
@@ -343,7 +343,7 @@ mod tests {
         let mut f = ChunkFeedback::new(9);
         // 20 pending around origin; desired 9 -> n=9 nearest.
         let chunks: Vec<(i32, i32)> = (0..20)
-            .map(|i| ((i % 5) as i32 - 2, (i / 5) as i32 - 2))
+            .map(|i| (i % 5 - 2, i / 5 - 2))
             .collect();
         feed(&mut f, &chunks);
         // Resolve only chunks with x >= 0; the rest stay pending.

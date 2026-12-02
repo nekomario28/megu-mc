@@ -641,16 +641,14 @@ impl VanillaFireworkSpark {
     /// `gbx$c.a(fbm,ffy,F)V`'s render gate:
     /// `!twinkle || age < lifetime / 3 || (age + lifetime) / 3 % 2 == 0`.
     pub fn renders_at(&self, age: u32, lifetime: u32) -> bool {
-        !self.twinkle
-            || age < lifetime / 3
-            || (age + lifetime) / 3 % 2 == 0
+        !self.twinkle || age < lifetime / 3 || ((age + lifetime) / 3).is_multiple_of(2)
     }
 
     /// `gbx$c.tick()V:4-38`'s trail condition, evaluated *after*
     /// `super.tick()`:
     /// `trail && age < lifetime / 2 && (age + lifetime) % 2 == 0`.
     pub fn trail_child_due(&self, age: u32, lifetime: u32) -> bool {
-        self.trail && age < lifetime / 2 && (age + lifetime) % 2 == 0
+        self.trail && age < lifetime / 2 && (age + lifetime).is_multiple_of(2)
     }
 
     /// `SimpleAnimatedParticle.tick()`

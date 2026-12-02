@@ -244,7 +244,7 @@ fn frame_interact(me: &Arc<Client>, target: i32, hand_slot: i16) -> bool {
         .unwrap_or_else(|e| e.into_inner())
         .get(&hand_slot)
         .cloned();
-    let held_empty = held.as_ref().map_or(true, |s| s.0 <= 0 || s.1 == 0);
+    let held_empty = held.as_ref().is_none_or(|s| s.0 <= 0 || s.1 == 0);
     if gen.frames[fi].item().is_some() {
         let rot = (gen.frames[fi].rotation() + 1).rem_euclid(8);
         frame_set_field(
@@ -328,18 +328,17 @@ fn item_frame_attack(target: i32, creative: bool) -> bool {
         let stack = frame_item_stack(&frame);
         let pos = frame.pos().unwrap_or([0.0; 3]);
         let dim = frame.dim();
-        if stack.is_some() && !creative {
-            if let crate::nbt::Tag::Compound(fields) = &mut gen.frames[fi].data {
-                fields.remove(&crate::nbt::NbtString::text("Item"));
+        match (stack, creative) {
+            (Some(stack), false) => {
+                if let crate::nbt::Tag::Compound(fields) = &mut gen.frames[fi].data {
+                    fields.remove(&crate::nbt::NbtString::text("Item"));
+                }
+                Some(Outcome::Pop { dim, pos, stack })
             }
-            Some(Outcome::Pop {
-                dim,
-                pos,
-                stack: stack.unwrap(),
-            })
-        } else {
-            gen.frames.remove(fi);
-            Some(Outcome::Break { dim, pos, stack })
+            (stack, _) => {
+                gen.frames.remove(fi);
+                Some(Outcome::Break { dim, pos, stack })
+            }
         }
     });
     let Some(outcome) = outcome else {

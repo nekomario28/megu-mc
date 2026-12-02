@@ -2212,13 +2212,20 @@ mod tests {
         assert_eq!(forest.min_delay, 12_000);
         assert_eq!(forest.max_delay, 24_000);
         assert!(!forest.replace_current_music);
-        // The vanilla constant table itself.
-        assert_eq!((MUSIC_MENU.min_delay, MUSIC_MENU.max_delay), (20, 600));
-        assert!(MUSIC_MENU.replace_current_music);
-        assert_eq!((MUSIC_END.min_delay, MUSIC_END.max_delay), (6000, 24000));
-        assert!(MUSIC_END.replace_current_music);
-        assert_eq!((MUSIC_END_BOSS.min_delay, MUSIC_END_BOSS.max_delay), (0, 0));
-        assert!(MUSIC_END_BOSS.replace_current_music);
+        // The vanilla constant table itself, as `avn.a`..`avn.e` register it.
+        for (track, min_delay, max_delay) in [
+            (MUSIC_MENU, 20, 600),
+            (MUSIC_END, 6000, 24000),
+            (MUSIC_END_BOSS, 0, 0),
+        ] {
+            assert_eq!(track.min_delay, min_delay, "{} min_delay", track.sound);
+            assert_eq!(track.max_delay, max_delay, "{} max_delay", track.sound);
+            assert!(
+                track.replace_current_music,
+                "{} must replace current music",
+                track.sound
+            );
+        }
     }
 
     #[test]

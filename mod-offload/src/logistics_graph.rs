@@ -75,6 +75,18 @@ pub struct RouteFacts<'a> {
     pub component_keys: &'a [String],
 }
 
+/// One endpoint search: the resource a package carries, the address pattern its
+/// request targets, and the extra constraints the caller adds (skip one node,
+/// require free capacity).
+struct RouteQuery<'a> {
+    key: &'a ItemKey,
+    tags: &'a [String],
+    component_keys: &'a [String],
+    address_pattern: &'a str,
+    exclude: Option<LogisticsNodeId>,
+    require_free_capacity: bool,
+}
+
 /// Generic routing predicate. The vocabulary is intentionally closed and
 /// content-free: an adapter either compares registry facts (id, tag, component
 /// key) or an address pattern, never a mod-specific name shape.
@@ -592,12 +604,14 @@ impl LogisticsGraph {
         let (destination, path, cost) = self
             .resolve_endpoint(
                 source,
-                key,
-                &tags,
-                &component_keys,
-                address_pattern,
-                None,
-                false,
+                &RouteQuery {
+                    key,
+                    tags: &tags,
+                    component_keys: &component_keys,
+                    address_pattern,
+                    exclude: None,
+                    require_free_capacity: false,
+                },
             )
             .ok_or(LogisticsError::NoRoute(source))?;
         let package_id = self.allocate_package_id()?;
@@ -647,17 +661,12 @@ impl LogisticsGraph {
     fn resolve_endpoint(
         &self,
         from: LogisticsNodeId,
-        key: &ItemKey,
-        tags: &[String],
-        component_keys: &[String],
-        address_pattern: &str,
-        exclude: Option<LogisticsNodeId>,
-        require_free_capacity: bool,
+        query: &RouteQuery<'_>,
     ) -> Option<(LogisticsNodeId, Vec<LogisticsNodeId>, u64)> {
         let tree = self.shortest_paths(from);
         let mut candidates: Vec<(u8, u64, LogisticsNodeId)> = Vec::new();
         for (&id, node) in &self.nodes {
-            if exclude == Some(id) {
+            if query.exclude == Some(id) {
                 continue;
             }
             let Node::Destination { spec, stored } = node else {
@@ -666,20 +675,20 @@ impl LogisticsGraph {
             let Some(&cost) = tree.cost.get(&id) else {
                 continue;
             };
-            if !glob_matches(address_pattern, &spec.address) {
+            if !glob_matches(query.address_pattern, &spec.address) {
                 continue;
             }
             let facts = RouteFacts {
                 address: spec.address.as_str(),
-                item_id: &key.item_id,
-                tags,
-                component_keys,
+                item_id: &query.key.item_id,
+                tags: query.tags,
+                component_keys: query.component_keys,
             };
             if !spec.filter.matches(&facts) {
                 continue;
             }
             let full = *stored >= spec.capacity;
-            if full && require_free_capacity {
+            if full && query.require_free_capacity {
                 continue;
             }
             candidates.push((u8::from(full), cost, id));
@@ -699,12 +708,14 @@ impl LogisticsGraph {
     ) -> Option<(LogisticsNodeId, Vec<LogisticsNodeId>)> {
         self.resolve_endpoint(
             source,
-            key,
-            tags,
-            component_keys,
-            address_pattern,
-            None,
-            false,
+            &RouteQuery {
+                key,
+                tags,
+                component_keys,
+                address_pattern,
+                exclude: None,
+                require_free_capacity: false,
+            },
         )
         .map(|(destination, path, _)| (destination, path))
     }
@@ -920,12 +931,14 @@ impl LogisticsGraph {
         } else {
             self.resolve_endpoint(
                 current,
-                &key,
-                &tags,
-                &component_keys,
-                &pattern,
-                Some(current),
-                true,
+                &RouteQuery {
+                    key: &key,
+                    tags: &tags,
+                    component_keys: &component_keys,
+                    address_pattern: &pattern,
+                    exclude: Some(current),
+                    require_free_capacity: true,
+                },
             )
             .map(|(_, path, _)| path)
         };

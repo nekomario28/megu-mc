@@ -3637,9 +3637,7 @@ impl MixVoiceSlot {
             }
         }
         self.release_gain = env;
-        if released {
-            self.active = false;
-        } else if !looping && self.cursor as usize >= frames.saturating_sub(1) {
+        if released || (!looping && self.cursor as usize >= frames.saturating_sub(1)) {
             self.active = false;
         }
     }

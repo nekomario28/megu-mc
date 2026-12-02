@@ -3220,7 +3220,7 @@ fn mob_category(id: &str) -> MobCategory {
 static VANILLA_EFFECTS: OnceLock<&'static [(&'static str, EffectCategory)]> = OnceLock::new();
 
 fn vanilla_effects() -> &'static [(&'static str, EffectCategory)] {
-    *VANILLA_EFFECTS.get_or_init(|| match artifact_effects() {
+    VANILLA_EFFECTS.get_or_init(|| match artifact_effects() {
         Some(rows) => rows,
         None => {
             eprintln!(
@@ -3601,7 +3601,7 @@ const ENTITY_IDS: &[&str] = &[
 /// The pinned 1.21.1 `BuiltInRegistries.MOB_EFFECT` rows, in raw-id order, as
 /// `assets/vanilla_graphics_facts_1211.json` carries them. Read only when that artifact is
 /// absent; see [`vanilla_effects`] for why it exists and which test pins it to the artifact.
-static VANILLA_EFFECT_FALLBACK: [(&'static str, EffectCategory); 39] = [
+static VANILLA_EFFECT_FALLBACK: [(&str, EffectCategory); 39] = [
     ("speed", EffectCategory::Beneficial),
     ("slowness", EffectCategory::Harmful),
     ("haste", EffectCategory::Beneficial),
@@ -3927,7 +3927,7 @@ mod tests {
         let mut checked = 0;
         let mut id = 0u32;
         while let Some(name) = table.registry_name("minecraft:item", id) {
-            if id % 89 == 0 {
+            if id.is_multiple_of(89) {
                 let normalized = normalize_registry_id(name);
                 let mut bar = ZshCommandBar::new();
                 bar.set_text(format!("/give @p {normalized}"));
@@ -3948,7 +3948,7 @@ mod tests {
         let mut checked = 0;
         let mut id = 0u32;
         while let Some(name) = table.registry_name("minecraft:block", id) {
-            if id % 89 == 0 {
+            if id.is_multiple_of(89) {
                 let normalized = normalize_registry_id(name);
                 if normalized != "air" {
                     let mut bar = ZshCommandBar::new();

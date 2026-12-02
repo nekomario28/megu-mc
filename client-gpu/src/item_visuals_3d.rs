@@ -1070,15 +1070,17 @@ fn cube_corners(spec: &EntityCubeSpec) -> [[f32; 3]; 8] {
     ]
 }
 
+/// One `ModelPart.Cube` polygon: the cube corner indices it visits in polygon
+/// order, and the texel-space `(u, v)` rect each corner takes.
+type CubeFaceEntry = (&'static [usize], [(f32, f32); 4]);
+
 /// Per-face vertex order and texel-space UV rect, transcribed from
 /// `ModelPart.Cube`'s constructor: `u` runs `tex_u + depth` columns then two
 /// `width` columns, `v` runs `tex_v + depth` then `height` rows. Each entry is
 /// `(corner indices, [(u, v); 4])` in polygon order — `Polygon`'s remap makes
 /// vertex `i` take `(u_hi, v_lo)`, `(u_lo, v_lo)`, `(u_lo, v_hi)`,
 /// `(u_hi, v_hi)` of its rect.
-fn cube_face_table(
-    spec: &EntityCubeSpec,
-) -> [(&'static [usize], [(f32, f32); 4]); 6] {
+fn cube_face_table(spec: &EntityCubeSpec) -> [CubeFaceEntry; 6] {
     let u = spec.tex_u;
     let v = spec.tex_v;
     let w = spec.size[0];
@@ -1660,10 +1662,10 @@ fn skull_entity_mesh_inner<'a>(layer: SkullLayer, texture: &'a str) -> Vec<Entit
             ] {
                 push_cube_quads(&mut out, head_pose, Cow::Borrowed(texture), 64.0, 64.0, &spec);
             }
-            // left_ear/right_ear children of `head`, z-rot ∓0.5235988.
+            // left_ear/right_ear children of `head`, z-rot ∓π/6.
             for (offset, zrot, spec) in [
-                ([4.5, -6.0, 0.0], -0.523_598_8, EntityCubeSpec::new(51.0, 6.0, [0.0, 0.0, -2.0], [1.0, 5.0, 4.0], &EntityFace::ALL)),
-                ([-4.5, -6.0, 0.0], 0.523_598_8, EntityCubeSpec::new(39.0, 6.0, [-1.0, 0.0, -2.0], [1.0, 5.0, 4.0], &EntityFace::ALL)),
+                ([4.5, -6.0, 0.0], -std::f32::consts::FRAC_PI_6, EntityCubeSpec::new(51.0, 6.0, [0.0, 0.0, -2.0], [1.0, 5.0, 4.0], &EntityFace::ALL)),
+                ([-4.5, -6.0, 0.0], std::f32::consts::FRAC_PI_6, EntityCubeSpec::new(39.0, 6.0, [-1.0, 0.0, -2.0], [1.0, 5.0, 4.0], &EntityFace::ALL)),
             ] {
                 let ear_pose = part_pose(head_pose, offset, [0.0, 0.0, zrot], [1.0; 3]);
                 push_cube_quads(&mut out, ear_pose, Cow::Borrowed(texture), 64.0, 64.0, &spec);
@@ -1977,7 +1979,9 @@ mod tests {
         assert_eq!(ISO_TOP_LIGHT, 1.0);
         assert!((ISO_LEFT_LIGHT - 0.651).abs() < 5.0e-4);
         assert!((ISO_RIGHT_LIGHT - 0.400).abs() < 5.0e-4);
-        assert!(ISO_TOP_LIGHT > ISO_LEFT_LIGHT && ISO_LEFT_LIGHT > ISO_RIGHT_LIGHT);
+        const {
+            assert!(ISO_TOP_LIGHT > ISO_LEFT_LIGHT && ISO_LEFT_LIGHT > ISO_RIGHT_LIGHT);
+        }
     }
 
     /// IR-4: `third_person_hand_pose` resolves `block/block`'s

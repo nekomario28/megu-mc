@@ -608,7 +608,7 @@ pub fn paletted_permute_rgba(
         }
     }
     let mut out = source.2.clone();
-    for px in out.chunks_exact_mut(4) {
+    for px in out.as_chunks_mut::<4>().0 {
         let (r, g, b, a) = (px[0], px[1], px[2], px[3]);
         if a == 0 {
             continue;
@@ -634,7 +634,10 @@ fn unstitch_crop(
     divisor_y: f64,
 ) -> Option<(u32, u32, Vec<u8>)> {
     let (w, h) = (image.0 as f64, image.1 as f64);
-    if !(divisor_x > 0.0) || !(divisor_y > 0.0) {
+    // Vanilla's `ImageSize` division keeps infinities, so only NaN and
+    // non-positive divisors are rejected here; an empty rectangle falls out of
+    // the floor math below.
+    if divisor_x.is_nan() || divisor_y.is_nan() || divisor_x <= 0.0 || divisor_y <= 0.0 {
         return None;
     }
     let unit_x = w / divisor_x;
@@ -682,7 +685,7 @@ pub fn resolve_atlas(
             AtlasSpriteSource::Directory { source, prefix } => {
                 let dir_prefix = "assets/";
                 for member in &names {
-                    let Some(rest) = member.strip_prefix(&dir_prefix) else {
+                    let Some(rest) = member.strip_prefix(dir_prefix) else {
                         continue;
                     };
                     let Some((ns, tail)) = rest.split_once('/') else {

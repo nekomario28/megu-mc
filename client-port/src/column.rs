@@ -67,16 +67,23 @@ impl BorderStates for ColumnBorders<'_> {
     }
 }
 
+/// Fills the pad plane this section shares with its `side` neighbour (`Down`
+/// takes the section below's top row into the pad's `py = 0` plane, `Up` takes
+/// the section above's bottom row into `py = PAD_EDGE - 1`).
 fn fill_vertical_plane(
     section: Option<&ColumnSection<'_>>,
-    y: usize,
-    py: usize,
+    side: Direction,
     miss_occ: u8,
     miss_light: u8,
     miss_fluid: u8,
     load_fluid: bool,
     scratch: &mut MesherScratch,
 ) {
+    let (y, py) = match side {
+        Direction::Down => (EDGE - 1, 0),
+        Direction::Up => (0, PAD_EDGE - 1),
+        Direction::North | Direction::South | Direction::West | Direction::East => unreachable!(),
+    };
     let plane_base = py * PAD_SLICE;
     match section {
         Some(other) => {
@@ -182,8 +189,7 @@ fn load_column_shell(
     let up_section = sections.get(index + 1);
     fill_vertical_plane(
         down_section,
-        EDGE - 1,
-        0,
+        Direction::Down,
         miss_occ,
         miss_light,
         miss_fluid,
@@ -192,8 +198,7 @@ fn load_column_shell(
     );
     fill_vertical_plane(
         up_section,
-        0,
-        PAD_EDGE - 1,
+        Direction::Up,
         miss_occ,
         miss_light,
         miss_fluid,

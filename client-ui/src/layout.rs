@@ -2422,13 +2422,13 @@ fn accessibility_footer(ctx: &mut Ctx) {
     ctx.button_unchecked(
         WidgetId::AccessibilityLink,
         lr(x0, footer_y, OPT_W, OPT_H),
-        &tr(ctx.lang, "Accessibility Guide", "ユーザー補助ガイド"),
+        tr(ctx.lang, "Accessibility Guide", "ユーザー補助ガイド"),
         true,
     );
     ctx.button_unchecked(
         WidgetId::SettingsDone,
         lr(x0 + OPT_W + 8, footer_y, OPT_W, OPT_H),
-        &tr(ctx.lang, "Done", "完了"),
+        tr(ctx.lang, "Done", "完了"),
         true,
     );
 }
@@ -2448,7 +2448,7 @@ fn settings_vanilla_done(ctx: &mut Ctx) {
 
 /// The five vanilla options sub-screens' row tables, in the exact order
 /// each screen's `fgr` array lists them (`fri`/`frf`/`frb`/`fra`).
-
+///
 /// `fri.m()` — `cmy.values()` toggles then `mainHand`.
 const SKIN_CUSTOMIZATION_OPTS: [VanillaOpt; 8] = [
     VanillaOpt::SkinPart(0),
@@ -2560,12 +2560,12 @@ fn telemetry_rows(ctx: &mut Ctx, y0: i32) {
     ctx.btn(
         WidgetId::TelemetryPrivacy,
         lr(opt_col_x(ctx.w, 0), y, OPT_W, OPT_H),
-        &tr(lang, "Privacy Statement", "プライバシー声明"),
+        tr(lang, "Privacy Statement", "プライバシー声明"),
     );
     ctx.btn(
         WidgetId::TelemetryFeedback,
         lr(opt_col_x(ctx.w, 1), y, OPT_W, OPT_H),
-        &tr(lang, "Give Feedback", "フィードバックを送信"),
+        tr(lang, "Give Feedback", "フィードバックを送信"),
     );
 }
 
@@ -2576,13 +2576,13 @@ fn telemetry_footer(ctx: &mut Ctx) {
     ctx.button_unchecked(
         WidgetId::TelemetryShowData,
         lr(opt_col_x(ctx.w, 0), footer_y, OPT_W, OPT_H),
-        &tr(ctx.lang, "View My Data", "データを見る"),
+        tr(ctx.lang, "View My Data", "データを見る"),
         true,
     );
     ctx.button_unchecked(
         WidgetId::SettingsDone,
         lr(opt_col_x(ctx.w, 1), footer_y, OPT_W, OPT_H),
-        &tr(ctx.lang, "Done", "完了"),
+        tr(ctx.lang, "Done", "完了"),
         true,
     );
 }
@@ -4751,7 +4751,7 @@ fn language_megu_rows(ctx: &mut Ctx, y0: i32, locales: usize) {
         row(0, 0),
         OptSlot::Live(WidgetId::LanguageChoice, SettingKey::Language),
         ("Language", "言語"),
-        &first_chars(&name, 18),
+        first_chars(&name, 18),
     );
     ctx.btn(
         WidgetId::LanguageDetectOs,
@@ -10574,7 +10574,7 @@ mod tests {
             })
             .collect();
         assert!(
-            texts.iter().any(|text| *text == "Zzzmod"),
+            texts.contains(&"Zzzmod"),
             "mod category header missing: {texts:?}"
         );
         assert!(

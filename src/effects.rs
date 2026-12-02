@@ -21,7 +21,7 @@ const POTION_FACTS_GENERATOR: &str = "tools/vanilla_data/gen_vanilla_data.sh";
 /// table instead of nothing. The artifact owns the registry — `regenerate` it and re-pin this
 /// list — and `v1211_dense_effect_registry_loads_the_pinned_artifact` fails the moment the two
 /// disagree, which is the drift that lost `regeneration` from the client's hand-written copy.
-static VANILLA_EFFECT_FALLBACK: [(&'static str, bool); 39] = [
+static VANILLA_EFFECT_FALLBACK: [(&str, bool); 39] = [
     ("speed", false),
     ("slowness", false),
     ("haste", false),
@@ -74,7 +74,7 @@ static VANILLA_EFFECT_ROWS: OnceLock<&'static [(&'static str, bool)]> = OnceLock
 /// The dense table the id and name lookups answer from: [`artifact_effect_rows`] when the
 /// artifact loaded, otherwise [`VANILLA_EFFECT_FALLBACK`] with a line saying which and why.
 fn vanilla_effect_rows() -> &'static [(&'static str, bool)] {
-    *VANILLA_EFFECT_ROWS.get_or_init(|| match artifact_effect_rows() {
+    VANILLA_EFFECT_ROWS.get_or_init(|| match artifact_effect_rows() {
         Some(rows) => rows,
         None => {
             eprintln!(

@@ -314,6 +314,11 @@ fn poi_kind_for_type(poi_type: &str) -> PoiKind {
 /// The `(type id, ticket budget)` a kind is registered with, for the callers
 /// that only know the kind (`PoiRegistry::register`). `None` means the kind is
 /// not a vanilla POI type at all.
+///
+/// Live POI creation goes through [`PoiRegistry::register_typed`] with the id a
+/// scan or a persisted record already resolved, so this kind→type lookup is only
+/// reached from the tests that register by kind.
+#[cfg(test)]
 fn poi_kind_registration(kind: &PoiKind) -> Option<(String, i32)> {
     if let PoiKind::ModJobSite(id) = kind {
         return Some((id.clone(), 1));
@@ -360,6 +365,11 @@ struct PoiRegistry {
 }
 
 impl PoiRegistry {
+    /// Register a POI by kind alone, resolving the persisted type id from the
+    /// vanilla table. The live scans and the import path already know the id, so
+    /// they call `register_typed` directly; this remains for the tests that set a
+    /// scene up by kind.
+    #[cfg(test)]
     fn register(&mut self, pos: BlockPos, kind: PoiKind) {
         match poi_kind_registration(&kind) {
             Some((poi_type, tickets)) => self.register_typed(pos, kind, &poi_type, tickets),
@@ -1248,6 +1258,11 @@ pub struct VillagerGossipTable {
 }
 
 impl VillagerGossipTable {
+    /// Record `amount` gossip of `kind` about `player`. Nothing in the live price
+    /// paths reports gossip yet — trades read the reputation the table already
+    /// holds — so this is the seam the trade/raid lanes write through and the
+    /// tests drive today.
+    #[cfg(test)]
     pub(crate) fn add(&mut self, player: VillageUuid, kind: GossipType, amount: i32) {
         self.inner.add(player, kind, amount);
     }

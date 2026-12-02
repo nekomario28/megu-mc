@@ -969,189 +969,7 @@ impl DatapackContent {
     }
 }
 
-const ZIP_MAX_BYTES: usize = 64 * 1024 * 1024;
-const ZIP_MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
-const ZIP_MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
-const ZIP_MAX_ENTRIES: usize = 4096;
-
-fn zip_u16(bytes: &[u8], offset: usize) -> usize {
-    let mut out = [0u8; 2];
-    out.copy_from_slice(&bytes[offset..offset + 2]);
-    u16::from_le_bytes(out) as usize
-}
-
-fn zip_u32(bytes: &[u8], offset: usize) -> usize {
-    let mut out = [0u8; 4];
-    out.copy_from_slice(&bytes[offset..offset + 4]);
-    u32::from_le_bytes(out) as usize
-}
-
-// ZIP32, single disk. Validate the entire archive before exposing any resources.
-fn zip_datapack_entries(bytes: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
-    let end = bytes.len().checked_sub(22)?;
-    let eocd = (end.saturating_sub(u16::MAX as usize)..=end)
-        .rev()
-        .find(|&pos| {
-            bytes[pos..].starts_with(b"PK\x05\x06") && zip_u16(bytes, pos + 20) == end - pos
-        })?;
-    let footer = &bytes[eocd..];
-    let count = zip_u16(footer, 10);
-    let central_start = zip_u32(footer, 16);
-    let mut central = bytes.get(central_start..eocd)?;
-    if zip_u32(footer, 4) != 0
-        || zip_u16(footer, 8) != count
-        || count > ZIP_MAX_ENTRIES
-        || zip_u32(footer, 12) != central.len()
-    {
-        return None;
-    }
-
-    let mut total = 0;
-    let mut records = Vec::with_capacity(count);
-    let mut ranges = Vec::with_capacity(count);
-    let mut paths = HashSet::with_capacity(count);
-    for _ in 0..count {
-        let record = central.get(..46)?;
-        if !record.starts_with(b"PK\x01\x02") || zip_u16(record, 34) != 0 {
-            return None;
-        }
-        let flags = zip_u16(record, 8);
-        let method = zip_u16(record, 10);
-        let crc = zip_u32(record, 16);
-        let compressed = zip_u32(record, 20);
-        let size = zip_u32(record, 24);
-        let name_end = 46 + zip_u16(record, 28);
-        let name = central.get(46..name_end)?;
-        central = central.get(name_end + zip_u16(record, 30) + zip_u16(record, 32)..)?;
-        if !matches!(method, 0 | 8)
-            || flags & !(0x0808 | if method == 8 { 6 } else { 0 }) != 0
-            || size > ZIP_MAX_ENTRY_BYTES
-            || size > ZIP_MAX_TOTAL_BYTES - total
-        {
-            return None;
-        }
-        total += size;
-
-        let path = std::str::from_utf8(name).ok()?.replace('\\', "/");
-        let plain_path = path.strip_suffix('/').unwrap_or(&path);
-        let directory = plain_path.len() != path.len();
-        if plain_path.contains(['\0', ':'])
-            || plain_path
-                .split('/')
-                .any(|part| matches!(part, "" | "." | ".."))
-            || !paths.insert(plain_path.to_owned())
-            || (directory && size != 0)
-        {
-            return None;
-        }
-
-        let offset = zip_u32(record, 42);
-        let local = bytes.get(offset..central_start)?;
-        let header = local.get(..30)?;
-        let local_name_end = 30 + zip_u16(header, 26);
-        let data_start = local_name_end + zip_u16(header, 28);
-        if !header.starts_with(b"PK\x03\x04")
-            || zip_u16(header, 6) != flags
-            || zip_u16(header, 8) != method
-            || local.get(30..local_name_end)? != name
-        {
-            return None;
-        }
-        let descriptor = flags & 8 != 0;
-        for (field, value) in [(14, crc), (18, compressed), (22, size)] {
-            let local_value = zip_u32(header, field);
-            if local_value != value && !(descriptor && local_value == 0) {
-                return None;
-            }
-        }
-        let data = local.get(data_start..)?.get(..compressed)?;
-        let mut record_end = offset + data_start + compressed;
-        if descriptor {
-            let tail = bytes.get(record_end..central_start)?;
-            let matches = |fields: &[u8]| {
-                fields.len() >= 12
-                    && zip_u32(fields, 0) == crc
-                    && zip_u32(fields, 4) == compressed
-                    && zip_u32(fields, 8) == size
-            };
-            record_end += if tail.strip_prefix(b"PK\x07\x08").is_some_and(matches) {
-                16
-            } else if matches(tail) {
-                12
-            } else {
-                return None;
-            };
-        }
-        ranges.push((offset, record_end));
-        records.push((path, directory, method, crc, size, data));
-    }
-    ranges.sort_unstable();
-    let mut next = 0;
-    for (start, end) in ranges {
-        if start != next {
-            return None;
-        }
-        next = end;
-    }
-    if next != central_start || !central.is_empty() {
-        return None;
-    }
-
-    let mut entries = Vec::with_capacity(count);
-    for (path, directory, method, crc, size, data) in records {
-        let body = if method == 0 {
-            if data.len() != size {
-                return None;
-            }
-            data.to_vec()
-        } else {
-            let mut decoder = flate2::read::DeflateDecoder::new(data);
-            let mut body = Vec::new();
-            (&mut decoder)
-                .take(size as u64 + 1)
-                .read_to_end(&mut body)
-                .ok()?;
-            if body.len() != size || decoder.total_in() != data.len() as u64 {
-                return None;
-            }
-            body
-        };
-        let mut checksum = flate2::Crc::new();
-        checksum.update(&body);
-        if checksum.sum() as usize != crc {
-            return None;
-        }
-        if !directory {
-            entries.push((path, body));
-        }
-    }
-    entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
-    Some(entries)
-}
-
-fn datapack_sources(base: &std::path::Path) -> Vec<(String, std::path::PathBuf, bool)> {
-    let Ok(entries) = std::fs::read_dir(base) else {
-        return Vec::new();
-    };
-    let mut sources = Vec::new();
-    for entry in entries.flatten() {
-        let Some(name) = entry.file_name().into_string().ok() else {
-            continue;
-        };
-        let path = entry.path();
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        let zip = kind.is_file() && path.extension().is_some_and(|ext| ext == "zip");
-        if zip
-            || (kind.is_dir() && (path.join("pack.mcmeta").is_file() || path.join("data").is_dir()))
-        {
-            sources.push((name, path, zip));
-        }
-    }
-    sources.sort_unstable_by(|(a, _, _), (b, _, _)| a.cmp(b));
-    sources
-}
+// Zip datapack reader & pack-source state moved to `crate::pack_source`.
 
 /// `(pack-relative path, body)` for every `data/**/*.json|mcfunction` file a
 /// directory datapack contributes, the pack's own `data/` tree plus the `data/`
@@ -1207,19 +1025,6 @@ fn directory_datapack_entries(
     entries
 }
 
-/// Read-and-validate one `.zip` datapack archive with the bounded parser.
-/// `None` is the fail-closed answer for oversized, truncated, traversal or
-/// otherwise malformed archives.
-fn zip_datapack_file_entries(path: &std::path::Path) -> Option<Vec<(String, Vec<u8>)>> {
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|file| {
-            file.take(ZIP_MAX_BYTES as u64 + 1).read_to_end(&mut bytes)
-        })
-        .ok()
-        .filter(|&len| len <= ZIP_MAX_BYTES)?;
-    zip_datapack_entries(&bytes)
-}
 
 /// One enabled datapack source reduced to `(relative-path, text)` entries:
 /// `data/**/*.json|mcfunction` for directories and every UTF-8 archive member
@@ -1231,11 +1036,6 @@ struct RawDatapack {
     entries: Vec<(String, String)>,
 }
 
-/// The 1.21.1 `PackType.SERVER_DATA` release the `pack.mcmeta` compatibility
-/// check targets: scalar `pack_format` 48, `(major, minor)` `(48, 0)` —
-/// matching `TargetVersion::V1_21_1.data_pack_format()` in megu-core.
-const DATAPACK_TARGET_PACK_FORMAT: u32 = 48;
-const DATAPACK_TARGET_PACK_FORMAT_TUPLE: (u32, u32) = (48, 0);
 
 /// The `pack.mcmeta` verdicts of the most recent reload, keyed by pack name —
 /// on a DPC1 warm hit they come back verbatim from the snapshot.
@@ -1353,21 +1153,7 @@ fn dpc1_snapshot_of(
     snapshot
 }
 
-const DATAPACK_DIRECTORY: &str = "datapacks";
 static DATAPACK_RELOAD: Mutex<()> = Mutex::new(());
-static DISABLED_DATAPACKS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-
-fn disabled_datapacks() -> &'static Mutex<HashSet<String>> {
-    DISABLED_DATAPACKS.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-/// #165 — the explicit enabled-pack order vanilla keeps in its pack
-/// repository: later packs apply over earlier ones, and `/datapack list
-/// enabled` reports them in this sequence.
-fn datapack_order() -> &'static Mutex<Vec<String>> {
-    static ORDER: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
-    ORDER.get_or_init(|| Mutex::new(Vec::new()))
-}
 
 /// Where `/datapack enable <name>` files the pack. `first`/`last` insert at
 /// the ends; `before`/`after` fail closed when the anchor pack is not enabled.
@@ -7238,6 +7024,25 @@ fn run_custom_mod_command(
         op_level: level,
         position: (ctx.x, ctx.y, ctx.z),
     };
+    // The dispatch itself is the one place this crate reads the call payload: the
+    // registered `dyn Fn` handlers are the loaders' code, so without this line a
+    // command that reached a mod is invisible in a server log and the payload's
+    // fields look unread to the compiler. Off unless asked for.
+    if crate::trace_env::env_flag!("MEGU_TRACE_MOD_COMMANDS") {
+        eprintln!(
+            "megu-server: mod command `{}` args `{}` from `/{input}` by {} (op {}) \
+             at {:.1} {:.1} {:.1} via {:?}",
+            call.literal,
+            call.arguments,
+            call.executor_name,
+            call.op_level,
+            call.position.0,
+            call.position.1,
+            call.position.2,
+            call.parsed_nodes,
+            input = call.input,
+        );
+    }
     let outcome = match handler(&call) {
         Ok(outcome) => outcome,
         Err(message) => ModCommandOutcome { message, result: 0 },
@@ -10248,6 +10053,11 @@ fn managed_world_spawn(ctx: &CmdCtx) -> [f64; 3] {
     [ctx.x, ctx.y, ctx.z]
 }
 
+/// One `/world list` row snapshotted out of the registry lock, because
+/// `effective_pvp_enabled` takes the same lock and formatting under it would
+/// deadlock: `(id, generator, seed, default gamemode, spawn)`.
+type ManagedWorldRow = (String, WorldGenerator, Option<u64>, WorldGameMode, [f64; 3]);
+
 /// `/world list|create <name> [overworld|flat|void|nether|end]|tp <name>|setspawn [<name>]`
 /// — the `[[worlds]]` managed-world surface, level 2 (gamemaster) like every
 /// other world-mutating cheat.
@@ -10256,7 +10066,7 @@ fn run_world_command(ctx: &CmdCtx, args: &[&str]) -> String {
         ["list"] => {
             // Snapshot the rows first: `effective_pvp_enabled` takes the same
             // registry lock, so formatting under it would deadlock.
-            let rows: Vec<(String, WorldGenerator, Option<u64>, WorldGameMode, [f64; 3])> = {
+            let rows: Vec<ManagedWorldRow> = {
                 let worlds = managed_worlds().lock().unwrap_or_else(|e| e.into_inner());
                 worlds
                     .iter()

@@ -2980,7 +2980,7 @@ impl Vec3Channel {
                 } else {
                     from
                 };
-                let after = if right + 1 <= last {
+                let after = if right < last {
                     keyframes[right + 1].value[axis].sample(ctx)
                 } else {
                     to

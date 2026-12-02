@@ -1470,12 +1470,12 @@ impl MixinConfigRef {
     /// Whether this config applies on `side` — the per-config equivalent of
     /// Fabric's `getMixinConfigs(EnvType)`.
     pub fn active_on(&self, side: ModSolveSide) -> bool {
-        match (self.environment, side) {
-            (ModEnvironment::Both, _) => true,
-            (ModEnvironment::Client, ModSolveSide::Client) => true,
-            (ModEnvironment::Server, ModSolveSide::Server) => true,
-            _ => false,
-        }
+        matches!(
+            (self.environment, side),
+            (ModEnvironment::Both, _)
+                | (ModEnvironment::Client, ModSolveSide::Client)
+                | (ModEnvironment::Server, ModSolveSide::Server)
+        )
     }
 }
 
@@ -2754,9 +2754,8 @@ fn parse_fabric_meta(bytes: &[u8]) -> Result<FabricMeta, JarScanError> {
     let mut entrypoints = Vec::new();
     let mut declared_jars = Vec::new();
     let environment;
-    let mixin_configs;
 
-    if schema_version == 0 {
+    let mixin_configs = if schema_version == 0 {
         // Schema 0 has no `environment`/`entrypoints`/`jars`/`provides`: the
         // side comes from `side`, dependencies from `requires`/`conflicts`,
         // and mixins from the client/common/server object.
@@ -2796,10 +2795,10 @@ fn parse_fabric_meta(bytes: &[u8]) -> Result<FabricMeta, JarScanError> {
                 );
             }
         }
-        mixin_configs = match obj.get("mixins") {
+        match obj.get("mixins") {
             None => Vec::new(),
             Some(value) => parse_fabric_mixin_entries_v0(value, "fabric.mod.json")?,
-        };
+        }
     } else {
         environment = match obj.get("environment") {
             None => ModEnvironment::Both,
@@ -2873,11 +2872,11 @@ fn parse_fabric_meta(bytes: &[u8]) -> Result<FabricMeta, JarScanError> {
         if let Some(value) = obj.get("jars") {
             declared_jars = parse_fabric_nested_jars(value, "fabric.mod.json")?;
         }
-        mixin_configs = match obj.get("mixins") {
+        match obj.get("mixins") {
             None => Vec::new(),
             Some(value) => parse_fabric_mixin_entries(value, "fabric.mod.json")?,
-        };
-    }
+        }
+    };
 
     Ok(FabricMeta {
         mod_id,
@@ -4116,8 +4115,10 @@ where
     let mut jars: Vec<(&str, &[u8])> = jars.into_iter().collect();
     jars.sort_by(|a, b| a.0.cmp(b.0));
 
-    let mut plan = DualLoaderPlan::default();
-    plan.solve_side = solve_side;
+    let mut plan = DualLoaderPlan {
+        solve_side,
+        ..Default::default()
+    };
     let mut candidates: Vec<PlannedMod> = Vec::new();
 
     for (name, bytes) in jars {

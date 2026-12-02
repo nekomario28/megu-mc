@@ -4577,7 +4577,9 @@ fn anvil_unhex(hex: &str) -> Vec<u8> {
         other => panic!("not a hex digit: {}", other as char),
     };
     hex.as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| digit(pair[0]) << 4 | digit(pair[1]))
         .collect()
 }

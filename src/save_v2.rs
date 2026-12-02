@@ -6213,6 +6213,12 @@ struct LegacyMetaSections {
     mob_tags: Vec<(usize, HashSet<String>)>,
 }
 
+/// Decode the legacy META/ADV3 tail into [`LegacyMetaSections`].
+///
+/// Each parameter is one fact the tail needs on its own — the header's shape, the
+/// restore context the tail writes into, and the caller's drop/XP model tables —
+/// so a bundling struct would rename them without removing an input.
+#[allow(clippy::too_many_arguments)]
 fn decode_legacy_meta(
     payload: &[u8],
     mut p: usize,
@@ -8738,9 +8744,11 @@ fn append_team_footer(out: &mut Vec<u8>) {
     out.extend_from_slice(TEAM_MAGIC);
 }
 
-fn read_team_footer(
-    payload: &[u8],
-) -> Result<(&[u8], TeamRegistry, HashMap<String, String>), &'static str> {
+/// `read_team_footer`'s answer: the payload with the footer split off, the team
+/// registry the footer carried, and each team's death-message visibility.
+type TeamFooter<'a> = (&'a [u8], TeamRegistry, HashMap<String, String>);
+
+fn read_team_footer(payload: &[u8]) -> Result<TeamFooter<'_>, &'static str> {
     let (payload, body) = split_save_footer(payload, TEAM_MAGIC)?;
     let Some(body) = body else {
         return Ok((payload, TeamRegistry::default(), HashMap::new()));
@@ -13066,9 +13074,9 @@ mod a1_p0_world_config_tests {
         store_config(&custom_config());
         DIFFICULTY.store(2, Ordering::Relaxed);
         apply_saved_world_config(None);
-        assert_eq!(live_world_config().hardcore, false);
-        assert_eq!(live_world_config().difficulty_locked, false);
-        assert_eq!(live_world_config().allow_commands, true);
+        assert!(!live_world_config().hardcore);
+        assert!(!live_world_config().difficulty_locked);
+        assert!(live_world_config().allow_commands);
         assert_eq!(DIFFICULTY.load(Ordering::Relaxed), 2);
     }
 

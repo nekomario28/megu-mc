@@ -404,6 +404,10 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 // PlayerChunkSender in Java 1.21.1 clamps feedback to 64 chunks per tick.
 const MAX_CHUNKS_PER_TICK: usize = 64;
 
+// The window a fresh connection starts from: the connection's own ack feedback.
+// Only the vanilla-data wire tests build one directly; the live path threads its
+// `ChunkFeedback` through `set_chunk_feedback_window`.
+#[cfg(all(test, megu_vanilla_data))]
 pub(crate) fn chunk_feedback(window_size: usize) -> crate::ChunkFeedback {
     // Partial clients may wait for the initial view before sending feedback.
     crate::ChunkFeedback::new(window_size.min(MAX_CHUNKS_PER_TICK))
@@ -418,14 +422,9 @@ pub(crate) fn set_chunk_feedback_window(feedback: &mut crate::ChunkFeedback, siz
 /// `pendingChunks` and the sender paces them — so this type only remembers
 /// the last window for centre-announced and leaving-chunk bookkeeping; the
 /// pending set and quota live in [`crate::ChunkFeedback`].
+#[derive(Default)]
 pub(crate) struct ChunkDelivery {
     window: Option<crate::ChunkWindow>,
-}
-
-impl Default for ChunkDelivery {
-    fn default() -> Self {
-        Self { window: None }
-    }
 }
 
 impl ChunkDelivery {

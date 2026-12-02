@@ -2474,12 +2474,16 @@ fn stellar_night_sky_on(v: &megu_client_ui::state::VisualStyleSettings) -> bool 
     v.stellar_night_sky
 }
 
-/// The four independent opt-in toggles on `VisualStyleSettings`, paired
-/// with the `WidgetId` that flips each one inside Megu Settings.
-const CUBIC_VISUAL_TOGGLES: [(
+/// One cubic opt-in row: the `WidgetId` that flips it and the predicate that
+/// reads the resulting [`megu_client_ui::state::VisualStyleSettings`] field.
+type CubicVisualToggle = (
     WidgetId,
     fn(&megu_client_ui::state::VisualStyleSettings) -> bool,
-); 4] = [
+);
+
+/// The four independent opt-in toggles on `VisualStyleSettings`, paired
+/// with the `WidgetId` that flips each one inside Megu Settings.
+const CUBIC_VISUAL_TOGGLES: [CubicVisualToggle; 4] = [
     (WidgetId::VisualCubic3dFlora, cubic_3d_flora_on),
     (WidgetId::VisualCubic3dBlocks, cubic_3d_blocks_on),
     (WidgetId::VisualHybridCubicClouds, hybrid_cubic_clouds_on),

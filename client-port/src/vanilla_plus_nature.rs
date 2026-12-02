@@ -4223,6 +4223,7 @@ fn hg_forward_lobe(mu: f32, g: f32) -> f32 {
 /// * `rain_level` — precipitation strength in `0..=1`.
 /// * `silver_lining` — per-face silver-lining strength in `0..=1`
 ///   (thickness/coverage hint; `1.0` is a fully thin edge).
+#[allow(clippy::too_many_arguments)] // Eight positional args are `client-gpu`'s contract for this seam.
 pub fn evaluate_hybrid_cubic_cloud_face(
     params: HybridCloudShadingParams,
     face_normal: [f32; 3],
@@ -4269,13 +4270,13 @@ pub fn evaluate_hybrid_cubic_cloud_face(
         lerp(1.0, 0.62, sun_warmth),
         lerp(0.92, 0.38, sun_warmth),
     ];
-    for i in 0..3 {
-        rgb[i] += sun_term * self_shadow * sun_tint[i];
+    for (channel, tint) in rgb.iter_mut().zip(sun_tint) {
+        *channel += sun_term * self_shadow * tint;
     }
     // Underside keeps a faint warm bounce at dusk even without direct sun.
     let under_bounce = clamped(params.underside_ambient, 0.0, 0.6) * down * dusk;
-    for i in 0..3 {
-        rgb[i] += under_bounce * [1.0, 0.55, 0.30][i];
+    for (channel, tint) in rgb.iter_mut().zip([1.0, 0.55, 0.30]) {
+        *channel += under_bounce * tint;
     }
 
     // Silver lining: Henyey-Greenstein forward scattering peaks when the
@@ -4287,8 +4288,8 @@ pub fn evaluate_hybrid_cubic_cloud_face(
     let edge = silhouette * silhouette;
     let silver_term =
         silver * clamped(params.silver_lining_gain, 0.0, 6.0) * phase * edge * (0.35 + 0.65 * day);
-    for i in 0..3 {
-        rgb[i] += silver_term * [1.0, 0.93, 0.80][i];
+    for (channel, tint) in rgb.iter_mut().zip([1.0, 0.93, 0.80]) {
+        *channel += silver_term * tint;
     }
 
     // Warm dusk rim on sun-catchers, cool moonlit rim on the night side.
@@ -4302,8 +4303,8 @@ pub fn evaluate_hybrid_cubic_cloud_face(
     let rain_f = clamped(params.rain_dim, 0.0, 0.9) * rain;
     if rain_f > 0.0 {
         let luma = 0.3 * rgb[0] + 0.6 * rgb[1] + 0.1 * rgb[2];
-        for i in 0..3 {
-            rgb[i] = lerp(rgb[i], luma, rain_f * 0.35) * (1.0 - rain_f);
+        for channel in &mut rgb {
+            *channel = lerp(*channel, luma, rain_f * 0.35) * (1.0 - rain_f);
         }
     }
 

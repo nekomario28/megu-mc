@@ -630,7 +630,7 @@ fn map_tick_map(
         let mut decorations = false;
         if holder.decorations {
             holder.deco_tick += 1;
-            if holder.deco_tick % 5 == 0 {
+            if holder.deco_tick.is_multiple_of(5) {
                 holder.decorations = false;
                 decorations = true;
             }

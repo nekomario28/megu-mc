@@ -431,7 +431,7 @@ pub const fn quad_alpha_byte(tint_index: i32) -> u8 {
 /// [`quad_alpha_byte`] reads `32` back.
 pub const fn with_quad_alpha(tint_index: i32, alpha: u8) -> i32 {
     let cleared = (tint_index as u32) & !QUAD_ALPHA_LANE_MASK;
-    let lane = if alpha >= 255 {
+    let lane = if alpha == 255 {
         QUAD_ALPHA_LANE_MAX as u32
     } else {
         let raw = (alpha as u32 * QUAD_ALPHA_LANE_MAX as u32 + 127) / 255;
@@ -2847,14 +2847,14 @@ fn emit_bloom(
 /// alternate facet orientation like real cabbage/lettuce leaves.
 fn emit_square_drum(
     mesh: &mut ExtrudedMesh,
-    cx: f32,
-    cz: f32,
+    center: [f32; 2],
     y0: f32,
     y1: f32,
     half: f32,
     diamond: bool,
     tint: i32,
 ) {
+    let (cx, cz) = (center[0], center[1]);
     let (u, v) = if diamond {
         let a = half * 0.7;
         ([a, 0.0, a], [a, 0.0, -a])
@@ -3130,8 +3130,7 @@ fn build_layered_head(spec: &Crop3dSpec, guide: Option<SpriteSilhouette>) -> Ext
     for &(y0, y1, half, diamond) in &layers {
         emit_square_drum(
             &mut mesh,
-            0.5,
-            0.5,
+            [0.5, 0.5],
             y0,
             y1.min(0.9),
             (half * spread).min(0.30),
@@ -3250,6 +3249,14 @@ fn build_flower_mesh(spec: &Flower3dSpec, guide: Option<SpriteSilhouette>) -> Ex
     mesh
 }
 
+/// Slender stem proportions: the beam width plus the two mid-leaf extents.
+#[derive(Clone, Copy)]
+struct StemShape {
+    width: f32,
+    leaf_reach: f32,
+    leaf_lift: f32,
+}
+
 /// Stem helper shared by the flower families: a slightly leaning slender
 /// beam from the soil line to `top`, plus two angled mid-leaves.
 fn emit_flower_stem(
@@ -3258,10 +3265,10 @@ fn emit_flower_stem(
     block_pos: [i32; 3],
     salt: u64,
     top: [f32; 3],
-    stem_w: f32,
-    leaf_reach: f32,
-    leaf_lift: f32,
+    shape: StemShape,
 ) {
+    let stem_w = shape.width;
+    let (leaf_reach, leaf_lift) = (shape.leaf_reach, shape.leaf_lift);
     let lean = lean_dir_pose(spec_seed, block_pos, salt, 0.05);
     let top = [
         (top[0] + lean[0]).clamp(0.05, 0.95),
@@ -3317,9 +3324,11 @@ fn build_cupped_flower(
         spec.block_pos,
         0x900,
         stem_top,
-        0.065,
-        0.13 * spread,
-        0.07,
+        StemShape {
+            width: 0.065,
+            leaf_reach: 0.13 * spread,
+            leaf_lift: 0.07,
+        },
     );
     // Bloom emerges once the stem is established, swelling with growth.
     let bloom_t = ((t - 0.30) / 0.70).clamp(0.0, 1.0);
@@ -3380,9 +3389,11 @@ fn build_rosette_flower(
         spec.block_pos,
         0x970,
         [0.5, stem_h, 0.5],
-        0.055,
-        0.10 * spread,
-        0.06,
+        StemShape {
+            width: 0.055,
+            leaf_reach: 0.10 * spread,
+            leaf_lift: 0.06,
+        },
     );
     let bloom_t = ((t - 0.35) / 0.65).clamp(0.0, 1.0);
     if bloom_t > 0.0 {
@@ -3420,9 +3431,11 @@ fn build_cluster_blossom(
         spec.block_pos,
         0x990,
         [0.5, stem_h, 0.5],
-        0.06,
-        0.11 * spread,
-        0.06,
+        StemShape {
+            width: 0.06,
+            leaf_reach: 0.11 * spread,
+            leaf_lift: 0.06,
+        },
     );
     let bloom_t = ((t - 0.30) / 0.70).clamp(0.0, 1.0);
     if bloom_t <= 0.0 {

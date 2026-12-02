@@ -326,7 +326,7 @@ fn broadcast_client_information_metadata(
     announced: &ClientInformation,
 ) {
     let mut entries: Vec<MetaEntry> = Vec::new();
-    if previous.map_or(true, |before| {
+    if previous.is_none_or(|before| {
         before.model_customisation != announced.model_customisation
     }) {
         entries.push(MetaEntry::new(
@@ -334,7 +334,7 @@ fn broadcast_client_information_metadata(
             MetaValue::Byte(announced.model_customisation),
         ));
     }
-    if previous.map_or(true, |before| before.main_hand != announced.main_hand) {
+    if previous.is_none_or(|before| before.main_hand != announced.main_hand) {
         entries.push(MetaEntry::new(
             META_INDEX_MAIN_HAND,
             MetaValue::Byte(announced.main_hand.wire_id()),
@@ -583,16 +583,10 @@ fn play_c2s_chat_ack(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacketCont
     PlayPacketControl::Handled
 }
 
-fn play_c2s_chat_session_update(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacketControl {
-    let me = Arc::clone(cx.me);
-    // chat_session_update: record the signed-chat session metadata
-    // for the P7a lane; strict bounds refuse oversized keys.
-    if let Some(meta) = decode_chat_session_update(b) {
-        chat_sessions()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(me.eid, meta);
-    }
+fn play_c2s_chat_session_update(_cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacketControl {
+    // chat_session_update: the body is bounds-checked against vanilla's reads
+    // and dropped — no chat-signature lane consumes a stored session yet.
+    let _ = decode_chat_session_update(b);
     PlayPacketControl::Handled
 }
 
@@ -653,6 +647,7 @@ mod set_clientinfo_1_tests {
     /// (`client-app/src/protocol.rs::build_client_information`), field for
     /// field: string locale, signed-byte view distance, `cmv` id, colours,
     /// model-part bitmask, `btg` id, filtering, listing.
+    #[allow(clippy::too_many_arguments)]
     fn information_body(
         locale: &str,
         view_distance: i8,

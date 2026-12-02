@@ -147,12 +147,6 @@ pub const VANILLA_CLOUD_SHADE_Z: f32 = 0.8;
 /// `buildClouds`' face shade for the slab's `-Y` face (`f22..f24 =
 /// colour * 0.7f`, offsets 93-115).
 pub const VANILLA_CLOUD_SHADE_BOTTOM: f32 = 0.7;
-/// `ClientLevel.getThunderLevel` (`fzf`, the value `renderer.rs` already keeps
-/// as `world_env_thunder_level`) now reaches [`CelestialWeatherFrame::thunder_level`],
-/// so the deck applies vanilla's *both* weather blends again: the rain blend and
-/// the thunder blend (`getCloudColor`'s `luma · 0.2` extra darkening). The
-/// carrier this constant used to be is gone — the field is the single owner.
-
 /// Vanilla `end_sky.png` tiles 16 times across each cube face.
 pub const END_SKY_TILES: f32 = 16.0;
 /// Vanilla The End sky darkening tint, `0x282828` = `40 / 255` per channel.
@@ -3320,16 +3314,16 @@ pub fn star_blackbody_rgb(temp_k: f32) -> [f32; 3] {
         65.0
     };
     let (r, g, b) = if t <= 66.0 {
-        let g = (99.4708025861 * t.ln() - 161.1195681661).clamp(0.0, 255.0);
+        let g = (99.470_8 * t.ln() - 161.119_57).clamp(0.0, 255.0);
         let b = if t > 19.0 {
-            (138.5177312231 * (t - 10.0).ln() - 305.0447927307).clamp(0.0, 255.0)
+            (138.517_73 * (t - 10.0).ln() - 305.044_8).clamp(0.0, 255.0)
         } else {
             0.0
         };
         (255.0, g, b)
     } else {
-        let r = (329.698727446 * (t - 60.0).powf(-0.1332047592)).clamp(0.0, 255.0);
-        let g = (288.1221695283 * (t - 60.0).powf(-0.0755148492)).clamp(0.0, 255.0);
+        let r = (329.698_73 * (t - 60.0).powf(-0.133_204_76)).clamp(0.0, 255.0);
+        let g = (288.122_16 * (t - 60.0).powf(-0.075_514_846)).clamp(0.0, 255.0);
         (r, g, 255.0)
     };
     [r / 255.0, g / 255.0, b / 255.0]
@@ -3453,7 +3447,7 @@ fn stellar_meteor(dir: [f32; 3], rate: f32, time: f32) -> f32 {
     if phase > life {
         return 0.0;
     }
-    let az = h * 6.2831853;
+    let az = h * std::f32::consts::TAU;
     let el = 0.35 + 0.5 * stellar_fract(h * 7.31);
     let ev_dir = normalize_or(
         [(az.cos() * el.cos()), el.sin(), (az.sin() * el.cos())],
@@ -3950,9 +3944,9 @@ mod tests {
 
         let mut random = PrecipitationRandom::new(42);
         // `new Random(42).nextFloat()` and the two following values.
-        assert_eq!(random.next_float(), 0.7275636792182922_f32);
-        assert_eq!(random.next_float(), 0.054665207862854_f32);
-        assert_eq!(random.next_float(), 0.6832234263420105_f32);
+        assert_eq!(random.next_float(), 0.727_563_7_f32);
+        assert_eq!(random.next_float(), 0.054_665_208_f32);
+        assert_eq!(random.next_float(), 0.683_223_4_f32);
 
         // `new Random(0).nextGaussian()`: the cached second variate must be
         // returned by the next call without consuming more state.
@@ -4061,8 +4055,8 @@ mod tests {
         let sun_direction = compute_sun_direction(frame.world_time_ticks);
         let sun_center = add3(frame.camera.position, scale3(sun_direction, radius));
         let sun_half = radius * 0.3;
-        for corner in 0..4 {
-            let p = &vertices[corner].position;
+        for (corner, vertex) in vertices.iter().enumerate().take(4) {
+            let p = &vertex.position;
             let offset = [
                 p[0] - sun_center[0],
                 p[1] - sun_center[1],

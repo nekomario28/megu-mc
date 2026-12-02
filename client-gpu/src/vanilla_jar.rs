@@ -1861,7 +1861,7 @@ fn scan_entity_texture_tree(name: &str, members: &BTreeSet<String>) -> Option<St
             // directory related to the name — this keeps object sheets like
             // `chest/ender.png` or `banner/skull.png` out of mob resolution.
             let is_entity_name = entity_names.contains(file);
-            let dir_related = dir_segments.first().map_or(true, |dir| {
+            let dir_related = dir_segments.first().is_none_or(|dir| {
                 *dir == name || *dir == flat || name_tokens.contains(dir)
             });
             if is_entity_name || dir_related {
@@ -2390,7 +2390,7 @@ fn procedural_pixels(path: &str, particle: bool) -> (u32, u32, Vec<u8>) {
             let i = (y * w + x) * 4;
             let shade = if particle {
                 255
-            } else if (x + y) % 5 == 0 {
+            } else if (x + y).is_multiple_of(5) {
                 160
             } else {
                 255

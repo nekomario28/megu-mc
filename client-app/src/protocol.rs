@@ -5597,9 +5597,7 @@ pub fn resource_pack_url_allowed(url: &str) -> bool {
         return false;
     }
     // Path-traversal guard on the URL path (before any `?`/`#` suffix).
-    let path_end = after_scheme
-        .find(|c| c == '?' || c == '#')
-        .unwrap_or(after_scheme.len());
+    let path_end = after_scheme.find(['?', '#']).unwrap_or(after_scheme.len());
     let path = &after_scheme[..path_end];
     !path.split('/').any(|seg| seg == "..")
 }
@@ -9565,7 +9563,7 @@ mod tests {
     fn the_client_keeps_the_vanilla_hard_shapes() {
         // trim (35): the inline `TrimMaterial` spends four bytes on
         // `itemModelIndex` between the ingredient and the overrides map.
-        let trim = hex_payload(&VANILLA_COMPONENT_PAYLOADS[35]);
+        let trim = hex_payload(VANILLA_COMPONENT_PAYLOADS[35]);
         let expected_trim_len = 53;
         assert_eq!(
             trim.len(),
@@ -9584,7 +9582,7 @@ mod tests {
 
         // food (20): a converting food (honey bottle, stew, ominous bottle) must
         // keep the presence bool in front of the conversion stack.
-        let food = hex_payload(&VANILLA_COMPONENT_PAYLOADS[20]);
+        let food = hex_payload(VANILLA_COMPONENT_PAYLOADS[20]);
         match megu_proto::codec::decode_component(20, &food).expect("food") {
             megu_proto::item_components::VerifiedComponent::Food(food) => {
                 assert!(food.converts_to.is_some(), "usingConvertsTo was dropped");
@@ -9595,7 +9593,7 @@ mod tests {
 
         // potion_contents (31) is the three-field record; a fourth field is
         // trailing data.
-        let potion = hex_payload(&VANILLA_COMPONENT_PAYLOADS[31]);
+        let potion = hex_payload(VANILLA_COMPONENT_PAYLOADS[31]);
         assert!(megu_proto::codec::decode_component(31, &potion).is_ok());
         let mut trailing = potion.clone();
         trailing.push(0);
@@ -9604,12 +9602,12 @@ mod tests {
         // instrument (40) inline is sound holder + useDuration + float range.
         assert!(megu_proto::codec::decode_component(
             40,
-            &hex_payload(&VANILLA_COMPONENT_PAYLOADS[40])
+            &hex_payload(VANILLA_COMPONENT_PAYLOADS[40])
         )
         .is_ok());
 
         // recipes (43) is a TAG_List root, not a compound.
-        let recipes = hex_payload(&VANILLA_COMPONENT_PAYLOADS[43]);
+        let recipes = hex_payload(VANILLA_COMPONENT_PAYLOADS[43]);
         assert_eq!(recipes.first(), Some(&9));
         assert!(decode_item_stack_components(&slot_with_component(43, &recipes)).is_ok());
 

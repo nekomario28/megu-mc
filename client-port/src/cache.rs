@@ -112,6 +112,15 @@ const fn neighbor_slots() -> [[[usize; 3]; 3]; 3] {
 
 const NEIGHBOR_SLOTS: [[[usize; 3]; 3]; 3] = neighbor_slots();
 
+/// Return payload of
+/// [`MeshCache::rebuild_dirty_ordered_with_baked_models`]: the sections that
+/// were rebuilt this frame, paired with the baked-model face sidecar each one
+/// carries beside its shared [`MeshPayload`].
+pub type BakedRebuildBatch = (
+    Vec<SectionCoord>,
+    Vec<(SectionCoord, Arc<Vec<BakedTerrainFace>>)>,
+);
+
 /// Lock-free mesh-job input: an immutable snapshot of one section plus its 26
 /// neighbors, captured as `Arc` clones only — no voxel data is copied. Safe to
 /// send to any worker thread (`Send + Sync`) and to keep building from after
@@ -1245,10 +1254,7 @@ impl MeshCache {
         planes: &[[f32; 4]],
         cache: &mut BakedBlockStateCache,
         catalog_epoch: u64,
-    ) -> (
-        Vec<SectionCoord>,
-        Vec<(SectionCoord, Arc<Vec<BakedTerrainFace>>)>,
-    ) {
+    ) -> BakedRebuildBatch {
         self.upload_budget.begin_frame();
         let normal_byte_cap = self.upload_budget.max_upload_bytes_per_frame;
         let normal_work_cap = self.upload_budget.max_upload_work_us_per_frame;

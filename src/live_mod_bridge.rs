@@ -299,16 +299,11 @@ use mod_offload::lazy_catchup::{
     MachineCatchUpReport, MachineCatchUpState, MILLI_PER_ITEM,
 };
 
-// The megu binary path-mounts `proto/src/wire.rs` directly rather than
-// depending on the `megu-proto` crate. Mount the two loader-protocol modules
-// through the same boundary so the live bridge can hand its real runtime
-// channel set to NeoForge/Fabric negotiation without duplicating the codec.
+// Re-export the two loader-protocol modules from `megu-proto` so the live
+// bridge hands its real runtime channel set to NeoForge/Fabric negotiation
+// without duplicating or path-mounting the codec.
 #[cfg(feature = "mod-suite")]
-#[path = "../proto/src/channel_router.rs"]
-pub mod channel_router;
-#[cfg(feature = "mod-suite")]
-#[path = "../proto/src/neoforge_negotiation.rs"]
-pub mod neoforge_negotiation;
+pub use megu_proto::{channel_router, neoforge_negotiation};
 
 // The bridge speaks protocol 767 (Minecraft 1.21.1) exclusively — the release
 // every adapter target pins. `megu_core`'s shared version table is the
@@ -2868,96 +2863,13 @@ fn live_mod_suite() -> &'static Mutex<LiveModSuite> {
     SUITE.get_or_init(|| Mutex::new(LiveModSuite::new()))
 }
 
-/// The one authoritative modded block table plus the provenance that produced
-/// it.
 #[cfg(feature = "mod-suite")]
-#[derive(Clone, Debug)]
-struct LiveModBlockRegistryAuthority {
-    registry: std::sync::Arc<create_adapter::blockstates::CreateBlockRegistry>,
-    provenance: create_adapter::blockstates::RegistryProvenance,
-}
-
-/// Published by [`LiveModSuite::scan_mods_dir`] (via
-/// [`live_mod_publish_block_registry`]) and read by
-/// [`live_mod_block_registry`]. Separate from the suite lock on purpose:
-/// `BReg::load` reads the table while the vanilla table is built, and the two
-/// mutexes are only ever taken suite→authority, never the other way round.
-#[cfg(feature = "mod-suite")]
-fn live_mod_block_registry_slot() -> &'static Mutex<Option<LiveModBlockRegistryAuthority>> {
-    static AUTHORITY: OnceLock<Mutex<Option<LiveModBlockRegistryAuthority>>> = OnceLock::new();
-    AUTHORITY.get_or_init(|| Mutex::new(None))
-}
-
-/// Publish (`Some`) or clear (`None`) the authoritative modded block table.
-/// `scan_mods_dir` is the only production caller, so the table and the MRS1
-/// plan it feeds always describe the same JAR set.
-#[cfg(feature = "mod-suite")]
-fn live_mod_publish_block_registry(built: Option<create_adapter::blockstates::JarFirstRegistry>) {
-    let published = built.map(|built| {
-        let provenance = built.provenance();
-        eprintln!("[live-mods] block registry: {}", provenance.summary());
-        LiveModBlockRegistryAuthority {
-            registry: std::sync::Arc::new(built.into_registry()),
-            provenance,
-        }
-    });
-    let mut slot = live_mod_block_registry_slot()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    *slot = published;
-}
-
-/// The published authoritative modded block table, when a `MEGU_MODS_DIR`
-/// scan produced one. Every consumer of modded state ids — the dense server
-/// table, the MRS1 plan, `/setblock`, and the Create runtime — projects this
-/// one table.
-#[cfg(feature = "mod-suite")]
-pub(crate) fn live_mod_block_registry(
-) -> Option<std::sync::Arc<create_adapter::blockstates::CreateBlockRegistry>> {
-    live_mod_block_registry_slot()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map(|authority| std::sync::Arc::clone(&authority.registry))
-}
-
-/// Provenance of the published table — `None` when no scan published one, i.e.
-/// the catalog `Provenance::NameFallback` arm is what answers.
-#[cfg(feature = "mod-suite")]
-pub(crate) fn live_mod_block_registry_provenance(
-) -> Option<create_adapter::blockstates::RegistryProvenance> {
-    live_mod_block_registry_slot()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map(|authority| authority.provenance)
-}
-
-/// Log the catalog-only (`Provenance::NameFallback`) table once per process.
-/// Called by `BReg::extend_mod_blocks` when no JAR blockstate table exists, so
-/// a catalog-derived id space is always visible in the boot log instead of
-/// looking like JAR knowledge.
-#[cfg(feature = "mod-suite")]
-pub(crate) fn live_mod_log_catalog_name_fallback() {
-    static LOGGED: OnceLock<()> = OnceLock::new();
-    LOGGED.get_or_init(|| {
-        let base = create_adapter::blockstates::DEFAULT_BASE_STATE_ID;
-        let fallback = create_adapter::blockstates::create_jar_first_registry(
-            base,
-            &create_adapter::blockstates::core_create_block_defs(),
-            &std::collections::BTreeMap::new(),
-        );
-        match fallback {
-            Ok(built) => eprintln!(
-                "[live-mods] block registry: no JAR blockstates — catalog NameFallback: {}",
-                built.summary()
-            ),
-            Err(error) => eprintln!(
-                "[live-mods] block registry: catalog NameFallback table rejected: {error:?}"
-            ),
-        }
-    });
-}
+use crate::block_registry::{
+    live_mod_block_registry, live_mod_block_registry_provenance,
+    live_mod_log_catalog_name_fallback, live_mod_publish_block_registry,
+};
+#[cfg(all(test, feature = "mod-suite"))]
+use crate::block_registry::live_mod_block_registry_slot;
 
 /// Lock-free "a mod event hook might fire" gate consulted by every live
 /// dispatch site: vanilla and zero-mod servers pay exactly one relaxed
@@ -12387,11 +12299,11 @@ impl ModRespawnRegistry {
         };
         set(
             megu_core::ext_gate::ExtSeam::RespawnPoint,
-            !self.roles.is_empty() || self.point_hooks.len() > 0,
+            !self.roles.is_empty() || !self.point_hooks.is_empty(),
         );
         set(
             megu_core::ext_gate::ExtSeam::Respawn,
-            self.respawn_hooks.len() > 0,
+            !self.respawn_hooks.is_empty(),
         );
     }
 

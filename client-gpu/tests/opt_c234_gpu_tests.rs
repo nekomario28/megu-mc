@@ -83,7 +83,7 @@ fn draw_light_mask_matches_port_compute_region_light_mask() {
             ]);
         }
         // Degenerate entries must fail closed (bit clear) in both.
-        if n >= 2 && case % 3 == 0 {
+        if n >= 2 && case.is_multiple_of(3) {
             positions[0][3] = -1.0;
             positions[1][3] = f32::NAN;
         }

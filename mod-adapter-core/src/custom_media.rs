@@ -1715,7 +1715,7 @@ impl CustomMediaRegistry {
                     variant_id,
                     asset_id,
                     source_path: texture_path,
-                    bytes: *texture_bytes,
+                    bytes: texture_bytes,
                     declared_blocks: Some((definition.width, definition.height)),
                 });
                 continue;
@@ -1761,7 +1761,7 @@ impl CustomMediaRegistry {
                 variant_id: format!("{namespace}:{}", path_without_extension(relative)),
                 asset_id: format!("{namespace}:{}", path_without_extension(relative)),
                 source_path: (*path).to_string(),
-                bytes: *bytes,
+                bytes,
                 declared_blocks,
             });
         }
@@ -2054,7 +2054,7 @@ impl MediaStreamScheduler {
             let distance = distance_blocks(player_pos, canvas.pos);
             // `NaN` and out-of-radius distances both fail this test, so a
             // corrupt player position culls instead of streaming blindly.
-            if !(distance <= self.max_view_blocks) {
+            if distance.is_nan() || distance > self.max_view_blocks {
                 plan.culled += 1;
                 continue;
             }
@@ -2085,10 +2085,10 @@ impl MediaStreamScheduler {
                 break;
             }
             let (digest, lod) = key;
-            if !self.cursors.contains_key(&key) {
+            if let std::collections::btree_map::Entry::Vacant(slot) = self.cursors.entry(key) {
                 match Self::build_cursor(registry, &key) {
                     Ok(cursor) => {
-                        self.cursors.insert(key, cursor);
+                        slot.insert(cursor);
                     }
                     Err(_) => {
                         plan.skipped_unavailable += 1;
@@ -2099,18 +2099,15 @@ impl MediaStreamScheduler {
             let Some(cursor) = self.cursors.get_mut(&key) else {
                 continue;
             };
-            loop {
-                let Some(frame) = cursor.frames.get(cursor.next) else {
-                    break;
-                };
-                let cost = MMV1_HEADER_LEN + frame.len();
+            while let Some(frame_len) = cursor.frames.get(cursor.next).map(Vec::len) {
+                let cost = MMV1_HEADER_LEN + frame_len;
                 if cost > budget_bytes.saturating_sub(plan.bytes) {
                     break;
                 }
                 plan.chunks.push(MediaTickChunk {
                     digest,
                     lod,
-                    frame: frame.clone(),
+                    frame: cursor.frames[cursor.next].clone(),
                 });
                 plan.bytes += cost;
                 cursor.next += 1;
@@ -2963,7 +2960,7 @@ mod tests {
         let mut bad_kind = encoded.clone();
         bad_kind[4] = 0x7F;
         assert!(MediaWireMessage::decode(&bad_kind).is_err());
-        assert!(MediaWireMessage::decode(&[b'M', b'M', b'V', b'1']).is_err());
+        assert!(MediaWireMessage::decode(b"MMV1").is_err());
 
         // HAVE frame above the per-frame digest cap, both on encode and on a
         // hand-built decode.

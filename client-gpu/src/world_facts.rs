@@ -221,7 +221,7 @@ impl WorldFacts {
                         entry
                             .get("ordinal")
                             .and_then(JsonValue::as_i64)
-                            .map_or(index as i64, |ordinal| ordinal)
+                            .unwrap_or(index as i64)
                             .clamp(i32::MIN as i64, i32::MAX as i64) as i32
                     };
                     Some(MobVariantEntry {

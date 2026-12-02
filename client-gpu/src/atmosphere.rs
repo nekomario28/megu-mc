@@ -2810,8 +2810,8 @@ impl VolumetricLightPass {
         target_format: wgpu::TextureFormat,
         pipeline_cache: Option<&wgpu::PipelineCache>,
     ) -> Self {
-        let half_width = (width.max(1) + 1) / 2;
-        let half_height = (height.max(1) + 1) / 2;
+        let half_width = width.max(1).div_ceil(2);
+        let half_height = height.max(1).div_ceil(2);
 
         let raymarch_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {

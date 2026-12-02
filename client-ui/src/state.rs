@@ -7856,8 +7856,8 @@ impl ChatSession {
             self.suggestions_dirty = false;
             return;
         }
-        if token.starts_with('/') {
-            let prefix = token[1..].to_lowercase();
+        if let Some(stripped) = token.strip_prefix('/') {
+            let prefix = stripped.to_lowercase();
             for cmd in crate::sign_and_chat::DEFAULT_COMMANDS
                 .iter()
                 .map(|s| s.to_string())

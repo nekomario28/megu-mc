@@ -5,9 +5,7 @@
       "main"
     ],
     [
-      "brigadier_wire",
-      "channel_router",
-      "seamless_portal"
+      "brigadier_wire"
     ],
     [
       "block_overlay",
@@ -16,7 +14,6 @@
       "landing",
       "effects",
       "minecart",
-      "neoforge_negotiation",
       "spawner",
       "tick_persistence",
       "stream_gen",
@@ -53,6 +50,9 @@
       "generated_content"
     ],
     [
+      "pack_source"
+    ],
+    [
       "json",
       "generation_math",
       "generation_leaf_queue",
@@ -74,8 +74,7 @@
       "chunkprof",
       "lockprof",
       "loopprof",
-      "tickprof",
-      "wire"
+      "tickprof"
     ]
   ],
   "explicit_generation_modules": [
@@ -88,6 +87,7 @@
     "generation_providers",
     "generation_context",
     "worldgen",
+    "pack_source",
     "block_registry",
     "json",
     "generation_math",
@@ -112,16 +112,24 @@
       "json"
     ],
     [
+      "block_registry",
+      "pack_source"
+    ],
+    [
       "brigadier_wire",
       "brigadier"
     ],
     [
-      "channel_router",
-      "neoforge_negotiation"
-    ],
-    [
       "chest_loot",
       "generation_math"
+    ],
+    [
+      "effects",
+      "json"
+    ],
+    [
+      "effects",
+      "structure_transform"
     ],
     [
       "effects",
@@ -265,10 +273,6 @@
     ],
     [
       "main",
-      "channel_router"
-    ],
-    [
-      "main",
       "chest_loot"
     ],
     [
@@ -369,15 +373,11 @@
     ],
     [
       "main",
-      "neoforge_negotiation"
+      "pack_source"
     ],
     [
       "main",
       "scheduled_ticks"
-    ],
-    [
-      "main",
-      "seamless_portal"
     ],
     [
       "main",
@@ -434,10 +434,6 @@
     [
       "main",
       "wasm_host_bridge"
-    ],
-    [
-      "main",
-      "wire"
     ],
     [
       "main",
@@ -508,16 +504,12 @@
       "structure_transform"
     ],
     [
-      "neoforge_negotiation",
-      "wire"
+      "pack_source",
+      "json"
     ],
     [
       "scheduled_ticks",
       "generation_math"
-    ],
-    [
-      "seamless_portal",
-      "wire"
     ],
     [
       "spawner",
@@ -630,6 +622,10 @@
     [
       "worldgen",
       "json"
+    ],
+    [
+      "worldgen",
+      "pack_source"
     ],
     [
       "worldgen",

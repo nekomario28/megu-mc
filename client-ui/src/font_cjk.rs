@@ -6352,21 +6352,16 @@ pub fn unihex_advance_span(span: u32) -> u32 {
 /// applying the provider's `size_overrides`, and the bake uploads only those
 /// columns, so a glyph whose ink starts at column `n` is left-aligned at the
 /// pen instead of being offset by `n / 2` px.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// `Default` is the empty span, `0..=0` — one blank column: Vanilla's
+/// zero-glyph rule (`fls$f.d()`: `combined == 0` ⇒ `(0, width)`) resolves to
+/// the same span a `Default` glyph carries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UnihexInkSpan {
     /// First inked column of the provider grid.
     pub left: u8,
     /// Last inked column, inclusive.
     pub right: u8,
-}
-
-impl Default for UnihexInkSpan {
-    fn default() -> Self {
-        // Vanilla's zero-glyph rule (`fls$f.d()`: `combined == 0` ⇒
-        // `(0, width)`) resolves to the same empty span a `Default` glyph
-        // carries; `0..=0` is one blank column.
-        Self { left: 0, right: 0 }
-    }
 }
 
 impl UnihexInkSpan {
@@ -6415,7 +6410,7 @@ pub const MISSING_GLYPH_ADVANCE: u32 = 6;
 
 /// One `MISSING` row mask, derived from the box width rather than tabulated:
 /// the face is "every pixel of the 5×8 box lit".
-pub const MISSING_GLYPH_ROW: u8 = u8::MAX << (8 - MISSING_GLYPH_WIDTH as u32);
+pub const MISSING_GLYPH_ROW: u8 = u8::MAX << (8 - MISSING_GLYPH_WIDTH);
 
 /// Vanilla `MissingGlyph` `MISSING` bitmap rows (`flj.d()`), MSB = leftmost.
 pub const MISSING_GLYPH_ROWS: [u8; MISSING_GLYPH_HEIGHT as usize] = [MISSING_GLYPH_ROW; 8];

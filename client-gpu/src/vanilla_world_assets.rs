@@ -347,7 +347,7 @@ fn procedural_texture(key: AssetKey) -> DecodedRgbaTexture {
         for x in 0..width {
             let at = (y as usize * width as usize + x as usize) * 4;
             let edge = x == 0 || y == 0 || x + 1 == width || y + 1 == height;
-            let checker = ((x / 4) + (y / 4) + u32::from(seed)) % 2 == 0;
+            let checker = ((x / 4) + (y / 4) + u32::from(seed)).is_multiple_of(2);
             let (rgb, alpha) = match key {
                 AssetKey::Environment(VanillaEnvTexture::Sun) => (
                     [255, 210, 70],

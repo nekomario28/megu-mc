@@ -219,7 +219,7 @@ fn water_entry_scales_with_impact_speed() {
 fn item_drop_is_a_tiny_plop_and_golem_is_a_big_splash() {
     let mut item = fancy_sim(VfxHardwareTier::High);
     item.emit_fluid_entry(&entry(FluidEntryBody::ItemDrop, 1.0, false));
-    assert!(droplets(&item) >= 1 && droplets(&item) <= 4);
+    assert!((1..=4).contains(&droplets(&item)));
     assert!(rings(&item).iter().all(|r| *r < 1.0));
 
     let mut golem = fancy_sim(VfxHardwareTier::High);

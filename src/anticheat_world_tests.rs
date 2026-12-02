@@ -787,8 +787,10 @@ fn worldgen_chunk_packet_lists_every_be_bearing_state() {
         let sent = wire_states(dim, cx, cz, &mut gen);
         // The expected `BlockEntityInfo` set: every sent state with a pinned
         // entry, minus the anti-xray buried filter the encoder applies.
-        let mut expected: std::collections::BTreeMap<(i32, i32, i32), (i64, Vec<u8>, u32)> =
-            std::collections::BTreeMap::new();
+        type ExpectedBlockEntity = (i64, Vec<u8>, u32);
+        type ExpectedBlockEntities =
+            std::collections::BTreeMap<(i32, i32, i32), ExpectedBlockEntity>;
+        let mut expected: ExpectedBlockEntities = ExpectedBlockEntities::new();
         for (sec, section) in sent.iter().enumerate() {
             let sy = dim.min_y() + sec as i32 * 16;
             for (idx, &st) in section.iter().enumerate() {

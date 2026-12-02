@@ -2863,7 +2863,7 @@ fn jvms_insn_width(code: &[u8], pc: usize) -> Option<usize> {
             // tableswitch: alignment padding + default/low/high + jump table
             0xaa => {
                 let mut at = pc + 1;
-                while at % 4 != 0 {
+                while !at.is_multiple_of(4) {
                     code.get(at)?;
                     at += 1;
                 }
@@ -2882,7 +2882,7 @@ fn jvms_insn_width(code: &[u8], pc: usize) -> Option<usize> {
             // lookupswitch: alignment padding + default + npairs + pairs
             0xab => {
                 let mut at = pc + 1;
-                while at % 4 != 0 {
+                while !at.is_multiple_of(4) {
                     code.get(at)?;
                     at += 1;
                 }

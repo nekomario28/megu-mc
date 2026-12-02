@@ -1733,7 +1733,7 @@ mod tests {
         ]);
         fs::write(&zip_path, blob).unwrap();
 
-        let stack = ResourcePackStack::from_paths(&[zip_path.clone()]).unwrap();
+        let stack = ResourcePackStack::from_paths(std::slice::from_ref(&zip_path)).unwrap();
         let (winner, bytes) = stack
             .resolve_bytes("assets/demo/textures/a.png")
             .expect("zip entry must resolve");
@@ -1941,7 +1941,7 @@ mod tests {
         );
         write_file(&pack, "new_assets/assets/demo/textures/a.png", b"OVERLAY");
 
-        let stack = ResourcePackStack::from_paths(&[pack.clone()]).unwrap();
+        let stack = ResourcePackStack::from_paths(std::slice::from_ref(&pack)).unwrap();
         assert!(stack.warnings().is_empty(), "{:?}", stack.warnings());
         let meta = stack.meta(0).unwrap();
         assert_eq!(meta.overlays.len(), 2);
@@ -1993,7 +1993,7 @@ mod tests {
         write_file(&pack, "first/assets/demo/x.txt", b"FIRST");
         write_file(&pack, "second/assets/demo/x.txt", b"SECOND");
 
-        let stack = ResourcePackStack::from_paths(&[pack.clone()]).unwrap();
+        let stack = ResourcePackStack::from_paths(std::slice::from_ref(&pack)).unwrap();
         let (_, bytes) = stack.resolve_bytes("assets/demo/x.txt").unwrap();
         assert_eq!(bytes, b"SECOND");
         let _ = fs::remove_dir_all(&pack);
@@ -2014,7 +2014,7 @@ mod tests {
         ]);
         fs::write(&zip_path, blob).unwrap();
 
-        let stack = ResourcePackStack::from_paths(&[zip_path.clone()]).unwrap();
+        let stack = ResourcePackStack::from_paths(std::slice::from_ref(&zip_path)).unwrap();
         assert!(stack.warnings().is_empty(), "{:?}", stack.warnings());
         let (_, bytes) = stack.resolve_bytes("assets/demo/a.png").unwrap();
         assert_eq!(bytes, b"OVERLAY");
@@ -2056,7 +2056,7 @@ mod tests {
             r#"{"pack":{"pack_format":34},"overlays":{"entries":[{"formats":34,"directory":"../evil"}]}}"#,
         );
         write_file(&pack, "assets/demo/x.txt", b"BASE");
-        let stack = ResourcePackStack::from_paths(&[pack.clone()]).unwrap();
+        let stack = ResourcePackStack::from_paths(std::slice::from_ref(&pack)).unwrap();
         assert!(stack.meta(0).unwrap().overlays.is_empty());
         assert!(
             stack
@@ -2159,7 +2159,7 @@ mod tests {
         let old = temp_pack_dir("compat-old");
         write_mcmeta_raw(&old, r#"{"pack":{"pack_format":15}}"#);
         write_file(&old, "assets/demo/x.txt", b"OLD");
-        let stack = ResourcePackStack::from_paths(&[old.clone()]).unwrap();
+        let stack = ResourcePackStack::from_paths(std::slice::from_ref(&old)).unwrap();
         assert!(
             stack.warnings().iter().any(|w| w.contains("TOO_OLD")),
             "{:?}",
@@ -2190,7 +2190,7 @@ mod tests {
     fn fingerprint_tracks_pack_content_changes() {
         let dir = temp_pack_dir("fingerprint");
         write_file(&dir, "assets/minecraft/textures/a.png", b"AAA");
-        let stack = ResourcePackStack::from_paths(&[dir.clone()]).unwrap();
+        let stack = ResourcePackStack::from_paths(std::slice::from_ref(&dir)).unwrap();
         let first = stack.fingerprint();
         assert_ne!(first, 0);
 
@@ -2221,7 +2221,7 @@ mod tests {
     fn unsafe_paths_never_resolve() {
         let dir = temp_pack_dir("unsafe");
         write_file(&dir, "assets/minecraft/textures/a.png", b"A");
-        let stack = ResourcePackStack::from_paths(&[dir.clone()]).unwrap();
+        let stack = ResourcePackStack::from_paths(std::slice::from_ref(&dir)).unwrap();
         for bad in [
             "../escape.png",
             "assets/../escape.png",

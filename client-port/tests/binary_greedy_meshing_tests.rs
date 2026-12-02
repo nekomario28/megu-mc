@@ -279,7 +279,7 @@ fn flat_slab_open_sides_merge_to_six_quads() {
 #[test]
 fn checkerboard_matches_naive_oracle() {
     let mut fixture = Fixture::new();
-    fixture.set_blocks_where(Block::opaque_cube(4), |x, y, z| (x + y + z) % 2 == 0);
+    fixture.set_blocks_where(Block::opaque_cube(4), |x, y, z| (x + y + z).is_multiple_of(2));
     let quads = assert_matches_naive(&fixture.view(), "checkerboard");
     // Every cube cell is isolated: 2048 cells x 6 faces, nothing merges.
     assert_eq!(quads.len(), 2048 * 6);

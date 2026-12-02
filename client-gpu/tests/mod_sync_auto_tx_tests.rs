@@ -186,7 +186,7 @@ impl MockServer {
     }
 }
 
-fn lock_routes<'a>(routes: &'a Mutex<MockRoutes>) -> std::sync::MutexGuard<'a, MockRoutes> {
+fn lock_routes(routes: &Mutex<MockRoutes>) -> std::sync::MutexGuard<'_, MockRoutes> {
     routes
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

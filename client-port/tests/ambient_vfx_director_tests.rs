@@ -215,7 +215,7 @@ fn director_alpha_of_applies_camera_guard() {
 
     // No camera: authored alpha only (mist_alpha pulses, bounded).
     let no_cam = director.alpha_of(&p);
-    assert!(no_cam >= 0.0 && no_cam <= 1.0);
+    assert!((0.0..=1.0).contains(&no_cam));
 
     // Camera right on the particle looking away: near fade → 0.
     director.set_camera(p.pos, [0.0, 0.0, 1.0]);

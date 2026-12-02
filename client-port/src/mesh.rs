@@ -1204,9 +1204,9 @@ const DIR_SEC_STRIDES: [(usize, usize, usize, isize); 6] = [
 /// triple over that order, which is exactly the pairing
 /// [`crate::ambient_occlusion::face_corners`] uses.
 ///
-/// Vanilla's corner brightness is `(side_a + side_b + gated_diagonal + centre)
-/// * 0.25` summed over `getShadeBrightness` (`isCollisionShapeFullBlock ? 0.2
-/// : 1.0`), so a corner carries five levels `0..=4` in
+/// Vanilla's corner brightness sums `(side_a + side_b + gated_diagonal +
+/// centre) * 0.25` over `getShadeBrightness` (`isCollisionShapeFullBlock ? 0.2 : 1.0`),
+/// so a corner carries five levels `0..=4` in
 /// [`crate::ambient_occlusion::AO_BRIGHTNESS`] order. The old occupancy-count
 /// ramp (`if both { 0 } else { 3 - a - b - d }`) is gone: it read only three
 /// samples, had no centre term and no diagonal gate, and diverged from
@@ -1293,6 +1293,17 @@ fn padded_occ(occ: &[u8; PAD_CELLS], p: [i32; 3]) -> Option<u8> {
     Some(occ[pad_index(pad[0], pad[1], pad[2])])
 }
 
+/// The pad strides one face cell's shading walk needs: the outward step into
+/// the neighbouring cell plus the two in-plane tangent steps. They are one
+/// `DIR_PAD_STRIDES` entry, so they travel together instead of as three
+/// positional `isize`s.
+#[derive(Clone, Copy)]
+struct PadStrides {
+    step: isize,
+    u: isize,
+    v: isize,
+}
+
 /// SAFETY invariant for callers: `pad_idx` must address an interior cell with
 /// padded coordinates `(px, py, pz)` each in `1..=16`, and `gate` must be the
 /// four [`face_gate_bits`] of that face cell.
@@ -1301,21 +1312,19 @@ unsafe fn shade_fast(
     occ: &[u8; PAD_CELLS],
     light: &[u8; PAD_CELLS],
     pad_idx: usize,
-    step_dir: isize,
-    su: isize,
-    sv: isize,
+    strides: PadStrides,
     opp_bit: u8,
     gate: u8,
 ) -> u64 {
-    let out = pad_idx.wrapping_add_signed(step_dir);
-    let i_mu = out.wrapping_add_signed(-su);
-    let i_pu = out.wrapping_add_signed(su);
-    let i_mv = out.wrapping_add_signed(-sv);
-    let i_pv = out.wrapping_add_signed(sv);
-    let i_mm = i_mu.wrapping_add_signed(-sv);
-    let i_pm = i_pu.wrapping_add_signed(-sv);
-    let i_pp = i_pu.wrapping_add_signed(sv);
-    let i_mp = i_mu.wrapping_add_signed(sv);
+    let out = pad_idx.wrapping_add_signed(strides.step);
+    let i_mu = out.wrapping_add_signed(-strides.u);
+    let i_pu = out.wrapping_add_signed(strides.u);
+    let i_mv = out.wrapping_add_signed(-strides.v);
+    let i_pv = out.wrapping_add_signed(strides.v);
+    let i_mm = i_mu.wrapping_add_signed(-strides.v);
+    let i_pm = i_pu.wrapping_add_signed(-strides.v);
+    let i_pp = i_pu.wrapping_add_signed(strides.v);
+    let i_mp = i_mu.wrapping_add_signed(strides.v);
 
     // SAFETY: caller guarantees `pad_idx` is an interior padded cell (1..=16)^3.
     unsafe {
@@ -1795,9 +1804,11 @@ fn cell_shade_bits<B: BorderStates>(
             cell.occ,
             cell.light,
             cell.pad_idx,
-            geom.pad_step,
-            geom.pad_u,
-            geom.pad_v,
+            PadStrides {
+                step: geom.pad_step,
+                u: geom.pad_u,
+                v: geom.pad_v,
+            },
             geom.opp_bit,
             gate,
         )
@@ -3353,21 +3364,19 @@ mod tests {
         occ: &[u8; PAD_CELLS],
         light: &[u8; PAD_CELLS],
         pad_idx: usize,
-        step_dir: isize,
-        su: isize,
-        sv: isize,
+        strides: PadStrides,
         opp_bit: u8,
         gate: u8,
     ) -> u64 {
-        let out = pad_idx.wrapping_add_signed(step_dir);
-        let i_mu = out.wrapping_add_signed(-su);
-        let i_pu = out.wrapping_add_signed(su);
-        let i_mv = out.wrapping_add_signed(-sv);
-        let i_pv = out.wrapping_add_signed(sv);
-        let i_mm = i_mu.wrapping_add_signed(-sv);
-        let i_pm = i_pu.wrapping_add_signed(-sv);
-        let i_pp = i_pu.wrapping_add_signed(sv);
-        let i_mp = i_mu.wrapping_add_signed(sv);
+        let out = pad_idx.wrapping_add_signed(strides.step);
+        let i_mu = out.wrapping_add_signed(-strides.u);
+        let i_pu = out.wrapping_add_signed(strides.u);
+        let i_mv = out.wrapping_add_signed(-strides.v);
+        let i_pv = out.wrapping_add_signed(strides.v);
+        let i_mm = i_mu.wrapping_add_signed(-strides.v);
+        let i_pm = i_pu.wrapping_add_signed(-strides.v);
+        let i_pp = i_pu.wrapping_add_signed(strides.v);
+        let i_mp = i_mu.wrapping_add_signed(strides.v);
 
         // SAFETY: the caller's fixture keeps every index inside the pads.
         unsafe {
@@ -3459,25 +3468,27 @@ mod tests {
         let mut occ = Box::new([0u8; PAD_CELLS]);
         let mut light = Box::new([0u8; PAD_CELLS]);
         let pad_idx = pad_index(8, 8, 8);
-        let step_dir = PAD_SLICE as isize;
-        let su = PAD_EDGE as isize;
-        let sv = 1isize;
-        let out = pad_idx.wrapping_add_signed(step_dir);
-        for (i, &ni) in neighbor_indices(out, su, sv).iter().enumerate() {
-            occ[ni] = u8::from(ring[i].occ) * opp_bit
+        let strides = PadStrides {
+            step: PAD_SLICE as isize,
+            u: PAD_EDGE as isize,
+            v: 1,
+        };
+        let out = pad_idx.wrapping_add_signed(strides.step);
+        for (i, &ni) in neighbor_indices(out, strides.u, strides.v).iter().enumerate() {
+            occ[ni] = (u8::from(ring[i].occ) * opp_bit)
                 | if ring[i].full { CUBE_BIT } else { 0 };
             light[ni] = ring[i].bl | (ring[i].sk << 4);
         }
         occ[out] = (if centre.full { CUBE_BIT } else { 0 })
-            | u8::from(centre.occ) * opp_bit;
+            | (u8::from(centre.occ) * opp_bit);
         light[pad_idx] = src_light;
         light[out] = center_light;
         // SAFETY: pad_index(8,8,8) is interior, so every neighbour index stays
         // inside the padded arrays.
         unsafe {
             (
-                shade_fast(&occ, &light, pad_idx, step_dir, su, sv, opp_bit, gate),
-                shade_ref(&occ, &light, pad_idx, step_dir, su, sv, opp_bit, gate),
+                shade_fast(&occ, &light, pad_idx, strides, opp_bit, gate),
+                shade_ref(&occ, &light, pad_idx, strides, opp_bit, gate),
             )
         }
     }

@@ -5294,7 +5294,7 @@ impl LiveSession {
     /// ([`Self::fog_mob_effect_state`]) — read this one function, so the light
     /// map and the fog can never fade on different ramps.
     fn darkness_blend_factor(&self) -> f32 {
-        let partial_tick = (self.status_effect_accumulator / 0.05).clamp(0.0, 1.0) as f32;
+        let partial_tick = (self.status_effect_accumulator / 0.05).clamp(0.0, 1.0);
         self.player_entity_id
             .and_then(|id| self.mob_effects.get(&id))
             .and_then(|effects| effects.get(&self.darkness_effect_id()))
@@ -9053,7 +9053,11 @@ impl LiveSession {
                 .zip(camera)
                 .map(|(a, b)| (a - b).powi(2))
                 .sum::<f64>();
-            if !(distance_sq <= crate::renderer::VANILLA_NAME_TAG_DISTANCE_SQR) {
+            // `dcmpg` also rejects a non-comparable (`NaN`) distance, so the
+            // comparison stays in its negated `<=` form.
+            let within_name_tag_range =
+                distance_sq <= crate::renderer::VANILLA_NAME_TAG_DISTANCE_SQR;
+            if !within_name_tag_range {
                 continue;
             }
             let meta = self.entity_metadata.get(eid);
@@ -9087,7 +9091,7 @@ impl LiveSession {
             let height = self
                 .entity_rigs
                 .get(eid)
-                .map_or(1.8f32, |spec| f32::from(spec.height));
+                .map_or(1.8f32, |spec| spec.height);
             out.push(EntityNameplate {
                 entity_id: *eid,
                 text: text.into_owned(),
@@ -9103,7 +9107,7 @@ impl LiveSession {
                 text_color: color,
             });
         }
-        out.sort_by(|a, b| a.entity_id.cmp(&b.entity_id));
+        out.sort_by_key(|a| a.entity_id);
         out
     }
 
@@ -25147,7 +25151,7 @@ mod nature_ambience_cache_tests {
             for cx in [-1, 0] {
                 let sections = (0..count)
                     .map(|index| {
-                        let state = if index % 2 == 0 { 0 } else { 1 };
+                        let state = if index.is_multiple_of(2) { 0 } else { 1 };
                         megu_client::world::StoredSection {
                             palette: megu_kernel::PalettedSection::new_single_bounded(
                                 state,

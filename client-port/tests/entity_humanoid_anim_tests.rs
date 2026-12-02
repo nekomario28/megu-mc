@@ -225,7 +225,7 @@ fn humanoid_attack_pose_matches_setup_attack_animation() {
         ..HumanoidAnim::default()
     };
     let pose = humanoid_setup_anim(anim);
-    let body_yaw = (t.sqrt() * 6.283_185_5).sin() * 0.2;
+    let body_yaw = (t.sqrt() * std::f32::consts::TAU).sin() * 0.2;
     close(body_yaw, -0.192_781, "sin(√0.5·2π)·0.2");
     close(pose.body.rotation[1], body_yaw, "body twist");
     let mut eased = 1.0 - t;
@@ -748,9 +748,9 @@ fn elytra_wings_emit_vanilla_geometry_and_pose_angles() {
     });
     let fly_left = elytra_wing_transform(-1.0, flying, 1.8);
     close(fly_left.0[0], -(0.261_799_4 + 0.349_065_84), "flying left xRot opens");
-    close(fly_left.0[2], -(0.261_799_4 + 1.570_796_4), "flying left zRot opens");
+    close(fly_left.0[2], -(0.261_799_4 + std::f32::consts::FRAC_PI_2), "flying left zRot opens");
     let fly_right = elytra_wing_transform(1.0, flying, 1.8);
-    close(fly_right.0[2], 0.261_799_4 + 1.570_796_4, "flying right zRot mirrors");
+    close(fly_right.0[2], 0.261_799_4 + std::f32::consts::FRAC_PI_2, "flying right zRot mirrors");
     // Sneaking (not flying): the tucked pose plus the 3 px root drop.
     let sneaking = EntityRigPose::from(EntityPose {
         sneaking: true,
@@ -759,7 +759,7 @@ fn elytra_wings_emit_vanilla_geometry_and_pose_angles() {
     let sneak_left = elytra_wing_transform(-1.0, sneaking, 1.8);
     close(sneak_left.0[0], -0.698_131_7, "sneak left xRot");
     close(sneak_left.0[1], -0.087_266_46, "sneak left yRot");
-    close(sneak_left.0[2], -0.785_398_2, "sneak left zRot");
+    close(sneak_left.0[2], -std::f32::consts::FRAC_PI_4, "sneak left zRot");
     close(sneak_left.1[1], -3.0 * 1.8 / 32.0, "sneak drops the wing root 3 px");
     // Non-player rigs never grow elytra wings.
     let zombie = classify_entity_rig(124).expect("zombie rig");

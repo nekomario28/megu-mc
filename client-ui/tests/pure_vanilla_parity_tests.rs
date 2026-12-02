@@ -1086,7 +1086,7 @@ fn poisoned_hardcore_resolves_the_poisoned_hardcore_sprites() {
 fn air_bubbles_follow_the_vanilla_supply_ratio() {
     // `Gui.renderPlayerHealth` fills `ceil((air - 2) * 10 / max)` bubbles and
     // bursts `ceil(air * 10 / max) - filled` — not fixed 30-unit buckets.
-    const KEYS: &[&'static str] = &["hud/air", "hud/air_bursting"];
+    const KEYS: &[&str] = &["hud/air", "hud/air_bursting"];
     let atlas = atlas_with(KEYS, 9, 9);
 
     // 280/300: ceil(2780/300) = 10 full and ceil(2800/300) = 10 total.
@@ -1127,7 +1127,7 @@ fn air_bubbles_follow_the_vanilla_supply_ratio() {
 fn hunger_effect_swaps_the_food_trio() {
     // `Gui.renderFood` picks `hud/food_{empty,half,full}_hunger` while
     // `player.hasEffect(MobEffects.HUNGER)`.
-    const KEYS: &[&'static str] = &[
+    const KEYS: &[&str] = &[
         "hud/food_empty",
         "hud/food_full",
         "hud/food_half",
@@ -1169,7 +1169,7 @@ fn crosshair_attack_indicator_uses_the_vanilla_plate_and_crop() {
     // `Gui.renderCrosshair`: 16×4 background at `(w/2 - 8, h/2 - 7 + 16)` with
     // the progress sprite cropped to `(int)(strength * 17)` px. The old
     // invented 90×4 bordered bar is gone.
-    const KEYS: &[&'static str] = &[
+    const KEYS: &[&str] = &[
         "hud/crosshair",
         "hud/crosshair_attack_indicator_background",
         "hud/crosshair_attack_indicator_progress",

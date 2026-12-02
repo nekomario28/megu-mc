@@ -723,10 +723,10 @@ mod tests {
             let shape = quad_shape(&full);
             let mut row_sums = [0.0f32; 4];
             let mut column_sums = [0.0f32; 4];
-            for corner in 0..4 {
+            for (corner, row_sum) in row_sums.iter_mut().enumerate() {
                 let weights = shape_weights(direction, corner, &shape);
                 for pair in 0..4 {
-                    row_sums[corner] += weights[pair];
+                    *row_sum += weights[pair];
                     column_sums[pair] += weights[pair];
                 }
                 assert!(
@@ -804,9 +804,9 @@ mod tests {
     fn every_face_runs_the_shape_blend() {
         assert_eq!(DO_NON_CUBIC_WEIGHT, [true; 6]);
         // Every `SizeInfo` index addresses the twelve-entry shape array.
-        for direction in 0..6 {
-            for corner in 0..4 {
-                for index in SHAPE_WEIGHT_INDICES[direction][corner] {
+        for face_weights in &SHAPE_WEIGHT_INDICES {
+            for corner_weights in face_weights {
+                for &index in corner_weights {
                     assert!(usize::from(index) < 12);
                 }
             }

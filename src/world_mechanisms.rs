@@ -5234,7 +5234,7 @@ fn tick_trial_chambers(
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut stale: Vec<DimBlockPos> = Vec::new();
-        for (&(vault_dim, x, y, z), _) in vaults.iter() {
+        for &(vault_dim, x, y, z) in vaults.keys() {
             if vault_dim != dim {
                 continue;
             }
@@ -16113,6 +16113,7 @@ mod block_overlay {
             true
         }
 
+        #[cfg(test)]
         pub(crate) fn get_overlay(&self, dim: DimId, pos: BlockPos) -> Option<&BlockOverlayEntry> {
             self.dims.get(&dim)?.get(&pos)
         }
@@ -16136,12 +16137,9 @@ mod block_overlay {
         }
 
         /// Live cell count for `dim`; used by tests and mod diagnostics.
+        #[cfg(test)]
         pub(crate) fn len(&self, dim: DimId) -> usize {
             self.dims.get(&dim).map_or(0, HashMap::len)
-        }
-
-        pub(crate) fn is_empty(&self, dim: DimId) -> bool {
-            self.len(dim) == 0
         }
 
         /// Snapshot of `dim`'s overlays as owned entries, so a caller can
@@ -16164,6 +16162,7 @@ mod block_overlay {
     /// Mod-facing attach point: overlay `entry` onto `pos` in `dim` without
     /// touching the block state underneath. `false` means rejected (see
     /// [`BlockOverlayStore::set_overlay`]).
+    #[cfg(test)]
     pub(crate) fn block_overlay_set(dim: DimId, pos: BlockPos, entry: BlockOverlayEntry) -> bool {
         block_overlay_store()
             .lock()
@@ -16172,6 +16171,7 @@ mod block_overlay {
     }
 
     /// Mod-facing query: the overlay on `pos`, cloned, or `None`.
+    #[cfg(test)]
     pub(crate) fn block_overlay_get(dim: DimId, pos: BlockPos) -> Option<BlockOverlayEntry> {
         block_overlay_store()
             .lock()
@@ -16182,6 +16182,7 @@ mod block_overlay {
 
     /// Mod-facing removal: clears the overlay on `pos`, answering what was
     /// there.
+    #[cfg(test)]
     pub(crate) fn block_overlay_remove(dim: DimId, pos: BlockPos) -> Option<BlockOverlayEntry> {
         block_overlay_store()
             .lock()
@@ -16242,14 +16243,10 @@ mod block_overlay {
         (effective_temp > melt_temp_threshold).then_some(current_layers - 1)
     }
 
-    /// The armed weather/sunlight rule a mod installs. `None` — the default
-    /// — keeps [`weather_sunlight_tick`] a no-op, which is what leaves
-    /// vanilla snow behaviour untouched.
-    #[derive(Clone, Copy)]
-    struct WeatherSunlightRule {
-        season_temp_offset: f32,
-        melt_temp_threshold: f32,
-    }
+    /// The armed weather/sunlight rule `(season_temp_offset, melt_temp_threshold)`
+    /// a mod installs. `None` — the default — keeps [`weather_sunlight_tick`] a
+    /// no-op, which is what leaves vanilla snow behaviour untouched.
+    type WeatherSunlightRule = (f32, f32);
 
     fn weather_sunlight_rule() -> &'static Mutex<Option<WeatherSunlightRule>> {
         static RULE: OnceLock<Mutex<Option<WeatherSunlightRule>>> = OnceLock::new();
@@ -16259,19 +16256,18 @@ mod block_overlay {
     /// Arm the weather/sunlight overlay pass with the mod's seasonal offset
     /// and melt threshold. Non-finite values are rejected: they could only
     /// produce a rule that never melts.
+    #[cfg(any(test, feature = "mod-suite"))]
     pub(crate) fn arm_weather_sunlight_rule(season_temp_offset: f32, melt_temp_threshold: f32) {
         if !season_temp_offset.is_finite() || !melt_temp_threshold.is_finite() {
             return;
         }
         *weather_sunlight_rule()
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(WeatherSunlightRule {
-            season_temp_offset,
-            melt_temp_threshold,
-        });
+            .unwrap_or_else(|e| e.into_inner()) = Some((season_temp_offset, melt_temp_threshold));
     }
 
     /// Disarm the pass; the next [`weather_sunlight_tick`] is a no-op again.
+    #[cfg(any(test, feature = "mod-suite"))]
     pub(crate) fn disarm_weather_sunlight_rule() {
         *weather_sunlight_rule()
             .lock()
@@ -16327,7 +16323,7 @@ mod block_overlay {
         let rule = *weather_sunlight_rule()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let Some(rule) = rule else {
+        let Some((season_temp_offset, melt_temp_threshold)) = rule else {
             return;
         };
         let cells = block_overlay_store()
@@ -16371,11 +16367,11 @@ mod block_overlay {
                 sky_light,
                 block_light: random_tick_block_light(reg, dim, x, y, z),
                 base_temp,
-                season_temp_offset: rule.season_temp_offset,
+                season_temp_offset,
                 is_daytime,
             };
             if let Some(remaining) =
-                eval_sunny_snow_melt(ctx, entry.layers, rule.melt_temp_threshold)
+                eval_sunny_snow_melt(ctx, entry.layers, melt_temp_threshold)
             {
                 updates.push((pos, entry, remaining));
             }

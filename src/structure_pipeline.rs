@@ -2252,16 +2252,12 @@ pub(crate) fn fortress_spawn_bounds(g: &mut Gen, cx: i32, cz: i32) -> Vec<(BB, V
 /// scans stands in for that index.
 pub(crate) fn structure_tag_contains_pos(
     g: &mut Gen,
-    tag: &str,
+    wanted: &std::collections::HashSet<String>,
     pos: (i32, i32, i32),
 ) -> bool {
     let Some(d) = defs() else {
         return false;
     };
-    let wanted: std::collections::HashSet<String> =
-        crate::datapack_tag_members("worldgen/structure", tag)
-            .into_iter()
-            .collect();
     if wanted.is_empty() {
         return false;
     }

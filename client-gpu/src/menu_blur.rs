@@ -509,7 +509,7 @@ mod tests {
         assert_eq!(MENU_BLUR_PASSES.len(), 6);
         for (index, (dir_x, dir_y, multiplier)) in MENU_BLUR_PASSES.iter().enumerate() {
             assert_eq!(*multiplier, 1.0, "pass {index} multiplier");
-            if index % 2 == 0 {
+            if index.is_multiple_of(2) {
                 assert_eq!(
                     (*dir_x, *dir_y),
                     (1.0, 0.0),

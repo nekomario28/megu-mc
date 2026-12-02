@@ -260,6 +260,19 @@ enum PlayerEyePose {
     FallFlying,
 }
 
+/// The flags `Player.updatePlayerPose` reads, as one value: the shift key, the
+/// fall-flying pose bit, the swimming bit and the connection's
+/// `abilities.flying` (`ServerboundPlayerAbilitiesPacket` is its server
+/// authority). Threading one struct keeps the pose resolver from growing a
+/// boolean per pose.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PlayerPoseFlags {
+    pub(crate) sneaking: bool,
+    pub(crate) fall_fly: bool,
+    pub(crate) swimming: bool,
+    pub(crate) abilities_flying: bool,
+}
+
 /// 1.21.1 `Player.<clinit>` (`cmx`) pose eye heights:
 /// standing `1.62f`, crouching `1.27f`, sleeping `0.2f`, and `0.4f` for every
 /// `0.6`-high pose — fall-flying, swimming, and the 1x1 trapdoor crawl share it.
@@ -345,7 +358,18 @@ fn player_eye_height_at(
     fall_fly: bool,
     swimming: bool,
 ) -> f32 {
-    player_eye_height_at_for_state(dim, x, y, z, sneaking, fall_fly, swimming, false)
+    player_eye_height_at_for_state(
+        dim,
+        x,
+        y,
+        z,
+        PlayerPoseFlags {
+            sneaking,
+            fall_fly,
+            swimming,
+            abilities_flying: false,
+        },
+    )
 }
 
 /// The collision-aware resolver with the `abilities.flying` bit: `sneaking`
@@ -357,11 +381,14 @@ pub(crate) fn player_eye_height_at_for_state(
     x: f64,
     y: f64,
     z: f64,
-    sneaking: bool,
-    fall_fly: bool,
-    swimming: bool,
-    abilities_flying: bool,
+    flags: PlayerPoseFlags,
 ) -> f32 {
+    let PlayerPoseFlags {
+        sneaking,
+        fall_fly,
+        swimming,
+        abilities_flying,
+    } = flags;
     let pose = if fall_fly || swimming {
         player_eye_pose_from_flags(sneaking, fall_fly, swimming, false, abilities_flying)
     } else if sneaking && !abilities_flying && player_pose_fits(dim, x, y, z, 1.5) {

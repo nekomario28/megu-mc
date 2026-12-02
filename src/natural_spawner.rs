@@ -7,6 +7,10 @@ include!("spawn_costs.rs");
 type SpawnSourceList = Vec<((i32, i32, i32), u8)>;
 type FortressChunkRooms = Vec<([i32; 6], Vec<[i32; 6]>)>;
 type NetherSpawnLightCache = HashMap<(i32, i32), Vec<[u8; 2048]>>;
+/// `pinned_tag_members`' cache: one tag's normalized members per
+/// `(data directory, tag id)`. A tag file never changes inside a run, so the
+/// parsed membership is read once per tag instead of per spawn attempt.
+type PinnedTagMemberCache = OnceLock<Mutex<HashMap<(String, String), Vec<String>>>>;
 
 const SPAWN_CAP_MAGIC_NUMBER: u64 = 17 * 17;
 const SPAWN_MIN_PLAYER_DIST_SQ: f64 = 24.0 * 24.0;
@@ -355,6 +359,11 @@ pub(crate) fn evaluate_despawn(
 }
 
 /// Peaceful is checked before persistence in Mob.checkDespawn.
+///
+/// The parameters mirror `evaluate_despawn`'s vanilla inputs plus the two
+/// Peaceful facts the caller resolves, so grouping them into a struct would only
+/// rename the same arguments at every call site.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_despawn_with_peaceful(
     peaceful: bool,
     despawns_in_peaceful: bool,
@@ -388,6 +397,11 @@ pub(crate) fn evaluate_despawn_with_peaceful(
 ///
 /// `no_action_time` is read, not advanced: the caller owns the idle counter and
 /// applies [`DespawnDecision::ResetNoActionTime`].
+///
+/// Every parameter is one of `Mob.checkDespawn`'s own inputs, and the despawn
+/// passes in `mob_despawn` call this directly; bundling them would add a
+/// single-use struct in front of the vanilla signature without removing an input.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn check_despawn_decision(
     mob: &Mob,
     policy: DespawnPolicy,
@@ -731,7 +745,7 @@ fn pinned_tag_contains(dir: &str, id: &str, member: &str) -> bool {
 /// Members of one `data/<namespace>/<dir>/<id>.json` tag, normalized to
 /// namespaced ids and cached once: the tag files never change inside a run.
 fn pinned_tag_members(dir: &str, id: &str) -> Vec<String> {
-    static CACHE: OnceLock<Mutex<HashMap<(String, String), Vec<String>>>> = OnceLock::new();
+    static CACHE: PinnedTagMemberCache = OnceLock::new();
     let cache = CACHE.get_or_init(Mutex::default);
     let key = (dir.to_owned(), id.to_owned());
     if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {

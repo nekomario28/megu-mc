@@ -812,7 +812,7 @@ pub fn vanilla_glyph_placements(
         out.push(VanillaGlyphPlacement {
             codepoint: c as u32,
             x: pen,
-            bold_x: style.bold.then(|| pen + metric.bold_offset),
+            bold_x: style.bold.then_some(pen + metric.bold_offset),
             advance,
             metric,
         });
@@ -1543,6 +1543,7 @@ fn bitmap_cell_to_glyph(
 /// larger than the 16×16 transport canvas (`hdp` packs) are skipped — the
 /// decimated 8×8 compatibility glyph still loads, and
 /// [`PROVIDER_CELL_MAX_PX`] names the limit.
+#[allow(clippy::too_many_arguments)]
 fn bitmap_provider_cell(
     image_w: u32,
     cell_w: u32,

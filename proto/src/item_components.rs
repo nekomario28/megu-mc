@@ -2415,7 +2415,7 @@ impl VerifiedComponent {
                 if let Some(color) = potion.custom_color {
                     w.write_u32(color);
                 }
-                put_list(&mut w, &potion.effects, |w, e| write_mob_effect(w, e));
+                put_list(&mut w, &potion.effects, write_mob_effect);
             }
             Self::SuspiciousStewEffects(effects) => {
                 put_list(&mut w, effects, |w, (id, duration)| {

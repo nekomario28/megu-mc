@@ -3624,11 +3624,12 @@ mod execute_predicate_owner_tests {
     /// The level facts the same world state produces, assembled here so the
     /// comparison target is `chest_loot` and not the adapter quoting itself.
     fn world_context() -> crate::chest_loot::LootContext {
-        let mut ctx = crate::chest_loot::LootContext::default();
-        ctx.world_time = Some(WORLD_TIME.load(Ordering::Relaxed) as i64);
-        ctx.raining = Some(RAINING.load(Ordering::Relaxed) > 0);
-        ctx.thundering = Some(THUNDERING.load(Ordering::Relaxed) > 0);
-        ctx
+        crate::chest_loot::LootContext {
+            world_time: Some(WORLD_TIME.load(Ordering::Relaxed) as i64),
+            raining: Some(RAINING.load(Ordering::Relaxed) > 0),
+            thundering: Some(THUNDERING.load(Ordering::Relaxed) > 0),
+            ..Default::default()
+        }
     }
 
     fn chest_loot_verdict(body: &str) -> bool {

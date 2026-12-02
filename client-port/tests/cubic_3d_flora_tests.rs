@@ -145,7 +145,7 @@ fn smart_spec(silhouette: SpriteSilhouette, growth: f32) -> SmartBotanicalSpec {
     SmartBotanicalSpec {
         silhouette,
         growth,
-        seed: 0x5eed_b07,
+        seed: 0x05ee_db07,
         block_pos: [11, 64, 4],
     }
 }
@@ -500,8 +500,10 @@ fn smart_botanical_mesh_works_on_arbitrary_sprites() {
 
 #[test]
 fn smart_botanical_fails_closed_on_degenerate_silhouette() {
-    let mut sil = SpriteSilhouette::default();
-    sil.opaque_texels = 0;
+    let mut sil = SpriteSilhouette {
+        opaque_texels: 0,
+        ..SpriteSilhouette::default()
+    };
     let mesh = build_smart_botanical_mesh(&smart_spec(sil, 1.0));
     assert_eq!(mesh.quad_count(), 0);
     // A hand-built silhouette with texels still produces bounded geometry.

@@ -1956,7 +1956,7 @@ fn procedural_texture(key: &str) -> TexturePixels {
     for y in 0..height {
         for x in 0..width {
             let mut pixel = if ((x / 8 + y / 8) & 1) == 0 { a } else { b };
-            if overlayish && (x + y) % 3 == 0 {
+            if overlayish && (x + y).is_multiple_of(3) {
                 pixel[3] = 0;
             }
             rgba.extend_from_slice(&pixel);
@@ -2205,8 +2205,8 @@ mod tests {
         // default decodes to the `kob` pattern on `tropical_a.png`.
         assert_eq!(tropical_fish_variant_parts(0), Some((0, 0, 0, 0)));
         // Shape and slot are bounded by the `cge.a`/`cge.b` enums.
-        assert_eq!(tropical_fish_variant_parts(2 | (0 << 8)), None);
-        assert_eq!(tropical_fish_variant_parts(0 | (6 << 8)), None);
+        assert_eq!(tropical_fish_variant_parts(2), None);
+        assert_eq!(tropical_fish_variant_parts(6 << 8), None);
     }
 
     /// `TropicalFishRenderer` (`gna`) + `TropicalFishPatternLayer` (`gpf`)

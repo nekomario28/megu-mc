@@ -337,6 +337,17 @@ pub struct Tier2HookTarget {
     pub entry: Tier2EntryTarget,
 }
 
+impl Tier2HookTarget {
+    /// The handler identity an escalation names.
+    fn escalation_handler(&self) -> EscalationHandler {
+        EscalationHandler {
+            class_name: self.class_name.clone(),
+            method_name: self.method_name.clone(),
+            method_descriptor: self.method_descriptor.clone(),
+        }
+    }
+}
+
 /// The statically derived plan for one mod class: what to compile, and what is
 /// already known to need Tier 3.
 #[derive(Clone, Debug)]
@@ -510,6 +521,34 @@ pub struct Tier2CompiledHook {
     pub cache_hit: bool,
 }
 
+/// The handler identity an escalation names: the binary class, the method and
+/// its JVM descriptor.
+///
+/// [`Tier3EscalationReason`] is returned by value from the compile path, so the
+/// identity is one shared field instead of three `String`s repeated in every
+/// handler-shaped variant, and the bytecode-sized payloads are boxed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EscalationHandler {
+    /// Dot-separated binary class name.
+    pub class_name: String,
+    /// Handler method name.
+    pub method_name: String,
+    /// JVM method descriptor.
+    pub method_descriptor: String,
+}
+
+/// The ABI entry shape a hook had to serve versus the shape its descriptor
+/// actually lowers to; boxed inside [`Tier3EscalationReason`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AbiShapeMismatch {
+    /// Export the hook must provide.
+    pub required_export: &'static str,
+    /// Shape that export requires (`(i32, i32) -> i32`).
+    pub required_shape: String,
+    /// Shape the descriptor actually lowers to (`(i32) -> ()`).
+    pub lowered_shape: String,
+}
+
 /// Why one hook (or one whole class) must wake the lazy Tier-3 JVM.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Tier3EscalationReason {
@@ -536,42 +575,26 @@ pub enum Tier3EscalationReason {
     },
     /// The handler body is outside the statically proven subset.
     HandlerVerificationFailed {
-        /// Dot-separated binary class name.
-        class_name: String,
-        /// Handler method name.
-        method_name: String,
-        /// JVM method descriptor.
-        method_descriptor: String,
+        /// The handler the verifier rejected.
+        handler: EscalationHandler,
         /// The verifier's exact rejection.
-        error: VmError,
+        error: Box<VmError>,
     },
     /// The verified handler cannot be lowered exactly (string constants,
     /// mod-owned field access, `pop2`/`dup2`, `drem`).
     WasmLoweringFailed {
-        /// Dot-separated binary class name.
-        class_name: String,
-        /// Handler method name.
-        method_name: String,
-        /// JVM method descriptor.
-        method_descriptor: String,
+        /// The handler the lowering rejected.
+        handler: EscalationHandler,
         /// The lowering's exact rejection.
-        error: VmError,
+        error: Box<VmError>,
     },
     /// The handler's JVM shape cannot express the ABI entry it would have to
     /// serve, so the runtime would reject the module at load time.
     AbiEntryShapeUnsupported {
-        /// Dot-separated binary class name.
-        class_name: String,
-        /// Handler method name.
-        method_name: String,
-        /// JVM method descriptor.
-        method_descriptor: String,
-        /// Export the hook must provide.
-        required_export: &'static str,
-        /// Shape that export requires (`(i32, i32) -> i32`).
-        required_shape: String,
-        /// Shape the descriptor actually lowers to (`(i32) -> ()`).
-        lowered_shape: String,
+        /// The handler whose shape does not match.
+        handler: EscalationHandler,
+        /// The entry's required shape versus the lowered shape.
+        shapes: Box<AbiShapeMismatch>,
     },
     /// The AOT cache refused to read or write the hook's entry.
     CacheFailure {
@@ -627,11 +650,11 @@ impl Tier3EscalationReason {
         match self {
             Self::NonTrivialConstructor { class_name, .. }
             | Self::NonConformingSubscribeMethod { class_name, .. }
-            | Self::HandlerVerificationFailed { class_name, .. }
-            | Self::WasmLoweringFailed { class_name, .. }
-            | Self::AbiEntryShapeUnsupported { class_name, .. }
             | Self::CacheFailure { class_name, .. }
             | Self::UnsupportedOpcode { class_name, .. } => class_name.as_str(),
+            Self::HandlerVerificationFailed { handler, .. }
+            | Self::WasmLoweringFailed { handler, .. }
+            | Self::AbiEntryShapeUnsupported { handler, .. } => handler.class_name.as_str(),
             Self::SubscriptionScan { .. } => "",
         }
     }
@@ -654,35 +677,25 @@ impl fmt::Display for Tier3EscalationReason {
             Self::NonConformingSubscribeMethod { class_name, detail } => {
                 write!(f, "{class_name}: {detail}")
             }
-            Self::HandlerVerificationFailed {
-                class_name,
-                method_name,
-                method_descriptor,
-                error,
-            } => write!(
+            Self::HandlerVerificationFailed { handler, error } => write!(
                 f,
-                "{class_name}.{method_name}{method_descriptor} failed static verification: {error}"
+                "{}.{}{} failed static verification: {error}",
+                handler.class_name, handler.method_name, handler.method_descriptor
             ),
-            Self::WasmLoweringFailed {
-                class_name,
-                method_name,
-                method_descriptor,
-                error,
-            } => write!(
+            Self::WasmLoweringFailed { handler, error } => write!(
                 f,
-                "{class_name}.{method_name}{method_descriptor} cannot be lowered: {error}"
+                "{}.{}{} cannot be lowered: {error}",
+                handler.class_name, handler.method_name, handler.method_descriptor
             ),
-            Self::AbiEntryShapeUnsupported {
-                class_name,
-                method_name,
-                method_descriptor,
-                required_export,
-                required_shape,
-                lowered_shape,
-            } => write!(
+            Self::AbiEntryShapeUnsupported { handler, shapes } => write!(
                 f,
-                "{class_name}.{method_name}{method_descriptor} lowers to {lowered_shape}, \
-                 but {required_export} requires {required_shape}"
+                "{}.{}{} lowers to {}, but {} requires {}",
+                handler.class_name,
+                handler.method_name,
+                handler.method_descriptor,
+                shapes.lowered_shape,
+                shapes.required_export,
+                shapes.required_shape
             ),
             Self::CacheFailure {
                 class_name,
@@ -1268,10 +1281,8 @@ fn verify_hook(
 ) -> Result<VerifiedMethod, Tier3EscalationReason> {
     verify_wide_method(class, &target.method_name, &target.method_descriptor).map_err(|error| {
         Tier3EscalationReason::HandlerVerificationFailed {
-            class_name: target.class_name.clone(),
-            method_name: target.method_name.clone(),
-            method_descriptor: target.method_descriptor.clone(),
-            error,
+            handler: target.escalation_handler(),
+            error: Box::new(error),
         }
     })
 }
@@ -1300,10 +1311,8 @@ fn lower_hook(
         },
     )
     .map_err(|error| Tier3EscalationReason::WasmLoweringFailed {
-        class_name: target.class_name.clone(),
-        method_name: target.method_name.clone(),
-        method_descriptor: target.method_descriptor.clone(),
-        error,
+        handler: target.escalation_handler(),
+        error: Box::new(error),
     })
 }
 
@@ -1314,12 +1323,12 @@ fn shape_escalation(
 ) -> Tier3EscalationReason {
     let (params, result) = descriptor_shape(&target.method_descriptor).unwrap_or_default();
     Tier3EscalationReason::AbiEntryShapeUnsupported {
-        class_name: target.class_name.clone(),
-        method_name: target.method_name.clone(),
-        method_descriptor: target.method_descriptor.clone(),
-        required_export: required.export_name,
-        required_shape: required.shape(),
-        lowered_shape: describe_shape(&params, result),
+        handler: target.escalation_handler(),
+        shapes: Box::new(AbiShapeMismatch {
+            required_export: required.export_name,
+            required_shape: required.shape(),
+            lowered_shape: describe_shape(&params, result),
+        }),
     }
 }
 
@@ -1587,12 +1596,16 @@ mod tests {
         assert!(outcome.escalations().is_empty());
 
         let reason = Tier3EscalationReason::AbiEntryShapeUnsupported {
-            class_name: "net.example.Mod".to_string(),
-            method_name: "onTrample".to_string(),
-            method_descriptor: "(Lnet/example/Event;)V".to_string(),
-            required_export: "megu_on_event",
-            required_shape: "(i32, i32) -> i32".to_string(),
-            lowered_shape: "(i32) -> ()".to_string(),
+            handler: EscalationHandler {
+                class_name: "net.example.Mod".to_string(),
+                method_name: "onTrample".to_string(),
+                method_descriptor: "(Lnet/example/Event;)V".to_string(),
+            },
+            shapes: Box::new(AbiShapeMismatch {
+                required_export: "megu_on_event",
+                required_shape: "(i32, i32) -> i32".to_string(),
+                lowered_shape: "(i32) -> ()".to_string(),
+            }),
         };
         assert_eq!(reason.code(), "abi_entry_shape_unsupported");
         assert_eq!(reason.class_name(), "net.example.Mod");

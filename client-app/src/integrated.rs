@@ -267,19 +267,19 @@ pub fn write_world_anticheat(world_dir: &Path, cfg: &WorldHostAntiCheat) -> Resu
     match span {
         Some((start, end)) => {
             let mut found = [false; 3];
-            for i in (start + 1)..end {
-                let trimmed = lines[i].trim().to_owned();
+            for line in lines.iter_mut().take(end).skip(start + 1) {
+                let trimmed = line.trim().to_owned();
                 for (k, (key, value)) in wanted.iter().enumerate() {
                     if ac_key_value(&trimmed, key).is_some() {
-                        let indent = lines[i].len() - lines[i].trim_start().len();
+                        let indent = line.len() - line.trim_start().len();
                         let newline = format!(
                             "{}{} = {}",
                             " ".repeat(indent),
                             key,
                             if *value { "true" } else { "false" }
                         );
-                        if lines[i] != newline {
-                            lines[i] = newline;
+                        if *line != newline {
+                            *line = newline;
                             wrote = true;
                         }
                         found[k] = true;

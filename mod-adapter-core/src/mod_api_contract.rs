@@ -2022,7 +2022,7 @@ mod tests {
         fn is_registered(&self, registry: VanillaRegistry, id: &ResourceLocation) -> bool {
             self.registered
                 .get(&registry)
-                .map_or(false, |v| v.contains(id))
+                .is_some_and(|v| v.contains(id))
         }
         fn log(&self, _level: LogLevel, _message: &str) {}
     }

@@ -299,9 +299,13 @@ fn unstitch_source_crops_regions_in_divisor_units() {
     let sprites = resolve_atlas_document("blocks", doc, &assets, &mut report).unwrap();
     let (w, h, tl) = pixels(sprites.get("minecraft:block/tl").unwrap());
     assert_eq!((w, h), (4, 4));
-    assert!(tl.chunks_exact(4).all(|p| p == [255, 0, 0, 255]));
+    assert!(tl.as_chunks::<4>().0.iter().all(|p| *p == [255, 0, 0, 255]));
     let (_, _, br) = pixels(sprites.get("minecraft:block/br").unwrap());
-    assert!(br.chunks_exact(4).all(|p| p == [255, 255, 0, 255]));
+    assert!(br
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .all(|p| *p == [255, 255, 0, 255]));
     // A region running past the image edge is missingno, not clipped.
     let (w, h, out_px) = pixels(sprites.get("minecraft:block/out").unwrap());
     assert_eq!((w, h), (16, 16));

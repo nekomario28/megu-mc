@@ -532,7 +532,7 @@ fn gpu_cave_skylight_aperture_shaft_vs_solid_roof() {
         // solid ceiling for the entire march.
         camera_pos: [-8.0, -4.0, 8.0],
         forward: [0.6917, 0.2075, -0.6917],
-        right: [0.7071, 0.0, 0.7071],
+        right: [std::f32::consts::FRAC_1_SQRT_2, 0.0, std::f32::consts::FRAC_1_SQRT_2],
         up: [-0.1467, 0.9782, 0.1467],
         tan_half_fov_x: 0.5,
         tan_half_fov_y: 0.38,

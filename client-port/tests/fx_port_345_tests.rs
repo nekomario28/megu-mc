@@ -193,9 +193,9 @@ fn fx4_bitboard_extrusion_matches_naive_and_atlas_cache_reuses_prototypes() {
         },
         {
             let mut m = [0u8; 256];
-            for y in 0..16 {
-                for x in 0..16 {
-                    if (x + y) % 2 == 0 {
+            for y in 0..16usize {
+                for x in 0..16usize {
+                    if (x + y).is_multiple_of(2) {
                         m[y * 16 + x] = 255; // checkerboard: every texel is an island
                     }
                 }

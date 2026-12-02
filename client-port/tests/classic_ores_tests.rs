@@ -33,7 +33,7 @@ fn synth_mod_ore(bg: [u8; 3], vein: [u8; 3]) -> Vec<u8> {
     for y in 0..16usize {
         for x in 0..16usize {
             let i = (y * 16 + x) * 4;
-            let is_vein = (x * 7 + y * 11) % 9 == 0;
+            let is_vein = (x * 7 + y * 11).is_multiple_of(9);
             let c = if is_vein { vein } else { bg };
             rgba[i..i + 4].copy_from_slice(&[c[0], c[1], c[2], 255]);
         }

@@ -14,6 +14,35 @@
 // vanilla tag types): kept under a local name so the file reads self-contained.
 type AnvilNbt = crate::nbt::Tag;
 
+// One entity record's identity: the dimension it lives in and its UUID. Both
+// entity registries (`ANVIL_ENTITIES`, `ANVIL_ENTITY_SPAWNS`) are keyed by it —
+// a UUID alone would fold a Nether passenger into its Overworld twin.
+type AnvilEntityKey = (DimId, [u8; 16]);
+// The spawn ledger's storage shape: one locked set of spawned record identities.
+// Not a `Registry` because entity identity is a set membership question, not a
+// lookup to a stored value.
+type AnvilSpawnLedger = OnceLock<Mutex<HashSet<AnvilEntityKey>>>;
+
+// A region file's slot: `(dimension, region x, region z)`, i.e. the chunk
+// coordinates in 32-chunk region units (`RegionFileStorage`'s `RegionPos`).
+type AnvilRegionSlot = (DimId, i32, i32);
+// One chunk column inside a region file.
+type AnvilChunkColumn = (i32, i32);
+// POI records per section Y inside one chunk column: the shape of one slot's
+// `Sections` compound, grouped exactly as the writer files it.
+type AnvilPoiSections = std::collections::BTreeMap<i32, Vec<AnvilPoiRecord>>;
+// Every region file a POI save must touch: slot -> chunk column -> sections.
+type AnvilPoiRegions = std::collections::BTreeMap<
+    AnvilRegionSlot,
+    std::collections::BTreeMap<AnvilChunkColumn, AnvilPoiSections>,
+>;
+// Every region file an entity save must touch: slot -> chunk column -> the
+// compounds that column writes.
+type AnvilEntityRegions = std::collections::BTreeMap<
+    AnvilRegionSlot,
+    std::collections::BTreeMap<AnvilChunkColumn, Vec<AnvilNbt>>,
+>;
+
 // The `version` field vanilla writes for this release, the DataVersion integer,
 // and one sector's size in bytes.
 const ANVIL_LEVEL_VERSION: i32 = 19133;
@@ -3015,11 +3044,8 @@ fn anvil_write_poi_regions(
     data_version: i32,
 ) -> Result<(usize, usize), String> {
     let timestamp = anvil_region_timestamp();
-    // (dim, cx, cz) -> section Y -> records
-    let mut by_region: std::collections::BTreeMap<
-        (DimId, i32, i32),
-        std::collections::BTreeMap<(i32, i32), std::collections::BTreeMap<i32, Vec<AnvilPoiRecord>>>,
-    > = Default::default();
+    // slot -> chunk column -> section Y -> records
+    let mut by_region: AnvilPoiRegions = Default::default();
     let mut records = 0usize;
     // The export key is `(dimension, chunk x, chunk z, section Y)`: a vanilla
     // `Sections` map belongs to one chunk column, so the writer files the section
@@ -3761,7 +3787,7 @@ fn read_scoreboard_dat_bytes(bytes: &[u8]) -> Result<ScoreboardDatSnapshot, Stri
     }
     if let Some(display_slots @ AnvilNbt::Compound(_)) = data.get("DisplaySlots") {
         for (index, slot) in ANVIL_SCOREBOARD_SLOTS.iter().enumerate() {
-            let Some(objective) = anvil_str(display_slots, *slot) else {
+            let Some(objective) = anvil_str(display_slots, slot) else {
                 continue;
             };
             // `Scoreboard.loadDisplaySlots`: a slot naming an unknown objective is
@@ -5083,8 +5109,8 @@ fn anvil_export_block_entities(dim: DimId, cx: i32, cz: i32) -> Vec<AnvilNbt> {
 // re-encodes. Live mobs are projected at export time onto the same shape.
 
 /// Imported entity compounds, keyed by `(dimension, uuid)`.
-static ANVIL_ENTITIES: OnceLock<Mutex<HashMap<(DimId, [u8; 16]), AnvilNbt>>> = OnceLock::new();
-fn anvil_entities() -> &'static LockedMap<(DimId, [u8; 16]), AnvilNbt> {
+static ANVIL_ENTITIES: Registry<AnvilEntityKey, AnvilNbt> = OnceLock::new();
+fn anvil_entities() -> &'static LockedMap<AnvilEntityKey, AnvilNbt> {
     ANVIL_ENTITIES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 /// Bound on retained entity records: a real world carries one per entity and the
@@ -5147,26 +5173,12 @@ fn anvil_record_entity_death(uuid: [u8; 16]) {
 /// UUID in this ledger was spawned, so its absence *is* a death — that is what lets
 /// an export drop a mob that despawned or burned without any kill path calling
 /// `anvil_record_entity_death`.
-static ANVIL_ENTITY_SPAWNS: OnceLock<Mutex<HashSet<(DimId, [u8; 16])>>> = OnceLock::new();
-fn anvil_entity_spawns() -> &'static Mutex<HashSet<(DimId, [u8; 16])>> {
+static ANVIL_ENTITY_SPAWNS: AnvilSpawnLedger = OnceLock::new();
+fn anvil_entity_spawns() -> &'static Mutex<HashSet<AnvilEntityKey>> {
     ANVIL_ENTITY_SPAWNS.get_or_init(|| Mutex::new(HashSet::new()))
 }
 /// Bound on retained spawn records, for the same reason as the record cap.
 const ANVIL_MAX_ENTITY_SPAWNS: usize = 65_536;
-
-/// Record that an imported entity was materialised into live `mobs()`. The export
-/// pass derives the same fact from the live store, so a spawn path that never calls
-/// this still gets its deaths detected — but calling it at the spawn site keeps the
-/// ledger correct even for a mob that dies before the next export. Like
-/// [`anvil_record_entity_death`], the callers live outside the Anvil codec.
-#[cfg_attr(any(not(test), not(megu_vanilla_data)), allow(dead_code))]
-fn anvil_record_entity_spawn(dim: DimId, uuid: [u8; 16]) {
-    let mut spawns = anvil_lock(anvil_entity_spawns());
-    if spawns.len() >= ANVIL_MAX_ENTITY_SPAWNS || spawns.contains(&(dim, uuid)) {
-        return;
-    }
-    spawns.insert((dim, uuid));
-}
 
 /// The chunk an entity compound's `Pos` places it in — `ChunkPos.containing`:
 /// `Mth.floor(coord) >> 4`, so a negative coordinate floors into its own chunk
@@ -5329,10 +5341,7 @@ fn anvil_write_entity_regions(
     out_dir: &std::path::Path,
     data_version: i32,
 ) -> Result<(usize, usize), String> {
-    let mut by_region: std::collections::BTreeMap<
-        (DimId, i32, i32),
-        std::collections::BTreeMap<(i32, i32), Vec<AnvilNbt>>,
-    > = Default::default();
+    let mut by_region: AnvilEntityRegions = Default::default();
     for (dim, tag) in anvil_export_entities() {
         // A dimension with no `entities/` path in vanilla's tree (an unregistered
         // custom dimension) and a record whose `Pos` cannot be read are both
@@ -5693,7 +5702,12 @@ fn anvil_storage_mode() -> AnvilStorageMode {
 }
 
 /// What `live_anvil_load_dir` did with a world directory.
-#[derive(Clone, Debug, Default)]
+///
+/// The record *is* the report: `live_anvil_load_if_armed` logs it as `{summary:?}`
+/// and the tests assert on the individual counts, so the renderer is written out
+/// rather than derived — a derived impl is invisible to dead-code analysis, which
+/// would read every one of these fields as write-only.
+#[derive(Clone, Default)]
 struct AnvilLoadSummary {
     /// The directory held no Anvil data: a fresh `level.dat` was stamped into
     /// it so even a crash before the first autosave leaves a valid world.
@@ -5712,6 +5726,22 @@ struct AnvilLoadSummary {
     players_loaded: usize,
     /// POI records `poi/r.<rx>.<rz>.mca` handed to the village registry.
     poi_records: usize,
+}
+
+impl std::fmt::Debug for AnvilLoadSummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnvilLoadSummary")
+            .field("initialized", &self.initialized)
+            .field("level_loaded", &self.level_loaded)
+            .field("region_files", &self.region_files)
+            .field("chunks_loaded", &self.chunks_loaded)
+            .field("chunk_errors", &self.chunk_errors)
+            .field("unsupported_chunks", &self.unsupported_chunks)
+            .field("dropped_sections", &self.dropped_sections)
+            .field("players_loaded", &self.players_loaded)
+            .field("poi_records", &self.poi_records)
+            .finish()
+    }
 }
 
 /// What `live_anvil_save_dir` wrote.

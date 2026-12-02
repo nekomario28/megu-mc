@@ -2980,7 +2980,7 @@ impl Goal for NearestAttackableMobGoal {
     }
     fn can_use(&mut self, ctx: &GoalContext<'_>) -> bool {
         if self.random_interval > 0
-            && goal_seed_draw(&mut self.seed) % u64::from(self.random_interval) != 0
+            && !goal_seed_draw(&mut self.seed).is_multiple_of(u64::from(self.random_interval))
         {
             return false;
         }

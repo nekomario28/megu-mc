@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
-use crate::book_view::BookView;
+use crate::book_view::{BookView, BookViewPaint};
 use crate::conflict_widget::ConflictWidget;
 use crate::draw::{
     gui_sprite_ids, palette, text_width, GuiSpriteAtlas, GuiSpriteUv, UiColor, UiCommand,
@@ -2773,13 +2773,14 @@ impl ContainerScreenState {
         // panel skin, slots, title, bars and tooltip entirely.
         if self.screen_kind() == MenuScreenKind::BookView {
             self.book.render(
-                panel,
-                vw,
-                vh,
-                self.book_page(),
-                self.pointer,
-                self.ui_language,
-                atlas,
+                BookViewPaint {
+                    frame: panel,
+                    viewport: (vw, vh),
+                    page: self.book_page(),
+                    pointer: self.pointer,
+                    lang: self.ui_language,
+                    atlas,
+                },
                 out,
             );
             return;

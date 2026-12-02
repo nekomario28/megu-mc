@@ -4696,7 +4696,7 @@ pub(crate) mod generic_structures {
     use super::*;
     use crate::json::{jparse, J};
     use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::sync::Arc;
 
     type GPos = Pos;
@@ -4837,10 +4837,6 @@ pub(crate) mod generic_structures {
         crate::json::jint(j, k, d)
     }
 
-    fn jboolf(j: &J, k: &str, d: bool) -> bool {
-        crate::json::jbool(j, k, d)
-    }
-
     fn jarrf<'a>(j: &'a J, k: &str) -> Option<&'a Vec<J>> {
         crate::json::jarr(j, k)
     }
@@ -4867,30 +4863,10 @@ pub(crate) mod generic_structures {
     }
 
     impl GenericPacks {
-        /// Enumerate `<root>/<pack>` the way `Gen::packs()` does.
-        pub(crate) fn discover(root: &Path) -> Self {
-            let mut dirs: Vec<PathBuf> = std::fs::read_dir(root)
-                .map(|rd| rd.flatten().map(|e| e.path()).collect())
-                .unwrap_or_default();
-            dirs.sort_by_key(|p| {
-                let name = p
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string();
-                (name != "vanilla", name)
-            });
-            Self { dirs }
-        }
-
         /// Explicit precedence list (first = lowest priority), for callers that
         /// already resolved the enabled-pack set.
         pub(crate) fn from_dirs(dirs: Vec<PathBuf>) -> Self {
             Self { dirs }
-        }
-
-        pub(crate) fn is_empty(&self) -> bool {
-            self.dirs.is_empty()
         }
 
         /// `worldgen/<subdir>/**/*.json` across every pack, merged
@@ -5043,11 +5019,11 @@ pub(crate) mod generic_structures {
             let ty = jstrf(v, "type").ok_or("missing pool alias type")?;
             match ty.as_str() {
                 "minecraft:direct" => Ok(Self::Direct {
-                    alias: ns(&required_str(v, "alias")?),
-                    target: ns(&required_str(v, "target")?),
+                    alias: ns(required_str(v, "alias")?),
+                    target: ns(required_str(v, "target")?),
                 }),
                 "minecraft:random" => {
-                    let alias = ns(&required_str(v, "alias")?);
+                    let alias = ns(required_str(v, "alias")?);
                     let arr = jobjf(v, "targets")
                         .and_then(J::as_arr)
                         .ok_or("random alias missing targets")?;
@@ -5324,24 +5300,6 @@ pub(crate) mod generic_structures {
                 structures: entries,
                 placement,
             })
-        }
-
-        /// `RandomSpreadStructurePlacement.getPotentialStructureChunk` for the
-        /// region cell `(cell_x, cell_z)` — the only chunk that cell can place.
-        pub(crate) fn candidate_chunk(
-            &self,
-            seed: u64,
-            cell_x: i32,
-            cell_z: i32,
-        ) -> Option<(i32, i32)> {
-            match &self.placement {
-                GenericPlacement::Spread { spread, spacing, .. } => Some(spread.candidate(
-                    seed,
-                    cell_x.wrapping_mul(*spacing),
-                    cell_z.wrapping_mul(*spacing),
-                )),
-                GenericPlacement::Unsupported => None,
-            }
         }
     }
 
@@ -5741,49 +5699,14 @@ pub(crate) mod generic_structures {
                 cell_z.wrapping_mul(*spacing),
             ))
         }
-
-        /// Weighted structure pick for an admitted chunk, mirroring the
-        /// pipeline's `set_starts`: one entry returns it directly; several draw
-        /// by weight from `Lcg::for_large_feature(seed, x, z)`, dropping an
-        /// entry `admits` refuses and re-drawing.
-        pub(crate) fn structure_for_chunk(
-            &self,
-            set_id: &str,
-            seed: u64,
-            x: i32,
-            z: i32,
-            mut admits: impl FnMut(&str) -> bool,
-        ) -> Option<String> {
-            let set = self.structure_set(set_id)?;
-            if set.structures.len() == 1 {
-                let (id, _) = &set.structures[0];
-                return admits(id).then(|| id.clone());
-            }
-            let mut candidates: Vec<(String, i32)> = set.structures.clone();
-            let mut total: i32 = candidates.iter().map(|(_, w)| *w).sum();
-            let mut random = Lcg::for_large_feature(seed, x, z);
-            while !candidates.is_empty() && total > 0 {
-                let mut draw = random.next_bound(total);
-                let mut index = 0usize;
-                for (i, (_, weight)) in candidates.iter().enumerate() {
-                    draw -= *weight;
-                    index = i;
-                    if draw < 0 {
-                        break;
-                    }
-                }
-                let (id, weight) = candidates[index].clone();
-                if admits(&id) {
-                    return Some(id);
-                }
-                candidates.remove(index);
-                total -= weight;
-            }
-            None
-        }
     }
 
     // ------------------------------------------------------------------- repo
+
+    /// `structure/*.nbt` byte source for a template id (already namespaced).
+    /// `GenericRepo::with_loader` takes one so a test can build packs in memory
+    /// instead of on disk.
+    type TemplatesLoader<'a> = &'a dyn Fn(&str) -> Option<Vec<u8>>;
 
     /// Datapack-backed [`GenericJigsawRepo`]: pools/processors come from
     /// [`GenericDefs`], templates from `packs`' `structure/*.nbt` (or an
@@ -5791,26 +5714,14 @@ pub(crate) mod generic_structures {
     pub(crate) struct GenericRepo<'a> {
         pub defs: &'a GenericDefs,
         packs: Option<&'a GenericPacks>,
-        loader: Option<&'a dyn Fn(&str) -> Option<Vec<u8>>>,
+        loader: Option<TemplatesLoader<'a>>,
         templates: std::cell::RefCell<HashMap<String, Arc<Template>>>,
     }
 
     impl<'a> GenericRepo<'a> {
-        pub(crate) fn new(defs: &'a GenericDefs, packs: &'a GenericPacks) -> Self {
-            Self {
-                defs,
-                packs: Some(packs),
-                loader: None,
-                templates: std::cell::RefCell::new(HashMap::new()),
-            }
-        }
-
         /// In-memory variant: `loader` supplies `structure/*.nbt` bytes for a
         /// template id (already namespaced), mirroring `Templates::new`.
-        pub(crate) fn with_loader(
-            defs: &'a GenericDefs,
-            loader: &'a dyn Fn(&str) -> Option<Vec<u8>>,
-        ) -> Self {
+        pub(crate) fn with_loader(defs: &'a GenericDefs, loader: TemplatesLoader<'a>) -> Self {
             Self {
                 defs,
                 packs: None,
@@ -6083,17 +5994,6 @@ pub(crate) mod generic_structures {
         fn biome_name(&mut self, x: i32, y: i32, z: i32) -> Option<String>;
     }
 
-    /// `StructurePiece.Beadrifier` junction record, same fields as
-    /// `worldgen::BeardJunction` (which this layer may not name).
-    #[derive(Clone, Copy, Debug)]
-    pub(crate) struct GenericJunction {
-        pub source_x: i32,
-        pub source_ground_y: i32,
-        pub source_z: i32,
-        pub delta_y: i32,
-        pub rigid: bool,
-    }
-
     #[derive(Clone, Debug)]
     pub(crate) struct GenericJigsawPiece {
         pub element: GenericPoolElement,
@@ -6102,21 +6002,12 @@ pub(crate) mod generic_structures {
         pub rot: Rotation,
         pub bb: GBBox,
         pub liquid_settings: GenericLiquidSettings,
-        pub junctions: Vec<GenericJunction>,
     }
 
     impl GenericJigsawPiece {
         fn move_by(&mut self, dx: i32, dy: i32, dz: i32) {
             self.pos = (self.pos.0 + dx, self.pos.1 + dy, self.pos.2 + dz);
             self.bb = gbb_move(self.bb, dx, dy, dz);
-        }
-
-        pub(crate) fn is_rigid(&self) -> bool {
-            self.element.projection() == GenericProjection::Rigid
-        }
-
-        pub(crate) fn ground_level_delta(&self) -> i32 {
-            self.gld
         }
     }
 
@@ -6546,29 +6437,6 @@ pub(crate) mod generic_structures {
                                 cand_el.ground_level_delta()
                             };
 
-                            let junc_y = if parent_rigid {
-                                parent_min_y + parent_jig_rel_y
-                            } else if cand_rigid {
-                                child_anchor_y + cj_y
-                            } else {
-                                if cached_hm_k == -1 {
-                                    cached_hm_k = self.world.heightmap(
-                                        p_jig_pos.0,
-                                        p_jig_pos.2,
-                                        HeightmapKind::WorldSurfaceWg,
-                                    );
-                                }
-                                cached_hm_k + y_diff / 2
-                            };
-
-                            self.pieces[parent_idx].junctions.push(GenericJunction {
-                                source_x: target_pos.0,
-                                source_ground_y: junc_y - parent_jig_rel_y + parent_gld,
-                                source_z: target_pos.2,
-                                delta_y: y_diff,
-                                rigid: cand_rigid,
-                            });
-
                             let child_piece = GenericJigsawPiece {
                                 element: cand_el.clone(),
                                 pos: final_pos,
@@ -6576,13 +6444,6 @@ pub(crate) mod generic_structures {
                                 rot: cand_rot,
                                 bb: final_bb,
                                 liquid_settings: self.structure.liquid_settings,
-                                junctions: vec![GenericJunction {
-                                    source_x: p_jig_pos.0,
-                                    source_ground_y: junc_y - cj_y + child_gld,
-                                    source_z: p_jig_pos.2,
-                                    delta_y: -y_diff,
-                                    rigid: parent_rigid,
-                                }],
                             };
                             let child_idx = self.pieces.len();
                             self.pieces.push(child_piece);
@@ -6690,7 +6551,6 @@ pub(crate) mod generic_structures {
             rot: start_rot,
             bb: piece_bb,
             liquid_settings: structure.liquid_settings,
-            junctions: Vec::new(),
         };
 
         let center_x = (piece_bb[3] + piece_bb[0]) / 2;
@@ -6953,26 +6813,6 @@ pub(crate) mod generic_structures {
             }
         }
         Ok(out)
-    }
-
-    /// Live-context convenience: place the pieces into an `FC` and stage every
-    /// `PlacementOut`'s payloads, mirroring `place_jigsaw_chunk_live`.
-    #[expect(clippy::too_many_arguments, reason = "StructureStart.placeInChunk live wrapper")]
-    pub(crate) fn place_pieces_live<D: GenericJigsawRepo>(
-        ctx: &mut crate::generation_context::FC<'_>,
-        repo: &mut D,
-        pieces: &[GenericJigsawPiece],
-        clip: GBBox,
-        world_seed: u64,
-        rng: &mut Xor,
-        place_feature: &mut dyn FnMut(&str, GPos, &mut Xor) -> Result<(), String>,
-        reg: &BReg,
-    ) -> Result<(), String> {
-        let outs = place_pieces(ctx, repo, pieces, clip, world_seed, rng, place_feature, reg)?;
-        for out in outs {
-            stage_payloads(ctx, out);
-        }
-        Ok(())
     }
 }
 
@@ -9626,7 +9466,7 @@ mod template_structures_tests {
                 _ => None,
             })
             .collect();
-        staged.sort_by(|a, b| a.0.cmp(&b.0));
+        staged.sort_by_key(|a| a.0);
         assert_eq!(
             staged.len(),
             2,
@@ -10252,7 +10092,7 @@ mod support_shape_matrix_tests {
             assert!(!outs.is_empty());
             // Every jigsaw block resolved through `final_state`; no jigsaw
             // state survives placement, and both templates' stone landed.
-            for (_, state) in world.writes.iter() {
+            for state in world.writes.values() {
                 assert_ne!(reg.name_of(*state), "minecraft:jigsaw");
             }
             let stone = reg.state_of("minecraft:stone", None);
@@ -10290,7 +10130,6 @@ mod support_shape_matrix_tests {
                 rot: Rotation::None,
                 bb: [0, 0, 0, 2, 0, 2],
                 liquid_settings: gj::GenericLiquidSettings::ApplyWaterlogging,
-                junctions: Vec::new(),
             };
             let clip = [-8, -8, -8, 8, 8, 8];
             let mut rng = Xor::seed_worldgen(42);

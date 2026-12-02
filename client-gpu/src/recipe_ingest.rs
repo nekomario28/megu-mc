@@ -743,14 +743,14 @@ fn resolve_icon_chain(model_id: &str, models: &BTreeMap<&str, &str>) -> IconMode
     let mut visited: Vec<String> = Vec::new();
     let mut current = icon_qualify(model_id);
     for _ in 0..MAX_ICON_PARENT_DEPTH {
-        if visited.iter().any(|seen| *seen == current) {
+        if visited.contains(&current) {
             break;
         }
         visited.push(current.clone());
         let Some(text) = models.get(current.as_str()) else {
             break;
         };
-        let Some(value) = parse_json_with_limits(*text, ICON_JSON_LIMITS, true).ok() else {
+        let Some(value) = parse_json_with_limits(text, ICON_JSON_LIMITS, true).ok() else {
             break;
         };
         if let Some(textures) = value.get("textures").and_then(JsonValue::as_object) {
@@ -945,7 +945,9 @@ mod icon_tests {
         (16, 16, rgba)
     }
 
-    fn layer(models: &[(&str, &str)], sprites: &[(&str, (u32, u32, Vec<u8>))]) -> ResourcePackLayer {
+    type TestSpriteEntry<'a> = (&'a str, (u32, u32, Vec<u8>));
+
+    fn layer(models: &[(&str, &str)], sprites: &[TestSpriteEntry<'_>]) -> ResourcePackLayer {
         ResourcePackLayer {
             name: "test".to_owned(),
             models: models
@@ -1026,7 +1028,8 @@ mod icon_tests {
             default_argb: 0xFF00_8000,
             highlight_argb: Some(0xFF00_0000),
         }]);
-        let (tinted, report) = build_item_icon_atlas_with_colors(&[pack.clone()], &colors);
+        let (tinted, report) =
+            build_item_icon_atlas_with_colors(std::slice::from_ref(&pack), &colors);
         assert!(
             tinted.uv("minecraft:zombie_spawn_egg").is_some(),
             "the spawn egg must resolve through its model chain, not fall back"

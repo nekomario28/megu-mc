@@ -24,7 +24,7 @@ fn main() {
     for y in 0..EDGE {
         for z in 0..EDGE {
             for x in 0..EDGE {
-                if (x + y + z) % 2 == 0 {
+                if (x + y + z).is_multiple_of(2) {
                     checkerboard.set(x, y, z, stone, Light::new(0, 0));
                 }
             }

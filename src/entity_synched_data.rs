@@ -192,11 +192,14 @@ pub(crate) fn ignite_creeper(eid: i32) {
     broadcast_mob_meta(eid, 18, MetaValue::Boolean(true));
 }
 
-/// Last `(kind, profession, level)` `VillagerData` sent for each villager eid
-/// — the spawn emission and every change broadcast update it, so the dirty
-/// check in `live_villager_tick` compares against what watchers hold.
-fn villager_meta_sent() -> &'static Mutex<HashMap<i32, (i32, i32, i32)>> {
-    static SENT: OnceLock<Mutex<HashMap<i32, (i32, i32, i32)>>> = OnceLock::new();
+/// `(kind, profession, level)` — the three ints `VillagerData` syncs.
+type VillagerDataKey = (i32, i32, i32);
+
+/// Last `VillagerDataKey` sent for each villager eid — the spawn emission and
+/// every change broadcast update it, so the dirty check in `live_villager_tick`
+/// compares against what watchers hold.
+fn villager_meta_sent() -> &'static Mutex<HashMap<i32, VillagerDataKey>> {
+    static SENT: OnceLock<Mutex<HashMap<i32, VillagerDataKey>>> = OnceLock::new();
     SENT.get_or_init(Mutex::default)
 }
 
@@ -620,12 +623,15 @@ fn cat_spawn_variant(mob: &Mob) -> Option<u32> {
 /// StructureTags.CATS_SPAWN_AS_BLACK)` probe.
 fn cat_in_black_structure(mob: &Mob) -> bool {
     let (x, y, z, _, _) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let wanted: std::collections::HashSet<String> =
+        datapack_tag_members("worldgen/structure", "cats_spawn_as_black")
+            .into_iter()
+            .collect();
+    if wanted.is_empty() {
+        return false;
+    }
     worldgen::with_gen_dim(mob.dim, |g| {
-        feature::structure_tag_contains_pos(
-            g,
-            "cats_spawn_as_black",
-            (x as i32, y as i32, z as i32),
-        )
+        feature::structure_tag_contains_pos(g, &wanted, (x as i32, y as i32, z as i32))
     })
     .unwrap_or(false)
 }
@@ -634,10 +640,7 @@ fn cat_in_black_structure(mob: &Mob) -> bool {
 /// `build_registry_data_payloads` applies to synced-registry entries, so a
 /// position computed here is the holder id the `0x07` payload assigns.
 fn synced_registry_id_key(id: &str) -> (String, String) {
-    let (namespace, path) = id
-        .split_once(':')
-        .map(|(namespace, path)| (namespace, path))
-        .unwrap_or(("minecraft", id));
+    let (namespace, path) = id.split_once(':').unwrap_or(("minecraft", id));
     (path.to_owned(), namespace.to_owned())
 }
 
@@ -694,7 +697,7 @@ fn synced_registry_bodies(kind: &str) -> HashMap<String, String> {
 /// order.
 fn synced_registry_ids(kind: &str) -> Vec<String> {
     let mut ids: Vec<String> = synced_registry_bodies(kind).into_keys().collect();
-    ids.sort_by(|a, b| synced_registry_id_key(a).cmp(&synced_registry_id_key(b)));
+    ids.sort_by_key(|id| synced_registry_id_key(id.as_str()));
     ids
 }
 
@@ -705,7 +708,7 @@ fn synced_registry_ids(kind: &str) -> Vec<String> {
 fn wolf_variant_entries() -> Vec<(u32, String, Vec<String>)> {
     let bodies = synced_registry_bodies("wolf_variant");
     let mut ids: Vec<&String> = bodies.keys().collect();
-    ids.sort_by(|a, b| synced_registry_id_key(a).cmp(&synced_registry_id_key(b)));
+    ids.sort_by_key(|id| synced_registry_id_key(id.as_str()));
     ids.into_iter()
         .enumerate()
         .map(|(pos, id)| {

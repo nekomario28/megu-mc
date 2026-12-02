@@ -2267,7 +2267,9 @@ fn icon_cell_from_sprite(layer: ItemIconLayer<'_>) -> Option<[u8; ITEM_ICON_CELL
 /// Src-over blend one normalised icon cell onto the accumulated icon,
 /// `dst = src + dst * (1 - src.a)` per channel.
 fn blend_icon_cell(dst: &mut [u8; ITEM_ICON_CELL_BYTES], src: &[u8; ITEM_ICON_CELL_BYTES]) {
-    for (dst_px, src_px) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+    let (dst_cells, _) = dst.as_chunks_mut::<4>();
+    let (src_cells, _) = src.as_chunks::<4>();
+    for (dst_px, src_px) in dst_cells.iter_mut().zip(src_cells) {
         let alpha = u32::from(src_px[3]);
         if alpha == 0 {
             continue;
@@ -3271,6 +3273,15 @@ pub fn tessellate_draw_list_full(
     mesh
 }
 
+/// The box one band paints: the atlas `uv` rect, the destination rect in device
+/// px, the ink and whether the span shears it.
+struct GlyphBand {
+    uv: [f32; 4],
+    rect: UiRect,
+    color: UiColor,
+    italic: bool,
+}
+
 /// One atlas glyph quad, sheared for an italic span.
 ///
 /// Vanilla shears the glyph quad's **four vertices** (`BakedGlyph.render`,
@@ -3284,12 +3295,15 @@ fn push_glyph_band(
     vertices: &mut Vec<UiVertex>,
     indices: &mut Vec<u32>,
     clip: Option<UiRect>,
-    uv: [f32; 4],
-    rect: UiRect,
-    color: UiColor,
-    italic: bool,
+    glyph: GlyphBand,
     scale: u32,
 ) {
+    let GlyphBand {
+        uv,
+        rect,
+        color,
+        italic,
+    } = glyph;
     let scale = scale.max(1);
     if !italic {
         push_ui_quad_clipped(vertices, indices, rect, uv, color, clip);
@@ -3397,15 +3411,17 @@ fn tessellate_styled_text(
                                     vertices,
                                     indices,
                                     clip,
-                                    baked.uv,
-                                    UiRect::new(
-                                        gx + bdx,
-                                        gy + baked.up * scale as i32,
-                                        baked.box_w * scale,
-                                        baked.box_h * scale,
-                                    ),
-                                    ink,
-                                    style.italic,
+                                    GlyphBand {
+                                        uv: baked.uv,
+                                        rect: UiRect::new(
+                                            gx + bdx,
+                                            gy + baked.up * scale as i32,
+                                            baked.box_w * scale,
+                                            baked.box_h * scale,
+                                        ),
+                                        color: ink,
+                                        italic: style.italic,
+                                    },
                                     scale,
                                 );
                             }
@@ -3447,15 +3463,17 @@ fn tessellate_styled_text(
                                         vertices,
                                         indices,
                                         clip,
-                                        uv,
-                                        UiRect::new(
-                                            gx + bdx + (glyph.bearing * scale) as i32,
-                                            gy,
-                                            glyph.width * scale,
-                                            cell,
-                                        ),
-                                        ink,
-                                        style.italic,
+                                        GlyphBand {
+                                            uv,
+                                            rect: UiRect::new(
+                                                gx + bdx + (glyph.bearing * scale) as i32,
+                                                gy,
+                                                glyph.width * scale,
+                                                cell,
+                                            ),
+                                            color: ink,
+                                            italic: style.italic,
+                                        },
                                         scale,
                                     );
                                 }
@@ -3497,7 +3515,7 @@ fn tessellate_styled_text(
                     // width-class fallback box.
                     GlyphSource::Builtin => {
                         let wide = glyph_cells(drawn) >= 2;
-                        let adv = (glyph_advance(drawn) * scale) as u32;
+                        let adv = glyph_advance(drawn) * scale;
                         let base = glyph_index(drawn);
                         if wide {
                             // The 16 source columns squeeze into the advance:
@@ -3507,20 +3525,24 @@ fn tessellate_styled_text(
                                 vertices,
                                 indices,
                                 clip,
-                                tile_uv(base),
-                                UiRect::new(gx + bdx, gy, half.max(1), cell),
-                                ink,
-                                style.italic,
+                                GlyphBand {
+                                    uv: tile_uv(base),
+                                    rect: UiRect::new(gx + bdx, gy, half.max(1), cell),
+                                    color: ink,
+                                    italic: style.italic,
+                                },
                                 scale,
                             );
                             push_glyph_band(
                                 vertices,
                                 indices,
                                 clip,
-                                tile_uv(base + 1),
-                                UiRect::new(gx + bdx + half as i32, gy, adv - half, cell),
-                                ink,
-                                style.italic,
+                                GlyphBand {
+                                    uv: tile_uv(base + 1),
+                                    rect: UiRect::new(gx + bdx + half as i32, gy, adv - half, cell),
+                                    color: ink,
+                                    italic: style.italic,
+                                },
                                 scale,
                             );
                         } else {
@@ -3528,10 +3550,12 @@ fn tessellate_styled_text(
                                 vertices,
                                 indices,
                                 clip,
-                                tile_uv(base),
-                                UiRect::new(gx + bdx, gy, cell, cell),
-                                ink,
-                                style.italic,
+                                GlyphBand {
+                                    uv: tile_uv(base),
+                                    rect: UiRect::new(gx + bdx, gy, cell, cell),
+                                    color: ink,
+                                    italic: style.italic,
+                                },
                                 scale,
                             );
                         }
@@ -3966,8 +3990,8 @@ impl Frame<'_> {
         self.fill(UiRect::new(x, y, scale, scale), color);
     }
 
-    /// Paint one glyph through its resolved [`GlyphSource`] at the pen origin
-    /// `(x, y)` — the software twin of the per-source arms in
+    /// Paint one glyph through its resolved [`GlyphSource`] at the pen `origin`
+    /// — the software twin of the per-source arms in
     /// [`tessellate_styled_text`], reading the same [`GlyphSource`] so the two
     /// painters cannot paint different art for the same codepoint.
     fn glyph(
@@ -3975,11 +3999,11 @@ impl Frame<'_> {
         ch: char,
         source: GlyphSource,
         style: TextStyle,
-        x: i32,
-        y: i32,
+        origin: (i32, i32),
         scale: u32,
         color: UiColor,
     ) {
+        let (x, y) = origin;
         match source {
             GlyphSource::Baked => {
                 if let (Some(baked), Some(cell)) = (
@@ -4126,7 +4150,7 @@ impl Frame<'_> {
                 let offsets = [0, bold];
                 let draws: &[i32] = if bold > 0 { &offsets } else { &offsets[..1] };
                 for &bdx in draws {
-                    self.glyph(drawn, source, style, gx + bdx, gy, scale, ink);
+                    self.glyph(drawn, source, style, (gx + bdx, gy), scale, ink);
                 }
                 for edge in style.rules() {
                     rules.push((

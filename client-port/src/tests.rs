@@ -208,11 +208,13 @@ fn uniform_boundary_fast_path_matches_scalar_oracle_for_neighbor_patterns() {
                     0 => Block::AIR,
                     1 => STONE,
                     2 => neighbor_blocks[(cell + direction) % neighbor_blocks.len()],
-                    3 => if (cell + direction) % 2 == 0 {
-                        STONE
-                    } else {
-                        Block::AIR
-                    },
+                    3 => {
+                        if (cell + direction).is_multiple_of(2) {
+                            STONE
+                        } else {
+                            Block::AIR
+                        }
+                    }
                     _ => Block::AIR,
                 };
                 let light = match pattern {
@@ -220,7 +222,11 @@ fn uniform_boundary_fast_path_matches_scalar_oracle_for_neighbor_patterns() {
                     1 => DARK,
                     2 => Light::new((cell % 16) as u8, ((cell / 16) % 16) as u8),
                     3 => {
-                        if cell % 2 == 0 { DAY } else { DARK }
+                        if cell.is_multiple_of(2) {
+                            DAY
+                        } else {
+                            DARK
+                        }
                     }
                     _ => Light::new(0, 12),
                 };
@@ -1610,7 +1616,7 @@ fn parity_against_scalar_reference_on_bench_and_complex_fixtures() {
     for y in 0..EDGE {
         for z in 0..EDGE {
             for x in 0..EDGE {
-                if (x + y + z) % 2 == 0 {
+                if (x + y + z).is_multiple_of(2) {
                     checkerboard.set(x, y, z, STONE, DARK);
                 }
             }

@@ -381,17 +381,17 @@ fn full_meshed_section_roundtrips_through_compact_vertices() {
         occlusion: megu_client_mesh::ALL_FACES,
         ..Block::AIR
     };
-    for x in 0..16 {
-        for z in 0..16 {
-            if (x + z) % 5 == 0 {
+    for x in 0..16usize {
+        for z in 0..16usize {
+            if (x + z).is_multiple_of(5) {
                 section.set(x, 0, z, dirt, Light::new(4, 15));
             }
         }
     }
-    for x in 4..12 {
-        for y in 4..12 {
-            for z in 4..12 {
-                if (x + y + z) % 3 == 0 {
+    for x in 4..12usize {
+        for y in 4..12usize {
+            for z in 4..12usize {
+                if (x + y + z).is_multiple_of(3) {
                     section.set(x, y, z, Block::AIR, Light::new(15, 0));
                 }
             }

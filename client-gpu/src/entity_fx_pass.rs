@@ -1106,10 +1106,10 @@ pub const ENTITY_FX_LIT_VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> =
 /// `tools/vanilla_graphics_facts.py` →
 /// `assets/vanilla_graphics_facts_1211.json`; when it lands, this block must
 /// read that artifact instead of keeping its own copy.
-pub const ENTITY_DIFFUSE_LIGHT_0: [f32; 3] = [0.16169041, 0.80845207, -0.56591642];
-pub const ENTITY_DIFFUSE_LIGHT_1: [f32; 3] = [-0.16169041, 0.80845207, 0.56591642];
-pub const ENTITY_NETHER_DIFFUSE_LIGHT_0: [f32; 3] = [0.16169041, 0.80845207, -0.56591642];
-pub const ENTITY_NETHER_DIFFUSE_LIGHT_1: [f32; 3] = [-0.16169041, -0.80845207, 0.56591642];
+pub const ENTITY_DIFFUSE_LIGHT_0: [f32; 3] = [0.16169041, 0.80845207, -0.565_916_4];
+pub const ENTITY_DIFFUSE_LIGHT_1: [f32; 3] = [-0.16169041, 0.80845207, 0.565_916_4];
+pub const ENTITY_NETHER_DIFFUSE_LIGHT_0: [f32; 3] = [0.16169041, 0.80845207, -0.565_916_4];
+pub const ENTITY_NETHER_DIFFUSE_LIGHT_1: [f32; 3] = [-0.16169041, -0.80845207, 0.565_916_4];
 
 /// The `(Light0_Direction, Light1_Direction)` pair vanilla binds for a frame:
 /// `Lighting.setupNetherLevel()` when
@@ -1319,6 +1319,7 @@ impl EntityFxLitGeometry {
     ///
     /// The overlay lane is [`OVERLAY_NO_OVERLAY`];
     /// [`Self::build_mesh_with_overlay`] carries a hurt/white-flash colour.
+    #[allow(clippy::too_many_arguments)]
     pub fn build_mesh(
         &mut self,
         lane: EntityFxLitLane,

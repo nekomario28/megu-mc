@@ -7945,12 +7945,15 @@ mod tests {
         ((-0.5, 0.5), (255, 255)),
     ];
 
+    /// One filled colormap cell: `(u, v)` plus its grass and foliage `RGB`.
+    type AuditCell = ((i32, i32), [u8; 3], [u8; 3]);
+
     /// Grass/foliage `RGBA` colormaps with only the audit cells filled, so a
     /// wrong index reads a black cell instead of the expected colour.
     fn audit_colormaps() -> BiomeColormap {
         let mut grass = vec![0; 256 * 256 * 4];
         let mut foliage = vec![0; 256 * 256 * 4];
-        let cells: [((i32, i32), [u8; 3], [u8; 3]); 4] = [
+        let cells: [AuditCell; 4] = [
             ((127, 127), [0x7c, 0xbd, 0x6b], [0x5b, 0xab, 0x46]),
             ((50, 173), [0x91, 0xbd, 0x59], [0x77, 0xab, 0x2f]),
             ((12, 36), [0x59, 0xc9, 0x3c], [0x30, 0xbb, 0x0b]),

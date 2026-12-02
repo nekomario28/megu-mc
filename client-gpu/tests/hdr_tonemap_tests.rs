@@ -98,7 +98,7 @@ fn cave_to_sky_adaptation_is_smooth_and_clamped() {
     for _ in 0..120 {
         ev = step_adapted_exposure(ev, -3.0, 1.0 / 60.0, &config);
         assert!(ev <= prev + 1e-6, "brightening adaptation must not increase EV");
-        assert!(ev >= -4.0 && ev <= 4.0, "EV stays clamped: {ev}");
+        assert!((-4.0..=4.0).contains(&ev), "EV stays clamped: {ev}");
         prev = ev;
     }
     assert!(ev < -2.0, "after 2s the exposure should be near the bright target, got {ev}");
@@ -116,7 +116,7 @@ fn cave_to_sky_adaptation_is_smooth_and_clamped() {
     let stable = step_adapted_exposure(1.0, f32::NAN, 0.016, &config);
     assert_eq!(stable, 1.0);
     let stable2 = step_adapted_exposure(f32::INFINITY, 0.5, 0.016, &config);
-    assert!(stable2.is_finite() && stable2 >= -4.0 && stable2 <= 4.0);
+    assert!(stable2.is_finite() && (-4.0..=4.0).contains(&stable2));
 }
 
 #[test]
@@ -175,7 +175,7 @@ fn cpu_tonemap_mirrors_compress_hdr_cleanly() {
     // 8.0 skylight compresses into the bright-but-finite range, not crushed
     // to black and not relied on to clip.
     for out in [agx_tonemap([8.0, 8.0, 8.0]), aces_filmic_tonemap([8.0, 8.0, 8.0])] {
-        assert!(out[0] >= 0.7 && out[0] <= 1.0, "skylight tonemap -> {out:?}");
+        assert!((0.7..=1.0).contains(&out[0]), "skylight tonemap -> {out:?}");
     }
     // Middle gray lands in the middle of the display range.
     let mid = agx_tonemap([0.18, 0.18, 0.18])[0];

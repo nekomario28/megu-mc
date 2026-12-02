@@ -536,7 +536,7 @@ fn upload_retained_ui(
     let (vertices, indices) = cache.composite();
     let index_count = indices.len();
     assert!(
-        index_count > 0 && index_count % 6 == 0,
+        index_count > 0 && index_count.is_multiple_of(6),
         "retained UI tessellation must emit whole quads (2 triangles = 6 indices), got {index_count}"
     );
     renderer.update_ui_mesh_parts(width, height, vertices, indices);
@@ -1087,7 +1087,7 @@ fn gallery_03_megu_natural_cave_skylight_hdr_volumetric() {
     let mut base_frame = VolumetricFrame {
         camera_pos: [-8.0, -4.0, 8.0],
         forward: [0.6917, 0.2075, -0.6917],
-        right: [0.7071, 0.0, 0.7071],
+        right: [std::f32::consts::FRAC_1_SQRT_2, 0.0, std::f32::consts::FRAC_1_SQRT_2],
         up: [-0.1467, 0.9782, 0.1467],
         tan_half_fov_x: 0.5,
         tan_half_fov_y: 0.38,
@@ -1527,7 +1527,7 @@ fn gallery_04_menu_blur_and_entity_outline_postchain() {
     // --- entity_outline post chain -------------------------------------
     let (ow, oh) = (OUTLINE_W, OUTLINE_H);
     let mut main = vec![0u8; (ow * oh * 4) as usize];
-    for px in main.chunks_exact_mut(4) {
+    for px in main.as_chunks_mut::<4>().0 {
         px.copy_from_slice(&[96, 96, 96, 255]);
     }
     let mut mask = vec![0u8; (ow * oh * 4) as usize];

@@ -443,6 +443,7 @@ impl DimId {
     /// (18 bits). Dimensions with more than 63 light sections need the word list in
     /// [`DimId::light_mask_longs`]; this saturates to `i64::MAX` rather than shifting
     /// past the word.
+    #[cfg(test)]
     pub(crate) fn light_mask(self) -> i64 {
         (1i64 << self.light_sections().min(63)) - 1
     }
@@ -1090,19 +1091,23 @@ pub(crate) fn register_datapack_dimensions(
         // file so the lower layer answers for it — vanilla
         // `CompositePackResources` + `ResourceFilterSection` order.
         let rules = match source {
-            DatapackDimensionSource::Entries(entries) => crate::PackResourceRules::for_data_pack(
-                entries
-                    .iter()
-                    .find(|(path, _)| path == "pack.mcmeta")
-                    .map(|(_, body)| body.as_str()),
-                crate::DATAPACK_TARGET_PACK_FORMAT,
-            ),
-            DatapackDimensionSource::Directory(root) => crate::PackResourceRules::for_data_pack(
-                std::fs::read_to_string(root.join("pack.mcmeta"))
-                    .ok()
-                    .as_deref(),
-                crate::DATAPACK_TARGET_PACK_FORMAT,
-            ),
+            DatapackDimensionSource::Entries(entries) => {
+                crate::pack_source::PackResourceRules::for_data_pack(
+                    entries
+                        .iter()
+                        .find(|(path, _)| path == "pack.mcmeta")
+                        .map(|(_, body)| body.as_str()),
+                    crate::pack_source::DATAPACK_TARGET_PACK_FORMAT,
+                )
+            }
+            DatapackDimensionSource::Directory(root) => {
+                crate::pack_source::PackResourceRules::for_data_pack(
+                    std::fs::read_to_string(root.join("pack.mcmeta"))
+                        .ok()
+                        .as_deref(),
+                    crate::pack_source::DATAPACK_TARGET_PACK_FORMAT,
+                )
+            }
         };
         let mut files: Vec<(String, String)> = Vec::new();
         let layers = std::iter::once(String::new()).chain(rules.overlays().iter().cloned());
@@ -3817,28 +3822,13 @@ impl BiomeRegionOverlay {
         }
     }
 
-    /// Override the region cell edge in chunks (clamped to >= 1).
-    pub fn with_region_size_chunks(mut self, region_size_chunks: i32) -> Self {
-        self.region_size_chunks = region_size_chunks.max(1);
-        self
-    }
-
-    /// The configured region cell edge in chunks.
-    pub fn region_size_chunks(&self) -> i32 {
-        self.region_size_chunks
-    }
-
     /// Register (or replace) a region, keyed by `mod_id`.
     pub fn add_region(&mut self, region: WorldgenBiomeRegion) {
         self.regions.insert(region.mod_id.clone(), region);
     }
 
-    /// Drop every region; the overlay answers vanilla from then on.
-    pub fn clear_regions(&mut self) {
-        self.regions.clear();
-    }
-
     /// Registered regions in deterministic sorted order.
+    #[cfg(test)]
     pub fn regions(&self) -> &std::collections::BTreeMap<String, WorldgenBiomeRegion> {
         &self.regions
     }
@@ -5001,21 +4991,32 @@ fn read_vanilla_jar_resource(path: &str) -> Option<&'static [u8]> {
 /// the next-lower pack answers (vanilla `CompositePackResources` +
 /// `ResourceFilterSection`). Both are resolved once, when the pack list is
 /// built, because they are re-read for every resource lookup.
+type ZipEntries = std::sync::Arc<Vec<(String, Vec<u8>)>>;
+type PackRulesCache = HashMap<
+    std::path::PathBuf,
+    (Option<String>, std::sync::Arc<crate::pack_source::PackResourceRules>),
+>;
+type ZipPackCache = HashMap<std::path::PathBuf, (u64, u64, ZipEntries)>;
+
 enum WgPack {
-    Dir(std::path::PathBuf, std::sync::Arc<crate::PackResourceRules>),
-    Zip(
+    Dir(
         std::path::PathBuf,
-        std::sync::Arc<Vec<(String, Vec<u8>)>>,
-        std::sync::Arc<crate::PackResourceRules>,
+        std::sync::Arc<crate::pack_source::PackResourceRules>,
     ),
+    Zip {
+        #[cfg(test)]
+        path: std::path::PathBuf,
+        entries: ZipEntries,
+        rules: std::sync::Arc<crate::pack_source::PackResourceRules>,
+    },
 }
 
 impl WgPack {
     /// The pack's `pack.mcmeta` rules, whichever variant this is.
-    fn rules(&self) -> &crate::PackResourceRules {
+    fn rules(&self) -> &crate::pack_source::PackResourceRules {
         match self {
             WgPack::Dir(_, rules) => rules,
-            WgPack::Zip(_, _, rules) => rules,
+            WgPack::Zip { rules, .. } => rules,
         }
     }
 
@@ -5060,7 +5061,7 @@ impl WgPack {
                 }
                 Err(_) => Err(()),
             },
-            WgPack::Zip(_, entries, _) => Ok(entries
+            WgPack::Zip { entries, .. } => Ok(entries
                 .iter()
                 .find(|(path, _)| path == rel)
                 .map(|(_, body)| body.clone())),
@@ -5089,36 +5090,20 @@ impl Gen {
     /// silently ignored (measured: a ctl pack that zeroed every ore except
     /// `ore_gravel` was ignored, and the port still ran 241 ore placements where the
     /// server ran 126).
-    pub(crate) fn packs() -> Vec<std::path::PathBuf> {
-        let base = std::path::Path::new("datapacks");
-        let mut dirs: Vec<std::path::PathBuf> = std::fs::read_dir(base)
-            .map(|rd| rd.flatten().map(|e| e.path()).collect())
-            .unwrap_or_default();
-        dirs.sort_by_key(|p| {
-            let name = p
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string();
-            (name != "vanilla", name)
-        });
-        dirs
-    }
-
     /// The enabled packs under `datapacks/` in *precedence* order (lowest first):
-    /// `vanilla` stays the base pack exactly like [`Gen::packs`] ordered it, the
+    /// `vanilla` stays the base pack exactly like [`crate::pack_source::pack_dirs`] ordered it, the
     /// rest follow by name, disabled packs are skipped, and `.zip` packs join
     /// the same sequence instead of being invisible to worldgen. This is the
     /// list every `worldgen/*` overlay read merges over.
     fn wg_packs() -> Vec<WgPack> {
-        let base = std::path::Path::new(crate::DATAPACK_DIRECTORY);
-        let mut sources = crate::datapack_sources(base);
+        let base = std::path::Path::new(crate::pack_source::DATAPACK_DIRECTORY);
+        let mut sources = crate::pack_source::datapack_sources(base);
         // Same rank `reload_datapacks`/`update_recipe_files` apply: the explicit
         // enabled-pack order first, unranked packs last in name order. `vanilla`
         // stays pinned lowest — the extracted/JAR base pack worldgen always fell
         // back to — while every other pack may outrank it.
         {
-            let order = crate::datapack_order()
+            let order = crate::pack_source::datapack_order()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let rank: HashMap<&str, usize> = order
@@ -5134,7 +5119,7 @@ impl Gen {
                 )
             });
         }
-        let disabled = crate::disabled_datapacks()
+        let disabled = crate::pack_source::disabled_datapacks()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
@@ -5155,7 +5140,12 @@ impl Gen {
                             .and_then(|(_, body)| std::str::from_utf8(body).ok());
                         Self::pack_rules(&path, mcmeta)
                     };
-                    packs.push(WgPack::Zip(path, entries, rules));
+                    packs.push(WgPack::Zip {
+                        #[cfg(test)]
+                        path,
+                        entries,
+                        rules,
+                    });
                 }
             } else {
                 let mcmeta = std::fs::read_to_string(path.join("pack.mcmeta")).ok();
@@ -5174,15 +5164,9 @@ impl Gen {
     fn pack_rules(
         path: &std::path::Path,
         mcmeta: Option<&str>,
-    ) -> std::sync::Arc<crate::PackResourceRules> {
-        static CACHE: std::sync::OnceLock<
-            std::sync::Mutex<
-                HashMap<
-                    std::path::PathBuf,
-                    (Option<String>, std::sync::Arc<crate::PackResourceRules>),
-                >,
-            >,
-        > = std::sync::OnceLock::new();
+    ) -> std::sync::Arc<crate::pack_source::PackResourceRules> {
+        static CACHE: std::sync::OnceLock<std::sync::Mutex<PackRulesCache>> =
+            std::sync::OnceLock::new();
         let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::default()));
         {
             let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -5195,9 +5179,9 @@ impl Gen {
                 }
             }
         }
-        let rules = std::sync::Arc::new(crate::PackResourceRules::for_data_pack(
+        let rules = std::sync::Arc::new(crate::pack_source::PackResourceRules::for_data_pack(
             mcmeta,
-            crate::DATAPACK_TARGET_PACK_FORMAT,
+            crate::pack_source::DATAPACK_TARGET_PACK_FORMAT,
         ));
         cache.lock().unwrap_or_else(|e| e.into_inner()).insert(
             path.to_path_buf(),
@@ -5210,10 +5194,9 @@ impl Gen {
     /// `dp_files`/`dp_resource` readers do not inflate the same archive for every
     /// density-function or biome lookup. Bounded: the table is cleared past a
     /// small size rather than growing with every test fixture ever opened.
-    fn zip_pack_entries(path: &std::path::Path) -> Option<std::sync::Arc<Vec<(String, Vec<u8>)>>> {
-        static CACHE: std::sync::OnceLock<
-            std::sync::Mutex<HashMap<std::path::PathBuf, (u64, u64, std::sync::Arc<Vec<(String, Vec<u8>)>>)>>,
-        > = std::sync::OnceLock::new();
+    fn zip_pack_entries(path: &std::path::Path) -> Option<ZipEntries> {
+        static CACHE: std::sync::OnceLock<std::sync::Mutex<ZipPackCache>> =
+            std::sync::OnceLock::new();
         let meta = std::fs::metadata(path).ok()?;
         let modified = meta
             .modified()
@@ -5234,7 +5217,7 @@ impl Gen {
                 }
             }
         }
-        let entries = crate::zip_datapack_file_entries(path)?;
+        let entries = crate::pack_source::zip_datapack_file_entries(path)?;
         let entries = std::sync::Arc::new(entries);
         cache
             .lock()
@@ -5248,7 +5231,7 @@ impl Gen {
     /// `Gen::load` calls in one test process cannot serve a stale generator.
     #[cfg(test)]
     fn wg_pack_cache_key() -> Vec<String> {
-        let mut disabled: Vec<String> = crate::disabled_datapacks()
+        let mut disabled: Vec<String> = crate::pack_source::disabled_datapacks()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
@@ -5262,7 +5245,7 @@ impl Gen {
             let overlays = pack.rules().overlays().join(",");
             key.push(match pack {
                 WgPack::Dir(path, _) => format!("dir:{}@{overlays}", path.display()),
-                WgPack::Zip(path, _, _) => {
+                WgPack::Zip { path, .. } => {
                     let stamp = std::fs::metadata(&path)
                         .map(|m| {
                             let modified = m
@@ -5285,6 +5268,7 @@ impl Gen {
     pub(crate) fn dp_resource(kind: &str, id: &str, extension: &str) -> Option<Vec<u8>> {
         Self::dp_resource_wg(&Self::wg_packs(), kind, id, extension)
     }
+    #[cfg(test)]
     fn dp_resource_in(
         packs: &[std::path::PathBuf],
         kind: &str,
@@ -5299,7 +5283,7 @@ impl Gen {
                 // can be attributed to them.
                 WgPack::Dir(
                     p.clone(),
-                    std::sync::Arc::new(crate::PackResourceRules::default()),
+                    std::sync::Arc::new(crate::pack_source::PackResourceRules::default()),
                 )
             })
             .collect();
@@ -5430,7 +5414,7 @@ impl Gen {
                             }
                         }
                     }
-                    WgPack::Zip(_, entries, _) => {
+                    WgPack::Zip { entries, .. } => {
                         let prefix = (!layer.is_empty()).then(|| format!("{layer}/"));
                         for (path, body) in entries.iter() {
                             if !path.ends_with(".json") {
@@ -6131,18 +6115,13 @@ impl Gen {
     /// Install (or replace) the whole region overlay — the programmatic entry
     /// point mods and tests use when no `worldgen/biome_region` files exist.
     /// `Arc::make_mut` keeps the change on this generator only.
+    #[cfg(test)]
     pub fn install_biome_region_overlay(&mut self, overlay: BiomeRegionOverlay) {
         std::sync::Arc::make_mut(&mut self.data).biome_regions = overlay;
     }
 
-    /// Register one region on this generator's overlay.
-    pub fn add_biome_region(&mut self, region: WorldgenBiomeRegion) {
-        std::sync::Arc::make_mut(&mut self.data)
-            .biome_regions
-            .add_region(region);
-    }
-
     /// The overlay this generator consults, for tests and mod adapters.
+    #[cfg(test)]
     pub fn biome_region_overlay(&self) -> &BiomeRegionOverlay {
         &self.data.biome_regions
     }
@@ -11167,14 +11146,17 @@ pub(crate) type GenerationEffectsSaveSnapshot = (
 );
 
 #[cfg(test)]
+type GenerationEffectsIsolationEntry = (
+    DimId,
+    GenerationPayloads,
+    HashSet<(i32, i32)>,
+    HashSet<(i32, i32, usize)>,
+    HashSet<(i32, i32)>,
+);
+
+#[cfg(test)]
 pub(crate) struct GenerationEffectsIsolationSnapshot {
-    entries: Vec<(
-        DimId,
-        GenerationPayloads,
-        HashSet<(i32, i32)>,
-        HashSet<(i32, i32, usize)>,
-        HashSet<(i32, i32)>,
-    )>,
+    entries: Vec<GenerationEffectsIsolationEntry>,
 }
 
 #[cfg(test)]
@@ -27200,10 +27182,9 @@ mod world_preset_tests {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let prev_lookup = BLOCK_LOOKUP
+        let prev_lookup = *BLOCK_LOOKUP
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+            .unwrap_or_else(|e| e.into_inner());
         let prev_active = ACTIVE_DIM.load(Ordering::Relaxed);
         let prev_seed = GEN_SEED.load(Ordering::Relaxed);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -27463,7 +27444,7 @@ mod world_preset_tests {
             // A section answers the same stack layout.
             let section =
                 custom_terrain_section(DimId::Overworld, 0, -64, 0).expect("flat section");
-            assert_eq!(section[0], u32::from(bedrock));
+            assert_eq!(section[0], bedrock);
             assert!(overworld_save_record().is_some());
         });
     }

@@ -2823,7 +2823,7 @@ mod tests {
         // food (20): VarInt nutrition, float saturation, the eat flags, then
         // `usingConvertsTo` as a *presence bool* plus the whole stack, then each
         // effect as a complete `MobEffectInstance` plus its probability.
-        let food = hex_payload(&VANILLA_COMPONENT_PAYLOADS[20]);
+        let food = hex_payload(VANILLA_COMPONENT_PAYLOADS[20]);
         match decode_component(20, &food).expect("food") {
             VerifiedComponent::Food(value) => {
                 let converts = value.converts_to.as_ref().expect("usingConvertsTo");
@@ -2838,7 +2838,7 @@ mod tests {
         }
 
         // potion_contents (31): the three-field record — no fourth field.
-        let potion = hex_payload(&VANILLA_COMPONENT_PAYLOADS[31]);
+        let potion = hex_payload(VANILLA_COMPONENT_PAYLOADS[31]);
         assert_eq!(
             decode_component(31, &potion).expect("potion"),
             VerifiedComponent::PotionContents(PotionContents {
@@ -2864,7 +2864,7 @@ mod tests {
 
         // instrument (40): the inline holder is sound holder, VarInt
         // useDuration, float range — no description tag.
-        match decode_component(40, &hex_payload(&VANILLA_COMPONENT_PAYLOADS[40]))
+        match decode_component(40, &hex_payload(VANILLA_COMPONENT_PAYLOADS[40]))
             .expect("instrument")
         {
             VerifiedComponent::Instrument(Instrument::Inline {
@@ -2880,7 +2880,7 @@ mod tests {
 
         // trim (35): the inline `TrimMaterial` carries `itemModelIndex` as a
         // four-byte FLOAT between the ingredient and the overrides map.
-        let trim = hex_payload(&VANILLA_COMPONENT_PAYLOADS[35]);
+        let trim = hex_payload(VANILLA_COMPONENT_PAYLOADS[35]);
         match decode_component(35, &trim).expect("trim") {
             VerifiedComponent::Trim(Trim {
                 material: Holder::Inline(material),
@@ -2907,7 +2907,7 @@ mod tests {
 
         // recipes (43): vanilla writes the anonymous TAG_List root.
         assert_eq!(
-            decode_component(43, &hex_payload(&VANILLA_COMPONENT_PAYLOADS[43])).expect("recipes"),
+            decode_component(43, &hex_payload(VANILLA_COMPONENT_PAYLOADS[43])).expect("recipes"),
             VerifiedComponent::Recipes(vec![9, 0, 0, 0, 0, 0])
         );
         assert!(decode_component(43, &[10, 0]).is_err());

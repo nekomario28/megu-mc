@@ -2985,17 +2985,40 @@ mod key_mapping_tests {
         }
     }
 
-    /// Assemble one class with a single `()V` method carrying `code`.
-    fn class_file(
-        pool: &Pool,
+    /// The constant-pool slots every fixture class's single-method header
+    /// needs, allocated in one place so the fixtures only describe what makes
+    /// them different.
+    struct ClassHeader {
         this_class: u16,
         super_class: u16,
         method_name: u16,
         method_descriptor: u16,
         code_attribute: u16,
-        code: &[u8],
-        max_stack: u16,
-    ) -> Vec<u8> {
+    }
+
+    impl ClassHeader {
+        /// Allocate `this` (over `java/lang/Object`) plus one method's name,
+        /// descriptor and `Code` attribute name.
+        fn new(pool: &mut Pool, this: &str, method_name: &str, method_descriptor: &str) -> Self {
+            Self {
+                this_class: pool.class(this),
+                super_class: pool.class("java/lang/Object"),
+                method_name: pool.utf8(method_name),
+                method_descriptor: pool.utf8(method_descriptor),
+                code_attribute: pool.utf8("Code"),
+            }
+        }
+    }
+
+    /// Assemble one class with a single `()V` method carrying `code`.
+    fn class_file(pool: &Pool, header: ClassHeader, code: &[u8], max_stack: u16) -> Vec<u8> {
+        let ClassHeader {
+            this_class,
+            super_class,
+            method_name,
+            method_descriptor,
+            code_attribute,
+        } = header;
         let mut out = Vec::new();
         out.extend(0xCAFE_BABEu32.to_be_bytes());
         out.extend(0u16.to_be_bytes());
@@ -3051,11 +3074,7 @@ mod key_mapping_tests {
     /// vanilla three-argument constructor shape.
     fn vanilla_shaped_class(translation_key: &str, glfw_code: u8, category: &str) -> Vec<u8> {
         let mut pool = Pool::default();
-        let this_class = pool.class("zzzmod/FlyFeature");
-        let super_class = pool.class("java/lang/Object");
-        let method_name = pool.utf8("register");
-        let method_descriptor = pool.utf8("()V");
-        let code_attribute = pool.utf8("Code");
+        let header = ClassHeader::new(&mut pool, "zzzmod/FlyFeature", "register", "()V");
         let key_mapping_class = pool.class("net/minecraft/client/KeyMapping");
         let init_name = pool.utf8("<init>");
         let init_descriptor = pool.utf8("(Ljava/lang/String;ILjava/lang/String;)V");
@@ -3071,27 +3090,14 @@ mod key_mapping_tests {
             &key_operand,
             category_const,
         );
-        class_file(
-            &pool,
-            this_class,
-            super_class,
-            method_name,
-            method_descriptor,
-            code_attribute,
-            &code,
-            5,
-        )
+        class_file(&pool, header, &code, 5)
     }
 
     /// `new KeyMapping("key.zzzmod.aim", InputConstants.Type.MOUSE, 0, ...)` —
     /// the `InputConstants.Type` constructor shape.
     fn mouse_shaped_class() -> Vec<u8> {
         let mut pool = Pool::default();
-        let this_class = pool.class("zzzmod/AimFeature");
-        let super_class = pool.class("java/lang/Object");
-        let method_name = pool.utf8("<clinit>");
-        let method_descriptor = pool.utf8("()V");
-        let code_attribute = pool.utf8("Code");
+        let header = ClassHeader::new(&mut pool, "zzzmod/AimFeature", "<clinit>", "()V");
         let key_mapping_class = pool.class("net/minecraft/client/KeyMapping");
         let init_name = pool.utf8("<init>");
         let init_descriptor = pool.utf8(
@@ -3118,27 +3124,19 @@ mod key_mapping_tests {
             &key_operand,
             category_const,
         );
-        class_file(
-            &pool,
-            this_class,
-            super_class,
-            method_name,
-            method_descriptor,
-            code_attribute,
-            &code,
-            6,
-        )
+        class_file(&pool, header, &code, 6)
     }
 
     /// `new KeyMapping("key.zzzmod.dash", KeyConflictContext.IN_GAME, 0, ...)`
     /// — the NeoForge conflict-context constructor shape.
     fn context_shaped_class() -> Vec<u8> {
         let mut pool = Pool::default();
-        let this_class = pool.class("zzzmod/DashFeature");
-        let super_class = pool.class("java/lang/Object");
-        let method_name = pool.utf8("registerKeyMappings");
-        let method_descriptor = pool.utf8("()V");
-        let code_attribute = pool.utf8("Code");
+        let header = ClassHeader::new(
+            &mut pool,
+            "zzzmod/DashFeature",
+            "registerKeyMappings",
+            "()V",
+        );
         let key_mapping_class = pool.class("net/neoforged/neoforge/client/settings/KeyMapping");
         let init_name = pool.utf8("<init>");
         let init_descriptor = pool.utf8(
@@ -3166,16 +3164,7 @@ mod key_mapping_tests {
             &key_operand,
             category_const,
         );
-        class_file(
-            &pool,
-            this_class,
-            super_class,
-            method_name,
-            method_descriptor,
-            code_attribute,
-            &code,
-            6,
-        )
+        class_file(&pool, header, &code, 6)
     }
 
     /// Stored-entry ZIP with one member per `(name, bytes)` pair.

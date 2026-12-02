@@ -170,8 +170,8 @@ pub fn projectile_spread_degrees(index: usize, count: usize, spread: f64) -> f64
     }
     let step = 2.0 * spread / (count - 1) as f64;
     let initial = ((count - 1) % 2) as f64 * step / 2.0;
-    let magnitude = ((index + 1) / 2) as f64;
-    let sign = if index % 2 == 0 { 1.0 } else { -1.0 };
+    let magnitude = index.div_ceil(2) as f64;
+    let sign = if index.is_multiple_of(2) { 1.0 } else { -1.0 };
     initial + sign * magnitude * step
 }
 
@@ -190,7 +190,7 @@ pub fn arrow_crit_roll_bound(damage: i32) -> u32 {
 }
 
 pub fn arrow_crit_damage(damage: i32, roll: u32) -> i32 {
-    damage.saturating_add(roll.min(i32::MAX as u32) as i32).min(i32::MAX)
+    damage.saturating_add(roll.min(i32::MAX as u32) as i32)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

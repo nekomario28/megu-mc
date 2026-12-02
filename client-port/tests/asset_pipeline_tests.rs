@@ -38,7 +38,11 @@ fn cutout_sprite(size: u32) -> Sprite {
     let mut rgba = Vec::with_capacity((size * size * 4) as usize);
     for y in 0..size {
         for x in 0..size {
-            let alpha = if (x + y) % 2 == 0 { u8::MAX } else { 0 };
+            let alpha = if (x + y).is_multiple_of(2) {
+                u8::MAX
+            } else {
+                0
+            };
             rgba.extend_from_slice(&[200, 120, 40, alpha]);
         }
     }

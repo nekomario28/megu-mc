@@ -659,7 +659,7 @@ impl XpOrbPool {
         }
         let mut dead = vec![false; self.len()];
         let mut moved = Vec::with_capacity(self.len());
-        for index in 0..self.len() {
+        for (index, dead_here) in dead.iter_mut().enumerate() {
             if !loaded(&self.orbs[index]) {
                 continue;
             }
@@ -675,7 +675,7 @@ impl XpOrbPool {
                 && self.orbs[index].tick_count != 1
                 && self.orbs[index].hurt(ORB_LAVA_DAMAGE)
             {
-                dead[index] = true;
+                *dead_here = true;
                 continue;
             }
             // `if (isInWater()) v() else applyGravity()`. In lava `isInWater()` is

@@ -362,11 +362,13 @@ fn atmosphere_blender_forest_desert_orbit_is_smooth() {
     // Forest (overworld default) -> hot desert (dimmer horizon, warmer tint)
     // -> lunar vacuum orbit.
     let forest = AtmosphereParams::default();
-    let mut desert = AtmosphereParams::default();
-    desert.sky_horizon_rgb = [0.92, 0.78, 0.55];
-    desert.fog_rgb = desert.sky_horizon_rgb;
-    desert.fog_density = 0.0012;
-    desert.ambient_rgb = [0.50, 0.44, 0.34];
+    let desert = AtmosphereParams {
+        sky_horizon_rgb: [0.92, 0.78, 0.55],
+        fog_rgb: [0.92, 0.78, 0.55],
+        fog_density: 0.0012,
+        ambient_rgb: [0.50, 0.44, 0.34],
+        ..AtmosphereParams::default()
+    };
     let orbit = AtmosphereParams::vacuum_orbit();
     assert_transition_is_smooth(forest, desert, "forest->desert");
     assert_transition_is_smooth(desert, orbit, "desert->orbit");

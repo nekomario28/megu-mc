@@ -1335,7 +1335,7 @@ impl VanillaOpt {
 
 /// `options.modelPart.*` labels in [`MODEL_PART_ORDER`] — English plus a
 /// compact Japanese gloss for Megu's bilingual `tr` path.
-const MODEL_PART_LABELS: [(&'static str, &'static str); 7] = [
+const MODEL_PART_LABELS: [(&str, &str); 7] = [
     ("Cape", "マント"),
     ("Jacket", "ジャケット"),
     ("Left Sleeve", "左袖"),
@@ -1398,9 +1398,7 @@ mod tests {
     fn skin_parts_bitmask_follows_cmy_order() {
         let mut o = VanillaOptions::default();
         // Only cape (bit0) and hat (bit6): 0b0100_0001 = 0x41.
-        for p in &mut o.model_parts {
-            *p = false;
-        }
+        o.model_parts.fill(false);
         o.model_parts[0] = true;
         o.model_parts[6] = true;
         assert_eq!(o.skin_parts_bitmask(), 0x41);
@@ -1409,11 +1407,13 @@ mod tests {
 
     #[test]
     fn client_information_maps_chat_and_hand() {
-        let mut o = VanillaOptions::default();
-        o.chat_visibility = CHAT_VISIBILITY_HIDDEN;
-        o.chat_colors = false;
-        o.main_hand_right = false;
-        o.allow_server_listing = false;
+        let o = VanillaOptions {
+            chat_visibility: CHAT_VISIBILITY_HIDDEN,
+            chat_colors: false,
+            main_hand_right: false,
+            allow_server_listing: false,
+            ..VanillaOptions::default()
+        };
         let info = o.client_information("ja_jp");
         assert_eq!(info.language, "ja_jp");
         assert_eq!(info.chat_visibility, 2);
@@ -1511,22 +1511,24 @@ mod vanilla_option_round_trip_tests {
 
     #[test]
     fn every_promoted_option_round_trips_through_options_txt() {
-        let mut written = VanillaOptions::default();
-        written.attack_indicator = ATTACK_INDICATOR_HOTBAR;
-        written.particles = PARTICLES_MINIMAL;
-        written.simulation_distance = 20;
-        written.entity_distance_scaling = 2.5;
-        written.mipmap_levels = 0;
-        written.biome_blend_radius = 7;
-        written.prioritize_chunk_updates = PRIORITIZE_CHUNK_UPDATES_NEARBY;
-        written.show_autosave_indicator = false;
-        written.operator_items_tab = true;
-        written.raw_mouse_input = false;
-        written.mouse_wheel_sensitivity = 1.5;
-        written.discrete_mouse_scroll = true;
-        written.force_unicode_font = true;
-        written.japanese_glyph_variants = !default_japanese_glyph_variants();
-        written.directional_audio = true;
+        let written = VanillaOptions {
+            attack_indicator: ATTACK_INDICATOR_HOTBAR,
+            particles: PARTICLES_MINIMAL,
+            simulation_distance: 20,
+            entity_distance_scaling: 2.5,
+            mipmap_levels: 0,
+            biome_blend_radius: 7,
+            prioritize_chunk_updates: PRIORITIZE_CHUNK_UPDATES_NEARBY,
+            show_autosave_indicator: false,
+            operator_items_tab: true,
+            raw_mouse_input: false,
+            mouse_wheel_sensitivity: 1.5,
+            discrete_mouse_scroll: true,
+            force_unicode_font: true,
+            japanese_glyph_variants: !default_japanese_glyph_variants(),
+            directional_audio: true,
+            ..VanillaOptions::default()
+        };
 
         let text: String = written
             .options_txt_lines()

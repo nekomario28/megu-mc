@@ -5341,6 +5341,7 @@ impl MultiWorldRegistry {
         self.worlds.get(id)
     }
 
+    #[cfg(test)]
     fn len(&self) -> usize {
         self.worlds.len()
     }

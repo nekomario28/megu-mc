@@ -1380,7 +1380,7 @@ fn read_constant_pool(
                 reader.skip(2).ok_or(StaticBusScanError::Truncated)?;
                 CpEntry::Other
             }
-            9 | 10 | 11 => CpEntry::MemberRef {
+            9..=11 => CpEntry::MemberRef {
                 class_index: reader.u2().ok_or(StaticBusScanError::Truncated)?,
                 name_and_type_index: reader.u2().ok_or(StaticBusScanError::Truncated)?,
             },
@@ -1827,7 +1827,7 @@ fn analyze_constructor(class: &ParsedClass, method: &ParsedMethod) -> Constructo
                 }
                 stack.push(SVal::Bus(StaticBusKind::Game));
             }
-            0xb6 | 0xb7 | 0xb8 | 0xb9 => {
+            0xb6..=0xb9 => {
                 let Some(index) = reader.u2() else {
                     reasons.push(format!("truncated invoke at +{at}"));
                     break;
@@ -1894,11 +1894,10 @@ fn analyze_constructor(class: &ParsedClass, method: &ParsedMethod) -> Constructo
                     if !descriptor_returns_void(desc) {
                         stack.push(SVal::Bus(kind));
                     }
-                } else if op == 0xb8 && owner == FML_CONTEXT_OWNER && name == "get" {
-                    stack.push(SVal::Bus(StaticBusKind::Mod));
-                } else if op == 0xb6
-                    && (owner == FML_CONTEXT_OWNER || owner == FML_CONTAINER_OWNER)
-                    && name == GET_MOD_EVENT_BUS
+                } else if (op == 0xb8 && owner == FML_CONTEXT_OWNER && name == "get")
+                    || (op == 0xb6
+                        && (owner == FML_CONTEXT_OWNER || owner == FML_CONTAINER_OWNER)
+                        && name == GET_MOD_EVENT_BUS)
                 {
                     stack.push(SVal::Bus(StaticBusKind::Mod));
                 } else {
@@ -2192,7 +2191,9 @@ mod tests {
             ArenaHandle::from_wasm_i32(-1),
             Err(ArenaError::InvalidHandle)
         );
-        let wild_slot = ((MAX_ARENA_OBJECTS as i32) << HANDLE_GENERATION_BITS) | 0;
+        // Slot index `MAX_ARENA_OBJECTS` with generation 0: one past the end of
+        // the arena, so it must be rejected rather than truncated into a slot.
+        let wild_slot = (MAX_ARENA_OBJECTS as i32) << HANDLE_GENERATION_BITS;
         assert_eq!(
             ArenaHandle::from_wasm_i32(wild_slot),
             Err(ArenaError::InvalidHandle)

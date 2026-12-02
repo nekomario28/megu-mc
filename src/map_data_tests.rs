@@ -335,7 +335,7 @@ mod map_data_tests {
             let distance = dx * dx + dz * dz;
             (49..80).contains(&column)
                 && distance < 16 * 16
-                && !(distance > 14 * 14 && (column + row) % 2 == 0)
+                && !(distance > 14 * 14 && (column + row).is_multiple_of(2))
         };
         // The carrier's own pixel column sits on the circle's centre, where no guard bites: the
         // rise shades HIGH, the plateau behind it NORMAL.
@@ -620,7 +620,7 @@ mod map_data_tests {
                 } else {
                     let modifier = facts.brightness[slot];
                     let channel = |shift: u32| ((material >> shift) & 255) * modifier / 255;
-                    (0xFF00_0000 | channel(0) << 16 | channel(8) << 8 | channel(16)) as u32
+                    0xFF00_0000 | channel(0) << 16 | channel(8) << 8 | channel(16)
                 };
                 assert_eq!(
                     facts.shaded_rgba[packed_id], want,

@@ -537,11 +537,11 @@ fn play_c2s_window_click_mode0(
                     if btn == 0 {
                         f.output.1
                     } else {
-                        (f.output.1 + 1) / 2
+                        f.output.1.div_ceil(2)
                     }
                 } else if cur.0 == f.output.0 && cur.2 == f.output.2 {
                     f.output.1.min(
-                        (item_stack_max(f.output.0, &f.output.2) as i64 - i64::from(cur.1)).max(0)
+                        (item_stack_max(f.output.0, &f.output.2) - i64::from(cur.1)).max(0)
                             as u8,
                     )
                 } else {
@@ -748,11 +748,11 @@ fn play_c2s_window_click_mode0(
                     if btn == 0 {
                         rc
                     } else {
-                        (rc + 1) / 2
+                        rc.div_ceil(2)
                     }
                 } else if cur.0 == ri && cur.2 == _rc {
                     rc.min(
-                        (item_stack_max(ri, &_rc) as i64 - i64::from(cur.1)).max(0) as u8,
+                        (item_stack_max(ri, &_rc) - i64::from(cur.1)).max(0) as u8,
                     )
                 } else {
                     0
@@ -880,11 +880,11 @@ fn play_c2s_window_click_mode0(
                 if btn == 0 {
                     rc
                 } else {
-                    (rc + 1) / 2
+                    rc.div_ceil(2)
                 }
             } else if cur.0 == ri && cur.2 == _rc {
                 rc.min(
-                    (item_stack_max(ri, &_rc) as i64 - i64::from(cur.1)).max(0) as u8,
+                    (item_stack_max(ri, &_rc) - i64::from(cur.1)).max(0) as u8,
                 )
             } else {
                 0
@@ -2202,7 +2202,7 @@ fn play_c2s_window_click(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacket
             // QUICK_CRAFT: `getQuickcraftType(button) = button >> 2 & 3`, so
             // 0/1/2 start a left/right/clone drag and each header group walks
             // `getQuickcraftHeader(button) = button & 3` (start/continue/end).
-            if matches!(btn, 8 | 9 | 10) {
+            if matches!(btn, 8..=10) {
                 return play_c2s_window_click_mode5_clone(&me, wid, creative, slot, btn);
             }
             // drag-paint: btn 0/4 start (left/right), 1/5 add slot, 2/6 end

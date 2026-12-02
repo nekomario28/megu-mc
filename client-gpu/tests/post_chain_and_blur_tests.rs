@@ -569,7 +569,7 @@ fn entity_outline_chain_glows_mask_border_on_gpu() {
 
     // `minecraft:main`: a flat opaque mid-grey world frame.
     let mut main = vec![0u8; (w * h * 4) as usize];
-    for px in main.chunks_exact_mut(4) {
+    for px in main.as_chunks_mut::<4>().0 {
         px.copy_from_slice(&[96, 96, 96, 255]);
     }
 
@@ -661,7 +661,7 @@ fn invert_chain_runs_on_gpu() {
     };
     let (w, h) = (16u32, 16u32);
     let mut frame = vec![0u8; (w * h * 4) as usize];
-    for px in frame.chunks_exact_mut(4) {
+    for px in frame.as_chunks_mut::<4>().0 {
         px.copy_from_slice(&[200, 100, 50, 255]);
     }
     let spec = PostChainSpec::parse("invert", VANILLA_INVERT_POST_JSON).expect("invert parses");

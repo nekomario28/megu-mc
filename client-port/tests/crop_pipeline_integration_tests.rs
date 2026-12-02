@@ -124,7 +124,7 @@ fn noise_like() -> [u8; SPRITE_BYTES] {
     for i in 0..20usize {
         let x = (i * 7 + 3) % 16;
         let y = (i * 5 + 1) % 16;
-        px(&mut b, x, y, if i % 2 == 0 { GREEN } else { GOLD });
+        px(&mut b, x, y, if i.is_multiple_of(2) { GREEN } else { GOLD });
     }
     b
 }

@@ -467,7 +467,7 @@ pub fn step_recipe_processor(
         .active_recipe
         .as_ref()
         .and_then(|id| spec.recipes.iter().find(|r| &r.id == id))
-        .map_or(false, |r| recipe_matches(state, r));
+        .is_some_and(|r| recipe_matches(state, r));
     if state.active_recipe.is_some() && !still_matches {
         state.active_recipe = None;
         state.progress_ticks = 0;
@@ -731,13 +731,13 @@ pub fn solve_kinetic_network(net: &KineticNetwork) -> KineticNetworkSolution {
                 if node.is_driver() {
                     supply += node.stress_capacity.max(0.0);
                 }
-                if rpm.get(&id).map_or(false, |r| *r != 0.0) && node.stress_demand > 0.0 {
+                if rpm.get(&id).is_some_and(|r| *r != 0.0) && node.stress_demand > 0.0 {
                     demand += node.stress_demand;
                 }
             }
         }
         let factor = if demand > 0.0 {
-            (supply / demand).min(1.0).max(0.0)
+            (supply / demand).clamp(0.0, 1.0)
         } else {
             1.0
         };
@@ -1260,7 +1260,7 @@ mod tests {
         net.nodes.insert(1, kinetic_node(1, Some(40.0), 8.0, 0.0, 1.0));
         // No edges: node 1 powered alone, node 0 isolated.
         let sol = solve_kinetic_network(&net);
-        assert_eq!(sol.nodes[&0].powered, false);
+        assert!(!sol.nodes[&0].powered);
         assert_eq!(sol.nodes[&0].rpm, 0.0);
         assert_eq!(sol.nodes[&1].rpm, 40.0);
         assert_eq!(sol.status, KineticStatus::Stable);

@@ -1760,7 +1760,7 @@ fn absorb_surface_json(surface: &mut ShimSurface, text: &str) -> Result<(), Stri
     }
     if let Some(runtime) = root.get("runtime") {
         if let Some(runtime) = runtime.as_object() {
-            for (_, pool) in runtime {
+            for pool in runtime.values() {
                 pools.push(pool);
             }
         }
@@ -4923,7 +4923,7 @@ fn read_s4(code: &[u8], at: usize, pos: usize) -> DResult<i32> {
 /// non-zero byte is a malformed switch, not padding.
 fn skip_switch_padding(code: &[u8], at: usize) -> DResult<usize> {
     let mut pos = at + 1;
-    while pos % 4 != 0 {
+    while !pos.is_multiple_of(4) {
         let byte = *code
             .get(pos)
             .ok_or_else(|| verr(VmError::TruncatedInstruction { offset: at }))?;
@@ -5630,7 +5630,7 @@ fn decode_insn(ctx: &mut DecodeCtx<'_>, offset: usize) -> DResult<Decoded> {
             insn: Insn::DCmpG,
             width: 1,
         },
-        0x99..=0x9E | 0x9F..=0xA4 | 0xA5 | 0xA6 | 0xA7 => {
+        0x99..=0xA7 => {
             let delta = operand_s2()?;
             let target = at as i64 + i64::from(delta);
             if !(0..code.len() as i64).contains(&target) {
@@ -5828,7 +5828,7 @@ fn decode_insn(ctx: &mut DecodeCtx<'_>, offset: usize) -> DResult<Decoded> {
             insn: Insn::Return,
             width: 1,
         },
-        0xB2 | 0xB3 | 0xB4 | 0xB5 => {
+        0xB2..=0xB5 => {
             let index = operand_u2()?;
             decode_field(ctx, at, opcode, index)?
         }
@@ -8079,10 +8079,8 @@ fn insn_successors(insns: &[Insn], pc: usize) -> Vec<usize> {
             successors.extend(targets.iter().copied());
             successors.push(*default);
         }
-        _ if insns[pc].falls_through() => {
-            if pc + 1 < insns.len() {
-                successors.push(pc + 1);
-            }
+        _ if insns[pc].falls_through() && pc + 1 < insns.len() => {
+            successors.push(pc + 1);
         }
         _ => {}
     }
@@ -8531,11 +8529,11 @@ pub fn emit_wasm_from_verified(
     }
     emitter.emit_u32(blocks as u32);
 
-    for pc in 0..blocks {
+    for (pc, depth) in elem_depth.iter().enumerate().take(blocks) {
         emitter.code.push(0x0B); // end $case_pc
-        match elem_depth[pc] {
+        match depth {
             Some(elem) => {
-                if !lower_wasm_insn(&mut emitter, method, pc, elem)? {
+                if !lower_wasm_insn(&mut emitter, method, pc, *elem)? {
                     emitter.jump_to(pc + 1, pc);
                 }
             }
@@ -9624,8 +9622,8 @@ fn lower_wasm_call(
         emitter.emit_i32(field_id);
         first_argument = 1;
     }
-    for offset in first_argument..jvm_params.len() {
-        emitter.load(base + offset, WasmKind::of(jvm_params[offset]));
+    for (offset, ty) in jvm_params.iter().enumerate().skip(first_argument) {
+        emitter.load(base + offset, WasmKind::of(*ty));
     }
     emitter.code.push(0x10); // call
     emitter.emit_u32(index as u32);
@@ -10511,7 +10509,7 @@ mod tests {
         let mut switch = vec![TABLESWITCH];
         // The default operand starts on the next 4-byte boundary measured
         // from the start of the code array (JVMS §6.5).
-        while (at + switch.len()) % 4 != 0 {
+        while !(at + switch.len()).is_multiple_of(4) {
             switch.push(0);
         }
         let base = at + switch.len() + 24; // default + low + high + 3 offsets
@@ -10537,7 +10535,7 @@ mod tests {
     fn lookup_switch_body(prologue: &[u8], keys: &[i32]) -> Vec<u8> {
         let at = prologue.len();
         let mut switch = vec![LOOKUPSWITCH];
-        while (at + switch.len()) % 4 != 0 {
+        while !(at + switch.len()).is_multiple_of(4) {
             switch.push(0);
         }
         let base = at + switch.len() + 8 + keys.len() * 8;
@@ -12598,7 +12596,7 @@ mod tests {
         let mut seen = std::collections::BTreeSet::new();
         for (class, name, descriptor, kind) in SURFACE_GAP_EVENT_ROWS {
             assert!(
-                is_loader_event_class(*class),
+                is_loader_event_class(class),
                 "{class} is not a loader event class"
             );
             assert!(
@@ -12606,16 +12604,16 @@ mod tests {
                 "{class}.{name}{descriptor} is declared twice"
             );
             assert_eq!(
-                event_accessor_kind(*name, *descriptor),
+                event_accessor_kind(name, descriptor),
                 Some(*kind),
                 "{class}.{name}{descriptor} disagrees with the shared accessor mapping"
             );
-            if shim_surface().class(*class).is_none() {
+            if shim_surface().class(class).is_none() {
                 let declares_cancel =
                     SURFACE_GAP_EVENT_ROWS.iter().any(|(row_class, row_name, _, _)| {
                         *row_class == *class && *row_name == "setCanceled"
                     });
-                assert_eq!(event_is_cancellable(*class), declares_cancel, "{class}");
+                assert_eq!(event_is_cancellable(class), declares_cancel, "{class}");
             }
         }
     }

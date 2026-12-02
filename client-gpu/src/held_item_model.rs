@@ -447,10 +447,10 @@ pub struct HeldModelOverride {
 /// that the stack reaches. A predicate the caller cannot answer (`None`)
 /// disqualifies the entry rather than being treated as zero, because a
 /// four-way `pulling` curve would otherwise snap to its first frame.
-pub fn select_override<'a>(
-    overrides: &'a [HeldModelOverride],
+pub fn select_override(
+    overrides: &[HeldModelOverride],
     value_of: impl Fn(&str) -> Option<f32>,
-) -> Option<&'a HeldModelOverride> {
+) -> Option<&HeldModelOverride> {
     let mut selected = None;
     for entry in overrides {
         let mut matches = true;
@@ -1918,9 +1918,9 @@ mod tests {
     fn a_noisy_sprite_stops_at_the_side_element_cap() {
         // A checkerboard makes every texel its own 1x1 island: four spans each,
         // far past the cap.
-        let opaque: Vec<(u32, u32)> = (0..16)
-            .flat_map(|y| (0..16).map(move |x| (x, y)))
-            .filter(|&(x, y)| (x + y) % 2 == 0)
+        let opaque: Vec<(u32, u32)> = (0..16u32)
+            .flat_map(|y| (0..16u32).map(move |x| (x, y)))
+            .filter(|&(x, y)| (x + y).is_multiple_of(2))
             .collect();
         let rgba = sprite(16, 16, &opaque);
         let strips = side_elements_for_sprite(16, 16, &rgba).expect("sprite scans");

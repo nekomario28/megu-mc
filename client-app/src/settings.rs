@@ -417,12 +417,10 @@ pub fn input_name_to_glfw_code(name: &str) -> Option<i32> {
             return Some(*key);
         }
     }
-    for code in (48..=57).chain(65..=90).chain(290..=314) {
-        if input_name_series(code).is_some_and(|(series, _)| series == canonical) {
-            return Some(code);
-        }
-    }
-    None
+    (48..=57)
+        .chain(65..=90)
+        .chain(290..=314)
+        .find(|&code| input_name_series(code).is_some_and(|(series, _)| series == canonical))
 }
 
 /// Vanilla `options.txt`/`InputConstants` token for a canonical input name.
@@ -698,6 +696,16 @@ pub enum VanillaAction {
 /// `default` is `Some` only for the actions newer than the `[keys]` settings
 /// struct; the seventeen legacy rows resolve their default from
 /// [`KeyBindings::default`], so each default has exactly one owner.
+type VanillaKeybindRow = (
+    VanillaAction,
+    &'static str,
+    Option<&'static str>,
+    KeyCategory,
+    KeyContext,
+    Option<&'static str>,
+);
+
+/// The pinned 1.21.1 `KeyMapping` registrations, in display order.
 ///
 /// DEBT(vanilla-keybind-extractor): these rows are hand-written vanilla
 /// content because this lane may not touch the extractor pipeline. The
@@ -708,14 +716,7 @@ pub enum VanillaAction {
 /// artifact. Until then `key.spectatorOutlines`/`key.smoothCamera` defaults
 /// are recorded as unbound from the bytecode's `InputConstants.UNKNOWN`
 /// operands, which the extractor is expected to confirm.
-const VANILLA_KEYBINDS: &[(
-    VanillaAction,
-    &str,
-    Option<&str>,
-    KeyCategory,
-    KeyContext,
-    Option<&str>,
-)] = &[
+const VANILLA_KEYBINDS: &[VanillaKeybindRow] = &[
     (VanillaAction::Forward, "key.forward", Some("keys.forward"), KeyCategory::Movement, KeyContext::InGame, None),
     (VanillaAction::Back, "key.back", Some("keys.back"), KeyCategory::Movement, KeyContext::InGame, None),
     (VanillaAction::Left, "key.left", Some("keys.left"), KeyCategory::Movement, KeyContext::InGame, None),
@@ -758,14 +759,7 @@ impl VanillaAction {
         VANILLA_KEYBINDS.iter().map(|row| row.0)
     }
 
-    fn row(self) -> &'static (
-        VanillaAction,
-        &'static str,
-        Option<&'static str>,
-        KeyCategory,
-        KeyContext,
-        Option<&'static str>,
-    ) {
+    fn row(self) -> &'static VanillaKeybindRow {
         VANILLA_KEYBINDS
             .iter()
             .find(|row| row.0 == self)

@@ -610,13 +610,17 @@ impl ResourceSource for ZipResourceSource {
     }
 }
 
+/// Per-layer hide filter: `true` means the path is not visible through the
+/// layer holding it.
+type HideFilter = Box<dyn Fn(&str) -> bool + Send + Sync>;
+
 /// One layer of a [`LayeredResourceStack`]: a source plus an optional hide
 /// filter. When `hide(rel_path)` returns true the layer behaves as if it
 /// does not contain the path — reads fall through to lower layers and the
 /// path never appears in this layer's `list_prefix` contribution.
 struct StackLayer {
     source: Box<dyn ResourceSource>,
-    hide: Option<Box<dyn Fn(&str) -> bool + Send + Sync>>,
+    hide: Option<HideFilter>,
 }
 
 /// Ordered multi-source resource view, highest priority first.

@@ -146,7 +146,7 @@ impl ScreenEffectsState {
 /// `MobEffectInstance.endsWithin(60)` minus the infinite-duration
 /// exemption: an infinite effect is never "ending within" anything.
 fn ends_within(duration_ticks: i32) -> bool {
-    duration_ticks >= 0 && duration_ticks <= CONFUSION_RAMP_LIMIT_TICKS
+    (0..=CONFUSION_RAMP_LIMIT_TICKS).contains(&duration_ticks)
 }
 
 /// `GameRenderer.render`'s confusion bridge:

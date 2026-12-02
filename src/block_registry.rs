@@ -154,11 +154,108 @@ pub(crate) fn live_create_item_table() -> &'static [(String, Option<String>)] {
     live_create_item_registry().entries()
 }
 
+/// The one authoritative modded block table plus the provenance that produced
+/// it. Owned by `block_registry` so dense registry loading and item-table
+/// projection never reach upward into `main` / `live_mod_bridge`.
+#[cfg(feature = "mod-suite")]
+#[derive(Clone, Debug)]
+pub(crate) struct LiveModBlockRegistryAuthority {
+    registry: std::sync::Arc<create_adapter::blockstates::CreateBlockRegistry>,
+    provenance: create_adapter::blockstates::RegistryProvenance,
+}
+
+/// Published by `LiveModSuite::scan_mods_dir` (via
+/// [`live_mod_publish_block_registry`]) and read by
+/// [`live_mod_block_registry`]. Separate from the suite lock on purpose:
+/// `BReg::load` reads the table while the vanilla table is built, and the two
+/// mutexes are only ever taken suite→authority, never the other way round.
+#[cfg(feature = "mod-suite")]
+pub(crate) fn live_mod_block_registry_slot(
+) -> &'static std::sync::Mutex<Option<LiveModBlockRegistryAuthority>> {
+    static AUTHORITY: std::sync::OnceLock<
+        std::sync::Mutex<Option<LiveModBlockRegistryAuthority>>,
+    > = std::sync::OnceLock::new();
+    AUTHORITY.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Publish (`Some`) or clear (`None`) the authoritative modded block table.
+/// `scan_mods_dir` is the only production caller, so the table and the MRS1
+/// plan it feeds always describe the same JAR set.
+#[cfg(feature = "mod-suite")]
+pub(crate) fn live_mod_publish_block_registry(
+    built: Option<create_adapter::blockstates::JarFirstRegistry>,
+) {
+    let published = built.map(|built| {
+        let provenance = built.provenance();
+        eprintln!("[live-mods] block registry: {}", provenance.summary());
+        LiveModBlockRegistryAuthority {
+            registry: std::sync::Arc::new(built.into_registry()),
+            provenance,
+        }
+    });
+    let mut slot = live_mod_block_registry_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *slot = published;
+}
+
+/// The published authoritative modded block table, when a `MEGU_MODS_DIR`
+/// scan produced one. Every consumer of modded state ids — the dense server
+/// table, the MRS1 plan, `/setblock`, and the Create runtime — projects this
+/// one table.
+#[cfg(feature = "mod-suite")]
+pub(crate) fn live_mod_block_registry(
+) -> Option<std::sync::Arc<create_adapter::blockstates::CreateBlockRegistry>> {
+    live_mod_block_registry_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|authority| std::sync::Arc::clone(&authority.registry))
+}
+
+/// Provenance of the published table — `None` when no scan published one, i.e.
+/// the catalog `Provenance::NameFallback` arm is what answers.
+#[cfg(feature = "mod-suite")]
+pub(crate) fn live_mod_block_registry_provenance(
+) -> Option<create_adapter::blockstates::RegistryProvenance> {
+    live_mod_block_registry_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|authority| authority.provenance)
+}
+
+/// Log the catalog-only (`Provenance::NameFallback`) table once per process.
+/// Called by `BReg::extend_mod_blocks` when no JAR blockstate table exists, so
+/// a catalog-derived id space is always visible in the boot log instead of
+/// looking like JAR knowledge.
+#[cfg(feature = "mod-suite")]
+pub(crate) fn live_mod_log_catalog_name_fallback() {
+    static LOGGED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    LOGGED.get_or_init(|| {
+        let base = create_adapter::blockstates::DEFAULT_BASE_STATE_ID;
+        let fallback = create_adapter::blockstates::create_jar_first_registry(
+            base,
+            &create_adapter::blockstates::core_create_block_defs(),
+            &std::collections::BTreeMap::new(),
+        );
+        match fallback {
+            Ok(built) => eprintln!(
+                "[live-mods] block registry: no JAR blockstates — catalog NameFallback: {}",
+                built.summary()
+            ),
+            Err(error) => eprintln!(
+                "[live-mods] block registry: catalog NameFallback table rejected: {error:?}"
+            ),
+        }
+    });
+}
+
 /// The [`create_adapter::blockstates::JarFirstItemRegistry`] behind
 /// [`live_create_item_table`], built and frozen once per process.
 ///
 /// Built from the published JAR-first block table
-/// ([`crate::live_mod_bridge::live_mod_block_registry`], which the boot scan
+/// ([`live_mod_block_registry`], which the boot scan
 /// publishes before the dense registry loads) plus
 /// [`live_mod_jar_declared_items`]. It deliberately does **not** consult
 /// [`breg`]: [`live_create_block_item_id`] runs *inside* `BReg::load`, so
@@ -168,7 +265,7 @@ fn live_create_item_registry() -> &'static create_adapter::blockstates::JarFirst
     static TABLE: std::sync::OnceLock<create_adapter::blockstates::JarFirstItemRegistry> =
         std::sync::OnceLock::new();
     TABLE.get_or_init(|| {
-        let block_registry = crate::live_mod_block_registry();
+        let block_registry = live_mod_block_registry();
         let table = live_create_item_registry_from(
             block_registry.as_deref(),
             &live_mod_jar_declared_items(),
@@ -1696,7 +1793,7 @@ impl BReg {
     /// assign two ids to one `namespace:path`.
     #[cfg(feature = "mod-suite")]
     fn extend_mod_blocks(&mut self) {
-        if let Some(registry) = crate::live_mod_block_registry() {
+        if let Some(registry) = live_mod_block_registry() {
             self.extend_create_registry(registry);
             return;
         }
@@ -1707,7 +1804,7 @@ impl BReg {
         // the only source, and the bridge logs that as an explicit
         // `Provenance::NameFallback` table instead of passing it off as JAR
         // data.
-        crate::live_mod_log_catalog_name_fallback();
+        live_mod_log_catalog_name_fallback();
         let registry = create_adapter::blockstates::core_create_registry(
             create_adapter::blockstates::DEFAULT_BASE_STATE_ID,
         );
@@ -3247,7 +3344,7 @@ fn mod_block_tag_names(path: &str, shape: ModShape) -> Vec<&'static str> {
 /// reader cannot see, exactly like every other `datapacks/` scan at boot.
 fn dp_tag_files(sub: &str) -> HashMap<String, Vec<u8>> {
     let mut m = HashMap::new();
-    for pack in crate::worldgen::Gen::packs() {
+    for pack in crate::pack_source::pack_dirs() {
         let root = pack.join("data");
         if let Ok(nss) = std::fs::read_dir(&root) {
             for ns in nss.flatten() {
@@ -3629,13 +3726,14 @@ fn b64_decode(s: &str) -> Option<Vec<u8>> {
         }
     }
     let b = s.as_bytes();
-    if b.len() % 4 != 0 {
+    let (quads, rest) = b.as_chunks::<4>();
+    if !rest.is_empty() {
         return None;
     }
     let mut out = Vec::with_capacity(b.len() / 4 * 3);
-    for quad in b.chunks_exact(4) {
+    for quad in quads {
         let pad = quad.iter().rev().take_while(|&&c| c == b'=').count();
-        if pad > 2 || quad[..4 - pad].iter().any(|&c| c == b'=') {
+        if pad > 2 || quad[..4 - pad].contains(&b'=') {
             return None;
         }
         let mut acc = 0u32;

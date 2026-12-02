@@ -120,7 +120,7 @@ fn ber_instancing_massive_2000_chute_factory_collapses_draw_calls_and_culls_inte
     //   100 far   (z=100  -> dist 100.5 >  64): fully dropped
     for (z, count) in [(10.0f32, 200usize), (40.0, 200), (100.0, 100)] {
         for i in 0..count {
-            let model = if i % 2 == 0 {
+            let model = if i.is_multiple_of(2) {
                 SHELL_MODEL_A
             } else {
                 SHELL_MODEL_B
@@ -222,15 +222,15 @@ fn ber_instancing_steady_state_frame_rebuild_has_zero_growth_events() {
         inputs.push(entity(
             id,
             z,
-            if id % 3 == 0 {
+            if id.is_multiple_of(3) {
                 BerMotionState::Moving
             } else {
                 BerMotionState::Static
             },
-            id % 5 == 0,
-            id % 5 == 0,
-            if id % 5 == 0 { &ONE_ITEM } else { &[] },
-            if id % 2 == 0 {
+            id.is_multiple_of(5),
+            id.is_multiple_of(5),
+            if id.is_multiple_of(5) { &ONE_ITEM } else { &[] },
+            if id.is_multiple_of(2) {
                 SHELL_MODEL_A
             } else {
                 SHELL_MODEL_B

@@ -276,7 +276,9 @@ pub fn entity_shadow_scan(
     let dy = entity_pos[1] - camera_pos[1];
     let dz = entity_pos[2] - camera_pos[2];
     let opacity = entity_shadow_opacity(dx * dx + dy * dy + dz * dz, shadow_opacity);
-    if !(opacity > 0.0) {
+    // NaN reaches here from a degenerate distance; `!(opacity > 0.0)` used to
+    // swallow it, so name both halves of that gate.
+    if opacity.is_nan() || opacity <= 0.0 {
         return None;
     }
     let radius = shadow_radius.min(ENTITY_SHADOW_MAX_RADIUS);
@@ -381,7 +383,7 @@ pub fn entity_shadow_cell_quad(
     brightness: f32,
 ) -> Option<ExtrudedQuad> {
     let alpha = entity_shadow_part_alpha(scan.opacity, scan.pos[1], cell[1], brightness);
-    if !(alpha >= 0.0) {
+    if alpha.is_nan() || alpha < 0.0 {
         return None;
     }
     let alpha = alpha.min(1.0);
@@ -457,7 +459,7 @@ pub fn entity_shadow_cell_quads(
     brightness: f32,
 ) -> Vec<ExtrudedQuad> {
     let alpha = entity_shadow_part_alpha(scan.opacity, scan.pos[1], cell[1], brightness);
-    if !(alpha > 0.0) {
+    if alpha.is_nan() || alpha <= 0.0 {
         return Vec::new();
     }
     let alpha = alpha.min(1.0);
@@ -684,23 +686,29 @@ pub const LIGHTNING_BOLT_BRANCHES: usize = 3;
 pub const LIGHTNING_BOLT_LIGHT: u32 = crate::firework_particles::VANILLA_PARTICLE_FULL_BRIGHT_LIGHT;
 const LIGHTNING_BOLT_COLOR: [f32; 4] = [0.45, 0.45, 0.5, 0.3];
 
-fn lightning_bolt_quad(
-    mesh: &mut Vec<EntityAuxQuad>,
+/// One `glj` bolt segment: the live spine offset `(x, z)`, the previous one
+/// `(old_x, old_z)` the top ring follows, the segment index, the two ring
+/// widths, and the four corner-sign flags vanilla passes per quad.
+struct BoltSegment {
     origin: [f32; 3],
     x: f32,
     z: f32,
-    segment: i32,
     old_x: f32,
     old_z: f32,
+    segment: i32,
     width_bottom: f32,
     width_top: f32,
-    flag_a: bool,
-    flag_b: bool,
-    flag_c: bool,
-    flag_d: bool,
-) {
+    corners: [bool; 4],
+}
+
+fn lightning_bolt_quad(mesh: &mut Vec<EntityAuxQuad>, bolt: &BoltSegment) {
+    let [flag_a, flag_b, flag_c, flag_d] = bolt.corners;
+    let origin = bolt.origin;
+    let (x, z) = (bolt.x, bolt.z);
+    let (old_x, old_z) = (bolt.old_x, bolt.old_z);
+    let (width_bottom, width_top) = (bolt.width_bottom, bolt.width_top);
     let sign = |flag: bool, width: f32| if flag { width } else { -width };
-    let y0 = segment as f32 * LIGHTNING_BOLT_SEGMENT_HEIGHT;
+    let y0 = bolt.segment as f32 * LIGHTNING_BOLT_SEGMENT_HEIGHT;
     let y1 = y0 + LIGHTNING_BOLT_SEGMENT_HEIGHT;
     let positions = [
         vec_add(
@@ -825,27 +833,26 @@ pub fn lightning_bolt_quads_into(seed: u64, origin: [f32; 3], quads: &mut Vec<En
                     width_bottom *= (segment as f32 - 1.0) * 0.1 + 1.0;
                     width_top *= segment as f32 * 0.1 + 1.0;
                 }
-                let flags: [(bool, bool, bool, bool); 4] = [
-                    (false, false, true, false),
-                    (true, false, true, true),
-                    (true, true, false, true),
-                    (false, true, false, false),
+                let corners = [
+                    [false, false, true, false],
+                    [true, false, true, true],
+                    [true, true, false, true],
+                    [false, true, false, false],
                 ];
-                for (a, b, c, d) in flags {
+                for corner_signs in corners {
                     lightning_bolt_quad(
                         quads,
-                        origin,
-                        x,
-                        z,
-                        segment,
-                        old_x,
-                        old_z,
-                        width_bottom,
-                        width_top,
-                        a,
-                        b,
-                        c,
-                        d,
+                        &BoltSegment {
+                            origin,
+                            x,
+                            z,
+                            old_x,
+                            old_z,
+                            segment,
+                            width_bottom,
+                            width_top,
+                            corners: corner_signs,
+                        },
                     );
                 }
                 segment -= 1;
@@ -1073,11 +1080,9 @@ pub fn guardian_beam_quads(
         axis_rotation([1.0, 0.0, 0.0], tilt),
     );
     let progress_sq = attack_progress * attack_progress;
-    let ramp = |channel: f32| -> f32 {
-        // `setColor(r, g, b, 255)` int channels -> /255 floats; vanilla does
-        // not clamp, so values past 255 stay past 1.0 exactly like the bytecode.
-        channel as f32 / 255.0
-    };
+    // `setColor(r, g, b, 255)` int channels -> /255 floats; vanilla does not
+    // clamp, so values past 255 stay past 1.0 exactly like the bytecode.
+    let ramp = |channel: f32| -> f32 { channel / 255.0 };
     let color = [
         ramp(64.0 + (progress_sq * 191.0) as i32 as f32),
         ramp(32.0 + (progress_sq * 191.0) as i32 as f32),

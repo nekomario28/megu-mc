@@ -348,7 +348,7 @@ pub fn aces_filmic_tonemap(rgb: [f32; 3]) -> [f32; 3] {
     for i in 0..3 {
         // RRTAndODTFit
         let a = v[i] * (v[i] + 0.0245786) - 0.000090537;
-        let b = v[i] * (0.983729 * v[i] + 0.4329510) + 0.238081;
+        let b = v[i] * (0.983729 * v[i] + 0.432_951) + 0.238081;
         fit[i] = a / b;
     }
     let out = mat3_vec(ACES_OUTPUT, fit);
@@ -381,14 +381,14 @@ pub fn agx_tonemap(rgb: [f32; 3]) -> [f32; 3] {
         [0.0433, 0.0113, 0.8956],
     ];
     const AGX_INSET: [[f32; 3]; 3] = [
-        [0.856627153315983, 0.137318972929847, 0.11189821299995],
-        [0.0951212405381588, 0.761241990602591, 0.0767994186031903],
-        [0.0482516061458583, 0.101439036467562, 0.811302368396859],
+        [0.856_627_17, 0.137_318_97, 0.111_898_21],
+        [0.095_121_24, 0.761_242, 0.076_799_415],
+        [0.048_251_607, 0.101_439_04, 0.811_302_36],
     ];
     const AGX_OUTSET: [[f32; 3]; 3] = [
-        [1.1271005818144368, -0.1413297634984383, -0.14132976349843826],
-        [-0.11060664309660323, 1.157823702216272, -0.11060664309660294],
-        [-0.016493938717834573, -0.016493938717834257, 1.2519364065950405],
+        [1.127_100_6, -0.141_329_77, -0.141_329_77],
+        [-0.110_606_64, 1.157_823_7, -0.110_606_64],
+        [-0.016_493_939, -0.016_493_939, 1.251_936_4],
     ];
     const REC2020_TO_SRGB: [[f32; 3]; 3] = [
         [1.6605, -0.1246, -0.0182],
@@ -1045,6 +1045,7 @@ impl HdrPostPipeline {
     /// Run histogram -> bloom -> composite over `input`, writing `output`.
     /// `input` must be [`HDR_INPUT_FORMAT`], `output` [`HDR_OUTPUT_FORMAT`].
     /// `dt_secs` drives eye adaptation; pass 0 on the first frame.
+    #[allow(clippy::too_many_arguments)]
     pub fn apply(
         &mut self,
         device: &wgpu::Device,
@@ -1508,8 +1509,8 @@ impl HdrPostPipeline {
             .get_mapped_range()
             .map_err(|e| HdrTonemapError::HistogramReadback(e.to_string()))?;
         let mut bins = [0u32; TONEMAP_HISTOGRAM_BINS];
-        for (i, chunk) in mapped.chunks_exact(4).enumerate() {
-            bins[i] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        for (i, chunk) in mapped.as_chunks::<4>().0.iter().enumerate() {
+            bins[i] = u32::from_le_bytes(*chunk);
         }
         drop(mapped);
         self.hist_readback.unmap();

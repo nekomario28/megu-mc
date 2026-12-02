@@ -957,32 +957,33 @@ fn rs_sculk_active_ticks(calibrated: bool) -> u64 {
     }
 }
 
-/// Compute event power and the elapsed-tick phase. `distance` is Euclidean block
-/// distance; the native listener rejects wool-occluded events before this stage.
+/// Compute event power and the elapsed-tick phase for one heard vibration.
+/// The sensor's own tuning (`range`, the calibration filter, the elapsed ticks)
+/// stays separate from the [`RsSculkVibration`] the host delivered, which owns
+/// the event, its distance and the emitter's physics verdict.
 fn rs_sculk_sensor_evaluate(
-    event: &str,
-    distance: f64,
+    vibration: &RsSculkVibration,
     range: u8,
-    wool_occluded: bool,
     calibrated_frequency: Option<u8>,
     calibrated: bool,
     elapsed_ticks: Option<u8>,
-    emitter_no_physics: bool,
 ) -> RsSculkEvaluation {
-    let frequency = rs_sculk_frequency(event).unwrap_or(0);
+    let frequency = rs_sculk_frequency(&vibration.event).unwrap_or(0);
     // A no-physics source produces no game event at all: `Entity.move` returns
     // before the block interaction that submits one, so the sensor stays
     // inactive and unpowered for a spectator's step.
-    let in_range =
-        !emitter_no_physics && !wool_occluded && range > 0 && distance <= f64::from(range);
+    let in_range = !vibration.emitter_no_physics
+        && !vibration.wool_occluded
+        && range > 0
+        && vibration.distance <= f64::from(range);
     let matches_calibration = !calibrated || calibrated_frequency == Some(frequency);
     let power = if in_range && matches_calibration && frequency > 0 {
-        rs_sculk_redstone_strength(distance, range)
+        rs_sculk_redstone_strength(vibration.distance, range)
     } else {
         0
     };
     let active_ticks = rs_sculk_active_ticks(calibrated);
-    let phase = if emitter_no_physics {
+    let phase = if vibration.emitter_no_physics {
         RsSculkPhase::Inactive
     } else {
         match elapsed_ticks {
@@ -2459,16 +2460,7 @@ fn rs_sculk_incoming_power(
             (input > 0).then_some(input)
         })
         .flatten();
-    let evaluation = rs_sculk_sensor_evaluate(
-        &vibration.event,
-        vibration.distance,
-        range,
-        vibration.wool_occluded,
-        filter,
-        calibrated,
-        Some(0),
-        vibration.emitter_no_physics,
-    );
+    let evaluation = rs_sculk_sensor_evaluate(&vibration, range, filter, calibrated, Some(0));
     (evaluation.power > 0).then_some(evaluation.power)
 }
 
@@ -4771,17 +4763,8 @@ mod redstone_tests {
         assert_eq!(rs_sculk_redstone_strength(0.0, 0), 0);
 
         let evaluate = |calibrated: bool, elapsed: u8| {
-            rs_sculk_sensor_evaluate(
-                "step",
-                4.0,
-                8,
-                false,
-                None,
-                calibrated,
-                Some(elapsed),
-                false,
-            )
-            .phase
+            let vibration = RsSculkVibration::from_physical_source("step", 4.0, false);
+            rs_sculk_sensor_evaluate(&vibration, 8, None, calibrated, Some(elapsed)).phase
         };
         // `SculkSensorBlock.getActiveTicks` = 30, `Calibrated...` = 10, and both
         // use `COOLDOWN_TICKS` = 10.
@@ -4874,7 +4857,13 @@ mod redstone_tests {
 
         // ---- sculk sensor ----
         let step = |no_physics: bool| {
-            rs_sculk_sensor_evaluate("step", 1.0, 8, false, None, false, Some(0), no_physics)
+            let vibration = RsSculkVibration {
+                event: "step".into(),
+                distance: 1.0,
+                wool_occluded: false,
+                emitter_no_physics: no_physics,
+            };
+            rs_sculk_sensor_evaluate(&vibration, 8, None, false, Some(0))
         };
         let physical = step(false);
         assert_eq!(physical.phase, RsSculkPhase::Active);
@@ -5140,16 +5129,8 @@ mod redstone_tests {
         assert_eq!(rs_sculk_frequency("unknown_event"), None);
 
         let sensor = |distance, occluded, filter, calibrated, elapsed| {
-            rs_sculk_sensor_evaluate(
-                "step",
-                distance,
-                8,
-                occluded,
-                filter,
-                calibrated,
-                elapsed,
-                false,
-            )
+            let vibration = RsSculkVibration::from_physical_source("step", distance, occluded);
+            rs_sculk_sensor_evaluate(&vibration, 8, filter, calibrated, elapsed)
         };
         assert_eq!(sensor(0.0, false, None, false, Some(0)).power, 15);
         assert_eq!(sensor(4.0, false, None, false, Some(0)).power, 8);

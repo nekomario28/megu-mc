@@ -6,6 +6,16 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Mutex, OnceLock};
 
+/// One block state as a loot condition reads it: the block id plus the state
+/// properties it was resolved with. `LocationCheck`/`BlockStateProperty` hand a
+/// `BlockState` in this shape, so a `location_check` at an offset and the looted
+/// block itself share one representation.
+pub(crate) type LootBlockState = (String, BTreeMap<String, String>);
+
+/// `parsed_loot_table`'s cache: the parsed table keyed by
+/// `(content_revision, table id)`, with `None` caching "no such table".
+type ParsedLootTableCache = OnceLock<Mutex<HashMap<(u64, String), Option<std::sync::Arc<J>>>>>;
+
 // Minimal JSON value + parser for the generic loot evaluator. The
 // module-layer ratchet forbids adding a `chest_loot -> json` source edge, so
 // the canonical `megu_core::json` reader is used directly and lowered into
@@ -307,9 +317,7 @@ impl LootEnchantmentFact {
             && self
                 .primary_items
                 .as_ref()
-                .map_or(true, |members| {
-                    members.iter().any(|member| member.as_str() == item)
-                })
+                .is_none_or(|members| members.iter().any(|member| member.as_str() == item))
     }
 }
 
@@ -387,7 +395,7 @@ pub(crate) struct LootContext {
     /// predicate at the loot position plus those offsets (the tall-grass and
     /// large-fern tables check the matching `half` one block away). A missing
     /// entry fails the predicate closed.
-    pub location_blocks: BTreeMap<(i32, i32, i32), (String, BTreeMap<String, String>)>,
+    pub location_blocks: BTreeMap<(i32, i32, i32), LootBlockState>,
     /// `LootContextParams.EXPLOSION_RADIUS`: `None` outside an explosion, which
     /// is what makes `survives_explosion` and `explosion_decay` inert.
     pub explosion_radius: Option<f32>,
@@ -1658,7 +1666,7 @@ thread_local! {
 fn with_reference_frame<R>(key: String, body: impl FnOnce() -> R) -> Option<R> {
     let entered = REFERENCE_STACK.with(|stack| {
         let mut stack = stack.borrow_mut();
-        if stack.len() >= MAX_REFERENCE_DEPTH || stack.iter().any(|held| *held == key) {
+        if stack.len() >= MAX_REFERENCE_DEPTH || stack.contains(&key) {
             note_loot_reference_cycle(&key);
             return false;
         }
@@ -2324,9 +2332,7 @@ fn set_attributes(item: &mut LootItem, function: &J) {
         .iter()
         .filter_map(|modifier| jstr(modifier, "id"))
         .collect();
-    held.retain(|held_entry| {
-        jstr(held_entry, "id").is_none_or(|id| !new_ids.iter().any(|new| *new == id))
-    });
+    held.retain(|held_entry| jstr(held_entry, "id").is_none_or(|id| !new_ids.contains(&id)));
     let mut out = modifiers;
     out.extend(held);
     let mut fields = vec![("modifiers".to_string(), J::Arr(out))];
@@ -3519,6 +3525,7 @@ fn produce_candidate(
 /// Expand one entry directly into stacks, bypassing pool weighting. This is the
 /// test-facing shape of `expand`; the evaluator itself expands to candidates
 /// first so weights are assigned at the vanilla leaf level.
+#[cfg(test)]
 fn expand_entry(
     entry: &J,
     ctx: &LootContext,
@@ -3766,7 +3773,7 @@ pub(crate) fn block_loot_table_id(block: &str) -> String {
 /// break/hit.
 fn parsed_loot_table(id: &str) -> Option<std::sync::Arc<J>> {
     use std::sync::Arc;
-    static CACHE: OnceLock<Mutex<HashMap<(u64, String), Option<Arc<J>>>>> = OnceLock::new();
+    static CACHE: ParsedLootTableCache = OnceLock::new();
     const CAP: usize = 4096;
     let key = (crate::content_revision(), id.to_string());
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -4104,10 +4111,6 @@ impl TrialVaultState {
             reward_order: VecDeque::new(),
             ominous,
         }
-    }
-
-    pub(crate) fn is_ominous(&self) -> bool {
-        self.ominous
     }
 
     /// The item id (bare, `minecraft:`-less) this vault's unlock consumes.
@@ -4577,8 +4580,10 @@ mod w9_vanilla_loot_tests {
         }"#;
         let mut stored = LootItem::new("minecraft:diamond");
         stored.count = 3;
-        let mut ctx = LootContext::default();
-        ctx.dynamic_contents = vec![stored, LootItem::new("minecraft:oak_planks")];
+        let ctx = LootContext {
+            dynamic_contents: vec![stored, LootItem::new("minecraft:oak_planks")],
+            ..Default::default()
+        };
         let items = roll(table, &ctx);
         assert_eq!(
             items.iter().map(|i| (i.item.as_str(), i.count)).collect::<Vec<_>>(),
@@ -4598,8 +4603,10 @@ mod w9_vanilla_loot_tests {
                 }]
             }]
         }"#;
-        let mut ctx = LootContext::default();
-        ctx.dynamic_sherds = vec!["minecraft:brick".to_string()];
+        let mut ctx = LootContext {
+            dynamic_sherds: vec!["minecraft:brick".to_string()],
+            ..Default::default()
+        };
         assert!(roll(table, &ctx).is_empty());
         ctx.killed_by_player = true;
         assert_eq!(roll(table, &ctx).len(), 1);

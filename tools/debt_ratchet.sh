@@ -189,7 +189,9 @@ ratchet_ws_nc "lock/rwlock unwraps (no new poison cascades)" \
 # instead of sitting silenced, which is the honest state until each is wired
 # or deleted (register_dispense_behavior, decode_lod_v1_frame,
 # evaluate_wind_charge_burst, xp_pending, the boot-config carriers).
-ratchet_ws "allow(dead_code) attributes (workspace)" 'allow\(dead_code\)' 49 \
+# 49 -> 48: 2026-12-02 14-crate clippy zeroing removed another dead_code allow
+# (and resolved all remaining dead-code warnings without adding any).
+ratchet_ws "allow(dead_code) attributes (workspace)" 'allow\(dead_code\)' 48 \
   "Dead code should be deleted or wired, not silenced. A new allowance needs an explicit decision."
 
 # SHA-256 keeps being re-implemented per crate (mod-adapter-core, proto,

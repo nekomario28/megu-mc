@@ -54,7 +54,10 @@ impl<R> Clone for Ticket<R> {
 impl<R> Ticket<R> {
     /// Block until the job resolves. `Some` is the built outcome shared by
     /// every waiter on the ticket; `None` is a failed build — the caller runs
-    /// the same inline path it would have without a ticket.
+    /// the same inline path it would have without a ticket. The connection
+    /// thread never blocks unboundedly ([`Self::wait_timeout`]); this form is
+    /// the fixture the resolution semantics are pinned with.
+    #[cfg(test)]
     pub(crate) fn wait(&self) -> Option<Arc<R>> {
         let mut outcome = self.0.outcome.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -65,7 +68,7 @@ impl<R> Ticket<R> {
         }
     }
 
-    /// One bounded slice of [`Ticket::wait`]: `Some(inner)` mirrors `wait`'s
+    /// One bounded slice of the blocking wait: `Some(inner)` mirrors `wait`'s
     /// result once the job resolves, `None` when `dur` elapsed with it still
     /// running. The connection thread uses this to re-check its socket
     /// between slices — a peer that closed mid-batch must not stay parked

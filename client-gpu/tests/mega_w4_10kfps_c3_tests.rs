@@ -328,7 +328,7 @@ fn c3_2000_kinetic_gears_render_in_single_instanced_batch_and_contraption_subwor
                 (i / 50) as f32 * 0.45 + 10.0,
             ],
             axis: [0.0, 1.0, 0.0],
-            ratio: if i % 2 == 0 { 1.0 } else { -0.5 },
+            ratio: if i.is_multiple_of(2) { 1.0 } else { -0.5 },
             phase0: i as f32 * 0.013,
             scale: 1.0,
             packed_light: 0xff,

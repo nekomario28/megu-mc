@@ -654,7 +654,7 @@ fn enchantment_attribute_effects(
     let mut memos = enchantment_effect_memos()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let slots = {
+    {
         let registry = dynamic_registries()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -677,12 +677,12 @@ fn enchantment_attribute_effects(
                 },
             );
         }
-        entry.slots.clone()
-    };
+    }
     let Some(memo) = memos.get(&enchantment) else {
         return Vec::new();
     };
-    if !slots
+    if !memo
+        .slots
         .iter()
         .filter_map(|group| ItemAttrSlotGroup::from_snbt(group))
         .any(|group| group.applies_to(slot))
@@ -6371,7 +6371,10 @@ impl TrialSpawnerState {
 
     /// A player entered detection range. `carrying_omen` is the vanilla Trial
     /// Omen check: any detected player with the omen flips the whole trial
-    /// ominous, which strengthens the wave and upgrades the reward key.
+    /// ominous, which strengthens the wave and upgrades the reward key. The
+    /// live tick adopts the scan's count through [`Self::observe_players`]; the
+    /// incremental form is the fixture those transitions are pinned with.
+    #[cfg(test)]
     fn detect_player(&mut self, carrying_omen: bool) {
         self.detected_players = self.detected_players.saturating_add(1);
         if carrying_omen {
@@ -6420,6 +6423,9 @@ impl TrialSpawnerState {
         self.simultaneous_mobs_for_players(self.player_count())
     }
 
+    /// The ticks left in the post-wave cooldown; [`Self::tick`] returns the same
+    /// value for the live path, so this is the read-only fixture form.
+    #[cfg(test)]
     fn cooldown_remaining(&self) -> u32 {
         self.cooldown_remaining
     }

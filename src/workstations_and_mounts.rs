@@ -275,9 +275,16 @@ fn wm_copper_stonecut(input: &str) -> Vec<(String, u8)> {
 // per `/reload` rather than once per offered-recipe query. The loaded recipe
 // count is part of the key because a test fixture swaps the registry in place
 // without publishing, and a cached set from another fixture must not leak.
-fn wm_stonecut_loaded() -> Arc<HashMap<i64, Vec<(i64, u8)>>> {
+
+/// One loaded stonecutting option: `(output item id, count)`.
+type StonecutOption = (i64, u8);
+
+/// The loaded `minecraft:stonecutting` rows, keyed by input item id.
+type StonecutTable = HashMap<i64, Vec<StonecutOption>>;
+
+fn wm_stonecut_loaded() -> Arc<StonecutTable> {
     type Key = (u64, usize);
-    static CACHE: OnceLock<Mutex<(Key, Arc<HashMap<i64, Vec<(i64, u8)>>>)>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<(Key, Arc<StonecutTable>)>> = OnceLock::new();
     let key = (
         CONTENT_REVISION.load(Ordering::Acquire),
         datapack_registry()
@@ -297,8 +304,8 @@ fn wm_stonecut_loaded() -> Arc<HashMap<i64, Vec<(i64, u8)>>> {
     Arc::clone(&cache.1)
 }
 
-fn wm_stonecut_loaded_table() -> HashMap<i64, Vec<(i64, u8)>> {
-    let mut table: HashMap<i64, Vec<(i64, u8)>> = HashMap::new();
+fn wm_stonecut_loaded_table() -> StonecutTable {
+    let mut table: StonecutTable = HashMap::new();
     {
         let legacy = item_tags().lock().unwrap_or_else(|e| e.into_inner());
         let registry = datapack_registry().lock().unwrap_or_else(|e| e.into_inner());
@@ -1195,7 +1202,7 @@ fn mob_spawn_main_hand(name: &str, difficulty: u8, roll: u64) -> Option<(Option<
             // 0.01F on EASY/NORMAL, 0.05F on HARD, in 1/10000 steps.
             let gate = if hard { 50 } else { 10 };
             if (roll >> 32) % 10_000 < gate {
-                if (roll as u32) % 3 == 0 {
+                if (roll as u32).is_multiple_of(3) {
                     arm("iron_sword", true)
                 } else {
                     arm("iron_shovel", true)

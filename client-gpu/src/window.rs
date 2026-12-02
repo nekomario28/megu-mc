@@ -952,6 +952,7 @@ impl WindowInputRouter {
     /// Route one already-resolved input. `physical` is only consulted for the
     /// F3 debug chords, which vanilla binds to raw keys rather than to
     /// `KeyMapping`s — a mouse button passes `None`.
+    #[allow(clippy::too_many_arguments)]
     pub fn route_bound_inputs(
         &mut self,
         physical: Option<KeyCode>,
@@ -3176,8 +3177,8 @@ impl PortalWorldView {
             return;
         }
         let key = (cx, cz);
-        if gate.chunks.contains_key(&key) {
-            gate.chunks.insert(key, payload);
+        if let Some(slot) = gate.chunks.get_mut(&key) {
+            *slot = payload;
             return;
         }
         if gate.chunks.len() >= MAX_GATE_PORTAL_CHUNKS {
@@ -3304,6 +3305,11 @@ struct CachedEntityMesh {
     translucent_shell: ExtrudedMesh,
 }
 
+/// One `entity_translucent` slime-shell fact: `(eid, origin, tint, packed
+/// light, atlas window, overlay)`, staged so the lit pass can re-read the
+/// shell mesh and stamp the entity's own `OverlayTexture` colour.
+type TranslucentShellRef = (i32, [f32; 3], [f32; 3], u32, [f32; 4], [f32; 4]);
+
 /// Live entity + block-entity render cache: rig meshes keyed by entity
 /// id + pose fingerprint, one canonical template per BER family, and the
 /// throttle/staging bookkeeping that keeps uploads off the hot path.
@@ -3385,7 +3391,7 @@ struct LiveEntityRenderCache {
     /// The per-frame lit pass re-reads the shell mesh from `entity_meshes` and
     /// stamps the entity's own `OverlayTexture` colour, because Vanilla forwards
     /// one `getOverlayCoords` word to every layer of one entity (`gpa` included).
-    translucent_shell_refs: Vec<(i32, [f32; 3], [f32; 3], u32, [f32; 4], [f32; 4])>,
+    translucent_shell_refs: Vec<TranslucentShellRef>,
     /// Vanilla `Entity.isCurrentlyGlowing()` ids inside [`Self::staged_entity_ids`],
     /// refreshed with the entity pass — the set the `entity_outline` chain is
     /// armed from.
@@ -5636,14 +5642,7 @@ impl GpuApp {
         // `SlimeOuterLayer` (`gpa`) facts for the `entity_translucent` lit
         // lane — collected beside the loop because `cached`/`layers` hold
         // immutable borrows of `cache` for its whole body.
-        let mut translucent_shell_refs: Vec<(
-            i32,
-            [f32; 3],
-            [f32; 3],
-            u32,
-            [f32; 4],
-            [f32; 4],
-        )> = Vec::new();
+        let mut translucent_shell_refs: Vec<TranslucentShellRef> = Vec::new();
         for (eid, origin, tint, light, overlay) in entity_refs {
             if let Some(cached) = cache.entity_meshes.get(&eid) {
                 let mesh = &cached.mesh;
@@ -5788,6 +5787,7 @@ impl GpuApp {
     /// via [`GpuRenderer::set_particle_billboards`]. All systems empty ⇒ the
     /// ring is cleared exactly once and subsequent frames cost a few
     /// `is_empty` checks — zero wasted CPU when particles are off.
+    #[allow(clippy::too_many_arguments)]
     fn stage_live_particles(
         live: &LiveSession,
         frame: &VfxFrameOutput,
@@ -7503,7 +7503,7 @@ impl GpuApp {
                 self.live.as_ref(),
                 &mut self.entity_render_cache,
                 self.vanilla_runtime_assets.as_ref(),
-                self.camera.position.map(|v| v as f32),
+                self.camera.position,
                 &mut active.renderer,
             );
         }
@@ -12905,7 +12905,7 @@ impl GpuApp {
             self.ambient_vfx.set_preset(ambient_preset);
         }
         self.ambient_vfx
-            .set_camera(camera.position.map(|v| v as f32), camera.forward_vector());
+            .set_camera(camera.position, camera.forward_vector());
         self.ambient_vfx.tick(dt);
         // W10 cross-system coupling: the live `SSN1` season state, rain
         // level and local chunk probes feed the ambient director's season
@@ -12928,7 +12928,7 @@ impl GpuApp {
         if self.ui.settings.visual.spatial_audio_3d {
             sync_acoustic_environment_frame(
                 live,
-                camera.position.map(|v| v as f32),
+                camera.position,
                 &mut self.acoustic_probes,
                 &mut self.acoustic_probe_epoch,
                 &mut self.acoustic_env_sent,
@@ -12945,7 +12945,7 @@ impl GpuApp {
             self.ui.settings.visual.preset,
             VisualStylePreset::MeguNatural
         ) {
-            cave_amount_probe(live, camera.position.map(|v| v as f32))
+            cave_amount_probe(live, camera.position)
         } else {
             0.0
         };
@@ -18000,7 +18000,7 @@ fn entity_appearance_query<'a>(
                     // `chr` coat color: the `Horse.Variant` enum ordinal is
                     // the `mob_variants.horse` registration order.
                     world_facts::active()
-                        .and_then(|facts| facts.mob_variant_name("horse", (packed & 0xff) as i32)),
+                        .and_then(|facts| facts.mob_variant_name("horse", packed & 0xff)),
                     vanilla_horse_marking_name((packed >> 8) & 0xff),
                 )
             })
@@ -19152,6 +19152,7 @@ fn push_tactile_particle(
 /// atlas cannot resolve a beam's texture window the quads keep the old
 /// camera-billboard path — an observable degradation, never a substitute
 /// texture.
+#[allow(clippy::too_many_arguments)]
 fn stage_live_entity_aux_quads(
     live: &LiveSession,
     eye: [f64; 3],
@@ -19256,7 +19257,7 @@ fn stage_live_entity_aux_quads(
                 // `tickCount % 2` flips the inner cap's V half; the session
                 // anim clock is the same 20 Hz stand-in the crystal beam
                 // age uses.
-                let tick_count_even = live.atlas_anim_tick() % 2 == 0;
+                let tick_count_even = live.atlas_anim_tick().is_multiple_of(2);
                 let quads = guardian_beam_quads(
                     origin,
                     eye_height,
@@ -19493,6 +19494,7 @@ fn item_frame_anchor(normal: [f32; 3], origin: [f32; 3]) -> [f32; 3] {
 /// `builtin/entity` items have mesh data today — the same coverage the
 /// third-person held-item lane has — so flat/block framed items still stage
 /// nothing.
+#[allow(clippy::too_many_arguments)]
 fn stage_item_frame_item(
     live: &LiveSession,
     cache: &mut LiveEntityRenderCache,
@@ -19952,9 +19954,9 @@ fn tint_terrain_particle_quads_with_world_light(
 /// composed pose can parent [`LiveMapStageRequest`]s.
 fn hand_transform_mat4(transform: &HandTransform) -> crate::Mat4 {
     let mut m = [[0.0_f32; 4]; 4];
-    for col in 0..3 {
-        for row in 0..3 {
-            m[col][row] = transform.basis[row][col];
+    for (row, basis_row) in transform.basis.iter().enumerate() {
+        for (col, value) in basis_row.iter().enumerate() {
+            m[col][row] = *value;
         }
     }
     m[3] = [
@@ -24222,7 +24224,6 @@ mod tests {
                     lane: overlay.lane,
                     uv: overlay.uv,
                     tint: overlay.tint,
-                    scroll: overlay.scroll,
                     quads: overlay.mesh.quads.len(),
                     origin: overlay.origin,
                 })
@@ -24474,7 +24475,6 @@ mod tests {
         lane: crate::entity_overlay_pass::EntityOverlayLane,
         uv: Option<[f32; 4]>,
         tint: [f32; 3],
-        scroll: [f32; 2],
         quads: usize,
         origin: [f32; 3],
     }

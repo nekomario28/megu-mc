@@ -23,6 +23,7 @@ pub fn jvm_boot_count() -> u64 {
 }
 
 /// Callbacks that never crossed JNI because no Java owner was configured.
+#[cfg(test)]
 pub fn jvm_dormant_shortcuts() -> u64 {
     JVM_DORMANT.load(Ordering::Relaxed)
 }

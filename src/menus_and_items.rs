@@ -3679,29 +3679,8 @@ pub(crate) enum DispenseKind {
     Bucket,
 }
 
-const MAX_DISPENSE_BEHAVIOR_OVERRIDES: usize = 1024;
-
-fn dispense_kind_overrides() -> &'static Mutex<HashMap<String, DispenseKind>> {
-    static OVERRIDES: OnceLock<Mutex<HashMap<String, DispenseKind>>> = OnceLock::new();
-    OVERRIDES.get_or_init(Mutex::default)
-}
-
-/// Mod/extensibility hook — register a custom `DispenseItemBehavior`
-/// equivalent for an item name. Lookups run per dispense, so registration
-/// takes effect immediately.
-// The mod-registration lane calls this once profiles declare dispense
-// behaviors; until then it is the registry's public surface.
-pub(crate) fn register_dispense_behavior(item: &str, kind: DispenseKind) {
-    let mut overrides = dispense_kind_overrides()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if overrides.contains_key(item) || overrides.len() < MAX_DISPENSE_BEHAVIOR_OVERRIDES {
-        overrides.insert(item.to_string(), kind);
-    }
-}
-
 /// The vanilla `DispenseItemBehavior` bootstrap table (`kx` static init).
-fn vanilla_dispense_kind(item: &str) -> DispenseKind {
+fn dispense_kind_for(item: &str) -> DispenseKind {
     match item {
         "bone_meal" => DispenseKind::BoneMeal,
         "tnt" => DispenseKind::Tnt,
@@ -3721,15 +3700,6 @@ fn vanilla_dispense_kind(item: &str) -> DispenseKind {
         name if shulker_box_item_named(name) => DispenseKind::ShulkerBox,
         _ => DispenseKind::Eject,
     }
-}
-
-fn dispense_kind_for(item: &str) -> DispenseKind {
-    dispense_kind_overrides()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(item)
-        .copied()
-        .unwrap_or_else(|| vanilla_dispense_kind(item))
 }
 
 /// One dispensed primed TNT entity, tracked with its dimension so Nether/End
@@ -4991,9 +4961,15 @@ fn furnace_xp_used() -> &'static LockedMap<DimBlockPos, Vec<(u64, u32, f32)>> {
     FURNACE_XP_USED.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// One furnace `RecipesUsed` entry: `(recipe key, times smelted, xp per item)`.
+type FurnaceLedgerEntry = (u64, u32, f32);
+
+/// `(pos, cook_total, xp, ledger)` — the furnace state the binary record omits.
+type FurnaceExtras = (DimBlockPos, i32, f32, Vec<FurnaceLedgerEntry>);
+
 /// The smelt ledger one furnace position banks — `(recipe key, times smelted,
 /// xp per item)` — for persistence paths that carry it beside the furnace.
-pub(crate) fn furnace_xp_ledger(pos: DimBlockPos) -> Vec<(u64, u32, f32)> {
+pub(crate) fn furnace_xp_ledger(pos: DimBlockPos) -> Vec<FurnaceLedgerEntry> {
     furnace_xp_used()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -5006,7 +4982,7 @@ pub(crate) fn furnace_xp_ledger(pos: DimBlockPos) -> Vec<(u64, u32, f32)> {
 /// `(pos, cook_total, xp, ledger)` for every furnace holding any of it.
 /// Vanilla persists `CookTimeTotal`, `Xp`, and `RecipesUsed` on the block
 /// entity; the ledger is Megu's `recipesUsedAndXp` equivalent.
-pub(crate) fn furnace_extras_snapshot() -> Vec<(DimBlockPos, i32, f32, Vec<(u64, u32, f32)>)> {
+pub(crate) fn furnace_extras_snapshot() -> Vec<FurnaceExtras> {
     let fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
     let used = furnace_xp_used().lock().unwrap_or_else(|e| e.into_inner());
     fs.iter()
@@ -7447,7 +7423,7 @@ mod loot_materializer_tests {
             .expect("the stew carries suspicious_stew_effects");
         let want = |name: &str, ticks: i64| {
             (
-                i64::from(effect_wire_id(name_to_effect(name).expect("known effect"))),
+                effect_wire_id(name_to_effect(name).expect("known effect")),
                 ticks,
             )
         };
@@ -7836,7 +7812,7 @@ mod loot_materializer_tests {
         assert_eq!(
             effects,
             vec![(
-                i64::from(effect_wire_id(name_to_effect("minecraft:night_vision").unwrap())),
+                effect_wire_id(name_to_effect("minecraft:night_vision").unwrap()),
                 9
             )]
         );
@@ -12931,9 +12907,7 @@ fn take_destroyed_block_entity(pos: DimBlockPos, block: i32) -> Option<Tag> {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let epoch = store.epoch.remove(&pos)?;
-    let Some((_, parked_block, payload)) = store.parked.remove(&epoch) else {
-        return None;
-    };
+    let (_, parked_block, payload) = store.parked.remove(&epoch)?;
     (parked_block == block).then_some(payload)
 }
 
@@ -31027,9 +31001,9 @@ mod p0_farm_hopper_dispense_beacon_parity_tests {
         }
     }
 
-    /// `dispense_kind_for` resolves the vanilla table and mod overrides.
+    /// `dispense_kind_for` resolves the vanilla `kx` table.
     #[test]
-    fn dispense_kind_table_and_override_registry() {
+    fn dispense_kind_table() {
         assert_eq!(dispense_kind_for("bone_meal"), DispenseKind::BoneMeal);
         assert_eq!(dispense_kind_for("tnt"), DispenseKind::Tnt);
         assert_eq!(
@@ -31049,8 +31023,6 @@ mod p0_farm_hopper_dispense_beacon_parity_tests {
         assert_eq!(dispense_kind_for("flint_and_steel"), DispenseKind::Ignite);
         assert_eq!(dispense_kind_for("shears"), DispenseKind::Shears);
         assert_eq!(dispense_kind_for("dirt"), DispenseKind::Eject);
-        register_dispense_behavior("p0_probe_item", DispenseKind::Tnt);
-        assert_eq!(dispense_kind_for("p0_probe_item"), DispenseKind::Tnt);
     }
 }
 
@@ -34170,7 +34142,7 @@ mod component_wire_owner_parity_tests {
         // trim (35): the inline `TrimMaterial` spends four bytes on
         // `itemModelIndex` between the ingredient and the overrides map, so the
         // payload is 53 bytes and not 49.
-        let trim = hex_payload(&VANILLA_COMPONENT_PAYLOADS[35]);
+        let trim = hex_payload(VANILLA_COMPONENT_PAYLOADS[35]);
         assert_eq!(
             trim.len(),
             53,
@@ -34183,7 +34155,7 @@ mod component_wire_owner_parity_tests {
         // food (20): a converting food (honey bottle, mushroom/rabbit stew,
         // beetroot soup, ominous bottle) keeps the presence bool in front of the
         // conversion stack and a whole `MobEffectInstance` per effect.
-        let food = hex_payload(&VANILLA_COMPONENT_PAYLOADS[20]);
+        let food = hex_payload(VANILLA_COMPONENT_PAYLOADS[20]);
         let mut position = 0;
         let decoded = slot_read_food_component(&food, &mut position, 0).expect("food decodes");
         assert_eq!(position, food.len());
@@ -34191,21 +34163,21 @@ mod component_wire_owner_parity_tests {
         assert_eq!(decoded.effects.len(), 1);
 
         // potion_contents (31) is the three-field record.
-        let potion = hex_payload(&VANILLA_COMPONENT_PAYLOADS[31]);
+        let potion = hex_payload(VANILLA_COMPONENT_PAYLOADS[31]);
         let mut position = 0;
         assert!(slot_read_component(&potion, &mut position, COMP_POTION_CONTENTS, 0).is_some());
         assert_eq!(position, potion.len());
 
         // instrument (40) inline is the sound holder, a VarInt useDuration and a
         // float range.
-        let instrument = hex_payload(&VANILLA_COMPONENT_PAYLOADS[40]);
+        let instrument = hex_payload(VANILLA_COMPONENT_PAYLOADS[40]);
         let mut position = 0;
         assert!(slot_read_component(&instrument, &mut position, COMP_INSTRUMENT, 0).is_some());
         assert_eq!(position, instrument.len());
 
         // recipes (43) is the anonymous TAG_List root; a compound root is not the
         // shape vanilla writes.
-        let recipes = hex_payload(&VANILLA_COMPONENT_PAYLOADS[43]);
+        let recipes = hex_payload(VANILLA_COMPONENT_PAYLOADS[43]);
         assert_eq!(recipes.first(), Some(&9));
         let mut position = 0;
         assert!(slot_read_component(&recipes, &mut position, COMP_RECIPES, 0).is_some());
@@ -34216,7 +34188,7 @@ mod component_wire_owner_parity_tests {
         // `can_place_on` with an `nbt` predicate: the member is `optional(..)`,
         // so the presence BOOL is followed by the compound. The old `0x00`
         // sentinel form read the compound's tag byte as the sentinel.
-        let predicate = hex_payload(&VANILLA_COMPONENT_PAYLOADS[10]);
+        let predicate = hex_payload(VANILLA_COMPONENT_PAYLOADS[10]);
         let mut position = 0;
         assert!(slot_read_component(&predicate, &mut position, 10, 0).is_some());
         assert_eq!(position, predicate.len());

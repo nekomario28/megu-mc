@@ -849,7 +849,7 @@ impl PassKind {
     }
 }
 
-fn uniform_at<'a>(uniforms: &'a BTreeMap<String, Vec<f32>>, name: &str, index: usize) -> Option<f32> {
+fn uniform_at(uniforms: &BTreeMap<String, Vec<f32>>, name: &str, index: usize) -> Option<f32> {
     uniforms.get(name).and_then(|values| values.get(index)).copied()
 }
 
@@ -1057,6 +1057,7 @@ impl PostChainRuntime {
     /// supplies `shaders/program/*.json` uniform defaults — pass
     /// [`ProgramSpec::vanilla_defaults`] (or JAR-loaded specs merged over it)
     /// so chain uniforms resolve against vanilla declarations.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,

@@ -32,6 +32,15 @@ mod generation_math;
 mod generation_providers;
 mod ingress_guard;
 mod json;
+mod pack_source;
+use pack_source::{
+    datapack_order, datapack_sources, disabled_datapacks, parse_and_check_pack_mcmeta,
+    zip_datapack_entries, zip_datapack_file_entries, PackFormatVerdict, PackResourceRules,
+    PackVersion, DATAPACK_DIRECTORY, DATAPACK_TARGET_PACK_FORMAT,
+    DATAPACK_TARGET_PACK_FORMAT_TUPLE, ZIP_MAX_BYTES,
+};
+#[cfg(test)]
+use pack_source::{zip_u32, PackLocationPattern, PackMcmeta, MC_RE_MAX_REP, ZIP_MAX_ENTRY_BYTES};
 mod stream_gen;
 mod tick_stats;
 mod tick_workers;
@@ -94,16 +103,9 @@ include!("live_mod_bridge.rs");
 // below call its items unqualified like every other include.
 include!("../server-files/src/directional_shadow.rs");
 
-// `megu:portal_seamless_v1` (`MSP1`) wire codec, mounted from the shared
-// `megu_proto` crate: `seamless_portal.rs` depends only on `crate::wire`, so
-// the two files mount as a self-contained module pair here — the `megu`
-// binary does not link `megu_proto` directly.
-#[path = "../proto/src/wire.rs"]
-mod wire;
-#[path = "../proto/src/seamless_portal.rs"]
-mod seamless_portal;
-use seamless_portal::{
-    encode_seamless_portal_packet, SeamlessDimCommit, SeamlessPortalPacket,
+// `megu:portal_seamless_v1` (`MSP1`) wire codec from the shared `megu-proto` crate.
+use megu_proto::seamless_portal::{
+    self, encode_seamless_portal_packet, SeamlessDimCommit, SeamlessPortalPacket,
     SEAMLESS_PORTAL_CHANNEL,
 };
 
@@ -12589,9 +12591,9 @@ mod server_lighting_parity_tests {
         assert!(!sky_floor_blocks(air, bottom_slab));
     }
 
-    /// `SnowLayerBlock.randomTick` (`dni.b`): `getBrightness(LightLayer.BLOCK)
-    /// > 11` drops the layer's resources and removes it. The gate is strict —
-    /// block light 11 survives, 12 melts.
+    /// `SnowLayerBlock.randomTick` (`dni.b`): `getBrightness(LightLayer.BLOCK) > 11`
+    /// drops the layer's resources and removes it. The gate is strict — block
+    /// light 11 survives, 12 melts.
     #[test]
     fn snow_layer_melts_only_above_block_light_11() {
         assert!(!snow_layer_melts(0));
@@ -14234,7 +14236,7 @@ fn block_destroy_drops_at(st: u32, at: Option<(DimId, i32, i32, i32)>) -> Vec<i6
     if let Some(stacks) = block_loot_drop_stacks(st, None, at) {
         return stacks
             .iter()
-            .flat_map(|(item, cnt, _)| std::iter::repeat(*item).take(usize::from(*cnt)))
+            .flat_map(|(item, cnt, _)| std::iter::repeat_n(*item, usize::from(*cnt)))
             .collect();
     }
     if !w1_explosion_drop_allowed() {
@@ -18582,13 +18584,11 @@ fn block_light_sections_from_dim(
     cell_light: impl Fn(i32, i32, i32) -> LightBlock,
 ) -> Vec<[u8; 2048]> {
     type BlockLightQueue = std::collections::VecDeque<((i32, i32, i32), u8)>;
+    /// The block-light spread's reusable buffers: transmission, per-cell light,
+    /// the visited set and the queue, kept per thread across calls.
+    type BlockLightScratch = (Vec<u8>, Vec<LightBlock>, Vec<bool>, BlockLightQueue);
     thread_local! {
-        static BLOCK_LIGHT_SCRATCH: std::cell::RefCell<(
-            Vec<u8>,
-            Vec<LightBlock>,
-            Vec<bool>,
-            BlockLightQueue,
-        )> = const {
+        static BLOCK_LIGHT_SCRATCH: std::cell::RefCell<BlockLightScratch> = const {
             std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new(), BlockLightQueue::new()))
         };
     }
@@ -20597,6 +20597,10 @@ fn be_rows_for_states(
     }
 }
 
+/// The `0x27` lane without the caller's block-entity collector: the digest and
+/// anti-xray fixtures compare the section encode alone, and the production
+/// `0x27` path reaches [`chunk_data_lane_inner`] with its own row sink.
+#[cfg(test)]
 fn chunk_data_lane(
     cx: i32,
     cz: i32,
@@ -25269,6 +25273,20 @@ enum ServerMenuSlotKind {
 }
 
 impl ServerMenuSlotKind {
+    /// Every kind, in wire-tag order — the client codec's `SLOT_KIND_*`
+    /// numbering, append only. A kind's position here is the number the client
+    /// decodes the slot's role from, so the encoder checks its own tag against
+    /// this table before writing it.
+    const WIRE_KINDS: [Self; 7] = [
+        Self::Normal,
+        Self::Input,
+        Self::Fuel,
+        Self::Output,
+        Self::Armor,
+        Self::Offhand,
+        Self::Locked,
+    ];
+
     /// The stable wire tag (`SLOT_KIND_*`, append only).
     const fn wire_tag(self) -> u8 {
         match self {
@@ -25305,6 +25323,21 @@ enum ServerMenuBarKind {
 }
 
 impl ServerMenuBarKind {
+    /// Every bar kind, in wire-tag order — the client codec's `BAR_KIND_*`
+    /// numbering, append only. A kind's position here is the number the client
+    /// decodes the bar's shape from, so the encoder checks its own tag against
+    /// this table before writing it.
+    const WIRE_KINDS: [Self; 8] = [
+        Self::Flame,
+        Self::Arrow,
+        Self::Bubbles,
+        Self::Fuel,
+        Self::Levels,
+        Self::Costs,
+        Self::Energy,
+        Self::Fluid,
+    ];
+
     /// The stable wire tag (`BAR_KIND_*`, append only).
     const fn wire_tag(self) -> u8 {
         match self {
@@ -25533,13 +25566,28 @@ fn encode_mod_menu_open_frame(
         push_menu_u16(&mut out, slot.index);
         push_menu_i16(&mut out, slot.x);
         push_menu_i16(&mut out, slot.y);
-        out.push(slot.kind.wire_tag());
+        let tag = slot.kind.wire_tag();
+        // The tag and the kind order are one contract: a kind whose tag does not
+        // index back to itself would put a byte on the wire the client decodes as
+        // a different slot role.
+        debug_assert_eq!(
+            ServerMenuSlotKind::WIRE_KINDS[usize::from(tag)],
+            slot.kind,
+            "slot kind tag order drifted from the client codec"
+        );
+        out.push(tag);
     }
     push_menu_u16(&mut out, open.bars.len() as u16);
     for bar in &open.bars {
         push_menu_u16(&mut out, bar.property);
         push_menu_u16(&mut out, bar.max_property);
-        out.push(bar.kind.wire_tag());
+        let tag = bar.kind.wire_tag();
+        debug_assert_eq!(
+            ServerMenuBarKind::WIRE_KINDS[usize::from(tag)],
+            bar.kind,
+            "bar kind tag order drifted from the client codec"
+        );
+        out.push(tag);
         push_menu_i16(&mut out, bar.x);
         push_menu_i16(&mut out, bar.y);
         push_menu_u16(&mut out, bar.w);

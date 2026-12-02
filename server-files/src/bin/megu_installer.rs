@@ -1520,7 +1520,7 @@ fn villager_type_facts_asset_valid(path: &Path) -> bool {
 /// rules every `NbtIo.writeTag` payload in this artifact satisfies.
 fn base64_first_byte(text: &str) -> Option<u8> {
     let bytes = text.as_bytes();
-    if bytes.is_empty() || bytes.len() % 4 != 0 {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
         return None;
     }
     let value = |c: u8| -> Option<u32> {
@@ -1534,7 +1534,7 @@ fn base64_first_byte(text: &str) -> Option<u8> {
         }
     };
     let padding = bytes.iter().rev().take_while(|&&c| c == b'=').count();
-    if padding > 2 || bytes[..bytes.len() - padding].iter().any(|&c| c == b'=') {
+    if padding > 2 || bytes[..bytes.len() - padding].contains(&b'=') {
         return None;
     }
     Some(((value(bytes[0])? << 2) | (value(bytes[1])? >> 4)) as u8)

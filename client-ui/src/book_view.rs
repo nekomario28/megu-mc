@@ -40,6 +40,23 @@ pub struct BookView {
     pages: Vec<String>,
 }
 
+/// Everything one `BookViewScreen` paint reads: the page frame the container
+/// screen publishes, the viewport in GUI units, the menu's synchronized page,
+/// the pointer for the arrow hover states, the UI language and the atlas that
+/// owns `book.png`.
+#[derive(Clone, Copy, Debug)]
+pub struct BookViewPaint<'a> {
+    /// The 192×192 page frame, `((width - 192) / 2, 2)` at this screen's size.
+    pub frame: UiRect,
+    /// `(width, height)` in GUI units — the transparent backdrop's extent.
+    pub viewport: (i32, i32),
+    /// `LecternMenu.DATA_PAGE`, already clamped by [`BookView::page`].
+    pub page: usize,
+    pub pointer: Option<(i32, i32)>,
+    pub lang: UiLang,
+    pub atlas: Option<&'a GuiSpriteAtlas>,
+}
+
 impl BookView {
     pub fn new() -> Self {
         Self::default()
@@ -99,24 +116,23 @@ impl BookView {
         Self::button_rect(frame, vm::PAGE_FORWARD_X)
     }
 
-    /// Paint the screen in GUI units with `frame` as the page frame — the
+    /// Paint the screen in GUI units with `paint.frame` as the page frame — the
     /// rect [`crate::container_screen::ContainerScreenState::panel_rect`]
     /// publishes for this screen.
     ///
     /// Order matches `Screen.render` → `BookViewScreen.render`: the
     /// transparent backdrop, the page sheet, the page buttons, then the page
     /// text and the indicator on top.
-    pub fn render(
-        &self,
-        frame: UiRect,
-        viewport_w: i32,
-        viewport_h: i32,
-        page: usize,
-        pointer: Option<(i32, i32)>,
-        lang: UiLang,
-        atlas: Option<&GuiSpriteAtlas>,
-        out: &mut UiDrawList,
-    ) {
+    pub fn render(&self, paint: BookViewPaint<'_>, out: &mut UiDrawList) {
+        let BookViewPaint {
+            frame,
+            viewport,
+            page,
+            pointer,
+            lang,
+            atlas,
+        } = paint;
+        let (viewport_w, viewport_h) = viewport;
         if viewport_w <= 0 || viewport_h <= 0 {
             return;
         }

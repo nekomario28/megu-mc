@@ -3061,6 +3061,7 @@ impl ShapedTerrainGeometry {
         self.opaque_indices.is_empty() && self.translucent_indices.is_empty()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_vertex(
         &mut self,
         translucent: bool,
@@ -3143,7 +3144,7 @@ fn append_baked_face(
             uv[1] = centre[1] + (uv[1] - centre[1]) * (1.0 - uv_shrink);
         }
     }
-    for corner in 0..4 {
+    for (corner, uv) in uvs.iter().enumerate() {
         // Vanilla `AmbientOcclusionFace.calculate` folds the directional shade
         // into the corner colour and `putBulkData` multiplies it in
         // per-vertex, so the AO step belongs in this corner's albedo next to
@@ -3161,7 +3162,7 @@ fn append_baked_face(
             face.quad.positions[corner],
             normal,
             albedo,
-            uvs[corner],
+            *uv,
             sprite,
             (light.block(), light.sky()),
         );
@@ -6126,7 +6127,8 @@ pub fn build_portal_camera_uniforms(
         // mirror the silhouette, so the whole quad collapses off-screen
         // instead — a partially-visible gate is a server-side contract
         // violation this pass refuses to guess at.
-        if !(clip[3] > 0.0) || !clip.iter().all(|v| v.is_finite()) {
+        let in_front = clip[3] > 0.0;
+        if !in_front || !clip.iter().all(|v| v.is_finite()) {
             degenerate = true;
             break;
         }
@@ -9275,13 +9277,12 @@ mod entity_lighting_tests {
         for (name, dye) in dyes {
             let packed = (1 << 30) | 0x0100_0000 | dye;
             let tint = entity_quad_tint(packed as i32, [1.0; 3]);
-            for channel in 0..3 {
+            for (channel, &value) in tint.iter().enumerate() {
                 let byte = ((dye >> (16 - 8 * channel)) & 0xff) as u8;
                 let expected = eotf(byte);
                 assert!(
-                    (tint[channel] - expected).abs() < 1e-6,
-                    "{name} channel {channel}: {} vs {expected}",
-                    tint[channel]
+                    (value - expected).abs() < 1e-6,
+                    "{name} channel {channel}: {value} vs {expected}",
                 );
             }
             // A mid dye is far darker in linear than its gamma byte suggests.
@@ -19300,7 +19301,6 @@ impl GpuRenderer {
             } else {
                 self.light_night_vision
             },
-            ..crate::atmosphere::VanillaAtmosphereInput::default()
         })
     }
 
@@ -19690,7 +19690,13 @@ impl GpuRenderer {
                 config.camera_pos[2],
                 0.0,
             ];
-            for (corner, xy) in gate.aperture.chunks_exact_mut(2).zip(config.aperture_ndc) {
+            for (corner, xy) in gate
+                .aperture
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(config.aperture_ndc)
+            {
                 corner.copy_from_slice(&xy);
             }
             gate.params = [f32::from(config.recursion_depth), 0.0, 0.0, 0.0];
@@ -20472,7 +20478,7 @@ impl GpuRenderer {
         if self
             .stellar_sky_gpu
             .as_ref()
-            .map_or(true, |gpu| gpu.format != format)
+            .is_none_or(|gpu| gpu.format != format)
         {
             self.stellar_sky_gpu = Some(StellarSkyGpu::new(&self.ctx, format));
         }
@@ -20755,7 +20761,8 @@ impl GpuRenderer {
             }];
             match runtime.run(&self.ctx.device, &self.ctx.queue, &inputs) {
                 Ok(output) => {
-                    let has_ink = output.rgba.chunks_exact(4).any(|texel| texel[3] != 0);
+                    let texels = output.rgba.as_chunks::<4>().0;
+                    let has_ink = texels.iter().any(|texel| texel[3] != 0);
                     if has_ink {
                         let extent = wgpu::Extent3d {
                             width,
@@ -24212,7 +24219,7 @@ impl GpuRenderer {
         }
         // `megu:media_v1` wall canvases ride the same textured-quad lane, one
         // batch per resident texture key.
-        map_stages.extend(self.pending_canvas_stages.drain(..));
+        map_stages.append(&mut self.pending_canvas_stages);
         // Lazily build the map-stage GPU and pre-size its pipeline/vertex
         // buffer here: once `pass` opens it holds shared `self` borrows
         // (`depth_view`, the opaque-terrain `&'a self`), so no `&mut self`
@@ -24977,6 +24984,7 @@ impl GpuRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_viewmodels(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -25438,7 +25446,7 @@ mod tests {
     fn camera_relative_terrain_decode_is_sub_millimeter_at_far_coords() {
         // Eye ~1 000 000 blocks out on every axis with a sub-block
         // fraction — the case the absolute f32 path could not represent.
-        let camera_pos = [1_000_000.37, 64.5, -999_999.75];
+        let camera_pos = [1_000_000.4, 64.5, -999_999.75];
         let (anchor, frac) = camera_anchor_frac(camera_pos);
         assert_eq!(anchor, [1_000_000, 64, -1_000_000]);
         for axis in 0..3 {
@@ -27552,7 +27560,7 @@ mod color_space_boundary_tests {
         assert_eq!((width, height), (4, 4));
         assert_eq!(rgba.len(), 4 * 4 * 4);
         assert!(
-            rgba.chunks_exact(4).any(|texel| texel[3] != 0),
+            rgba.as_chunks::<4>().0.iter().any(|texel| texel[3] != 0),
             "staged silhouette covered no texel"
         );
 

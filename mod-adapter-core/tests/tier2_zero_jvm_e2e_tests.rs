@@ -1062,8 +1062,10 @@ fn damage_hook_rewrites_the_rev3_damage_field() {
     );
 
     let mut supervisor = PluginSupervisor::new(PluginKvLimits::default());
-    let mut host = RecordingHost::default();
-    host.damage = 8.0;
+    let mut host = RecordingHost {
+        damage: 8.0,
+        ..Default::default()
+    };
     supervisor
         .load_plugin("damage", &hook_bytes, plugin_config(), &mut host)
         .expect("load");
@@ -1097,9 +1099,11 @@ fn player_health_round_trips_through_the_rev3_entity_imports() {
     );
 
     let mut supervisor = PluginSupervisor::new(PluginKvLimits::default());
-    let mut host = RecordingHost::default();
-    host.player_handle = 42;
-    host.health = 20.0;
+    let mut host = RecordingHost {
+        player_handle: 42,
+        health: 20.0,
+        ..Default::default()
+    };
     supervisor
         .load_plugin("breakhook", &hook_bytes, plugin_config(), &mut host)
         .expect("load");
@@ -1166,9 +1170,9 @@ fn unbound_event_accessor_escalates_without_emitting_a_module() {
         .escalations()
         .iter()
         .find_map(|reason| match reason {
-            Tier3EscalationReason::WasmLoweringFailed {
-                method_name, error, ..
-            } => Some((method_name.clone(), error.to_string())),
+            Tier3EscalationReason::WasmLoweringFailed { handler, error } => {
+                Some((handler.method_name.clone(), error.to_string()))
+            }
             _ => None,
         })
         .expect("the accessor must escalate as a lowering failure");

@@ -1,10 +1,8 @@
 # Clippy warning ceilings per crate, pinned rust-toolchain:
 #   cargo clippy --manifest-path <crate>/Cargo.toml --all-targets --locked
 # "." is the root package; every other top-level crate dir needs a line.
-# The root ceiling of 1 is the pre-existing `unnecessary_get_then_check`
-# lint in src/craft_tests.rs surfaced by the current toolchain; lowering
-# it is a deliberate edit here.
-. 1
+# All 14 crates sit at 0 warnings across lib/bin/tests/examples.
+. 0
 client-app 0
 client-gpu 0
 client-kernel 0
