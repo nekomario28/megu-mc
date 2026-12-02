@@ -3991,6 +3991,742 @@ fn read_identifier_list(r: &mut WireReader<'_>, label: &str) -> Result<Vec<Strin
     r.read_list(count, 1024, |r| r.read_string(MAX_RESOURCE_LOCATION_LEN))
 }
 
+// ---------------------------------------------------------------------------
+// `commands` (0x11) — the Brigadier command graph
+// ---------------------------------------------------------------------------
+
+/// Node-kind mask of a `commands` node's flags byte (`acn.a`, kind `3`).
+pub const COMMAND_NODE_KIND_MASK: u8 = 0x03;
+/// Node kind `1`: a literal node, whose body is its name.
+pub const COMMAND_NODE_LITERAL: u8 = 0x01;
+/// Node kind `2`: an argument node, whose body is its name, parser id and the
+/// parser's own payload.
+pub const COMMAND_NODE_ARGUMENT: u8 = 0x02;
+/// Node flag `4`: the node runs a command.
+pub const COMMAND_NODE_EXECUTABLE: u8 = 0x04;
+/// Node flag `8`: a redirect index follows the children.
+pub const COMMAND_NODE_REDIRECT: u8 = 0x08;
+/// Node flag `16`: a custom suggestion provider resource location follows the
+/// parser payload.
+pub const COMMAND_NODE_SUGGESTIONS: u8 = 0x10;
+/// Structural ceiling on `commands` node count. Vanilla's own tree is a few
+/// thousand nodes; a larger count than this cannot fit the frame that carries
+/// it anyway.
+const MAX_COMMAND_NODES: usize = 65_536;
+/// `ArgumentSignatures` caps one signed command at eight signers.
+const MAX_SIGNED_COMMAND_SIGNATURES: usize = 8;
+/// `ArgumentSignatures.Entry` name cap (`writeUtf(..., 16)`).
+const MAX_SIGNATURE_NAME_CHARS: usize = 16;
+/// `MessageSignature` is always 256 bytes.
+pub const MESSAGE_SIGNATURE_BYTES: usize = 256;
+/// `LastSeenMessages.Update` acknowledges a fixed 20-message window.
+const LAST_SEEN_BITSET_BYTES: usize = 3;
+/// `zz`/`ProfilePublicKey.Data` key and signature blob caps.
+const MAX_CHAT_KEY_BLOB_BYTES: usize = 4096;
+/// `ServerboundCustomPayloadPacket` payload cap (`aak.a($$0, 32767)`).
+const MAX_SERVERBOUND_PAYLOAD_BYTES: usize = 32_767;
+/// `ClientboundStoreCookiePacket`/`ServerboundCookieResponsePacket` payload cap
+/// (`ByteBufCodecs.byteArray(5120)`).
+const MAX_COOKIE_BYTES: usize = 5120;
+/// `ClientboundCustomReportDetailsPacket` caps its map at 32 entries, keys at
+/// 128 characters and values at 4096 characters; the byte bounds below are the
+/// UTF-8 worst case (four bytes per character) of those caps.
+const MAX_CUSTOM_REPORT_DETAILS: usize = 32;
+const MAX_REPORT_DETAIL_KEY_BYTES: usize = 512;
+const MAX_REPORT_DETAIL_VALUE_BYTES: usize = 16_384;
+/// `ServerboundSignUpdatePacket` caps each of its four lines at 384 characters.
+const MAX_SIGN_LINE_CHARS: usize = 384;
+/// `ServerboundSetStructureBlockPacket` metadata cap (`writeUtf(..., 128)`).
+const MAX_STRUCTURE_METADATA_CHARS: usize = 128;
+/// `StructureBlockEntity` offset/size clamp the server applies on the wire.
+const MAX_STRUCTURE_EXTENT: i32 = 48;
+/// Vanilla's `commands` parser ids are the `ArgumentTypeInfos` bootstrap
+/// order. The last entry is `uuid` (`53`); a development server also registers
+/// the two game-test parsers before it, so `54`/`55` are accepted as the same
+/// empty payload rather than refused.
+const MAX_COMMAND_ARGUMENT_TYPE_ID: i32 = 55;
+
+/// One node of a clientbound `commands` (`0x11`) Brigadier graph
+/// (`ClientboundCommandsPacket.NodeBuilder`): the flags byte, the children as
+/// VarInt indices, an optional redirect index, and the node body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WireCommandNode {
+    /// The raw flags byte; [`COMMAND_NODE_KIND_MASK`] selects the node kind.
+    pub flags: u8,
+    /// Child node indices, in the order the server wrote them.
+    pub children: Vec<u32>,
+    /// The `redirect` node index when [`COMMAND_NODE_REDIRECT`] is set.
+    pub redirect: Option<u32>,
+    /// The literal name or the argument name; empty for root and stub nodes.
+    pub name: String,
+    /// `minecraft:command_argument_type` registry id, argument nodes only.
+    pub argument_type: Option<i32>,
+    /// The custom suggestion provider's resource location, when the node
+    /// carries one.
+    pub suggestions: Option<String>,
+}
+
+impl WireCommandNode {
+    /// The node has a command to run.
+    pub fn is_executable(&self) -> bool {
+        self.flags & COMMAND_NODE_EXECUTABLE != 0
+    }
+
+    /// The node is a literal (`/home`'s `home`).
+    pub fn is_literal(&self) -> bool {
+        self.flags & COMMAND_NODE_KIND_MASK == COMMAND_NODE_LITERAL
+    }
+
+    /// The node is an argument (its `name` is the placeholder Brigadier suggests
+    /// under, e.g. `target`).
+    pub fn is_argument(&self) -> bool {
+        self.flags & COMMAND_NODE_KIND_MASK == COMMAND_NODE_ARGUMENT
+    }
+}
+
+/// A decoded `commands` (`0x11`) graph: the node array plus the root index the
+/// packet names last.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WireCommandGraph {
+    pub nodes: Vec<WireCommandNode>,
+    pub root: u32,
+}
+
+impl WireCommandGraph {
+    /// The root node, when `root` indexes a node this graph carries.
+    pub fn root_node(&self) -> Option<&WireCommandNode> {
+        self.nodes.get(self.root as usize)
+    }
+
+    /// The root's literal children in wire order — the top-level command names
+    /// `/help` lists for the issuing player.
+    pub fn top_level_literals(&self) -> Vec<&str> {
+        let Some(root) = self.root_node() else {
+            return Vec::new();
+        };
+        root.children
+            .iter()
+            .filter_map(|index| self.nodes.get(*index as usize))
+            .filter(|node| node.is_literal())
+            .map(|node| node.name.as_str())
+            .collect()
+    }
+
+    /// How many nodes the graph marks executable.
+    pub fn executable_count(&self) -> usize {
+        self.nodes
+            .iter()
+            .filter(|node| node.is_executable())
+            .count()
+    }
+}
+
+/// Read one command argument parser's payload.
+///
+/// `ArgumentTypeInfos` (`ip.a(jz)`) registers the entries of
+/// `minecraft:command_argument_type` in this order, and only the types with a
+/// `deserializeFromNetwork` body write bytes here — every other entry is a
+/// `SingletonArgumentInfo` (`ir.a(...)`), i.e. an empty payload:
+///
+/// | id | type | payload |
+/// |---|---|---|
+/// | 0 | `brigadier:bool` | — |
+/// | 1 | `brigadier:float` | presence byte, then each present bound as an f32 |
+/// | 2 | `brigadier:double` | presence byte, then each present bound as an f64 |
+/// | 3 | `brigadier:integer` | presence byte, then each present bound as an i32 |
+/// | 4 | `brigadier:long` | presence byte, then each present bound as an i64 |
+/// | 5 | `brigadier:string` | VarInt `StringType` (0 word, 1 phrase, 2 greedy) |
+/// | 6 | `entity` | flags byte (`0x01` single, `0x02` players only) |
+/// | 7 | `game_profile` | — |
+/// | 8 | `block_pos` | — |
+/// | 9 | `column_pos` | — |
+/// | 10 | `vec3` | — |
+/// | 11 | `vec2` | — |
+/// | 12 | `block_state` | — |
+/// | 13 | `block_predicate` | — |
+/// | 14 | `item_stack` | — |
+/// | 15 | `item_predicate` | — |
+/// | 16 | `color` | — |
+/// | 17 | `component` | — |
+/// | 18 | `style` | — |
+/// | 19 | `message` | — |
+/// | 20 | `nbt_compound_tag` | — |
+/// | 21 | `nbt_tag` | — |
+/// | 22 | `nbt_path` | — |
+/// | 23 | `objective` | — |
+/// | 24 | `objective_criteria` | — |
+/// | 25 | `operation` | — |
+/// | 26 | `particle` | — |
+/// | 27 | `angle` | — |
+/// | 28 | `rotation` | — |
+/// | 29 | `scoreboard_slot` | — |
+/// | 30 | `score_holder` | flags byte (`0x01` multiple) |
+/// | 31 | `swizzle` | — |
+/// | 32 | `team` | — |
+/// | 33 | `item_slot` | — |
+/// | 34 | `item_slots` | — |
+/// | 35 | `resource_location` | — |
+/// | 36 | `function` | — |
+/// | 37 | `entity_anchor` | — |
+/// | 38 | `int_range` | — |
+/// | 39 | `float_range` | — |
+/// | 40 | `dimension` | — |
+/// | 41 | `gamemode` | — |
+/// | 42 | `time` | i32 minimum (big-endian) |
+/// | 43 | `resource_or_tag` | the registry key as a resource location |
+/// | 44 | `resource_or_tag_key` | the registry key as a resource location |
+/// | 45 | `resource` | the registry key as a resource location |
+/// | 46 | `resource_key` | the registry key as a resource location |
+/// | 47 | `template_mirror` | — |
+/// | 48 | `template_rotation` | — |
+/// | 49 | `heightmap` | — |
+/// | 50 | `loot_table` | — |
+/// | 51 | `loot_predicate` | — |
+/// | 52 | `loot_modifier` | — |
+/// | 53 | `uuid` (or a dev build's `test_argument`) | — |
+/// | 54/55 | a dev build's `test_class`/`uuid` | — |
+///
+/// The bounds-flag bits are the only ones vanilla inspects (`iq.a`/`iq.b`), so a
+/// byte with higher bits set costs exactly the two defined bounds; an unknown
+/// parser id is refused because a wrong payload length would desync every node
+/// after it.
+fn read_command_argument_payload(r: &mut WireReader<'_>, argument_type: i32) -> Result<(), String> {
+    match argument_type {
+        1 => {
+            let bounds = r.read_u8()?;
+            if bounds & 0x01 != 0 {
+                let _minimum = r.read_f32()?;
+            }
+            if bounds & 0x02 != 0 {
+                let _maximum = r.read_f32()?;
+            }
+        }
+        2 => {
+            let bounds = r.read_u8()?;
+            if bounds & 0x01 != 0 {
+                let _minimum = r.read_f64()?;
+            }
+            if bounds & 0x02 != 0 {
+                let _maximum = r.read_f64()?;
+            }
+        }
+        3 => {
+            let bounds = r.read_u8()?;
+            if bounds & 0x01 != 0 {
+                let _minimum = r.read_i32()?;
+            }
+            if bounds & 0x02 != 0 {
+                let _maximum = r.read_i32()?;
+            }
+        }
+        4 => {
+            let bounds = r.read_u8()?;
+            if bounds & 0x01 != 0 {
+                let _minimum = r.read_i64()?;
+            }
+            if bounds & 0x02 != 0 {
+                let _maximum = r.read_i64()?;
+            }
+        }
+        5 => {
+            // `StringType` is read as an enum id, so an ordinal outside the
+            // three variants is malformed rather than ignored.
+            let mode = r.read_varint()?;
+            if !(0..=2).contains(&mode) {
+                return Err(format!("invalid brigadier:string mode {mode}"));
+            }
+        }
+        6 | 30 => {
+            let _flags = r.read_u8()?;
+        }
+        42 => {
+            let _minimum_ticks = r.read_i32()?;
+        }
+        43..=46 => {
+            let _registry = r.read_string(MAX_RESOURCE_LOCATION_LEN)?;
+        }
+        0 | 7..=29 | 31..=41 | 47..=MAX_COMMAND_ARGUMENT_TYPE_ID => {}
+        other => {
+            return Err(format!("unknown command argument type id {other}"));
+        }
+    }
+    Ok(())
+}
+
+/// Decode one clientbound `commands` (`0x11`, `acn` =
+/// `ClientboundCommandsPacket`) body: VarInt node count, the nodes, then the
+/// root index.
+pub fn decode_commands(body: &[u8]) -> Result<WireCommandGraph, String> {
+    let mut r = WireReader::new(body);
+    let count =
+        usize::try_from(r.read_varint()?).map_err(|_| "negative command node count".to_string())?;
+    if count > MAX_COMMAND_NODES {
+        return Err(format!(
+            "command node count {count} exceeds {MAX_COMMAND_NODES}"
+        ));
+    }
+    let mut nodes = Vec::with_capacity(count.min(256));
+    for _ in 0..count {
+        let flags = r.read_u8()?;
+        let child_count = r.read_count(1, "command node child")?;
+        let mut children = Vec::with_capacity(child_count.min(256));
+        for _ in 0..child_count {
+            children.push(
+                u32::try_from(r.read_varint()?)
+                    .map_err(|_| "negative command node child index".to_string())?,
+            );
+        }
+        let redirect = if flags & COMMAND_NODE_REDIRECT != 0 {
+            Some(
+                u32::try_from(r.read_varint()?)
+                    .map_err(|_| "negative command redirect index".to_string())?,
+            )
+        } else {
+            None
+        };
+        let (name, argument_type, suggestions) = match flags & COMMAND_NODE_KIND_MASK {
+            COMMAND_NODE_ARGUMENT => {
+                let name = r.read_string(MAX_RESOURCE_LOCATION_LEN)?;
+                let argument_type = r.read_varint()?;
+                read_command_argument_payload(&mut r, argument_type)?;
+                let suggestions = if flags & COMMAND_NODE_SUGGESTIONS != 0 {
+                    Some(r.read_string(MAX_RESOURCE_LOCATION_LEN)?)
+                } else {
+                    None
+                };
+                (name, Some(argument_type), suggestions)
+            }
+            COMMAND_NODE_LITERAL => (r.read_string(MAX_RESOURCE_LOCATION_LEN)?, None, None),
+            kind => {
+                // Root (0) and stub (3) nodes carry no body of their own, so a
+                // suggestions flag on one describes a provider vanilla cannot
+                // attach.
+                if flags & COMMAND_NODE_SUGGESTIONS != 0 {
+                    return Err(format!(
+                        "command node kind {kind} cannot carry a suggestion provider"
+                    ));
+                }
+                (String::new(), None, None)
+            }
+        };
+        nodes.push(WireCommandNode {
+            flags,
+            children,
+            redirect,
+            name,
+            argument_type,
+            suggestions,
+        });
+    }
+    let root =
+        u32::try_from(r.read_varint()?).map_err(|_| "negative command root index".to_string())?;
+    expect_consumed(&r, "commands")?;
+    let graph = WireCommandGraph { nodes, root };
+    validate_command_graph(&graph)?;
+    Ok(graph)
+}
+
+/// Refuse a graph whose indices leave the array or whose nodes the root cannot
+/// reach — vanilla resolves every index from the root before accepting the tree
+/// (`acn.a(List, BiPredicate)` throws "Server sent an impossible command tree"),
+/// and a node the walk never reaches would silently vanish from the client's
+/// dispatcher.
+fn validate_command_graph(graph: &WireCommandGraph) -> Result<(), String> {
+    let count = graph.nodes.len();
+    if graph.root as usize >= count {
+        return Err(format!(
+            "command root index {} is outside {count} nodes",
+            graph.root
+        ));
+    }
+    for (index, node) in graph.nodes.iter().enumerate() {
+        for child in &node.children {
+            if *child as usize >= count {
+                return Err(format!(
+                    "command node {index} child index {child} is outside {count} nodes"
+                ));
+            }
+        }
+        if let Some(redirect) = node.redirect {
+            if redirect as usize >= count {
+                return Err(format!(
+                    "command node {index} redirect index {redirect} is outside {count} nodes"
+                ));
+            }
+        }
+    }
+    let mut reached = vec![false; count];
+    let mut pending = vec![graph.root as usize];
+    reached[graph.root as usize] = true;
+    while let Some(index) = pending.pop() {
+        let node = &graph.nodes[index];
+        let mut visit = |target: u32| {
+            let target = target as usize;
+            if !reached[target] {
+                reached[target] = true;
+                pending.push(target);
+            }
+        };
+        for child in &node.children {
+            visit(*child);
+        }
+        if let Some(redirect) = node.redirect {
+            visit(redirect);
+        }
+    }
+    match reached.iter().position(|visited| !visited) {
+        Some(index) => Err(format!(
+            "command node {index} is not reachable from the root"
+        )),
+        None => Ok(()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `update_recipes` (0x77) — the server's recipe table
+// ---------------------------------------------------------------------------
+
+/// One `update_recipes` (`0x77`, `RecipeHolder` `czb.a`) entry: the recipe id
+/// and its `minecraft:recipe_serializer` registry id. The serializer payload that
+/// follows is validated in place but not retained — it is the loaded datapack's
+/// recipe body, which `megu`'s server already owns for `place_recipe` layout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WireRecipeEntry {
+    pub id: String,
+    pub serializer: i32,
+}
+
+/// Decode one clientbound `update_recipes` (`0x77`, `agc` =
+/// `ClientboundUpdateRecipesPacket`) body: VarInt count, then per entry the id,
+/// the serializer registry id and that serializer's payload.
+pub fn decode_update_recipes(body: &[u8]) -> Result<Vec<WireRecipeEntry>, String> {
+    let mut r = WireReader::new(body);
+    // Every entry carries a `namespace:path` id (one length byte plus at least
+    // three characters) and a one-byte serializer id.
+    let count = r.read_count(5, "recipe")?;
+    let mut entries = Vec::with_capacity(count.min(1024));
+    for _ in 0..count {
+        let id = r.read_string(MAX_RESOURCE_LOCATION_LEN)?;
+        let serializer = r.read_varint()?;
+        read_recipe_serializer_payload(&mut r, serializer)?;
+        entries.push(WireRecipeEntry { id, serializer });
+    }
+    expect_consumed(&r, "update_recipes")?;
+    Ok(entries)
+}
+
+/// Read one recipe serializer's payload. The ids are the 1.21.1
+/// `minecraft:recipe_serializer` registry order (`cze.b` dispatch through
+/// `lu.ae`):
+///
+/// | id | serializer | payload |
+/// |---|---|---|
+/// | 0 | `crafting_shaped` | group, category, width, height, `width*height` ingredients, result, `show_notification` |
+/// | 1 | `crafting_shapeless` | group, category, ingredient count, ingredients, result, `show_notification` |
+/// | 2–14 | `crafting_special_*` | one `CraftingBookCategory` |
+/// | 15 | `smelting` | group, cooking category, ingredient, result, experience, cooking time |
+/// | 16 | `blasting` | as `smelting` |
+/// | 17 | `smoking` | as `smelting` |
+/// | 18 | `campfire_cooking` | as `smelting` |
+/// | 19 | `stonecutting` | group, ingredient, result |
+/// | 20 | `smithing_transform` | template, base, addition, result |
+/// | 21 | `smithing_trim` | template, base, addition |
+/// | 22 | `crafting_decorated_pot` | one `CraftingBookCategory` |
+///
+/// An id outside that registry cannot be walked — the payload length is the
+/// serializer's own — so it is refused instead of leaving the reader mid-entry.
+fn read_recipe_serializer_payload(r: &mut WireReader<'_>, serializer: i32) -> Result<(), String> {
+    match serializer {
+        0 => {
+            let _group = r.read_string(MAX_RESOURCE_LOCATION_LEN)?;
+            read_crafting_book_category(r)?;
+            let width = r.read_count(1, "shaped recipe row")?;
+            let height = r.read_count(1, "shaped recipe row")?;
+            let cells = width
+                .checked_mul(height)
+                .ok_or_else(|| "shaped recipe grid overflow".to_string())?;
+            for _ in 0..cells {
+                read_recipe_ingredient(r)?;
+            }
+            read_recipe_item_stack(r)?;
+            let _show_notification = r.read_bool()?;
+        }
+        1 => {
+            let _group = r.read_string(MAX_RESOURCE_LOCATION_LEN)?;
+            read_crafting_book_category(r)?;
+            let ingredients = r.read_count(1, "shapeless recipe ingredient")?;
+            for _ in 0..ingredients {
+                read_recipe_ingredient(r)?;
+            }
+            read_recipe_item_stack(r)?;
+            let _show_notification = r.read_bool()?;
+        }
+        // `crafting_special_*` (`czn`: `SimpleCraftingRecipeSerializer`) and
+        // `crafting_decorated_pot` share the lone-category shape.
+        2..=14 | 22 => read_crafting_book_category(r)?,
+        // `smelting`/`blasting`/`smoking`/`campfire_cooking` (`czm`).
+        15..=18 => {
+            let _group = r.read_string(MAX_RESOURCE_LOCATION_LEN)?;
+            read_cooking_book_category(r)?;
+            read_recipe_ingredient(r)?;
+            read_recipe_item_stack(r)?;
+            let _experience = r.read_f32()?;
+            let _cooking_time = r.read_varint()?;
+        }
+        // `stonecutting` (`czo.b`).
+        19 => {
+            let _group = r.read_string(MAX_RESOURCE_LOCATION_LEN)?;
+            read_recipe_ingredient(r)?;
+            read_recipe_item_stack(r)?;
+        }
+        // `smithing_transform` (`czt.a`): template, base, addition, result.
+        20 => {
+            read_recipe_ingredient(r)?;
+            read_recipe_ingredient(r)?;
+            read_recipe_ingredient(r)?;
+            read_recipe_item_stack(r)?;
+        }
+        // `smithing_trim` (`czu.a`): template, base, addition.
+        21 => {
+            read_recipe_ingredient(r)?;
+            read_recipe_ingredient(r)?;
+            read_recipe_ingredient(r)?;
+        }
+        other => return Err(format!("unknown recipe serializer id {other}")),
+    }
+    Ok(())
+}
+
+/// `CraftingBookCategory`: 0 building, 1 redstone, 2 equipment, 3 misc, read as
+/// an enum id so an out-of-range ordinal is refused.
+fn read_crafting_book_category(r: &mut WireReader<'_>) -> Result<(), String> {
+    let category = r.read_varint()?;
+    if !(0..=3).contains(&category) {
+        return Err(format!("invalid crafting book category {category}"));
+    }
+    Ok(())
+}
+
+/// `CookingBookCategory`: 0 food, 1 blocks, 2 misc.
+fn read_cooking_book_category(r: &mut WireReader<'_>) -> Result<(), String> {
+    let category = r.read_varint()?;
+    if !(0..=2).contains(&category) {
+        return Err(format!("invalid cooking book category {category}"));
+    }
+    Ok(())
+}
+
+/// One `Ingredient` (`cyw.b`): a VarInt count of non-empty item stacks.
+fn read_recipe_ingredient(r: &mut WireReader<'_>) -> Result<(), String> {
+    let count = r.read_count(1, "ingredient")?;
+    for _ in 0..count {
+        read_recipe_item_stack(r)?;
+    }
+    Ok(())
+}
+
+/// One `ItemStack` inside a recipe (`cuq.i`), which refuses an empty stack.
+fn read_recipe_item_stack(r: &mut WireReader<'_>) -> Result<(), String> {
+    let wire = read_slot_wire_with_error(r, "malformed recipe item stack")?;
+    if wire.len() <= 1 {
+        return Err("recipe entry carries an empty item stack".to_string());
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Shared configuration/login packet bodies
+// ---------------------------------------------------------------------------
+
+/// Refuse a body with bytes left after its last field.
+fn expect_consumed(r: &WireReader<'_>, what: &str) -> Result<(), String> {
+    if r.remaining() == 0 {
+        Ok(())
+    } else {
+        Err(format!("{what} has {} trailing bytes", r.remaining()))
+    }
+}
+
+/// `ByteBufCodecs.byteArray(5120)` (`zv.b`): a VarInt byte count then the bytes.
+fn read_cookie_payload(r: &mut WireReader<'_>) -> Result<Vec<u8>, String> {
+    let len = r.read_nonnegative_varint("negative cookie payload length")?;
+    if len > MAX_COOKIE_BYTES {
+        return Err(format!(
+            "cookie payload of {len} bytes exceeds {MAX_COOKIE_BYTES}"
+        ));
+    }
+    Ok(r.take(len)?.to_vec())
+}
+
+/// `store_cookie` (config `0x0a`, play `0x6b`; `zv`): a resource location key
+/// and its bounded payload.
+pub fn decode_store_cookie(body: &[u8]) -> Result<(String, Vec<u8>), String> {
+    let mut r = WireReader::new(body);
+    let key = r.read_string(MAX_RESOURCE_LOCATION_LEN)?;
+    let payload = read_cookie_payload(&mut r)?;
+    expect_consumed(&r, "store_cookie")?;
+    Ok((key, payload))
+}
+
+/// `remove_resource_pack` (config `0x08`; `zs`): `Optional<UUID>` — `None` pops
+/// every pushed pack, `Some` pops that one.
+pub fn decode_remove_resource_pack(body: &[u8]) -> Result<Option<[u8; 16]>, String> {
+    let mut r = WireReader::new(body);
+    let uuid = r.read_optional(WireReader::read_uuid)?;
+    expect_consumed(&r, "remove_resource_pack")?;
+    Ok(uuid)
+}
+
+/// `feature_flags` (config `0x0c`; `abh`): a collection of resource locations —
+/// a VarInt count then one identifier per entry.
+pub fn decode_feature_flags(body: &[u8]) -> Result<Vec<String>, String> {
+    let mut r = WireReader::new(body);
+    let features = read_identifier_list(&mut r, "feature flag")?;
+    expect_consumed(&r, "feature_flags")?;
+    Ok(features)
+}
+
+/// One `server_links` link list (config `0x10`, play `0x7b`; `zu`). Each entry
+/// is a label kind byte — `0` a component NBT, `1` a built-in label id — then the
+/// URL.
+fn read_server_links(r: &mut WireReader<'_>) -> Result<Vec<WireServerLink>, String> {
+    let count = r.read_count(2, "server link")?;
+    r.read_list(count, 64, |r| {
+        let (label, custom_label_nbt) = match r.read_u8()? {
+            0 => (None, Some(r.read_nbt_bytes()?)),
+            1 => (Some(r.read_varint()?), None),
+            kind => return Err(format!("invalid server link label kind {kind}")),
+        };
+        Ok(WireServerLink {
+            label,
+            custom_label_nbt,
+            url: r.read_string(2048)?,
+        })
+    })
+}
+
+/// `server_links` (config `0x10`; `zu.view()`).
+pub fn decode_server_links(body: &[u8]) -> Result<Vec<WireServerLink>, String> {
+    let mut r = WireReader::new(body);
+    let links = read_server_links(&mut r)?;
+    expect_consumed(&r, "server_links")?;
+    Ok(links)
+}
+
+/// One `custom_report_details` map (config `0x0f`, play `0x7a`; `zo`): at most
+/// 32 `(key, value)` pairs of `writeUtf(..., 128)` / `writeUtf(..., 4096)`.
+fn read_custom_report_details(r: &mut WireReader<'_>) -> Result<Vec<(String, String)>, String> {
+    let count = r.read_count(2, "report detail")?;
+    if count > MAX_CUSTOM_REPORT_DETAILS {
+        return Err(format!(
+            "report detail count {count} exceeds {MAX_CUSTOM_REPORT_DETAILS}"
+        ));
+    }
+    r.read_list(count, MAX_CUSTOM_REPORT_DETAILS, |r| {
+        Ok((
+            r.read_string(MAX_REPORT_DETAIL_KEY_BYTES)?,
+            r.read_string(MAX_REPORT_DETAIL_VALUE_BYTES)?,
+        ))
+    })
+}
+
+/// `custom_report_details` (config `0x0f`; `zo.b()`).
+pub fn decode_custom_report_details(body: &[u8]) -> Result<Vec<(String, String)>, String> {
+    let mut r = WireReader::new(body);
+    let details = read_custom_report_details(&mut r)?;
+    expect_consumed(&r, "custom_report_details")?;
+    Ok(details)
+}
+
+/// `login_plugin_request` (login `0x04`; `aip` = `ClientboundCustomQueryPacket`):
+/// a VarInt transaction id, the channel, then the payload as every remaining
+/// byte of the frame (vanilla caps it at 1 MiB).
+pub fn decode_login_plugin_request(body: &[u8]) -> Result<(i32, String, Vec<u8>), String> {
+    let mut r = WireReader::new(body);
+    let message_id = r.read_varint()?;
+    let channel = r.read_string(MAX_CHANNEL_NAME_BYTES)?;
+    validate_channel_name(&channel).map_err(|err| format!("invalid channel {channel}: {err:?}"))?;
+    let payload = r.rest();
+    if payload.len() > MAX_PLAY_CUSTOM_PAYLOAD_BYTES {
+        return Err(format!(
+            "login plugin payload of {} bytes exceeds {MAX_PLAY_CUSTOM_PAYLOAD_BYTES}",
+            payload.len()
+        ));
+    }
+    Ok((message_id, channel, payload.to_vec()))
+}
+
+/// `login_plugin_response` (login `0x02`; `aix` =
+/// `ServerboundCustomQueryAnswerPacket`): the transaction id echoed back, then
+/// the `Optional` payload. `None` is vanilla's "this client does not understand
+/// the channel" answer, which leaves the server's login flow unblocked.
+pub fn encode_login_plugin_response(
+    message_id: i32,
+    payload: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
+    let mut p = Vec::with_capacity(16);
+    write_varint(&mut p, message_id);
+    match payload {
+        Some(data) => {
+            if data.len() > MAX_PLAY_CUSTOM_PAYLOAD_BYTES {
+                return Err(format!(
+                    "login plugin payload of {} bytes exceeds {MAX_PLAY_CUSTOM_PAYLOAD_BYTES}",
+                    data.len()
+                ));
+            }
+            p.push(1);
+            write_varint(
+                &mut p,
+                i32::try_from(data.len())
+                    .map_err(|_| "login plugin payload too large".to_string())?,
+            );
+            p.extend_from_slice(data);
+        }
+        None => p.push(0),
+    }
+    Ok(p)
+}
+
+/// `cookie_response` (login `0x04`, config `0x01`, play `0x11`; `abs`): the key
+/// echoed back, then the stored payload as an `Optional`.
+pub fn encode_cookie_response(key: &str, payload: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    if key.len() > MAX_RESOURCE_LOCATION_LEN {
+        return Err(format!(
+            "cookie key is longer than {MAX_RESOURCE_LOCATION_LEN} bytes"
+        ));
+    }
+    let mut p = Vec::with_capacity(key.len() + 16);
+    write_string(&mut p, key);
+    match payload {
+        Some(data) => {
+            if data.len() > MAX_COOKIE_BYTES {
+                return Err(format!(
+                    "cookie payload of {} bytes exceeds {MAX_COOKIE_BYTES}",
+                    data.len()
+                ));
+            }
+            p.push(1);
+            write_varint(
+                &mut p,
+                i32::try_from(data.len()).map_err(|_| "cookie payload too large".to_string())?,
+            );
+            p.extend_from_slice(data);
+        }
+        None => p.push(0),
+    }
+    Ok(p)
+}
+
+/// The `legacy_server_list_ping` (`0xfe`) frame.
+///
+/// The 1.6-era server list probe is two bare bytes with **no** `VarInt` length
+/// prefix, so it cannot go through the framed
+/// [`ProtocolClient::send_named`] path at all — it is written straight to the
+/// socket by [`ProtocolClient::send_legacy_server_list_ping`].
+pub fn legacy_server_list_ping_bytes() -> [u8; 2] {
+    [0xFE, 0x01]
+}
+
 // --- Extended play event decoding -----------------------------------------
 
 /// Decode one clientbound play packet body into a [`PlayEvent`] for the
@@ -5078,42 +5814,14 @@ fn decode_session_play_event(
         "pong_response" => PlayEvent::PongResponse { id: r.read_i64()? },
         "cookie_request" => PlayEvent::CookieRequest(r.read_string(32767)?),
         "store_cookie" => {
-            let key = r.read_string(32767)?;
-            let len = r.read_nonnegative_varint("negative cookie payload length")?;
-            if len > 5120 {
-                return Err("cookie payload exceeds 5 KiB".into());
-            }
+            let key = r.read_string(MAX_RESOURCE_LOCATION_LEN)?;
             PlayEvent::StoreCookie {
                 key,
-                payload: r.take(len)?.to_vec(),
+                payload: read_cookie_payload(r)?,
             }
         }
-        "custom_report_details" => {
-            let count = r.read_count(2, "report detail")?;
-            let mut details = Vec::with_capacity(count.min(64));
-            for _ in 0..count {
-                details.push((r.read_string(64)?, r.read_string(1024)?));
-            }
-            PlayEvent::CustomReportDetails(details)
-        }
-        "server_links" => {
-            let count = r.read_count(2, "server link")?;
-            let mut links = Vec::with_capacity(count.min(64));
-            for _ in 0..count {
-                let (label, custom_label_nbt) = match r.read_u8()? {
-                    0 => (None, Some(r.read_nbt_bytes()?)),
-                    1 => (Some(r.read_varint()?), None),
-                    _ => return Err("invalid server link label kind".into()),
-                };
-                let url = r.read_string(2048)?;
-                links.push(WireServerLink {
-                    label,
-                    custom_label_nbt,
-                    url,
-                });
-            }
-            PlayEvent::ServerLinks(links)
-        }
+        "custom_report_details" => PlayEvent::CustomReportDetails(read_custom_report_details(r)?),
+        "server_links" => PlayEvent::ServerLinks(read_server_links(r)?),
         "server_data" => {
             let motd_nbt = r.read_nbt_bytes()?;
             let icon = r.read_optional(|r| r.read_byte_array("negative icon length"))?;
@@ -5836,6 +6544,321 @@ pub fn encode_lock_difficulty(locked: bool) -> (&'static str, Vec<u8>) {
     ("lock_difficulty", vec![u8::from(locked)])
 }
 
+/// The brand this client announces on `minecraft:brand` (`BrandPayload`) in the
+/// configuration phase, the way vanilla sends `"vanilla"`.
+pub const CLIENT_BRAND: &str = "megu";
+
+/// The `BrandPayload` body: one UTF-8 string, nothing else.
+pub fn brand_payload() -> Vec<u8> {
+    let mut p = Vec::with_capacity(CLIENT_BRAND.len() + 1);
+    write_string(&mut p, CLIENT_BRAND);
+    p
+}
+
+/// `custom_payload` — one registered channel plus its payload. The serverbound
+/// cap is `32767` bytes for every channel the server registered
+/// (`ServerboundCustomPayloadPacket`'s dispatch codec).
+pub fn encode_custom_payload(
+    channel: &str,
+    payload: &[u8],
+) -> Result<(&'static str, Vec<u8>), String> {
+    validate_channel_name(channel).map_err(|err| format!("invalid channel {channel}: {err:?}"))?;
+    if payload.len() > MAX_SERVERBOUND_PAYLOAD_BYTES {
+        return Err(format!(
+            "custom payload of {} bytes exceeds {MAX_SERVERBOUND_PAYLOAD_BYTES}",
+            payload.len()
+        ));
+    }
+    let mut p = Vec::with_capacity(channel.len() + payload.len() + 2);
+    write_string(&mut p, channel);
+    p.extend_from_slice(payload);
+    Ok(("custom_payload", p))
+}
+
+/// `block_entity_tag_query` — ask for a block entity's NBT (`/data get
+/// block ...`); the reply arrives as a `tag_query` play event.
+pub fn encode_block_entity_tag_query(
+    transaction_id: i32,
+    pos: [i32; 3],
+) -> (&'static str, Vec<u8>) {
+    let mut p = Vec::with_capacity(10);
+    write_varint(&mut p, transaction_id);
+    p.extend_from_slice(&pack_position(pos).to_be_bytes());
+    ("block_entity_tag_query", p)
+}
+
+/// `change_difficulty` — OP-level `Difficulty` id as one unsigned byte
+/// (0 peaceful … 3 hard).
+pub fn encode_change_difficulty(difficulty: u8) -> (&'static str, Vec<u8>) {
+    ("change_difficulty", vec![difficulty])
+}
+
+/// `chat_ack` — how many of the server's `player_chat` messages have been
+/// displayed, as a VarInt.
+pub fn encode_chat_ack(count: i32) -> (&'static str, Vec<u8>) {
+    let mut p = Vec::with_capacity(5);
+    write_varint(&mut p, count);
+    ("chat_ack", p)
+}
+
+/// `chat_command_signed` — a chat-signed `/command`: the command text, the
+/// epoch-millisecond timestamp, the salt, up to eight signer records, and the
+/// last-seen update.
+///
+/// Each signature is a `MessageSignature.Packed`: `id + 1` as a VarInt, where a
+/// zero (`id == -1`) means the full 256-byte signature follows. This encoder
+/// always writes the full signature.
+pub fn encode_chat_command_signed(
+    command: &str,
+    timestamp_millis: i64,
+    salt: i64,
+    signatures: &[(String, [u8; MESSAGE_SIGNATURE_BYTES])],
+    last_seen: (i32, [u8; LAST_SEEN_BITSET_BYTES]),
+) -> Result<(&'static str, Vec<u8>), String> {
+    if signatures.len() > MAX_SIGNED_COMMAND_SIGNATURES {
+        return Err(format!(
+            "chat_command_signed carries {} signatures, more than \
+             {MAX_SIGNED_COMMAND_SIGNATURES}",
+            signatures.len()
+        ));
+    }
+    let mut p = Vec::with_capacity(command.len() + 32 + signatures.len() * 320);
+    write_string(&mut p, command);
+    p.extend_from_slice(&timestamp_millis.to_be_bytes());
+    p.extend_from_slice(&salt.to_be_bytes());
+    write_varint(
+        &mut p,
+        i32::try_from(signatures.len()).map_err(|_| "too many signatures".to_string())?,
+    );
+    for (name, signature) in signatures {
+        if name.chars().count() > MAX_SIGNATURE_NAME_CHARS {
+            return Err(format!(
+                "signature name {name:?} is longer than {MAX_SIGNATURE_NAME_CHARS} characters"
+            ));
+        }
+        write_string(&mut p, name);
+        write_varint(&mut p, 0);
+        p.extend_from_slice(signature);
+    }
+    write_varint(&mut p, last_seen.0);
+    p.extend_from_slice(&last_seen.1);
+    Ok(("chat_command_signed", p))
+}
+
+/// `chat_session_update` — the player's profile public key
+/// (`RemoteChatSession.Data`): session UUID, expiry in epoch milliseconds, then
+/// the key and its signature blob.
+pub fn encode_chat_session_update(
+    session_id: [u8; 16],
+    expires_at_millis: i64,
+    public_key: &[u8],
+    signature: &[u8],
+) -> Result<(&'static str, Vec<u8>), String> {
+    for (label, blob) in [("key", public_key), ("signature", signature)] {
+        if blob.len() > MAX_CHAT_KEY_BLOB_BYTES {
+            return Err(format!(
+                "chat session {label} blob of {} bytes exceeds {MAX_CHAT_KEY_BLOB_BYTES}",
+                blob.len()
+            ));
+        }
+    }
+    let mut p = Vec::with_capacity(24 + public_key.len() + signature.len() + 4);
+    p.extend_from_slice(&session_id);
+    p.extend_from_slice(&expires_at_millis.to_be_bytes());
+    for blob in [public_key, signature] {
+        write_varint(
+            &mut p,
+            i32::try_from(blob.len()).map_err(|_| "chat session blob too large".to_string())?,
+        );
+        p.extend_from_slice(blob);
+    }
+    Ok(("chat_session_update", p))
+}
+
+/// `configuration_acknowledged` — the client agrees to re-enter the
+/// configuration phase after a play `start_configuration`. The packet carries no
+/// body at all (`agv.b = yx.a(a)`, a unit codec).
+pub fn encode_configuration_acknowledged() -> (&'static str, Vec<u8>) {
+    ("configuration_acknowledged", Vec::new())
+}
+
+/// `debug_sample_subscription` — which remote debug sample stream to subscribe
+/// to, as the `RemoteDebugSampleType` enum id (0 is the only 1.21.1 value:
+/// tick timing).
+pub fn encode_debug_sample_subscription(sample_type: i32) -> (&'static str, Vec<u8>) {
+    let mut p = Vec::with_capacity(5);
+    write_varint(&mut p, sample_type);
+    ("debug_sample_subscription", p)
+}
+
+/// `entity_tag_query` — ask for an entity's NBT (`/data get entity ...`).
+pub fn encode_entity_tag_query(transaction_id: i32, entity_id: i32) -> (&'static str, Vec<u8>) {
+    let mut p = Vec::with_capacity(10);
+    write_varint(&mut p, transaction_id);
+    write_varint(&mut p, entity_id);
+    ("entity_tag_query", p)
+}
+
+/// `jigsaw_generate` — regenerate a jigsaw block's structure in place, `levels`
+/// deep, keeping the surrounding pieces when `keep_jigsaws` is set.
+pub fn encode_jigsaw_generate(
+    pos: [i32; 3],
+    levels: i32,
+    keep_jigsaws: bool,
+) -> (&'static str, Vec<u8>) {
+    let mut p = Vec::with_capacity(14);
+    p.extend_from_slice(&pack_position(pos).to_be_bytes());
+    write_varint(&mut p, levels);
+    p.push(u8::from(keep_jigsaws));
+    ("jigsaw_generate", p)
+}
+
+/// `move_player_status_only` — the "on ground" bit on its own, sent when the
+/// player moved less than the vanilla `0.0002` block threshold. The flag is one
+/// unsigned byte (`ahg$d`), so a boolean-as-VarInt encoding would desync.
+pub fn encode_move_player_status_only(on_ground: bool) -> (&'static str, Vec<u8>) {
+    ("move_player_status_only", vec![u8::from(on_ground)])
+}
+
+/// One `set_jigsaw_block` save action, in the field order
+/// `ServerboundSetJigsawBlockPacket` writes (`ahz`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JigsawPlacement {
+    pub pos: [i32; 3],
+    pub name: String,
+    pub target: String,
+    pub pool: String,
+    pub final_state: String,
+    /// `JigsawJointType` name — `aligned` or `rollable`.
+    pub joint_type: String,
+    pub selection_priority: i32,
+    pub placement_priority: i32,
+}
+
+/// `set_jigsaw_block` — the jigsaw editor's save action: the block position,
+/// the placement's name/target/pool/final-state resource locations, its joint
+/// type name, and the selection/placement priorities.
+pub fn encode_set_jigsaw_block(
+    placement: &JigsawPlacement,
+) -> Result<(&'static str, Vec<u8>), String> {
+    let mut p = Vec::with_capacity(64);
+    p.extend_from_slice(&pack_position(placement.pos).to_be_bytes());
+    for (label, value) in [
+        ("name", &placement.name),
+        ("target", &placement.target),
+        ("pool", &placement.pool),
+        ("final state", &placement.final_state),
+        ("joint type", &placement.joint_type),
+    ] {
+        if value.chars().count() > MAX_RESOURCE_LOCATION_LEN {
+            return Err(format!("jigsaw {label} is longer than the wire cap"));
+        }
+        write_string(&mut p, value);
+    }
+    write_varint(&mut p, placement.selection_priority);
+    write_varint(&mut p, placement.placement_priority);
+    Ok(("set_jigsaw_block", p))
+}
+
+/// One `set_structure_block` save action, in the field order
+/// `ServerboundSetStructureBlockPacket` writes (`aia`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct StructureBlockUpdate {
+    pub pos: [i32; 3],
+    /// `StructureBlockEntity.Action` id: 0 update, 1 save, 2 load, 3 detect.
+    pub action: i32,
+    /// `StructureMode` id: 0 save, 1 load, 2 corner, 3 data.
+    pub mode: i32,
+    pub name: String,
+    /// Signed offset from the structure block, each within ±48.
+    pub offset: [i8; 3],
+    /// Structure size, each within 0..=48.
+    pub size: [u8; 3],
+    /// `Mirror` id: 0 none, 1 left-right, 2 front-back.
+    pub mirror: i32,
+    /// `Rotation` id: 0 none, 1 clockwise 90, 2 180, 3 counter-clockwise 90.
+    pub rotation: i32,
+    pub metadata: String,
+    pub integrity: f32,
+    pub seed: i64,
+    pub ignore_entities: bool,
+    pub show_air: bool,
+    pub show_bounding_box: bool,
+}
+
+/// `set_structure_block` — the structure block screen's save action. The six
+/// extent bytes, the metadata cap (`writeUtf(..., 128)`) and the trailing flag
+/// byte (`0x01` ignore entities, `0x02` show air, `0x04` show bounding box) are
+/// the shapes `aia` reads back.
+pub fn encode_set_structure_block(
+    update: &StructureBlockUpdate,
+) -> Result<(&'static str, Vec<u8>), String> {
+    if update.metadata.chars().count() > MAX_STRUCTURE_METADATA_CHARS {
+        return Err(format!(
+            "structure metadata is longer than {MAX_STRUCTURE_METADATA_CHARS} characters"
+        ));
+    }
+    for offset in update.offset {
+        if i32::from(offset).abs() > MAX_STRUCTURE_EXTENT {
+            return Err(format!(
+                "structure offset {offset} is outside ±{MAX_STRUCTURE_EXTENT}"
+            ));
+        }
+    }
+    for size in update.size {
+        if i32::from(size) > MAX_STRUCTURE_EXTENT {
+            return Err(format!(
+                "structure size {size} exceeds {MAX_STRUCTURE_EXTENT}"
+            ));
+        }
+    }
+    let mut p = Vec::with_capacity(64 + update.name.len() + update.metadata.len());
+    p.extend_from_slice(&pack_position(update.pos).to_be_bytes());
+    write_varint(&mut p, update.action);
+    write_varint(&mut p, update.mode);
+    write_string(&mut p, &update.name);
+    p.extend_from_slice(&update.offset.map(|b| b as u8));
+    p.extend_from_slice(&update.size);
+    write_varint(&mut p, update.mirror);
+    write_varint(&mut p, update.rotation);
+    write_string(&mut p, &update.metadata);
+    p.extend_from_slice(&update.integrity.to_be_bytes());
+    p.extend_from_slice(&update.seed.to_be_bytes());
+    let mut flags = 0u8;
+    if update.ignore_entities {
+        flags |= 0x01;
+    }
+    if update.show_air {
+        flags |= 0x02;
+    }
+    if update.show_bounding_box {
+        flags |= 0x04;
+    }
+    p.push(flags);
+    Ok(("set_structure_block", p))
+}
+
+/// `sign_update` — the sign editor's commit: the block position, which side the
+/// text belongs to, and the four lines (each capped at 384 characters).
+pub fn encode_sign_update(
+    pos: [i32; 3],
+    is_front_text: bool,
+    lines: [&str; 4],
+) -> Result<(&'static str, Vec<u8>), String> {
+    let mut p = Vec::with_capacity(32);
+    p.extend_from_slice(&pack_position(pos).to_be_bytes());
+    p.push(u8::from(is_front_text));
+    for line in lines {
+        if line.chars().count() > MAX_SIGN_LINE_CHARS {
+            return Err(format!(
+                "sign line is longer than {MAX_SIGN_LINE_CHARS} characters"
+            ));
+        }
+        write_string(&mut p, line);
+    }
+    Ok(("sign_update", p))
+}
+
 // ---------------------------------------------------------------------------
 // TCP Protocol 767 Client
 // ---------------------------------------------------------------------------
@@ -5909,6 +6932,30 @@ pub struct ProtocolClient {
     pub player_abilities: Option<(u8, f32, f32)>,
     pub selected_hotbar_slot: Option<i16>,
     pub item_cooldowns: HashMap<i32, i32>,
+    /// The latest `commands` (`0x11`) graph — every literal path, argument parser
+    /// and executable node the server published for this player. Replaced
+    /// wholesale by each `commands` frame, the way vanilla rebuilds its
+    /// dispatcher.
+    pub command_graph: Option<WireCommandGraph>,
+    /// Header list of the latest `update_recipes` (`0x77`) frame: recipe id plus
+    /// `minecraft:recipe_serializer` id, in wire order.
+    pub recipe_entries: Vec<WireRecipeEntry>,
+    /// `feature_flags` (`0x0c`) — the feature set the server enabled.
+    pub enabled_features: Vec<String>,
+    /// `server_links` (`0x10`/`0x7b`) — the server's report/bug links.
+    pub server_links: Vec<WireServerLink>,
+    /// `custom_report_details` (`0x0f`/`0x7a`) — the free-form report pairs.
+    pub report_details: Vec<(String, String)>,
+    /// `update_tags` (`0x0d`) registry count, the only field of that body the
+    /// client keeps: the tag members themselves belong to the world's registry
+    /// snapshot, not the protocol layer.
+    pub tag_registry_count: usize,
+    /// The server's advertised `minecraft:brand` from a configuration-phase
+    /// `custom_payload` (`0x01`).
+    pub server_brand: Option<String>,
+    /// The last validated `transfer` (`0x0b`/`0x73`) target; the session dials it
+    /// on the next reconnect.
+    pub transfer_target: Option<TransferTarget>,
     /// Live audio output pipeline — installed from the session audio
     /// config when one is configured (see
     /// [`crate::audio_out::install_session_audio_config`]); `None` when
@@ -6012,6 +7059,14 @@ impl ProtocolClient {
             player_abilities: None,
             selected_hotbar_slot: None,
             item_cooldowns: HashMap::new(),
+            command_graph: None,
+            recipe_entries: Vec::new(),
+            enabled_features: Vec::new(),
+            server_links: Vec::new(),
+            report_details: Vec::new(),
+            tag_registry_count: 0,
+            server_brand: None,
+            transfer_target: None,
             audio: crate::audio_out::session_audio_config()
                 .filter(crate::audio_out::AudioRuntime::enabled)
                 .map(|cfg| crate::audio_out::AudioRuntime::new(&cfg)),
@@ -6281,6 +7336,21 @@ impl ProtocolClient {
                     let threshold = WireReader::new(&body).read_varint()?;
                     client.compression = usize::try_from(threshold).ok();
                 }
+                Some("login_plugin_request") => {
+                    // The body is validated even though no login plugin channel
+                    // is implemented: vanilla's own client answers every request
+                    // with the absent `Optional` ("not understood"), which leaves
+                    // the server's login flow to continue or disconnect.
+                    let (message_id, _channel, _payload) = decode_login_plugin_request(&body)?;
+                    client.send_login_plugin_response(message_id, None)?;
+                }
+                Some("cookie_request") => {
+                    // Login `cookie_request` asks for one cookie the client may
+                    // have stored in an earlier session; the stored payload (or
+                    // the absent `Optional`) is echoed on `cookie_response`.
+                    let key = WireReader::new(&body).read_string(MAX_RESOURCE_LOCATION_LEN)?;
+                    client.send_login_cookie_response(&key)?;
+                }
                 Some("login_success") | Some("login_finished") => {
                     let mut r = WireReader::new(&body);
                     let got_uuid = r.read_uuid()?;
@@ -6318,6 +7388,9 @@ impl ProtocolClient {
             "client_information",
             &client_info_payload,
         )?;
+        // Vanilla's configuration phase opens with the client's own
+        // `minecraft:brand` announce on the configuration `custom_payload`.
+        client.send_configuration_brand()?;
         let config_deadline = Instant::now() + timeout;
         loop {
             let remaining = config_deadline
@@ -6330,20 +7403,50 @@ impl ProtocolClient {
                 Some("reset_chat") => {
                     client.chat_log.clear();
                 }
+                Some("custom_payload") => {
+                    // The configuration channel set is the server's own brand
+                    // announce; every other channel is validated and dropped
+                    // because no configuration channel is implemented.
+                    let frame = decode_play_custom_payload(&body)?;
+                    if let Some(brand) = frame.brand {
+                        client.server_brand = Some(brand);
+                    }
+                }
+                Some("store_cookie") => {
+                    let (key, payload) = decode_store_cookie(&body)?;
+                    client.cookies.insert(key, payload);
+                }
+                Some("remove_resource_pack") => {
+                    // No pack download runs in this phase, so the pop only has to
+                    // validate: `None` clears every pushed pack, `Some` that one.
+                    let _uuid = decode_remove_resource_pack(&body)?;
+                }
+                Some("transfer") => {
+                    let mut r = WireReader::new(&body);
+                    let host = r.read_string(255)?;
+                    let port = r.read_varint()?;
+                    expect_consumed(&r, "transfer")?;
+                    client.transfer_target = Some(handle_transfer_packet(&host, port)?);
+                }
+                Some("feature_flags") => {
+                    client.enabled_features = decode_feature_flags(&body)?;
+                }
+                Some("update_tags") => {
+                    client.tag_registry_count = decode_update_tags(&body)?.len();
+                }
+                Some("custom_report_details") => {
+                    client.report_details = decode_custom_report_details(&body)?;
+                }
+                Some("server_links") => {
+                    client.server_links = decode_server_links(&body)?;
+                }
                 // Cookie Request — or the legacy 8-byte keepalive fallback on
                 // pid 0x00 in the 767 table.
                 Some("cookie_request") => {
                     let mut r = WireReader::new(&body);
-                    if let Ok(key) = r.read_string(1024) {
+                    if let Ok(key) = r.read_string(MAX_RESOURCE_LOCATION_LEN) {
                         if r.remaining() == 0 {
-                            let mut resp = Vec::new();
-                            write_string(&mut resp, &key);
-                            resp.push(0); // has_payload = false
-                            client.send_named(
-                                PacketPhase::Configuration,
-                                "cookie_response",
-                                &resp,
-                            )?;
+                            client.send_configuration_cookie_response(&key)?;
                             continue;
                         }
                     }
@@ -6372,20 +7475,14 @@ impl ProtocolClient {
                     if let Ok(offer) = decode_resource_pack_push(&body) {
                         match resource_pack_offer_rejection(&offer) {
                             Some(status) => {
-                                client.send_resource_pack_in(
-                                    PacketPhase::Configuration,
-                                    offer.uuid,
-                                    status,
-                                )?;
+                                client.send_configuration_resource_pack(offer.uuid, status)?;
                             }
                             None => {
-                                client.send_resource_pack_in(
-                                    PacketPhase::Configuration,
+                                client.send_configuration_resource_pack(
                                     offer.uuid,
                                     RESOURCE_PACK_ACCEPTED,
                                 )?;
-                                client.send_resource_pack_in(
-                                    PacketPhase::Configuration,
+                                client.send_configuration_resource_pack(
                                     offer.uuid,
                                     RESOURCE_PACK_SUCCESSFULLY_LOADED,
                                 )?;
@@ -6607,19 +7704,111 @@ impl ProtocolClient {
         self.send_named(PacketPhase::Play, "keep_alive", &id.to_be_bytes())
     }
 
-    /// Reply to a Play `cookie_request` with the stored value when present.
+    /// Reply to a `cookie_request` in `phase` with the stored value when present
+    /// (`None` — the absent `Optional` — otherwise, which is what vanilla answers
+    /// for a cookie it never stored).
+    /// Reply to a Play `cookie_request` (`0x16`) with the stored value when
+    /// present.
     pub fn send_cookie_response(&mut self, key: &str) -> Result<(), String> {
-        let mut body = Vec::new();
-        write_string(&mut body, key);
-        match self.cookies.get(key) {
-            Some(payload) => {
-                body.push(1);
-                write_varint(&mut body, payload.len() as i32);
-                body.extend_from_slice(payload);
-            }
-            None => body.push(0),
-        }
+        let body = encode_cookie_response(key, self.cookies.get(key).map(Vec::as_slice))?;
         self.send_named(PacketPhase::Play, "cookie_response", &body)
+    }
+
+    /// Reply to a Login `cookie_request` (`0x05`) with the stored value when
+    /// present — the login phase's own `cookie_response` (`0x04`).
+    pub fn send_login_cookie_response(&mut self, key: &str) -> Result<(), String> {
+        let body = encode_cookie_response(key, self.cookies.get(key).map(Vec::as_slice))?;
+        self.send_named(PacketPhase::Login, "cookie_response", &body)
+    }
+
+    /// Reply to a Configuration `cookie_request` (`0x00`) with the stored value
+    /// when present — the configuration phase's own `cookie_response` (`0x01`).
+    pub fn send_configuration_cookie_response(&mut self, key: &str) -> Result<(), String> {
+        let body = encode_cookie_response(key, self.cookies.get(key).map(Vec::as_slice))?;
+        self.send_named(PacketPhase::Configuration, "cookie_response", &body)
+    }
+
+    /// Answer a Login `login_plugin_request` (`0x04`).
+    ///
+    /// No login plugin channel is implemented, so this is vanilla's own
+    /// unconditional "not understood" answer: `payload: None` serializes the
+    /// absent `Optional`, and the server continues its login flow (or disconnects
+    /// with its own reason) exactly as it would for the vanilla client.
+    pub fn send_login_plugin_response(
+        &mut self,
+        message_id: i32,
+        payload: Option<&[u8]>,
+    ) -> Result<(), String> {
+        let body = encode_login_plugin_response(message_id, payload)?;
+        self.send_named(PacketPhase::Login, "login_plugin_response", &body)
+    }
+
+    /// Send a play-phase `custom_payload` (`0x12`) on `channel`.
+    pub fn send_play_custom_payload(
+        &mut self,
+        channel: &str,
+        payload: &[u8],
+    ) -> Result<(), String> {
+        let (_, body) = encode_custom_payload(channel, payload)?;
+        self.send_named(PacketPhase::Play, "custom_payload", &body)
+    }
+
+    /// Send a configuration-phase `custom_payload` (`0x02`) on `channel`.
+    pub fn send_configuration_custom_payload(
+        &mut self,
+        channel: &str,
+        payload: &[u8],
+    ) -> Result<(), String> {
+        let (_, body) = encode_custom_payload(channel, payload)?;
+        self.send_named(PacketPhase::Configuration, "custom_payload", &body)
+    }
+
+    /// The configuration-phase `minecraft:brand` announce: the client's own
+    /// identification, sent once the phase opens. The body is the `BrandPayload`
+    /// shape — one UTF-8 string — under the `minecraft:brand` channel.
+    pub fn send_configuration_brand(&mut self) -> Result<(), String> {
+        self.send_configuration_custom_payload("minecraft:brand", &brand_payload())
+    }
+
+    /// Answer a configuration-phase `resource_pack_push`/`remove_resource_pack`
+    /// with its status. 767 names the reply `resource_pack_response`; the 26.x
+    /// tables kept the play-phase `resource_pack` name in both phases, so the
+    /// active table decides.
+    pub fn send_configuration_resource_pack(
+        &mut self,
+        uuid: [u8; 16],
+        status: i32,
+    ) -> Result<(), String> {
+        let (_, payload) = encode_resource_pack(uuid, status);
+        if self
+            .codec
+            .table()
+            .packet_id(
+                PacketPhase::Configuration,
+                PacketDir::Serverbound,
+                "resource_pack_response",
+            )
+            .is_some()
+        {
+            return self.send_named(
+                PacketPhase::Configuration,
+                "resource_pack_response",
+                &payload,
+            );
+        }
+        self.send_named(PacketPhase::Configuration, "resource_pack", &payload)
+    }
+
+    /// Send the unframed `legacy_server_list_ping` (`0xfe`) probe.
+    ///
+    /// The legacy ping is two bare bytes with no `VarInt` length prefix, so it
+    /// cannot use the framed [`Self::send_raw`] path; it is written straight to
+    /// the socket, which is also why it must be the *first* thing a legacy
+    /// connection sends.
+    pub fn send_legacy_server_list_ping(&mut self) -> Result<(), String> {
+        self.stream
+            .write_all(&legacy_server_list_ping_bytes())
+            .map_err(|e| format!("failed to write legacy server list ping: {e}"))
     }
 
     /// `player_input` in the active version's shape: 767's float impulse +
@@ -7097,6 +8286,130 @@ impl ProtocolClient {
     /// `lock_difficulty` — difficulty-lock flag (server enforces OP>=2).
     pub fn send_lock_difficulty(&mut self, locked: bool) -> Result<(), String> {
         let (name, payload) = encode_lock_difficulty(locked);
+        self.send_named(PacketPhase::Play, name, &payload)
+    }
+
+    /// Send one play-phase `custom_payload` on `channel`.
+    pub fn send_play_custom_payload(
+        &mut self,
+        channel: &str,
+        payload: &[u8],
+    ) -> Result<(), String> {
+        let (_, body) = encode_custom_payload(channel, payload)?;
+        self.send_named(PacketPhase::Play, "custom_payload", &body)
+    }
+
+    /// `block_entity_tag_query` — `/data get block ...` NBT query.
+    pub fn send_block_entity_tag_query(
+        &mut self,
+        transaction_id: i32,
+        pos: [i32; 3],
+    ) -> Result<(), String> {
+        let (name, payload) = encode_block_entity_tag_query(transaction_id, pos);
+        self.send_named(PacketPhase::Play, name, &payload)
+    }
+
+    /// `entity_tag_query` — `/data get entity ...` NBT query.
+    pub fn send_entity_tag_query(
+        &mut self,
+        transaction_id: i32,
+        entity_id: i32,
+    ) -> Result<(), String> {
+        let (name, payload) = encode_entity_tag_query(transaction_id, entity_id);
+        self.send_named(PacketPhase::Play, name, &payload)
+    }
+
+    /// `change_difficulty` — OP-level difficulty change.
+    pub fn send_change_difficulty(&mut self, difficulty: u8) -> Result<(), String> {
+        let (name, payload) = encode_change_difficulty(difficulty);
+        self.send_named(PacketPhase::Play, name, &payload)
+    }
+
+    /// `chat_ack` — acknowledge `count` displayed chat messages.
+    pub fn send_chat_ack(&mut self, count: i32) -> Result<(), String> {
+        let (name, payload) = encode_chat_ack(count);
+        self.send_named(PacketPhase::Play, name, &payload)
+    }
+
+    /// `chat_command_signed` — a chat-signed `/command`.
+    pub fn send_chat_command_signed(
+        &mut self,
+        command: &str,
+        timestamp_millis: i64,
+        salt: i64,
+        signatures: &[(String, [u8; MESSAGE_SIGNATURE_BYTES])],
+        last_seen: (i32, [u8; LAST_SEEN_BITSET_BYTES]),
+    ) -> Result<(), String> {
+        let (name, payload) =
+            encode_chat_command_signed(command, timestamp_millis, salt, signatures, last_seen)?;
+        self.send_named(PacketPhase::Play, name, &payload)
+    }
+
+    /// `chat_session_update` — publish the player's profile public key.
+    pub fn send_chat_session_update(
+        &mut self,
+        session_id: [u8; 16],
+        expires_at_millis: i64,
+        public_key: &[u8],
+        signature: &[u8],
+    ) -> Result<(), String> {
+        let (name, payload) =
+            encode_chat_session_update(session_id, expires_at_millis, public_key, signature)?;
+        self.send_named(PacketPhase::Play, name, &payload)
+    }
+
+    /// `configuration_acknowledged` — accept a play `start_configuration`.
+    pub fn send_configuration_acknowledged(&mut self) -> Result<(), String> {
+        let (name, payload) = encode_configuration_acknowledged();
+        self.send_named(PacketPhase::Play, name, &payload)
+    }
+
+    /// `debug_sample_subscription` — subscribe to a remote debug sample stream.
+    pub fn send_debug_sample_subscription(&mut self, sample_type: i32) -> Result<(), String> {
+        let (name, payload) = encode_debug_sample_subscription(sample_type);
+        self.send_named(PacketPhase::Play, name, &payload)
+    }
+
+    /// `jigsaw_generate` — regenerate a jigsaw block's structure.
+    pub fn send_jigsaw_generate(
+        &mut self,
+        pos: [i32; 3],
+        levels: i32,
+        keep_jigsaws: bool,
+    ) -> Result<(), String> {
+        let (name, payload) = encode_jigsaw_generate(pos, levels, keep_jigsaws);
+        self.send_named(PacketPhase::Play, name, &payload)
+    }
+
+    /// `move_player_status_only` — the on-ground bit without a position delta.
+    pub fn send_move_player_status_only(&mut self, on_ground: bool) -> Result<(), String> {
+        let (name, payload) = encode_move_player_status_only(on_ground);
+        self.send_named(PacketPhase::Play, name, &payload)
+    }
+
+    /// `set_jigsaw_block` — save the jigsaw editor's placement.
+    pub fn send_set_jigsaw_block(&mut self, placement: &JigsawPlacement) -> Result<(), String> {
+        let (name, payload) = encode_set_jigsaw_block(placement)?;
+        self.send_named(PacketPhase::Play, name, &payload)
+    }
+
+    /// `set_structure_block` — save the structure block screen's action.
+    pub fn send_set_structure_block(
+        &mut self,
+        update: &StructureBlockUpdate,
+    ) -> Result<(), String> {
+        let (name, payload) = encode_set_structure_block(update)?;
+        self.send_named(PacketPhase::Play, name, &payload)
+    }
+
+    /// `sign_update` — commit the sign editor's four lines.
+    pub fn send_sign_update(
+        &mut self,
+        pos: [i32; 3],
+        is_front_text: bool,
+        lines: [&str; 4],
+    ) -> Result<(), String> {
+        let (name, payload) = encode_sign_update(pos, is_front_text, lines)?;
         self.send_named(PacketPhase::Play, name, &payload)
     }
 
@@ -7690,24 +9003,50 @@ impl ProtocolClient {
                 );
                 Ok(PlayEvent::Other(pid))
             }
+            // `commands` and `update_recipes` decode into the client's packet
+            // state rather than a `PlayEvent`: no consumer owns a command
+            // dispatcher or a recipe table yet, and both are whole-graph bodies
+            // a `PlayEvent` would have to clone on every join.
+            Some("commands") if !self.wire_26x() => {
+                let graph = decode_commands(body);
+                let summary = graph.as_ref().map(|graph| {
+                    format!(
+                        "{} nodes, root {}, {} executable, {} top-level",
+                        graph.nodes.len(),
+                        graph.root,
+                        graph.executable_count(),
+                        graph.top_level_literals().len()
+                    )
+                });
+                if let Ok(graph) = graph {
+                    self.command_graph = Some(graph);
+                }
+                self.note_decoded_summary(pid, "commands", summary);
+                Ok(PlayEvent::Other(pid))
+            }
+            Some("update_recipes") if !self.wire_26x() => {
+                let entries = decode_update_recipes(body);
+                let summary = entries.as_ref().map(|entries| {
+                    let serializers = entries
+                        .iter()
+                        .map(|entry| entry.serializer)
+                        .collect::<BTreeSet<_>>()
+                        .len();
+                    format!("{} recipes across {serializers} serializers", entries.len())
+                });
+                if let Ok(entries) = entries {
+                    self.recipe_entries = entries;
+                }
+                self.note_decoded_summary(pid, "update_recipes", summary);
+                Ok(PlayEvent::Other(pid))
+            }
             // Extended 767 play families (entities, world, containers, HUD).
             // On the 26.x wire these packets carry different shapes, so they
             // stay undecoded `Other`s rather than mis-parsed.
             Some(name) if !self.wire_26x() => match decode_extended_play_event(name, body)? {
                 Some(event) => Ok(event),
-                // `commands` (`acn` = `ClientboundCommandsPacket`) and
-                // `update_recipes` (`agc` = `ClientboundUpdateRecipesPacket`) are
-                // the two protocols-767 play families left here on purpose: both
-                // need a *content* table this tree does not carry, not just a
-                // field order. `acn` reads one argument-parser payload per
-                // argument node through `io.a`, i.e. the `ArgumentTypeInfos`
-                // registry, and returns a stub without consuming it when the id
-                // is unknown — so a partial walk desyncs the rest of the packet.
-                // `agc` reads one serializer-dispatched `cyz.i` recipe per entry,
-                // i.e. the `RecipeSerializer` registry. The missing extractors are
-                // an argument-type payload table and a recipe-serializer payload
-                // table (`tools/vanilla_data/`); until they exist, the honest
-                // state is "no shape owner", counted and reported, not a guess.
+                // Every 767 play family now has a shape owner; a `None` here is
+                // a table entry the extended decoder does not read yet.
                 None => {
                     self.note_s2c(pid, S2cUnmodeled::NoShapeOwner, Some(name), None);
                     Ok(PlayEvent::Other(pid))
@@ -9752,18 +11091,13 @@ mod tests {
 
     #[test]
     fn play_custom_payload_decodes_the_brand_and_bounds_other_channels() {
-        let brand_body = play_custom_payload_body(
-            "minecraft:brand",
-            b"\x07vanilla",
-        );
-        let brand = decode_play_custom_payload(&brand_body)
-            .expect("brand payload");
+        let brand_body = play_custom_payload_body("minecraft:brand", b"\x07vanilla");
+        let brand = decode_play_custom_payload(&brand_body).expect("brand payload");
         assert_eq!(brand.channel, "minecraft:brand");
         assert_eq!(brand.brand.as_deref(), Some("vanilla"));
 
         let modded_body = play_custom_payload_body("mymod:sync", &[1, 2, 3]);
-        let modded = decode_play_custom_payload(&modded_body)
-            .expect("generic channel");
+        let modded = decode_play_custom_payload(&modded_body).expect("generic channel");
         assert_eq!(modded.payload, &[1, 2, 3]);
         assert_eq!(modded.brand, None);
 
@@ -9904,11 +11238,22 @@ mod tests {
                 update_tags_body("minecraft:block", &[("minecraft:logs", &[1])]),
                 S2cUnmodeled::DecodedNoConsumer,
             ),
-            // The two families whose shape needs a vanilla content table this
-            // tree does not carry: counted as "no shape owner", never silently
-            // dropped.
-            ("commands", vec![0x00, 0x00], S2cUnmodeled::NoShapeOwner),
-            ("update_recipes", vec![0x00], S2cUnmodeled::NoShapeOwner),
+            // The two content-table families: `commands` now walks the
+            // `ArgumentTypeInfos` parser payloads and `update_recipes` the
+            // `minecraft:recipe_serializer` payloads, so both decode instead of
+            // being counted as "no shape owner".
+            (
+                "commands",
+                // one bodyless root node, then root index 0
+                vec![0x01, 0x00, 0x00, 0x00],
+                S2cUnmodeled::DecodedNoConsumer,
+            ),
+            (
+                "update_recipes",
+                // an empty recipe table
+                vec![0x00],
+                S2cUnmodeled::DecodedNoConsumer,
+            ),
         ];
         for (name, body, cause) in expect {
             let pid = play_id(&client, name);
