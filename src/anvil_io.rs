@@ -5660,6 +5660,118 @@ fn export_anvil_world_with_options(
     Ok(report)
 }
 
+// ---------- the block entities generation creates ----------
+//
+// A generated chunk's `block_entities` list is not only the payloads worldgen
+// authored content for (container items, a `LootTable` and its seed, a trial
+// spawner's or vault's configuration): vanilla saves one record for **every**
+// block whose `BlockEntityType.validBlocks` lists it, because placing the block
+// created the entity. The measured native window is exactly that — one record at
+// every such position, none at any other, each `id` equal to the block's own
+// `blockEntityType` — and `snapshot_chunk_block_entities` alone sees only the
+// authored half, which is why a freshly exported window carried no sculk sensor,
+// bed or empty container record at all.
+//
+// Both halves of the rule are read from pinned artifacts, never from a list of
+// block names: `assets/block_behaviour_facts_1211.json`'s `blockEntityType`
+// column answers "does this block create one, and under which id" (through
+// `block_entity_type_of`, the fact's existing owner), and
+// `assets/block_entity_facts_1211.json`'s per-state `getUpdateTag` payload
+// answers which fields a freshly created entity serializes.
+
+/// The fields a freshly created block entity at `state` saves, without its
+/// coordinates: the `BlockEntityType` id of the block plus whatever the pinned
+/// per-state payload carries. `None` for a block that creates no block entity.
+///
+/// Only the fields vanilla itself syncs are taken from the payload, so a type
+/// that syncs nothing (a bed, a chest, a sculk sensor) contributes no field here.
+/// The load result is still vanilla's: every field such a type's
+/// `saveAdditional` writes for a fresh entity holds its default, and a tag that
+/// omits it decodes to exactly that default. What differs is only serialization —
+/// vanilla spells those defaults out, this record leaves them implicit.
+fn anvil_fresh_block_entity_fields(state: u32) -> Option<AnvilNbt> {
+    let reg = breg()?;
+    let id = block_entity_type_of(reg.name_of(state))?;
+    // The pinned bytes are the `getUpdateTag` network root (`TAG_Compound` with no
+    // name), so the codec's network reader is the one that decodes them.
+    let payload = crate::block_registry::block_entity_facts()
+        .and_then(|facts| facts.state_entry(state))
+        .and_then(|(_, tag)| tag);
+    let mut fields = match payload.map(|bytes| {
+        let mut input = bytes;
+        crate::nbt::read_network_nbt(&mut input)
+    }) {
+        Some(Ok(AnvilNbt::Compound(values))) => values,
+        // A payload this codec cannot decode leaves the canonical `id`+coordinates
+        // record below, which is the same shape vanilla loads when it has no saved
+        // tag for the block.
+        _ => Default::default(),
+    };
+    // `x`/`y`/`z` are the caller's, and `keepPacked` describes a source slot this
+    // record is not being copied from.
+    for key in ["id", "x", "y", "z", "keepPacked"] {
+        fields.remove(&crate::nbt::NbtString::text(key));
+    }
+    anvil_put(&mut fields, "id", anvil_s(id));
+    Some(AnvilNbt::Compound(fields))
+}
+
+/// Append the vanilla record for every block in `sections` that creates a block
+/// entity and has none recorded yet.
+///
+/// A position an authored payload already owns — a staged container, an imported
+/// tag, a live store — keeps that payload: the fresh record is the default, so it
+/// must never overwrite state somebody else materialized.
+fn anvil_append_fresh_block_entities(
+    cx: i32,
+    cz: i32,
+    sections: &[AnvilSection],
+    records: &mut Vec<AnvilNbt>,
+) {
+    let mut claimed: HashSet<(i32, i32, i32)> = records
+        .iter()
+        .filter_map(|entity| {
+            Some((
+                anvil_i32(entity, "x")?,
+                anvil_i32(entity, "y")?,
+                anvil_i32(entity, "z")?,
+            ))
+        })
+        .collect();
+    // One resolution per distinct state: a chunk's palette is small and the two
+    // artifact lookups behind it are not.
+    let mut by_state: HashMap<u32, Option<AnvilNbt>> = HashMap::new();
+    let mut fresh: std::collections::BTreeMap<(i32, i32, i32), AnvilNbt> = Default::default();
+    for section in sections {
+        let base_y = i32::from(section.y) * 16;
+        for (cell, &state) in section.blocks.iter().enumerate() {
+            let resolved = by_state
+                .entry(state)
+                .or_insert_with(|| anvil_fresh_block_entity_fields(state));
+            let Some(template) = resolved.as_ref() else {
+                continue;
+            };
+            let pos = (
+                cx * 16 + (cell & 15) as i32,
+                base_y + (cell >> 8) as i32,
+                cz * 16 + ((cell >> 4) & 15) as i32,
+            );
+            if claimed.contains(&pos) {
+                continue;
+            }
+            let AnvilNbt::Compound(mut fields) = template.clone() else {
+                continue;
+            };
+            anvil_put(&mut fields, "x", AnvilNbt::Int(pos.0));
+            anvil_put(&mut fields, "y", AnvilNbt::Int(pos.1));
+            anvil_put(&mut fields, "z", AnvilNbt::Int(pos.2));
+            fresh.insert(pos, AnvilNbt::Compound(fields));
+            claimed.insert(pos);
+        }
+    }
+    records.extend(fresh.into_values());
+}
+
 /// Generate and export an explicit `n x n` chunk window (`[ox..ox+n) x [oz..oz+n)`)
 /// in `dim` into a vanilla Anvil world directory (`level.dat` + region `.mca`),
 /// merging into any existing region files at `out_dir` so multi-window captures
@@ -5712,7 +5824,11 @@ fn export_anvil_world_window(
             // Materialize sections first so `feature::populate` registers any
             // generated block entities (spawners, loot chests) before snapshotting.
             let sections = anvil_export_sections(dim, cx, cz, &empty_overlay);
-            let block_entities = snapshot_chunk_block_entities(dim, cx, cz);
+            let mut block_entities = snapshot_chunk_block_entities(dim, cx, cz);
+            // The authored payloads above are only half of a generated chunk's
+            // records: every other block that creates a block entity carries the
+            // fresh vanilla one, which nothing in this build materializes.
+            anvil_append_fresh_block_entities(cx, cz, &sections, &mut block_entities);
             let chunk = AnvilChunk {
                 cx,
                 cz,
@@ -13532,5 +13648,174 @@ mod anvil_poi_region_tests {
         assert!(!cleared.chunks.contains_key(&(0, 0)), "emptied slot cleared");
         assert!(cleared.chunks.contains_key(&(5, 5)), "foreign slot kept");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, megu_vanilla_data))]
+mod anvil_fresh_block_entity_tests {
+    use super::*;
+
+    /// One dimension's section list with `placements` written into it; every other
+    /// cell is air.
+    fn sections_with(dim: DimId, placements: &[((i32, i32, i32), u32)]) -> Vec<AnvilSection> {
+        let min_y = dim.min_y();
+        let mut sections: Vec<AnvilSection> = (0..dim.height() / 16)
+            .map(|sec| AnvilSection {
+                y: ((min_y + sec * 16) >> 4) as i8,
+                blocks: Box::new([0u32; 4096]),
+                tombstones: HashMap::new(),
+                biomes: None,
+                block_light: None,
+                sky_light: None,
+            })
+            .collect();
+        for &((x, y, z), state) in placements {
+            let section = ((y - min_y) >> 4) as usize;
+            let cell = (((y - min_y) & 15) << 8 | ((z & 15) << 4) | (x & 15)) as usize;
+            sections[section].blocks[cell] = state;
+        }
+        sections
+    }
+
+    fn record_at(records: &[AnvilNbt], pos: (i32, i32, i32)) -> Option<&AnvilNbt> {
+        records.iter().find(|entity| {
+            (
+                anvil_i32(entity, "x"),
+                anvil_i32(entity, "y"),
+                anvil_i32(entity, "z"),
+            ) == (Some(pos.0), Some(pos.1), Some(pos.2))
+        })
+    }
+
+    /// The membership answer is the block's own `BlockEntityType`, not a list of
+    /// names: a beacon gets a record, stone gets none.
+    #[test]
+    fn a_block_that_declares_a_block_entity_gets_one_fresh_record() {
+        let reg = breg().expect("vanilla block data");
+        let beacon = reg.state_of("minecraft:beacon", None);
+        let stone = reg.state_of("minecraft:stone", None);
+        assert_ne!(beacon, stone, "the two states resolve");
+        let dim = DimId::Overworld;
+        let (cx, cz) = (7, -9);
+        let sections = sections_with(
+            dim,
+            &[
+                ((1, 70, 2), beacon),
+                ((3, 70, 4), stone),
+                ((5, -60, 6), stone),
+            ],
+        );
+        let mut records = Vec::new();
+        anvil_append_fresh_block_entities(cx, cz, &sections, &mut records);
+        assert_eq!(records.len(), 1, "one record, for the beacon only");
+        let beacon = record_at(&records, (cx * 16 + 1, 70, cz * 16 + 2))
+            .expect("the beacon is recorded at its own cell");
+        assert_eq!(anvil_str(beacon, "id").as_deref(), Some("minecraft:beacon"));
+        assert!(
+            anvil_fresh_block_entity_fields(stone).is_none(),
+            "a block with no BlockEntityType creates nothing"
+        );
+    }
+
+    /// Worldgen's authored payload wins: a fresh record is a default, so it must
+    /// never overwrite the contents, loot table or configuration of a position
+    /// another pass materialized.
+    #[test]
+    fn an_authored_payload_keeps_the_position_it_owns() {
+        let reg = breg().expect("vanilla block data");
+        let beacon = reg.state_of("minecraft:beacon", None);
+        let chest = reg
+            .checked_state("minecraft:chest", &[])
+            .expect("chest resolves");
+        let dim = DimId::Overworld;
+        let (cx, cz) = (2, 3);
+        let sections = sections_with(dim, &[((1, 70, 1), beacon), ((2, 70, 2), chest)]);
+        let mut records = vec![anvil_obj(&[
+            ("id", anvil_s("minecraft:chest")),
+            ("x", AnvilNbt::Int(cx * 16 + 2)),
+            ("y", AnvilNbt::Int(70)),
+            ("z", AnvilNbt::Int(cz * 16 + 2)),
+            ("LootTable", anvil_s("minecraft:chests/simple_dungeon")),
+        ])];
+        anvil_append_fresh_block_entities(cx, cz, &sections, &mut records);
+        assert_eq!(records.len(), 2, "the beacon is added, the chest is not");
+        let staged = record_at(&records, (cx * 16 + 2, 70, cz * 16 + 2))
+            .expect("the staged chest record survives");
+        assert_eq!(
+            anvil_str(staged, "LootTable").as_deref(),
+            Some("minecraft:chests/simple_dungeon")
+        );
+    }
+
+    /// A type whose `getUpdateTag` syncs fields keeps them, so a fresh sign is
+    /// saved with the text shape vanilla loads back instead of a bare `id`.
+    #[test]
+    fn a_synced_payload_keeps_its_fields() {
+        let reg = breg().expect("vanilla block data");
+        if crate::block_registry::block_entity_facts().is_none() {
+            eprintln!("skipping the payload assertion: no block_entity_facts artifact");
+            return;
+        }
+        let sign = reg
+            .checked_state("minecraft:oak_sign", &[])
+            .expect("sign resolves");
+        let fields = anvil_fresh_block_entity_fields(sign).expect("a sign creates a block entity");
+        assert_eq!(anvil_str(&fields, "id").as_deref(), Some("minecraft:sign"));
+        for key in ["front_text", "back_text", "is_waxed"] {
+            assert!(
+                fields.get(key).is_some(),
+                "the pinned payload carries {key}"
+            );
+        }
+    }
+
+    /// The exporter writes them into the chunk's `block_entities` list, which the
+    /// codec decodes back at the same positions.
+    #[test]
+    fn the_exported_chunk_carries_the_fresh_block_entities() {
+        let reg = breg().expect("vanilla block data");
+        let beacon = reg.state_of("minecraft:beacon", None);
+        let chest = reg
+            .checked_state("minecraft:chest", &[])
+            .expect("chest resolves");
+        let dim = DimId::Overworld;
+        let (cx, cz) = (-4, 6);
+        let sections = sections_with(dim, &[((0, 8, 0), beacon), ((15, 8, 15), chest)]);
+        let mut block_entities = Vec::new();
+        anvil_append_fresh_block_entities(cx, cz, &sections, &mut block_entities);
+        let chunk = AnvilChunk {
+            cx,
+            cz,
+            data_version: ANVIL_DATA_VERSION,
+            status: "minecraft:full".to_string(),
+            sections,
+            block_entities,
+            unknown_states: 0,
+            dropped_sections: 0,
+        };
+        let nbt = anvil_chunk_to_nbt(dim, &chunk, dim.min_y() >> 4);
+        let decoded = anvil_chunk_from_nbt(&nbt, (cx, cz)).expect("the exported chunk decodes");
+        assert_eq!(decoded.block_entities.len(), 2);
+        let ids: Vec<Option<String>> = decoded
+            .block_entities
+            .iter()
+            .map(|entity| anvil_str(entity, "id"))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                Some("minecraft:beacon".to_string()),
+                Some("minecraft:chest".to_string())
+            ],
+            "both records survive the round trip, in cell order"
+        );
+        assert_eq!(
+            anvil_i32(&decoded.block_entities[1], "x"),
+            Some(cx * 16 + 15)
+        );
+        assert_eq!(
+            anvil_i32(&decoded.block_entities[1], "z"),
+            Some(cz * 16 + 15)
+        );
     }
 }
