@@ -564,6 +564,60 @@
     },
     {
       "check": "dead_server_config_field",
+      "symbol": "ServerProperties.bool",
+      "file": "server-files/src/properties.rs",
+      "line": 1668,
+      "reason": "set_bool is the private true/false writer every boolean set_* accessor in properties.rs shares; a file-local helper has no caller outside properties.rs by construction, so this is a scope blind spot, not an unwired setting.",
+      "lane": "LT-WIRE-SERVER-PROPERTIES",
+      "date": "2026-12-02"
+    },
+    {
+      "check": "dead_server_config_field",
+      "symbol": "ServerProperties.vanilla_property",
+      "file": "server-files/src/properties.rs",
+      "line": 1653,
+      "reason": "set_vanilla_property is the validated generic writer for an arbitrary Vanilla key; the typed per-key setters cover every production caller and only the round-trip tests use the generic one.",
+      "lane": "LT-WIRE-SERVER-PROPERTIES",
+      "date": "2026-12-02"
+    },
+    {
+      "check": "dead_server_config_field",
+      "symbol": "ServerProperties.announce_player_achievements",
+      "file": "server-files/src/properties.rs",
+      "line": 1404,
+      "reason": "Vanilla 1.21.1 removed announce-player-achievements; the accessor returns Option<bool> only so diagnostics() can report a legacy file, and the boot path already prints that diagnostic.",
+      "lane": "LT-WIRE-SERVER-PROPERTIES",
+      "date": "2026-12-02"
+    },
+    {
+      "check": "dead_server_config_field",
+      "symbol": "ServerProperties.broadcast_console_to_ops",
+      "file": "server-files/src/properties.rs",
+      "line": 1371,
+      "reason": "Mirroring console command output to operators is not implemented; the accessor pair only round-trips the file.",
+      "lane": "LT-WIRE-SERVER-PROPERTIES",
+      "date": "2026-12-02"
+    },
+    {
+      "check": "dead_server_config_field",
+      "symbol": "ServerProperties.broadcast_rcon_to_ops",
+      "file": "server-files/src/properties.rs",
+      "line": 1365,
+      "reason": "Mirroring RCON command output to operators is not implemented; the accessor pair only round-trips the file.",
+      "lane": "LT-WIRE-SERVER-PROPERTIES",
+      "date": "2026-12-02"
+    },
+    {
+      "check": "dead_server_config_field",
+      "symbol": "ServerProperties.enable_jmx_monitoring",
+      "file": "server-files/src/properties.rs",
+      "line": 1360,
+      "reason": "enable-jmx-monitoring drives the JVM's JMX MBean server, a Java-only facility Megu's server does not expose; the accessor pair only round-trips the file.",
+      "lane": "LT-WIRE-SERVER-PROPERTIES",
+      "date": "2026-12-02"
+    },
+    {
+      "check": "dead_server_config_field",
       "symbol": "ServerFairPlayPolicy.minimap_mode",
       "file": "server-files/src/properties.rs",
       "line": 505,

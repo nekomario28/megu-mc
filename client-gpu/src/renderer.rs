@@ -19247,7 +19247,7 @@ impl GpuRenderer {
 
     /// Snapshot the section/culling counters behind the F3 `C:` line.
     pub fn f3_section_stats(&self) -> F3SectionStats {
-        let total = self.live_sections.len();
+        let total = self.live_section_count();
         let culled = self.cull_result.len();
         F3SectionStats {
             rendered: total.saturating_sub(culled),

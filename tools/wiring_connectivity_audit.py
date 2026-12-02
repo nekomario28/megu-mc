@@ -828,7 +828,12 @@ BRIDGE_FNS = {"apply_client_settings_to_ui", "ui_to_client_settings"}
 
 CS_SCOPE_DIRS = ("client-app/src/", "client-gpu/src/")
 UI_SCOPE_DIRS = ("client-ui/src/", "client-gpu/src/")
-PROPERTIES_SCOPE_DIRS = ("server-files/",)
+# `server.properties` accessors are read by the server crate that owns the
+# runtime — `src/server_config.rs` resolves the typed view at boot — as well
+# as by `server-files`' own facade, so both crates carry read evidence. A
+# `server-files`-only scope reported every key whose reader is the server
+# crate (`VanillaServerProperties`) as unwired.
+PROPERTIES_SCOPE_DIRS = tuple(f"{d}/" for d in SERVER_CRATE_DIRS) + ("server-files/",)
 
 # `#[cfg(test)] mod name;` declarations — per-item masking cannot see them
 # (the masked file leaves `mod test_support;` unresolvable), so a whole

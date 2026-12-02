@@ -668,13 +668,58 @@ fn server_properties_read(path: &std::path::Path) -> Option<BTreeMap<String, Str
     server_properties_read_text(path).map(|text| server_properties_parse(&text))
 }
 
-/// Vanilla keys as `(env var, value)` for every variable not already set. Values
-/// needing a unit change are converted here (`player-idle-timeout` is minutes,
-/// `MEGU_IDLE_TIMEOUT_SECS` is seconds); `op-permission-level` is clamped to
-/// Vanilla's `1..=4` range. Empty values are skipped: Vanilla writes e.g.
-/// `server-ip=` to mean "unset".
+/// The `MEGU_*` text for one properties key. The typed view already owns the
+/// keys whose unit or Vanilla clamp it resolves, so the export asks the
+/// accessor instead of re-deriving the rule from the raw text: a second
+/// resolution of the same key is how the two drift apart. A file the typed
+/// parser rejected (`typed` is `None`) keeps the raw text and the conversions
+/// the export has always done, so a file with an unusable value still exports
+/// everything else.
+fn server_properties_key_value(
+    key: &str,
+    raw: &str,
+    typed: Option<&megu_server_files::properties::ServerProperties>,
+) -> Option<String> {
+    let Some(typed) = typed else {
+        return match key {
+            "player-idle-timeout" => raw
+                .parse::<u64>()
+                .ok()
+                .map(|minutes| minutes.saturating_mul(60).to_string()),
+            "op-permission-level" => Some(
+                raw.parse::<i64>()
+                    .map(|level| level.clamp(1, 4))
+                    .unwrap_or(4)
+                    .to_string(),
+            ),
+            _ => Some(raw.to_owned()),
+        };
+    };
+    match key {
+        // Minutes on disk, seconds in `MEGU_IDLE_TIMEOUT_SECS`. A negative
+        // value stays unexported, exactly as the raw `u64` parse above leaves
+        // it unexported — no Vanilla spelling of the key means "never kick"
+        // with a negative number.
+        "player-idle-timeout" => u64::try_from(typed.player_idle_timeout())
+            .ok()
+            .map(|minutes| minutes.saturating_mul(60).to_string()),
+        "op-permission-level" => Some(typed.op_permission_level().to_string()),
+        "allow-flight" => Some(typed.allow_flight().to_string()),
+        "enable-command-block" => Some(typed.enable_command_block().to_string()),
+        "level-type" => Some(typed.level_type()),
+        "generator-settings" => Some(typed.generator_settings()),
+        "resource-pack" => Some(typed.resource_pack()),
+        "require-resource-pack" => Some(typed.require_resource_pack().to_string()),
+        _ => Some(raw.to_owned()),
+    }
+}
+
+/// Vanilla keys as `(env var, value)` for every variable not already set. Empty
+/// values are skipped: Vanilla writes e.g. `server-ip=` to mean "unset".
+/// [`server_properties_key_value`] decides each value.
 fn server_properties_env(
     props: &BTreeMap<String, String>,
+    typed: Option<&megu_server_files::properties::ServerProperties>,
     is_set: impl Fn(&str) -> bool,
 ) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
@@ -701,19 +746,7 @@ fn server_properties_env(
         if raw.is_empty() {
             continue;
         }
-        let value = match key {
-            "player-idle-timeout" => raw
-                .parse::<u64>()
-                .ok()
-                .map(|minutes| minutes.saturating_mul(60).to_string()),
-            "op-permission-level" => Some(
-                raw.parse::<i64>()
-                    .map(|level| level.clamp(1, 4))
-                    .unwrap_or(4)
-                    .to_string(),
-            ),
-            _ => Some(raw.to_owned()),
-        };
+        let value = server_properties_key_value(key, raw, typed);
         if let Some(value) = value {
             out.push((env, value));
             emitted.insert(env);
@@ -902,29 +935,36 @@ fn server_config_boot() -> ServerConfigDoc {
     let properties_path = server_properties_path(&path);
     if let Some(text) = server_properties_read_text(&properties_path) {
         let props = server_properties_parse(&text);
-        for (env, value) in server_properties_env(&props, |name| std::env::var_os(name).is_some()) {
+        // The same text through the typed layer: `.properties` escapes,
+        // continuation lines and Java's duplicate-key rule come from the
+        // `megu-server-files` parser (the authority for them), the values the
+        // export below carries resolve through it too, the keys the env bridge
+        // does not carry land in `vanilla_properties()`, and every value the
+        // file spells in a way Vanilla cannot use is reported instead of being
+        // silently coerced.
+        let typed = match megu_server_files::properties::ServerProperties::parse(&text) {
+            Ok(typed) => Some(typed),
+            Err(e) => {
+                eprintln!(
+                    "[config] {}: {e}; Vanilla keys ignored",
+                    properties_path.display()
+                );
+                None
+            }
+        };
+        for (env, value) in
+            server_properties_env(&props, typed.as_ref(), |name| std::env::var_os(name).is_some())
+        {
             std::env::set_var(env, value);
         }
         for w in server_properties_unknown_keys(&props) {
             eprintln!("[config] {}: {w} (ignored)", properties_path.display());
         }
-        // The same text through the typed layer: `.properties` escapes,
-        // continuation lines and Java's duplicate-key rule come from the
-        // `megu-server-files` parser (the authority for them), the keys the env
-        // bridge does not carry land in `vanilla_properties()`, and every value
-        // the file spells in a way Vanilla cannot use is reported instead of
-        // being silently coerced.
-        match megu_server_files::properties::ServerProperties::parse(&text) {
-            Ok(typed) => {
-                for diagnostic in typed.diagnostics() {
-                    eprintln!("[config] {}: {diagnostic}", properties_path.display());
-                }
-                install_vanilla_properties(&typed);
+        if let Some(typed) = &typed {
+            for diagnostic in typed.diagnostics() {
+                eprintln!("[config] {}: {diagnostic}", properties_path.display());
             }
-            Err(e) => eprintln!(
-                "[config] {}: {e}; Vanilla keys ignored",
-                properties_path.display()
-            ),
+            install_vanilla_properties(typed);
         }
         eprintln!("[config] {}", vanilla_properties().summary());
     }
@@ -1706,7 +1746,7 @@ mod server_config_tests {
              enforce-secure-profile=true\n\
              enable-rcon=true\n",
         );
-        let env = server_properties_env(&props, |_| false);
+        let env = server_properties_env(&props, None, |_| false);
         let got: BTreeMap<&str, String> = env.into_iter().collect();
         assert_eq!(got["MEGU_VIEW_DISTANCE"], "12");
         assert_eq!(got["MEGU_SIMULATION_DISTANCE"], "6");
@@ -1736,7 +1776,7 @@ mod server_config_tests {
         for body in ["rcon.port=25575\n", "rcon.port=25575\nenable-rcon=false\n"] {
             let props = server_properties_parse(body);
             let got: BTreeMap<&str, String> =
-                server_properties_env(&props, |_| false).into_iter().collect();
+                server_properties_env(&props, None, |_| false).into_iter().collect();
             assert!(
                 !got.contains_key("MEGU_RCON_PORT")
                     && !got.contains_key("MEGU_RCON_PASS")
@@ -1750,7 +1790,7 @@ mod server_config_tests {
             "enable-rcon=true\nrcon.port=25575\nrcon.password=secret\n",
         );
         let got: BTreeMap<&str, String> =
-            server_properties_env(&props, |_| false).into_iter().collect();
+            server_properties_env(&props, None, |_| false).into_iter().collect();
         assert_eq!(got["MEGU_RCON_PORT"], "25575");
         assert_eq!(got["MEGU_RCON_PASS"], "secret");
         assert_eq!(got["MEGU_RCON_PASSWORD"], "secret");
@@ -1758,6 +1798,7 @@ mod server_config_tests {
         // decides what the properties file itself fills.
         let got: BTreeMap<&str, String> = server_properties_env(
             &server_properties_parse("rcon.port=25575\n"),
+            None,
             |name| name == "MEGU_RCON_PORT",
         )
         .into_iter()
@@ -1782,7 +1823,7 @@ mod server_config_tests {
             ]
         );
         // The real keys still exported while the typos were only warnings.
-        let env = server_properties_env(&props, |_| false);
+        let env = server_properties_env(&props, None, |_| false);
         let got: BTreeMap<&str, String> = env.into_iter().collect();
         assert_eq!(got["MEGU_VIEW_DISTANCE"], "12");
         assert_eq!(got["MEGU_MOTD"], "hi");
@@ -1891,7 +1932,7 @@ mod server_config_tests {
         // `is_set` stands for "a higher layer already decided this variable":
         // the environment wins over everything, `server.toml` over the properties.
         let decided: HashSet<&str> = ["MEGU_PORT", "MEGU_MOTD"].into_iter().collect();
-        let env = server_properties_env(&props, |name| decided.contains(name));
+        let env = server_properties_env(&props, None, |name| decided.contains(name));
         let got: BTreeMap<&str, String> = env.into_iter().collect();
         assert!(!got.contains_key("MEGU_PORT")); // server.toml won
         assert!(!got.contains_key("MEGU_MOTD")); // environment won
@@ -1908,6 +1949,70 @@ mod server_config_tests {
 
         // `enforce-whitelist` wins over `white-list` for the shared variable.
         assert_eq!(got["MEGU_WHITELIST_ENABLED"], "false");
+    }
+
+    #[test]
+    fn server_properties_env_resolves_units_and_clamps_through_the_typed_view() {
+        // The boot export asks the typed accessors for the keys whose unit
+        // (`player-idle-timeout`) or Vanilla clamp (`op-permission-level`) the
+        // typed view already owns, so the rule exists once instead of being
+        // re-derived from the raw text. The fallback a rejected parse takes must
+        // agree with it for every value Vanilla can spell.
+        let body = "player-idle-timeout=10\n\
+                    op-permission-level=9\n\
+                    allow-flight=true\n\
+                    enable-command-block=true\n\
+                    level-type=minecraft\\:flat\n\
+                    require-resource-pack=true\n\
+                    resource-pack=https://example.invalid/pack.zip\n";
+        let fallback: BTreeMap<&str, String> =
+            server_properties_env(&server_properties_parse(body), None, |_| false)
+                .into_iter()
+                .collect();
+        let resolved: BTreeMap<&str, String> = server_properties_env(
+            &server_properties_parse(body),
+            Some(&typed(body)),
+            |_| false,
+        )
+        .into_iter()
+        .collect();
+        assert_eq!(resolved["MEGU_IDLE_TIMEOUT_SECS"], "600"); // minutes × 60
+        assert_eq!(resolved["MEGU_OP_PERMISSION_LEVEL"], "4"); // clamped to 1..=4
+        assert_eq!(resolved["MEGU_ALLOW_FLIGHT"], "true");
+        assert_eq!(resolved["MEGU_ENABLE_COMMAND_BLOCK"], "true");
+        assert_eq!(resolved["MEGU_LEVEL_TYPE"], "minecraft:flat");
+        assert_eq!(
+            resolved["MEGU_RESOURCE_PACK_URL"],
+            "https://example.invalid/pack.zip"
+        );
+        assert_eq!(resolved["MEGU_RESOURCE_PACK_REQUIRED"], "true");
+        assert_eq!(fallback, resolved);
+
+        // A spelling only the typed reader normalizes still reaches the same
+        // boolean, and a negative idle timeout means nothing in Vanilla: both
+        // paths leave the variable unexported.
+        let resolved: BTreeMap<&str, String> = server_properties_env(
+            &server_properties_parse("allow-flight=TRUE\n"),
+            Some(&typed("allow-flight=TRUE\n")),
+            |_| false,
+        )
+        .into_iter()
+        .collect();
+        assert_eq!(resolved["MEGU_ALLOW_FLIGHT"], "true");
+        for env in [
+            server_properties_env(
+                &server_properties_parse("player-idle-timeout=-5\n"),
+                None,
+                |_| false,
+            ),
+            server_properties_env(
+                &server_properties_parse("player-idle-timeout=-5\n"),
+                Some(&typed("player-idle-timeout=-5\n")),
+                |_| false,
+            ),
+        ] {
+            assert!(!env.iter().any(|(name, _)| *name == "MEGU_IDLE_TIMEOUT_SECS"));
+        }
     }
 
     #[test]
@@ -2007,11 +2112,11 @@ mod server_config_tests {
     #[test]
     fn online_mode_maps_from_vanilla_server_properties() {
         let props = server_properties_parse("online-mode=true\nmotd=x\n");
-        let env = server_properties_env(&props, |_| false);
+        let env = server_properties_env(&props, None, |_| false);
         let got: BTreeMap<&str, String> = env.into_iter().collect();
         assert_eq!(got["MEGU_ONLINE_MODE"], "true");
         // A higher layer that already decided the variable keeps it.
-        let env = server_properties_env(&props, |n| n == "MEGU_ONLINE_MODE");
+        let env = server_properties_env(&props, None, |n| n == "MEGU_ONLINE_MODE");
         assert!(env.iter().all(|(name, _)| *name != "MEGU_ONLINE_MODE"));
     }
 
@@ -2376,7 +2481,7 @@ mod admin_wire_config_tests {
         let env = server_config_server_env(&doc, |_| false);
         assert!(env.contains(&("MEGU_PORT", "25565".to_owned())));
         let props = server_properties_parse("server-port=25565\n");
-        let env = server_properties_env(&props, |_| false);
+        let env = server_properties_env(&props, None, |_| false);
         assert!(env.contains(&("MEGU_PORT", "25565".to_owned())));
     }
 
