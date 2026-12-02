@@ -20,10 +20,11 @@ use megu_core::hash::crc32_ieee;
 use crate::player_skins::{normalize_skin_to_64x64, ResolvedPlayerSkin};
 use crate::vanilla_atlas_extras::VanillaAtlasExtras;
 use crate::vanilla_jar::{
-    ber_texture_path_for_name, entity_texture_path_for_id,
-    load_vanilla_entity_atlas_from_jar_bytes, VanillaEntityTextureAtlas,
+    ber_palette_names, ber_texture_path_for_name, entity_texture_path_for_id,
+    load_vanilla_entity_atlas_from_jar_bytes, VanillaEntityTextureAtlas, MAX_MOB_VARIANT_WIRE_ID,
 };
 use crate::vanilla_official_extras::{default_skin_for_uuid, VanillaOfficialExtras};
+use crate::world_facts;
 
 const TEXTURE_PREFIX: &str = "assets/minecraft/textures/";
 const COMPOSITE_NOMINAL_WIDTH: u32 = 1024;
@@ -38,23 +39,6 @@ const SKIN_NAMES: [&str; 9] = [
 const WOODS: [&str; 11] = [
     "oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry", "bamboo",
     "crimson", "warped",
-];
-const BER_NAMES: [&str; 15] = [
-    "chest",
-    "trapped_chest",
-    "ender_chest",
-    "shulker",
-    "bed",
-    "sign",
-    "hanging_sign",
-    "banner",
-    "bell",
-    "enchanting_table",
-    "beacon",
-    "conduit",
-    "decorated_pot",
-    "end_portal",
-    "end_gateway",
 ];
 
 /// Visual overlay category consumed by the 3D entity rig renderer.
@@ -621,7 +605,7 @@ impl RuntimeEntityAppearanceAtlas {
                 uvs.entry(canonical_key(path)).or_insert(uv);
             }
         }
-        for name in BER_NAMES {
+        for &name in ber_palette_names() {
             if let (Some(path), Some(uv)) =
                 (ber_texture_path_for_name(name), self.atlas.ber_uv(name))
             {
@@ -1306,7 +1290,7 @@ fn extract_base_images(atlas: &VanillaEntityTextureAtlas) -> BTreeMap<String, Te
             uv_by_path.entry(path).or_insert(uv);
         }
     }
-    for name in BER_NAMES {
+    for &name in ber_palette_names() {
         if let (Some(path), Some(uv)) = (ber_texture_path_for_name(name), atlas.ber_uv(name)) {
             paths.insert(path);
             uv_by_path.entry(path).or_insert(uv);
@@ -1431,6 +1415,47 @@ fn official_composite_catalog(
     out
 }
 
+/// `horse/horse_<coat>.png` catalogue keys for every registered `Variant`
+/// entry, in registration order, read from
+/// `assets/vanilla_world_facts_1211.json`. The `dark_brown` id names its sheet
+/// `horse_darkbrown.png`, so the underscore is dropped the same way
+/// [`variant_base_key`] drops it.
+///
+/// A host with no generated artifact — or one whose `mob_variants` lost the
+/// `horse` rows — falls back to [`PINNED_HORSE_COAT_SHEETS`]: the horse renderer
+/// binds one of these coats for every horse, so losing the slots would leave a
+/// horse on its bare entity sheet.
+fn horse_coat_sheets() -> Vec<String> {
+    let sheets: Vec<String> = world_facts::active()
+        .map(|facts| {
+            (0..=MAX_MOB_VARIANT_WIRE_ID)
+                .filter_map(|wire_id| facts.mob_variant_name("horse", wire_id))
+                .map(|name| format!("horse/horse_{}.png", name.replace('_', "")))
+                .collect()
+        })
+        .unwrap_or_default();
+    if sheets.is_empty() {
+        return PINNED_HORSE_COAT_SHEETS
+            .iter()
+            .map(|sheet| (*sheet).to_owned())
+            .collect();
+    }
+    sheets
+}
+
+/// The seven `Variant` coat sheets of the pinned 1.21.1 artifact, as catalogue
+/// keys — the artifact-less fallback for [`horse_coat_sheets`]. Sheet keys, not
+/// coat names: the names are the artifact's registration order.
+const PINNED_HORSE_COAT_SHEETS: [&str; 7] = [
+    "horse/horse_white.png",
+    "horse/horse_creamy.png",
+    "horse/horse_chestnut.png",
+    "horse/horse_brown.png",
+    "horse/horse_black.png",
+    "horse/horse_gray.png",
+    "horse/horse_darkbrown.png",
+];
+
 fn entity_catalog_keys() -> Vec<String> {
     let mut keys = vec![
         "sheep/sheep.png".to_owned(),
@@ -1455,17 +1480,10 @@ fn entity_catalog_keys() -> Vec<String> {
         "end_crystal/end_crystal_beam.png".to_owned(),
         "guardian_beam.png".to_owned(),
     ];
-    for color in [
-        "white",
-        "creamy",
-        "chestnut",
-        "brown",
-        "black",
-        "gray",
-        "darkbrown",
-    ] {
-        keys.push(format!("horse/horse_{color}.png"));
-    }
+    // `Variant`'s registration order from
+    // `assets/vanilla_world_facts_1211.json`: the seven coat sheets
+    // `variant_base_key` binds as `entity/horse/horse_<coat>.png`.
+    keys.extend(horse_coat_sheets());
     for marking in ["white", "whitefield", "blackdots", "whitedots"] {
         keys.push(format!("horse/horse_markings_{marking}.png"));
     }
@@ -1624,8 +1642,8 @@ fn entity_catalog_keys() -> Vec<String> {
     keys.push("boat/pale_oak.png".to_owned());
     keys.push("chest_boat/pale_oak.png".to_owned());
     // `MushroomCowRenderer`'s variant sheet (`glq.a` map): the red sheet is
-    // the entity's registered texture (`ENTITY_TEXTURE_ALIASES`), so only
-    // the brown variant needs a catalog slot.
+    // the entity's state-gap default (`state_gap_sheet_member`), so only the
+    // brown variant needs a catalog slot.
     keys.push("cow/brown_mooshroom.png".to_owned());
     // `TropicalFishRenderer` (`gna.a`) binds `tropical_{a|b}.png` by the
     // `cge.a` shape and `TropicalFishPatternLayer` (`gpf.a`) one of the six
@@ -2104,6 +2122,26 @@ fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
 mod tests {
     use super::*;
     use megu_core::json::JsonValue;
+
+    /// The horse coat catalogue is the artifact's `Variant` order, not a
+    /// retyped list: seven coats, with `dark_brown` flattened to `darkbrown`
+    /// the way `variant_base_key` joins the sheet.
+    #[test]
+    fn horse_coat_sheets_come_from_the_variant_registry() {
+        let coats = horse_coat_sheets();
+        assert_eq!(
+            coats,
+            PINNED_HORSE_COAT_SHEETS.map(str::to_owned).to_vec(),
+            "horse coats follow Variant registration order"
+        );
+        let keys = entity_catalog_keys();
+        for coat in coats {
+            assert!(
+                keys.contains(&coat),
+                "horse coat {coat} needs a catalog slot"
+            );
+        }
+    }
 
     /// `VanillaOfficialExtras` with a two-entry `painting_variant` registry
     /// catalog — enough to pin the wire-id -> asset-id -> sheet-path chain

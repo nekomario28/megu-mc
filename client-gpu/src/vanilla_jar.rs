@@ -1498,6 +1498,9 @@ pub fn configured_resource_packs(game_dir: &Path) -> Vec<String> {
         .collect()
 }
 
+/// Archive path prefix every `textures/`-relative member is resolved under.
+const TEXTURE_ROOT: &str = "assets/minecraft/textures/";
+
 /// Atlas representative for a renderer whose vanilla `getTextureLocation`
 /// answers from entity state: the painting sheet, the player skin, primed TNT,
 /// the thrown-item model, the tropical-fish shape, the mushroom-cow variant.
@@ -1506,37 +1509,45 @@ pub fn configured_resource_packs(game_dir: &Path) -> Vec<String> {
 /// marks these nine `state` — the pinned bytecode has no constant to hand a
 /// caller that only knows an entity type. So this is the **no-state path only**:
 /// [`entity_texture_fact_member`] answers first and
-/// [`resolve_entity_texture_member`] never reaches this table for a `constant`
-/// row. `entity_texture_tables_only_cover_state_rows` fails the moment the
-/// extractor starts carrying a constant for one of these names (the four rows
-/// the artifact already covers — `giant`, `leash_knot`, `fishing_bobber`,
+/// [`resolve_entity_texture_member`] never reaches it for a `constant` row.
+/// `entity_texture_tables_only_cover_state_rows` fails the moment the extractor
+/// starts carrying a constant for one of these names (the four rows the
+/// artifact already covers — `giant`, `leash_knot`, `fishing_bobber`,
 /// `shulker_bullet` — were retired that way), so a stale row cannot shadow a
 /// fact.
-const ENTITY_TEXTURE_ALIASES: &[(&str, &str)] = &[
-    ("painting", "assets/minecraft/textures/painting/kebab.png"),
-    (
-        "player",
-        "assets/minecraft/textures/entity/player/wide/steve.png",
-    ),
-    ("tnt", "assets/minecraft/textures/block/tnt_side.png"),
-    ("potion", "assets/minecraft/textures/item/splash_potion.png"),
-    ("fireball", "assets/minecraft/textures/item/fire_charge.png"),
-    (
-        "small_fireball",
-        "assets/minecraft/textures/item/fire_charge.png",
-    ),
-    (
-        "eye_of_ender",
-        "assets/minecraft/textures/item/ender_eye.png",
-    ),
-    (
-        "tropical_fish",
-        "assets/minecraft/textures/entity/fish/tropical_a.png",
-    ),
-    (
-        "mooshroom",
-        "assets/minecraft/textures/entity/cow/red_mooshroom.png",
-    ),
+///
+/// What follows is not a table of paths: [`state_gap_sheet_member`] builds each
+/// sheet from the texture *family* the pack files it under and the one
+/// default-state token vanilla's own renderer defaults to. Those tokens are the
+/// facts no extractor emits yet — `PaintingRenderer` reads `PaintingVariant`'s
+/// registry default, `ThrownItemRenderer` the item the projectile carries,
+/// `TntRenderer` the `tnt` model's side texture, `MushroomCowRenderer` the
+/// `red` variant its `DATA_TYPE` default names, `PlayerRenderer` the wide
+/// `steve` sheet, and `TropicalFishRenderer` shape `a` (`cge.a.a`, ordinal 0).
+/// A `state_sheets` section in `tools/vanilla_world_facts.py` would retire them
+/// exactly the way `entity_default_textures` retired the four constant rows.
+const PAINTING_DEFAULT_VARIANT: &str = "kebab";
+const PLAYER_DEFAULT_SKIN: &str = "steve";
+const MOOSHROOM_SHEET_DIRECTORY: &str = "entity/cow";
+const MOOSHROOM_DEFAULT_VARIANT: &str = "red";
+const FIREBALL_SHEET_ITEM: &str = "fire_charge";
+const EYE_OF_ENDER_SHEET_ITEM: &str = "ender_eye";
+const TROPICAL_FISH_DEFAULT_SHAPE: char = 'a';
+
+/// Entities whose sheet vanilla resolves from state (see
+/// [`state_gap_sheet_member`]); the artifact marks each row `state`. Test-only:
+/// the oracle row test is the only reader.
+#[cfg(test)]
+const STATE_GAP_ENTITIES: &[&str] = &[
+    "eye_of_ender",
+    "fireball",
+    "mooshroom",
+    "painting",
+    "player",
+    "potion",
+    "small_fireball",
+    "tnt",
+    "tropical_fish",
 ];
 
 /// Entities whose vanilla renderer binds no entity sheet at all: dropped and
@@ -1574,8 +1585,9 @@ const ENTITY_NAMES_WITHOUT_FIXED_TEXTURE: &[&str] = &[
 /// sheets exist, but not the directory/stem convention a renderer joins a
 /// variant name with (`axolotl_<variant>`, `horse_<color>`, `<variant>_frog`),
 /// and `entity_default_textures` carries no candidates for them. Consistent
-/// with [`ENTITY_TEXTURE_ALIASES`], `entity_texture_tables_only_cover_state_rows`
-/// retires a row the artifact starts covering.
+/// with [`state_gap_sheet_member`],
+/// `entity_texture_tables_only_cover_state_rows` retires a row the artifact
+/// starts covering.
 const ENTITY_TEXTURE_DEFAULT_STEM: &[(&str, &str)] = &[
     ("axolotl", "axolotl_lucy"),
     ("boat", "oak"),
@@ -1676,14 +1688,35 @@ fn entity_texture_fact_member(name: &str) -> Option<&'static str> {
     }
 }
 
-/// The atlas representative for an entity the artifact marks `state`-driven
-/// (see [`ENTITY_TEXTURE_ALIASES`]). Unconditional: the fact lookup runs first
-/// and this table never shadows a `constant` row.
+/// The `textures/`-relative member of the sheet a state-driven renderer binds
+/// when the caller carries no entity state — the family the pack files it under
+/// plus the default-state token documented above, never a retyped path.
+fn state_gap_sheet_member(name: &str) -> Option<String> {
+    Some(match name {
+        "painting" => format!("painting/{}", PAINTING_DEFAULT_VARIANT),
+        "player" => format!("entity/player/wide/{}", PLAYER_DEFAULT_SKIN),
+        // `TntRenderer` draws the `tnt` block model; a block model's vertical
+        // faces are its `side` texture.
+        "tnt" => format!("block/{name}_side"),
+        // `ThrownPotion` renders the splash potion item model of `potion`.
+        "potion" => format!("item/splash_{name}"),
+        "fireball" | "small_fireball" => format!("item/{}", FIREBALL_SHEET_ITEM),
+        "eye_of_ender" => format!("item/{}", EYE_OF_ENDER_SHEET_ITEM),
+        "tropical_fish" => format!("entity/fish/tropical_{}", TROPICAL_FISH_DEFAULT_SHAPE),
+        "mooshroom" => format!(
+            "{}/{}_mooshroom",
+            MOOSHROOM_SHEET_DIRECTORY, MOOSHROOM_DEFAULT_VARIANT
+        ),
+        _ => return None,
+    })
+}
+
+/// The atlas representative for an entity the artifact marks `state`-driven, as
+/// an archive path (see [`state_gap_sheet_member`]). Unconditional: the fact
+/// lookup runs first and this never shadows a `constant` row.
 fn state_gap_alias_member(name: &str) -> Option<&'static str> {
-    ENTITY_TEXTURE_ALIASES
-        .iter()
-        .find(|&&(entity, _)| entity == name)
-        .map(|&(_, path)| path)
+    let member = state_gap_sheet_member(name)?;
+    Some(intern_texture_path(&format!("{TEXTURE_ROOT}{member}.png")))
 }
 
 /// Whether vanilla binds no entity sheet for this type at all — the
@@ -2111,44 +2144,383 @@ pub fn mod_entity_texture_path(packs: &[&[u8]], reference: &str) -> Option<Strin
     })
 }
 
+/// Sprite stems naming the *default* material of a texture family: the sheet a
+/// renderer binds when the block entity carries no variant
+/// (`entity/chest/normal`, `entity/conduit/base`, `entity/bell/bell_body`).
+/// Model-part words, not vanilla content ids.
+const BER_DEFAULT_STEMS: &[&str] = &["base", "normal", "single", "main", "body", "book", "beam"];
+/// Stem suffixes naming one half or face of a multi-part model, never a
+/// material of its own.
+const BER_PART_SUFFIXES: &[&str] = &[
+    "_left",
+    "_right",
+    "_top",
+    "_bottom",
+    "_side",
+    "_front",
+    "_back",
+    "_inner",
+    "_outer",
+    "_vertical",
+    "_horizontal",
+];
+/// Renderers whose material is a standalone texture no atlas publishes, with the
+/// stem suffix each binds: `BeaconRenderer` and `EndGatewayRenderer` sample
+/// `<name>_beam`, `EndPortalRenderer` a bare `<name>` sheet.
+const BER_STANDALONE_MATERIALS: &[(&str, &str)] = &[
+    ("beacon", "beam"),
+    ("end_gateway", "beam"),
+    ("end_portal", ""),
+];
+/// The dye a dye-parameterised family's representative carries when the block
+/// entity holds no colour: `BedBlockEntity.getColor` answers `RED`.
+const ENTITY_SHEET_DEFAULT_DYE: &str = "red";
+/// `textures/`-relative sprite ids the pinned 1.21.1 graphics artifact resolves
+/// for the block-entity atlases, and the artifact-less fallback for
+/// [`ber_palette`].
+///
+/// A host with no generated artifact — the crate's unit fixtures, a clean-room
+/// checkout — has no `atlas_sources` to derive materials from, yet
+/// [`VanillaEntityTextureAtlas::ber_uv`] must still answer a rectangle for the
+/// packed palette. This is that palette as sprite ids, not as renderer names or
+/// finished paths: the same [`derive_ber_palette`] rules name each entry and
+/// pick its material, and an installed artifact contributes these ids anyway
+/// plus every family it grows, so the pin cannot shadow a fact.
+const BER_PINNED_SPRITES: &[&str] = &[
+    "entity/banner_base",
+    "entity/bed/red",
+    "entity/bell/bell_body",
+    "entity/chest/ender",
+    "entity/chest/normal",
+    // The chest model's two halves: the palette packs the single-block
+    // materials, and these halves are how the derivation recognises a family
+    // whose materials are more than its default sheet.
+    "entity/chest/normal_left",
+    "entity/chest/normal_right",
+    "entity/chest/trapped",
+    "entity/conduit/base",
+    "entity/decorated_pot/decorated_pot_base",
+    "entity/enchanting_table_book",
+    "entity/shulker/shulker",
+    "entity/signs/hanging/oak",
+    "entity/signs/oak",
+];
+/// Highest wire id any `mob_variants` registry declares; the loader records
+/// out-of-order ids (`Rabbit.Variant.EVIL`'s `99`) as that entry's `wire_id`.
+pub(crate) const MAX_MOB_VARIANT_WIRE_ID: i32 = 255;
+
+/// `(sub-directory, stem)` -> `textures/`-relative member of one texture family.
+type BerFamilyStems = BTreeMap<(String, String), String>;
+
+/// One texture family as the graphics artifact publishes it: the family's own
+/// one-off sheets (`entity/banner_base`, keyed by stem) and the sheets filed in
+/// its directories (`entity/chest/normal`, `entity/signs/hanging/oak`).
+#[derive(Default)]
+struct BerFamily {
+    singles: BTreeMap<String, String>,
+    dirs: BerFamilyStems,
+}
+
+/// Renderer materials the crate packs: renderer name -> archive path, plus the
+/// names in order.
+struct BerPalette {
+    paths: BTreeMap<&'static str, &'static str>,
+    names: Vec<&'static str>,
+}
+
+/// Every `entity/**` sprite the graphics artifact resolved, across the atlases
+/// it declares, plus [`BER_PINNED_SPRITES`] — the member index the block-entity
+/// palette is derived from.
+fn ber_entity_catalogue() -> BTreeSet<String> {
+    let mut catalogue: BTreeSet<String> =
+        BER_PINNED_SPRITES.iter().map(|sprite| (*sprite).to_owned()).collect();
+    for (_, members) in world_facts::atlases() {
+        for member in members {
+            if member.starts_with("entity/") {
+                catalogue.insert(member.clone());
+            }
+        }
+    }
+    catalogue
+}
+
+/// `DyeColor` names in registry order, from `assets/vanilla_graphics_facts_1211.json`.
+fn entity_sheet_dyes() -> Vec<String> {
+    megu_client::visual_facts::active()
+        .map(|facts| facts.dyes().iter().map(|dye| dye.name.clone()).collect())
+        .unwrap_or_default()
+}
+
+/// The wood family in registration order (`Boat.Type`), which is the order
+/// vanilla declares planks, signs and their default `oak`.
+fn entity_sheet_woods() -> Vec<String> {
+    let Some(facts) = world_facts::active() else {
+        return Vec::new();
+    };
+    (0..=MAX_MOB_VARIANT_WIRE_ID)
+        .filter_map(|wire_id| facts.mob_variant_name("boat", wire_id))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The family a one-off `entity/<stem>` sheet belongs to, with the `(family,
+/// sub-directory, stem)` split the derivation works on.
+///
+/// A sheet prefixed by a family directory (`entity/decorated_pot_side` filed
+/// beside `entity/decorated_pot/`) belongs to that family; otherwise a trailing
+/// default-part token names it (`entity/enchanting_table_book`); otherwise the
+/// sheet is its own family (`entity/banner`).
+fn ber_singleton_family(stem: &str, dir_families: &[String]) -> (String, String, String) {
+    let mut ordered: Vec<&String> = dir_families.iter().collect();
+    ordered.sort_by_key(|family| std::cmp::Reverse(family.len()));
+    for family in ordered {
+        if stem
+            .strip_prefix(family.as_str())
+            .is_some_and(|tail| tail.starts_with('_'))
+        {
+            return (family.clone(), String::new(), stem.to_owned());
+        }
+    }
+    if let Some((prefix, token)) = stem.rsplit_once('_') {
+        if BER_DEFAULT_STEMS.contains(&token) && !prefix.is_empty() {
+            return (prefix.to_owned(), String::new(), stem.to_owned());
+        }
+    }
+    (stem.to_owned(), String::new(), stem.to_owned())
+}
+
+/// Group the `entity/**` catalogue by texture family.
+fn ber_families(catalogue: &BTreeSet<String>) -> BTreeMap<String, BerFamily> {
+    let dir_families: Vec<String> = catalogue
+        .iter()
+        .filter_map(|member| member.strip_prefix("entity/"))
+        .filter_map(|rest| rest.split_once('/').map(|(family, _)| family.to_owned()))
+        .collect();
+    let mut families: BTreeMap<String, BerFamily> = BTreeMap::new();
+    for member in catalogue {
+        let Some(rest) = member.strip_prefix("entity/") else {
+            continue;
+        };
+        let (family, subdir, stem) = match rest.split_once('/') {
+            Some((family, tail)) => match tail.rsplit_once('/') {
+                Some((subdir, stem)) => (family.to_owned(), subdir.to_owned(), stem.to_owned()),
+                None => (family.to_owned(), String::new(), tail.to_owned()),
+            },
+            None => ber_singleton_family(rest, &dir_families),
+        };
+        let entry = families.entry(family).or_default();
+        if rest.contains('/') {
+            entry.dirs.insert((subdir, stem), member.clone());
+        } else {
+            entry.singles.insert(stem, member.clone());
+        }
+    }
+    families
+}
+
+/// The renderer name one family answers to: the directory, singularized
+/// (`entity/signs/` -> `sign`, `entity/chest/` -> `chest`).
+fn ber_family_name(family: &str) -> String {
+    match family.strip_suffix('s') {
+        Some(name) if name.len() > 2 => name.to_owned(),
+        _ => family.to_owned(),
+    }
+}
+
+/// A family's stems keyed without the repeated family prefix, for one
+/// sub-directory (`entity/decorated_pot/decorated_pot_base` -> `base`).
+fn ber_family_stems(family: &str, dirs: &BerFamilyStems, subdir: &str) -> BTreeMap<String, String> {
+    dirs.iter()
+        .filter(|((entry_subdir, _), _)| entry_subdir == subdir)
+        .map(|((_, stem), member)| {
+            let stem = stem
+                .strip_prefix(family)
+                .and_then(|tail| tail.strip_prefix('_'))
+                .unwrap_or(stem.as_str());
+            (stem.to_owned(), member.clone())
+        })
+        .collect()
+}
+
+fn ber_is_part(stem: &str) -> bool {
+    BER_PART_SUFFIXES
+        .iter()
+        .any(|suffix| stem.ends_with(suffix))
+}
+
+/// The default material of one family directory, by the ordering vanilla's
+/// renderers follow: the family's own stem, then a default-part stem, then the
+/// family default dye, then the first wood in registration order, then the first
+/// sheet that is not a model part.
+fn ber_default_member(
+    family: &str,
+    dirs: &BerFamilyStems,
+    subdir: &str,
+    dyes: &[String],
+    woods: &[String],
+) -> Option<String> {
+    let stems = ber_family_stems(family, dirs, subdir);
+    if stems.is_empty() {
+        return None;
+    }
+    let local = family.rsplit('/').next().unwrap_or(family);
+    if let Some(member) = stems.get(local) {
+        return Some(member.clone());
+    }
+    for token in BER_DEFAULT_STEMS {
+        if let Some(member) = stems.get(*token) {
+            return Some(member.clone());
+        }
+    }
+    if stems.keys().any(|stem| dyes.contains(stem)) {
+        if let Some(member) = stems.get(ENTITY_SHEET_DEFAULT_DYE) {
+            return Some(member.clone());
+        }
+        for dye in dyes {
+            if let Some(member) = stems.get(dye) {
+                return Some(member.clone());
+            }
+        }
+    }
+    if stems.keys().any(|stem| woods.contains(stem)) {
+        for wood in woods {
+            if let Some(member) = stems.get(wood) {
+                return Some(member.clone());
+            }
+        }
+    }
+    stems
+        .iter()
+        .find(|(stem, _)| !ber_is_part(stem.as_str()))
+        .map(|(_, member)| member.clone())
+        .or_else(|| stems.values().next().cloned())
+}
+
+/// Renderer name -> `textures/`-relative member, derived from the sprite index
+/// alone: every family the artifact publishes contributes its default material,
+/// a family whose materials are modelled as left/right halves also contributes
+/// those materials (the chest renderer's `trapped`, `ender` and `christmas`
+/// sheets), a sub-directory contributes its own default (`hanging` signs), and
+/// the renderers with no atlas sprite contribute their standalone sheet.
+///
+/// `dyes` and `woods` are the artifact's registry orders, so a family whose
+/// stems are dye names (`entity/bed/`) or wood names (`entity/signs/`) answers
+/// with the default dye / first wood instead of an alphabetical accident.
+fn derive_ber_palette(
+    catalogue: &BTreeSet<String>,
+    dyes: &[String],
+    woods: &[String],
+) -> Vec<(String, String)> {
+    let families = ber_families(catalogue);
+    let mut palette: Vec<(String, String)> = Vec::new();
+    for (family, entry) in &families {
+        let name = ber_family_name(family);
+        let mut default = None;
+        for token in std::iter::once("").chain(BER_DEFAULT_STEMS.iter().copied()) {
+            let wanted = if token.is_empty() {
+                family.clone()
+            } else {
+                format!("{family}_{token}")
+            };
+            if let Some(member) = entry.singles.get(&wanted) {
+                default = Some(member.clone());
+                break;
+            }
+        }
+        let from_dir = default.is_none();
+        if from_dir {
+            default = ber_default_member(family, &entry.dirs, "", dyes, woods);
+        }
+        if let Some(default) = default.as_deref() {
+            palette.push((name.clone(), default.to_owned()));
+            if from_dir {
+                let stems = ber_family_stems(family, &entry.dirs, "");
+                let tiled = stems.keys().any(|stem| {
+                    stems.contains_key(&format!("{stem}_left"))
+                        || stems.contains_key(&format!("{stem}_right"))
+                });
+                for (stem, member) in &stems {
+                    if !tiled
+                        || member.as_str() == default
+                        || ber_is_part(stem)
+                        || stem.ends_with("_pattern")
+                        || dyes.contains(stem)
+                        || woods.contains(stem)
+                    {
+                        continue;
+                    }
+                    palette.push((format!("{stem}_{name}"), member.clone()));
+                }
+            }
+        }
+        // Sub-directories answer whether or not the family root resolved its own
+        // default: `entity/signs/hanging/` is a material family on its own.
+        let mut subdirs: Vec<&String> = entry
+            .dirs
+            .keys()
+            .map(|(subdir, _)| subdir)
+            .filter(|subdir| !subdir.is_empty())
+            .collect();
+        subdirs.sort();
+        subdirs.dedup();
+        for subdir in subdirs {
+            if let Some(member) =
+                ber_default_member(family, &entry.dirs, subdir.as_str(), dyes, woods)
+            {
+                palette.push((format!("{subdir}_{name}"), member));
+            }
+        }
+    }
+    for &(renderer, suffix) in BER_STANDALONE_MATERIALS {
+        let member = if suffix.is_empty() {
+            format!("entity/{renderer}")
+        } else {
+            format!("entity/{renderer}_{suffix}")
+        };
+        palette.push((renderer.to_owned(), member));
+    }
+    palette
+}
+
+/// The packed block-entity palette: renderer name -> archive path, resolved once
+/// from the graphics artifact's sprite index (plus [`BER_PINNED_SPRITES`] for a
+/// host that carries no artifact).
+fn ber_palette() -> &'static BerPalette {
+    use std::sync::OnceLock;
+    static PALETTE: OnceLock<BerPalette> = OnceLock::new();
+    PALETTE.get_or_init(|| {
+        let catalogue = ber_entity_catalogue();
+        let dyes = entity_sheet_dyes();
+        let woods = entity_sheet_woods();
+        let mut paths: BTreeMap<&'static str, &'static str> = BTreeMap::new();
+        for (name, member) in derive_ber_palette(&catalogue, &dyes, &woods) {
+            let path = intern_texture_path(&format!("{TEXTURE_ROOT}{member}.png"));
+            paths.insert(intern_texture_path(&name), path);
+        }
+        let names = paths.keys().copied().collect();
+        BerPalette { paths, names }
+    })
+}
+
+/// Renderer names the packed block-entity palette serves, in name order — the
+/// alternative to a hand-written list of the renderers this crate packs.
+pub(crate) fn ber_palette_names() -> &'static [&'static str] {
+    ber_palette().names.as_slice()
+}
+
 /// Texture path for a vanilla block-entity renderer (BER) by normalized
 /// renderer name. Names may be supplied with or without `minecraft:`.
 ///
-/// DEBT: this is the one texture-path catalogue left in this crate, and it
-/// cannot be derived from what the extractors emit today. Vanilla's owner is
-/// each renderer's own `Material` constant (`ChestRenderer`,
-/// `ChestSpecialRenderer`, `DecoratedPotRenderer`, `BeaconRenderer`, …);
-/// `atlas_sources` records *membership* only, so it cannot say which renderer
-/// binds which member — and the two disagree where it matters: `chest` binds
-/// `entity/chest/normal` (not a member named `chest`), while
-/// `decorated_pot`'s atlas entry is `decorated_pot_side` but the renderer binds
-/// `decorated_pot_base`. `model_materials` carries the `ModelBakery` statics
-/// (it does fix `entity/banner_base`), not the renderer-local ones — and while
-/// the `blocks` atlas does carry `entity/bell/bell_body`,
-/// `entity/enchanting_table_book` and the `entity/conduit/` directory, nothing
-/// in the artifact says a renderer named `bell` binds the first of them.
-/// `beacon`, `end_portal` and `end_gateway` are not atlas sprites at all.
-/// Replace this match once a `ber_materials` section (renderer name -> material
-/// sprite) exists beside them.
+/// The answer comes from [`ber_palette`]: the sprite ids
+/// `assets/vanilla_graphics_facts_1211.json` records for every atlas, grouped by
+/// the texture family a renderer's `Material` lives in with the family's default
+/// material selected. Nothing here retypes a path, so a family the artifact
+/// grows and the dye/wood orders the defaults follow come from data. `None`
+/// means neither the artifact nor the pinned sprite ids resolve a material for
+/// that name — the no-fact path, never a guess.
 pub fn ber_texture_path_for_name(name: &str) -> Option<&'static str> {
-    Some(match name.strip_prefix("minecraft:").unwrap_or(name) {
-        "chest" => "assets/minecraft/textures/entity/chest/normal.png",
-        "trapped_chest" => "assets/minecraft/textures/entity/chest/trapped.png",
-        "ender_chest" => "assets/minecraft/textures/entity/chest/ender.png",
-        "shulker" => "assets/minecraft/textures/entity/shulker/shulker.png",
-        "bed" => "assets/minecraft/textures/entity/bed/red.png",
-        "sign" => "assets/minecraft/textures/entity/signs/oak.png",
-        "hanging_sign" => "assets/minecraft/textures/entity/signs/hanging/oak.png",
-        "banner" => "assets/minecraft/textures/entity/banner_base.png",
-        "bell" => "assets/minecraft/textures/entity/bell/bell_body.png",
-        "enchanting_table" => "assets/minecraft/textures/entity/enchanting_table_book.png",
-        "beacon" => "assets/minecraft/textures/entity/beacon_beam.png",
-        "conduit" => "assets/minecraft/textures/entity/conduit/base.png",
-        "end_portal" => "assets/minecraft/textures/entity/end_portal.png",
-        "end_gateway" => "assets/minecraft/textures/entity/end_gateway_beam.png",
-        "decorated_pot" => "assets/minecraft/textures/entity/decorated_pot/decorated_pot_base.png",
-        _ => return None,
-    })
+    let name = name.strip_prefix("minecraft:").unwrap_or(name);
+    ber_palette().paths.get(name).copied()
 }
 
 /// Highest protocol-767 particle id. `PROTOCOL767_PARTICLE_KINDS` ends here,
@@ -2274,7 +2646,8 @@ fn intern_particle_frames(paths: &[String]) -> &'static [&'static str] {
 ///
 /// Unlike the particle atlas this carries no `.mcmeta` tables: nothing
 /// animated lands here in vanilla (`entity/conduit/wind`, the only animated
-/// entity sheet, is not in `BER_NAMES` — `conduit` maps to `conduit/base`),
+/// entity sheet, is not a `conduit` material — the palette resolves
+/// `conduit/base`),
 /// and the UVs are baked into a retained vertex staging pass, so adding a
 /// frame window would need a tick threaded through `entity_appearance` first.
 /// `mcmeta_animations_from_stack` is the helper a pack-driven follow-up would
@@ -2538,24 +2911,6 @@ fn textures_from_stack(
     sprites
 }
 
-const BER_NAMES: &[&str] = &[
-    "chest",
-    "trapped_chest",
-    "ender_chest",
-    "shulker",
-    "bed",
-    "sign",
-    "hanging_sign",
-    "banner",
-    "bell",
-    "enchanting_table",
-    "beacon",
-    "conduit",
-    "decorated_pot",
-    "end_portal",
-    "end_gateway",
-];
-
 /// Decode fixed entity and BER textures, then apply packs in priority order.
 pub fn load_vanilla_entity_atlas_from_jar_bytes(
     jar: &[u8],
@@ -2575,11 +2930,11 @@ fn load_entity_atlas(
     let model_textures = representative_block_textures(base, packs);
     let members = entity_texture_member_index(base, packs);
     let mut sprite_paths: BTreeSet<String> = BTreeSet::new();
-    for name in BER_NAMES
+    for path in ber_palette_names()
         .iter()
         .filter_map(|name| ber_texture_path_for_name(name))
     {
-        sprite_paths.insert(name.to_owned());
+        sprite_paths.insert(path.to_owned());
     }
     // Resolved member per protocol id, before the block-model remap: the
     // registry (and therefore `entity_texture_path_for_id`) records this
@@ -2628,7 +2983,7 @@ fn load_entity_atlas(
         .iter()
         .map(|member| member.as_deref().and_then(|path| rects.get(path).copied()))
         .collect();
-    let ber_uvs = BER_NAMES
+    let ber_uvs = ber_palette_names()
         .iter()
         .filter_map(|name| {
             let path = ber_texture_path_for_name(name)?;
@@ -3305,10 +3660,10 @@ mod tests {
         assert_eq!(entity_texture_path_for_id(u16::MAX), None);
     }
 
-    /// Small oracle rows: the four hand aliases the artifact already covers
-    /// (retired from `ENTITY_TEXTURE_ALIASES`), the armor-stand sheet whose
-    /// directory is not its entity name, and the allay constant. Each answer
-    /// comes from `entity_default_textures`, not from a scan.
+    /// Small oracle rows: the four state-sheet rows the artifact already covers
+    /// (retired from the state-gap set), the armor-stand sheet whose directory
+    /// is not its entity name, and the allay constant. Each answer comes from
+    /// `entity_default_textures`, not from a scan.
     #[test]
     fn fact_covered_sheets_are_the_pinned_vanilla_members() {
         for (name, expected) in [
@@ -3404,9 +3759,9 @@ mod tests {
     fn entity_texture_tables_only_cover_state_rows() {
         let facts = world_facts::active()
             .expect("assets/vanilla_world_facts_1211.json must be generated for the wave build");
-        for (name, _) in ENTITY_TEXTURE_ALIASES
+        for name in STATE_GAP_ENTITIES
             .iter()
-            .chain(ENTITY_TEXTURE_DEFAULT_STEM.iter())
+            .chain(ENTITY_TEXTURE_DEFAULT_STEM.iter().map(|(name, _)| name))
         {
             match facts.entity_default_texture(name) {
                 Some(world_facts::EntityDefaultTexture::Constant(member)) => panic!(
@@ -3416,6 +3771,135 @@ mod tests {
                 None => panic!("{name} has no entity_default_textures row"),
             }
         }
+    }
+
+    /// The nine state rows are the pinned 1.21.1 sheets: each one is built from
+    /// its texture family plus the renderer's own default-state token, and the
+    /// answer is the member the old path table carried.
+    #[test]
+    fn state_gap_sheets_are_the_pinned_vanilla_members() {
+        for (name, expected) in [
+            ("painting", "painting/kebab"),
+            ("player", "entity/player/wide/steve"),
+            ("tnt", "block/tnt_side"),
+            ("potion", "item/splash_potion"),
+            ("fireball", "item/fire_charge"),
+            ("small_fireball", "item/fire_charge"),
+            ("eye_of_ender", "item/ender_eye"),
+            ("tropical_fish", "entity/fish/tropical_a"),
+            ("mooshroom", "entity/cow/red_mooshroom"),
+        ] {
+            assert_eq!(
+                state_gap_sheet_member(name),
+                Some(expected.to_owned()),
+                "state-gap sheet for {name}"
+            );
+            assert_eq!(
+                state_gap_alias_member(name).map(str::to_owned),
+                Some(format!("{}{}.png", TEXTURE_ROOT, expected)),
+                "state-gap archive path for {name}"
+            );
+        }
+        assert_eq!(state_gap_sheet_member("allay"), None);
+        assert_eq!(state_gap_alias_member("allay"), None);
+    }
+
+    /// The packed block-entity palette is the artifact's, not a retyped list:
+    /// every renderer the crate packs resolves to the material vanilla's own
+    /// loader files that family's default under, and the names come out of the
+    /// same derivation.
+    #[test]
+    fn ber_palette_resolves_the_pinned_vanilla_materials() {
+        for (name, expected) in [
+            ("chest", "entity/chest/normal"),
+            ("trapped_chest", "entity/chest/trapped"),
+            ("ender_chest", "entity/chest/ender"),
+            ("shulker", "entity/shulker/shulker"),
+            ("bed", "entity/bed/red"),
+            ("sign", "entity/signs/oak"),
+            ("hanging_sign", "entity/signs/hanging/oak"),
+            ("banner", "entity/banner_base"),
+            ("bell", "entity/bell/bell_body"),
+            ("enchanting_table", "entity/enchanting_table_book"),
+            ("beacon", "entity/beacon_beam"),
+            ("conduit", "entity/conduit/base"),
+            ("decorated_pot", "entity/decorated_pot/decorated_pot_base"),
+            ("end_portal", "entity/end_portal"),
+            ("end_gateway", "entity/end_gateway_beam"),
+        ] {
+            let path = format!("{}{}.png", TEXTURE_ROOT, expected);
+            assert_eq!(
+                ber_texture_path_for_name(name).map(str::to_owned),
+                Some(path.clone()),
+                "renderer {name} material"
+            );
+            assert_eq!(
+                ber_texture_path_for_name(&format!("minecraft:{name}")).map(str::to_owned),
+                Some(path),
+                "renderer {name} accepts the namespaced spelling"
+            );
+            assert!(
+                ber_palette_names().contains(&name),
+                "renderer {name} is in the packed palette"
+            );
+        }
+        assert_eq!(ber_texture_path_for_name("no_such_renderer"), None);
+    }
+
+    /// The palette is derived from the sprite index, so a catalogue the vanilla
+    /// artifact does not carry still resolves: an extra family, its left/right
+    /// materials, a dye-parameterised family and a wood-parameterised one with
+    /// sub-directories all come out of the same rules.
+    #[test]
+    fn ber_palette_derives_unlisted_families_from_a_synthetic_catalogue() {
+        let catalogue: BTreeSet<String> = [
+            "entity/kiln/kiln_base",
+            "entity/kiln/kiln_base_left",
+            "entity/kiln/kiln_base_right",
+            "entity/kiln/kiln_lit",
+            "entity/kiln/kiln_lit_left",
+            "entity/kiln/kiln_lit_right",
+            "entity/bed/black",
+            "entity/bed/red",
+            "entity/signs/crimson",
+            "entity/signs/hanging/crimson",
+            "entity/signs/hanging/oak",
+            "entity/signs/oak",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let dyes = vec!["black".to_owned(), "red".to_owned()];
+        let woods = vec!["oak".to_owned(), "crimson".to_owned()];
+        let palette: BTreeMap<String, String> =
+            derive_ber_palette(&catalogue, &dyes, &woods)
+                .into_iter()
+                .collect();
+        assert_eq!(
+            palette.get("kiln").map(String::as_str),
+            Some("entity/kiln/kiln_base"),
+            "a family the artifact never listed still resolves its default stem"
+        );
+        assert_eq!(
+            palette.get("lit_kiln").map(String::as_str),
+            Some("entity/kiln/kiln_lit"),
+            "a left/right-tiled family contributes its other materials"
+        );
+        assert_eq!(
+            palette.get("bed").map(String::as_str),
+            Some("entity/bed/red"),
+            "the default dye wins over the alphabetically first one"
+        );
+        assert_eq!(
+            palette.get("sign").map(String::as_str),
+            Some("entity/signs/oak"),
+            "the first wood in registration order is the sign default"
+        );
+        assert_eq!(
+            palette.get("hanging_sign").map(String::as_str),
+            Some("entity/signs/hanging/oak"),
+            "a sub-directory contributes its own default"
+        );
     }
 
     #[test]
