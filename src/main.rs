@@ -7146,6 +7146,112 @@ fn prune_dead_mob_registries(snap: &mut Vec<Arc<Mob>>) {
         .retain(|eid, _| alive.contains(eid));
 }
 
+/// The chunks this tick runs entity ticking in, sampled once from the
+/// authoritative settings.
+///
+/// Vanilla owner: `ServerLevel.tick` walks the entity list and, per entity,
+/// asks `DistanceManager.inEntityTickingRange` (the same answer
+/// `ServerChunkCache.isPositionTicking` gives for a position) before calling
+/// `tickNonPassenger`. That range is the chunk level the tickets grant: every
+/// player's simulation-distance ticket covers the Chebyshev square of
+/// `simulation-distance` chunks around the player's own chunk, and a
+/// `/forceload` ticket covers its own chunk with no player anywhere near it.
+/// `Mob.checkDespawn` runs *before* that gate, which is why
+/// `tick_natural_hostile_despawn` still sweeps every hostile mob.
+///
+/// Megu owner: `mob_tick`'s per-dimension stage and
+/// `mob_fire_and_persistence_tick`'s live list. Both read this one window, so
+/// no mob can be skipped by one and ticked by the other. Before this, the stage
+/// took every mob in the dimension and the fire/persistence pass took every mob
+/// in the registry, so a mob in a chunk no player simulates still cost a grid
+/// build, a probe dispatch, an entity-push scan and a chunk read — the
+/// ~40 ms/tick a long flight built up behind itself.
+struct EntityTickingWindow {
+    /// `simulation-distance` (`MEGU_SIMULATION_DISTANCE`) as the chunk radius a
+    /// player's ticket reaches.
+    sim_dist: u32,
+    /// `(dim, chunk_x, chunk_z)` of every player — one ticket centre each.
+    centers: Vec<(DimId, i32, i32)>,
+    /// `/forceload` chunk columns. This ticket model keys them to the Overworld,
+    /// exactly as `forceloaded()` stores them.
+    forced: HashSet<(i32, i32)>,
+}
+
+impl EntityTickingWindow {
+    fn new(players: &[LiveMobPlayer<'_>]) -> Self {
+        Self {
+            sim_dist: live_simulation_distance().max(0) as u32,
+            centers: players
+                .iter()
+                .map(|player| {
+                    (
+                        player.dim,
+                        (player.pos.0.floor() as i32).div_euclid(16),
+                        (player.pos.2.floor() as i32).div_euclid(16),
+                    )
+                })
+                .collect(),
+            forced: forceloaded()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .copied()
+                .collect(),
+        }
+    }
+
+    /// `DistanceManager.inEntityTickingRange` for one entity position: forced
+    /// chunks first, then the Chebyshev test against every player's chunk in
+    /// the entity's own dimension.
+    fn ticks_entity(&self, dim: DimId, x: f64, z: f64) -> bool {
+        let (mcx, mcz) = (
+            (x.floor() as i32).div_euclid(16),
+            (z.floor() as i32).div_euclid(16),
+        );
+        if dim == DimId::Overworld && self.forced.contains(&(mcx, mcz)) {
+            return true;
+        }
+        self.centers.iter().any(|&(player_dim, pcx, pcz)| {
+            player_dim == dim
+                && mcx.abs_diff(pcx).max(mcz.abs_diff(pcz)) <= self.sim_dist
+        })
+    }
+}
+
+/// The live mobs in entity-ticking chunks this tick, in `mobs()` order.
+///
+/// This is the list `mob_fire_and_persistence_tick` runs its fire countdown,
+/// pickup pass and persistence AI over. A mob in a chunk no player simulates
+/// keeps all of it frozen, like vanilla, and never costs the snapshot worker
+/// pool a read of the chunk it stands in.
+fn entity_ticking_mobs(window: &EntityTickingWindow) -> Vec<Arc<Mob>> {
+    let mut live: Vec<Arc<Mob>> = mobs().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    live.retain(|mob| {
+        let (x, _, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        window.ticks_entity(mob.dim, x, z)
+    });
+    live
+}
+
+/// Test view of what `mob_tick` actually staged last tick, across every
+/// registered dimension. A stage entry means the mob entered the prepare/commit
+/// pass; the entity-ticking gate is the only thing that removes one.
+#[cfg(all(test, megu_vanilla_data))]
+mod mob_tick_stage_view {
+    use super::*;
+
+    pub(super) fn staged_eids() -> Vec<i32> {
+        MOB_TICK_SCRATCH.with(|scratch| {
+            scratch
+                .borrow()
+                .dims
+                .iter()
+                .flat_map(|stage| stage.mobs.iter().map(|mob| mob.eid))
+                .collect()
+        })
+    }
+}
+
 fn mob_tick() {
     MOB_TICK_SCRATCH.with(|scratch| {
         let MobTickScratch {
@@ -7171,6 +7277,9 @@ fn mob_tick() {
             return;
         };
         tick_live_mob_projectiles(reg, &players);
+        // `ServerLevel.tick`'s per-entity gate, sampled once: the stage below and
+        // the fire/persistence pass at the end of this tick both read it.
+        let window = EntityTickingWindow::new(&players);
         let registered = DimId::all_registered();
         while dims.len() < registered.len() {
             dims.push(DimTickStage::default());
@@ -7183,9 +7292,15 @@ fn mob_tick() {
         for (slot, dim) in registered.iter().enumerate() {
             let stage = &mut dims[slot];
             stage.mobs.clear();
-            stage
-                .mobs
-                .extend(snap.iter().filter(|mob| mob.dim == *dim).cloned());
+            for mob in snap.iter() {
+                if mob.dim != *dim {
+                    continue;
+                }
+                let (x, _, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                if window.ticks_entity(*dim, x, z) {
+                    stage.mobs.push(Arc::clone(mob));
+                }
+            }
             stage.active =
                 !stage.mobs.is_empty() && players.iter().any(|player| player.dim == *dim);
             if stage.active {
@@ -7207,12 +7322,12 @@ fn mob_tick() {
         for stage in dims.iter_mut() {
             stage.grid = None;
         }
-        mob_fire_and_persistence_tick();
+        mob_fire_and_persistence_tick(&window);
     });
 }
 
-fn mob_fire_and_persistence_tick() {
-    let live = mobs().lock().unwrap_or_else(|e| e.into_inner()).clone();
+fn mob_fire_and_persistence_tick(window: &EntityTickingWindow) {
+    let live = entity_ticking_mobs(window);
     // The persistence step mutates a throwaway copy of every live mob, so the
     // copy is the stage's read-only half: it runs on the tick worker pool, and
     // this loop rebuilds the same `Vec<Mob>` in the same order the serial
@@ -36773,5 +36888,311 @@ mod main_rs_ops_tests {
                 }
             }
         }
+    }
+}
+
+/// The entity-ticking gate both halves of `mob_tick` read
+/// (`DistanceManager.inEntityTickingRange`), pinned where each half consumes it.
+///
+/// The shape this replaces staged every mob in the dimension and ran the
+/// fire/persistence pass over every mob in the registry, so a mob behind a
+/// flying player — in a chunk no player simulated — still cost a spatial grid,
+/// a probe dispatch, an entity-push scan and a chunk read every tick. The
+/// Chebyshev boundary, the dimension rule and the `/forceload` ticket are
+/// asserted on the window itself; the two consumers are asserted behaviourally.
+#[cfg(all(test, megu_vanilla_data))]
+mod entity_ticking_window_tests {
+    use super::*;
+
+    /// The process-wide registries a `mob_tick` reads. Every mob fixture in this
+    /// binary takes and replaces them, so this one saves and puts back — the
+    /// fire registry only for the ids it touched, since it is keyed by entity id
+    /// and no other fixture owns these.
+    struct WindowFixture {
+        clients: Vec<Arc<Client>>,
+        mobs: Vec<Arc<Mob>>,
+        forced: HashSet<(i32, i32)>,
+        tick: u64,
+        raining: u64,
+        fire_eids: Vec<i32>,
+    }
+
+    impl WindowFixture {
+        fn take(fire_eids: &[i32]) -> Self {
+            // One registry per statement: no two of these guards is ever held
+            // together, so the fixture cannot sit on the wrong side of the
+            // tick's own mob → client → forceload order.
+            let saved_clients =
+                std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner()));
+            let saved_mobs = std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner()));
+            let saved_forced =
+                std::mem::take(&mut *forceloaded().lock().unwrap_or_else(|e| e.into_inner()));
+            Self {
+                clients: saved_clients,
+                mobs: saved_mobs,
+                forced: saved_forced,
+                tick: TICK.load(Ordering::Relaxed),
+                raining: RAINING.load(Ordering::Relaxed),
+                fire_eids: fire_eids.to_vec(),
+            }
+        }
+    }
+
+    impl Drop for WindowFixture {
+        fn drop(&mut self) {
+            *clients().lock().unwrap_or_else(|e| e.into_inner()) =
+                std::mem::take(&mut self.clients);
+            *mobs().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.mobs);
+            *forceloaded().lock().unwrap_or_else(|e| e.into_inner()) =
+                std::mem::take(&mut self.forced);
+            TICK.store(self.tick, Ordering::Relaxed);
+            RAINING.store(self.raining, Ordering::Relaxed);
+            let mut fire = mob_fire_ticks().lock().unwrap_or_else(|e| e.into_inner());
+            for eid in &self.fire_eids {
+                fire.remove(eid);
+            }
+        }
+    }
+
+    /// A player, plus the peer socket it must keep for the broadcasts a tick
+    /// attempts to reach it.
+    fn player(eid: i32, dim: DimId, pos: (f64, f64, f64)) -> (Arc<Client>, TcpStream) {
+        let (client, peer) = crate::effect_tests::client_pair_with_eid(eid);
+        *client.dim.lock().unwrap_or_else(|e| e.into_inner()) = dim;
+        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+            (pos.0, pos.1, pos.2, 0.0, 0.0, true);
+        (Arc::new(client), peer)
+    }
+
+    /// A live cow high above the terrain: no fluid to extinguish a burn, and no
+    /// hostile type for `tick_natural_hostile_despawn` to claim.
+    fn cow(eid: i32, dim: DimId, x: f64, y: f64, z: f64) -> Arc<Mob> {
+        Arc::new(Mob {
+            dim,
+            eid,
+            uuid: [eid as u8; 16],
+            etype: 22,
+            pos: Mutex::new((x, y, z, 0.0, 0.0)),
+            hp: Mutex::new(10.0),
+            last_hit: Mutex::new(Instant::now()),
+            hurt_at: Mutex::new(Instant::now()),
+            last_hurt_tick: Mutex::new(None),
+            fuse: Mutex::new(0),
+            fire_ticks: Mutex::new(0),
+            love: Mutex::new(0),
+            air: Mutex::new(server_ticks(AIR_SUPPLY_GT) as i32),
+            vel: Mutex::new([0.0; 3]),
+        })
+    }
+
+    /// The block x that lands inside `chunk`, whatever the sign.
+    fn chunk_edge(chunk: i32) -> f64 {
+        f64::from(chunk * 16) + 0.5
+    }
+
+    fn fire_ticks_of(mob: &Arc<Mob>) -> i32 {
+        *mob.fire_ticks.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn pos_of(mob: &Arc<Mob>) -> (f64, f64, f64, f32, f32) {
+        *mob.pos.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn the_window_is_the_chebyshev_square_around_each_player_chunk() {
+        let _guard = world_guard();
+        let _fixture = WindowFixture::take(&[]);
+        let (me, _peer) = player(9_501, DimId::Overworld, (0.5, 64.0, 0.5));
+        let players = [LiveMobPlayer::new(&me)];
+        let window = EntityTickingWindow::new(&players);
+        let sim = live_simulation_distance();
+
+        assert!(
+            window.ticks_entity(DimId::Overworld, 0.5, 0.5),
+            "the player's own chunk is entity-ticking"
+        );
+        // `simulation-distance` is inclusive on both axes and on both sides.
+        for (cx, cz) in [(sim, 0), (0, -sim), (sim, sim), (-sim, -sim)] {
+            assert!(
+                window.ticks_entity(DimId::Overworld, chunk_edge(cx), chunk_edge(cz)),
+                "chunk ({cx}, {cz}) is inside simulation-distance {sim}"
+            );
+        }
+        // One chunk past the ticket on either axis is outside it.
+        assert!(
+            !window.ticks_entity(DimId::Overworld, chunk_edge(sim + 1), 0.5),
+            "chunk {} on x is past simulation-distance {sim}",
+            sim + 1
+        );
+        assert!(
+            !window.ticks_entity(DimId::Overworld, 0.5, chunk_edge(-(sim + 1))),
+            "chunk -{} on z is past simulation-distance {sim}",
+            sim + 1
+        );
+        assert!(
+            !window.ticks_entity(DimId::Overworld, chunk_edge(sim + 1), chunk_edge(sim)),
+            "the Chebyshev corner one past the ticket is outside it"
+        );
+        // A ticket is one dimension's: an Overworld player never ticks Nether mobs.
+        assert!(
+            !window.ticks_entity(DimId::Nether, 0.5, 0.5),
+            "an Overworld player's ticket does not reach the Nether"
+        );
+    }
+
+    #[test]
+    fn a_forced_chunk_ticks_entities_with_no_player_near_it() {
+        let _guard = world_guard();
+        let _fixture = WindowFixture::take(&[]);
+        let (me, _peer) = player(9_502, DimId::Overworld, (0.5, 64.0, 0.5));
+        let far_chunk = 512;
+        let players = [LiveMobPlayer::new(&me)];
+
+        let cold = EntityTickingWindow::new(&players);
+        assert!(
+            !cold.ticks_entity(DimId::Overworld, chunk_edge(far_chunk), 0.5),
+            "the fixture must start with the far chunk outside every ticket"
+        );
+
+        forceloaded()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((far_chunk, 0));
+        let forced = EntityTickingWindow::new(&players);
+        assert!(
+            forced.ticks_entity(DimId::Overworld, chunk_edge(far_chunk), 0.5),
+            "a `/forceload` chunk is entity-ticking like vanilla's forced ticket"
+        );
+        assert!(
+            !forced.ticks_entity(DimId::Nether, chunk_edge(far_chunk), 0.5),
+            "the forced chunk is an Overworld ticket; the same column in the Nether stays cold"
+        );
+    }
+
+    #[test]
+    fn mob_tick_stages_only_mobs_in_entity_ticking_chunks() {
+        crate::test_support::require_vanilla_data();
+        let _guard = world_guard();
+        let sim = live_simulation_distance();
+        let far_chunk = sim + 8;
+        let _fixture = WindowFixture::take(&[9_601, 9_602, 9_603]);
+        // No rain, and a tick that is not a burn interval: `Mob.fire_ticks` can
+        // then only move by the countdown the commit body itself applies.
+        RAINING.store(0, Ordering::Relaxed);
+        TICK.store(server_ticks(MOB_BURN_TICK_GT) + 1, Ordering::Relaxed);
+
+        let near = cow(9_601, DimId::Overworld, 0.5, 120.0, 0.5);
+        let distant = cow(9_602, DimId::Overworld, chunk_edge(far_chunk), 120.0, 0.5);
+        let elsewhere = cow(9_603, DimId::Nether, 0.5, 120.0, 0.5);
+        for mob in [&near, &distant, &elsewhere] {
+            *mob.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()) = 40;
+        }
+        let (me, _peer) = player(9_604, DimId::Overworld, (0.5, 64.0, 0.5));
+        *clients().lock().unwrap_or_else(|e| e.into_inner()) = vec![me];
+        *mobs().lock().unwrap_or_else(|e| e.into_inner()) =
+            vec![near.clone(), distant.clone(), elsewhere.clone()];
+        refresh_hot();
+        mob_tick();
+
+        assert_eq!(
+            fire_ticks_of(&near),
+            39,
+            "a mob in the player's own chunk must be ticked"
+        );
+        assert_eq!(
+            fire_ticks_of(&distant),
+            40,
+            "a mob past every player's simulation distance must not be ticked"
+        );
+        assert_eq!(
+            fire_ticks_of(&elsewhere),
+            40,
+            "a mob in a dimension no player is in must not be ticked"
+        );
+        assert_eq!(
+            pos_of(&distant),
+            (chunk_edge(far_chunk), 120.0, 0.5, 0.0, 0.0),
+            "a skipped mob keeps its position"
+        );
+        let mut staged = mob_tick_stage_view::staged_eids();
+        staged.sort_unstable();
+        assert_eq!(
+            staged,
+            vec![9_601],
+            "the stage itself must never hold a mob the window excludes"
+        );
+    }
+
+    #[test]
+    fn fire_and_persistence_sees_only_entity_ticking_mobs() {
+        crate::test_support::require_vanilla_data();
+        let _guard = world_guard();
+        let sim = live_simulation_distance();
+        let far_chunk = sim + 8;
+        let _fixture = WindowFixture::take(&[9_611, 9_612, 9_613]);
+        RAINING.store(0, Ordering::Relaxed);
+        TICK.store(server_ticks(MOB_BURN_TICK_GT) + 1, Ordering::Relaxed);
+
+        let near = cow(9_611, DimId::Overworld, 0.5, 120.0, 0.5);
+        let distant = cow(9_612, DimId::Overworld, chunk_edge(far_chunk), 120.0, 0.5);
+        let elsewhere = cow(9_613, DimId::Nether, 0.5, 120.0, 0.5);
+        for eid in [9_611, 9_612, 9_613] {
+            ignite_mob(eid, 40);
+        }
+        *mobs().lock().unwrap_or_else(|e| e.into_inner()) =
+            vec![near.clone(), distant.clone(), elsewhere.clone()];
+        let (me, _peer) = player(9_614, DimId::Overworld, (0.5, 64.0, 0.5));
+        let players = [LiveMobPlayer::new(&me)];
+        mob_fire_and_persistence_tick(&EntityTickingWindow::new(&players));
+
+        assert_eq!(
+            mob_fire_ticks_of(9_611),
+            39,
+            "a burning mob inside the window pays one tick of its countdown"
+        );
+        assert_eq!(
+            mob_fire_ticks_of(9_612),
+            40,
+            "a burning mob outside every window must not burn down"
+        );
+        assert_eq!(
+            mob_fire_ticks_of(9_613),
+            40,
+            "a burning mob in a dimension no player is in must not burn down"
+        );
+    }
+
+    #[test]
+    fn a_forced_chunk_keeps_its_mobs_in_the_fire_and_persistence_pass() {
+        crate::test_support::require_vanilla_data();
+        let _guard = world_guard();
+        let far_chunk = 512;
+        let _fixture = WindowFixture::take(&[9_621]);
+        RAINING.store(0, Ordering::Relaxed);
+        TICK.store(server_ticks(MOB_BURN_TICK_GT) + 1, Ordering::Relaxed);
+
+        let distant = cow(9_621, DimId::Overworld, chunk_edge(far_chunk), 120.0, 0.5);
+        ignite_mob(9_621, 40);
+        *mobs().lock().unwrap_or_else(|e| e.into_inner()) = vec![distant.clone()];
+        let (me, _peer) = player(9_622, DimId::Overworld, (0.5, 64.0, 0.5));
+        let players = [LiveMobPlayer::new(&me)];
+
+        mob_fire_and_persistence_tick(&EntityTickingWindow::new(&players));
+        assert_eq!(
+            mob_fire_ticks_of(9_621),
+            40,
+            "without a ticket the far mob's burn is frozen"
+        );
+
+        forceloaded()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((far_chunk, 0));
+        mob_fire_and_persistence_tick(&EntityTickingWindow::new(&players));
+        assert_eq!(
+            mob_fire_ticks_of(9_621),
+            39,
+            "a `/forceload` chunk keeps its mobs in the pass with no player near them"
+        );
     }
 }
