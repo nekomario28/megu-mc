@@ -3036,8 +3036,6 @@ pub(crate) fn register_beard_resolver() {
 /// `worldgen/structure` payload and the production loader admission path.
 #[cfg(test)]
 mod pipeline_test_support {
-    use super::*;
-
     /// A `worldgen/structure` payload the placement tests hang a synthetic set off.
     pub(super) const SYNTHETIC_STRUCTURE: &str =
         r#"{"type":"minecraft:buried_treasure","step":"surface_structures","biomes":["minecraft:plains"]}"#;
@@ -3045,7 +3043,7 @@ mod pipeline_test_support {
     /// A synthetic pack loaded through the production loader, so a placement test
     /// exercises the same parse and admission path a datapack does.
     #[cfg(megu_vanilla_data)]
-    pub(super) fn synthetic_defs(structures: &[(&str, &str)], sets: &[(&str, &str)]) -> Defs {
+    pub(super) fn synthetic_defs(structures: &[(&str, &str)], sets: &[(&str, &str)]) -> super::Defs {
         let structures: Vec<(String, Vec<u8>)> = structures
             .iter()
             .map(|(id, json)| ((*id).to_owned(), json.as_bytes().to_vec()))
@@ -3054,7 +3052,7 @@ mod pipeline_test_support {
             .iter()
             .map(|(id, json)| ((*id).to_owned(), json.as_bytes().to_vec()))
             .collect();
-        load_defs_from_files(&structures, &sets).expect("synthetic defs load")
+        super::load_defs_from_files(&structures, &sets).expect("synthetic defs load")
     }
 }
 
