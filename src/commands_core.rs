@@ -553,40 +553,70 @@ impl DatapackContent {
         chest_loot::publish_item_modifier_bodies(std::mem::take(
             &mut self.item_modifier_bodies,
         ));
-        // Recipes consult item tags while holding their own locks. Counts also
-        // reads block tags under the recipe lock. Publish in that lock order.
+        // Registries publish one store per statement: each swap is atomic under
+        // its own guard, and no reader takes two registries at once, so holding
+        // every guard together bought no reader-side consistency it did not
+        // already have while creating the workspace's widest ABBA surface. The
+        // tag stores land before the recipe/advancement stores that resolve
+        // against them, so a reader that observes the swap sees the facts first.
         {
-            let mut recipes = json_recipes().lock().unwrap_or_else(|e| e.into_inner());
-            let mut smelts = json_smelts().lock().unwrap_or_else(|e| e.into_inner());
-            let mut blocks = block_tags().lock().unwrap_or_else(|e| e.into_inner());
-            let mut items = item_tags().lock().unwrap_or_else(|e| e.into_inner());
-            let mut loot = loot_tables().lock().unwrap_or_else(|e| e.into_inner());
-            let mut loot_raw = raw_loot_tables().lock().unwrap_or_else(|e| e.into_inner());
-            let mut mob_loot = mob_loot_tables().lock().unwrap_or_else(|e| e.into_inner());
-            let mut advs = advancements().lock().unwrap_or_else(|e| e.into_inner());
-            let mut extras = advancement_extras().lock().unwrap_or_else(|e| e.into_inner());
-            let mut conditions = predicates().lock().unwrap_or_else(|e| e.into_inner());
-            let mut ids = recipe_ids().lock().unwrap_or_else(|e| e.into_inner());
-            let mut registry = datapack_registry().lock().unwrap_or_else(|e| e.into_inner());
-            let mut active = packs().lock().unwrap_or_else(|e| e.into_inner());
-            let mut custom = custom_recipes().lock().unwrap_or_else(|e| e.into_inner());
-            *recipes = self.recipes;
-            *ids = self.recipe_ids;
-            *smelts = self.smelts;
-            *blocks = block_map;
-            *items = item_map;
-            *loot = self.loot;
-            *loot_raw = self.loot_raw;
-            *mob_loot = self.mob_loot;
-            drop_orphaned_advancement_extras(&mut self.advancement_extras, &self.advancements);
-            *advs = self.advancements;
-            *extras = self.advancement_extras;
-            *conditions = self.predicates;
-            *registry = self.registry;
-            *active = self.packs;
-            *custom = self.custom_recipes;
-            VANILLA_RECIPE_SOURCES.store(self.vanilla_recipe_sources, Ordering::Relaxed);
+            let mut store = block_tags().lock().unwrap_or_else(|e| e.into_inner());
+            *store = block_map;
         }
+        {
+            let mut store = item_tags().lock().unwrap_or_else(|e| e.into_inner());
+            *store = item_map;
+        }
+        {
+            let mut store = json_recipes().lock().unwrap_or_else(|e| e.into_inner());
+            *store = self.recipes;
+        }
+        {
+            let mut store = recipe_ids().lock().unwrap_or_else(|e| e.into_inner());
+            *store = self.recipe_ids;
+        }
+        {
+            let mut store = json_smelts().lock().unwrap_or_else(|e| e.into_inner());
+            *store = self.smelts;
+        }
+        {
+            let mut store = loot_tables().lock().unwrap_or_else(|e| e.into_inner());
+            *store = self.loot;
+        }
+        {
+            let mut store = raw_loot_tables().lock().unwrap_or_else(|e| e.into_inner());
+            *store = self.loot_raw;
+        }
+        {
+            let mut store = mob_loot_tables().lock().unwrap_or_else(|e| e.into_inner());
+            *store = self.mob_loot;
+        }
+        drop_orphaned_advancement_extras(&mut self.advancement_extras, &self.advancements);
+        {
+            let mut store = advancements().lock().unwrap_or_else(|e| e.into_inner());
+            *store = self.advancements;
+        }
+        {
+            let mut store = advancement_extras().lock().unwrap_or_else(|e| e.into_inner());
+            *store = self.advancement_extras;
+        }
+        {
+            let mut store = predicates().lock().unwrap_or_else(|e| e.into_inner());
+            *store = self.predicates;
+        }
+        {
+            let mut store = datapack_registry().lock().unwrap_or_else(|e| e.into_inner());
+            *store = self.registry;
+        }
+        {
+            let mut store = packs().lock().unwrap_or_else(|e| e.into_inner());
+            *store = self.packs;
+        }
+        {
+            let mut store = custom_recipes().lock().unwrap_or_else(|e| e.into_inner());
+            *store = self.custom_recipes;
+        }
+        VANILLA_RECIPE_SOURCES.store(self.vanilla_recipe_sources, Ordering::Relaxed);
         CONTENT_REVISION.fetch_add(1, Ordering::Release);
         // A content bump can flip a sleeping furnace's smelt/fuel verdict with
         // no slot write, so every registered furnace gets one settle visit. The
@@ -4356,28 +4386,6 @@ fn run_bossbar_command(args: &[&str], source: Option<&Arc<Client>>) -> String {
     format!("Updated bossbar {id}")
 }
 
-/// Vanilla `BossEvent.setDarkenScreen`/`setPlayBossMusic`/`setCreateWorldFog`
-/// fan-out: UPDATE_PROPERTIES (action 5) to every player the bar is shown
-/// to. `/bossbar` never mutates these, so boss-event producers are the only
-/// callers; kept beside the encoder so the action cannot drift.
-#[allow(dead_code)]
-fn bossbar_update_properties(id: &str) {
-    let bars = bossbars().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(bar) = bars.get(id) else {
-        return;
-    };
-    for player in client_snapshot()
-        .iter()
-        .filter(|p| bar.shown_to(p))
-    {
-        let _ = send_packet(
-            &mut player.sock.lock().unwrap_or_else(|e| e.into_inner()),
-            0x0a,
-            bossbar_pkt(id, 5, Some(bar)),
-        );
-    }
-}
-
 fn adv_prog() -> &'static Mutex<Advancements> {
     static R: OnceLock<Mutex<Advancements>> = OnceLock::new();
     R.get_or_init(|| Mutex::new(HashMap::new()))
@@ -4798,8 +4806,43 @@ fn advancement_criterion_event_matches(
     advancement_location_dimension_matches(pname, conditions)
 }
 
-fn adv_event(pname: &str, event: &str, etype: Option<i64>) {
+/// The `(advancement id, criterion)` pairs an `event` trigger can fire, read
+/// from a one-entry cache keyed by the datapack revision and the id-set
+/// fingerprint. The cache guard lives inside this helper so `adv_event` never
+/// holds it across `adv_done`/`adv_prog`/`advancement_extras`.
+fn adv_event_candidates(
+    advs: &HashMap<String, Advancement>,
+    event: &str,
+) -> Option<Vec<(String, String)>> {
     static INDEX: Mutex<Option<(u64, u64, AdvancementEventIndex)>> = Mutex::new(None);
+    let revision = content_revision();
+    let mut index = INDEX.lock().unwrap_or_else(|e| e.into_inner());
+    // A datapack republish bumps `revision`; tests and command paths that
+    // edit the map directly do not, so the id-set fingerprint is the
+    // second key — an insert/remove/rename at any length still re-derives.
+    let advs_fp = adv_key_fingerprint(advs);
+    if index
+        .as_ref()
+        .is_none_or(|(cached, fp, _)| *cached != revision || *fp != advs_fp)
+    {
+        let mut by_event = AdvancementEventIndex::new();
+        for (id, advancement) in advs.iter() {
+            for (criterion, trigger, _) in &advancement.criteria {
+                by_event
+                    .entry(trigger.clone())
+                    .or_default()
+                    .push((id.clone(), criterion.clone()));
+            }
+        }
+        *index = Some((revision, advs_fp, by_event));
+    }
+    index
+        .as_ref()
+        .and_then(|(_, _, by_event)| by_event.get(event))
+        .cloned()
+}
+
+fn adv_event(pname: &str, event: &str, etype: Option<i64>) {
     let __t = tickprof::enabled().then(std::time::Instant::now);
     if event == "tick" && etype.is_none() && tick_adv_settled(pname) {
         if let Some(t) = __t {
@@ -4810,28 +4853,7 @@ fn adv_event(pname: &str, event: &str, etype: Option<i64>) {
     let mut grants: Vec<String> = Vec::new();
     {
         let advs = advancements().lock().unwrap_or_else(|e| e.into_inner());
-        let revision = content_revision();
-        let mut index = INDEX.lock().unwrap_or_else(|e| e.into_inner());
-        // A datapack republish bumps `revision`; tests and command paths that
-        // edit the map directly do not, so the id-set fingerprint is the
-        // second key — an insert/remove/rename at any length still re-derives.
-        let advs_fp = adv_key_fingerprint(&advs);
-        if index
-            .as_ref()
-            .is_none_or(|(cached, fp, _)| *cached != revision || *fp != advs_fp)
-        {
-            let mut by_event = AdvancementEventIndex::new();
-            for (id, advancement) in advs.iter() {
-                for (criterion, trigger, _) in &advancement.criteria {
-                    by_event
-                        .entry(trigger.clone())
-                        .or_default()
-                        .push((id.clone(), criterion.clone()));
-                }
-            }
-            *index = Some((revision, advs_fp, by_event));
-        }
-        let Some(candidates) = index.as_ref().and_then(|(_, _, by_event)| by_event.get(event)) else {
+        let Some(candidates) = adv_event_candidates(&advs, event) else {
             return;
         };
         if adv_done()
@@ -4857,7 +4879,7 @@ fn adv_event(pname: &str, event: &str, etype: Option<i64>) {
         // reached by several criteria is only walked once.
         let extras = advancement_extras().lock().unwrap_or_else(|e| e.into_inner());
         let mut touched: HashMap<&str, ()> = HashMap::new();
-        for (id, cn) in candidates {
+        for (id, cn) in &candidates {
             if granted.is_some_and(|g| g.contains(id)) {
                 continue;
             }
@@ -10979,9 +11001,17 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                 "replace" => {
                     // carpet-actor held-item fast path: replace entity
                     // <actor> weapon.mainhand with <item> [count]
-                    let actor = if args.get(1) == Some(&"entity") && args.len() >= 6
-                        && !clients().lock().unwrap_or_else(|e| e.into_inner()).iter().any(|c| c.name == args[2])
-                    {
+                    let actor_named = args.get(1) == Some(&"entity") && args.len() >= 6;
+                    // The registry probe and the actor lookup are separate
+                    // statements so the client registry guard is released
+                    // before the actor store is locked.
+                    let actor_live = actor_named
+                        && !clients()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .iter()
+                            .any(|c| c.name == args[2]);
+                    let actor = if actor_live {
                         actors().lock().unwrap_or_else(|e| e.into_inner()).get(args[2]).cloned()
                     } else {
                         None
@@ -11434,15 +11464,23 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             } else { "usage: /schedule clear [<function>] | function <fn> <time>[t|s|d] [append|replace]".into() }
         }
         "counts" => {
-            // debug: live entity/store census (non-vanilla, fixture aid)
-            format!("mobs={} drops={} xps={} arrows={} bobbers={} pearls={} primed={} chests={} furnaces={} signs={}",
-                mobs().lock().unwrap_or_else(|e| e.into_inner()).len(), drops().lock().unwrap_or_else(|e| e.into_inner()).len(),
-                xps().lock().unwrap_or_else(|e| e.into_inner()).len(), arrows().lock().unwrap_or_else(|e| e.into_inner()).len(),
-                bobbers().lock().unwrap_or_else(|e| e.into_inner()).len(), pearls().lock().unwrap_or_else(|e| e.into_inner()).len(),
-                primed().lock().unwrap_or_else(|e| e.into_inner()).len(), chests().lock().unwrap_or_else(|e| e.into_inner()).len(),
-                furnaces().lock().unwrap_or_else(|e| e.into_inner()).len(), signs().lock().unwrap_or_else(|e| e.into_inner()).len())
-                + &format!(" recipes={} tags={}", json_recipes().lock().unwrap_or_else(|e| e.into_inner()).len(),
-                    block_tags().lock().unwrap_or_else(|e| e.into_inner()).len())
+            // debug: live entity/store census (non-vanilla, fixture aid).
+            // One store per statement: a single `format!` argument list held
+            // every store at once.
+            let mob_n = mobs().lock().unwrap_or_else(|e| e.into_inner()).len();
+            let drop_n = drops().lock().unwrap_or_else(|e| e.into_inner()).len();
+            let xp_n = xps().lock().unwrap_or_else(|e| e.into_inner()).len();
+            let arrow_n = arrows().lock().unwrap_or_else(|e| e.into_inner()).len();
+            let bobber_n = bobbers().lock().unwrap_or_else(|e| e.into_inner()).len();
+            let pearl_n = pearls().lock().unwrap_or_else(|e| e.into_inner()).len();
+            let primed_n = primed().lock().unwrap_or_else(|e| e.into_inner()).len();
+            let chest_n = chests().lock().unwrap_or_else(|e| e.into_inner()).len();
+            let furnace_n = furnaces().lock().unwrap_or_else(|e| e.into_inner()).len();
+            let sign_n = signs().lock().unwrap_or_else(|e| e.into_inner()).len();
+            let recipe_n = json_recipes().lock().unwrap_or_else(|e| e.into_inner()).len();
+            let tag_n = block_tags().lock().unwrap_or_else(|e| e.into_inner()).len();
+            format!("mobs={mob_n} drops={drop_n} xps={xp_n} arrows={arrow_n} bobbers={bobber_n} pearls={pearl_n} primed={primed_n} chests={chest_n} furnaces={furnace_n} signs={sign_n}")
+                + &format!(" recipes={recipe_n} tags={tag_n}")
         }
                 "player" => {
             // carpet-actor subset: spawn / look at / attack|use continuous / stop / kill

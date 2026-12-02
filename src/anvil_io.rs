@@ -2226,9 +2226,18 @@ fn anvil_clear_weather_time() -> i32 {
 /// a save.
 fn anvil_level_dat_from_state(level_name: &str, data_version: i32) -> AnvilLevelDat {
     let schema = AnvilSchemaVersion::from_data_version(data_version);
-    let spawn = *anvil_lock(&WORLD_SPAWN);
+    // One store per statement: each guard is dropped at its own block, so the
+    // snapshot never holds the spawn point, the border and the preserved root
+    // entries at the same time.
+    let spawn = {
+        let store = anvil_lock(&WORLD_SPAWN);
+        *store
+    };
     let now_ms = border_now_ms();
-    let border = *anvil_lock(world_border());
+    let border = {
+        let store = anvil_lock(world_border());
+        *store
+    };
     let raining = RAINING.load(Ordering::Relaxed);
     let thundering = THUNDERING.load(Ordering::Relaxed);
     let seed = WORLD_SEED.load(Ordering::Relaxed) as i64;
@@ -2349,7 +2358,10 @@ fn anvil_level_dat_from_state(level_name: &str, data_version: i32) -> AnvilLevel
     // emit (`Player`, `DataPacks`, `enabled_features`, `initialized`, a newer
     // `WorldGenSettings` shape) merges back verbatim — never over an emitted
     // key, so the live state above always wins.
-    let preserved = anvil_lock(anvil_level_preserved()).clone();
+    let preserved = {
+        let store = anvil_lock(anvil_level_preserved());
+        store.clone()
+    };
     if let AnvilNbt::Compound(map) = level.data_mut() {
         for (key, value) in preserved {
             map.entry(key).or_insert(value);
@@ -2465,10 +2477,8 @@ struct AnvilImportedChunk {
     edits: HashMap<u32, u32>,
     block_entities: Vec<AnvilNbt>,
     /// Palette entries that resolved to no known state — reported, not applied.
-    #[cfg_attr(any(not(test), not(megu_vanilla_data)), allow(dead_code))]
     unknown_states: usize,
     /// Section entries dropped for carrying no `Y` index at all.
-    #[cfg_attr(any(not(test), not(megu_vanilla_data)), allow(dead_code))]
     dropped_sections: usize,
 }
 
@@ -3921,7 +3931,7 @@ fn scoreboard_dat_teams(
 /// One document from two registries a caller already holds. Unreachable in a
 /// release build for the same reason as [`write_scoreboard_dat`]: the live save path
 /// builds the two halves in separate lock scopes instead.
-#[cfg_attr(any(not(test), not(megu_vanilla_data)), allow(dead_code))]
+#[cfg(all(test, megu_vanilla_data))]
 fn scoreboard_dat_from_state(
     board: &ScoreboardEngine,
     teams: &TeamRegistry,
@@ -4036,7 +4046,7 @@ fn write_scoreboard_dat_bytes(snapshot: &ScoreboardDatSnapshot) -> Result<Vec<u8
 /// publishes it through [`anvil_write_scoreboard_dat`], because this runtime's lock
 /// discipline forbids holding two globals at once; this form is the seam the
 /// round-trip fixtures use.
-#[cfg_attr(any(not(test), not(megu_vanilla_data)), allow(dead_code))]
+#[cfg(all(test, megu_vanilla_data))]
 fn write_scoreboard_dat(
     path: &std::path::Path,
     board: &ScoreboardEngine,
@@ -4272,6 +4282,17 @@ fn import_anvil_world_with_limits(
         if !report.chunk_errors.contains(&error) {
             report.chunk_errors.push(error);
         }
+    }
+    // Palette entries this install cannot resolve and sections carrying no `Y`
+    // index cost no mob and fail no chunk, so the walk is only observable
+    // through this one line. The per-chunk rows carry the detail the fixtures
+    // assert on.
+    let unknown_states: usize = report.chunks.iter().map(|chunk| chunk.unknown_states).sum();
+    let dropped_sections: usize = report.chunks.iter().map(|chunk| chunk.dropped_sections).sum();
+    if unknown_states > 0 || dropped_sections > 0 {
+        eprintln!(
+            "[anvil] import: {unknown_states} palette entries without a known state, {dropped_sections} sections without a Y index"
+        );
     }
     // `data/scoreboard.dat`: the one document this codec models instead of passing
     // through, because the live scoreboard and team registries are what a save
@@ -5154,8 +5175,9 @@ const ANVIL_MAX_ENTITY_TOMBSTONES: usize = 65_536;
 /// A death that reaches this store is authoritative, so it is also the hook a kill
 /// path calls; the spawn ledger below is the second, self-deriving signal for the
 /// deaths nobody reports. Nothing in this file calls it — the kill lanes live
-/// outside the Anvil codec — so it is dead in a plain binary build.
-#[cfg_attr(any(not(test), not(megu_vanilla_data)), allow(dead_code))]
+/// outside the Anvil codec, so the tombstone fixtures are its only caller until
+/// a kill lane reports here.
+#[cfg(all(test, megu_vanilla_data))]
 fn anvil_record_entity_death(uuid: [u8; 16]) {
     let mut tombstones = anvil_lock(anvil_entity_tombstones());
     if tombstones.len() >= ANVIL_MAX_ENTITY_TOMBSTONES || tombstones.contains(&uuid) {
@@ -8528,18 +8550,40 @@ let mut rules = Vec::new();
 
     impl AnvilWorldFixture {
         fn capture(sign_keys: &[SignKey]) -> Self {
+            // One store per statement: a guard temporary inside the struct
+            // literal would live until the whole fixture is built, holding the
+            // spawn point, border, gamerules and block entities together.
             let w = world().read_all();
-            let s = anvil_lock(signs());
+            let spawn = {
+                let store = anvil_lock(&WORLD_SPAWN);
+                *store
+            };
+            let border = {
+                let store = anvil_lock(world_border());
+                *store
+            };
+            let rules = {
+                let store = anvil_lock(command_gamerules());
+                store.clone()
+            };
+            let entities = {
+                let store = anvil_lock(anvil_block_entities());
+                store.clone()
+            };
+            let sign_entries: Vec<(SignKey, Option<SignLines>)> = {
+                let store = anvil_lock(signs());
+                sign_keys.iter().map(|&k| (k, store.get(&k).cloned())).collect()
+            };
             Self {
                 seed: WORLD_SEED.load(Ordering::Relaxed),
-                spawn: *anvil_lock(&WORLD_SPAWN),
+                spawn,
                 time: WORLD_TIME.load(Ordering::Relaxed),
                 difficulty: DIFFICULTY.load(Ordering::Relaxed),
                 raining: RAINING.load(Ordering::Relaxed),
                 thundering: THUNDERING.load(Ordering::Relaxed),
                 game_mode: DEFAULT_GAME_MODE.load(Ordering::Relaxed),
-                border: *anvil_lock(world_border()),
-                rules: anvil_lock(command_gamerules()).clone(),
+                border,
+                rules,
                 rule_keep: GR_KEEP_INVENTORY.load(Ordering::Relaxed),
                 rule_day: GR_DAYLIGHT_CYCLE.load(Ordering::Relaxed),
                 rule_weather: GR_WEATHER_CYCLE.load(Ordering::Relaxed),
@@ -8549,8 +8593,8 @@ let mut rules = Vec::new();
                 rule_loot: GR_MOB_LOOT.load(Ordering::Relaxed),
                 rule_cram: GR_MAX_ENTITY_CRAMMING.load(Ordering::Relaxed),
                 world_snapshot: w.to_map(),
-                entities: anvil_lock(anvil_block_entities()).clone(),
-                sign_entries: sign_keys.iter().map(|&k| (k, s.get(&k).cloned())).collect(),
+                entities,
+                sign_entries,
             }
         }
     }

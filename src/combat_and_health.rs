@@ -4111,9 +4111,10 @@ fn mob_loot_context(
 /// normal answer; `MOB_LOOT_TRACE` prints the id.
 static MOB_LOOT_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 
-/// How many entity rolls had to use the data-less fallback. Always compiled so
-/// a status/audit surface can read it, not just a test fork.
-#[cfg_attr(not(test), allow(dead_code))] // read by the observability tests / status surface
+/// How many entity rolls had to use the data-less fallback. The fallback fixture
+/// reads it to prove the data-less path stayed reachable; a status surface reads
+/// [`MOB_LOOT_FALLBACKS`] directly.
+#[cfg(all(test, megu_vanilla_data))]
 pub(crate) fn mob_loot_fallback_count() -> u64 {
     MOB_LOOT_FALLBACKS.load(Ordering::Relaxed)
 }

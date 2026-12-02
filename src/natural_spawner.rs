@@ -4914,8 +4914,13 @@ fn spawn_nether_natural_dim_scratch(tick: u64, dim: DimId, scratch: &mut SpawnTi
     static RULES: OnceLock<NetherSpawnRules> = OnceLock::new();
     let rules = RULES.get_or_init(NetherSpawnRules::vanilla);
     let (min_x, min_z, max_x, max_z) = world_border().lock().unwrap_or_else(|e| e.into_inner()).bounds(border_now_ms());
-    // DerivedLevelData uses the same shared spawn position in the Nether.
-    let (sx, sy, sz, _) = *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+    // DerivedLevelData uses the same shared spawn position in the Nether. The
+    // guard is scoped to this read so the spawn attempt below never holds the
+    // spawn point while it locks the mob registry.
+    let (sx, sy, sz, _) = {
+        let store = WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+        *store
+    };
     fortresses.clear();
     let inside = |bb: &[i32; 6], pos: NaturalSpawnPos| {
         (bb[0]..=bb[3]).contains(&pos.x)

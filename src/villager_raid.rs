@@ -3037,19 +3037,38 @@ fn live_allay_note(eid: i32, note: BlockPos, tick: u64) -> bool {
 fn live_allay_duplicate(eid: i32, dancing: bool, jukebox_active: bool, shard: bool, tick: u64) -> Option<Arc<Mob>> {
     let original = live_native_mob(eid, "allay")?;
     let spec = entity_spec_by_name("allay")?;
+    // Every store touch sits in its own block: the guard is released before the
+    // next store is locked, so the registry and the allay state table never
+    // nest. The cap check, the duplicate decision and the registration are
+    // separate phases.
     with_save_guard(|| {
-        if mobs().lock().unwrap_or_else(|e| e.into_inner()).len() >= MOB_CAP {
+        {
+            let mobs_guard = mobs().lock().unwrap_or_else(|e| e.into_inner());
+            if mobs_guard.len() >= MOB_CAP {
+                return None;
+            }
+        }
+        let duplicate = {
+            let mut states = live_native_utility_states().lock().unwrap_or_else(|e| e.into_inner());
+            let state = states.entry(eid)
+                .or_insert_with(|| NativeUtilityState::Allay(AllayState::default()));
+            let NativeUtilityState::Allay(allay) = state else { return None };
+            allay.duplicate(dancing, jukebox_active, shard, tick)
+        };
+        if !duplicate {
             return None;
         }
-        let mut states = live_native_utility_states().lock().unwrap_or_else(|e| e.into_inner());
-        let state = states.entry(eid)
-            .or_insert_with(|| NativeUtilityState::Allay(AllayState::default()));
-        let NativeUtilityState::Allay(allay) = state else { return None };
-        if !allay.duplicate(dancing, jukebox_active, shard, tick) { return None; }
         let position = *original.pos.lock().unwrap_or_else(|e| e.into_inner());
         let mob = new_live_mob(spec.id, original.dim, position, spec.max_health, None);
-        mobs().lock().unwrap_or_else(|e| e.into_inner()).push(mob.clone());
-        states.insert(mob.eid, NativeUtilityState::Allay(AllayState::default()));
+        {
+            let mut mobs_guard = mobs().lock().unwrap_or_else(|e| e.into_inner());
+            mobs_guard.push(mob.clone());
+        }
+        {
+            let mut states =
+                live_native_utility_states().lock().unwrap_or_else(|e| e.into_inner());
+            states.insert(mob.eid, NativeUtilityState::Allay(AllayState::default()));
+        }
         Some(mob)
     })
 }
@@ -3536,19 +3555,23 @@ fn live_equine_breed_roll(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
                 _ => return,
             }
         };
-        let mut pending = live_equine_pending_foals()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        pending.retain(|&(_, _, _, when)| tick.saturating_sub(when) <= 100);
-        // One record per breeding episode per site — a second roll for the
-        // same pair in the same tick would overwrite identical data anyway.
-        if !pending.iter().any(|&(dim, pos, _, when)| {
-            dim == mob.dim
-                && when == tick
-                && (pos[0] - at[0]).abs() < 3.0
-                && (pos[2] - at[2]).abs() < 3.0
-        }) {
-            pending.push((mob.dim, at, stats, tick));
+        // The pending-foal store is locked only for its own prune/append, so the
+        // age reset below never holds it while the state table is locked.
+        {
+            let mut pending = live_equine_pending_foals()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            pending.retain(|&(_, _, _, when)| tick.saturating_sub(when) <= 100);
+            // One record per breeding episode per site — a second roll for the
+            // same pair in the same tick would overwrite identical data anyway.
+            if !pending.iter().any(|&(dim, pos, _, when)| {
+                dim == mob.dim
+                    && when == tick
+                    && (pos[0] - at[0]).abs() < 3.0
+                    && (pos[2] - at[2]).abs() < 3.0
+            }) {
+                pending.push((mob.dim, at, stats, tick));
+            }
         }
         // `Animal.setAge(6000)` on both parents once the foal roll lands.
         let mut states = live_native_utility_states()
@@ -3560,13 +3583,19 @@ fn live_equine_breed_roll(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
             }
         }
     } else {
-        let mut states = live_native_utility_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let Some(NativeUtilityState::Equine(equine)) = states.get_mut(&mob.eid) else {
-            return;
+        // Read the bred flag under its own guard, then claim the pending record
+        // with the state table released, and re-verify before applying: the
+        // claim and the age write never nest the two stores.
+        let already_bred = {
+            let states = live_native_utility_states()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match states.get(&mob.eid) {
+                Some(NativeUtilityState::Equine(equine)) => equine.bred_foal,
+                _ => return,
+            }
         };
-        if equine.bred_foal {
+        if already_bred {
             return;
         }
         let claim = {
@@ -3585,14 +3614,21 @@ fn live_equine_breed_roll(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
                 })
                 .map(|index| pending.remove(index))
         };
-        if let Some((_, _, stats, _)) = claim {
-            equine.max_health = stats.max_health as f32;
-            equine.health = equine.health.min(equine.max_health);
-            equine.jump_strength = stats.jump_strength;
-            equine.move_speed = stats.move_speed;
-            equine.age_ticks = -24_000;
-            equine.bred_foal = true;
-        }
+        let Some((_, _, stats, _)) = claim else {
+            return;
+        };
+        let mut states = live_native_utility_states()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(NativeUtilityState::Equine(equine)) = states.get_mut(&mob.eid) else {
+            return;
+        };
+        equine.max_health = stats.max_health as f32;
+        equine.health = equine.health.min(equine.max_health);
+        equine.jump_strength = stats.jump_strength;
+        equine.move_speed = stats.move_speed;
+        equine.age_ticks = -24_000;
+        equine.bred_foal = true;
     }
 }
 
@@ -7368,12 +7404,18 @@ fn live_special_spawn_tick(clients: &[Arc<Client>]) {
     }
 
     // Wandering traders use the 48000-tick despawn delay independently of the
-    // natural despawn scanner.
+    // natural despawn scanner. The spawner state is released first: the sweep
+    // locks the trader and mob stores, and nesting them under it is the ABBA
+    // this sweep used to carry.
+    drop(state);
     {
+        let live_eids: HashSet<i32> = {
+            let mobs_guard = mobs().lock().unwrap_or_else(|e| e.into_inner());
+            mobs_guard.iter().map(|mob| mob.eid).collect()
+        };
         let mut traders = live_wandering_traders().lock().unwrap_or_else(|e| e.into_inner());
         if !traders.is_empty() {
-            let mobs = mobs().lock().unwrap_or_else(|e| e.into_inner());
-            traders.retain(|eid, _| mobs.iter().any(|mob| mob.eid == *eid));
+            traders.retain(|eid, _| live_eids.contains(eid));
         }
         let mut expired = Vec::new();
         for (&eid, trader) in traders.iter_mut() {
@@ -7385,15 +7427,24 @@ fn live_special_spawn_tick(clients: &[Arc<Client>]) {
             if done { expired.push(eid); }
         }
         if !expired.is_empty() {
-            let mob_list = mobs().lock().unwrap_or_else(|e| e.into_inner());
+            // Retire from a mob snapshot so the trader store is never held while
+            // the registry is locked.
+            let retiring: Vec<Arc<Mob>> = {
+                let mob_list = mobs().lock().unwrap_or_else(|e| e.into_inner());
+                expired
+                    .iter()
+                    .filter_map(|eid| mob_list.iter().find(|mob| mob.eid == *eid).cloned())
+                    .collect()
+            };
             for eid in expired {
                 traders.remove(&eid);
-                if let Some(mob) = mob_list.iter().find(|mob| mob.eid == eid) {
-                    *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
-                }
+            }
+            for mob in retiring {
+                *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
             }
         }
     }
+    let mut state = special_spawn_state().lock().unwrap_or_else(|e| e.into_inner());
 
     // `PhantomSpawner`: every ~1-2 minutes sweep each unslept player.
     if now >= state.insomnia_next {
