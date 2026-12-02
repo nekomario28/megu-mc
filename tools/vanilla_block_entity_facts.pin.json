@@ -1,7 +1,7 @@
 {
   "artifact": "assets/block_entity_facts_1211.json",
-  "artifact_bytes": 56700,
-  "artifact_sha256": "3c93eeb1aab3726502576a0a1bf820f963646ac389930d22e7f9a3dbf1af18d9",
+  "artifact_bytes": 92989,
+  "artifact_sha256": "bbc05afbbcd56004d37167c6dc2dbae614ce1d2f183cfe0b3ee617f28edaff86",
   "extractor": "tools/block_entity_facts_from_jar.py",
   "extractor_version": 1,
   "format": 1,

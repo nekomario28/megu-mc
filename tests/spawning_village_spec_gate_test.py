@@ -35,7 +35,8 @@ ROOT = Path(__file__).resolve().parents[1]
 GATE = ROOT / "tools" / "spawning_village_spec_gate.py"
 JAR = Path(
     os.environ.get(
-        "MEGU_VANILLA_JAR", "/home/yuu/.cache/mc-spine-audit/load/vanilla/server.jar"
+        "MEGU_VANILLA_JAR",
+        str(Path.home() / ".cache/mc-spine-audit/load/vanilla/server.jar"),
     )
 ).expanduser()
 MAPPINGS = Path(
