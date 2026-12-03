@@ -3965,12 +3965,13 @@ pub(crate) mod jigsaw_structures {
         }
     }
 
-    /// A jigsaw piece's placement is a `StructureTemplate.placeInWorld`, so native runs
-    /// both shape passes over the cells it wrote. Measured on seed 4242 chunk (-96,35):
-    /// the trial-chamber wall the port placed beside a mineshaft fence rail left the
-    /// fence's connection bit unset, because this path wrote blocks and stopped there.
+    /// `SinglePoolElement.getSettings` (`eky.a`) sets `knownShape = true` (`enp.b(true)`),
+    /// so `StructureTemplate.placeInWorld` (`ent.a`) skips both of its shape passes.
+    /// That keeps village crops on farmland alive during FEATURES (where light is 0),
+    /// while cross-piece fence/wall connections happen at chunk promotion via
+    /// `SHAPE_CHECK_BLOCKS` marks (`postprocess_shape_marks`), not during template placement.
     #[test]
-    fn jigsaw_piece_shape_pass_connects_an_earlier_fence_to_its_wall() {
+    fn jigsaw_piece_known_shape_keeps_crops_and_defers_fence_connection_to_promotion() {
         // Touches process-global generator/registry state; serialized on the world guard.
         let _guard = crate::world_guard();
         let reg = breg().expect("block registry");
@@ -3978,13 +3979,18 @@ pub(crate) mod jigsaw_structures {
         let mut repo = empty_repo();
         let mut ctx = FC::new(&mut g);
         ctx.test_default_air = true;
-        // A rail an earlier piece placed, carrying only the bit its placement set.
+        // An earlier mineshaft rail with a wall to the west and its own SHAPE_CHECK_BLOCKS mark.
+        ctx.set(-1, 70, 0, reg.state_of("minecraft:oak_planks", None));
         let fence = reg.with_prop(
             reg.state_of("minecraft:oak_fence", None),
             "west",
             "true",
         );
         ctx.set(0, 70, 0, fence);
+        ctx.shape_marks.push((0, 70, 0));
+
+        // A farmland cell beneath a village wheat piece.
+        ctx.set(4, 69, 4, reg.state_of("minecraft:farmland", None));
 
         let mut rng = Xor::seed_worldgen(3);
         place_single_block_piece(
@@ -3999,13 +4005,40 @@ pub(crate) mod jigsaw_structures {
             reg,
         )
         .expect("wall piece places");
+        place_single_block_piece(
+            &mut repo,
+            "spinetest:crop",
+            reg.state_of("minecraft:wheat", None),
+            None,
+            (4, 70, 4),
+            7,
+            &mut ctx,
+            &mut rng,
+            reg,
+        )
+        .expect("crop piece places");
 
+        // During jigsaw placement itself, knownShape=true leaves both untouched.
+        assert_eq!(
+            reg.name_of(ctx.get(4, 70, 4)),
+            "minecraft:wheat",
+            "knownShape=true must not run Block.updateFromNeighbourShapes and delete village crops"
+        );
+        assert_eq!(
+            reg.get_prop(ctx.get(0, 70, 0), "south").as_deref(),
+            Some("false"),
+            "knownShape=true defers adjacent fence connection to chunk promotion"
+        );
+
+        // At chunk promotion, SHAPE_CHECK_BLOCKS connects the earlier fence to the new wall.
+        let marks = std::mem::take(&mut ctx.shape_marks);
+        crate::structure_template::postprocess_shape_marks(&mut ctx, reg, &marks);
         let after = ctx.get(0, 70, 0);
         assert_eq!(reg.name_of(after), "minecraft:oak_fence");
         assert_eq!(
             reg.get_prop(after, "south").as_deref(),
             Some("true"),
-            "the wall beside the fence must connect it, as placeInWorld's shape pass does"
+            "promotion must connect the marked fence beside the jigsaw wall"
         );
         assert_eq!(reg.get_prop(after, "west").as_deref(), Some("true"));
         assert_eq!(reg.get_prop(after, "east").as_deref(), Some("false"));
@@ -4256,10 +4289,19 @@ pub(crate) mod jigsaw_structures {
             "oak_fence must file a shape mark on placement, got {:?}",
             ctx.shape_marks
         );
+        // `SinglePoolElement` places with `knownShape = true`, so the connection is
+        // computed when `postprocess_shape_marks` drains the filed mark.
+        assert_eq!(
+            reg.get_prop(ctx.get(0, 70, 0), "east").as_deref(),
+            Some("false"),
+            "knownShape=true leaves the template fence state unchanged until promotion"
+        );
+        let initial_marks = ctx.shape_marks.clone();
+        crate::structure_template::postprocess_shape_marks(&mut ctx, reg, &initial_marks);
         assert_eq!(
             reg.get_prop(ctx.get(0, 70, 0), "east").as_deref(),
             Some("true"),
-            "fence connects east during jigsaw placement"
+            "promotion connects the marked fence when its neighbour is present"
         );
 
         ctx.set(1, 70, 0, reg.state_of("minecraft:air", None));
