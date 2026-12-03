@@ -1960,7 +1960,6 @@ fn mansion_create_chest<W: TemplateWorld>(
         loot_table: Some(WOODLAND_MANSION_LOOT.to_string()),
         loot_seed: Some(seed),
         items: None,
-        spawner_entity: None,
         payload: Some(crate::generation_payload::GenerationPayload::LootContainer {
             kind: crate::generation_payload::ContainerKind::Chest,
             loot_table: WOODLAND_MANSION_LOOT.to_string(),
@@ -3068,7 +3067,6 @@ mod end_city_mansion_tests {
             loot_table: None,
             loot_seed: None,
             items: None,
-            spawner_entity: None,
             payload: None,
         });
         let mut out = PlacementOut {
@@ -3574,7 +3572,6 @@ mod end_city_mansion_signature_tests {
                 loot_table: None,
                 loot_seed: None,
                 items: None,
-                spawner_entity: None,
                 payload: None,
             })],
             ..PlacementOut::default()

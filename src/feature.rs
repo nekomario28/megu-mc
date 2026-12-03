@@ -9367,7 +9367,7 @@ fn gen_cf(cf: &Cf, fr: &'static FReg, ctx: &mut FC, rng: &mut Xor, pos: (i32, i3
             // old_growth_spruce_taiga floors.
             let Some(reg) = breg() else { return };
             let min_y = ctx.g.min_y;
-            let (mut x, mut y, z) = pos;
+            let (mut x, mut y, mut z) = pos;
             while y > min_y + 3 {
                 let below = ctx.get(x, y - 1, z);
                 if !reg.is_air(below)

@@ -5952,7 +5952,7 @@ mod tests {
             8,
             ["minecraft:brick", "minecraft:brick", "minecraft:brick", "minecraft:flow_pottery_sherd"]
                 .into_iter()
-                .map(|sherd| text_tag(sherd))
+                .map(text_tag)
                 .collect(),
         );
         let table_pot = tag_of(vec![

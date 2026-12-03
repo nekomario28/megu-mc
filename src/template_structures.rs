@@ -308,6 +308,8 @@ pub(crate) struct BlockEntityRecord {
     pub(crate) loot_seed: Option<i64>,
     /// The container `Items` list as `BlockEntity.saveWithoutMetadata` writes it
     /// (for example the igloo basement brewing stand's splash potion).
+    /// Runtime staging now travels through `payload`; kept for `template_structures_tests::be_lines`.
+    #[allow(dead_code)]
     pub(crate) items: Option<Tag>,
     /// The generation payload this record stages, decided where the template's tag and
     /// the placed state are both in hand (`Template::staged_payload`).

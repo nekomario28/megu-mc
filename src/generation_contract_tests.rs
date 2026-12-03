@@ -8119,7 +8119,7 @@ fn forest_rock_boulder_is_the_vanilla_three_ball_stack() {
             }
         }
     }
-    let seed = 7i64;
+    let seed = 7u64;
     let mut ctx = context(&mut g);
     let mut rng = Xor::seed_worldgen(seed);
     gen_cf(

@@ -5009,6 +5009,7 @@ mod pipeline_tests {
                         GenerationPayload::LootContainer { loot_seed, .. } => *loot_seed,
                         _ => unreachable!(),
                     },
+                    record: None,
                 },
                 "{pos:?} carries the pyramid chest table"
             );
