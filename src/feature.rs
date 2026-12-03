@@ -4065,22 +4065,30 @@ fn spc_vein_has_substrate_access(ctx: &mut FC, reg: &BReg, pos: (i32, i32, i32),
 ///
 /// ```java
 /// if (state.getBlock() instanceof SculkBehaviour) return true;
-/// if (state.isAir() || state.is(Blocks.WATER) && state.getFluidState().isEmpty()) {
+/// if (state.isAir() || state.is(Blocks.WATER) && state.getFluidState().isSource()) {
 ///     return Direction.stream().map(pos::relative).anyMatch(p -> isCollisionShapeFullBlock(level, p));
 /// }
 /// return false;
 /// ```
 ///
-/// The water arm is unsatisfiable: `dga.G` is `Blocks.WATER` (pinned 1.21.1 mappings) and a
-/// water block's own fluid state is never empty, so a water origin is *rejected*. The port
-/// used to accept a water **source** here, which ran a patch vanilla skips; the deep dark
-/// has aquifers, so that is reachable.
+/// The water arm is `epe.b()` - the **no-argument** `FluidState.isSource()`, not `epe.c()`
+/// (`isEmpty())`. `FluidState.b()` is `isSource()` and `FluidState.c()` is `isEmpty()` in the
+/// pinned 1.21.1 mappings, and the bytecode at `edi.a` offset 41 reads `invokevirtual
+/// epe.b:()Z`, so a **water source** origin is accepted whenever one of its six neighbours
+/// is a full collision shape. Reading that slot as `isEmpty()` made the arm look
+/// unsatisfiable and skipped every water origin; the deep dark has aquifers, so it is
+/// reachable. Flowing water still fails: its fluid state is not a source.
 fn spc_can_spread_from(ctx: &mut FC, reg: &BReg, pos: (i32, i32, i32)) -> bool {
     let st = ctx.get(pos.0, pos.1, pos.2);
     if spc_kind(reg, st) != SpcKind::Other {
         return true;
     }
-    if !reg.is_air(st) {
+    // `state.is(Blocks.WATER) && state.getFluidState().isSource()`: the water *block* whose
+    // own fluid state is a source, i.e. level 0 (`fluid_name` separates the source from
+    // `minecraft:flowing_water`).
+    let water_source =
+        reg.name_of(st) == "minecraft:water" && reg.fluid_name(st) == "minecraft:water";
+    if !reg.is_air(st) && !water_source {
         return false;
     }
     for d in 0..6u8 {
@@ -4123,13 +4131,15 @@ mod sculk_patch_entry_tests {
         assert!(spc_can_spread_from(&mut ctx, reg, origin));
     }
 
-    /// The origin must be **air**: `edi.a` accepts `state.isAir()` and, through the second
-    /// arm, `state.is(Blocks.WATER) && state.getFluidState().isEmpty()` - which no water
-    /// state satisfies, so *both* a water source and flowing water are refused. The port
-    /// accepted a source before this, and the deep dark has aquifers.
+    /// `edi.a`'s second arm is `state.is(Blocks.WATER) && state.getFluidState().isSource()`:
+    /// the bytecode calls `epe.b()` (the no-argument `FluidState.isSource()`), not
+    /// `epe.c()` (`isEmpty()`). A **water source** origin therefore spreads whenever one of
+    /// its six neighbours is a full collision shape, flowing water does not (its fluid state
+    /// is not a source), and neither does any other non-air block. Reading `b()` as
+    /// `isEmpty()` made the arm look unsatisfiable and skipped every water origin.
     #[test]
     #[cfg(megu_vanilla_data)]
-    fn sculk_patch_entry_rejects_water_as_an_origin() {
+    fn sculk_patch_entry_accepts_a_water_source_but_not_flowing_water() {
         // Touches process-global generator/registry state; serialized on the world guard.
         let _guard = crate::world_guard();
         let reg = breg().expect("block registry");
@@ -4137,22 +4147,36 @@ mod sculk_patch_entry_tests {
         let flowing = reg.with_prop(source, "level", "4");
         assert_eq!(reg.fluid_name(source), "minecraft:water");
         assert_eq!(reg.fluid_name(flowing), "minecraft:flowing_water");
-        assert!(reg.fluid_name(source) != "minecraft:empty");
 
         let mut g = Gen::load(0, crate::name_to_state).expect("datapack");
         let mut ctx = FC::new(&mut g);
         ctx.test_default_air = true;
         let origin = (0, 64, 0);
+
+        // No full-collision neighbour: the water source still refuses (the arm needs one).
+        ctx.set(0, 64, 0, source);
+        assert!(!spc_can_spread_from(&mut ctx, reg, origin));
+
+        // With a full-collision neighbour a water *source* is an origin vanilla accepts.
         ctx.set(0, 63, 0, reg.state_of("minecraft:stone", None));
         ctx.set(0, 65, 0, reg.state_of("minecraft:stone", None));
+        assert!(
+            spc_can_spread_from(&mut ctx, reg, origin),
+            "a water source with a full-shape neighbour is a spread origin"
+        );
+
+        // Flowing water is not a source, so the same neighbours refuse it.
         ctx.set(0, 64, 0, flowing);
-        assert!(!spc_can_spread_from(&mut ctx, reg, origin));
-        ctx.set(0, 64, 0, source);
         assert!(
             !spc_can_spread_from(&mut ctx, reg, origin),
-            "a water source is not an air origin, even with a full-shape neighbour"
+            "flowing water is not a source fluid state"
         );
-        // air is the origin vanilla does accept, with the same neighbours
+
+        // A solid origin is refused even with the same neighbours.
+        ctx.set(0, 64, 0, reg.state_of("minecraft:stone", None));
+        assert!(!spc_can_spread_from(&mut ctx, reg, origin));
+
+        // air is the other origin vanilla accepts, with the same neighbours
         ctx.set(0, 64, 0, reg.state_of("minecraft:air", None));
         assert!(spc_can_spread_from(&mut ctx, reg, origin));
     }
